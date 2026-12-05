@@ -8,7 +8,7 @@ use std::{
     io::{self, BufReader, Seek},
     os::unix::fs::{FileExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::{Arc, Weak},
+    sync::{Arc, Mutex, Weak},
 };
 use tree::{Row, Tree};
 pub(crate) type Verify = dyn Fn(&View, &[u8]) -> Result<Block> + Send + Sync;
@@ -19,6 +19,40 @@ struct Segment {
 }
 fn segment_path(dir: &Path, h: u64) -> PathBuf {
     dir.join("wal").join(format!("{h:016x}"))
+}
+fn wal_extent(c: &Config) -> u64 {
+    (c.record_budget as u64).min(16 << 20)
+}
+// Reserve contiguous extents without extending logical EOF. If the free-space
+// margin cannot cover slack, admit just the actual append. Filesystems without
+// KEEP_SIZE still retain the original write/fsync path.
+fn reserve_wal(dir: &Path, file: &File, c: &Config, allocated: u64, required: u64) -> Result<u64> {
+    let extent = wal_extent(c);
+    let target = required.max(1).div_ceil(extent).saturating_mul(extent);
+    let target = match disk_space(dir, c.disk_reserve.saturating_add(target - allocated)) {
+        Ok(()) => target,
+        Err(e) if e.kind() == io::ErrorKind::StorageFull => {
+            disk_space(dir, c.disk_reserve.saturating_add(required - allocated))?;
+            required
+        }
+        Err(e) => return Err(e),
+    };
+    if target == allocated {
+        return Ok(allocated);
+    }
+    match rustix::fs::fallocate(
+        file,
+        rustix::fs::FallocateFlags::KEEP_SIZE,
+        allocated,
+        target - allocated,
+    ) {
+        Ok(()) => {
+            c.event("WAL extent reserve")?;
+            Ok(target)
+        }
+        Err(rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::NOSYS) => Ok(required),
+        Err(e) => Err(e.into()),
+    }
 }
 fn new_segment(dir: &Path, h: u64, c: &Config) -> Result<Segment> {
     let path = segment_path(dir, h);
@@ -45,6 +79,7 @@ fn new_segment(dir: &Path, h: u64, c: &Config) -> Result<Segment> {
         }
         Err(e) => return Err(e),
     };
+    reserve_wal(dir, &file, c, 0, 0)?;
     file.lock_shared()?;
     file.sync_all()?;
     c.event("segment create sync")?;
@@ -53,6 +88,125 @@ fn new_segment(dir: &Path, h: u64, c: &Config) -> Result<Segment> {
         start: h,
         file: Arc::new(file),
     })
+}
+fn unsorted_origin(
+    rows: impl Iterator<Item = (Vec<u8>, Vec<u8>)>,
+    output: &mut Output<'_>,
+    dir: &Path,
+    c: &Config,
+) -> Result<(Tree, u64, u64)> {
+    let mut leaves = Vec::new();
+    let scratch = tempfile::tempfile_in(dir)?;
+    let source = Arc::new(scratch.try_clone()?);
+    let mut rows_bytes = 0u64;
+    let mut pos = 0u64;
+    let mut growth = None;
+    let mut available = 0usize;
+    for (k, v) in rows {
+        if codec::checked(codec::checked(k.len(), v.len())?, 57)? > c.record_budget {
+            return Err(bad("genesis row budget"));
+        }
+        let need = k.len().saturating_add(v.len()).saturating_add(1024);
+        if need > available || leaves.len() == leaves.capacity() {
+            available = need.max(4 << 20);
+            growth =
+                Some(c.memory(available.saturating_add(leaves.capacity().saturating_mul(16)))?);
+            disk_space(dir, c.disk_reserve.saturating_add(available as u64 * 2))?;
+        }
+        available -= need;
+        rows_bytes = rows_bytes
+            .checked_add(57 + k.len() as u64 + v.len() as u64)
+            .ok_or_else(|| bad("genesis size"))?;
+        let sealed = codec::seal(c, &k, &v)?;
+        let len = u32::try_from(sealed.len()).map_err(|_| bad("sealed length"))?;
+        pack::write_all(&scratch, &sealed, c, "origin scratch write")?;
+        let row = Row::new(k, digest::hash(2, &[&v]), source.clone(), pos, len);
+        pos = pos
+            .checked_add(u64::from(len))
+            .ok_or_else(|| bad("origin size"))?;
+        leaves.push(Arc::new(row));
+    }
+    drop(growth);
+    disk_space(dir, c.disk_reserve.saturating_add(rows_bytes))?;
+    output.reserve(rows_bytes)?;
+    leaves.par_sort_unstable_by_key(|r| r.path);
+    for r in &leaves {
+        let mut bytes = vec![0; r.len as usize];
+        source.read_exact_at(&mut bytes, r.offset)?;
+        output.blob(&r.key)?;
+        output.blob(&bytes)?
+    }
+    if leaves.windows(2).any(|p| p[0].path >= p[1].path) {
+        return Err(bad("genesis order or collision"));
+    }
+    Ok((
+        Tree::build_budgeted(&leaves, c)?,
+        leaves.len() as u64,
+        rows_bytes,
+    ))
+}
+fn sorted_origin(
+    mut rows: impl Iterator<Item = (Vec<u8>, Vec<u8>)>,
+    output: &mut Output<'_>,
+    path: &Path,
+    c: &Config,
+) -> Result<(Tree, u64, u64)> {
+    let file = Arc::new(File::open(path)?);
+    let mut index = tree::PackIndex::new(rows.size_hint().0 as u64, c)?;
+    let mut count = 0;
+    let mut pos = 0u64;
+    loop {
+        let mut input = Vec::new();
+        let mut bytes = 0usize;
+        for (k, v) in rows.by_ref() {
+            let n = codec::checked(codec::checked(k.len(), v.len())?, 57)?;
+            if n > c.record_budget {
+                return Err(bad("genesis row budget"));
+            }
+            bytes = codec::checked(bytes, n)?;
+            input.push((k, v));
+            if bytes >= 1 << 20 || input.len() == 4096 {
+                break;
+            }
+        }
+        if input.is_empty() {
+            break;
+        }
+        let _batch = c.memory(
+            bytes
+                .saturating_mul(2)
+                .saturating_add(input.len().saturating_mul(512)),
+        )?;
+        disk_space(path, c.disk_reserve.saturating_add(bytes as u64))?;
+        let sealed = input
+            .into_par_iter()
+            .map(|(k, v)| {
+                let sealed = codec::seal(c, &k, &v)?;
+                let row = Row::new(
+                    k,
+                    digest::hash(2, &[&v]),
+                    file.clone(),
+                    0,
+                    sealed.len() as u32,
+                );
+                Ok((row, sealed))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for (mut row, seal) in sealed {
+            row.offset = pos
+                .checked_add(8 + row.key.len() as u64)
+                .ok_or_else(|| bad("genesis size"))?;
+            pos = row
+                .offset
+                .checked_add(u64::from(row.len))
+                .ok_or_else(|| bad("genesis size"))?;
+            output.blob(&row.key)?;
+            output.blob(&seal)?;
+            index.push(Arc::new(row), c)?;
+            count += 1;
+        }
+    }
+    Ok((index.finish(count, c)?, count, pos))
 }
 /// Exclusive writer. Readers can be sent independent snapshots on other threads.
 pub struct Engine {
@@ -66,13 +220,14 @@ pub struct Engine {
     stopped: bool,
     segments: Vec<Segment>,
     offset: u64,
+    reserved_end: u64,
     installed: Sum,
     installed_height: u64,
     base: View,
     commitment: Sum,
     tip_evidence: Option<Vec<u8>>,
     compacting: Weak<()>,
-    overlay: BTreeMap<Hash, Tree>,
+    overlay: Overlay,
     reclaim: Vec<std::thread::JoinHandle<()>>,
     retired: Vec<Retired>,
 }
@@ -128,64 +283,17 @@ impl Engine {
         let tmp = tempfile::tempdir_in(build.path().join("gen"))?;
         let c = Arc::new(c);
         let mut output = Output::new(&tmp.path().join("rows"), &c)?;
-        let mut leaves = Vec::new();
-        let scratch = tempfile::tempfile_in(build.path())?;
-        let source = Arc::new(scratch.try_clone()?);
-        let mut rows_bytes = 0u64;
-        let mut pos = 0u64;
-        let mut growth = None;
-        let mut available = 0usize;
-        for (k, v) in rows {
-            if codec::checked(codec::checked(k.len(), v.len())?, 57)? > c.record_budget {
-                return Err(bad("genesis row budget"));
-            }
-            let need = k.len().saturating_add(v.len()).saturating_add(1024);
-            if need > available || leaves.len() == leaves.capacity() {
-                available = need.max(4 << 20);
-                growth =
-                    Some(c.memory(available.saturating_add(leaves.capacity().saturating_mul(16)))?);
-                disk_space(
-                    build.path(),
-                    c.disk_reserve.saturating_add(available as u64 * 2),
-                )?;
-            }
-            available -= need;
-            rows_bytes = rows_bytes
-                .checked_add(57 + k.len() as u64 + v.len() as u64)
-                .ok_or_else(|| bad("genesis size"))?;
-            let sealed = codec::seal(&c, &k, &v)?;
-            let len = u32::try_from(sealed.len()).map_err(|_| bad("sealed length"))?;
-            if sorted {
-                output.blob(&k)?;
-                output.blob(&sealed)?
-            } else {
-                pack::write_all(&scratch, &sealed, &c, "origin scratch write")?;
-            }
-            let row = Row::new(k, digest::hash(2, &[&v]), source.clone(), pos, len);
-            pos = pos
-                .checked_add(u64::from(len))
-                .ok_or_else(|| bad("origin size"))?;
-            leaves.push(Arc::new(row));
-        }
-        drop(growth);
-        if !sorted {
-            disk_space(build.path(), c.disk_reserve.saturating_add(rows_bytes))?;
-            output.reserve(rows_bytes)?;
-            leaves.par_sort_unstable_by_key(|r| r.path);
-            for r in &leaves {
-                let mut bytes = vec![0; r.len as usize];
-                source.read_exact_at(&mut bytes, r.offset)?;
-                output.blob(&r.key)?;
-                output.blob(&bytes)?
-            }
-        }
-        if leaves.windows(2).any(|p| p[0].path >= p[1].path) {
-            return Err(bad("genesis order or collision"));
-        }
+        let (tree, count, rows_bytes) = if sorted {
+            sorted_origin(rows, &mut output, &tmp.path().join("rows"), &c)?
+        } else {
+            unsorted_origin(rows, &mut output, build.path(), &c)?
+        };
         let view = View {
             lease: None,
-            tree: Tree::build_budgeted(&leaves, &c)?,
-            rows: leaves.len() as u64,
+            cache: None,
+            tree,
+            rows: count,
+            packed_bytes: rows_bytes,
             height: 0,
             id: c.parent,
             version: c.version,
@@ -196,25 +304,38 @@ impl Engine {
         if view.wrapped() != c.expected {
             return Err(bad("genesis root"));
         }
-        let sum = pack::finish(build.path(), tmp, &view, output.finish()?, [0; 32], None)?;
+        let (sum, _) = pack::finish(build.path(), tmp, &view, output.finish()?, [0; 32], None)?;
         drop(view);
-        drop(leaves);
-        drop(scratch);
-        drop(source);
         pack::write_file(&build.path().join("GENESIS"), &sum, &c)?;
         new_segment(build.path(), 1, &c)?;
         pack::install(build.path(), sum, &c)?;
-        // No-replace prevents concurrent initialization from replacing a store.
+        Self::open(build.path(), Arc::unwrap_or_clone(c), verify, witness)?
+            .publish_new(dir, "origin rename")
+    }
+    /// The fully verified writer keeps its lock and all authenticated file
+    /// descriptions across the no-replace rename. Only retirement paths move.
+    pub(crate) fn publish_new(mut self, dest: &Path, event: &'static str) -> Result<Self> {
+        let parent = dest.parent().ok_or_else(|| bad("destination parent"))?;
+        for retired in &mut self.retired {
+            let path = match retired {
+                Retired::Segment(_, p) | Retired::Pack(_, p) => p,
+            };
+            *path = dest.join(
+                path.strip_prefix(&self.dir)
+                    .map_err(|_| bad("retired path outside store"))?,
+            );
+        }
         rustix::fs::renameat_with(
             rustix::fs::CWD,
-            build.path(),
+            &self.dir,
             rustix::fs::CWD,
-            dir,
+            dest,
             rustix::fs::RenameFlags::NOREPLACE,
         )?;
-        c.event("origin rename")?;
-        pack::sync_dir(parent, &c)?;
-        Self::open(dir, Arc::unwrap_or_clone(c), verify, witness)
+        self.dir = dest.into();
+        self.view.config.event(event)?;
+        pack::sync_dir(parent, &self.view.config)?;
+        Ok(self)
     }
     pub fn open(
         dir: &Path,
@@ -232,6 +353,18 @@ impl Engine {
         let c = Arc::new(c);
         let genesis = pack::pointer(dir, "GENESIS")?;
         let current = pack::pointer(dir, "CURRENT")?;
+        // Abort leftovers can fill the volume needed by archive recovery.
+        // CURRENT can only name a digest. Neither type of temp is selectable.
+        remove_temps(dir, false, &c)?;
+        let guard = File::open(dir.join("archive"))?;
+        let owns_staging = match guard.try_lock() {
+            Ok(()) => true,
+            Err(fs::TryLockError::WouldBlock) => false, // a previous writer's build is still alive
+            Err(fs::TryLockError::Error(error)) => return Err(error),
+        };
+        if owns_staging {
+            remove_temps(&dir.join("gen"), true, &c)?;
+        }
         let verify = Arc::new(verify);
         let watched = witness.as_ref().map(|w| w.current()).transpose()?;
         let mut ancestry = Ancestry::new(dir, watched, &c)?;
@@ -297,11 +430,12 @@ impl Engine {
             stopped: false,
             segments: vec![],
             offset: 0,
+            reserved_end: 0,
             installed: current,
             installed_height,
             tip_evidence: pack.tip_evidence,
             compacting: Weak::new(),
-            overlay: BTreeMap::new(),
+            overlay: Overlay::default(),
             reclaim: vec![],
             retired,
         };
@@ -330,8 +464,7 @@ impl Engine {
         ancestry.reconcile(db.witness.as_deref(), db.view.height)?;
         // Only the authenticated pointers select a generation. Inspect other
         // hash-named directories solely for lease-aware garbage collection.
-        let guard = File::open(dir.join("archive"))?;
-        if guard.try_lock().is_ok() {
+        if owns_staging {
             for entry in fs::read_dir(dir.join("gen"))? {
                 let entry = entry?;
                 if let Some(name) = entry.file_name().to_str() {
@@ -514,8 +647,7 @@ impl Engine {
             return Ok(());
         }
         if let Some(e) = tail.get(at + 4..end) {
-            let b = (self.verify)(&self.view, e)?;
-            let expected = codec::stage(&self.view, e, b, file, pos)?;
+            let expected = codec::stage(&self.view, e, &*self.verify, None, file, pos)?;
             if !expected.record.starts_with(tail) {
                 return Err(bad("malformed complete length or damaged tail"));
             }
@@ -561,30 +693,35 @@ impl Engine {
             return Err(bad("stale height or gap"));
         }
         self.ready()?;
-        let _interpreter = self.view.config.memory(self.view.config.stage_budget)?;
-        let b = (self.verify)(&self.view, e)?;
-        self.view.config.event("interpreter finished")?;
         let tip = (h, id);
-        if (b.height, b.id) != tip {
-            return Err(bad("claimed identity"));
-        }
         let file = self.segments.last().unwrap().file.clone();
         let codec::Staged {
             view: next,
             record,
             patch,
-        } = codec::stage(&self.view, e, b, file.clone(), self.offset)?;
+        } = codec::stage(
+            &self.view,
+            e,
+            &*self.verify,
+            Some(tip),
+            file.clone(),
+            self.offset,
+        )?;
         let end = self
             .offset
             .checked_add(record.len() as u64)
             .ok_or_else(|| bad("journal length"))?;
-        disk_space(
-            &self.dir,
-            self.view
-                .config
-                .disk_reserve
-                .saturating_add(record.len() as u64),
-        )?;
+        if end > self.reserved_end {
+            self.reserved_end = reserve_wal(
+                &self.dir,
+                &file,
+                &self.view.config,
+                self.offset.max(self.reserved_end),
+                end,
+            )?;
+        } else {
+            disk_space(&self.dir, self.view.config.disk_reserve)?;
+        }
         let retained = e.to_vec();
         self.view.config.event("tree staged")?;
         self.stopped = true;
@@ -608,9 +745,9 @@ impl Engine {
             self.view.config.event("witness advance")?
         }
         if self.compacting.upgrade().is_some() {
-            self.overlay.extend(patch);
+            self.overlay.lock().unwrap().extend(patch);
         } else {
-            self.overlay.clear();
+            self.overlay.lock().unwrap().clear();
         }
         self.tip_evidence = Some(retained);
         self.view = next;
@@ -636,7 +773,7 @@ impl Engine {
             .ok_or_else(|| bad("segment height"))?;
         let cut = self.view.snapshot();
         let job = Arc::new(());
-        self.overlay.clear();
+        self.overlay = Overlay::default();
         self.compacting = Arc::downgrade(&job);
         self.stopped = true;
         let active = self.segments.last().unwrap();
@@ -651,11 +788,13 @@ impl Engine {
             let successor = new_segment(&self.dir, h, &self.view.config)?;
             self.segments.push(successor);
             self.offset = 0;
+            self.reserved_end = 0;
         }
         self.view.config.event("segment switch")?;
         self.stopped = false;
         let origin = self.installed;
         Ok(Checkpoint {
+            overlay: self.overlay.clone(),
             dir: self.dir.clone(),
             cut,
             session: self.session.clone(),
@@ -684,17 +823,7 @@ impl Engine {
             return Err(bad("stale checkpoint"));
         }
         let old_gen = Arc::downgrade(&self.view.generation);
-        // Only changed paths enter this merge. A delete carries Tree::Empty.
-        let _merge = self
-            .view
-            .config
-            .memory(self.overlay.len().saturating_mul(384 * 160 + 128))?;
-        let changes: Vec<_> = self
-            .overlay
-            .iter()
-            .map(|(path, node)| (*path, node.clone()))
-            .collect();
-        let rebased = packed.view.tree.patch(&changes, 0)?;
+        let rebased = merge_overlay(&packed.rebased, &self.overlay, &self.view.config)?;
         if rebased.digest() != self.view.root() {
             return Err(bad("rebased tip root"));
         }
@@ -786,6 +915,7 @@ impl Engine {
 }
 /// A cut can be written on a background thread while the writer accepts later blocks.
 pub struct Checkpoint {
+    overlay: Overlay,
     session: Arc<()>,
     dir: PathBuf,
     cut: View,
@@ -800,6 +930,7 @@ pub struct Checkpoint {
     origin: Sum,
 }
 pub struct BuiltCheckpoint {
+    rebased: Tree,
     session: Arc<()>,
     _job: Arc<()>,
     _guard: File,
@@ -810,6 +941,33 @@ pub struct BuiltCheckpoint {
     origin: Sum,
     sum: Sum,
 }
+type Overlay = Arc<Mutex<BTreeMap<Hash, Tree>>>;
+fn merge_overlay(tree: &Tree, overlay: &Overlay, c: &Config) -> Result<Tree> {
+    // Only changed paths enter this merge. A delete carries Tree::Empty.
+    let changes = std::mem::take(&mut *overlay.lock().unwrap());
+    let _merge = c.memory(
+        changes
+            .len()
+            .saturating_mul(std::mem::size_of::<(Hash, Tree)>()),
+    )?;
+    let changes = changes.into_iter().collect::<Vec<_>>();
+    // Reserve in small slabs before allocating branches. Once a slab is
+    // spent its resident branches are covered by the next RSS observation.
+    let slabs = (0..=rayon::current_num_threads())
+        .map(|_| std::sync::Mutex::new((0usize, None)))
+        .collect::<Vec<_>>();
+    tree.patch(&changes, 0, &|bytes| {
+        let worker = rayon::current_thread_index().unwrap_or(slabs.len() - 1);
+        let mut slab = slabs[worker].lock().unwrap();
+        if slab.0 < bytes {
+            slab.1 = None;
+            slab.0 = bytes.max(32 << 10);
+            slab.1 = Some(c.memory(slab.0)?);
+        }
+        slab.0 -= bytes;
+        Ok(())
+    })
+}
 // Only recovery with a witness needs a list of descendants. Spool their IDs so
 // a lagging witness never requires an in-memory entry per historical height.
 struct Ancestry {
@@ -818,6 +976,7 @@ struct Ancestry {
     later: Option<File>,
     last: Option<u64>,
     config: Config,
+    dir: PathBuf,
 }
 impl Ancestry {
     fn new(dir: &Path, watched: Option<Tip>, c: &Config) -> Result<Self> {
@@ -827,6 +986,7 @@ impl Ancestry {
             later: watched.map(|_| tempfile::tempfile_in(dir)).transpose()?,
             last: None,
             config: c.clone(),
+            dir: dir.into(),
         };
         a.observe(0, c.parent)?;
         Ok(a)
@@ -839,6 +999,7 @@ impl Ancestry {
                 }
                 self.found = true;
             } else if h > w && self.last != Some(h) {
+                disk_space(&self.dir, self.config.disk_reserve.saturating_add(48))?;
                 pack::write_all(
                     self.later.as_ref().unwrap(),
                     &id,
@@ -876,6 +1037,32 @@ impl Ancestry {
         Ok(())
     }
 }
+fn remove_temps(parent: &Path, directories: bool, c: &Config) -> Result<()> {
+    let mut removed = false;
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(suffix) = name.as_encoded_bytes().strip_prefix(b".tmp") else {
+            continue;
+        };
+        if suffix.len() != 6 || !suffix.iter().all(u8::is_ascii_alphanumeric) {
+            continue;
+        }
+        let kind = entry.file_type()?;
+        if directories && kind.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else if !directories && kind.is_file() {
+            fs::remove_file(entry.path())?;
+        } else {
+            continue;
+        }
+        removed = true;
+    }
+    if removed {
+        pack::sync_dir(parent, c)?;
+    }
+    Ok(())
+}
 fn verified_record(
     parent: &View,
     verify: &Verify,
@@ -884,7 +1071,7 @@ fn verified_record(
     file: Arc<File>,
     pos: u64,
 ) -> Result<View> {
-    let staged = codec::stage(parent, e, verify(parent, e)?, file, pos)?;
+    let staged = codec::stage(parent, e, verify, None, file, pos)?;
     if bytes != staged.record {
         return Err(bad("WAL disagrees with independent execution"));
     }
@@ -919,8 +1106,7 @@ fn verify_archive(
     verify: &Verify,
     ancestry: &mut Ancestry,
 ) -> Result<()> {
-    let tmp = tempfile::tempfile_in(dir)?;
-    let file = Arc::new(tmp.try_clone()?);
+    let mut file = Arc::new(tempfile::tempfile_in(dir)?);
     let mut offset = 0u64;
     let mut commitment = [0; 32];
     let mut tip = None;
@@ -944,7 +1130,7 @@ fn verify_archive(
             sum.update(&e);
             let codec::Staged {
                 view: next, record, ..
-            } = codec::stage(&replay, &e, verify(&replay, &e)?, file.clone(), offset)?;
+            } = codec::stage(&replay, &e, verify, None, file.clone(), offset)?;
             disk_space(
                 dir,
                 replay
@@ -953,7 +1139,7 @@ fn verify_archive(
                     .saturating_add(record.len() as u64),
             )?;
             pack::write_all(
-                &tmp,
+                &file,
                 &record,
                 &replay.config,
                 "archive replay scratch write",
@@ -963,6 +1149,33 @@ fn verify_archive(
                 .ok_or_else(|| bad("replay overflow"))?;
             ancestry.observe(next.height, next.id)?;
             replay = next;
+            // Copy only reachable rows once dead records outweigh a live pack.
+            // An unusually large record can exceed the threshold for one iteration.
+            if offset
+                > replay
+                    .packed_bytes
+                    .saturating_mul(2)
+                    .saturating_add(64 << 10)
+            {
+                let _buffers = replay
+                    .config
+                    .memory(replay.config.record_budget.saturating_add(2 << 20))?;
+                disk_space(
+                    dir,
+                    replay
+                        .config
+                        .disk_reserve
+                        .saturating_add(replay.packed_bytes),
+                )?;
+                let fresh = Arc::new(tempfile::tempfile_in(dir)?);
+                offset = 0;
+                replay.tree = pack::copy_rows(&replay, fresh.clone(), |_, sealed, pos| {
+                    pack::write_all(&fresh, sealed, &replay.config, "archive live row copy")?;
+                    offset = pos + sealed.len() as u64;
+                    Ok(pos)
+                })?;
+                file = fresh;
+            }
             tip = Some(e);
         }
         pack::eof(&mut archive)?;
@@ -1017,8 +1230,17 @@ fn install_archive(tmp: &Path, path: &Path, c: &Config) -> Result<()> {
 }
 impl Checkpoint {
     pub fn build(self) -> Result<BuiltCheckpoint> {
+        // Keep long background folds out of the foreground Rayon queue.
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(rayon::current_num_threads().clamp(1, 4))
+            .build()
+            .map_err(io::Error::other)?
+            .install(|| self.build_generation())
+    }
+    fn build_generation(self) -> Result<BuiltCheckpoint> {
         let c = &self.cut.config;
         let tmp = tempfile::tempdir_in(self.dir.join("gen"))?;
+        c.event("checkpoint staging create")?;
         let _buffers = c.memory(c.record_budget.saturating_mul(3).saturating_add(4 << 20))?;
         let mut commitment = self.commitment;
         let mut replay = self.base;
@@ -1072,37 +1294,54 @@ impl Checkpoint {
         }
         compare_cut(&replay, &self.cut)?;
         drop(replay);
-        let mut rows_bytes = 0u64;
-        self.cut.tree.visit(&mut |r| {
-            rows_bytes = rows_bytes
-                .checked_add(8 + r.key.len() as u64 + u64::from(r.len))
-                .ok_or_else(|| bad("rows size"))?;
-            Ok(())
-        })?;
-        disk_space(&self.dir, self.reserve.saturating_add(rows_bytes))?;
-        let mut rows = Output::new(&tmp.path().join("rows"), c)?;
-        rows.reserve(rows_bytes)?;
-        self.cut.tree.visit(&mut |r| {
-            let v = r.read(c)?;
+        disk_space(
+            &self.dir,
+            self.reserve.saturating_add(self.cut.packed_bytes),
+        )?;
+        let path = tmp.path().join("rows");
+        let mut rows = Output::new(&path, c)?;
+        rows.reserve(self.cut.packed_bytes)?;
+        let tree = pack::copy_rows(&self.cut, Arc::new(File::open(&path)?), |r, sealed, pos| {
             rows.blob(&r.key)?;
-            rows.blob(&codec::seal(c, &r.key, &v)?)
+            rows.blob(sealed)?;
+            Ok(pos + 8 + r.key.len() as u64)
         })?;
-        let sum = pack::finish(
+        let receipt = rows.finish()?;
+        if receipt.0 != self.cut.packed_bytes {
+            return Err(bad("streamed pack length"));
+        }
+        let (sum, installed) = pack::finish(
             &self.dir,
             tmp,
             &self.cut,
-            rows.finish()?,
+            receipt,
             commitment,
             Some(&self.tip_evidence),
         )?;
-        let packed = Pack::open(&self.dir, sum, c.clone())?;
-        compare_cut(&packed.view, &self.cut)?;
+        let view = if installed {
+            View {
+                tree,
+                generation: Arc::new(pack::Generation::new(
+                    &self.dir.join("gen").join(hex::encode(sum)),
+                )?),
+                ..self.cut.snapshot()
+            }
+        } else {
+            drop(tree);
+            let existing = Pack::open(&self.dir, sum, c.clone())?;
+            compare_cut(&existing.view, &self.cut)?;
+            existing.view
+        };
+        // Drain accumulated edits off the writer. New submissions immediately
+        // start the next map. The writer verifies the complete rebased root.
+        let rebased = merge_overlay(&view.tree, &self.overlay, c)?;
         Ok(BuiltCheckpoint {
+            rebased,
             session: self.session,
             _job: self.job,
             _guard: self.guard,
             commitment,
-            view: packed.view,
+            view,
             cut: self.cut,
             dir: self.dir,
             origin: self.origin,

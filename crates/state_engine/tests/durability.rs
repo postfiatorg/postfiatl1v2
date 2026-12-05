@@ -358,6 +358,16 @@ fn process_exits_at_every_storage_transition() {
             continue;
         }
         let db = Engine::open(&d, crash_origin(), roster, Some(w)).unwrap();
+        for parent in [&d, &d.join("gen")] {
+            assert!(
+                fs::read_dir(parent).unwrap().all(|e| !e
+                    .unwrap()
+                    .file_name()
+                    .as_encoded_bytes()
+                    .starts_with(b".tmp")),
+                "leaked temporary at kill {step}"
+            );
+        }
         let view = db.view().unwrap();
         assert!(view.height() >= acknowledgments.len() as u64 / 56);
         for rec in acknowledgments.chunks_exact(56) {

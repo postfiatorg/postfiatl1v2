@@ -165,21 +165,6 @@ impl Engine {
         }
         pack::sync_dir(&root.join("wal"), &c)?;
         // Verify the suffix and the witness before publishing the new path.
-        drop(Engine::open(
-            &root,
-            c.clone(),
-            callback(verify.clone()),
-            witness.clone(),
-        )?);
-        rustix::fs::renameat_with(
-            rustix::fs::CWD,
-            &root,
-            rustix::fs::CWD,
-            dest,
-            rustix::fs::RenameFlags::NOREPLACE,
-        )?;
-        c.event("migration publish")?;
-        pack::sync_dir(parent, &c)?;
-        Self::open(dest, c, callback(verify), witness)
+        Engine::open(&root, c, callback(verify), witness)?.publish_new(dest, "migration publish")
     }
 }

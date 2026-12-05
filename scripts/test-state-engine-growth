@@ -42,11 +42,14 @@ def violations(row):
         errors.append("journal bytes or sync count")
     if not number("pages") or number("cached_after") != number("pages"):
         errors.append("selected backing pages")
+    # io-wq can charge a kernel worker rather than the submitting thread.
+    # This fresh process issues only value I/O between the two phase samples.
+    value_io = number("value_phase_read") if int(row.get("queued_batches", 0)) else number("value_worker_read")
     if row["mode"] == "warm":
         if number("cached_before") != number("pages"):
             errors.append("warm control")
     elif (number("cached_before") or number("physical_read") < number("pages") * 4096
-          or (row["mode"] == "cold" and number("value_worker_read") < number("pages") * 4096)):
+          or (row["mode"] == "cold" and value_io < number("pages") * 4096)):
         errors.append("cold physical coverage")
     if row["mode"] == "cold" and number("overlapping_pages"):
         errors.append("overlapping cold old-value pages")
@@ -65,10 +68,10 @@ def load_samples(out, entries, mode):
         return list(csv.DictReader(file))
 
 
-def gate(out):
+def gate(out, sizes=SIZES, smoke=False):
     failures = []
     by_mode = {}
-    for entries in SIZES:
+    for entries in sizes:
         modes = ["cold", "warm"]
         if entries == SIZES[0]:
             modes.append("controls")
@@ -76,8 +79,10 @@ def gate(out):
             rows = load_samples(out, entries, mode)
             by_mode[entries, mode] = rows
             required = {"mixed": 30, "exact": 30, "small": 30}
+            if entries == SIZES[-1] or smoke:
+                required.update(distinct=30)
             if entries == SIZES[-1]:
-                required.update(distinct=30, stress=1)
+                required.update(stress=1)
             if mode == "controls":
                 required = {"scan-index": 1, "scan-values": 1}
             observed = [(r["cohort"], int(r["block"])) for r in rows]
@@ -110,7 +115,7 @@ def gate(out):
             failures.append((entries, "incomplete compaction qualification"))
 
     ratios = []
-    for group in ("mixed", "exact", "small"):
+    for group in (("mixed", "exact", "small") if len(sizes) == 3 else ()):
         for metric, cap in (("ms", 2), ("physical_read", 1.25)):
             med = [
                 statistics.median(float(r[metric]) for r in by_mode[n, "cold"] if r["cohort"] == group)
@@ -133,8 +138,34 @@ def gate(out):
                 if extra > 4 * points * depth_increase:
                     failures.append((group, metric, small, large, "work exceeds added path depth", extra))
     summary = out / "gate.json"
+    print("entries   mode   cohort   median_ms  worst_ms  <=250ms  growth(21M/1M time,read)  cold_open_s  cut_s")
+    for n in sizes:
+        for mode in ("cold", "warm"):
+            rows = by_mode[n, mode]
+            startup = (out / f"{n}-{mode}.startup").read_text().split()
+            for group in dict.fromkeys(r["cohort"] for r in rows):
+                times = [float(r["ms"]) for r in rows if r["cohort"] == group]
+                limit = "stress" if group == "stress" else "PASS" if max(times) <= 250 else "FAIL"
+                growth = "n/a"
+                if mode == "cold" and n == SIZES[-1]:
+                    pair = [r[-1] for r in ratios if r[0] == group]
+                    if pair:
+                        passed = pair[0] <= 2 and pair[1] <= 1.25 and not any(
+                            f[0] == group and "work exceeds added path depth" in f for f in failures)
+                        growth = f"{'PASS' if passed else 'FAIL'} ({pair[0]:.2f},{pair[1]:.2f})"
+                print(f"{n:8}  {mode:6} {group:8} {statistics.median(times):9.2f} {max(times):9.2f}  {limit:7}  {growth:25}  {startup[3] if group == 'mixed' else '-':>8}  -")
+                if mode == "warm" and group != "stress" and max(times) > 250:
+                    failures.append((n, mode, group, "250 ms"))
+        for cut in load_samples(out,n,"compaction"):
+            worst = float(cut.get("worst_commit_ms", "nan"))
+            limit = "PASS" if worst <= 250 else "FAIL" if math.isfinite(worst) else "n/a"
+            if limit == "FAIL":
+                failures.append((n, "compaction", cut["round"], "foreground 250 ms"))
+            print(f"{n:8}  cut    {cut['round']:8} {'-':>9} {worst:9.2f}  {limit:7}  {'n/a':25}  {'-':>8}  {cut['elapsed_s']}")
+    if smoke:
+        print("One-size smoke run. Cross-size growth requires the full run.")
+    print(f"All gates: {'FAIL' if failures else 'PASS'} ({len(failures)} failures). Details in {summary}")
     summary.write_text(json.dumps(dict(ratios=ratios, failures=failures), indent=2) + "\n")
-    print(f"Growth gate: {len(failures)} failures. See {summary}")
     return bool(failures)
 
 
@@ -155,17 +186,25 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--check-only", action="store_true")
     parser.add_argument("--prepared", type=Path, help="reuse immutable genesis fixtures under ENTRIES/base and ENTRIES/positions")
+    parser.add_argument("--one-million", action="store_true", help="exercise every phase at 1M only (includes 4,100 changes)")
     args = parser.parse_args()
+    sizes = SIZES[:1] if args.one_million else SIZES
     if args.check_only:
-        return gate(args.output)
-    args.output.mkdir()
+        return gate(args.output, sizes, args.one_million)
+    args.scratch.mkdir(parents=True, exist_ok=True)
+    args.output.mkdir(parents=True)
+    os.environ.setdefault("CARGO_TARGET_DIR", str(args.scratch.resolve() / "cargo-target"))
     binary = Path(os.environ["CARGO_TARGET_DIR"]) / "release/examples/growth"
     subprocess.run([
         "cargo", "build", "--release", "--locked", "-p", "postfiat-state-engine",
         "--features", "work-counts", "--example", "growth",
     ], check=True)
     env = dict(os.environ, RAYON_NUM_THREADS=os.environ.get("RAYON_NUM_THREADS", "8"))
-    for entries in SIZES:
+    env.pop("STATE_ENGINE_SMOKE", None)
+    if args.one_million:
+        env["STATE_ENGINE_SMOKE"] = "1"
+    for entries in sizes:
+        print(f"Preparing {entries} entries", flush=True)
         with tempfile.TemporaryDirectory(dir=args.scratch) as temp:
             fixture = Path(temp)
             if args.prepared:
@@ -183,8 +222,9 @@ def main():
             if entries == SIZES[0]:
                 modes.append("controls")
             for mode in modes:
+                print(f"{entries} {mode}", flush=True)
                 run_mode(binary, fixture, entries, mode, args.output, env)
-    return gate(args.output)
+    return gate(args.output, sizes, args.one_million)
 
 
 if __name__ == "__main__":

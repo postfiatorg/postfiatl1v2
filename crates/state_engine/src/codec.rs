@@ -29,11 +29,15 @@ pub(crate) fn seal(c: &Config, k: &[u8], v: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 pub(crate) fn verify_seal(c: &Config, k: &[u8], v: &[u8]) -> Result<()> {
-    if v.len() < 49 || v[0] != 1 {
+    let (header, value) = v.split_at_checked(49).ok_or_else(|| bad("seal header"))?;
+    verify_parts(c, k, header, value)
+}
+pub(crate) fn verify_parts(c: &Config, k: &[u8], header: &[u8], value: &[u8]) -> Result<()> {
+    if header.first() != Some(&1) {
         return Err(bad("seal header"));
     }
-    mac(c, k, &v[49..])?
-        .verify_slice(&v[1..49])
+    mac(c, k, value)?
+        .verify_slice(&header[1..])
         .map_err(|_| bad("seal MAC"))
 }
 pub(crate) fn checked(a: usize, b: usize) -> Result<usize> {
@@ -81,13 +85,18 @@ pub(crate) fn evidence(record: &[u8]) -> Result<&[u8]> {
 type Candidate<'a> = (&'a [u8], (Hash, Option<&'a [u8]>));
 fn net_candidates(
     changes: &[Change],
-    path_of: impl Fn(&[u8]) -> Hash,
+    path_of: impl Fn(&[u8]) -> Hash + Sync,
 ) -> Result<Vec<Candidate<'_>>> {
     let mut last = BTreeMap::new();
     let mut paths = HashMap::new();
-    for change in changes {
-        let (k, v) = change.parts();
-        let path = path_of(k);
+    let keyed = changes
+        .par_iter()
+        .map(|change| {
+            let (k, v) = change.parts();
+            (path_of(k), k, v)
+        })
+        .collect::<Vec<_>>();
+    for (path, k, v) in keyed {
         if paths.insert(path, k).is_some_and(|old| old != k) {
             return Err(bad("intermediate path collision"));
         }
@@ -103,12 +112,22 @@ pub(crate) struct Staged {
 pub(crate) fn stage(
     parent: &View,
     evidence: &[u8],
-    b: Block,
+    verify: &store::Verify,
+    claim: Option<Tip>,
     file: Arc<File>,
     offset: u64,
 ) -> Result<Staged> {
     let c = &parent.config;
     let _stage = c.memory(c.stage_budget)?;
+    let mut parent = parent.snapshot();
+    parent.cache = Some(Default::default());
+    let b = verify(&parent, evidence)?;
+    if let Some(tip) = claim {
+        c.event("interpreter finished")?;
+        if (b.height, b.id) != tip {
+            return Err(bad("claimed identity"));
+        }
+    }
     if b.height
         != parent
             .height
@@ -146,30 +165,67 @@ pub(crate) fn stage(
         return Err(bad("staging budget"));
     }
     let keys = net_candidates(&b.changes, |k| digest::hash(3, &[k]))?;
+    let cache = parent.cache.as_ref().map(|cache| cache.lock().unwrap());
+    memory = checked(memory, cache.as_ref().map_or(0, |c| c.bytes))?;
     let found = keys
         .par_iter()
-        .map(|(k, (p, _))| parent.tree.find(k, p))
+        .map(|(k, (path, _))| {
+            if let Some(cached) = cache.as_ref().and_then(|c| c.values.get(*k)) {
+                Ok((None, Some(cached)))
+            } else {
+                Ok((parent.tree.find(k, path)?, None))
+            }
+        })
         .collect::<Result<Vec<_>>>()?;
-    for old in found.iter().flatten() {
-        memory = checked(memory, old.len as usize)?;
+    let mut packed_bytes = parent.packed_bytes;
+    let mut reads = Vec::new();
+    for (index, ((k, (_, v)), (row, cached))) in keys.iter().zip(&found).enumerate() {
+        let old_len = if let Some(row) = row {
+            reads.push((index, row));
+            memory = checked(memory, row.len as usize)?;
+            Some(u64::from(row.len))
+        } else {
+            cached
+                .and_then(|v| v.as_ref())
+                .map(|(_, v)| 49 + v.len() as u64)
+        };
+        if let Some(len) = old_len {
+            packed_bytes = packed_bytes
+                .checked_sub(8 + k.len() as u64 + len)
+                .ok_or_else(|| bad("pack length underflow"))?;
+        }
+        if let Some(v) = v {
+            packed_bytes = packed_bytes
+                .checked_add(57 + k.len() as u64 + v.len() as u64)
+                .ok_or_else(|| bad("pack length overflow"))?;
+        }
     }
     if memory > c.stage_budget {
         return Err(bad("parent read budget"));
     }
     c.event("parent paths checked")?;
-    let read = || {
-        keys.into_par_iter()
-            .zip(found)
-            .map(|((k, (path, v)), row)| {
-                let old = row.map(|r| r.read(c)).transpose()?;
-                Ok((k, path, v, old.as_deref() != v, row.map(|r| r.value)))
-            })
-            .collect::<Result<Vec<_>>>()
-    };
-    let ops = match &c.readers {
-        Some(pool) => pool.install(read),
-        None => read(),
-    }?;
+    let mut values = vec![None; keys.len()];
+    for (index, sealed) in crate::reads::batch(reads, c)? {
+        values[index] = Some(sealed);
+    }
+    let ops: Vec<_> = keys
+        .into_par_iter()
+        .zip(found)
+        .zip(values)
+        .map(|(((k, (path, v)), (row, cached)), sealed)| {
+            let old = cached.and_then(|v| v.as_ref());
+            let bytes = old
+                .map(|(_, v)| v.as_slice())
+                .or_else(|| sealed.as_ref().map(|v| &v[49..]));
+            (
+                k,
+                path,
+                v,
+                bytes != v,
+                old.map(|(hash, _)| *hash).or_else(|| row.map(|r| r.value)),
+            )
+        })
+        .collect();
     c.event("parent values checked")?;
     let mut count = 0usize;
     for (k, _, v, changed, old) in &ops {
@@ -184,14 +240,11 @@ pub(crate) fn stage(
     if size > c.record_budget || checked(memory, size)? > c.stage_budget {
         return Err(bad("record budget"));
     }
-    // One edited path can allocate at most 384 branch Arcs. Charge before
-    // allocating the record or path copies, including Arc headers and allocator rounding.
-    let branches = count
-        .checked_mul(384 * 128)
-        .ok_or_else(|| bad("branch budget"))?;
-    if checked(checked(checked(memory, size)?, size)?, branches)? > c.stage_budget {
-        return Err(bad("tree staging budget"));
-    }
+    let available = c
+        .stage_budget
+        .checked_sub(checked(checked(memory, size)?, size)?)
+        .ok_or_else(|| bad("tree staging budget"))?;
+    let remaining = std::sync::atomic::AtomicUsize::new(available);
     let mut out = Vec::with_capacity(size);
     out.extend((size as u64).to_be_bytes());
     out.extend(b"PFWAL2");
@@ -262,7 +315,13 @@ pub(crate) fn stage(
     }
     c.event("record encoded")?;
     patch.sort_unstable_by_key(|x| x.0);
-    let tree = parent.tree.patch(&patch, 0)?;
+    let tree = parent.tree.patch(&patch, 0, &|bytes| {
+        use std::sync::atomic::Ordering::Relaxed;
+        remaining
+            .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(bytes))
+            .map(|_| ())
+            .map_err(|_| bad("tree staging budget"))
+    })?;
     let bare = tree.digest();
     let wrapped = wrap(&c.chain, &c.genesis, b.version, &bare)?;
     let prior = if b.due {
@@ -283,6 +342,7 @@ pub(crate) fn stage(
         view: View {
             tree,
             rows,
+            packed_bytes,
             height: b.height,
             id: b.id,
             version: b.version,

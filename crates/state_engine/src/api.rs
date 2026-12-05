@@ -151,11 +151,18 @@ pub trait Witness: Send + Sync {
         Ok(false)
     }
 }
+#[derive(Default)]
+pub(crate) struct ReadCache {
+    pub bytes: usize,
+    pub values: std::collections::HashMap<Vec<u8>, Option<(Hash, Vec<u8>)>>,
+}
 /// A pinned immutable view. Dropping the handle releases its reader lease.
 pub struct View {
     pub(crate) lease: Option<resources::Lease>,
+    pub(crate) cache: Option<std::sync::Mutex<ReadCache>>,
     pub(crate) tree: tree::Tree,
     pub(crate) rows: u64,
+    pub(crate) packed_bytes: u64,
     pub(crate) height: u64,
     pub(crate) id: Hash,
     pub(crate) version: u32,
@@ -167,8 +174,10 @@ impl View {
     pub(crate) fn snapshot(&self) -> Self {
         Self {
             lease: None,
+            cache: None,
             tree: self.tree.clone(),
             rows: self.rows,
+            packed_bytes: self.packed_bytes,
             height: self.height,
             id: self.id,
             version: self.version,
@@ -205,26 +214,45 @@ impl View {
         self.version
     }
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let _reader = self.read_budget()?;
+        if let Some(lease) = &self.lease {
+            lease.available((self.height, self.id))?;
+        }
         codec::length(key.len())?;
-        self.tree
-            .find(key, &digest::hash(3, &[key]))?
-            .map(|r| r.read(&self.config))
-            .transpose()
-    }
-    fn read_budget(&self) -> Result<Option<resources::Memory>> {
-        self.lease
+        if let Some(cache) = &self.cache {
+            if let Some(v) = cache.lock().unwrap().values.get(key) {
+                return Ok(v.as_ref().map(|(_, bytes)| bytes.clone()));
+            }
+        }
+        let row = self.tree.find(key, &digest::hash(3, &[key]))?;
+        let value = row
             .as_ref()
-            .map(|lease| {
-                lease.available((self.height, self.id))?;
-                self.config.memory(self.config.record_budget)
+            .map(|r| match &self.lease {
+                Some(lease) => lease.read(r.len as usize, &self.config, || r.read(&self.config)),
+                None => r.read(&self.config),
             })
-            .transpose()
+            .transpose()?;
+        if let Some(cache) = &self.cache {
+            let mut cache = cache.lock().unwrap();
+            let charge = key
+                .len()
+                .saturating_add(value.as_ref().map_or(0, Vec::len))
+                .saturating_add(192);
+            if charge.saturating_add(cache.bytes) <= (self.config.stage_budget / 8).min(8 << 20) {
+                cache.values.insert(
+                    key.to_vec(),
+                    row.zip(value.as_ref()).map(|(r, v)| (r.value, v.clone())),
+                );
+                cache.bytes += charge;
+            }
+        }
+        Ok(value)
     }
     /// Visit canonical rows in key-hash order, verifying their seals and digests.
     pub fn visit(&self, mut f: impl FnMut(&[u8], &[u8]) -> Result<()>) -> Result<()> {
-        let _reader = self.read_budget()?;
-        self.tree.visit(&mut |r| f(&r.key, &r.read(&self.config)?))
+        if let Some(lease) = &self.lease {
+            lease.available((self.height, self.id))?;
+        }
+        pack::visit_verified(self, |r, sealed| f(&r.key, &sealed[49..]))
     }
 }
 

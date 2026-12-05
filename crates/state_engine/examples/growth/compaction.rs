@@ -32,11 +32,12 @@ fn fold(rows: &[Entry], d: usize) -> Hash {
         }
     }
 }
-/// Independent fixture authority. Only row zero changes in this concurrent writer trace.
+/// Independent fixture authority for the writer trace.
 struct Oracle {
     order: Vec<Entry>,
     zero: usize,
     revision: Option<u64>,
+    revisions: std::collections::HashMap<u64, u64>,
 }
 impl Oracle {
     fn new(n: u64) -> Self {
@@ -54,7 +55,14 @@ impl Oracle {
             order,
             zero,
             revision: Some(0),
+            revisions: Default::default(),
         }
+    }
+    fn update(&mut self, id: u64, rev: u64) {
+        let path = digest(3, &key(id));
+        let i = self.order.binary_search_by_key(&path, |r| r.path).unwrap();
+        self.order[i].leaf = pair(0, &path, &digest(2, &value(id, rev, size(id))));
+        self.revisions.insert(id, rev);
     }
     fn root(&mut self) -> Hash {
         let entry = Entry {
@@ -88,7 +96,11 @@ impl Oracle {
             let e = iter
                 .next()
                 .ok_or_else(|| std::io::Error::other("surplus engine row"))?;
-            let rev = if e.id == 0 { self.revision.unwrap() } else { 0 };
+            let rev = if e.id == 0 {
+                self.revision.unwrap()
+            } else {
+                *self.revisions.get(&e.id).unwrap_or(&0)
+            };
             if key(e.id) != k || value(e.id, rev, size(e.id)) != v {
                 return Err(std::io::Error::other("canonical row mismatch"));
             }
@@ -134,7 +146,7 @@ pub fn run(dir: &Path, n: u64) -> Result<()> {
     let mut reference = Oracle::new(n);
     reference.check(&db.view()?)?;
     println!(
-        "entries,round,cut,archive_bytes,leased_readers,suffix_blocks,peak_queue,elapsed_s,root,peak_kib,archive_prefix_events"
+        "entries,round,cut,archive_bytes,leased_readers,suffix_blocks,peak_queue,elapsed_s,root,peak_kib,archive_prefix_events,worst_commit_ms,install_ms"
     );
     for round in 0..2 {
         let mut mark = 0u64.to_be_bytes().to_vec();
@@ -148,6 +160,7 @@ pub fn run(dir: &Path, n: u64) -> Result<()> {
         let start = Instant::now();
         let build = std::thread::spawn(move || cut_job.build());
         let mut suffix = 0;
+        let mut worst = Duration::ZERO;
         let mut peak = 0;
         loop {
             let offered = 1 + start.elapsed().as_millis() as u64 / 250;
@@ -159,7 +172,16 @@ pub fn run(dir: &Path, n: u64) -> Result<()> {
             tape.push(if delete { 2 } else { 1 });
             tape.extend(0u64.to_be_bytes());
             tape.extend((size(0) as u16).to_be_bytes());
+            for i in 0..999 {
+                let id = 1 + (suffix * 999 + i) % (n - 1);
+                tape.push(1);
+                tape.extend(id.to_be_bytes());
+                tape.extend((size(id) as u16).to_be_bytes());
+                reference.update(id, rev);
+            }
+            let commit = Instant::now();
             submit(&mut db, &tape)?;
+            worst = worst.max(commit.elapsed());
             reference.revision = (!delete).then_some(rev);
             suffix += 1;
             if build.is_finished() && suffix >= 2 {
@@ -168,11 +190,13 @@ pub fn run(dir: &Path, n: u64) -> Result<()> {
             let next = Duration::from_millis(suffix * 250);
             std::thread::sleep(next.saturating_sub(start.elapsed()));
         }
+        let install = Instant::now();
         db.finish_checkpoint(
             build
                 .join()
                 .map_err(|_| std::io::Error::other("checkpoint worker panicked"))??,
         )?;
+        let install_ms = install.elapsed().as_secs_f64() * 1000.;
         use std::io::Read;
         let prefix_events = match events.read(&mut [0; 4096]) {
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => 0,
@@ -194,10 +218,10 @@ pub fn run(dir: &Path, n: u64) -> Result<()> {
         db = Engine::open(&folder, cfg.clone(), execute, None)?;
         reference.check(&db.view()?)?;
         println!(
-            "{n},{round},{cut},{archive},{leases},{suffix},{peak},{:.3},{},{},{prefix_events}",
+            "{n},{round},{cut},{archive},{leases},{suffix},{peak},{:.3},{},{},{prefix_events},{:.3},{install_ms:.3}",
             elapsed.as_secs_f64(),
             hex::encode(db.view()?.root()),
-            super::measure::rss()
+            super::measure::rss(),worst.as_secs_f64()*1000.
         );
     }
     Ok(())

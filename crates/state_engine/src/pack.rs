@@ -53,7 +53,7 @@ pub(crate) fn eof(f: &mut impl Read) -> Result<()> {
     }
     Ok(())
 }
-pub(crate) fn read_blob(f: &mut impl Read, remaining: &mut u64, limit: usize) -> Result<Vec<u8>> {
+fn blob_length(f: &mut impl Read, remaining: &mut u64, limit: usize) -> Result<usize> {
     let mut len = [0; 4];
     f.read_exact(&mut len)?;
     let n = u32::from_be_bytes(len) as usize;
@@ -63,6 +63,10 @@ pub(crate) fn read_blob(f: &mut impl Read, remaining: &mut u64, limit: usize) ->
     if n > limit {
         return Err(bad("blob exceeds budget"));
     }
+    Ok(n)
+}
+pub(crate) fn read_blob(f: &mut impl Read, remaining: &mut u64, limit: usize) -> Result<Vec<u8>> {
+    let n = blob_length(f, remaining, limit)?;
     let mut v = vec![0; n];
     f.read_exact(&mut v)?;
     Ok(v)
@@ -76,6 +80,17 @@ impl Generation {
         let lease = File::open(path)?;
         lease.lock_shared()?;
         Ok(Self { _lease: lease })
+    }
+}
+struct HashReader {
+    input: File,
+    hash: Sha256,
+}
+impl Read for HashReader {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        let n = self.input.read(buf)?;
+        self.hash.update(&buf[..n]);
+        Ok(n)
     }
 }
 pub(crate) struct Pack {
@@ -93,11 +108,7 @@ impl Pack {
         if n < FIXED || n - FIXED > c.record_budget.saturating_add(4) {
             return Err(bad("manifest size"));
         }
-        let _buffers = c.memory(
-            n.saturating_mul(2)
-                .saturating_add(c.record_budget.saturating_mul(2))
-                .saturating_add(6 << 20),
-        )?;
+        let _buffers = c.memory(n.saturating_mul(2))?;
         m.resize(n, 0);
         f.read_exact(&mut m)?;
         eof(&mut f)?;
@@ -132,58 +143,83 @@ impl Pack {
         if file.metadata()?.len() != rows_len || rows > rows_len / 57 {
             return Err(bad("pack file bounds or digest"));
         }
-        let mut input = BufReader::with_capacity(1 << 20, &*file);
-        let mut left = rows_len;
-        let capacity = usize::try_from(rows).map_err(|_| bad("row count"))?;
-        let _pointers = c.memory(capacity.saturating_mul(16))?;
-        let mut leaves = Vec::with_capacity(capacity);
-        let mut last = None;
-        let mut h = Sha256::new();
-        while (leaves.len() as u64) < rows {
-            let _batch = c.memory(4 << 20)?;
-            let mut batch = Vec::new();
-            let start = left;
-            while (leaves.len() as u64) + (batch.len() as u64) < rows
-                && start - left < (1 << 20)
-                && batch.len() < 4096
-            {
-                let k = read_blob(&mut input, &mut left, c.record_budget)?;
-                let pos = rows_len
-                    .checked_sub(left)
-                    .and_then(|p| p.checked_add(4))
-                    .ok_or_else(|| bad("row offset"))?;
-                let v = read_blob(&mut input, &mut left, c.record_budget)?;
-                h.update(codec::length(k.len())?);
-                h.update(&k);
-                h.update(codec::length(v.len())?);
-                h.update(&v);
-                batch.push((k, pos, v));
-            }
-            let decoded = batch
-                .into_par_iter()
-                .map(|(k, pos, v)| {
-                    codec::verify_seal(&c, &k, &v)?;
-                    Ok(Arc::new(Row::new(
-                        k,
-                        digest::hash(2, &[&v[49..]]),
-                        file.clone(),
-                        pos,
-                        v.len() as u32,
-                    )))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            for r in decoded {
-                if last.is_some_and(|p| p >= r.path) {
-                    return Err(bad("pack row order"));
+        // The reader hashes contiguous buffers while workers authenticate the
+        // preceding batch. Switch the same inode to random advice after the scan.
+        let input = file.try_clone()?;
+        rustix::fs::fadvise(&input, 0, None, rustix::fs::Advice::Sequential)?;
+        let mut index = tree::PackIndex::new(rows, &c)?;
+        let _pipeline = c.memory(
+            (6usize << 20).saturating_add(
+                c.record_budget
+                    .min(usize::try_from(rows_len).unwrap_or(usize::MAX))
+                    .saturating_mul(4),
+            ),
+        )?;
+        std::thread::scope(|scope| -> Result<()> {
+            let (send, recv) = std::sync::mpsc::sync_channel(0);
+            let config = &*c;
+            let producer = scope.spawn(move || -> Result<()> {
+                let mut input = BufReader::with_capacity(
+                    2 << 20,
+                    HashReader {
+                        input,
+                        hash: Sha256::new(),
+                    },
+                );
+                let mut count = 0;
+                let mut left = rows_len;
+                while count < rows {
+                    let mut batch = Vec::new();
+                    let mut data = Vec::with_capacity(
+                        (1 << 20).min(usize::try_from(left).unwrap_or(usize::MAX)),
+                    );
+                    let start = left;
+                    while count < rows && start - left < (1 << 20) && batch.len() < 4096 {
+                        let mut read = || -> Result<std::ops::Range<usize>> {
+                            let n = blob_length(&mut input, &mut left, config.record_budget)?;
+                            let at = data.len();
+                            data.resize(codec::checked(at, n)?, 0);
+                            input.read_exact(&mut data[at..])?;
+                            Ok(at..data.len())
+                        };
+                        let k = read()?;
+                        let v = read()?;
+                        let pos = rows_len - left - v.len() as u64;
+                        batch.push((k, pos, v));
+                        count += 1;
+                    }
+                    if send.send((batch, data)).is_err() {
+                        return Ok(());
+                    }
                 }
-                last = Some(r.path);
-                leaves.push(r);
+                if left != 0 || input.into_inner().hash.finalize().as_slice() != rows_sum {
+                    return Err(bad("rows checksum or length"));
+                }
+                Ok(())
+            });
+            for (batch, data) in recv {
+                let decoded = batch
+                    .into_par_iter()
+                    .map(|(k, pos, v)| {
+                        let (k, v) = (&data[k], &data[v]);
+                        codec::verify_seal(&c, k, v)?;
+                        Ok(Arc::new(Row::new(
+                            k.to_vec(),
+                            digest::hash(2, &[&v[49..]]),
+                            file.clone(),
+                            pos,
+                            v.len() as u32,
+                        )))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                for r in decoded {
+                    index.push(r, &c)?;
+                }
             }
-        }
-        if left != 0 || h.finalize().as_slice() != rows_sum {
-            return Err(bad("rows checksum or length"));
-        }
-        let tree = Tree::build_budgeted(&leaves, &c)?;
+            producer.join().map_err(|_| bad("pack reader panicked"))?
+        })?;
+        rustix::fs::fadvise(&*file, 0, None, rustix::fs::Advice::Random)?;
+        let tree = index.finish(rows, &c)?;
         if tree.digest() != root || wrap(&c.chain, &c.genesis, version, &root)? != wrapped {
             return Err(bad("pack root"));
         }
@@ -193,8 +229,10 @@ impl Pack {
         Ok(Self {
             view: View {
                 lease: None,
+                cache: None,
                 tree,
                 rows,
+                packed_bytes: rows_len,
                 height,
                 id,
                 version,
@@ -281,7 +319,7 @@ pub(crate) fn finish(
     rows: (u64, Sum),
     commitment: Sum,
     evidence: Option<&[u8]>,
-) -> Result<Sum> {
+) -> Result<(Sum, bool)> {
     let c = &v.config;
     let mut m = Vec::new();
     m.extend(b"PFCHK3");
@@ -303,22 +341,26 @@ pub(crate) fn finish(
     write_file(&tmp.path().join("manifest"), &m, c)?;
     sync_dir(tmp.path(), c)?;
     let path = dir.join("gen").join(hex::encode(sum));
-    match rustix::fs::renameat_with(
+    let installed = match rustix::fs::renameat_with(
         rustix::fs::CWD,
         tmp.path(),
         rustix::fs::CWD,
         &path,
         rustix::fs::RenameFlags::NOREPLACE,
     ) {
-        Ok(()) => c.event("generation rename")?,
-        Err(rustix::io::Errno::EXIST) => (), // Caller fully reopens and replays before installing CURRENT.
+        Ok(()) => {
+            c.event("generation rename")?;
+            true
+        }
+        Err(rustix::io::Errno::EXIST) => false, // Caller fully reopens and replays before installing CURRENT.
         Err(e) => return Err(e.into()),
-    }
+    };
     sync_dir(&dir.join("gen"), c)?;
-    Ok(sum)
+    Ok((sum, installed))
 }
 pub(crate) fn install(dir: &Path, sum: Sum, c: &Config) -> Result<()> {
     let tmp = tempfile::NamedTempFile::new_in(dir)?;
+    c.event("pointer temp create")?;
     write_all(tmp.as_file(), &sum, c, "pointer write")?;
     tmp.as_file().sync_all()?;
     c.event("pointer sync")?;
@@ -328,4 +370,112 @@ pub(crate) fn install(dir: &Path, sum: Sum, c: &Config) -> Result<()> {
     path.persist(dir.join("CURRENT"))?;
     c.event("pointer rename")?;
     sync_dir(dir, c)
+}
+
+/// Rebuild the replacement index from the bytes actually streamed to the new
+/// file. The input tree is in path order; each bounded batch preserves it.
+pub(crate) fn copy_rows(
+    view: &View,
+    file: Arc<File>,
+    mut write: impl FnMut(&Row, &[u8], u64) -> Result<u64>,
+) -> Result<Tree> {
+    let c = &view.config;
+    let mut index = tree::PackIndex::new(view.rows, c)?;
+    let mut pos = 0u64;
+    visit_verified(view, |r, sealed| {
+        let offset = write(&r, sealed, pos)?;
+        pos = offset
+            .checked_add(u64::from(r.len))
+            .ok_or_else(|| bad("pack overflow"))?;
+        index.push(
+            Arc::new(Row {
+                file: file.clone(),
+                offset,
+                ..r
+            }),
+            c,
+        )
+    })?;
+    let tree = index.finish(view.rows, c)?;
+    if tree.digest() != view.root() {
+        return Err(bad("streamed pack root"));
+    }
+    Ok(tree)
+}
+
+/// Read adjacent records with one positioned read and authenticate the bounded
+/// batch in parallel. Preserve path order for both checkpoint and visitor.
+pub(crate) fn visit_verified(
+    view: &View,
+    mut consume: impl FnMut(Row, &[u8]) -> Result<()>,
+) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    let mut batch = Vec::new();
+    let mut bytes = 0usize;
+    let _buffers = view.config.memory(
+        (2usize << 20).saturating_add(
+            view.config
+                .record_budget
+                .min(usize::try_from(view.packed_bytes).unwrap_or(usize::MAX)),
+        ),
+    )?;
+    let mut flush = |batch: &mut Vec<Row>| -> Result<()> {
+        let runs = batch
+            .chunk_by(|a, b| {
+                let end = a.offset + u64::from(a.len);
+                Arc::ptr_eq(&a.file, &b.file)
+                    && (b.offset == end
+                        || b.offset.checked_sub(end) == Some(8 + b.key.len() as u64))
+            })
+            .collect::<Vec<_>>();
+        let buffers = runs
+            .par_iter()
+            .map(|rows| {
+                let first = &rows[0];
+                let last = rows.last().unwrap();
+                let len = usize::try_from(last.offset + u64::from(last.len) - first.offset)
+                    .map_err(|_| bad("row batch length"))?;
+                let mut buf = vec![0; len];
+                first.file.read_exact_at(&mut buf, first.offset)?;
+                Ok(buf)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let seals = runs
+            .into_iter()
+            .zip(&buffers)
+            .flat_map(|(rows, buf)| {
+                let base = rows[0].offset;
+                rows.iter().map(move |r| {
+                    let pos = (r.offset - base) as usize;
+                    &buf[pos..pos + r.len as usize]
+                })
+            })
+            .collect::<Vec<_>>();
+        batch
+            .par_iter()
+            .zip(&seals)
+            .try_for_each(|(r, sealed)| -> Result<()> {
+                r.authenticate(&view.config, sealed)?;
+                let path = digest::hash(3, &[&r.key]);
+                if path != r.path || digest::hash(0, &[&path, &r.value]) != r.digest {
+                    return Err(bad("streamed leaf digest"));
+                }
+                Ok(())
+            })?;
+        for (r, sealed) in batch.drain(..).zip(seals) {
+            consume(r, sealed)?;
+        }
+        Ok(())
+    };
+    view.tree.visit(&mut |r| {
+        let size = r.key.len() + 8 + r.len as usize;
+        if bytes.saturating_add(size) > 1 << 20 || batch.len() == 4096 {
+            flush(&mut batch)?;
+            bytes = 0;
+        }
+        bytes += size;
+        batch.push(r.clone());
+        Ok(())
+    })?;
+    flush(&mut batch)
 }

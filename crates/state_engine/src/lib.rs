@@ -10,6 +10,7 @@ mod api;
 mod codec;
 mod migrate;
 mod pack;
+mod reads;
 mod resources;
 mod store;
 mod tree;

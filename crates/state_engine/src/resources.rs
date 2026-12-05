@@ -54,9 +54,25 @@ impl Drop for Slot {
 pub(crate) struct Lease {
     usage: Arc<Usage>,
     _slot: Slot,
+    small_read: Mutex<Option<Memory>>,
     witness: Option<Arc<dyn Witness>>,
 }
 impl Lease {
+    // Reuse one reservation for sequential point reads on a lease. Overlapping
+    // readers independently reserve their buffers and never borrow the same credit.
+    pub fn read<T>(&self, bytes: usize, c: &Config, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        if bytes <= 4096 {
+            if let Ok(mut credit) = self.small_read.try_lock() {
+                if credit.as_ref().is_none_or(|m| m.1 < bytes) {
+                    *credit = None;
+                    *credit = Some(c.memory(bytes)?);
+                }
+                return f();
+            }
+        }
+        let _memory = c.memory(bytes)?;
+        f()
+    }
     pub fn available(&self, pinned: Tip) -> Result<()> {
         if let Some(w) = &self.witness {
             let current = w.current()?;
@@ -119,6 +135,7 @@ impl Config {
             return Ok(Lease {
                 usage: self.usage.clone(),
                 _slot: slot,
+                small_read: Mutex::default(),
                 witness,
             });
         }

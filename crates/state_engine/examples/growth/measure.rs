@@ -33,6 +33,18 @@ pub(super) fn rss() -> String {
         .unwrap()
         .into()
 }
+fn resident_kib() -> u64 {
+    fs::read_to_string("/proc/self/status")
+        .unwrap()
+        .lines()
+        .find_map(|l| l.strip_prefix("VmRSS:"))
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
 fn evict(f: &File) -> Result<()> {
     rustix::fs::fadvise(f, 0, None, rustix::fs::Advice::DontNeed)?;
     Ok(())
@@ -198,6 +210,10 @@ pub fn run(dir: &Path, n: u64, mode: &str) -> Result<()> {
     let ctr = syncs.clone();
     let phases = Arc::new(std::sync::Mutex::new(Vec::with_capacity(8)));
     let log = phases.clone();
+    let queued = Arc::new(AtomicU64::new(0));
+    let backend = queued.clone();
+    let read_phase = Arc::new(AtomicU64::new(0));
+    let io_phase = read_phase.clone();
     let config = config(n)
         .with_read_threads(32.try_into().unwrap())?
         .with_io_hook(move |s| {
@@ -213,6 +229,15 @@ pub fn run(dir: &Path, n: u64, mode: &str) -> Result<()> {
             ) {
                 log.lock().unwrap().push(Instant::now());
             }
+            if s == "queued value reads" {
+                backend.fetch_add(1, Ordering::Relaxed);
+            }
+            if s == "parent paths checked" {
+                io_phase.store(io_count("read_bytes:"), Ordering::Relaxed);
+            } else if s == "parent values checked" {
+                let start = io_phase.load(Ordering::Relaxed);
+                io_phase.store(io_count("read_bytes:") - start, Ordering::Relaxed);
+            }
             if s == "journal sync" {
                 ctr.fetch_add(1, Ordering::Relaxed);
             }
@@ -222,6 +247,7 @@ pub fn run(dir: &Path, n: u64, mode: &str) -> Result<()> {
         evict(f)?
     }
     let startup_reads = io_count("read_bytes:");
+    let baseline_rss = resident_kib();
     let start = Instant::now();
     let control = mode == "controls";
     let mut engine = Engine::open(
@@ -243,10 +269,11 @@ pub fn run(dir: &Path, n: u64, mode: &str) -> Result<()> {
         None,
     )?;
     eprintln!(
-        "startup {n} {mode} {:.3}s peak_kib {} read_bytes {}",
+        "startup {n} {mode} {:.3}s peak_kib {} read_bytes {} open_rss_delta_kib {}",
         start.elapsed().as_secs_f64(),
         rss(),
-        io_count("read_bytes:") - startup_reads
+        io_count("read_bytes:") - startup_reads,
+        resident_kib().saturating_sub(baseline_rss)
     );
     let mut trace = Trace {
         seed: SEED,
@@ -256,13 +283,16 @@ pub fn run(dir: &Path, n: u64, mode: &str) -> Result<()> {
         changed: HashMap::new(),
     };
     let mut groups = vec![("mixed", 1000, 30), ("exact", 1000, 30), ("small", 10, 30)];
+    if n == 21000000 || std::env::var_os("STATE_ENGINE_SMOKE").is_some() {
+        groups.push(("distinct", 4100, 30));
+    }
     if n == 21000000 {
-        groups.extend([("distinct", 4100, 30), ("stress", 10000, 1)])
+        groups.push(("stress", 10000, 1));
     }
     if mode == "controls" {
         groups = vec![("scan-index", 1000, 1), ("scan-values", 1000, 1)];
     }
-    println!("entries,mode,cohort,block,requested,distinct,net,ms,physical_read,physical_write,pages,cached_before,cached_after,journal_bytes,expected_bytes,root,hashes,nodes,walked,syncs,logical_read,peak_kib,live_rows,interpret_ms,paths_ms,values_ms,encode_ms,tree_ms,append_ms,sync_ms,value_worker_read,overlapping_pages");
+    println!("entries,mode,cohort,block,requested,distinct,net,ms,physical_read,physical_write,pages,cached_before,cached_after,journal_bytes,expected_bytes,root,hashes,nodes,walked,syncs,logical_read,peak_kib,live_rows,interpret_ms,paths_ms,values_ms,encode_ms,tree_ms,append_ms,sync_ms,value_worker_read,overlapping_pages,queued_batches,value_phase_read");
     for (group, count, rounds) in groups {
         for round in 0..rounds {
             let height = engine.view()?.height() + 1;
@@ -294,6 +324,7 @@ pub fn run(dir: &Path, n: u64, mode: &str) -> Result<()> {
                 }
             }
             let cached_before = resident(&files, &needed)?;
+            let queued_before = queued.load(Ordering::Relaxed);
             let worker_before = work::value_worker_read_bytes(&config)?;
             let read = io_count("read_bytes:");
             let written = io_count("write_bytes:");
@@ -349,7 +380,9 @@ pub fn run(dir: &Path, n: u64, mode: &str) -> Result<()> {
             let phases_csv = times.join(",");
             let nsync = syncs.load(Ordering::Relaxed) - sync0;
             let logical: usize = touched.iter().map(|p| p.2).sum();
-            println!("{n},{mode},{group},{round},{count},{distinct},{net},{ms:.3},{read},{written},{},{cached_before},{cached_after},{journal},{expected},{},{hashes},{nodes},{walked},{nsync},{logical},{},{},{phases_csv},{worker_read},{overlap}",needed.len(),hex::encode(view.root()),rss(),view.rows());
+            let queued_batches = queued.load(Ordering::Relaxed) - queued_before;
+            let phase_reads = read_phase.load(Ordering::Relaxed);
+            println!("{n},{mode},{group},{round},{count},{distinct},{net},{ms:.3},{read},{written},{},{cached_before},{cached_after},{journal},{expected},{},{hashes},{nodes},{walked},{nsync},{logical},{},{},{phases_csv},{worker_read},{overlap},{queued_batches},{phase_reads}",needed.len(),hex::encode(view.root()),rss(),view.rows());
         }
     }
     Ok(())
