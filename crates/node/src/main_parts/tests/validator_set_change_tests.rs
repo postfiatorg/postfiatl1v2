@@ -822,6 +822,11 @@ mod validator_set_change_tests {
             )
             .unwrap();
             let caught_up = net.dirs[0].clone();
+            // Every source has both durable sidecars, including replicas that
+            // received the commit without collecting the individual QCs.
+            for qc in [&commit.prepare_qc, &commit.precommit_qc] {
+                postfiat_node::persist_consensus_v2_qc(&caught_up, qc).unwrap();
+            }
             let expected = postfiat_node::consensus_v2_context_for_height(&caught_up, H).unwrap();
             assert_eq!(expected.0.committee_epoch, 2);
             assert_eq!(expected.1.validator_ids(), members);
