@@ -2,7 +2,7 @@
 
 The component map is the screen that shows how the product’s parts fit together, and each box represents one component with its latest KPI evidence. The collector gathers and records that evidence, while the renderer chooses what each box displays and colors it according to the declared settings.
 
-At 01:01 UTC on December 5, 2026, the explorer had indexed block 2264 and the public read replica was serving height 2259. The first block the replica still lacked was [2260](https://postfiat-explorer-api.fly.dev/api/explorer/v1/block/2260). The explorer had seen it 92,596 seconds before the replica check. That delay turned the **operations** box red. The **bridge** box showed 5,994.29 pfUSDC in neutral because gross deposits are informational. The collector had just read that cumulative total, but the replica could report only deposits it already knew about.
+At 01:01 UTC on December 5, 2026, the explorer had indexed block 2264 and the public read replica was serving height 2259. The first block the replica still lacked was [2260](https://postfiat-explorer-api.fly.dev/api/explorer/v1/block/2260). The explorer had seen it 92,596 seconds before the replica check. That delay turned the **Release, replay and fleet operations** box (`release-and-ops`) red. The **pfUSDC bridge** box showed 5,994.29 pfUSDC in neutral because gross deposits are informational. The collector had just read that cumulative total, but the replica could report only deposits it already knew about.
 
 A component box combines a declared measurement with its newest evidence. **Red** requires fresh evidence at or beyond the bad bound. **Normal** means fresh evidence is at or beyond the good bound. **Amber** applies only to fresh values strictly between two bounds. **Neutral** represents informational measurements, incomplete evidence, failures, stale observations and unavailable sources. A newer unsuccessful observation replaces an older alert because the collector can no longer establish the current condition.
 
@@ -147,39 +147,34 @@ If a snapshot is more than one hour old, its count displays neutral with a stale
 
 ## NAV eligibility and evidence
 
-A net asset value (NAV) profile sets the permitted reserve-proof age in blocks. Only assets in `expected_assets` are expected live; the current list is empty. Evaluate evidence in this order:
+Net asset value (NAV) monitoring checks whether each configured reserve asset has a recent finalized proof. The current default has no `expected_assets`, so no asset is required to be live and a healthy value of 1 cannot be produced.
 
-1. If `expected_assets` is nonempty, sample the explorer tip first; then read replica discovery status and derive eligible profiles. With no expected assets, skip the explorer sample.
-2. Compare discovery height with the sampled tip. Mark unexpected eligible assets `no live expectation`; expected eligible assets on a lagging replica get `replica behind explorer`. If no expected eligible assets remain, skip proof fanout.
-3. For each caught-up, expected eligible asset, read the bounded proof report, record its report height, validate asset, chain, and active profile, then select the finalized packet matching the discovery profile’s epoch and hash. A missing packet is partial; a read error is failed. Compute age as `report.current_height - packet.observation_not_after`. Age strictly above the positive limit yields measured zero; otherwise freshness remains partial because there is no good result without an allowed prover-availability feed.
-4. When at least one expected eligible asset was checked while caught up, read the replica a second time. Retain results only when the profile is unchanged and each proof-report height lies between the two replica heights; otherwise report `profile changed during observation`.
-5. Finally append expected assets that discovery found absent, halted, without a finalized epoch, or with age checking disabled. A zero maximum disables the Rust age rule rather than making every proof stale; see [the verifier](../../crates/execution/src/nav_sp1_verifier.rs). If no rows exist, emit `no eligible live profiles`.
+**Discovery** is the replica’s list of NAV assets and their state. A **profile** is one asset’s rules, finalized epoch, proof hash and maximum proof age. A **packet** is the finalized reserve-proof record for that epoch and hash. A **bounded proof report** is the source response containing recent packets and its current chain height. **Prover availability** means an approved signal that the prover can currently operate; no permitted source currently supplies that signal, so proof freshness alone remains incomplete evidence rather than value 1.
 
-Two independent clocks apply. Observation freshness is wall-clock time from `observed_at` to rendering. Proof freshness is chain-block distance from the packet bound to the report height. Fresh observation evidence can therefore establish that a proof is stale.
+Evaluate in this order:
 
-With an eight-block age limit and a matching finalized packet, the reader produced these two rows in an offline fixture:
+1. When `expected_assets` is nonempty, sample the explorer tip first. Always read discovery from the replica, including when the list is empty.
+2. Filter discovered profiles by expectation, halted state, finalized epoch and positive age limit. Compare the discovery replica height with the sampled explorer tip.
+3. For each caught-up eligible expected profile, read the proof report and select the finalized packet matching that profile’s epoch and hash. Compute exactly `report.current_height - packet.observation_not_after`.
+4. If any expected assets reached the proof-read step, sample the replica again. Keep a result only if the profile is unchanged and the report height is bracketed by the first and second replica heights.
+5. Emit conditions not already represented. If there are no rows, emit the no-profile result.
 
-| Report height | Packet end | Age | Status | Value | Reason |
-| ---: | ---: | ---: | --- | ---: | --- |
-| 2260 | 2252 | 8 | `partial` | `null` | `prover availability unknown` |
-| 2260 | 2251 | 9 | `ok` | 0 | `stale reserve proof` |
+| Condition | Result/status | Exact reason |
+| --- | --- | --- |
+| Eligible discovered asset is not expected | Neutral/`partial` | `no live expectation` |
+| No result rows exist | Neutral/`partial` | `no eligible live profiles` |
+| Expected asset is absent from discovery | Neutral/`partial` | `expected asset absent from replica` |
+| Expected profile is halted | Neutral/`partial` | `excluded: profile halted` |
+| Expected profile has no finalized epoch | Neutral/`partial` | `excluded: no finalized epoch` |
+| Expected profile has zero maximum proof age | Neutral/`partial` | `excluded: proof age check disabled` |
+| Expected eligible asset, but replica height trails the sampled explorer tip | Neutral/`partial` | `replica behind explorer` |
+| Matching finalized packet is absent | Neutral/`partial` | `finalized proof missing from bounded history` |
+| Profile changes or report height is not bracketed | Neutral/`partial` | `profile changed during observation` |
+| Proof report cannot be read | Neutral/`failed` | `reserve proof read failed` |
+| Limit 8, report 2260, packet end 2252: age 8 equals the limit | Neutral/`partial` | `prover availability unknown` |
+| Limit 8, report 2260, packet end 2251: age 9 is strictly above the limit | Red/`ok`, value 0 | `stale reserve proof` |
 
-| Exact reason | Result and operator interpretation |
-| --- | --- |
-| `no live expectation` | Neutral; the asset is not expected live. |
-| `no eligible live profiles` | Neutral; no profile passed eligibility. |
-| `expected asset absent from replica` | Neutral; inspect replica profile data. |
-| `excluded: profile halted` | Neutral; the profile is halted. |
-| `excluded: no finalized epoch` | Neutral; no nonzero finalized epoch exists. |
-| `excluded: proof age check disabled` | Neutral; the age limit is zero. |
-| `replica behind explorer` | Neutral; wait for or inspect replica progress. |
-| `finalized proof missing from bounded history` | Neutral; the selected packet was unavailable. |
-| `profile changed during observation` | Neutral; retry against a stable profile. |
-| `reserve proof read failed` | Neutral; inspect the proof read failure. |
-| `prover availability unknown` | Neutral; freshness alone cannot establish 1. |
-| `stale reserve proof` | Red with measured 0; the block-age limit was exceeded. |
-
-A per-asset failure includes `series` and replaces only that asset. A source-wide NAV failure omits `series` and supersedes every NAV asset.
+The node skips its proof-age check when the limit is zero; see [the verifier](../../crates/execution/src/nav_sp1_verifier.rs). These values compare proof age in blocks; the separate one-hour observation limit determines how long the screen can use that finding. A source-wide failure omits `series` and replaces all NAV assets; a per-asset condition includes `series` and replaces only that asset.
 
 ## Manifest and batch contracts
 
@@ -213,7 +208,7 @@ NAV measured zero may also contain `reason: "stale reserve proof"`. Thus reasons
 
 ### Example batch
 
-This offline example uses a fixed clock at noon UTC on January 1, 2025. Its fixture declares all three NAV assets as expected. The two completed proof reads report height 2260, while the failed proof row retains discovery height 2259 because no proof report arrived. The independent replica-delay row is collected later at height 2260 and records a normal zero delay. The deposits row is an informational neutral zero, and the wallet row is neutral because it has no source.
+This offline example uses a fixed clock at noon UTC on January 1, 2025. Its fixture declares all three NAV assets as expected. The two completed proof reads report height 2260, while the failed proof row retains discovery height 2259 because no proof report arrived. The independent replica-delay sample at height 2260 records a normal zero delay. The fixture fixes every clock reading at noon, including separate reader calls. The deposits row is an informational neutral zero, and the wallet row is neutral because it has no source.
 
 ```json
 [
@@ -253,7 +248,7 @@ YYYY-MM-DD/YYYY-MM-DDTHH-MM-SS.mmmZ-<implementation-generated-suffix>.json
 
 ## Viewing the display
 
-Open the product graph in the component map, locate the component box, and hover over its displayed KPI line. In the hover details:
+For a local view of the source evidence, run the [quick-start inspection command](#quick-start) against your history directory. In the component map, open the L1 product graph and hover over the KPI line on the **Release, replay and fleet operations** box to inspect replica delay. The component ID in the batch is `release-and-ops`. In the hover details:
 
 1. confirm the exact metric and source;
 2. compare `observed_at` with the freshness limit;
@@ -269,7 +264,7 @@ Read the twelve newest completed filenames across UTC directories. An unreadable
 
 Identity is `(product, component, name, source)`. The newest readable batch containing that identity exclusively determines its candidates. A rename or source change starts a new display history. Missing series in that batch are dropped rather than revived.
 
-Compute age without rounding: a delay of 805 s observed at 12:00:00.800 remains red through 13:00:00.800, then becomes stale and neutral unless superseded. For lower-is-better declarations, values at or below good are normal and at or above bad are red; reverse the inequalities when higher is better.
+Compute age without rounding: a delay of 805 s observed at 12:00:00.800 remains red through 13:00:00.800, then becomes stale and neutral unless superseded. The declaration sets direction: lower is better when `good < bad`; higher is better when `good > bad`. For lower-is-better declarations, values at or below good are normal and at or above bad are red; reverse the inequalities when higher is better.
 
 Fresh finite bad values render red; intermediate values render amber; good values render normal. Informational values remain neutral with their value. Missing, failed, partial, stale, invalid, unreadable and `no source yet` evidence is neutral. Before comparison, a NAV asset removed from `expected_assets` becomes neutral immediately.
 
