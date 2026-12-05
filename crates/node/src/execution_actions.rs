@@ -582,6 +582,12 @@ pub(super) fn asset_execution_compatibility_for_genesis_and_governance(
         .with_navcoin_vault_safety_v1_activation_height(
             governance.navcoin_vault_safety_v1_activation_height(),
         )
+        .with_orchard_ingress_binding_v1_activation_height(
+            postfiat_types::orchard_ingress_binding_v1_activation_height(genesis, governance),
+        )
+        .with_asset_orchard_sound_circuits_v1_activation_height(
+            governance.asset_orchard_sound_circuits_v1_activation_height(),
+        )
         .with_fastpay_committee_rules_v1_activation_height(
             governance.fastpay_committee_rules_v1_activation_height(),
         )
@@ -627,6 +633,12 @@ pub(super) fn asset_execution_compatibility_with_chain_activation(
         .with_asset_gate_v1_activation_height(governance.asset_gate_v1_activation_height())
         .with_navcoin_vault_safety_v1_activation_height(
             governance.navcoin_vault_safety_v1_activation_height(),
+        )
+        .with_orchard_ingress_binding_v1_activation_height(
+            postfiat_types::orchard_ingress_binding_v1_activation_height(genesis, governance),
+        )
+        .with_asset_orchard_sound_circuits_v1_activation_height(
+            governance.asset_orchard_sound_circuits_v1_activation_height(),
         )
         .with_fastpay_committee_rules_v1_activation_height(
             governance.fastpay_committee_rules_v1_activation_height(),
@@ -1274,6 +1286,7 @@ pub(super) fn execute_governance_batch(
         block_height,
         false,
         &[],
+        None,
     )
 }
 
@@ -1293,6 +1306,7 @@ pub(super) fn execute_archived_governance_batch(
         block_height,
         true,
         &[],
+        None,
     )
 }
 
@@ -1314,6 +1328,7 @@ pub(super) fn execute_ledgerless_archived_governance_batch(
         block_height,
         true,
         &[],
+        None,
     )
 }
 
@@ -1325,8 +1340,13 @@ pub(super) fn execute_governance_batch_with_replay(
     block_height: u64,
     historical_replay: bool,
     orchard_balances: &[postfiat_types::AssetOrchardAssetBalance],
+    registry: Option<&ValidatorRegistry>,
 ) -> Vec<Receipt> {
     let genesis_lanes = genesis.map(Genesis::external_lanes);
+    // Fixed before any action executes, as the batch verification sees it.
+    let one_pending_registry_update = genesis.is_some_and(|genesis| {
+        postfiat_types::governance_bft_quorum_v1_active(genesis, governance, block_height)
+    });
     let mut receipts = Vec::with_capacity(
         batch.amendments.len()
             + batch.validator_registry_updates.len()
@@ -1425,6 +1445,46 @@ pub(super) fn execute_governance_batch_with_replay(
                 amendment.amendment_id.clone(),
                 "pq_fee_unconfigured",
                 "Supply the replacement fee or explicitly pause the pool with value zero",
+            ));
+        } else if amendment.kind
+            == postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT
+            && genesis
+                .map(|g| {
+                    postfiat_types::orchard_ingress_binding_v1_activation_height(g, governance)
+                })
+                .unwrap_or_else(|| governance.orchard_ingress_binding_v1_activation_height())
+                .is_some_and(|existing| u64::from(amendment.value) >= existing)
+        {
+            let existing = genesis
+                .map(|g| {
+                    postfiat_types::orchard_ingress_binding_v1_activation_height(g, governance)
+                })
+                .unwrap_or_else(|| governance.orchard_ingress_binding_v1_activation_height())
+                .unwrap_or(0);
+            receipts.push(Receipt::rejected(
+                amendment.amendment_id.clone(),
+                ORCHARD_INGRESS_BINDING_V1_ACTIVATION_NOT_EARLIER,
+                format!(
+                    "orchard-ingress-binding-v1 activation height {} does not move existing height {existing} earlier",
+                    amendment.value
+                ),
+            ));
+        } else if amendment.kind
+            == postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT
+            && governance
+                .asset_orchard_sound_circuits_v1_activation_height()
+                .is_some_and(|existing| u64::from(amendment.value) >= existing)
+        {
+            let existing = governance
+                .asset_orchard_sound_circuits_v1_activation_height()
+                .unwrap_or(0);
+            receipts.push(Receipt::rejected(
+                amendment.amendment_id.clone(),
+                ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_NOT_EARLIER,
+                format!(
+                    "asset-orchard-sound-circuits-v1 activation height {} does not move existing height {existing} earlier",
+                    amendment.value
+                ),
             ));
         } else if governance
             .amendments
@@ -1658,6 +1718,7 @@ pub(super) fn execute_governance_batch_with_replay(
             )),
         }
     }
+    let mut registry_update_recorded = false;
     for update in &batch.validator_registry_updates {
         if governance
             .validator_registry_updates
@@ -1669,7 +1730,26 @@ pub(super) fn execute_governance_batch_with_replay(
                 "duplicate_validator_registry_update",
                 "validator registry update already applied",
             ));
+        } else if one_pending_registry_update
+            && (registry_update_recorded
+                || pending_validator_registry_update(governance, block_height).is_some())
+        {
+            receipts.push(Receipt::rejected(
+                update.update_id.clone(),
+                "validator_registry_update_pending",
+                "another validator registry update is pending",
+            ));
+        } else if let Some(reason) = one_pending_registry_update
+            .then(|| gated_registry_update_refusal(registry, update, block_height))
+            .flatten()
+        {
+            receipts.push(Receipt::rejected(
+                update.update_id.clone(),
+                "validator_registry_update_cannot_activate",
+                reason,
+            ));
         } else {
+            registry_update_recorded = true;
             governance.validator_registry_updates.push(update.clone());
             receipts.push(Receipt::accepted(
                 update.update_id.clone(),
@@ -2230,6 +2310,66 @@ pub(super) fn execute_governance_batch_with_replay(
     receipts
 }
 
+/// Governance BFT quorum v1: the furthest a validator registry update may
+/// be scheduled after the block that records it. A pending update blocks
+/// every other one until it activates, so this bounds how long a mistaken
+/// height can hold registry maintenance. Tools and tests schedule a few
+/// blocks ahead; 100,000 blocks leaves room for any announced notice period
+/// while ruling out the unreachable heights (`u64::MAX`). Blocks are made on
+/// demand, so in time this is about 28 hours at one block a second and far
+/// longer on a quiet chain: it is a bound, not a recovery path.
+pub const GOVERNANCE_BFT_REGISTRY_UPDATE_HORIZON_BLOCKS: u64 = 100_000;
+
+/// Governance BFT quorum v1: why `update`, recorded at `block_height`, could
+/// not activate, or `None`. It must activate within the horizon, and applied
+/// to `registry` (the registry current at `block_height`; one update is
+/// pending at a time, so it is the one the update will meet) it must pass
+/// the activation checks: previous root, resulting registry and the new root
+/// it declares. Without a registry only the horizon is checked.
+pub(super) fn gated_registry_update_refusal(
+    registry: Option<&ValidatorRegistry>,
+    update: &ValidatorRegistryUpdateRecord,
+    block_height: u64,
+) -> Option<String> {
+    if update.activation_height
+        > block_height.saturating_add(GOVERNANCE_BFT_REGISTRY_UPDATE_HORIZON_BLOCKS)
+    {
+        return Some(format!(
+            "governance_bft_quorum_v1: validator registry update `{}` activates at block {}, \
+             more than {} blocks ahead of block {block_height}",
+            update.update_id,
+            update.activation_height,
+            GOVERNANCE_BFT_REGISTRY_UPDATE_HORIZON_BLOCKS
+        ));
+    }
+    let mut projected = registry?.clone();
+    apply_verified_validator_registry_update_to_registry_inner(
+        &mut projected,
+        update,
+        update.activation_height,
+        "governance_bft_quorum_v1: projected",
+    )
+    .err()
+    .map(|error| error.to_string())
+}
+
+/// The recorded validator registry update not yet resolved at `block_height`.
+/// An update applies to the registry when the block at its activation height
+/// commits, so it is pending through that block. Each update binds the
+/// registry root current when it was signed; with governance BFT quorum v1 a
+/// second update is refused while one is pending, because applying both in
+/// sequence fails the second one's previous-root check and no node could
+/// commit the activation block.
+pub(super) fn pending_validator_registry_update(
+    governance: &GovernanceState,
+    block_height: u64,
+) -> Option<&ValidatorRegistryUpdateRecord> {
+    governance
+        .validator_registry_updates
+        .iter()
+        .find(|update| update.activation_height >= block_height)
+}
+
 pub(super) fn validate_vault_bridge_route_profile_against_ledger(
     ledger: &LedgerState,
     route: &postfiat_types::VaultBridgeRouteProfileV1,
@@ -2689,6 +2829,26 @@ pub(super) fn governance_amendment_lifecycle_rejection(
             ));
         }
     }
+    if amendment.kind
+        == postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT
+        && u64::from(amendment.value) <= block_height
+    {
+        return Some((
+            "invalid_orchard_ingress_binding_v1_activation_height",
+            "orchard-ingress-binding-v1 activation must be scheduled strictly after the amendment block"
+                .to_string(),
+        ));
+    }
+    if amendment.kind
+        == postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT
+        && u64::from(amendment.value) <= block_height
+    {
+        return Some((
+            "invalid_asset_orchard_sound_circuits_v1_activation_height",
+            "asset-orchard-sound-circuits-v1 activation must be scheduled strictly after the amendment block"
+                .to_string(),
+        ));
+    }
     if amendment.kind == GOVERNANCE_KIND_PFUSDC_SOURCE_SERIES_ACTIVATION_HEIGHT
         && u64::from(amendment.value) <= block_height
     {
@@ -2723,6 +2883,68 @@ pub(super) fn governance_amendment_lifecycle_rejection(
         ));
     }
     None
+}
+
+pub(super) const ORCHARD_INGRESS_BINDING_V1_ACTIVATION_NOT_EARLIER: &str =
+    "orchard_ingress_binding_v1_activation_not_earlier";
+
+pub(super) const ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_NOT_EARLIER: &str =
+    "asset_orchard_sound_circuits_v1_activation_not_earlier";
+
+pub(super) fn ensure_orchard_ingress_binding_v1_activation_earlier(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    batch: &GovernanceActionBatch,
+) -> io::Result<()> {
+    let mut current =
+        postfiat_types::orchard_ingress_binding_v1_activation_height(genesis, governance);
+    for amendment in &batch.amendments {
+        if amendment.kind
+            != postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT
+        {
+            continue;
+        }
+        let candidate = u64::from(amendment.value);
+        if let Some(existing) = current {
+            if candidate >= existing {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "{ORCHARD_INGRESS_BINDING_V1_ACTIVATION_NOT_EARLIER}: orchard-ingress-binding-v1 activation height {candidate} does not move existing height {existing} earlier"
+                    ),
+                ));
+            }
+        }
+        current = Some(candidate);
+    }
+    Ok(())
+}
+
+pub(super) fn ensure_asset_orchard_sound_circuits_v1_activation_earlier(
+    governance: &GovernanceState,
+    batch: &GovernanceActionBatch,
+) -> io::Result<()> {
+    let mut current = governance.asset_orchard_sound_circuits_v1_activation_height();
+    for amendment in &batch.amendments {
+        if amendment.kind
+            != postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT
+        {
+            continue;
+        }
+        let candidate = u64::from(amendment.value);
+        if let Some(existing) = current {
+            if candidate >= existing {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "{ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_NOT_EARLIER}: asset-orchard-sound-circuits-v1 activation height {candidate} does not move existing height {existing} earlier"
+                    ),
+                ));
+            }
+        }
+        current = Some(candidate);
+    }
+    Ok(())
 }
 
 pub(super) fn ensure_governance_batch_lifecycle_ready(
@@ -2895,6 +3117,16 @@ pub(super) fn governance_amendment_current_value(governance: &GovernanceState, k
             .navcoin_vault_safety_v1_activation_height()
             .and_then(|height| u32::try_from(height).ok())
             .unwrap_or(0),
+        postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT => governance
+            .orchard_ingress_binding_v1_activation_height()
+            .and_then(|height| u32::try_from(height).ok())
+            .unwrap_or(0),
+        postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT => {
+            governance
+                .asset_orchard_sound_circuits_v1_activation_height()
+                .and_then(|height| u32::try_from(height).ok())
+                .unwrap_or(0)
+        }
         postfiat_types::GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT => governance
             .governance_bft_quorum_v1_activation_height()
             .and_then(|height| u32::try_from(height).ok())
@@ -2930,53 +3162,6 @@ pub(super) fn governance_amendment_current_value(governance: &GovernanceState, k
             .and_then(|blocks| u32::try_from(blocks).ok())
             .unwrap_or(0),
         _ => 0,
-    }
-}
-
-fn governance_amendment_has_materialized_current_value(kind: &str) -> bool {
-    if postfiat_types::is_pq_rehearsal_kind(kind) {
-        return true;
-    }
-    matches!(
-        kind,
-        GOVERNANCE_KIND_VALIDATOR_SET
-            | GOVERNANCE_KIND_CRYPTO_POLICY
-            | GOVERNANCE_KIND_BRIDGE_WITNESS_EPOCH
-            | GOVERNANCE_KIND_AUTHORITY_MODE
-            | GOVERNANCE_KIND_ORCHARD_POOL_PAUSE
-            | GOVERNANCE_KIND_ATOMIC_SWAP_PAUSE
-            | GOVERNANCE_KIND_BRIDGE_VERIFICATION_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_ORCHARD_AWARE_BRIDGE_CLAIM_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_PFUSDC_SOURCE_SERIES_ACTIVATION_HEIGHT
-            | postfiat_types::GOVERNANCE_KIND_YOLO_TARGET_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_ATOMIC_SWAP_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_REJECTED_TX_FEE_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_REQUIRE_MEMO_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_REJECTED_TX_FEE_V2_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_REQUIRE_MEMO_V2_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_RECIPIENT_FORMAT_V2_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_REPLICATED_STATE_V2_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_BRIDGE_EXIT_ROOT_ACTIVATION_HEIGHT
-            | postfiat_types::GOVERNANCE_KIND_EXTERNAL_LANE_EXPORT_ROOT_ACTIVATION_HEIGHT
-            | postfiat_types::GOVERNANCE_KIND_CONSENSUS_V2_TIMEOUT_QC_MERGE_ACTIVATION_HEIGHT
-            | postfiat_types::GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT
-            | postfiat_types::GOVERNANCE_KIND_FASTPAY_COMMITTEE_RULES_V1_ACTIVATION_HEIGHT
-            | postfiat_types::GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_RECIPIENT_FORMAT_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_ASSET_ORCHARD_PRICING_ENFORCEMENT_ACTIVATION_HEIGHT
-            | GOVERNANCE_KIND_ASSET_ORCHARD_PRICING_MAX_NAV_AGE_BLOCKS
-    )
-}
-
-fn recorded_superseded_current_value(kind: &str, superseded_value: u32) -> u32 {
-    if governance_amendment_has_materialized_current_value(kind) {
-        superseded_value
-    } else {
-        // The v1 lifecycle-record constructor deliberately records the
-        // materialized runtime value. Extension kinds that are represented
-        // only by their ordered amendments therefore record zero.
-        0
     }
 }
 
@@ -3615,7 +3800,10 @@ pub(super) fn verify_governance_amendment_supersession_records(
     genesis: &Genesis,
     governance: &GovernanceState,
 ) -> io::Result<()> {
-    let expected = expected_governance_amendment_supersessions(&governance.amendments);
+    let expected = expected_governance_amendment_supersessions_with_previous(
+        genesis.validator_count,
+        &governance.amendments,
+    );
     if expected.len() != governance.amendment_supersession_records.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -3623,16 +3811,18 @@ pub(super) fn verify_governance_amendment_supersession_records(
         ));
     }
 
+    let domain = cobalt_domain(genesis);
     let mut seen_record_ids = HashSet::new();
     let mut seen_superseding_ids = HashSet::new();
-    for (index, (superseded, superseding)) in expected.iter().enumerate() {
+    for (index, (superseded, superseding, replayed_previous_value)) in expected.iter().enumerate() {
         let record = &governance.amendment_supersession_records[index];
-        verify_governance_amendment_supersession_record(
-            genesis,
+        verify_governance_amendment_supersession_record_for_domain_with_previous(
+            &domain,
             superseded,
             superseding,
             record,
             governance.validator_registry_updates.is_empty(),
+            *replayed_previous_value,
         )?;
         if !seen_record_ids.insert(record.supersession_record_id.as_str()) {
             return Err(io::Error::new(
@@ -3650,44 +3840,37 @@ pub(super) fn verify_governance_amendment_supersession_records(
     Ok(())
 }
 
-pub(super) fn expected_governance_amendment_supersessions(
+pub(super) fn expected_governance_amendment_supersessions_with_previous(
+    validator_count: u32,
     amendments: &[GovernanceAmendment],
-) -> Vec<(&GovernanceAmendment, &GovernanceAmendment)> {
+) -> Vec<(&GovernanceAmendment, &GovernanceAmendment, u32)> {
     let mut expected = Vec::new();
+    let mut replay = GovernanceState::new(validator_count);
     for (index, amendment) in amendments.iter().enumerate() {
         if let Some(previous_index) = amendments[..index]
             .iter()
             .rposition(|previous| same_amendment_family(&previous.kind, &amendment.kind))
         {
-            expected.push((&amendments[previous_index], amendment));
+            let replayed_previous_value =
+                governance_amendment_current_value(&replay, &amendment.kind);
+            expected.push((
+                &amendments[previous_index],
+                amendment,
+                replayed_previous_value,
+            ));
         }
+        replay.apply(amendment.clone());
     }
     expected
 }
 
-pub(super) fn verify_governance_amendment_supersession_record(
-    genesis: &Genesis,
-    superseded: &GovernanceAmendment,
-    superseding: &GovernanceAmendment,
-    record: &GovernanceAmendmentSupersessionRecord,
-    can_replay_validator_set_previous_value: bool,
-) -> io::Result<()> {
-    let domain = cobalt_domain(genesis);
-    verify_governance_amendment_supersession_record_for_domain(
-        &domain,
-        superseded,
-        superseding,
-        record,
-        can_replay_validator_set_previous_value,
-    )
-}
-
-pub(super) fn verify_governance_amendment_supersession_record_for_domain(
+pub(super) fn verify_governance_amendment_supersession_record_for_domain_with_previous(
     domain: &CobaltDomain,
     superseded: &GovernanceAmendment,
     superseding: &GovernanceAmendment,
     record: &GovernanceAmendmentSupersessionRecord,
     can_replay_validator_set_previous_value: bool,
+    expected_previous_value: u32,
 ) -> io::Result<()> {
     if record.schema != GOVERNANCE_AMENDMENT_SUPERSESSION_SCHEMA {
         return Err(io::Error::new(
@@ -3717,7 +3900,6 @@ pub(super) fn verify_governance_amendment_supersession_record_for_domain(
     }
     let can_replay_previous_value =
         record.kind != GOVERNANCE_KIND_VALIDATOR_SET || can_replay_validator_set_previous_value;
-    let expected_previous_value = recorded_superseded_current_value(&record.kind, superseded.value);
     if can_replay_previous_value && record.previous_value != expected_previous_value {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -3768,7 +3950,10 @@ pub(super) fn verify_governance_amendment_rollback_records(
     genesis: &Genesis,
     governance: &GovernanceState,
 ) -> io::Result<()> {
-    let expected = expected_governance_amendment_rollbacks(&governance.amendments);
+    let expected = expected_governance_amendment_rollbacks_with_previous(
+        genesis.validator_count,
+        &governance.amendments,
+    );
     if expected.len() != governance.amendment_rollback_records.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -3776,17 +3961,21 @@ pub(super) fn verify_governance_amendment_rollback_records(
         ));
     }
 
+    let domain = cobalt_domain(genesis);
     let mut seen_record_ids = HashSet::new();
     let mut seen_rollback_ids = HashSet::new();
-    for (index, (rolled_back, restored, rollback)) in expected.iter().enumerate() {
+    for (index, (rolled_back, restored, rollback, replayed_previous_value)) in
+        expected.iter().enumerate()
+    {
         let record = &governance.amendment_rollback_records[index];
-        verify_governance_amendment_rollback_record(
-            genesis,
+        verify_governance_amendment_rollback_record_for_domain_with_previous(
+            &domain,
             rolled_back,
             restored,
             rollback,
             record,
             governance.validator_registry_updates.is_empty(),
+            *replayed_previous_value,
         )?;
         if !seen_record_ids.insert(record.rollback_record_id.as_str()) {
             return Err(io::Error::new(
@@ -3804,62 +3993,51 @@ pub(super) fn verify_governance_amendment_rollback_records(
     Ok(())
 }
 
-pub(super) fn expected_governance_amendment_rollbacks(
+pub(super) fn expected_governance_amendment_rollbacks_with_previous(
+    validator_count: u32,
     amendments: &[GovernanceAmendment],
 ) -> Vec<(
     &GovernanceAmendment,
     &GovernanceAmendment,
     &GovernanceAmendment,
+    u32,
 )> {
     let mut expected = Vec::new();
+    let mut replay = GovernanceState::new(validator_count);
     for (index, rollback) in amendments.iter().enumerate() {
         let previous = &amendments[..index];
-        let Some(rolled_back_index) = previous
+        if let Some(rolled_back_index) = previous
             .iter()
             .rposition(|existing| same_amendment_family(&existing.kind, &rollback.kind))
-        else {
-            continue;
-        };
-        let Some(restored_index) = previous[..rolled_back_index].iter().rposition(|existing| {
-            existing.kind == rollback.kind && existing.value == rollback.value
-        }) else {
-            continue;
-        };
-        expected.push((
-            &amendments[rolled_back_index],
-            &amendments[restored_index],
-            rollback,
-        ));
+        {
+            if let Some(restored_index) =
+                previous[..rolled_back_index].iter().rposition(|existing| {
+                    existing.kind == rollback.kind && existing.value == rollback.value
+                })
+            {
+                let replayed_previous_value =
+                    governance_amendment_current_value(&replay, &rollback.kind);
+                expected.push((
+                    &amendments[rolled_back_index],
+                    &amendments[restored_index],
+                    rollback,
+                    replayed_previous_value,
+                ));
+            }
+        }
+        replay.apply(rollback.clone());
     }
     expected
 }
 
-pub(super) fn verify_governance_amendment_rollback_record(
-    genesis: &Genesis,
-    rolled_back: &GovernanceAmendment,
-    restored: &GovernanceAmendment,
-    rollback: &GovernanceAmendment,
-    record: &GovernanceAmendmentRollbackRecord,
-    can_replay_validator_set_previous_value: bool,
-) -> io::Result<()> {
-    let domain = cobalt_domain(genesis);
-    verify_governance_amendment_rollback_record_for_domain(
-        &domain,
-        rolled_back,
-        restored,
-        rollback,
-        record,
-        can_replay_validator_set_previous_value,
-    )
-}
-
-pub(super) fn verify_governance_amendment_rollback_record_for_domain(
+pub(super) fn verify_governance_amendment_rollback_record_for_domain_with_previous(
     domain: &CobaltDomain,
     rolled_back: &GovernanceAmendment,
     restored: &GovernanceAmendment,
     rollback: &GovernanceAmendment,
     record: &GovernanceAmendmentRollbackRecord,
     can_replay_validator_set_previous_value: bool,
+    expected_previous_value: u32,
 ) -> io::Result<()> {
     if record.schema != GOVERNANCE_AMENDMENT_ROLLBACK_SCHEMA {
         return Err(io::Error::new(
@@ -3892,8 +4070,6 @@ pub(super) fn verify_governance_amendment_rollback_record_for_domain(
     }
     let can_replay_previous_value =
         record.kind != GOVERNANCE_KIND_VALIDATOR_SET || can_replay_validator_set_previous_value;
-    let expected_previous_value =
-        recorded_superseded_current_value(&record.kind, rolled_back.value);
     if can_replay_previous_value && record.previous_value != expected_previous_value {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -4293,6 +4469,7 @@ fn execute_shielded_batch_actions(
                 block_height,
                 index,
                 action,
+                &egress_policies,
                 asset_execution_compatibility,
             ),
             ShieldedAction::AssetOrchardPrivateEgressV1(action) => {
@@ -4625,6 +4802,39 @@ pub(super) fn execute_asset_orchard_ingress_v2_action(
             error.to_string(),
         );
     }
+    if asset_execution_compatibility
+        .orchard_ingress_binding_v1_activation_height
+        .is_none()
+    {
+        if payload.commitment_opening.is_some() {
+            return Receipt::rejected(
+                shielded_action_rejection_id(
+                    batch_id,
+                    index,
+                    ASSET_ORCHARD_INGRESS_V2_COMMITMENT_OPENING_NOT_ACTIVE,
+                ),
+                ASSET_ORCHARD_INGRESS_V2_COMMITMENT_OPENING_NOT_ACTIVE,
+                "AssetOrchard ingress v2 commitment_opening is refused while orchard_ingress_binding_v1_activation_height is unset"
+                    .to_string(),
+            );
+        }
+    } else if asset_execution_compatibility.orchard_ingress_binding_v1_active(block_height)
+        || payload.commitment_opening.is_some()
+    {
+        // Once the activation height is scheduled (all validators upgraded),
+        // clients attach commitment_opening during the pre-activation window;
+        // verify any attached opening immediately while still accepting
+        // in-flight legacy deposits without an opening until activation height.
+        if let Err((code, message)) =
+            validate_asset_orchard_ingress_v2_commitment_binding(genesis, payload)
+        {
+            return Receipt::rejected(
+                shielded_action_rejection_id(batch_id, index, code),
+                code,
+                message,
+            );
+        }
+    }
     match apply_asset_orchard_ingress_action_to_state(
         genesis,
         ledger,
@@ -4650,8 +4860,23 @@ pub(super) fn execute_asset_orchard_egress_action(
     block_height: u64,
     index: usize,
     payload: &AssetOrchardEgressActionPayload,
+    egress_policies: &postfiat_types::AssetOrchardEgressPolicyRegistry,
     compatibility: AssetExecutionCompatibility,
 ) -> Receipt {
+    if compatibility.orchard_ingress_binding_v1_active(block_height) {
+        if let Some((code, message)) = asset_orchard_egress_policy_refusal_for_fields(
+            egress_policies,
+            &payload.asset_id,
+            None,
+            block_height,
+        ) {
+            return Receipt::rejected(
+                shielded_action_rejection_id(batch_id, index, code),
+                code,
+                message,
+            );
+        }
+    }
     if let Err(error) = validate_asset_orchard_egress_payload_for_genesis(genesis, payload) {
         return Receipt::rejected(
             shielded_action_rejection_id(batch_id, index, "asset_orchard_egress_bad_payload"),
@@ -4676,6 +4901,45 @@ pub(super) fn execute_asset_orchard_egress_action(
     }
 }
 
+fn asset_orchard_egress_policy_refusal_for_fields(
+    egress_policies: &postfiat_types::AssetOrchardEgressPolicyRegistry,
+    asset_id: &str,
+    policy_binding: Option<(&str, &str)>,
+    block_height: u64,
+) -> Option<(&'static str, String)> {
+    match egress_policies.record_at(asset_id, block_height) {
+        Some(record) => match policy_binding {
+            Some((policy_id, disclosure_hash))
+                if policy_id == record.policy_id
+                    && disclosure_hash == record.disclosure_schema_hash =>
+            {
+                None
+            }
+            Some(_) => Some((
+                "asset_orchard_egress_policy_mismatch",
+                format!(
+                    "private egress must bind governed policy `{}` and disclosure hash `{}` for asset {}",
+                    record.policy_id, record.disclosure_schema_hash, record.asset_id
+                ),
+            )),
+            None => Some((
+                "asset_orchard_egress_policy_mismatch",
+                format!(
+                    "disclosed egress cannot bind governed policy `{}` and disclosure hash `{}` for asset {}",
+                    record.policy_id, record.disclosure_schema_hash, record.asset_id
+                ),
+            )),
+        },
+        None if egress_policies.activated_at(block_height) => Some((
+            "asset_orchard_egress_policy_not_governed",
+            format!(
+                "asset {asset_id} has no governed egress policy in force at height {block_height}"
+            ),
+        )),
+        None => None,
+    }
+}
+
 /// The governed egress policy check: once a record for the egress's asset is
 /// effective, its `policy_id` must equal the record's and its
 /// `disclosure_hash` must equal the record's governed disclosure schema
@@ -4687,27 +4951,12 @@ pub(super) fn asset_orchard_egress_policy_refusal(
     payload: &AssetOrchardPrivateEgressActionPayload,
     block_height: u64,
 ) -> Option<(&'static str, String)> {
-    match egress_policies.record_at(&payload.asset_id, block_height) {
-        Some(record) => (payload.policy_id != record.policy_id
-            || payload.disclosure_hash != record.disclosure_schema_hash)
-            .then(|| {
-                (
-                    "asset_orchard_egress_policy_mismatch",
-                    format!(
-                        "private egress must bind governed policy `{}` and disclosure hash `{}` for asset {}",
-                        record.policy_id, record.disclosure_schema_hash, record.asset_id
-                    ),
-                )
-            }),
-        None if egress_policies.activated_at(block_height) => Some((
-            "asset_orchard_egress_policy_not_governed",
-            format!(
-                "asset {} has no governed egress policy in force at height {block_height}",
-                payload.asset_id
-            ),
-        )),
-        None => None,
-    }
+    asset_orchard_egress_policy_refusal_for_fields(
+        egress_policies,
+        &payload.asset_id,
+        Some((&payload.policy_id, &payload.disclosure_hash)),
+        block_height,
+    )
 }
 
 pub(super) fn execute_asset_orchard_private_egress_action(
@@ -4733,7 +4982,10 @@ pub(super) fn execute_asset_orchard_private_egress_action(
             message,
         );
     }
-    if let Err(error) = validate_asset_orchard_private_egress_payload(payload) {
+    let sound_circuits_active = compatibility.asset_orchard_sound_circuits_v1_active(block_height);
+    if let Err(error) =
+        validate_asset_orchard_private_egress_payload_for_cutover(payload, sound_circuits_active)
+    {
         return Receipt::rejected(
             shielded_action_rejection_id(
                 batch_id,
@@ -4810,7 +5062,11 @@ pub(super) fn execute_asset_orchard_private_primary_issue_action(
             batch_id,
             false,
         );
-    if let Err(error) = validate_asset_orchard_private_primary_issue_payload(payload) {
+    let sound_circuits_active = compatibility.asset_orchard_sound_circuits_v1_active(block_height);
+    if let Err(error) = validate_asset_orchard_private_primary_issue_payload_for_cutover(
+        payload,
+        sound_circuits_active,
+    ) {
         return Receipt::rejected(
             shielded_action_rejection_id(
                 batch_id,
@@ -4863,7 +5119,11 @@ pub(super) fn execute_asset_orchard_private_primary_redeem_action(
             batch_id,
             true,
         );
-    if let Err(error) = validate_asset_orchard_private_primary_redeem_payload(payload) {
+    let sound_circuits_active = compatibility.asset_orchard_sound_circuits_v1_active(block_height);
+    if let Err(error) = validate_asset_orchard_private_primary_redeem_payload_for_cutover(
+        payload,
+        sound_circuits_active,
+    ) {
         return Receipt::rejected(
             shielded_action_rejection_id(
                 batch_id,
@@ -5074,11 +5334,14 @@ pub(super) fn execute_shielded_swap_action(
                 );
             }
         };
-        let verified_result = if archive_replay {
-            verify_serialized_asset_orchard_swap_action_for_archive_replay(&action, &domain)
-        } else {
-            verify_serialized_asset_orchard_swap_action(&action, &domain)
-        };
+        let sound_circuits_active =
+            asset_execution_compatibility.asset_orchard_sound_circuits_v1_active(block_height);
+        let verified_result = verify_serialized_asset_orchard_swap_action_for_execution(
+            &action,
+            &domain,
+            sound_circuits_active,
+            archive_replay,
+        );
         let verified = match verified_result {
             Ok(verified) => verified,
             Err(error) => {

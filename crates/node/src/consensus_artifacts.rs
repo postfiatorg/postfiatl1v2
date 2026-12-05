@@ -2127,6 +2127,34 @@ pub fn verify_shielded_action_batch_id(
     Ok(())
 }
 
+pub(super) const ASSET_ORCHARD_INGRESS_V2_COMMITMENT_OPENING_NOT_ACTIVE: &str =
+    "asset_orchard_ingress_v2_commitment_opening_not_active";
+
+pub(super) fn reject_unset_orchard_ingress_binding_openings(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    batch: &ShieldedActionBatch,
+) -> io::Result<()> {
+    if postfiat_types::orchard_ingress_binding_v1_activation_height(genesis, governance).is_some() {
+        return Ok(());
+    }
+    if batch.actions.iter().any(|action| {
+        matches!(
+            action,
+            ShieldedAction::AssetOrchardIngressV2(payload)
+                if payload.commitment_opening.is_some()
+        )
+    }) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{ASSET_ORCHARD_INGRESS_V2_COMMITMENT_OPENING_NOT_ACTIVE}: AssetOrchard ingress v2 commitment_opening is refused while orchard_ingress_binding_v1_activation_height is unset"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn reject_live_legacy_cleartext_shielded_actions(
     batch: &ShieldedActionBatch,
 ) -> io::Result<()> {
@@ -3594,6 +3622,48 @@ pub(super) fn verify_fastpay_committee_rules_v1_with_min_window(
     Ok(())
 }
 
+/// Governance BFT quorum v1 admits a validator registry update only when no
+/// other one is pending, and at most one per batch. Each update binds the
+/// registry root of its signing time, so a second one recorded before the
+/// first activates fails its previous-root check at activation and no node
+/// could commit that block.
+fn verify_one_pending_validator_registry_update(
+    governance: &GovernanceState,
+    registry: &ValidatorRegistry,
+    batch: &GovernanceActionBatch,
+    proposal_slot: u64,
+) -> io::Result<()> {
+    if batch.validator_registry_updates.len() > 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "governance_bft_quorum_v1: one validator registry update per governance batch",
+        ));
+    }
+    if let Some(pending) =
+        crate::execution_actions::pending_validator_registry_update(governance, proposal_slot)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "governance_bft_quorum_v1: validator registry update `{}` is pending until \
+                 block {}; another one is refused until it activates",
+                pending.update_id, pending.activation_height
+            ),
+        ));
+    }
+    // The update takes the only pending slot: it must be able to activate.
+    for update in &batch.validator_registry_updates {
+        if let Some(reason) = crate::execution_actions::gated_registry_update_refusal(
+            Some(registry),
+            update,
+            proposal_slot,
+        ) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, reason));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn verify_signed_governance_batch(
     genesis: &Genesis,
     governance: &GovernanceState,
@@ -3624,6 +3694,11 @@ pub(super) fn verify_signed_governance_batch(
                 "storage commitment cancellation height does not match proposal slot",
             ));
         }
+    }
+    if !batch.validator_registry_updates.is_empty()
+        && postfiat_types::governance_bft_quorum_v1_active(genesis, governance, proposal_slot)
+    {
+        verify_one_pending_validator_registry_update(governance, registry, batch, proposal_slot)?;
     }
     match crate::cobalt_handoff::verify_governance_authority_batch(
         genesis,
@@ -5680,6 +5755,15 @@ pub(super) fn load_validator_pubkeys(
 pub(super) fn load_active_validator_pubkeys(
     data_dir: &std::path::Path,
 ) -> io::Result<Vec<(String, String)>> {
+    load_active_validator_pubkeys_from(data_dir, None)
+}
+
+/// [`load_active_validator_pubkeys`] from `committed_registry` instead of
+/// `validator_registry.json` when given.
+pub(super) fn load_active_validator_pubkeys_from(
+    data_dir: &std::path::Path,
+    committed_registry: Option<&ValidatorRegistry>,
+) -> io::Result<Vec<(String, String)>> {
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis()?;
     let tip = read_chain_tip_or_reconstruct_for_genesis_read_only(&store, &genesis)?;
@@ -5687,7 +5771,8 @@ pub(super) fn load_active_validator_pubkeys(
         .height
         .checked_add(1)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block height overflow"))?;
-    let (governance, registry) = validator_set_state_for_block(&store, &genesis, next_height)?;
+    let (governance, registry) =
+        validator_set_state_for_block_from(&store, &genesis, next_height, committed_registry)?;
     active_validator_pubkeys_in(&registry, &governance)
 }
 

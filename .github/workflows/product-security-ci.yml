@@ -71,7 +71,7 @@ jobs:
         with:
           command: check
       - name: Verify vendored Halo2 source and licenses
-        run: scripts/verify-vendored-halo2
+        run: scripts/test-verify-vendored-halo2
       - name: Generate deterministic CycloneDX SBOM
         run: |
           scripts/test-generate-cargo-sbom

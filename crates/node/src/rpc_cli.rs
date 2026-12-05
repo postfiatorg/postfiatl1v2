@@ -470,6 +470,14 @@ fn wait_for_rpc_finality_required_parent_status(
     context: &RpcServeConnectionContext,
     params: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<(f64, Option<StatusReport>), (String, String)> {
+    wait_for_parent_status_with(context, params, postfiat_node::read_status)
+}
+
+fn wait_for_parent_status_with(
+    context: &RpcServeConnectionContext,
+    params: &serde_json::Map<String, serde_json::Value>,
+    read: fn(NodeOptions) -> std::io::Result<StatusReport>,
+) -> Result<(f64, Option<StatusReport>), (String, String)> {
     let Some(required_height) = rpc_finality_required_u64_param(
         params,
         "proxy_required_current_height",
@@ -497,7 +505,8 @@ fn wait_for_rpc_finality_required_parent_status(
     let started = Instant::now();
     let mut last_status_error = None;
     loop {
-        let local_status = match status(NodeOptions {
+        // Polled every 20 ms: the read summary keeps the poll off the store.
+        let local_status = match read(NodeOptions {
             data_dir: context.data_dir.clone(),
         }) {
             Ok(status) => status,
@@ -1110,12 +1119,15 @@ fn handle_rpc_serve_connection(
             .unwrap_or(false)
     {
         match request.params.as_object() {
-            Some(params) => match wait_for_rpc_finality_required_parent(context, params) {
+            Some(params) => match wait_for_parent_status_with(context, params, postfiat_node::read_admission_status) {
                 Ok(_) => {
                     if method == "transfer_fee_quote" {
                         run_rpc_serve_transfer_fee_quote(&request, context)
                     } else if method == "atomic_swap_fee_quote" {
                         run_rpc_serve_atomic_swap_fee_quote(&request, context)
+                    } else if rpc_dispatch::is_operation_quote(&method) {
+                        in_process_read_used = true;
+                        run_admission_rpc(&request, context)
                     } else {
                         match run_rpc_request_via_child_limited(context, request_index, &id, &line) {
                             Ok(response) => response,
@@ -1161,8 +1173,11 @@ fn handle_rpc_serve_connection(
                 ),
             )
         } else {
-            run_serialized_rpc_mempool_submit(request_index, &request, &line, context)
+            run_serialized_rpc_mempool_submit(request_index, &request, context)
         }
+    } else if rpc_dispatch::is_operation_quote(&method) {
+        in_process_read_used = true;
+        run_admission_rpc(&request, context)
     } else if method == "transfer_fee_quote" {
         run_rpc_serve_transfer_fee_quote(&request, context)
     } else if method == "atomic_swap_fee_quote" {
@@ -2291,6 +2306,14 @@ fn rpc_serve_cached_status(
     data_dir: &Path,
     health_cache: &Mutex<RpcServeHealthCache>,
 ) -> Result<(StatusReport, bool), String> {
+    rpc_serve_cached_status_with(data_dir, health_cache, postfiat_node::read_status)
+}
+
+fn rpc_serve_cached_status_with(
+    data_dir: &Path,
+    health_cache: &Mutex<RpcServeHealthCache>,
+    read_status: fn(NodeOptions) -> std::io::Result<StatusReport>,
+) -> Result<(StatusReport, bool), String> {
     if let Ok(cache) = health_cache.lock() {
         if cache.status_checked_at.is_some_and(|checked_at| {
             checked_at.elapsed() <= RPC_SERVE_HEALTH_STAMP_MAX_AGE
@@ -2317,8 +2340,10 @@ fn rpc_serve_cached_status(
             _ => None,
         }
     });
+    // The commit's read summary when it names the current tip; the store
+    // (under the writer lease) otherwise.
     let read = || {
-        status(NodeOptions {
+        read_status(NodeOptions {
             data_dir: data_dir.to_path_buf(),
         })
     };
@@ -2375,6 +2400,15 @@ fn rpc_serve_cached_status_and_registry_count(
         }
     }
     let checked_at = Instant::now();
+    // The commit's read summary holds both, from one commit, without the store.
+    if let Ok(Some((report, count))) = postfiat_node::status_from_rpc_read_summary(data_dir) {
+        if let Ok(mut cache) = health_cache.lock() {
+            cache.status = Some(report.clone());
+            cache.registry_update_count = Some((checked_at, Ok(count)));
+            cache.status_checked_at = Some(checked_at);
+        }
+        return Ok((report, Ok(count), false));
+    }
     let store = postfiat_storage::NodeStore::new(data_dir);
     // One lease for the status and the count: `status()` reuses this
     // process's open handle instead of opening the database again.
@@ -6387,6 +6421,10 @@ mod catch_up_source_not_ahead_tests {
             mempool_pending: 0,
             storage: None,
             fastpay_committee: None,
+            orchard_ingress_binding_v1_activation_height: None,
+            orchard_ingress_binding_v1_active: None,
+            asset_orchard_sound_circuits_v1_activation_height: None,
+            asset_orchard_sound_circuits_v1_active: None,
         }
     }
 
@@ -6449,6 +6487,10 @@ mod oversized_reply_tests {
             mempool_pending: 0,
             storage: None,
             fastpay_committee: None,
+            orchard_ingress_binding_v1_activation_height: None,
+            orchard_ingress_binding_v1_active: None,
+            asset_orchard_sound_circuits_v1_activation_height: None,
+            asset_orchard_sound_circuits_v1_active: None,
         }
     }
 

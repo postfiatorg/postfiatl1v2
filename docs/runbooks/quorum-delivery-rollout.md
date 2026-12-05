@@ -13,7 +13,10 @@ Status: controlled-testnet operator procedure (pull request #377).
 - **A returning validator pulls what it missed.** `transport-validator-serve`
   pulls from its peers over the validator link when it starts, when it is
   asked to vote on a block whose parent it lacks, and when it is sent a block
-  above its tip + 1. Each pulled block is applied only with its certificate.
+  above its tip + 1. Each pulled block is applied only with its certificate,
+  checked against the validator registry the blocks before it produced, so a
+  pull crosses a key rotation or an admission (#405). `transport-validator-node`
+  (#374) pulls in the same way when it starts.
 - **A delivery set aside as bad (quarantined)** no longer blocks proposals
   once a quorum holds its block, and old markers move to
   `certified-send-outbox/resolved-quarantine/`.
@@ -51,7 +54,11 @@ when every validator is at the same tip.
 
 A validator that was away longer than its peers keep history (after
 `history-prune`, or on peers seeded from a pruned checkpoint) cannot pull the
-blocks it needs. Its service logs, at most once a minute:
+blocks it needs. Since #408 it decides this only when f + 1 active validators
+(f from the active set that certifies its next block) report a tip above its
+own and no longer hold its next block, and no block was applied and no other
+peer failed in that pass; one peer making that claim, or a peer at its own
+tip, is not enough. Its service then logs, at most once a minute:
 
 ```text
 ERROR validator catch-up `validator-N`: no peer still holds block H (history pruned on ...).

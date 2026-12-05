@@ -222,9 +222,15 @@ pub fn parse_private_public_action(action_json: &str) -> Result<ShieldedAction, 
     let action: ShieldedAction =
         serde_json::from_str(action_json).map_err(|_| "private_action_malformed")?;
     match &action {
-        ShieldedAction::PqPaymentV1(_)
-        | ShieldedAction::AssetOrchardIngressV2(_)
-        | ShieldedAction::AssetOrchardPrivateEgressV1(_) => {}
+        ShieldedAction::PqPaymentV1(_) | ShieldedAction::AssetOrchardPrivateEgressV1(_) => {}
+        ShieldedAction::AssetOrchardIngressV2(_) => {
+            if value
+                .get("commitment_opening")
+                .is_some_and(serde_json::Value::is_null)
+            {
+                return Err("private_action_malformed");
+            }
+        }
         ShieldedAction::ShieldedSwapV1(swap) => {
             let inner: serde_json::Value =
                 serde_json::from_str(&swap.swap_json).map_err(|_| "private_swap_json_malformed")?;
