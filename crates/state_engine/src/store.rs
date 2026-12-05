@@ -64,6 +64,12 @@ enum Retired {
     Segment(Weak<File>, PathBuf),
     Pack(Weak<PathBuf>, PathBuf),
 }
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // Release explicitly even when a concurrent fork briefly inherits our FD.
+        let _ = self._lock.unlock();
+    }
+}
 impl Engine {
     /// Initialize a fresh directory atomically from canonical rows in any order.
     pub fn create(
@@ -299,7 +305,7 @@ impl Engine {
                 file.read_exact_at(&mut length, pos)?;
                 Some(u64::from_be_bytes(length))
             };
-            if n.is_some_and(|n| n < 212 || n > self.view.config.record_budget as u64) {
+            if n.is_some_and(|n| n < 220 || n > self.view.config.record_budget as u64) {
                 return Err(bad("invalid WAL length"));
             }
             if n.is_none_or(|n| n > remain) {
@@ -469,6 +475,8 @@ impl Engine {
             cut: self.view.clone(),
             archive: self.history.iter().map(|(_, e)| e.clone()).collect(),
             reserve,
+            genesis: self.genesis,
+            verify: self.verify.clone(),
             origin,
         })
     }
@@ -481,8 +489,7 @@ impl Engine {
         {
             return Err(bad("stale checkpoint"));
         }
-        let origin = Pack::open(&self.dir, self.genesis, self.view.config.clone())?;
-        let (view, history) = Self::verify_pack(&self.dir, packed.sum, origin.view, &*self.verify)?;
+        let (view, history) = (packed.view, packed.history);
         let expected = (self.view.height, self.view.id, self.view.root());
         let old_gen = Arc::downgrade(&self.view.generation);
         self.stopped = true;
@@ -545,10 +552,14 @@ pub struct Checkpoint {
     dir: PathBuf,
     cut: View,
     archive: Vec<Evidence>,
+    genesis: Sum,
+    verify: Arc<Verify>,
     reserve: u64,
     origin: Sum,
 }
 pub struct BuiltCheckpoint {
+    view: View,
+    history: Vec<(Hash, Evidence)>,
     dir: PathBuf,
     origin: Sum,
     sum: Sum,
@@ -588,7 +599,11 @@ impl Checkpoint {
             archive.blob(&e.read()?)?
         }
         let sum = pack::finish(&self.dir, tmp, &self.cut, rows.finish()?, archive.finish()?)?;
+        let origin = Pack::open(&self.dir, self.genesis, c.clone())?;
+        let (view, history) = Engine::verify_pack(&self.dir, sum, origin.view, &*self.verify)?;
         Ok(BuiltCheckpoint {
+            view,
+            history,
             dir: self.dir,
             origin: self.origin,
             sum,

@@ -138,6 +138,9 @@ impl Trace {
                     let Some(pos) = self.location(id) else {
                         continue;
                     };
+                    if exact && size(id) != if j % 2 == 0 { 2000 } else { 840 } {
+                        continue;
+                    }
                     if exact
                         && (self.changed.contains_key(&id)
                             || pages(pos).any(|p| locations.contains(&p)))
@@ -188,18 +191,43 @@ pub fn run(dir: &Path, n: u64, mode: &str) -> Result<()> {
     ];
     let syncs = Arc::new(AtomicU64::new(0));
     let ctr = syncs.clone();
-    let config = config(n).with_io_hook(move |s| {
-        if s == "journal sync" {
-            ctr.fetch_add(1, Ordering::Relaxed);
-        }
-        Ok(())
-    });
+    let config = config(n)
+        .with_read_threads(32.try_into().unwrap())?
+        .with_io_hook(move |s| {
+            if s == "journal sync" {
+                ctr.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(())
+        });
+    for f in &files {
+        evict(f)?
+    }
+    let startup_reads = io_count("read_bytes:");
     let start = Instant::now();
-    let mut engine = Engine::open(&folder, config, execute, None)?;
+    let control = mode == "controls";
+    let mut engine = Engine::open(
+        &folder,
+        config,
+        move |v, e| {
+            if control {
+                if v.height() == 0 {
+                    work::scan_index(v)?
+                } else {
+                    v.visit(|_, value| {
+                        std::hint::black_box(value);
+                        Ok(())
+                    })?
+                }
+            }
+            execute(v, e)
+        },
+        None,
+    )?;
     eprintln!(
-        "startup {n} {mode} {:.3}s peak_kib {}",
+        "startup {n} {mode} {:.3}s peak_kib {} read_bytes {}",
         start.elapsed().as_secs_f64(),
-        rss()
+        rss(),
+        io_count("read_bytes:") - startup_reads
     );
     let mut trace = Trace {
         seed: SEED,
@@ -253,15 +281,6 @@ pub fn run(dir: &Path, n: u64, mode: &str) -> Result<()> {
             let clocks = work::counters();
             let sync0 = syncs.load(Ordering::Relaxed);
             let start = Instant::now();
-            if group == "scan-index" {
-                work::scan_index(&engine.view()?)?
-            }
-            if group == "scan-values" {
-                engine.view()?.visit(|_, v| {
-                    std::hint::black_box(v);
-                    Ok(())
-                })?
-            }
             engine.apply(&tape)?;
             let ms = start.elapsed().as_secs_f64() * 1000.;
             let [hashes, nodes, walked] = std::array::from_fn(|i| work::counters()[i] - clocks[i]);

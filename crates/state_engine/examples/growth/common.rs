@@ -56,7 +56,7 @@ pub fn config(n: u64) -> Config {
         .unwrap(),
         (0..32).collect(),
         64 << 20,
-        256 << 20,
+        1 << 30,
     )
     .unwrap()
 }

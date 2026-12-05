@@ -28,6 +28,7 @@ pub struct Config {
     record_budget: usize,
     stage_budget: usize,
     hook: Option<Arc<IoHook>>,
+    readers: Option<Arc<rayon::ThreadPool>>,
 }
 type IoHook = dyn Fn(&'static str) -> Result<()> + Send + Sync;
 impl Config {
@@ -55,7 +56,18 @@ impl Config {
             record_budget,
             stage_budget,
             hook: None,
+            readers: None,
         })
+    }
+    /// Use a separate bounded pool for blocking authenticated value reads.
+    pub fn with_read_threads(mut self, threads: std::num::NonZeroUsize) -> Result<Self> {
+        self.readers = Some(Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads.get())
+                .build()
+                .map_err(io::Error::other)?,
+        ));
+        Ok(self)
     }
     /// Optional observation/fault-injection point immediately after a storage operation.
     pub fn with_io_hook(

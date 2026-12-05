@@ -104,6 +104,7 @@ pub(crate) fn stage(
     length(evidence.len())?;
     length(b.receipts.len())?;
     for receipt in &b.receipts {
+        memory = checked(memory, checked(receipt.len(), 24)?)?;
         length(receipt.len())?;
         size = checked(checked(size, 4)?, receipt.len())?
     }
@@ -140,14 +141,19 @@ pub(crate) fn stage(
     if memory > c.stage_budget {
         return Err(bad("parent read budget"));
     }
-    let ops = keys
-        .into_par_iter()
-        .zip(found)
-        .map(|((k, (path, v)), row)| {
-            let old = row.map(|r| r.read(c)).transpose()?;
-            Ok((k, path, v, old.as_deref() != v, row.map(|r| r.value)))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let read = || {
+        keys.into_par_iter()
+            .zip(found)
+            .map(|((k, (path, v)), row)| {
+                let old = row.map(|r| r.read(c)).transpose()?;
+                Ok((k, path, v, old.as_deref() != v, row.map(|r| r.value)))
+            })
+            .collect::<Result<Vec<_>>>()
+    };
+    let ops = match &c.readers {
+        Some(pool) => pool.install(read),
+        None => read(),
+    }?;
     let mut count = 0usize;
     for (k, _, v, changed, old) in &ops {
         if *changed {
@@ -160,6 +166,14 @@ pub(crate) fn stage(
     }
     if size > c.record_budget || checked(memory, size)? > c.stage_budget {
         return Err(bad("record budget"));
+    }
+    // One edited path can allocate at most 384 branch Arcs. Charge before
+    // allocating the record or path copies, including Arc headers and allocator rounding.
+    let branches = count
+        .checked_mul(384 * 128)
+        .ok_or_else(|| bad("branch budget"))?;
+    if checked(checked(memory, size)?, branches)? > c.stage_budget {
+        return Err(bad("tree staging budget"));
     }
     let mut out = Vec::with_capacity(size);
     out.extend((size as u64).to_be_bytes());

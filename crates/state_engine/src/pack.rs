@@ -1,4 +1,5 @@
 use super::*;
+use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
@@ -101,27 +102,45 @@ impl Pack {
         let mut leaves = Vec::new();
         let mut last = None;
         let mut h = Sha256::new();
-        for _ in 0..rows {
-            let k = read_blob(&mut input, &mut left, c.record_budget)?;
-            let pos = rows_len - left + 4;
-            let v = read_blob(&mut input, &mut left, c.record_budget)?;
-            verify_row(&c, &k, &v)?;
-            h.update(codec::length(k.len())?);
-            h.update(&k);
-            h.update(codec::length(v.len())?);
-            h.update(&v);
-            let r = Row::new(
-                k,
-                tree::hash(2, &[&v[49..]]),
-                file.clone(),
-                pos,
-                v.len() as u32,
-            );
-            if last.is_some_and(|p| p >= r.path) {
-                return Err(bad("pack row order"));
+        while (leaves.len() as u64) < rows {
+            let mut batch = Vec::new();
+            let start = left;
+            while (leaves.len() as u64) + (batch.len() as u64) < rows
+                && start - left < (1 << 20)
+                && batch.len() < 4096
+            {
+                let k = read_blob(&mut input, &mut left, c.record_budget)?;
+                let pos = rows_len
+                    .checked_sub(left)
+                    .and_then(|p| p.checked_add(4))
+                    .ok_or_else(|| bad("row offset"))?;
+                let v = read_blob(&mut input, &mut left, c.record_budget)?;
+                h.update(codec::length(k.len())?);
+                h.update(&k);
+                h.update(codec::length(v.len())?);
+                h.update(&v);
+                batch.push((k, pos, v));
             }
-            last = Some(r.path);
-            leaves.push(Arc::new(r));
+            let decoded = batch
+                .into_par_iter()
+                .map(|(k, pos, v)| {
+                    codec::verify_seal(&c, &k, &v)?;
+                    Ok(Arc::new(Row::new(
+                        k,
+                        tree::hash(2, &[&v[49..]]),
+                        file.clone(),
+                        pos,
+                        v.len() as u32,
+                    )))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            for r in decoded {
+                if last.is_some_and(|p| p >= r.path) {
+                    return Err(bad("pack row order"));
+                }
+                last = Some(r.path);
+                leaves.push(r);
+            }
         }
         if left != 0 || h.finalize().as_slice() != rows_sum {
             return Err(bad("rows checksum or length"));
@@ -150,9 +169,6 @@ impl Pack {
             archive_len,
         })
     }
-}
-fn verify_row(c: &Config, k: &[u8], v: &[u8]) -> Result<()> {
-    codec::verify_seal(c, k, v)
 }
 /// Streaming writer. The checksum covers exactly the flushed bytes.
 pub(crate) struct Output<'a> {
