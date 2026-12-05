@@ -907,20 +907,10 @@ def result_problems(result: Any) -> list[str]:
             if fixed is not None and counts["attempted"] != fixed:
                 problems.append(f"step {name}: {fixed} transactions are asked for; this passing run "
                                 f"sent {counts['attempted']}")
-    comparison = result.get("comparison")
-    if isinstance(comparison, dict) and "verdict" in comparison:
-        # A run that was compared is held to its comparison: the outcome says the stricter of the two.
-        held = {"FAIL": "FAIL", "NOT DECIDED": "NOT DECIDED", "NOT COMPARABLE": "NOT DECIDED"}.get(
-            comparison["verdict"], result.get("outcome"))
-        if result.get("outcome") != held:
-            problems.append(f"the file says outcome {result.get('outcome')} and its comparison "
-                            f"{comparison['verdict']}: the outcome must say {held}")
-        for key in ("reference_run_ids", "headline"):
-            if key not in comparison:
-                problems.append(f"its comparison does not record {key}")
     checks = result.get("checks")
     if not isinstance(checks, list) or not checks:
         problems.append("`checks` is missing")
+        checks = []
     else:
         failed = [c.get("id") for c in checks if isinstance(c, dict) and not c.get("pass")]
         if passed and (failed or result.get("error") or result.get("interrupted")):
@@ -930,4 +920,33 @@ def result_problems(result: Any) -> list[str]:
         if passed is False and result.get("error") is None and not result.get("interrupted") and not failed \
                 and isinstance(checks, list) and checks:
             problems.append("the file says FAIL while every check passed and it carries no error")
+    # A run that was compared is held to its comparison: `outcome` is the stricter of the two.
+    comparison = result.get("comparison")
+    if comparison is not None and not isinstance(comparison, dict):
+        problems.append("`comparison` is not an object")
+    elif isinstance(comparison, dict):
+        for key in ("verdict", "reference_run_ids", "headline"):
+            if key not in comparison:
+                problems.append(f"its comparison does not record {key}")
+    if "outcome" in result and result["outcome"] != expected_outcome(result):
+        problems.append(f"the file says outcome {result.get('outcome')} where its own checks and its "
+                        f"comparison give {expected_outcome(result)}")
     return problems
+
+
+def expected_outcome(result: dict[str, Any]) -> str:
+    """PASS, FAIL, NOT DECIDED or INTERRUPTED, from a file's own checks and its recorded
+    comparison: what `outcome` must say. The rule is the one `Run.outcome_of` and
+    `run --against` write."""
+
+    if result.get("interrupted"):
+        return "INTERRUPTED"
+    checks = [c for c in result.get("checks") or [] if isinstance(c, dict)]
+    if result.get("error") or any(not c.get("pass") and not c.get("undecidable") for c in checks):
+        return "FAIL"
+    if (result.get("comparison") or {}).get("verdict") == "FAIL":
+        return "FAIL"
+    if any(c.get("undecidable") for c in checks) or result.get("pass") is not True \
+            or (result.get("comparison") or {}).get("verdict") in ("NOT DECIDED", "NOT COMPARABLE"):
+        return "NOT DECIDED"
+    return "PASS"

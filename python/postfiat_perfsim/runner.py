@@ -34,7 +34,7 @@ from .chain import Chain, ChainError, NodeSettings, process_starttime as chain_p
 from .driver import LoadError, run_closed_loop
 from .hosts import (Host, Inventory, LocalHost, default_runner, host_from_state, known_hosts_text,
                     ssh_hosts)
-from .report import headline, types_headline
+from .report import expected_outcome, headline, types_headline
 from .senders import ALL_KEYS, MEASURED_KEYS, STUBS, Context, fresh_address, make_type
 from .txkit import Binaries, Sender, load_key_wallet
 
@@ -1161,10 +1161,9 @@ class Run:
             "rows_not_judged": report["not_decided"], "rows_worse": report["worse_that_decide"],
             "rows": report["rows"],
         }
-        outcome, _ = self.outcome_of(result)
-        if outcome == "PASS":
-            outcome = {"PASS": "PASS", "FAIL": "FAIL"}.get(report["verdict"], "NOT DECIDED")
-        result["outcome"] = outcome
+        # The outcome is the stricter of the run's own result and the comparison (the one rule
+        # `result_problems` holds a result file to when it is read back).
+        result["outcome"] = expected_outcome(result)
         self.write(result, comparison=report)
         return result
 

@@ -1441,10 +1441,23 @@ def test_an_inconsistent_result_file_is_refused_when_it_is_read_back():
         **{"pass": False, "checks": [{"id": "C1", "rule": "no stop", "pass": True}]}))
     assert any("says PASS while check C5 failed" in p for p in report.result_problems(
         result_fixture(checks=[{"id": "C5", "rule": "x", "pass": False}])))
-    # A run that was compared is held to its comparison.
+    # A run that was compared is held to its comparison: its outcome is the stricter of the two.
     compared = result_fixture(comparison={"verdict": "FAIL", "reference_run_ids": ["o1"], "headline": "x"})
-    assert any("the outcome must say FAIL" in p for p in report.result_problems(compared))
+    assert any("give FAIL" in p for p in report.result_problems(compared))
     assert report.result_problems({**compared, "outcome": "FAIL"}) == []
+    held = result_fixture(outcome="NOT DECIDED", comparison={
+        "verdict": "NOT DECIDED", "reference_run_ids": ["o1", "o2"], "headline": "x"})
+    assert report.result_problems(held) == []            # a passing run whose comparison is not decided
+    assert report.result_problems(result_fixture(outcome="NOT DECIDED", comparison={
+        "verdict": "NOT COMPARABLE", "reference_run_ids": [], "headline": "x"})) == []
+    # A run that failed a check and still carries a comparison is FAIL, as the stricter of the two.
+    failed_run = result_fixture(**{"pass": False, "outcome": "FAIL"}, checks=[
+        {"id": "C5", "rule": "whole workload", "pass": False}], comparison=held["comparison"])
+    assert report.result_problems(failed_run) == []
+    assert any("give FAIL" in p for p in report.result_problems({**failed_run, "outcome": "NOT DECIDED"}))
+    missing_ids = result_fixture(outcome="NOT DECIDED", comparison={
+        "verdict": "NOT DECIDED", "headline": "x"})
+    assert any("does not record reference_run_ids" in p for p in report.result_problems(missing_ids))
     assert report.result_problems({"schema": SCHEMA_RESULT}) and report.result_problems("x")
 
 
@@ -1461,7 +1474,7 @@ def test_compare_exit_codes_through_the_command(tmp_path, capsys):
     assert run(paths["slow"], paths["old1"]) == 1                                   # regression
     bad = tmp_path / "failed.json"
     bad.write_text(json.dumps(result_fixture(
-        **{"pass": False, "checks": [{"id": "C6", "rule": "slow", "pass": False}]})))
+        **{"pass": False, "outcome": "FAIL", "checks": [{"id": "C6", "rule": "slow", "pass": False}]})))
     assert run(paths["same"], bad) == 4                                             # not comparable
     twice = tmp_path / "twice.json"
     assert run(paths["same"], paths["old1"], "--old-repeat", paths["old1"]) == 4    # one file twice
