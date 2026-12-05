@@ -669,33 +669,27 @@ contract PFTLReceiptFinalityVerifierV2Test {
         verifier.verifyAndCancelExpired(encoded, hex"01020304", p);
     }
 
+    /// `navcoin-rotation-values.bin` and `navcoin-rotation-child-values.bin` are
+    /// the guest's output on two checkpoints the node exported from a run of a
+    /// six-validator network. The authorities, chain bindings and heights here
+    /// are the chain's own. The two committee numbers behind the authorities are
+    /// checked against the chain in the Rust tests of the guest.
     function testSixValidatorRotationCallOrder() public {
         bytes memory crossing = vm.readFileBinary("test/fixtures/navcoin-rotation-values.bin");
         bytes memory child = vm.readFileBinary("test/fixtures/navcoin-rotation-child-values.bin");
+        Verifier.CheckpointPublicValues memory first = abi.decode(crossing, (Verifier.CheckpointPublicValues));
         Verifier.CheckpointPublicValues memory next = abi.decode(child, (Verifier.CheckpointPublicValues));
-        bytes32 oldAuthority = keccak256(
-            abi.encodePacked(
-                uint64(7),
-                keccak256(
-                    hex"cc6a2a67115f438a4327770e271c123400ef249539c00754e5e49669ce618764efc4e0fcc5eef8e0623e66d0bd536624"
-                )
-            )
-        );
-        bytes32 newAuthority = keccak256(
-            abi.encodePacked(
-                uint64(8),
-                keccak256(
-                    hex"272c30726a5b77b3ad8fe30b09fb67bfc6d6f6c9b74d1e1d3014e7e03c23f5cea6091ea0f15c436bf14983584fb67d26"
-                )
-            )
-        );
+        bytes32 oldAuthority = first.startingAuthority;
+        bytes32 newAuthority = first.resultingAuthority;
+        require(oldAuthority != newAuthority, "the rotation changes the authority");
+        require(newAuthority == next.startingAuthority, "the child starts where the crossing ends");
         Verifier.Config memory config = fixtureConfig(address(market));
         config.initialAuthority = oldAuthority;
-        config.ancestryAnchorHeight = 8;
-        config.ancestryAnchorCommitment = keccak256(repeated(0x99));
-        config.pftlChainIdHash = keccak256("postfiat-tier4-test");
-        config.pftlGenesisHashCommitment = keccak256(repeated(0xab));
-        config.pftlProtocolVersion = 2;
+        config.ancestryAnchorHeight = first.priorHeight;
+        config.ancestryAnchorCommitment = first.priorCheckpointCommitment;
+        config.pftlChainIdHash = first.pftlChainIdHash;
+        config.pftlGenesisHashCommitment = first.pftlGenesisHashCommitment;
+        config.pftlProtocolVersion = first.pftlProtocolVersion;
         Verifier bound = new Verifier(config);
         sp1.allow(crossing);
         sp1.allow(child);
@@ -705,7 +699,8 @@ contract PFTLReceiptFinalityVerifierV2Test {
         bound.advanceCheckpoint(child, hex"01020304");
         bound.advanceCheckpoint(crossing, hex"01020304");
         require(
-            bound.pinnedTipHeight() == 10 && bound.checkpointAuthority(next.priorCheckpointCommitment) == newAuthority
+            bound.pinnedTipHeight() == first.finalizedHeight
+                && bound.checkpointAuthority(next.priorCheckpointCommitment) == newAuthority
         );
         next.startingAuthority = oldAuthority;
         sp1.allow(abi.encode(next));
@@ -713,7 +708,7 @@ contract PFTLReceiptFinalityVerifierV2Test {
         bound.advanceCheckpoint(abi.encode(next), hex"01020304");
         bound.advanceCheckpoint(child, hex"01020304");
         require(
-            bound.pinnedTipHeight() == 11
+            bound.pinnedTipHeight() == next.finalizedHeight
                 && bound.checkpointAuthority(next.resultingCheckpointCommitment) == newAuthority
         );
     }

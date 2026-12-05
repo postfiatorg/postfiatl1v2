@@ -141,11 +141,13 @@ def check(url):
         checks.append({"label": f"{symbol} mint paused", "passed": True, "controller": addr, "token": token, "result": result})
     checks += run_suite(["cargo", "test", "--locked", "-p", "postfiat-pftl-uniswap-proofs",
                          "--lib", "tests::export_v2::"], r"^test tests::export_v2::(\w+) \.\.\. ok$", {
-        "five_of_six_authorize_rotation_and_next_child": "Five of six validators finalize the rotation and child",
+        "chain_signed_rotation_and_its_child_verify": "Chain-signed six-validator rotation and its child accepted",
+        "authorization_epoch_is_one_below_the_signed_block_epoch": "Authorization epoch is one below the signed block epoch",
+        "v1_entry_points_keep_their_rule_and_v2_entry_points_follow_the_chain": "V1 entry points unchanged; the V2 guest follows the chain",
+        "interior_block_text_and_batch_kind_are_bound_by_its_quorum": "Interior block text and batch kind bound by its quorum",
         "delayed_update_cannot_be_applied_early_or_skipped": "Delayed registry update cannot be applied early or skipped",
         "governance_endpoint_requires_an_authenticated_non_governance_child": "Governance requires a signed non-governance child",
-        "invalid_rotation_votes_rejected": "Below-quorum, duplicate, unsorted and unknown votes rejected",
-        "finalized_payload_requires_valid_governance_authorization": "Invalid governance signature rejected in finalized payload",
+        "invalid_rotation_votes_rejected": "Fewer, duplicate, reordered and unknown votes rejected",
         "non_contiguous_signed_heights_rejected": "Gap between signed block heights rejected",
         "signed_20_bps_export_and_valid_ancestry_accepted": "Signed 20 bps export accepted",
         "forged_committee_rejected_by_signed_ancestry": "Forged committee rejected",
@@ -184,7 +186,8 @@ def check(url):
         "testUnprovenValuesRejectedBeforeDecoding": "Invalid proof rejected before decoding",
     })
     return {"schema": "navcoin-export-fork-checks-v1", "block": block, "block_hash": header["hash"],
-            "scope": "SP1 executed the signed export, rotation and child. EVM tests used a proof double. Zero Groth16 proofs verified.",
+            "scope": "SP1 executed a synthetic export and two checkpoints the node exported from a six-validator "
+                     "chain run. EVM tests used a proof double. Zero Groth16 proofs verified.",
             "checks": checks}
 
 

@@ -1,8 +1,8 @@
 {
   "schema": "navcoin-export-fork-checks-v1",
-  "block": 26560354,
-  "block_hash": "0x0aa9ad5d6d341608fc6068c7cd4e2c28f3f6fe0b877df96f546461be24e3d016",
-  "scope": "SP1 executed the signed export, rotation and child. EVM tests used a proof double. Zero Groth16 proofs verified.",
+  "block": 26560994,
+  "block_hash": "0xbde148efdf8cc1dadc7c037325c6530261be1263476607cb9d276f9389c1f84f",
+  "scope": "SP1 executed a synthetic export and two checkpoints the node exported from a six-validator chain run. EVM tests used a proof double. Zero Groth16 proofs verified.",
   "checks": [
     {
       "label": "Derived guest key and three SP1 executions match the Solidity fixtures",
@@ -23,8 +23,23 @@
       "result": "0x0000000000000000000000000000000000000000000000000000000000000001"
     },
     {
-      "label": "Five of six validators finalize the rotation and child",
-      "test": "five_of_six_authorize_rotation_and_next_child",
+      "label": "Chain-signed six-validator rotation and its child accepted",
+      "test": "chain_signed_rotation_and_its_child_verify",
+      "passed": true
+    },
+    {
+      "label": "Authorization epoch is one below the signed block epoch",
+      "test": "authorization_epoch_is_one_below_the_signed_block_epoch",
+      "passed": true
+    },
+    {
+      "label": "V1 entry points unchanged; the V2 guest follows the chain",
+      "test": "v1_entry_points_keep_their_rule_and_v2_entry_points_follow_the_chain",
+      "passed": true
+    },
+    {
+      "label": "Interior block text and batch kind bound by its quorum",
+      "test": "interior_block_text_and_batch_kind_are_bound_by_its_quorum",
       "passed": true
     },
     {
@@ -38,13 +53,8 @@
       "passed": true
     },
     {
-      "label": "Below-quorum, duplicate, unsorted and unknown votes rejected",
+      "label": "Fewer, duplicate, reordered and unknown votes rejected",
       "test": "invalid_rotation_votes_rejected",
-      "passed": true
-    },
-    {
-      "label": "Invalid governance signature rejected in finalized payload",
-      "test": "finalized_payload_requires_valid_governance_authorization",
       "passed": true
     },
     {
@@ -209,27 +219,27 @@
     }
   ],
   "guest": {
-    "elf_sha256": "f70b72513ac6e5f8010b95ada9c748bd46d8603d8be29acfa0addc500524665b",
-    "program_vkey": "0x00f3cdb56974e7255110ef153eea18999b29715acf3628ad61c5a63ae006220b",
+    "elf_sha256": "c9eb0dc4a3f5ce388f24e506847bfd56dc6ac41762e2056d21615813a5783f82",
+    "program_vkey": "0x00eb578a039cbaa6131137971d0e6c8cc70e5fc1ccf5c0ef3dc6c1ea45d872a0",
     "schema": "postfiat-pftl-uniswap-program-info-v1",
-    "cycles": 13193571,
+    "cycles": 13193399,
     "public_values_bytes": 1312,
     "public_values_sha256": "49518fe6512643780ee3c003e868a36666c10e2d128a5aa208794a8235784726",
     "executions": {
       "export": {
-        "cycles": 13193571,
+        "cycles": 13193399,
         "public_values_bytes": 1312,
         "public_values_sha256": "49518fe6512643780ee3c003e868a36666c10e2d128a5aa208794a8235784726"
       },
       "rotation": {
-        "cycles": 71739690,
+        "cycles": 96296760,
         "public_values_bytes": 384,
-        "public_values_sha256": "a1a53dfffa7d761f004b5e0b097d386a88613d36cfa1442791c23a9d5e40de00"
+        "public_values_sha256": "24201839040a8d804ce8570a6175c54936f326243b3490e4ae013dbe1e7dd496"
       },
       "rotation-child": {
-        "cycles": 40207023,
+        "cycles": 48467897,
         "public_values_bytes": 384,
-        "public_values_sha256": "e3b1731a55d5f2b5f48aab8ff2d4ef89259ae709577a4c732ec4e686b1c863eb"
+        "public_values_sha256": "2b324aaac9e3a68c61589658366aef6c5071d916096e1c32127bd74067852018"
       }
     },
     "groth16_proofs_verified": 0

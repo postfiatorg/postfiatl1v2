@@ -197,7 +197,16 @@ print(sha3_384(b"postfiat.pftl_uniswap.export_route.v2\0" + base + pack(">II", i
 HASH
 ```
 
-The CLI derives the verification key from the ELF and runs the signed export, six-validator rotation and next child on the SP1 CPU backend. It compares the public bytes with the Foundry fixtures. The EVM tests exercise mint and expired-packet cancellation through a proof double, including cancellation after the controller stays paused past the deadline. The report records both wrapped-token pause reads at the fork block. Final-key Groth16 verification remains open.
+The CLI derives the verification key from the ELF and runs a synthetic export, a six-validator rotation and its child on the SP1 CPU backend. It compares the public bytes with the Foundry fixtures. The EVM tests exercise mint and expired-packet cancellation through a proof double, including cancellation after the controller stays paused past the deadline. The report records both wrapped-token pause reads at the fork block. Final-key Groth16 verification remains open.
+
+The rotation fixtures are recordings of a local chain run, not hand-built structures. This command runs six validators on the real transport, rotates keys through the node's own governance commands, exports checkpoints with the node's exporter, and checks that the guest accepts what the chain signed. It takes a few minutes and binds loopback ports.
+
+```sh
+cargo test --locked -p postfiat-node --bin postfiat-node -- --ignored --exact --nocapture --test-threads=1 \
+  pftl_uniswap_export_rotation_tests::chain_signed_rotations_verify_in_the_export_guest
+```
+
+To record new fixtures, set `PFTL_EXPORT_V2_FIXTURE_DIR` to a scratch directory when running it. Copy the four JSON files into `programs/pftl-uniswap-receipt-v2/fixtures`. For `rotation.json` and `rotation-child.json`, run the host tool's `export-v2` with `--elf`, `--witness` and `--output-dir`, and copy each `public-values.bin` over the matching `navcoin-rotation-values.bin` or `navcoin-rotation-child-values.bin` in `crates/ethereum-contracts/test/fixtures`. A new recording has new keys and a new genesis, so those two outputs change with it. The synthetic export fixture and its output do not.
 
 To view the report in NAV Markets, start the existing local interface and open **Local export checks** under Trade. The loopback market link also works without opening a wallet.
 

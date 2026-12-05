@@ -130,7 +130,7 @@ contract PFTLReceiptFinalityVerifierV2 {
     bytes32 public constant ACCEPTED_EXPORT_RECEIPT_CODE = keccak256("export_debit");
 
     IPFTLReceiptSP1VerifierV2 public immutable sp1Verifier;
-    bytes32 public constant programVKey = 0x00f3cdb56974e7255110ef153eea18999b29715acf3628ad61c5a63ae006220b;
+    bytes32 public constant programVKey = 0x00eb578a039cbaa6131137971d0e6c8cc70e5fc1ccf5c0ef3dc6c1ea45d872a0;
     bytes32 public immutable sp1RuntimeCodeHash;
     bytes4 public immutable sp1ProofSelector;
     bytes32 public immutable baseRouteConfigCommitment;

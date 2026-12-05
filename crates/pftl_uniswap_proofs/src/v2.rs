@@ -1,6 +1,7 @@
 //! Ethereum export proof. A verified segment starts with an authority which the
 //! contract must authenticate against its own checkpoint, including the epoch.
 use super::*;
+use postfiat_pfusdc_proofs::{verify_pftl_finality_segment, RegistryAuthorizationEpoch};
 use sha3::Sha3_384;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -86,7 +87,7 @@ fn verify_batch_kinds(
     }
     for step in steps {
         // A supplied transition already had its exact payload and authorization
-        // verified by verify_pftl_finality_segment_v1.
+        // verified by the finality segment verifier.
         if step.next_committee.is_empty() {
             open(&step.block, &step.governance_payload_json)?;
             if step.block.header.batch_kind == "governance" {
@@ -171,7 +172,7 @@ impl ExportProofInput {
                 base_route_config_digest,
                 target_payload_json,
             } => {
-                let mut v = verify_pftl_uniswap_receipt_witness_v1(witness)?;
+                let mut v = verify_pftl_uniswap_receipt_witness_v2(witness)?;
                 let route = &witness.route_state_after;
                 let base_commitment = verify_fees(
                     base_route_config_digest,
@@ -230,7 +231,10 @@ impl ExportProofInput {
                 target_payload_json,
             } => {
                 validate_checkpoint_witness_bounds(witness)?;
-                let finalized = verify_pftl_finality_segment_v1(
+                // The chain numbers a block's committee domain and the
+                // governance authorization of an update in that block one
+                // apart. This guest follows the chain.
+                let finalized = verify_pftl_finality_segment(
                     &witness.chain_id,
                     &witness.genesis_hash,
                     witness.protocol_version,
@@ -239,6 +243,7 @@ impl ExportProofInput {
                     &witness.block,
                     witness.committee_epoch,
                     &witness.committee,
+                    RegistryAuthorizationEpoch::ActivatedBelowProposal,
                 )?;
                 let root = keccak_hex48("committee", &finalized.committee_root)?;
                 verify_batch_kinds(
