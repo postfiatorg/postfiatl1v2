@@ -131,7 +131,9 @@ function rpcResult(method, params, captures) {
     return { schema: 'postfiat-pftl-uniswap-routes-status-v2', route_count: 0, routes: [] };
   }
   if (method === 'account') return { balance: 0, sequence: 0, public_key_hex: null };
-  if (method === 'account_assets') return { assets: [] };
+  if (method === 'account_assets') return { assets: [{
+    asset_id: 'ab'.repeat(48), issuer: PFUSDC_ISSUER, code: 'CENTS', precision: 2, balance: 12345,
+  }] };
   if (method === 'owned_objects') return { objects: [] };
   if (method === 'account_tx') return [];
   if (method === 'asset_info') {
@@ -420,6 +422,21 @@ test('fresh self-custody wallet adds pfUSDC with a holder-signed trust_set', {
     assert.equal(await page.locator('.pf-success').count(), 0, 'no finalized success is shown for the refused operation');
     assert.equal(captures.quotes.length, 2, 'reserve-insufficient quote still reached the boundary');
     assert.equal(captures.submissions.length, 1, 'reserve-insufficient operation was never submitted');
+
+    await page.getByRole('button', { name: 'Issued asset', exact: true }).click();
+    await page.locator('select').filter({ has: page.getByText('Select asset…') }).selectOption('ab'.repeat(48));
+    await page.getByPlaceholder('0', { exact: true }).fill('1.23');
+    await page.getByPlaceholder('pf…', { exact: true }).fill(A666_ISSUER);
+    await page.getByRole('button', { name: 'Review send' }).click();
+    await page.getByRole('button', { name: 'Confirm and Sign' }).waitFor();
+    const op = captures.quotes.at(-1).operation;
+    assert.equal((op.issued_payment || op).amount, 123, 'W4 quote uses the selected precision');
+    await page.getByRole('button', { name: 'Confirm and Sign' }).click();
+    await page.getByText(/Transaction accepted/).waitFor();
+    const payment = JSON.parse(captures.submissions.at(-1)).unsigned;
+    assert.equal(payment.operation, 'issued_payment');
+    assert.equal(payment.amount, 123);
+    assert.equal(payment.to, A666_ISSUER);
   } finally {
     if (context) await context.close();
     if (proxy) await terminate(proxy.child);

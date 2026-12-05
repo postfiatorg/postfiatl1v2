@@ -153,6 +153,17 @@ test('real WASM signing preserves exact 100B+ PFT BigInt amounts through quote p
     to: recipient.address,
     amount: exactAmount,
   });
+  for (const fee of [100_001n, 18_446_744_073_709_551_615n]) {
+    assert.throws(
+      () => wasm.wallet_sign_transfer(sender.backup_json,
+        stringifyRpcJson({ ...parsedQuote.result, minimum_fee: fee }), intentJson),
+      /fee exceeds wallet limit/i,
+    );
+  }
+  const atLimit = wasm.wallet_sign_transfer(sender.backup_json,
+    stringifyRpcJson({ ...parsedQuote.result, minimum_fee: 100_000 }), intentJson);
+  assert.equal(atLimit.unsigned.fee, 100_000);
+
   const signedFromQuote = wasm.wallet_sign_transfer(
     sender.backup_json,
     stringifyRpcJson(parsedQuote.result),
@@ -178,3 +189,12 @@ test('real WASM signing preserves exact 100B+ PFT BigInt amounts through quote p
   assert.equal(typeof signedFromFields.unsigned.amount, 'bigint');
   assert.equal(signedFromFields.unsigned.amount, exactAmount);
 });
+
+for (const [reason, finalWord] of [['word list', 'notabipword'], ['checksum', 'abandon']]) {
+  test('W7 shipped WASM rejects an invalid BIP-39 ' + reason, () => {
+    const words = 'abandon '.repeat(11) + finalWord;
+    for (const derive of [wasm.wallet_bip39_derive_public_preview, wasm.wallet_bip39_derive_wallet_init]) {
+      assert.throws(() => derive(words, '', 'postfiat-wan-devnet-2', '11'.repeat(48), 0, 0), /BIP-39/);
+    }
+  });
+}

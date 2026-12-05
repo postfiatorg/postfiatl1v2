@@ -59,3 +59,10 @@ test('MAX buttons fill the amount field with formatAmountInput', () => {
   assert.match(withdraw, /setAmount\(formatAmountInput\(maximum, 6\)\)/);
   assert.doesNotMatch(withdraw, /setAmount\(units\(/);
 });
+
+test('W4 issued balances use the asset precision', () => {
+  assert.equal(utils.formatAssetBalance(2, 12345n), '123.45');
+  assert.equal(utils.formatAssetBalance(0, 12345n), '12,345');
+  assert.equal(utils.formatAssetBalance(18, 1n), '0.000000000000000001');
+  assert.equal(utils.formatAssetBalance(undefined, 100n), '100 atoms');
+});
