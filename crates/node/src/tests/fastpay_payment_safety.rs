@@ -3177,6 +3177,11 @@ fn fastpay_active_storage_transfer_restart_and_six_validator_anchor() {
         let view = read_fastpay_ledger(&NodeStore::new(dir)).unwrap();
         assert_eq!(view.owned_objects, expected);
         assert_eq!(store.read_ledger().unwrap(), canonical);
+        let snapshot = store.transactional_store().unwrap().read_snapshot().unwrap();
+        assert!(snapshot
+            .fastpay_certificate(&certificate.order.recovery.lock_id)
+            .unwrap()
+            .is_none());
         assert_eq!(store.read_chain_tip().unwrap(), tip);
         assert_eq!(
             owned_objects(OwnedObjectsOptions {
@@ -3404,6 +3409,33 @@ fn fastpay_active_storage_transfer_restart_and_six_validator_anchor() {
         })
         .unwrap();
     }
+    // The child has spent the parent's output. A fresh checkpoint import
+    // retains both original certificates without executing either again.
+    let snapshot_dir = root.join("spent-parent-snapshot");
+    export_snapshot_from_finalized_checkpoint(SnapshotExportOptions {
+        data_dir: dirs[0].clone(),
+        snapshot_dir: snapshot_dir.clone(),
+    })
+    .unwrap();
+    let destination = root.join("restored-spent-parent");
+    import_snapshot_from_finalized_checkpoint(SnapshotImportOptions {
+        data_dir: destination.clone(),
+        snapshot_dir,
+        node_id: None,
+    })
+    .unwrap();
+    let restored = NodeStore::new(destination).transactional_store().unwrap();
+    let snapshot = restored.read_snapshot().unwrap();
+    let ledger = snapshot.ledger_with_verified_fastpay_certificates().unwrap();
+    assert_eq!(ledger.owned_objects, expected);
+    for cert in [certificate, child] {
+        assert_eq!(
+            snapshot.fastpay_certificate(&cert.order.recovery.lock_id).unwrap(),
+            Some(postfiat_types::FastPayCertificateV1::Transfer(cert)),
+        );
+    }
+    drop(snapshot);
+    drop(restored);
     std::fs::remove_dir_all(root).unwrap();
 }
 

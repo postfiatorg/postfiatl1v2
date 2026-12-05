@@ -31,7 +31,9 @@ use crate::{NodeStore, OrderedHistoryCommitment};
 
 mod canonical_export;
 mod export;
+mod fastpay_certificates;
 mod fastpay_index;
+use fastpay_certificates::ShadowCheck;
 mod generation;
 mod lease;
 
@@ -585,6 +587,7 @@ impl TransactionalStore {
             _open_record,
         };
         store.backfill_fastpay_order_index()?;
+        store.backfill_fastpay_certificates()?;
         Ok(store)
     }
 
@@ -820,6 +823,7 @@ impl TransactionalStore {
         }
 
         ensure_all_non_meta_tables_empty(&transaction)?;
+        self.initialize_fastpay_certificates(&transaction, current_state.ledger, tip)?;
         let meta_bytes = encode_json(&meta, MAX_META_BYTES)?;
         insert_authenticated(
             &mut meta_table,
@@ -908,6 +912,7 @@ impl TransactionalStore {
                         &self.counters,
                     )?;
                 }
+                self.check_fastpay_checkpoint(&transaction, current_state.ledger)?;
                 return self.commit_durable_write(transaction);
             }
             return Err(StorageError::new(
@@ -917,6 +922,7 @@ impl TransactionalStore {
         }
 
         ensure_all_non_meta_tables_empty(&transaction)?;
+        self.initialize_fastpay_certificates(&transaction, current_state.ledger, tip)?;
         let meta_bytes = encode_json(&meta, MAX_META_BYTES)?;
         insert_authenticated(
             &mut meta_table,
@@ -1454,7 +1460,16 @@ impl TransactionalStore {
         &self,
         commit: CommitFinalizedBlock<'_>,
     ) -> StorageResult<CommitOutcome> {
-        self.commit_finalized_block_with_precommit_hook(commit, || Ok(()))
+        self.commit_block(commit, ShadowCheck::Require, || Ok(()))
+    }
+
+    /// A pre-activation node reports a divergent shadow without changing
+    /// historical block validity. Qualification and archive rebuilds fail it.
+    pub fn commit_finalized_block_logging_shadow_faults(
+        &self,
+        commit: CommitFinalizedBlock<'_>,
+    ) -> StorageResult<CommitOutcome> {
+        self.commit_block(commit, ShadowCheck::Log, || Ok(()))
     }
 
     /// Test and qualification hook invoked after every logical write is staged
@@ -1469,6 +1484,25 @@ impl TransactionalStore {
     where
         F: FnOnce() -> StorageResult<()>,
     {
+        self.commit_block(commit, ShadowCheck::Require, precommit_hook)
+    }
+
+    /// Archive rebuilds carry the certified ledger only at the final write.
+    /// Earlier blocks still persist each selected proof at its deciding block.
+    pub fn commit_archived_block(
+        &self,
+        commit: CommitFinalizedBlock<'_>,
+        verified_tip_ledger: &LedgerState,
+    ) -> StorageResult<CommitOutcome> {
+        self.commit_block(commit, ShadowCheck::Archive(verified_tip_ledger), || Ok(()))
+    }
+
+    fn commit_block(
+        &self,
+        commit: CommitFinalizedBlock<'_>,
+        shadow: ShadowCheck<'_>,
+        precommit_hook: impl FnOnce() -> StorageResult<()>,
+    ) -> StorageResult<CommitOutcome> {
         validate_commit_shape(&commit)?;
         let transaction = self.begin_durable_write()?;
         let mut meta_table = transaction.open_table(META).map_err(database_error)?;
@@ -1483,6 +1517,7 @@ impl TransactionalStore {
                 &self.integrity_key,
                 &self.counters,
             )?;
+            self.stage_fastpay_certificates(&transaction, &commit, shadow, true)?;
             return Ok(CommitOutcome::AlreadyCommitted);
         }
         if !stored_meta.matches_tip(commit.expected_tip) {
@@ -1499,6 +1534,8 @@ impl TransactionalStore {
         }
 
         validate_commit_against_meta(&stored_meta, &commit)?;
+        self.stage_fastpay_certificates(&transaction, &commit, shadow, false)?;
+        fastpay_certificates::mark_tip(&transaction, commit.new_tip)?;
         ensure_commit_keys_absent(&transaction, &commit, &self.integrity_key, &self.counters)?;
         write_current_state(
             &transaction,
@@ -2108,6 +2145,7 @@ impl TransactionalStore {
             }
         }
         if let Some(ledger) = &checkpoint.ledger {
+            self.check_pruned_fastpay_certificates(&transaction, ledger)?;
             fastpay_index::write_checkpoint_anchors(
                 &transaction,
                 ledger,
@@ -2531,6 +2569,14 @@ impl TransactionalStore {
         )?;
         if let Some(ledger_raw) = ledger_raw {
             let ledger: LedgerState = decode_json(&ledger_raw)?;
+            fastpay_certificates::verify_ledger(
+                &transaction
+                    .open_table(fastpay_certificates::TABLE)
+                    .map_err(database_error)?,
+                &ledger,
+                &self.integrity_key,
+                &self.counters,
+            )?;
             for effect in ledger.fastpay_version_fences.iter().filter(|effect| {
                 effect.origin == postfiat_types::FastPayFenceOriginV1::Consensusless
                     && matches!(
@@ -4115,7 +4161,11 @@ fn validate_state_domain(domain: &str, require_additional: bool) -> StorageResul
 }
 
 fn ensure_all_non_meta_tables_empty(transaction: &redb::WriteTransaction) -> StorageResult<()> {
-    let mut non_empty = false;
+    let mut non_empty = !transaction
+        .open_table(fastpay_certificates::TABLE)
+        .map_err(database_error)?
+        .is_empty()
+        .map_err(database_error)?;
     non_empty |= !transaction
         .open_table(BLOCKS_BY_HEIGHT)
         .map_err(database_error)?
@@ -4611,6 +4661,8 @@ mod tests {
     use postfiat_types::{BlockCertificate, BlockHeader};
 
     use super::*;
+
+    mod certificate_store_tests;
 
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 

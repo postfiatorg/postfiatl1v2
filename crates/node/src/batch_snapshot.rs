@@ -3627,6 +3627,10 @@ fn snapshot_file_bytes(
         GENESIS_FILE => snapshot_json_bytes(&store.read_genesis()?),
         NODE_STATE_FILE => snapshot_json_bytes(&store.read_node_state()?),
         GOVERNANCE_FILE => snapshot_json_bytes(&store.read_governance()?),
+        LEDGER_FILE if store.transactional_storage_active()? => {
+            let snapshot = store.transactional_store()?.read_snapshot()?;
+            snapshot_json_bytes(&snapshot.ledger_with_verified_fastpay_certificates()?)
+        }
         LEDGER_FILE => snapshot_json_bytes(&store.read_ledger()?),
         BLOCKS_FILE => snapshot_json_bytes(&store.read_blocks()?),
         HISTORY_CHECKPOINT_FILE => {
