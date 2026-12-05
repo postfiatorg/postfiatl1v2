@@ -107,6 +107,9 @@ What is judged, and when:
   is NOT DECIDED and never FAIL or PASS. Only a gross change is a regression
   there: more than twice as slow as the slowest earlier run, with none of the
   new run's observations as fast as that run's median.
+- A step of several senders has a one-transaction block by chance. Its size is
+  judged when every run has one and listed only when not, so it never keeps a
+  comparison from PASS. In a step with one sender the block is always there.
 - Under ten observations a time is never judged, not even for a gross change:
   its median is one or two observations, and between two runs of one code it
   moves as far as a regression would.
@@ -222,6 +225,6 @@ long diagnostics is committed beside them.
 PYTHONPATH=python python3 -m pytest python/tests/test_performance_simulator.py
 ```
 
-141 tests, about a minute. No test needs a chain or a remote machine; one
+142 tests, about a minute. No test needs a chain or a remote machine; one
 starts an sshd of its own on a loopback port to try a wrong host key against
 the real ssh client, and is skipped where the user cannot start one.

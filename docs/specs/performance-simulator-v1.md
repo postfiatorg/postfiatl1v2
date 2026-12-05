@@ -2,13 +2,11 @@
 
 **Status:** built and run on one machine. LOCAL mode runs end to end, but it is not yet a reliable merge gate on a busy shared machine: its long-run check C6 failed three of five runs of one unchanged binary. No comparison of real results has ended PASS or FAIL. MACHINES mode, which would produce the numbers that count, is written and unit-tested and has never been run on any machine. No number in this document is a benchmark result: every run it reports is a LOCAL run, labelled as such.
 
-**Version scope:** `postfiatl1v2` `main` at `bdf79d75d`. Every cited file, constant and command is read at that commit, plus the files this change adds. The first version of the tool and its first samples are of 4 December 2026. The repairs to the second review of it, and the samples this document reads, are of 5 December 2026.
+**Version scope:** `postfiatl1v2` `main` at `bdf79d75d`. Every cited file, constant and command is read at that commit, plus the files this change adds. The first version of the tool and its first samples date from 4 December 2026. Its repairs, and the samples this document reads, from 5 December 2026.
 
 **Component:** networking, consensus and validator-service. The simulator measures them. It changes none of their code.
 
-**Purpose:** this answers the owner's ask of 4 December 2026 for a standing tool, "performance simulation", with default templates such as 25 validators. The tool can be rerun when something changes, such as a signature type or a vote format. Its results can later feed a KPI view. It is repair R5 of [Network Benchmark v1](network-benchmark-v1.md), "the benchmark command and its record in this repository". It is also the first part of R7, the senders for the order-book swap and the NAV proof.
-
-**Relation to Network Benchmark v1:** that document defines the benchmark: measures M1 to M11, transaction types T1 to T7, loads L0 to L5, worst cases W1 to W7 and the record of a run. This document defines the tool that runs it. Section 3 lists every difference; everywhere else Network Benchmark v1 rules.
+**Purpose:** this answers the owner's ask of 4 December 2026 for a standing tool, "performance simulation", with default templates such as 25 validators. The tool can be rerun when something changes, such as a signature type or a vote format. Its results can later feed a KPI view. It is repair R5 of [Network Benchmark v1](network-benchmark-v1.md), "the benchmark command and its record in this repository". It is also the first part of R7, the senders for the order-book swap and the NAV proof. That document defines the benchmark; Section 3 lists every difference, and everywhere else it rules.
 
 **Labels.** Network Benchmark v1 names things by a letter and a number, and this document uses those names: M1 is the time to confirm, M4 the block size, W6 the long run, R5 this tool. Its repairs, R1 to R11, must be merged before a number counts; R1 is the transport fix, #492, and Section 8.4 lists those of the transfer. Its decisions, D1 to D7, are the owner's: this document names D2, the budgets of Section 8.3, and D7, how the four stubbed types are measured. #506 is the pull request that measured the live slowdown. This document adds C1 to C10, its pass and fail checks (Section 8; C6 is the long run), and O1 to O18, its open items (Section 12).
 
@@ -16,11 +14,11 @@
 
 - Block size, validator memory, and the time for one payment, swap or NAV submit sent alone are recorded and can be checked against an earlier run.
 - A run passes only if every step ran its whole workload and its records cover the run.
-- Between two LOCAL runs of the same template on the same machine, `compare` judges size, memory and counts, and catches a chain twice as slow.
+- Between two LOCAL runs of the same template on the same machine, `compare` judges size, memory and counts, and catches a chain three times slower.
 
 **What does not work yet:**
 
-- A bare `run` is not a reliable gate on a busy shared machine: C6 failed three of five runs of one unchanged binary, on a late rise of the apply time that is not explained. Over a long run the chain does slow: the apply time climbs by about a tenth per 1,000 blocks when every transfer creates an account, and the time to make a block rises in every long run because one phase of the round nearly triples at about block 1,200. C6 reports `holds` for all of it (Section 11.7).
+- A bare `run` is not a reliable gate on a busy shared machine: C6 failed three of five runs of one unchanged binary, on a late rise of the apply time that is not explained. The chain does slow in a long run: in one 1,800-block run the apply time climbed by about a tenth per 1,000 blocks while every transfer created an account, and in both 1,800-block runs the time to make a block rose because one phase of the round nearly tripled at about block 1,200. C6 reported `holds` for all of it (Section 11.7).
 - No comparison has ended PASS or FAIL, and none can end PASS on the templates as they are. PASS needs every time judged, a time is judged only with 40 or more observations, and every default template has a step with fewer (Section 8.3, open item O15). On a busy machine, also, a smaller timing change is reported as NOT DECIDED, not enough evidence (Section 11.8).
 - MACHINES mode has never been run, so there is no number from separate machines, no time at 25 validators and no measurement of capacity.
 - Three of eight transaction-type rows are measured and five are stubbed; the NAV proof is measured without its proof check.
@@ -33,7 +31,7 @@
 4. Whether this tool is the benchmark command meant by R5, under this name.
 5. Whether the block loop will learn to propose governance and shielded batches, which the four stubbed types need (decision D7).
 
-**Recommended path.** In this order: settle C6 on a quiet machine, because until a bare `run` passes on unchanged code its FAIL says little; accept this tool as R5 and set the budgets; then, once R1 (#492) is merged, rent six machines for the first MACHINES run and go on to 25 (until R1 is merged, `default-25` is expected to fail C1, Section 8.4). The stubbed types wait for repair R6 and for decision 5.
+**Recommended path.** In this order: settle C6 on a quiet machine, because until a bare `run` passes on unchanged code its FAIL says little; accept this tool as R5 and set the budgets; then, once R1 (#492) is merged, rent six machines for the first MACHINES run and go on to 25 (until R1 is merged, `default-25` is expected to fail C1, Section 8.4). The stubbed types wait for repair R6 and for the owner's decision D7.
 
 
 ## 1. What the simulator is
@@ -544,7 +542,7 @@ Data-folder growth per block is reported for the first and last quarter. It does
 
 The limits are template values and proposals under open item O2.
 
-On a busy shared machine C6 is not stable enough to make a bare `run` a reliable gate. Section 11.7 shows what it did on five runs and four diagnostics of one code, and what that says about these limits. A `rises` is repeated before it is believed.
+On a busy shared machine C6 is not stable enough to make a bare `run` a reliable gate. Section 11.7 shows what it did on five runs and four diagnostics of one binary, and what that says about these limits. A `rises` is repeated before it is believed.
 
 A `holds` result covers only the state built by the run. The live chain slowdown came from a fast-payment table that grew to 88 % of the ledger in #506. This simulator sends no fast payment. Every result repeats this limit in `long_run.scope_note` and in C6 detail (open item O9).
 
@@ -588,12 +586,12 @@ The times and rates compared are the medians and 95th percentiles of the time to
 | A time or a rate, with enough evidence | At least two separate earlier runs, at least 40 observations behind the number in every run, and earlier runs that differ so little that the limit comes to 50 % or less. | Four times the spread of the earlier runs, and at least 10 %. | The spread is measured on the machine and at the time of the comparison, so it is that machine's and nobody else's. Section 11 gives it for its runs. |
 | The same, with ten or more observations but not enough evidence | Only a gross change: more than twice as slow as the slowest earlier run, with no observation of the new run as fast as that run's median. A rate only when it is under half the fastest earlier rate. | 100 % | Twice as slow as the slowest earlier run is outside anything two runs of one code showed (Section 10.1). |
 | The same, under ten observations in any run | Never. | | The median of so few values is one or two observations (Section 10.1). |
-| A step that has no one-transaction block in one of the runs | Never. | | Under many senders such a block comes by chance (Section 11). |
+| The size of a step of several senders, when not every run has a one-transaction block there | Never: the size is listed only. | | Such a block comes by chance (Section 11), and a listed row does not keep a comparison from PASS. In a step with one sender the block is always there, and its absence is not decided. |
 
 - **Not enough evidence is neither a pass nor a failure.** When a time is not judged, the comparison is NOT DECIDED, the exit code is 3, and the report lists which numbers and why (`not_enough_evidence`). This is not a pass.
-- **The limit comes from the earlier runs, never from the new one.** How far one run moves on a number is read from how far the earlier runs lie apart on it: their range divided by 1.128, the mean range of two runs of one code, so two runs 4 % apart give 3.5 %. The limit is four times that. Four is the smallest whole factor that does not call a regression on unchanged code in Section 11: a change of 10.7 % against two earlier runs 3.2 % apart is outside twice and three times their movement (5.6 % and 8.4 %) and inside four times (11.2 %). The new run cannot widen the limit it is judged by. Nor can two earlier runs that agree on one number by chance narrow it: if they lie closer on one number than on most of their numbers, the median of their movement over all their numbers of 40 or more observations is used for that number instead (Section 11.8).
-- **Why 40 observations, and 50 %.** The median of few values moves far between two runs of one code (Section 10.1). Forty is the count from which a 95th percentile is given (Section 2). Above a limit of 50 % a comparison could not see a change smaller than that limit, and a limit that hides what it names to detect is no evidence of anything.
-- **A missing number fails.** A number, or a whole step, that the earlier runs have and the new run lacks is `missing` and fails. Three things are not missing: a percentile that neither side has, because the step is too short for it; a number the new run withheld for a stated reason, which is `not decided`; and a step without a one-transaction block in one of the runs. A step with no block at all in the new run is missing. A number that one earlier run has and another lacks is not judged.
+- **The limit comes from the earlier runs, never from the new one.** How far one run moves on a number is read from how far the earlier runs lie apart on it: their range divided by the mean range of that many runs of one binary (1.128 for two, 1.693 for three), so two runs 3.16 % apart give 2.8 %. The limit is four times that. The factor four rests on one reading of the samples of Section 11 and is a proposal under open item O2. There the median time to make a block of the one-sender transfer step is 0.685 s in run 1 and 0.664 s in run 2, and 0.735 s in run 3, 10.69 % above run 2's. Twice and three times 2.8 % (5.6 % and 8.4 %) would call that a regression on unchanged code; four times (11.2 %) does not. Run 1 failed C6, so the tool admits no such comparison; the figures were read by hand. Two runs give a rough movement, and more repeats make it firmer. The new run cannot widen the limit it is judged by. Nor can two earlier runs that agree on one number by chance narrow it: if they lie closer on one number than on most of their numbers, the median of their movement over all their numbers of 40 or more observations is used for that number instead (Section 11.8).
+- **Why 40 observations, and 50 %.** The median of few values moves far between two runs of one binary (Section 10.1). Forty is the count from which a 95th percentile is given (Section 2). Above a limit of 50 % a comparison could not see a change smaller than that limit, and a limit that hides what it names to detect is no evidence of anything.
+- **A missing number fails.** A number, or a whole step, that the earlier runs have and the new run lacks is `missing` and fails. Three things are not missing: a percentile that neither side has, because the step is too short for it; a number the new run withheld for a stated reason, which is `not decided`; and, in a step of several senders, a size for which not every run has a one-transaction block: that one is listed only. A step with no block at all in the new run is missing. A number that one earlier run has and another lacks is not judged.
 - **Same binary.** When both sides ran the same binaries, the comparison says so in its head: every difference is then spread, not the effect of a change. The head also names the signature algorithm each side's chain used, read from its blocks.
 
 #### What PASS needs
@@ -607,6 +605,8 @@ PASS needs every number judged. A time with fewer than 40 observations in any ru
 | `local-4-smoke` | All five; three are under ten |
 
 The fix is a template in which every step sends 40 or more transactions. For `local-6` that is the one-sender swap step raised from 30 to 50 and the NAV step from 10 to 50, about 70 seconds more per run. It is not made in this change: the five samples would all have to be made again, and they must be made again anyway once the limits of C6 are settled (open item O2). Both are left to open item O15. The NAV step of `default-25` has the count Network Benchmark v1 asks for, so changing it is the owner's to decide.
+
+One more thing stood in the way and no longer does. The size of a step of several senders was "not decided" whenever one run had no one-transaction block there, which is the usual case; it is now listed only. With the counts raised, `local-6` can end PASS when two earlier runs agree closely enough.
 
 #### When runs cannot be compared
 
@@ -693,7 +693,7 @@ The implementation is in `python/postfiat_perfsim/`. It uses the standard librar
 
 ## 10. How it was checked
 
-`python/tests/test_performance_simulator.py` holds 141 test cases in 139 test functions. The repository's Python test job runs them, and all pass. Run against the code the second review was made of, `77dd3a3fc`, 84 cases fail and 57 pass.
+`python/tests/test_performance_simulator.py` holds 142 test cases in 140 test functions. The repository's Python test job runs them, and all pass. Run against the code the second review was made of, `77dd3a3fc`, 85 cases fail and 57 pass.
 
 The second review of the first version found ten limits, and each is repaired in this change:
 
@@ -755,24 +755,19 @@ Over 261 blocks C6 reported `rises` for all three series under both tests, and t
 
 ### 10.4 Other tests
 
-- **Every check is computed from raw records.** Each test changes one record of a small passing run and expects one check to fail: a transaction at another height (C2), a sample that finds RPC down (C4), 19 of 20 transfers abandoned (C8), a missing event log (C9), an apply time that triples (C6).
-- **The sampler is tested under `timeout`**, as a run starts a service. Its first test read the wrapper and passed while real results showed no CPU.
-- **A real run found that a step with a block target never stopped at it.** Every height poll failed silently, and the step ran 216 transactions where 24 blocks were asked. `steps[].block_target` now records both heights and the failed polls.
-- **MACHINES mode is tested against an sshd of the test's own** on a loopback port: the right pin works with the real `ssh`, `scp` and a forward, a wrong pin is refused and nothing runs. A whole run goes through a stand-in runner, and what it sends one host must be `plan` for that host.
-- **Identity, votes and clocks.** Tests refuse every unproven binary, read the signature algorithm from block votes and correct a validator's events from the two clock readings.
+Each check is computed from raw records, and each test changes one record of a small passing run and expects one check to fail. Interrupting the command is tested by interrupting it, with real detached processes under `timeout`. The sampler is tested under `timeout`, as a run starts a service. MACHINES mode is tested against an sshd of the test's own on a loopback port with the real `ssh`, `scp` and a forward, and a whole run goes through a stand-in runner whose commands must match `plan`. Identity tests refuse every unproven binary, and a validator's events are corrected from two clock readings.
+
+A real run found that a step with a block target never stopped at it: every height poll failed silently, and the step ran 216 transactions where 24 blocks were asked. `steps[].block_target` now records both heights and the failed polls.
 
 A local merge of `main` and the branch, never pushed, ran `local-4-smoke` and passed. The offer signer built after #523 needs the request the sender now writes; the one built before it ignores the file (Section 5).
 
 ### 10.5 Not checked
 
 - MACHINES mode on any machine, including its preflight, clocks and forwards.
-- Any `default-25` step at any size.
-- A run at 20 or 30 validators.
-- C1, C7 or C8 failing on a real chain. They fail in unit tests only.
-- A different signature binary on a real chain.
-- A time judged against a measured spread on real `local-6` results: three of the five runs failed C6, and a failed run is no reference.
-- The spread between runs on an idle machine.
-- Whether the node treats a signed transaction sent twice as the same transaction.
+- `default-25` at any size, and 20 or 30 validators.
+- C1, C7, C8 or C10 failing on a real chain; C6 on an idle machine; the spread between runs on one.
+- A time judged against a measured spread, or a PASS, on real results (Sections 8.3 and 11.8).
+- A different signature binary on a real chain, and whether the node treats a signed transaction sent twice as the same one.
 
 
 ## 11. The runs: samples, not a baseline
@@ -843,7 +838,7 @@ Run 4 took 17.0 minutes and made 871 blocks. It had 0 failed proposals and 0 vie
 | nav-L0 (T5) | 1 | 10 of 10 | 0 | 1.157 / too few / too few s | 1.013 / too few s | 0.851 | 10 | 0.679 / too few s | 165,788 |
 | long-run (T1) | 4 | 1,131 of 1,131 | 0 | 2.162 / 3.559 / 4.613 s | 1.871 / 2.623 s | 1.762 | 602 | 0.788 / 0.956 s | 165,788 |
 
-"too few" means the step lacks enough observations under Section 2.
+"too few" means the step lacks enough observations under Section 2. The size is the median at the fewest votes; the one block of the step below height 10 is 27 bytes smaller (Section 11.5).
 
 Every workload completed. The long run ended at its block target after 619 height polls. None failed.
 
@@ -933,7 +928,7 @@ The step test did not fire: the largest change between the first and the last qu
 
 What the five runs say:
 
-- **The order of the outcomes explains nothing.** Run 3 followed a passing run and failed, run 4 followed a failing run and passed, run 5 followed a passing run and failed. A passing LOCAL run deletes its validators' data folders when it ends, several GB, and a failed run keeps them; so runs 3 and 5 began just after a deletion. But the second of the two runs below that pay existing addresses began the same way and did not fail, so the deletions are not the cause.
+- **The order of the outcomes suggests one thing and does not settle it.** Run 3 followed a passing run and failed, run 4 followed a failing run and passed, run 5 followed a passing run and failed. A passing LOCAL run deletes its validators' data folders when it ends, several GB, and a failed run keeps them; so runs 3 and 5 began just after a deletion. Against that, the second of the two runs below that pay existing addresses began the same way and did not fail, though with another workload, and on this machine a run passes two times in five anyway. The deletions are not shown to be the cause. Two runs in a row with `--keep-data` and the samples' workload would show more (open item O2).
 - **The ledger was the same in all five.** Each long run created 1,105 to 1,147 accounts, at heights 265 to 878. At equal heights the apply time differs from run to run, so the account count alone does not set it.
 - **The rise is a late step, not a climb.** The medians of the ten tenths of the long run, apply time in ms:
 
@@ -961,7 +956,7 @@ What this says:
 
 - **The late rises over 600 blocks are not explained.** In the failing runs the apply time steps up by 8 to 10 ms late in the run, at a trend of 21.81 % to 26.69 % per 1,000 blocks; in the others it does not.
 - **The apply time climbs with new accounts.** In one pair of 1,800-block runs it is 10.18 % per 1,000 blocks with a new account on every transfer and 0.31 % without.
-- **The time to make a block rises in every long run, in one phase.** The outbox resume takes 51 to 63 ms up to about block 1,200 and 139 to 157 ms after it, in both long runs, while no other phase moves. `benchmarks/performance-simulator/tools/round-phases` reads the phases of a run window by window; the table of the two runs is committed as `samples/diagnostics/2026-12-05-diag-round-phases.json`.
+- **The time to make a block rose in both 1,800-block runs, in one phase.** The outbox resume takes 51 to 63 ms up to about block 1,200 and 139 to 157 ms after it, in both long runs, while no other phase moves. `benchmarks/performance-simulator/tools/round-phases` reads the phases of a run window by window; the table of the two runs is committed as `samples/diagnostics/2026-12-05-diag-round-phases.json`.
 
 The diagnostics ran at a load average of 6.27 to 13.55, the samples at 7.53 to 21.22. Four runs on one machine do not settle the late rises; a quiet machine shows whether the machine has a part in them (open item O2).
 
@@ -982,13 +977,13 @@ Both runs passed and used the same binaries.
 | Exit code | 3 |
 | Numbers judged | 19 |
 | Regressions | 0 |
-| Rows listed only or not measured | 19 |
-| Numbers that could not be judged | 43 |
+| Rows listed only or not measured | 20 |
+| Numbers that could not be judged | 42 |
 | Of these, time and rate numbers | 42 |
 | Memory difference | 1.01 % |
 | Size at `5/5/5` | Same to the byte |
 
-The forty-three are: 32 with one earlier run only, 9 on fewer than 40 observations, the size of the twenty-sender transfer step, which only run 4 has a one-transaction block for, and the NAV step's block gap, which rests on 9 observations.
+The forty-two are: 32 with one earlier run only, 9 on fewer than 40 observations, and the NAV step's block gap, which rests on 9 observations. The size of the twenty-sender transfer step, for which only run 4 has a one-transaction block, is listed only.
 
 Time and rate differences ranged from 0.05 % to 43.6 %. The largest was `transfer-L0: time to confirm, p95 s`. Among medians, the largest was 8.67 % for `swap-L1: time to make a block, median s`.
 
@@ -999,8 +994,10 @@ A comparison using two earlier `local-6` runs to exercise measured spread was no
 
 ## 12. Open items
 
-- O1. Run MACHINES mode for the first time at 6 validators. This must test SSH timing, real-image preflight, clocks and a returning forward. It needs rented machines and the owner's word.
-- O2. Settle the limits of C6 (Section 11.7). As they are, 20 % by step and 20 % per 1,000 blocks by trend, the check fails three of five 600-block runs of one code on a busy machine and passes two rises of 10 to 16 % per 1,000 blocks over 1,800 blocks. Recommended, to be tested on a quiet machine: keep 20 % by step, judge the trend over at least 1,500 blocks at 5 % per 1,000 blocks, and have the check name the phase of the round that rose (O18). Whether the two rises are faults of the chain is for the owner of the consensus code.
+O1, O2 and O15 wait for the owner. The rest are work on the tool.
+
+- O1. Run MACHINES mode for the first time at 6 validators. This must test SSH timing, real-image preflight, clocks and a returning forward. It needs rented machines and the owner's decision.
+- O2. Settle the limits of C6 (Section 11.7). As they are, 20 % by step and 20 % per 1,000 blocks by trend, the check fails three of five 600-block runs of one binary on a busy machine and passes rises of 10 to 16 % per 1,000 blocks in three series of the two 1,800-block diagnostics. Recommended, to be tested on a quiet machine: keep 20 % by step, judge the trend over at least 1,500 blocks at 5 % per 1,000 blocks, and have the check name the phase of the round that rose (O18). That needs a longer long-run step: 1,500 blocks take about 27 minutes in LOCAL and fit the 60 minutes of `default-25`. Two runs in a row with `--keep-data` would settle whether the deletion of a passing run's data folders has a part in the late rises. Whether the two rises are faults of the chain is for the owner of the consensus code.
 - O3. Use a separate signer service per validator.
 - O4. Implement the four stubbed types after Network Benchmark v1 R6, then add mixed load L5.
 - O5. Add W1 to W5 and W7, L2 to L4, capacity through L3, bytes sent through M5 and the wallet proxy path.
