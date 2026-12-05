@@ -293,6 +293,135 @@ contract PFTLReceiptFinalityVerifierV2Test {
         verifier.verifyAndAccept(abi.encode(v), hex"0102");
     }
 
+    // ------------------------------------------------ issue #372: immutable canonical heights
+    // These use the existing local mock proof verifier, not a real SP1 proof.
+    // The error signature is spelled out so the same tests compile on the unfixed base.
+
+    function testIssue372ReceiptCannotOverwriteAnchor() public {
+        _assertReceiptOverwriteRejected(ANCHOR, ANCHOR_HEIGHT);
+    }
+
+    function testIssue372CheckpointCannotOverwriteAnchor() public {
+        _assertCheckpointOverwriteRejected(ANCHOR, ANCHOR_HEIGHT);
+    }
+
+    function testIssue372ReceiptCannotOverwriteHistoricalCheckpoint() public {
+        bytes32 historical = _advanceTwice();
+        _assertReceiptOverwriteRejected(historical, 60);
+    }
+
+    function testIssue372CheckpointCannotOverwriteHistoricalCheckpoint() public {
+        bytes32 historical = _advanceTwice();
+        _assertCheckpointOverwriteRejected(historical, 60);
+    }
+
+    function testIssue372ReceiptAdvancesFreshCheckpoint() public {
+        PFTLReceiptFinalityVerifierV2.ReceiptPublicValues memory v = _values();
+        require(verifier.canonicalCheckpointHeight(v.resultingCheckpointCommitment) == 0, "not fresh");
+        verifier.verifyAndAccept(abi.encode(v), hex"0102");
+        _assertFreshCheckpointRecorded(v.resultingCheckpointCommitment, v.finalizedHeight);
+        require(verifier.consumedProofNullifier(v.proofNullifier), "proof not consumed");
+        require(verifier.consumedReceiptIdentifier(v.receiptIdentifier), "receipt not consumed");
+    }
+
+    function testIssue372AdvanceRecordsFreshCheckpoint() public {
+        PFTLReceiptFinalityVerifierV2.CheckpointPublicValues memory c = _checkpoint(60);
+        require(verifier.canonicalCheckpointHeight(c.resultingCheckpointCommitment) == 0, "not fresh");
+        verifier.advanceCheckpoint(abi.encode(c), hex"0102");
+        _assertFreshCheckpointRecorded(c.resultingCheckpointCommitment, c.finalizedHeight);
+        require(verifier.consumedProofNullifier(c.proofNullifier), "proof not consumed");
+    }
+
+    function testIssue372ReceiptAtCanonicalHeightStillAccepted() public {
+        _assertNonAdvancingCanonicalReceiptAccepted(60);
+    }
+
+    function testIssue372ReceiptBelowTipStillAccepted() public {
+        _assertNonAdvancingCanonicalReceiptAccepted(55);
+    }
+
+    // Issue #373's older-prior policy is deliberately unchanged by this guard.
+    function testIssue372FreshReceiptFromOlderPriorStillAdvances() public {
+        verifier.advanceCheckpoint(abi.encode(_checkpoint(60)), hex"0102");
+        PFTLReceiptFinalityVerifierV2.ReceiptPublicValues memory v = _values();
+        v.finalizedHeight = 70;
+        require(v.priorCheckpointCommitment == ANCHOR, "not the older prior");
+        require(verifier.canonicalCheckpointHeight(v.resultingCheckpointCommitment) == 0, "not fresh");
+        verifier.verifyAndAccept(abi.encode(v), hex"0102");
+        _assertFreshCheckpointRecorded(v.resultingCheckpointCommitment, 70);
+    }
+
+    function _advanceTwice() internal returns (bytes32 historical) {
+        PFTLReceiptFinalityVerifierV2.CheckpointPublicValues memory first = _checkpoint(60);
+        verifier.advanceCheckpoint(abi.encode(first), hex"0102");
+        historical = first.resultingCheckpointCommitment;
+        PFTLReceiptFinalityVerifierV2.CheckpointPublicValues memory second = _checkpoint(70);
+        second.priorCheckpointCommitment = historical;
+        verifier.advanceCheckpoint(abi.encode(second), hex"0102");
+    }
+
+    function _assertReceiptOverwriteRejected(bytes32 target, uint64 originalHeight) internal {
+        bytes32 tip = verifier.pinnedTipCommitment();
+        uint64 tipHeight = verifier.pinnedTipHeight();
+        require(verifier.canonicalCheckpointHeight(target) == originalHeight, "target precondition");
+        PFTLReceiptFinalityVerifierV2.ReceiptPublicValues memory v = _values();
+        v.priorCheckpointCommitment = tip;
+        v.resultingCheckpointCommitment = target;
+        v.finalizedHeight = tipHeight + 10;
+        vm.expectRevert(_canonicalOverwriteError(target, originalHeight));
+        verifier.verifyAndAccept(abi.encode(v), hex"0102");
+        _assertRejectedCheckpointUnchanged(target, originalHeight, tip, tipHeight);
+        require(!verifier.consumedProofNullifier(v.proofNullifier), "rejection consumed proof");
+        require(!verifier.consumedReceiptIdentifier(v.receiptIdentifier), "rejection consumed receipt");
+    }
+
+    function _assertCheckpointOverwriteRejected(bytes32 target, uint64 originalHeight) internal {
+        bytes32 tip = verifier.pinnedTipCommitment();
+        uint64 tipHeight = verifier.pinnedTipHeight();
+        require(verifier.canonicalCheckpointHeight(target) == originalHeight, "target precondition");
+        PFTLReceiptFinalityVerifierV2.CheckpointPublicValues memory c = _checkpoint(tipHeight + 10);
+        c.priorCheckpointCommitment = tip;
+        c.resultingCheckpointCommitment = target;
+        vm.expectRevert(_canonicalOverwriteError(target, originalHeight));
+        verifier.advanceCheckpoint(abi.encode(c), hex"0102");
+        _assertRejectedCheckpointUnchanged(target, originalHeight, tip, tipHeight);
+        require(!verifier.consumedProofNullifier(c.proofNullifier), "rejection consumed proof");
+    }
+
+    function _canonicalOverwriteError(bytes32 target, uint64 originalHeight) internal pure returns (bytes memory) {
+        return abi.encodeWithSelector(
+            bytes4(keccak256("CheckpointAlreadyCanonical(bytes32,uint64)")), target, originalHeight
+        );
+    }
+
+    function _assertRejectedCheckpointUnchanged(bytes32 target, uint64 height, bytes32 tip, uint64 tipHeight)
+        internal view
+    {
+        require(verifier.canonicalCheckpointHeight(target) == height, "canonical height overwritten");
+        require(verifier.pinnedTipCommitment() == tip, "rejection changed tip");
+        require(verifier.pinnedTipHeight() == tipHeight, "rejection changed tip height");
+        require(verifier.canonicalCheckpointHeight(ANCHOR) == ANCHOR_HEIGHT, "anchor changed");
+    }
+
+    function _assertFreshCheckpointRecorded(bytes32 checkpoint, uint64 height) internal view {
+        require(verifier.canonicalCheckpointHeight(checkpoint) == height, "fresh height not recorded");
+        require(verifier.pinnedTipCommitment() == checkpoint, "fresh checkpoint not tip");
+        require(verifier.pinnedTipHeight() == height, "fresh tip height wrong");
+        require(verifier.canonicalCheckpointHeight(ANCHOR) == ANCHOR_HEIGHT, "anchor changed");
+    }
+
+    function _assertNonAdvancingCanonicalReceiptAccepted(uint64 height) internal {
+        PFTLReceiptFinalityVerifierV2.CheckpointPublicValues memory c = _checkpoint(60);
+        verifier.advanceCheckpoint(abi.encode(c), hex"0102");
+        PFTLReceiptFinalityVerifierV2.ReceiptPublicValues memory v = _values();
+        v.resultingCheckpointCommitment = c.resultingCheckpointCommitment;
+        v.finalizedHeight = height;
+        verifier.verifyAndAccept(abi.encode(v), hex"0102");
+        _assertFreshCheckpointRecorded(c.resultingCheckpointCommitment, 60);
+        require(verifier.consumedReceiptIdentifier(v.receiptIdentifier), "receipt not accepted");
+        require(verifier.consumedProofNullifier(v.proofNullifier), "proof not consumed");
+    }
+
     // --------------------------------------------------------------- fixtures
 
     function _values()
