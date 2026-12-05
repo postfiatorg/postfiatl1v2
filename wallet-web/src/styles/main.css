@@ -788,3 +788,14 @@ button.pf-tile:hover{border-color:#333;}
     scroll-behavior:auto !important;transition-duration:.001ms !important;
   }
 }
+
+.navcoin-fork-checks { margin: 16px auto; padding: 18px; max-width: 900px; }
+.navcoin-fork-checks summary { cursor: pointer; font-weight: 650; }
+.navcoin-fork-checks label { display: block; margin: 16px 0; }
+.navcoin-fork-checks h2 { font-size: 1.15rem; }
+.navcoin-fork-checks code { overflow-wrap: anywhere; font-size: .8rem; }
+.navcoin-fork-checks ul { list-style: none; padding: 0; }
+.navcoin-fork-checks li { padding: 4px 0; }
+.navcoin-fork-checks li strong { font-family: monospace; margin-right: 8px; }
+.navcoin-fork-checks .check-pass { color: #318657; }
+.navcoin-fork-checks .check-fail { color: #b53a32; }

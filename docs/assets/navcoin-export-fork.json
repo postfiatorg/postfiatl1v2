@@ -1,0 +1,247 @@
+{
+  "schema": "navcoin-export-fork-checks-v1",
+  "block": 26560994,
+  "block_hash": "0xbde148efdf8cc1dadc7c037325c6530261be1263476607cb9d276f9389c1f84f",
+  "scope": "SP1 executed a synthetic export and two checkpoints the node exported from a six-validator chain run. EVM tests used a proof double. Zero Groth16 proofs verified.",
+  "checks": [
+    {
+      "label": "Derived guest key and three SP1 executions match the Solidity fixtures",
+      "passed": true
+    },
+    {
+      "label": "wA666 mint paused",
+      "passed": true,
+      "controller": "0x9a0262c0572fb4db08765408eb225e207f40c3d9",
+      "token": "0xeE4C92eDB03efdD9B519339edc19ad70C69A9bE5",
+      "result": "0x0000000000000000000000000000000000000000000000000000000000000001"
+    },
+    {
+      "label": "wBMNRC mint paused",
+      "passed": true,
+      "controller": "0xca88fc8f873e2b59c1e1b3c86578aa36090469a7",
+      "token": "0x8804b6f3a842ACF291e57235Efda1812E515174b",
+      "result": "0x0000000000000000000000000000000000000000000000000000000000000001"
+    },
+    {
+      "label": "Chain-signed six-validator rotation and its child accepted",
+      "test": "chain_signed_rotation_and_its_child_verify",
+      "passed": true
+    },
+    {
+      "label": "Authorization epoch is one below the signed block epoch",
+      "test": "authorization_epoch_is_one_below_the_signed_block_epoch",
+      "passed": true
+    },
+    {
+      "label": "V1 entry points unchanged; the V2 guest follows the chain",
+      "test": "v1_entry_points_keep_their_rule_and_v2_entry_points_follow_the_chain",
+      "passed": true
+    },
+    {
+      "label": "Interior block text and batch kind bound by its quorum",
+      "test": "interior_block_text_and_batch_kind_are_bound_by_its_quorum",
+      "passed": true
+    },
+    {
+      "label": "Delayed registry update cannot be applied early or skipped",
+      "test": "delayed_update_cannot_be_applied_early_or_skipped",
+      "passed": true
+    },
+    {
+      "label": "Governance requires a signed non-governance child",
+      "test": "governance_endpoint_requires_an_authenticated_non_governance_child",
+      "passed": true
+    },
+    {
+      "label": "Fewer, duplicate, reordered and unknown votes rejected",
+      "test": "invalid_rotation_votes_rejected",
+      "passed": true
+    },
+    {
+      "label": "Gap between signed block heights rejected",
+      "test": "non_contiguous_signed_heights_rejected",
+      "passed": true
+    },
+    {
+      "label": "Signed 20 bps export accepted",
+      "test": "signed_20_bps_export_and_valid_ancestry_accepted",
+      "passed": true
+    },
+    {
+      "label": "Forged committee rejected",
+      "test": "forged_committee_rejected_by_signed_ancestry",
+      "passed": true
+    },
+    {
+      "label": "Mismatched route digest rejected",
+      "test": "disagreeing_route_rejected",
+      "passed": true
+    },
+    {
+      "label": "Both multipliers bound",
+      "test": "either_multiplier_changes_committed_route",
+      "passed": true
+    },
+    {
+      "label": "Later signed checkpoint preserves receipt ID",
+      "test": "later_signed_checkpoint_preserves_source_identity",
+      "passed": true
+    },
+    {
+      "label": "Constructor verifies runtime, selector, empty-proof rejection and size bounds",
+      "test": "testConstructorPinsVerifierAndSizeBounds",
+      "passed": true
+    },
+    {
+      "label": "Changed verifier runtime or proof selector rejected",
+      "test": "testVerifierSelectorAndRuntimeArePinned",
+      "passed": true
+    },
+    {
+      "label": "Receipt proof checked before decoding for mint and cancellation",
+      "test": "testBothReceiptPathsVerifyBeforeDecode",
+      "passed": true
+    },
+    {
+      "label": "Recorded result still requires a forward segment",
+      "test": "testReceiptRequiresForwardSegmentEvenAtKnownResult",
+      "passed": true
+    },
+    {
+      "label": "Checkpoint cannot extend a retired tip",
+      "test": "testCheckpointCannotExtendRetiredAnchor",
+      "passed": true
+    },
+    {
+      "label": "Receipt cannot extend a retired tip",
+      "test": "testReceiptCannotExtendRetiredAnchor",
+      "passed": true
+    },
+    {
+      "label": "Paused export cancels after deadline and emits refund event",
+      "test": "testPausedPastDeadlineCanCancelAndNeverMint",
+      "passed": true
+    },
+    {
+      "label": "Expired export cancels only with the committed packet",
+      "test": "testExpiredCancelBindsPacketAndCanRetry",
+      "passed": true
+    },
+    {
+      "label": "Minted receipt cannot be cancelled",
+      "test": "testMintedReceiptCannotCancel",
+      "passed": true
+    },
+    {
+      "label": "Rotation installs new authority and rejects out-of-order calls",
+      "test": "testSixValidatorRotationCallOrder",
+      "passed": true
+    },
+    {
+      "label": "Verifier pins the recorded guest key",
+      "test": "testVerifierPinsRecordedGuestKey",
+      "passed": true
+    },
+    {
+      "label": "Paused controller preserves the receipt",
+      "test": "testPausedProductionControllerPreservesReceipt",
+      "passed": true
+    },
+    {
+      "label": "Different base route rejected",
+      "test": "testDifferentBaseRouteCannotUseProof",
+      "passed": true
+    },
+    {
+      "label": "Signed 20 bps output authorizes the fixture mint",
+      "test": "testSignedExportMintsThroughBoundController",
+      "passed": true
+    },
+    {
+      "label": "Signed guest output decodes in Solidity",
+      "test": "testSignedGuestTupleDecodes",
+      "passed": true
+    },
+    {
+      "label": "Unproven checkpoint rejected",
+      "test": "testGenuinePriorCannotIntroduceUnprovenCheckpoint",
+      "passed": true
+    },
+    {
+      "label": "Used proof nullifier rejected",
+      "test": "testReusedProofNullifierRejected",
+      "passed": true
+    },
+    {
+      "label": "Valid ancestry mints once",
+      "test": "testValidAncestryMintsExactlyOnce",
+      "passed": true
+    },
+    {
+      "label": "Non-advancing checkpoint rejected",
+      "test": "testStaleCheckpointRejected",
+      "passed": true
+    },
+    {
+      "label": "Untrusted starting authority rejected",
+      "test": "testRejectsMadeUpCommittee",
+      "passed": true
+    },
+    {
+      "label": "Changed mint destination or terms rejected",
+      "test": "testChangedPacketOrRouteRejected",
+      "passed": true
+    },
+    {
+      "label": "Later-checkpoint replay rejected",
+      "test": "testRejectsSameReceiptReProvedAgainstLaterCheckpoint",
+      "passed": true
+    },
+    {
+      "label": "Failed mint rolls back",
+      "test": "testRevertedMintRollsBackAndCanRetry",
+      "passed": true
+    },
+    {
+      "label": "Prior acceptance cannot authorize mint",
+      "test": "testPlantedAcceptanceCannotAuthorizeMint",
+      "passed": true
+    },
+    {
+      "label": "Unknown prior and absent ancestry rejected",
+      "test": "testUnknownPriorAndAbsentSegmentRejected",
+      "passed": true
+    },
+    {
+      "label": "Invalid proof rejected before decoding",
+      "test": "testUnprovenValuesRejectedBeforeDecoding",
+      "passed": true
+    }
+  ],
+  "guest": {
+    "elf_sha256": "c9eb0dc4a3f5ce388f24e506847bfd56dc6ac41762e2056d21615813a5783f82",
+    "program_vkey": "0x00eb578a039cbaa6131137971d0e6c8cc70e5fc1ccf5c0ef3dc6c1ea45d872a0",
+    "schema": "postfiat-pftl-uniswap-program-info-v1",
+    "cycles": 13193399,
+    "public_values_bytes": 1312,
+    "public_values_sha256": "49518fe6512643780ee3c003e868a36666c10e2d128a5aa208794a8235784726",
+    "executions": {
+      "export": {
+        "cycles": 13193399,
+        "public_values_bytes": 1312,
+        "public_values_sha256": "49518fe6512643780ee3c003e868a36666c10e2d128a5aa208794a8235784726"
+      },
+      "rotation": {
+        "cycles": 96296760,
+        "public_values_bytes": 384,
+        "public_values_sha256": "24201839040a8d804ce8570a6175c54936f326243b3490e4ae013dbe1e7dd496"
+      },
+      "rotation-child": {
+        "cycles": 48467897,
+        "public_values_bytes": 384,
+        "public_values_sha256": "2b324aaac9e3a68c61589658366aef6c5071d916096e1c32127bd74067852018"
+      }
+    },
+    "groth16_proofs_verified": 0
+  }
+}

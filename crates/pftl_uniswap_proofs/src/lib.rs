@@ -1,5 +1,9 @@
+pub mod v2;
+
 use postfiat_crypto_provider::{bytes_to_hex, hex_to_bytes};
-use postfiat_pfusdc_proofs::verify_pftl_finality_segment_v1;
+use postfiat_pfusdc_proofs::{
+    verify_pftl_finality_segment, verify_pftl_finality_segment_v1, RegistryAuthorizationEpoch,
+};
 use postfiat_types::{
     pftl_uniswap_consensus_receipt_computed_hash, pftl_uniswap_route_state_hash,
     verify_pftl_uniswap_consensus_receipt_merkle_proof, BlockRecord, PfUsdcEgressFinalityStepV1,
@@ -184,6 +188,13 @@ pub fn verify_pftl_uniswap_checkpoint_witness_v1(
         witness.committee_epoch,
         &witness.committee,
     )?;
+    checkpoint_public_values(witness, &finalized)
+}
+
+fn checkpoint_public_values(
+    witness: &PftlUniswapCheckpointProofWitnessV1,
+    finalized: &postfiat_pfusdc_proofs::VerifiedPftlFinalityV1,
+) -> Result<PftlUniswapCheckpointPublicValuesV1, String> {
     let prior_checkpoint_commitment =
         keccak_hex48("prior_checkpoint", &witness.prior_checkpoint_block_id)?;
     let resulting_checkpoint_bytes =
@@ -212,8 +223,23 @@ pub fn verify_pftl_uniswap_checkpoint_witness_v1(
 pub fn verify_pftl_uniswap_receipt_witness_v1(
     witness: &PftlUniswapReceiptProofWitnessV1,
 ) -> Result<PftlUniswapReceiptPublicValuesV1, String> {
+    verify_receipt_witness(witness, RegistryAuthorizationEpoch::BlockDomainEpoch)
+}
+
+/// [`verify_pftl_uniswap_receipt_witness_v1`] with the chain's two numberings
+/// for a committee transition. The V2 export guest uses this one.
+pub fn verify_pftl_uniswap_receipt_witness_v2(
+    witness: &PftlUniswapReceiptProofWitnessV1,
+) -> Result<PftlUniswapReceiptPublicValuesV1, String> {
+    verify_receipt_witness(witness, RegistryAuthorizationEpoch::ActivatedBelowProposal)
+}
+
+fn verify_receipt_witness(
+    witness: &PftlUniswapReceiptProofWitnessV1,
+    authorization_epoch: RegistryAuthorizationEpoch,
+) -> Result<PftlUniswapReceiptPublicValuesV1, String> {
     validate_witness_bounds(witness)?;
-    let finalized = verify_pftl_finality_segment_v1(
+    let finalized = verify_pftl_finality_segment(
         &witness.chain_id,
         &witness.genesis_hash,
         witness.protocol_version,
@@ -222,6 +248,7 @@ pub fn verify_pftl_uniswap_receipt_witness_v1(
         &witness.block,
         witness.committee_epoch,
         &witness.committee,
+        authorization_epoch,
     )?;
     let header = &witness.block.header;
     let receipt_root = header
