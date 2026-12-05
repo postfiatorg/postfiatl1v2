@@ -1,0 +1,4 @@
+scheme,pk_bytes,sig_bytes,samples,keygen_ms_median,sign_ms_median
+ml_dsa_65,1952,3309,51,0.283,0.635
+ml_dsa_87,2592,4627,51,0.310,0.598
+slh_dsa_sha2_256s,64,29792,7,33.781,580.498

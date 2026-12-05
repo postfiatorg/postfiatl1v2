@@ -1,0 +1,24 @@
+[package]
+name = "pq-envelope-options"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace]
+
+[dependencies]
+pft-binius-shielded = { path = "../../tools/pft-binius-shielded-pq/rust-prover" }
+fips203 = "=0.4.3"
+fips204 = { version = "=0.4.6", features = ["ml-dsa-87"] }
+fips205 = { version = "=0.5.0", default-features = false, features = ["default-rng", "slh-dsa-sha2-256s"] }
+oqs = { version = "=0.11.0", default-features = false, features = ["std", "vendored", "frodokem", "classic_mceliece"] }
+hpke = { version = "=0.12.0", default-features = false, features = ["std", "x25519"] }
+aes-gcm = "=0.10.3"
+sha3 = "=0.10.9"
+sha2 = "=0.10.9"
+hmac = "=0.12.1"
+rand = "=0.8.8"
+frodo-kem = { version = "=0.1.0", default-features = false, features = ["std", "serde", "frodo1344aes"] }
+getrandom = { version = "=0.4.3", features = ["sys_rng"] }
+hqc-kem = "=0.1.0-rc.0"
