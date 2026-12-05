@@ -30,7 +30,7 @@ def git(cwd, *args):
     subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True)
 
 
-def init_repo(tmp):
+def init_repo(tmp, *, core=True, required_method="spec-fact-check"):
     git(tmp, "init", "-q")
     git(tmp, "config", "user.email", "test@example.com")
     git(tmp, "config", "user.name", "Test")
@@ -48,10 +48,11 @@ def init_repo(tmp):
         )
     with open(os.path.join(tmp, "superstructure", "demo", "component.toml"), "w") as fh:
         fh.write(
-            'id = "demo"\ntitle = "Demo"\nkind = "feature"\ncore = true\n'
+            'id = "demo"\ntitle = "Demo"\nkind = "feature"\n'
+            f'core = {str(core).lower()}\n'
             'visibility = "community"\nproof_not_applicable = "Test fixture."\n\n'
             '[spec]\npath = "docs/specs/demo.md"\n\n'
-            '[assurance]\nrequired = ["spec-fact-check"]\n\n'
+            f'[assurance]\nrequired = ["{required_method}"]\n\n'
             '[code]\npaths = ["crates/demo"]\n'
         )
     git(tmp, "add", ".")
@@ -1017,7 +1018,7 @@ nit = 0
 
     def test_performance_audit_is_a_method_and_needs_a_report_to_pass(self):
         with tempfile.TemporaryDirectory() as tmp:
-            c1 = init_repo(tmp)
+            c1 = init_repo(tmp, core=False, required_method="performance-audit")
             write_audit(
                 tmp,
                 "2026-12-04-performance-audit-load.toml",
@@ -1036,7 +1037,7 @@ result = "passed"
 closed_by = []
 report = "https://example.com/performance-report"
 [scope]
-paths = ["crates/demo"]
+paths = ["crates/demo/lib.rs"]
 
 [findings.open]
 blocker = 0
@@ -1049,10 +1050,28 @@ should-fix = 0
 nit = 0
 ''',
             )
-            rc, rep = run_checker(tmp)
-            joined = "\n".join(rep["errors"])
-            self.assertNotIn("performance-audit", joined)
-            self.assertNotIn("method must be one of", joined)
+            # A change inside the component but outside the measured path stays fresh.
+            with open(os.path.join(tmp, "crates", "demo", "other.rs"), "w") as fh:
+                fh.write("pub fn other() {}\n")
+            git(tmp, "add", "crates/demo/other.rs")
+            git(tmp, "commit", "-q", "-m", "add unmeasured code")
+            rc, rep = run_checker(tmp, "--strict")
+            self.assertEqual(rc, 0, rep)
+            self.assertEqual(rep["errors"], [])
+            demo = rep["assurance"]["demo"]
+            self.assertTrue(demo["assured"])
+            self.assertEqual(demo["methods"]["performance-audit"]["state"], "passed")
+
+            with open(os.path.join(tmp, "crates", "demo", "lib.rs"), "a") as fh:
+                fh.write("pub fn g() {}\n")
+            git(tmp, "add", "crates/demo/lib.rs")
+            git(tmp, "commit", "-q", "-m", "edit measured code")
+            rc, rep = run_checker(tmp, "--strict")
+            self.assertEqual(rc, 1, rep)
+            self.assertEqual(rep["errors"], [])
+            demo = rep["assurance"]["demo"]
+            self.assertFalse(demo["assured"])
+            self.assertEqual(demo["methods"]["performance-audit"]["state"], "stale")
             write_audit(
                 tmp,
                 "2026-12-04-performance-audit-no-report.toml",
