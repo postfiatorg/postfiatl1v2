@@ -2228,6 +2228,13 @@ fn handle_transport_block_proposal_line(
 ) -> Result<TransportBlockProposalResponseEnvelope, String> {
     let envelope = parse_transport_block_proposal_request(line)?;
     validate_transport_block_proposal_request(&envelope, data_dir, topology, local_status)?;
+    check_request_vote_sets(
+        data_dir,
+        envelope.block_height,
+        envelope.view,
+        envelope.timeout_certificate_json.as_deref(),
+        None,
+    )?;
 
     let embedded_batch_bytes = json_escaped_string_len(&envelope.batch_json);
     if embedded_batch_bytes > crate::validator_loop::MAX_VALIDATOR_LOOP_BLOCK_BYTES
@@ -2545,6 +2552,13 @@ fn handle_transport_block_vote_line(
     }
 
     let stage_start = Instant::now();
+    check_request_vote_sets(
+        data_dir,
+        envelope.block_height,
+        envelope.view,
+        envelope.timeout_certificate_json.as_deref(),
+        envelope.consensus_v2.as_ref(),
+    )?;
     let request_dir = vote_dir.join("requests");
     std::fs::create_dir_all(&request_dir).map_err(|error| {
         format!("transport block vote request directory create failed: {error}")
@@ -2757,6 +2771,100 @@ fn handle_transport_block_vote_line(
     Ok(response)
 }
 
+fn check_request_vote_sets(
+    data_dir: &Path,
+    block_height: u64,
+    view: u64,
+    timeout_certificate_json: Option<&str>,
+    consensus_v2: Option<&TransportConsensusV2VoteRequest>,
+) -> Result<(), String> {
+    if timeout_certificate_json.is_none() && consensus_v2.is_none() {
+        return Ok(());
+    }
+    let genesis = postfiat_storage::NodeStore::new(data_dir)
+        .read_genesis()
+        .map_err(|e| e.to_string())?;
+    let active = genesis.compact_votes_at(block_height);
+    if !active {
+        if consensus_v2.is_some_and(|request| {
+            matches!(
+                request.proposal.signature,
+                postfiat_types::ProposalSignature::Compact { .. }
+            ) || request
+                .prepare_qc
+                .as_ref()
+                .is_some_and(|qc| qc.votes.legacy().is_none())
+                || request.timeout_certificate.as_ref().is_some_and(|tc| {
+                    matches!(tc.votes, postfiat_types::TimeoutVotes::Compact { .. })
+                })
+        }) {
+            return Err("unexpected compact vote request before activation".into());
+        }
+        if let Some(json) = timeout_certificate_json {
+            let tc: BlockTimeoutCertificateFile =
+                serde_json::from_str(json).map_err(|e| e.to_string())?;
+            if tc
+                .consensus_v2_certificate
+                .is_some_and(|c| matches!(c.votes, postfiat_types::TimeoutVotes::Compact { .. }))
+                || tc
+                    .consensus_v2_high_qcs
+                    .iter()
+                    .any(|q| q.votes.legacy().is_none())
+            {
+                return Err("unexpected compact timeout evidence before activation".into());
+            }
+        }
+        return Ok(());
+    }
+
+    if let Some(json) = timeout_certificate_json {
+        let timeout: BlockTimeoutCertificateFile =
+            serde_json::from_str(json).map_err(|e| e.to_string())?;
+        if timeout.block_height != block_height {
+            return Err("timeout certificate height mismatch".into());
+        }
+        postfiat_node::verify_block_timeout_certificate(data_dir, &timeout)
+            .map_err(|e| e.to_string())?;
+    }
+    if let Some(request) = consensus_v2 {
+        if request.proposal.round.height != block_height {
+            return Err("consensus proposal height mismatch".into());
+        }
+        let (domain, committee) =
+            postfiat_node::consensus_v2_context_for_height(data_dir, block_height)
+                .map_err(|e| e.to_string())?;
+        let graph = read_consensus_v2_qc_graph_for_proposal(
+            data_dir,
+            &domain,
+            &committee,
+            view,
+            request.proposal.valid_qc.as_ref(),
+            request.timeout_certificate.as_ref(),
+        )
+        .map_err(|e| e.to_string())?;
+        postfiat_ordering_fast::verify_consensus_v2_proposal(
+            &domain,
+            &committee,
+            &request.proposal,
+            request.timeout_certificate.as_ref(),
+            &graph,
+            postfiat_node::live_consensus_v2_timeout_qc_merge_activation_height(data_dir)
+                .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        if let Some(qc) = request.prepare_qc.as_ref() {
+            if qc.round != request.proposal.round
+                || qc.phase != postfiat_types::ConsensusV2Phase::Prepare
+            {
+                return Err("wrong forwarded prepare QC round or phase".into());
+            }
+            postfiat_ordering_fast::verify_consensus_v2_qc(&domain, &committee, qc)
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn transport_block_vote_request(
     options: TransportBlockVoteRequestOptions,
 ) -> Result<TransportBlockVoteRequestReport, String> {
@@ -2839,58 +2947,13 @@ pub(super) fn transport_block_vote_request(
             "transport block vote request batch kind `{batch_kind}` is not supported"
         ));
     }
-    let genesis = postfiat_storage::NodeStore::new(&options.data_dir)
-        .read_genesis()
-        .map_err(|e| e.to_string())?;
-    if genesis.compact_votes_at(block_height) {
-        if let Some(json) = timeout_certificate_json.as_deref() {
-            let timeout: BlockTimeoutCertificateFile =
-                serde_json::from_str(json).map_err(|e| e.to_string())?;
-            if timeout.block_height != block_height {
-                return Err("timeout certificate height mismatch".into());
-            }
-            postfiat_node::verify_block_timeout_certificate(&options.data_dir, &timeout)
-                .map_err(|e| e.to_string())?;
-        }
-        if let Some(request) = options.consensus_v2.as_ref() {
-            if request.proposal.round.height != block_height {
-                return Err("consensus proposal height mismatch".into());
-            }
-            let (domain, committee) =
-                postfiat_node::consensus_v2_context_for_height(&options.data_dir, block_height)
-                    .map_err(|e| e.to_string())?;
-            let graph = read_consensus_v2_qc_graph_for_proposal(
-                &options.data_dir,
-                &domain,
-                &committee,
-                view,
-                request.proposal.valid_qc.as_ref(),
-                request.timeout_certificate.as_ref(),
-            )
-            .map_err(|e| e.to_string())?;
-            postfiat_ordering_fast::verify_consensus_v2_proposal(
-                &domain,
-                &committee,
-                &request.proposal,
-                request.timeout_certificate.as_ref(),
-                &graph,
-                postfiat_node::live_consensus_v2_timeout_qc_merge_activation_height(
-                    &options.data_dir,
-                )
-                .map_err(|e| e.to_string())?,
-            )
-            .map_err(|e| e.to_string())?;
-            if let Some(qc) = request.prepare_qc.as_ref() {
-                if qc.round != request.proposal.round
-                    || qc.phase != postfiat_types::ConsensusV2Phase::Prepare
-                {
-                    return Err("wrong forwarded prepare QC round or phase".into());
-                }
-                postfiat_ordering_fast::verify_consensus_v2_qc(&domain, &committee, qc)
-                    .map_err(|e| e.to_string())?;
-            }
-        }
-    }
+    check_request_vote_sets(
+        &options.data_dir,
+        block_height,
+        view,
+        timeout_certificate_json.as_deref(),
+        options.consensus_v2.as_ref(),
+    )?;
     let stage_start = Instant::now();
     let framed_payload = transport_block_vote_request_payload(
         block_height,
@@ -3038,6 +3101,13 @@ pub(super) fn transport_block_proposal_request(
     let peer = topology
         .peer(target)
         .ok_or_else(|| format!("proposal target `{target}` is not in topology"))?;
+    check_request_vote_sets(
+        data_dir,
+        expected_proposal.block_height,
+        expected_proposal.view,
+        timeout_certificate_json,
+        None,
+    )?;
     let transport_parent = TransportRequiredBlockParent::from(required_parent);
     let payload = transport_block_proposal_request_payload(
         expected_proposal.block_height,

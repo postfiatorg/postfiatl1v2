@@ -5175,6 +5175,17 @@ fn compact_certificates_cross_activation_and_restore_from_snapshot() {
         &file,
     )
     .unwrap();
+    let mut wire = serde_json::to_value(&file).unwrap();
+    postfiat_node::check_transport_certificate(&net.data_dirs[0], &wire.to_string()).unwrap();
+    let mut undersized = postfiat_types::compact_vote::CompactVoteSet::from_base64(
+        wire["certificate"]["vote_set"].as_str().unwrap(),
+    )
+    .unwrap();
+    undersized.votes.truncate(file.certificate.quorum - 1);
+    wire["certificate"]["vote_set"] = serde_json::json!(undersized.to_base64().unwrap());
+    assert!(
+        postfiat_node::check_transport_certificate(&net.data_dirs[0], &wire.to_string()).is_err()
+    );
     let postfiat_types::CertificateVotes::Compact { vote_set } = &mut file.certificate.votes else {
         panic!("expected compact votes")
     };

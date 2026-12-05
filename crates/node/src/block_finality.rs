@@ -3951,6 +3951,18 @@ fn verify_consensus_v2_timeout_extension(
                 })?;
         let (domain, validators) =
             consensus_artifacts::vote_context_at(data_dir, genesis, certificate.block_height)?;
+        if genesis.compact_votes_at(certificate.block_height) {
+            for qc in &certificate.consensus_v2_high_qcs {
+                if qc.round.height != certificate.block_height {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "timeout evidence crosses heights",
+                    ));
+                }
+                postfiat_ordering_fast::verify_consensus_v2_qc(&domain, &validators, qc)
+                    .map_err(invalid_data)?;
+            }
+        }
         let mut graph = read_consensus_v2_qc_graph_for_timeout_certificate(
             data_dir,
             &domain,
