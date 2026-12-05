@@ -2501,6 +2501,11 @@ pub(super) fn verify_replayed_blocks_with_exports(
                 ),
             )
         })?;
+        #[cfg(test)]
+        if std::env::var_os("POSTFIAT_BLOCK_PROFILE_TRACE").is_some() {
+            println!("REPLAY_ROW {} {} {} {}",
+                block.header.height, block.header.state_root, replay_state_root, replay_receipt_ids.join(","));
+        }
         if replay_state_root != block.header.state_root {
             if ordered_history_v2_active {
                 return Err(io::Error::new(

@@ -286,6 +286,8 @@ pub(super) fn write_fastpay_ledger_snapshot_sidecar(
         fastpay_fee_v1_activation_height,
         base_pending_unanchored_count,
     };
+    #[cfg(test)]
+    postfiat_storage::transactional::block_work_counts::ledger_encoded();
     let bytes = serde_json::to_vec(&snapshot).map_err(invalid_data)?;
     static SNAPSHOT_TMP_COUNTER: std::sync::atomic::AtomicU64 =
         std::sync::atomic::AtomicU64::new(1);
@@ -300,6 +302,8 @@ pub(super) fn write_fastpay_ledger_snapshot_sidecar(
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err);
     }
+    #[cfg(test)]
+    postfiat_storage::transactional::block_work_counts::sidecar_published();
     Ok(())
 }
 

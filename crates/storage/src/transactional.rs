@@ -29,6 +29,8 @@ use crate::integrity::{macs_equal, IntegrityKey, MAC_BYTES};
 use crate::ordered_history::ORDERED_HISTORY_COMMITMENT_SCHEMA;
 use crate::{NodeStore, OrderedHistoryCommitment};
 
+#[cfg(feature = "block-work-counts")]
+pub mod block_work_counts;
 mod canonical_export;
 mod export;
 mod fastpay_index;
@@ -1238,7 +1240,11 @@ impl TransactionalStore {
 
     pub fn current_state<T: DeserializeOwned>(&self, domain: &str) -> StorageResult<Option<T>> {
         self.current_state_raw(domain)?
-            .map(|bytes| decode_json(&bytes))
+            .map(|bytes| {
+                #[cfg(feature = "block-work-counts")]
+                if domain == STATE_LEDGER { block_work_counts::increment(|c| &mut c.decodes); }
+                decode_json(&bytes)
+            })
             .transpose()
     }
 
@@ -3162,7 +3168,11 @@ impl TransactionalReadSnapshot {
 
     pub fn current_state<T: DeserializeOwned>(&self, domain: &str) -> StorageResult<Option<T>> {
         self.current_state_raw(domain)?
-            .map(|bytes| decode_json(&bytes))
+            .map(|bytes| {
+                #[cfg(feature = "block-work-counts")]
+                if domain == STATE_LEDGER { block_work_counts::increment(|c| &mut c.decodes); }
+                decode_json(&bytes)
+            })
             .transpose()
     }
 
@@ -3956,6 +3966,8 @@ fn write_current_state(
         .open_table(CURRENT_STATE)
         .map_err(database_error)?;
     if let Some(value) = state.ledger {
+        #[cfg(feature = "block-work-counts")]
+        block_work_counts::ledger_encoded();
         insert_state_json(&mut table, STATE_LEDGER, value, integrity_key, counters)?;
     }
     if let Some(value) = state.governance {
@@ -4268,6 +4280,10 @@ fn insert_authenticated(
             format!("value for `{table_name}` exceeds {max_payload} bytes"),
         ));
     }
+    #[cfg(feature = "block-work-counts")]
+    if table_name == CURRENT_STATE_TABLE && key == STATE_LEDGER.as_bytes() {
+        block_work_counts::increment(|c| &mut c.writes);
+    }
     let encoded = authenticated_value(table_name, key, payload, integrity_key)?;
     table
         .insert(key, encoded.as_slice())
@@ -4288,6 +4304,10 @@ fn read_authenticated<T: ReadableTable<&'static [u8], &'static [u8]>>(
     integrity_key: &IntegrityKey,
     counters: &WorkCounterState,
 ) -> StorageResult<Option<Vec<u8>>> {
+    #[cfg(feature = "block-work-counts")]
+    if table_name == HISTORY_INDEXES_TABLE && key.starts_with(FASTPAY_ANCHOR_KEY_PREFIX) {
+        block_work_counts::increment(|c| &mut c.anchor_reads);
+    }
     validate_raw_key(key)?;
     counters.page_reads.fetch_add(1, Ordering::Relaxed);
     let Some(value) = table.get(key).map_err(database_error)? else {

@@ -130,6 +130,10 @@ pub fn validate_state_file_value_size<T: Serialize + ?Sized>(
     label: &str,
     value: &T,
 ) -> io::Result<()> {
+    #[cfg(feature = "block-work-counts")]
+    if label == "replicated ledger state" {
+        transactional::block_work_counts::ledger_encoded();
+    }
     let mut counter = SerializedSizeCounter::default();
     serde_json::to_writer_pretty(&mut counter, value).map_err(invalid_data)?;
     validate_state_file_lengths(label, counter.bytes, counter.bytes, MAX_STATE_FILE_BYTES)

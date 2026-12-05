@@ -20,3 +20,4 @@ sha3 = { workspace = true }
 
 [features]
 admission-work-counts = []
+block-work-counts = []

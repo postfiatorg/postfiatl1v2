@@ -1,0 +1,359 @@
+use super::fastpay_payment_safety::{
+    active_fastpay_certify, active_fastpay_fixture_with_accounts, active_fastpay_transfer,
+};
+use super::*;
+
+// The voter batch-service ack reads full status. The local proposer returns
+// the read summary published by the commit.
+fn postcommit_status(role: &str, dir: PathBuf) -> StatusReport {
+    let options = NodeOptions { data_dir: dir };
+    if role == "voter" {
+        crate::status(options)
+    } else {
+        crate::read_status(options)
+    }
+    .unwrap()
+}
+
+// Populate the scratch mempool without admitting a transaction inside the
+// measured interval. The profile starts with a transaction ready for a block.
+fn seed_transfer(dir: &Path, batch: &Path, receipt_ids: &[String]) {
+    let batch = read_batch_file(batch).unwrap();
+    assert_eq!(batch.transactions.len(), 1);
+    assert_eq!(receipt_ids.len(), 1);
+    let mut mempool = MempoolState::empty();
+    mempool.pending.push(MempoolEntry::new(
+        &receipt_ids[0],
+        batch.transactions[0].clone(),
+    ));
+    NodeStore::new(dir).write_mempool(&mempool).unwrap();
+}
+
+fn select_transfer(dir: &Path, expected: &Path) {
+    let selected = create_mempool_batch_with_max_bytes_retaining_pending(
+        MempoolBatchOptions {
+            data_dir: dir.to_owned(),
+            batch_file: dir.join("profile-selected-batch.json"),
+            max_transactions: 1,
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(selected, read_batch_file(expected).unwrap());
+}
+
+/// Start each measured role in a fresh validator process. In particular the
+/// voter cannot inherit the proposer's execution result or a redb handle.
+#[test]
+fn block_work_is_constant_as_the_ledger_grows() {
+    for accounts in [0, 128, 2048] {
+        let (root, dirs, owner) = active_fastpay_fixture_with_accounts(accounts);
+        let source = &dirs[0];
+        let cert = active_fastpay_transfer(&dirs, &owner);
+        owned_apply_v3(
+            NodeOptions {
+                data_dir: source.clone(),
+            },
+            &serde_json::to_string(&cert).unwrap(),
+            "validator-0",
+        )
+        .unwrap();
+        let batch = root.join("anchor-batch.json");
+        let make_batch = |file: &Path, amount| {
+            create_transfer_batch(BatchTransferOptions {
+                data_dir: source.clone(),
+                key_file: None,
+                to: "pf0123456789abcdef0123456789abcdef01234567".into(),
+                amount,
+                batch_file: file.to_owned(),
+            })
+            .unwrap();
+        };
+        make_batch(&batch, postfiat_execution::ACCOUNT_RESERVE + 10);
+        let (certificate, proposal) = active_fastpay_certify(source, &root, batch.clone());
+        assert_eq!(proposal.fastpay_pre_state_effects.len(), 1);
+        for dir in &dirs[..2] {
+            apply_batch(ApplyBatchOptions {
+                data_dir: dir.clone(),
+                batch_file: batch.clone(),
+                certificate_file: Some(certificate.clone()),
+            })
+            .unwrap();
+        }
+        let batch = root.join("measured-batch.json");
+        make_batch(&batch, postfiat_execution::ACCOUNT_RESERVE + 11);
+        active_fastpay_certify(source, &root, batch);
+        let mut passed = true;
+        for (role, dir) in [("voter", &dirs[1]), ("proposer", source)] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "tests::block_ledger_work::measure_role",
+                    "--nocapture",
+                ])
+                .env("POSTFIAT_BLOCK_WORK_FIXTURE", &root)
+                .env("POSTFIAT_BLOCK_WORK_STORE", dir)
+                .env("POSTFIAT_BLOCK_WORK_ROLE", role)
+                .output()
+                .unwrap();
+            let details = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            println!("{accounts} extra accounts, {role}: {details}");
+            passed &= output.status.success();
+        }
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(
+            passed,
+            "role counters differed at {accounts} extra accounts"
+        );
+    }
+}
+
+#[test]
+#[ignore = "subprocess of block_work_is_constant_as_the_ledger_grows"]
+fn measure_role() {
+    let root = PathBuf::from(std::env::var_os("POSTFIAT_BLOCK_WORK_FIXTURE").unwrap());
+    let dir = PathBuf::from(std::env::var_os("POSTFIAT_BLOCK_WORK_STORE").unwrap());
+    let role = std::env::var("POSTFIAT_BLOCK_WORK_ROLE").unwrap();
+    let batch = root.join("measured-batch.json");
+    let proposal_file = root.join("proposal.json");
+    let proposal = read_block_proposal_file(&proposal_file).unwrap();
+    seed_transfer(&dir, &batch, &proposal.receipt_ids);
+    let keys = dir.join(VALIDATOR_KEYS_FILE);
+    let tip = NodeStore::new(&dir).read_chain_tip().unwrap();
+    let _ = postfiat_storage::transactional::block_work_counts::take();
+    super::super::state_commitment::BLOCK_ROOT_HASHES.with(|count| count.set(0));
+    prune_unexecutable_mempool_entries(&dir).unwrap();
+    if role == "proposer" {
+        select_transfer(&dir, &batch);
+        propose_batch_with_required_parent_with_timings(
+            BatchProposalOptions {
+                data_dir: dir.clone(),
+                verify_block_log: false,
+                batch_kind: None,
+                batch_file: batch.clone(),
+                proposal_file: proposal_file.clone(),
+                view: Some(proposal.view),
+                timeout_certificate_file: None,
+                key_file: Some(keys.clone()),
+                validator_id: Some(proposal.proposer.clone()),
+            },
+            &RequiredBlockParent {
+                height: tip.height,
+                block_hash: tip.block_hash,
+                state_root: tip.state_root,
+            },
+        )
+        .unwrap();
+    }
+    create_block_vote(BlockVoteOptions {
+        data_dir: dir.clone(),
+        verify_block_log: false,
+        key_file: keys,
+        validator_id: Some(if role == "proposer" {
+            proposal.proposer
+        } else {
+            "validator-1".into()
+        }),
+        batch_file: Some(batch.clone()),
+        proposal_file: Some(proposal_file),
+        timeout_certificate_file: None,
+        block_height: Some(proposal.block_height),
+        vote_file: root.join("measured-vote.json"),
+    })
+    .unwrap();
+    apply_batch(ApplyBatchOptions {
+        data_dir: dir.clone(),
+        batch_file: batch,
+        certificate_file: Some(root.join("certificate.json")),
+    })
+    .unwrap();
+    postcommit_status(&role, dir);
+    let counts = postfiat_storage::transactional::block_work_counts::take();
+    let hashes = super::super::state_commitment::BLOCK_ROOT_HASHES.with(|count| count.get());
+    println!("{role}: {counts:?}, roots={hashes}");
+    assert_eq!(
+        (
+            counts.decodes,
+            hashes,
+            counts.anchor_reads,
+            counts.encodes,
+            counts.writes,
+            counts.sidecar_writes
+        ),
+        (1, 1, 1, 1, 1, 1)
+    );
+}
+
+/// Offline profile. The fixture contains a verified parent generation and
+/// the next archived block, payload and certificate. Each run copies the
+/// parent before applying the block. No validator signing keys are needed.
+#[test]
+#[ignore = "requires an offline archive fixture; run once per role and sample"]
+fn archived_block_role_profile() {
+    let input = PathBuf::from(std::env::var_os("POSTFIAT_BLOCK_PROFILE_INPUT").unwrap());
+    let source =
+        std::fs::canonicalize(std::env::var_os("POSTFIAT_BLOCK_PROFILE_PARENT").unwrap()).unwrap();
+    let role = std::env::var("POSTFIAT_BLOCK_PROFILE_ROLE").unwrap();
+    assert!(matches!(role.as_str(), "voter" | "proposer"));
+    let pointer = NodeStore::try_new_read_only(&source)
+        .unwrap()
+        .transactional_generation_pointer()
+        .unwrap()
+        .unwrap();
+    let relative_db = pointer.database_directory.strip_prefix(&source).unwrap();
+    let dir = unique_test_dir("postfiat-archive-block-profile");
+    assert!(!dir.exists());
+    assert!(std::process::Command::new("cp")
+        .args(["-a", "--reflink=auto", "--"])
+        .arg(&source)
+        .arg(&dir)
+        .status()
+        .unwrap()
+        .success());
+    let store = NodeStore::new(&dir);
+    store
+        .publish_transactional_generation(dir.join(relative_db), &pointer.migration_packet_root)
+        .unwrap();
+    let block: BlockRecord =
+        read_json_file(&input.join("archived-block.json"), "archived block").unwrap();
+    let header = &block.header;
+    let batch = input.join("archived-batch.json");
+    let cert = input.join("certificate.json");
+    let proposal_file = dir.join("measured-proposal.json");
+    let genesis = store.read_genesis().unwrap();
+    let tip = store.read_chain_tip().unwrap();
+    assert_eq!(tip.block_hash, header.parent_hash);
+    let proposal = BlockProposalFile {
+        schema: BLOCK_PROPOSAL_FILE_SCHEMA.into(),
+        chain_id: genesis.chain_id.clone(),
+        genesis_hash: genesis_hash(&genesis),
+        protocol_version: genesis.protocol_version,
+        block_height: header.height,
+        view: header.view,
+        parent_hash: header.parent_hash.clone(),
+        proposer: header.proposer.clone(),
+        batch_kind: header.batch_kind.clone(),
+        batch_id: header.batch_id.clone(),
+        payload_hash: batch_archive_payload_hash(
+            &genesis,
+            &header.batch_kind,
+            &header.batch_id,
+            &std::fs::read_to_string(&batch).unwrap(),
+        )
+        .unwrap(),
+        state_root: header.state_root.clone(),
+        bridge_exit_root: header.bridge_exit_root.clone(),
+        pftl_uniswap_receipt_root: header.pftl_uniswap_receipt_root.clone(),
+        external_lane_export_root: header.external_lane_export_root.clone(),
+        block_time_ms: header.block_time_ms,
+        late_votes: header.late_votes.clone(),
+        receipt_count: header.receipt_count,
+        receipt_ids: block.receipt_ids.clone(),
+        fastpay_pre_state_effects: block.fastpay_pre_state_effects.clone(),
+        signature: None,
+    };
+    write_block_proposal_file(&proposal_file, &proposal).unwrap();
+    seed_transfer(&dir, &batch, &proposal.receipt_ids);
+    let _ = postfiat_storage::transactional::block_work_counts::take();
+    crate::state_commitment::BLOCK_ROOT_HASHES.with(|c| c.set(0));
+    let started = std::time::Instant::now();
+    let round_lease = (role == "proposer").then(|| store.transactional_store().unwrap());
+    prune_unexecutable_mempool_entries(&dir).unwrap();
+    if role == "voter" {
+        let _request_lease = store.transactional_store().unwrap();
+        crate::block_vote_target(
+            &store,
+            &genesis,
+            Some(&batch),
+            Some(&proposal_file),
+            None,
+            Some(header.height),
+        )
+        .unwrap();
+        crate::storage_vote_guard::require_unambiguous_storage_for_vote(
+            &dir,
+            header.height,
+            Some(&header.parent_hash),
+        )
+        .unwrap();
+    } else {
+        select_transfer(&dir, &batch);
+        let built = propose_batch_with_required_parent_with_timings(
+            BatchProposalOptions {
+                data_dir: dir.clone(),
+                verify_block_log: false,
+                batch_kind: Some(header.batch_kind.clone()),
+                batch_file: batch.clone(),
+                proposal_file,
+                view: Some(header.view),
+                timeout_certificate_file: None,
+                key_file: None,
+                validator_id: None,
+            },
+            &RequiredBlockParent {
+                height: tip.height,
+                block_hash: tip.block_hash,
+                state_root: tip.state_root,
+            },
+        )
+        .unwrap();
+        assert_eq!(built.proposal, proposal);
+        // Signing the proposal and issuing the local verified-proposal vote
+        // independently check the canonical parent and its current records.
+        for _ in 0..2 {
+            crate::storage_vote_guard::require_unambiguous_storage_for_vote(
+                &dir,
+                header.height,
+                Some(&header.parent_hash),
+            )
+            .unwrap();
+        }
+    }
+    let prepare_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let applied = apply_batch_with_expected_commit_identity(
+        ApplyBatchOptions {
+            data_dir: dir.clone(),
+            batch_file: batch,
+            certificate_file: Some(cert),
+        },
+        &ExpectedBatchCommitIdentity {
+            block_height: header.height,
+            block_hash: header.block_hash.clone(),
+            state_root: header.state_root.clone(),
+            certificate_id: header.certificate_id.clone(),
+        },
+    )
+    .unwrap();
+    let report = postcommit_status(&role, dir.clone());
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let counts = postfiat_storage::transactional::block_work_counts::take();
+    let hashes = crate::state_commitment::BLOCK_ROOT_HASHES.with(|c| c.get());
+    assert_eq!(report.block_tip_hash, header.block_hash);
+    assert_eq!(report.state_root, header.state_root);
+    assert_eq!(
+        applied
+            .receipts
+            .iter()
+            .map(|r| &r.tx_id)
+            .collect::<Vec<_>>(),
+        block.receipt_ids.iter().collect::<Vec<_>>()
+    );
+    println!("ARCHIVE_PROFILE role={role} elapsed_ms={elapsed_ms:.3} prepare_ms={prepare_ms:.3} decodes={} root_hashes={hashes} anchor_reads={} encodes={} writes={} sidecars={}", counts.decodes, counts.anchor_reads, counts.encodes, counts.writes, counts.sidecar_writes);
+    drop(round_lease);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Print locally recomputed roots and receipt IDs before the historical root
+/// exceptions. Compare the output from two revisions of the same archive.
+#[test]
+#[ignore = "requires an imported public archive"]
+fn archived_replay_rows() {
+    assert!(std::env::var_os("POSTFIAT_BLOCK_PROFILE_TRACE").is_some());
+    let data_dir = PathBuf::from(std::env::var_os("POSTFIAT_BLOCK_PROFILE_STORE").unwrap());
+    assert!(verify_blocks(NodeOptions { data_dir }).unwrap().verified);
+}

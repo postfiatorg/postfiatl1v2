@@ -77,7 +77,7 @@ zeroize = { workspace = true }
 socket2 = "0.6"
 
 [dev-dependencies]
-postfiat-storage = { path = "../storage", features = ["admission-work-counts"] }
+postfiat-storage = { path = "../storage", features = ["admission-work-counts", "block-work-counts"] }
 postfiat-crypto-provider = { path = "../crypto_provider", features = ["admission-work-counts"] }
 postfiat-types = { path = "../types", features = ["test-second-release"] }
 orchard = { workspace = true }
