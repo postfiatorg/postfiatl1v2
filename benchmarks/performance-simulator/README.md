@@ -111,9 +111,15 @@ What is judged, and when:
   its median is one or two observations, and between two runs of one code it
   moves as far as a regression would.
 
-So a comparison of the quick template `local-4-smoke` (2 to 28 observations in
+So a comparison of the quick template `local-4-smoke` (2 to 26 observations in
 a step) is NOT DECIDED on its times when the code is unchanged, and still
 fails on a chain three times slower, a bigger block and a heavier validator.
+
+No default template can end PASS: `local-6` has two steps under 40
+transactions, `default-25` has one and `local-4-smoke` has every step under
+40 (spec, Section 8.3 and open item O15). The headline of a comparison says
+how many numbers were judged, how many rows were only listed, and why each
+number that could not be judged was not.
 
 A number the earlier runs have and the new one lacks fails. A result file that
 disagrees with itself (counts that do not add up, a step that passed without
@@ -189,12 +195,20 @@ format and are that machine's local reference. They are not the 25-machine
 baseline. The spec's Section 11 reads them.
 
 Five runs of `local-6` made by one binary: two passed, and three failed the
-long-run check on a rising apply time (8 to 13 % over 600 blocks, under the
-step limit of 20 %, with a trend above its limit of 20 % per 1,000 blocks).
-Whether that is the chain or the busy machine is not known. A run that fails
-is no reference for `compare`, so one passing run was compared with the other
-and no time was judged: NOT DECIDED. The sixth file is the control, which is
-meant to fail.
+long-run check on a late rise of the apply time (8 to 13 % over 600 blocks,
+under the step limit of 20 %, with a trend above its limit of 20 % per 1,000
+blocks). Whether those late rises are the chain's or the busy machine's is not
+settled. A run that fails is no reference for `compare`, so one passing run was
+compared with the other and no time was judged: NOT DECIDED. The sixth file is
+the control, which is meant to fail.
+
+Four diagnostics, not samples, are in
+[`samples/diagnostics/`](samples/diagnostics/). With a new account on every
+transfer the apply time climbs by about a tenth per 1,000 blocks over 1,800
+blocks; paying existing addresses, it stays flat. The time to make a block
+climbs in both long runs: one phase of the proposer's round, the outbox
+resume, goes from about 55 ms to about 150 ms at block 1,200. C6 held in all
+four. The spec's Section 11.7 reads them.
 
 ## Tests
 
@@ -202,6 +216,6 @@ meant to fail.
 PYTHONPATH=python python3 -m pytest python/tests/test_performance_simulator.py
 ```
 
-139 tests, about a minute. No test needs a chain or a remote machine; one
+140 tests, about a minute. No test needs a chain or a remote machine; one
 starts an sshd of its own on a loopback port to try a wrong host key against
 the real ssh client, and is skipped where the user cannot start one.
