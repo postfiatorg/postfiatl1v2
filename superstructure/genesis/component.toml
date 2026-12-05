@@ -1,0 +1,18 @@
+id = "genesis"
+title = "Genesis and the port (new chain)"
+kind = "feature"
+core = true
+visibility = "community"
+owner = ""
+summary = "Defines the new chain's initial supply, signing roster and settlement of claims on the present chain."
+proof_not_applicable = "This specification governs launch decisions and reconciliation. There is no successor genesis builder or port implementation here to prove."
+
+[spec]
+path = "docs/specs/genesis-and-port-v1.md"
+
+[code]
+paths = []
+keywords = []
+
+[assurance]
+required = ["spec-fact-check"]
