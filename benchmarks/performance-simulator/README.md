@@ -21,8 +21,8 @@ scripts/performance-simulation run --build
 It builds `postfiat-node` and `postfiat-rpc-sdk` in release mode, starts six
 validators as processes on this machine (template `local-6`), runs the steps,
 stops everything and prints `RESULT PASS` or `RESULT FAIL` with the checks that
-failed. It takes about twenty-five minutes after the build on a shared machine
-(22 to 27 minutes in the samples below). It needs about 2 GB of memory and,
+failed. It takes about seventeen minutes after the build on a shared machine
+(17 to 18 minutes in the samples below). It needs about 2 GB of memory and,
 while it runs, about 4 GB of disk; it writes only below `runs/`.
 
 The record of the run is `runs/<run id>/`:
@@ -101,8 +101,8 @@ What is judged, and when:
   same number of transactions in every run.
 - A time or a rate only with enough evidence: two or more separate earlier
   runs, at least 40 observations behind the number in every run, and earlier
-  runs that agree closely enough (the limit comes to 50 % or less; it is twice
-  their spread and at least 10 %).
+  runs that agree closely enough (the limit comes to 50 % or less; it is four
+  times their spread, read over all their numbers, and at least 10 %).
 - Without that evidence a small change is "not enough evidence": the comparison
   is NOT DECIDED and never FAIL or PASS. Only a gross change is a regression
   there: more than twice as slow as the slowest earlier run, with none of the
@@ -188,12 +188,13 @@ Treat its first run as a rehearsal of the tool.
 format and are that machine's local reference. They are not the 25-machine
 baseline. The spec's Section 11 reads them.
 
-Three runs of `local-6` made by one binary: two passed, and one failed the
-long-run check by 21 % against a limit of 20 % while other work loaded the
-machine (its load average rose during the run; the run after it held). A run
-that fails is no reference for `compare`, so the passing run was compared
-with one earlier run and no time was judged. The fourth file is the control,
-which is meant to fail.
+Five runs of `local-6` made by one binary: two passed, and three failed the
+long-run check on a rising apply time (8 to 13 % over 600 blocks, under the
+step limit of 20 %, with a trend above its limit of 20 % per 1,000 blocks).
+Whether that is the chain or the busy machine is not known. A run that fails
+is no reference for `compare`, so one passing run was compared with the other
+and no time was judged: NOT DECIDED. The sixth file is the control, which is
+meant to fail.
 
 ## Tests
 
@@ -201,6 +202,6 @@ which is meant to fail.
 PYTHONPATH=python python3 -m pytest python/tests/test_performance_simulator.py
 ```
 
-135 tests, about a minute. No test needs a chain or a remote machine; one
+139 tests, about a minute. No test needs a chain or a remote machine; one
 starts an sshd of its own on a loopback port to try a wrong host key against
 the real ssh client, and is skipped where the user cannot start one.

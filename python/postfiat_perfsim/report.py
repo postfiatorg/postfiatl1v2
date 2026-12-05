@@ -439,21 +439,39 @@ def judge_size(name: str, old_runs, new_runs, step_of) -> dict[str, Any]:
 
     A run's own smallest block may have kept other votes than another run's,
     and then the two are not the same block: the first smoke comparison failed
-    a run of unchanged code on 11 % more bytes that were one more vote."""
+    a run of unchanged code on 11 % more bytes that were one more vote.
+
+    A step with several senders holds a one-transaction block by chance or
+    not: in one run of 5 December the step of twenty senders had one, in four
+    others none. Its absence is no loss of data and no pass, so it is not
+    judged. A step with no block at all is a loss, and fails."""
 
     new_tables, old_tables = vote_tables(new_runs, step_of), vote_tables(old_runs, step_of)
     tables = new_tables + old_tables
     row = {"number": name, "kind": "size", "old": None, "new": None, "change_pct": None,
            "limit_pct": SIZE_TOLERANCE_PCT, "spread_pct": None, "verdict": "not measured",
            "decides": False, "reason": None, "votes": None, "judged": False}
+
+    def blocks_of(run):
+        return dig(step_of(run), ("blocks", "count")) or 0
+
     if any(old_tables) and not any(new_tables):
-        # The earlier runs have such blocks and the new one has none: never a pass.
+        if all(blocks_of(run) > 0 for run in new_runs):
+            row.update(verdict="not decided", reason=(
+                "the new run made no one-transaction block in this step ("
+                + ", ".join(f"{blocks_of(run)} blocks" for run in new_runs)
+                + "): nothing here to compare the earlier runs' block with"))
+            return row
+        # The earlier runs have such blocks and the new one has none, nor any other: never a pass.
         row.update(verdict="missing", decides=True)
         return row
     if not tables or not all(tables):
+        # A run with blocks but none with one transaction (chance, in a step of several senders), or
+        # one written by an older simulator that does not list them by votes.
         row.update(verdict="not decided", reason=(
-            "a run does not list its one-transaction blocks by votes (an older simulator wrote it), "
-            "so no two of these blocks are known to be the same block"))
+            f"{sum(1 for table in tables if not table)} of the runs made no one-transaction block in "
+            "this step, or do not list them by votes, so no two of these blocks are known to be the "
+            "same block"))
         return row
     common = set.intersection(*(set(entries) for entries in tables))
     if not common:

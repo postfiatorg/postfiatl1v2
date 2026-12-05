@@ -1296,9 +1296,32 @@ def test_compare_fails_when_the_new_run_lacks_a_number_or_a_step():
 
     old = two_references()
     no_size = new_build()
-    no_size["steps"][0]["blocks"]["one_transaction_record_bytes_by_votes"] = []
+    no_size["steps"][0]["blocks"].update(count=0, one_transaction_record_bytes_by_votes=[])
     out = report.compare(no_size, old)
     assert out["verdict"] == "FAIL" and row(out, "vote tuple every run has")["verdict"] == "missing"
+    # A step of several senders holds a one-transaction block by chance: run 4 of 5 December had
+    # one in the step of twenty senders and runs 1, 2, 3 and 5 none, on one binary. A new run
+    # without one is not judged there, and the comparison is not a failure for it.
+    with_one = result_fixture(run_id="o4")
+    with_one["steps"][0]["blocks"]["one_transaction_record_bytes_by_votes"] = [one_tx((5, 5, 5), 1, 165_761)]
+    also = copy.deepcopy(with_one)
+    also["run_id"] = "o5"
+    none = new_build("n")
+    none["steps"][0]["blocks"].update(count=47, one_transaction_record_bytes_by_votes=[])
+    out = report.compare(none, [with_one, also])
+    size = row(out, "vote tuple every run has")
+    assert (size["verdict"], size["decides"], out["verdict"]) == ("not decided", False, "NOT DECIDED")
+    assert "made no one-transaction block in this step (47 blocks)" in size["reason"]
+    # The other way round, earlier runs without such a block and a new run with one: not judged either.
+    without = result_fixture(run_id="o1")
+    without["steps"][0]["blocks"].update(count=47, one_transaction_record_bytes_by_votes=[])
+    other = copy.deepcopy(without)
+    other["run_id"] = "o2"
+    out = report.compare(with_one, [without, other])
+    assert out["verdict"] == "NOT DECIDED"
+    assert "2 of the runs made no one-transaction block in this step" in row(out, "vote tuple every run has")["reason"]
+    # A one-sender step of the same binary still has its block in every run, and is judged.
+    assert report.compare(new_build("n"), old)["verdict"] == "PASS"
     assert report.compare(new_build(memory_per_validator_mb={}), old)["verdict"] == "FAIL"
     no_time = new_build()
     no_time["steps"][0]["time_to_confirm_s"]["median"] = None
@@ -2886,7 +2909,7 @@ def test_a_run_fetches_and_removes_only_the_folders_it_made(tmp_path):
     run = machines_run(tmp_path, script)
     result = run.execute()
     assert "HostError" in result["error"] and "mkdir" in result["error"]
-    assert sorted(script.created) == [ADDRESSES[0], ADDRESSES[2]]
+    assert ADDRESSES[0] in script.created and ADDRESSES[1] not in script.created
     # validator-1 got the preflight and the one attempt to create its folder, which was refused: no copy,
     # no signal, no fetch and no removal.
     stranger = script.sent_to(ADDRESSES[1])
@@ -2894,10 +2917,16 @@ def test_a_run_fetches_and_removes_only_the_folders_it_made(tmp_path):
     assert sum("mkdir" in command for command in stranger) == 1
     assert not any(command.startswith("scp") or word in command for command in stranger
                    for word in ("kill -TERM", "kill -KILL", "rm -rf --", "setsid nohup timeout -k"))
+    # A host whose folder the run made is fetched from and removed. (The third host's deploy is
+    # cancelled when the second fails if it has not begun by then; on a loaded machine that happens,
+    # and then that host is not touched at all.)
     for address in (ADDRESSES[0], ADDRESSES[2]):
         mine = script.sent_to(address)
-        assert any(command.startswith("scp") for command in mine)
-        assert any("rm -rf -- " in command for command in mine)
+        if address in script.created:
+            assert any(command.startswith("scp") for command in mine)
+            assert any("rm -rf -- " in command for command in mine)
+        else:
+            assert len(mine) == 1 and "machine_id_sha256" in mine[0]
     assert result["clean_up"] == {"problems": [], "hosts_not_cleaned": []}
 
 
