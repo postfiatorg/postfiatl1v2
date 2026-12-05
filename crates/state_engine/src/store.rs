@@ -1,10 +1,11 @@
 use super::*;
 use pack::{Output, Pack, Sum};
 use rayon::prelude::*;
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
-    io::{BufReader, Seek, Write},
+    io::{self, BufReader, Seek, Write},
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
     sync::{Arc, Weak},
@@ -16,11 +17,16 @@ struct Evidence {
     file: Arc<File>,
     offset: u64,
     len: u32,
+    digest: Sum,
+    record_bytes: u64,
 }
 impl Evidence {
     fn read(&self) -> Result<Vec<u8>> {
         let mut b = vec![0; self.len as usize];
         self.file.read_exact_at(&mut b, self.offset)?;
+        if Sha256::digest(&b).as_slice() != self.digest {
+            return Err(bad("retained evidence digest"));
+        }
         Ok(b)
     }
 }
@@ -37,6 +43,7 @@ fn new_segment(dir: &Path, h: u64, c: &Config) -> Result<Segment> {
         .write(true)
         .create_new(true)
         .open(segment_path(dir, h))?;
+    file.lock_shared()?;
     c.event("segment create")?;
     file.sync_all()?;
     c.event("segment create sync")?;
@@ -50,6 +57,7 @@ fn new_segment(dir: &Path, h: u64, c: &Config) -> Result<Segment> {
 pub struct Engine {
     dir: PathBuf,
     _lock: File,
+    session: Arc<()>,
     view: View,
     genesis: Sum,
     verify: Arc<Verify>,
@@ -62,7 +70,7 @@ pub struct Engine {
 }
 enum Retired {
     Segment(Weak<File>, PathBuf),
-    Pack(Weak<PathBuf>, PathBuf),
+    Pack(Weak<pack::Generation>, PathBuf),
 }
 impl Drop for Engine {
     fn drop(&mut self) {
@@ -123,7 +131,7 @@ impl Engine {
             } else {
                 scratch.write_all(&sealed)?;
             }
-            let row = Row::new(k, tree::hash(2, &[&v]), source.clone(), pos, len);
+            let row = Row::new(k, digest::hash(2, &[&v]), source.clone(), pos, len);
             pos = pos
                 .checked_add(u64::from(len))
                 .ok_or_else(|| bad("origin size"))?;
@@ -149,7 +157,7 @@ impl Engine {
             version: c.version,
             prior: (0, c.expected),
             config: c.clone(),
-            generation: Arc::default(),
+            generation: Arc::new(pack::Generation::new(build.path())?),
         };
         if view.wrapped() != c.expected {
             return Err(bad("genesis root"));
@@ -194,13 +202,20 @@ impl Engine {
         let (view, history) = if current == genesis {
             (origin.view, Vec::new())
         } else {
-            Self::verify_pack(dir, current, origin.view, &*verify)?
+            Self::verify_pack(
+                dir,
+                current,
+                origin.view,
+                &*verify,
+                tempfile::tempfile_in(dir)?,
+            )?
         };
         let first = view
             .height
             .checked_add(1)
             .ok_or_else(|| bad("cut height overflow"))?;
         let mut names = BTreeMap::new();
+        let mut retired = Vec::new();
         for e in fs::read_dir(dir)? {
             let name = e?.file_name();
             if let Some(n) = name.to_str().and_then(|s| s.strip_prefix("segment-")) {
@@ -210,6 +225,8 @@ impl Engine {
                 }
                 if h >= first {
                     names.insert(h, segment_path(dir, h));
+                } else {
+                    retired.push(Retired::Segment(Weak::new(), segment_path(dir, h)));
                 }
             }
         }
@@ -220,6 +237,7 @@ impl Engine {
         let mut db = Self {
             dir: dir.into(),
             _lock: lock,
+            session: Arc::new(()),
             view,
             genesis,
             verify,
@@ -228,17 +246,25 @@ impl Engine {
             segments: vec![],
             offset: 0,
             history,
-            retired: vec![],
+            retired,
         };
         for (h, p) in names {
             if db.view.height.checked_add(1) != Some(h) {
                 return Err(bad("interior segment gap"));
             }
             let file = Arc::new(OpenOptions::new().read(true).write(true).open(p)?);
+            file.lock_shared()?;
             db.scan(file.clone(), h == last)?;
+            // A complete record can survive a process exit in the kernel page cache.
+            // Make it durable before a witness or a reader can observe the recovered tip.
+            file.sync_all()?;
+            db.view.config.event("recovery segment sync")?;
             db.segments.push(Segment { start: h, file });
         }
+        // Persist a CURRENT rename that may have survived an interrupted directory fsync.
+        pack::sync_dir(dir, &db.view.config)?;
         db.reconcile()?;
+        db.collect()?;
         Ok(db)
     }
     fn verify_pack(
@@ -246,12 +272,12 @@ impl Engine {
         sum: Sum,
         mut replay: View,
         verify: &Verify,
+        mut tmp: File,
     ) -> Result<(View, Vec<(Hash, Evidence)>)> {
         let pack = Pack::open(dir, sum, replay.config.clone())?;
         let mut archive = BufReader::new(pack.archive);
         archive.rewind()?;
         let source = Arc::new(archive.get_ref().try_clone()?);
-        let mut tmp = tempfile::tempfile_in(dir)?;
         let file = Arc::new(tmp.try_clone()?);
         let mut offset = 0u64;
         let mut left = pack.archive_len;
@@ -271,6 +297,8 @@ impl Engine {
                     file: source.clone(),
                     offset: pos,
                     len: evidence.len() as u32,
+                    digest: Sha256::digest(&evidence).into(),
+                    record_bytes: record.len() as u64,
                 },
             ));
             replay = next;
@@ -284,13 +312,9 @@ impl Engine {
         {
             return Err(bad("archive and pack disagree"));
         }
-        pack.view.visit(|k, v| {
-            if replay.get(k)?.as_deref() == Some(v) {
-                Ok(())
-            } else {
-                Err(bad("archive row mismatch"))
-            }
-        })?;
+        replay
+            .tree
+            .compare_rows(&pack.view.tree, &replay.config, 0)?;
         Ok((pack.view, history))
     }
     fn scan(&mut self, file: Arc<File>, last: bool) -> Result<()> {
@@ -314,6 +338,9 @@ impl Engine {
                 }
                 // A witness must be reconciled with the verified prefix before discarding any bytes.
                 self.check_witness()?;
+                let mut tail = vec![0; usize::try_from(remain).map_err(|_| bad("tail length"))?];
+                file.read_exact_at(&mut tail, pos)?;
+                self.check_partial(&tail, file.clone(), pos)?;
                 file.set_len(pos)?;
                 self.view.config.event("tail truncate")?;
                 file.sync_all()?;
@@ -327,6 +354,59 @@ impl Engine {
             pos += n as u64;
         }
         self.offset = pos;
+        Ok(())
+    }
+    fn check_partial(&self, tail: &[u8], file: Arc<File>, pos: u64) -> Result<()> {
+        // Validate every known fixed field that has arrived. Once the evidence is
+        // present its independent execution determines even the missing suffix bytes.
+        if tail.len() < 8 {
+            let mut min = [0; 8];
+            min[..tail.len()].copy_from_slice(tail);
+            if u64::from_be_bytes(min) > self.view.config.record_budget as u64 {
+                return Err(bad("partial length exceeds budget"));
+            }
+            return Ok(());
+        }
+        let mut prefix = b"PFWAL2".to_vec();
+        prefix.extend(
+            self.view
+                .height
+                .checked_add(1)
+                .ok_or_else(|| bad("height overflow"))?
+                .to_be_bytes(),
+        );
+        prefix.extend(self.view.id);
+        let known = (tail.len() - 8).min(prefix.len());
+        if prefix[..known] != tail[8..8 + known] {
+            return Err(bad("invalid partial record header"));
+        }
+        let mut at = 174;
+        for _ in 0..2 {
+            let Some(tag) = tail.get(at) else {
+                return Ok(());
+            };
+            match tag {
+                0 => at += 1,
+                1 => at += 49,
+                _ => return Err(bad("partial option tag")),
+            }
+        }
+        let Some(raw_len) = tail.get(at..at + 4) else {
+            return Ok(());
+        };
+        let end = (at + 4)
+            .checked_add(u32::from_be_bytes(raw_len.try_into().unwrap()) as usize)
+            .ok_or_else(|| bad("partial evidence length"))?;
+        if end as u64 + 40 > u64::from_be_bytes(tail[..8].try_into().unwrap()) {
+            return Err(bad("partial evidence exceeds record"));
+        }
+        if let Some(e) = tail.get(at + 4..end) {
+            let b = (self.verify)(&self.view, e)?;
+            let (_, expected) = codec::stage(&self.view, e, b, file, pos)?;
+            if !expected.starts_with(tail) {
+                return Err(bad("malformed complete length or damaged tail"));
+            }
+        }
         Ok(())
     }
     fn replay_record(&mut self, record: &[u8], file: Arc<File>, pos: u64) -> Result<()> {
@@ -343,9 +423,38 @@ impl Engine {
                 file,
                 offset: at,
                 len: e.len() as u32,
+                digest: Sha256::digest(e).into(),
+                record_bytes: record.len() as u64,
             },
         ));
         self.view = next;
+        Ok(())
+    }
+    // A different valid certificate can identify the same child. Verify it against
+    // its historical parent, without changing the journal or an existing publication.
+    fn verify_retry(&self, h: u64, id: Hash, e: &[u8]) -> Result<()> {
+        let mut parent = Pack::open(&self.dir, self.genesis, self.view.config.clone())?.view;
+        let mut scratch = tempfile::tempfile_in(&self.dir)?;
+        let file = Arc::new(scratch.try_clone()?);
+        let mut pos = 0u64;
+        for (expected, source) in self.history.iter().take((h - 1) as usize) {
+            let bytes = source.read()?;
+            let block = (self.verify)(&parent, &bytes)?;
+            let (next, record) = codec::stage(&parent, &bytes, block, file.clone(), pos)?;
+            if next.id != *expected {
+                return Err(bad("historical parent mismatch"));
+            }
+            scratch.write_all(&record)?;
+            pos = pos
+                .checked_add(record.len() as u64)
+                .ok_or_else(|| bad("history size"))?;
+            parent = next;
+        }
+        let block = (self.verify)(&parent, e)?;
+        if block.height != h || block.id != id {
+            return Err(bad("retry evidence identity"));
+        }
+        codec::stage(&parent, e, block, file, pos)?;
         Ok(())
     }
     fn id_at(&self, h: u64) -> Option<Hash> {
@@ -406,11 +515,11 @@ impl Engine {
         }
         if let Some((h, id)) = target {
             if h <= self.view.height {
-                if h == 0
-                    || self.id_at(h) != Some(id)
-                    || self.history[(h - 1) as usize].1.read()? != e
-                {
-                    return Err(bad("existing height identity or evidence mismatch"));
+                if h == 0 || self.id_at(h) != Some(id) {
+                    return Err(bad("existing height identity mismatch"));
+                }
+                if Sha256::digest(e).as_slice() != self.history[(h - 1) as usize].1.digest {
+                    self.verify_retry(h, id, e)?;
                 }
                 return Ok((h, id));
             }
@@ -443,6 +552,8 @@ impl Engine {
                 file,
                 offset,
                 len: e.len() as u32,
+                digest: Sha256::digest(e).into(),
+                record_bytes: record.len() as u64,
             },
         ));
         self.view = next;
@@ -473,6 +584,7 @@ impl Engine {
         Ok(Checkpoint {
             dir: self.dir.clone(),
             cut: self.view.clone(),
+            session: self.session.clone(),
             archive: self.history.iter().map(|(_, e)| e.clone()).collect(),
             reserve,
             genesis: self.genesis,
@@ -483,7 +595,8 @@ impl Engine {
     /// Install a built generation, rebase the verified suffix and retire unleased files.
     pub fn finish_checkpoint(&mut self, packed: BuiltCheckpoint) -> Result<()> {
         self.ready()?;
-        if packed.dir != self.dir
+        if !Arc::ptr_eq(&packed.session, &self.session)
+            || packed.dir != self.dir
             || pack::pointer(&self.dir, "CURRENT")? != packed.origin
             || self.id_at(packed.height) != Some(packed.id)
         {
@@ -532,12 +645,28 @@ impl Engine {
         let c = &self.view.config;
         let mut i = 0;
         while i < self.retired.len() {
-            match &self.retired[i] {
-                Retired::Segment(w, p) if w.strong_count() == 0 => fs::remove_file(p)?,
-                Retired::Pack(w, p) if w.strong_count() == 0 => fs::remove_dir_all(p)?,
+            let (path, is_dir) = match &self.retired[i] {
+                Retired::Segment(w, p) if w.strong_count() == 0 => (p, false),
+                Retired::Pack(w, p) if w.strong_count() == 0 => (p, true),
                 _ => {
                     i += 1;
                     continue;
+                }
+            };
+            if path.try_exists()? {
+                let lease = File::open(path)?;
+                match lease.try_lock() {
+                    Ok(()) => (),
+                    Err(std::fs::TryLockError::WouldBlock) => {
+                        i += 1;
+                        continue;
+                    }
+                    Err(std::fs::TryLockError::Error(e)) => return Err(e),
+                }
+                if is_dir {
+                    fs::remove_dir_all(path)?
+                } else {
+                    fs::remove_file(path)?
                 }
             }
             c.event("retired unlink")?;
@@ -549,6 +678,7 @@ impl Engine {
 }
 /// A cut can be written on a background thread while the writer accepts later blocks.
 pub struct Checkpoint {
+    session: Arc<()>,
     dir: PathBuf,
     cut: View,
     archive: Vec<Evidence>,
@@ -558,6 +688,7 @@ pub struct Checkpoint {
     origin: Sum,
 }
 pub struct BuiltCheckpoint {
+    session: Arc<()>,
     view: View,
     history: Vec<(Hash, Evidence)>,
     dir: PathBuf,
@@ -570,19 +701,44 @@ impl Checkpoint {
     pub fn build(self) -> Result<BuiltCheckpoint> {
         let c = &self.cut.config;
         let tmp = tempfile::tempdir_in(&self.dir)?;
-        let space = || -> Result<()> {
+        let space = |additional: u64| -> Result<()> {
             let s = rustix::fs::statvfs(&self.dir)?;
-            if s.f_bavail.saturating_mul(s.f_frsize) < self.reserve.saturating_add(2 << 20) {
+            if s.f_bavail.saturating_mul(s.f_frsize)
+                < self
+                    .reserve
+                    .saturating_add(2 << 20)
+                    .saturating_add(additional)
+            {
                 return Err(io::ErrorKind::StorageFull.into());
             }
             Ok(())
         };
-        space()?;
+        let add = |a: u64, b: u64| {
+            a.checked_add(b)
+                .ok_or_else(|| bad("compaction space overflow"))
+        };
+        let mut rows_bytes = 0;
+        self.cut.tree.visit(&mut |r| {
+            rows_bytes = add(rows_bytes, add(8 + r.len as u64, r.key.len() as u64)?)?;
+            Ok(())
+        })?;
+        let (mut archive_bytes, mut replay_bytes) = (0, 0);
+        for e in &self.archive {
+            archive_bytes = add(archive_bytes, 4 + u64::from(e.len))?;
+            replay_bytes = add(replay_bytes, e.record_bytes)?;
+        }
+        space(add(rows_bytes, add(archive_bytes, replay_bytes)?)?)?;
         let mut rows = Output::new(&tmp.path().join("rows"), c)?;
+        rows.reserve(rows_bytes)?;
+        let mut archive = Output::new(&tmp.path().join("archive"), c)?;
+        archive.reserve(archive_bytes)?;
+        let scratch = tempfile::tempfile_in(&self.dir)?;
+        pack::allocate(&scratch, replay_bytes, c)?;
+        space(0)?;
         let mut count = 0u64;
         self.cut.tree.visit(&mut |r| {
             if count.is_multiple_of(256) {
-                space()?
+                space(0)?
             }
             let v = r.read(c)?;
             rows.blob(&r.key)?;
@@ -593,15 +749,16 @@ impl Checkpoint {
         if count != self.cut.rows {
             return Err(bad("cut row count"));
         }
-        let mut archive = Output::new(&tmp.path().join("archive"), c)?;
         for e in self.archive {
-            space()?;
+            space(0)?;
             archive.blob(&e.read()?)?
         }
         let sum = pack::finish(&self.dir, tmp, &self.cut, rows.finish()?, archive.finish()?)?;
         let origin = Pack::open(&self.dir, self.genesis, c.clone())?;
-        let (view, history) = Engine::verify_pack(&self.dir, sum, origin.view, &*self.verify)?;
+        let (view, history) =
+            Engine::verify_pack(&self.dir, sum, origin.view, &*self.verify, scratch)?;
         Ok(BuiltCheckpoint {
+            session: self.session,
             view,
             history,
             dir: self.dir,

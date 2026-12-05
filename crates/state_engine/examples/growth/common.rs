@@ -43,20 +43,24 @@ pub fn config(n: u64) -> Config {
  11000000=>"f00e5cfeb2162b328bdfd65609b840f83ea999cb0fa71a3faf560953e4e4975436d453379631b343d785cedebeaed492",
  21000000=>"751d10a9da9bd39384c214e4eefab22cb7346b92b44991fdd67ae16c0670e6de3b0f2f3ac475d884ed6c8c38fe1ada31",_=>panic!("unsupported fixture")};
     Config::new(
-        b"T".to_vec(),
-        [0; 48],
-        1,
-        [0; 48],
-        wrap(
-            b"T",
-            &[0; 48],
-            1,
-            &hex::decode(root).unwrap().try_into().unwrap(),
-        )
-        .unwrap(),
-        (0..32).collect(),
-        64 << 20,
-        1 << 30,
+        Origin {
+            chain_id: b"T".to_vec(),
+            genesis_digest: [0; 48],
+            version: 1,
+            parent_id: [0; 48],
+            wrapped_root: wrap(
+                b"T",
+                &[0; 48],
+                1,
+                &hex::decode(root).unwrap().try_into().unwrap(),
+            )
+            .unwrap(),
+        },
+        Limits {
+            record: 64 << 20,
+            stage: 1 << 30,
+        },
+        &(0..32).collect::<Vec<_>>(),
     )
     .unwrap()
 }

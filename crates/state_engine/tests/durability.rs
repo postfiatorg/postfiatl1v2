@@ -92,14 +92,18 @@ fn record_limits_old_seal_and_surplus_changes() {
     let d = dir.path().join("exact");
     let cfg = |budget| {
         Config::new(
-            b"T".to_vec(),
-            [0; 48],
-            1,
-            [0; 48],
-            wrap(b"T", &[0; 48], 1, &[0; 48]).unwrap(),
-            vec![1; 32],
-            budget,
-            1 << 20,
+            Origin {
+                chain_id: b"T".to_vec(),
+                genesis_digest: [0; 48],
+                version: 1,
+                parent_id: [0; 48],
+                wrapped_root: wrap(b"T", &[0; 48], 1, &[0; 48]).unwrap(),
+            },
+            Limits {
+                record: budget,
+                stage: 1 << 20,
+            },
+            &[1; 32],
         )
         .unwrap()
     };
@@ -251,7 +255,10 @@ fn process_exits_at_every_storage_transition() {
         let tmp = tempfile::tempdir().unwrap();
         let d = tmp.path().join("s");
         // A separate Linux filesystem keeps the acknowledgment oracle outside the tested store.
-        let remote = tempfile::tempdir_in("/dev/shm").unwrap();
+        let remote = tempfile::tempdir_in(
+            std::env::var_os("STATE_ENGINE_ACK_DIR").unwrap_or_else(|| "/dev/shm".into()),
+        )
+        .unwrap();
         let ack = remote.path().join("ack");
         let w = Arc::new(Remote(ack.with_extension("w")));
         fs::write(&w.0, [0; 56]).unwrap();
@@ -297,4 +304,58 @@ fn process_exits_at_every_storage_transition() {
         };
         assert_eq!(view.get(b"row").unwrap(), expected);
     }
+}
+#[test]
+fn malformed_complete_length_cannot_hide_a_record() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path().join("s");
+    let mut db = make(&d, config());
+    db.apply(b"X").unwrap();
+    drop(db);
+    let mut bytes = fs::read(wal(&d)).unwrap();
+    bytes[..8].copy_from_slice(&400u64.to_be_bytes());
+    fs::write(wal(&d), bytes).unwrap();
+    assert!(Engine::open(&d, config(), tape, None).is_err());
+    assert_eq!(fs::metadata(wal(&d)).unwrap().len(), 377);
+}
+#[test]
+fn authentic_identity_retry_with_alternate_verified_envelope() {
+    fn verifier(p: &View, e: &[u8]) -> Result<Block> {
+        match e {
+            b"X" | b"alternate" => tape(p, b"X"),
+            _ => tape(p, e),
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path().join("s");
+    let mut db = Engine::create(&d, config(), std::iter::empty(), verifier, None).unwrap();
+    db.apply(b"X").unwrap();
+    db.apply(b"by").unwrap();
+    let size = fs::metadata(wal(&d)).unwrap().len();
+    db.commit(1, [17; 48], b"alternate").unwrap();
+    assert!(db.commit(1, [17; 48], b"no").is_err());
+    assert_eq!(fs::metadata(wal(&d)).unwrap().len(), size);
+    assert_eq!(db.view().unwrap().height(), 2);
+}
+#[test]
+fn invalid_genesis_lengths_and_space_reserve() {
+    assert!(wrap(&vec![0; 65536], &[0; 48], 1, &[0; 48]).is_err());
+    assert!(wrap(&vec![0; 65535], &[0; 48], 1, &[0; 48]).is_ok());
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path().join("s");
+    assert!(Engine::create(
+        &d,
+        config(),
+        [(vec![1], vec![]), (vec![1], vec![2])].into_iter(),
+        tape,
+        None
+    )
+    .is_err());
+    assert!(Engine::create(&d, config(), [(vec![1], vec![])].into_iter(), tape, None).is_err());
+    let mut db = make(&d, config());
+    db.apply(b"X").unwrap();
+    let before = fs::read(d.join("CURRENT")).unwrap();
+    assert!(db.begin_checkpoint(u64::MAX).unwrap().build().is_err());
+    assert_eq!(fs::read(d.join("CURRENT")).unwrap(), before);
+    db.apply(b"by").unwrap();
 }

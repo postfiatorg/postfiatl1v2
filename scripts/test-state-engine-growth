@@ -58,6 +58,10 @@ def gate(out):
         for a,b in zip(by_mode[n,"cold"],by_mode[n,"warm"],strict=True):
             if any(a[k]!=b[k] for k in ("root","distinct","net","journal_bytes","live_rows")):
                 failures.append((n,a["block"],"cold/warm mismatch"))
+        with (out/f"{n}-compaction.csv").open() as f:
+            cuts=list(csv.DictReader(f))
+        if len(cuts)!=2 or any(int(c["suffix_blocks"])<2 or int(c["leased_readers"])!=1 for c in cuts):
+            failures.append((n,"incomplete compaction qualification"))
     ratios = []
     for group in ("mixed","exact"):
         for metric,cap in (("ms",2),("physical_read",1.25)):
@@ -98,7 +102,7 @@ def main():
             fixture=Path(temp)/str(n)
             fixture.mkdir()
             subprocess.run([binary,fixture,str(n)],check=True,env=env)
-            for mode in ("cold","warm",*(("controls",) if n==SIZES[0] else ())):
+            for mode in ("cold","warm","compaction",*(("controls",) if n==SIZES[0] else ())):
                 run_mode(binary,fixture,n,mode,args.output,env)
     return gate(args.output)
 

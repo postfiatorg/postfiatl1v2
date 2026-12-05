@@ -40,14 +40,18 @@ pub fn independent(rows: &Rows) -> Hash {
 }
 pub fn config() -> Config {
     Config::new(
-        b"T".to_vec(),
-        [0; 48],
-        1,
-        [0; 48],
-        wrap(b"T", &[0; 48], 1, &[0; 48]).unwrap(),
-        (0..32).collect(),
-        1 << 20,
-        8 << 20,
+        Origin {
+            chain_id: b"T".to_vec(),
+            genesis_digest: [0; 48],
+            version: 1,
+            parent_id: [0; 48],
+            wrapped_root: wrap(b"T", &[0; 48], 1, &[0; 48]).unwrap(),
+        },
+        Limits {
+            record: 1 << 20,
+            stage: 8 << 20,
+        },
+        &(0..32).collect::<Vec<_>>(),
     )
     .unwrap()
 }

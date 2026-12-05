@@ -1,5 +1,6 @@
 //! Fixed Part S storage qualification workload. Run with scripts/test-state-engine-growth.
 mod common;
+mod compaction;
 use common::*;
 use postfiat_state_engine::*;
 use rayon::prelude::*;
@@ -47,6 +48,9 @@ fn main() -> Result<()> {
     let dir = Path::new(&a[1]);
     #[cfg(feature = "work-counts")]
     if let Some(mode) = a.get(3) {
+        if mode == "compaction" {
+            return compaction::run(dir, n);
+        }
         return measure::run(dir, n, mode);
     }
     prepare(dir, n)

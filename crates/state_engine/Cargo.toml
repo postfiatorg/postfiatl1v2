@@ -19,9 +19,18 @@ proptest = "1"
 libc.workspace = true
 
 [features]
-work-counts = []
+storage-candidate = []
+work-counts = ["storage-candidate"]
 
 [[example]]
 name = "growth"
 path = "examples/growth/main.rs"
 required-features = ["work-counts"]
+
+[[test]]
+name = "vectors"
+required-features = ["storage-candidate"]
+
+[[test]]
+name = "durability"
+required-features = ["storage-candidate"]

@@ -2,8 +2,8 @@ use super::*;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File},
-    io::{BufReader, BufWriter, Read, Write},
+    fs::File,
+    io::{self, BufReader, BufWriter, Read, Write},
     path::Path,
     sync::Arc,
 };
@@ -56,6 +56,17 @@ pub(crate) fn file_sum(file: &File) -> Result<Sum> {
     io::copy(&mut f, &mut h)?;
     Ok(h.finalize().into())
 }
+/// A shared directory lock survives engine reopen while any pinned view is alive.
+pub(crate) struct Generation {
+    _lease: File,
+}
+impl Generation {
+    pub fn new(path: &Path) -> Result<Self> {
+        let lease = File::open(path)?;
+        lease.lock_shared()?;
+        Ok(Self { _lease: lease })
+    }
+}
 pub(crate) struct Pack {
     pub view: View,
     pub archive: File,
@@ -64,6 +75,7 @@ pub(crate) struct Pack {
 impl Pack {
     pub fn open(dir: &Path, sum: Sum, c: Arc<Config>) -> Result<Self> {
         let path = Arc::new(dir.join(hex::encode(sum)));
+        let generation = Arc::new(Generation::new(&path)?);
         let mut m = [0; MANIFEST_SIZE];
         let mut f = File::open(path.join("manifest"))?;
         f.read_exact(&mut m)?;
@@ -127,7 +139,7 @@ impl Pack {
                     codec::verify_seal(&c, &k, &v)?;
                     Ok(Arc::new(Row::new(
                         k,
-                        tree::hash(2, &[&v[49..]]),
+                        digest::hash(2, &[&v[49..]]),
                         file.clone(),
                         pos,
                         v.len() as u32,
@@ -163,7 +175,7 @@ impl Pack {
                 version,
                 prior: (height, wrapped),
                 config: c,
-                generation: path,
+                generation,
             },
             archive,
             archive_len,
@@ -186,6 +198,9 @@ impl<'a> Output<'a> {
             c,
         })
     }
+    pub fn reserve(&self, bytes: u64) -> Result<()> {
+        allocate(self.out.get_ref(), bytes, self.c)
+    }
     pub fn blob(&mut self, bytes: &[u8]) -> Result<()> {
         self.write(&codec::length(bytes.len())?)?;
         self.write(bytes)
@@ -206,6 +221,13 @@ impl<'a> Output<'a> {
         self.c.event("pack sync")?;
         Ok((self.len, self.sum.finalize().into()))
     }
+}
+pub(crate) fn allocate(file: &File, bytes: u64, c: &Config) -> Result<()> {
+    if bytes != 0 {
+        rustix::fs::fallocate(file, rustix::fs::FallocateFlags::KEEP_SIZE, 0, bytes)?;
+        c.event("reserve file space")?
+    }
+    Ok(())
 }
 pub(crate) fn finish(
     dir: &Path,
@@ -232,9 +254,16 @@ pub(crate) fn finish(
     write_file(&tmp.path().join("manifest"), &m, c)?;
     sync_dir(tmp.path(), c)?;
     let path = dir.join(hex::encode(sum));
-    if !path.try_exists()? {
-        fs::rename(tmp.path(), &path)?;
-        c.event("generation rename")?
+    match rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        tmp.path(),
+        rustix::fs::CWD,
+        &path,
+        rustix::fs::RenameFlags::NOREPLACE,
+    ) {
+        Ok(()) => c.event("generation rename")?,
+        Err(rustix::io::Errno::EXIST) => (), // Caller fully reopens and replays before installing CURRENT.
+        Err(e) => return Err(e.into()),
     }
     sync_dir(dir, c)?;
     Ok(sum)

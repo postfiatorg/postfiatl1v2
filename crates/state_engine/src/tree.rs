@@ -1,34 +1,8 @@
 //! Immutable binary index. A view owns the files behind every reachable leaf.
 use crate::*;
-use sha3::{Digest, Sha3_384};
+
+use crate::digest::{bit, hash, sorted_fold};
 use std::{fs::File, os::unix::fs::FileExt, sync::Arc};
-pub(crate) fn hash(tag: u8, parts: &[&[u8]]) -> Hash {
-    #[cfg(feature = "work-counts")]
-    crate::work::tick(&crate::work::HASHES);
-    let mut h = Sha3_384::new();
-    h.update([tag]);
-    for p in parts {
-        h.update(p)
-    }
-    h.finalize().into()
-}
-pub fn wrap(chain: &[u8], genesis: &Hash, version: u32, bare: &Hash) -> Result<Hash> {
-    let len = u16::try_from(chain.len()).map_err(|_| bad("chain ID length"))?;
-    Ok(hash(
-        4,
-        &[
-            b"postfiat.state.sbk1",
-            &len.to_be_bytes(),
-            chain,
-            genesis,
-            &version.to_be_bytes(),
-            bare,
-        ],
-    ))
-}
-pub(crate) fn bit(path: &Hash, d: usize) -> bool {
-    path[d / 8] & (128 >> (d % 8)) != 0
-}
 #[derive(Clone)]
 pub(crate) struct Row {
     pub key: Box<[u8]>,
@@ -94,6 +68,14 @@ impl Tree {
         }
     }
     pub fn find(&self, key: &[u8], path: &Hash) -> Result<Option<&Row>> {
+        self.find_with(key, path, |k| hash(3, &[k]))
+    }
+    fn find_with(
+        &self,
+        key: &[u8],
+        path: &Hash,
+        key_path: impl Fn(&[u8]) -> Hash,
+    ) -> Result<Option<&Row>> {
         let mut node = self;
         let mut depth = 0;
         loop {
@@ -104,7 +86,7 @@ impl Tree {
                 Self::Empty => return Ok(None),
                 Self::Leaf(row) => {
                     if hash(0, &[&row.path, &row.value]) != row.digest
-                        || hash(3, &[&row.key]) != row.path
+                        || key_path(&row.key) != row.path
                     {
                         return Err(bad("leaf digest"));
                     }
@@ -129,28 +111,14 @@ impl Tree {
         }
     }
     pub fn build(rows: &[Arc<Row>], d: usize) -> Result<Self> {
-        match rows {
-            [] => Ok(Self::Empty),
-            [r] => Ok(Self::Leaf(r.clone())),
-            _ => {
-                if d == 384 {
-                    return Err(bad("duplicate or colliding genesis key"));
-                }
-                let m = rows.partition_point(|r| !bit(&r.path, d));
-                let (l, r) = if rows.len() > 8192 {
-                    rayon::join(
-                        || Self::build(&rows[..m], d + 1),
-                        || Self::build(&rows[m..], d + 1),
-                    )
-                } else {
-                    (
-                        Self::build(&rows[..m], d + 1),
-                        Self::build(&rows[m..], d + 1),
-                    )
-                };
-                Ok(Self::pair(l?, r?))
-            }
-        }
+        sorted_fold(
+            rows,
+            d,
+            |r| &r.path,
+            || Self::Empty,
+            |r| Self::Leaf(r.clone()),
+            Self::pair,
+        )
     }
     /// Merge sorted patch paths. Clean subtrees keep their original allocation.
     pub fn patch(&self, changes: &[(Hash, Self)], d: usize) -> Result<Self> {
@@ -190,6 +158,25 @@ impl Tree {
         };
         Ok(Self::pair(a?, b?))
     }
+    pub fn compare_rows(&self, other: &Self, c: &Config, depth: usize) -> Result<()> {
+        match (self, other) {
+            (Self::Empty, Self::Empty) => Ok(()),
+            (Self::Leaf(a), Self::Leaf(b)) if a.key == b.key && a.read(c)? == b.read(c)? => Ok(()),
+            (Self::Branch(a), Self::Branch(b)) => {
+                let left = || a.children[0].compare_rows(&b.children[0], c, depth + 1);
+                let right = || a.children[1].compare_rows(&b.children[1], c, depth + 1);
+                if depth < 5 {
+                    let (l, r) = rayon::join(left, right);
+                    l?;
+                    r
+                } else {
+                    left()?;
+                    right()
+                }
+            }
+            _ => Err(bad("archive row mismatch")),
+        }
+    }
     pub fn visit(&self, f: &mut impl FnMut(&Row) -> Result<()>) -> Result<()> {
         #[cfg(feature = "work-counts")]
         crate::work::tick(&crate::work::VISITS);
@@ -212,11 +199,16 @@ mod tests {
         let r = Row::new(vec![], [9; 48], file, 0, 49);
         let mut a = r.clone();
         a.path = [0; 48];
+        a.digest = hash(0, &[&a.path, &a.value]);
         let mut b = a.clone();
         b.path[47] = 1;
+        b.key = vec![1].into();
+        b.digest = hash(0, &[&b.path, &b.value]);
         let a = Arc::new(a);
         let b = Arc::new(b);
         assert!(Tree::build(&[a.clone(), a.clone()], 0).is_err());
+        let occupied = Tree::Leaf(a.clone());
+        assert!(occupied.find_with(b"other", &a.path, |_| a.path).is_err());
         let tree = Tree::build(&[a.clone(), b.clone()], 0).unwrap();
         let mut root = hash(1, &[&a.digest, &b.digest]);
         for _ in 0..383 {

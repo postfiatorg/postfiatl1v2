@@ -124,7 +124,7 @@ pub(crate) fn stage(
     let mut paths = HashMap::new();
     for change in &b.changes {
         let (k, v) = change.parts();
-        let path = tree::hash(3, &[k]);
+        let path = digest::hash(3, &[k]);
         if paths.insert(path, k).is_some_and(|old| old != k) {
             return Err(bad("intermediate path collision"));
         }
@@ -218,7 +218,7 @@ pub(crate) fn stage(
                 .ok_or_else(|| bad("journal offset"))?;
             let r = tree::Row::new(
                 k.to_vec(),
-                tree::hash(2, &[v]),
+                digest::hash(2, &[v]),
                 file.clone(),
                 pos,
                 sealed.len() as u32,
