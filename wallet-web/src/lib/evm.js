@@ -1,3 +1,4 @@
+import { parseDecimalAtoms } from '../../../wallet-extension/lib/units.js';
 import { hasAcceptedReceipt } from '../../../wallet-extension/lib/reviewed-signing.js';
 // EVM integration via MetaMask (window.ethereum).
 // Handles governed USDC approval and bridge vault deposits on Ethereum.
@@ -537,13 +538,14 @@ function parseDepositEventLog(log) {
   };
 }
 
-export function usdcToAtoms(usdcAmount) {
-  // USDC has 6 decimals
-  const parts = String(usdcAmount).split('.');
-  const whole = BigInt(parts[0] || '0');
-  let frac = parts[1] || '';
-  frac = frac.padEnd(USDC_DECIMALS, '0').slice(0, USDC_DECIMALS);
-  return whole * BigInt(10 ** USDC_DECIMALS) + BigInt(frac || '0');
+export function parseUsdcAtoms(amount) {
+  return parseDecimalAtoms(amount, USDC_DECIMALS, (1n << 256n) - 1n);
+}
+
+export function usdcToAtoms(amount) {
+  const atoms = parseUsdcAtoms(amount);
+  if (atoms === null) throw new Error('USDC amount requires an exact decimal with at most six fractional digits');
+  return atoms;
 }
 
 export function atomsToUsdc(atoms) {

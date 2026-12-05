@@ -141,15 +141,21 @@ export function formatPftAtoms(raw) {
   return `${sign}${whole.toLocaleString('en-US')}.${frac}`;
 }
 
-export function parsePftToAtoms(input) {
-  if (!['string', 'number', 'bigint'].includes(typeof input)) return 0n;
+export function parseDecimalAtoms(input, decimals, maximum = null) {
+  if (!['string', 'number', 'bigint'].includes(typeof input)
+    || !Number.isInteger(decimals) || decimals < 0 || decimals > 18) return null;
   const text = String(input).trim();
-  if (!/^(?:\d+(?:\.\d{1,6})?|\.\d{1,6})$/.test(text)) return 0n;
+  if (!/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(text)) return null;
   const [whole, fraction = ''] = text.split('.');
-  const digits = (whole + fraction.padEnd(6, '0')).replace(/^0+/, '');
-  if (digits.length > 20) return 0n;
-  const atoms = BigInt(digits || '0');
-  return atoms <= MAX_UINT64 ? atoms : 0n;
+  if (fraction.length > decimals) return null;
+  const digits = (whole + fraction.padEnd(decimals, '0')).replace(/^0+/, '') || '0';
+  if (maximum !== null && digits.length > maximum.toString().length) return null;
+  const atoms = BigInt(digits);
+  return maximum === null || atoms <= maximum ? atoms : null;
+}
+
+export function parsePftToAtoms(input) {
+  return parseDecimalAtoms(input, PFTL_DECIMALS, MAX_UINT64) ?? 0n;
 }
 
 const QUOTE_UINT64_FIELDS = new Set([

@@ -1,3 +1,4 @@
+import { parseNavcoinUnits } from './navcoin-primary-route.js';
 import { assertWalletNetwork } from './utils.js';
 
 const READINESS_SCHEMA = 'postfiat.wallet.pftl_private_swap_readiness.v1';
@@ -259,15 +260,9 @@ export function parsePrivateNavcoinAmountAtoms(value, { decimals = 6, maximumAto
     || !Number.isSafeInteger(maximumAtoms) || maximumAtoms <= 0) {
     throw new Error('Private NAVCoin amount policy is invalid');
   }
-  const text = String(value || '').trim();
-  const pattern = new RegExp(`^(?:0|[1-9][0-9]*)(?:\\.[0-9]{0,${decimals}})?$`);
-  if (!pattern.test(text)) {
-    throw new Error(`NAVCoin amount must have at most ${decimals} decimal places`);
-  }
-  const [whole, fraction = ''] = text.split('.');
-  const scale = 10n ** BigInt(decimals);
-  const atoms = BigInt(whole) * scale + BigInt((fraction + '0'.repeat(decimals)).slice(0, decimals) || '0');
-  if (atoms <= 0n || atoms > BigInt(maximumAtoms)) {
+  const atoms = parseNavcoinUnits(value, decimals);
+  if (atoms === null) throw new Error(`NAVCoin amount must be positive with at most ${decimals} decimal places`);
+  if (atoms > BigInt(maximumAtoms)) {
     throw new Error('Controlled Private NAVCoin size is outside the resident service limit');
   }
   return Number(atoms);

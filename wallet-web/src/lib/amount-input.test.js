@@ -6,8 +6,7 @@ import test from 'node:test';
 import { parseNavcoinUnits } from './navcoin-primary-route.js';
 import * as utils from './utils.js';
 
-// The pfUSDC withdraw field's own pattern (BridgeWithdraw.jsx `atoms()`).
-const WITHDRAW_AMOUNT_RE = /^\d+(\.\d{0,6})?$/;
+import { parseUsdcAtoms } from './evm.js';
 
 function component(name) {
   return readFileSync(new URL(`../components/${name}`, import.meta.url), 'utf8');
@@ -26,7 +25,7 @@ test('MAX amounts are written as plain decimals the amount fields accept', () =>
     const field = utils.formatAmountInput(atoms, 6);
     assert.equal(field, expected);
     assert.equal(parseNavcoinUnits(field, 6), atoms, `NAV-coin field accepts ${field}`);
-    assert.match(field, WITHDRAW_AMOUNT_RE, `withdraw field accepts ${field}`);
+    assert.equal(parseUsdcAtoms(field), atoms, `withdraw field accepts ${field}`);
   }
   assert.equal(utils.formatAmountInput('1234500000', 6), '1234.5');
   assert.equal(utils.formatAmountInput(1_234_500n, 3), '1234.5');
@@ -109,4 +108,17 @@ test('Ethereum deposit preserves the literal amount for validation', () => {
 test('native and issued amounts require digits after a decimal point', () => {
   assert.equal(utils.pftToAtoms('1.'), 0n);
   assert.throws(() => utils.parseIssuedAssetAmount('1.', 6), /asset amount/);
+});
+
+test('bridge, public NAV and private NAV reject incomplete and over-precision amounts', async () => {
+  const { usdcToAtoms } = await import('./evm.js');
+  const { parsePrivateNavcoinAmountAtoms } = await import('./pftl-private-primary.js');
+  for (const input of ['1.', '1.0000001', '0.1.2', '1,23']) {
+    assert.equal(parseNavcoinUnits(input, 6), null, input);
+    assert.throws(() => parsePrivateNavcoinAmountAtoms(input));
+    assert.throws(() => usdcToAtoms(input));
+  }
+  for (const name of ['Bridge.jsx', 'BridgeWithdraw.jsx']) {
+    assert.match(component(name), /evm\.parseUsdcAtoms\(amount\)/);
+  }
 });

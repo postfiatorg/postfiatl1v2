@@ -50,16 +50,6 @@ function trimUsdc(value) {
   return String(value || '0').replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');
 }
 
-function safeAtoms(value) {
-  const text = String(value || '').trim();
-  if (!text || !/^\d*(\.\d{1,6})?$/.test(text) || text === '.') return null;
-  try {
-    return evm.usdcToAtoms(text);
-  } catch (_) {
-    return null;
-  }
-}
-
 function usdcLabel(atoms) {
   return `${trimUsdc(evm.atomsToUsdc(atoms || 0n))} USDC`;
 }
@@ -161,7 +151,7 @@ export default function Bridge({ address, rpc, txBuilder, backupJson, proxyAuthT
   const [manualOpen, setManualOpen] = useState(false);
   const [manualTx, setManualTx] = useState('');
 
-  const amountAtoms = useMemo(() => safeAtoms(amount), [amount]);
+  const amountAtoms = useMemo(() => evm.parseUsdcAtoms(amount), [amount]);
   const vault = route?.vaultAddress || '';
 
   const loadRoute = useCallback(async ({ expectedProfileHash = '' } = {}) => {

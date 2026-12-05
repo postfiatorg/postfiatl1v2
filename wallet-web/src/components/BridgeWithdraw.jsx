@@ -18,13 +18,6 @@ import { acquireAutoLockLease } from '../lib/vault.js';
 
 const USDC = '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48';
 
-function atoms(value) {
-  const text = String(value || '').trim();
-  if (!/^\d+(\.\d{0,6})?$/.test(text)) return null;
-  const [whole, fraction = ''] = text.split('.');
-  return BigInt(whole) * 1_000_000n + BigInt(fraction.padEnd(6, '0'));
-}
-
 function units(value) {
   const n = BigInt(value || 0); const whole = n / 1_000_000n;
   const fraction = (n % 1_000_000n).toString().padStart(6, '0').replace(/0+$/, '');
@@ -56,7 +49,7 @@ export default function BridgeWithdraw({ address, rpc, txBuilder, backupJson, pr
   const [error, setError] = useState('');
   const [failedJob, setFailedJob] = useState(null);
   const [jobsChecked, setJobsChecked] = useState(false);
-  const amountAtoms = useMemo(() => atoms(amount), [amount]);
+  const amountAtoms = useMemo(() => evm.parseUsdcAtoms(amount), [amount]);
 
   const connect = useCallback(async () => {
     setError('');
