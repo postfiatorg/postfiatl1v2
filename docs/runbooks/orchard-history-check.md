@@ -332,6 +332,36 @@ Record `chain_id`, `genesis_hash` (together with the independent trusted source
 used to verify them), `block_height` (`H_audit`), `block_tip_hash`, and
 `state_root` from `$AUDIT_META_DIR/snapshot-manifest.json`.
 
+### Partial block coverage (separately authenticated prefix vs. failed store)
+
+Keep the fail-fast verification gate above: if the candidate store fails
+`verify-state`, `verify-shielded`, `history-status`, or `snapshot-export` (for
+example, a missing interior block fails `verify_blocks` inside both
+`verify-state` and `snapshot-export`), **never read or promote surviving files
+from that failed store to verified evidence**:
+
+- **If a separately authenticated unpruned prefix archive is available** (a
+  distinct store or canonical export covering `1..=H_prefix` from genesis that
+  independently passes Step 1's freeze, copy, `verify-state`,
+  `verify-shielded`, trusted `chain_id`/`genesis_hash` check, `history-status`
+  with `block_log_verified == true`, `first_height == 1`, and
+  `count == last_height`, and `snapshot-export`—relaxing only
+  `.local_block_range.last_height >= $h_pre` when `H_prefix < H_PRE_CUTOVER`):
+  record the uncovered tail heights as a block-coverage gap for each affected
+  verdict (`(H_prefix + 1)..=H_PRE_CUTOVER` for Verdict 1 if
+  `H_prefix < H_PRE_CUTOVER`; `(H_prefix + 1)..=H_audit` for Verdict 2 if
+  `H_prefix < H_audit`), continue Steps 2–4 against that verified prefix export
+  (`1..=H_prefix` and its `shielded.json` at `H_prefix`), and apply each
+  verdict's single precedence rule once (a verified discrepancy inside the
+  independently authenticated prefix still takes precedence over the uncovered
+  tail; without a discrepancy, uncovered heights inside a verdict's window
+  leave that verdict `inconclusive`).
+- **If no separately authenticated prefix archive is available:** stop archive
+  extraction at the Step 1 failure, record the verification failure and
+  unavailable block range as an archive-coverage gap, do not run Step 2 or Step
+  3 against the failed store, and record any verdict whose window lacks
+  independently verified block coverage as `inconclusive`.
+
 > **Why canonical export is required:** Reading raw `blocks.json`,
 > `batch_archive.json`, `receipts.json`, or `shielded.json` directly from a
 > synced store can miss data stored in `*.jsonl` append logs or the
@@ -346,20 +376,29 @@ Read `$AUDIT_EXPORT_DIR/genesis.json`, `$AUDIT_EXPORT_DIR/blocks.json`,
 `$AUDIT_EXPORT_DIR/shielded.json`, and `$AUDIT_EXPORT_DIR/ledger.json`
 (canonical snapshot JSON has no `pftmac1:` integrity trailer):
 
-1. **Authenticate block continuity from genesis through `H_audit`.**
+1. **Authenticate block continuity from genesis through the verified tip (`H_audit`, or `H_prefix` for a separately authenticated prefix from Step 1).**
    - Read the zero-based `blocks` array from `blocks.json` (`BlockLog`). Verify
-     blocks cover every integer height `1..=H_audit` with no gaps and exact
+     blocks cover every integer height `1..=H_covered` (where `H_covered ==
+     H_audit` for a complete export, or `H_covered == H_prefix` for a separately
+     authenticated prefix from Step 1) with no interior gaps and exact
      parent-hash linkage: `blocks[0]` is height 1 (`blocks[0].header.height == 1`
      and `blocks[0].header.parent_hash == "genesis"`), and for every
      `1 <= i < len(blocks)`, `blocks[i].header.height == i + 1` and
      `blocks[i].header.parent_hash == blocks[i-1].header.block_hash` (both
-     `parent_hash` and `block_hash` are fields under `header`). If any block is
-     missing, record the missing heights as a coverage gap for each verdict
-     whose window covers them (`1..=H_PRE_CUTOVER` for Verdict 1; `1..=H_audit`
-     for Verdict 2), continue auditing covered blocks, and apply each verdict's
-     single precedence rule once (a verified discrepancy in a verdict's window
-     still takes precedence over gaps; without a discrepancy, a gap in its
-     window leaves that verdict `inconclusive`).
+     `parent_hash` and `block_hash` are fields under `header`). If any interior
+     block is missing or any parent-hash link fails, reject that export as
+     unverified and stop—never promote surviving files from a failed store to
+     verified evidence (fall back to a separately authenticated prefix if
+     available, or record unavailable coverage per Step 1). When auditing a
+     separately authenticated prefix `1..=H_prefix`, record the uncovered tail
+     heights as a coverage gap for each verdict whose window includes them
+     (`(H_prefix + 1)..=H_PRE_CUTOVER` for Verdict 1 if
+     `H_prefix < H_PRE_CUTOVER`; `(H_prefix + 1)..=H_audit` for Verdict 2 if
+     `H_prefix < H_audit`), continue auditing `1..=H_prefix` against that prefix
+     export's `shielded.json`, and apply each verdict's single precedence rule
+     once (a verified discrepancy in the authenticated prefix still takes
+     precedence over the uncovered tail; without a discrepancy, any gap in a
+     verdict's window leaves that verdict `inconclusive`).
    - Record explicitly whether any shielded block exists in any audited empty
      sub-range (for example, `2260..=2263` on `postfiat-wan-devnet-2`) and in
      `(H_PRE_CUTOVER + 1)..=H_audit` if `H_audit > H_PRE_CUTOVER`.
@@ -389,17 +428,29 @@ Read `$AUDIT_EXPORT_DIR/genesis.json`, `$AUDIT_EXPORT_DIR/blocks.json`,
      - Direct decoding of `$AUDIT_EXPORT_DIR/batch_archive.json`: locate the
        exact entry matching `entry.batch_kind == "shielded"` and
        `entry.batch_id == block.header.batch_id`. If `entry.payload_json` does
-       not start with `pf-pq-refs-v1\n`, JSON-parse it as `ShieldedActionBatch`.
-       If it starts with `pf-pq-refs-v1\n`, expand it against `pq_bodies_v1`
+       not start with `pf-pq-refs-v1\n`, let `expanded_payload_json =
+       entry.payload_json` and JSON-parse it as `ShieldedActionBatch`. If it
+       starts with `pf-pq-refs-v1\n`, expand it against `pq_bodies_v1`
        following `BatchArchiveEntry::expand_pq` and
        `SnapshotBatchArchive::stage`: strip the prefix, decode `[atomic, refs]`,
        verify each `{"pq_body_v1": id}` reference is 96 lowercase hex, look up
        `body = pq_bodies_v1[id]`, check `body.digest() == id`, decode non-PQ
        items as non-`pq_payment_v1` `ShieldedAction`s (rejecting inline PQ
        bodies), verify canonical round-trip compaction and that every
-       `pq_bodies_v1` entry is referenced across the archive, reconstruct
-       `ShieldedActionBatch { batch_id: entry.batch_id, atomic, actions }`, and
-       verify the expanded canonical JSON hashes to `entry.payload_hash`.
+       `pq_bodies_v1` entry is referenced across the archive, and reconstruct
+       `batch = ShieldedActionBatch { batch_id: entry.batch_id, atomic,
+       actions }` with compact canonical JSON string `expanded_payload_json =
+       serde_json::to_string(&batch)`. For either representation, verify
+       `entry.payload_hash` using the chain-bound
+       `batch_archive_payload_hash(genesis, entry.batch_kind, entry.batch_id,
+       expanded_payload_json)` construction (hashing `expanded_payload_json`
+       alone produces the wrong digest): compact-JSON-serialize the six-element
+       tuple `[genesis.chain_id, genesis_hash, genesis.protocol_version,
+       entry.batch_kind, entry.batch_id, expanded_payload_json]` with
+       `expanded_payload_json` encoded **as a JSON string**, compute lowercase
+       hex `SHA3-384("postfiat.batch_archive_payload.v1" || 0x00 || encoded)`,
+       and confirm equality with `entry.payload_hash` (Step 1's `verify-state`
+       / `verify-blocks` already checks this on the hydrated store).
    - In both cases, confirm `batch.batch_id == block.header.batch_id`, keep
      original action positions `i` across all actions in `batch.actions` (both
      PQ and Orchard), join each `batch.actions[i]` with `block.receipt_ids[i]`
@@ -499,17 +550,52 @@ never print them to stdout or logs, and never pass a seed on a command line.
 set -euo pipefail
 umask 077
 
+# Keep archive verification failures separate from individual note failures:
+# run Step 3a only against a store (or separately authenticated prefix) that
+# already passed Step 1 verification.
+jq -e '.verified == true and .block_log.verified == true and .shielded.verified == true' \
+  "$AUDIT_META_DIR/verify-state.json" >/dev/null
+jq -e '.verified == true' "$AUDIT_META_DIR/verify-shielded.json" >/dev/null
+
 mkdir -p "$AUDIT_META_DIR/note-status"
 chmod 700 "$AUDIT_META_DIR/note-status"
+: > "$AUDIT_META_DIR/note-status/failed-notes.tsv"
+
 shopt -s nullglob
 for note_file in "$NOTES_DIR"/*.json; do
   label="$(basename "$note_file" .json)"
-  postfiat-node asset-orchard-note-status \
-    --data-dir "$AUDIT_WORK_DIR" \
-    --note-file "$note_file" \
-    > "$AUDIT_META_DIR/note-status/${label}.status.json"
+  tmp_out="$AUDIT_META_DIR/note-status/${label}.status.json.tmp"
+  err_out="$AUDIT_META_DIR/note-status/${label}.err"
+  rm -f "$tmp_out" "$err_out"
+
+  if postfiat-node asset-orchard-note-status \
+      --data-dir "$AUDIT_WORK_DIR" \
+      --note-file "$note_file" \
+      > "$tmp_out" 2> "$err_out" \
+    && jq -e '.schema == "postfiat-asset-orchard-note-status-report-v1"' \
+      "$tmp_out" >/dev/null 2>> "$err_out"; then
+    mv "$tmp_out" "$AUDIT_META_DIR/note-status/${label}.status.json"
+    rm -f "$err_out"
+  else
+    rc=$?
+    rm -f "$tmp_out" "$AUDIT_META_DIR/note-status/${label}.status.json"
+    printf '%s\t%s\n' "$label" "$rc" >> "$AUDIT_META_DIR/note-status/failed-notes.tsv"
+  fi
 done
 ```
+
+Admit only valid `${label}.status.json` reports produced by successful runs into
+Step 3b and Step 4. Inspect `$AUDIT_META_DIR/note-status/failed-notes.tsv` and
+each `${label}.err` offline (keeping both inside the `0700` confidential
+directory): treat individual unreadable, malformed, or invalid note files as
+**confidential note-evidence gaps** without halting reconciliation of the
+remaining valid notes (and apply each verdict's single precedence rule once so
+verified discrepancies still take precedence over gaps). Keep archive and store
+failures strictly separate: if Step 1's verification gate failed, or if a
+recorded error indicates a store read failure (such as unreadable `genesis` or
+`shielded` state or a missing/mismatched pool in `$AUDIT_WORK_DIR`), stop and
+handle it as an archive-verification failure under Step 1 rather than a note
+gap.
 
 `asset-orchard-note-status` omits signing and viewing secrets (`nk`, `rivk`,
 `spend_auth_signing_key`, `rseed`), but its `AssetOrchardNoteStatusReport` JSON
