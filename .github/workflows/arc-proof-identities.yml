@@ -13,6 +13,11 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  # A newer push to the same pull request cancels the runs of the older one. Runs on main are never cancelled.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   reproduce-current-v2-identities:
     runs-on: ubuntu-24.04
