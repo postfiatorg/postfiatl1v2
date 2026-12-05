@@ -45,14 +45,14 @@ export function random_master_seed(): string;
 export function wallet_address_from_seed(chain_id: string, master_seed_hex: string, account_index: number): string;
 
 /**
- * Derive a public-only unified KDF preview from NFKD-normalized BIP-39 inputs.
+ * Derive a public-only unified KDF preview from BIP-39 inputs normalized internally to NFKD.
  * Zero secret material crosses the WASM boundary.
  */
 export function wallet_bip39_derive_public_preview(mnemonic_nfkd: string, passphrase_nfkd: string, chain_id: string, genesis_hash_hex: string, account_index: number, address_index: number): any;
 
 /**
  * Derive a local browser wallet initialization payload (ML-DSA backup + v2 Nostr identity)
- * from NFKD-normalized BIP-39 inputs.
+ * from BIP-39 inputs normalized internally to NFKD.
  */
 export function wallet_bip39_derive_wallet_init(mnemonic_nfkd: string, passphrase_nfkd: string, chain_id: string, genesis_hash_hex: string, account_index: number, address_index: number): any;
 
@@ -386,6 +386,11 @@ export function wallet_sign_transfer(backup_json: string, quote_json?: string | 
 export function wallet_sign_transfer_fields(backup_json: string, fields_json: string): any;
 
 /**
+ * Identify the locally signed envelope using the node's canonical transaction ID.
+ */
+export function wallet_transaction_id(kind: string, signed_json: string): string;
+
+/**
  * Validate a serialized `IdentitySetOperationPayload` locally before submission.
  */
 export function wallet_validate_identity_set_operation(operation_json: string): boolean;
@@ -485,6 +490,7 @@ export interface InitOutput {
     readonly wallet_sign_pftl_swap_intent: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly wallet_sign_transfer: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
     readonly wallet_sign_transfer_fields: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly wallet_transaction_id: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly wallet_validate_identity_set_operation: (a: number, b: number) => [number, number, number];
     readonly wallet_validate_v1_signing_guard: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly wallet_verify_delegated_credential_accept: (a: number, b: number, c: number, d: number) => [number, number, number];

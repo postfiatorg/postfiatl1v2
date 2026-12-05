@@ -41,16 +41,10 @@ const PFTL_SWAP_INTENT_SCHEMA_V1: &str = "postfiat.pftl_swap.intent.v1";
 const PFTL_SWAP_SIGNED_INTENT_SCHEMA_V1: &str = "postfiat.pftl_swap.signed_intent.v1";
 const PFTL_SWAP_INTENT_SIGNATURE_CONTEXT_V1: &[u8] = b"postfiat.pftl_swap.intent.v1";
 
-// Local wallet policy, in native PFT atoms. An RPC quote cannot raise this limit.
-const DEFAULT_MAX_SIGNED_FEE_ATOMS: u64 = 100_000;
-
 fn check_wallet_fee(fee: u64) -> Result<(), String> {
-    if fee > DEFAULT_MAX_SIGNED_FEE_ATOMS {
-        return Err(format!(
-            "Fee exceeds wallet limit of {DEFAULT_MAX_SIGNED_FEE_ATOMS} atoms (quoted {fee})"
-        ));
-    }
-    Ok(())
+    postfiat_rpc_sdk::WalletFeeLimit::default()
+        .check(fee)
+        .map_err(|error| error.to_string())
 }
 
 fn check_quoted_wallet_fee(response: &RpcResponse) -> Result<(), String> {
@@ -134,6 +128,7 @@ fn browser_pftl_swap_lower_hex(value: &str, len: usize) -> bool {
 
 impl BrowserPftlSwapIntentV1 {
     fn validate(&self, backup: &WalletBackupFile, wallet_address: &str) -> Result<(), String> {
+        check_wallet_fee(self.maximum_fee_atoms)?;
         let valid = self.schema == PFTL_SWAP_INTENT_SCHEMA_V1
             && self.chain_id == backup.chain_id
             && browser_pftl_swap_bounded_id(&self.chain_id)
@@ -603,6 +598,7 @@ pub fn wallet_sign_owned_transfer(backup_json: &str, order_json: &str) -> Result
         .map_err(|e| JsValue::from_str(&format!("backup parse: {e}")))?;
     let order: OwnedTransferOrder = serde_json::from_str(order_json)
         .map_err(|e| JsValue::from_str(&format!("order parse: {e}")))?;
+    check_wallet_fee(order.fee).map_err(|error| js_sys::Error::new(&error))?;
     validate_owned_certificate_domain_for_wallet(&backup, &order.domain)
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
 
@@ -653,6 +649,7 @@ pub fn wallet_sign_owned_unwrap(backup_json: &str, order_json: &str) -> Result<J
         .map_err(|e| JsValue::from_str(&format!("backup parse: {e}")))?;
     let order: OwnedUnwrapOrder = serde_json::from_str(order_json)
         .map_err(|e| JsValue::from_str(&format!("order parse: {e}")))?;
+    check_wallet_fee(order.fee).map_err(|error| js_sys::Error::new(&error))?;
     validate_owned_certificate_domain_for_wallet(&backup, &order.domain)
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
 
@@ -683,6 +680,23 @@ pub fn wallet_sign_owned_unwrap(backup_json: &str, order_json: &str) -> Result<J
     js_sys::Reflect::set(&result, &"order".into(), &order_json.into())
         .map_err(|_| JsValue::from_str("reflect set failed"))?;
     Ok(result.into())
+}
+
+/// Identify the locally signed envelope using the node's canonical transaction ID.
+#[wasm_bindgen]
+pub fn wallet_transaction_id(kind: &str, signed_json: &str) -> Result<String, JsValue> {
+    let id = match kind {
+        "transfer" => {
+            serde_json::from_str(signed_json).map(|tx| postfiat_execution::transfer_tx_id(&tx))
+        }
+        "payment_v2" => {
+            serde_json::from_str(signed_json).map(|tx| postfiat_execution::payment_v2_tx_id(&tx))
+        }
+        "asset" => serde_json::from_str(signed_json)
+            .map(|tx| postfiat_execution::asset_transaction_tx_id(&tx)),
+        _ => return Err(js_sys::Error::new("Unknown signed transaction kind").into()),
+    };
+    id.map_err(|_| js_sys::Error::new("Invalid signed transaction").into())
 }
 
 /// Sign a recovery-safe FastPay v3 transfer against the exact live capability
@@ -1146,7 +1160,7 @@ fn parse_browser_backup(backup_json: String) -> Result<WalletBackupFile, JsValue
 
 // --- Unified v2 BIP-39 KDF ---
 
-/// Derive a public-only unified KDF preview from NFKD-normalized BIP-39 inputs.
+/// Derive a public-only unified KDF preview from BIP-39 inputs normalized internally to NFKD.
 /// Zero secret material crosses the WASM boundary.
 #[wasm_bindgen]
 pub fn wallet_bip39_derive_public_preview(
@@ -1173,7 +1187,7 @@ pub fn wallet_bip39_derive_public_preview(
 }
 
 /// Derive a local browser wallet initialization payload (ML-DSA backup + v2 Nostr identity)
-/// from NFKD-normalized BIP-39 inputs.
+/// from BIP-39 inputs normalized internally to NFKD.
 #[wasm_bindgen]
 pub fn wallet_bip39_derive_wallet_init(
     mnemonic_nfkd: String,

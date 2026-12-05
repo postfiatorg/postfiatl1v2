@@ -2434,3 +2434,40 @@ test('sendAssetTransfer handles BigInt amounts (small and 100B-scale) without JS
   assert.match(seen.signFieldsJson, /"amount":99999999999999999/);
   assert.match(seen.submitSignedJson, /"amount":99999999999999999/);
 });
+
+test('asset Confirm signs the reviewed fee and sequence with zero quote calls', async () => {
+  const operation = { operation: 'issued_payment', amount: 123, to: 'pf-to' };
+  const reviewedQuote = { source: 'pf-from', operation, minimum_fee: 1, sequence: 9 };
+  const builder = new TxBuilder({ assetFeeQuote() { assert.fail('second quote'); } }, () => ({
+    wallet_sign_asset_transaction_fields: (_backup, json) => JSON.parse(json),
+  }));
+  const { signed } = await builder.signAssetTransaction('fixture', 'pf-from', { operation, reviewedQuote });
+  assert.equal(signed.fee, 1);
+  assert.equal(signed.sequence, 9);
+  assert.deepEqual(signed.operation, operation);
+});
+
+test('Send polls when inline finality lacks a matching receipt', async () => {
+  for (const finality of [{ confirmed: true, tx_id: 'tx' }, { block: { header: { certificate: {} } } },
+    { receipt: { accepted: true, code: 'accepted', tx_id: 'other' } }]) {
+    const builder = new TxBuilder({
+      submitSignedTransferFinality: async () => ({ ok: true, result: { tx_id: 'tx', round_ok: true, finality } }),
+    }, () => ({ wallet_sign_transfer: () => ({}) }));
+    builder.pollReceipt = async () => ({ accepted: null });
+    const result = await builder.sendTransfer('fixture', 'pf-from', 'pf-to', 1000, undefined, quote);
+    assert.equal(result.receipt.accepted, null);
+  }
+});
+
+test('Send accepts only an accepted receipt for the locally identified signed transaction', async () => {
+  const builder = new TxBuilder({}, () => ({ wallet_transaction_id: () => 'local-id' }));
+  const receipt = { tx_id: 'local-id', accepted: true, code: 'accepted' };
+  const result = { signed: {}, txId: 'local-id', receipt };
+  for (const change of [{ code: 'other' }, { tx_id: 'other' }, { accepted: false }]) {
+    assert.equal(await builder.hasAcceptedReceipt('transfer', { ...result, receipt: { ...receipt, ...change } }), false);
+  }
+  assert.equal(await builder.hasAcceptedReceipt('transfer', {
+    ...result, txId: 'other', receipt: { ...receipt, tx_id: 'other' },
+  }), false);
+  assert.equal(await builder.hasAcceptedReceipt('transfer', result), true);
+});

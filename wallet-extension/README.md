@@ -56,6 +56,12 @@ its original address and signs only on that network. Importing the same raw
 seed into a separate profile derives its current-network address. Balances
 stay with their original network and address.
 
+The popup displays the chain ID and full genesis hash. It compares both with
+the reviewed quote before signing. A legacy or custom-domain wallet with no
+trusted genesis pin can unlock immediately. Enter the genesis hash from its
+independent network configuration once to enable signing. A restored file is
+staged until its passphrase decrypts it and its derived address matches.
+
 ## Cryptographic Parameters
 
 | Parameter | Value |

@@ -79,3 +79,17 @@ test('issued sends use exact positive u64 amounts at the declared precision', ()
     assert.throws(() => utils.parseIssuedAssetAmount(amount, 2), /positive asset amount/);
   }
 });
+
+test('native send accepts only exact u64 decimal amounts and preserves the text field', () => {
+  for (const value of ['0.0000005', '1e2', '1,23', '1,000', '-5', '+1', '18446744073709.551616']) {
+    assert.equal(utils.pftToAtoms(value), 0n, value);
+  }
+  assert.equal(utils.pftToAtoms('18446744073709.551615'), 2n ** 64n - 1n);
+  assert.match(component('Send.jsx'), /setAmt\(e.target.value\)/);
+});
+
+test('wrap and withdrawal fields also retain the text pasted for validation', () => {
+  for (const name of ['WalletHome.jsx', 'BridgeWithdraw.jsx']) {
+    assert.doesNotMatch(component(name), /set(?:WrapAmt|Amount)\(\w+\.target\.value\.replace/);
+  }
+});

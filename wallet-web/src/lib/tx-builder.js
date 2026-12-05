@@ -162,8 +162,9 @@ function stableOperationJson(value, key = null) {
 }
 
 function receiptFromFinalityResult(txId, result) {
+  if (typeof txId !== 'string' || !txId) throw new Error('Submission has no transaction ID');
   const finality = result?.finality;
-  if (finality?.receipt) {
+  if (finality?.receipt?.tx_id === txId) {
     return finality.receipt;
   }
 
@@ -171,14 +172,6 @@ function receiptFromFinalityResult(txId, result) {
   const match = hotReceipts.find(r => r.receipt?.tx_id === txId);
   if (match?.receipt) {
     return match.receipt;
-  }
-
-  if (finality?.confirmed && finality?.tx_id === txId) {
-    return { accepted: true, confirmed: true, tx_id: txId };
-  }
-
-  if (finality?.block?.header?.certificate || result?.round_ok === true) {
-    return { accepted: true, certified: true, tx_id: txId };
   }
 
   return null;
@@ -257,6 +250,12 @@ export class TxBuilder {
   constructor(rpcClient, wasmProvider = getDefaultWasm) {
     this.rpc = rpcClient;
     this.getWasm = wasmProvider;
+  }
+
+  async hasAcceptedReceipt(kind, { txId, receipt, signed }) {
+    if (receipt?.accepted !== true || receipt.code !== 'accepted' || receipt.tx_id !== txId) return false;
+    const wasm = await this.getWasm();
+    return txId === wasm.wallet_transaction_id(kind, stringifyRpcJson(signed));
   }
 
   async signOwnedTransferOrder(wasm, backupJson, orderJson) {
@@ -710,7 +709,7 @@ export class TxBuilder {
       to: toAddress,
       amount: intentAmount !== null ? jsonAtomValue(intentAmount) : amount,
       fee: feeBig !== null ? jsonAtomValue(feeBig) : quote.minimum_fee,
-      sequence: quote.sequence,
+      sequence: normalizeQuoteForWasm(quote).sequence,
       memos: [memoFields],
     };
 
@@ -757,10 +756,12 @@ export class TxBuilder {
     // fields: { chain_id, genesis_hash, protocol_version, source, fee, sequence, operation }
     const wasm = await this.getWasm();
 
-    const operationJson = stringifyRpcJson(fields.operation);
-    const quoteResp = await this.rpc.assetFeeQuote(sourceAddress, operationJson);
-    if (!quoteResp.ok) throw new Error('Asset fee quote failed: ' + (quoteResp.error?.message || 'unknown'));
-    const quote = quoteResp.result;
+    let quote = fields.reviewedQuote;
+    if (!quote) {
+      const response = await this.rpc.assetFeeQuote(sourceAddress, stringifyRpcJson(fields.operation));
+      if (!response.ok) throw new Error('Asset fee quote failed: ' + (response.error?.message || 'unknown'));
+      quote = response.result;
+    }
 
     if (quote.sender_meets_reserve_after_fee === false) {
       throw new Error('Insufficient balance for asset transaction fee.');
@@ -1583,7 +1584,8 @@ export class TxBuilder {
       try {
         const resp = await this.rpc.receipts(txId);
         if (resp.ok && resp.result && Array.isArray(resp.result) && resp.result.length > 0) {
-          return resp.result[0];
+          const receipt = resp.result.find(row => row?.tx_id === txId);
+          if (receipt) return receipt;
         }
       } catch (e) {
         // keep polling

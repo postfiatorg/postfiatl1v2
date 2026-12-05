@@ -40,6 +40,7 @@ test('builds the exact bounded intent and signs only inside WASM', () => {
   });
   let backupSeen = '';
   const signed = signPftlPrivateIntent({
+    confirmReview: () => true,
     wasm: {
       wallet_sign_pftl_swap_intent(backup, json) {
         backupSeen = backup;
@@ -168,3 +169,16 @@ test('browser recovery persists only whitelisted public signed lineage', () => {
 function response(status, payload) {
   return { ok: status >= 200 && status < 300, status, json: async () => payload };
 }
+
+test('private primary reviews the exact input, minimum output and native fee before signing', () => {
+  const intent = buildPftlPrivateIntent({
+    quote, walletAddress: WALLET, controlledWalletId: WALLET, inputReference: 'transparent-pfusdc',
+    idempotencyKey: 'review-private-primary',
+  });
+  let review;
+  assert.throws(() => signPftlPrivateIntent({
+    intent, backupJson: 'fixture', confirmReview: text => { review = text; return false; },
+    wasm: { wallet_sign_pftl_swap_intent() { assert.fail('signed after cancellation'); } },
+  }), /cancelled/i);
+  for (const value of ['1005000', '1000000', '100 PFT atoms']) assert.ok(review.includes(value));
+});

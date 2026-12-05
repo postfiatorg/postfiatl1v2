@@ -61,7 +61,7 @@ export function parseIssuedAssetAmount(input, precision) {
   const decimal = input.trim().replace(/^0+(?=\d)/, '').replace(/^\./, '0.');
   const atoms = parseNavcoinUnits(decimal, precision);
   if (atoms === null || atoms > 0xffff_ffff_ffff_ffffn) {
-    throw new Error(`Enter a positive asset amount with at most ${precision} decimal places within the u64 range`);
+    throw new Error(`Enter a positive asset amount with at most ${precision} decimal places within the u64 range. Use a period for decimals and no grouping separators`);
   }
   return atoms;
 }
@@ -70,61 +70,16 @@ export function parseIssuedAssetAmount(input, precision) {
 // using pure base-10 string arithmetic (no parseFloat/Math.round precision loss
 // above Number.MAX_SAFE_INTEGER / 9.007B PFT). Returns null on invalid input.
 export function parsePftToAtomsBigInt(pftValue, { allowZero = false, allowNegative = false } = {}) {
-  if (pftValue === null || pftValue === undefined) return null;
-  if (typeof pftValue === 'bigint') {
-    if (pftValue < 0n && !allowNegative) return null;
-    if (pftValue === 0n && !allowZero) return null;
-    return pftValue * PFTL_PRECISION;
-  }
-  let rawText;
-  if (typeof pftValue === 'number') {
-    if (!Number.isFinite(pftValue)) return null;
-    rawText = String(pftValue);
-  } else if (typeof pftValue === 'string') {
-    rawText = pftValue.trim();
-  } else {
-    return null;
-  }
-  if (!rawText) return null;
-
-  let negative = false;
-  if (rawText.startsWith('-')) {
-    if (!allowNegative) return null;
-    negative = true;
-    rawText = rawText.slice(1);
-  } else if (rawText.startsWith('+')) {
-    rawText = rawText.slice(1);
-  }
-
-  const match = rawText.match(/^(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/);
-  if (!match) return null;
-
-  const intPart = match[1] || '';
-  const fracPart = match[2] || match[3] || '';
-  const exp = match[4] ? Number.parseInt(match[4], 10) : 0;
-  if (!Number.isSafeInteger(exp)) return null;
-
-  const digits = intPart + fracPart;
-  if (!digits || /^0+$/.test(digits)) {
-    return allowZero ? 0n : null;
-  }
-
-  const atomPos = intPart.length + exp + PFTL_DECIMALS;
-  let atoms;
-  if (atomPos >= digits.length) {
-    if (atomPos - digits.length > 30) return null;
-    atoms = BigInt(digits + '0'.repeat(atomPos - digits.length));
-  } else if (atomPos >= 0) {
-    const wholeAtoms = digits.slice(0, atomPos) || '0';
-    const roundDigit = digits[atomPos];
-    atoms = BigInt(wholeAtoms) + (roundDigit >= '5' ? 1n : 0n);
-  } else {
-    atoms = 0n;
-  }
-
-  if (atoms === 0n) {
-    return allowZero ? 0n : null;
-  }
+  if (!['string', 'number', 'bigint'].includes(typeof pftValue)) return null;
+  let text = String(pftValue).trim();
+  const negative = text.startsWith('-') && allowNegative;
+  if (negative) text = text.slice(1);
+  if (!/^(?:\d+(?:\.\d{0,6})?|\.\d{1,6})$/.test(text)) return null;
+  const [whole, fraction = ''] = text.split('.');
+  const digits = (whole + fraction.padEnd(6, '0')).replace(/^0+/, '');
+  if (digits.length > 20) return null;
+  const atoms = BigInt(digits || '0');
+  if ((!allowZero && atoms === 0n) || atoms > 0xffff_ffff_ffff_ffffn) return null;
   return negative ? -atoms : atoms;
 }
 

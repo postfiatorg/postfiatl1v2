@@ -65,6 +65,7 @@ export const wallet_sign_payment_v2: (a: number, b: number, c: number, d: number
 export const wallet_sign_pftl_swap_intent: (a: number, b: number, c: number, d: number) => [number, number, number];
 export const wallet_sign_transfer: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
 export const wallet_sign_transfer_fields: (a: number, b: number, c: number, d: number) => [number, number, number];
+export const wallet_transaction_id: (a: number, b: number, c: number, d: number) => [number, number, number, number];
 export const wallet_validate_identity_set_operation: (a: number, b: number) => [number, number, number];
 export const wallet_validate_v1_signing_guard: (a: number, b: number, c: number, d: number) => [number, number, number];
 export const wallet_verify_delegated_credential_accept: (a: number, b: number, c: number, d: number) => [number, number, number];

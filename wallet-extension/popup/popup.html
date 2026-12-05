@@ -78,7 +78,13 @@
       <div class="label">Address</div>
       <div class="value address" id="walletAddress" title="Click to copy">...</div>
       <div class="label">Signing network</div>
-      <div id="walletNetwork"></div>
+      <div id="walletNetwork" style="overflow-wrap:anywhere"></div>
+      <div id="pinGenesisView" class="hidden">
+        <label for="pinGenesis">Trusted genesis hash for this network</label>
+        <input class="input" id="pinGenesis" maxlength="96" />
+        <button class="btn btn-secondary" id="pinGenesisBtn">Pin genesis hash</button>
+        <p id="pinGenesisError" class="error"></p>
+      </div>
       <div class="label" style="margin-top:8px;">Balance</div>
       <div class="balance"><span id="walletBalance">0</span> <span class="unit">PFT</span></div>
     </div>
@@ -97,6 +103,8 @@
       <input class="input" id="sendAmount" type="text" inputmode="decimal" placeholder="0" />
       <button class="btn btn-primary" id="quoteBtn">Get Quote</button>
       <div id="quoteView" class="hidden">
+        <div class="confirm-row"><span>Recipient:</span><span class="v" id="quoteTo"></span></div>
+        <div class="confirm-row"><span>Amount:</span><span class="v" id="quoteAmount"></span></div>
         <div class="confirm-row"><span>Fee:</span><span class="v" id="quoteFee">-</span></div>
         <div class="confirm-row"><span>Total:</span><span class="v" id="quoteTotal">-</span></div>
         <div class="confirm-row"><span>Sequence:</span><span class="v" id="quoteSeq">-</span></div>

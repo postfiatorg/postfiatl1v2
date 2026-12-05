@@ -135,6 +135,8 @@ jobs:
           npm ci
           npm audit --audit-level=moderate
           npm test
+      - name: Extension wallet tests
+        run: npm --prefix wallet-extension test
       - name: Browser wallet dependencies, tests, and static build
         working-directory: wallet-web
         run: |

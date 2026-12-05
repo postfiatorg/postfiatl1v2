@@ -1,4 +1,4 @@
-use crate::{derive_wallet_key_pair, WalletBackupFile, WalletSdkError};
+use crate::{derive_wallet_key_pair, WalletBackupFile, WalletFeeLimit, WalletSdkError};
 use postfiat_crypto_provider::{
     address_from_public_key, ml_dsa_65_sign_with_context, ml_dsa_65_verify_with_context,
 };
@@ -16,6 +16,15 @@ pub fn wallet_sign_fastlane_deposit(
     source_backup: &WalletBackupFile,
     deposit: FastLaneDepositV1,
 ) -> Result<SignedFastLaneDepositV1, WalletSdkError> {
+    wallet_sign_fastlane_deposit_with_fee_limit(WalletFeeLimit::default(), source_backup, deposit)
+}
+
+pub fn wallet_sign_fastlane_deposit_with_fee_limit(
+    fee_limit: WalletFeeLimit,
+    source_backup: &WalletBackupFile,
+    deposit: FastLaneDepositV1,
+) -> Result<SignedFastLaneDepositV1, WalletSdkError> {
+    fee_limit.check(deposit.fee_pft)?;
     if source_backup.chain_id != deposit.domain.chain_id {
         return Err(WalletSdkError::new(
             "FastLane deposit chain_id does not match source wallet backup",
@@ -61,6 +70,15 @@ pub fn wallet_sign_owned_deposit(
     source_backup: &WalletBackupFile,
     deposit: OwnedDepositV1,
 ) -> Result<FastLanePrimaryTransactionV1, WalletSdkError> {
+    wallet_sign_owned_deposit_with_fee_limit(WalletFeeLimit::default(), source_backup, deposit)
+}
+
+pub fn wallet_sign_owned_deposit_with_fee_limit(
+    fee_limit: WalletFeeLimit,
+    source_backup: &WalletBackupFile,
+    deposit: OwnedDepositV1,
+) -> Result<FastLanePrimaryTransactionV1, WalletSdkError> {
+    fee_limit.check(deposit.fee_pft)?;
     if source_backup.chain_id != deposit.domain.chain_id {
         return Err(WalletSdkError::new(
             "owned deposit chain_id does not match source wallet backup",
@@ -155,6 +173,22 @@ pub fn wallet_dual_sign_fastswap_intent(
     owner_1_backup: &WalletBackupFile,
     intent: FastSwapIntentV1,
 ) -> Result<SignedFastSwapIntentV1, WalletSdkError> {
+    wallet_dual_sign_fastswap_intent_with_fee_limit(
+        WalletFeeLimit::default(),
+        owner_0_backup,
+        owner_1_backup,
+        intent,
+    )
+}
+
+pub fn wallet_dual_sign_fastswap_intent_with_fee_limit(
+    fee_limit: WalletFeeLimit,
+    owner_0_backup: &WalletBackupFile,
+    owner_1_backup: &WalletBackupFile,
+    intent: FastSwapIntentV1,
+) -> Result<SignedFastSwapIntentV1, WalletSdkError> {
+    fee_limit.check(intent.party_0.fee_burn_pft)?;
+    fee_limit.check(intent.party_1.fee_burn_pft)?;
     intent
         .validate_canonical_shape()
         .map_err(|error| WalletSdkError::new(format!("invalid FastSwap intent: {error:?}")))?;

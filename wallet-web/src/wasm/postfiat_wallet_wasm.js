@@ -186,7 +186,7 @@ export function wallet_address_from_seed(chain_id, master_seed_hex, account_inde
 }
 
 /**
- * Derive a public-only unified KDF preview from NFKD-normalized BIP-39 inputs.
+ * Derive a public-only unified KDF preview from BIP-39 inputs normalized internally to NFKD.
  * Zero secret material crosses the WASM boundary.
  * @param {string} mnemonic_nfkd
  * @param {string} passphrase_nfkd
@@ -214,7 +214,7 @@ export function wallet_bip39_derive_public_preview(mnemonic_nfkd, passphrase_nfk
 
 /**
  * Derive a local browser wallet initialization payload (ML-DSA backup + v2 Nostr identity)
- * from NFKD-normalized BIP-39 inputs.
+ * from BIP-39 inputs normalized internally to NFKD.
  * @param {string} mnemonic_nfkd
  * @param {string} passphrase_nfkd
  * @param {string} chain_id
@@ -1464,6 +1464,35 @@ export function wallet_sign_transfer_fields(backup_json, fields_json) {
         throw takeFromExternrefTable0(ret[1]);
     }
     return takeFromExternrefTable0(ret[0]);
+}
+
+/**
+ * Identify the locally signed envelope using the node's canonical transaction ID.
+ * @param {string} kind
+ * @param {string} signed_json
+ * @returns {string}
+ */
+export function wallet_transaction_id(kind, signed_json) {
+    let deferred4_0;
+    let deferred4_1;
+    try {
+        const ptr0 = passStringToWasm0(kind, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(signed_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ret = wasm.wallet_transaction_id(ptr0, len0, ptr1, len1);
+        var ptr3 = ret[0];
+        var len3 = ret[1];
+        if (ret[3]) {
+            ptr3 = 0; len3 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred4_0 = ptr3;
+        deferred4_1 = len3;
+        return getStringFromWasm0(ptr3, len3);
+    } finally {
+        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+    }
 }
 
 /**

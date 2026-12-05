@@ -277,7 +277,7 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
     setWrapSuccess('');
     if (!rpc || !txBuilder || !backupJson || !address || !publicKeyHex) { setWrapError('Wallet not connected'); return; }
     const atoms = pftToAtoms(wrapAmt);
-    if (!atoms || atoms <= 0n) { setWrapError('Enter a valid amount'); return; }
+    if (!atoms || atoms <= 0n) { setWrapError('Enter a positive amount with up to six decimal places. Use a period for decimals and no grouping separators.'); return; }
     if (balance === null || atoms + 1n > BigInt(balance)) {
       setWrapError(`Insufficient Account balance. Available: ${formatBalance(balance ?? 0)} PFT`);
       return;
@@ -312,7 +312,7 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
     setWrapSuccess('');
     if (!rpc || !txBuilder || !backupJson || !address || !publicKeyHex) { setWrapError('Wallet not connected'); return; }
     const atoms = pftToAtoms(wrapAmt);
-    if (!atoms || atoms <= 0n) { setWrapError('Enter a valid amount'); return; }
+    if (!atoms || atoms <= 0n) { setWrapError('Enter a positive amount with up to six decimal places. Use a period for decimals and no grouping separators.'); return; }
     if (fastpayStatus !== 'ok') { setWrapError('FastPay balance is unavailable. Refresh before unwrapping.'); return; }
     if (atoms > BigInt(fastpayBalance ?? 0)) {
       setWrapError(`Insufficient FastPay balance. Available: ${formatBalance(fastpayBalance ?? 0)} PFT`);
@@ -773,7 +773,7 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
               <div className="pf-card">
                 <div className="pf-eyebrow" style={{ marginBottom: 10 }}>Amount to wrap</div>
                 <div style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
-                  <input value={wrapAmt} onChange={e => setWrapAmt(e.target.value.replace(/[^0-9.]/g, ''))} placeholder="0" inputMode="decimal"
+                  <input value={wrapAmt} onChange={e => setWrapAmt(e.target.value)} placeholder="0" inputMode="decimal"
                     style={{ background: 'transparent', border: 'none', outline: 'none', color: wrapAmt ? 'var(--text)' : 'var(--dim)', fontSize: 38, fontWeight: 700, letterSpacing: '-0.03em', width: '100%' }} />
                   <span style={{ fontFamily: 'var(--mono)', fontSize: 14, color: 'var(--muted)' }}>PFT</span>
                 </div>
@@ -786,7 +786,7 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
               <div className="pf-card">
                 <div className="pf-eyebrow" style={{ marginBottom: 10 }}>Amount to move to Account</div>
                 <div style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
-                  <input value={wrapAmt} onChange={e => setWrapAmt(e.target.value.replace(/[^0-9.]/g, ''))} placeholder="0" inputMode="decimal"
+                  <input value={wrapAmt} onChange={e => setWrapAmt(e.target.value)} placeholder="0" inputMode="decimal"
                     style={{ background: 'transparent', border: 'none', outline: 'none', color: wrapAmt ? 'var(--text)' : 'var(--dim)', fontSize: 38, fontWeight: 700, letterSpacing: '-0.03em', width: '100%' }} />
                   <span style={{ fontFamily: 'var(--mono)', fontSize: 14, color: 'var(--muted)' }}>PFT</span>
                 </div>

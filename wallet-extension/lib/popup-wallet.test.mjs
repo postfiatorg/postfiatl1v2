@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { CHAIN_ID } from '../../wallet-web/src/lib/utils.js';
+import { CHAIN_ID, GENESIS_HASH } from '../../wallet-web/src/lib/utils.js';
 import { displayAddress } from './address.js';
 import { keystore } from './keystore.js';
 import { RpcClient } from './rpc-client.js';
@@ -66,8 +66,8 @@ test('W2 popup export and file import retain KDF parameters and unlock', async t
   const wallet = JSON.parse(await exported.text());
   stored = {};
   await importBackup(wallet);
-  assert.equal(stored.wallet_encrypted.iterations, wallet.blob.iterations);
   await unlock();
+  assert.equal(stored.wallet_encrypted.iterations, wallet.blob.iterations);
   assert.equal(element('unlockError').textContent, '');
   assert.equal(messages.at(-1).type, 'unlock');
 });
@@ -105,15 +105,9 @@ test('previously stripped current backups still unlock; an explicit unsupported 
   assert.deepEqual(stored.wallet_encrypted, priorBlob);
 });
 
-test('W1 and W5 popup signs only an in-domain, within-limit quote', async t => {
-  await popup(t);
-  await importSeed();
-  const from = derived(CHAIN_ID);
-  const to = 'pf' + 'ab'.repeat(20);
-  element('sendAmount').value = '0.000001';
-  element('sendTo').value = to;
-  const quote = {
-    chain_id: CHAIN_ID, genesis_hash: '11'.repeat(48), protocol_version: 1,
+function transferQuote(from, to) {
+  return {
+    chain_id: CHAIN_ID, genesis_hash: GENESIS_HASH, protocol_version: 1,
     from, to, amount: 1, minimum_fee: 1, sequence: 1, sequence_source: 'account',
     sender_balance: 200000, sender_sequence: 0, mempool_pending_for_sender: 0,
     recipient_exists: true, will_create_recipient_account: false, base_transfer_fee: 1,
@@ -121,32 +115,52 @@ test('W1 and W5 popup signs only an in-domain, within-limit quote', async t => {
     transfer_fee_byte_quantum: 512, transfer_fee_per_quantum: 1, transfer_weight_bytes: 256,
     sender_meets_reserve_after_transfer: true, recipient_meets_reserve_after_transfer: true,
   };
+}
+
+test('W1 and W5 popup signs only an in-domain, within-limit quote', async t => {
+  await popup(t);
+  await importSeed();
+  const from = derived(CHAIN_ID);
+  const to = 'pf' + 'ab'.repeat(20);
+  element('sendAmount').value = '0.000001';
+  element('sendTo').value = to;
+  const quote = transferQuote(from, to);
   const captured = [];
-  t.mock.method(RpcClient.prototype, 'transferFeeQuote', async () => ({ ok: true, result: quote }));
+  let quotes = 0;
+  t.mock.method(RpcClient.prototype, 'transferFeeQuote', async () => {
+    quotes++;
+    return { ok: true, result: { ...quote } };
+  });
   t.mock.method(RpcClient.prototype, 'submitSignedTransfer', async json => {
     captured.push(JSON.parse(json).unsigned);
     return { ok: false, error: { message: 'local capture' } };
   });
   await element('confirmSendBtn').click();
-  assert.equal(captured.length, 1);
+  assert.equal(captured.length, 0, 'review required');
+  await element('quoteBtn').click();
+  quote.minimum_fee = 100000;
+  await element('confirmSendBtn').click();
+  assert.equal(quotes, 1);
+  assert.equal(captured[0].fee, 1);
   assert.equal(captured[0].from, from);
-  assert.equal(captured[0].chain_id, CHAIN_ID);
+  await element('quoteBtn').click();
+  element('sendAmount').value = '0.000002';
+  await element('confirmSendBtn').click();
+  assert.equal(captured.length, 1, 'edited amount requires another review');
+  element('sendAmount').value = '0.000001';
   quote.minimum_fee = 100001;
+  await element('quoteBtn').click();
   await element('confirmSendBtn').click();
   assert.match(element('sendError').textContent, /fee exceeds wallet limit/i);
   quote.minimum_fee = 1;
-  element('lockBtn').click();
-  await keystore.saveWallet(stored.wallet_encrypted, { address: derived(legacy), chainId: legacy });
-  await unlock();
-  quote.from = derived(legacy);
-  await element('confirmSendBtn').click();
-  assert.match(element('sendError').textContent, /chain_id/);
-  assert.equal(captured.length, 1);
+  quote.genesis_hash = 'ff'.repeat(48);
+  await element('quoteBtn').click();
+  assert.match(element('sendError').textContent, /genesis/i);
+  quote.genesis_hash = GENESIS_HASH;
   quote.chain_id = legacy;
-  await element('confirmSendBtn').click();
-  assert.equal(captured.length, 2);
-  assert.equal(captured[1].from, derived(legacy));
-  assert.equal(captured[1].chain_id, legacy);
+  await element('quoteBtn').click();
+  assert.match(element('sendError').textContent, /chain_id/i);
+  assert.equal(captured.length, 1);
 });
 
 test('unlock recovers the address shown before an old popup saved a late RPC chain ID', async t => {
@@ -157,4 +171,102 @@ test('unlock recovers the address shown before an old popup saved a late RPC cha
   await unlock();
   assert.deepEqual(messages.at(-1), { type: 'unlock', address: derived(legacy) });
   assert.match(element('walletNetwork').textContent, /postfiat-wan-devnet \(/);
+});
+
+test('invalid import metadata preserves the current wallet', async t => {
+  await popup(t);
+  await importSeed();
+  const old = structuredClone(stored);
+  const wallet = await keystore.loadWallet();
+  for (const accountIndex of [-1, 1.5, 2 ** 32, '0', null]) {
+    await importBackup({ ...wallet, metadata: { ...wallet.metadata, accountIndex } });
+    assert.match(element('backupError').textContent, /index/i);
+    assert.deepEqual(stored, old);
+  }
+});
+
+test('a malformed stored domain still unlocks to the original address', async t => {
+  await popup(t);
+  await keystore.saveWallet(await keystore.encrypt(seed, pass), { address: derived(legacy), chainId: ' invalid ' });
+  await unlock();
+  assert.deepEqual(messages.at(-1), { type: 'unlock', address: derived(legacy) });
+});
+
+test('extension shows the pinned genesis alongside the signing domain', async t => {
+  await popup(t);
+  await importSeed();
+  assert.match(element('walletNetwork').textContent, /ce22ca8c[0-9a-f]{88}/);
+});
+
+test('prechecked creation still displays the seed before saving', async t => {
+  await popup(t);
+  element('createPassphrase').value = pass;
+  element('seedSavedCheck').checked = true;
+  await element('createBtn').click();
+  assert.equal(!!stored.wallet_encrypted, false);
+  assert.equal(element('seedText').textContent.length, 64);
+});
+
+test('replacement waits for authenticated decryption and a matching derived address', async t => {
+  await popup(t);
+  await importSeed();
+  const old = structuredClone(stored);
+  const wallet = await keystore.loadWallet();
+  await importBackup({ ...wallet, metadata: { ...wallet.metadata, address: 'pf' + '00'.repeat(20) } });
+  await unlock();
+  assert.match(element('unlockError').textContent, /address mismatch/i);
+  assert.deepEqual(stored, old, 'previous vault remains usable');
+});
+
+test('popup requires a matching locally signed ID and accepted receipt code', async t => {
+  await popup(t);
+  await importSeed();
+  const from = derived(CHAIN_ID);
+  const to = 'pf' + 'ab'.repeat(20);
+  const quote = transferQuote(from, to);
+  element('sendAmount').value = '0.000001';
+  element('sendTo').value = to;
+  t.mock.method(RpcClient.prototype, 'transferFeeQuote', async () => ({ ok: true, result: quote }));
+  t.mock.method(globalThis, 'setTimeout', fn => setImmediate(fn));
+  let txId, wrongId = true, code = 'accepted';
+  t.mock.method(RpcClient.prototype, 'submitSignedTransfer', async json => {
+    txId = wasm.wallet_transaction_id('transfer', json);
+    return { ok: true, result: { tx_id: txId } };
+  });
+  t.mock.method(RpcClient.prototype, 'receipts', async () => ({
+    ok: true, result: [{ tx_id: wrongId ? 'other' : txId, accepted: true, code }],
+  }));
+  async function send() {
+    await element('quoteBtn').click();
+    await element('confirmSendBtn').click();
+    return element('sendSuccess').textContent;
+  }
+  assert.match(await send(), /pending/i);
+  wrongId = false;
+  code = 'other';
+  assert.match(await send(), /pending/i);
+  code = 'accepted';
+  assert.match(await send(), /confirmed/i);
+});
+
+test('failed balance and history reads remain visibly unavailable', async t => {
+  await popup(t);
+  await importSeed();
+  t.mock.method(RpcClient.prototype, 'accountTx', async () => ({ ok: false }));
+  await element('historyBtn').click();
+  assert.equal(element('walletBalance').textContent, 'Unavailable');
+  assert.equal(element('txList').textContent, 'History unavailable');
+});
+
+test('legacy signing requires an independent genesis pin and retains it on unlock', async t => {
+  await popup(t);
+  await keystore.saveWallet(await keystore.encrypt(seed, pass), { address: derived(legacy), chainId: legacy });
+  await unlock();
+  assert.match(element('walletNetwork').textContent, /pin required/);
+  element('pinGenesis').value = '11'.repeat(48);
+  await element('pinGenesisBtn').click();
+  element('lockBtn').click();
+  await unlock();
+  assert.ok(element('walletNetwork').textContent.includes('11'.repeat(48)));
+  assert.equal(stored.wallet_metadata.address, derived(legacy));
 });

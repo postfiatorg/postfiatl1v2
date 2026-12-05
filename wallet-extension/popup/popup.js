@@ -15,6 +15,12 @@ let wasmReady = false;
 let currentBackup = null;
 let walletAddress = null;
 const CURRENT_CHAIN_ID = 'postfiat-wan-devnet-2';
+const CURRENT_GENESIS_HASH = 'ce22ca8c932da0998b484483a09647138a30e0bf44408dd49a8d6d452787ad25521aff3ed334da07e150a7233a3e90a9';
+let signingDomain = null;
+let genesisHash = null;
+let reviewed = null;
+let reviewVersion = 0;
+let pendingImport = null;
 const LEGACY_CHAIN_ID = 'postfiat-wan-devnet';
 
 // Pending seed is kept in module scope (not window global) so it doesn't
@@ -24,6 +30,8 @@ let pendingBackupJson = null;
 
 function clearSensitiveMemory() {
   currentBackup = null;
+  pendingImport = null;
+  invalidateReview();
   pendingSeed = null;
   pendingBackupJson = null;
   // Clear the seed display from DOM
@@ -100,10 +108,17 @@ function showView(name) {
   document.getElementById(name + 'View').classList.remove('hidden');
 }
 
-function showWalletView(domain) {
+function showWalletView(domain, pin) {
+  invalidateReview();
+  signingDomain = domain;
+  genesisHash = domain === CURRENT_CHAIN_ID ? CURRENT_GENESIS_HASH : (/^[0-9a-f]{96}$/.test(pin) ? pin : null);
+  const pinView = document.getElementById('pinGenesisView');
+  if (genesisHash) pinView.classList.add('hidden');
+  else pinView.classList.remove('hidden');
   document.getElementById('walletNetwork').textContent = domain === CURRENT_CHAIN_ID
     ? domain
     : domain + ' (this address signs on its original network only)';
+  document.getElementById('walletNetwork').textContent += ' · Genesis: ' + (genesisHash || 'pin required to sign');
   showView('wallet');
   // Show the checksummed form; the canonical lowercase form is what is
   // stored, copied and signed.
@@ -111,14 +126,28 @@ function showWalletView(domain) {
   loadBalance();
 }
 
+document.getElementById('pinGenesisBtn').addEventListener('click', async () => {
+  const pin = document.getElementById('pinGenesis').value.trim();
+  if (!currentBackup || genesisHash || signingDomain === CURRENT_CHAIN_ID) return;
+  if (!/^[0-9a-f]{96}$/.test(pin)) {
+    document.getElementById('pinGenesisError').textContent = 'Enter the 96 lowercase hex digits from your network configuration.';
+    return;
+  }
+  if (!confirm('Pin genesis ' + pin + ' for ' + signingDomain + '?')) return;
+  const wallet = await keystore.loadWallet();
+  if (!wallet || wallet.metadata.address !== walletAddress || !currentBackup) return;
+  await keystore.saveWallet(wallet.blob, { ...wallet.metadata, chainId: signingDomain, genesisHash: pin });
+  showWalletView(signingDomain, pin);
+});
+
 async function loadBalance() {
   try {
     const resp = await rpc.account(walletAddress);
-    if (resp.ok && resp.result) {
-      const bal = resp.result.balance ?? 0;
+    if (resp.ok && resp.result?.balance != null) {
+      const bal = resp.result.balance;
       document.getElementById('walletBalance').textContent = formatPftAtoms(bal);
     } else {
-      document.getElementById('walletBalance').textContent = '0';
+      document.getElementById('walletBalance').textContent = 'Unavailable';
     }
   } catch (e) {
     document.getElementById('walletBalance').textContent = '?';
@@ -140,7 +169,8 @@ document.getElementById('createBtn').addEventListener('click', async () => {
   }
   await initWasm();
   const savedCheck = document.getElementById('seedSavedCheck');
-  if (!savedCheck.checked) {
+  if (!savedCheck.checked || !pendingSeed) {
+    savedCheck.checked = false;
     // Show seed first, require checkbox
     const seed = wasmMod.random_master_seed();
     const result = wasmMod.wallet_keygen(CURRENT_CHAIN_ID, seed, 0);
@@ -153,18 +183,9 @@ document.getElementById('createBtn').addEventListener('click', async () => {
     alert('Please save your seed, check the box, then click Create again.');
     return;
   }
-  let seed, backupJson, address;
-  if (pendingSeed) {
-    seed = pendingSeed;
-    backupJson = pendingBackupJson;
-    address = wasmMod.wallet_address_from_seed(CURRENT_CHAIN_ID, seed, 0);
-  } else {
-    // User checked box without seeing seed — generate fresh
-    seed = wasmMod.random_master_seed();
-    const result = wasmMod.wallet_keygen(CURRENT_CHAIN_ID, seed, 0);
-    backupJson = result.backup_json;
-    address = result.address;
-  }
+  const seed = pendingSeed;
+  const backupJson = pendingBackupJson;
+  const address = wasmMod.wallet_address_from_seed(CURRENT_CHAIN_ID, seed, 0);
 
   const blob = await keystore.encrypt(seed, pass);
   await keystore.saveWallet(blob, { address, accountIndex: 0, chainId: CURRENT_CHAIN_ID });
@@ -223,14 +244,24 @@ document.getElementById('importBtn').addEventListener('click', async () => {
 
 // Earlier popups could save RPC's new chain ID after deriving on the old
 // default. An address match proves which domain that vault actually used.
-function deriveStoredWallet(seed, metadata) {
-  const index = metadata?.accountIndex ?? 0;
+function validDomain(domain) {
+  return typeof domain === 'string' && domain.length > 0 && domain.trim() === domain
+    && !/\p{Cc}/u.test(domain) && new TextEncoder().encode(domain).length <= 256;
+}
+
+function accountIndex(metadata) {
+  const index = Object.hasOwn(metadata || {}, 'accountIndex') ? metadata.accountIndex : 0;
   if (!Number.isSafeInteger(index) || index < 0 || index > 0xffffffff) {
     throw new Error('Invalid stored account index');
   }
+  return index;
+}
+
+function deriveStoredWallet(seed, metadata) {
+  const index = accountIndex(metadata);
   const domains = new Set([metadata?.chainId, LEGACY_CHAIN_ID, CURRENT_CHAIN_ID]);
   for (const domain of domains) {
-    if (!domain) continue;
+    if (!validDomain(domain)) continue;
     const result = wasmMod.wallet_keygen(domain, seed, index);
     if (result.address === metadata?.address) return { domain, result };
   }
@@ -244,7 +275,8 @@ document.getElementById('unlockBtn').addEventListener('click', async () => {
     document.getElementById('unlockError').textContent = 'Enter your passphrase';
     return;
   }
-  const wallet = await keystore.loadWallet();
+  const candidate = pendingImport;
+  const wallet = candidate || await keystore.loadWallet();
   if (!wallet) {
     document.getElementById('unlockError').textContent = 'No wallet found';
     return;
@@ -253,6 +285,11 @@ document.getElementById('unlockBtn').addEventListener('click', async () => {
     const seed = await keystore.decrypt(wallet.blob, pass);
     await initWasm();
     const { domain, result } = deriveStoredWallet(seed, wallet.metadata);
+    if (candidate !== pendingImport) return;
+    if (candidate) {
+      await keystore.saveWallet(candidate.blob, { ...candidate.metadata, chainId: domain });
+      pendingImport = null;
+    }
     currentBackup = result.backup_json;
     walletAddress = result.address;
     // Only send address — not seed or backup
@@ -260,7 +297,7 @@ document.getElementById('unlockBtn').addEventListener('click', async () => {
     // Clear passphrase from input
     document.getElementById('unlockPass').value = '';
     document.getElementById('unlockError').textContent = '';
-    showWalletView(domain);
+    showWalletView(domain, wallet.metadata.chainId === domain && wallet.metadata.genesisHash);
   } catch (e) {
     document.getElementById('unlockError').textContent = e.name === 'OperationError'
       ? 'Wrong passphrase or damaged backup' : (e.message || String(e));
@@ -289,7 +326,16 @@ function showToast(msg) {
 }
 
 // --- Send flow ---
+function invalidateReview() {
+  reviewVersion++;
+  reviewed = null;
+  document.getElementById('quoteView').classList.add('hidden');
+}
+
+for (const id of ['sendTo', 'sendAmount']) document.getElementById(id).addEventListener('input', invalidateReview);
+
 document.getElementById('sendBtn').addEventListener('click', () => {
+  invalidateReview();
   document.getElementById('sendView').classList.remove('hidden');
   document.getElementById('historyView').classList.add('hidden');
   document.getElementById('settingsView').classList.add('hidden');
@@ -316,6 +362,8 @@ function readRecipient(err) {
 }
 
 document.getElementById('quoteBtn').addEventListener('click', async () => {
+  invalidateReview();
+  const version = reviewVersion;
   const amount = parsePftToAtoms(document.getElementById('sendAmount').value);
   const err = document.getElementById('sendError');
   err.textContent = '';
@@ -323,7 +371,7 @@ document.getElementById('quoteBtn').addEventListener('click', async () => {
   const to = readRecipient(err);
   if (!to) return;
   if (amount <= 0n) {
-    err.textContent = 'Amount must be a positive PFT amount';
+    err.textContent = 'Enter a positive PFT amount with up to six decimal places. Use a period for decimals and no grouping separators.';
     return;
   }
 
@@ -333,12 +381,20 @@ document.getElementById('quoteBtn').addEventListener('click', async () => {
       err.textContent = quote.error?.message || 'Quote failed';
       return;
     }
+    if (version !== reviewVersion || !currentBackup) return;
     const q = quote.result;
+    assertTransferQuoteMatchesIntent(q, walletAddress, to, amount);
+    if (q.chain_id !== signingDomain) throw new Error('Quote chain_id differs from the signing network');
+    if (!genesisHash || q.genesis_hash !== genesisHash) throw new Error('Quote does not match the pinned genesis hash');
+    if (q.sender_meets_reserve_after_transfer !== true) throw new Error('Sender reserve is insufficient or unknown');
+    document.getElementById('quoteTo').textContent = to;
+    document.getElementById('quoteAmount').textContent = formatPftAtoms(amount) + ' PFT';
     const feeAtoms = BigInt(q.minimum_fee ?? 0);
     document.getElementById('quoteFee').textContent = formatPftAtoms(feeAtoms) + ' PFT';
     document.getElementById('quoteTotal').textContent = formatPftAtoms(amount + feeAtoms) + ' PFT';
     document.getElementById('quoteSeq').textContent = q.sequence;
     document.getElementById('quoteAfter').textContent = (q.sender_balance_after_amount_and_fee !== null && q.sender_balance_after_amount_and_fee !== undefined) ? formatPftAtoms(q.sender_balance_after_amount_and_fee) + ' PFT' : '-';
+    reviewed = { json: stringifyRpcJson(normalizeQuoteForWasm(q)), to, amount };
     document.getElementById('quoteView').classList.remove('hidden');
   } catch (e) {
     err.textContent = e.message || String(e);
@@ -356,7 +412,7 @@ document.getElementById('confirmSendBtn').addEventListener('click', async () => 
   // Validate inputs before attempting send
   if (!to) return;
   if (amount <= 0n) {
-    err.textContent = 'Amount must be a positive PFT amount';
+    err.textContent = 'Enter a positive PFT amount with up to six decimal places. Use a period for decimals and no grouping separators.';
     return;
   }
   if (!currentBackup) {
@@ -367,19 +423,14 @@ document.getElementById('confirmSendBtn').addEventListener('click', async () => 
   success.textContent = 'Signing...';
 
   try {
-    // Get fresh quote
-    const quote = await rpc.transferFeeQuote(walletAddress, to, amount);
-    if (!quote.ok) {
-      err.textContent = quote.error?.message || 'Quote failed';
-      success.textContent = '';
-      return;
+    if (!reviewed || reviewed.amount !== amount || reviewed.to !== to) {
+      throw new Error('Review the current amount and recipient before signing');
     }
-
-    // Bind the untrusted RPC quote to the reviewed transfer before signing.
-    assertTransferQuoteMatchesIntent(quote.result, walletAddress, to, amount);
+    const { json } = reviewed;
+    invalidateReview();
     const signed = wasmMod.wallet_sign_transfer(
       currentBackup,
-      stringifyRpcJson(normalizeQuoteForWasm(quote.result)),
+      json,
       stringifyRpcJson({ from: walletAddress, to, amount }),
     );
     const signedJson = stringifyRpcJson(signed);
@@ -393,7 +444,8 @@ document.getElementById('confirmSendBtn').addEventListener('click', async () => 
       return;
     }
 
-    const txId = submit.result.tx_id;
+    const txId = wasmMod.wallet_transaction_id('transfer', signedJson);
+    if (submit.result?.tx_id !== txId) throw new Error('Submission transaction ID differs from the signed transfer');
     success.textContent = 'Submitted! tx_id: ' + txId.slice(0, 16) + '... Polling...';
 
     // Poll for receipt
@@ -402,14 +454,14 @@ document.getElementById('confirmSendBtn').addEventListener('click', async () => 
       await new Promise(r => setTimeout(r, 2000));
       const rResp = await rpc.receipts(txId);
       if (rResp.ok && rResp.result && rResp.result.length > 0) {
-        receipt = rResp.result[0];
-        break;
+        receipt = rResp.result.find(row => row?.tx_id === txId);
+        if (receipt) break;
       }
     }
 
-    if (receipt && receipt.accepted) {
+    if (receipt?.accepted === true && receipt.code === 'accepted') {
       success.textContent = 'Confirmed! tx_id: ' + txId.slice(0, 16) + '...';
-    } else if (receipt && !receipt.accepted) {
+    } else if (receipt?.accepted === false) {
       err.textContent = 'Rejected: ' + (receipt.code || '') + ' - ' + (receipt.message || '');
       success.textContent = '';
     } else {
@@ -446,7 +498,7 @@ document.getElementById('historyBtn').addEventListener('click', async () => {
   try {
     const resp = await rpc.accountTx(walletAddress, { limit: 20 });
     if (!resp.ok || !resp.result || !resp.result.rows) {
-      document.getElementById('txList').textContent = 'No transactions';
+      document.getElementById('txList').textContent = 'History unavailable';
       return;
     }
     const rows = resp.result.rows;
@@ -513,6 +565,7 @@ document.getElementById('saveSettingsBtn').addEventListener('click', async () =>
     document.getElementById('settingsError').textContent = 'Endpoint must start with ws:// or wss://';
     return;
   }
+  invalidateReview();
   await keystore.saveSettings({ rpcEndpoint: endpoint, autoLockMinutes: autoLock });
   rpc = new RpcClient(endpoint);
   document.getElementById('settingsError').textContent = '';
@@ -576,6 +629,15 @@ document.getElementById('importBackupFile').addEventListener('change', async (e)
       return;
     }
     const iterations = vaultIterations(data.blob);
+    const index = accountIndex(data.metadata);
+    if (Object.hasOwn(data.metadata, 'chainId') && !validDomain(data.metadata.chainId)) {
+      throw new Error('Invalid backup chain ID');
+    }
+    for (const [field, size] of [['salt', 16], ['iv', 12], ['ciphertext', 80]]) {
+      if (typeof data.blob[field] !== 'string' || atob(data.blob[field]).length !== size) {
+        throw new Error('Invalid encrypted backup ' + field);
+      }
+    }
     // Warn if a wallet already exists
     const existing = await keystore.loadWallet();
     if (existing && !confirm('A wallet already exists. Importing will replace it. Continue?')) {
@@ -590,15 +652,16 @@ document.getElementById('importBackupFile').addEventListener('change', async (e)
     };
     const cleanMeta = {
       address: data.metadata.address,
-      accountIndex: typeof data.metadata.accountIndex === 'number' ? data.metadata.accountIndex : 0,
+      accountIndex: index,
       ...(typeof data.metadata.chainId === 'string' ? { chainId: data.metadata.chainId } : {})
     };
-    await keystore.saveWallet(cleanBlob, cleanMeta);
+
     document.getElementById('unlockError').textContent = '';
     document.getElementById('settingsError').textContent = '';
     walletAddress = null;
-    // Lock the wallet — user must unlock with their passphrase to use it
     clearSensitiveMemory();
+    pendingImport = { blob: cleanBlob, metadata: cleanMeta };
+    document.getElementById('unlockError').textContent = 'Unlock the imported backup to finish restoring it.';
     chrome.runtime.sendMessage({ type: 'lock' });
     showView('locked');
   } catch (err) {

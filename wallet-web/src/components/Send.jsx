@@ -1,7 +1,7 @@
 import React, { useState, useCallback, useEffect, useMemo, useRef } from 'react';
 import { atomsToPft, isValidAddress, formatBalance, formatAssetBalance, parseIssuedAssetAmount, pftToAtoms, shortenAssetId } from '../lib/utils.js';
 import { displayAssetSymbol } from '../lib/navcoin-markets.js';
-import { buildTrustSetOperation, encodePaymentMemoFields, hasMemoFields, PAYMENT_MEMO_LIMITS } from '../lib/tx-builder.js';
+import { assertTransferQuoteMatchesIntent, buildTrustSetOperation, encodePaymentMemoFields, hasMemoFields, PAYMENT_MEMO_LIMITS } from '../lib/tx-builder.js';
 import {
   FASTPAY_OWNED_OBJECT_LOOKUP_LIMIT,
   fetchOwnedObjectsSnapshot,
@@ -43,6 +43,11 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
   const [busy, setBusy] = useState(false);
   const [signing, setSigning] = useState(false);
   const lastSignTime = useRef(0);
+  const quoteVersion = useRef(0);
+  const invalidateQuote = () => {
+    quoteVersion.current++;
+    setQuote(null);
+  };
 
   useEffect(() => {
     setLane(initialSource === 'asset' ? 'asset' : initialSource);
@@ -180,7 +185,7 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
 
   const setLaneSafe = (next) => {
     setLane(next);
-    setQuote(null);
+    invalidateQuote();
     setError('');
     setSuccess('');
   };
@@ -269,6 +274,7 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
   };
 
   const handleQuote = async () => {
+    const version = ++quoteVersion.current;
     setError('');
     setSuccess('');
     setQuote(null);
@@ -281,7 +287,7 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
       // FastPay uses owned objects directly — no fee quote needed
       // Show a review card with the owned object to be consumed
       const parsed = pftToAtoms(amt);
-      if (!parsed || parsed <= 0n) { setError('Amount must be a positive number'); return; }
+      if (!parsed || parsed <= 0n) { setError('Enter a positive PFT amount with at most six decimal places. Use a period for decimals and no grouping separators.'); return; }
       const fee = 1n; // 1 atom fee for FastPay
       const input = fastpayObjects.find(o => BigInt(o?.value ?? 0) >= parsed + fee);
       if (!input) {
@@ -296,6 +302,7 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
           ownAddress: address,
           ownPublicKeyHex: publicKeyHex,
         });
+        if (version !== quoteVersion.current) return;
         setQuote({
           _isFastpay: true,
           _input: input,
@@ -339,12 +346,15 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
         const operationJson = stringifyRpcJson(operation);
         const quoteResp = await rpc.assetFeeQuote(address, operationJson);
         if (!quoteResp.ok) { setError('Quote failed: ' + (quoteResp.error?.message || 'unknown')); return; }
+        if (version !== quoteVersion.current) return;
         setQuote({ ...quoteResp.result, _isAsset: true, _operation: operation, _precision: asset.precision });
       } else {
         const parsed = pftToAtoms(amt);
-        if (parsed <= 0n) throw new Error('Amount must be a positive number');
+        if (parsed <= 0n) throw new Error('Enter a positive PFT amount with at most six decimal places. Use a period for decimals and no grouping separators.');
         const resp = await rpc.transferFeeQuote(address, to, parsed, memoFields);
         if (!resp.ok) { setError('Quote failed: ' + (resp.error?.message || 'unknown')); return; }
+        if (version !== quoteVersion.current) return;
+        assertTransferQuoteMatchesIntent(resp.result, address, to, parsed);
         setQuote({
           ...resp.result,
           _memos: memoFields || null,
@@ -385,7 +395,7 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
           publicKeyHex,
           fastpayObjects,
           quote._recipientPubkeyHex,
-          amt,
+          atomsToPft(quote._amount),
           atomsToPft(quote._fee),
           validators,
         );
@@ -393,9 +403,9 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
         setSuccess(`FastPay transfer applied. ${result.votes?.length || 0} validator votes collected.`);
         onToast('FastPay transfer successful');
       } else if (quote._isAsset) {
-        result = await txBuilder.sendAssetTransfer(backupJson, address, { operation: quote._operation });
+        result = await txBuilder.sendAssetTransfer(backupJson, address, { operation: quote._operation, reviewedQuote: quote });
 
-        if (result.receipt?.accepted === true) {
+        if (await txBuilder.hasAcceptedReceipt('asset', result)) {
           setSuccess(`Transaction accepted. TX ID: ${result.txId}`);
           onToast('Transfer successful');
         } else if (result.receipt?.accepted === false) {
@@ -407,13 +417,13 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
         result = await txBuilder.sendTransfer(
           backupJson,
           address,
-          to,
-          pftToAtoms(amt),
+          quote.to,
+          quote.amount,
           quote._memoInput,
           quote,
         );
 
-        if (result.receipt?.accepted === true) {
+        if (await txBuilder.hasAcceptedReceipt(result.paymentV2 ? 'payment_v2' : 'transfer', result)) {
           setSuccess(`Transaction accepted. TX ID: ${result.txId}`);
           onToast('Transfer successful');
         } else if (result.receipt?.accepted === false) {
@@ -451,7 +461,7 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
   const addAssetIdNorm = addAssetId.trim();
   const addAssetIdValid = /^[0-9a-f]{96}$/.test(addAssetIdNorm);
   const addAssetLimitNum = Number(addAssetLimit.trim());
-  const addAssetLimitValid = addAssetLimit.trim() !== '' && Number.isSafeInteger(addAssetLimitNum) && addAssetLimitNum > 0;
+  const addAssetLimitValid = /^\d+$/.test(addAssetLimit.trim()) && Number.isSafeInteger(addAssetLimitNum) && addAssetLimitNum > 0;
 
   const handleAddAsset = async () => {
     setError('');
@@ -468,7 +478,7 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
       if (!issuer) { setError('Asset issuer is unavailable for the provided ID'); return; }
       const operation = buildTrustSetOperation({ account: address, issuer, assetId: addAssetIdNorm, limit: addAssetLimitNum });
       const result = await txBuilder.sendAssetTransfer(backupJson, address, { operation });
-      if (result.receipt?.accepted === true) {
+      if (await txBuilder.hasAcceptedReceipt('asset', result)) {
         setSuccess(`Trustline accepted. TX ID: ${result.txId}`);
         onToast('Trustline created');
         setAddAssetId('');
@@ -511,7 +521,7 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
         {accountError && <div className="pf-error">{accountError}</div>}
 
         <div className="pf-two">
-          <div style={{ display: 'grid', gap: 16 }}>
+          <div onChangeCapture={invalidateQuote} style={{ display: 'grid', gap: 16 }}>
             {/* asset type */}
             <div className="pf-even">
               <button className={`pf-ghost${lane === 'account' ? ' on' : ''}`} onClick={() => setLaneSafe('account')}>PFT</button>
@@ -560,7 +570,7 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
             <div className="pf-card">
               <div className="pf-eyebrow" style={{ marginBottom: 10 }}>Amount</div>
               <div style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
-                <input value={amt} onChange={e => setAmt(e.target.value.replace(/[^0-9.]/g, ''))} placeholder="0" inputMode="decimal"
+                <input value={amt} onChange={e => setAmt(e.target.value)} placeholder="0" inputMode="decimal"
                   style={{ background: 'transparent', border: 'none', outline: 'none', color: amt ? 'var(--text)' : 'var(--dim)', fontSize: 46, fontWeight: 700, letterSpacing: '-0.03em', width: '100%' }} />
                 <span style={{ fontFamily: 'var(--mono)', fontSize: 14, color: 'var(--muted)' }}>
                   {lane === 'asset' ? (selectedAsset ? getAssetCode(selectedAsset) : 'ASSET') : 'PFT'}
@@ -678,7 +688,7 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
                 className="pf-input"
                 data-testid="add-asset-limit"
                 value={addAssetLimit}
-                onChange={e => setAddAssetLimit(e.target.value.replace(/[^0-9]/g, ''))}
+                onChange={e => setAddAssetLimit(e.target.value)}
                 placeholder="Trust limit"
                 inputMode="numeric"
               />
@@ -717,7 +727,7 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
             <div className="pf-eyebrow">Review</div>
             {quote._isFastpay ? (
               <>
-                <div className="pf-row"><span className="pf-rk">You send</span><span className="pf-rv">{amt} PFT</span></div>
+                <div className="pf-row"><span className="pf-rk">You send</span><span className="pf-rv">{formatBalance(quote._amount)} PFT</span></div>
                 <div className="pf-row"><span className="pf-rk">Network fee</span><span className="pf-rv">{formatBalance(quote._fee)} PFT</span></div>
                 <div className="pf-row"><span className="pf-rk">Recipient key</span><span className="pf-rv" style={{ fontFamily: 'var(--mono)', fontSize: 11 }}>{quote._recipientPubkeyHex?.slice(0, 16)}…</span></div>
                 <div className="pf-row"><span className="pf-rk">Input object</span><span className="pf-rv" style={{ fontFamily: 'var(--mono)', fontSize: 11 }}>{quote._input.id?.slice(0, 16)}…</span></div>
@@ -728,9 +738,9 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
               <>
                 <div className="pf-row"><span className="pf-rk">You send</span><span className="pf-rv">{quote._isAsset
                   ? `${formatAssetBalance(quote._precision, quote._operation.amount)} ${getAssetCode(quote._operation.asset_id)}`
-                  : `${amt} PFT`}</span></div>
+                  : `${formatBalance(quote.amount)} PFT`}</span></div>
                 <div className="pf-row"><span className="pf-rk">Network fee</span><span className="pf-rv">{formatBalance(quote.minimum_fee)} PFT</span></div>
-                {quote._isAsset && <div className="pf-row"><span className="pf-rk">Recipient</span><span className="pf-rv">{quote._operation.to}</span></div>}
+                <div className="pf-row"><span className="pf-rk">Recipient</span><span className="pf-rv">{quote._isAsset ? quote._operation.to : quote.to}</span></div>
                 {!quote._isAsset && quote.sender_balance_after_amount_and_fee !== undefined && (
                   <div className="pf-row"><span className="pf-rk">Balance after</span><span className="pf-rv">{formatBalance(quote.sender_balance_after_amount_and_fee)} PFT</span></div>
                 )}

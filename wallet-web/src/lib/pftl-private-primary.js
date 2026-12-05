@@ -151,9 +151,16 @@ export function buildPftlPrivateIntent({ quote, walletAddress, controlledWalletI
   };
 }
 
-export function signPftlPrivateIntent({ wasm, backupJson, intent } = {}) {
+export function signPftlPrivateIntent({ wasm, backupJson, intent, confirmReview = text => window.confirm(text) } = {}) {
   if (!wasm?.wallet_sign_pftl_swap_intent) throw new Error('Wallet WASM does not support Private NAVCoin signing');
   if (!backupJson) throw new Error('The unlocked wallet backup is unavailable');
+  const review = [
+    `Sign private ${intent.direction} on ${intent.chain_id}?`,
+    `Input: ${intent.input_amount_atoms} ${intent.direction === 'issue' ? 'pfUSDC' : 'NAVCoin'} atoms`,
+    `Minimum output: ${intent.minimum_output_amount_atoms} ${intent.direction === 'issue' ? 'NAVCoin' : 'pfUSDC'} atoms`,
+    `Maximum fee: ${intent.maximum_fee_atoms} PFT atoms`,
+  ].join('\n');
+  if (!confirmReview(review)) throw new Error('Private swap cancelled');
   const signed = wasm.wallet_sign_pftl_swap_intent(backupJson, JSON.stringify(intent));
   if (signed?.schema !== SIGNED_INTENT_SCHEMA
     || signed?.intent?.idempotency_key !== intent.idempotency_key

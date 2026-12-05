@@ -228,3 +228,68 @@ test('W5 the same fee cap covers memo payments and the quoted operation signers'
     assert.throws(() => sign(backup_json, JSON.stringify(payload)), /fee exceeds wallet limit/i, sign.name);
   }
 });
+
+test('WASM normalizes both BIP-39 inputs before validation and derivation', () => {
+  const words = 'abandon '.repeat(11) + 'about';
+  const preview = (phrase, pass) => wasm.wallet_bip39_derive_public_preview(
+    phrase, pass, 'fixture', '11'.repeat(48), 0, 0).ml_dsa_address;
+  const expected = preview(words, 'e\u0301');
+  assert.equal(preview(words, 'é'), expected);
+  assert.equal(preview(words.replaceAll('a', 'ａ'), 'é'), expected);
+});
+
+// Use incomplete orders on purpose. The fee policy runs before custody/signature checks.
+const chain = { chain_id: 'fixture', genesis_hash: '00'.repeat(48), protocol_version: 1 };
+const domain = { ...chain, schema: '', registry_id: '' };
+const order = { domain, fee: 100001, inputs: [], nonce: 1, memos: [] };
+const transfer = { ...order, outputs: [] };
+const unwrap = { ...order, amount: 1, asset: 'PFT', to_address: '' };
+const recovery = { schema: '', committee_epoch: 1, lock_id: '', valid_from_height: 1,
+  expires_at_height: 2, recovery_closes_at_height: 3 };
+const caps = { schema: '', domain, committee_epoch: 1, current_height: 1, validator_count: 1, quorum: 1,
+  policy: { schema: '', activation_height: 0, max_validity_blocks: 1, max_recovery_blocks: 1 } };
+const intent = { ...chain, schema: '', principal: '', controlled_wallet_id: '', route_id: '',
+  direction: 'issue', output_mode: 'private', input_reference: '', input_amount_atoms: 1,
+  minimum_output_amount_atoms: 1, maximum_fee_atoms: 100001, quote_id: '', pricing_nav_epoch: 1,
+  policy_hash: '', expiry_height: 1, idempotency_key: '' };
+const deposit = { domain: { ...chain, genesis_hash: Array(48).fill(0) }, source_address: '',
+  source_pubkey: [], destination_owner_pubkey: [], sequence: 1, fee_pft: 100001, asset: 'PFT',
+  amount_atoms: 1, valid_through_height: 1, nonce: Array(32).fill(0) };
+for (const [name, payload, ...rest] of [
+  ['owned_deposit', deposit], ['owned_transfer', transfer], ['owned_unwrap', unwrap],
+  ['owned_transfer_v3', { ...transfer, recovery }, caps], ['owned_unwrap_v3', { ...unwrap, recovery }, caps],
+  ['pftl_swap_intent', intent],
+]) {
+  test('WASM enforces the native fee limit on ' + name, () => {
+    const { backup_json } = wasm.wallet_keygen('fixture', '22'.repeat(32), 0);
+    assert.throws(() => wasm['wallet_sign_' + name](backup_json, ...[payload, ...rest].map(v => JSON.stringify(v))),
+      /fee exceeds wallet limit/i);
+  });
+}
+
+test('every signing export in the compiled WASM has a fee classification', () => {
+  const bounded = [
+    'asset_transaction', 'asset_transaction_fields', 'escrow_transaction', 'escrow_transaction_fields',
+    'nft_transaction', 'nft_transaction_fields', 'offer_transaction', 'offer_transaction_fields',
+    'owned_deposit', 'owned_transfer', 'owned_transfer_v3', 'owned_unwrap', 'owned_unwrap_v3',
+    'payment_v2', 'pftl_swap_intent', 'transfer', 'transfer_fields',
+  ];
+  const noNativeFee = [
+    'delegated_credential_accept', 'identity_controller_link_proof', 'identity_rotate_account_cosig',
+    'identity_self_unlink_proof', 'identity_set_mint_v1', 'identity_set_mint_v2', 'identity_set_rotate_v2',
+    'nft_claim_envelope', 'nft_metadata_envelope',
+  ];
+  const exports = WebAssembly.Module.exports(new WebAssembly.Module(wasmBytes)).map(e => e.name);
+  assert.deepEqual(exports.filter(name => name.startsWith('wallet_sign_')).sort(),
+    [...bounded, ...noNativeFee].map(name => 'wallet_sign_' + name).sort());
+});
+
+test('fee limit is checked by each operation quote export', () => {
+  const { sender } = transferFixture();
+  const response = JSON.stringify({ version: '1', id: 'fixture', ok: true, result: { minimum_fee: 100001 }, events: [] });
+  const request = JSON.stringify({ version: '1', id: 'fixture', method: 'offer_fee_quote', params: {} });
+  for (const kind of ['asset', 'escrow', 'nft', 'offer']) {
+    assert.throws(() => wasm['wallet_sign_' + kind + '_transaction'](sender.backup_json, response, request),
+      /fee exceeds wallet limit/i);
+  }
+});
