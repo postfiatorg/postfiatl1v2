@@ -15,21 +15,21 @@ Asset-Orchard moves value between public accounts and a private note pool. A dep
 | B23 facility | The route's v2 primary-market policy names a spread recipient. Redemption uses the public facility path so that the management credit is booked. |
 | PQ pool | A separate post-quantum ledger. Upstream Orchard, Asset-Orchard and the cleartext debug pool also keep distinct records. |
 
-Numbered rules bind their named actors. Validators use the [activation tables](#actions-state-and-activation), [state transitions](#pool-state-and-transitions) and [wire specification](#wire-specification). Wallet developers also use [R29–R35](#rule-r29) and the [wallet format](orchard-private-payments-v1-wallet-format.md). The dated [repair index](#repairs-merged-to-main-and-where-the-spec-states-them) links rules and tests to main revision `cd480946c5ea48a96d1ca20aafbcfe77341dc210`. A dagger (†) marks an opt-in test.
+R1–R25 and R38–R41 specify protocol and ledger rules. R26–R28 specify historical and debug behavior. R29–R37 bind their named builders, governance, clients and services. The dated repair index and chain record are evidence about those rules. Validators use the [activation tables](#actions-state-and-activation), [state transitions](#pool-state-and-transitions) and [wire specification](#wire-specification). Wallet developers also use [R29–R35](#rule-r29) and the [wallet format](orchard-private-payments-v1-wallet-format.md). The dated [repair index](#repairs-merged-to-main-and-where-the-spec-states-them) links rules and tests to main revision `cd480946c5ea48a96d1ca20aafbcfe77341dc210`. A dagger (†) marks an opt-in test.
 
 ## What a payment reveals and whom the holder trusts
 
 | Action | Public consensus data | Not disclosed by the action | What observers can link | Governing rules |
 | --- | --- | --- | --- | --- |
 | Deposit | Burn sender, asset, amount, output commitment and ciphertext; a bound deposit also publishes `g_d`, `pk_d`, `rho`, `psi` and `rcm` | Spending keys, `nk`, `rivk`, note seed and nullifier | Reused address points can link bound deposits. The commitment is linked to the public burn | R19, R20, R29 |
-| Swap | Domain, anchor, nullifiers, randomized keys, output commitments and ciphertexts, accounting commitments, asset-tag limbs, price ratio and pricing claim | Note openings, proof witnesses and amounts in isolation | Nullifiers link repeated attempts. A known base amount fixes the quote. Floor rounding can leave several possible base amounts for a known quote | R7–R18 |
+| Swap | Domain, anchor, nullifiers, randomized keys, output commitments and ciphertexts, accounting commitments, asset-tag limbs, price ratio and pricing claim | Note openings, proof witnesses and amounts in isolation | The reference builder publishes its two input commitment references. Known input amounts can reveal the trade amounts. A known base fixes the quote, while rounding may leave several possible bases for a quote | R7–R18 |
 | Private withdrawal | Recipient, asset, amount, policy data, nullifier, randomized key and proof statement | Note opening, owner keys and Merkle path | Its nullifier identifies this exit. Whole-note amounts can match a public deposit or primary output | R15, R17, R20–R22 |
-| Disclosed withdrawal | Recipient, asset, amount, note opening, nullifier and authorization data | Spend signing key and note seed | The note is opened; reused keys or address material can link other actions | R15, R20, R22–R23 |
+| Disclosed withdrawal | Recipient, asset, amount, opening, nullifier, public spend key `ak`, nullifier key `nk`, viewing-key randomness `rivk`, randomized key and signature | Spend signing key and note seed | The note is opened. Reusing its viewing material can expose other incoming notes and link their later spends | R15, R20, R22–R23 |
 | Private-primary issue or redemption | Route, parties, both assets and quantities, epochs, policy and pricing references, spent nullifier, output commitment and ciphertext, output-validity statement and binding | Spending keys and private opening randomness for both notes | The published output nullifier links the new note to its later spend | R13, R15–R17, R20, R24, R38–R41 |
 
 A swap cannot split or merge notes. A public withdrawal of an unusual amount can narrow its possible source to earlier public deposits or primary outputs in that asset. Equal amounts and intervening swaps prevent that comparison from establishing ownership. A primary output's published nullifier links it directly to its later spend.
 
-A bound deposit reveals the data needed to recompute its commitment. Observers still lack the spend signing key and nullifier key. A disclosed withdrawal releases its opening and key-derivation data under R23. Consensus binds ciphertext bytes to the action. It cannot prove decryption, exclusive custody or deletion by the builder. A recipient who already has a valid wallet note can spend it even if its ciphertext becomes unavailable.
+A bound deposit reveals the data needed to recompute its commitment. Observers still lack the spend signing key and nullifier key. A disclosed withdrawal exposes `ak`, `nk` and `rivk` under R23. Together they expose incoming viewing authority for notes that reuse that key material. Other incoming ciphertexts under the same viewing key can lose confidentiality. If the matching note data is known, spends can also be linked. The spend signing secret is separate. The reference wallet derives note-specific material from its seed (R29). Consensus binds ciphertext bytes to the action. It cannot prove decryption, exclusive custody or deletion by the builder. A recipient who already has a valid wallet note can spend it even if its ciphertext becomes unavailable.
 
 ### How the reference builder constructs a swap
 
@@ -37,7 +37,7 @@ Each input wallet holds its own note opening and spend authorization material. T
 
 For the holders, this delegates spend authority to the builder. The signatures establish control of the two note keys. They do not establish that two people approved the quoted terms independently. Under the stated cryptographic assumptions, the validator still checks membership, spend authority, whole-note conservation and governed pricing. It rejects reused nullifiers. An observer sees the public statement and signatures. A recipient's ability to recover an output and the builder's deletion of its copies are outside those checks.
 
-R18 gives the ledger a public consistency check over hidden values. Each signed accounting record contains a value commitment. The verifier matches the output references to the two proven commitments and requires the two input points to sum to the same point as the two outputs. The proof establishes which private notes were spent and conserves their complete values. The point-sum check alone cannot authenticate an input reference. [Accounting checks](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/orchard_state_application.rs#L1139)
+**What the public accounting records reveal.** The reference builder puts each spent note's actual commitment in its signed input record. Both such references in the [public swap fixture](fixtures/orchard-swap-v5-public.json) match its two input notes. Users of this builder therefore reveal which earlier commitments supplied the swap, even though the openings remain private. The output references must match the two proven outputs. R18 also checks that the point sums balance. The validator does not independently prove that each signed input reference names the private witness. [Record construction](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard.rs#L2230) · [Node checks](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/orchard_state_application.rs#L1139)
 
 **Assumptions and evidence.** Production relies on correct circuits, signature and hash functions, release keys and atomic state updates. Public accounting commitments check point sums but cannot independently authenticate private input references. Pre-H deposits and pre-S proofs remain accepted history. Per-asset pool balances cap withdrawals. They cannot guarantee funds for every historical note. Earlier note values cannot all be inferred from roots or nullifier counts. No audit opening all early devnet-2 notes is recorded. The height-1900 report counted 177 outputs and 165 nullifiers. [Pool observation](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/docs/privacy/overview.md#L62)
 
@@ -73,6 +73,16 @@ This index covers 20 November through 5 December 2026. On devnet-2, H = 2263 and
 | [Pool report](https://github.com/postfiatorg/postfiatl1v2/commit/2eeae67c1) · [Submission record](https://github.com/postfiatorg/postfiatl1v2/commit/17a4221a3) · [#247](https://github.com/postfiatorg/postfiatl1v2/pull/247) | Pool and submission records. No consensus change. | Dated observation | [`orchard_state_application.rs:1270`][source-60] | [`network-status.md:244`][source-61]. No new test. |
 
 </details>
+
+## Worked payment from deposit to withdrawal
+
+Assume an empty pool, H and S active, eligible accounts and a governed price of two `pfUSDC` atoms per `a651` atom. This is a hypothetical ledger example. The separate swap fixture exercises proof verification and the commitment tree.
+
+| Action | What passes | Pool balance after the action |
+| --- | --- | --- |
+| Alice deposits 10 `a651`. Bob deposits 20 `pfUSDC`. | Each signed burn names the asset and amount. Each opening recomputes the new note commitment (R19). Both commitments are appended. | 10 `a651`, 20 `pfUSDC` |
+| They swap both whole notes. | The 10-atom base input requires a 20-atom quote. Two nullifiers are spent. Alice gets the 20-atom note and Bob the 10-atom note. Neither note is split and the proof fee is zero (R7–R18). | 10 `a651`, 20 `pfUSDC` |
+| Alice withdraws 20 `pfUSDC` to an eligible public recipient. | Her proof binds the recipient, asset, amount and applicable policy. The node checks the unused nullifier, retained anchor and pool balance. It credits the recipient and records the spend together (R15, R17, R20–R22, R39). | 10 `a651`, 0 `pfUSDC` |
 
 ## Actions, state and activation
 
@@ -532,7 +542,7 @@ For a deposit opening the nested order is `g_d, pk_d, rho, psi, rcm`. For a disc
 
 Asset-Orchard uses the vendored Halo2 0.3.2 verifier over Vesta, with Pasta curves 0.5.1, Orchard 0.14.0, Sinsemilla 0.1.0 and RedDSA 0.5.1. The native verifier uses `SingleVerifier` and `Blake2bRead<vesta::Affine, Challenge255<_>>`. Both production circuits use the pinned K=15 parameters. For a post-S action load the matching active swap or private-egress verifying-key assembly. Historical key files are selected only by R13. [Dependency versions](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/Cargo.lock) · [Swap verifier](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard_action_builders.rs#L331) · [One-note verifier](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard_action_builders.rs#L1003) · [Pinned artifacts](https://github.com/postfiatorg/postfiatl1v2/tree/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/artifacts)
 
-The verifier matches the recorded circuit ID to both release metadata values below. The runtime fingerprint identifies the loaded verifying key. R13 determines when each generation is eligible. [Swap release pins](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard_circuit.rs#L2997) · [One-note release pins](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard_circuit.rs#L3528)
+The verifier matches the recorded circuit ID to both release metadata values below. The release VK hash covers the generation's fixed attestation bytes. The runtime fingerprint covers Halo2’s pinned representation of the loaded key. Each uses its circuit family’s hash domain. R13 determines when each generation is eligible. [Swap release pins](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard_circuit.rs#L2997) · [One-note release pins](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard_circuit.rs#L3528)
 
 | Recorded generation | Release VK hash | Runtime pinned VK fingerprint |
 | --- | --- | --- |
@@ -544,6 +554,8 @@ The verifier matches the recorded circuit ID to both release metadata values bel
 | One-note v1 | `3e850f6d1d0b2df310fd5b48c1917bbce7d0397fdd0bb6eaff75e02556edf382145df6c8c3ca5d6612ec5d8e94eb8520` | `a5118831487dc46577a66806ce11d3a10b977ce0fd4d12552d9728b6b64e63283266b5fe6adc2d5d75ab3d83e3a38114` |
 
 ### Common encodings
+
+`Base(n)` embeds an unsigned integer in the Pallas base field. `field_enc(x)` and `scalar_enc(x)` are the canonical 32-byte little-endian representations in their respective fields. The Poseidon hash-name field is `const_field(name)`: apply the hash-to-base algorithm below with domain `postfiat.asset_orchard.const.v1` and the UTF-8 name as the message. [Constant domain](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard.rs#L2369) · [Field encodings](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard.rs#L4039)
 
 Unless stated otherwise:
 
@@ -873,6 +885,8 @@ H = PallasHashToCurve(
 )
 ValueCommitment = [v]G_tag + [r]H
 ```
+
+The reference builder fills each input reference from the corresponding spent note and each output reference from the newly built note. It derives both input blindings and the first output blinding. For output 1 it uses `r_out1 = r_in0 + r_in1 − r_out0` in the Pallas scalar field. Equal blinding sums and R7's preserved asset-and-value pairs make the value-commitment sums equal. R18 checks point equality on the submitted records. [Reference builder](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard.rs#L2240)
 
 #### Complete public swap vector
 
