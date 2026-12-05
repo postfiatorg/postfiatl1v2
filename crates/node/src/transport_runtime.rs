@@ -1867,8 +1867,8 @@ fn write_transport_validator_connection_refusal(
     else {
         return Ok(false);
     };
-    let _ = stream.set_nonblocking(true);
-    let written = write_transport_validator_rejection_response(stream, &rejection).is_ok();
+    let written = stream.set_nonblocking(true).is_ok()
+        && write_transport_validator_rejection_response(stream, &rejection).is_ok();
     {
         let mut writer = event_writer
             .lock()

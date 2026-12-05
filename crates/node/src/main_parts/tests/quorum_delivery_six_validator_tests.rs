@@ -1579,15 +1579,7 @@ mod quorum_delivery_six_validator_tests {
         assert_eq!(failures, 0, "{failures} round(s) failed");
     }
 
-    /// Finding 1 of the independent review: redb allows one process at a
-    /// time, and on a live validator `rpc-serve` (where its blocks are made)
-    /// and `transport-validator-serve` (where catch-up reads are served) are
-    /// separate processes. A peer sends validator-1 catch-up requests with a
-    /// tiny receive buffer and never reads; the answers (about 1.8 MB each)
-    /// fill the socket buffers, so validator-1's service blocks writing. A
-    /// second process must then still open validator-1's store within 5 s and
-    /// make every block, while another peer keeps pulling. With the store kept
-    /// open while writing (the bug the review found) the store does not open.
+    /// Exercise the catch-up write deadline alongside a separate block-making process.
     #[cfg(target_os = "linux")]
     #[test]
     fn catch_up_reads_never_hold_the_store_from_a_second_process_making_blocks() {
