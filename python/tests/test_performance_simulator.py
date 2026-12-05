@@ -1339,6 +1339,47 @@ def test_compare_sizes_at_one_vote_tuple_that_every_run_has():
     assert out["verdict"] == "NOT DECIDED"
 
 
+def test_the_size_of_a_step_of_several_senders_is_listed_so_that_pass_stays_reachable():
+    """Reading the spec against its own rule on 5 December: PASS needs every number judged, and the
+    size of a step of several senders was "not decided" whenever one run had no one-transaction
+    block there, which is the usual case (one run of five had one). So no template with such a step
+    could ever compare PASS, whatever its transaction counts. The block comes by chance; the size
+    is judged when every run has one and listed only when not."""
+
+    def several(run, table):
+        run["steps"][0]["senders"] = 20
+        run["steps"][0]["blocks"]["one_transaction_record_bytes_by_votes"] = table
+        return run
+
+    full = [one_tx((3, 3, 3), 45, 100_000), one_tx((3, 3, 4), 5, 111_000)]
+    old = [several(result_fixture(run_id="o1"), full), several(result_fixture(run_id="o2"), full)]
+    # Every run has such a block: the size is judged, and nothing else is amiss, so the verdict is PASS.
+    out = report.compare(several(new_build(), full), old)
+    assert (out["verdict"], out["rows_judged"], out["rows_listed"], out["not_decided"]) == ("PASS", 14, 2, 0)
+    # The new run made 50 blocks in this step and none with one transaction: listed, still PASS.
+    out = report.compare(several(new_build(), []), old)
+    size = row(out, "vote tuple every run has")
+    assert (out["verdict"], size["verdict"], size["decides"]) == ("PASS", "info", False)
+    assert "the new run made no one-transaction block in this step (50 blocks)" in size["reason"]
+    assert (out["rows_judged"], out["rows_listed"], out["not_decided"]) == (13, 3, 0)
+    assert out["not_enough_evidence_by_kind"] == {}
+    # One earlier run lacks it: the same.
+    one_old = [old[0], several(result_fixture(run_id="o3"), [])]
+    out = report.compare(several(new_build(), full), one_old)
+    assert (out["verdict"], row(out, "vote tuple every run has")["verdict"]) == ("PASS", "info")
+    # A step of one sender makes such a block with every transaction: there its absence is not decided.
+    single = new_build()
+    single["steps"][0]["blocks"]["one_transaction_record_bytes_by_votes"] = []
+    out = report.compare(single, [result_fixture(run_id="p1"), result_fixture(run_id="p2")])
+    assert (out["verdict"], row(out, "vote tuple every run has")["verdict"]) == ("NOT DECIDED", "not decided")
+    assert out["not_enough_evidence_by_kind"] == {report.WHY_SIZE: 1}
+    # A new run that made no block at all in a step of several senders lost data: that fails.
+    nothing = several(new_build(), [])
+    nothing["steps"][0]["blocks"]["count"] = 0
+    out = report.compare(nothing, old)
+    assert (out["verdict"], row(out, "vote tuple every run has")["verdict"]) == ("FAIL", "missing")
+
+
 def test_the_headline_counts_the_numbers_it_judged_and_names_what_it_could_not_judge():
     """Found on 5 December, reading a committed comparison against its own
     headline: of two runs of one binary it said "38 numbers that could be

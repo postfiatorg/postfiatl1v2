@@ -453,21 +453,26 @@ def judge_size(name: str, old_runs, new_runs, step_of) -> dict[str, Any]:
 
     A step with several senders holds a one-transaction block by chance or
     not: in one run of 5 December the step of twenty senders had one, in four
-    others none. Its absence is no loss of data and no pass, so it is not
-    judged. A step with no block at all is a loss, and fails."""
+    others none. Its absence is no loss of data and no pass, so its size is
+    listed only, not judged: were it "not decided", no template with a step of
+    several senders could ever compare PASS, whatever its counts. A step with
+    one sender makes such a block with every transaction; there its absence is
+    not decided. A step with no block at all is a loss, and fails."""
 
     new_tables, old_tables = vote_tables(new_runs, step_of), vote_tables(old_runs, step_of)
     tables = new_tables + old_tables
     row = {"number": name, "kind": "size", "old": None, "new": None, "change_pct": None,
            "limit_pct": SIZE_TOLERANCE_PCT, "spread_pct": None, "verdict": "not measured",
            "decides": False, "reason": None, "votes": None, "judged": False}
+    several = any((dig(step_of(run), ("senders",)) or 1) > 1 for run in new_runs + old_runs)
+    absent = "info" if several else "not decided"
 
     def blocks_of(run):
         return dig(step_of(run), ("blocks", "count")) or 0
 
     if any(old_tables) and not any(new_tables):
         if all(blocks_of(run) > 0 for run in new_runs):
-            row.update(verdict="not decided", reason=(
+            row.update(verdict=absent, reason=(
                 "the new run made no one-transaction block in this step ("
                 + ", ".join(f"{blocks_of(run)} blocks" for run in new_runs)
                 + "): nothing here to compare the earlier runs' block with"))
@@ -478,7 +483,7 @@ def judge_size(name: str, old_runs, new_runs, step_of) -> dict[str, Any]:
     if not tables or not all(tables):
         # A run with blocks but none with one transaction (chance, in a step of several senders), or
         # one written by an older simulator that does not list them by votes.
-        row.update(verdict="not decided", reason=(
+        row.update(verdict=absent, reason=(
             f"{sum(1 for table in tables if not table)} of the runs made no one-transaction block in "
             "this step, or do not list them by votes, so no two of these blocks are known to be the "
             "same block"))
