@@ -1,14 +1,21 @@
 # Orchard private payments v1.1
 
-This specification governs Asset-Orchard consensus verification, state transitions, reference-client behavior, governance scheduling, Remote Procedure Call (RPC) permissions and related public-ledger checks. Implementation and test references use main revision `cd480946c5ea48a96d1ca20aafbcfe77341dc210`.
+Asset-Orchard moves value between public accounts and a private note pool. A deposit burns public value into a note. A swap exchanges two whole notes without change or a proof fee. A holder can withdraw to a public recipient. A governed route can issue or redeem a NAVCoin using private notes.
 
-An Asset-Orchard **note** commits to one asset, a positive 64-bit amount, an owner and randomness. An **anchor** is a retained Merkle root against which the spender proves membership. A **nullifier** is the note's one-use spend marker. **H** activates deposit binding and disclosed-withdrawal policy checks. **S** activates repaired proof generations.
+**Status at 5 December 2026.** On devnet-2, deposit binding began at block 2263 and the repaired circuits began at 2264. The repository records a rehearsal and no live deposit, swap or private withdrawal under those rules. Orchard has **0 of 3 required reviews passed**. [Recorded chain status](#which-rules-are-in-force)
 
-A deposit burns public value into a note. A swap exchanges two whole notes and creates no change or fee output. Its proof fee must be zero. A private withdrawal (private egress) proves a note spend to a public recipient. A disclosed withdrawal opens the note. With H unset or before H, this form skips the policy check. From H it passes R22 only if the asset has no effective policy record and the global registry is inactive. A **NAVCoin** represents governed net asset value. A **primary action** issues it against a settlement asset or redeems it for that asset.
+| Term | Meaning |
+| --- | --- |
+| Note | Commits to one asset, a positive 64-bit amount, an owner and randomness. A note's commitment and encrypted output are public. |
+| Anchor | Retained Merkle root against which the spender proves note membership. |
+| Nullifier | One-use public spend marker. The same note gives the same nullifier. |
+| H and S | H starts deposit binding and the disclosed-withdrawal policy check. S selects swap v5 and one-note v3 proofs. The including block determines which rule applies. |
+| NAVCoin and settlement asset | A NAVCoin represents governed net asset value. Primary issue accepts the settlement asset. Primary redemption returns it. |
+| Reserve packet, band and FX fix | The packet supplies the pricing reference for an epoch. The band limits deviation in basis points. A foreign-exchange fix sets a negotiated rate and limits when and how much can be filled. |
+| B23 facility | The route's v2 primary-market policy names a spread recipient. Redemption uses the public facility path so that the management credit is booked. |
+| PQ pool | A separate post-quantum ledger. Upstream Orchard, Asset-Orchard and the cleartext debug pool also keep distinct records. |
 
-A **reserve packet** is the pricing reference for an epoch. A **band** limits deviation in basis points. An **FX fix** sets a negotiated exchange rate with validity and fill limits. A **B23 facility** is a route whose v2 primary-market policy names a spread recipient. Redemption uses the public facility path so the spread can be credited. The **post-quantum (PQ) pool**, upstream Orchard pool, cleartext debug pool and Asset-Orchard are separate ledgers.
-
-The numbered rules name the responsible actor. An instruction in a numbered rule is a requirement for that actor. For a node, start with the activation tables and the rules for its action. For a wallet, use R29 and R31–R35, then the wallet format. R30 covers governance. R36–R37 cover builds and RPC operations. Reviewers can go directly from each row in the repair index to its rule, code and regression. A dagger (†) marks a test that runs only when explicitly enabled.
+Numbered rules bind their named actors. Validators use the [activation tables](#actions-state-and-activation), [state transitions](#pool-state-and-transitions) and [wire specification](#wire-specification). Wallet developers also use [R29–R35](#rule-r29) and the [wallet format](orchard-private-payments-v1-wallet-format.md). The dated [repair index](#repairs-merged-to-main-and-where-the-spec-states-them) links rules and tests to main revision `cd480946c5ea48a96d1ca20aafbcfe77341dc210`. A dagger (†) marks an opt-in test.
 
 ## What a payment reveals and whom the holder trusts
 
@@ -34,7 +41,7 @@ R18 gives the ledger a public consistency check over hidden values. Each signed 
 
 **Assumptions and evidence.** Production relies on correct circuits, signature and hash functions, release keys and atomic state updates. Public accounting commitments check point sums but cannot independently authenticate private input references. Pre-H deposits and pre-S proofs remain accepted history. Per-asset pool balances cap withdrawals. They cannot guarantee funds for every historical note. Earlier note values cannot all be inferred from roots or nullifier counts. No audit opening all early devnet-2 notes is recorded. The height-1900 report counted 177 outputs and 165 nullifiers. [Pool observation](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/docs/privacy/overview.md#L62)
 
-The debug Lean model proves limited one-time-spend and aggregate-conservation properties for a separate cleartext pool. It omits production cryptography, per-asset sums, fixed-width overflow and Rust failure behavior. There is no refinement proof connecting it to production. The Orchard component records **0 of 3 required reviews passed**. Its code review is non-independent. No spec fact-check or constraint-soundness review has passed. [Manifest-branch requirements](https://github.com/postfiatorg/postfiatl1v2/blob/71986ba807a8fa212483510349b834d0a40429df/superstructure/orchard/component.toml)
+The debug Lean model proves limited one-time-spend and aggregate-conservation properties for a separate cleartext pool. It omits production cryptography, per-asset sums, fixed-width overflow and Rust failure behavior. There is no refinement proof connecting it to production. The recorded code review is non-independent. No spec fact-check or constraint-soundness review has passed. [Manifest-branch requirements](https://github.com/postfiatorg/postfiatl1v2/blob/71986ba807a8fa212483510349b834d0a40429df/superstructure/orchard/component.toml)
 
 ## Repairs merged to main and where the spec states them
 
@@ -104,9 +111,9 @@ The pool stores commitments in insertion order. Its depth-32 Merkle tree uses R5
 | Disclosed or private withdrawal | Credit the public recipient on the trial ledger and validate its asset and NAV state. Debit the asset's pool balance, append the spent nullifier and validate the shielded state. The commitment list and tree root stay fixed. [Disclosed withdrawal][source-119] · [Private withdrawal][source-114] |
 | Primary issue or redemption | Apply the governed route transition on the trial ledger. Debit the input asset and credit the output asset in the pool. Append the spent input nullifier, new commitment and ciphertext. Update the root. Validate ledger and shielded state, applicable Solana accounting, and supply caps. The nested proof's output nullifier is visible but enters the spent set only when that note is spent. [Apply primary][source-121] |
 
-The node commits the ledger and pool together when checks succeed. An atomic batch rolls back on any failed action. Its ID is the lowercase SHA3-384 digest of the ASCII domain, one zero byte, and compact typed JSON of `[chain_id, genesis_hash_hex, protocol_version, "shielded", ordered_actions]`. Use `postfiat.shielded_action_batch.atomic.v2` for an atomic batch or `postfiat.shielded_action_batch.v1` for the non-atomic form. The genesis hash here is hex text. The exact text of an embedded `swap_json` string is part of the batch ID. [Batch verification](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/consensus_artifacts.rs#L2097) · [Serialization](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/consensus_artifacts.rs#L3982)
+The node commits the ledger and pool together when checks succeed. An atomic batch rolls back on any failed action. Its ID is the lowercase SHA3-384 digest of the ASCII domain, one zero byte, and compact typed JSON of `[chain_id, genesis_hash_hex, protocol_version, "shielded", ordered_actions]`. Use `postfiat.shielded_action_batch.atomic.v2` for an atomic batch or `postfiat.shielded_action_batch.v1` for the non-atomic form. The genesis hash here is hex text. The [batch ID serialization](#batch-id-serialization) specifies typed field order and embedded JSON strings. [Batch verification](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/consensus_artifacts.rs#L2097) · [Serialization](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/consensus_artifacts.rs#L3982)
 
-**Pool-root example.** Start with the two `input_commitments` from the [verified swap fixture](fixtures/orchard-swap-v5-public.json). Append its two `action.output_commitments` in order. The two-leaf root equals the proof anchor. Appending to its saved frontier and rebuilding all four leaves give the same four-leaf root. For this batch only, encode the inner action as compact JSON with keys sorted lexicographically, then serialize the typed outer action with `kind` followed by `swap_json`. Independent Rust and Python encoders produced the same batch ID. The roots are Orchard commitment-tree roots. This fixture did not produce a block or a global ledger root.
+**Pool-root example.** Start with the two `input_commitments` from the [verified swap fixture](fixtures/orchard-swap-v5-public.json). Append its two `action.output_commitments` in order. The two-leaf root equals the proof anchor. Appending to its saved frontier and rebuilding all four leaves give the same four-leaf root. The example uses a compact inner action with keys sorted lexicographically. Preserve this string when reproducing the batch ID. Serialize the typed outer action with `kind` followed by `swap_json`. Independent Rust and Python encoders produced the same batch ID. The roots are Orchard commitment-tree roots. This fixture did not produce a block or a global ledger root.
 
 | Result | Expected hex |
 | --- | --- |
@@ -166,13 +173,46 @@ Read governance and the ledger at the including block. H selects deposit binding
 
 <a id="rule-r7"></a>
 
-**R7. Whole-note conservation.** *Circuit.* One private selector may exchange output order, but each output must preserve one complete input’s two asset-tag limbs and value. Values are in `[1, 2⁶⁴−1]`; limbs fit 128 bits and are not jointly zero. Swap v5 must bind these range checks.
+**R7. Whole-note conservation and output order.** *Circuit.* Let private input `0` be the **base** note and private input `1` the **quote** note. Each input is the tuple `(asset_tag_lo, asset_tag_hi, value)`. A single private Boolean selector `s ∈ {0,1}` controls the order of the complete output tuples; the selector cannot differ between limbs or value.
+
+| `s` | Output 0 | Output 1 |
+| ---: | --- | --- |
+| `0` | Complete tuple from input 0 (base) | Complete tuple from input 1 (quote) |
+| `1` | Complete tuple from input 1 (quote) | Complete tuple from input 0 (base) |
+
+Equivalently, for every tuple component,
+
+```text
+out0 = in0 + s(in1 − in0)
+out1 = in1 + s(in0 − in1)
+```
+
+Each value must be in `[1, 2⁶⁴−1]`. Each asset-tag limb must fit 128 bits, and the two limbs of each tag must not both be zero. Swap v5 must bind these range checks. The selector changes only output order: pricing always assigns input `0` as base and input `1` as quote.
 
 [`asset_orchard_circuit.rs:1101`][source-75] · [`conservation_core_rejects_split_private_swap_selectors`][source-76]
 
 <a id="rule-r8"></a>
 
-**R8. Floor-rounded price.** *Circuit.* For base amount `b` and ratio `n/d`, require `q = floor(bn/d)` and `r = bn − qd`. Require `r` and `d−r−1` to be unsigned 32-bit integers. The latter always holds for representable pairs when `d ≤ 2³²`, depends on `r` above that, and cannot hold when `d > 2³³−1`.
+**R8. Input-indexed, floor-rounded price.** *Circuit.* Bind the private inputs to the public pricing tuple as follows:
+
+| Meaning | Private source | Public swap row |
+| --- | --- | ---: |
+| Base asset-tag low limb | Input `0` | 17 |
+| Base asset-tag high limb | Input `0` | 18 |
+| Quote asset-tag low limb | Input `1` | 19 |
+| Quote asset-tag high limb | Input `1` | 20 |
+| Positive numerator `n` | Pricing claim | 21 |
+| Positive denominator `d` | Pricing claim | 22 |
+
+Let `b > 0` be the value of input `0` and `q > 0` the value of input `1`; `n` and `d` are nonzero unsigned 64-bit integers. Require
+
+```text
+q = floor(bn/d)
+r = bn − qd
+slack = d − r − 1
+```
+
+and constrain both `r` and `slack` to `[0, 2³²−1]`. Thus `0 ≤ r < d`. The slack bound always holds for representable pairs when `d ≤ 2³²`, depends on `r` when `2³² < d ≤ 2³³−1`, and cannot hold when `d > 2³³−1`. R7’s private selector does not alter this input assignment, regardless of output order.
 
 [`asset_orchard_circuit.rs:1224`][source-77] · [`asset_orchard_circuit.rs:2411`][source-78] · [`pricing_binding_accepts_deterministic_floor_rounding`][source-79]
 
@@ -472,6 +512,21 @@ The table gives the complete member list for each record. `version` and `band_bp
 The inner proof records use lowercase hex with two digits per byte and no prefix or whitespace. Field elements, scalars and compressed keys occupy 32 bytes. A binding hash and a spend signature each occupy 64 bytes. A diversifier occupies 11 bytes. An encrypted output is 1–4,096 bytes and a proof is 1–1,048,576 bytes. The 16-byte tag limb has its own case rule above. In primary actions the reservation ID, policy hash and pricing packet hash each contain 48 bytes. The subscription nonce contains 32. [Hex parsing](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard.rs#L4418) · [Typed limits](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard.rs#L166)
 
 For a swap, each vector of input or output data has two entries in its prescribed order. The four accounting records are two inputs followed by two outputs in the signature. The signed burn contains `unsigned`, `algorithm_id`, `public_key_hex` and `signature_hex`. The burn is verified under the public-asset transaction rules. The deposit builder omits an absent opening. An outer primary payload carries `output_validity_action_json` as JSON text inside a string. Consensus parses the one-note proof action and signs its compact typed encoding. [Signed burn](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/types/src/transactions_mempool_receipts.rs#L4664) · [Hex-limb decoder](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard.rs#L228)
+
+#### Batch ID serialization
+
+The node parses the outer action into its typed variant. For the batch ID it serializes the five-element array from [Pool state and transitions](#pool-state-and-transitions) as compact UTF-8 JSON. Arrays retain order. Objects representing typed structs use declaration order. There are no formatting spaces, trailing commas or final newline. Unsigned integers use ordinary decimal without leading zeroes. JSON strings quote `"` and `\`, escape control characters and retain the UTF-8 of ordinary text. Emit the variant's `kind` first, then the fields below. Skip an absent deposit opening. [Variants and payloads](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/types/src/shielded_bridge_governance.rs#L590)
+
+| Outer variant | Fields after `kind`, in order |
+| --- | --- |
+| Deposit | `burn_transaction`, `pool_id`, `asset_id`, `amount`, `output_commitment`, `encrypted_output`, `commitment_opening` |
+| Swap | `swap_json` |
+| Private withdrawal | `version`, `schema`, `pool_id`, `to`, `asset_id`, `amount`, `fee`, `policy_id`, `disclosure_hash`, `proof_system_id`, `circuit_id`, `pool_domain`, `anchor`, `nullifier`, `randomized_verification_key`, `asset_tag_lo`, `asset_tag_hi`, `exit_binding_hash`, `proof`, `spend_authorization_signature` |
+| Disclosed withdrawal | `pool_id`, `to`, `asset_id`, `amount`, `output_commitment`, `nullifier`, `note`, `nk`, `rivk`, `spend_auth_verification_key`, `spend_auth_randomizer`, `randomized_verification_key`, `spend_authorization_signature` |
+| Primary issue or redemption | `version`, `schema`, `pool_id`, `route_id`, `subscriber`, `ethereum_recipient`, `reservation_id`, `subscription_nonce`, `route_epoch`, `policy_epoch`, `policy_hash`, `pricing_nav_epoch`, `pricing_reserve_packet_hash`, `mint_amount_atoms`, `settlement_value_atoms`, `expires_at_height`, `output_commitment`, `encrypted_output`, `output_validity_action_json`, `proof_system_id`, `circuit_id`, `pool_domain`, `anchor`, `nullifier`, `randomized_verification_key`, `settlement_asset_tag_lo`, `settlement_asset_tag_hi`, `native_nav_asset_tag_lo`, `native_nav_asset_tag_hi`, `primary_binding_hash`, `proof`, `spend_authorization_signature` |
+
+
+For a deposit opening the nested order is `g_d, pk_d, rho, psi, rcm`. For a disclosed note it is `diversifier, g_d, pk_d, asset_tag_lo, asset_tag_hi, value, rho, psi, rcm`. The signed burn uses the typed public transaction. The batch hash commits to the literal contents of an embedded `swap_json` or `output_validity_action_json` string. Formatting around a parsed outer field disappears. Formatting inside those strings survives, with JSON escaping in the outer serialization. The primary proof binding uses a different rule: it parses the inner output-validity action and serializes its typed fields in their defined order. The sorted inner swap in the worked example is one permitted string. Different inner formatting changes the batch ID.
 
 ### Proof system and parameter selection
 
