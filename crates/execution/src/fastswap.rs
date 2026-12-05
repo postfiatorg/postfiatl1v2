@@ -878,7 +878,49 @@ mod tests {
 
     #[test]
     fn valid_dual_auth_swap_produces_deterministic_conserved_effects() {
-        let fixture = self::fixture();
+        let mut fixture = self::fixture();
+        if crate::tests::root_fixture_enabled() {
+            let keys = [
+                ml_dsa_65_keygen_from_seed(&[1; 32]),
+                ml_dsa_65_keygen_from_seed(&[2; 32]),
+            ];
+            for (party, key) in [
+                &mut fixture.signed.intent.party_0,
+                &mut fixture.signed.intent.party_1,
+            ]
+            .into_iter()
+            .zip(&keys)
+            {
+                party.owner_address = crate::tests::fixture_address(&key.public_key);
+                party.owner_pubkey =
+                    postfiat_crypto_provider::hex_to_bytes(&crate::tests::fixture_public(key))
+                        .unwrap();
+                for input in party.asset_inputs.iter().chain(&party.fee_inputs) {
+                    let object = fixture.state.objects.get_mut(input).unwrap();
+                    object.owner_address = Some(party.owner_address.clone());
+                    object.owner_pubkey.clone_from(&party.owner_pubkey);
+                }
+            }
+            let message = fixture.signed.intent.canonical_bytes().unwrap();
+            for (auth, key) in [
+                &mut fixture.signed.authorization_0,
+                &mut fixture.signed.authorization_1,
+            ]
+            .into_iter()
+            .zip(&keys)
+            {
+                auth.algorithm_id = crate::tests::fixture_algorithm().into();
+                auth.public_key =
+                    postfiat_crypto_provider::hex_to_bytes(&crate::tests::fixture_public(key))
+                        .unwrap();
+                auth.signature = crate::tests::fixture_context_sign(
+                    key,
+                    FASTSWAP_INTENT_CONTEXT_V1,
+                    &message,
+                    false,
+                );
+            }
+        }
         let first = validate_fastswap_admission(&fixture.state, &fixture.signed, 110)
             .expect("valid admission");
         let second = validate_fastswap_admission(&fixture.state, &fixture.signed, 110)
@@ -888,6 +930,21 @@ mod tests {
         assert!(first.effects.receipt.accepted);
         assert_eq!(first.effects.consumed.len(), 4);
         assert_eq!(first.effects.created.len(), 6);
+        if crate::tests::root_fixture_enabled() {
+            for object in &first.effects.created {
+                let owner = [
+                    &fixture.signed.intent.party_0,
+                    &fixture.signed.intent.party_1,
+                ]
+                .into_iter()
+                .find(|party| party.owner_pubkey == object.owner_pubkey)
+                .unwrap();
+                assert_eq!(
+                    object.owner_address.as_deref(),
+                    Some(owner.owner_address.as_str())
+                );
+            }
+        }
         assert_eq!(first.effects.fee_burns[0].amount_atoms, 2);
     }
 
