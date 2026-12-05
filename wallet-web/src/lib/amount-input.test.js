@@ -93,3 +93,11 @@ test('wrap and withdrawal fields also retain the text pasted for validation', ()
     assert.doesNotMatch(component(name), /set(?:WrapAmt|Amount)\(\w+\.target\.value\.replace/);
   }
 });
+
+test('Send checks the configured chain, genesis and protocol before review', () => {
+  const domain = { chain_id: utils.CHAIN_ID, genesis_hash: utils.GENESIS_HASH, protocol_version: utils.PROTOCOL_VERSION };
+  for (const change of [{ chain_id: 'other' }, { genesis_hash: '00'.repeat(48) }, { protocol_version: 2 }]) {
+    assert.throws(() => utils.assertWalletNetwork({ ...domain, ...change }), /signing network/);
+  }
+  assert.doesNotThrow(() => utils.assertWalletNetwork(domain));
+});

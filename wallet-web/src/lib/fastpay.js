@@ -1,3 +1,4 @@
+import { sha3_384DomainHex } from './evm.js';
 import { isValidAddress } from './utils.js';
 import { parseAccountResult } from './rpc-client.js';
 
@@ -52,5 +53,13 @@ export async function resolveFastpayRecipientPublicKey({
       'their full public key hex directly instead of their pf address.'
     );
   }
-  return account.public_key_hex;
+  const key = account.public_key_hex;
+  if (typeof key !== 'string' || !/^[a-f0-9]{3904}$/i.test(key)) {
+    throw new Error('Invalid published FastPay public key');
+  }
+  const bytes = Uint8Array.from(key.match(/../g), pair => Number.parseInt(pair, 16));
+  if ('pf' + sha3_384DomainHex('postfiat.address.v1', bytes).slice(0, 40) !== value) {
+    throw new Error('Published public key does not match the recipient address');
+  }
+  return key;
 }

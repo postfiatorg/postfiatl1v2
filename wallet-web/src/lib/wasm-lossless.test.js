@@ -293,3 +293,16 @@ test('fee limit is checked by each operation quote export', () => {
       /fee exceeds wallet limit/i);
   }
 });
+
+test('memo payment keeps the reviewed u64 sequence through the real fields signer', async () => {
+  const { sender, recipient, parsedQuote, exactAmount } = transferFixture();
+  const reviewed = { ...parsedQuote.result, sequence: '9007199254740993' };
+  const builder = new TxBuilder({
+    submitSignedPaymentV2Finality: async () => ({ ok: true, result: {
+      tx_id: 'fixture', finality: { receipt: { tx_id: 'fixture', accepted: true, code: 'accepted' } },
+    } }),
+  }, () => wasm);
+  const { signed } = await builder.sendTransfer(sender.backup_json, sender.address, recipient.address,
+    exactAmount, { memo_data: 'memo' }, reviewed);
+  assert.equal(signed.unsigned.sequence, 9007199254740993n);
+});

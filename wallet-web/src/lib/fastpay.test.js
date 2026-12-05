@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { createHash } from 'node:crypto';
 
 import {
   looksLikePublicKeyHex,
@@ -7,9 +8,10 @@ import {
 } from './fastpay.js';
 
 const OWN_ADDRESS = 'pf1111111111111111111111111111111111111111';
-const OTHER_ADDRESS = 'pf2222222222222222222222222222222222222222';
 const OWN_PUBLIC_KEY = 'a'.repeat(3904);
 const OTHER_PUBLIC_KEY = 'b'.repeat(3904);
+const OTHER_ADDRESS = 'pf' + createHash('sha3-384').update('postfiat.address.v1\0')
+  .update(Buffer.from(OTHER_PUBLIC_KEY, 'hex')).digest('hex').slice(0, 40);
 
 test('looksLikePublicKeyHex accepts long even hex public keys', () => {
   assert.equal(looksLikePublicKeyHex(OWN_PUBLIC_KEY), true);
@@ -86,4 +88,11 @@ test('resolveFastpayRecipientPublicKey rejects unpublished account public keys',
     }),
     /has not published a public key/,
   );
+});
+
+test('FastPay binds the published recipient key to the requested address', async () => {
+  await assert.rejects(resolveFastpayRecipientPublicKey({
+    rpc: { account: async () => ({ ok: true, result: { balance: 1, public_key_hex: OWN_PUBLIC_KEY } }) },
+    recipient: OTHER_ADDRESS, ownAddress: OWN_ADDRESS, ownPublicKeyHex: OWN_PUBLIC_KEY,
+  }), /does not match/);
 });

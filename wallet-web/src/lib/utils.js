@@ -153,6 +153,13 @@ export const LEGACY_CHAIN_IDS = Object.freeze(['postfiat-wan-devnet']);
 export const PROTOCOL_VERSION = 1;
 export const ACCOUNT_INDEX = 0;
 
+export function assertWalletNetwork(quote) {
+  if (quote?.chain_id !== CHAIN_ID || quote.genesis_hash !== GENESIS_HASH
+      || quote.protocol_version !== PROTOCOL_VERSION) {
+    throw new Error('Quote does not match the configured signing network');
+  }
+}
+
 // EVM chain constants for MetaMask bridge
 export const ETH_MAINNET_CHAIN_ID = 1;
 export const ETH_MAINNET_USDC = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48';

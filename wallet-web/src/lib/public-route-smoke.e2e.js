@@ -26,7 +26,7 @@ const DIST_ROOT = join(WALLET_ROOT, 'dist');
 // 'postfiat-wan-devnet-2'); the real browser signer refuses any quote whose
 // chain_id differs from the wallet backup, so the mock must speak that chain.
 const CHAIN_ID = 'postfiat-wan-devnet-2';
-const GENESIS_HASH = 'f6'.repeat(48);
+import { GENESIS_HASH } from './utils.js';
 const PFUSDC_ASSET_ID = '02c46a36eb0da3516b4d8affea8f4028ad3f36825a3e8f0e009ea9dbbbcfb3c233f6830bd5221fe2717fb6a1a7005d7b';
 const A666_ASSET_ID = '521c6c630bb48d4a37ab4a7bd4900dd2caa2d9e99499e452da3c7ce75b3d74b62d20e18555642bec32174498cbee5e2c';
 const PFUSDC_ISSUER = `pf${'22'.repeat(20)}`;
@@ -149,6 +149,23 @@ function rpcResult(method, params, captures) {
       found: false,
       asset: null,
     };
+  }
+  if (method === 'transfer_fee_quote') {
+    return {
+      chain_id: CHAIN_ID, genesis_hash: GENESIS_HASH, protocol_version: 1,
+      from: params.from, to: params.to, amount: params.amount, minimum_fee: 7, sequence: 1,
+      sequence_source: 'account', sender_balance: 2_000_000, sender_sequence: 0,
+      mempool_pending_for_sender: 0, recipient_exists: true, will_create_recipient_account: false,
+      base_transfer_fee: 7, state_expansion_fee: 0, account_reserve: 10,
+      transfer_account_creation_fee: 10, transfer_fee_byte_quantum: 512,
+      transfer_fee_per_quantum: 1, transfer_weight_bytes: 256,
+      sender_meets_reserve_after_transfer: true, recipient_meets_reserve_after_transfer: true,
+    };
+  }
+  if (method === 'mempool_submit_signed_transfer_finality') {
+    captures.nativeSubmission = params.signed_transfer_json;
+    const tx_id = wasm.wallet_transaction_id('transfer', captures.nativeSubmission);
+    return { tx_id, finality: { receipt: { accepted: true, code: 'accepted', tx_id } } };
   }
   if (method === 'asset_fee_quote') {
     const operation = JSON.parse(String(params?.operation_json || '{}'));
@@ -440,6 +457,25 @@ test('fresh self-custody wallet adds a trustline and sends a two-decimal issued 
     assert.equal(payment.operation, 'issued_payment');
     assert.equal(payment.amount, 123);
     assert.equal(payment.to, A666_ISSUER);
+
+    await page.getByRole('button', { name: 'PFT', exact: true }).click();
+    const amountInput = page.getByPlaceholder('0', { exact: true });
+    await amountInput.fill('1,23');
+    await page.getByPlaceholder('pf…', { exact: true }).fill(A666_ISSUER);
+    await page.getByRole('button', { name: 'Review send' }).click();
+    assert.equal(await amountInput.inputValue(), '1,23');
+    await page.getByText(/Use a period for decimals/).waitFor();
+    await amountInput.fill('01.000001');
+    await page.getByRole('button', { name: 'Review send' }).click();
+    await page.getByText('1.000001 PFT', { exact: true }).waitFor();
+    await page.getByText('0.000007 PFT', { exact: true }).waitFor();
+    // The production screen limits signing to one attempt per three seconds.
+    await page.waitForTimeout(3100);
+    await page.getByRole('button', { name: 'Confirm and Sign' }).click();
+    await page.getByText(/Transaction accepted/).waitFor();
+    assert.equal(captures.methods.filter(m => m === 'transfer_fee_quote').length, 1);
+    const native = JSON.parse(captures.nativeSubmission).unsigned;
+    assert.deepEqual([native.to, native.amount, native.fee], [A666_ISSUER, 1_000_001, 7]);
 
     // Import into an occupied browser profile. Preserve its vault on a bad file.
     const file = await page.evaluate(async () => {

@@ -386,6 +386,7 @@ document.getElementById('quoteBtn').addEventListener('click', async () => {
     assertTransferQuoteMatchesIntent(q, walletAddress, to, amount);
     if (q.chain_id !== signingDomain) throw new Error('Quote chain_id differs from the signing network');
     if (!genesisHash || q.genesis_hash !== genesisHash) throw new Error('Quote does not match the pinned genesis hash');
+    if (q.protocol_version !== 1) throw new Error('Unsupported transfer protocol version');
     if (q.sender_meets_reserve_after_transfer !== true) throw new Error('Sender reserve is insufficient or unknown');
     document.getElementById('quoteTo').textContent = to;
     document.getElementById('quoteAmount').textContent = formatPftAtoms(amount) + ' PFT';

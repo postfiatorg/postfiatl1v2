@@ -249,7 +249,7 @@ function keccak256Utf8(value) {
 
 export function sha3_384DomainHex(domain, payload) {
   const domainBytes = utf8Bytes(domain);
-  const payloadBytes = utf8Bytes(payload);
+  const payloadBytes = payload instanceof Uint8Array ? payload : utf8Bytes(payload);
   const preimage = new Uint8Array(domainBytes.length + 1 + payloadBytes.length);
   preimage.set(domainBytes, 0);
   preimage[domainBytes.length] = 0;

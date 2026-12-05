@@ -1,5 +1,5 @@
 import React, { useState, useCallback, useEffect, useMemo, useRef } from 'react';
-import { atomsToPft, isValidAddress, formatBalance, formatAssetBalance, parseIssuedAssetAmount, pftToAtoms, shortenAssetId } from '../lib/utils.js';
+import { assertWalletNetwork, atomsToPft, isValidAddress, formatBalance, formatAssetBalance, parseIssuedAssetAmount, pftToAtoms, shortenAssetId } from '../lib/utils.js';
 import { displayAssetSymbol } from '../lib/navcoin-markets.js';
 import { assertTransferQuoteMatchesIntent, buildTrustSetOperation, encodePaymentMemoFields, hasMemoFields, PAYMENT_MEMO_LIMITS } from '../lib/tx-builder.js';
 import {
@@ -347,16 +347,18 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
         const quoteResp = await rpc.assetFeeQuote(address, operationJson);
         if (!quoteResp.ok) { setError('Quote failed: ' + (quoteResp.error?.message || 'unknown')); return; }
         if (version !== quoteVersion.current) return;
-        setQuote({ ...quoteResp.result, _isAsset: true, _operation: operation, _precision: asset.precision });
+        assertWalletNetwork(quoteResp.result);
+        setQuote({ fields: quoteResp.result, _isAsset: true, _operation: operation, _precision: asset.precision });
       } else {
         const parsed = pftToAtoms(amt);
         if (parsed <= 0n) throw new Error('Enter a positive PFT amount with at most six decimal places. Use a period for decimals and no grouping separators.');
         const resp = await rpc.transferFeeQuote(address, to, parsed, memoFields);
         if (!resp.ok) { setError('Quote failed: ' + (resp.error?.message || 'unknown')); return; }
         if (version !== quoteVersion.current) return;
+        assertWalletNetwork(resp.result);
         assertTransferQuoteMatchesIntent(resp.result, address, to, parsed);
         setQuote({
-          ...resp.result,
+          fields: resp.result,
           _memos: memoFields || null,
           _memoInput: memoInput || { memo_type: '', memo_format: '', memo_data: '' },
         });
@@ -403,7 +405,7 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
         setSuccess(`FastPay transfer applied. ${result.votes?.length || 0} validator votes collected.`);
         onToast('FastPay transfer successful');
       } else if (quote._isAsset) {
-        result = await txBuilder.sendAssetTransfer(backupJson, address, { operation: quote._operation, reviewedQuote: quote });
+        result = await txBuilder.sendAssetTransfer(backupJson, address, { operation: quote._operation, reviewedQuote: quote.fields });
 
         if (await txBuilder.hasAcceptedReceipt('asset', result)) {
           setSuccess(`Transaction accepted. TX ID: ${result.txId}`);
@@ -417,10 +419,10 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
         result = await txBuilder.sendTransfer(
           backupJson,
           address,
-          quote.to,
-          quote.amount,
+          quote.fields.to,
+          quote.fields.amount,
           quote._memoInput,
-          quote,
+          quote.fields,
         );
 
         if (await txBuilder.hasAcceptedReceipt(result.paymentV2 ? 'payment_v2' : 'transfer', result)) {
@@ -738,13 +740,13 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
               <>
                 <div className="pf-row"><span className="pf-rk">You send</span><span className="pf-rv">{quote._isAsset
                   ? `${formatAssetBalance(quote._precision, quote._operation.amount)} ${getAssetCode(quote._operation.asset_id)}`
-                  : `${formatBalance(quote.amount)} PFT`}</span></div>
-                <div className="pf-row"><span className="pf-rk">Network fee</span><span className="pf-rv">{formatBalance(quote.minimum_fee)} PFT</span></div>
-                <div className="pf-row"><span className="pf-rk">Recipient</span><span className="pf-rv">{quote._isAsset ? quote._operation.to : quote.to}</span></div>
-                {!quote._isAsset && quote.sender_balance_after_amount_and_fee !== undefined && (
-                  <div className="pf-row"><span className="pf-rk">Balance after</span><span className="pf-rv">{formatBalance(quote.sender_balance_after_amount_and_fee)} PFT</span></div>
+                  : `${formatBalance(quote.fields.amount)} PFT`}</span></div>
+                <div className="pf-row"><span className="pf-rk">Network fee</span><span className="pf-rv">{formatBalance(quote.fields.minimum_fee)} PFT</span></div>
+                <div className="pf-row"><span className="pf-rk">Recipient</span><span className="pf-rv">{quote._isAsset ? quote._operation.to : quote.fields.to}</span></div>
+                {!quote._isAsset && quote.fields.sender_balance_after_amount_and_fee !== undefined && (
+                  <div className="pf-row"><span className="pf-rk">Balance after</span><span className="pf-rv">{formatBalance(quote.fields.sender_balance_after_amount_and_fee)} PFT</span></div>
                 )}
-                <div className="pf-row"><span className="pf-rk">Sequence</span><span className="pf-rv">{quote.sequence}</span></div>
+                <div className="pf-row"><span className="pf-rk">Sequence</span><span className="pf-rv">{quote.fields.sequence}</span></div>
                 {!quote._isAsset && hasMemoFields(quote._memoInput) && (
                   <>
                     <div className="pf-row"><span className="pf-rk">Payment version</span><span className="pf-rv">v2 memo</span></div>
@@ -759,15 +761,15 @@ export default function Send({ markets = [], rpc, txBuilder, backupJson, address
                     )}
                   </>
                 )}
-                {!quote._isAsset && quote.recipient_exists !== undefined && (
-                  <div className="pf-row"><span className="pf-rk">Recipient exists</span><span className="pf-rv">{quote.recipient_exists ? 'Yes' : 'No, account will be created'}</span></div>
+                {!quote._isAsset && quote.fields.recipient_exists !== undefined && (
+                  <div className="pf-row"><span className="pf-rk">Recipient exists</span><span className="pf-rv">{quote.fields.recipient_exists ? 'Yes' : 'No, account will be created'}</span></div>
                 )}
-                {!quote._isAsset && quote.sender_meets_reserve_after_transfer === false && (
+                {!quote._isAsset && quote.fields.sender_meets_reserve_after_transfer === false && (
                   <div className="pf-warning">Insufficient balance after transfer.</div>
                 )}
               </>
             )}
-            <button className="pf-primary" onClick={handleConfirm} disabled={signing || (!quote._isFastpay && !quote._isAsset && quote.sender_meets_reserve_after_transfer === false)}>
+            <button className="pf-primary" onClick={handleConfirm} disabled={signing || (!quote._isFastpay && !quote._isAsset && quote.fields.sender_meets_reserve_after_transfer === false)}>
               {signing ? 'Signing and submitting…' : 'Confirm and Sign'}
             </button>
           </div>
