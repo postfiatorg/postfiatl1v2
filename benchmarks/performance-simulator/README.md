@@ -202,6 +202,10 @@ settled. A run that fails is no reference for `compare`, so one passing run was
 compared with the other and no time was judged: NOT DECIDED. The sixth file is
 the control, which is meant to fail.
 
+Three runs of `local-4-smoke` of one binary are in
+[`samples/smoke/`](samples/smoke/): comparing the third with the first two ends
+NOT DECIDED, as the spec's Section 10.1 says.
+
 Four diagnostics, not samples, are in
 [`samples/diagnostics/`](samples/diagnostics/). With a new account on every
 transfer the apply time climbs by about a tenth per 1,000 blocks over 1,800
@@ -209,13 +213,15 @@ blocks; paying existing addresses, it stays flat. The time to make a block
 climbs in both long runs: one phase of the proposer's round, the outbox
 resume, goes from about 55 ms to about 150 ms at block 1,200. C6 held in all
 four. The spec's Section 11.7 reads them.
-
+[`tools/round-phases`](tools/round-phases) prints the median of each phase of
+the proposer's round, window by window, for a run folder; its table of the two
+long diagnostics is committed beside them.
 ## Tests
 
 ```bash
 PYTHONPATH=python python3 -m pytest python/tests/test_performance_simulator.py
 ```
 
-140 tests, about a minute. No test needs a chain or a remote machine; one
+141 tests, about a minute. No test needs a chain or a remote machine; one
 starts an sshd of its own on a loopback port to try a wrong host key against
 the real ssh client, and is skipped where the user cannot start one.
