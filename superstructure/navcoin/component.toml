@@ -223,3 +223,13 @@ url = "https://postfiat.org/research/glass-institutionalizing-navcoins/"
 
 [[posts]]
 url = "https://postfiat.org/docs/create-a-navcoin/"
+
+[[kpi]]
+name = "NAV epoch freshness"
+unit = "healthy"
+measurement = "Proof age and prover availability for expected live assets. An over-age finalized proof or measured unavailable prover is bad. A fresh proof alone cannot establish prover availability."
+source = "rpc:live-nav-proof"
+expected_assets = []
+good = 1
+bad = 0
+max_age_seconds = 3600

@@ -20,3 +20,12 @@ path = "docs/runbooks"
 
 [[docs]]
 path = "docs/specs/release-history-compatibility-20260916.md"
+
+[[kpi]]
+name = "Read replica delay"
+unit = "s"
+measurement = "Seconds since the explorer first saw the earliest block still missing at the public read replica. Zero when the replica has reached the indexed height."
+source = "rpc:replica-delay"
+good = 599
+bad = 600
+max_age_seconds = 3600

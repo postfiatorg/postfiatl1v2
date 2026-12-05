@@ -39,3 +39,11 @@ path = "docs/specs/wallet-wan-devnet-finality-fix.md"
 [[live]]
 kind = "deployment record"
 path = "deployments/wallet-bridge-mainnet-20260730"
+
+[[kpi]]
+name = "Wallet installs"
+unit = "installs"
+measurement = "Cumulative wallet installations. An installation counter is unavailable."
+source = "no source yet"
+informational = true
+max_age_seconds = 86400
