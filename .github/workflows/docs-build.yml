@@ -24,6 +24,8 @@ jobs:
       - run: scripts/docs-site-evidence-index
       - run: scripts/docs-site-redaction-check
       - run: scripts/test-whitepaper-implementation-boundaries
+      - run: scripts/test-whitepaper-raw-copy
+      - run: scripts/check-whitepaper-raw-copy
       - run: scripts/test-public-doc-links
       - run: scripts/public-doc-links
       - run: mkdocs build --strict
