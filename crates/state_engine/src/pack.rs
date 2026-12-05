@@ -14,10 +14,29 @@ pub(crate) fn sync_dir(dir: &Path, c: &Config) -> Result<()> {
     File::open(dir)?.sync_all()?;
     c.event("directory sync")
 }
+/// Report each successful system write, including a short write.
+pub(crate) fn write_all(
+    mut f: &File,
+    mut bytes: &[u8],
+    c: &Config,
+    name: &'static str,
+) -> Result<()> {
+    while !bytes.is_empty() {
+        let n = match f.write(bytes) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            other => other?,
+        };
+        if n == 0 {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        c.event(name)?;
+        bytes = &bytes[n..];
+    }
+    Ok(())
+}
 pub(crate) fn write_file(path: &Path, bytes: &[u8], c: &Config) -> Result<()> {
-    let mut f = File::create_new(path)?;
-    f.write_all(bytes)?;
-    c.event("file write")?;
+    let f = File::create_new(path)?;
+    write_all(&f, bytes, c, "file write")?;
     f.sync_all()?;
     c.event("file sync")
 }
@@ -190,22 +209,42 @@ impl Pack {
 }
 /// Streaming writer. The checksum covers exactly the flushed bytes.
 pub(crate) struct Output<'a> {
-    out: BufWriter<File>,
+    out: BufWriter<ObservedFile<'a>>,
     sum: Sha256,
     len: u64,
     c: &'a Config,
 }
+struct ObservedFile<'a> {
+    file: File,
+    c: &'a Config,
+}
+impl Write for ObservedFile<'_> {
+    fn write(&mut self, bytes: &[u8]) -> Result<usize> {
+        let n = self.file.write(bytes)?;
+        self.c.event("buffered file write")?;
+        Ok(n)
+    }
+    fn flush(&mut self) -> Result<()> {
+        self.file.flush()
+    }
+}
 impl<'a> Output<'a> {
     pub fn new(path: &Path, c: &'a Config) -> Result<Self> {
         Ok(Self {
-            out: BufWriter::with_capacity(1 << 20, File::create_new(path)?),
+            out: BufWriter::with_capacity(
+                1 << 20,
+                ObservedFile {
+                    file: File::create_new(path)?,
+                    c,
+                },
+            ),
             sum: Sha256::new(),
             len: 0,
             c,
         })
     }
     pub fn reserve(&self, bytes: u64) -> Result<()> {
-        allocate(self.out.get_ref(), bytes, self.c)
+        allocate(&self.out.get_ref().file, bytes, self.c)
     }
     pub fn blob(&mut self, bytes: &[u8]) -> Result<()> {
         self.write(&codec::length(bytes.len())?)?;
@@ -223,7 +262,7 @@ impl<'a> Output<'a> {
     pub fn finish(mut self) -> Result<(u64, Sum)> {
         self.out.flush()?;
         self.c.event("pack flush")?;
-        self.out.get_ref().sync_all()?;
+        self.out.get_ref().file.sync_all()?;
         self.c.event("pack sync")?;
         Ok((self.len, self.sum.finalize().into()))
     }
@@ -279,12 +318,14 @@ pub(crate) fn finish(
     Ok(sum)
 }
 pub(crate) fn install(dir: &Path, sum: Sum, c: &Config) -> Result<()> {
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    tmp.write_all(&sum)?;
-    c.event("pointer write")?;
+    let tmp = tempfile::NamedTempFile::new_in(dir)?;
+    write_all(tmp.as_file(), &sum, c, "pointer write")?;
     tmp.as_file().sync_all()?;
     c.event("pointer sync")?;
-    tmp.persist(dir.join("CURRENT"))?;
+    let (file, path) = tmp.into_parts();
+    drop(file);
+    c.event("pointer close")?;
+    path.persist(dir.join("CURRENT"))?;
     c.event("pointer rename")?;
     sync_dir(dir, c)
 }

@@ -216,7 +216,7 @@ impl View {
         self.lease
             .as_ref()
             .map(|lease| {
-                lease.available()?;
+                lease.available((self.height, self.id))?;
                 self.config.memory(self.config.record_budget)
             })
             .transpose()

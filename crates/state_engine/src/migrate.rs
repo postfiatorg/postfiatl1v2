@@ -3,7 +3,7 @@ use crate::*;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::{BufReader, Read, Write},
+    io::{BufReader, Read},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -143,7 +143,7 @@ impl Engine {
             required |= h == first;
             let mut input = File::open(entry.path())?;
             let path = root.join("wal").join(format!("{h:016x}"));
-            let mut out = if h == first {
+            let out = if h == first {
                 fs::OpenOptions::new().write(true).open(path)?
             } else {
                 File::create_new(path)?
@@ -155,8 +155,7 @@ impl Engine {
                     break;
                 }
                 store::disk_space(&root, c.disk_reserve.saturating_add(len as u64))?;
-                out.write_all(&buf[..len])?;
-                c.event("migration WAL copy")?;
+                pack::write_all(&out, &buf[..len], &c, "migration WAL copy")?;
             }
             out.sync_all()?;
             c.event("migration WAL sync")?;

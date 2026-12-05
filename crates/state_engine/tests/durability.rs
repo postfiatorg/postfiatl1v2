@@ -217,6 +217,27 @@ fn write_ack(path: &Path, tip: Tip) -> Result<()> {
     f.write_all(&tip.1)?;
     f.sync_all()
 }
+fn crash_origin() -> Config {
+    let rows = [(b"seed-row".to_vec(), vec![0])].into_iter().collect();
+    Config::new(
+        Origin {
+            chain_id: b"T".to_vec(),
+            genesis_digest: [0; 48],
+            version: 1,
+            parent_id: [0; 48],
+            wrapped_root: wrap(b"T", &[0; 48], 1, &independent(&rows)).unwrap(),
+        },
+        Limits {
+            record: 1024 * 1024,
+            stage: 8 << 20,
+            resident: 1 << 30,
+            leases: 16,
+            disk_reserve: 0,
+        },
+        &(0..32).collect::<Vec<_>>(),
+    )
+    .unwrap()
+}
 #[test]
 fn crash_child() {
     let Some(dir) = std::env::var_os("STATE_ENGINE_CHILD") else {
@@ -229,7 +250,7 @@ fn crash_child() {
         .unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let n = calls.clone();
-    let c = config().with_io_hook(move |_| {
+    let c = crash_origin().with_io_hook(move |_| {
         if n.fetch_add(1, Ordering::Relaxed) + 1 == step {
             std::process::exit(88)
         }
@@ -237,13 +258,30 @@ fn crash_child() {
     });
     let ack = PathBuf::from(std::env::var_os("STATE_ENGINE_ACK").unwrap());
     let w = Arc::new(Remote(ack.with_extension("w")));
-    let mut db = Engine::create(&d, c, std::iter::empty(), roster, Some(w)).unwrap();
+    let mut db = Engine::create(
+        &d,
+        c.clone(),
+        [(b"seed-row".to_vec(), vec![0])].into_iter(),
+        roster,
+        Some(w.clone()),
+    )
+    .unwrap();
     for e in [b"ABx", b"BAy"] {
         write_ack(&ack, db.apply(e).unwrap()).unwrap();
         let cut = db.begin_checkpoint(0).unwrap();
         db.finish_checkpoint(cut.build().unwrap()).unwrap();
         db.collect().unwrap();
     }
+    drop(db);
+    // The independent acknowledgement at 2 must survive a torn later append.
+    let mut last = OpenOptions::new()
+        .append(true)
+        .open(d.join("wal/0000000000000003"))
+        .unwrap();
+    last.write_all(&[0]).unwrap();
+    last.sync_all().unwrap();
+    drop(last);
+    drop(Engine::open(&d, c, roster, Some(w)).unwrap());
     fs::write(
         d.parent().unwrap().join("steps"),
         calls.load(Ordering::Relaxed).to_string(),
@@ -291,7 +329,7 @@ fn process_exits_at_every_storage_transition() {
             assert!(acknowledgments.is_empty());
             continue;
         }
-        let db = Engine::open(&d, config(), roster, Some(w)).unwrap();
+        let db = Engine::open(&d, crash_origin(), roster, Some(w)).unwrap();
         let view = db.view().unwrap();
         assert!(view.height() >= acknowledgments.len() as u64 / 56);
         for rec in acknowledgments.chunks_exact(56) {
@@ -309,6 +347,16 @@ fn process_exits_at_every_storage_transition() {
             _ => panic!("bad height"),
         };
         assert_eq!(view.get(b"row").unwrap(), expected);
+        let mut rows = Rows::from([(b"seed-row".to_vec(), vec![0])]);
+        let mut id = [0; 48];
+        for e in [b"ABx", b"BAy"].into_iter().take(view.height() as usize) {
+            rows.insert(b"row".to_vec(), vec![e[2]]);
+            rows.insert(b"roster".to_vec(), vec![e[1]]);
+            id = hash(7, &[&id, e]);
+        }
+        assert_eq!(view.id(), id);
+        assert_eq!(view.rows(), rows.len() as u64);
+        assert_eq!(view.root(), independent(&rows));
     }
 }
 #[test]
@@ -461,12 +509,10 @@ fn prior_fields_options_and_partial_evidence_framing() {
     }
 }
 
-#[test]
-fn old_pack_requires_verified_rebuild_in_fresh_directory() {
-    let t = tempfile::tempdir().unwrap();
-    let old = t.path().join("old");
+fn legacy_fixture(tmp: &Path) -> (PathBuf, Hash) {
+    let old = tmp.join("old");
     fs::create_dir(&old).unwrap();
-    let d = t.path().join("source");
+    let d = tmp.join("source");
     let mut db = make(&d, config());
     for (pointer, archive) in [
         ("GENESIS", b"".as_slice()),
@@ -499,6 +545,12 @@ fn old_pack_requires_verified_rebuild_in_fresh_directory() {
         old.join("segment-00000000000000000002"),
     )
     .unwrap();
+    (old, expected)
+}
+#[test]
+fn old_pack_requires_verified_rebuild_in_fresh_directory() {
+    let t = tempfile::tempdir().unwrap();
+    let (old, expected) = legacy_fixture(t.path());
     assert!(Engine::open(&old, config(), tape, None).is_err());
     let new = t.path().join("new");
     let db = Engine::rebuild_pfchk2(&old, &new, config(), tape, None).unwrap();
@@ -574,4 +626,224 @@ fn orphan_archive_reuse_and_single_cut() {
     let rebuilt = db.begin_checkpoint(0).unwrap().build().unwrap();
     db.finish_checkpoint(rebuilt).unwrap();
     assert!(db.begin_checkpoint(0).is_err());
+}
+
+#[test]
+fn quotas_hold_across_readers_reopen_and_a_concurrent_cut() {
+    fn cfg(resident: usize, disk_reserve: u64) -> Config {
+        Config::new(
+            Origin {
+                chain_id: b"T".to_vec(),
+                genesis_digest: [0; 48],
+                version: 1,
+                parent_id: [0; 48],
+                wrapped_root: wrap(b"T", &[0; 48], 1, &[0; 48]).unwrap(),
+            },
+            Limits {
+                record: 1024,
+                stage: 1 << 20,
+                resident,
+                leases: 1,
+                disk_reserve,
+            },
+            &(0..32).collect::<Vec<_>>(),
+        )
+        .unwrap()
+    }
+    let t = tempfile::tempdir().unwrap();
+    let d = t.path().join("s");
+    let mut db = make(&d, cfg(1 << 30, 0));
+    let view = db.view().unwrap();
+    assert!(db.view().is_err());
+    db.submit(1, [17; 48], b"X").unwrap();
+    let job = db.begin_checkpoint(0).unwrap();
+    drop(db);
+    assert!(Engine::open(&d, cfg(1 << 20, 0), tape, None).is_err());
+    let mut reopened = Engine::open(&d, cfg(1 << 30, u64::MAX), tape, None).unwrap();
+    assert!(reopened.view().is_err());
+    drop(view);
+    assert!(reopened.view().is_ok());
+    assert!(reopened.begin_checkpoint(0).is_err());
+    drop(job);
+    assert!(reopened
+        .submit(2, hash(7, &[&[17; 48], b"by"]), b"by")
+        .is_err());
+    assert_eq!(reopened.view().unwrap().height(), 1);
+}
+
+#[test]
+fn retry_and_rejection_do_no_second_execution_or_journal_io() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path().join("s");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let ops = Arc::new(AtomicUsize::new(0));
+    let ci = calls.clone();
+    let io = ops.clone();
+    let cfg = config().with_io_hook(move |_| {
+        io.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    });
+    let verify = move |p: &View, e: &[u8]| {
+        ci.fetch_add(1, Ordering::Relaxed);
+        tape(p, e)
+    };
+    let mut db = Engine::create(&d, cfg, std::iter::empty(), verify, None).unwrap();
+    assert!(db.submit(0, [0; 48], b"").is_err());
+    assert!(db.submit(2, [17; 48], b"X").is_err());
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    db.submit(1, [17; 48], b"X").unwrap();
+    let before = ops.load(Ordering::Relaxed);
+    assert!(db.submit(1, [17; 48], b"other").is_err());
+    assert_eq!(db.submit(1, [17; 48], b"X").unwrap(), (1, [17; 48]));
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(ops.load(Ordering::Relaxed), before);
+}
+
+#[test]
+fn witnessed_corrupt_final_requires_bound_external_reconciliation() {
+    struct Repair(Remote, bool);
+    impl Witness for Repair {
+        fn current(&self) -> Result<Tip> {
+            self.0.current()
+        }
+        fn advance(&self, p: Tip, c: Tip) -> Result<()> {
+            self.0.advance(p, c)
+        }
+        fn confirm_damaged_append(&self, d: &DamagedAppend) -> Result<bool> {
+            Ok(self.1
+                && d.verified_tip == (1, [17; 48])
+                && d.offset == 377
+                && d.length == 8
+                && d.segment_first == 1
+                && d.sha256[..] == Sha256::digest([0; 8])[..])
+        }
+    }
+    let t = tempfile::tempdir().unwrap();
+    let d = t.path().join("s");
+    let witness = t.path().join("w");
+    fs::write(&witness, [0; 56]).unwrap();
+    let w = Arc::new(Repair(Remote(witness.clone()), false));
+    let mut db = Engine::create(&d, config(), std::iter::empty(), tape, Some(w.clone())).unwrap();
+    db.submit(1, [17; 48], b"X").unwrap();
+    drop(db);
+    OpenOptions::new()
+        .append(true)
+        .open(wal(&d))
+        .unwrap()
+        .write_all(&[0; 8])
+        .unwrap();
+    assert!(Engine::open(&d, config(), tape, Some(w)).is_err());
+    let w = Arc::new(Repair(Remote(witness.clone()), true));
+    let mut db = Engine::open(&d, config(), tape, Some(w)).unwrap();
+    let pinned = db.view().unwrap();
+    assert_eq!(fs::metadata(wal(&d)).unwrap().len(), 377);
+    fs::remove_file(witness).unwrap();
+    assert!(db.submit(1, [17; 48], b"X").is_err());
+    assert!(pinned.get(b"a").is_err());
+}
+
+#[test]
+fn due_cut_preserves_present_empty_evidence_and_empty_key() {
+    let t = tempfile::tempdir().unwrap();
+    let d = t.path().join("s");
+    let verify = |p: &View, e: &[u8]| {
+        if !e.is_empty() {
+            return Err(std::io::Error::other("expected empty tape"));
+        }
+        let root = independent(&Rows::from([(vec![], vec![])]));
+        Ok(Block {
+            height: 1,
+            parent: p.id(),
+            id: [9; 48],
+            version: 1,
+            prior: p.checkpoint(),
+            due: true,
+            signed_root: Some(wrap(b"T", &[0; 48], 1, &root)?),
+            changes: vec![Change::Put(vec![], vec![])],
+            receipts: vec![],
+        })
+    };
+    let mut db = Engine::create(&d, config(), std::iter::empty(), verify, None).unwrap();
+    db.submit(1, [9; 48], &[]).unwrap();
+    let job = db.begin_checkpoint(0).unwrap().build().unwrap();
+    db.finish_checkpoint(job).unwrap();
+    drop(db);
+    let gen = d
+        .join("gen")
+        .join(hex::encode(fs::read(d.join("CURRENT")).unwrap()));
+    assert!(fs::read(gen.join("manifest"))
+        .unwrap()
+        .ends_with(&[1, 0, 0, 0, 0]));
+    let mut db = Engine::open(&d, config(), verify, None).unwrap();
+    assert_eq!(db.submit(1, [9; 48], &[]).unwrap(), (1, [9; 48]));
+    assert_eq!(db.view().unwrap().get(&[]).unwrap(), Some(vec![]));
+}
+
+#[test]
+fn migration_crash_child() {
+    let Some(source) = std::env::var_os("PFCHK2_SOURCE") else {
+        return;
+    };
+    let destination = PathBuf::from(std::env::var_os("PFCHK2_DEST").unwrap());
+    let stop = std::env::var("PFCHK2_STOP")
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let ctr = count.clone();
+    let c = config().with_io_hook(move |_| {
+        if ctr.fetch_add(1, Ordering::Relaxed) + 1 == stop {
+            std::process::exit(88);
+        }
+        Ok(())
+    });
+    Engine::rebuild_pfchk2(Path::new(&source), &destination, c, tape, None).unwrap();
+    fs::write(
+        destination.parent().unwrap().join("steps"),
+        count.load(Ordering::Relaxed).to_string(),
+    )
+    .unwrap();
+}
+#[test]
+fn migration_interruptions_preserve_the_source_and_only_publish_a_verified_destination() {
+    let t = tempfile::tempdir().unwrap();
+    let (old, root) = legacy_fixture(t.path());
+    let exe = std::env::current_exe().unwrap();
+    let mut total = usize::MAX;
+    for stop in 0..512 {
+        if stop > total {
+            break;
+        }
+        let trial = tempfile::tempdir_in(t.path()).unwrap();
+        let dest = trial.path().join("db");
+        let result = std::process::Command::new(&exe)
+            .args(["--exact", "migration_crash_child"])
+            .env("PFCHK2_SOURCE", &old)
+            .env("PFCHK2_DEST", &dest)
+            .env("PFCHK2_STOP", stop.to_string())
+            .env("RAYON_NUM_THREADS", "2")
+            .output()
+            .unwrap();
+        if stop == 0 {
+            assert!(result.status.success(), "{result:?}");
+            total = fs::read_to_string(trial.path().join("steps"))
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(total < 512);
+        } else {
+            assert_eq!(result.status.code(), Some(88), "{result:?}");
+        }
+        if dest.exists() {
+            let view = Engine::open(&dest, config(), tape, None)
+                .unwrap()
+                .view()
+                .unwrap();
+            assert_eq!(view.height(), 2);
+            assert_eq!(view.root(), root);
+        }
+    }
+    let rebuilt =
+        Engine::rebuild_pfchk2(&old, &t.path().join("after"), config(), tape, None).unwrap();
+    assert_eq!(rebuilt.view().unwrap().root(), root);
 }

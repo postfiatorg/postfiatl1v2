@@ -6,12 +6,12 @@ fn cold_growth_qualification() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let scratch = std::env::var_os("STATE_ENGINE_SCRATCH").expect("STATE_ENGINE_SCRATCH");
     let output = std::env::var_os("STATE_ENGINE_SAMPLES").expect("STATE_ENGINE_SAMPLES");
-    let status = Command::new(root.join("scripts/test-state-engine-growth"))
-        .current_dir(root)
-        .arg(scratch)
-        .arg(output)
-        .status()
-        .unwrap();
+    let mut command = Command::new(root.join("scripts/test-state-engine-growth"));
+    command.current_dir(root).arg(scratch).arg(output);
+    if let Some(genesis) = std::env::var_os("STATE_ENGINE_PREPARED") {
+        command.arg("--prepared").arg(genesis);
+    }
+    let status = command.status().unwrap();
     assert!(status.success());
 }
 #[test]

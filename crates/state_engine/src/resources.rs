@@ -25,9 +25,12 @@ pub(crate) struct Lease {
     witness: Option<Arc<dyn Witness>>,
 }
 impl Lease {
-    pub fn available(&self) -> Result<()> {
+    pub fn available(&self, pinned: Tip) -> Result<()> {
         if let Some(w) = &self.witness {
-            w.current()?;
+            let current = w.current()?;
+            if current.0 < pinned.0 || (current.0 == pinned.0 && current.1 != pinned.1) {
+                return Err(bad("pinned reader witness conflict"));
+            }
         }
         Ok(())
     }

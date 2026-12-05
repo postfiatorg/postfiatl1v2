@@ -5,8 +5,8 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
-    io::{self, BufReader, Seek, Write},
-    os::unix::fs::FileExt,
+    io::{self, BufReader, Seek},
+    os::unix::fs::{FileExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Weak},
 };
@@ -21,13 +21,31 @@ fn segment_path(dir: &Path, h: u64) -> PathBuf {
     dir.join("wal").join(format!("{h:016x}"))
 }
 fn new_segment(dir: &Path, h: u64, c: &Config) -> Result<Segment> {
-    let file = OpenOptions::new()
+    let path = segment_path(dir, h);
+    let file = match OpenOptions::new()
         .read(true)
         .write(true)
         .create_new(true)
-        .open(segment_path(dir, h))?;
+        .open(&path)
+    {
+        Ok(f) => {
+            c.event("segment create")?;
+            f
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(path)?;
+            if !f.metadata()?.is_file() || f.metadata()?.len() != 0 {
+                return Err(bad("invalid cut successor"));
+            }
+            f
+        }
+        Err(e) => return Err(e),
+    };
     file.lock_shared()?;
-    c.event("segment create")?;
     file.sync_all()?;
     c.event("segment create sync")?;
     pack::sync_dir(&dir.join("wal"), c)?;
@@ -111,8 +129,9 @@ impl Engine {
         let c = Arc::new(c);
         let mut output = Output::new(&tmp.path().join("rows"), &c)?;
         let mut leaves = Vec::new();
-        let mut scratch = tempfile::tempfile_in(build.path())?;
+        let scratch = tempfile::tempfile_in(build.path())?;
         let source = Arc::new(scratch.try_clone()?);
+        let mut rows_bytes = 0u64;
         let mut pos = 0u64;
         let mut growth = None;
         let mut available = 0usize;
@@ -131,14 +150,16 @@ impl Engine {
                 )?;
             }
             available -= need;
+            rows_bytes = rows_bytes
+                .checked_add(57 + k.len() as u64 + v.len() as u64)
+                .ok_or_else(|| bad("genesis size"))?;
             let sealed = codec::seal(&c, &k, &v)?;
             let len = u32::try_from(sealed.len()).map_err(|_| bad("sealed length"))?;
             if sorted {
                 output.blob(&k)?;
                 output.blob(&sealed)?
             } else {
-                scratch.write_all(&sealed)?;
-                c.event("origin scratch write")?;
+                pack::write_all(&scratch, &sealed, &c, "origin scratch write")?;
             }
             let row = Row::new(k, digest::hash(2, &[&v]), source.clone(), pos, len);
             pos = pos
@@ -148,6 +169,8 @@ impl Engine {
         }
         drop(growth);
         if !sorted {
+            disk_space(build.path(), c.disk_reserve.saturating_add(rows_bytes))?;
+            output.reserve(rows_bytes)?;
             leaves.par_sort_unstable_by_key(|r| r.path);
             for r in &leaves {
                 let mut bytes = vec![0; r.len as usize];
@@ -237,6 +260,9 @@ impl Engine {
         let mut retired = Vec::new();
         for e in fs::read_dir(dir.join("wal"))? {
             let entry = e?;
+            if !entry.file_type()?.is_file() {
+                return Err(bad("invalid WAL entry type"));
+            }
             let name = entry.file_name();
             let n = name.to_str().ok_or_else(|| bad("segment name"))?;
             let h = u64::from_str_radix(n, 16).map_err(|_| bad("segment name"))?;
@@ -278,7 +304,13 @@ impl Engine {
             if db.view.height.checked_add(1) != Some(h) {
                 return Err(bad("interior segment gap"));
             }
-            let file = Arc::new(OpenOptions::new().read(true).write(true).open(p)?);
+            let file = Arc::new(
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(p)?,
+            );
             file.lock_shared()?;
             db.scan(file.clone(), h, h == last, &mut ancestry)?;
             // A complete record can survive a process exit in the kernel page cache.
@@ -514,6 +546,9 @@ impl Engine {
             && id == self.view.id
             && self.tip_evidence.as_deref() == Some(e)
         {
+            // S13 still fences an unavailable or divergent witness. A retry
+            // never advances it or re-executes the block.
+            self.ready()?;
             return Ok((h, id));
         }
         if self.view.height.checked_add(1) != Some(h) {
@@ -544,9 +579,21 @@ impl Engine {
                 .disk_reserve
                 .saturating_add(record.len() as u64),
         )?;
+        let retained = e.to_vec();
         self.view.config.event("tree staged")?;
         self.stopped = true;
-        file.write_all_at(&record, self.offset)?;
+        let mut written = 0;
+        while written < record.len() {
+            let n = match file.write_at(&record[written..], self.offset + written as u64) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                other => other?,
+            };
+            if n == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            written += n;
+            self.view.config.event("journal write")?;
+        }
         self.view.config.event("journal append")?;
         file.sync_all()?;
         self.view.config.event("journal sync")?;
@@ -559,7 +606,7 @@ impl Engine {
         } else {
             self.overlay.clear();
         }
-        self.tip_evidence = Some(e.to_vec());
+        self.tip_evidence = Some(retained);
         self.view = next;
         self.offset = end;
         self.stopped = false;
@@ -581,21 +628,30 @@ impl Engine {
             .height
             .checked_add(1)
             .ok_or_else(|| bad("segment height"))?;
-        if self.segments.last().unwrap().start != h {
-            self.stopped = true;
-            let s = new_segment(&self.dir, h, &self.view.config)?;
-            self.segments.push(s);
-            self.offset = 0;
-            self.view.config.event("segment switch")?;
-            self.stopped = false;
-        }
+        let cut = self.view.snapshot();
         let job = Arc::new(());
         self.overlay.clear();
         self.compacting = Arc::downgrade(&job);
+        self.stopped = true;
+        let active = self.segments.last().unwrap();
+        if active.start == h {
+            if self.offset != 0 || active.file.metadata()?.len() != 0 {
+                return Err(bad("nonempty cut successor"));
+            }
+            active.file.sync_all()?;
+            self.view.config.event("reused successor sync")?;
+            pack::sync_dir(&self.dir.join("wal"), &self.view.config)?;
+        } else {
+            let successor = new_segment(&self.dir, h, &self.view.config)?;
+            self.segments.push(successor);
+            self.offset = 0;
+        }
+        self.view.config.event("segment switch")?;
+        self.stopped = false;
         let origin = self.installed;
         Ok(Checkpoint {
             dir: self.dir.clone(),
-            cut: self.view.snapshot(),
+            cut,
             session: self.session.clone(),
             base: self.base.snapshot(),
             commitment: self.commitment,
@@ -698,7 +754,15 @@ impl Engine {
                     Err(std::fs::TryLockError::Error(e)) => return Err(e),
                 }
                 if is_dir {
-                    fs::remove_dir_all(path)?
+                    for name in ["rows", "manifest"] {
+                        let file = path.join(name);
+                        if file.try_exists()? {
+                            fs::remove_file(file)?;
+                            c.event("retired file unlink")?;
+                        }
+                    }
+                    pack::sync_dir(path, c)?;
+                    fs::remove_dir(path)?
                 } else {
                     fs::remove_file(path)?
                 }
@@ -743,6 +807,7 @@ struct Ancestry {
     found: bool,
     later: Option<File>,
     last: Option<u64>,
+    config: Config,
 }
 impl Ancestry {
     fn new(dir: &Path, watched: Option<Tip>, c: &Config) -> Result<Self> {
@@ -751,6 +816,7 @@ impl Ancestry {
             found: false,
             later: watched.map(|_| tempfile::tempfile_in(dir)).transpose()?,
             last: None,
+            config: c.clone(),
         };
         a.observe(0, c.parent)?;
         Ok(a)
@@ -763,7 +829,12 @@ impl Ancestry {
                 }
                 self.found = true;
             } else if h > w && self.last != Some(h) {
-                self.later.as_mut().unwrap().write_all(&id)?;
+                pack::write_all(
+                    self.later.as_ref().unwrap(),
+                    &id,
+                    &self.config,
+                    "ancestry spool write",
+                )?;
             }
             self.last = Some(h);
         }
@@ -785,6 +856,7 @@ impl Ancestry {
                 std::io::Read::read_exact(ids, &mut id)?;
                 let next = (tip.0 + 1, id);
                 w.advance(tip, next)?;
+                self.config.event("recovery witness advance")?;
                 tip = next;
             }
             if w.current()? != tip {
@@ -837,7 +909,7 @@ fn verify_archive(
     verify: &Verify,
     ancestry: &mut Ancestry,
 ) -> Result<()> {
-    let mut tmp = tempfile::tempfile_in(dir)?;
+    let tmp = tempfile::tempfile_in(dir)?;
     let file = Arc::new(tmp.try_clone()?);
     let mut offset = 0u64;
     let mut commitment = [0; 32];
@@ -870,8 +942,12 @@ fn verify_archive(
                     .disk_reserve
                     .saturating_add(record.len() as u64),
             )?;
-            tmp.write_all(&record)?;
-            replay.config.event("archive replay scratch write")?;
+            pack::write_all(
+                &tmp,
+                &record,
+                &replay.config,
+                "archive replay scratch write",
+            )?;
             offset = offset
                 .checked_add(record.len() as u64)
                 .ok_or_else(|| bad("replay overflow"))?;

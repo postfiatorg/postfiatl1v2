@@ -318,6 +318,9 @@ pub fn run(dir: &Path, n: u64, mode: &str) -> Result<()> {
             // Independently account for the grammar and retain offsets of each new sealed value.
             let mut cursor = length0 + 188 + tape.len() as u64;
             let distinct = sorted.len();
+            let mut net_bytes = [0; 4];
+            files[1].read_exact_at(&mut net_bytes, cursor - 4)?;
+            let net = u32::from_be_bytes(net_bytes);
             for (k, (op, id, len)) in sorted {
                 cursor += 6 + k.len() as u64 + 48 * u64::from(trace.location(id).is_some());
                 if op == 1 {
@@ -346,7 +349,7 @@ pub fn run(dir: &Path, n: u64, mode: &str) -> Result<()> {
             let phases_csv = times.join(",");
             let nsync = syncs.load(Ordering::Relaxed) - sync0;
             let logical: usize = touched.iter().map(|p| p.2).sum();
-            println!("{n},{mode},{group},{round},{count},{distinct},{distinct},{ms:.3},{read},{written},{},{cached_before},{cached_after},{journal},{expected},{},{hashes},{nodes},{walked},{nsync},{logical},{},{},{phases_csv},{worker_read},{overlap}",needed.len(),hex::encode(view.root()),rss(),view.rows());
+            println!("{n},{mode},{group},{round},{count},{distinct},{net},{ms:.3},{read},{written},{},{cached_before},{cached_after},{journal},{expected},{},{hashes},{nodes},{walked},{nsync},{logical},{},{},{phases_csv},{worker_read},{overlap}",needed.len(),hex::encode(view.root()),rss(),view.rows());
         }
     }
     Ok(())
