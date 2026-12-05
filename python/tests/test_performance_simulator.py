@@ -655,6 +655,54 @@ def test_c6_fails_on_too_few_blocks():
 
 # C7, C9 --------------------------------------------------------------------------
 
+def test_round_phases_give_the_median_of_each_phase_window_by_window(tmp_path):
+    """Spec open item O18: check C6 tests the time to make a block as one number, so a rise in one
+    phase of the round is invisible to it. In two 1,800-block diagnostics of 5 December the outbox
+    resume went from about 55 ms to about 150 ms at block 1,200 while the other phases stayed. This
+    is the reading that found it."""
+    from postfiat_perfsim import phases      # imported here, so that the other tests run on a checkout without it
+
+    run = tmp_path / "run"
+    for name, extra in (("validator-0", 0.0), ("validator-1", 100.0)):
+        folder = run / "validators" / name
+        folder.mkdir(parents=True)
+        lines = [{"event": "started", "node_id": name, "unix_ms": 0},      # no round: not counted
+                 "{not json"]                                                # a damaged line: not counted
+        for height in range(1, 41):
+            lines.append({"event": "block", "node_id": name, "height": height, "round_ms": 700.0 + extra,
+                          "round_timings_ms": {"proposal_ms": 70.0, "certified_sends_ms": None,
+                                               "outbox_resume_ms": 50.0 if height <= 20 else 150.0}})
+        (folder / "loop-events.jsonl").write_text("".join(
+            line + "\n" if isinstance(line, str) else json.dumps(line) + "\n" for line in lines))
+    table = phases.phase_windows(run, blocks=20)
+    assert (table["rounds"], table["phases"]) == (80, ["outbox_resume_ms", "proposal_ms"])
+    assert [(w["from_height"], w["to_height"], w["rounds"]) for w in table["windows"]] == [
+        (1, 10, 20), (11, 20, 20), (21, 30, 20), (31, 40, 20)]
+    assert [w["median_ms"]["outbox_resume_ms"] for w in table["windows"]] == [50.0, 50.0, 150.0, 150.0]
+    assert all(set(w["median_ms"]) == {"round_ms", "outbox_resume_ms", "proposal_ms"} for w in table["windows"])
+    assert table["windows"][0]["median_ms"]["round_ms"] == 750.0
+    # Rounds outside a range of heights are left out first, so that two runs can be put side by side.
+    side = phases.phase_windows(run, blocks=20, first_height=11, last_height=30)
+    assert (side["rounds"], [w["from_height"] for w in side["windows"]]) == (40, [11, 21])
+    assert phases.phase_windows(run, blocks=200)["windows"] == []            # no window is complete
+    text = phases.render_phase_windows(table)
+    assert "outbox_resume" in text and "150.0" in text
+
+    # The command reads a run folder and writes the tables of several runs into one file.
+    tool = Path(__file__).resolve().parents[2] / "benchmarks/performance-simulator/tools/round-phases"
+    out = tmp_path / "phases.json"
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+    done = subprocess.run([sys.executable, str(tool), str(run), str(run), "--blocks", "20", "--from-height", "11",
+                           "--to-height", "30", "--json", str(out)], capture_output=True, text=True, env=env)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.count("outbox_resume") == 2
+    document = json.loads(out.read_text())
+    assert document["schema"] == "postfiat-performance-simulator-round-phases-tables-v1"
+    assert document["made_by"].endswith("--blocks 20 --from-height 11 --to-height 30")
+    assert [r["rounds"] for r in document["runs"]] == [40, 40] and document["runs"][0]["run_id"] == "run"
+    assert subprocess.run([sys.executable, str(tool), str(run), "--blocks", "0"], capture_output=True).returncode == 2
+
+
 def test_c7_carries_a_types_own_check():
     inputs = small_run()
     inputs["type_checks"] = [{"check": "s: the resting offer was filled", "pass": False,
