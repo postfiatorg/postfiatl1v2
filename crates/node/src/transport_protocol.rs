@@ -769,7 +769,7 @@ pub(super) fn write_transport_hello(
 }
 
 pub(super) fn write_json_line<T: serde::Serialize>(
-    stream: &mut TcpStream,
+    stream: &mut impl std::io::Write,
     value: &T,
 ) -> Result<(), String> {
     let json = serde_json::to_string(value)

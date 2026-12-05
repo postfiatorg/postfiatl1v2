@@ -503,7 +503,7 @@ fn send_validator_loop_message(
 /// Called by the transport service for the two validator-loop schemas. The
 /// envelope must be signed by a validator in the topology and addressed here.
 pub(crate) fn handle_validator_loop_line(
-    stream: &mut TcpStream,
+    stream: &mut impl std::io::Write,
     data_dir: &Path,
     topology: &NetworkTopology,
     local_status: &StatusReport,

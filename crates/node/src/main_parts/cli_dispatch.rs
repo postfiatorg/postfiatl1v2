@@ -363,26 +363,20 @@ const TRANSPORT_VALIDATOR_MAX_IN_FLIGHT: usize = 16;
 const TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS: usize = 256;
 /// An open connection with no request for this long is closed, and a request
 /// that moves no byte for this long is cut and its connection closed. Inside a
-/// request, `--timeout-ms` bounds the whole read from its first byte, the
-/// whole write of a catch-up answer, and each write call of the one-line
-/// answers (at a pass end, the stall rules and the hard limit bound them).
+/// request, `--timeout-ms` bounds the whole read from its first byte
+/// and the whole answer write from its first write call.
 const TRANSPORT_VALIDATOR_IDLE_CLOSE_MS: u64 = 10_000;
 /// After a pass stops accepting, a request that moves no byte for this long
 /// (a new connection's first request, or one still arriving) is cut. A
-/// connection that has been answered reads no further request. Everything
-/// else is bounded by `TRANSPORT_VALIDATOR_PASS_END_HARD_LIMIT_MS`.
+/// connection that has been answered reads no further request.
 const TRANSPORT_VALIDATOR_PASS_END_STALL_MS: u64 = 2_000;
 /// After a pass stops accepting, an answer write that has made no progress
 /// (no byte acknowledged by the peer) for this long is cut. An answer still
 /// moving to a peer that reads, however far, goes on.
 const TRANSPORT_VALIDATOR_PASS_END_WRITE_STALL_MS: u64 = 1_000;
-/// Upper bound of a pass end: this long after a pass stops accepting, every
-/// stream still open is shut down, moving or not, so a peer that keeps moving
-/// slowly holds the pass end no longer than this (the stall rules cut a
-/// stalled peer earlier; `--timeout-ms` plays no part at a pass end). It stays
-/// below the 30 s view timeout, as the service accepts no connection while a
-/// pass end lasts. Work already running still finishes, but its answer is then
-/// not delivered.
+/// During drain, a frame read and an answer write each get at most this
+/// much socket time. Waiting for admission or applying a batch takes no
+/// time from the answer's write budget.
 const TRANSPORT_VALIDATOR_PASS_END_HARD_LIMIT_MS: u64 = 10_000;
 /// How often a connection waiting for its next request checks whether the
 /// service is ending its pass.

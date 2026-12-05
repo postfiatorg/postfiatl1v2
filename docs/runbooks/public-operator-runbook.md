@@ -218,9 +218,8 @@ turns it off), and catch-up keeps one per source for a pass. The service closes
 a connection with no request for 10 s (or for `--timeout-ms`, if lower), and
 cuts a request that moves no byte for as long, so a connection that sends a
 byte and stops frees its place; `--timeout-ms` bounds the whole read of a
-request from its first byte, the
-whole write of a catch-up answer, and each write call of the other answers
-(one line each; no total deadline for them outside a pass end). A peer whose stream was closed
+request from its first byte and the whole answer write from its first write
+call. A peer whose stream was closed
 dials again before it sends, so its round sees no error. At most 256
 connections stay open (each takes two file descriptors); one more gets a
 `postfiat-transport-validator-serve-rejection-v1` line of kind `connection`
@@ -238,13 +237,13 @@ the deliveries and the loop's per-peer queue stop the process; so keep
 `--max-connections` counts the connections a pass takes; refused ones do not
 count, and their rejection line is written with a 50 ms timeout so the accept
 loop does not wait on them. At the end of a pass, the service accepts no new
-connection until the next pass binds, and this bounds the pass end: a
-connection that has been answered reads no further request (it closes after
-its current answer, or within 250 ms); a stalled peer is cut (a request that
-moves no byte for 2 s, an answer that makes no write progress for 1 s); and
-10 s after the pass end every stream still open is shut down, moving or not.
-`--timeout-ms` plays no part at a pass end. Work already running still
-finishes, without delivering its answer. On a shutdown every stream is shut
+connection until the next pass binds. A connection closes after its current
+answer, or within one 250 ms poll if idle between requests. During drain,
+a frame read gets at most 10 s and closes after 2 s without progress. A
+fully received request can wait for a slot and finish applying its batch.
+Its answer gets up to 10 s from the start of writing or the start of drain,
+whichever comes later. A write that stalls for 1 s during drain is cut.
+On a shutdown every stream is shut
 down at once; a request still waiting for a slot is refused as `connection`,
 and the refusal is recorded and logged but usually not delivered, as its
 stream is shut down in the same step. Before this change (N13 of

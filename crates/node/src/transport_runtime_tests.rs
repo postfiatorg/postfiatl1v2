@@ -216,6 +216,11 @@ mod bounded_accept_tests {
             "second worker must acquire the released slot"
         );
         waiter.join().expect("permit waiter panicked");
+        shutdown.store(true, Ordering::Release);
+        assert!(acquire_transport_validator_in_flight_permit(&slots, &shutdown)
+            .expect("shutdown")
+            .is_none());
+        assert_eq!(*slots.0.lock().unwrap(), 1);
 
         let mut retained = Vec::new();
         let mut retained_count = 0;
@@ -718,6 +723,92 @@ mod request_slot_tests {
             }
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[test]
+    #[ignore = "exercises 10,000 signed health requests; run in release mode"]
+    fn ten_thousand_requests_return_every_slot() {
+        let validator = ServedValidator::start("request-accounting", 30_000);
+        // With one permit, a leak stalls the next request immediately and a
+        // double release changes the final count. Use the production handler.
+        let slots = TransportValidatorRequestSlots {
+            slots: Arc::new((Mutex::new(1), Condvar::new())),
+            pass_ending: Arc::new(std::sync::OnceLock::new()),
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            idle_close_ms: 10_000,
+            request_timeout_ms: 30_000,
+        };
+        let summary = Arc::new(Mutex::new(TransportValidatorServeSharedState {
+            identity_status: Some(validator.local_status.clone()),
+            ..Default::default()
+        }));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let request = format!("{}\n", validator.health_request());
+        for connection in 0..4 {
+            thread::scope(|scope| {
+                let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+                let (server, _) = listener.accept().unwrap();
+                server.set_nodelay(true).unwrap();
+                client
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                let worker = scope.spawn(|| {
+                    handle_transport_validator_connection(
+                        server,
+                        validator.data_dir.clone(),
+                        validator.data_dir.join(VALIDATOR_KEYS_FILE),
+                        validator.data_dir.join("transport-votes"),
+                        validator.topology.clone(),
+                        Arc::new(Mutex::new(None)),
+                        Arc::clone(&summary),
+                        connection,
+                        true,
+                        &slots,
+                    )
+                });
+                for _ in 0..2_500 {
+                    client.write_all(request.as_bytes()).expect("write request");
+                    let line = read_transport_line(&client, "health answer")
+                        .inspect_err(|_| slots.shutting_down.store(true, Ordering::Release))
+                        .expect("read answer");
+                    assert_eq!(
+                        transport_envelope_schema(&line).unwrap(),
+                        TRANSPORT_HEALTH_RESPONSE_SCHEMA
+                    );
+                }
+                // End via EOF, a protocol rejection, an incomplete frame
+                // timing out, and a peer resetting after sending a request.
+                match connection {
+                    0 => {}
+                    1 => {
+                        client.write_all(b"{}\n").unwrap();
+                        let line = read_transport_line(&client, "rejection").unwrap();
+                        assert_eq!(
+                            serde_json::from_str::<serde_json::Value>(&line).unwrap()["kind"],
+                            "unknown"
+                        );
+                    }
+                    2 => {
+                        client.write_all(b"{").unwrap();
+                        client
+                            .set_read_timeout(Some(Duration::from_secs(15)))
+                            .unwrap();
+                        assert_eq!(client.read(&mut [0]).unwrap(), 0);
+                    }
+                    _ => {
+                        socket2::SockRef::from(&client)
+                            .set_linger(Some(Duration::ZERO))
+                            .unwrap();
+                        client.write_all(request.as_bytes()).unwrap();
+                    }
+                }
+                drop(client);
+                worker.join().unwrap().expect("clean worker exit");
+            });
+            assert_eq!(*slots.slots.0.lock().unwrap(), 1);
+        }
+        // The final reset may arrive before or after the last response write.
+        assert!((10_000..=10_001).contains(&summary.lock().unwrap().accepted_health_count));
     }
 
     #[test]
@@ -1407,8 +1498,8 @@ mod request_slot_tests {
     }
 
     #[test]
-    fn pass_end_waits_past_the_stall_window_for_answers_being_built() {
-        // As above, but the event log stays blocked past the stall window:
+    fn pass_end_preserves_queued_answers_past_the_io_deadline() {
+        // The event log stays blocked past the pass-end I/O deadline:
         // the 16 handlers are still busy (no peer holds them) and the 17th
         // request still waits for a slot. Neither is cut; all are answered.
         let blocked = BlockedEventLog::new("slot-wait-grace");
@@ -1434,7 +1525,9 @@ mod request_slot_tests {
         }
         let mut waiting = TcpStream::connect(&validator.address).expect("connect 17th peer");
         write_request(&mut waiting, &validator.health_request());
-        thread::sleep(Duration::from_millis(TRANSPORT_VALIDATOR_PASS_END_STALL_MS + 2_000));
+        thread::sleep(Duration::from_millis(
+            TRANSPORT_VALIDATOR_PASS_END_HARD_LIMIT_MS + 1_000,
+        ));
         let drain = event_log.drain();
         waiting
             .set_read_timeout(Some(Duration::from_secs(10)))
@@ -1780,7 +1873,9 @@ mod request_slot_tests {
         });
         let mut writer = TransportValidatorAnswerWriter {
             stream: &server_side,
-            deadline: Instant::now() + Duration::from_secs(1),
+            timeout: Duration::from_secs(1),
+            pass_ending: &std::sync::OnceLock::new(),
+            started: None,
         };
         let started = Instant::now();
         let written = writer.write_all(&vec![b'x'; 64 << 20]);
