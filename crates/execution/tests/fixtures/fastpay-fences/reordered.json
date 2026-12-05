@@ -1,0 +1,4 @@
+[
+  {"lock":"C","decision":"cancelled","transfer":true,"ordered":true,"epoch":7,"height":122,"inputs":[[43,1]],"next":[[43,2]]},
+  {"lock":"A","decision":"confirmed","transfer":true,"ordered":true,"epoch":7,"height":120,"inputs":[[42,1]],"next":[[42,2]]}
+]

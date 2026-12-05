@@ -9,6 +9,10 @@ mod recovery_v2 {
     use crate::fastlane_primary::execute_fastlane_primary_transaction_with_compatibility;
     use postfiat_crypto_provider::{bytes_to_hex, ml_dsa_65_keygen_from_seed, MlDsa65KeyPair};
 
+    mod fence_parity {
+        include!("fastpay_fence_parity.rs");
+    }
+
     const OBJECT: &str = "recovery-v2-object";
 
     fn pre() -> crate::AssetExecutionCompatibility {

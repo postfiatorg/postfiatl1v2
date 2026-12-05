@@ -120,3 +120,11 @@ lemmas) and every transitively referenced package-local definition (359) for
 of every declaration, replays every module with lean4checker `v4.20.0`, verifies every theorem and
 definition fingerprint as an exact match, and runs `fastpay_v3_check`. Refresh the manifest tables
 with `scripts/check-lean-formal-proofs --print-theorems formal/lean/fastpay-v3`.
+
+## Compare recovery fence history with Rust
+
+Run `scripts/check-fastpay-fence-parity` from the checkout with the pinned Lean and Rust toolchains. The Rust test starts the Lean fixture as a separate process and executes the same three decisions through the activated Rust transaction path. Six validators, quorum five, epoch seven: reveal A at height 111, confirm A at 120, replay A at 121, then cancel the separate input of order C with five attestations at 122. Both inputs belong to Alice. The inputs are distinct.
+
+The test compares the ordered list after each decision, including order identity, operation, origin, epoch, decision, decision height, input references and next versions. It also compares the live version of C’s input. Fixture labels map the two lock identities and object identifiers across representations. Each side verifies the confirmed order and certificate against its own fixture. The test checks a separate reversed final history with the same comparator and requires the first mismatch at index zero.
+
+**Maintainer review question.** If multiple certificates represent one order, does protocol compatibility require both implementations to retain the same certificate? Rust selects the smallest certificate digest during decision deduplication; Lean keeps the last representative. This fixture supplies exactly one certificate. It tests the covered decisions while leaving that policy question open.
