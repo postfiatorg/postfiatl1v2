@@ -6,10 +6,10 @@
 
 Reads `validators/*/loop-events.jsonl` of each run folder and prints, for every window of N rounds,
 the median of `round_ms` and of each phase of `round_timings_ms`. It judges nothing: check C6 of the
-spec (Section 8.2) tests the time to make a block as one number, and this shows which phase of the
+spec (Section 6.2) tests the time to make a block as one number, and this shows which phase of the
 round moved when that number moves. With --json the tables of every run named go into one file.
 
-Spec: docs/specs/performance-simulator-v1.md, Section 11.7 and open item O18.
+Spec: docs/specs/performance-simulator-v1.md, Section 8.3 and Section 9 item 16.
 """
 import argparse
 import json

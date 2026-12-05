@@ -21,9 +21,9 @@ scripts/performance-simulation run --build
 It builds `postfiat-node` and `postfiat-rpc-sdk` in release mode, starts six
 validators as processes on this machine (template `local-6`), runs the steps,
 stops everything and prints `RESULT PASS` or `RESULT FAIL` with the checks that
-failed. It takes about seventeen minutes after the build on a shared machine
-(17 to 18 minutes in the samples below). It needs about 2 GB of memory and,
-while it runs, about 4 GB of disk; it writes only below `runs/`.
+failed. It takes about twenty minutes after the build on a shared machine
+(19.5 to 19.8 minutes in the current `local-6` samples below). It needs about
+2 GB of memory and, while it runs, about 4 GB of disk; it writes only below `runs/`.
 
 The record of the run is `runs/<run id>/`:
 
@@ -64,9 +64,11 @@ scripts/performance-simulation stop runs/<run id>
 ```
 
 stops the run's services from its folder alone. It signals a service only
-while the process is still the one the run started (pid, start time and
-session are all checked), and it removes only the folders the run made. Left
-alone, each service also ends by itself at a time limit set from the template.
+while the process is still the one the run started (pid, start time, session
+and run-owner environment tag are all checked immediately before every signal),
+and it removes only folders created by the run (never removing a pre-existing
+parent folder or deleting evidence when stop or fetch failed). Left alone,
+each service also ends by itself at a time limit set from the template.
 
 After a run the chain's keys and the wallet seeds are deleted from the run
 folder. A passing run also deletes the validators' data folders; a failed run
@@ -89,10 +91,10 @@ scripts/performance-simulation compare runs/<after> runs/<before 1> --old-repeat
 
 | Verdict | Meaning |
 | --- | --- |
-| PASS (0) | every number was judged and none is worse |
+| PASS (0) | every number was judged (including times against a measured spread) and none is worse |
 | FAIL (1) | a regression: a number is worse or missing, the new run sent another workload, or the new run itself did not pass |
-| NOT DECIDED (3) | no regression, but not enough evidence to judge every number. Not a pass, and not a failure: the report says which numbers and why |
-| NOT COMPARABLE (4) | different template, size, machine or mode; a failed earlier run; one result file given twice; a result that does not prove its binaries |
+| NOT DECIDED (3) | no regression, but not enough evidence to judge every number (or the new run had only undecidable own checks). Not a pass, and not a failure: the report says which numbers and why |
+| NOT COMPARABLE (4) | different template, size, machine or mode; a failed earlier run; a candidate given as its own reference or one file given twice; a result that does not prove its binaries |
 
 What is judged, and when:
 
@@ -105,8 +107,10 @@ What is judged, and when:
   times their spread, read over all their numbers, and at least 10 %).
 - Without that evidence a small change is "not enough evidence": the comparison
   is NOT DECIDED and never FAIL or PASS. Only a gross change is a regression
-  there: more than twice as slow as the slowest earlier run, with none of the
-  new run's observations as fast as that run's median.
+  there: for a median, more than twice the worst earlier median with the new
+  run's lower quartile slower than that median; for a p95, more than twice the
+  worst earlier p95 with the new run's median slower than that p95; for a rate,
+  at or below half the lowest earlier rate.
 - A step of several senders has a one-transaction block by chance. Its size is
   judged when every run has one and listed only when not, so it never keeps a
   comparison from PASS. In a step with one sender the block is always there.
@@ -118,21 +122,23 @@ So a comparison of the quick template `local-4-smoke` (2 to 26 observations in
 a step) is NOT DECIDED on its times when the code is unchanged, and still
 fails on a chain three times slower, a bigger block and a heavier validator.
 
-No default template can end PASS: `local-6` has two steps under 40
-transactions, `default-25` has one and `local-4-smoke` has every step under
-40 (spec, Section 8.3 and open item O15). The headline of a comparison says
+In `local-6`, every step produces at least 60 transactions, 60 blocks and 59
+block gaps, so every time and rate clears the 40-observation minimum and PASS
+is structurally reachable (spec, Sections 3, 6.3 and 8.2). `default-25` still
+has 10 transactions in its NAV step (from Network Benchmark v1), and
+`local-4-smoke` has every step under 40. The headline of a comparison says
 how many numbers were judged, how many rows were only listed, and why each
 number that could not be judged was not.
 
 A number the earlier runs have and the new one lacks fails. A result file that
-disagrees with itself (counts that do not add up, a step that passed without
-running its whole workload) is refused when it is read.
+disagrees with itself (counts that do not add up, a missing/extra template
+step, or a step that passed without running its whole workload) is refused
+when it is read.
 
 `run --against runs/<before 1> --against runs/<before 2>` makes the comparison
-at the end of the run and exits with its code. The comparison's verdict and the
-ids of the earlier runs are written into the run's `result.json` (field
-`comparison`; `outcome` takes the comparison's verdict), so a view that reads
-result files cannot miss it.
+at the end of the run, attaches `comparison` and the final `outcome` to
+`result.json` before writing it once atomically, and exits with the comparison
+code, so a view that reads result files never observes an intermediate raw PASS.
 
 ## How a second person repeats a run
 
@@ -195,19 +201,25 @@ Treat its first run as a rehearsal of the tool.
 
 [`samples/`](samples/) holds results of LOCAL runs on one machine. They show the
 format and are that machine's local reference. They are not the 25-machine
-baseline. The spec's Section 11 reads them.
+baseline. The spec's Section 8 reads them.
 
-Five runs of `local-6` made by one binary: two passed, and three failed the
-long-run check on a late rise of the apply time (8 to 13 % over 600 blocks,
+Four runs of the current `local-6` template (60 tx on L0, 60 blocks on L1,
+600 blocks on long-run) are in [`samples/local-6-e6f6b7d0/`](samples/local-6-e6f6b7d0/):
+three unchanged runs (`ref-1`, `ref-2`, `run-3`, all passing C1–C9 including C6)
+and one real injected-slowdown control (`+220 ms/round`, failing comparison
+against `[ref-1, ref-2]` across 40 deciding regression rows). Every step meets
+the 40-observation floor; demonstrating an unchanged-code PASS remains pending
+a quiet-host calibration run (spec, Section 8.2).
+
+Five earlier `local-6` runs (`42e73bcf`, prior step counts): two passed, and
+three failed C6 on a late rise of the apply time (8 to 13 % over 600 blocks,
 under the step limit of 20 %, with a trend above its limit of 20 % per 1,000
-blocks). Whether those late rises are the chain's or the busy machine's is not
-settled. A run that fails is no reference for `compare`, so one passing run was
-compared with the other and no time was judged: NOT DECIDED. The sixth file is
-the control, which is meant to fail.
+blocks). The sixth file is the JSON-storage positive control, which is meant to
+fail C6.
 
 Three runs of `local-4-smoke` of one binary are in
 [`samples/smoke/`](samples/smoke/): comparing the third with the first two ends
-NOT DECIDED, as the spec's Section 10.1 says.
+NOT DECIDED, as the spec's Section 8.1 says.
 
 Four diagnostics, not samples, are in
 [`samples/diagnostics/`](samples/diagnostics/). With a new account on every
@@ -215,16 +227,17 @@ transfer the apply time climbs by about a tenth per 1,000 blocks over 1,800
 blocks; paying existing addresses, it stays flat. The time to make a block
 climbs in both long runs: one phase of the proposer's round, the outbox
 resume, goes from about 55 ms to about 150 ms at block 1,200. C6 held in all
-four. The spec's Section 11.7 reads them.
+four. The spec's Section 8.3 reads them.
 [`tools/round-phases`](tools/round-phases) prints the median of each phase of
 the proposer's round, window by window, for a run folder; its table of the two
 long diagnostics is committed beside them.
+
 ## Tests
 
 ```bash
 PYTHONPATH=python python3 -m pytest python/tests/test_performance_simulator.py
 ```
 
-142 tests, about a minute. No test needs a chain or a remote machine; one
+159 tests, about a minute. No test needs a chain or a remote machine; one
 starts an sshd of its own on a loopback port to try a wrong host key against
 the real ssh client, and is skipped where the user cannot start one.

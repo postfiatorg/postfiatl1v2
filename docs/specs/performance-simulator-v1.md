@@ -1,662 +1,255 @@
 # Performance Simulator v1
 
-**Status:** built and run on one machine. LOCAL mode runs end to end, but it is not yet a reliable merge gate on a busy shared machine: its long-run check C6 failed three of five runs of one unchanged binary. No comparison of real results has ended PASS or FAIL. MACHINES mode, which would produce the numbers that count, is written and unit-tested and has never been run on any machine. No number in this document is a benchmark result: every run it reports is a LOCAL run, labelled as such.
+**Status:** Built and exercised end to end in `LOCAL` mode on one shared Linux host. Raising `local-6` to 60 observations per step cleared the 40-observation minimum on every timing metric. However, the regression gate has not yet passed on unchanged code: on this busy host (load 5.35 to 13.25), two of three unchanged permutations returned false `FAIL`s on a single short-step 95th-percentile row and the third returned `NOT DECIDED`. `MACHINES` mode is unit-tested against a local loopback `sshd` and has never run on separate hosts. **No number here is a 25-machine benchmark baseline**: every result is a `LOCAL` run with `"counted": false`.
 
-**Version scope:** `postfiatl1v2` `main` at `bdf79d75d`. Every cited file, constant and command is read at that commit, plus the files this change adds. The first version of the tool and its first samples date from 4 December 2026. The repairs to it and the samples this document reads date from 5 December 2026.
+**Scope and sources:** Repository `postfiatl1v2`, branch `perf-sim/performance-simulator-v1` (from `main` at `bdf79d75d`). The simulator measures networking, consensus, and validator-service without changing chain code. Run numbers in Section 8 come from committed JSON files under `benchmarks/performance-simulator/samples/`; limits, exit codes, and advisory budgets come from configuration; external figures (such as the 186-second Solana proof time) come from [Network Benchmark v1](network-benchmark-v1.md).
 
-**Component:** networking, consensus and validator-service. The simulator measures them. It changes none of their code.
+**What works today:**
+- **Repeatable single-command runs:** Builds verified release binaries, launches a disposable chain on `redb` transactional storage, runs payments, order-book swaps, and NAV reserve submits (without proof checks), stops every process it started, and writes one self-consistent `result.json`.
+- **Fail-closed comparison engine:** Verifies binary provenance, exact template step coverage, distinct references (never letting a run compare against itself), equal-vote-count block sizes, clock uncertainty bounds, and measured-spread timing thresholds, publishing the final verdict atomically in `result.json`.
+- **Signal and crash safety:** `SIGINT`, `SIGTERM`, `SIGHUP`, and post-crash `stop` verify process identity (PID, start time, session, and run-owner tag) immediately before every signal, preserving identity files and logs until cleanup succeeds.
+- **Strong regression separation on medians and controls:** Across all three unchanged `local-6` permutations, zero regressions appeared across all 30 medians and rates or the 600-block long-run `p95` rows (false alarms occurred only on 1 short-step 60-observation `p95` row). Against the same references, an injected `+220 ms`/round slowdown triggered 40 deciding regressions (14 of 16 timing/rate rows in the calmer `nav-L0` and `long-run` steps), and a JSON-storage control tripped long-run check `C6` (+102% to +151%).
 
-**Purpose:** this answers the owner's ask of 4 December 2026 for a standing tool, "performance simulation", with default templates such as 25 validators. The tool can be rerun when something changes, such as a signature type or a vote format. Its results can later feed a KPI view. It is repair R5 of [Network Benchmark v1](network-benchmark-v1.md), "the benchmark command and its record in this repository". It is also the first part of R7, the senders for the order-book swap and the NAV proof. That document defines the benchmark: Section 3 lists every difference, and elsewhere its rules apply.
+**What is not yet proven—and two chain findings already surfaced:**
+- **No unchanged-code green KPI yet:** Neither the full comparison gate nor a clean quiet-host run has produced `PASS` (Section 8.2 tests candidate statistical fixes against the committed data and defines the quiet-host test).
+- **`C6` errs in both directions on current limits:** On this busy host it failed 3 of 5 unchanged 600-block runs, yet passed two 1,800-block runs that measurably slowed (+10% to +16% per 1,000 blocks).
+- **Two chain slowdowns surfaced for consensus engineering (Section 8.3):** Over 1,800 blocks, fresh-account apply time climbed `+10.18%` per 1,000 blocks (versus `+0.31%` for existing accounts), and proposer `outbox_resume` jumped from `51–63 ms` to `139–157 ms` near block 1,200 in both long runs.
+- **Unexercised scope:** `MACHINES` mode has never run on rented hosts; four transaction types (fast payment, governance, Solana bridge in/out, private payment) remain stubbed pending block-loop support; NAV submits skip SP1 proof verification.
 
-**Labels.** Network Benchmark v1 names things by a letter and a number, and this document uses those names: M1 is the time to confirm, M4 the block size, W6 the long run, R5 this tool. Its repairs, R1 to R11, must be merged before a number counts; R1 is the transport fix, #492, and Section 8.4 lists those of the transfer. Its decisions, D1 to D7, are the owner's: this document names D2, the budgets of Section 8.3, and D7, how the four stubbed types are measured. #506 is the pull request that measured the live slowdown. This document adds C1 to C10, its pass and fail checks (Section 8; C6 is the long run), and O1 to O18, its open items (Section 12).
+### Owner Decisions Waiting
 
-**What works today**, from a LOCAL run on one machine:
+Agents on this shared host have no cloud provisioning credentials, so hardware trials require owner authorization.
 
-- Block size, validator memory, and the time for one payment, swap or NAV submit sent alone are recorded and can be checked against an earlier run.
-- A run passes only if every step ran its whole workload and its records cover the run.
-- Between two LOCAL runs of the same template on the same machine, `compare` judges size, memory and counts, and catches a chain three times slower.
+| Decision | Recommended option (default if deferred) | Consequence of deferring or rejecting |
+| --- | --- | --- |
+| **1. Long-run check `C6` limits** | Keep current limits (`20%` quarter step, `20%`/1,000-block trend) while trialing `20%` quarter / `5%`-per-1,000 trend over ≥1,500 blocks on a quiet host, keeping 600-block slopes visible as warnings. *(Default: current limits unchanged.)* | `C6` remains noisy on busy 600-block runs and blind to 10–16%/1,000-block slowdowns over longer runs. |
+| **2. Quiet VM & first `MACHINES` hosts** | Provision one quiet 16-core Linux VM (~80 min, low single-digit USD hourly cost) for unchanged-code calibration, then six rented Linux hosts (~1 hr rehearsal) once consensus transport fix `#492` merges. *(Default: no new hardware.)* | Unchanged-code `PASS` stays unproven, and `MACHINES` mode stays unit-tested only. |
+| **3. Command adoption & advisory budgets** | Accept `scripts/performance-simulation` as the benchmark command of Network Benchmark v1, and confirm or adjust the four advisory budgets in Section 6.3. *(Default: budgets stay non-gating.)* | No hard latency or block-size SLO gates; command name stays provisional. |
+| **4. Stubbed senders & `default-25` NAV count** | Decide whether the block loop will propose governance and shielded batches (needed to unstub the four remaining types), and whether to raise `default-25`'s NAV step from 10 to 60 transactions. *(Default: four types stay stubbed; `default-25` keeps Network Benchmark v1's 10 NAV submits.)* | Four transaction types stay unmeasured; `default-25` comparisons remain `NOT DECIDED` on NAV timings. |
 
-**What does not work yet:**
+**Recommended order:** Run the quiet-host calibration first to settle unchanged-code `PASS` and `C6`, while handing the two 1,800-block chain slowdowns to consensus engineering. Next, confirm command adoption and budgets. Once transport fix `#492` merges, rehearse `MACHINES` mode at 6 validators before scaling to 25.
 
-- A bare `run` is not a reliable gate on a busy shared machine: C6 failed three of five runs of one unchanged binary, on a late rise of the apply time that is not explained. The chain does slow in a long run: in one 1,800-block run the apply time climbed by about a tenth per 1,000 blocks while every transfer created an account, and in both 1,800-block runs the time to make a block rose because one phase of the round nearly tripled at about block 1,200. C6 reported `holds` for all of it (Section 11.7).
-- No comparison has ended PASS or FAIL, and none can end PASS on the templates as they are. PASS needs every time judged, a time is judged only with 40 or more observations, and every default template has a step with fewer (Section 8.3, open item O15). On a busy machine, also, a smaller timing change is reported as NOT DECIDED, not enough evidence (Section 11.8).
-- MACHINES mode has never been run, so there is no number from separate machines, no time at 25 validators and no measurement of capacity.
-- Three of eight transaction-type rows are measured and five are stubbed; the NAV proof is measured without its proof check.
+---
 
-**What waits for the owner:**
+## Part I · Specification
 
-1. Rented machines for the first MACHINES run, at 6 validators (open item O1).
-2. A decision on the limits of C6 (open item O2), and a quiet machine to repeat the diagnostics of Section 11.7.
-3. The four budgets of Section 8.3, already requested by Network Benchmark v1 decision D2.
-4. Whether this tool is the benchmark command meant by R5, under this name.
-5. Whether the block loop will learn to propose governance and shielded batches, which the four stubbed types need (decision D7).
+### 1. Modes and Hard Limits
 
-**Recommended path.** In this order: settle C6 on a quiet machine, because until a bare `run` passes on unchanged code its FAIL says little; accept this tool as R5 and set the budgets; then, once R1 (#492) is merged, rent six machines for the first MACHINES run and go on to 25 (until R1 is merged, `default-25` is expected to fail C1, Section 8.4). The stubbed types wait for repair R6 and for the owner's decision D7.
-
-
-## 1. What the simulator is
-
-One command creates a new test chain of N validators. It sends every transaction type that the selected template can send. It measures the chain, stops it and writes one result file.
-
-A second command compares result files number by number. A template fixes N and the loads so the same run can be repeated on a later commit.
-
-```text
+```bash
 scripts/performance-simulation run --build
-scripts/performance-simulation compare runs/<new run> runs/<earlier run> --old-repeat runs/<second earlier run>
+scripts/performance-simulation run --against runs/<ref-1> --against runs/<ref-2>
+scripts/performance-simulation compare runs/<candidate> runs/<ref-1> --old-repeat runs/<ref-2>
 ```
 
-The two modes use the same steps. They differ only in how commands reach validators.
-
-| Mode | Operation | Current status |
-| --- | --- | --- |
-| LOCAL | Runs N validator processes on the machine that runs the command. | Run end to end on one machine, but not reliable as a gate there (see the status above). A bare `run` uses `local-6`, which took 17 to 18 minutes on the busy 32-CPU machine of Section 11. |
-| MACHINES | Runs N validators on N inventory machines over SSH, one validator per machine. | Written and unit-tested, never run. This is the mode intended to produce the numbers requested by Network Benchmark v1. |
-
-
-### 1.1 Limits
-
-- **LOCAL is not the 25-machine baseline.** All validators share one machine's CPUs and disk. They communicate over loopback. There is no network delay or per-machine CPU limit. LOCAL results may be compared only with LOCAL results from the same template on the same machine. Every LOCAL result says this in its first line. `--label` may add text but cannot replace it. Every LOCAL result carries `"counted": false`.
-
-- **A result is named after a commit only when both binaries are proven to be that commit's build.** The node reports the revision from which it was built. The SDK signs asset and offer transactions but reports no revision. `--build` writes a record beside both binaries. The record contains the checkout commit, whether the checkout was clean and each file's SHA-256. A run refuses binaries if the record does not name them, if they came from a dirty or different checkout, or if no record exists because they were built by hand. `--allow-mismatch` permits the run, but `compare` refuses its result.
-
-- **MACHINES mode has never been run on any machine.** It wraps the commands of LOCAL mode in `ssh`. No machine was rented or contacted. Its first real run is a rehearsal by definition, and its first line says REHEARSAL.
-
-- **Three of eight transaction-type rows are measured.** The Solana bridge has separate in and out rows, so results contain eight rows. Every result, summary, comparison and run log ends with a line such as: "3 of 8 transaction types measured (5 stubbed: …; nav_reserve_submit without proof check)". Section 5 lists each stub and the repair it needs.
-
-- **The NAVCoin proof is measured without its proof check.** The sender uses the `ledger-transparent` profile allowed by Network Benchmark v1 Section 4.4. Its result status is `measured_without_proof_check`, never `measured`.
-
-- **Senders connect directly to validator RPCs.** The simulator does not start a wallet proxy. The wallet proxy's part of the time to confirm is not measured.
-
-- **Two validator settings differ from live operation.**
-  - Each validator signs inside its process instead of using a separate signer service.
-  - The chain's one key file, written by `init-consensus-v2`, contains every validator's key and is copied to every validator.
-  
-  Each validator still signs with its own key, algorithm and key size. The missing signer-service round trip makes a vote cost slightly less than on a live validator. This version does not measure that difference, open item O3. The shared key file is acceptable only because the chain is discarded. Every result lists both differences under `settings_changed_from_defaults`.
-
-
-## 2. What is measured
-
-| Asked for | Measure | How the simulator reads it | Result field, per step |
+| Mode | Execution | Default template | Status |
 | --- | --- | --- | --- |
-| Time for one payment | M1 under L0 | One sender. Each transaction is sent after the previous transaction is answered. Time runs from the first try to the answer that says the transaction is in a final block. | `time_to_confirm_s` |
-| Time with many users at once | M1 under L1 | 20 concurrent closed-loop senders. | `time_to_confirm_s` |
-| Finality | M2 | From the first try to the `block` event written by the proposer's loop for the block containing the transaction. | `time_until_final_s` |
-| Block time | M3 | The gap between consecutive blocks under load, and the proposer's `round_ms` with its phases. | `blocks.gap_s`, `blocks.make_block_s`, `blocks.phase_median_ms` |
-| Block size | M4 | The stored block record read over RPC and counted as `scripts/block-byte-account` counts it, including the votes retained by all three vote sets. | `blocks.one_transaction_fewest_votes_record_bytes`, `blocks.record_bytes` |
-| Memory per validator | M10 | For each service, the larger of the kernel high-water mark of the main process and the largest sampled resident memory of the service with its children. The two services are added. | `validators[].memory_peak_kb`, `memory_per_validator_mb` |
-| Transactions per second | M8 | Confirmed transactions divided by step duration. | `throughput_tps` |
-| Whether per-block time holds over a long run | W6 | The long-run step and the rule in Section 8.2. | `long_run` |
+| `LOCAL` | *N* validator processes on the local host over loopback. | `local-6` (~20 min after build) | Exercised end to end on one shared host. |
+| `MACHINES` | *N* validators on *N* inventory hosts over SSH, one per host. | `default-25` | Implemented and unit-tested against loopback `sshd`; never run on rented hosts. |
 
-The simulator also records:
+Hard limits every consumer must respect:
 
-- Unconfirmed transactions by kind and code, M9.
-- CPU seconds per block.
-- Threads per service.
-- Data-folder growth per block.
-- Failed proposals.
-- View changes.
+- **LOCAL is not a 25-machine baseline.** Validators share one machine's CPUs, RAM, and disk over loopback with zero network delay. Every `LOCAL` result says so in its label, sets `"counted": false`, and compares only against `LOCAL` runs of the same template and machine.
+- **Strict binary provenance.** `--build` compiles `postfiat-node` and `postfiat-rpc-sdk` (`--release --locked`) and writes a build record with the checkout commit, clean-tree status, and both SHA-256 digests. Runs refuse dirty checkouts, revision mismatches, or missing build records. `--allow-mismatch` permits ad-hoc debugging runs, which `compare` refuses.
+- **MACHINES starts as rehearsal.** Until run on separate hosts and all prerequisites merge (Section 6.3), `MACHINES` results set `"rehearsal": true`.
+- **Three of eight transaction-type rows are measured.** Solana bridge in and out occupy separate rows. Every result, summary, and comparison prints `3 of 8 transaction types measured`.
+- **NAV reserve submits skip SP1 proof checks.** The sender uses `ledger-transparent` and reports `measured_without_proof_check`, never `measured`.
+- **Direct RPC and in-process signing.** Senders connect directly to validator RPCs (`sender i -> validator i mod N`), omitting wallet-proxy latency. Validators sign in-process with individual keys from a shared disposable chain key file rather than a separate signer service. Both deviations appear under `settings_changed_from_defaults`.
 
+---
 
-### 2.1 Transaction outcomes and time to confirm
+### 2. Measurements and Methodology
 
-Every sent transaction ends as one of four states.
+| Measurement | Benchmark v1 code | How the simulator reads it | Result field (per step) |
+| --- | --- | --- | --- |
+| Single-user confirmation time | M1 under L0 | One closed-loop sender; first try to confirmed final receipt. | `time_to_confirm_s` |
+| Multi-user confirmation time | M1 under L1 | Concurrent closed-loop senders (20 transfers, 10 local swaps). | `time_to_confirm_s` |
+| Time to finality | M2 | First try to proposer's `block` loop event for that block. | `time_until_final_s` |
+| Block time and round phases | M3 | Inter-block gap under load, plus proposer `round_ms` and per-phase medians. | `blocks.gap_s`, `blocks.make_block_s`, `blocks.phase_median_ms` |
+| Block size | M4 | Stored block bytes read over RPC, matching `scripts/block-byte-account` (all three vote sets). | `blocks.one_transaction_record_bytes_by_votes`, `blocks.record_bytes` |
+| Throughput | M8 | Confirmed transactions divided by step wall duration (closed-loop). | `throughput_tps` |
+| Unconfirmed transactions | M9 | Refused, abandoned, and unsent counts by error code. | `transactions.unconfirmed_by_code` |
+| Memory per validator | M10 | Larger of kernel high-water mark and sampled RSS (with children) per service, summed across both services. | `validators[].memory_peak_kb`, `memory_per_validator_mb` |
+| Long-run stability | W6 | Quarter-step and trend tests over the long-run step. | `long_run` |
 
-| State | Meaning |
-| --- | --- |
-| `confirmed` | The transaction is in a final block and succeeded. |
-| `refused` | The transaction is in a final block and the receipt says no. |
-| `abandoned` | No final answer arrived before the template deadline. The deadline is 180 s in `local-6`. The record keeps the last refusal. |
-| `not_sent` | The client could not sign the transaction. |
+Results also record CPU seconds per block, thread counts, open files, data-directory growth per block, failed proposals, and view changes.
 
-`time_to_confirm_s` includes all four states. An unconfirmed transaction enters at the time the sender gave up. That is a lower bound on the user's wait. A step in which most transactions fail therefore cannot report a misleadingly fine median.
+**Measurement rules:**
+- **Transaction outcomes:** `confirmed`, `refused` (finalized failure), `abandoned` (past step deadline, 180 s in `local-6`), or `not_sent` (signing failed). `time_to_confirm_s` includes all four states—unconfirmed sends enter at give-up time so heavy failure cannot look fast. Confirmed-only stats live in `time_to_confirm_confirmed_only_s`.
+- **Percentiles:** Nearest-rank. `p95` requires ≥40 observations and `p99` requires ≥200; omitted values are `null` with `too_few_for` naming them.
+- **Equal-vote-count block sizes:** Stored block size varies mainly by retained votes (+11.6 KB per extra prepare or precommit vote) and height digits (+27 B per digit at 6 validators), barely by payload (+99 B per extra transfer). One-transaction blocks are grouped by their `(certificate, prepare, precommit)` vote count tuple (e.g., `5/5/5`), and `compare` compares sizes strictly at a tuple present in every run.
+- **Workload completeness:** Every claimed send must produce a record. Count targets require the exact count; block targets require reaching the requested height; time-only steps must run to their deadline. A sender exception records its claim, stops sibling senders, and fails the run.
+- **Resource windows:** CPU seconds per block and data growth per block divide strictly by blocks produced between each validator's first and last sample (`cpu_window`, `data_dir_kb.window`). Memory reports both sum of service peaks (`both`) and largest simultaneous sum (`both_at_one_sample`).
+- **Closed-loop throughput ≠ capacity:** Closed-loop senders wait for each confirmation, so `throughput_tps` tracks `senders / latency`, not open-loop capacity. Every summary states this explicitly.
+- **Client overhead:** `client_before_submit_s` captures quote and signing time; `answer_return_s` captures proposer-finality to client-receipt delay. Durations use monotonic client clocks.
+- **Not measured:** Bytes sent, vote spread, recovery time, wallet-proxy latency, open-loop capacity, non-long-run worst cases, and fast-payment state growth appear under `not_measured` with reasons. Missing or withheld numbers are always JSON `null`, never `0`.
 
-`time_to_confirm_confirmed_only_s` contains the same statistics for confirmed transactions only.
+**Differences from [Network Benchmark v1](network-benchmark-v1.md):**
 
-
-### 2.2 Percentiles
-
-A 95th percentile is omitted when there are fewer than 40 values. A 99th percentile is omitted when there are fewer than 200 values. The field is empty and `too_few_for` names the missing percentile. A summary prints "too few".
-
-The rule avoids treating the largest of ten values as a stable 95th percentile. Even 400 values can move on a busy machine. In Section 11, the 95th percentile for time to confirm under twenty senders is 6.541 s in run 2 and 5.764 s in run 4 on one binary.
-
-Percentiles use the nearest-rank method fixed by Network Benchmark v1.
-
-
-### 2.3 Block size
-
-The stored size of a block depends on the votes it kept and on the number of digits in its height. It barely depends on its transactions.
-
-At six validators, a one-transaction block with the fewest votes is 165,734 bytes at a height of one digit, 165,761 at two digits and 165,788 at three: 27 bytes more per digit. A further transaction adds 99 bytes. A further prepare or precommit vote adds about 11.6 KB. Section 11.5 shows this in the blocks of one run.
-
-A result groups one-transaction blocks by vote tuple in `blocks.one_transaction_record_bytes_by_votes`. The tuple `5/5/5` means five certificate votes, five prepare votes and five precommit votes.
-
-A summary shows the size for blocks with quorum in every vote set. The median over all blocks is reported but never decides a comparison.
-
-`compare` judges size only at a vote tuple present in every run. It does not compare each run's independently smallest block.
-
-
-### 2.4 Workload completeness
-
-Every claimed send must have a record.
-
-| Step target | Completion rule |
-| --- | --- |
-| Transaction count | Exactly that count was sent, and every send has a record. |
-| Block count | The chain reached the requested height. |
-| Time limit only | The time limit ended the step. |
-
-A sender failure cannot shorten a step silently. Its claim gets a record, other senders stop and the error becomes the run's error.
-
-C5 fails an incomplete step. `compare` fails when a new run did not send the workload sent by its references.
-
-Each step stores its workload in `steps[].workload`. A block-target step also records the requested and observed heights in `steps[].block_target`.
-
-
-### 2.5 Resource windows
-
-Samplers start after the first blocks and stop before the last blocks are read. CPU seconds per block and data-folder growth per block use the blocks between each validator's own first and last sample.
-
-The window is recorded in:
-
-- `validators[].cpu_window`
-- `validators[].data_dir_kb.window`
-
-Memory is reported in two ways:
-
-| Field | Meaning |
-| --- | --- |
-| `memory_peak_kb.both` | Adds each service's peak, even if the peaks occurred at different times. |
-| `memory_peak_kb.both_at_one_sample` | The largest sampled sum of both services at one time. |
-
-
-### 2.6 Throughput and capacity
-
-Version 1 uses closed-loop loads. Each sender waits for its previous transaction before sending the next. `throughput_tps` therefore reflects sender count divided by time to confirm. It is not capacity.
-
-Under one sender, block gaps follow the sender's pace. Under many senders, a stall is seen once per sender, so percentiles understate it.
-
-Capacity requires the open-loop load L3. L3 is not measured, open item O5. Every summary states this above its table.
-
-
-### 2.7 Client time
-
-Time to confirm includes the sender's quote request and signature. The signature is made by starting a binary.
-
-| Field | Meaning |
-| --- | --- |
-| `client_before_submit_s` | Client time before the first submission. |
-| `answer_return_s` | Time from the proposer's final-block event until the answer reaches the client. |
-
-Client durations use the client's monotonic clock.
-
-"Final" means that the block has its precommit certificate, as defined by Network Benchmark v1.
-
-
-### 2.8 Not measured
-
-Version 1 does not measure:
-
-- Bytes sent, M5.
-- Vote spread, M7.
-- Recovery, M11.
-- The wallet proxy's part of M1.
-- Loads L2 to L5.
-- Worst cases W1 to W5 and W7.
-- Capacity.
-- Fast-payment state in the long run.
-
-Every result lists these under `not_measured` with a reason. Missing numbers are null, never 0.
-
-
-## 3. Where this extends or narrows Network Benchmark v1
-
-| Topic | Network Benchmark v1 | This simulator |
+| Area | Network Benchmark v1 | Performance Simulator v1 |
 | --- | --- | --- |
-| The command | `scripts/network-benchmark run --profile … --hosts … --size 25 --commit …` in Section 9.2, marked "does not exist yet". | `scripts/performance-simulation run`. It accepts `--profile`, `--hosts`, `--size` and `--commit` as aliases for `--template`, `--inventory`, `--validators` and the commit check. `summary` and `compare` exist as written there. `stop` and `plan` are added. |
-| Where it runs | Rented machines only. | Adds LOCAL mode. |
-| Sizes | 25, plus 6, 12, 16 and 35 for a curve. | Templates for 25, 20 and 30. `--validators N` runs any template at any size, so 6, 12, 16 and 35 need no separate template. |
-| The record | `manifest.json`, `tx.jsonl`, `validators/`, `blocks/`, `summary.md`. | The same folder plus `result.json`, which a KPI view can read without parsing the folder. |
-| M1 | Confirmed transactions only. | Every sent transaction, using give-up time for unconfirmed transactions. The confirmed-only figure is also recorded. |
-| M2 | Ends at the proposer's `block` event. | Uses the same event. It occurs after block application and mempool pruning, so it is later than the precommit certificate by about the apply time. |
-| M3 | From proposal to finished certificates. | Uses `round_ms`, which also includes outbox resume before proposal and local apply after certificates. Phases are separate in `blocks.phase_median_ms`. |
-| Percentiles | Median, 95th and 99th for every step. | No 95th below 40 values and no 99th below 200. |
-| Memory | Peak per service in M10. | The same true peak, plus one figure per validator. |
-| CPU | Control-group counters every 0.5 s. | `/proc` counters for each service's main process at the sample interval, 5 s on machines. |
-| Long run W6 | L1 for 60 minutes, with slopes for M3, apply time and data-folder growth. | The same in machine templates. LOCAL templates end after a block count. Section 8.2 adds a verdict rule. |
-| Loads | L0 to L5. | L0, L1 and the long run. |
-| Worst cases | W1 to W7. | W6 only. |
-| Types | T1 to T7. | T1, T3 as an order-book offer (decision D6), and T5 on `ledger-transparent`. T2, T4, T6 and T7 are stubs. |
-| Client path | Wallet proxy, then one RPC. | Direct RPC. Sender `i` uses validator `i mod N`. |
-| Signer and store | Separate signer per validator and staged defaults. | Key file in the validator process and transactional store from block 2. |
-| The manifest | Round-trip matrix and clock offsets at start and end. | Client-measured clock offsets at start and end under Section 6.2. No round-trip matrix, open item O12. |
+| Command & files | `scripts/network-benchmark` (planned); folder with `manifest.json`, `tx.jsonl`, `validators/`, `blocks/`, `summary.md`. | `scripts/performance-simulation` (supports `--profile`, `--hosts`, `--size`, `--commit` aliases) plus `summary`, `compare`, `stop`, `plan`; adds `result.json` and `comparison.json`. |
+| Modes & sizes | Rented machines only; sizes 6, 12, 16, 25, 35. | Adds `LOCAL` mode; templates for 4, 6, 20, 25, 30, plus `--validators N`. |
+| Latency & percentiles | Confirmed-only confirmation time; p50/p95/p99 everywhere; proposal-to-certificate block time; cgroup CPU every 0.5 s. | Confirmation time includes unconfirmed at give-up; p95 ≥40 obs, p99 ≥200; block time uses `round_ms` with phase medians separated; `/proc` CPU at configured interval (2–5 s). |
+| Long run & coverage | 60-min multi-user load with slopes; full load, worst-case, and transaction-type matrix; wallet proxy, separate signer, RTT matrix. | 60 min on machines, fixed block count in `LOCAL`, formal `C6` gate; single-user, multi-user, and long-run loads on transfers, swaps, and transparent NAV submits; direct RPC; in-process signing; SSH clock probes (no RTT matrix yet). |
 
-A Network Benchmark v1 name keeps that document's meaning unless this table says otherwise.
+---
 
+### 3. Templates and Transaction Types
 
-## 4. Templates
+Templates live in `benchmarks/performance-simulator/templates/` and fix validator count, mode, storage, ordered steps, unconfirmed limits, and `C6` thresholds. Results embed the template and its SHA-256; `compare` refuses mismatched templates. Wrong-mode runs require `--force-template`.
 
-Templates are JSON files in `benchmarks/performance-simulator/templates/`. A template fixes:
-
-- Validator count.
-- Intended mode.
-- Node settings.
-- Ordered steps.
-- Maximum unconfirmed share per step.
-- Long-run rule.
-
-The result records the template's SHA-256. `compare` refuses results made from different templates.
-
-| Template | Validators | Meant for | Steps |
+| Template | Validators | Mode | Steps |
 | --- | ---: | --- | --- |
-| `default-25` | 25 | MACHINES | Transfer L0 with 1 sender and 50 transfers. Transfer L1 with 20 senders until 1,000 transfers or 600 s. Swap L0 and L1 with the same counts. NAV proof L0 with 10. Long run with 20 senders for 60 minutes. |
-| `validators-20` | 20 | MACHINES | The steps of `default-25`. |
-| `validators-30` | 30 | MACHINES | The steps of `default-25`. |
-| `local-6` | 6 | LOCAL | Transfer L0 with 50. Transfer L1 with 20 senders and 400. Swap L0 with 30. Swap L1 with 10 senders and 200. NAV proof L0 with 10. Long run with 4 senders for 600 blocks. |
-| `local-4-smoke` | 4 | LOCAL | A few transactions of each supported type. It checks the simulator. No number is read from it. It has no long-run check. |
-| `local-4-json-control` | 4 | LOCAL | The positive control for C6 in Section 10. Validators stay on JSON files for 260 blocks. The run is expected to fail C6. |
+| `local-6` | 6 | `LOCAL` (default) | `transfer-L0`: 60 tx (1 sender); `transfer-L1`: 60 blocks (20 senders, max 600 s); `swap-L0`: 60 tx (1 sender); `swap-L1`: 60 blocks (10 senders, max 600 s); `nav-L0`: 60 tx (1 sender); `long-run`: 600 blocks (4 senders, fresh accounts). |
+| `local-4-smoke` | 4 | `LOCAL` | Small counts of each supported type (~1–2 min). Tool smoke check; no `C6` step. |
+| `local-4-json-control` | 4 | `LOCAL` | JSON storage for 260 blocks (~10 min). Positive control expected to fail `C6`. |
+| `default-25` | 25 | `MACHINES` (default) | `transfer-L0` 50 tx; `transfer-L1` 1,000 tx / 600 s (20 senders); `swap-L0` 50 tx; `swap-L1` 1,000 tx / 600 s (20 senders); `nav-L0` 10 tx; `long-run` 60 min (20 senders). |
+| `validators-20`, `validators-30` | 20, 30 | `MACHINES` | Same steps as `default-25`. |
 
-A bare `run` uses `local-6` in LOCAL mode and `default-25` in MACHINES mode. A template is refused in the wrong mode unless `--force-template` is given. This prevents a bare `run`, or `--template default-25` on a developer machine, from starting 25 validators there for over 90 minutes.
+In `local-6`, 60 transactions on single-sender steps and 60 blocks on multi-sender steps ensure ≥60 transactions, ≥60 blocks, and ≥59 inter-block gaps per step, clearing the 40-observation floor on every timing metric. Its `long-run` step creates one account per transfer and does not build fast-payment state (the live slowdown cause analyzed in PR `#506`).
 
-No default template can end PASS in `compare`: each has a step with fewer than 40 transactions, and a time with fewer than 40 observations is not judged for a small change (Section 8.3).
+| Transaction type | Status | Implementation or blocker |
+| --- | --- | --- |
+| Normal payment | `measured` | `transfer_fee_quote` → `postfiat-node wallet-sign-transfer` → `mempool_submit_signed_transfer_finality`. |
+| Order-book swap | `measured` | Creates two assets and one resting offer; taker submits `offer_create` via `offer_fee_quote` and `mempool_submit_signed_offer_transaction_finality`, passing `--quote-request` (compatible with both pre- and post-`#523` offer signers). Verifies exact fill (`C7`). |
+| NAVCoin reserve proof | `measured_without_proof_check` | One NAV asset per sender on `ledger-transparent`; submits sequential epochs via `asset_fee_quote` and `mempool_submit_signed_asset_transaction_finality`. Checks reserve balance, not an SP1 proof. |
+| Fast payment | `stubbed` | Needs a governance-created recovery committee; block loop proposes transparent batches only. |
+| Governance | `stubbed` | No RPC submit path; manual certified rounds collide with the block loop. |
+| Solana bridge in / out | `stubbed` (2 rows) | Needs a governance-activated route, real vault deposit, and GPU proof (~186 s each). |
+| Private payment | `stubbed` | RPC rejects `private_action_submit` and `shield_batch_finality` while the block loop runs. |
 
-L0 and L1 follow Network Benchmark v1 Section 6. They are closed loops with one account per sender.
+Templates naming any stubbed type are refused before start. On chain refusals (e.g., stale fee quote), senders re-quote and re-sign; on connection failures, they resend identical signed bytes. Retries remain inside `time_to_confirm_s`.
 
-`local-6` uses smaller workloads:
+---
 
-- Transfer L1 sends 400 instead of 1,000.
-- Swap L1 sends 200 instead of 1,000.
-- Swap L1 uses 10 senders instead of 20.
-- The long run uses 4 senders for 600 blocks instead of 20 senders for 60 minutes.
-- It uses six validators because the live chain has six.
+### 4. Execution Lifecycle, `MACHINES` Safety, and Recovery
 
-Its L1 and long-run results are not Network Benchmark v1 L1 and W6 results.
+**Execution flow:**
+1. Verify binary identity (node revision, clean checkout, `--build` record SHA-256 for both node and SDK).
+2. Create a unique timestamped run folder under `--out` (concurrent runs launched together receive distinct folder names) and reserve a locked local port range below 32768. Persist `run-state.json` atomically at each state transition.
+3. Run read-only `MACHINES` preflight; any failure aborts before modifying any remote host.
+4. Generate a disposable consensus-v2 genesis keeping the faucet key on the client. Deploy snapshot, topology, and validator key file into user-only directories, verify remote binary SHA-256, and import the snapshot.
+5. Start validator and RPC services in isolated sessions under template-bounded timeouts (2 h 35 m for `default-25`). Unless `"storage": "json"`, advance block 1 on JSON files, rebuild and activate `redb` transactional storage at block 2, verify `transactional_active` on every validator, and advance 5 warm-up blocks.
+6. Run each template step (setup outside step bounds; block ranges bound from first to last confirmed transaction height, falling back to timestamps if none confirmed).
+7. Wait for shared tip and state-root agreement, stop samplers, fetch logs and RPC blocks, run cleanup, evaluate checks and optional `--against` comparison, and write `result.json` atomically.
 
-The long-run step pays a new address on every transfer. The ledger grows by one account per transfer. It does not rebuild the live chain's fast-payment state, which is the measured cause of the live slowdown in #506. This is Network Benchmark v1 open item O4 and this document's open item O9.
+**`MACHINES` preflight, host pins, and clocks:**
+- **Strict SSH host-key pinning:** Every host requires an explicit `host_key`. All SSH, SCP, and tunnel clients ignore user/system SSH configs and global known-hosts files, enforce strict host-key verification against a per-run pin file, forbid connection multiplexing overrides, and validate `p2p_address` as a hostname or IP.
+- **Read-only fail-closed preflight:** Verifies reachability, distinct machine IDs (matching inventory `machine_id_sha256` if set), zero running `postfiat-node` processes, required tools, ≥2,000,000 KB free disk on the nearest existing ancestor directory, free TCP ports, and no existing `work_dir` (even an empty pre-existing folder is refused). Every remote probe checks its own exit status and emits `unknown` on failure—never turning a failed command into `0`. Verified preflight machine IDs are preserved for comparison.
+- **Peer reachability:** After start, every validator probes every peer's P2P port; every directed pair (600 pairs at 25 nodes) must answer and succeed.
+- **Clocks and strict JSON:** Start/end SSH probes bracket each host's wall time (uncertainty = half RTT, `clocks.error_ms_at_most`). If any host's `|offset| + uncertainty > 50 ms` or any clock is unreadable, finality time and `answer_return_s` are withheld (`null` with reason). Unreadable clocks emit strict JSON `null`, never `Infinity` or `NaN`.
+- **Clock accuracy gates:** `C1` requires `< 1 s` clock error; `C6` gap requires single-bound clock error `≤ 10%` of first-quarter median gap (`make_block` and `apply` remain judgeable on single hosts); data growth requires `< 0.5 s`; `compare` propagates `clock_error_ms_at_most` via interval bounds.
 
+**Process identity, cleanup, and crash recovery:**
+- **Verified identity before every signal:** Each service runs in its own session tagged with a run-specific owner marker and records its PID, process start time, and session ID. Immediately before every `SIGTERM` and `SIGKILL`, cleanup re-verifies start time, session membership, and the owner marker. If a PID has been reused by another process, cleanup exits cleanly without scanning or signalling that session.
+- **SSH forward teardown:** Both normal cleanup and `stop` re-verify each tunnel's process identity before signalling, wait for exit, and verify that the local TCP port closes.
+- **Folder ownership and preserved evidence:** Folder setup records run ownership inside `work_dir` and marks parent-directory creation only if this run created the parent. Removal verifies run ownership, never removes a pre-existing parent directory, and skips remote deletion whenever stop or fetch failed on that host—preserving PID files, logs, and ownership markers for retry.
+- **Lost acknowledgements and `stop`:** Transport or timeout errors during remote folder creation or service launch record uncertain ownership in `run-state.json` so recovery still attempts verified cleanup. After `SIGKILL` or controller loss, `stop <run_folder> [--remove-remote]` stops verified services and forwards, removes verified folders only if all stops succeeded, and clears removed ownership flags in `run-state.json`.
+- **Local hygiene:** Chain keys and wallet seeds are always deleted. Validator data folders are deleted after passing `LOCAL` runs and kept after failed runs (or `--keep-data`). Any cleanup failure fails `C10`.
 
-## 5. Transaction types
+---
 
-| # | Type | State | Sender or reason |
-| --- | --- | --- | --- |
-| T1 | Normal payment | sent | Calls `transfer_fee_quote`, signs with `postfiat-node wallet-sign-transfer`, then calls `mempool_submit_signed_transfer_finality`. |
-| T3 | Order-book swap | sent | One issuer creates two assets. A maker rests one large offer. Each measured transaction submits a taker's `offer_create` at the same price through `offer_fee_quote` and `mempool_submit_signed_offer_transaction_finality`. The run then checks that the resting offer was filled by exactly the confirmed amount. |
-| T5 | NAVCoin reserve proof | sent, without the proof check | Creates one NAV asset per sender on `ledger-transparent`. Each transaction submits the next epoch through `asset_fee_quote` and `mempool_submit_signed_asset_transaction_finality`. The chain checks the reserve-account balance, not an SP1 proof. |
-| T2 | Fast payment | stub | Requires an active fast-payment recovery committee. Only a governance batch can create one, and the block loop proposes transparent batches only. |
-| T4 | Governance | stub | A governance batch has no RPC. It is carried by a hand-started certified round, which collides with the loop. |
-| T6 | Solana bridge in and out | two stubs | In requires a real Solana-vault deposit and a GPU-made proof, 186 s each, against a governance-activated route. Out requires the route and a credited balance. |
-| T7 | Private payment | stub | While the loop runs, RPC refuses `private_action_submit` and `shield_batch_finality`. |
+### 5. Result Schema and KPI Rules
 
-Each stub is an entry in `python/postfiat_perfsim/senders.py`. It states the reason and the required repair. A template naming a stubbed type is refused before anything starts.
+Each run writes `result.json` (`schema: "postfiat-performance-simulator-result-v1"`) alongside `manifest.json`, `tx.jsonl`, `validators/`, `blocks/`, `run-state.json`, `summary.md` (rendered strictly from `result.json`), and `comparison.json` (with `--against`). With `--against`, the comparison runs first and attaches to `result.json` before a single atomic write, so no reader or crash observes an intermediate raw `PASS`.
 
-All four stubbed types, in five rows, require repair R6 of Network Benchmark v1. Fast payment, governance and private payment require no other chain-side change. Solana bridge credits also require a real deposit and GPU-made proof recorded before the run.
+Top-level sections: run identity (`label`, `types_headline`, `mode`, `counted`, `rehearsal`), gate fields (`outcome`, `undecidable`, `pass`, `error`, `interrupted`, `clean_up`, `comparison`), provenance (`build`, `template`, `chain`, `settings_changed_from_defaults`), host and clocks (`client`, `clocks`, `transaction_types`), measurements (`steps[]`, `validators[]`, `memory_per_validator_mb`, `long_run`, `chain_end`), and evaluations (`checks[]`, `budgets_proposed[]`, `not_measured[]`).
 
-When a sender replaces a stub, later results change that row from `stubbed` to `measured`.
+**KPI view mapping (treat JSON `null` as missing/withheld, never `0`):**
 
-A sender retries:
-
-- A chain refusal, such as a stale quote after a block landed, causes a new quote and signature.
-- A client-connection failure resends the same signed bytes.
-- Every retry stays inside M1 time to confirm.
-
-After a refusal, the sender may sign a new transaction while the first remains pending. If both land, C2 fails. This has not happened in any run and is not exercised by a test, open item O10.
-
-The swap sender uses a far `expiration_height`. An earlier signer refused a quote for an offer with `expiration_height` 0, because the quote answer leaves the field out; #523, merged to main on 5 December, changed the signer to sign such a quote when the request that was sent asks for it. The sender keeps the far height and gives the signer the `offer_fee_quote` request through `--quote-request`, which works with the signer from before #523 as well.
-
-
-## 6. How a run works
-
-1. **Identity.** The node binary creates a throwaway genesis and reports its revision. The run proves both binaries under the rule of Section 1.1 and names itself `<UTC time>-<mode>-<validators>-<binary revision>`. `--build` builds `postfiat-node` and `postfiat-rpc-sdk` in release mode with `--locked`.
-
-2. **Folder, ports and state.** A run creates its own folder under `--out`. Two runs begun in the same second receive different names because the second takes the next second. A refused run also gets its own result folder. LOCAL reserves a port range below 32768 with a lock file held until the run ends. `run-state.json` is rewritten atomically at each state change. It records hosts, folders created by the run, services started and not stopped, and client forwards.
-
-3. **Preflight in MACHINES mode.** Section 6.2 applies. A refused preflight changes nothing on any machine.
-
-4. **Genesis.** `init-consensus-v2`, `snapshot-export` and `topology-consensus-v2` create a consensus-v2 chain with heartbeat blocks from block 1. The faucet key remains on the client.
-
-5. **Deploy.** Each validator receives the snapshot, topology and key file. It checks the binary SHA-256 and imports the snapshot. MACHINES mode uses `scp` into a folder readable only by the login user. Size `n` uses the first `n` inventory hosts.
-
-6. **Start.** Each validator runs `transport-validator-node` and `rpc-serve` on one data folder. Each service has its own session under `timeout`. The limit comes from the template and is 2 hours 35 minutes for `default-25`. In MACHINES mode, RPC binds to loopback and the client uses an SSH forward after it accepts a connection.
-
-7. **Store.** Section 6.1 applies. Five blocks are made before measurement.
-
-8. **Steps.** The sender prepares accounts, funding, trust lines, resting offers and NAV assets before each measured step. Set-up transactions are outside step measurements. The step's block range runs from its first confirmed transaction's block through its last confirmed transaction's block. `steps[].bound_by` is `height`. If no transaction names a block, the step uses event times and says `time`.
-
-9. **End.** The run waits until every validator reports one height and state root. It stops samplers, reads every block over RPC and performs the cleanup in Section 6.3.
-
-
-### 6.1 The store
-
-A live validator uses the transactional redb store. A new chain begins on JSON files.
-
-Before measured steps, a normal run:
-
-1. Makes block 1 on JSON files.
-2. Stops every service.
-3. Runs `storage-rebuild-transactional` at the shared tip.
-4. Restarts services.
-5. Activates the store at block 2 with `--storage-activation-height 2`.
-6. Fails unless every validator reports `transactional_active`.
-
-A template may set `"storage": "json"` to skip this. The result records that setting.
-
-
-### 6.2 What MACHINES mode checks before and around a run
-
-**Pinned host keys**
-
-- Every inventory host must have `host_key`.
-- The run writes its own known-hosts file.
-- It uses `StrictHostKeyChecking=yes`.
-- `ssh`, `scp` and forwards use `-F /dev/null`.
-- They use no system-wide known-hosts file and no connection created outside the run.
-- The inventory may not set `StrictHostKeyChecking`, `UserKnownHostsFile`, `GlobalKnownHostsFile`, `KnownHostsCommand`, `HostKeyAlias`, `VerifyHostKeyDNS`, `ControlMaster`, `ControlPath` or `ControlPersist`.
-- `p2p_address` must be a host name or IP address.
-
-**Read-only preflight**
-
-Before copying any file, every host must:
-
-- Be reachable.
-- Have a machine id not used by another host in the run.
-- Match `machine_id_sha256` when the inventory provides it.
-- Run no `postfiat-node` process.
-- Have the required tools.
-- Have enough free disk.
-- Have free ports.
-- Have no run folder yet.
-
-A probe that cannot count processes, list ports through `ss` or `netstat`, or read free disk is refused. Free disk is checked on the nearest existing folder above the planned run folder.
-
-Any failure ends preflight. Nothing is copied, fetched or removed.
-
-**Reachability**
-
-After start, every validator tests every other validator's p2p port. Each answer must name every other validator and the final check must include every pair. A missing answer or pair fails the run.
-
-**Clocks**
-
-At the start and end, the client asks each host for its time. The client records its own time before and after. Offset uncertainty is half the round trip.
-
-Unless every host's offset plus uncertainty is within 50 ms at both readings:
-
-- M2 is withheld.
-- Answer-return time is withheld.
-- The fields are empty and include the reason.
-
-The readings also align validator events to the client clock. `clocks.error_ms_at_most` records the remaining maximum error. Over SSH from another continent the round trip alone can pass 50 ms, so on a wide test network M2 will be withheld until clocks are read another way (open item O8).
-
-A time comparison is decided only when the error is small enough:
-
-| Check | Required clock accuracy |
+| KPI color | Required condition on `result.json` |
 | --- | --- |
-| C1 | Under one second against limits of 45 seconds. |
-| C6 gap series | Under a tenth of the gap. |
-| Data-folder growth by quarter | Under half a second. |
+| **Green** | `outcome == "PASS"`, `pass == true`, `comparison.verdict == "PASS"`, `comparison.times_judged_against_a_measured_spread == true`, expected reference IDs match, and every `steps[].workload.complete == true`. Display `counted` separately so `LOCAL` runs never masquerade as 25-machine baselines. |
+| **Red (regression)** | `comparison.verdict == "FAIL"` with `comparison.worse_that_decide > 0` (or missing/mismatched workload). |
+| **Red (run / `C6` failure)** | `pass == false` on a completed run (`interrupted == null`, i.e., finished without a signal interrupt); display failing check IDs (e.g., `C5`, `C6`, `C8`). |
+| **Amber / Unavailable** | `outcome` is `NOT DECIDED`, `NOT COMPARABLE`, or `INTERRUPTED`; or `comparison` is absent (bare run without `--against`); or `result_problems()` rejects the file. |
 
-Otherwise the check is `undecidable` under Section 8.1.
+---
 
-**Same machines**
+### 6. Checks, Long-Run Gate, and Comparison
 
-`compare` refuses MACHINES results unless they used the same machine ids in the same order.
+A bare run exits `0` (`PASS`) only when uninterrupted, error-free, all applicable checks pass, and zero checks are undecidable; otherwise `1` (`FAIL`), `3` (`NOT DECIDED`), or `130` (`INTERRUPTED`). All checks recompute from raw logs and blocks.
 
-Unit tests cover this with a recording runner, the preflight script on this machine and an sshd of the test's own on a loopback port (Section 10.4).
-
-
-### 6.3 How every run ends
-
-Normal completion, an error, Ctrl-C, SIGTERM and SIGHUP all use the same path.
-
-1. Stop every service started by the run. Send TERM to its session, wait, send KILL, then verify that no session process remains. Match the pid, start time and session before signalling. Report a survivor, missing identity or timed-out command.
-
-2. Fetch each validator's event log, samples and service logs only from folders created by the run. MACHINES mode then removes those folders. Report a folder that remains. Close the run's forwards and report a port that remains held.
-
-3. Write the result. An interrupted result carries `"interrupted": "<signal>"`, `"pass": false`, recorded partial steps and an INTERRUPTED summary. A second signal does not stop cleanup.
-
-4. Record cleanup failures under `clean_up`. Fail C10. Print the `stop` command.
-
-5. Delete chain keys and wallet seeds. Delete validator data folders after a passing LOCAL run. Keep them after a failed run. `--keep-data` keeps everything.
-
-SIGKILL and client power loss cannot use that path. For those cases:
-
-```text
-scripts/performance-simulation stop <run folder>
-```
-
-`stop` reads `run-state.json`, matches pid, start time and session, and removes only folders marked as created by the run. Services also end at their `timeout` limit. `stop` refuses a state file that names no service it may signal.
-
-
-## 7. The result file
-
-Each run writes `runs/<run id>/result.json` with schema `postfiat-performance-simulator-result-v1`. Nothing is typed by hand.
-
-| Field | Contents |
-| --- | --- |
-| `label`, `types_headline`, `mode`, `counted`, `rehearsal`, `rehearsal_reason` | Run kind, flags and the number of measured transaction-type rows. |
-| `error`, `interrupted`, `signals_received`, `clean_up` | How the run ended and what could not be stopped or removed. |
-| `outcome`, `undecidable`, `pass` | Gate values. `outcome` is `PASS`, `FAIL`, `NOT DECIDED` or `INTERRUPTED`. `pass` covers the run's own checks. |
-| `comparison` | Verdict, exit code, compared run ids, regressions, undecided values and all rows when `--against` was used. |
-| `build` | Binary paths, SHA-256 values, self-reports, proof status, `build_record`, checkout commit, checkout cleanliness, `identity_ok`, `identity_problems` and `mismatch_allowed`. |
-| `template` | Name, SHA-256 and full template. |
-| `chain` | Chain id, genesis hash, validator count, tolerated faults, store, service timeout, protocol version, `signature_scheme`, `signature_algorithms`, `vote_format` and `benchmark_edition`. Unknown formats use null. |
-| `settings_changed_from_defaults` | Changed settings with value, default and reason. |
-| `client` | CPU model, CPU count, memory, machine-id hash and start/end load averages. |
-| `clocks` | Offsets, uncertainty, client reading times, `error_ms_at_most` and `m2_withheld`. |
-| `transaction_types` | Eight rows with `measured`, `measured_without_proof_check`, `not_in_template` or `stubbed`. |
-| `steps[]` | Transaction outcomes, limits, refusals, workload, `bound_by`, `block_target`, timing distributions, `throughput_tps`, blocks, phase times, sizes, failed proposals and view changes. |
-| `validators[]` | Memory, sampled peaks, threads, files, CPU, data growth, sample windows, service-down samples and machine facts. |
-| `memory_per_validator_mb` | Summary of validator memory peaks. |
-| `long_run` | Section 8.2 series, tests, failed proposals, data growth, scope note and verdict. Missing apply time is null, never 0. |
-| `chain_end` | Final heights, state-root agreement, blocks, failed proposals and view changes. |
-| `checks[]`, `budgets_proposed[]`, `pass` | Section 8 results. |
-| `not_measured[]` | Section 2 omissions and reasons. |
-
-The run folder also contains:
-
-- `manifest.json`
-- `tx.jsonl`
-- `validators/<name>/`
-- `blocks/`
-- `run-state.json`
-- `summary.md`
-
-`tx.jsonl` has one record per transaction. It includes type, sender, first try, refusals and codes, submission, confirmation or give-up, and block height.
-
-`summary.md` is generated only from `result.json`.
-
-A KPI view reads finality from `steps[].time_until_final_s`, degradation over many blocks from `long_run.series` and performance from the rest. It must use:
-
-1. `outcome`, not only `pass`.
-2. `transaction_types[].status` and `types_headline`.
-3. `steps[].workload.complete`.
-4. Null as missing, withheld or unreported, never 0.
-
-Fields may be added within this schema version. They are not renamed or removed.
-
-
-## 8. Pass and fail
-
-A run passes only when:
-
-- It was not interrupted.
-- It ended without an error.
-- Every applicable check passed.
-- No check was undecidable.
-
-`run` exits 0 on PASS, 1 on FAIL, 3 on NOT DECIDED and 130 after an interrupt.
-
-Checks are computed from raw records. Stored completion or pass flags are not trusted.
-
-
-### 8.1 Correctness
-
-C1 to C4 come from Network Benchmark v1 Section 8.1. C6, the long-run check, is in Section 8.2.
+#### 6.1 Correctness Checks (`C1`–`C10`)
 
 | Check | Rule |
 | --- | --- |
-| C1 | During a load step, each of three waits must be shorter than the relevant view timeouts plus one 15 s round timeout: consecutive-block gaps, step start to first block, and last block to step end. View 0 is 30 s and later view timeouts double. A step with no submission expects no block. |
-| C2 | Every confirmed transaction has an id, is counted once and appears in exactly the reported block. Each sender's chain sequence advances by exactly that sender's confirmed transactions. Every sender sequence must be readable. |
-| C3 | Every validator reports the same final height and the same state root, and every one of them reports a root. |
-| C4 | No service is stopped at the end. The block loop does not start more often than the run started it. No sample finds a service down. |
-| C5 | Every step completes its requested workload and confirms at least one transaction. |
-| C7 | The swap's resting offer is filled by exactly the confirmed amount. |
-| C8 | Refused, abandoned and unsent transactions stay within `max_unconfirmed_pct`: none under one sender and 1 % under many. |
-| C9 | Event logs and samples are present, non-empty and cover the run. Every loop log has its start event. Every chain block has an event. Samples span all steps without a hole. End state and every block are read. |
-| C10 | Cleanup succeeded. This check is present only when something could not be stopped, fetched or removed. |
+| `C1` | Inter-block gaps, start-to-first-block, and last-block-to-end waits stay below view timeouts (30 s view 0, doubling per view) + 15 s round timeout. Undecidable if clock error ≥ 1 s. |
+| `C2` | Every confirmed tx has an ID, appears once in its reported block, and each sender's readable chain sequence advances by exactly its confirmed count. |
+| `C3` | All validators report identical final height and identical non-empty state root. |
+| `C4` | No service stopped at run end, expected loop-start count, and every sample reports both services `up` (absent or non-boolean status is `unknown` and fails `C4`). |
+| `C5` | Every template step completes its requested workload and confirms at least one transaction. |
+| `C6` | Long-run stability (Section 6.2). |
+| `C7` | Swap resting offer filled by exactly the confirmed swap amount. |
+| `C8` | Unconfirmed share within `max_unconfirmed_pct` (`0%` single-sender, `1%` multi-sender). |
+| `C9` | Logs and samples present, non-empty, and complete; every loop log has a start event; every block has an event; end state and all blocks read; samples cover all steps against configured `sample_interval_s` (edge tolerance `max(2*interval+2s, 4s)`, max gap `max(5*interval+2s, 7s)`) with usable memory, CPU, data-size, and status fields per validator. |
+| `C10` | Cleanup succeeded (emitted only on cleanup failure). |
 
-A cross-machine time check becomes `undecidable` when clocks are not accurate enough under Section 6.2. Undecidable is neither pass nor fail. The run outcome is `NOT DECIDED`, and `run` exits 3.
+#### 6.2 Long-Run Check (`C6`)
 
+`C6` evaluates three per-block series over `long-run` (`make_block` from `round_ms`, `apply`, and inter-block `gap`) using two tests:
+1. **Quarter step:** last-quarter median exceeds first-quarter median by `> 20%`.
+2. **Trend:** up to 60 block windows; Mann-Kendall rising trend (`p < 0.01`) AND Theil-Sen slope `> 20%` of first-quarter median per 1,000 blocks.
 
-### 8.2 The long run
+`C6` fails (`rises`) if any series trips either test or second-half failed proposals exceed first-half by `> 2`; returns `too_few_blocks` below 200 blocks; returns `undecidable` if no measured series rises but gap clock error exceeds `10%` of first-quarter median gap. Only `holds` passes. Data-directory growth per block is reported without gating `C6`. Every result notes in `long_run.scope_note` that `C6` covers only run-created state (not fast-payment state). Limits remain unchanged in v1 (see Owner Decision 1 and Section 8.3).
 
-C6 tests whether the chain slows during the long-run step.
+#### 6.3 Budgets and Comparison (`compare` and `run --against`)
 
-It tests three per-block series:
+**Proposed non-gating budgets** (`"gating": false`, inherited from Network Benchmark v1's 16-validator near-term target, while `default-25` tests the 25-validator template):
+- Transfer confirmation `p95 ≤ 6 s`
+- Block creation `p95 ≤ 1.5 s`
+- One-transfer block `< 250 KB`
+- Validator traffic `< 350 GB/month` *(unmeasured in v1 because bytes sent is not collected; reported as `not_measured`)*
 
-| Series | Meaning |
+**Comparison row categories:**
+
+| Row verdict | Meaning |
 | --- | --- |
-| Time to make a block | The proposer's `round_ms`. |
-| Time to apply a block | The apply part of the round. |
-| Gap between blocks | Includes time lost to failed rounds. |
+| `same` | Judged against its limit (or exact count) and within tolerance; does not fail the comparison. |
+| `worse` | Judged and exceeded its limit (or disappeared / changed workload); turns the comparison `FAIL`. |
+| `not decided` | Required metric lacked enough evidence (too few observations, spread `> 50%`, or clock overlap); prevents `PASS` and yields `NOT DECIDED` if no row is `worse`. |
+| `listed` (`info`) | Informational row only (e.g., non-gating summaries, stubbed types, or optional multi-sender one-tx block sizes); never blocks `PASS`. |
 
-Each series receives two tests.
+**Overall verdicts (identical from `compare` and `run --against`):** `PASS` (`0`, all required rows `same` with `times_judged_against_a_measured_spread == true`), `FAIL` (`1`, any deciding `worse` row or failed candidate check), `NOT DECIDED` (`3`, zero `worse` rows with ≥1 `not decided` row or only undecidable candidate own checks such as `C1`), `NOT COMPARABLE` (`4`, incompatible inputs), and exit `2` for invalid JSON (`result_problems()`).
 
-| Test | Rule |
-| --- | --- |
-| Step | The last-quarter median is more than 20 % above the first-quarter median. |
-| Trend | Split the series into at most 60 runs of blocks. Take each run's median. Mann-Kendall must find a rising trend with p below 0.01, and the Theil-Sen slope over 1,000 blocks must exceed 20 % of the first-quarter median. |
+**Integrity and comparability invariants:**
+- `result_problems()` rejects missing, extra, or duplicate template steps, incomplete workloads, contradictory check flags, or `comparison.verdict == "PASS"` without `times_judged_against_a_measured_spread == true`.
+- Runs must match on mode, template SHA-256, validator count, and machine identity (`machine_id_sha256` in `LOCAL`; identical ordered non-empty list in `MACHINES`).
+- Both binaries must be proven (`identity_ok == true`) and identical across repeats on each side; every reference must pass; and every run must be distinct (**a candidate cannot serve as its own reference**).
+- `compare` takes its step list from the embedded template (never from the first reference's `steps`), never returns `PASS` unless times were judged against a measured spread, and handles partial candidate repeats cleanly (`not decided`, no `TypeError`).
 
-A steady 19 % rise over 600 blocks stays under the step limit and goes over the trend limit, at about 32 % per 1,000 blocks.
+**Decision rules:**
 
-C6 is `rises` if:
-
-- Any series rises under either test; or
-- The second half has more than two additional failed proposals compared with the first half.
-
-C6 is `too_few_blocks` below 200 blocks.
-
-C6 is `undecidable` when no measured series rises but the gap cannot be judged because clock error exceeds a tenth of the gap. Make-block and apply times remain judgeable because each is read on one machine.
-
-Only `holds` passes.
-
-Data-folder growth per block is reported for the first and last quarter. It does not decide C6.
-
-The limits are template values and proposals under open item O2.
-
-On a busy shared machine C6 is not stable enough to make a bare `run` a reliable gate. Section 11.7 shows what it did on five runs and four diagnostics of one binary, and what that says about these limits. A `rises` is repeated before it is believed.
-
-A `holds` result covers only the state built by the run. The live chain slowdown came from a fast-payment table that grew to 88 % of the ledger in #506. This simulator sends no fast payment. Every result repeats this limit in `long_run.scope_note` and in C6 detail (open item O9).
-
-
-### 8.3 Budgets and comparison
-
-Budgets do not gate.
-
-| Budget | Proposal |
-| --- | --- |
-| B1 | Transfer confirmation within 6 s at the 95th percentile. |
-| B2 | Block creation within 1.5 s at the 95th percentile. |
-| B3 | One-transfer block below 250 KB. |
-| B4 | Validator traffic below 350 GB per month. |
-
-They wait for the owner and are set at 16 validators on separate machines. Results store them under `budgets_proposed` with `"gating": false`. B1 from a template without L1 says "NOT under L1".
-
-
-#### Comparison verdicts
-
-| Verdict | Exit code | Meaning |
-| --- | ---: | --- |
-| PASS | 0 | Every required number was judged and none regressed. |
-| FAIL | 1 | At least one number regressed, disappeared or used a different workload. |
-| NOT DECIDED | 3 | No regression was found, but at least one number lacked enough evidence. |
-| NOT COMPARABLE | 4 | The runs cannot be compared under the compatibility rules. |
-
-Every new and old repeat must be a separate run. A new run that fails its own checks fails the comparison.
-
-
-#### Decision rules
-
-The times and rates compared are the medians and 95th percentiles of the time to confirm, the time until final, the time to make a block and the gap between blocks, and the transactions per second.
-
-| Kind of number | When it decides | Limit | Why this limit |
+| Metric class | When it decides | Limit | Details |
 | --- | --- | --- | --- |
-| Size: a one-transaction block at a vote tuple that every run has | Always. With no tuple common to every run the step is not judged: the blocks are not the same block. | 1 % | A count of bytes. At one vote tuple it repeats to the byte between runs of one binary, except for the digits of the height (Sections 2.3 and 11.5). |
-| Memory per validator, median | Always. | 5 % | Between the two passing runs of one binary in Section 11 it moved by 1.01 %. |
-| Transactions sent, in a step with a fixed count | Always. | The same count in every run. | Otherwise the runs measured different work, and no time of that step means the same thing in both. |
-| Failed proposals, view changes and transactions not confirmed | Always. | From none to some. | A passing run in Sections 10 and 11 had none. |
-| A time or a rate, with enough evidence | At least two separate earlier runs, at least 40 observations behind the number in every run, and earlier runs that differ so little that the limit comes to 50 % or less. | Four times the spread of the earlier runs, and at least 10 %. | The spread is measured on the machine and at the time of the comparison, so it belongs to that machine only. Section 11.8 gives it for its runs. |
-| The same, with ten or more observations but not enough evidence | Only a gross change: more than twice as slow as the slowest earlier run, with no observation of the new run as fast as that run's median. A rate only when it is under half the fastest earlier rate. | 100 % | Twice as slow as the slowest earlier run is outside anything two runs of one code showed (Section 10.1). |
-| The same, under ten observations in any run | Never. | | The median of so few values is one or two observations (Section 10.1). |
-| The size of a step of several senders, when not every run has a one-transaction block there | Never: the size is listed only. | | Such a block comes by chance (Section 11), and a listed row does not keep a comparison from PASS. In a step with one sender the block is always there, and its absence is not decided. |
+| One-tx block size (common vote tuple) | Whenever a vote tuple exists in every run. | `1%` | Multi-sender steps without a common one-tx block are `listed` (`info`). Single-sender absence is `not decided`. |
+| Median memory / validator | Always. | `5%` | |
+| Fixed-count workload | Always. | Exact count | Mismatched sent count fails. |
+| Failed proposals, view changes, unconfirmed tx | Always. | `0 → >0` | Any increase from zero fails. |
+| Time / rate (measured spread) | ≥2 distinct passing references, ≥40 observations per run, operative limit `≤ 50%`. | `max(10%, 4 × max(row_noise, global_noise))` | `row_noise` = ref % range / *d₂* (`1.128` for 2 refs, `1.693` for 3). `global_noise` = median `row_noise` across eligible ref metrics. Baseline = nearest-rank `p50` of refs. **Two-ref asymmetry:** for `n=2`, nearest-rank `p50` is the lower value—stricter for latencies and laxer for throughput rates; passing 3+ references removes this asymmetry. |
+| Time / rate (gross-change fallback) | ≥10 obs per run when measured spread cannot decide (1 ref, 10–39 obs, or limit `> 50%`). | `> 100%` (time) / `≤ 50%` (rate) | Median fails if candidate median `> 2×` worst ref median AND candidate lower quartile `>` worst ref median. `p95` fails if candidate `p95 > 2×` worst ref `p95` AND candidate median `>` worst ref `p95`. Rate fails if candidate `≤ 0.5×` **lowest** ref rate. |
+| Time / rate (`< 10` obs) | Never. | — | Reported `not decided`. |
+| Clock uncertainty | Whenever `clock_error_ms_at_most > 0`. | Interval check | Must exceed limit under worst-case clock shift; boundary overlap yields `not decided`. |
 
-- **Not enough evidence is neither a pass nor a failure.** When a time is not judged, the comparison is NOT DECIDED, the exit code is 3, and the report lists which numbers and why (`not_enough_evidence`). This is not a pass.
-- **The limit comes from the earlier runs, never from the new one.** How far one run moves on a number is read from how far the earlier runs lie apart on it: their range divided by the mean range of that many runs of one binary (1.128 for two, 1.693 for three). The limit is four times that. The worked example below says where the factor four comes from and why it is a proposal under open item O2. The new run cannot widen the limit it is judged by. Nor can two earlier runs that agree on one number by chance narrow it: if they lie closer on one number than on most of their numbers, the median of their movement over all their numbers of 40 or more observations is used for that number instead (Section 11.8).
-- **Why 40 observations, and 50 %.** The median of few values moves far between two runs of one binary (Section 10.1). Forty is the count from which a 95th percentile is given (Section 2). Above a limit of 50 % a comparison could not see a change smaller than that limit, and a limit that wide could not show what it is meant to show.
-- **A missing number fails.** A number, or a whole step, that the earlier runs have and the new run lacks is `missing` and fails. Three things are not missing: a percentile that neither side has, because the step is too short for it; a number the new run withheld for a stated reason, which is `not decided`; and, in a step of several senders, a size for which not every run has a one-transaction block: that one is listed only. A step with no block at all in the new run is missing. A number that one earlier run has and another lacks is not judged.
-- **Same binary.** When both sides ran the same binaries, the comparison says so in its head: every difference is then spread, not the effect of a change. The head also names the signature algorithm each side's chain used, read from its blocks.
+A metric present in references and absent in the candidate fails (`missing`), except legitimately omitted percentiles, explicitly withheld values (`not decided`), or optional multi-sender one-tx sizes (`listed`).
 
-**A worked example.** In the samples of Section 11 the median time to make a block of the one-sender transfer step is 0.685 s in run 1 and 0.664 s in run 2: 3.16 % apart, so one run moves by 2.8 % on this number and the limit is 11.2 %. Run 3 is at 0.735 s, 10.69 % above run 2, inside the limit, and the number is `same`. Twice and three times 2.8 %, 5.6 % and 8.4 %, would have called it a regression on unchanged code: that is where the factor four comes from. It rests on this one reading. Run 1 failed C6, so the tool admits no such comparison; the figures were read by hand. Two runs give a rough movement, and more repeats make it firmer. If the movement over all their numbers were 4 %, the limit on this number would be 16 %.
+**Worked example (passing `local-6` references `ref-1` and `ref-2`, `e6f6b7d0`):**
+Across 48 eligible timing/rate rows of `ref-1` and `ref-2` (`samples/local-6-e6f6b7d0/`), `global_noise = 2.21%`, *d₂* = `1.128`, and the 2-reference baseline is the lower value:
 
-#### What PASS needs
+| Regime | Row | `ref-1` / `ref-2` | Range → `row_noise` | Operative limit | Candidate verdict |
+| --- | --- | --- | --- | ---: | --- |
+| **10% floor** | `transfer-L0` make-block median | `0.678` / `0.691 s` | `1.92%` → `1.70%` (`< 2.21%`) | `10.0%` (`4×2.21% = 8.84%`, floored) | `run-3`: `0.690 s` (`+1.77%`) → `same` |
+| **Row spread** | `nav-L0` make-block `p95` | `0.857` / `0.815 s` | `5.15%` → `4.57%` (`> 2.21%`) | `18.26%` (`4×4.57%`) | `run-3`: `0.775 s` (`−4.91%`) → `same`; `slow20`: `1.166 s` (`+43.07%`) → **worse** |
+| **>50% ceiling** | `transfer-L0` make-block `p95` | `0.931` / `0.798 s` | `16.67%` → `14.78%` | `59.11%` (`> 50%`) | `run-3`: `0.811 s` (`+1.63%`) → **not decided** |
+| **Gross catch** | `transfer-L0` make-block `p95` | `0.931` / `0.798 s` | `16.67%` → `14.78%` | `> 100%` gross rule | `slow20`: `4.326 s` (`> 2×0.931`, median `3.478 > 0.931`) → **worse** |
 
-PASS needs every number judged. A time with fewer than 40 observations in any run is not judged for a small change, so a template with such a step compares NOT DECIDED at best. Every default template has one:
+**What counts:** `LOCAL` runs never count. A `MACHINES` run counts only after consensus transport fix `#492`, snapshot read summary `#491`, wallet-proxy queue `#505`, RPC submit limits, this command, and owner acceptance all land. Until `#492` merges, `default-25` in `MACHINES` mode is expected to fail `C1` on `main`.
 
-| Template | Steps under 40 transactions |
-| --- | --- |
-| `local-6` | The one-sender swap with 30 and the NAV proof with 10 |
-| `default-25` | The NAV proof with 10 |
-| `local-4-smoke` | All five; three are under ten |
+---
 
-The fix is a template in which every step sends 40 or more transactions. For `local-6` that is the one-sender swap step raised from 30 to 50 and the NAV step from 10 to 50, about 70 seconds more per run. It is not made in this change: the five samples would all have to be made again, and they must be made again anyway once the limits of C6 are settled (open item O2). Both are left to open item O15. The NAV step of `default-25` has the count Network Benchmark v1 asks for, so changing it is the owner's to decide.
+### 7. CLI Reference
 
-The size of a step of several senders is listed only when not every run has a one-transaction block, so it does not keep a comparison from PASS. With the counts raised, `local-6` can end PASS when two earlier runs agree closely enough.
-
-#### When runs cannot be compared
-
-A comparison is NOT COMPARABLE (exit code 4) when:
-
-- The runs differ in mode, template or validator count.
-- LOCAL runs come from different machines, or MACHINES runs did not use the same machines in the same order.
-- Repeats were not made with one pair of binaries.
-- An earlier run failed or was interrupted, or lacks a step.
-- One file is supplied twice.
-- A run's binaries are not proven to be its checkout's build.
-
-#### Reading a result back
-
-A result file that disagrees with itself is refused, with exit code 2: counts that do not add up, a step that passed without completing its workload, or a `pass` flag that contradicts the checks.
-
-#### Recording the comparison
-
-`run --against OLD --against OLD2` makes the comparison at the end of a passing run and exits with its code. The comparison goes into four files of the run folder, so that whatever reads the result cannot miss it:
-
-- `result.json`: the verdict, the exit code and the ids of the earlier runs, under `comparison`. `outcome` takes the comparison's verdict.
-- `comparison.json`: the comparison in full.
-- `summary.md` and `manifest.json`: the verdict and the headline.
-
-The earlier runs are read and checked before anything starts, so a reference that cannot be used stops the run at once.
-
-
-### 8.4 What counts
-
-No run counts yet. LOCAL never counts.
-
-A MACHINES run can count only after:
-
-- R1, transport fix #492.
-- R2, read summary #491.
-- R3, wallet proxy queue #505.
-- R4, RPC submit limits.
-- R5, this command.
-- Owner acceptance of this simulator as R5.
-
-Until then, results carry `"rehearsal": true` with the reason.
-
-On `main`, a chain of 16 or more validators on separate machines stops within minutes. R1, #492, repairs this. `default-25` in MACHINES mode is expected to fail C1 on `main` until R1 is merged.
-
-
-## 9. The commands
-
-```text
+```bash
 scripts/performance-simulation run [--template NAME] [--mode local|machines] [--validators N]
                                    [--inventory FILE] [--build | --bin PATH] [--out DIR]
                                    [--against RESULT]... [--label TEXT] [--commit HASH]
@@ -668,363 +261,136 @@ scripts/performance-simulation templates
 scripts/performance-simulation plan --inventory FILE [--template NAME] [--validators N]
 ```
 
-`RUN`, `NEW` and `OLD` may be a run folder or `result.json`.
+- `RUN`, `NEW`, and `OLD` accept a run folder or `result.json`. Aliases: `--profile` (`--template`), `--hosts` (`--inventory`), `--size` (`--validators`). `--commit` requires an exact checkout match.
+- `plan` prints the ordered `MACHINES` command sequence without contacting hosts, showing `<free local port>` for SSH forwards.
+- `inventory.json` lists ordered hosts (`name`, `address`, `host_key`, `provider`, `place`, `cpu_class`; see `benchmarks/performance-simulator/inventory.example.json`). SSH credentials come from the operator's agent or key path; hosting credentials are never read or logged.
+- Implementation: `python/postfiat_perfsim/` (standard library + `python/postfiat_rpc` + release binaries).
 
-Aliases from Network Benchmark v1 Section 9.2 are supported:
+---
 
-| Alias | Meaning |
-| --- | --- |
-| `--profile` | `--template` |
-| `--hosts` | `--inventory` |
-| `--size` | `--validators` |
+## Part II · Local Evidence and Open Work
 
-`--commit` refuses to run unless the checkout is at that commit.
+### 8. Verification and Empirical Evidence (`LOCAL` Only)
 
-The exit codes are those of Section 8, and 2 for a file that is not a consistent result.
+#### 8.1 Automated Tests, Signal Tests, and Controls
 
-With `--against`, a passing run exits with the comparison code. Earlier runs are checked before the workload starts.
+- **Test suite:** `python/tests/test_performance_simulator.py` runs **159 tests** (~70 s on this host), covering checks `C1`–`C10` from raw records, comparison integrity (missing/duplicate steps, candidate-as-reference, no `PASS` without judged times, mixed repeats, clock intervals, aligned `compare`/`run --against`, atomic `result.json` write), strict JSON, fail-closed preflight probes, verified process stop/KILL and reused-PID safety, SSH forward close checks, parent-dir ownership, lost-ack recovery, a loopback `sshd` wrong-host-key test, and `plan` order equality.
+- **Signals & crash recovery (`local-4-smoke`):** Mid-step `SIGTERM`, `SIGINT`, and `SIGHUP` each stopped all 27–28 run processes (0 survivors, exit `130`, `INTERRUPTED`, zero cleanup issues). After `SIGKILL`, `stop <run_folder>` cleanly terminated all 28 remaining processes (exit `0`).
+- **Smoke comparison & tampering (`samples/smoke/`):** Three `local-4-smoke` runs (`8ca52426c`) compare as `NOT DECIDED` (exit `3`, 68 rows = 17 `same` + 26 `listed` + 25 `not decided`, 0 `worse`; memory delta `0.17%`; `3/3/3` block sizes byte-identical in four steps and 19 B smaller below height 10 in one). Scaling times 3× fails (`FAIL`, exit `1`, 8 gross regressions). Dropping 15 of 16 raw records fails `C5` on replay (`FAIL`, exit `1`); hand-edited counts are rejected on load (exit `2`).
+- **`C6` positive control (`samples/2026-12-05-local-4-json-control-42e73bcf.expected-fail.result.json`):** Four validators on JSON storage for 261 blocks (load 7.33→11.01) failed `C6` alone (`FAIL`, exit `1`) across all three series under both tests: make-block `770 → 1,568 ms` (`+103.64%`, trend `+496.56%/1,000`), apply `238.164 → 598.163 ms` (`+151.16%`, trend `+756.01%/1,000`), gap `1,149 → 2,321 ms` (`+102.0%`, trend `+499.73%/1,000`).
 
-`plan` prints every command MACHINES mode would send, in order, without contacting a host. It includes preflight, folder creation, copies, binary checks, import, host facts, service start and identity, polls, forwards, reachability, store rebuild, clock probes, sampling, liveness checks, stopping, fetching and folder removal.
+#### 8.2 Current `local-6` Runs, Slowdown Controls, and Counterfactual Analysis (`e6f6b7d0`)
 
-The inventory is JSON with an ordered `hosts` list. Each host has name, address, `host_key`, provider, place and CPU class. `benchmarks/performance-simulator/inventory.example.json` uses documentation addresses and placeholder keys.
+Four consecutive `local-6` runs ran on 5 December 2026 on one shared AMD EPYC host (32 vCPUs, 123 GB RAM, Linux 6.8, Python 3.12, ML-DSA-65, `postfiat-consensus-vote-v2`, `redb` store from block 2; committed under `benchmarks/performance-simulator/samples/local-6-e6f6b7d0/`). Three used clean-checkout binaries (`e6f6b7d0`). The fourth (`54c49f52`) was built in a throwaway scratch worktree—deleted afterward to keep Rust code untouched—by inserting `std::thread::sleep(Duration::from_millis(220));` immediately after `let started = Instant::now();` in `crates/node/src/validator_loop.rs` (~20–30% on ~0.7–1.0 s blocks), reproducible with that one-line patch on `e6f6b7d0`.
 
-The login key comes from the operator's agent or a key-file path. The simulator does not read, write or log hosting credentials.
+| Run | Binary | Load (start → end) | Duration | Blocks | Own checks | `C6` (`make` / `apply` / `gap` step %) | Median RAM |
+| --- | --- | --- | ---: | ---: | --- | --- | ---: |
+| `ref-1` | `e6f6b7d0` (clean) | 5.35 → 13.25 | 19.8 m | 992 | PASS | `holds` (−3.33 / −2.48 / −1.04) | 340.4 MB |
+| `ref-2` | `e6f6b7d0` (clean) | 9.00 → 12.21 | 19.6 m | 989 | PASS | `holds` (−2.57 / −0.01 / +0.97) | 337.3 MB |
+| `run-3` | `e6f6b7d0` (clean) | 10.73 → 7.92 | 19.5 m | 991 | PASS | `holds` (+4.26 / +7.02 / +4.17) | 342.2 MB |
+| `slow20` | `54c49f52` (+220 ms/round) | 14.40 → 15.29 | 29.6 m | 988 | PASS | `holds` (+3.59 / +9.41 / +2.73) | 356.5 MB |
 
-The implementation is in `python/postfiat_perfsim/`. It uses the standard library, the repository's `python/postfiat_rpc` client and repository binaries for signing.
+All four runs cleared the 40-observation floor on every metric: 60 tx / 60 blocks / 59 gaps on single-sender steps, 61–64 blocks / 60–63 gaps (256–574 tx) on multi-sender steps, and 602–603 blocks / 601–602 gaps (1,130–1,172 tx) on `long-run`.
 
+**All comparisons on committed data (81 total rows per comparison):**
 
-## 10. How it was checked
+| Comparison | `global_noise` | Verdict (exit) | `same` | `listed` | `not decided` | `worse` | Key detail |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | --- |
+| `run-3` vs `[ref-1, ref-2]` | 2.21% | **FAIL** (1) | 60 | 17 | 3 | 1 | False alarm on `swap-L0` finality `p95` (`+11.29%` vs `10.0%` floor; refs agreed to `0.22%`). |
+| `ref-2` vs `[ref-1, run-3]` | 4.90% | **NOT DECIDED** (3) | 61 | 17 | 3 | 0 | Zero regressions; 3 short-step `p95` rows exceeded `50%` limit. |
+| `ref-1` vs `[ref-2, run-3]` | 2.24% | **FAIL** (1) | 62 | 17 | 1 | 1 | False alarm on `transfer-L0` make-block `p95` (`+16.67%` vs `10.0%` floor; refs agreed to `1.63%`). |
+| `slow20` vs `[ref-1, ref-2]` | 2.21% | **FAIL** (1) | 23 | 17 | 1 | **40** | 38 measured-spread + 2 gross-change regressions (`times_judged_against_a_measured_spread = true`). |
+| `slow20` vs `[ref-1, ref-2, run-3]` *(3 refs)* | 3.48% | **FAIL** (1) | 29 | 17 | 1 | **34** | Removes 2-ref baseline asymmetry (floor `13.92%`); still flags 8/8 `nav-L0` rows and `long-run` medians. |
 
-`python/tests/test_performance_simulator.py` holds 142 test cases in 140 test functions. The repository's Python test job runs them, and all pass. Run against the code the second review was made of, `77dd3a3fc`, 85 cases fail and 57 pass.
+- **Where unchanged code passed vs. tripped:** Across all three unchanged permutations, **all 30 medians and rates (4 latency medians + 1 throughput rate across 6 steps) and all 3 `long-run` `p95` rows** judged `same`. Every undecided row and false alarm came from short-step `p95` rows (60–64 observations, where nearest-rank `p95` of 60 is rank 57—the 4th from maximum).
+- **Confound and clean steps in `slow20`:** Competing host jobs drove load to `14.40–17.56` during `slow20`'s opening steps (`transfer-L0`, `transfer-L1`, `swap-L0`), inflating `transfer-L0` make-block median to `3.478 s` (~5× baseline) and stretching wall time from `19.6 m` to `29.6 m`. The calmer later steps isolate the `+220 ms`/round injection cleanly: `nav-L0` failed **8 of 8** timing/rate rows (`+19.76%` to `+43.07%`, TPS `−17.67%`), and `long-run` failed **6 of 8** (`+10.11%` to `+18.85%`).
+- **Offline `1.20×` sensitivity envelope:** Scaling `run-3` latencies by `1.20` and dividing rates by `1.20` against `[ref-1, ref-2]` returns **FAIL** (exit 1), flagging **34 of 48** timing/rate rows (all 8 `long-run` rows and all 6 `transfer-L0`/`transfer-L1` medians). The 14 non-failing rows comprise 3 `not decided` (`>50%` limit), 7 `same` where `run-3` ran faster than references under lower load (`+0.95%` to `+14.12%` after scaling), and 4 `same` where reference noise limits exceeded `20%` (`30.99%–42.62%`) or the `16.67%` rate drop (`swap-L0` TPS `−16.67%` vs `16.74%`).
+- **Counterfactual on committed data (`p95` floor raised to ≥200 observations):** Keeping the 11 short-step `p95` rows (`<200` observations) advisory instead of gating immediately eliminates **both** unchanged-code false alarms (`0` false alarms in all 3 permutations; `ref-1 vs [ref-2, run-3]` becomes `PASS`, while `run-3` and `ref-2` each keep 1 undecided `p95` row on a 256–573 tx multi-sender step whose spread reached `14.5%–17.0%` under host load), while `slow20` still fails across **29 rows** and exact `1.20×` still fails across **28 rows**.
+- **Resolution test on a quiet host:** Both shared-host load (moving even 500-tx multi-sender tails) and short-step 60-sample `p95` fragility contributed. Running three unchanged `local-6` runs + one control (~80 min) on a quiet dedicated Linux x86-64 host (≥16 physical cores, ≥16 GB RAM, ≥20 GB local NVMe/SSD, idle load `< 0.5`) will determine whether an idle host passes as-is or whether gating `p95` rows should require 3 references or ≥200 observations.
 
-The second review of the first version found ten limits, and each is repaired in this change:
+#### 8.3 Earlier Five-Run `C6` Study and 1,800-Block Diagnostics (`42e73bcf`, `b1fba588`)
 
-1. Clean-up could touch another run's folders (Section 6).
-2. A truncated workload could pass (Sections 2.4 and 8.1).
-3. The comparison gave false alarms and false confidence (Section 8.3).
-4. Stop and recovery could not tell which process they signalled (Section 6.3).
-5. The preflight and the host pins did not enforce what they promise (Section 6.2).
-6. Missing observations looked healthy (Sections 2.5 and 8.1).
-7. Only the node binary was proven, and the signature scheme was assumed (Sections 1.1 and 7).
-8. Clocks still moved checks (Sections 6.2 and 8.1).
-9. Resource rates used different windows (Section 2.5).
-10. The operator plan omitted commands and changed their order (Section 9).
+Five earlier `local-6` runs (`42e73bcf`, prior 50/400/30/200/10 template, load 7.53→21.22) and four long-run diagnostics (`b1fba588`, identical node source, load 6.27→13.55) are committed under `samples/` and `samples/diagnostics/`:
 
-The test that covers each is named in the description of #521, the pull request that adds this tool.
+- **600-block `C6` variability (`42e73bcf`):** Runs 2 and 4 passed (`holds`); runs 1, 3, and 5 failed `C6` solely on late apply-time trends (`+21.81%`, `+25.36%`, `+26.69%`/1,000 blocks, `p = 0.0024–0.0063`), with step rises (`7.69%–12.66%`) under `20%` and deciles jumping 8–10 ms in tenths 8–10. Comparing `run-4` vs `run-2` gives `NOT DECIDED` (exit 3, 81 rows = 19 `same` + 20 `listed` + 42 `not decided`: 32 single-ref, 9 `<40` obs, 1 `<10` obs; memory delta `1.01%`; `5/5/5` sizes byte-identical). Gap counts equal **blocks minus one** (not transactions minus one): `run-4`'s 20-sender transfer sent 400 tx in 47 blocks → 46 gaps.
+- **Block sizes and resources (`run-4`):** Over `transfer-L0`'s 50 blocks (heights 9–58): `5/5/5` = `165,734 B` (height 9), `165,761 B` (38 blocks at 2-digit heights; `165,788 B` at 3-digit heights); `5/5/6` = `177,364 B` (7); `6/6/5` = `184,292 B` (3); `6/6/6` = `195,895 B` (1) — `+11,603 B` (2-digit) or `+11,605 B` (3-digit) per extra vote, matching Network Benchmark v1's 6-machine count (`165,424 B`) within `0.2%`. Validator CPU: `0.2605–0.2671 s/block` over an 864-block sample window (871 total blocks); data growth `724.13–727.94 KB/block`; median RAM `320.9 MB` (validator `267.9–277.0 MB`, RPC `40.9–61.6 MB`, simultaneous peak `302.9–316.0 MB`).
 
-### 10.1 The comparison on real results
+**Four long-run diagnostics (`b1fba588`, all returned `C6: holds`):**
 
-Three runs of `local-4-smoke` on one binary, one after another, made by the committed code from a clean checkout (`8ca52426c`). All three passed their own checks. The third was compared at its end with the first two, through `run --against`. Their results are committed under `benchmarks/performance-simulator/samples/smoke/`, so the first comparison can be repeated (Section 13).
+| Diagnostic | Blocks | Apply (step / trend per 1,000, *p*) | Make-block (step / trend per 1,000, *p*) | Median RAM | Finding |
+| --- | ---: | --- | --- | ---: | --- |
+| Existing accounts (2 runs) | 600 | `+2.40%` / `+6.22%` (*p*=0.28); `+5.89%` / `+9.80%` (*p*=0.10) | `+2.85%` / `+3.47%`; `+2.20%` / `+0.84%` | 303.6 / 307.2 MB | Both flat within noise. |
+| Fresh accounts | 1,800 | `75.642→84.315 ms` (`+11.47%` / `+10.18%`, *p*<1e-5) | `816→931 ms` (`+14.09%` / `+11.48%`, *p*<1e-5) | 474.1 MB | Real account-growth apply drift missed by 20% `C6` limit. |
+| Existing accounts | 1,800 | `67.001→68.446 ms` (`+2.16%` / `+0.31%`, *p*=0.41) | `759→898 ms` (`+18.31%` / `+15.84%`, *p*<1e-5) | 451.0 MB | Apply stays flat; make-block still climbs. |
 
-| Result | Value |
-| --- | --- |
-| Verdict | NOT DECIDED, exit code 3 |
-| Rows | 68 |
-| Numbers judged | 17 |
-| Rows listed only or not measured | 26 |
-| Regressions | None |
-| Numbers that could not be judged | 25 |
-| Of these, on fewer than ten observations | 17 |
-| Of these, on fewer than forty observations | 8 |
-| Size at the vote tuple `3/3/3` | The same to the byte in four steps; in one, 19 bytes apart (0.02 %), a block below height 10 |
-| Memory per validator | Differs by 0.17 % |
+Phase breakdown (`benchmarks/performance-simulator/tools/round-phases`, `samples/diagnostics/2026-12-05-diag-round-phases.json`) isolates the make-block rise in both 1,800-block runs to one phase: proposer `outbox_resume` jumped from `51–63 ms` before block ~1,200 to `139–157 ms` afterward while all other phases stayed flat.
 
-The verdict and the ids of the two earlier runs are in the third run's `result.json`. The runs are of one binary, and their times show why they are not judged: the median time to confirm of the six-transaction swap step was 1.535 s, 1.815 s and 1.526 s, the highest 19 % above the lowest. The machine's load average moved between 4.41 and 8.88.
+#### 8.4 Not Yet Exercised
 
-Two copies of the third run were then compared with the first two:
+- `MACHINES` mode on real separate hosts (image preflight, cross-host SSH clocks, 600-pair P2P reachability at 25 nodes, network recovery).
+- `default-25`, `validators-20`, or `validators-30` in either mode.
+- Quiet-host unchanged-code `local-6` `PASS` and `C6` stability.
+- Alternate signature-scheme binaries on a live chain, duplicate signed-tx landing, and real-chain failure injections for `C1`, `C7`, `C8`, and `C10`.
 
-| Copy | Result |
-| --- | --- |
-| Every measured time multiplied by 3 and every rate divided by 3 | FAIL, exit code 1. 8 numbers are a gross change, in the steps of 16 and 26 transactions: their medians of the time to confirm are 197 % and 201 % above the earlier runs' and their rates are under half the fastest earlier rate. |
-| Fifteen of the sixteen records of the step of 16 transactions taken away, and the run added up again from what is left through the function a run uses | FAIL, exit code 1. The unmodified replay reproduces the run's steps exactly. Without the records the step's workload says 16 claimed and 1 recorded, C5 fails and the run does not pass. |
-| The same loss as the review made it: the records gone and the counts edited by hand, the `pass` flag as it was | Refused when the file is read, exit code 2. |
+---
 
-### 10.2 Interrupting real runs
+### 9. Open Work
 
-SIGTERM, SIGINT and SIGHUP were sent to real `local-4-smoke` runs from a clean checkout. Before each signal there were 8 node services and 27 to 28 run processes; after it none. The exit code was 130, and each result was interrupted with two steps recorded and no cleanup problem. After SIGKILL 28 processes remained under `timeout`; `stop` ended all of them.
+**Waiting on owner or hardware:**
+1. Quiet-host calibration (unchanged `local-6` repeats + consecutive `--keep-data` runs to test post-run disk deletion effects, separate host noise from `p95` threshold calibration, and settle `C6` limits).
+2. Consensus engineering investigation of the two 1,800-block chain slowdowns (new-account apply drift and block-1,200 `outbox_resume` jump).
+3. First `MACHINES` rehearsal at 6 rented hosts (after `#492`), then 25.
+4. Owner sign-off on command adoption, non-gating budgets, stubbed transaction types, and `default-25` NAV count.
 
-### 10.3 The positive control for C6
+**Engineering backlog:**
+5. Separate signer service per validator.
+6. Implement fast payment, governance, Solana bridge, and private payment senders (once block loop supports them) plus mixed load.
+7. Add open-loop capacity load, remaining worst cases, bytes-sent measurement, and wallet-proxy path.
+8. NAVCoin proofs on `sp1-groth16` with pre-generated proofs.
+9. Central result storage for KPI ingestion.
+10. Lower-uncertainty cross-host clock reading (SSH RTT can exceed the 50 ms finality gate across regions).
+11. Pre-populate fast-payment state before `C6` long-run measurement (`#506`).
+12. Test duplicate landing when a refused tx and its replacement both confirm.
+13. Reopen dropped SSH forwards instead of failing the run.
+14. Inter-host RTT matrix and cgroup CPU counters.
+15. Automatic pruning of old run folders; UDP port, target ABI, and disk-scaling checks in `MACHINES` preflight.
+16. Multi-validator height polling for block-target steps; repo-relative paths in `build.binaries`; per-phase `C6` trend detection (currently post-run via `benchmarks/performance-simulator/tools/round-phases`).
 
-A check that never fails proves nothing. On JSON files a validator's cost per block grows with the chain (Section 6.1), so the template `local-4-json-control` keeps four validators on those files for 260 requested blocks. Its result is committed as `benchmarks/performance-simulator/samples/2026-12-05-local-4-json-control-42e73bcf.expected-fail.result.json`, made by the same binaries as the runs of Section 11, at a load average of 7.33 to 11.01.
+---
 
-| Series | First quarter | Last quarter | Change | Trend per 1,000 blocks |
-| --- | ---: | ---: | ---: | ---: |
-| Time to make a block | 770 ms | 1,568 ms | 103.64 % | 496.56 % |
-| Apply time | 238.164 ms | 598.163 ms | 151.16 % | 756.01 % |
-| Gap | 1,149 ms | 2,321 ms | 102 % | 499.73 % |
+### 10. How to Verify This Document
 
-Over 261 blocks C6 reported `rises` for all three series under both tests, and the run ended FAIL on C6 alone.
+Run from a clean checkout on Linux (Python 3.10+, Rust toolchain for `--build`):
 
-### 10.4 Other tests
-
-Each check is computed from raw records, and each test changes one record of a small passing run and expects one check to fail. Interrupting the command is tested by interrupting it, with real detached processes under `timeout`. The sampler is tested under `timeout`, as a run starts a service. MACHINES mode is tested against an sshd of the test's own on a loopback port with the real `ssh`, `scp` and a forward, and a whole run goes through a stand-in runner whose commands must match `plan`. Identity tests refuse every unproven binary, and a validator's events are corrected from two clock readings.
-
-A real run found that a step with a block target never stopped at it: every height poll failed silently, and the step ran 216 transactions where 24 blocks were asked. `steps[].block_target` now records both heights and the failed polls.
-
-A local merge of `main` and the branch, never pushed, ran `local-4-smoke` and passed. The offer signer built after #523 needs the request the sender now writes; the one built before it ignores the file (Section 5).
-
-### 10.5 Not checked
-
-- MACHINES mode on any machine, including its preflight, clocks and forwards.
-- `default-25` at any size, and 20 or 30 validators.
-- C1, C7, C8 or C10 failing on a real chain; C6 on an idle machine; the spread between runs on one.
-- A time judged against a measured spread, or a PASS, on real results (Sections 8.3 and 11.8).
-- A different signature binary on a real chain, and whether the node treats a signed transaction sent twice as the same one.
-
-
-## 11. The runs: samples, not a baseline
-
-
-### 11.1 Run set
-
-Five `local-6` LOCAL runs were made one after another on 2026-12-05 UTC.
-
-| Property | Value |
-| --- | --- |
-| Machine | AMD EPYC Processor |
-| CPUs | 32 |
-| Memory | 123 GB |
-| Validators | Six processes |
-| Signature | ML-DSA-65 |
-| Vote format | `postfiat-consensus-vote-v2` |
-| Store | Transactional from block 2 |
-| Commit | `42e73bcf8` |
-| Reported node revision | `42e73bcf` |
-| Node SHA-256 | `f0103fbc5c382046…` |
-| SDK SHA-256 | `088bc0398d9c0f57…` |
-
-Both binaries were built by `run --build` from a clean checkout. Every result marks them as proven.
-
-`42e73bcf8` is `main` at `bdf79d75d` plus the simulator files. The commits after it on the branch change the comparison and its record, the offer signer's request and the tests. The SDK built at `42e73bcf8` does not read that request, so it changes nothing in the samples.
-
-Committed results are in `benchmarks/performance-simulator/samples/` as `2026-12-05-local-6-42e73bcf.run-N.result.json` for N of 1 to 5; a failed run's file is named `run-N.failed-c6.result.json`. Run 4 also has its summary. The four diagnostic runs of Section 11.7 are in `benchmarks/performance-simulator/samples/diagnostics/`.
-
-
-### 11.2 Scope and machine load
-
-All six validators shared one busy machine: its CPUs and its disk, with no network between them.
-
-| Run | Start load average | End load average |
-| ---: | ---: | ---: |
-| 1 | 21.22 | 15.84 |
-| 2 | 15.84 | 11.74 |
-| 3 | 11.2 | 7.53 |
-| 4 | 9.09 | 10.5 |
-| 5 | 10.62 | 7.79 |
-
-These runs say nothing about 25 validators on 25 machines. Network Benchmark v1 Section 2.1 remains the source for separate-machine numbers.
-
-
-### 11.3 Outcomes
-
-| Run | Outcome | Failed check |
-| ---: | --- | --- |
-| 1 | FAIL | C6 |
-| 2 | PASS | — |
-| 3 | FAIL | C6 |
-| 4 | PASS | — |
-| 5 | FAIL | C6 |
-
-Run 4 took 17.0 minutes and made 871 blocks. It had 0 failed proposals and 0 view changes.
-
-
-
-### 11.4 Run 4 steps
-
-| Step of run 4 | Senders | Confirmed of sent | Not confirmed | Time to confirm, median / 95th / 99th | Time until final, median / 95th | Per second | Blocks | Time to make a block, median / 95th | One-transfer block at the fewest votes, bytes |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| transfer-L0 (T1) | 1 | 50 of 50 | 0 | 1.24 / 1.7 / too few s | 1.045 / 1.312 s | 0.781 | 50 | 0.672 / 0.779 s | 165,761 |
-| transfer-L1 (T1) | 20 | 400 of 400 | 0 | 2.829 / 5.764 / 8.216 s | 2.57 / 5.096 s | 5.989 | 47 | 1.01 / 1.332 s | 165,761 |
-| swap-L0 (T3) | 1 | 30 of 30 | 0 | 1.246 / too few / too few s | 1.08 / too few s | 0.769 | 30 | 0.686 / too few s | 165,788 |
-| swap-L1 (T3) | 10 | 200 of 200 | 0 | 2.658 / 5.147 / 6.311 s | 2.266 / 4.391 s | 3.237 | 49 | 0.928 / 1.248 s | 165,788 |
-| nav-L0 (T5) | 1 | 10 of 10 | 0 | 1.157 / too few / too few s | 1.013 / too few s | 0.851 | 10 | 0.679 / too few s | 165,788 |
-| long-run (T1) | 4 | 1,131 of 1,131 | 0 | 2.162 / 3.559 / 4.613 s | 1.871 / 2.623 s | 1.762 | 602 | 0.788 / 0.956 s | 165,788 |
-
-"too few" means the step lacks enough observations under Section 2. The size is the median at the fewest votes; the one block of the step below height 10 is 27 bytes smaller (Section 11.5).
-
-Every workload completed. The long run ended at its block target after 619 height polls. None failed.
-
-
-#### Resources and transactions of run 4
-
-| Item | Result |
-| --- | --- |
-| Memory per validator | Median 320.9 MB; largest 338.5 MB. |
-| Validator service memory | 267.9 to 277.0 MB. |
-| RPC service memory | 40.9 to 61.6 MB. |
-| Both services at one sample | 302.9 to 316.0 MB. |
-| Other run medians | 319.0, 317.7, 318.2 and 317.9 MB. |
-| Validator CPU per block | 0.2605 to 0.2671 s. |
-| CPU sample window | 864 blocks; the run made 871. |
-| Data-folder growth | 724.13 to 727.94 KB per block. |
-| Transactions sent | 1,821. |
-| Transactions not confirmed | 0. |
-| Transactions retried at least once | 215. |
-| Refusals | 221 `rpc_transfer_fee_quote_failed` and 24 `rpc_error`. |
-| One-sender transfer client time | 90 ms median before first submit. |
-| Answer-return time | 158 ms median after the proposer logs finality. |
-
-Network Benchmark v1 Section 10 records about five times the block record per block as a known fault.
-
-The refusals match the known stale-fee-quote fault when the selected validator is one block behind.
-
-
-### 11.5 Block size evidence
-
-At `5/5/5`, a one-transaction block is 165,734 bytes at a one-digit height, 165,761 at a two-digit height and 165,788 at a three-digit height. The transaction type does not matter: the one-transaction block of the twenty-sender transfer step in run 4 is a transfer below height 100 and is 165,761 bytes, while the one-sender swap, the ten-sender swap, the NAV proof and the long run all run above height 100 and give 165,788.
-
-The 50 one-transaction blocks of run 4's one-sender transfer step, heights 9 to 58:
-
-| Vote tuple | Bytes | Blocks |
-| --- | ---: | ---: |
-| `5/5/5` | 165,761; 165,734 in the one block below height 10 | 39 |
-| `5/5/6` | 177,364 | 7 |
-| `6/6/5` | 184,292 | 3 |
-| `6/6/6` | 195,895 | 1 |
-
-They range from 165,734 to 195,895 bytes. A further prepare or precommit vote adds 11,603 bytes at two-digit heights and 11,605 at three.
-
-Network Benchmark v1 Section 2 reports 165,424 bytes for a one-transfer block on six separate machines. The independent counts agree within 0.2 %.
-
-The twenty-sender transfer step had a one-transaction block only in run 4. For the ten-sender swap step:
-
-| Run | One-transaction block |
-| ---: | --- |
-| 1 | 177,393 bytes, with one additional precommit vote |
-| 2 | 165,788 bytes |
-
-This is why `compare` uses only a vote tuple common to every run.
-
-
-### 11.6 Observation counts
-
-Run 4 timing counts are:
-
-| Step | Transactions |
-| --- | ---: |
-| One-sender transfer | 50 |
-| Twenty-sender transfer | 400 |
-| One-sender swap | 30 |
-| Ten-sender swap | 200 |
-| NAV | 10 |
-| Long run | 1,131 |
-
-Block-gap counts are one fewer.
-
-Under Section 8.3, four steps of `local-6` can be judged for a small timing change when two earlier runs agree closely enough: the one-sender transfer, the twenty-sender transfer, the ten-sender swap and the long run. The one-sender swap, with 30 observations, and the NAV step, with 10, are judged only for a gross change. The NAV step's block gap rests on 9 observations and is never judged.
-
-
-### 11.7 Long-run results
-
-Each run requested 600 blocks with 4 senders. Every transfer paid a new address.
-
-| Run | Blocks | Make block: first / last quarter, step change, trend per 1,000 | Apply: first / last quarter, step change, trend per 1,000 | Gap: first / last quarter, step change, trend per 1,000 | Failed proposals: first / second half | Data growth: first / last quarter | Verdict |
-| ---: | ---: | --- | --- | --- | --- | --- | --- |
-| 1 | 602 | 795 / 827 ms, 4.03 %, 5.72 % | 68.075 / 76.695 ms, 12.66 %, 26.69 % | 1,067 / 1,098 ms, 2.91 %, 4.59 % | 0 / 0 | 717.54 / 714.97 KB | **rises** (apply, by the trend) |
-| 2 | 603 | 772 / 787 ms, 1.94 %, -2.72 % | 70.941 / 69.374 ms, -2.21 %, 5.07 % | 1,017 / 1,045 ms, 2.75 %, -0.84 % | 0 / 0 | 709.59 / 710.88 KB | **holds** |
-| 3 | 602 | 790 / 808 ms, 2.28 %, 6.96 % | 72.238 / 78.512 ms, 8.69 %, 21.81 % | 1,043 / 1,059 ms, 1.53 %, 3.33 % | 0 / 0 | 715.61 / 713.4 KB | **rises** (apply, by the trend) |
-| 4 | 602 | 787 / 779 ms, -1.02 %, -1.2 % | 73.83 / 72.662 ms, -1.58 %, -3.75 % | 1,047 / 1,026 ms, -2.01 %, -5.79 % | 0 / 0 | 715.7 / 711.21 KB | **holds** |
-| 5 | 601 | 815 / 823 ms, 0.98 %, 1.86 % | 73.445 / 79.096 ms, 7.69 %, 25.36 % | 1,072 / 1,073 ms, 0.09 %, 3.11 % | 0 / 0 | 715.47 / 713.72 KB | **rises** (apply, by the trend) |
-
-The step test did not fire: the largest change between the first and the last quarter was 12.66 %, under 20 %. The trend test fired in runs 1, 3 and 5, on the apply time only, with p from 0.0024 to 0.0063 against 0.01. In runs 2 and 4 it was 0.30 and 0.68. So C6 failed three of five runs of one unchanged binary.
-
-What the five runs say:
-
-- **The order of the outcomes suggests one thing and does not settle it.** Run 3 followed a passing run and failed, run 4 followed a failing run and passed, run 5 followed a passing run and failed. A passing LOCAL run deletes its validators' data folders when it ends, several GB, and a failed run keeps them; so runs 3 and 5 began just after a deletion. Against that, the second of the two runs below that pay existing addresses began the same way and did not fail, though with another workload, and on this machine a run passes two times in five anyway. The deletions are not shown to be the cause. Two runs in a row with `--keep-data` and the samples' workload would show more (open item O2).
-- **The ledger was the same in all five.** Each long run created 1,105 to 1,147 accounts, at heights 265 to 878. At equal heights the apply time differs from run to run, so the account count alone does not set it.
-- **The rise is a late step, not a climb.** The medians of the ten tenths of the long run, apply time in ms:
-
-| Tenth | Run 1 | Run 2 | Run 3 | Run 4 | Run 5 |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 67 | 72 | 68 | 73 | 71 |
-| 2 | 69 | 69 | 74 | 73 | 74 |
-| 3 | 67 | 71 | 71 | 75 | 73 |
-| 4 | 75 | 68 | 65 | 76 | 61 |
-| 5 | 65 | 76 | 70 | 80 | 62 |
-| 6 | 70 | 64 | 72 | 70 | 71 |
-| 7 | 72 | 71 | 75 | 76 | 70 |
-| 8 | 65 | 71 | 78 | 75 | 78 |
-| 9 | 80 | 69 | 78 | 72 | 84 |
-| 10 | 77 | 71 | 78 | 73 | 79 |
-
-  In the failing runs the apply time stays for six to eight tenths within the range of the runs that held, then rises by about 8 to 10 ms and stays up.
-
-- **Four diagnostic runs, made on 5 December on the same machine** with binaries built from `b1fba588b`. Between `42e73bcf8` and it only Python files changed, so they run the samples' node source and differ only in the revision they report. The diagnostics are not samples; their results are committed under `benchmarks/performance-simulator/samples/diagnostics/`.
-  - **No new account, 600 blocks.** The long run paid addresses that already exist. Two runs, and both held: the apply time rose by 2.40 % and 5.89 % between the first and the last quarter, with a trend of 6.22 % and 9.8 % per 1,000 blocks (p 0.28 and 0.10).
-  - **A new account on every transfer, 1,800 blocks.** C6 reported `holds`, and the chain slowed all the same. The apply time rose from 75.642 to 84.315 ms between the first and the last quarter (11.47 %) and the time to make a block from 816 to 931 ms (14.09 %). Both trends are significant, with p below 0.00001, and both are under C6's limit of 20 % per 1,000 blocks: 10.18 % and 11.48 %. So C6 reported `holds` while the chain slowed by about a tenth per 1,000 blocks. In windows of 90 blocks the apply time climbs from 72.2 ms in the first to 95.1 ms in the last, and its floor from 48 to 65 ms. Memory per validator was 474.1 MB, against 317.7 to 320.9 MB in the 600-block runs.
-  - **No new account, 1,800 blocks.** C6 reported `holds`. The apply time stayed flat: 67.001 to 68.446 ms between the first and the last quarter (2.16 %), a trend of 0.31 % per 1,000 blocks (p 0.41). The time to make a block rose from 759 to 898 ms (18.31 %), with a trend of 15.84 % per 1,000 blocks and p below 0.00001; both are under C6's limits of 20 %.
-
-What this says:
-
-- **The late rises over 600 blocks are not explained.** In the failing runs the apply time steps up by 8 to 10 ms late in the run, at a trend of 21.81 % to 26.69 % per 1,000 blocks; in the others it does not.
-- **The apply time climbs with new accounts.** In one pair of 1,800-block runs it is 10.18 % per 1,000 blocks with a new account on every transfer and 0.31 % without.
-- **The time to make a block rose in both 1,800-block runs, in one phase.** The outbox resume takes 51 to 63 ms up to about block 1,200 and 139 to 157 ms after it, in both long runs, while no other phase moves. `benchmarks/performance-simulator/tools/round-phases` reads the phases of a run window by window; the table of the two runs is committed as `samples/diagnostics/2026-12-05-diag-round-phases.json`.
-
-The diagnostics ran at a load average of 6.27 to 13.55, the samples at 7.53 to 21.22. Four runs on one machine do not settle the late rises; a quiet machine shows whether the machine has a part in them (open item O2).
-
-
-### 11.8 Real comparisons
-
-The committed comparison command is:
-
-```text
-scripts/performance-simulation compare benchmarks/performance-simulator/samples/2026-12-05-local-6-42e73bcf.run-4.result.json benchmarks/performance-simulator/samples/2026-12-05-local-6-42e73bcf.run-2.result.json
+```bash
+# 1. List templates and stubbed transaction types
+scripts/performance-simulation templates
+
+# 2. Run the 159-test suite (~70 s; wrong-host-key test skipped if user cannot start sshd)
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=python python3 -m pytest -p no:cacheprovider python/tests/test_performance_simulator.py -q
+
+# 3. Reproduce current local-6 unchanged-code comparison (FAIL, exit 1; 60 same, 3 undecided, 1 p95 false alarm)
+scripts/performance-simulation compare \
+  benchmarks/performance-simulator/samples/local-6-e6f6b7d0/2026-12-05-local-6-e6f6b7d0.run-3.result.json \
+  benchmarks/performance-simulator/samples/local-6-e6f6b7d0/2026-12-05-local-6-e6f6b7d0.ref-1.result.json \
+  --old-repeat benchmarks/performance-simulator/samples/local-6-e6f6b7d0/2026-12-05-local-6-e6f6b7d0.ref-2.result.json
+
+# 4. Reproduce real injected-slowdown comparison (FAIL, exit 1; 40 deciding regressions)
+scripts/performance-simulation compare \
+  benchmarks/performance-simulator/samples/local-6-e6f6b7d0/2026-12-05-local-6-54c49f52.injected-220ms-slowdown.result.json \
+  benchmarks/performance-simulator/samples/local-6-e6f6b7d0/2026-12-05-local-6-e6f6b7d0.ref-1.result.json \
+  --old-repeat benchmarks/performance-simulator/samples/local-6-e6f6b7d0/2026-12-05-local-6-e6f6b7d0.ref-2.result.json
+
+# 5. Reproduce smoke comparison (NOT DECIDED, exit 3) and earlier single-ref local-6 comparison (NOT DECIDED, exit 3)
+scripts/performance-simulation compare \
+  benchmarks/performance-simulator/samples/smoke/2026-12-05-local-4-smoke-8ca52426c.run-3.result.json \
+  benchmarks/performance-simulator/samples/smoke/2026-12-05-local-4-smoke-8ca52426c.run-1.result.json \
+  --old-repeat benchmarks/performance-simulator/samples/smoke/2026-12-05-local-4-smoke-8ca52426c.run-2.result.json
+scripts/performance-simulation compare \
+  benchmarks/performance-simulator/samples/2026-12-05-local-6-42e73bcf.run-4.result.json \
+  benchmarks/performance-simulator/samples/2026-12-05-local-6-42e73bcf.run-2.result.json
+
+# 6. Inspect any committed sample or run a fresh LOCAL measurement (~20 min after build)
+scripts/performance-simulation summary benchmarks/performance-simulator/samples/local-6-e6f6b7d0/2026-12-05-local-6-e6f6b7d0.ref-1.result.json
+scripts/performance-simulation run --build
 ```
-
-Both runs passed and used the same binaries.
-
-| Result | Value |
-| --- | --- |
-| Verdict | **NOT DECIDED** |
-| Exit code | 3 |
-| Numbers judged | 19 |
-| Regressions | 0 |
-| Rows listed only or not measured | 20 |
-| Numbers that could not be judged | 42 |
-| Of these, time and rate numbers | 42 |
-| Memory difference | 1.01 % |
-| Size at `5/5/5` | Same to the byte |
-
-The forty-two are: 32 with one earlier run only, 9 on fewer than 40 observations, and the NAV step's block gap, which rests on 9 observations. The size of the twenty-sender transfer step, for which only run 4 has a one-transaction block, is listed only.
-
-Time and rate differences ranged from 0.05 % to 43.6 %. The largest was `transfer-L0: time to confirm, p95 s`. Among medians, the largest was 8.67 % for `swap-L1: time to make a block, median s`.
-
-The reverse comparison is also NOT DECIDED. No comparison of real, unmodified results has ended PASS or FAIL.
-
-A comparison using two earlier `local-6` runs to exercise measured spread was not made. Three of the five runs failed C6, and failed runs cannot be references. Over their numbers of 40 or more observations, the spread of each pair of these five runs is 2.6 % to 7.8 %.
-
-
-## 12. Open items
-
-O1, O2 and O15 wait for the owner, as do the three decisions of the first screen that have no item of their own: this tool as R5, the budgets and D7. The rest are work on the tool.
-
-- O1. Run MACHINES mode for the first time at 6 validators. This must test SSH timing, real-image preflight, clocks and a returning forward. It needs rented machines and the owner's decision.
-- O2. Settle the limits of C6 (Section 11.7). As they are, 20 % by step and 20 % per 1,000 blocks by trend, the check fails three of five 600-block runs of one binary on a busy machine and passes rises of 10 to 16 % per 1,000 blocks in three series of the two 1,800-block diagnostics. Recommended, to be tested on a quiet machine: keep 20 % by step, judge the trend over at least 1,500 blocks at 5 % per 1,000 blocks, and have the check name the phase of the round that rose (O18). That needs a longer long-run step: 1,500 blocks take about 27 minutes in LOCAL and fit the 60 minutes of `default-25`. Under those limits the chain as it is would fail C6, since both diagnostics show rises of 10 to 16 % per 1,000 blocks. That is what the check is for, until the rises are repaired or accepted. Two runs in a row with `--keep-data` would settle whether the deletion of a passing run's data folders has a part in the late rises. Whether the two rises are faults of the chain is for the owner of the consensus code.
-- O3. Use a separate signer service per validator.
-- O4. Implement the four stubbed types after Network Benchmark v1 R6, then add mixed load L5.
-- O5. Add W1 to W5 and W7, L2 to L4, capacity through L3, bytes sent through M5 and the wallet proxy path.
-- O6. Measure NAVCoin on `sp1-groth16` with proofs made before the run.
-- O7. Choose storage for result files so a KPI view can read every run. Samples are in `benchmarks/performance-simulator/samples/`.
-- O8. Improve machine-clock reading. SSH gives uncertainty of half the round trip, and M2 is withheld above 50 ms.
-- O9. Build the fast-payment state that caused the live slowdown in #506 before the long-run check.
-- O10. Test the case where a refused transaction and its replacement both land.
-- O11. Reopen a dropped SSH forward instead of failing the run.
-- O12. Add the round-trip matrix required by Network Benchmark v1 Section 9.1. CPU currently comes from `/proc`, not control groups.
-- O13. Prune old run folders. A failed LOCAL run keeps 150 MB for the smoke template and several GB for `local-6`. The failed runs of Section 11 kept theirs, which is how their records could be read after the run.
-- O14. Check UDP use. Current port checks are TCP only. LOCAL machine identity uses machine id, which survives image restoration.
-- O15. Make PASS reachable. Raise the one-sender swap step of `local-6` from 30 to 50 transactions and its NAV step from 10 to 50, then make the samples again (Section 8.3). `local-4-smoke` only checks the tool and stays as it is. Whether the NAV step of `default-25` is raised is the owner's to decide.
-- O16. A block-target step polls one validator's height about once a second. If RPC does not answer, the step continues until its time limit and fails C5. `steps[].block_target` records failed polls.
-- O17. `build.binaries` stores the absolute binary path from the machine that made the run.
-- O18. Let C6 test each phase of the proposer's round, not only the whole round. In both 1,800-block diagnostics the outbox resume went from 51 to 63 ms to 139 to 157 ms at about block 1,200 while the other phases were flat, and the check on the whole round cannot say which phase rose (Section 11.7). Until then `benchmarks/performance-simulator/tools/round-phases` reads them from a run folder.
-
-
-## 13. How to check this document
-
-- Run `scripts/performance-simulation templates` from a checkout. It lists six templates, both mode defaults and five stubs.
-- Run `PYTHONPATH=python python3 -m pytest python/tests/test_performance_simulator.py`. It runs the tests of Section 10 in about a minute on a quiet machine, including kill tests and the test-owned sshd. The wrong-host-key test is skipped when the user cannot start sshd.
-- Read the committed Section 11 results with `scripts/performance-simulation summary <file>`; the diagnostics of Section 11.7 the same way.
-- Repeat the committed comparison with the Section 11 `compare` command.
-- Repeat the first comparison of Section 10.1 on the committed smoke results with `scripts/performance-simulation compare benchmarks/performance-simulator/samples/smoke/2026-12-05-local-4-smoke-8ca52426c.run-3.result.json benchmarks/performance-simulator/samples/smoke/2026-12-05-local-4-smoke-8ca52426c.run-1.result.json --old-repeat benchmarks/performance-simulator/samples/smoke/2026-12-05-local-4-smoke-8ca52426c.run-2.result.json`. It ends NOT DECIDED, exit code 3.
-- Run `scripts/performance-simulation run --build` to repeat the LOCAL run.
-- The tool has run on one machine only: Linux 6.8, 32 CPUs and Python 3.12.
-- The sampler requires Linux because it reads `/proc`.
