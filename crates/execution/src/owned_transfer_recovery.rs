@@ -414,19 +414,20 @@ pub fn verify_owned_transfer_certificate_v3(
     current_height: u64,
     quorum: usize,
 ) -> Result<usize, OwnedTransferError> {
-    verify_owned_transfer_certificate_v3_with_owner_profile(certificate, validator_pks, expected_domain, expected_committee_epoch, policy, current_height, quorum, false)
+    verify_owned_transfer_certificate_v3_with_owner_profile(
+        certificate, FastPayRecoveryVerificationContext {
+            validator_public_keys: validator_pks, expected_domain, committee_epoch: expected_committee_epoch, policy, quorum,
+        }, current_height, false,
+    )
 }
 
 pub fn verify_owned_transfer_certificate_v3_with_owner_profile(
     certificate: &postfiat_types::OwnedTransferCertificateV3,
-    validator_pks: &[(String, String)],
-    expected_domain: &postfiat_types::OwnedCertificateDomain,
-    expected_committee_epoch: u64,
-    policy: &postfiat_types::FastPayRecoveryPolicyV1,
+    context: FastPayRecoveryVerificationContext<'_>,
     current_height: u64,
-    quorum: usize,
     allow_everyday: bool,
 ) -> Result<usize, OwnedTransferError> {
+    let FastPayRecoveryVerificationContext { validator_public_keys: validator_pks, expected_domain, committee_epoch: expected_committee_epoch, policy, quorum } = context;
     certificate
         .validate_commitment_shape()
         .map_err(|_| OwnedTransferError::InvalidRecovery)?;
@@ -479,19 +480,20 @@ pub fn verify_owned_unwrap_certificate_v3(
     current_height: u64,
     quorum: usize,
 ) -> Result<usize, OwnedTransferError> {
-    verify_owned_unwrap_certificate_v3_with_owner_profile(certificate, validator_pks, expected_domain, expected_committee_epoch, policy, current_height, quorum, false)
+    verify_owned_unwrap_certificate_v3_with_owner_profile(
+        certificate, FastPayRecoveryVerificationContext {
+            validator_public_keys: validator_pks, expected_domain, committee_epoch: expected_committee_epoch, policy, quorum,
+        }, current_height, false,
+    )
 }
 
 pub fn verify_owned_unwrap_certificate_v3_with_owner_profile(
     certificate: &postfiat_types::OwnedUnwrapCertificateV3,
-    validator_pks: &[(String, String)],
-    expected_domain: &postfiat_types::OwnedCertificateDomain,
-    expected_committee_epoch: u64,
-    policy: &postfiat_types::FastPayRecoveryPolicyV1,
+    context: FastPayRecoveryVerificationContext<'_>,
     current_height: u64,
-    quorum: usize,
     allow_everyday: bool,
 ) -> Result<usize, OwnedTransferError> {
+    let FastPayRecoveryVerificationContext { validator_public_keys: validator_pks, expected_domain, committee_epoch: expected_committee_epoch, policy, quorum } = context;
     certificate
         .validate_commitment_shape()
         .map_err(|_| OwnedTransferError::InvalidRecovery)?;
@@ -579,12 +581,8 @@ fn apply_owned_transfer_certificate_v3_at_decision(
 ) -> Result<OwnedTransferOutcome, OwnedTransferError> {
     verify_owned_transfer_certificate_v3_with_owner_profile(
         certificate,
-        context.validator_public_keys,
-        context.expected_domain,
-        context.committee_epoch,
-        context.policy,
+        context,
         verification_height,
-        context.quorum,
         crate::object_owner_profile(ledger, &certificate.owner_pubkey_hex),
     )?;
     if fee_v1_active {
@@ -648,12 +646,8 @@ fn apply_owned_unwrap_certificate_v3_at_decision(
 ) -> Result<OwnedUnwrapOutcome, OwnedTransferError> {
     verify_owned_unwrap_certificate_v3_with_owner_profile(
         certificate,
-        context.validator_public_keys,
-        context.expected_domain,
-        context.committee_epoch,
-        context.policy,
+        context,
         verification_height,
-        context.quorum,
         crate::object_owner_profile(ledger, &certificate.owner_pubkey_hex),
     )?;
     if fee_v1_active {
@@ -848,12 +842,8 @@ pub fn record_fastpay_recovery_reveal_v1(
         postfiat_types::FastPayCertificateV1::Transfer(value) => {
             verify_owned_transfer_certificate_v3_with_owner_profile(
                 value,
-                context.validator_public_keys,
-                context.expected_domain,
-                context.committee_epoch,
-                context.policy,
+                context,
                 value.order.recovery.expires_at_height,
-                context.quorum,
                 crate::object_owner_profile(ledger, &value.owner_pubkey_hex),
             )?;
             (
@@ -864,12 +854,8 @@ pub fn record_fastpay_recovery_reveal_v1(
         postfiat_types::FastPayCertificateV1::Unwrap(value) => {
             verify_owned_unwrap_certificate_v3_with_owner_profile(
                 value,
-                context.validator_public_keys,
-                context.expected_domain,
-                context.committee_epoch,
-                context.policy,
+                context,
                 value.order.recovery.expires_at_height,
-                context.quorum,
                 crate::object_owner_profile(ledger, &value.owner_pubkey_hex),
             )?;
             (
@@ -1354,12 +1340,8 @@ pub fn record_fastpay_recovery_reveal_v2(
         postfiat_types::FastPayCertificateV1::Transfer(value) => {
             verify_owned_transfer_certificate_v3_with_owner_profile(
                 value,
-                context.validator_public_keys,
-                context.expected_domain,
-                context.committee_epoch,
-                context.policy,
+                context,
                 value.order.recovery.expires_at_height,
-                context.quorum,
                 crate::object_owner_profile(ledger, &value.owner_pubkey_hex),
             )?;
             fastpay_transfer_certificate_digest_v3(value)?
@@ -1367,12 +1349,8 @@ pub fn record_fastpay_recovery_reveal_v2(
         postfiat_types::FastPayCertificateV1::Unwrap(value) => {
             verify_owned_unwrap_certificate_v3_with_owner_profile(
                 value,
-                context.validator_public_keys,
-                context.expected_domain,
-                context.committee_epoch,
-                context.policy,
+                context,
                 value.order.recovery.expires_at_height,
-                context.quorum,
                 crate::object_owner_profile(ledger, &value.owner_pubkey_hex),
             )?;
             fastpay_unwrap_certificate_digest_v3(value)?

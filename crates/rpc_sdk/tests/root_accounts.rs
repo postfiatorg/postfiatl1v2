@@ -155,6 +155,15 @@ fn offline_cli_emits_verifiable_controls_and_restores_public_key() {
             ),
         }
     };
+    let root_control: SignedAssetTransaction = serde_json::from_slice(&read("first.bin")).unwrap();
+    let mut root_spend = sign(&daily, 2);
+    root_spend.algorithm_id = root_control.algorithm_id.clone();
+    root_spend.unsigned.signature_algorithm_id = root_control.algorithm_id;
+    root_spend.public_key_hex = root_control.public_key_hex;
+    root_spend.signature_hex = root_control.signature_hex;
+    let before = ledger.clone();
+    assert!(!postfiat_execution::execute_transfer(&chain, &mut ledger, &root_spend).accepted);
+    assert_eq!(ledger, before);
     let snapshot = ledger.clone();
     for tx in [sign(&daily, 1), sign(&previous, 2)] {
         assert!(!postfiat_execution::execute_transfer(&chain, &mut ledger, &tx).accepted);

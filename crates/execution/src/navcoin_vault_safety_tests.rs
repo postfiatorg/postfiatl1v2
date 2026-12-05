@@ -29,7 +29,7 @@ fn submit_with(
     operation: AssetTransactionOperation,
     compatibility: AssetExecutionCompatibility,
 ) -> Receipt {
-    let owner = address_from_public_key(&key.public_key);
+    let owner = fixture_address(&key.public_key);
     let tx = signed_asset_transaction_with_minimum_fee(
         genesis,
         ledger,
@@ -131,7 +131,7 @@ fn public_redeem_rounding_follows_activation_height() {
     let signed = |min_settlement| {
         let mut redeem = redeem.clone();
         redeem.min_settlement_value_atoms = min_settlement;
-        let owner = address_from_public_key(&key.public_key);
+        let owner = fixture_address(&key.public_key);
         signed_asset_transaction_with_minimum_fee(
             &genesis,
             &ledger,
@@ -237,7 +237,7 @@ fn b23_mint_fixture(
     live_value_enabled: bool,
 ) -> (Genesis, LedgerState, MlDsa65KeyPair, NavMintAtNavOperation) {
     let issuer_key = ml_dsa_65_keygen_from_seed(&[0x69; 32]);
-    let issuer = address_from_public_key(&issuer_key.public_key);
+    let issuer = fixture_address(&issuer_key.public_key);
     let (genesis, mut ledger, _, mut redeem) = facility_fixture_for_issuer(false, &issuer);
     let owner = redeem.owner.clone();
     enable_facility(&mut ledger, &mut redeem, &owner);

@@ -507,6 +507,7 @@ pub(crate) fn apply_owned_transfer_with_cap_v2(
     let mut consume_indices =
         prepare_owned_transfer_with_cap_v2(ledger, order, owner_pubkey_hex, cap_v2)?;
 
+    let input_owner = common_input_owner(ledger, &consume_indices);
     // Retire consumed inputs (descending so swap_remove keeps earlier indices valid).
     consume_indices.sort_unstable_by(|a, b| b.cmp(a));
     for idx in consume_indices {
@@ -515,7 +516,11 @@ pub(crate) fn apply_owned_transfer_with_cap_v2(
     // Mint outputs at fresh content-addressed ids.
     let mut created = owned_transfer_output_objects(owner_pubkey_hex, order.nonce, &order.outputs);
     for output in &mut created {
-        output.owner_address = appointed_object_owner(ledger, &output.owner_pubkey_hex);
+        output.owner_address = if output.owner_pubkey_hex == owner_pubkey_hex {
+            input_owner.clone().or_else(|| appointed_object_owner(ledger, &output.owner_pubkey_hex))
+        } else {
+            appointed_object_owner(ledger, &output.owner_pubkey_hex)
+        };
     }
     ledger.owned_objects.extend(created.iter().cloned());
     Ok(OwnedTransferOutcome {
@@ -536,6 +541,12 @@ fn appointed_object_owner(ledger: &LedgerState, key: &str) -> Option<String> {
     }
     let _ = (ledger, key);
     None
+}
+
+fn common_input_owner(ledger: &LedgerState, inputs: &[usize]) -> Option<String> {
+    let first = ledger.owned_objects[*inputs.first()?].owner_address.as_ref()?;
+    inputs.iter().all(|i| ledger.owned_objects[*i].owner_address.as_ref() == Some(first))
+        .then(|| first.clone())
 }
 
 fn prepare_owned_transfer(
@@ -705,10 +716,7 @@ pub(crate) fn apply_owned_unwrap_with_cap_v2(
             return Err(OwnedTransferError::DuplicateOutput);
         }
         Some(postfiat_types::OwnedObject {
-            owner_address: consume_indices.first().and_then(|idx| {
-                let address = ledger.owned_objects[*idx].owner_address.as_ref()?;
-                consume_indices.iter().all(|idx| ledger.owned_objects[*idx].owner_address.as_ref() == Some(address)).then(|| address.clone())
-            }),
+            owner_address: common_input_owner(ledger, &consume_indices),
             id,
             version: 1,
             owner_pubkey_hex: owner_pubkey_hex.to_string(),

@@ -151,8 +151,8 @@ fn sign_atomic_swap(
     owner_0_key: &MlDsa65KeyPair,
     owner_1_key: &MlDsa65KeyPair,
 ) -> SignedAtomicSwapTransaction {
-    let owner_0 = address_from_public_key(&owner_0_key.public_key);
-    let owner_1 = address_from_public_key(&owner_1_key.public_key);
+    let owner_0 = fixture_address(&owner_0_key.public_key);
+    let owner_1 = fixture_address(&owner_1_key.public_key);
     unsigned.leg_0.owner = owner_0.clone();
     unsigned.leg_0.recipient = owner_1.clone();
     unsigned.leg_1.owner = owner_1.clone();
@@ -163,19 +163,19 @@ fn sign_atomic_swap(
         unsigned,
         authorization_0: AtomicSwapAuthorization {
             owner: owner_0,
-            algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
-            public_key_hex: bytes_to_hex(&owner_0_key.public_key),
+            algorithm_id: fixture_algorithm().into(),
+            public_key_hex: fixture_public(owner_0_key),
             signature_hex: bytes_to_hex(
-                &ml_dsa_65_sign(&owner_0_key.private_key, &signing_bytes)
+                &fixture_sign(owner_0_key, &signing_bytes)
                     .expect("final sign atomic owner 0"),
             ),
         },
         authorization_1: AtomicSwapAuthorization {
             owner: owner_1,
-            algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
-            public_key_hex: bytes_to_hex(&owner_1_key.public_key),
+            algorithm_id: fixture_algorithm().into(),
+            public_key_hex: fixture_public(owner_1_key),
             signature_hex: bytes_to_hex(
-                &ml_dsa_65_sign(&owner_1_key.private_key, &signing_bytes)
+                &fixture_sign(owner_1_key, &signing_bytes)
                     .expect("final sign atomic owner 1"),
             ),
         },
@@ -189,10 +189,10 @@ fn resign_atomic_swap(
 ) {
     let signing_bytes = transaction.unsigned.signing_bytes();
     transaction.authorization_0.signature_hex = bytes_to_hex(
-        &ml_dsa_65_sign(&owner_0_key.private_key, &signing_bytes).expect("resign atomic owner 0"),
+        &fixture_sign(owner_0_key, &signing_bytes).expect("resign atomic owner 0"),
     );
     transaction.authorization_1.signature_hex = bytes_to_hex(
-        &ml_dsa_65_sign(&owner_1_key.private_key, &signing_bytes).expect("resign atomic owner 1"),
+        &fixture_sign(owner_1_key, &signing_bytes).expect("resign atomic owner 1"),
     );
 }
 
@@ -270,15 +270,15 @@ fn configure_pf_usdc_a651_market_binding(
 }
 
 fn atomic_execution_fixture() -> AtomicExecutionFixture {
-    let genesis = Genesis::new("postfiat-local");
+    let genesis = fixture_genesis("postfiat-local");
     let owner_0_key = ml_dsa_65_keygen().expect("owner 0 keygen");
     let owner_1_key = ml_dsa_65_keygen().expect("owner 1 keygen");
     let issuer_a_key = ml_dsa_65_keygen().expect("issuer a keygen");
     let issuer_b_key = ml_dsa_65_keygen().expect("issuer b keygen");
-    let owner_0 = address_from_public_key(&owner_0_key.public_key);
-    let owner_1 = address_from_public_key(&owner_1_key.public_key);
-    let issuer_a = address_from_public_key(&issuer_a_key.public_key);
-    let issuer_b = address_from_public_key(&issuer_b_key.public_key);
+    let owner_0 = fixture_address(&owner_0_key.public_key);
+    let owner_1 = fixture_address(&owner_1_key.public_key);
+    let issuer_a = fixture_address(&issuer_a_key.public_key);
+    let issuer_b = fixture_address(&issuer_b_key.public_key);
     let asset_a =
         AssetDefinition::new(&genesis.chain_id, &issuer_a, "ASWAPA", 1, 6).expect("asset a");
     let asset_b =
@@ -289,17 +289,17 @@ fn atomic_execution_fixture() -> AtomicExecutionFixture {
         (asset_b, asset_a)
     };
     let mut ledger = LedgerState::new(vec![
-        Account::new(
+        fixture_account(
             owner_0.clone(),
             10_000,
-            Some(bytes_to_hex(&owner_0_key.public_key)),
+            Some(fixture_public(&owner_0_key)),
         ),
-        Account::new(
+        fixture_account(
             owner_1.clone(),
             10_000,
-            Some(bytes_to_hex(&owner_1_key.public_key)),
+            Some(fixture_public(&owner_1_key)),
         ),
-        Account::new(
+        fixture_account(
             asset_0.issuer.clone(),
             10_000,
             Some(bytes_to_hex(if asset_0.issuer == issuer_a {
@@ -308,7 +308,7 @@ fn atomic_execution_fixture() -> AtomicExecutionFixture {
                 &issuer_b_key.public_key
             })),
         ),
-        Account::new(
+        fixture_account(
             asset_1.issuer.clone(),
             10_000,
             Some(bytes_to_hex(if asset_1.issuer == issuer_a {
@@ -332,7 +332,7 @@ fn atomic_execution_fixture() -> AtomicExecutionFixture {
             genesis_hash: genesis_hash(&genesis),
             protocol_version: genesis.protocol_version,
             address_namespace: ADDRESS_NAMESPACE.to_string(),
-            signature_algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+            signature_algorithm_id: fixture_algorithm().into(),
             rfq_hash: "11".repeat(48),
             market_envelope_hash: "00".repeat(48),
             nav_epoch: 0,
