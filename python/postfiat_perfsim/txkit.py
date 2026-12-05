@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from postfiat_rpc.client import PostFiatRpcClient, RpcError
+from postfiat_rpc.client import RPC_VERSION, PostFiatRpcClient, RpcError
 
 FINALITY_METHODS = {
     "transfer": ("mempool_submit_signed_transfer_finality", "signed_transfer_json"),
@@ -97,6 +97,16 @@ def _run(args: list[str], *, input_text: str | None = None) -> str:
     return result.stdout
 
 
+def offer_quote_request(source: str, payload: dict[str, Any], request_id: str) -> dict[str, Any]:
+    """The `offer_fee_quote` request a sender sends, as the repository's wallet
+    writes it down for the SDK's signer: the same version, id, method and
+    parameters that `PostFiatRpcClient.offer_fee_quote_response` sends."""
+
+    return {"version": RPC_VERSION, "id": request_id, "method": "offer_fee_quote",
+            "params": {"source": source,
+                       "operation_json": json.dumps(payload, separators=(",", ":"))}}
+
+
 def create_wallet(binaries: Binaries, chain_id: str, wallet_dir: Path, name: str) -> Wallet:
     """A new ML-DSA wallet. The seed is written to a 0600 file and never printed."""
 
@@ -169,6 +179,12 @@ class Sender:
             return self.client.asset_fee_quote_response(
                 self.wallet.address, payload, request_id=request_id)
         if family == "offer":
+            # The SDK signs an offer quote only for the request the caller sent
+            # (postfiatl1v2 #523), so the request is written down as the wallet
+            # writes it and handed to the signer with the quote. An SDK from
+            # before that change ignores the extra file.
+            (self.work_dir / "offer-request.json").write_text(json.dumps(offer_quote_request(
+                self.wallet.address, payload, request_id)))
             return self.client.offer_fee_quote_response(
                 self.wallet.address, payload, request_id=request_id)
         raise ValueError(f"unknown family {family}")
@@ -183,8 +199,10 @@ class Sender:
             raise SendError("local_sign_failed", f"{family} signing needs a wallet backup file")
         command = ("wallet-sign-asset-transaction" if family == "asset"
                    else "wallet-sign-offer-transaction")
-        return _run([self.binaries.sdk, command, "--backup-file", str(self.wallet.backup_file),
-                     "--quote-response", str(quote_file), "--output", "-"]).strip()
+        argv = [self.binaries.sdk, command, "--backup-file", str(self.wallet.backup_file)]
+        if family == "offer":
+            argv += ["--quote-request", str(self.work_dir / "offer-request.json")]
+        return _run([*argv, "--quote-response", str(quote_file), "--output", "-"]).strip()
 
     def send(self, tx_type: str, family: str, payload: dict[str, Any], *,
              step: str | None = None) -> SendRecord:

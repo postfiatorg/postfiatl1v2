@@ -11,8 +11,13 @@ from .stats import nearest_rank, relative_spread_pct
 # code were measured to differ by (performance-simulator-v1, Section 11).
 SIZE_TOLERANCE_PCT = 1.0      # blocks with the same votes repeat to the byte or within 0.1 %
 MEMORY_TOLERANCE_PCT = 5.0    # memory per validator repeated within 2 %
-TIME_FLOOR_PCT = 10.0         # a time decides at twice the measured spread, never under this
-TIME_SPREAD_FACTOR = 2.0
+TIME_FLOOR_PCT = 10.0         # a time decides at a multiple of the measured spread, never under this
+TIME_SPREAD_FACTOR = 4.0      # four times the spread of the earlier runs
+# The mean range of k draws of one code, in units of their own spread: the
+# range of two runs is 1.13 of it, of three 1.69. A number's range between the
+# earlier runs is divided by this to read the spread of a run.
+RANGE_OF_ONE_RUN = {2: 1.128, 3: 1.693, 4: 2.059, 5: 2.326, 6: 2.534, 7: 2.704, 8: 2.847,
+                    9: 2.970, 10: 3.078}
 # When is a time judged at all? Only where the comparison can see a change of
 # the size its limit names. The number must rest on enough observations in
 # every run, and the earlier runs must agree closely enough. Where they do
@@ -477,8 +482,46 @@ def lower_quartile(series: dict[str, Any] | None) -> float:
     return series["min"] if is_number(series.get("min")) else float("inf")
 
 
+def time_numbers(step: dict[str, Any]) -> list[tuple[str, Any, int]]:
+    """The time and rate numbers of one step with the observations behind each:
+    (title, value or None, observations)."""
+
+    out = []
+    for title, path, stat in COMPARED:
+        series = dig(step, path) or {}
+        out.append((title, series.get(stat), int(series.get("count") or 0)))
+    transactions = step.get("transactions") or {}
+    out.append((RATE, step.get("throughput_tps"), int(transactions.get("confirmed") or 0)))
+    return out
+
+
+def reference_spread(old_runs) -> float | None:
+    """How far apart the earlier runs are, over all their time and rate numbers
+    of 40 or more observations: the median, over those numbers, of the number's
+    range between the earlier runs divided by the mean range of that many runs
+    of one code. None with one earlier run. Two runs can agree on one number by
+    chance; over all their numbers they cannot."""
+    if len(old_runs) < 2:
+        return None
+    readings = []
+    names = [s["name"] for s in old_runs[0].get("steps", [])]
+    for name in names:
+        tables = [dict((title, (value, count)) for title, value, count in time_numbers(
+            next((s for s in run.get("steps", []) if s["name"] == name), {}) or {})) for run in old_runs]
+        for title in tables[0]:
+            values = [tables[i][title][0] for i in range(len(tables))]
+            counts = [tables[i][title][1] for i in range(len(tables))]
+            if any(not is_number(value) for value in values) or min(counts) < TIME_MIN_OBSERVATIONS:
+                continue
+            spread = relative_spread_pct(values)
+            if spread is not None:
+                readings.append(spread / RANGE_OF_ONE_RUN.get(len(values), RANGE_OF_ONE_RUN[10]))
+    readings.sort()
+    return round(nearest_rank(readings, 50), 2) if readings else None
+
+
 def judge_time(title: str, path: tuple[str, ...], stat: str, direction: str, old_runs, new_runs,
-               step_of) -> dict[str, Any]:
+               step_of, noise: float | None = None) -> dict[str, Any]:
     """A median, a 95th percentile or the rate of one step.
 
     Decided by a limit only with enough evidence: two or more separate earlier
@@ -537,9 +580,14 @@ def judge_time(title: str, path: tuple[str, ...], stat: str, direction: str, old
         observations = [int((entry or {}).get("count") or 0) for entry in old_series + new_series]
     fewest = min(observations)
     spread = relative_spread_pct(old_values)
-    limit = TIME_FLOOR_PCT if spread is None else max(TIME_FLOOR_PCT, TIME_SPREAD_FACTOR * spread)
-    row.update(old=old, new=new, change_pct=change, spread_pct=spread, limit_pct=round(limit, 2),
-               observations=fewest)
+    # This number's own range between the earlier runs, never taken as less than their typical
+    # range over all their numbers: two runs can agree on one number by chance.
+    own = (None if spread is None
+           else spread / RANGE_OF_ONE_RUN.get(len(old_values), RANGE_OF_ONE_RUN[10]))
+    typical = own if noise is None else max(own, noise)
+    limit = TIME_FLOOR_PCT if typical is None else max(TIME_FLOOR_PCT, TIME_SPREAD_FACTOR * typical)
+    row.update(old=old, new=new, change_pct=change, spread_pct=spread, noise_pct=noise,
+               limit_pct=round(limit, 2), observations=fewest)
     if fewest < GROSS_MIN_OBSERVATIONS:
         row.update(verdict="not decided", reason=(
             f"never judged: it rests on {fewest} observations and needs {GROSS_MIN_OBSERVATIONS} "
@@ -583,7 +631,8 @@ def judge_time(title: str, path: tuple[str, ...], stat: str, direction: str, old
     why = {WHY_ONE_REFERENCE: "one earlier run, so the spread of this number between runs is not known",
            WHY_TOO_FEW: f"too few observations for a small change (it rests on {fewest}; "
                         f"{TIME_MIN_OBSERVATIONS} are needed)",
-           WHY_NOISY: f"the earlier runs differ by {spread} %, so a change under {limit:.0f} % cannot be seen here"}
+           WHY_NOISY: f"the earlier runs differ by {spread} % here and by {noise} % over all their "
+                      f"numbers, so a change under {limit:.0f} % cannot be seen here"}
     row.update(verdict="not decided", reason="; ".join(why[name] for name in lacking)
                + "; here only a gross change is called a regression")
     return row
@@ -698,6 +747,8 @@ def compare(new: dict[str, Any] | list[dict[str, Any]], old: dict[str, Any] | li
     reasons = comparability(new_runs, old_runs)
     rows = []
     step_names = [s["name"] for s in old_runs[0].get("steps", [])]
+
+    noise = None if reasons else reference_spread(old_runs)
     for name in step_names:
         def step_of(run, name=name):
             return next((s for s in run.get("steps", []) if s["name"] == name), None)
@@ -709,9 +760,10 @@ def compare(new: dict[str, Any] | list[dict[str, Any]], old: dict[str, Any] | li
             continue
         rows.append(judge_workload(f"{name}: transactions sent (the workload)", old_runs, new_runs, step_of))
         for title, path, stat in COMPARED:
-            rows.append(judge_time(f"{name}: {title}", path, stat, "lower", old_runs, new_runs, step_of))
+            rows.append(judge_time(f"{name}: {title}", path, stat, "lower", old_runs, new_runs,
+                                   step_of, noise))
         rows.append(judge_time(f"{name}: {RATE}", ("transactions",), "rate", "higher", old_runs,
-                               new_runs, step_of))
+                               new_runs, step_of, noise))
         size = judge_size(f"{name}: one-transaction block at a vote tuple every run has, bytes",
                           old_runs, new_runs, step_of)
         if size.get("votes"):
@@ -772,6 +824,7 @@ def compare(new: dict[str, Any] | list[dict[str, Any]], old: dict[str, Any] | li
         "tolerances": {"size_pct": SIZE_TOLERANCE_PCT, "memory_pct": MEMORY_TOLERANCE_PCT,
                        "time_floor_pct": TIME_FLOOR_PCT, "time_spread_factor": TIME_SPREAD_FACTOR,
                        "time_min_observations": TIME_MIN_OBSERVATIONS,
+                       "reference_spread_pct": noise,
                        "time_resolvable_max_pct": TIME_RESOLVABLE_MAX_PCT,
                        "gross_min_observations": GROSS_MIN_OBSERVATIONS,
                        "gross_time_pct": GROSS_TIME_PCT},
@@ -827,7 +880,8 @@ def render_compare(report: dict[str, Any]) -> str:
     tol = report["tolerances"]
     lines += [f"- Limits: sizes {fmt(tol['size_pct'])} % at one vote tuple every run has; memory "
               f"{fmt(tol['memory_pct'])} %; a time {fmt(tol['time_spread_factor'])} times the spread "
-              f"between the earlier runs and at least {fmt(tol['time_floor_pct'])} %, judged only where "
+              f"of the earlier runs (over all their numbers: {fmt(tol['reference_spread_pct'])} %) "
+              f"and at least {fmt(tol['time_floor_pct'])} %, judged only where "
               f"the number rests on {tol['time_min_observations']} or more observations in every run and "
               f"that limit is {fmt(tol['time_resolvable_max_pct'])} % or less; with fewer observations a "
               f"change is a regression only when gross (more than {fmt(tol['gross_time_pct'])} % worse "

@@ -1123,33 +1123,64 @@ def test_compare_with_one_reference_is_never_a_pass_and_fails_only_on_a_gross_ch
 
 
 def test_compare_judges_a_time_by_the_measured_spread_once_there_is_enough_evidence():
-    old = two_references()
+    old = two_references()                                   # 4 % apart on every number
     same = report.compare(scaled(new_build(), 1.05), old)
     assert same["verdict"] == "PASS" and same["exit_code"] == 0
     assert same["times_judged_against_a_measured_spread"] is True
+    assert same["tolerances"]["reference_spread_pct"] == pytest.approx(4.0 / 1.128, abs=0.01)
     median = row(same, "time to confirm, median")
-    assert (median["decides"], median["limit_pct"], median["spread_pct"], median["observations"]) == (
-        True, 10.0, 4.0, 50)
+    assert (median["decides"], median["observations"], median["spread_pct"]) == (True, 50, 4.0)
+    # The limit is four times the spread of one run; the range of two runs is 1.128 of that.
+    assert median["limit_pct"] == pytest.approx(4 * 4.0 / 1.128, abs=0.02)      # 14.18 %
     slower = report.compare(scaled(new_build(), 1.3), old)
     assert slower["verdict"] == "FAIL"
     assert row(slower, "time to confirm, median")["verdict"] == "worse"
     assert slower["regressions"][0]["number"].endswith("time to confirm, median s")
-    assert "1 number(s) worse" in report.headline(slower) or report.headline(slower).startswith("FAIL:")
-    # A number whose earlier runs are 20 % apart gets a limit of 40 %: 30 % is inside it.
-    noisy = [result_fixture(run_id="o1"), scaled(result_fixture(run_id="o2"), 1.2)]
-    inside = report.compare(scaled(new_build(), 1.3), noisy)
-    assert row(inside, "time to confirm, median")["limit_pct"] == 40.0
+    # Earlier runs 10 % apart: a limit of 35 %, and 30 % is inside it.
+    apart = [result_fixture(run_id="o1"), scaled(result_fixture(run_id="o2"), 1.1)]
+    inside = report.compare(scaled(new_build(), 1.3), apart)
+    assert row(inside, "time to confirm, median")["limit_pct"] == pytest.approx(35.48, abs=0.02)
     assert inside["verdict"] == "PASS"
-    # 30 % apart: the limit would be 60 %, and a limit that wide sees nothing. That is not
+    assert report.compare(scaled(new_build(), 1.5), apart)["verdict"] == "FAIL"
+    # 25 % apart: the limit would be 89 %, and a limit that wide sees nothing. That is not
     # enough evidence, and it is called so; only a gross change is a regression there.
-    too_noisy = [result_fixture(run_id="o1"), scaled(result_fixture(run_id="o2"), 1.3)]
+    too_noisy = [result_fixture(run_id="o1"), scaled(result_fixture(run_id="o2"), 1.25)]
     undecided = report.compare(scaled(new_build(), 1.3), too_noisy)
     assert undecided["verdict"] == "NOT DECIDED" and undecided["regressions"] == []
     assert undecided["not_enough_evidence_by_kind"] == {"earlier runs too far apart": undecided["not_decided"]}
-    assert undecided["not_decided"] == 8 and "too far apart" in report.headline(undecided)
+    assert "too far apart" in report.headline(undecided)
     assert report.compare(scaled(new_build(), 3.0), too_noisy)["verdict"] == "FAIL"
     faster = report.compare(scaled(new_build(), 0.5), old)
     assert faster["verdict"] == "PASS" and row(faster, "transactions per second")["verdict"] == "better"
+
+
+def test_two_earlier_runs_that_agree_on_one_number_by_chance_do_not_judge_it():
+    """Review rv-521-2, finding 3: calibrate from the reference side. On a machine
+    whose runs swing, two earlier runs land close together on some numbers by
+    chance. Their spread is read over all their numbers, and a number's own
+    spread is never taken as less than that."""
+
+    def noisy(run_id, factor):
+        out = scaled(result_fixture(run_id=run_id), factor)
+        step = out["steps"][0]
+        step["blocks"]["make_block_s"] = series(0.3, count=50)      # the same in both: 0 % apart
+        step["blocks"]["gap_s"] = series(0.5, count=50)             # 0.6 s and 0.5 s: 18 % apart
+        return out
+
+    old = [noisy("o1", 1.0), noisy("o2", 1.2)]                     # 20 % apart on the time to confirm
+    third = noisy("n", 1.2)
+    third["steps"][0]["blocks"]["make_block_s"] = series(0.4, count=50)   # 33 % slower than both
+    out = report.compare(third, old)
+    make_block = row(out, "make a block, median")
+    assert (make_block["spread_pct"], make_block["change_pct"]) == (0.0, 33.33)
+    assert make_block["verdict"] == "not decided" and out["verdict"] == "NOT DECIDED"
+    assert make_block["noise_pct"] > 15 and make_block["limit_pct"] > 60
+    # On a machine whose runs agree, the same 33 % is a regression.
+    quiet = [result_fixture(run_id="o1"), scaled(result_fixture(run_id="o2"), 1.02)]
+    third = new_build()
+    third["steps"][0]["blocks"]["make_block_s"] = series(0.4, count=50)
+    out = report.compare(third, quiet)
+    assert row(out, "make a block, median")["verdict"] == "worse" and out["verdict"] == "FAIL"
 
 
 def test_the_new_run_cannot_widen_the_limit_it_is_judged_by():
@@ -1157,10 +1188,10 @@ def test_the_new_run_cannot_widen_the_limit_it_is_judged_by():
     acceptance limit. The limit comes from the earlier runs alone."""
 
     new_runs = [scaled(new_build("n1"), 1.3), scaled(new_build("n2"), 1.9)]   # 37.5 % apart
-    out = report.compare(new_runs, two_references())
+    out = report.compare(new_runs, two_references())                           # 4 % apart
     median = row(out, "time to confirm, median")
-    assert (median["limit_pct"], median["verdict"]) == (10.0, "worse")
-    assert out["verdict"] == "FAIL"
+    assert median["limit_pct"] == pytest.approx(14.18, abs=0.02)
+    assert median["verdict"] == "worse" and out["verdict"] == "FAIL"
 
 
 def test_compare_does_not_fail_a_run_of_unchanged_code_on_a_step_too_short_to_judge():
@@ -3584,3 +3615,99 @@ def test_a_step_with_a_block_target_ends_when_the_chain_reaches_it(tmp_path, mon
     assert step["block_target"]["last_error"] == "ConnectionError: the RPC is down"
     assert step["block_target"]["last_height_seen"] is None
     assert "C5" in [check["id"] for check in result["checks"] if not check["pass"]]
+
+
+def test_reachability_does_not_pass_a_host_that_did_not_answer():
+    """Review rv-521-2, finding 5: a failed or timed-out SSH probe came back as
+    empty output and was taken for zero unreachable peers."""
+    script = Recorder(dead={ADDRESSES[0]})
+    chain, _ = machines_chain(3, runner=script)
+    with pytest.raises(ChainError, match="could not be asked whether it reaches the others"):
+        chain.unreachable_pairs()
+    for half_answer in ("", "reach validator-1 ok\nreach_done 1\n",
+                        "reach validator-1 ok\nreach validator-2 ok\nreach_done 1\n"):
+        chain, _ = machines_chain(3, runner=Recorder(stdout=half_answer))
+        with pytest.raises(ChainError, match="did not answer for every other validator"):
+            chain.unreachable_pairs()
+    # Complete answers, with one pair failing: that pair, and only that pair.
+    class Answers(Recorder):
+        def __call__(self, argv, *, timeout, input_text=None):
+            self.commands.append(list(argv))
+            index = next(i for i in range(3) if f"bench@{ADDRESSES[i]}" in " ".join(argv))
+            lines = [f"reach validator-{other} {'FAIL' if (index, other) == (0, 1) else 'ok'}"
+                     for other in range(3) if other != index]
+            return subprocess.CompletedProcess(argv, 0, "\n".join(lines) + "\nreach_done 2\n", "")
+
+    chain, _ = machines_chain(3, runner=Answers())
+    assert chain.unreachable_pairs() == ["validator-0 cannot reach validator-1"]
+    text = chain.reachability_script(1)
+    assert text.count("echo 'reach ") == 4          # one line for a pass and one for a failure, per pair
+    assert text.endswith("echo reach_done 2")       # and a count at the end
+    assert "/dev/tcp/203.0.113.10/26600" in text and "/dev/tcp/203.0.113.11/" not in text
+
+
+def test_a_host_that_cannot_remove_the_folder_is_reported_not_clean(tmp_path):
+    class Refuses(Recorder):
+        def __call__(self, argv, *, timeout, input_text=None):
+            if "rm -rf --" in " ".join(argv):
+                self.commands.append(list(argv))
+                return subprocess.CompletedProcess(
+                    argv, 1, "not removed: /var/tmp/postfiat-perfsim/RUN/validator-1", "rm: Permission denied")
+            return super().__call__(argv, timeout=timeout, input_text=input_text)
+
+    chain, _ = machines_chain(2, runner=Refuses())
+    chain.created = [True, True]
+    chain.started = [["rpc", "node"] for _ in range(2)]
+    chain._started = True
+    report_ = chain.clean_up(tmp_path, remove_remote=True)
+    assert report_["hosts_not_cleaned"] == ["validator-0", "validator-1"]
+    assert all(problem["phase"] == "remove the run's folder" for problem in report_["problems"])
+    assert "not removed" in report_["problems"][0]["error"]
+    assert chain.created == [True, True]            # still there, and still the run's to remove
+
+
+def test_the_offer_signer_is_given_the_request_the_sender_sent(tmp_path, monkeypatch):
+    """Pull request #523, merged to main on 5 December, made `--quote-request`
+    required for `wallet-sign-offer-transaction`: the SDK signs an offer quote
+    only for the request the caller sent. The simulator's sender writes that
+    request down as the repository's wallet does and hands it to the signer. An
+    SDK built before that change ignores the extra file."""
+
+    import postfiat_perfsim.txkit as txkit
+    from postfiat_rpc.client import RPC_VERSION, PostFiatRpcClient
+
+    sent = []
+    monkeypatch.setattr(txkit, "_run", lambda argv, **_kwargs: sent.append(list(argv)) or "{ }")
+    quote = {"id": "perfsim-s-q1", "result": {"minimum_fee": 10}}
+
+    class Client:
+        def offer_fee_quote_response(self, source, payload, request_id=None):
+            self.asked = (source, payload, request_id)
+            return quote
+
+    wallet = Wallet(SENDER, tmp_path / "k", backup_file=tmp_path / "b")
+    sender = Sender(binaries=Binaries("node", "sdk"), wallet=wallet, endpoint="127.0.0.1:1",
+                    work_dir=tmp_path, name="s", client_factory=lambda ep, t: Client())
+    payload = {"operation": "offer_create", "owner": SENDER, "expiration_height": 1_000_000_000,
+               "taker_gets_amount": 1}
+    response = sender._quote("offer", payload)
+    assert response == quote and sender.client.asked == (SENDER, payload, "perfsim-s-q1")
+    request = json.loads((tmp_path / "offer-request.json").read_text())
+    assert request == {
+        "version": RPC_VERSION, "id": "perfsim-s-q1", "method": "offer_fee_quote",
+        "params": {"source": SENDER,
+                   "operation_json": json.dumps(payload, separators=(",", ":"))}}
+    # It is the request the repository's client sends for the same quote.
+    assert PostFiatRpcClient("127.0.0.1:1")._request(  # noqa: SLF001 - the one builder of requests
+        "offer_fee_quote", request["params"], request_id="perfsim-s-q1") == request
+    assert sender._sign("offer", response) == "{ }"
+    argv = sent[0]
+    assert argv[1] == "wallet-sign-offer-transaction"
+    assert argv[argv.index("--quote-request") + 1] == str(tmp_path / "offer-request.json")
+    assert argv[argv.index("--quote-response") + 1] == str(tmp_path / "offer-quote.json")
+    assert argv[argv.index("--backup-file") + 1] == str(tmp_path / "b")
+    # The transfer and the asset transaction take no request file.
+    sender._sign("asset", response)
+    assert sent[1][1] == "wallet-sign-asset-transaction" and "--quote-request" not in sent[1]
+    sender._sign("transfer", response)
+    assert sent[2][1] == "wallet-sign-transfer" and "--quote-request" not in sent[2]
