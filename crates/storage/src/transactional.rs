@@ -702,6 +702,9 @@ impl TransactionalStore {
                 "test crash before the FastPay order backfill commit",
             ));
         }
+        // This open-time migration accounts for its work separately, including
+        // its commit. commit_durable_write would charge the caller's counters.
+        // No decoded entry depends on either index row or the migration marker.
         transaction.commit().map_err(database_error)
     }
 
@@ -6405,6 +6408,125 @@ mod tests {
                 "{label} forgery received a verification marker"
             );
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn idle_cache_faults_and_evictions() {
+        // Isolate the process-global slot from concurrent storage tests. tmpfs
+        // lets this exercise a real watch on overlayfs CI runners too.
+        let name = "transactional::tests::idle_cache_faults_and_evictions";
+        if std::env::var_os("POSTFIAT_IDLE_FAULT_CHILD").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env("POSTFIAT_IDLE_FAULT_CHILD", "1")
+                .env("TMPDIR", "/dev/shm")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let (dir, store) = committed_two_blocks("idle-faults");
+        let mut before = store.shared_ledger().unwrap().unwrap();
+        let key = store.integrity_key.clone();
+        idle_reads::assert_io_failure_prevents_handoff(&store);
+        drop(store);
+        let warm = TransactionalStore::open(&dir.0).unwrap();
+        assert!(Arc::ptr_eq(
+            &before,
+            &warm.shared_ledger().unwrap().unwrap()
+        ));
+        drop(warm);
+        for cause in ["other store", "read-only opener", "watch failure"] {
+            match cause {
+                "other store" => drop(committed_two_blocks("other-idle-store")),
+                "read-only opener" => drop(
+                    TransactionalStore::open_read_only_with_integrity_key(&dir.0, key.clone())
+                        .unwrap(),
+                ),
+                _ => {
+                    let warm = TransactionalStore::open(&dir.0).unwrap();
+                    assert!(Arc::ptr_eq(
+                        &before,
+                        &warm.shared_ledger().unwrap().unwrap()
+                    ));
+                    idle_reads::FAIL_WATCH.set(true);
+                    drop(warm);
+                    assert!(!idle_reads::FAIL_WATCH.get());
+                }
+            }
+            let cold = TransactionalStore::open(&dir.0).unwrap();
+            assert!(cold.block_reads.lock().unwrap().is_none(), "{cause}");
+            let after = cold.shared_ledger().unwrap().unwrap();
+            assert!(!Arc::ptr_eq(&before, &after), "{cause}");
+            assert_eq!(*before, *after);
+            before = after;
+            drop(cold);
+        }
+
+        let dir = TestDir::new("commit-sync-error");
+        let store = TransactionalStore::open(&dir.0).unwrap();
+        let old = genesis_tip();
+        let history = OrderedHistoryCommitment::genesis(
+            &old.chain_id,
+            &old.genesis_hash,
+            old.protocol_version,
+        )
+        .unwrap();
+        let ledger = LedgerState::empty();
+        store
+            .initialize(
+                &old,
+                &history,
+                CurrentStateUpdate {
+                    ledger: Some(&ledger),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let prior = store.shared_ledger().unwrap().unwrap();
+        let new = next_tip(1);
+        let receipt = receipt("tx-1", true);
+        let candidate = block(vec![receipt.tx_id.clone()]);
+        let archive = archive();
+        let history = history.append("batch-1").unwrap();
+        let error = store
+            .commit_finalized_block_with_precommit_hook(
+                CommitFinalizedBlock {
+                    expected_tip: &old,
+                    new_tip: &new,
+                    block: &candidate,
+                    receipts: &[receipt],
+                    archive_entry: &archive,
+                    batch_id: "batch-1",
+                    ordered_history: &history,
+                    current_state: CurrentStateUpdate::default(),
+                    scheduled_activation_height: None,
+                    allow_legacy_receipt_id_mismatch: false,
+                },
+                || {
+                    idle_reads::FAIL_SYNC.set(true);
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("injected backend sync error"),
+            "{error}"
+        );
+        assert!(!idle_reads::FAIL_SYNC.get());
+        assert!(store.block_reads.lock().unwrap().is_none());
+        drop(store);
+        let reopened = TransactionalStore::open(&dir.0).unwrap();
+        assert!(!Arc::ptr_eq(
+            &prior,
+            &reopened.shared_ledger().unwrap().unwrap()
+        ));
     }
 
     #[test]

@@ -2919,17 +2919,17 @@ pub(super) fn active_fastpay_fixture() -> (
     Vec<PathBuf>,
     postfiat_crypto_provider::MlDsa65KeyPair,
 ) {
-    active_fastpay_fixture_with_accounts(0)
+    active_fastpay_fixture_with_accounts(unique_test_dir("postfiat-fastpay-active-storage"), 0)
 }
 
 pub(super) fn active_fastpay_fixture_with_accounts(
+    root: PathBuf,
     extra_accounts: usize,
 ) -> (
     PathBuf,
     Vec<PathBuf>,
     postfiat_crypto_provider::MlDsa65KeyPair,
 ) {
-    let root = unique_test_dir("postfiat-fastpay-active-storage");
     let data_dir = root.join("validator-0");
     init_consensus_v2(InitConsensusV2Options {
         data_dir: data_dir.clone(),

@@ -51,7 +51,10 @@ fn select_transfer(dir: &Path, expected: &Path) {
 )]
 fn block_work_is_constant_as_the_ledger_grows() {
     for accounts in [0, 128, 2048] {
-        let (root, dirs, owner) = active_fastpay_fixture_with_accounts(accounts);
+        // A Linux tmpfs supports the inode watch even on container overlay roots.
+        let unique = unique_test_dir("postfiat-block-work");
+        let root = Path::new("/dev/shm").join(unique.file_name().unwrap());
+        let (root, dirs, owner) = active_fastpay_fixture_with_accounts(root, accounts);
         let source = &dirs[0];
         let cert = active_fastpay_transfer(&dirs, &owner);
         owned_apply_v3(
@@ -157,6 +160,73 @@ fn block_work_is_constant_as_the_ledger_grows() {
             "role counters differed at {accounts} extra accounts"
         );
     }
+}
+
+#[test]
+fn committing_first_of_two_valid_proposals_recomputes_its_root() {
+    let (root, dirs, _) = super::fastpay_payment_safety::active_fastpay_fixture();
+    let dir = &dirs[0];
+    let store = NodeStore::new(dir);
+    let genesis = store.read_genesis().unwrap();
+    let batch_a = root.join("a.json");
+    let batch_b = root.join("b.json");
+    for (batch, extra) in [(&batch_a, 10), (&batch_b, 11)] {
+        create_transfer_batch(BatchTransferOptions {
+            data_dir: dir.clone(),
+            key_file: None,
+            to: "pf0123456789abcdef0123456789abcdef01234567".into(),
+            amount: postfiat_execution::ACCOUNT_RESERVE + extra,
+            batch_file: batch.clone(),
+        })
+        .unwrap();
+    }
+    let (certificate, a) = active_fastpay_certify(dir, &root, batch_a.clone());
+    let b_file = root.join("competing-proposal.json");
+    let b = propose_batch(BatchProposalOptions {
+        data_dir: dir.clone(),
+        verify_block_log: false,
+        batch_kind: None,
+        batch_file: batch_b.clone(),
+        proposal_file: b_file.clone(),
+        view: Some(a.view),
+        timeout_certificate_file: None,
+        key_file: None,
+        validator_id: None,
+    })
+    .unwrap();
+    assert_eq!(a.parent_hash, b.parent_hash);
+    assert_ne!(a.state_root, b.state_root);
+    for (batch, proposal) in [(&batch_a, root.join("proposal.json")), (&batch_b, b_file)] {
+        crate::block_vote_target(
+            &store,
+            &genesis,
+            Some(batch),
+            Some(&proposal),
+            None,
+            Some(a.block_height),
+        )
+        .unwrap();
+    }
+    // A read-only opener invalidates the idle read handoff. B displaced A
+    // from the process root cache. Both misses must rebuild A for commit.
+    let reader = NodeStore::try_new_read_only(dir).unwrap();
+    drop(reader.transactional_store().unwrap());
+    postfiat_storage::transactional::block_work_counts::take();
+    crate::state_commitment::BLOCK_ROOT_HASHES.with(|c| c.set(0));
+    let committed = apply_batch(ApplyBatchOptions {
+        data_dir: dir.clone(),
+        batch_file: batch_a,
+        certificate_file: Some(certificate),
+    })
+    .unwrap();
+    assert!(postfiat_storage::transactional::block_work_counts::take().decodes >= 1);
+    assert!(crate::state_commitment::BLOCK_ROOT_HASHES.with(|c| c.get()) >= 1);
+    assert_eq!(store.read_chain_tip().unwrap().state_root, a.state_root);
+    assert_eq!(
+        committed.iter().map(|r| &r.tx_id).collect::<Vec<_>>(),
+        a.receipt_ids.iter().collect::<Vec<_>>()
+    );
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -414,4 +484,64 @@ fn seal_profile_parent() {
         .unwrap()
         .migrate_legacy_state()
         .unwrap();
+}
+
+/// The fixture must be a disposable, freshly prepared height-2059 generation.
+/// Each apply rebuilds the proposal, verifies its certificate, and commits it.
+#[test]
+#[ignore = "requires benchmarks/ledger-once/replay-tail.py"]
+fn archived_transactional_tail() {
+    let work = PathBuf::from(std::env::var_os("POSTFIAT_BLOCK_PROFILE_TAIL").unwrap());
+    let dir = work.join("parent");
+    let store = NodeStore::new(&dir);
+    assert_eq!(
+        store
+            .transactional_store()
+            .unwrap()
+            .meta()
+            .unwrap()
+            .finalized_height,
+        2059
+    );
+    for height in 2060..=2259 {
+        let input = work.join(height.to_string());
+        let block: BlockRecord =
+            read_json_file(&input.join("block.json"), "archived block").unwrap();
+        let expected: Vec<Receipt> =
+            read_json_file(&input.join("receipts.json"), "archived receipts").unwrap();
+        let h = block.header;
+        assert_eq!(h.height, height);
+        let applied = apply_batch_with_expected_commit_identity(
+            ApplyBatchOptions {
+                data_dir: dir.clone(),
+                batch_file: input.join("batch.json"),
+                certificate_file: Some(input.join("certificate.json")),
+            },
+            &ExpectedBatchCommitIdentity {
+                block_height: height,
+                block_hash: h.block_hash.clone(),
+                state_root: h.state_root.clone(),
+                certificate_id: h.certificate_id,
+            },
+        )
+        .unwrap();
+        let db = store.transactional_store().unwrap();
+        let tip = db.meta().unwrap();
+        assert_eq!(tip.finalized_block_hash, h.block_hash);
+        assert_eq!(tip.finalized_state_root, h.state_root);
+        assert_eq!(applied.receipts, expected);
+        for receipt in &expected {
+            assert_eq!(db.receipt(&receipt.tx_id).unwrap().as_ref(), Some(receipt));
+        }
+        let ids = applied
+            .receipts
+            .into_iter()
+            .map(|r| r.tx_id)
+            .collect::<Vec<_>>();
+        println!(
+            "TRANSACTIONAL_ROW {height} {} {}",
+            tip.finalized_state_root,
+            ids.join(",")
+        );
+    }
 }

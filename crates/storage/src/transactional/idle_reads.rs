@@ -24,6 +24,12 @@ struct Idle {
 // One validator per process. Concurrent unrelated stores can cause a miss.
 static IDLE: Mutex<Option<Idle>> = Mutex::new(None);
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static FAIL_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static FAIL_WATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 struct Backend {
     healthy: std::sync::atomic::AtomicBool,
     inner: FileBackend,
@@ -117,6 +123,10 @@ fn clean(watch: &OwnedFd) -> bool {
 }
 
 fn watch(file: &File) -> Option<OwnedFd> {
+    #[cfg(test)]
+    if FAIL_WATCH.take() {
+        return None;
+    }
     // Watch the actual locked inode, even if its pathname moved.
     let path = std::ffi::CString::new(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()?;
     // SAFETY: both calls borrow valid arguments. We own the returned descriptor.
@@ -156,6 +166,10 @@ impl StorageBackend for Backend {
         self.checked(self.inner.set_len(len))
     }
     fn sync_data(&self) -> io::Result<()> {
+        #[cfg(test)]
+        if FAIL_SYNC.take() {
+            return self.checked(Err(io::Error::other("injected backend sync error")));
+        }
         self.checked(self.inner.sync_data())
     }
     fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
@@ -191,4 +205,29 @@ impl StorageBackend for Backend {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+pub(super) fn assert_io_failure_prevents_handoff(store: &TransactionalStore) {
+    // Use a separate file descriptor so an out-of-range read goes through
+    // the real FileBackend without disturbing the redb transaction.
+    let path = store.database_path.with_extension("backend-test");
+    let file = File::create_new(path).unwrap();
+    let stat = file.metadata().unwrap();
+    let backend = Backend {
+        healthy: true.into(),
+        inner: FileBackend::new(file.try_clone().unwrap()).unwrap(),
+        file,
+        id: (stat.dev(), stat.ino(), [0; MAC_BYTES]),
+        reads: Arc::clone(&store.block_reads),
+    };
+    assert!(backend.reads.lock().unwrap().is_some());
+    assert!(backend.read(0, &mut [0]).is_err());
+    assert!(!backend.healthy.load(Ordering::Acquire));
+    backend.close().unwrap();
+    assert!(IDLE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_none_or(|slot| slot.id != backend.id));
 }

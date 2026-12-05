@@ -2511,6 +2511,15 @@ pub(super) fn verify_replayed_blocks_with_exports(
                 replay_receipt_ids.join(",")
             );
         }
+        #[cfg(test)]
+        if block.header.height == 2059 && replay_state_root == block.header.state_root {
+            if let Some(path) = std::env::var_os("POSTFIAT_BLOCK_PROFILE_PARENT_LEDGER") {
+                let file = std::fs::File::create_new(path)?;
+                let mut writer = std::io::BufWriter::new(file);
+                serde_json::to_writer(&mut writer, &ledger).map_err(invalid_data)?;
+                std::io::Write::flush(&mut writer)?;
+            }
+        }
         if replay_state_root != block.header.state_root {
             if ordered_history_v2_active {
                 return Err(io::Error::new(
