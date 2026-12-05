@@ -1,5 +1,8 @@
 #![allow(clippy::manual_is_multiple_of, clippy::needless_borrow)]
 
+#[cfg(feature = "new-devnet-accounts")]
+pub mod root_accounts;
+
 include!("protocol_requests.rs");
 include!("response_validation.rs");
 

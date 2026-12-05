@@ -11,6 +11,7 @@ publish = false
 path = "src/lib.rs"
 
 [features]
+new-devnet-accounts = ["experimental-slh"]
 admission-work-counts = []
 experimental-slh = ["dep:fips205"]
 mldsa-guest-acceleration = [

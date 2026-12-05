@@ -767,5 +767,23 @@ pub fn keygen_from_seed(
     }
 }
 
+/// Restore a SHA2-256s account root from the three FIPS 205 inputs in order.
+#[cfg(feature = "new-devnet-accounts")]
+#[inline(never)]
+pub fn root_key_from_seeds(seeds: &[u8; 96]) -> SignatureKeyPair {
+    use fips205::traits::{KeyGen, SerDes};
+    let (pk, sk) = sha2_256s::KG::keygen_from_seed::<32>(
+        seeds[..32].try_into().expect("SK.seed"),
+        seeds[32..64].try_into().expect("SK.prf"),
+        seeds[64..].try_into().expect("PK.seed"),
+    );
+    let secret = Zeroizing::new(sk.into_bytes());
+    SignatureKeyPair {
+        scheme: SignatureScheme::SlhDsaSha2_256s,
+        public_key: pk.into_bytes().to_vec(),
+        private_key: Zeroizing::new(secret.to_vec()),
+    }
+}
+
 #[cfg(test)]
 mod tests;
