@@ -1,6 +1,7 @@
 {
  "operations": {
   "account_set": "AccountSetOperation",
+  "appoint_everyday_key": "EverydayKeyAppointment",
   "asset_burn": "AssetBurnOperation",
   "asset_clawback": "AssetClawbackOperation",
   "asset_create": "AssetCreateOperation",
@@ -51,6 +52,7 @@
   "pftl_uniswap_route_init": "PftlUniswapRouteInitOperation",
   "pftl_uniswap_route_init_v2": "PftlUniswapRouteInitV2Operation",
   "pftl_uniswap_route_pause": "PftlUniswapRoutePauseOperation",
+  "replace_everyday_key": "EverydayKeyAppointment",
   "solana_bridge_proof_v1": "SolanaProofOperation",
   "trust_set": "TrustSetOperation",
   "vault_bridge_bucket_impair": "VaultBridgeBucketImpairOperation",
@@ -188,6 +190,11 @@
    "minimum_confirmations": "required",
    "handoff_controller_code_hash": "required",
    "wrapped_navcoin_code_hash": "required"
+  },
+  "EverydayKeyAppointment": {
+   "account": "required",
+   "epoch": "required",
+   "everyday_public_key_base64": "required"
   },
   "ExternalLaneExportOperationV1": {
    "sender": "required",
