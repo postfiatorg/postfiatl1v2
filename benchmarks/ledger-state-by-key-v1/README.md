@@ -1,6 +1,6 @@
 # Ledger state by key benchmark
 
-The five top-level configuration folders are the tagged controls from commit `0fb798210`. The matching folders in `validated/` contain the rerun. Each folder has the raw timed blocks and a summary. The design compares medians from the individual rows. [Specification and results](../../docs/specs/ledger-state-by-key-v1.md#decision)
+The five top-level configuration folders are the tagged controls from commit `0fb798210`. The matching folders in `validated/` contain the rerun. Each folder has the raw timed blocks and a summary. The design compares medians from the individual rows. [Specification and results](../../docs/specs/ledger-state-by-key-v1.md#storage-result-and-next-experiment)
 
 | Configuration | Stages at entry | Settings |
 |---|---|---|
