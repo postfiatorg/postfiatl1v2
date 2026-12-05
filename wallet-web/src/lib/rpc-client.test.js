@@ -383,6 +383,32 @@ test('submitSignedAssetTransactionFinality uses certified asset finality RPC met
   ]]);
 });
 
+test('submitSignedOfferTransaction uses the RPC parameter name the node reads', async () => {
+  // The node reads the transaction from `signed_offer_transaction_json`
+  // (crates/node/src/rpc_dispatch.rs, `mempool_submit_signed_offer_transaction`,
+  // and the SDK's validator for that request). Until the third review of #523
+  // this client sent `signed_offer_json`, which the node does not read, so
+  // every offer submit from the wallet failed with
+  // `missing --signed-offer-transaction-json`.
+  const calls = [];
+  const rpc = new RpcClient('ws://127.0.0.1:8080/rpc');
+  rpc.call = async (method, params, timeoutMs) => {
+    calls.push([method, params, timeoutMs]);
+    return { ok: true, result: { tx_id: 'offer-tx' } };
+  };
+
+  const result = await rpc.submitSignedOfferTransaction('signed-offer-json');
+
+  assert.equal(result.result.tx_id, 'offer-tx');
+  assert.deepEqual(calls, [[
+    'mempool_submit_signed_offer_transaction',
+    { signed_offer_transaction_json: 'signed-offer-json' },
+    30000,
+  ]]);
+  // The key the node does not read is not sent beside it.
+  assert.equal('signed_offer_json' in calls[0][1], false);
+});
+
 test('submitSignedEscrowTransactionFinality uses certified escrow finality RPC method', async () => {
   const calls = [];
   const rpc = new RpcClient('ws://127.0.0.1:8080/rpc');

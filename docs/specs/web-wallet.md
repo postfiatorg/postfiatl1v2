@@ -113,8 +113,8 @@ Constraint: `id` must be a string. `params` must be a flat JSON object. Max requ
 | `book_offers` | Order book for a pair | `pays_asset`, `gets_asset` |
 | `mempool_submit_signed_transfer` | Submit signed transfer | `signed_transfer_json` |
 | `mempool_submit_signed_payment_v2` | Submit signed native PFT payment with memos | `signed_payment_v2_json` |
-| `mempool_submit_signed_asset_transaction` | Submit signed asset tx | `signed_asset_json` |
-| `mempool_submit_signed_offer_transaction` | Submit signed offer tx | `signed_offer_json` |
+| `mempool_submit_signed_asset_transaction` | Submit signed asset tx | `signed_asset_transaction_json` |
+| `mempool_submit_signed_offer_transaction` | Submit signed offer tx | `signed_offer_transaction_json` |
 | `receipts` | Transaction receipt | `tx_id?`, `limit?` |
 | `blocks` | Recent blocks | `from_height?`, `limit?` |
 | `validators` | Validator registry | none |

@@ -343,8 +343,8 @@ requires the finality submit capability.
 | `mempool_submit_signed_transfer_finality` | `signed_transfer_json` | Finality write; used first for non-memo native PFT transfers. |
 | `mempool_submit_signed_transfer` | `signed_transfer_json` | Write; fallback for non-memo native PFT transfers if finality submit is unavailable. |
 | `mempool_submit_signed_payment_v2` | `signed_payment_v2_json` | Finality-flag write; required for native PFT payments with memos and admitted by the RPC allowlist when `--allow-mempool-submit-finality` is enabled. |
-| `mempool_submit_signed_asset_transaction` | `signed_asset_json` | Write; used for issued asset transactions. |
-| `mempool_submit_signed_offer_transaction` | `signed_offer_json` | Write; used for DEX offer transactions. |
+| `mempool_submit_signed_asset_transaction` | `signed_asset_transaction_json` | Write; used for issued asset transactions. |
+| `mempool_submit_signed_offer_transaction` | `signed_offer_transaction_json` | Write; used for DEX offer transactions. |
 | `receipts` | `tx_id` | Read. |
 | `tx` | `tx_id` | Read. |
 | `status` | none | Read; also sent as a fire-and-forget heartbeat every 30 seconds. |
