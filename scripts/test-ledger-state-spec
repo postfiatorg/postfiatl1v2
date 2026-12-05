@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Reproduce the Part S wire vectors and Part B frame table without a node."""
+
+import hashlib
+import hmac
+import re
+import struct
+import unittest
+from pathlib import Path
+
+SPECS = Path(__file__).resolve().parents[1] / "docs/specs"
+EMPTY = bytes(48)
+
+
+def hash384(data):
+    return hashlib.sha3_384(data).digest()
+
+
+def blob(data):
+    return struct.pack(">I", len(data)) + data
+
+
+def state_root(rows):
+    entries = []
+    for key, value in rows.items():
+        path = hash384(b"\x03" + key)
+        value_hash = hash384(b"\x02" + value)
+        leaf = hash384(b"\x00" + path + value_hash)
+        entries.append((int.from_bytes(path, "big"), leaf))
+
+    def fold(group, bit):
+        if not group:
+            return EMPTY
+        if len(group) == 1:
+            return group[0][1]
+        if bit < 0:
+            raise ValueError("distinct keys have identical paths")
+        left = [item for item in group if not item[0] & (1 << bit)]
+        right = [item for item in group if item[0] & (1 << bit)]
+        return hash384(b"\x01" + fold(left, bit - 1) + fold(right, bit - 1))
+
+    return fold(entries, 383)
+
+
+def wrap(root):
+    return hash384(b"\x04postfiat.state.sbk1\x00\x01T" + EMPTY + struct.pack(">I", 1) + root)
+
+
+class SpecificationVectors(unittest.TestCase):
+    def test_storage_vectors(self):
+        spec = (SPECS / "ledger-state-by-key-v1.md").read_text()
+        singleton = state_root({b"a": b""})
+        pair = state_root({b"a": b"", b"b": b"v"})
+        self.assertEqual(state_root({}), EMPTY)
+        self.assertNotEqual(singleton, EMPTY)
+        self.assertEqual(pair, state_root({b"b": b"v", b"a": b""}))
+
+        key = b"a"
+        payload = b"postfiat.transactional-store.value.v1\x00\x00\x08state_v1" + blob(key) + bytes(8)
+        mac = hmac.digest(bytes(range(32)), payload, "sha3_384")
+        sealed = b"\x01" + mac
+        put = b"\x01" + blob(key) + b"\x00" + blob(sealed)
+        body = b"".join([
+            b"PFWAL2", struct.pack(">Q", 1), EMPTY, bytes([0x11]) * 48,
+            bytes(8), wrap(EMPTY), b"\x01" + singleton, b"\x01" + wrap(singleton),
+            blob(b"X"), struct.pack(">II", 0, 1), put,
+        ])
+        prefix = struct.pack(">Q", 8 + len(body) + 32) + body
+        record = prefix + hashlib.sha256(prefix).digest()
+        self.assertEqual(len(record), 377)
+        expected = re.findall(r"^\| [^|]+ \| ([0-9a-f]{64,96}) \|$", spec, re.MULTILINE)
+        actual = [singleton, pair, wrap(singleton), mac, hashlib.sha256(record).digest()]
+        self.assertEqual([value.hex() for value in actual], expected)
+
+    def test_frame_table(self):
+        spec = (SPECS / "block-and-vote-format-v1.md").read_text()
+        samples = [row for row in spec.splitlines() if row.startswith("| `n = ")]
+        self.assertEqual(len(samples), 10)
+        limit = 4 * 1024**2
+        payload = 2 * 1024**2
+        for row in samples:
+            columns = row.strip("| ").split("|")
+            n, k = map(int, re.findall(r"\d+", columns[0]))
+            with self.subTest(n=n, k=k):
+                self.assertLessEqual(k, n)
+                vote_set = 54 + k * (5 + 4627)
+                qc = 1 + 16 + 1 + 1 + 657 + 4 + vote_set
+                tc = 1 + 16 + 1 + 723 + 2 + k * 723 + 4 + vote_set
+                proposal = 6138
+                refs = 2 + k * 48
+                live = 4665 + 4 + payload + 4 + proposal + 5 + tc + refs
+                core_commit = 1 + proposal + 2 * (4 + qc) + 5 + tc + refs
+                core = 4665 + 8 + payload + core_commit
+                per_frame = (limit - 4665 - 10) // (4 + qc)
+                frames = (k + per_frame - 1) // per_frame
+                archive = 20 + payload + core_commit + k * (4 + qc - 48)
+                actual = [qc, tc, live, core, limit - core, frames, archive]
+                expected = [int(cell.split()[0].replace(",", "")) for cell in columns[1:]]
+                self.assertEqual(actual, expected)
+
+
+if __name__ == "__main__":
+    unittest.main()

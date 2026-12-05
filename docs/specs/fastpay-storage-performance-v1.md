@@ -228,3 +228,7 @@ On every checkpoint read, including pending prune recovery, validate its binding
 Supply and commitment inventory checks deliberately bind these two ledger fields to Rust wildcards in `crates/execution/src/issued_asset_ledger_helpers.rs:1721–1722`, `crates/node/src/state_commitment.rs:801–802,2000–2001` and `crates/node/src/block_replay_wallet.rs:3182–3183`. Keep those exhaustive field matches. Neither list contributes a balance. Ledger constructors start both lists empty.
 
 The [file and line inventory](fastpay-storage-reader-inventory.md) records the workspace search behind this table, including field access without a FastPay type on the same line, tests, fixtures and clients.
+
+## SBK1 storage and execution profile
+
+For a successor genesis selecting [Part S](ledger-state-by-key-v1.md) and [Part R](ledger-rows-and-execution-v1.md), the ten key/value families in the commitment appendix remain the row projection. R6/R8's old startup and resident-memory rejection does not apply to the verified startup scan or the resident live-state digest index of Part S. Measure both separately. Re-execute from genesis for sync. A block's foreground path still must pass the no-scan controls. No pre-anchor spend, apply or acknowledgement is valid in this profile. The old ML-DSA-65 verifier, fixed hex limits and old epoch/registry digest are not successor signature rules. Part R records exactly which historical authority and reservation questions remain open before enabling issuance.
