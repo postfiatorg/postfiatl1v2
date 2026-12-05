@@ -92,6 +92,7 @@ executables = ["fastpay_v3_check"]
 "FastPayV3.sumOwnedObjects_append" = "a2e10d828c44450960a9b1ebf3c01b3c66d33040a9e3df76702bc0a29d5e12a7"
 "FastPayV3.traceFixed_certified_payment_never_cancelled" = "204cb4f6b0cd9c4bdf916f1038742ebcee60fc837ed09afba87baa9c765fe2dd"
 "FastPayV3.traceFixed_conserves" = "c05f5ad713bd307183e38d158e79fbeef4d40a42c540b769326dead613d46f10"
+"FastPayV3.traceFixed_fences_append_only" = "b4ca8b2ff0c5ebddd30699f8a0f5c269e87cf97dd8b197a4a6f92a2e7cb9a89f"
 "FastPayV3.traceFixed_safety" = "d44bc28d7827a256831952b412f7632cecfd20596933f4cf187689d30622f89c"
 "FastPayV3.validVoters_sub_map" = "14c4435668d238f367c12cb2eea7353dab43a9ac1f9aa5377816790461dc4a99"
 "FastPayV3.verifyCancelAttestations_spec" = "e6443d3834e981afe2c874e4e8eeaef77c4d31261a46f3a90b07099f936f2760"
