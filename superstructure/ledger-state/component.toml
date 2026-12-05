@@ -4,16 +4,22 @@ kind = "feature"
 core = true
 visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
-summary = "The new chain's state format: a block reads and writes only the entries it changes. Design not approved; nothing built."
+summary = "Proposed keyed storage engine and ledger execution rules for the successor chain. Storage has independent test vectors. Execution and launch parameters have open questions."
 depends_on = ["execution-and-state", "consensus"]
 proof_not_applicable = "No design is approved yet, so there is nothing to model. A proof requirement is set when the design is accepted."
 
-# No [spec]: the proposed spec is in an open draft pull request (#520) and has not been accepted.
-# The checker reports this as a gap on purpose.
+[spec]
+path = "docs/specs/ledger-state-by-key-v1.md"
+
+[assurance]
+required = ["spec-fact-check", "code-review", "performance-audit"]
 
 [code]
 paths = []
 keywords = ["state_tree_prototype", "ledger-state-by-key"]   # source files that name one of these belong to this component
+
+[[docs]]
+path = "docs/specs/ledger-rows-and-execution-v1.md"
 
 [[docs]]
 path = "docs/status/new-chain-work-state.md"

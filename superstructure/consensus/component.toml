@@ -39,6 +39,9 @@ keywords = ["cobalt", "compact_vote", "CompactVote", "compact vote", "compact-vo
 path = "docs/specs/consensus-compact-vote-v1.md"
 
 [[docs]]
+path = "docs/specs/block-and-vote-format-v1.md"
+
+[[docs]]
 path = "docs/status/vote-bloat-work-state.md"
 
 [[docs]]
