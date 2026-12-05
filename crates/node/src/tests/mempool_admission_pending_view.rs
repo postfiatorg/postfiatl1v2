@@ -1434,3 +1434,43 @@ fn admission_version_backoff_has_a_fixed_attempt_budget() {
     ));
     assert_eq!(attempts, 3);
 }
+
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+fn root_controls_use_the_existing_mempool_and_block_executor() {
+    use postfiat_rpc_sdk::root_accounts::{sign_control, Domain, EverydayBackup, Operation, RootBackup};
+    use postfiat_types::root_accounts::ChainHash;
+
+    let mut net = init_net("root-account-admission");
+    net.genesis.root_account_hash = Some(ChainHash::Sha3_384);
+    net.store.write_genesis(&net.genesis).unwrap();
+    let domain = Domain {
+        chain_hash: ChainHash::Sha3_384, chain_id: net.genesis.chain_id.clone(),
+        genesis: hex_to_bytes(&genesis_hash(&net.genesis)).unwrap().try_into().unwrap(),
+        protocol_version: net.genesis.protocol_version,
+    };
+    let root = RootBackup::from_entropy(&domain, &[45; 32]).unwrap();
+    let key_a = EverydayBackup::generate().unwrap().restore().unwrap();
+    let key_b = EverydayBackup::generate().unwrap().restore().unwrap();
+    let mut state = net.store.read_ledger().unwrap();
+    state.accounts[0].balance -= FUNDING;
+    state.accounts.push(Account::new(root.address.to_string(), FUNDING, None));
+    net.store.write_ledger(&state).unwrap();
+    for (operation, sequence) in [(Operation::Appoint(key_a.public_key), 1), (Operation::Replace(key_b.public_key.clone()), 2)] {
+        let json = String::from_utf8(sign_control(&root, &domain, operation, sequence, sequence - 1, 400).unwrap()).unwrap();
+        let request = serde_json::json!({"id": "control", "method":"mempool_submit_signed_asset_transaction_finality","params":{"signed_asset_transaction_json": &json}});
+        assert!(serde_json::to_vec(&request).unwrap().len() <= crate::rpc_http_edge::MAX_RPC_REQUEST_BYTES);
+        submit_signed_asset_transaction_json_to_mempool(SignedAssetTransactionJsonSubmitOptions {
+            data_dir: net.data_dir.clone(), signed_asset_transaction_json: json,
+        }).unwrap();
+    }
+    let (_, receipts) = include(&net, "appoint-and-rotate", 2);
+    assert_eq!(receipts.len(), 2);
+    assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
+    let state = net.store.read_ledger().unwrap();
+    let account = state.account(&root.address.to_string()).unwrap();
+    assert_eq!(account.public_key_hex.as_deref(), Some(bytes_to_hex(&key_b.public_key).as_str()));
+    assert_eq!(account.root_authority.as_ref().unwrap().epoch, 2);
+    assert_eq!(account.sequence, 2);
+    fs::remove_dir_all(net.data_dir).unwrap();
+}

@@ -1,5 +1,5 @@
 //! Apply a verified root control on the existing asset execution overlay.
-use postfiat_crypto_provider::{hex_to_bytes, signature::validate_public_key};
+use postfiat_crypto_provider::{bytes_to_hex, signature::validate_public_key};
 use postfiat_types::{
     root_accounts::{EVERYDAY, ROOT},
     AssetTransactionOperation, EverydayKeyAppointment, LedgerState, RootAuthority,
@@ -32,10 +32,11 @@ pub(super) fn apply_control(
         .epoch
         .checked_add(1)
         .ok_or(("epoch_overflow", "key epoch exhausted".into()))?;
-    let key = hex_to_bytes(&op.everyday_public_key_hex)
+    let key = op
+        .everyday_key()
         .map_err(|e| ("bad_everyday_key", e.to_string()))?;
     validate_public_key(EVERYDAY, &key).map_err(|e| ("bad_everyday_key", e.to_string()))?;
-    account.public_key_hex = Some(op.everyday_public_key_hex.clone());
+    account.public_key_hex = Some(bytes_to_hex(&key));
     account.root_authority = Some(RootAuthority {
         root_public_key_hex: tx.public_key_hex.clone(),
         everyday_scheme: EVERYDAY.algorithm_id().into(),

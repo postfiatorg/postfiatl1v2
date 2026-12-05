@@ -3902,17 +3902,27 @@ fn append_external_event_proof_commitment(
 pub struct EverydayKeyAppointment {
     pub account: String,
     pub epoch: u64,
-    pub everyday_public_key_hex: String,
+    /// Base64 keeps both root controls within the existing RPC request bound.
+    pub everyday_public_key_base64: String,
 }
 impl EverydayKeyAppointment {
+    pub fn everyday_key(&self) -> Result<Vec<u8>, String> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let len = root_accounts::EVERYDAY.public_key_len();
+        if self.everyday_public_key_base64.len() != len.div_ceil(3) * 4 {
+            return Err("invalid everyday key length".into());
+        }
+        let key = STANDARD.decode(&self.everyday_public_key_base64)
+            .map_err(|_| "invalid everyday key encoding".to_owned())?;
+        if key.len() != len { return Err("invalid everyday key length".into()); }
+        Ok(key)
+    }
     fn validate(&self) -> Result<(), String> {
         validate_text_field("appointment.account", &self.account)?;
-        validate_lower_hex_len("appointment.everyday_public_key_hex", &self.everyday_public_key_hex,
-            postfiat_crypto_provider::SignatureScheme::MlDsa87.public_key_len() * 2)
+        self.everyday_key().map(|_| ())
     }
     fn signing_bytes(&self) -> Vec<u8> {
-        format!("account={}\nepoch={}\neveryday_public_key_hex={}\n",
-            self.account, self.epoch, self.everyday_public_key_hex).into_bytes()
+        format!("account={}\nepoch={}\neveryday_public_key_base64={}\n", self.account, self.epoch, self.everyday_public_key_base64).into_bytes()
     }
 }
 

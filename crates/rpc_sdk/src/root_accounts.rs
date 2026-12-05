@@ -190,7 +190,10 @@ pub fn sign_control(
     let appointment = EverydayKeyAppointment {
         account: backup.address.to_string(),
         epoch,
-        everyday_public_key_hex: bytes_to_hex(key),
+        everyday_public_key_base64: base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            key,
+        ),
     };
     let operation = if first {
         AssetTransactionOperation::AppointEverydayKey(appointment)
