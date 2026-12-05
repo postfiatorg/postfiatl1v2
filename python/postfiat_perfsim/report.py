@@ -21,9 +21,14 @@ TIME_SPREAD_FACTOR = 2.0
 TIME_MIN_OBSERVATIONS = 40         # the count from which a 95th percentile is given
 TIME_RESOLVABLE_MAX_PCT = 50.0     # a limit wider than this sees no change under it
 GROSS_TIME_PCT = 100.0             # twice as slow
+# Below this count a time is never judged, not even for a gross change: its
+# median is one or two observations. Three runs of one binary on a busy machine
+# moved the median of a six-transaction step by 149 %.
+GROSS_MIN_OBSERVATIONS = 10
 
 EXIT = {"PASS": 0, "FAIL": 1, "NOT DECIDED": 3, "NOT COMPARABLE": 4}
 
+WHY_UNJUDGED = "fewer than ten observations"
 WHY_TOO_FEW = "too few observations"
 WHY_ONE_REFERENCE = "one earlier run"
 WHY_NOISY = "earlier runs too far apart"
@@ -481,9 +486,12 @@ def judge_time(title: str, path: tuple[str, ...], stat: str, direction: str, old
     every run, and earlier runs close enough that the limit is
     `TIME_RESOLVABLE_MAX_PCT` or less. The spread is the earlier runs' own: the
     new run cannot widen the limit it is judged by. Without that evidence the
-    row is `not decided` and the comparison says so; only a gross change is a
-    regression. A number the earlier runs have and the new one lacks is
-    `missing` and fails; a number withheld for a stated reason is not decided.
+    row is `not decided` and the comparison says so, and only a gross change is
+    a regression. Under `GROSS_MIN_OBSERVATIONS` observations in any run the
+    number is never judged: its median is one or two observations, and between
+    two runs of one code it moves as far as a regression would. A number the
+    earlier runs have and the new one lacks is `missing` and fails; a number
+    withheld for a stated reason is not decided.
     """
 
     kind = "rate" if stat == "rate" else "time"
@@ -532,6 +540,11 @@ def judge_time(title: str, path: tuple[str, ...], stat: str, direction: str, old
     limit = TIME_FLOOR_PCT if spread is None else max(TIME_FLOOR_PCT, TIME_SPREAD_FACTOR * spread)
     row.update(old=old, new=new, change_pct=change, spread_pct=spread, limit_pct=round(limit, 2),
                observations=fewest)
+    if fewest < GROSS_MIN_OBSERVATIONS:
+        row.update(verdict="not decided", reason=(
+            f"never judged: it rests on {fewest} observations and needs {GROSS_MIN_OBSERVATIONS} "
+            "for any judgement at all (its median is one or two observations)"))
+        return row
     lacking = []
     if len(old_runs) < 2:
         lacking.append(WHY_ONE_REFERENCE)
@@ -550,7 +563,7 @@ def judge_time(title: str, path: tuple[str, ...], stat: str, direction: str, old
     worst = min(old_values) if kind == "rate" else max(old_values)
     beyond = None if not worst else (new - worst) / worst * 100.0
     if kind == "rate":
-        gross = worst > 0 and new <= worst / (1.0 + GROSS_TIME_PCT / 100.0) and fewest >= TIME_MIN_OBSERVATIONS
+        gross = worst > 0 and new <= worst / (1.0 + GROSS_TIME_PCT / 100.0)
         how = f"less than 1/{1.0 + GROSS_TIME_PCT / 100.0:g} of the fastest earlier rate"
     elif stat == "median":
         # Not one observation of the new run as fast as the slowest earlier run's median.
@@ -568,7 +581,8 @@ def judge_time(title: str, path: tuple[str, ...], stat: str, direction: str, old
         row.update(verdict="worse", decides=True, evidence="a gross change: " + how)
         return row
     why = {WHY_ONE_REFERENCE: "one earlier run, so the spread of this number between runs is not known",
-           WHY_TOO_FEW: f"too few observations (it rests on {fewest}; {TIME_MIN_OBSERVATIONS} are needed)",
+           WHY_TOO_FEW: f"too few observations for a small change (it rests on {fewest}; "
+                        f"{TIME_MIN_OBSERVATIONS} are needed)",
            WHY_NOISY: f"the earlier runs differ by {spread} %, so a change under {limit:.0f} % cannot be seen here"}
     row.update(verdict="not decided", reason="; ".join(why[name] for name in lacking)
                + "; here only a gross change is called a regression")
@@ -648,8 +662,8 @@ def brief(row: dict[str, Any]) -> dict[str, Any]:
 
 def why_key(row: dict[str, Any]) -> str:
     reason = row.get("reason") or ""
-    for key, text in ((WHY_TOO_FEW, "too few observations"), (WHY_NOISY, "earlier runs differ by"),
-                      (WHY_ONE_REFERENCE, "one earlier run")):
+    for key, text in ((WHY_UNJUDGED, "never judged"), (WHY_TOO_FEW, "too few observations"),
+                      (WHY_NOISY, "earlier runs differ by"), (WHY_ONE_REFERENCE, "one earlier run")):
         if text in reason:
             return key
     return "other"
@@ -675,7 +689,8 @@ def compare(new: dict[str, Any] | list[dict[str, Any]], old: dict[str, Any] | li
     - Failed proposals, view changes and transactions not confirmed decide when
       they go from none to some.
     - A time or a rate is judged by a limit only with enough evidence (see
-      `judge_time`); elsewhere only a gross change is a regression.
+      `judge_time`). Elsewhere, with ten or more observations behind it, only a
+      gross change is a regression; under ten it is never judged.
     """
 
     new_runs = new if isinstance(new, list) else [new]
@@ -758,6 +773,7 @@ def compare(new: dict[str, Any] | list[dict[str, Any]], old: dict[str, Any] | li
                        "time_floor_pct": TIME_FLOOR_PCT, "time_spread_factor": TIME_SPREAD_FACTOR,
                        "time_min_observations": TIME_MIN_OBSERVATIONS,
                        "time_resolvable_max_pct": TIME_RESOLVABLE_MAX_PCT,
+                       "gross_min_observations": GROSS_MIN_OBSERVATIONS,
                        "gross_time_pct": GROSS_TIME_PCT},
         "times_judged_against_a_measured_spread": not reasons and any(
             row.get("judged") and row["kind"] in ("time", "rate") for row in rows),
@@ -783,7 +799,9 @@ def headline(report: dict[str, Any]) -> str:
                                     if report["not_decided"] else ""))
     if verdict == "NOT DECIDED":
         kinds = report.get("not_enough_evidence_by_kind") or {}
-        parts = [f"{count} rest on fewer than {TIME_MIN_OBSERVATIONS} observations" if key == WHY_TOO_FEW
+        parts = [f"{count} are never judged (fewer than {GROSS_MIN_OBSERVATIONS} observations)"
+                 if key == WHY_UNJUDGED
+                 else f"{count} rest on fewer than {TIME_MIN_OBSERVATIONS} observations" if key == WHY_TOO_FEW
                  else f"{count} have earlier runs too far apart to see a small change" if key == WHY_NOISY
                  else f"{count} have one earlier run only" if key == WHY_ONE_REFERENCE else f"{count} ({key})"
                  for key, count in kinds.items()]
@@ -811,8 +829,10 @@ def render_compare(report: dict[str, Any]) -> str:
               f"{fmt(tol['memory_pct'])} %; a time {fmt(tol['time_spread_factor'])} times the spread "
               f"between the earlier runs and at least {fmt(tol['time_floor_pct'])} %, judged only where "
               f"the number rests on {tol['time_min_observations']} or more observations in every run and "
-              f"that limit is {fmt(tol['time_resolvable_max_pct'])} % or less; elsewhere a change is "
-              f"a regression only when gross (more than {fmt(tol['gross_time_pct'])} % worse)",
+              f"that limit is {fmt(tol['time_resolvable_max_pct'])} % or less; with fewer observations a "
+              f"change is a regression only when gross (more than {fmt(tol['gross_time_pct'])} % worse "
+              f"than the slowest earlier run), and under {tol['gross_min_observations']} observations "
+              "a number is never judged",
               "",
               "| Number | Old | New | Change % | Spread % | Limit % | Verdict | Decides | Why not judged |",
               "| --- | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |"]

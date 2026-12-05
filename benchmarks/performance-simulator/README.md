@@ -107,11 +107,13 @@ What is judged, and when:
   is NOT DECIDED and never FAIL or PASS. Only a gross change is a regression
   there: more than twice as slow as the slowest earlier run, with none of the
   new run's observations as fast as that run's median.
+- Under ten observations a time is never judged, not even for a gross change:
+  its median is one or two observations, and between two runs of one code it
+  moves as far as a regression would.
 
-So the quick template `local-4-smoke` (2 to 28 observations in a step) can
-never be judged on a time: comparing three of its runs gives NOT DECIDED. It
-still catches a chain that is twice as slow, a bigger block and a heavier
-validator.
+So a comparison of the quick template `local-4-smoke` (2 to 28 observations in
+a step) is NOT DECIDED on its times when the code is unchanged, and still
+fails on a chain three times slower, a bigger block and a heavier validator.
 
 A number the earlier runs have and the new one lacks fails. A result file that
 disagrees with itself (counts that do not add up, a step that passed without

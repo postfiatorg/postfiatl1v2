@@ -1084,7 +1084,21 @@ def test_compare_a_chain_three_times_slower_fails():
     assert out["verdict"] == "FAIL" and out["exit_code"] == 1 and out["pass"] is False
     median = row(out, "time to confirm, median")
     assert median["verdict"] == "worse" and median["decides"] is True
-    assert "twice as slow" in median["evidence"]
+    assert "twice as slow as the slowest earlier run" in median["evidence"]
+    # Sixteen observations are enough to see a chain three times slower; five are not: their
+    # median is one or two observations, and between runs of one code it moves as far.
+    def of_count(run_id, count, median):
+        return result_fixture(run_id=run_id, steps=[
+            {**result_fixture()["steps"][0], "time_to_confirm_s": series(median, count=count)}])
+
+    sixteen = report.compare(of_count("n", 16, 3.0), [of_count("o1", 16, 1.0)])
+    assert sixteen["verdict"] == "FAIL"
+    assert row(sixteen, "time to confirm, median")["decides"] is True
+    five = report.compare(of_count("n", 5, 3.0), [of_count("o1", 5, 1.0), of_count("o2", 5, 1.0)])
+    small = row(five, "time to confirm, median")
+    assert (small["change_pct"], small["verdict"], small["decides"]) == (200.0, "not decided", False)
+    assert "never judged: it rests on 5 observations" in small["reason"]
+    assert five["verdict"] == "NOT DECIDED"
     assert row(out, "time to confirm, p95")["verdict"] == "worse"
     assert row(out, "transactions per second")["verdict"] == "worse"       # a rate too
     assert row(out, "time to make a block, median")["verdict"] == "worse"
@@ -1155,29 +1169,56 @@ def test_compare_does_not_fail_a_run_of_unchanged_code_on_a_step_too_short_to_ju
     observations. A number that rests on so few is not judged: the answer is
     that there is not enough evidence, and never a regression."""
 
-    def smoke(run_id, gap, round_ms, confirm):
+    def smoke(run_id, gap, round_ms, confirm, count=5):
         out = result_fixture(run_id=run_id)
         step = out["steps"][0]
-        step["time_to_confirm_s"] = series(confirm, count=5)
-        step["time_until_final_s"] = series(confirm - 0.1, count=5)
-        step["blocks"].update(count=5, gap_s=series(gap, count=4), make_block_s=series(round_ms, count=5))
+        step["time_to_confirm_s"] = series(confirm, count=count)
+        step["time_until_final_s"] = series(confirm - 0.1, count=count)
+        step["blocks"].update(count=count, gap_s=series(gap, count=count - 1),
+                              make_block_s=series(round_ms, count=count))
         return out
 
+    def many(run_id, confirm):
+        """A step of sixteen transactions, as `transfer-many` in the smoke template."""
+        out = result_fixture(run_id=run_id)
+        out["steps"][0]["time_to_confirm_s"] = series(confirm, count=16)
+        out["steps"][0]["throughput_tps"] = round(16 / confirm / 10, 3)
+        return out
+
+    # The first step of three real runs of one binary (the second review's): 4 to 5 observations.
     old = [smoke("run1", 0.711, 0.467, 0.807), smoke("run2", 0.710, 0.443, 0.780)]
-    third = smoke("run3", 0.790, 0.415, 0.804)
-    out = report.compare(third, old)
+    out = report.compare(smoke("run3", 0.790, 0.415, 0.804), old)
     assert (out["verdict"], out["exit_code"], out["regressions"]) == ("NOT DECIDED", 3, [])
     gap = row(out, "gap between blocks, median")
-    assert (gap["old"], gap["new"], gap["change_pct"], gap["limit_pct"]) == (0.710, 0.790, 11.27, 10.0)
-    assert gap["verdict"] == "not decided" and "too few observations" in gap["reason"]
+    assert (gap["old"], gap["new"], gap["change_pct"]) == (0.710, 0.790, 11.27)
+    assert gap["verdict"] == "not decided" and "never judged: it rests on 4 observations" in gap["reason"]
+    assert out["not_enough_evidence_by_kind"] == {"fewer than ten observations": out["not_decided"]}
+    assert "are never judged (fewer than 10 observations)" in report.headline(out)
+    # The six-transaction swap step of three real runs of one binary on 5 December: 1.415 s, 1.072 s
+    # and 2.672 s. Twice as slow as one reference on the same code: still not a regression.
+    out = report.compare(smoke("run3", 0.92, 0.558, 2.672, count=6),
+                         [smoke("run1", 0.706, 0.468, 1.415, count=6), smoke("run2", 1.025, 0.534, 1.072, count=6)])
+    assert out["verdict"] == "NOT DECIDED" and out["regressions"] == []
+    # Sixteen observations: a tenth slower than the references is not judged either, three times
+    # slower is a gross change, and references far apart make no verdict.
+    references = [many("run1", 1.689), many("run2", 1.643)]
+    out = report.compare(many("run3", 1.816), references)
+    confirm = row(out, "time to confirm, median")
+    assert (confirm["change_pct"], confirm["verdict"]) == (10.53, "not decided")
+    assert "too few observations for a small change" in confirm["reason"]
     assert out["not_enough_evidence_by_kind"] == {"too few observations": out["not_decided"]}
     assert "rest on fewer than 40 observations" in report.headline(out)
-    # Two references that are far apart do not make a verdict either.
-    far = [smoke("run1", 0.538, 0.322, 0.612), smoke("run2", 0.905, 0.381, 1.026)]
-    out = report.compare(smoke("run3", 0.549, 0.393, 1.156), far)
+    out = report.compare(many("run3x3", 5.448), references)
     confirm = row(out, "time to confirm, median")
-    assert (confirm["spread_pct"], confirm["verdict"]) == (67.65, "not decided")
-    assert "differ by 67.65 %" in confirm["reason"] and out["verdict"] == "NOT DECIDED"
+    assert (confirm["verdict"], confirm["decides"]) == ("worse", True)
+    assert row(out, "transactions per second")["verdict"] == "worse"
+    assert out["verdict"] == "FAIL"
+    out = report.compare(many("run3", 1.6), [many("run1", 1.2), many("run2", 1.8)])
+    confirm = row(out, "time to confirm, median")
+    assert confirm["spread_pct"] == 50.0 and confirm["verdict"] == "not decided"
+    assert "differ by 50.0 %" in confirm["reason"] and out["verdict"] == "NOT DECIDED"
+    # The rate rests on the step's 50 confirmations and is beyond a limit of 50 % as well.
+    assert out["not_enough_evidence_by_kind"] == {"too few observations": 1, "earlier runs too far apart": 1}
 
 
 def test_compare_sizes_at_one_vote_tuple_that_every_run_has():
