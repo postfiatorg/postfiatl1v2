@@ -3209,6 +3209,23 @@ mod admission_route_tests {
 
     #[test]
     fn rpc_admission_and_quote_use_the_current_snapshot() {
+        // This measures a warm, single-store RPC server. Other node tests open
+        // independent chains and legitimately evict the process-wide checkpoints.
+        const CHILD: &str = "POSTFIAT_TEST_ADMISSION_SNAPSHOT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "validator_loop::admission_route_tests::rpc_admission_and_quote_use_the_current_snapshot", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         let mut context = crate::child_dispatch_limit_tests::child_dispatch_test_context(2, 1);
         let dir = std::env::temp_dir().join(format!(
             "admission-route-{}-{}",
