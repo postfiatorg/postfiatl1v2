@@ -43,8 +43,7 @@ path = "deployments/wallet-bridge-mainnet-20260730"
 [[kpi]]
 name = "Wallet installs"
 unit = "installs"
-measurement = "Cumulative installations of the Post Fiat wallet. No public installation counter is available."
+measurement = "Cumulative wallet installations. An installation counter is unavailable."
 source = "no source yet"
-good = 1
-bad = 0
+informational = true
 max_age_seconds = 86400

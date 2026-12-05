@@ -5,7 +5,7 @@ from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
-from http.client import HTTPException
+from http.client import HTTPException, HTTPSConnection
 import json
 import math
 import os
@@ -14,6 +14,7 @@ import signal
 import tempfile
 import time
 import urllib.request
+from urllib.parse import urlsplit
 
 from component_kpis import declarations
 
@@ -36,7 +37,7 @@ def integer(value):
 
 
 def instant(value):
-    check(type(value) in (int, float) and math.isfinite(value) and 0 < value <= time.time())
+    check(type(value) in (int, float) and math.isfinite(value) and 0 < value <= time.time() + 60)
     return value
 
 
@@ -75,9 +76,18 @@ def fetch(request):
     return json.loads(data)
 
 
-def rpc(method, **params):
+def rpc(method, connection=None, **params):
     data = json.dumps(dict(version="postfiat-local-rpc-v1", id="kpi", method=method, params=params)).encode()
-    response = fetch(urllib.request.Request(RPC, data=data, headers={"Content-Type": "application/json"}))
+    headers = {"Content-Type": "application/json"}
+    if connection is None:
+        response = fetch(urllib.request.Request(RPC, data=data, headers=headers))
+    else:
+        connection.request("POST", urlsplit(RPC).path, data, headers)
+        with connection.getresponse() as reply:
+            check(reply.status == 200)
+            raw = reply.read(8_000_001)
+            check(len(raw) <= 8_000_000)
+            response = json.loads(raw)
     check(response["ok"] is True and response["id"] == "kpi")
     return response["result"]
 
@@ -85,30 +95,53 @@ def rpc(method, **params):
 def explorer(path):
     response = fetch(EXPLORER + path)
     meta = response["meta"]
-    check(response["ok"] is True and integer(meta["index_height"]) == integer(meta["chain_height"]))
+    check(response["ok"] is True)
+    indexed = integer(meta["index_height"])
     age = meta["status_age"]
-    check(type(age) in (int, float) and age >= 0 and time.time() - instant(meta["built_at"]) + age <= 120)
-    return response["data"], meta["index_height"]
+    check(type(age) in (int, float) and age >= 0 and max(0, time.time() - instant(meta["built_at"])) + age <= 120)
+    return response["data"], indexed
 
 
-def replica():
-    state = rpc("status")
+def explorer_tip():
+    summary, tip = explorer("/summary")
+    check(summary["network"]["chain_id"] == CHAIN and integer(summary["height"]) == tip)
+    return tip
+
+
+def replica(connection=None):
+    state = rpc("status", connection=connection)
     check(state["chain_id"] == CHAIN and state["replica_ready"] is True)
-    height = integer(state["block_height"])
-    # The replica can report zero lag while a public explorer already sees newer blocks.
-    data, indexed = explorer(f"/block/{height}")
-    block = data["block"]
-    check(height <= indexed and block["height"] == height and block["hash"] == state["block_tip_hash"])
-    observed = time.time() if height == indexed else instant(block["time"])
-    return state, observed
+    integer(state["block_height"])
+    return state
 
 
 def sample(value, observed, **extra):
     return dict(value=value, observed_at=stamp(observed), **extra)
 
 
+def partial(reason, **extra):
+    return sample(None, time.time(), status="partial", reason=reason, **extra)
+
+
+def replica_delay():
+    tip = explorer_tip()
+    state = replica()
+    height = state["block_height"]
+    observed = time.time()
+    if height >= tip:
+        return [sample(0, observed, height=height)]
+    data, _ = explorer(f"/block/{height + 1}")
+    block = data["block"]
+    check(block["height"] == height + 1 and block["parent"] == state["block_tip_hash"]
+          and block["evidence"] == "cross-checked")
+    if block["time_source"] != "seen by the explorer":
+        return [partial("first missing block has no explorer observation time", height=height)]
+    seconds = max(0, int(observed - instant(block["time"])))
+    return [sample(seconds, observed, height=height)]
+
+
 def deposits():
-    state, observed = replica()
+    replica()  # Verify the network and readiness. The amount response has no height.
     d = rpc("vault_bridge_status", asset_id=PFUSDC)
     check(d["asset_id"] == PFUSDC and d["schema"] == "postfiat-vault-bridge-status-v1")
     items = d["bridge_deposits"]
@@ -119,62 +152,99 @@ def deposits():
         check(isinstance(item["status"], str) and item["status"])
         if item["status"] == "finalized":
             total += integer(item["amount_atoms"])
-    check(rpc("status")["block_tip_hash"] == state["block_tip_hash"])
-    return [sample(total / 1_000_000, observed, height=state["block_height"])]
+    return [sample(total / 1_000_000, time.time())]
 
 
-def votes():
-    summary, tip = explorer("/summary")
-    check(summary["network"]["chain_id"] == CHAIN and integer(summary["height"]) == tip)
-    end = time.time()
-    height, count, newer = tip, 0, end
-    while height > 0:
-        # Pin pagination to the starting tip even if the chain advances mid-read.
-        page, _ = explorer(f"/blocks?before={height + 1}")
-        blocks = page["blocks"]
-        check(isinstance(blocks, list) and blocks)
-        for block in blocks:
-            check(block["height"] == height and block["evidence"] != "disputed")
-            at = instant(block["time"])
-            check(at <= newer and block["time_source"] in ("seen by the explorer", "validator vote record"))
-            if at <= end - 86400:
-                return [sample(count, end, height=tip)]
-            count += integer(block["votes"])
-            newer, height = at, height - 1
-    return [sample(count, end, height=tip)]
+def signers():
+    tip = explorer_tip()
+    if tip == 0:
+        return [partial("no block certificate yet")]
+    data, _ = explorer(f"/block/{tip}")
+    block = data["block"]
+    header = block["header"]
+    check(block["evidence"] == "cross-checked" and header["height"] == block["height"] == tip)
+    members = header["validators"]
+    check(isinstance(members, list) and members and len(set(members)) == len(members))
+    votes = header["votes"]
+    check(isinstance(votes, list) and all(type(v["accept"]) is bool for v in votes))
+    voters = [v["validator"] for v in votes]
+    check(set(voters).issubset(members) and len(set(voters)) == len(voters))
+    share = 100 * sum(v["accept"] for v in votes) / len(members)
+    return [sample(share, time.time(), height=tip)]
 
 
-def nav():
-    state, observed = replica()
-    profiles = state["active_nav_profiles"]
-    check(isinstance(profiles, list) and profiles)
-    rows = []
-    for profile in profiles:
-        asset = profile["asset_id"]
+def eligible_profiles(state):
+    profiles = {}
+    for p in state["active_nav_profiles"]:
+        asset = p["asset_id"]
         check(isinstance(asset, str) and len(asset) == 96 and all(c in "0123456789abcdef" for c in asset))
-        try:
-            report = rpc("nav_reserve_proof_status", asset_id=asset)
-            height = integer(report["current_height"])
-            check(report["asset_id"] == asset and report["found"] is True and
-                  report["chain_id"] == CHAIN and height == state["block_height"])
-            packet = next((p for p in report["packets"] if p["state"] == "finalized" and
-                           p["reserve_packet_hash"] == profile["finalized_reserve_packet_hash"] and
-                           p["epoch"] == profile["finalized_epoch"]), None)
-            # Age since submission is a lower bound on the age of the underlying proof.
-            age = height - integer(packet["submitted_at_height"]) if packet else None
-            check(age is None or age >= 0)
-            if age is not None and age > integer(profile["max_snapshot_age_blocks"]):
-                row = sample(0, observed, reason="stale reserve proof")
+        check(type(p["halted"]) is bool)
+        if not p["halted"] and integer(p["finalized_epoch"]) and integer(p["max_snapshot_age_blocks"]):
+            check(asset not in profiles)
+            profiles[asset] = p
+    return profiles
+
+
+def proof_row(profile, connection):
+    asset = profile["asset_id"]
+    report = rpc("nav_reserve_proof_status", connection=connection, asset_id=asset)
+    height = integer(report["current_height"])
+    check(report["asset_id"] == asset and report["found"] is True and report["chain_id"] == CHAIN)
+    meta = dict(series=asset, height=height)
+    active = report["active_profile"]
+    if (not active or active["profile_id"] != profile["profile_id"] or
+            active["max_snapshot_age_blocks"] != profile["max_snapshot_age_blocks"]):
+        return partial("profile changed during observation", **meta)
+    packet = next((p for p in report["packets"] if p["state"] == "finalized" and
+                   p["reserve_packet_hash"] == profile["finalized_reserve_packet_hash"] and
+                   p["epoch"] == profile["finalized_epoch"]), None)
+    if not packet:
+        return partial("finalized proof missing from bounded history", **meta)
+    age = height - integer(packet["observation_not_after"])
+    check(age >= 0)
+    if age > profile["max_snapshot_age_blocks"]:
+        return sample(0, time.time(), reason="stale reserve proof", **meta)
+    return partial("prover availability unknown", **meta)
+
+
+def nav(expected):
+    # Reuse a TLS connection for expected assets. Ordinary devnet profiles need no packet requests.
+    connection = HTTPSConnection(urlsplit(RPC).hostname, timeout=6)
+    try:
+        # Compare with a tip sampled first so ordinary new blocks do not invalidate the observation.
+        tip = explorer_tip() if expected else None
+        state = replica(connection)
+        profiles = eligible_profiles(state)
+        monitored = set(expected).intersection(profiles)
+        rows = []
+        for asset, profile in profiles.items():
+            meta = dict(series=asset, height=state["block_height"])
+            if asset not in monitored:
+                row = partial("no live expectation", **meta)
+            elif state["block_height"] < tip:
+                row = partial("replica behind explorer", **meta)
             else:
-                reason = "no source yet for prover GPU availability"
-                if packet is None:
-                    reason = "finalized proof missing from bounded history; " + reason
-                row = sample(None, observed, status="partial", reason=reason)
-        except READ_ERRORS:
-            row = sample(None, observed, status="failed", reason="reserve proof read failed")
-        rows.append(dict(row, series=asset, height=state["block_height"]))
-    check(len({r["series"] for r in rows}) == len(rows))
-    return rows
+                try:
+                    row = proof_row(profile, connection)
+                except READ_ERRORS:
+                    connection.close()
+                    row = sample(None, time.time(), status="failed", reason="reserve proof read failed", **meta)
+            rows.append(row)
+        if monitored and state["block_height"] >= tip:
+            end = replica(connection)
+            latest = eligible_profiles(end)
+            for i, row in enumerate(rows):
+                asset = row["series"]
+                if asset in monitored and (latest.get(asset) != profiles[asset] or
+                                           not state["block_height"] <= row["height"] <= end["block_height"]):
+                    rows[i] = partial("profile changed during observation", series=asset, height=end["block_height"])
+        discovered = {p["asset_id"] for p in state["active_nav_profiles"]}
+        for asset in expected:
+            if asset not in discovered:
+                rows.append(partial("expected asset absent from replica", series=asset, height=state["block_height"]))
+        return rows or [partial("no eligible live profiles")]
+    finally:
+        connection.close()
 
 
 def activity(path):
@@ -196,13 +266,19 @@ def collect(output, activity_file, timeout):
             print("Collection already in progress.")
             return
         batch = []
-        readers = {"rpc:nav-proof": nav, "rpc:vault-deposits": deposits, "rpc:explorer-votes": votes,
+        readers = {"rpc:vault-deposits": deposits, "rpc:tip-signers": signers,
+                   "rpc:replica-delay": replica_delay,
                    "command:activity-count": lambda: activity(activity_file)}
         for product, component, spec in declarations(ROOT):
             source = spec["source"]
             try:
                 with deadline(timeout):
-                    rows = readers[source]() if source in readers else [dict(value=None, status="no source yet")]
+                    if source == "rpc:live-nav-proof":
+                        rows = nav(spec["expected_assets"])
+                    elif source == "no source yet":
+                        rows = [dict(value=None, status="no source yet")]
+                    else:
+                        rows = readers[source]()
             except Deadline:
                 rows = [dict(value=None, status="failed", reason="source deadline exceeded")]
             except READ_ERRORS:

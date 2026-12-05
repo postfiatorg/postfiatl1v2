@@ -1,5 +1,6 @@
 """Component manifest KPI contract shared by the checker and collector."""
 import math
+import re
 from pathlib import Path
 
 try:
@@ -7,9 +8,9 @@ try:
 except ImportError:
     import tomli as tomllib
 
-SOURCES = {"rpc:nav-proof", "rpc:vault-deposits", "rpc:explorer-votes",
+SOURCES = {"rpc:live-nav-proof", "rpc:vault-deposits", "rpc:tip-signers", "rpc:replica-delay",
            "command:activity-count", "no source yet"}
-FIELDS = {"name", "unit", "measurement", "source", "good", "bad", "max_age_seconds"}
+FIELDS = {"name", "unit", "measurement", "source", "max_age_seconds"}
 
 
 def finite_number(value):
@@ -26,22 +27,36 @@ def validate(entries):
     names = set()
     for index, k in enumerate(entries, 1):
         problem = []
-        if not isinstance(k, dict) or set(k) != FIELDS:
-            errors.append(f"kpi #{index}: expected fields {sorted(FIELDS)}")
+        if not isinstance(k, dict):
+            errors.append(f"kpi #{index}: expected a table")
+            continue
+        info = k.get("informational") is True
+        expected = FIELDS | ({"informational"} if info else {"good", "bad"})
+        if k.get("source") == "rpc:live-nav-proof":
+            expected.add("expected_assets")
+        if set(k) != expected:
+            errors.append(f"kpi #{index}: expected fields {sorted(expected)}")
             continue
         for field in ("name", "unit", "measurement", "source"):
             if not isinstance(k[field], str) or not k[field].strip():
                 problem.append(f"invalid {field}")
         name = k["name"]
         if isinstance(name, str):
+            name = name.strip()
             if name in names:
                 problem.append("duplicate name")
             names.add(name)
         if not isinstance(k["source"], str) or k["source"] not in SOURCES:
             problem.append("unknown source")
-        if not all(finite_number(k[f]) for f in ("good", "bad")) or k["good"] == k["bad"]:
+        if "expected_assets" in expected:
+            assets = k["expected_assets"]
+            if (not isinstance(assets, list) or
+                    not all(isinstance(a, str) and re.fullmatch(r"[a-f0-9]{96}", a) for a in assets) or
+                    len(set(assets)) != len(assets)):
+                problem.append("expected_assets must contain distinct 96-hex asset IDs")
+        if not info and (not all(finite_number(k[f]) for f in ("good", "bad")) or k["good"] == k["bad"]):
             problem.append("good and bad must be distinct finite numbers")
-        if type(k["max_age_seconds"]) is not int or k["max_age_seconds"] <= 0:
+        if type(k["max_age_seconds"]) is not int or not 0 < k["max_age_seconds"] < 2**63:
             problem.append("max_age_seconds must be a positive integer")
         errors.extend(f"kpi #{index}: {reason}" for reason in problem)
     return errors

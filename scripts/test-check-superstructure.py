@@ -97,7 +97,8 @@ class CheckSuperstructureAssuranceTests(unittest.TestCase):
                 f.write('id = "tasks"\n[kpi]\nname = "tasks"\n')
             rc, report = run_checker(tmp)
             self.assertNotEqual(rc, 0)
-            self.assertTrue(any("integrations/external" in err for err in report["errors"]))
+            self.assertTrue(any("integrations/external" in err and "kpi" in err for err in report["errors"]))
+            self.assertTrue(any("title is required" in err for err in report["errors"]))
 
     def test_valid_passed_record_marks_component_assured(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -1259,6 +1259,8 @@ def main(root=ROOT, argv=None, now=None):
                 manifest = tomllib.load(fh)
             if manifest.get("id") != path.parent.name:
                 errors.append(f"{path.relative_to(root)}: id must equal folder name")
+            if not isinstance(manifest.get("title"), str) or not manifest["title"].strip():
+                errors.append(f"{path.relative_to(root)}: title is required")
             errors.extend(f"{path.relative_to(root)}: {err}" for err in validate_kpis(manifest.get("kpi")))
         except (ValueError, OSError) as err:
             errors.append(f"{path.relative_to(root)}: {err}")
