@@ -1,8 +1,24 @@
 # Orchard private payments v1.1
 
-Asset-Orchard moves value between public accounts and a private note pool. A deposit burns public value into a note. A swap exchanges two whole notes without change or a proof fee. A holder can withdraw to a public recipient. A governed route can issue or redeem a NAVCoin using private notes.
+Asset-Orchard moves value between public accounts and private notes. Two repairs changed what a validator must verify.
 
-**Status at 5 December 2026.** On devnet-2, deposit binding began at block 2263 and the repaired circuits began at 2264. The repository records a rehearsal and no live deposit, swap or private withdrawal under those rules. Orchard has **0 of 3 required reviews passed**. [Recorded chain status](#which-rules-are-in-force)
+- **Deposit binding (H).** A new deposit must show that its note commitment matches the asset and amount in its signed burn. Before H this match was not required. H also applies the asset-policy check to disclosed withdrawals.
+- **Sound circuits (S).** Swap v5 and one-note v3 bind consecutive rows of the range and commitment accumulators. Earlier generations did not enforce all of those links. An accepted pre-S proof alone does not establish the repaired guarantees.
+
+**Devnet-2 activated H at block 2263 and S at 2264.** The repository records six validators on the release, an archive replay through 2259 and a rehearsal. It records no live deposit, swap or private withdrawal under the new rules. No complete audit establishes the value of every historical note. The Orchard box has **0 of 3 required reviews passed**. [Dated chain record](#which-rules-are-in-force)
+
+| Term | Meaning |
+| --- | --- |
+| Note | Commits to one asset, a positive 64-bit amount, an owner and randomness. A note's commitment and encrypted output are public. |
+| Anchor | Retained Merkle root against which the spender proves note membership. |
+| Nullifier | One-use public spend marker. The same note gives the same nullifier. |
+| H and S | H starts deposit binding and the disclosed-withdrawal policy check. S selects swap v5 and one-note v3 proofs. The including block determines which rule applies. |
+| NAVCoin and settlement asset | A NAVCoin represents governed net asset value. Primary issue accepts the settlement asset. Primary redemption returns it. |
+| Reserve packet, band and FX fix | The packet supplies the pricing reference for an epoch. The band limits deviation in basis points. A foreign-exchange fix sets a negotiated rate and limits when and how much can be filled. |
+| B23 facility | A governed NAVCoin issuance and redemption facility with a named spread recipient in its v2 policy. It uses the public redemption path to book that recipient’s management credit. |
+| PQ pool | A separate post-quantum ledger. Upstream Orchard, Asset-Orchard and the cleartext debug pool also keep distinct records. |
+
+R1–R25 and R38–R41 specify protocol and ledger rules. R26–R28 specify historical and debug behavior. R29–R37 bind their named builders, governance, clients and services. The dated repair index and chain record are evidence about those rules. Validators use the [activation tables](#actions-state-and-activation), [state transitions](#pool-state-and-transitions) and [wire specification](#wire-specification). Wallet developers also use [R29–R35](#rule-r29) and the [wallet format](orchard-private-payments-v1-wallet-format.md). The dated [repair index](#repairs-merged-to-main-and-where-the-spec-states-them) links rules and tests to main revision `cd480946c5ea48a96d1ca20aafbcfe77341dc210`. A dagger (†) marks an opt-in test.
 
 ## Repairs merged to main and where the spec states them
 
@@ -38,19 +54,6 @@ This index covers 20 November through 5 December 2026. On devnet-2, H = 2263 and
 ## Privacy by action
 
 **What stays private.** Validators verify a swap without seeing its note openings. The reference builder sees both parties' spend material and publishes the actual input commitment references. A deposit used by that builder can therefore be linked to its swap. A primary output publishes its own future spend marker. A disclosed withdrawal publishes viewing material as well as the opening. A private withdrawal ordinarily hides the spent commitment, although its public asset and amount can narrow the possibilities. These distinctions matter even if every proof verifies.
-
-| Term | Meaning |
-| --- | --- |
-| Note | Commits to one asset, a positive 64-bit amount, an owner and randomness. A note's commitment and encrypted output are public. |
-| Anchor | Retained Merkle root against which the spender proves note membership. |
-| Nullifier | One-use public spend marker. The same note gives the same nullifier. |
-| H and S | H starts deposit binding and the disclosed-withdrawal policy check. S selects swap v5 and one-note v3 proofs. The including block determines which rule applies. |
-| NAVCoin and settlement asset | A NAVCoin represents governed net asset value. Primary issue accepts the settlement asset. Primary redemption returns it. |
-| Reserve packet, band and FX fix | The packet supplies the pricing reference for an epoch. The band limits deviation in basis points. A foreign-exchange fix sets a negotiated rate and limits when and how much can be filled. |
-| B23 facility | A governed NAVCoin issuance and redemption facility with a named spread recipient in its v2 policy. It uses the public redemption path to book that recipient’s management credit. |
-| PQ pool | A separate post-quantum ledger. Upstream Orchard, Asset-Orchard and the cleartext debug pool also keep distinct records. |
-
-R1–R25 and R38–R41 specify protocol and ledger rules. R26–R28 specify historical and debug behavior. R29–R37 bind their named builders, governance, clients and services. The dated repair index and chain record are evidence about those rules. Validators use the [activation tables](#actions-state-and-activation), [state transitions](#pool-state-and-transitions) and [wire specification](#wire-specification). Wallet developers also use [R29–R35](#rule-r29) and the [wallet format](orchard-private-payments-v1-wallet-format.md). The dated [repair index](#repairs-merged-to-main-and-where-the-spec-states-them) links rules and tests to main revision `cd480946c5ea48a96d1ca20aafbcfe77341dc210`. A dagger (†) marks an opt-in test.
 
 ### Public fields and guarantees
 
@@ -418,7 +421,16 @@ Suppose block 100 schedules S for 200. A proposal at block 120 for 250 cannot mo
 
 <a id="rule-r34"></a>
 
-**R34. Gateway preflight and retry.** *Gateway.* On a retry that now fails preflight, query the receipt for the reserved intent. Use a matching existing record. For an unknown or abandoned node receipt, the gateway resubmits its reserved bytes for an inclusion check. A gateway-abandoned intent needs an explicit wallet retry. Unanimous permanent Orchard refusals give HTTP 409. [Full procedure](orchard-private-payments-v1-wallet-format.md#rule-r34)
+**R34. Gateway preflight and retry.** *Gateway and wallet.* A gateway reserves one set of action bytes for an intent. Each configured source reports its own view. A missing acknowledgement cannot establish what another source included.
+
+| Situation | Required action |
+| --- | --- |
+| Fresh intent | Check each source's next-block schedule. Submit the saved bytes to a source that passes. Record a final Orchard refusal from a source that returns one. |
+| Retry now fails preflight with a final code | Query that source's receipt for the original intent. Use a matching existing record. A failed lookup leaves its state unresolved. |
+| Node receipt is `pending_unknown` or `abandoned` | The gateway resubmits the saved bytes so that node checks its ordered batches. If the gateway itself marked the whole intent abandoned, an explicit wallet retry must requeue it first. |
+| No source acknowledged the intent | Return HTTP 409 only when every configured source reports the same final Orchard code. Conflicting final results give an unknown state. A partial response cannot establish unanimous refusal. |
+
+The final codes are `asset_orchard_legacy_circuit_replay_only`, `asset_orchard_private_egress_legacy_circuit_replay_only` and `asset_orchard_ingress_v2_missing_commitment_opening`. [Detailed procedure](orchard-private-payments-v1-wallet-format.md#rule-r34)
 
 [`private-actions.js:240,537`][source-28] · [`private-actions.js:551,566,685`][source-139] (retry) · [`test_private_actions.js`][source-137] · [`shielded-navswap.test.js:385`][source-32]
 
@@ -494,6 +506,8 @@ For deposit batch IDs, serialize the burn object in this order: `unsigned, algor
 The inner proof records use lowercase hex with two digits per byte and no prefix or whitespace. Field elements, scalars and compressed keys occupy 32 bytes. A binding hash and a spend signature each occupy 64 bytes. A diversifier occupies 11 bytes. An encrypted output is 1–4,096 bytes and a proof is 1–1,048,576 bytes. The 16-byte tag limb has its own case rule above. In primary actions the reservation ID, policy hash and pricing packet hash each contain 48 bytes. The subscription nonce contains 32. [Hex parsing](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard.rs#L4418) · [Typed limits](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard.rs#L166)
 
 For a swap, each vector of input or output data has two entries in its prescribed order. The four accounting records are two inputs followed by two outputs in the signature. The signed burn contains `unsigned`, `algorithm_id`, `public_key_hex` and `signature_hex`. The burn is verified under the public-asset transaction rules. The deposit builder omits an absent opening. An outer primary payload carries `output_validity_action_json` as JSON text inside a string. Consensus parses the one-note proof action and signs its compact typed encoding. [Signed burn](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/types/src/transactions_mempool_receipts.rs#L4664) · [Hex-limb decoder](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard.rs#L228)
+
+The reference JavaScript gateway enforces narrower transport limits on numeric fields it serializes. Its `u64` serializer accepts unquoted integers from zero through `Number.MAX_SAFE_INTEGER` (9,007,199,254,740,991). Its `hex128` serializer requires 32 lowercase hex digits. Consensus still uses unsigned 64-bit values and the Rust limb decoder above. A quoted decimal string does not satisfy an integer field. [Gateway serializer](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/wallet-proxy/private-actions.js#L135)
 
 #### Batch ID serialization
 
