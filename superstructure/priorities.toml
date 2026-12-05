@@ -5,6 +5,15 @@
 # SEEDED from big_milestone/pillars in pillar-number order. The order, owners and component links are the founder's to set.
 
 [[priority]]
+id = "new-chain"
+title = "The new chain: state by key, signature schemes, compact votes, 250 ms blocks"
+document = "docs/status/new-chain-work-state.md"
+owner = ""
+components = ["ledger-state", "execution-and-state", "signatures", "consensus", "navcoin"]
+tasks = ["task_a4da59a375067cc56a440b3b36175bff", "task_33d7eb43694e9894ab6bdc92dbba49d0", "task_cff8fa3e294f7c6b8f9f4ee181b13b6f", "task_b213d94063ab29b65cee8c6dd7cc64cf", "task_4b14803a9d2242db987c0c16739856f7", "task_4fe7ce0ffefa6987613a96695e11dad0", "task_fb9b718ad1bf6231e7ef898b02e92f96"]
+terms = ["ledger state by key", "state by key", "keyed ledger", "state tree", "new chain", "new-chain", "performance simulator", "validator scaling plan", "multi-scheme signature"]
+
+[[priority]]
 id = "network-p0s"
 title = "Network P0s: signature types, latency and jitter, bloat, performance"
 document = "big_milestone/pillars/12-network-p0s.md"
