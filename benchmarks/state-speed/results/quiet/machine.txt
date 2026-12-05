@@ -1,0 +1,25 @@
+UTC 2026-12-05T14:59:46Z
+Linux 5.15.0-173-generic x86_64 GNU/Linux
+CPU(s):                                  32
+Model name:                              AMD Ryzen 9 5950X 16-Core Processor
+Thread(s) per core:                      2
+Core(s) per socket:                      16
+MemTotal:       131787732 kB
+cgroup cpu.max 3071999 100000
+cgroup memory.max 129551564800
+cgroup io.stat 259:0 rbytes=1599635456 wbytes=28787238400 rios=255041 wios=78563 dbytes=0 dios=0
+Type       1B-blocks        Avail
+overlay 322122547200 293228552192
+/ rw,relatime overlay overlay rw,[path],[path],[path]
+/etc/hosts rw,relatime xfs /dev/nvme0n1p3 rw,attr2,inode64,logbufs=8,logbsize=32k,prjquota
+/proc/sys ro,nosuid,nodev,noexec,relatime proc proc rw
+/sys/class/nvme/nvme0/model WD_BLACK SN850X 4000GB
+/sys/class/nvme/nvme0/firmware_rev 624361WD
+/sys/block/nvme0n1/queue/write_cache write back
+/sys/block/nvme0n1/queue/fua 1
+/sys/block/nvme0n1/queue/logical_block_size 512
+/sys/fs/xfs/nvme0n1p3
+/dev/nvme0 absent
+drop_caches read-only
+rustc 1.95.0 (59807616e 2026-04-14)
+cargo 1.95.0 (f2d3ce0bd 2026-03-21)

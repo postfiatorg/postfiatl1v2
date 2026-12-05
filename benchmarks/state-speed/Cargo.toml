@@ -1,0 +1,27 @@
+[package]
+name = "state-speed"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+name = "postfiat_state_tree_prototype"
+path = "generated/src/lib.rs"
+
+[[bin]]
+name = "profile"
+path = "generated/src/prototype.rs"
+
+[features]
+sha-384 = []
+
+[dependencies]
+redb = "=4.2.0"
+libc = "0.2"
+sha2 = "=0.10.9"
+sha3 = "=0.11.0"
+fjall = "=3.1.13"
+rusqlite = { version = "=0.43.0", features = ["bundled"] }
+rayon = "1.10"

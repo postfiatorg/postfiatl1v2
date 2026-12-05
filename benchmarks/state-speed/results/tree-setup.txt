@@ -1,0 +1,51 @@
+ready 11000000 Binary 48 memory index_bytes 1271926468 root f00e5cfeb2162b328bdfd65609b840f83ea999cb0fa71a3faf560953e4e4975436d453379631b343d785cedebeaed492 load 11.37,12.39,13.22
+resident 11000000 Binary 48 memory pinned_bytes 0 VmRSS:	 1256440 kB
+ready 11000000 Radix 48 memory index_bytes 1232126804 root 1281eb9cba982f945c0829c72bf1008703529f2a08d25ca55dc5a524c96b5d35fcccbc1aa3b2ec7927089b2091270977 load 11.26,12.35,13.20
+resident 11000000 Radix 48 memory pinned_bytes 0 VmRSS:	 1233196 kB
+ready 11000000 Bucket 48 memory index_bytes 1280081732 root bf97b6b4b78baa21ae36a0dea2e149afa21b3271ab7c15d2d7c009dffea0ca7006590ae68bdc63d521fa8b8090222da0 load 11.26,12.35,13.20
+resident 11000000 Bucket 48 memory pinned_bytes 0 VmRSS:	 1279960 kB
+ready 11000000 Binary 32 memory index_bytes 886371972 root 5fde077a8530ca91ec0895835b4949e9158ebf6a4198fd0db1a3419f35ae0c40 load 10.99,12.26,13.16
+resident 11000000 Binary 32 memory pinned_bytes 0 VmRSS:	  879672 kB
+ready 11000000 Radix 32 memory index_bytes 859710732 root 391069596d2387bceebe8337e80b903004d7685d000cc254b2a55c26f20c07e7 load 10.91,12.22,13.14
+resident 11000000 Radix 32 memory pinned_bytes 0 VmRSS:	  866628 kB
+ready 11000000 Bucket 32 memory index_bytes 892006908 root c9d402989d60137b4c93135533b50b887978307f14291ac4678e2aa6345ef006 load 10.91,12.22,13.14
+resident 11000000 Bucket 32 memory pinned_bytes 0 VmRSS:	  897168 kB
+ready 21000000 Binary 48 memory index_bytes 2311926468 root 751d10a9da9bd39384c214e4eefab22cb7346b92b44991fdd67ae16c0670e6de3b0f2f3ac475d884ed6c8c38fe1ada31 load 16.24,13.39,13.42
+resident 21000000 Binary 48 memory pinned_bytes 0 VmRSS:	 2272000 kB
+full prototype reference 21007500 entries root 554eb32420b6cfb3a1586309bc1b751e956a568222c2c3fa9f90500c90615d16893001ca966feca526599a223a9fe498 elapsed_ms 25107.986 load 15.63,13.48,13.45
+ready 21000000 Binary 48 warm index_bytes 2327501300 root 751d10a9da9bd39384c214e4eefab22cb7346b92b44991fdd67ae16c0670e6de3b0f2f3ac475d884ed6c8c38fe1ada31 load 15.63,13.48,13.45
+resident 21000000 Binary 48 warm pinned_bytes 0 VmRSS:	 2305812 kB
+ready 21000000 Binary 48 cold index_bytes 2327501300 root 751d10a9da9bd39384c214e4eefab22cb7346b92b44991fdd67ae16c0670e6de3b0f2f3ac475d884ed6c8c38fe1ada31 load 16.34,13.78,13.55
+resident 21000000 Binary 48 cold pinned_bytes 0 VmRSS:	 2315028 kB
+ready 21000000 Binary 48 accounts index_bytes 2327501300 root 751d10a9da9bd39384c214e4eefab22cb7346b92b44991fdd67ae16c0670e6de3b0f2f3ac475d884ed6c8c38fe1ada31 load 16.15,13.78,13.55
+resident 21000000 Binary 48 accounts pinned_bytes 3911727459 VmRSS:	 6135188 kB
+ready 21000000 Radix 48 memory index_bytes 2279546372 root d8178d3dbb0370dcb188f178561219203454708b8484da5eb0082f39e16e4c586a54397dde8bb85654c22ea40f94a14e load 20.24,15.58,14.20
+resident 21000000 Radix 48 memory pinned_bytes 0 VmRSS:	 2267188 kB
+ready 21000000 Radix 48 warm index_bytes 2279546372 root d8178d3dbb0370dcb188f178561219203454708b8484da5eb0082f39e16e4c586a54397dde8bb85654c22ea40f94a14e load 20.06,15.62,14.22
+resident 21000000 Radix 48 warm pinned_bytes 0 VmRSS:	 2268468 kB
+ready 21000000 Radix 48 cold index_bytes 2279546372 root d8178d3dbb0370dcb188f178561219203454708b8484da5eb0082f39e16e4c586a54397dde8bb85654c22ea40f94a14e load 18.18,15.49,14.20
+resident 21000000 Radix 48 cold pinned_bytes 0 VmRSS:	 2269492 kB
+ready 21000000 Bucket 48 memory index_bytes 2327501300 root 9dbc7e4ceab4c422c12fc7961234c9e4ed3c81361748b8fd249eb76d14b0e2979c4b22d70eb9272b59eb09035b15f552 load 17.92,15.48,14.21
+resident 21000000 Bucket 48 memory pinned_bytes 0 VmRSS:	 2312228 kB
+ready 21000000 Bucket 48 warm index_bytes 2327501300 root 9dbc7e4ceab4c422c12fc7961234c9e4ed3c81361748b8fd249eb76d14b0e2979c4b22d70eb9272b59eb09035b15f552 load 17.85,15.50,14.22
+resident 21000000 Bucket 48 warm pinned_bytes 0 VmRSS:	 2315556 kB
+ready 21000000 Bucket 48 cold index_bytes 2327501300 root 9dbc7e4ceab4c422c12fc7961234c9e4ed3c81361748b8fd249eb76d14b0e2979c4b22d70eb9272b59eb09035b15f552 load 16.28,15.27,14.16
+resident 21000000 Bucket 48 cold pinned_bytes 0 VmRSS:	 2316324 kB
+ready 21000000 Binary 32 memory index_bytes 1606371972 root 85c89594f04524296f1b648081fdd4f4d1bd640cc5e66a69397ab2cd159343fb load 14.82,15.02,14.11
+resident 21000000 Binary 32 memory pinned_bytes 0 VmRSS:	 1583124 kB
+ready 21000000 Radix 32 memory index_bytes 1584876732 root f148e081dcadb0d1152ebd5e0f48e560c67cee615b96838b8b75cc858c7226eb load 14.82,15.02,14.11
+resident 21000000 Radix 32 memory pinned_bytes 0 VmRSS:	 1575276 kB
+ready 21000000 Bucket 32 memory index_bytes 1617172908 root dd2c9a93691d8c795a8067df82e8a3c97a4a3536ea0fe0e074b719dad3148812 load 14.82,15.02,14.11
+resident 21000000 Bucket 32 memory pinned_bytes 0 VmRSS:	 1605960 kB
+ready 21000000 Binary 32 warm index_bytes 1606371972 root 85c89594f04524296f1b648081fdd4f4d1bd640cc5e66a69397ab2cd159343fb load 13.74,14.77,14.04
+resident 21000000 Binary 32 warm pinned_bytes 0 VmRSS:	 1583252 kB
+ready 21000000 Binary 32 cold index_bytes 1617172908 root 85c89594f04524296f1b648081fdd4f4d1bd640cc5e66a69397ab2cd159343fb load 14.09,14.78,14.06
+resident 21000000 Binary 32 cold pinned_bytes 0 VmRSS:	 1615572 kB
+ready 21000000 Radix 32 warm index_bytes 1584876732 root f148e081dcadb0d1152ebd5e0f48e560c67cee615b96838b8b75cc858c7226eb load 14.56,14.87,14.10
+resident 21000000 Radix 32 warm pinned_bytes 0 VmRSS:	 1583756 kB
+ready 21000000 Radix 32 cold index_bytes 1584876732 root f148e081dcadb0d1152ebd5e0f48e560c67cee615b96838b8b75cc858c7226eb load 14.82,14.88,14.12
+resident 21000000 Radix 32 cold pinned_bytes 0 VmRSS:	 1586316 kB
+ready 21000000 Bucket 32 warm index_bytes 1617172908 root dd2c9a93691d8c795a8067df82e8a3c97a4a3536ea0fe0e074b719dad3148812 load 14.51,14.82,14.10
+resident 21000000 Bucket 32 warm pinned_bytes 0 VmRSS:	 1614340 kB
+ready 21000000 Bucket 32 cold index_bytes 1617172908 root dd2c9a93691d8c795a8067df82e8a3c97a4a3536ea0fe0e074b719dad3148812 load 15.22,14.96,14.16
+resident 21000000 Bucket 32 cold pinned_bytes 0 VmRSS:	 1618692 kB
