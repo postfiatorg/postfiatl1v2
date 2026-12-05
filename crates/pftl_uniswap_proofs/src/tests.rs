@@ -107,6 +107,7 @@ mod export_v2 {
             include_bytes!("../../ethereum-contracts/test/fixtures/navcoin-export-values.bin")
         );
         let checkpoint = ExportProofInput::Checkpoint {
+            target_payload_json: "[]".into(),
             witness: Box::new(PftlUniswapCheckpointProofWitnessV1 {
                 schema: PFTL_UNISWAP_CHECKPOINT_PROOF_WITNESS_SCHEMA_V1.into(),
                 chain_id: witness.chain_id.clone(),
@@ -146,6 +147,7 @@ mod export_v2 {
         let ExportProofInput::Receipt {
             witness,
             base_route_config_digest,
+            ..
         } = receipt()
         else {
             unreachable!()
@@ -201,6 +203,219 @@ mod export_v2 {
             &first[36 * 32..37 * 32],
             &next[36 * 32..37 * 32],
             "same export ID"
+        );
+    }
+
+    fn rotation() -> ExportProofInput {
+        serde_json::from_str(include_str!(
+            "../../../programs/pftl-uniswap-receipt-v2/fixtures/rotation.json"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn five_of_six_authorize_rotation_and_next_child() {
+        let input = rotation();
+        let ExportProofInput::Checkpoint { witness, .. } = &input else {
+            unreachable!()
+        };
+        let step = &witness.finality_ancestry[0];
+        for (block, members) in [
+            (&step.block, &step.committee),
+            (&witness.block, &witness.committee),
+        ] {
+            let qc = &block
+                .header
+                .consensus_v2_commit
+                .as_ref()
+                .unwrap()
+                .precommit_qc;
+            assert_eq!((members.len(), qc.quorum, qc.votes.len()), (6, 5, 5));
+        }
+        assert_eq!((step.committee_epoch, witness.committee_epoch), (7, 8));
+        let output = input.verify().unwrap();
+        assert_eq!(
+            output.as_slice(),
+            include_bytes!("../../ethereum-contracts/test/fixtures/navcoin-rotation-values.bin")
+        );
+        assert_ne!(&output[9 * 32..10 * 32], &output[10 * 32..11 * 32]);
+        let child: ExportProofInput = serde_json::from_str(include_str!(
+            "../../../programs/pftl-uniswap-receipt-v2/fixtures/rotation-child.json"
+        ))
+        .unwrap();
+        let next = child.verify().unwrap();
+        assert_eq!(
+            next.as_slice(),
+            include_bytes!(
+                "../../ethereum-contracts/test/fixtures/navcoin-rotation-child-values.bin"
+            )
+        );
+        assert_eq!(&next[4 * 32..5 * 32], &output[5 * 32..6 * 32]);
+        assert_eq!(&next[9 * 32..10 * 32], &output[10 * 32..11 * 32]);
+    }
+
+    #[test]
+    fn governance_endpoint_requires_an_authenticated_non_governance_child() {
+        let mut input = rotation();
+        let ExportProofInput::Checkpoint {
+            witness,
+            target_payload_json,
+        } = &mut input
+        else {
+            unreachable!()
+        };
+        let step = witness.finality_ancestry.pop().unwrap();
+        witness.block = step.block;
+        witness.committee = step.committee;
+        witness.committee_epoch = step.committee_epoch;
+        *target_payload_json = step.governance_payload_json;
+        assert_eq!(
+            input.verify().unwrap_err(),
+            "governance must be interior to a checkpoint segment"
+        );
+        let ExportProofInput::Checkpoint { witness, .. } = &mut input else {
+            unreachable!()
+        };
+        witness.block.header.batch_kind = "transactions".into();
+        assert_eq!(
+            input.verify().unwrap_err(),
+            "archive payload differs from signed block"
+        );
+    }
+
+    #[test]
+    fn non_contiguous_signed_heights_rejected() {
+        let mut input = receipt();
+        let ExportProofInput::Receipt { witness, .. } = &mut input else {
+            unreachable!()
+        };
+        witness.block = serde_json::from_str(include_str!(
+            "../../../programs/pftl-uniswap-receipt-v2/fixtures/gap-block.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            input.verify().unwrap_err(),
+            "non-contiguous segment heights"
+        );
+    }
+
+    #[test]
+    fn invalid_rotation_votes_rejected() {
+        for (case, expected) in [
+            "QC committee mismatch",
+            "duplicate or noncanonical",
+            "duplicate or noncanonical",
+            "not in the committee",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut input = rotation();
+            let ExportProofInput::Checkpoint { witness, .. } = &mut input else {
+                unreachable!()
+            };
+            let votes = &mut witness.finality_ancestry[0]
+                .block
+                .header
+                .consensus_v2_commit
+                .as_mut()
+                .unwrap()
+                .precommit_qc
+                .votes;
+            match case {
+                0 => {
+                    votes.pop();
+                }
+                1 => votes[1] = votes[0].clone(),
+                2 => votes.swap(1, 2),
+                _ => {
+                    votes[0].validator = "outsider".into();
+                    votes[0].signature.signer = "outsider".into();
+                }
+            }
+            let reason = input.verify().unwrap_err();
+            assert!(reason.contains(expected), "{reason}");
+        }
+    }
+
+    #[test]
+    fn finalized_payload_requires_valid_governance_authorization() {
+        let mut input = rotation();
+        let ExportProofInput::Checkpoint { witness, .. } = &mut input else {
+            unreachable!()
+        };
+        let step = &mut witness.finality_ancestry[0];
+        let mut batch: postfiat_types::GovernanceActionBatch =
+            serde_json::from_str(&step.governance_payload_json).unwrap();
+        let signature =
+            &mut batch.validator_registry_updates[0].signed_authorizations[0].signature_hex;
+        *signature = "00".repeat(signature.len() / 2);
+        step.governance_payload_json = serde_json::to_string(&batch).unwrap();
+        // The old committee signed this changed payload. Fail on its embedded authorization.
+        let qc: postfiat_types::ConsensusV2QuorumCertificate = serde_json::from_str(include_str!(
+            "../../../programs/pftl-uniswap-receipt-v2/fixtures/invalid-authorization-qc.json"
+        ))
+        .unwrap();
+        step.block.header.block_hash = qc.block.as_ref().unwrap().block_id.clone();
+        step.block
+            .header
+            .consensus_v2_commit
+            .as_mut()
+            .unwrap()
+            .precommit_qc = qc;
+        assert_eq!(
+            input.verify().unwrap_err(),
+            "committee transition authorization signature is invalid"
+        );
+    }
+
+    #[test]
+    fn delayed_update_cannot_be_applied_early_or_skipped() {
+        #[derive(Deserialize)]
+        struct DelayedUpdate {
+            payload: String,
+            precommit: postfiat_types::ConsensusV2QuorumCertificate,
+            old_committee_child: BlockRecord,
+        }
+        let control: DelayedUpdate = serde_json::from_str(include_str!(
+            "../../../programs/pftl-uniswap-receipt-v2/fixtures/delayed-update.json"
+        ))
+        .unwrap();
+        let batch: postfiat_types::GovernanceActionBatch =
+            serde_json::from_str(&control.payload).unwrap();
+        assert_eq!(batch.validator_registry_updates[0].activation_height, 12);
+        let mut input = rotation();
+        let ExportProofInput::Checkpoint { witness, .. } = &mut input else {
+            unreachable!()
+        };
+        let step = &mut witness.finality_ancestry[0];
+        assert_eq!(step.block.header.height, 9);
+        step.governance_payload_json = control.payload;
+        step.block.header.block_hash = control.precommit.block.as_ref().unwrap().block_id.clone();
+        step.block
+            .header
+            .consensus_v2_commit
+            .as_mut()
+            .unwrap()
+            .precommit_qc = control.precommit;
+        assert_eq!(
+            input.verify().unwrap_err(),
+            "committee registry update does not bind old/new committees"
+        );
+
+        let ExportProofInput::Checkpoint { witness, .. } = &mut input else {
+            unreachable!()
+        };
+        let step = &mut witness.finality_ancestry[0];
+        step.next_committee.clear();
+        step.next_committee_epoch = 0;
+        witness.committee = step.committee.clone();
+        witness.committee_epoch = step.committee_epoch;
+        witness.block = control.old_committee_child;
+        // Old-authority QCs really do verify for both blocks prior to activation.
+        assert_eq!(
+            input.verify().unwrap_err(),
+            "registry update requires a verified committee transition"
         );
     }
 }

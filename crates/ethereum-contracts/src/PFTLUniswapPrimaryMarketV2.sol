@@ -169,17 +169,16 @@ contract PFTLUniswapPrimaryMarketV2 {
         return totalMintedAtoms - totalReturnBurnedAtoms;
     }
 
+    function _requireMintOpen() internal view virtual {
+        if (mintPaused) revert MintingPaused();
+    }
+
     function consumeMintOnly(MintPacket calldata packet)
         external
-        virtual
         nonReentrant
         returns (bytes32 consumedDigest)
     {
-        if (mintPaused) revert MintingPaused();
-        return _consumeMintOnly(packet);
-    }
-
-    function _consumeMintOnly(MintPacket calldata packet) internal returns (bytes32 consumedDigest) {
+        _requireMintOpen();
         consumedDigest = _packetDigest(packet);
         _validatePacket(packet, consumedDigest);
         bytes32 sourcePacketCommitment = _sourcePacketCommitment(packet.sourcePacketHash);

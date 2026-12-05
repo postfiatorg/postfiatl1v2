@@ -4,6 +4,7 @@ pragma solidity ^0.8.24;
 import {PFTLUniswapPrimaryMarketV2} from "./PFTLUniswapPrimaryMarketV2.sol";
 
 interface IPFTLReceiptSP1VerifierV2 {
+    function VERIFIER_HASH() external view returns (bytes32);
     function verifyProof(bytes32 programVKey, bytes calldata publicValues, bytes calldata proofBytes) external view;
 }
 
@@ -11,10 +12,12 @@ interface IPFTLReceiptSP1VerifierV2 {
 ///
 /// The SP1 guest authenticates finality and receipt inclusion. Each segment
 /// starts with the committee and epoch stored for its parent checkpoint.
-/// Proof consumption, controller accounting and mint share one EVM transaction.
+/// Receipt consumption and the controller mint or cancellation share one transaction.
 contract PFTLReceiptFinalityVerifierV2 {
     struct Config {
         IPFTLReceiptSP1VerifierV2 sp1Verifier;
+        bytes32 sp1VerifierRuntimeCodeHash;
+        bytes4 sp1ProofSelector;
         bytes32 baseRouteConfigCommitment;
         bytes32 initialAuthority;
         bytes32 pftlChainIdHash;
@@ -116,6 +119,9 @@ contract PFTLReceiptFinalityVerifierV2 {
         uint256 mintAmountAtoms,
         uint64 finalizedHeight
     );
+    event ReceiptCancelled(
+        bytes32 indexed receiptIdentifier, bytes32 indexed packetDigest, bytes32 indexed proofNullifier
+    );
     event CheckpointAdvanced(
         bytes32 indexed priorCheckpointCommitment, bytes32 indexed resultingCheckpointCommitment, uint64 finalizedHeight
     );
@@ -124,11 +130,12 @@ contract PFTLReceiptFinalityVerifierV2 {
     bytes32 public constant ACCEPTED_EXPORT_RECEIPT_CODE = keccak256("export_debit");
 
     IPFTLReceiptSP1VerifierV2 public immutable sp1Verifier;
-    bytes32 public constant programVKey = 0x0075601def944d18e41997cee98a9603afc0ef025d0f8a5c10d6c55c10b7d585;
+    bytes32 public constant programVKey = 0x00f3cdb56974e7255110ef153eea18999b29715acf3628ad61c5a63ae006220b;
     bytes32 public immutable sp1RuntimeCodeHash;
+    bytes4 public immutable sp1ProofSelector;
     bytes32 public immutable baseRouteConfigCommitment;
     mapping(bytes32 => bytes32) public checkpointAuthority;
-    bytes32 private activeMint;
+    bytes32 private activeReceipt;
     bytes32 public immutable pftlChainIdHash;
     bytes32 public immutable pftlGenesisHashCommitment;
     uint32 public immutable pftlProtocolVersion;
@@ -148,9 +155,7 @@ contract PFTLReceiptFinalityVerifierV2 {
     /// The single stored tip. Ordering is judged against this and nothing else.
     bytes32 public pinnedTipCommitment;
     uint64 public pinnedTipHeight;
-    /// Height at which a checkpoint became part of the canonical chain. Only
-    /// written for checkpoints that advanced the tip, so this mapping can never
-    /// be grown by a rejected or non-advancing claim -- the V1 mistake.
+    /// Height at which a checkpoint first advanced the canonical tip.
     mapping(bytes32 => uint64) public canonicalCheckpointHeight;
     mapping(bytes32 => bool) public consumedProofNullifier;
     mapping(bytes32 => bool) public consumedReceiptIdentifier;
@@ -165,7 +170,6 @@ contract PFTLReceiptFinalityVerifierV2 {
                 || config.pftlProtocolVersion == 0 || config.routeIdCommitment == bytes32(0)
                 || config.nativeNavAssetIdCommitment == bytes32(0) || config.settlementAssetIdCommitment == bytes32(0)
                 || config.destinationChainId == 0 || config.wrappedTokenRuntimeCodeHash == bytes32(0)
-                || config.maxProofBytes == 0 || config.maxPublicValuesBytes == 0
                 || config.ancestryAnchorCommitment == bytes32(0) || config.ancestryAnchorHeight == 0
         ) revert ZeroValue("constructor");
         if (config.destinationChainId != block.chainid) revert WrongBinding("destination_chain_id");
@@ -173,8 +177,19 @@ contract PFTLReceiptFinalityVerifierV2 {
             revert WrongBinding("wrapped_token_code_hash");
         }
 
+        // SP1 v6.3.1 encodes a selector, three public-input words and eight proof words.
+        if (config.maxProofBytes < 356 || config.maxPublicValuesBytes < 1312) revert WrongBinding("size_limits");
+        if (address(config.sp1Verifier).codehash != config.sp1VerifierRuntimeCodeHash) revert WrongBinding("sp1_code");
+        if (config.sp1ProofSelector == 0 || bytes4(config.sp1Verifier.VERIFIER_HASH()) != config.sp1ProofSelector) {
+            revert WrongBinding("sp1_selector");
+        }
+        (bool acceptsEmpty,) = address(config.sp1Verifier)
+            .staticcall(abi.encodeCall(IPFTLReceiptSP1VerifierV2.verifyProof, (programVKey, bytes(""), bytes(""))));
+        if (acceptsEmpty) revert WrongBinding("sp1_empty_proof");
+
+        sp1ProofSelector = config.sp1ProofSelector;
         sp1Verifier = config.sp1Verifier;
-        sp1RuntimeCodeHash = address(config.sp1Verifier).codehash;
+        sp1RuntimeCodeHash = config.sp1VerifierRuntimeCodeHash;
         baseRouteConfigCommitment = config.baseRouteConfigCommitment;
         checkpointAuthority[config.ancestryAnchorCommitment] = config.initialAuthority;
         pftlChainIdHash = config.pftlChainIdHash;
@@ -201,14 +216,32 @@ contract PFTLReceiptFinalityVerifierV2 {
         return TRUST_CLASS_TRUSTLESS_FINALITY;
     }
 
-    /// The controller can see this packet's authorization only during its mint call.
+    /// Verify and consume one export while the controller mints its packet.
     function verifyAndMint(
         bytes calldata publicValues,
         bytes calldata proofBytes,
         PFTLUniswapPrimaryMarketV2.MintPacket calldata packet
     ) external returns (bytes32 receiptIdentifier) {
-        if (activeMint != bytes32(0)) {
-            revert WrongBinding("mint_in_progress");
+        return _consumeReceipt(publicValues, proofBytes, packet, false);
+    }
+
+    /// Verify the same export while the controller emits the expired-packet refund event.
+    function verifyAndCancelExpired(
+        bytes calldata publicValues,
+        bytes calldata proofBytes,
+        PFTLUniswapPrimaryMarketV2.MintPacket calldata packet
+    ) external returns (bytes32 receiptIdentifier) {
+        return _consumeReceipt(publicValues, proofBytes, packet, true);
+    }
+
+    function _consumeReceipt(
+        bytes calldata publicValues,
+        bytes calldata proofBytes,
+        PFTLUniswapPrimaryMarketV2.MintPacket calldata packet,
+        bool cancel
+    ) private returns (bytes32 receiptIdentifier) {
+        if (activeReceipt != bytes32(0)) {
+            revert WrongBinding("receipt_in_progress");
         }
         _verifyProof(publicValues, proofBytes);
         ReceiptPublicValues memory decoded = abi.decode(publicValues, (ReceiptPublicValues));
@@ -217,6 +250,7 @@ contract PFTLReceiptFinalityVerifierV2 {
         _requireAncestry(
             decoded.priorCheckpointCommitment,
             decoded.priorHeight,
+            decoded.finalizedHeight,
             decoded.ancestrySegmentCommitment,
             decoded.startingAuthority,
             decoded.resultingAuthority
@@ -230,7 +264,6 @@ contract PFTLReceiptFinalityVerifierV2 {
 
         consumedProofNullifier[decoded.proofNullifier] = true;
         consumedReceiptIdentifier[decoded.receiptIdentifier] = true;
-        // (2) ORDERING, separately, and only ever forward.
         _advanceTipIfStrictlyGreater(
             decoded.priorCheckpointCommitment,
             decoded.resultingCheckpointCommitment,
@@ -238,7 +271,7 @@ contract PFTLReceiptFinalityVerifierV2 {
             decoded.resultingAuthority
         );
 
-        activeMint = keccak256(
+        activeReceipt = keccak256(
             abi.encode(
                 decoded.sourceReceiptRootCommitment,
                 decoded.sourceReceiptHashCommitment,
@@ -246,11 +279,15 @@ contract PFTLReceiptFinalityVerifierV2 {
                 decoded.packetDigest
             )
         );
-        if (PFTLUniswapPrimaryMarketV2(controller).consumeMintOnly(packet) != decoded.packetDigest) {
-            revert WrongBinding("mint_packet");
-        }
-        delete activeMint;
+        PFTLUniswapPrimaryMarketV2 market = PFTLUniswapPrimaryMarketV2(controller);
+        bytes32 digest = cancel ? market.cancelExpiredPacket(packet) : market.consumeMintOnly(packet);
+        if (digest != decoded.packetDigest) revert WrongBinding("packet_digest");
+        delete activeReceipt;
         receiptIdentifier = decoded.receiptIdentifier;
+        if (cancel) {
+            emit ReceiptCancelled(receiptIdentifier, decoded.packetDigest, decoded.proofNullifier);
+            return receiptIdentifier;
+        }
         emit ReceiptAccepted(
             receiptIdentifier,
             decoded.packetDigest,
@@ -268,8 +305,8 @@ contract PFTLReceiptFinalityVerifierV2 {
         bytes32 trustClass,
         bytes32 packetDigest
     ) external view returns (bool) {
-        return msg.sender == controller && activeMint != bytes32(0) && trustClass == TRUST_CLASS_TRUSTLESS_FINALITY
-            && activeMint
+        return msg.sender == controller && activeReceipt != bytes32(0) && trustClass == TRUST_CLASS_TRUSTLESS_FINALITY
+            && activeReceipt
                 == keccak256(abi.encode(keccak256(root), keccak256(receiptHash), keccak256(routeDigest), packetDigest));
     }
 
@@ -288,6 +325,7 @@ contract PFTLReceiptFinalityVerifierV2 {
         _requireAncestry(
             decoded.priorCheckpointCommitment,
             decoded.priorHeight,
+            decoded.finalizedHeight,
             decoded.ancestrySegmentCommitment,
             decoded.startingAuthority,
             decoded.resultingAuthority
@@ -295,17 +333,12 @@ contract PFTLReceiptFinalityVerifierV2 {
         if (decoded.priorCheckpointCommitment != pinnedTipCommitment) {
             revert UnknownPriorCheckpoint(decoded.priorCheckpointCommitment);
         }
-        // Strictly greater. Equal or below is rejected, and rejection reverts, so
-        // the stored tip is untouched.
-        if (decoded.finalizedHeight <= pinnedTipHeight) {
-            revert StaleCheckpoint(decoded.finalizedHeight, pinnedTipHeight);
-        }
         if (consumedProofNullifier[decoded.proofNullifier]) {
             revert ProofAlreadyConsumed(decoded.proofNullifier);
         }
 
         consumedProofNullifier[decoded.proofNullifier] = true;
-        _advanceTipIfStrictlyGreater(
+        _recordCheckpoint(
             decoded.priorCheckpointCommitment,
             decoded.resultingCheckpointCommitment,
             decoded.finalizedHeight,
@@ -317,13 +350,18 @@ contract PFTLReceiptFinalityVerifierV2 {
         return consumedReceiptIdentifier[receiptIdentifier];
     }
 
-    function _requireAncestry(bytes32 prior, uint64 height, bytes32 segment, bytes32 starting, bytes32 resulting)
-        private
-        view
-    {
+    function _requireAncestry(
+        bytes32 prior,
+        uint64 height,
+        uint64 finalizedHeight,
+        bytes32 segment,
+        bytes32 starting,
+        bytes32 resulting
+    ) private view {
         if (segment == bytes32(0)) revert AbsentAncestrySegment();
         bytes32 trusted = checkpointAuthority[prior];
         if (trusted == bytes32(0) || canonicalCheckpointHeight[prior] != height) revert UnknownPriorCheckpoint(prior);
+        if (finalizedHeight <= height) revert StaleCheckpoint(finalizedHeight, height);
         if (starting != trusted) revert WrongAuthority(starting, trusted);
         if (resulting == bytes32(0)) revert ZeroValue("resulting_authority");
     }
@@ -341,6 +379,11 @@ contract PFTLReceiptFinalityVerifierV2 {
             return;
         }
         if (prior != pinnedTipCommitment) revert UnknownPriorCheckpoint(prior);
+        _recordCheckpoint(prior, resulting, finalizedHeight, authority);
+    }
+
+    function _recordCheckpoint(bytes32 prior, bytes32 resulting, uint64 finalizedHeight, bytes32 authority) private {
+        if (canonicalCheckpointHeight[resulting] != 0) revert WrongBinding("recorded_checkpoint");
         if (finalizedHeight <= pinnedTipHeight) revert StaleCheckpoint(finalizedHeight, pinnedTipHeight);
         checkpointAuthority[resulting] = authority;
         pinnedTipCommitment = resulting;
@@ -387,6 +430,7 @@ contract PFTLReceiptFinalityVerifierV2 {
             revert PublicValuesTooLarge(publicValues.length, maxPublicValuesBytes);
         }
         if (address(sp1Verifier).codehash != sp1RuntimeCodeHash) revert WrongBinding("sp1_code");
+        if (proofBytes.length < 4 || bytes4(proofBytes[:4]) != sp1ProofSelector) revert WrongBinding("sp1_selector");
         sp1Verifier.verifyProof(programVKey, publicValues, proofBytes);
     }
 }

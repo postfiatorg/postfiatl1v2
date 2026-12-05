@@ -1,11 +1,11 @@
 {
   "schema": "navcoin-export-fork-checks-v1",
-  "block": 26560130,
-  "block_hash": "0xaa286d73de3aeae5eebe283d26a65ad04b5507e4445f352912e1520318fc0fac",
-  "scope": "Signed synthetic export executed in SP1. EVM mint tests use an SP1 output fixture.",
+  "block": 26560354,
+  "block_hash": "0x0aa9ad5d6d341608fc6068c7cd4e2c28f3f6fe0b877df96f546461be24e3d016",
+  "scope": "SP1 executed the signed export, rotation and child. EVM tests used a proof double. Zero Groth16 proofs verified.",
   "checks": [
     {
-      "label": "SP1 guest execution matches Solidity fixture",
+      "label": "Derived guest key and three SP1 executions match the Solidity fixtures",
       "passed": true
     },
     {
@@ -21,6 +21,36 @@
       "controller": "0xca88fc8f873e2b59c1e1b3c86578aa36090469a7",
       "token": "0x8804b6f3a842ACF291e57235Efda1812E515174b",
       "result": "0x0000000000000000000000000000000000000000000000000000000000000001"
+    },
+    {
+      "label": "Five of six validators finalize the rotation and child",
+      "test": "five_of_six_authorize_rotation_and_next_child",
+      "passed": true
+    },
+    {
+      "label": "Delayed registry update cannot be applied early or skipped",
+      "test": "delayed_update_cannot_be_applied_early_or_skipped",
+      "passed": true
+    },
+    {
+      "label": "Governance requires a signed non-governance child",
+      "test": "governance_endpoint_requires_an_authenticated_non_governance_child",
+      "passed": true
+    },
+    {
+      "label": "Below-quorum, duplicate, unsorted and unknown votes rejected",
+      "test": "invalid_rotation_votes_rejected",
+      "passed": true
+    },
+    {
+      "label": "Invalid governance signature rejected in finalized payload",
+      "test": "finalized_payload_requires_valid_governance_authorization",
+      "passed": true
+    },
+    {
+      "label": "Gap between signed block heights rejected",
+      "test": "non_contiguous_signed_heights_rejected",
+      "passed": true
     },
     {
       "label": "Signed 20 bps export accepted",
@@ -45,6 +75,56 @@
     {
       "label": "Later signed checkpoint preserves receipt ID",
       "test": "later_signed_checkpoint_preserves_source_identity",
+      "passed": true
+    },
+    {
+      "label": "Constructor verifies runtime, selector, empty-proof rejection and size bounds",
+      "test": "testConstructorPinsVerifierAndSizeBounds",
+      "passed": true
+    },
+    {
+      "label": "Changed verifier runtime or proof selector rejected",
+      "test": "testVerifierSelectorAndRuntimeArePinned",
+      "passed": true
+    },
+    {
+      "label": "Receipt proof checked before decoding for mint and cancellation",
+      "test": "testBothReceiptPathsVerifyBeforeDecode",
+      "passed": true
+    },
+    {
+      "label": "Recorded result still requires a forward segment",
+      "test": "testReceiptRequiresForwardSegmentEvenAtKnownResult",
+      "passed": true
+    },
+    {
+      "label": "Checkpoint cannot extend a retired tip",
+      "test": "testCheckpointCannotExtendRetiredAnchor",
+      "passed": true
+    },
+    {
+      "label": "Receipt cannot extend a retired tip",
+      "test": "testReceiptCannotExtendRetiredAnchor",
+      "passed": true
+    },
+    {
+      "label": "Paused export cancels after deadline and emits refund event",
+      "test": "testPausedPastDeadlineCanCancelAndNeverMint",
+      "passed": true
+    },
+    {
+      "label": "Expired export cancels only with the committed packet",
+      "test": "testExpiredCancelBindsPacketAndCanRetry",
+      "passed": true
+    },
+    {
+      "label": "Minted receipt cannot be cancelled",
+      "test": "testMintedReceiptCannotCancel",
+      "passed": true
+    },
+    {
+      "label": "Rotation installs new authority and rejects out-of-order calls",
+      "test": "testSixValidatorRotationCallOrder",
       "passed": true
     },
     {
@@ -129,11 +209,29 @@
     }
   ],
   "guest": {
-    "elf_sha256": "7738b3a38df1ed7360658506dd4a7618be9e12ade158b201dd7d6c6fbfd88f2d",
-    "program_vkey": "0x0075601def944d18e41997cee98a9603afc0ef025d0f8a5c10d6c55c10b7d585",
+    "elf_sha256": "f70b72513ac6e5f8010b95ada9c748bd46d8603d8be29acfa0addc500524665b",
+    "program_vkey": "0x00f3cdb56974e7255110ef153eea18999b29715acf3628ad61c5a63ae006220b",
     "schema": "postfiat-pftl-uniswap-program-info-v1",
-    "cycles": 13090742,
+    "cycles": 13193571,
     "public_values_bytes": 1312,
-    "public_values_sha256": "011135b675c1d4eeea5d2be81a4bdc78c7481dfacb212e90df4e02d92d117bb5"
+    "public_values_sha256": "49518fe6512643780ee3c003e868a36666c10e2d128a5aa208794a8235784726",
+    "executions": {
+      "export": {
+        "cycles": 13193571,
+        "public_values_bytes": 1312,
+        "public_values_sha256": "49518fe6512643780ee3c003e868a36666c10e2d128a5aa208794a8235784726"
+      },
+      "rotation": {
+        "cycles": 71739690,
+        "public_values_bytes": 384,
+        "public_values_sha256": "a1a53dfffa7d761f004b5e0b097d386a88613d36cfa1442791c23a9d5e40de00"
+      },
+      "rotation-child": {
+        "cycles": 40207023,
+        "public_values_bytes": 384,
+        "public_values_sha256": "e3b1731a55d5f2b5f48aab8ff2d4ef89259ae709577a4c732ec4e686b1c863eb"
+      }
+    },
+    "groth16_proofs_verified": 0
   }
 }

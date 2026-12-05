@@ -85,18 +85,28 @@ def execute_guest():
     manifest = json.loads((program / "program-info.json").read_text())
     if hashlib.sha256(elf.read_bytes()).hexdigest() != manifest["elf_sha256"]:
         raise ValueError("Guest ELF differs from program-info.json. Rebuild with build.sh.")
-    with tempfile.TemporaryDirectory() as out:
-        command = ["cargo", "run", "--locked", "--release", "--manifest-path",
-                   "tools/pftl-uniswap-prover/Cargo.toml", "--", "export-v2",
-                   "--elf", str(elf), "--witness", str(program / "fixtures/export.json"), "--output-dir", out]
-        print("$", " ".join(command), flush=True)
-        subprocess.run(command, cwd=ROOT, env=env, check=True)
-        values = (Path(out) / "public-values.bin").read_bytes()
-        if values != (ROOT / "crates/ethereum-contracts/test/fixtures/navcoin-export-values.bin").read_bytes():
-            raise ValueError("Guest output differs from Solidity fixture")
-        detail = json.loads((Path(out) / "execute-report.json").read_text())
-    return {**manifest, "cycles": detail["instruction_count"], "public_values_bytes": len(values),
-            "public_values_sha256": hashlib.sha256(values).hexdigest()}
+    host = ["cargo", "run", "--locked", "--release", "--manifest-path",
+            "tools/pftl-uniswap-prover/Cargo.toml", "--"]
+    runs = {}
+    with tempfile.TemporaryDirectory() as tmp:
+        derived = Path(tmp) / "program-info.json"
+        subprocess.run([*host, "program-info", "--elf", str(elf), "--output", str(derived)],
+                       cwd=ROOT, env=env, check=True)
+        if json.loads(derived.read_text()) != manifest:
+            raise ValueError("Derived SP1 program identity differs from program-info.json")
+        for name in ("export", "rotation", "rotation-child"):
+            out = Path(tmp) / name
+            subprocess.run([*host, "export-v2", "--require-prover", "cpu", "--elf", str(elf),
+                            "--witness", str(program / "fixtures" / f"{name}.json"), "--output-dir", str(out)],
+                           cwd=ROOT, env=env, check=True)
+            values = (out / "public-values.bin").read_bytes()
+            expected = ROOT / "crates/ethereum-contracts/test/fixtures" / f"navcoin-{name}-values.bin"
+            if values != expected.read_bytes():
+                raise ValueError(f"{name} guest output differs from Solidity fixture")
+            detail = json.loads((out / "execute-report.json").read_text())
+            runs[name] = {"cycles": detail["instruction_count"], "public_values_bytes": len(values),
+                          "public_values_sha256": hashlib.sha256(values).hexdigest()}
+    return {**manifest, **runs["export"], "executions": runs, "groth16_proofs_verified": 0}
 
 
 def check(url):
@@ -131,6 +141,12 @@ def check(url):
         checks.append({"label": f"{symbol} mint paused", "passed": True, "controller": addr, "token": token, "result": result})
     checks += run_suite(["cargo", "test", "--locked", "-p", "postfiat-pftl-uniswap-proofs",
                          "--lib", "tests::export_v2::"], r"^test tests::export_v2::(\w+) \.\.\. ok$", {
+        "five_of_six_authorize_rotation_and_next_child": "Five of six validators finalize the rotation and child",
+        "delayed_update_cannot_be_applied_early_or_skipped": "Delayed registry update cannot be applied early or skipped",
+        "governance_endpoint_requires_an_authenticated_non_governance_child": "Governance requires a signed non-governance child",
+        "invalid_rotation_votes_rejected": "Below-quorum, duplicate, unsorted and unknown votes rejected",
+        "finalized_payload_requires_valid_governance_authorization": "Invalid governance signature rejected in finalized payload",
+        "non_contiguous_signed_heights_rejected": "Gap between signed block heights rejected",
         "signed_20_bps_export_and_valid_ancestry_accepted": "Signed 20 bps export accepted",
         "forged_committee_rejected_by_signed_ancestry": "Forged committee rejected",
         "disagreeing_route_rejected": "Mismatched route digest rejected",
@@ -140,6 +156,16 @@ def check(url):
     checks += run_suite(["forge", "test", "--root", "crates/ethereum-contracts", "--match-contract",
                          "^PFTLReceiptFinalityVerifierV2Test$", "--fork-url", url, "--fork-block-number", str(block)],
                         r"^\[PASS\] (\w+)\(", {
+        "testConstructorPinsVerifierAndSizeBounds": "Constructor verifies runtime, selector, empty-proof rejection and size bounds",
+        "testVerifierSelectorAndRuntimeArePinned": "Changed verifier runtime or proof selector rejected",
+        "testBothReceiptPathsVerifyBeforeDecode": "Receipt proof checked before decoding for mint and cancellation",
+        "testReceiptRequiresForwardSegmentEvenAtKnownResult": "Recorded result still requires a forward segment",
+        "testCheckpointCannotExtendRetiredAnchor": "Checkpoint cannot extend a retired tip",
+        "testReceiptCannotExtendRetiredAnchor": "Receipt cannot extend a retired tip",
+        "testPausedPastDeadlineCanCancelAndNeverMint": "Paused export cancels after deadline and emits refund event",
+        "testExpiredCancelBindsPacketAndCanRetry": "Expired export cancels only with the committed packet",
+        "testMintedReceiptCannotCancel": "Minted receipt cannot be cancelled",
+        "testSixValidatorRotationCallOrder": "Rotation installs new authority and rejects out-of-order calls",
         "testVerifierPinsRecordedGuestKey": "Verifier pins the recorded guest key",
         "testPausedProductionControllerPreservesReceipt": "Paused controller preserves the receipt",
         "testDifferentBaseRouteCannotUseProof": "Different base route rejected",
@@ -158,7 +184,7 @@ def check(url):
         "testUnprovenValuesRejectedBeforeDecoding": "Invalid proof rejected before decoding",
     })
     return {"schema": "navcoin-export-fork-checks-v1", "block": block, "block_hash": header["hash"],
-            "scope": "Signed synthetic export executed in SP1. EVM mint tests use an SP1 output fixture.",
+            "scope": "SP1 executed the signed export, rotation and child. EVM tests used a proof double. Zero Groth16 proofs verified.",
             "checks": checks}
 
 
@@ -175,7 +201,7 @@ def main():
     with fork(args) as url:
         report = check(url)
     report["guest"] = guest
-    report["checks"].insert(0, {"label": "SP1 guest execution matches Solidity fixture", "passed": True})
+    report["checks"].insert(0, {"label": "Derived guest key and three SP1 executions match the Solidity fixtures", "passed": True})
     with tempfile.NamedTemporaryFile(dir=args.output.parent, mode="w", delete=False) as out:
         json.dump(report, out, indent=2)
         out.write("\n")

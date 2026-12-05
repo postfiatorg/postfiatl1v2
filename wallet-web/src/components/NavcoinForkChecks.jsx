@@ -14,6 +14,7 @@ export default function NavcoinForkChecks() {
       const value = JSON.parse(await file.text());
       if (value.schema !== 'navcoin-export-fork-checks-v1' || !Number.isSafeInteger(value.block)
         || value.block < 1 || !/^0x[0-9a-f]{64}$/.test(value.block_hash)
+        || (value.scope !== undefined && typeof value.scope !== 'string')
         || !Array.isArray(value.checks) || !value.checks.length
         || !value.checks.every(row => typeof row?.label === 'string' && typeof row.passed === 'boolean')) {
         throw new Error();
@@ -32,7 +33,7 @@ export default function NavcoinForkChecks() {
       {report && <>
         <h2>Ethereum fork · block {report.block.toLocaleString('en-US')}</h2>
         <code>{report.block_hash}</code>
-        <p>Signed synthetic export. The EVM mint tests use an SP1 output fixture.</p>
+        <p>{report.scope || 'EVM tests use an SP1 output fixture.'}</p>
         <ul>{report.checks.map(({ label, passed }, i) => <li key={i}>
           <strong className={passed ? 'check-pass' : 'check-fail'}>{passed ? 'PASS' : 'FAIL'}</strong> {label}
         </li>)}</ul>

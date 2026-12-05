@@ -1,5 +1,5 @@
 {
-  "elf_sha256": "7738b3a38df1ed7360658506dd4a7618be9e12ade158b201dd7d6c6fbfd88f2d",
-  "program_vkey": "0x0075601def944d18e41997cee98a9603afc0ef025d0f8a5c10d6c55c10b7d585",
+  "elf_sha256": "f70b72513ac6e5f8010b95ada9c748bd46d8603d8be29acfa0addc500524665b",
+  "program_vkey": "0x00f3cdb56974e7255110ef153eea18999b29715acf3628ad61c5a63ae006220b",
   "schema": "postfiat-pftl-uniswap-program-info-v1"
 }

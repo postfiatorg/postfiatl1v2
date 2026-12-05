@@ -16,6 +16,8 @@ import {MockReceiptFinalityVerifier} from "./PFTLUniswapPrimaryMarketV2.t.sol";
 interface VmExport {
     function readFile(string calldata path) external view returns (string memory);
     function parseJsonBytes32(string calldata json, string calldata key) external pure returns (bytes32);
+    function warp(uint256 timestamp) external;
+    function expectEmit(bool, bool, bool, bool, address) external;
     function etch(address target, bytes calldata runtime) external;
     function readFileBinary(string calldata path) external view returns (bytes memory);
     function expectRevert(bytes calldata reason) external;
@@ -27,13 +29,33 @@ interface VmExport {
 contract OutputFixture is IPFTLReceiptSP1VerifierV2 {
     mapping(bytes32 => bool) private allowed;
 
+    bytes32 private immutable expectedKey;
+
+    constructor(bytes32 key) {
+        expectedKey = key;
+    }
+
+    function VERIFIER_HASH() external pure returns (bytes32) {
+        return bytes32(bytes4(0x01020304));
+    }
+
     function allow(bytes memory values) external {
         allowed[keccak256(values)] = true;
     }
 
-    function verifyProof(bytes32, bytes calldata values, bytes calldata proof) external view {
-        require(allowed[keccak256(values)] && keccak256(proof) == keccak256(hex"0102"), "proof rejected");
+    function verifyProof(bytes32 key, bytes calldata values, bytes calldata proof) external view {
+        require(
+            key == expectedKey && allowed[keccak256(values)] && keccak256(proof) == keccak256(hex"01020304"),
+            "proof rejected"
+        );
     }
+}
+
+contract EmptyProofFixture is IPFTLReceiptSP1VerifierV2 {
+    function VERIFIER_HASH() external pure returns (bytes32) {
+        return bytes32(bytes4(0x01020304));
+    }
+    function verifyProof(bytes32, bytes calldata, bytes calldata) external pure {}
 }
 
 contract MintFixture is IA666WrappedToken {
@@ -59,9 +81,7 @@ contract MintFixture is IA666WrappedToken {
 contract OpenMintFixture is Market {
     constructor(IA666WrappedToken t, IPFTLReceiptFinalityVerifierV1 v, Config memory c) Market(t, v, c) {}
 
-    function consumeMintOnly(MintPacket calldata p) external override nonReentrant returns (bytes32) {
-        return _consumeMintOnly(p);
-    }
+    function _requireMintOpen() internal pure override {}
 }
 
 contract PFTLReceiptFinalityVerifierV2Test {
@@ -84,36 +104,44 @@ contract PFTLReceiptFinalityVerifierV2Test {
     }
 
     function makeMarket(bool useProductionPause) private {
-        sp1 = new OutputFixture();
+        sp1 = new OutputFixture(
+            vm.parseJsonBytes32(
+                vm.readFile("../../programs/pftl-uniswap-receipt-v2/program-info.json"), ".program_vkey"
+            )
+        );
         token = new MintFixture();
         address controller = vm.computeCreateAddress(address(this), vm.getNonce(address(this)) + 1);
-        verifier = new Verifier(
-            Verifier.Config({
-                sp1Verifier: sp1,
-                baseRouteConfigCommitment: keccak256(field(8)),
-                initialAuthority: AUTH,
-                pftlChainIdHash: bytes32(uint256(2)),
-                pftlGenesisHashCommitment: bytes32(uint256(3)),
-                pftlProtocolVersion: 1,
-                routeIdCommitment: bytes32(uint256(35)),
-                nativeNavAssetIdCommitment: keccak256(field(36)),
-                settlementAssetIdCommitment: keccak256(field(37)),
-                destinationChainId: block.chainid,
-                controller: controller,
-                wrappedToken: address(token),
-                wrappedTokenRuntimeCodeHash: address(token).codehash,
-                maxProofBytes: 1024,
-                maxPublicValuesBytes: 8192,
-                ancestryAnchorCommitment: ANCHOR,
-                ancestryAnchorHeight: 50
-            })
-        );
+        verifier = new Verifier(fixtureConfig(controller));
         Market.Config memory config = Market.Config(
             block.chainid, field(37), field(36), bytes32(uint256(1)), 2_000_000e6, 250_000e6, address(this)
         );
         IPFTLReceiptFinalityVerifierV1 checker = IPFTLReceiptFinalityVerifierV1(address(verifier));
         market = useProductionPause ? new Market(token, checker, config) : new OpenMintFixture(token, checker, config);
         require(address(market) == controller, "fixture address");
+    }
+
+    function fixtureConfig(address controller) internal view returns (Verifier.Config memory) {
+        return Verifier.Config({
+            sp1Verifier: sp1,
+            sp1VerifierRuntimeCodeHash: address(sp1).codehash,
+            sp1ProofSelector: 0x01020304,
+            baseRouteConfigCommitment: keccak256(field(8)),
+            initialAuthority: AUTH,
+            pftlChainIdHash: bytes32(uint256(2)),
+            pftlGenesisHashCommitment: bytes32(uint256(3)),
+            pftlProtocolVersion: 1,
+            routeIdCommitment: bytes32(uint256(35)),
+            nativeNavAssetIdCommitment: keccak256(field(36)),
+            settlementAssetIdCommitment: keccak256(field(37)),
+            destinationChainId: block.chainid,
+            controller: controller,
+            wrappedToken: address(token),
+            wrappedTokenRuntimeCodeHash: address(token).codehash,
+            maxProofBytes: 1024,
+            maxPublicValuesBytes: 8192,
+            ancestryAnchorCommitment: ANCHOR,
+            ancestryAnchorHeight: 50
+        });
     }
 
     function packet() internal view returns (Market.MintPacket memory p) {
@@ -186,10 +214,10 @@ contract PFTLReceiptFinalityVerifierV2Test {
         Market.MintPacket memory p = packet();
         bytes memory v = abi.encode(values(p));
         sp1.allow(v);
-        require(verifier.verifyAndMint(v, hex"0102", p) == ID);
+        require(verifier.verifyAndMint(v, hex"01020304", p) == ID);
         require(verifier.pinnedTipCommitment() == CHILD && verifier.checkpointAuthority(CHILD) == AUTH);
         vm.expectRevert(abi.encodeWithSelector(Verifier.ReceiptAlreadyConsumed.selector, ID));
-        verifier.verifyAndMint(v, hex"0102", p);
+        verifier.verifyAndMint(v, hex"01020304", p);
         require(
             market.totalMintedAtoms() == p.mintAmountAtoms && token.balanceOf(p.ethereumRecipient) == p.mintAmountAtoms
         );
@@ -201,7 +229,7 @@ contract PFTLReceiptFinalityVerifierV2Test {
         v.startingAuthority = bytes32(uint256(999));
         sp1.allow(abi.encode(v));
         vm.expectRevert(abi.encodeWithSelector(Verifier.WrongAuthority.selector, v.startingAuthority, AUTH));
-        verifier.verifyAndMint(abi.encode(v), hex"0102", p);
+        verifier.verifyAndMint(abi.encode(v), hex"01020304", p);
         require(verifier.pinnedTipCommitment() == ANCHOR);
     }
 
@@ -209,7 +237,7 @@ contract PFTLReceiptFinalityVerifierV2Test {
         Market.MintPacket memory p = packet();
         Verifier.ReceiptPublicValues memory v = values(p);
         sp1.allow(abi.encode(v));
-        verifier.verifyAndMint(abi.encode(v), hex"0102", p);
+        verifier.verifyAndMint(abi.encode(v), hex"01020304", p);
         v.priorCheckpointCommitment = CHILD;
         v.priorHeight = 51;
         v.finalizedHeight = 52;
@@ -218,7 +246,7 @@ contract PFTLReceiptFinalityVerifierV2Test {
         v.proofNullifier = bytes32(uint256(22));
         sp1.allow(abi.encode(v));
         vm.expectRevert(abi.encodeWithSelector(Verifier.ReceiptAlreadyConsumed.selector, ID));
-        verifier.verifyAndMint(abi.encode(v), hex"0102", p);
+        verifier.verifyAndMint(abi.encode(v), hex"01020304", p);
         require(verifier.pinnedTipCommitment() == CHILD && market.totalMintedAtoms() == p.mintAmountAtoms);
     }
 
@@ -229,7 +257,7 @@ contract PFTLReceiptFinalityVerifierV2Test {
         sp1.allow(encoded);
         token.failMint(true);
         vm.expectRevert(bytes("token refused"));
-        verifier.verifyAndMint(encoded, hex"0102", p);
+        verifier.verifyAndMint(encoded, hex"01020304", p);
         require(!verifier.consumedReceiptIdentifier(ID) && !verifier.consumedProofNullifier(v.proofNullifier));
         require(verifier.pinnedTipCommitment() == ANCHOR && verifier.checkpointAuthority(CHILD) == 0);
         require(
@@ -237,7 +265,7 @@ contract PFTLReceiptFinalityVerifierV2Test {
                 && token.balanceOf(p.ethereumRecipient) == 0
         );
         token.failMint(false);
-        verifier.verifyAndMint(encoded, hex"0102", p);
+        verifier.verifyAndMint(encoded, hex"01020304", p);
         require(token.balanceOf(p.ethereumRecipient) == p.mintAmountAtoms);
     }
 
@@ -258,7 +286,7 @@ contract PFTLReceiptFinalityVerifierV2Test {
         );
         bytes memory encoded = abi.encode(values(p));
         vm.expectRevert(bytes("proof rejected"));
-        verifier.verifyAndMint(encoded, hex"0102", p);
+        verifier.verifyAndMint(encoded, hex"01020304", p);
         vm.expectRevert(abi.encodeWithSelector(Market.ReceiptNotAccepted.selector, digest));
         market.consumeMintOnly(p);
         require(!verifier.consumedReceiptIdentifier(ID) && market.totalMintedAtoms() == 0);
@@ -278,7 +306,7 @@ contract PFTLReceiptFinalityVerifierV2Test {
             if (i == 5) ++p.destinationChainId;
             if (i == 6) p.sourceReceiptRoot = field(904);
             if (i == 7) p.sourceReceiptHash = field(905);
-            (bool ok,) = address(verifier).call(abi.encodeCall(verifier.verifyAndMint, (encoded, hex"0102", p)));
+            (bool ok,) = address(verifier).call(abi.encodeCall(verifier.verifyAndMint, (encoded, hex"01020304", p)));
             require(!ok && !verifier.consumedReceiptIdentifier(ID));
         }
         require(market.totalMintedAtoms() == 0);
@@ -302,12 +330,12 @@ contract PFTLReceiptFinalityVerifierV2Test {
     function testStaleCheckpointRejected() public {
         bytes memory above = abi.encode(checkpoint(60));
         sp1.allow(above);
-        verifier.advanceCheckpoint(above, hex"0102");
+        verifier.advanceCheckpoint(above, hex"01020304");
         for (uint64 h = 59; h <= 60; ++h) {
             bytes memory stale = abi.encode(checkpoint(h));
             sp1.allow(stale);
             vm.expectRevert(abi.encodeWithSelector(Verifier.StaleCheckpoint.selector, h, 60));
-            verifier.advanceCheckpoint(stale, hex"0102");
+            verifier.advanceCheckpoint(stale, hex"01020304");
         }
         require(verifier.pinnedTipHeight() == 60 && verifier.pinnedTipCommitment() == bytes32(uint256(160)));
     }
@@ -324,6 +352,8 @@ contract PFTLReceiptFinalityVerifierV2Test {
         Verifier bound = new Verifier(
             Verifier.Config({
                 sp1Verifier: sp1,
+                sp1VerifierRuntimeCodeHash: address(sp1).codehash,
+                sp1ProofSelector: 0x01020304,
                 initialAuthority: keccak256(abi.encodePacked(uint64(1), startingRoot)),
                 baseRouteConfigCommitment: keccak256(repeated(0x10)),
                 pftlChainIdHash: keccak256("export-qualification"),
@@ -376,7 +406,7 @@ contract PFTLReceiptFinalityVerifierV2Test {
             settlementValueAtoms: 1_002_000
         });
         sp1.allow(encoded);
-        bound.verifyAndMint(encoded, hex"0102", p);
+        bound.verifyAndMint(encoded, hex"01020304", p);
         require(MintFixture(v.wrappedToken).balanceOf(p.ethereumRecipient) == 1_000_000);
         require(bound.pinnedTipHeight() == 52 && bound.consumedReceiptIdentifier(v.receiptIdentifier));
     }
@@ -430,7 +460,7 @@ contract PFTLReceiptFinalityVerifierV2Test {
         sp1.allow(abi.encode(c));
         c.resultingCheckpointCommitment = bytes32(uint256(999));
         vm.expectRevert(bytes("proof rejected"));
-        verifier.advanceCheckpoint(abi.encode(c), hex"0102");
+        verifier.advanceCheckpoint(abi.encode(c), hex"01020304");
         require(
             verifier.canonicalCheckpointHeight(c.resultingCheckpointCommitment) == 0
                 && verifier.pinnedTipCommitment() == ANCHOR
@@ -440,18 +470,18 @@ contract PFTLReceiptFinalityVerifierV2Test {
     function testReusedProofNullifierRejected() public {
         Verifier.CheckpointPublicValues memory c = checkpoint(60);
         sp1.allow(abi.encode(c));
-        verifier.advanceCheckpoint(abi.encode(c), hex"0102");
+        verifier.advanceCheckpoint(abi.encode(c), hex"01020304");
         bytes32 used = c.proofNullifier;
         c = checkpoint(70);
         c.proofNullifier = used;
         sp1.allow(abi.encode(c));
         vm.expectRevert(abi.encodeWithSelector(Verifier.ProofAlreadyConsumed.selector, used));
-        verifier.advanceCheckpoint(abi.encode(c), hex"0102");
+        verifier.advanceCheckpoint(abi.encode(c), hex"01020304");
     }
 
     function testUnprovenValuesRejectedBeforeDecoding() public {
         vm.expectRevert(bytes("proof rejected"));
-        verifier.advanceCheckpoint(hex"01", hex"ffff");
+        verifier.advanceCheckpoint(hex"01", hex"01020304ff");
     }
 
     function testPausedProductionControllerPreservesReceipt() public {
@@ -461,7 +491,7 @@ contract PFTLReceiptFinalityVerifierV2Test {
         sp1.allow(encoded);
         require(market.mintPaused());
         vm.expectRevert(abi.encodeWithSelector(Market.MintingPaused.selector));
-        verifier.verifyAndMint(encoded, hex"0102", p);
+        verifier.verifyAndMint(encoded, hex"01020304", p);
         require(!verifier.consumedReceiptIdentifier(ID) && verifier.pinnedTipCommitment() == ANCHOR);
         require(market.totalMintedAtoms() == 0);
     }
@@ -472,7 +502,7 @@ contract PFTLReceiptFinalityVerifierV2Test {
         v.baseRouteConfigCommitment = keccak256("other route");
         sp1.allow(abi.encode(v));
         vm.expectRevert(abi.encodeWithSelector(Verifier.WrongBinding.selector, bytes32("receipt_commitments")));
-        verifier.verifyAndMint(abi.encode(v), hex"0102", p);
+        verifier.verifyAndMint(abi.encode(v), hex"01020304", p);
         require(!verifier.consumedReceiptIdentifier(ID));
     }
 
@@ -481,11 +511,210 @@ contract PFTLReceiptFinalityVerifierV2Test {
         c.priorCheckpointCommitment = bytes32(uint256(909));
         sp1.allow(abi.encode(c));
         vm.expectRevert(abi.encodeWithSelector(Verifier.UnknownPriorCheckpoint.selector, c.priorCheckpointCommitment));
-        verifier.advanceCheckpoint(abi.encode(c), hex"0102");
+        verifier.advanceCheckpoint(abi.encode(c), hex"01020304");
         c = checkpoint(60);
         c.ancestrySegmentCommitment = 0;
         sp1.allow(abi.encode(c));
         vm.expectRevert(abi.encodeWithSelector(Verifier.AbsentAncestrySegment.selector));
-        verifier.advanceCheckpoint(abi.encode(c), hex"0102");
+        verifier.advanceCheckpoint(abi.encode(c), hex"01020304");
+    }
+
+    function testConstructorPinsVerifierAndSizeBounds() public {
+        Verifier.Config memory c = fixtureConfig(address(market));
+        c.sp1VerifierRuntimeCodeHash = bytes32(uint256(1));
+        vm.expectRevert(abi.encodeWithSelector(Verifier.WrongBinding.selector, bytes32("sp1_code")));
+        new Verifier(c);
+        c.sp1VerifierRuntimeCodeHash = address(sp1).codehash;
+        c.sp1ProofSelector = 0x09080706;
+        vm.expectRevert(abi.encodeWithSelector(Verifier.WrongBinding.selector, bytes32("sp1_selector")));
+        new Verifier(c);
+        c.sp1ProofSelector = 0x01020304;
+        c.maxProofBytes = 355;
+        vm.expectRevert(abi.encodeWithSelector(Verifier.WrongBinding.selector, bytes32("size_limits")));
+        new Verifier(c);
+        c.maxProofBytes = 356;
+        c.maxPublicValuesBytes = 1311;
+        vm.expectRevert(abi.encodeWithSelector(Verifier.WrongBinding.selector, bytes32("size_limits")));
+        new Verifier(c);
+        c.maxPublicValuesBytes = 1312;
+        Verifier minimum = new Verifier(c);
+        require(minimum.maxProofBytes() == 356 && minimum.maxPublicValuesBytes() == 1312);
+        c.sp1Verifier = new EmptyProofFixture();
+        c.sp1VerifierRuntimeCodeHash = address(c.sp1Verifier).codehash;
+        vm.expectRevert(abi.encodeWithSelector(Verifier.WrongBinding.selector, bytes32("sp1_empty_proof")));
+        new Verifier(c);
+    }
+
+    function testVerifierSelectorAndRuntimeArePinned() public {
+        bytes memory encoded = abi.encode(checkpoint(60));
+        sp1.allow(encoded);
+        vm.expectRevert(abi.encodeWithSelector(Verifier.WrongBinding.selector, bytes32("sp1_selector")));
+        verifier.advanceCheckpoint(encoded, hex"04030201");
+        vm.etch(address(sp1), hex"00");
+        vm.expectRevert(abi.encodeWithSelector(Verifier.WrongBinding.selector, bytes32("sp1_code")));
+        verifier.advanceCheckpoint(encoded, hex"01020304");
+        require(verifier.pinnedTipCommitment() == ANCHOR);
+    }
+
+    function testBothReceiptPathsVerifyBeforeDecode() public {
+        Market.MintPacket memory p = packet();
+        vm.expectRevert(bytes("proof rejected"));
+        verifier.verifyAndMint(hex"01", hex"01020304", p);
+        vm.expectRevert(bytes("proof rejected"));
+        verifier.verifyAndCancelExpired(hex"01", hex"01020304", p);
+    }
+
+    function advanceTo60() internal {
+        bytes memory encoded = abi.encode(checkpoint(60));
+        sp1.allow(encoded);
+        verifier.advanceCheckpoint(encoded, hex"01020304");
+    }
+
+    function testCheckpointCannotExtendRetiredAnchor() public {
+        bytes memory stale = abi.encode(checkpoint(70));
+        sp1.allow(stale);
+        advanceTo60();
+        vm.expectRevert(abi.encodeWithSelector(Verifier.UnknownPriorCheckpoint.selector, ANCHOR));
+        verifier.advanceCheckpoint(stale, hex"01020304");
+        require(verifier.pinnedTipHeight() == 60);
+    }
+
+    function testReceiptCannotExtendRetiredAnchor() public {
+        Market.MintPacket memory p = packet();
+        Verifier.ReceiptPublicValues memory v = values(p);
+        v.finalizedHeight = 70;
+        bytes memory stale = abi.encode(v);
+        sp1.allow(stale);
+        advanceTo60();
+        vm.expectRevert(abi.encodeWithSelector(Verifier.UnknownPriorCheckpoint.selector, ANCHOR));
+        verifier.verifyAndMint(stale, hex"01020304", p);
+        require(verifier.pinnedTipHeight() == 60 && !verifier.consumedReceiptIdentifier(ID));
+    }
+
+    function testReceiptRequiresForwardSegmentEvenAtKnownResult() public {
+        Market.MintPacket memory p = packet();
+        Verifier.ReceiptPublicValues memory v = values(p);
+        v.finalizedBlockCommitment = ANCHOR;
+        v.resultingCheckpointCommitment = ANCHOR;
+        v.finalizedHeight = v.priorHeight;
+        sp1.allow(abi.encode(v));
+        vm.expectRevert(abi.encodeWithSelector(Verifier.StaleCheckpoint.selector, v.priorHeight, v.priorHeight));
+        verifier.verifyAndMint(abi.encode(v), hex"01020304", p);
+    }
+
+    event PacketCancelled(
+        bytes32 indexed packetDigest,
+        bytes32 indexed sourcePacketCommitment,
+        bytes32 indexed sourceReceiptCommitment,
+        uint64 deadline,
+        uint64 cancelledAt
+    );
+
+    function testPausedPastDeadlineCanCancelAndNeverMint() public {
+        makeMarket(true);
+        Market.MintPacket memory p = packet();
+        Verifier.ReceiptPublicValues memory v = values(p);
+        bytes memory encoded = abi.encode(v);
+        sp1.allow(encoded);
+        vm.expectRevert(abi.encodeWithSelector(Market.MintingPaused.selector));
+        verifier.verifyAndMint(encoded, hex"01020304", p);
+        vm.warp(p.deadline);
+        vm.expectRevert(abi.encodeWithSelector(Market.CancellationBeforeDeadline.selector, p.deadline, p.deadline));
+        verifier.verifyAndCancelExpired(encoded, hex"01020304", p);
+        require(!verifier.consumedProofNullifier(v.proofNullifier) && verifier.pinnedTipCommitment() == ANCHOR);
+        vm.warp(p.deadline + 1);
+        bytes32 source = keccak256(abi.encode("postfiat.pftl_uniswap.source_packet.v1", p.sourcePacketHash));
+        bytes32 receipt =
+            keccak256(abi.encode("postfiat.pftl_uniswap.source_receipt.v1", p.sourceReceiptRoot, p.sourceReceiptHash));
+        vm.expectEmit(true, true, true, true, address(market));
+        emit PacketCancelled(v.packetDigest, source, receipt, p.deadline, p.deadline + 1);
+        require(verifier.verifyAndCancelExpired(encoded, hex"01020304", p) == ID);
+        require(market.mintPaused() && market.totalMintedAtoms() == 0 && token.balanceOf(p.ethereumRecipient) == 0);
+        require(
+            market.consumedPacket(v.packetDigest) && market.consumedSourcePacket(source)
+                && market.consumedSourceReceipt(receipt)
+        );
+        require(verifier.consumedReceiptIdentifier(ID) && verifier.consumedProofNullifier(v.proofNullifier));
+        vm.expectRevert(abi.encodeWithSelector(Verifier.ReceiptAlreadyConsumed.selector, ID));
+        verifier.verifyAndMint(encoded, hex"01020304", p);
+        vm.expectRevert(abi.encodeWithSelector(Verifier.ReceiptAlreadyConsumed.selector, ID));
+        verifier.verifyAndCancelExpired(encoded, hex"01020304", p);
+    }
+
+    function testExpiredCancelBindsPacketAndCanRetry() public {
+        Market.MintPacket memory p = packet();
+        Verifier.ReceiptPublicValues memory v = values(p);
+        bytes memory encoded = abi.encode(v);
+        sp1.allow(encoded);
+        vm.warp(p.deadline + 1);
+        vm.expectRevert(abi.encodeWithSelector(Market.DeadlineExpired.selector, p.deadline + 1, p.deadline));
+        verifier.verifyAndMint(encoded, hex"01020304", p);
+        p.mintAmountAtoms++;
+        bytes32 changed = market.packetDigest(p);
+        vm.expectRevert(abi.encodeWithSelector(Market.ReceiptNotAccepted.selector, changed));
+        verifier.verifyAndCancelExpired(encoded, hex"01020304", p);
+        require(!verifier.consumedReceiptIdentifier(ID) && verifier.pinnedTipHeight() == 50);
+        p.mintAmountAtoms--;
+        require(verifier.verifyAndCancelExpired(encoded, hex"01020304", p) == ID);
+        require(market.consumedPacket(v.packetDigest) && market.totalMintedAtoms() == 0);
+    }
+
+    function testMintedReceiptCannotCancel() public {
+        Market.MintPacket memory p = packet();
+        bytes memory encoded = abi.encode(values(p));
+        sp1.allow(encoded);
+        verifier.verifyAndMint(encoded, hex"01020304", p);
+        vm.warp(p.deadline + 1);
+        vm.expectRevert(abi.encodeWithSelector(Verifier.ReceiptAlreadyConsumed.selector, ID));
+        verifier.verifyAndCancelExpired(encoded, hex"01020304", p);
+    }
+
+    function testSixValidatorRotationCallOrder() public {
+        bytes memory crossing = vm.readFileBinary("test/fixtures/navcoin-rotation-values.bin");
+        bytes memory child = vm.readFileBinary("test/fixtures/navcoin-rotation-child-values.bin");
+        Verifier.CheckpointPublicValues memory next = abi.decode(child, (Verifier.CheckpointPublicValues));
+        bytes32 oldAuthority = keccak256(
+            abi.encodePacked(
+                uint64(7),
+                keccak256(
+                    hex"cc6a2a67115f438a4327770e271c123400ef249539c00754e5e49669ce618764efc4e0fcc5eef8e0623e66d0bd536624"
+                )
+            )
+        );
+        bytes32 newAuthority = keccak256(
+            abi.encodePacked(
+                uint64(8),
+                keccak256(
+                    hex"272c30726a5b77b3ad8fe30b09fb67bfc6d6f6c9b74d1e1d3014e7e03c23f5cea6091ea0f15c436bf14983584fb67d26"
+                )
+            )
+        );
+        Verifier.Config memory config = fixtureConfig(address(market));
+        config.initialAuthority = oldAuthority;
+        config.ancestryAnchorHeight = 8;
+        config.ancestryAnchorCommitment = keccak256(repeated(0x99));
+        config.pftlChainIdHash = keccak256("postfiat-tier4-test");
+        config.pftlGenesisHashCommitment = keccak256(repeated(0xab));
+        config.pftlProtocolVersion = 2;
+        Verifier bound = new Verifier(config);
+        sp1.allow(crossing);
+        sp1.allow(child);
+        vm.expectRevert(
+            abi.encodeWithSelector(Verifier.UnknownPriorCheckpoint.selector, next.priorCheckpointCommitment)
+        );
+        bound.advanceCheckpoint(child, hex"01020304");
+        bound.advanceCheckpoint(crossing, hex"01020304");
+        require(
+            bound.pinnedTipHeight() == 10 && bound.checkpointAuthority(next.priorCheckpointCommitment) == newAuthority
+        );
+        next.startingAuthority = oldAuthority;
+        sp1.allow(abi.encode(next));
+        vm.expectRevert(abi.encodeWithSelector(Verifier.WrongAuthority.selector, oldAuthority, newAuthority));
+        bound.advanceCheckpoint(abi.encode(next), hex"01020304");
+        bound.advanceCheckpoint(child, hex"01020304");
+        require(
+            bound.pinnedTipHeight() == 11
+                && bound.checkpointAuthority(next.resultingCheckpointCommitment) == newAuthority
+        );
     }
 }

@@ -34,6 +34,8 @@ enum Command {
         output_dir: PathBuf,
         #[arg(long)]
         prove: bool,
+        #[arg(long)]
+        require_prover: Option<String>,
     },
     /// Derive the immutable guest ELF hash and SP1 program verification key.
     ProgramInfo {
@@ -90,7 +92,9 @@ async fn main() -> Result<()> {
             elf,
             output_dir,
             prove,
+            require_prover,
         } => {
+            enforce_prover_backend(require_prover.as_deref())?;
             let input: ExportProofInput = serde_json::from_slice(&fs::read(&witness)?)?;
             let expected = input.verify().map_err(anyhow::Error::msg)?;
             let encoded = serde_cbor::to_vec(&input)?;

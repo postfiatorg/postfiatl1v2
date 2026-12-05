@@ -7,10 +7,12 @@ use sha3::Sha3_384;
 #[serde(tag = "proof_kind", rename_all = "snake_case")]
 pub enum ExportProofInput {
     Receipt {
+        target_payload_json: String,
         witness: Box<PftlUniswapReceiptProofWitnessV1>,
         base_route_config_digest: String,
     },
     Checkpoint {
+        target_payload_json: String,
         witness: Box<PftlUniswapCheckpointProofWitnessV1>,
     },
 }
@@ -42,6 +44,62 @@ pub(super) fn verify_fees(
         return Err("export multipliers disagree with route configuration".into());
     }
     Ok(Keccak256::digest(base).into())
+}
+
+/// Open the archive commitment in each signed precommit. The outer header's
+/// batch kind alone is not a signed discriminator. Interior steps carry the
+/// archive text in the existing governance_payload_json field.
+fn verify_batch_kinds(
+    chain_id: &str,
+    genesis: &str,
+    protocol: u32,
+    steps: &[PfUsdcEgressFinalityStepV1],
+    target: &BlockRecord,
+    target_payload: &str,
+) -> Result<(), String> {
+    let open = |block: &BlockRecord, payload: &str| -> Result<(), String> {
+        let header = &block.header;
+        let signed = header
+            .consensus_v2_commit
+            .as_ref()
+            .and_then(|commit| commit.precommit_qc.block.as_ref())
+            .ok_or("missing signed archive commitment")?;
+        let encoded = serde_json::to_vec(&(
+            chain_id,
+            genesis,
+            protocol,
+            &header.batch_kind,
+            &header.batch_id,
+            payload,
+        ))
+        .map_err(|error| error.to_string())?;
+        if postfiat_crypto_provider::hash_hex("postfiat.batch_archive_payload.v1", &encoded)
+            != signed.payload_hash
+        {
+            return Err("archive payload differs from signed block".into());
+        }
+        Ok(())
+    };
+    open(target, target_payload)?;
+    if target.header.batch_kind == "governance" {
+        return Err("governance must be interior to a checkpoint segment".into());
+    }
+    for step in steps {
+        // A supplied transition already had its exact payload and authorization
+        // verified by verify_pftl_finality_segment_v1.
+        if step.next_committee.is_empty() {
+            open(&step.block, &step.governance_payload_json)?;
+            if step.block.header.batch_kind == "governance" {
+                let batch: postfiat_types::GovernanceActionBatch =
+                    serde_json::from_str(&step.governance_payload_json)
+                        .map_err(|error| error.to_string())?;
+                if !batch.validator_registry_updates.is_empty() {
+                    return Err("registry update requires a verified committee transition".into());
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 struct Segment {
@@ -111,6 +169,7 @@ impl ExportProofInput {
             Self::Receipt {
                 witness,
                 base_route_config_digest,
+                target_payload_json,
             } => {
                 let mut v = verify_pftl_uniswap_receipt_witness_v1(witness)?;
                 let route = &witness.route_state_after;
@@ -122,6 +181,14 @@ impl ExportProofInput {
                         .ok_or("missing policy")?
                         .primary_market_policy,
                     &route.route_config_digest,
+                )?;
+                verify_batch_kinds(
+                    &witness.chain_id,
+                    &witness.genesis_hash,
+                    witness.protocol_version,
+                    &witness.finality_ancestry,
+                    &witness.block,
+                    target_payload_json,
                 )?;
                 let segment = Segment::new(
                     &witness.finality_ancestry,
@@ -158,7 +225,10 @@ impl ExportProofInput {
                 out.extend_from_slice(&base_commitment);
                 Ok(out)
             }
-            Self::Checkpoint { witness } => {
+            Self::Checkpoint {
+                witness,
+                target_payload_json,
+            } => {
                 validate_checkpoint_witness_bounds(witness)?;
                 let finalized = verify_pftl_finality_segment_v1(
                     &witness.chain_id,
@@ -171,6 +241,14 @@ impl ExportProofInput {
                     &witness.committee,
                 )?;
                 let root = keccak_hex48("committee", &finalized.committee_root)?;
+                verify_batch_kinds(
+                    &witness.chain_id,
+                    &witness.genesis_hash,
+                    witness.protocol_version,
+                    &witness.finality_ancestry,
+                    &witness.block,
+                    target_payload_json,
+                )?;
                 let segment = Segment::new(
                     &witness.finality_ancestry,
                     &witness.block,
