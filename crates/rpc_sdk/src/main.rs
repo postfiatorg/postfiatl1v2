@@ -641,6 +641,15 @@ fn write_request(flags: &[String]) -> Result<(), String> {
             ) {
                 (Some(swap_file), None, None) => {
                     let batch_file = batch_file.ok_or("missing --batch-file")?;
+                    let json = postfiat_rpc_sdk::read_shielded_swap_json_file(swap_file)
+                        .map_err(|error| error.to_string())?;
+                    let inline = build_cli_shield_batch_swap_json_request(id, &json, flags)?;
+                    postfiat_rpc_sdk::validate_request(
+                        &inline,
+                        Some(id),
+                        Some(postfiat_rpc_sdk::RpcRequestKind::ShieldBatchSwap),
+                    )
+                    .map_err(|error| error.to_string())?;
                     shield_batch_swap_request(id, swap_file, batch_file)
                 }
                 (None, Some(swap_json), None) => {
@@ -654,9 +663,8 @@ fn write_request(flags: &[String]) -> Result<(), String> {
                     request
                 }
                 (None, None, Some(swap_json_file)) => {
-                    let swap_json = fs::read_to_string(swap_json_file).map_err(|error| {
-                        format!("swap JSON read failed at {swap_json_file}: {error}")
-                    })?;
+                    let swap_json = postfiat_rpc_sdk::read_shielded_swap_json_file(swap_json_file)
+                        .map_err(|error| error.to_string())?;
                     let mut request =
                         build_cli_shield_batch_swap_json_request(id, &swap_json, flags)?;
                     if let Some(batch_file) = batch_file {
@@ -2889,6 +2897,7 @@ Owned_certificate request supports exactly one of --lock-id or --certificate-dig
 Tx request supports --audit-block-log for full replay verification.
 Supported response kinds: {kind_methods}.
 Batch archive response validation can bind payload hashes with --chain-id, --genesis-hash, and --protocol-version.
+shield_batch_swap reads --swap-file locally for validation and sends the original path to the server.
 Asset-Orchard shield_batch_swap requests require --block-height N (and --sound-circuits-activation-height N when scheduled); validate-response --expect-kind shield_batch_swap accepts the same flags to enforce the height-bound circuit generation.
 Use --output - to print request, wallet identity, wallet backup, or signed transaction JSON to stdout.
 The request subcommand validates the built request (id, method, params) with the same rules as validate-request --expect-kind before writing it; a request that would fail is not written.
@@ -4332,6 +4341,23 @@ mod atomic_swap_cli_tests {
             "12".to_string(),
         ];
         assert!(write_request(&at_v4_flags).is_err());
+
+        let swap_path = root.join("swap.json");
+        let mut file_flags = at_v4_flags.clone();
+        file_flags[4] = "--swap-file".to_string();
+        fs::write(&swap_path, &file_flags[5]).unwrap();
+        file_flags[5] = swap_path.display().to_string();
+        file_flags.extend(["--batch-file".to_string(), "batch.json".to_string()]);
+        assert!(
+            write_request(&file_flags).is_err(),
+            "stale file at activation"
+        );
+        fs::write(&swap_path, &at_v5_flags[5]).unwrap();
+        write_request(&file_flags).expect("active swap file");
+        let written: serde_json::Value =
+            serde_json::from_slice(&fs::read(&out_path).unwrap()).unwrap();
+        assert_eq!(written["params"]["swap_file"], file_flags[5]);
+        assert!(written["params"].get("swap_json").is_none());
 
         let _ = fs::remove_dir_all(root);
     }

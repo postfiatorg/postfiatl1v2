@@ -10,6 +10,7 @@ import {
   deriveShieldedNoteVaultKey,
   LocalAssetOrchardProverClient,
   normalizeLocalProverReadiness,
+  normalizeShieldedCapabilitiesEnvelope,
   normalizeShieldedNavswapCapability,
   normalizeShieldedNavswapQuote,
   openShieldedNoteVault,
@@ -371,6 +372,86 @@ test('private egress verifier permits public proof fields and rejects note openi
   );
 });
 
+const warmProver = {
+  local_only: true, ready: true, circuit_id: 'swap', k: 15, params_hash: 'p', vk_hash: 'v',
+};
+const preCutoverCircuits = {
+  effective_height: 2264, next_height: 2263, active_at_next_height: false,
+  swap_circuit_id: ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER,
+  private_egress_circuit_id: ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER,
+  private_primary_circuit_id: ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER,
+};
+
+test('upgraded local prover readiness checks the configured authenticated gateway', async () => {
+  const capabilitiesUrl = 'https://gateway.example/api/navswap/capabilities';
+  const calls = [];
+  let blockHeight = 2265;
+  const client = new LocalAssetOrchardProverClient({
+    capabilitiesUrl, proxyAuthToken: 'test-session',
+    fetchImpl: async (url, options) => {
+      calls.push([url, options.headers.Authorization]);
+      const payload = url === capabilitiesUrl
+        ? {chain_status: {block_height: blockHeight, asset_orchard_sound_circuits_v1_activation_height: 2264}}
+        : {...warmProver, sound_circuits: preCutoverCircuits};
+      return {ok: true, json: async () => payload};
+    },
+  });
+  assert.equal((await client.readiness()).ready, false);
+  assert.deepEqual(calls, [
+    ['http://127.0.0.1:8789/asset-orchard/readiness', undefined],
+    [capabilitiesUrl, 'Bearer test-session'],
+  ]);
+  blockHeight = 2262;
+  assert.equal((await client.readiness()).ready, true);
+});
+
+test('missing or failed chain status leaves an upgraded prover unverified', () => {
+  const prover = {...warmProver, sound_circuits: preCutoverCircuits};
+  for (const chain_status of [undefined, null, {ok: false, block_height: 2262}]) {
+    const direct = normalizeLocalProverReadiness(prover, chain_status);
+    const caps = normalizeShieldedCapabilitiesEnvelope({
+      chain_status, routes: {[SHIELDED_NAVSWAP_ROUTE]: {local_prover: prover}},
+    });
+    for (const result of [direct, caps.routes[SHIELDED_NAVSWAP_ROUTE].local_prover]) {
+      assert.equal(result.ready, false);
+      assert.equal(result.status, 'chain_status_unavailable');
+    }
+  }
+});
+
+test('upgraded local prover must report all circuit IDs without an error', () => {
+  const chainStatus = {block_height: 2262, asset_orchard_sound_circuits_v1_activation_height: 2264};
+  for (const key of ['error', 'swap_circuit_id', 'private_egress_circuit_id', 'private_primary_circuit_id']) {
+    const circuits = {...preCutoverCircuits};
+    if (key === 'error') circuits.error = '';
+    else delete circuits[key];
+    assert.equal(normalizeLocalProverReadiness({...warmProver, sound_circuits: circuits}, chainStatus).ready, false, key);
+  }
+});
+
+test('prover mirror and RPC may differ by a block within the same generation', () => {
+  const sound_circuits = {
+    effective_height: 12, next_height: 13, active_at_next_height: true,
+    swap_circuit_id: ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1,
+    private_egress_circuit_id: ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1,
+    private_primary_circuit_id: ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1,
+  };
+  for (const [block_height, ready] of [[13,true],[11,true],[10,false]]) {
+    const chainStatus = {block_height, asset_orchard_sound_circuits_v1_activation_height: 12};
+    assert.equal(normalizeLocalProverReadiness({...warmProver, sound_circuits}, chainStatus).ready, ready);
+  }
+});
+
+test('legacy local prover readiness obtains missing chain context from wallet capabilities', async () => {
+  const client = new LocalAssetOrchardProverClient({fetchImpl: async url => ({
+    ok: true, json: async () => url === '/api/navswap/capabilities'
+      ? {chain_status: {block_height: 10}}
+      : {ready: true, local_only: true, circuit_id: 'swap', k: 15, prover_warm: {circuits: {swap: {params_hash: 'p', vk_hash: 'v'}}}},
+  })});
+  assert.equal((await client.readiness()).ready, true);
+  assert.equal((await client.readiness({block_height: 10, asset_orchard_sound_circuits_v1_activation_height: 11})).ready, false);
+});
+
 test('local prover readiness requires local-only K=15 hashes', () => {
   assert.deepEqual(
     normalizeLocalProverReadiness({
@@ -381,16 +462,25 @@ test('local prover readiness requires local-only K=15 hashes', () => {
       k: 15,
       params_hash: 'a'.repeat(96),
       vk_hash: 'b'.repeat(96),
-    }).missing,
+    }, { block_height: 10 }).missing,
     [],
   );
+  for (const activation of [11, 15]) {
+    const chainStatus = { block_height: 10, asset_orchard_sound_circuits_v1_activation_height: activation };
+    const result = normalizeLocalProverReadiness({
+      local_only: true, ready: true, circuit_id: 'asset-orchard-swap-v1', k: 15,
+      params_hash: 'params', vk_hash: 'vk', sound_circuits: null,
+    }, chainStatus);
+    assert.equal(result.ready, false);
+    assert.deepEqual(result.missing, ['sound_circuits']);
+  }
   const bad = normalizeLocalProverReadiness({
     local_only: false,
     ready: true,
     circuit_id: 'asset-orchard-swap-v1',
     k: 14,
     params_hash: 'a'.repeat(96),
-  });
+  }, { block_height: 10 });
   assert.equal(bad.ready, false);
   assert.deepEqual(bad.missing, ['k=15', 'vk_hash', 'local_only']);
 });
@@ -509,7 +599,7 @@ test('local Asset-Orchard prover client is loopback-only and verifies returned a
       return {
         ok: true,
         async json() {
-          return { ok: true, action };
+          return { ok: true, action, readiness: {ready: true, local_only: true, circuit_id: 'swap', k: 15, params_hash: 'p', vk_hash: 'v'} };
         },
       };
     },
@@ -534,9 +624,10 @@ test('local Asset-Orchard prover client is loopback-only and verifies returned a
     anchor: 'anchor-1',
     nullifier_count: 2,
     output_count: 2,
-    chainStatus: { block_height: 10 },
+    blockHeight: 10, activationHeight: null,
   });
   assert.equal(result.ok, true);
+  assert.equal(result.readiness.ready, true);
   assert.equal(calls[0].url, 'http://127.0.0.1:8789/asset-orchard/swap-actions');
   assert.equal(calls[0].options.method, 'POST');
   assert.deepEqual(JSON.parse(calls[0].options.body).note_refs, ['note-local-ref-1', 'note-local-ref-2']);
@@ -1135,12 +1226,8 @@ test('sound-circuits height cutover selects pre-cutover circuits before H and so
     k: 15,
     params_hash: 'a'.repeat(96),
     vk_hash: 'b'.repeat(96),
-    sound_circuits: {
-      effective_height: 12,
-      next_height: 11,
-      active_at_next_height: false,
-    },
-  });
+    sound_circuits: {...preCutoverCircuits, effective_height: 12, next_height: 11},
+  }, {block_height: 10, asset_orchard_sound_circuits_v1_activation_height: 12});
   assert.equal(readiness.sound_circuits.activation_height, 12);
   assert.equal(readiness.sound_circuits.active, false);
   assert.equal(readiness.sound_circuits.swap_circuit_id, ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER);
@@ -1160,7 +1247,7 @@ test('sound-circuits height cutover selects pre-cutover circuits before H and so
       active_at_next_height: null,
       error: 'InvalidData',
     },
-  });
+  }, {block_height: 10});
   assert.equal(badReadiness.ready, false);
   assert.equal(badReadiness.sound_circuits, null);
   assert.ok(badReadiness.missing.includes('sound_circuits'));
