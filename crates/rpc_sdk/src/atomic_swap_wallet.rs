@@ -7,6 +7,24 @@ pub fn wallet_sign_atomic_swap_from_quote(
     quote_request: &RpcRequest,
     quote: &AtomicSwapFeeQuoteSummary,
 ) -> Result<postfiat_types::SignedAtomicSwapTransaction, WalletSdkError> {
+    wallet_sign_atomic_swap_from_quote_with_fee_limit(
+        WalletFeeLimit::default(),
+        owner_0_backup,
+        owner_1_backup,
+        quote_request,
+        quote,
+    )
+}
+
+pub fn wallet_sign_atomic_swap_from_quote_with_fee_limit(
+    fee_limit: WalletFeeLimit,
+    owner_0_backup: &WalletBackupFile,
+    owner_1_backup: &WalletBackupFile,
+    quote_request: &RpcRequest,
+    quote: &AtomicSwapFeeQuoteSummary,
+) -> Result<postfiat_types::SignedAtomicSwapTransaction, WalletSdkError> {
+    fee_limit.check(quote.unsigned_transaction.leg_0.fee)?;
+    fee_limit.check(quote.unsigned_transaction.leg_1.fee)?;
     validate_atomic_swap_quote_summary_for_request(quote, quote_request).map_err(|error| {
         WalletSdkError::new(format!(
             "atomic swap quote does not match its request: {error}"

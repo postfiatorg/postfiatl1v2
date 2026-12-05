@@ -41,6 +41,7 @@ pub(crate) fn sign_offer_fields_for_browser(
     let reviewed: Value = serde_json::from_str(fields_json).map_err(|error| error.to_string())?;
     let fields: WalletSignOfferTransactionFields =
         serde_json::from_value(reviewed.clone()).map_err(|error| error.to_string())?;
+    super::check_wallet_fee(fields.fee)?;
     let signed = wallet_sign_offer_transaction_from_fields(backup, fields)
         .map_err(|error| error.to_string())?;
     offer_envelope_for_browser(&signed, &reviewed["operation"])
@@ -75,6 +76,7 @@ fn sign_offer_quote_for_request(
     request: &RpcRequest,
     quote_response: &RpcResponse,
 ) -> Result<Value, String> {
+    super::check_quoted_wallet_fee(quote_response)?;
     let signed = wallet_sign_offer_transaction_for_request(backup, request, quote_response)
         .map_err(|error| error.to_string())?;
     let requested = offer_quote_requested_operation(request).map_err(|error| error.to_string())?;

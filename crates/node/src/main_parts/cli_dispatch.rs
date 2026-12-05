@@ -349,7 +349,40 @@ use postfiat_node::TRANSPORT_AUTH_CONTEXT;
 use postfiat_node::BLOCK_CERTIFICATE_FILE_SCHEMA;
 const MAX_RPC_SERVE_ACTIVE_CONNECTIONS: usize = 64;
 const TRANSPORT_BLOCK_VOTE_LISTEN_MAX_IN_FLIGHT: usize = 16;
+/// Requests one validator transport service answers at once. A slot is taken
+/// once the whole request has arrived and held until its answer is written;
+/// an open connection that waits for or receives its next request holds none
+/// (N13).
 const TRANSPORT_VALIDATOR_MAX_IN_FLIGHT: usize = 16;
+/// Connections one validator transport service keeps open at once. One more
+/// gets a `connection` rejection line and is closed, instead of waiting in
+/// the listener's queue. Each open connection takes two descriptors (the
+/// stream and the clone kept to stop it) and up to 32 refused sockets linger,
+/// so 2 x 256 + 32 = 544 stays within the default soft limit of 1,024 with
+/// room for the validator's own outgoing streams.
+const TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS: usize = 256;
+/// An open connection with no request for this long is closed, and a request
+/// that moves no byte for this long is cut and its connection closed. Inside a
+/// request, `--timeout-ms` bounds the whole read from its first byte
+/// and the whole answer write from its first write call.
+const TRANSPORT_VALIDATOR_IDLE_CLOSE_MS: u64 = 10_000;
+/// After a pass stops accepting, a request that moves no byte for this long
+/// (a new connection's first request, or one still arriving) is cut. A
+/// connection that has been answered reads no further request.
+const TRANSPORT_VALIDATOR_PASS_END_STALL_MS: u64 = 2_000;
+/// Maximum wait for write progress in normal service and during drain.
+const TRANSPORT_VALIDATOR_WRITE_PROGRESS_MS: u64 = 1_000;
+/// Absolute write budget and common pass-end socket wait budget.
+const TRANSPORT_VALIDATOR_PASS_END_HARD_LIMIT_MS: u64 = 10_000;
+/// How often a connection waiting for its next request checks whether the
+/// service is ending its pass.
+const TRANSPORT_VALIDATOR_IDLE_POLL_MS: u64 = 250;
+/// How long a refused connection stays half-open so its peer can read the
+/// rejection line before the socket closes.
+const TRANSPORT_VALIDATOR_REFUSAL_LINGER_MS: u64 = 1_000;
+/// Refused sockets kept half-open at once; past this the oldest is closed at
+/// once, so a burst of refusals cannot take the descriptors the cap saved.
+const TRANSPORT_VALIDATOR_MAX_LINGERING_REFUSALS: usize = 32;
 const TRANSPORT_VALIDATOR_MAX_REQUESTS_PER_CONNECTION: u64 = 4_096;
 const TRANSPORT_VALIDATOR_RETAINED_SUMMARY_LIMIT: usize = 1_024;
 const TRANSPORT_BATCH_SERVE_MAX_REJECTIONS: usize = 4_096;

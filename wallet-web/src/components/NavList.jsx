@@ -95,6 +95,7 @@ export default function NavList({ markets = [], rpc, address, go }) {
       name: market.name,
       holding: assetBalance(assets, market.navAssetId),
       assetId: market.navAssetId,
+      precision: market.decimals,
       status: [
         marketIsVerified(market, route, nav) ? `${formatNavcoinNav(nav?.nav_per_unit)} verified NAV` : 'NAV verification blocked',
         navcoinRouteAuthorityNotice(market),
@@ -105,6 +106,7 @@ export default function NavList({ markets = [], rpc, address, go }) {
       name: market.settlementName,
       holding: assetBalance(assets, market.settlementAssetId),
       assetId: market.settlementAssetId,
+      precision: market.settlementDecimals,
       status: `Spendable stablecoin · used to buy ${markets.filter(item => item.settlementAssetId === market.settlementAssetId).map(item => item.symbol).join(', ')}`,
     })),
     ...otherAssets.map(asset => {
@@ -117,6 +119,7 @@ export default function NavList({ markets = [], rpc, address, go }) {
         name: legacy ? 'Legacy issued asset' : 'Issued asset',
         holding: String(asset?.balance ?? asset?.amount ?? 0),
         assetId,
+        precision: asset.precision,
         status: legacy ? 'Legacy asset · send only' : 'No active market is registered for this asset',
       };
     }),
@@ -158,7 +161,7 @@ export default function NavList({ markets = [], rpc, address, go }) {
                 <div style={{ fontFamily: 'var(--mono)', fontSize: 11, color: 'var(--dim)', marginTop: 2 }}>{row.name}</div>
               </div>
               <div className="pf-num" style={{ color: hasBalance(row.holding) ? 'var(--text)' : 'var(--dim)' }}>
-                {hasBalance(row.holding) ? formatAssetBalance(row.assetId, row.holding) : '—'}
+                {hasBalance(row.holding) ? formatAssetBalance(row.precision, row.holding) : '—'}
               </div>
               <div className="pf-num" style={{ color: 'var(--dim)', fontSize: 11 }}>{row.status}</div>
               <div />
@@ -168,7 +171,7 @@ export default function NavList({ markets = [], rpc, address, go }) {
             <div className="pf-trow-m" onClick={() => go('navDetail', row.assetId)}>
               <div className="pf-row">
                 <span style={{ fontWeight: 700, fontSize: 16 }}>{row.id}</span>
-                {hasBalance(row.holding) && <span className="pf-pill">{formatAssetBalance(row.assetId, row.holding)} held</span>}
+                {hasBalance(row.holding) && <span className="pf-pill">{formatAssetBalance(row.precision, row.holding)} held</span>}
               </div>
               <div style={{ fontFamily: 'var(--mono)', fontSize: 11.5, color: 'var(--dim)' }}>{row.status}</div>
             </div>

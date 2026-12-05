@@ -141,45 +141,21 @@ export function formatPftAtoms(raw) {
   return `${sign}${whole.toLocaleString('en-US')}.${frac}`;
 }
 
+export function parseDecimalAtoms(input, decimals, maximum = null) {
+  if (!['string', 'number', 'bigint'].includes(typeof input)
+    || !Number.isInteger(decimals) || decimals < 0 || decimals > 18) return null;
+  const text = String(input).trim();
+  if (!/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(text)) return null;
+  const [whole, fraction = ''] = text.split('.');
+  if (fraction.length > decimals) return null;
+  const digits = (whole + fraction.padEnd(decimals, '0')).replace(/^0+/, '') || '0';
+  if (maximum !== null && digits.length > maximum.toString().length) return null;
+  const atoms = BigInt(digits);
+  return maximum === null || atoms <= maximum ? atoms : null;
+}
+
 export function parsePftToAtoms(input) {
-  if (input === null || input === undefined) return 0n;
-  let text;
-  if (typeof input === 'bigint') {
-    if (input <= 0n) return 0n;
-    const atoms = input * PFTL_PRECISION;
-    return atoms <= MAX_UINT64 ? atoms : 0n;
-  }
-  if (typeof input === 'number') {
-    if (!Number.isFinite(input) || input <= 0) return 0n;
-    text = String(input);
-  } else if (typeof input === 'string') {
-    text = input.trim();
-  } else {
-    return 0n;
-  }
-  if (!text || text.startsWith('-')) return 0n;
-  if (text.startsWith('+')) text = text.slice(1);
-  const match = text.match(/^(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/);
-  if (!match) return 0n;
-  const intPart = match[1] || '';
-  const fracPart = match[2] || match[3] || '';
-  const exp = match[4] ? Number.parseInt(match[4], 10) : 0;
-  if (!Number.isSafeInteger(exp)) return 0n;
-  const digits = intPart + fracPart;
-  if (!digits || /^0+$/.test(digits)) return 0n;
-  const atomPos = intPart.length + exp + PFTL_DECIMALS;
-  let atoms;
-  if (atomPos >= digits.length) {
-    if (atomPos - digits.length > 30) return 0n;
-    atoms = BigInt(digits + '0'.repeat(atomPos - digits.length));
-  } else if (atomPos >= 0) {
-    const wholeAtoms = digits.slice(0, atomPos) || '0';
-    atoms = BigInt(wholeAtoms) + (digits[atomPos] >= '5' ? 1n : 0n);
-  } else {
-    atoms = 0n;
-  }
-  if (atoms <= 0n || atoms > MAX_UINT64) return 0n;
-  return atoms;
+  return parseDecimalAtoms(input, PFTL_DECIMALS, MAX_UINT64) ?? 0n;
 }
 
 const QUOTE_UINT64_FIELDS = new Set([

@@ -1371,7 +1371,7 @@ pub(super) fn status_with_pending_count(
     let state = store.read_node_state()?;
     let governance = store.read_governance()?;
     let mempool_pending = pending_count(&store)? as u64;
-    let ledger = store.read_ledger()?;
+    let ledger = store.read_block_ledger()?;
     let chain_tip = read_chain_tip_or_reconstruct_for_genesis(&store, &genesis)?;
     let block_height = chain_tip.height;
     let block_tip_hash = chain_tip.block_hash.clone();

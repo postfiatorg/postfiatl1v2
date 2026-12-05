@@ -3,6 +3,30 @@ use postfiat_crypto_provider::{signature, AllowedSchemes, SignatureKeyPair, TX_S
 use serde_json::{Map, Value};
 use zeroize::Zeroizing;
 
+/// Local signing policy in native PFT atoms, per signing account.
+pub const DEFAULT_MAX_SIGNED_FEE_ATOMS: u64 = 100_000;
+
+#[derive(Clone, Copy, Debug)]
+pub struct WalletFeeLimit(pub u64);
+
+impl Default for WalletFeeLimit {
+    fn default() -> Self {
+        Self(DEFAULT_MAX_SIGNED_FEE_ATOMS)
+    }
+}
+
+impl WalletFeeLimit {
+    pub fn check(self, fee: u64) -> Result<(), WalletSdkError> {
+        if fee > self.0 {
+            return Err(WalletSdkError::new(format!(
+                "Fee exceeds wallet limit of {} atoms (quoted {fee})",
+                self.0
+            )));
+        }
+        Ok(())
+    }
+}
+
 pub fn wallet_backup_from_master_seed(
     chain_id: impl Into<String>,
     master_seed_hex: impl AsRef<str>,
@@ -123,6 +147,20 @@ pub fn wallet_sign_transfer_from_quote(
     request: &RpcRequest,
     quote: &TransferFeeQuoteSummary,
 ) -> Result<SignedTransfer, WalletSdkError> {
+    wallet_sign_transfer_from_quote_with_fee_limit(
+        WalletFeeLimit::default(),
+        backup,
+        request,
+        quote,
+    )
+}
+
+pub fn wallet_sign_transfer_from_quote_with_fee_limit(
+    fee_limit: WalletFeeLimit,
+    backup: &WalletBackupFile,
+    request: &RpcRequest,
+    quote: &TransferFeeQuoteSummary,
+) -> Result<SignedTransfer, WalletSdkError> {
     validate_transfer_quote_for_request(request, quote)?;
     let identity = wallet_identity_from_backup(backup)?;
     if quote.from != identity.address {
@@ -131,7 +169,8 @@ pub fn wallet_sign_transfer_from_quote(
             quote.from, identity.address
         )));
     }
-    wallet_sign_transfer_from_fields(
+    wallet_sign_transfer_from_fields_with_fee_limit(
+        fee_limit,
         backup,
         WalletSignTransferFields {
             chain_id: quote.chain_id.clone(),
@@ -149,6 +188,15 @@ pub fn wallet_sign_transfer_from_fields(
     backup: &WalletBackupFile,
     fields: WalletSignTransferFields,
 ) -> Result<SignedTransfer, WalletSdkError> {
+    wallet_sign_transfer_from_fields_with_fee_limit(WalletFeeLimit::default(), backup, fields)
+}
+
+pub fn wallet_sign_transfer_from_fields_with_fee_limit(
+    fee_limit: WalletFeeLimit,
+    backup: &WalletBackupFile,
+    fields: WalletSignTransferFields,
+) -> Result<SignedTransfer, WalletSdkError> {
+    fee_limit.check(fields.fee)?;
     validate_wallet_backup_file(backup)?;
     if fields.chain_id != backup.chain_id {
         return Err(WalletSdkError::new(format!(
@@ -208,6 +256,15 @@ pub fn wallet_sign_payment_v2_from_fields(
     backup: &WalletBackupFile,
     fields: WalletSignPaymentV2Fields,
 ) -> Result<SignedPaymentV2, WalletSdkError> {
+    wallet_sign_payment_v2_from_fields_with_fee_limit(WalletFeeLimit::default(), backup, fields)
+}
+
+pub fn wallet_sign_payment_v2_from_fields_with_fee_limit(
+    fee_limit: WalletFeeLimit,
+    backup: &WalletBackupFile,
+    fields: WalletSignPaymentV2Fields,
+) -> Result<SignedPaymentV2, WalletSdkError> {
+    fee_limit.check(fields.fee)?;
     validate_wallet_backup_file(backup)?;
     if fields.chain_id != backup.chain_id {
         return Err(WalletSdkError::new(format!(
@@ -266,6 +323,18 @@ pub fn wallet_sign_asset_transaction_from_quote(
     backup: &WalletBackupFile,
     quote_response: &RpcResponse,
 ) -> Result<SignedAssetTransaction, WalletSdkError> {
+    wallet_sign_asset_transaction_from_quote_with_fee_limit(
+        WalletFeeLimit::default(),
+        backup,
+        quote_response,
+    )
+}
+
+pub fn wallet_sign_asset_transaction_from_quote_with_fee_limit(
+    fee_limit: WalletFeeLimit,
+    backup: &WalletBackupFile,
+    quote_response: &RpcResponse,
+) -> Result<SignedAssetTransaction, WalletSdkError> {
     let result = validated_summary_result(quote_response, RpcResponseKind::AssetFeeQuote)
         .map_err(|error| WalletSdkError::new(format!("asset fee quote invalid: {error}")))?;
     let operation: AssetTransactionOperation = serde_json::from_value(
@@ -279,7 +348,8 @@ pub fn wallet_sign_asset_transaction_from_quote(
         WalletSdkError::new(format!("asset fee quote operation parse failed: {error}"))
     })?;
     operation.validate().map_err(WalletSdkError::new)?;
-    wallet_sign_asset_transaction_from_fields(
+    wallet_sign_asset_transaction_from_fields_with_fee_limit(
+        fee_limit,
         backup,
         WalletSignAssetTransactionFields {
             chain_id: clean_string_field(result, "chain_id")
@@ -306,6 +376,19 @@ pub fn wallet_sign_asset_transaction_from_fields(
     backup: &WalletBackupFile,
     fields: WalletSignAssetTransactionFields,
 ) -> Result<SignedAssetTransaction, WalletSdkError> {
+    wallet_sign_asset_transaction_from_fields_with_fee_limit(
+        WalletFeeLimit::default(),
+        backup,
+        fields,
+    )
+}
+
+pub fn wallet_sign_asset_transaction_from_fields_with_fee_limit(
+    fee_limit: WalletFeeLimit,
+    backup: &WalletBackupFile,
+    fields: WalletSignAssetTransactionFields,
+) -> Result<SignedAssetTransaction, WalletSdkError> {
+    fee_limit.check(fields.fee)?;
     validate_wallet_backup_file(backup)?;
     if fields.chain_id != backup.chain_id {
         return Err(WalletSdkError::new(format!(
@@ -369,6 +452,18 @@ pub fn wallet_sign_escrow_transaction_from_quote(
     backup: &WalletBackupFile,
     quote_response: &RpcResponse,
 ) -> Result<SignedEscrowTransaction, WalletSdkError> {
+    wallet_sign_escrow_transaction_from_quote_with_fee_limit(
+        WalletFeeLimit::default(),
+        backup,
+        quote_response,
+    )
+}
+
+pub fn wallet_sign_escrow_transaction_from_quote_with_fee_limit(
+    fee_limit: WalletFeeLimit,
+    backup: &WalletBackupFile,
+    quote_response: &RpcResponse,
+) -> Result<SignedEscrowTransaction, WalletSdkError> {
     let result = validated_summary_result(quote_response, RpcResponseKind::EscrowFeeQuote)
         .map_err(|error| WalletSdkError::new(format!("escrow fee quote invalid: {error}")))?;
     let operation: EscrowTransactionOperation = serde_json::from_value(
@@ -382,7 +477,8 @@ pub fn wallet_sign_escrow_transaction_from_quote(
         WalletSdkError::new(format!("escrow fee quote operation parse failed: {error}"))
     })?;
     operation.validate().map_err(WalletSdkError::new)?;
-    wallet_sign_escrow_transaction_from_fields(
+    wallet_sign_escrow_transaction_from_fields_with_fee_limit(
+        fee_limit,
         backup,
         WalletSignEscrowTransactionFields {
             chain_id: clean_string_field(result, "chain_id")
@@ -409,6 +505,19 @@ pub fn wallet_sign_escrow_transaction_from_fields(
     backup: &WalletBackupFile,
     fields: WalletSignEscrowTransactionFields,
 ) -> Result<SignedEscrowTransaction, WalletSdkError> {
+    wallet_sign_escrow_transaction_from_fields_with_fee_limit(
+        WalletFeeLimit::default(),
+        backup,
+        fields,
+    )
+}
+
+pub fn wallet_sign_escrow_transaction_from_fields_with_fee_limit(
+    fee_limit: WalletFeeLimit,
+    backup: &WalletBackupFile,
+    fields: WalletSignEscrowTransactionFields,
+) -> Result<SignedEscrowTransaction, WalletSdkError> {
+    fee_limit.check(fields.fee)?;
     validate_wallet_backup_file(backup)?;
     if fields.chain_id != backup.chain_id {
         return Err(WalletSdkError::new(format!(
@@ -472,6 +581,18 @@ pub fn wallet_sign_nft_transaction_from_quote(
     backup: &WalletBackupFile,
     quote_response: &RpcResponse,
 ) -> Result<SignedNftTransaction, WalletSdkError> {
+    wallet_sign_nft_transaction_from_quote_with_fee_limit(
+        WalletFeeLimit::default(),
+        backup,
+        quote_response,
+    )
+}
+
+pub fn wallet_sign_nft_transaction_from_quote_with_fee_limit(
+    fee_limit: WalletFeeLimit,
+    backup: &WalletBackupFile,
+    quote_response: &RpcResponse,
+) -> Result<SignedNftTransaction, WalletSdkError> {
     let result = validated_summary_result(quote_response, RpcResponseKind::NftFeeQuote)
         .map_err(|error| WalletSdkError::new(format!("nft fee quote invalid: {error}")))?;
     let operation: NftTransactionOperation = serde_json::from_value(
@@ -485,7 +606,8 @@ pub fn wallet_sign_nft_transaction_from_quote(
         WalletSdkError::new(format!("nft fee quote operation parse failed: {error}"))
     })?;
     operation.validate().map_err(WalletSdkError::new)?;
-    wallet_sign_nft_transaction_from_fields(
+    wallet_sign_nft_transaction_from_fields_with_fee_limit(
+        fee_limit,
         backup,
         WalletSignNftTransactionFields {
             chain_id: clean_string_field(result, "chain_id")
@@ -512,6 +634,19 @@ pub fn wallet_sign_nft_transaction_from_fields(
     backup: &WalletBackupFile,
     fields: WalletSignNftTransactionFields,
 ) -> Result<SignedNftTransaction, WalletSdkError> {
+    wallet_sign_nft_transaction_from_fields_with_fee_limit(
+        WalletFeeLimit::default(),
+        backup,
+        fields,
+    )
+}
+
+pub fn wallet_sign_nft_transaction_from_fields_with_fee_limit(
+    fee_limit: WalletFeeLimit,
+    backup: &WalletBackupFile,
+    fields: WalletSignNftTransactionFields,
+) -> Result<SignedNftTransaction, WalletSdkError> {
+    fee_limit.check(fields.fee)?;
     validate_wallet_backup_file(backup)?;
     if fields.chain_id != backup.chain_id {
         return Err(WalletSdkError::new(format!(
@@ -961,8 +1096,22 @@ pub fn wallet_sign_offer_transaction_for_request(
     request: &RpcRequest,
     quote_response: &RpcResponse,
 ) -> Result<SignedOfferTransaction, WalletSdkError> {
+    wallet_sign_offer_transaction_for_request_with_fee_limit(
+        WalletFeeLimit::default(),
+        backup,
+        request,
+        quote_response,
+    )
+}
+
+pub fn wallet_sign_offer_transaction_for_request_with_fee_limit(
+    fee_limit: WalletFeeLimit,
+    backup: &WalletBackupFile,
+    request: &RpcRequest,
+    quote_response: &RpcResponse,
+) -> Result<SignedOfferTransaction, WalletSdkError> {
     let (result, requested) = offer_quote_checked_for_request(request, quote_response)?;
-    sign_validated_offer_quote(backup, result, &requested)
+    sign_validated_offer_quote(fee_limit, backup, result, &requested)
 }
 
 /// Signs nothing.
@@ -1006,6 +1155,7 @@ fn offer_operation_not_preserved(
 /// is for the request whose operation is `requested`
 /// ([`validate_offer_quote_for_request`]).
 fn sign_validated_offer_quote(
+    fee_limit: WalletFeeLimit,
     backup: &WalletBackupFile,
     result: &Value,
     requested: &Value,
@@ -1030,7 +1180,8 @@ fn sign_validated_offer_quote(
         ));
     }
     operation.validate().map_err(WalletSdkError::new)?;
-    wallet_sign_offer_transaction_from_fields(
+    wallet_sign_offer_transaction_from_fields_with_fee_limit(
+        fee_limit,
         backup,
         WalletSignOfferTransactionFields {
             chain_id: clean_string_field(result, "chain_id")
@@ -1057,6 +1208,19 @@ pub fn wallet_sign_offer_transaction_from_fields(
     backup: &WalletBackupFile,
     fields: WalletSignOfferTransactionFields,
 ) -> Result<SignedOfferTransaction, WalletSdkError> {
+    wallet_sign_offer_transaction_from_fields_with_fee_limit(
+        WalletFeeLimit::default(),
+        backup,
+        fields,
+    )
+}
+
+pub fn wallet_sign_offer_transaction_from_fields_with_fee_limit(
+    fee_limit: WalletFeeLimit,
+    backup: &WalletBackupFile,
+    fields: WalletSignOfferTransactionFields,
+) -> Result<SignedOfferTransaction, WalletSdkError> {
+    fee_limit.check(fields.fee)?;
     validate_wallet_backup_file(backup)?;
     if fields.chain_id != backup.chain_id {
         return Err(WalletSdkError::new(format!(
@@ -1117,6 +1281,15 @@ pub fn wallet_sign_owned_transfer_order(
     backup: &WalletBackupFile,
     order: OwnedTransferOrder,
 ) -> Result<WalletOwnedTransferSignature, WalletSdkError> {
+    wallet_sign_owned_transfer_order_with_fee_limit(WalletFeeLimit::default(), backup, order)
+}
+
+pub fn wallet_sign_owned_transfer_order_with_fee_limit(
+    fee_limit: WalletFeeLimit,
+    backup: &WalletBackupFile,
+    order: OwnedTransferOrder,
+) -> Result<WalletOwnedTransferSignature, WalletSdkError> {
+    fee_limit.check(order.fee)?;
     validate_wallet_backup_file(backup)?;
     validate_owned_certificate_domain_for_wallet(backup, &order.domain)?;
     require_owned_certificate_domain_schema(
@@ -1165,6 +1338,15 @@ pub fn wallet_sign_owned_unwrap_order(
     backup: &WalletBackupFile,
     order: OwnedUnwrapOrder,
 ) -> Result<WalletOwnedUnwrapSignature, WalletSdkError> {
+    wallet_sign_owned_unwrap_order_with_fee_limit(WalletFeeLimit::default(), backup, order)
+}
+
+pub fn wallet_sign_owned_unwrap_order_with_fee_limit(
+    fee_limit: WalletFeeLimit,
+    backup: &WalletBackupFile,
+    order: OwnedUnwrapOrder,
+) -> Result<WalletOwnedUnwrapSignature, WalletSdkError> {
+    fee_limit.check(order.fee)?;
     validate_wallet_backup_file(backup)?;
     validate_owned_certificate_domain_for_wallet(backup, &order.domain)?;
     require_owned_certificate_domain_schema(
@@ -1217,6 +1399,21 @@ pub fn wallet_sign_owned_transfer_order_v3(
     order: postfiat_types::OwnedTransferOrderV3,
     capabilities: &postfiat_types::FastPayRecoveryCapabilitiesV1,
 ) -> Result<postfiat_types::SignedOwnedTransferOrderV3, WalletSdkError> {
+    wallet_sign_owned_transfer_order_v3_with_fee_limit(
+        WalletFeeLimit::default(),
+        backup,
+        order,
+        capabilities,
+    )
+}
+
+pub fn wallet_sign_owned_transfer_order_v3_with_fee_limit(
+    fee_limit: WalletFeeLimit,
+    backup: &WalletBackupFile,
+    order: postfiat_types::OwnedTransferOrderV3,
+    capabilities: &postfiat_types::FastPayRecoveryCapabilitiesV1,
+) -> Result<postfiat_types::SignedOwnedTransferOrderV3, WalletSdkError> {
+    fee_limit.check(order.fee)?;
     validate_wallet_backup_file(backup)?;
     validate_fastpay_v3_wallet_context(backup, &order.domain, &order.recovery, capabilities)?;
     if order.inputs.is_empty() || order.outputs.is_empty() {
@@ -1260,6 +1457,21 @@ pub fn wallet_sign_owned_unwrap_order_v3(
     order: postfiat_types::OwnedUnwrapOrderV3,
     capabilities: &postfiat_types::FastPayRecoveryCapabilitiesV1,
 ) -> Result<postfiat_types::SignedOwnedUnwrapOrderV3, WalletSdkError> {
+    wallet_sign_owned_unwrap_order_v3_with_fee_limit(
+        WalletFeeLimit::default(),
+        backup,
+        order,
+        capabilities,
+    )
+}
+
+pub fn wallet_sign_owned_unwrap_order_v3_with_fee_limit(
+    fee_limit: WalletFeeLimit,
+    backup: &WalletBackupFile,
+    order: postfiat_types::OwnedUnwrapOrderV3,
+    capabilities: &postfiat_types::FastPayRecoveryCapabilitiesV1,
+) -> Result<postfiat_types::SignedOwnedUnwrapOrderV3, WalletSdkError> {
+    fee_limit.check(order.fee)?;
     validate_wallet_backup_file(backup)?;
     validate_fastpay_v3_wallet_context(backup, &order.domain, &order.recovery, capabilities)?;
     if order.inputs.is_empty() || order.to_address.is_empty() || order.amount == 0 {

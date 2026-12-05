@@ -12,6 +12,7 @@ use sha3::{
     digest::{ExtendableOutput as _, Update as _, XofReader as _},
     Shake256,
 };
+use unicode_normalization::UnicodeNormalization;
 use zeroize::{Zeroize as _, Zeroizing};
 
 pub const UNIFIED_KDF_VERSION: &str = "postfiat-unified-bip39-kdf-v1";
@@ -136,12 +137,14 @@ fn hmac_sha512(key: &[u8], parts: &[&[u8]]) -> Zeroizing<[u8; SHA512_OUTPUT_LEN]
 
 /// Compute the 64-byte BIP-39 seed via PBKDF2-HMAC-SHA512 (2048 iterations).
 ///
-/// Callers MUST supply NFKD-normalized UTF-8 strings (e.g., `str.normalize('NFKD')` in JS).
+/// Normalize both inputs at the derivation boundary.
 pub fn bip39_seed64_from_nfkd(
     mnemonic_nfkd: &str,
     passphrase_nfkd: &str,
 ) -> Result<Zeroizing<[u8; 64]>, String> {
-    let words: Vec<&str> = mnemonic_nfkd.split_whitespace().collect();
+    let phrase = Zeroizing::new(mnemonic_nfkd.nfkd().collect::<String>());
+    let passphrase_nfkd = Zeroizing::new(passphrase_nfkd.nfkd().collect::<String>());
+    let words: Vec<&str> = phrase.split_whitespace().collect();
     if !matches!(words.len(), 12 | 15 | 18 | 21 | 24) {
         return Err("BIP-39 mnemonic must contain 12, 15, 18, 21, or 24 words".to_string());
     }
@@ -149,6 +152,8 @@ pub fn bip39_seed64_from_nfkd(
         return Err("BIP-39 passphrase exceeds maximum length".to_string());
     }
     let password = Zeroizing::new(words.join(" ").to_lowercase());
+    bip39::Mnemonic::parse_in_normalized(bip39::Language::English, &password)
+        .map_err(|e| format!("Invalid English BIP-39 mnemonic: {e}"))?;
     let mut salt = Zeroizing::new(Vec::with_capacity(8 + passphrase_nfkd.len()));
     salt.extend_from_slice(b"mnemonic");
     salt.extend_from_slice(passphrase_nfkd.as_bytes());

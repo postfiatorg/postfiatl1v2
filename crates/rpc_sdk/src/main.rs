@@ -54,22 +54,26 @@ use postfiat_rpc_sdk::{
     validate_shield_batch_swap_response_for_height, validators_request, vault_bridge_route_request,
     vault_bridge_status_request, verify_blocks_request, verify_bridge_request,
     verify_mempool_request, verify_shielded_request, verify_state_request,
-    wallet_backup_from_master_seed, wallet_dual_sign_fastswap_intent,
+    wallet_backup_from_master_seed, wallet_dual_sign_fastswap_intent_with_fee_limit,
     wallet_fastpay_transfer_certificate_digest_v3, wallet_fastpay_transfer_lock_id_v1,
     wallet_fastpay_unwrap_certificate_digest_v3, wallet_fastpay_unwrap_lock_id_v1,
-    wallet_identity_from_backup, wallet_sign_asset_transaction_from_quote,
-    wallet_sign_atomic_swap_from_quote, wallet_sign_escrow_transaction_from_quote,
-    wallet_sign_fast_asset_control_command, wallet_sign_fastlane_deposit,
-    wallet_sign_nft_transaction_from_quote, wallet_sign_offer_transaction_for_request,
-    wallet_sign_owned_deposit, wallet_sign_owned_transfer_order,
-    wallet_sign_owned_transfer_order_v3, wallet_sign_owned_unwrap_order,
-    wallet_sign_owned_unwrap_order_v3, wallet_sign_payment_v2_from_fields,
-    wallet_sign_transfer_from_quote, wallet_verify_fastpay_apply_ack_v1, write_request_file,
-    BatchArchiveValidationContext, BridgeBatchDomainParams, BridgeBatchTransferParams,
-    MarketOpsStatusParams, NavcoinBridgeClaimsParams, NavcoinBridgePacketParams,
-    NavcoinBridgePacketPreflightParams, NavcoinBridgeReceiptReplayParams,
-    NavcoinBridgeSupplyStatusParams, OwnedCertificateSelector, OwnedObjectsParams,
-    OwnedRecoveryStatusParams, RpcRequest, RpcRequestKind, RpcResponseKind,
+    wallet_identity_from_backup, wallet_sign_asset_transaction_from_quote_with_fee_limit,
+    wallet_sign_atomic_swap_from_quote_with_fee_limit,
+    wallet_sign_escrow_transaction_from_quote_with_fee_limit,
+    wallet_sign_fast_asset_control_command, wallet_sign_fastlane_deposit_with_fee_limit,
+    wallet_sign_nft_transaction_from_quote_with_fee_limit,
+    wallet_sign_offer_transaction_for_request_with_fee_limit,
+    wallet_sign_owned_deposit_with_fee_limit, wallet_sign_owned_transfer_order_v3_with_fee_limit,
+    wallet_sign_owned_transfer_order_with_fee_limit,
+    wallet_sign_owned_unwrap_order_v3_with_fee_limit,
+    wallet_sign_owned_unwrap_order_with_fee_limit,
+    wallet_sign_payment_v2_from_fields_with_fee_limit,
+    wallet_sign_transfer_from_quote_with_fee_limit, wallet_verify_fastpay_apply_ack_v1,
+    write_request_file, BatchArchiveValidationContext, BridgeBatchDomainParams,
+    BridgeBatchTransferParams, MarketOpsStatusParams, NavcoinBridgeClaimsParams,
+    NavcoinBridgePacketParams, NavcoinBridgePacketPreflightParams,
+    NavcoinBridgeReceiptReplayParams, NavcoinBridgeSupplyStatusParams, OwnedCertificateSelector,
+    OwnedObjectsParams, OwnedRecoveryStatusParams, RpcRequest, RpcRequestKind, RpcResponseKind,
     VaultBridgeStatusParams, WalletBackupFile, WalletSignPaymentV2Fields, METHOD_ACCOUNT,
     METHOD_ACCOUNT_ESCROWS, METHOD_ACCOUNT_NFTS, METHOD_ACCOUNT_OFFERS, METHOD_ACCOUNT_TX,
     METHOD_ACCOUNT_TX_INDEX_STATUS, METHOD_APPLY_BATCH, METHOD_APPLY_BRIDGE_BATCH,
@@ -1331,6 +1335,22 @@ fn write_wallet_identity(flags: &[String]) -> Result<(), String> {
     write_json_output(output, &identity)
 }
 
+fn wallet_fee_limit(flags: &[String]) -> Result<postfiat_rpc_sdk::WalletFeeLimit, String> {
+    const FLAG: &str = "--max-signed-fee-atoms";
+    let mut matches = flags.iter().enumerate().filter(|(_, arg)| *arg == FLAG);
+    let Some((index, _)) = matches.next() else {
+        return Ok(postfiat_rpc_sdk::WalletFeeLimit::default());
+    };
+    if matches.next().is_some() {
+        return Err(format!("duplicate {FLAG}"));
+    }
+    let limit = flags
+        .get(index + 1)
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(|| format!("{FLAG} requires a u64 atom limit"))?;
+    Ok(postfiat_rpc_sdk::WalletFeeLimit(limit))
+}
+
 fn write_wallet_signed_quote(flags: &[String]) -> Result<(), String> {
     let backup_file = flag_value(flags, "--backup-file").ok_or("missing --backup-file")?;
     let quote_request_file =
@@ -1351,8 +1371,13 @@ fn write_wallet_signed_quote(flags: &[String]) -> Result<(), String> {
     }
     let quote = decode_transfer_fee_quote_summary(&quote_response)
         .map_err(|error| format!("quote response validation failed: {error}"))?;
-    let signed = wallet_sign_transfer_from_quote(&backup, &quote_request, &quote)
-        .map_err(|error| format!("wallet quote signing failed: {error}"))?;
+    let signed = wallet_sign_transfer_from_quote_with_fee_limit(
+        wallet_fee_limit(flags)?,
+        &backup,
+        &quote_request,
+        &quote,
+    )
+    .map_err(|error| format!("wallet quote signing failed: {error}"))?;
     write_json_output(output, &signed)
 }
 
@@ -1368,7 +1393,8 @@ fn write_wallet_signed_payment_v2(flags: &[String]) -> Result<(), String> {
     let sequence = u64_flag(flags, "--sequence")?;
     let backup = read_wallet_backup_file(backup_file)?;
     let memos = payment_v2_memos_from_flags(flags)?;
-    let signed = wallet_sign_payment_v2_from_fields(
+    let signed = wallet_sign_payment_v2_from_fields_with_fee_limit(
+        wallet_fee_limit(flags)?,
         &backup,
         WalletSignPaymentV2Fields {
             chain_id: chain_id.to_string(),
@@ -1394,8 +1420,12 @@ fn write_wallet_signed_asset_transaction(flags: &[String]) -> Result<(), String>
     let quote_response = read_response_file(quote_response_file).map_err(|error| {
         format!("asset quote response read failed at {quote_response_file}: {error}")
     })?;
-    let signed = wallet_sign_asset_transaction_from_quote(&backup, &quote_response)
-        .map_err(|error| format!("wallet asset transaction signing failed: {error}"))?;
+    let signed = wallet_sign_asset_transaction_from_quote_with_fee_limit(
+        wallet_fee_limit(flags)?,
+        &backup,
+        &quote_response,
+    )
+    .map_err(|error| format!("wallet asset transaction signing failed: {error}"))?;
     write_json_output(output, &signed)
 }
 
@@ -1408,8 +1438,12 @@ fn write_wallet_signed_escrow_transaction(flags: &[String]) -> Result<(), String
     let quote_response = read_response_file(quote_response_file).map_err(|error| {
         format!("escrow quote response read failed at {quote_response_file}: {error}")
     })?;
-    let signed = wallet_sign_escrow_transaction_from_quote(&backup, &quote_response)
-        .map_err(|error| format!("wallet escrow transaction signing failed: {error}"))?;
+    let signed = wallet_sign_escrow_transaction_from_quote_with_fee_limit(
+        wallet_fee_limit(flags)?,
+        &backup,
+        &quote_response,
+    )
+    .map_err(|error| format!("wallet escrow transaction signing failed: {error}"))?;
     write_json_output(output, &signed)
 }
 
@@ -1422,8 +1456,12 @@ fn write_wallet_signed_nft_transaction(flags: &[String]) -> Result<(), String> {
     let quote_response = read_response_file(quote_response_file).map_err(|error| {
         format!("nft quote response read failed at {quote_response_file}: {error}")
     })?;
-    let signed = wallet_sign_nft_transaction_from_quote(&backup, &quote_response)
-        .map_err(|error| format!("wallet nft transaction signing failed: {error}"))?;
+    let signed = wallet_sign_nft_transaction_from_quote_with_fee_limit(
+        wallet_fee_limit(flags)?,
+        &backup,
+        &quote_response,
+    )
+    .map_err(|error| format!("wallet nft transaction signing failed: {error}"))?;
     write_json_output(output, &signed)
 }
 
@@ -1434,6 +1472,7 @@ fn write_wallet_signed_offer_transaction(flags: &[String]) -> Result<(), String>
         flags,
         "wallet-sign-offer-transaction",
         &[
+            "--max-signed-fee-atoms",
             "--backup-file",
             "--quote-request",
             "--quote-response",
@@ -1458,9 +1497,13 @@ fn write_wallet_signed_offer_transaction(flags: &[String]) -> Result<(), String>
     })?;
     let backup = read_wallet_backup_file(backup_file)?;
     // The quote is signed only when it is for the request the caller sent.
-    let signed =
-        wallet_sign_offer_transaction_for_request(&backup, &quote_request, &quote_response)
-            .map_err(|error| format!("wallet offer transaction signing failed: {error}"))?;
+    let signed = wallet_sign_offer_transaction_for_request_with_fee_limit(
+        wallet_fee_limit(flags)?,
+        &backup,
+        &quote_request,
+        &quote_response,
+    )
+    .map_err(|error| format!("wallet offer transaction signing failed: {error}"))?;
     write_json_output(output, &signed)
 }
 
@@ -1499,7 +1542,8 @@ fn write_wallet_signed_atomic_swap(flags: &[String]) -> Result<(), String> {
     })?;
     let quote = decode_atomic_swap_fee_quote_summary(&quote_response, &quote_request)
         .map_err(|error| format!("atomic swap quote binding failed: {error}"))?;
-    let signed = wallet_sign_atomic_swap_from_quote(
+    let signed = wallet_sign_atomic_swap_from_quote_with_fee_limit(
+        wallet_fee_limit(flags)?,
         &owner_0_backup,
         &owner_1_backup,
         &quote_request,
@@ -1523,8 +1567,13 @@ fn write_wallet_signed_fastswap_intent(flags: &[String]) -> Result<(), String> {
             .map_err(|error| format!("FastSwap intent read failed at {intent_file}: {error}"))?,
     )
     .map_err(|error| format!("FastSwap intent parse failed at {intent_file}: {error}"))?;
-    let signed = wallet_dual_sign_fastswap_intent(&owner_0_backup, &owner_1_backup, intent)
-        .map_err(|error| format!("wallet FastSwap signing failed: {error}"))?;
+    let signed = wallet_dual_sign_fastswap_intent_with_fee_limit(
+        wallet_fee_limit(flags)?,
+        &owner_0_backup,
+        &owner_1_backup,
+        intent,
+    )
+    .map_err(|error| format!("wallet FastSwap signing failed: {error}"))?;
     write_private_json_output(output, &signed)
 }
 
@@ -1538,8 +1587,9 @@ fn write_wallet_signed_fastlane_deposit(flags: &[String]) -> Result<(), String> 
             .map_err(|error| format!("FastLane deposit read failed at {deposit_file}: {error}"))?,
     )
     .map_err(|error| format!("FastLane deposit parse failed at {deposit_file}: {error}"))?;
-    let signed = wallet_sign_fastlane_deposit(&backup, deposit)
-        .map_err(|error| format!("wallet FastLane deposit signing failed: {error}"))?;
+    let signed =
+        wallet_sign_fastlane_deposit_with_fee_limit(wallet_fee_limit(flags)?, &backup, deposit)
+            .map_err(|error| format!("wallet FastLane deposit signing failed: {error}"))?;
     write_private_json_output(output, &signed)
 }
 
@@ -1553,8 +1603,9 @@ fn write_wallet_signed_owned_deposit(flags: &[String]) -> Result<(), String> {
             .map_err(|error| format!("owned deposit read failed at {deposit_file}: {error}"))?,
     )
     .map_err(|error| format!("owned deposit parse failed at {deposit_file}: {error}"))?;
-    let signed = wallet_sign_owned_deposit(&backup, deposit)
-        .map_err(|error| format!("wallet owned deposit signing failed: {error}"))?;
+    let signed =
+        wallet_sign_owned_deposit_with_fee_limit(wallet_fee_limit(flags)?, &backup, deposit)
+            .map_err(|error| format!("wallet owned deposit signing failed: {error}"))?;
     write_private_json_output(output, &signed)
 }
 
@@ -1607,8 +1658,9 @@ fn write_wallet_signed_owned_transfer(flags: &[String]) -> Result<(), String> {
         .map_err(|error| format!("owned-transfer order read failed at {order_file}: {error}"))?;
     let order = serde_json::from_str::<postfiat_types::OwnedTransferOrder>(&order_raw)
         .map_err(|error| format!("owned-transfer order parse failed at {order_file}: {error}"))?;
-    let signed = wallet_sign_owned_transfer_order(&backup, order)
-        .map_err(|error| format!("wallet owned-transfer signing failed: {error}"))?;
+    let signed =
+        wallet_sign_owned_transfer_order_with_fee_limit(wallet_fee_limit(flags)?, &backup, order)
+            .map_err(|error| format!("wallet owned-transfer signing failed: {error}"))?;
     write_json_output(output, &signed)
 }
 
@@ -1621,8 +1673,9 @@ fn write_wallet_signed_owned_unwrap(flags: &[String]) -> Result<(), String> {
         .map_err(|error| format!("owned-unwrap order read failed at {order_file}: {error}"))?;
     let order = serde_json::from_str::<postfiat_types::OwnedUnwrapOrder>(&order_raw)
         .map_err(|error| format!("owned-unwrap order parse failed at {order_file}: {error}"))?;
-    let signed = wallet_sign_owned_unwrap_order(&backup, order)
-        .map_err(|error| format!("wallet owned-unwrap signing failed: {error}"))?;
+    let signed =
+        wallet_sign_owned_unwrap_order_with_fee_limit(wallet_fee_limit(flags)?, &backup, order)
+            .map_err(|error| format!("wallet owned-unwrap signing failed: {error}"))?;
     write_json_output(output, &signed)
 }
 
@@ -1647,8 +1700,13 @@ fn write_wallet_signed_owned_transfer_v3(flags: &[String]) -> Result<(), String>
         format!("FastPay capabilities parse failed at {capabilities_file}: {error}")
     })?;
     order.recovery.lock_id = wallet_fastpay_transfer_lock_id_v1(&order);
-    let signed = wallet_sign_owned_transfer_order_v3(&backup, order, &capabilities)
-        .map_err(|error| format!("wallet FastPay v3 transfer signing failed: {error}"))?;
+    let signed = wallet_sign_owned_transfer_order_v3_with_fee_limit(
+        wallet_fee_limit(flags)?,
+        &backup,
+        order,
+        &capabilities,
+    )
+    .map_err(|error| format!("wallet FastPay v3 transfer signing failed: {error}"))?;
     write_private_json_output(output, &signed)
 }
 
@@ -1673,8 +1731,13 @@ fn write_wallet_signed_owned_unwrap_v3(flags: &[String]) -> Result<(), String> {
         format!("FastPay capabilities parse failed at {capabilities_file}: {error}")
     })?;
     order.recovery.lock_id = wallet_fastpay_unwrap_lock_id_v1(&order);
-    let signed = wallet_sign_owned_unwrap_order_v3(&backup, order, &capabilities)
-        .map_err(|error| format!("wallet FastPay v3 unwrap signing failed: {error}"))?;
+    let signed = wallet_sign_owned_unwrap_order_v3_with_fee_limit(
+        wallet_fee_limit(flags)?,
+        &backup,
+        order,
+        &capabilities,
+    )
+    .map_err(|error| format!("wallet FastPay v3 unwrap signing failed: {error}"))?;
     write_private_json_output(output, &signed)
 }
 
@@ -2906,6 +2969,7 @@ fn print_usage() {
   postfiat-rpc-sdk validate-response --input PATH [--expect-id ID] [--require-ok] [--expect-kind KIND] [--request-file PATH] [--validators N] [--chain-id ID --genesis-hash HEX --protocol-version N] [--block-height N [--sound-circuits-activation-height N]]
   postfiat-rpc-sdk wallet-backup --chain-id ID (--master-seed-hex HEX | --master-seed-hex-file PATH) [--account-index N] --output PATH
   postfiat-rpc-sdk wallet-identity --backup-file PATH --output PATH
+  Fee-bearing wallet-sign commands accept [--max-signed-fee-atoms N] (default 100000).
   postfiat-rpc-sdk wallet-sign-quote --backup-file PATH --quote-request PATH --quote-response PATH --output PATH
   postfiat-rpc-sdk wallet-sign-payment-v2 --backup-file PATH --chain-id ID --genesis-hash HASH --protocol-version N --to ADDRESS --amount AMOUNT --fee FEE --sequence N --output PATH [--memo-type TEXT] [--memo-format TEXT] [--memo-data TEXT]
   postfiat-rpc-sdk wallet-sign-asset-transaction --backup-file PATH --quote-response PATH --output PATH
@@ -4605,6 +4669,44 @@ mod offer_signing_cli_tests {
             serde_json::from_str(&fs::read_to_string(&self.signed_file).expect("signed file"))
                 .expect("signed offer JSON")
         }
+    }
+
+    #[test]
+    fn cli_fee_override_is_explicit_and_bounded() {
+        let shifted = ["stray", "--max-signed-fee-atoms", "7"].map(String::from);
+        assert_eq!(wallet_fee_limit(&shifted).unwrap().0, 7);
+        let fixture = OfferCli::new("fee-limit");
+        let mut flags = vec![
+            "--backup-file".into(),
+            fixture.backup_file.clone(),
+            "--output".into(),
+            fixture.signed_file.clone(),
+            "--chain-id".into(),
+            "postfiat-wallet-sdk".into(),
+            "--genesis-hash".into(),
+            "ab".repeat(48),
+            "--protocol-version".into(),
+            "1".into(),
+            "--to".into(),
+            fixture.address.clone(),
+            "--amount".into(),
+            "1".into(),
+            "--fee".into(),
+            "100001".into(),
+            "--sequence".into(),
+            "1".into(),
+            "--memo-data".into(),
+            "61".into(),
+        ];
+        assert!(write_wallet_signed_payment_v2(&flags)
+            .err()
+            .is_some_and(|e| e.contains("Fee exceeds wallet limit")));
+        assert!(!fixture.signed_file_exists());
+        flags.extend(["--max-signed-fee-atoms".into(), "100001".into()]);
+        write_wallet_signed_payment_v2(&flags).unwrap();
+        let signed: Value =
+            serde_json::from_slice(&fs::read(&fixture.signed_file).unwrap()).unwrap();
+        assert_eq!(signed["unsigned"]["fee"], 100001);
     }
 
     impl Drop for OfferCli {

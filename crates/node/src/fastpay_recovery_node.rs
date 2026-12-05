@@ -249,7 +249,7 @@ pub fn reconcile_transactional_tip_sidecar(data_dir: &std::path::Path) -> io::Re
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-struct FastPayLedgerSnapshotSidecarV1 {
+struct FastPayLedgerSnapshotSidecarV1<L = LedgerState> {
     schema: String,
     generation: String,
     finalized_height: u64,
@@ -258,21 +258,32 @@ struct FastPayLedgerSnapshotSidecarV1 {
     ordered_history_accumulator: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     scheduled_activation_height: Option<u64>,
-    ledger: LedgerState,
+    ledger: L,
     genesis: Genesis,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fastpay_fee_v1_activation_height: Option<u64>,
     base_pending_unanchored_count: usize,
 }
 
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub(super) enum SidecarLedger<'a> {
+    Decoded(&'a LedgerState),
+    Encoded(&'a serde_json::value::RawValue),
+}
+
 pub(super) fn write_fastpay_ledger_snapshot_sidecar(
     data_dir: &std::path::Path,
     meta: &postfiat_storage::TransactionalStoreMetaV1,
-    ledger: &LedgerState,
+    ledger: SidecarLedger<'_>,
     genesis: &Genesis,
     fastpay_fee_v1_activation_height: Option<u64>,
     base_pending_unanchored_count: usize,
 ) -> io::Result<()> {
+    #[cfg(test)]
+    if matches!(&ledger, SidecarLedger::Decoded(_)) {
+        postfiat_storage::transactional::block_work_counts::ledger_encoded();
+    }
     let snapshot = FastPayLedgerSnapshotSidecarV1 {
         schema: FASTPAY_LEDGER_SNAPSHOT_SIDECAR_SCHEMA_V1.to_string(),
         generation: meta.generation.clone(),
@@ -281,12 +292,12 @@ pub(super) fn write_fastpay_ledger_snapshot_sidecar(
         finalized_state_root: meta.finalized_state_root.clone(),
         ordered_history_accumulator: meta.ordered_history_accumulator.clone(),
         scheduled_activation_height: meta.scheduled_activation_height,
-        ledger: ledger.clone(),
+        ledger,
         genesis: genesis.clone(),
         fastpay_fee_v1_activation_height,
         base_pending_unanchored_count,
     };
-    let bytes = serde_json::to_vec(&snapshot).map_err(invalid_data)?;
+
     static SNAPSHOT_TMP_COUNTER: std::sync::atomic::AtomicU64 =
         std::sync::atomic::AtomicU64::new(1);
     let seq = SNAPSHOT_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -295,12 +306,31 @@ pub(super) fn write_fastpay_ledger_snapshot_sidecar(
         std::process::id()
     ));
     let final_path = data_dir.join(FASTPAY_LEDGER_SNAPSHOT_SIDECAR_FILE);
-    std::fs::write(&tmp_path, &bytes)?;
+    let result = (|| {
+        use std::io::Write;
+        let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp_path)?);
+        serde_json::to_writer(&mut out, &snapshot).map_err(invalid_data)?;
+        out.flush()
+    })();
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error);
+    }
     if let Err(err) = std::fs::rename(&tmp_path, &final_path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err);
     }
+    #[cfg(test)]
+    postfiat_storage::transactional::block_work_counts::sidecar_published();
     Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn assert_fastpay_sidecar_matches_ledger(dir: &std::path::Path, ledger: &LedgerState) {
+    let bytes = std::fs::read(dir.join(FASTPAY_LEDGER_SNAPSHOT_SIDECAR_FILE)).unwrap();
+    let snapshot: FastPayLedgerSnapshotSidecarV1 = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(&snapshot.ledger, ledger);
+    assert_eq!(serde_json::to_vec(&snapshot).unwrap(), bytes);
 }
 
 fn read_fastpay_ledger_snapshot_sidecar(
@@ -1267,7 +1297,7 @@ fn load_fastpay_state(store: &NodeStore, take_ownership: bool) -> io::Result<Loa
             let _ = write_fastpay_ledger_snapshot_sidecar(
                 store.data_dir(),
                 &meta,
-                &base_ledger,
+                SidecarLedger::Decoded(&base_ledger),
                 &genesis,
                 fee_v1_activation,
                 base_pending_unanchored_count,
@@ -1323,13 +1353,17 @@ fn load_fastpay_state(store: &NodeStore, take_ownership: bool) -> io::Result<Loa
 /// Business-state view. The transactional database remains the finalized base;
 /// pending, certified FastPay effects live in the existing durable journal.
 pub(super) fn read_fastpay_ledger(store: &NodeStore) -> io::Result<LedgerState> {
+    read_shared_fastpay_ledger(store).map(std::sync::Arc::unwrap_or_clone)
+}
+
+fn read_shared_fastpay_ledger(store: &NodeStore) -> io::Result<std::sync::Arc<LedgerState>> {
     if !store.transactional_storage_active()? {
-        return store.read_ledger();
+        return store.read_ledger().map(std::sync::Arc::new);
     }
     let _db_lease = store.transactional_store_lease()?;
     for _ in 0..3 {
         let tip = store.read_chain_tip()?;
-        let mut ledger = store.read_ledger()?;
+        let mut ledger = store.read_block_ledger()?;
         let journal = read_fastpay_speculative_journal(store.data_dir())?;
         let mut pending = Vec::new();
         let mut legacy_pending = 0;
@@ -1403,7 +1437,7 @@ pub(super) fn read_fastpay_ledger(store: &NodeStore) -> io::Result<LedgerState> 
         // invariant to the constant shielded reserve and needs no shielded read.
         let empty_shielded = ShieldedState::empty();
         replay_confirmed_fastpay_fences_dependency_ordered(
-            &mut ledger,
+            std::sync::Arc::make_mut(&mut ledger),
             &empty_shielded,
             &effects,
             fastpay_fee_v1_activation,

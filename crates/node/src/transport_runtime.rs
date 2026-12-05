@@ -1,28 +1,60 @@
 use super::*;
+use std::sync::OnceLock;
 
 mod signals;
 use signals::{install_transport_validator_signal_handlers, TRANSPORT_VALIDATOR_SHUTDOWN_REQUESTED};
 
 fn accept_transport_validator_connection(
     listener: &TcpListener,
-    shutdown_signal: &std::sync::atomic::AtomicBool,
-) -> Result<Option<(TcpStream, SocketAddr)>, String> {
-    loop {
-        if shutdown_signal.load(Ordering::Acquire) {
-            return Ok(None);
+    refused_streams: &mut std::collections::VecDeque<(Instant, TcpStream)>,
+) -> std::io::Result<Option<(TcpStream, SocketAddr)>> {
+    let linger = Duration::from_millis(TRANSPORT_VALIDATOR_REFUSAL_LINGER_MS);
+    while refused_streams
+        .front()
+        .is_some_and(|(refused_at, _)| refused_at.elapsed() >= linger)
+        || refused_streams.len() >= TRANSPORT_VALIDATOR_MAX_LINGERING_REFUSALS
+    {
+        refused_streams.pop_front();
+    }
+    match listener.accept() {
+        Ok(connection) => Ok(Some(connection)),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::Interrupted
+                    | std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::ConnectionAborted
+            ) || matches!(
+                error.raw_os_error(),
+                Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+            ) =>
+        {
+            Ok(None)
         }
-        match listener.accept() {
-            Ok(accepted) => return Ok(Some(accepted)),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(error) => {
-                return Err(format!(
-                    "transport validator service accept failed: {error}"
-                ));
-            }
-        }
+        Err(error) => Err(error),
+    }
+}
+
+type RequestPermits = Arc<(Mutex<usize>, Condvar)>;
+
+struct ActiveTransportConnection {
+    address: std::net::IpAddr,
+    known: bool,
+    stream: TcpStream,
+    request_slots: RequestPermits,
+    frame_slots: RequestPermits,
+}
+
+type ActiveTransportStreams = Arc<Mutex<BTreeMap<u64, ActiveTransportConnection>>>;
+
+fn join_transport_worker(
+    handle: thread::JoinHandle<Result<(), String>>,
+    shutdown: bool,
+) -> Result<(), String> {
+    match handle.join() {
+        Err(_) => Err("transport validator service worker thread panicked".to_string()),
+        Ok(Err(error)) if !shutdown => Err(error),
+        _ => Ok(()),
     }
 }
 
@@ -44,20 +76,33 @@ pub(super) fn acquire_transport_validator_in_flight_permit(
     slots: &Arc<(Mutex<usize>, Condvar)>,
     shutdown_signal: &std::sync::atomic::AtomicBool,
 ) -> Result<Option<TransportValidatorInFlightPermit>, String> {
+    acquire_transport_permit_before(slots, shutdown_signal, None)
+}
+
+fn acquire_transport_permit_before(
+    slots: &RequestPermits,
+    shutdown_signal: &std::sync::atomic::AtomicBool,
+    deadline: Option<(Instant, &OnceLock<Instant>)>,
+) -> Result<Option<TransportValidatorInFlightPermit>, String> {
     let (available_slots, available) = &**slots;
     let mut available_slots = available_slots
         .lock()
         .map_err(|_| "transport validator in-flight lock poisoned".to_string())?;
-    while *available_slots == 0 {
-        if shutdown_signal.load(Ordering::Acquire) {
+    loop {
+        if shutdown_signal.load(Ordering::Acquire)
+            || deadline.is_some_and(|(at, pass)| Instant::now() >= frame_permit_deadline(at, pass))
+        {
             return Ok(None);
+        }
+        if *available_slots > 0 {
+            break;
         }
         let waited = available
             .wait_timeout(available_slots, Duration::from_millis(10))
             .map_err(|_| "transport validator in-flight lock poisoned".to_string())?;
         available_slots = waited.0;
     }
-    *available_slots = available_slots.saturating_sub(1);
+    *available_slots -= 1;
     Ok(Some(TransportValidatorInFlightPermit {
         slots: Arc::clone(slots),
     }))
@@ -95,15 +140,16 @@ pub(super) fn transport_listen(
 
     let mut accepted = Vec::with_capacity(max_peers);
     for _ in 0..max_peers {
-        let (mut stream, _) = listener
+        let (stream, _) = listener
             .accept()
             .map_err(|error| format!("transport accept failed: {error}"))?;
         set_stream_timeout(&stream, timeout_ms)?;
-        let line = read_transport_line(&stream, "transport read")?;
-        let hello = parse_transport_hello(&line)?;
+        let line = read_standalone_transport_frame(&stream, "transport read")?;
+        let mut hello = parse_transport_hello(&line)?;
         validate_transport_hello(&hello, &topology, &local_status)?;
         let response = transport_hello(&topology, &local_status);
-        write_transport_hello(&mut stream, &response)?;
+        write_json_line(&mut standalone_transport_writer(&stream)?, &response)?;
+        bound_transport_hello_summary(&mut hello);
         accepted.push(hello);
     }
 
@@ -137,7 +183,7 @@ pub(super) fn transport_dial(
     write_transport_hello(&mut stream, &sent)?;
 
     let line = read_transport_line(&stream, "transport response read")?;
-    let received = parse_transport_hello(&line)?;
+    let mut received = parse_transport_hello(&line)?;
     validate_transport_hello(&received, &topology, &local_status)?;
     if received.node_id != to {
         return Err(format!(
@@ -146,6 +192,7 @@ pub(super) fn transport_dial(
         ));
     }
 
+    bound_transport_hello_summary(&mut received);
     Ok(TransportDialReport {
         schema: "postfiat-transport-dial-v1".to_string(),
         from: local_status.node_id,
@@ -247,11 +294,14 @@ pub(super) fn transport_batch_serve(
         .map(|path| open_transport_event_log(path))
         .transpose()?;
 
-    let mut accepted = Vec::with_capacity(max_batches);
+    let mut accepted = Vec::new();
+    let mut accepted_count = 0;
+    let mut rejected_count = 0;
+    let (mut count, mut bytes, mut truncated) = (0, 0, false);
     let rejection_budget = transport_batch_serve_rejection_budget(max_batches);
-    let mut rejected = Vec::with_capacity(rejection_budget);
+    let mut rejected = Vec::new();
     let mut batch_index = 0_u64;
-    while accepted.len() < max_batches {
+    while accepted_count < max_batches {
         batch_index = batch_index.saturating_add(1);
         let (mut stream, _) = listener
             .accept()
@@ -276,7 +326,7 @@ pub(super) fn transport_batch_serve(
                     node_id: local_status.node_id.clone(),
                     topology_id: topology.topology_id.clone(),
                     batch_index,
-                    error,
+                    error: transport_text(&error, TRANSPORT_DETAIL_BYTES).to_owned(),
                     state: transport_hello(&topology, &state_after),
                 };
                 if let Some(writer) = event_writer.as_mut() {
@@ -291,8 +341,15 @@ pub(super) fn transport_batch_serve(
                     };
                     write_event_log_line(writer, &event)?;
                 }
-                rejected.push(rejection);
-                if rejected.len() >= rejection_budget {
+                rejected_count += 1;
+                retain_transport_validator_summary(
+                    &mut count,
+                    &mut bytes,
+                    &mut truncated,
+                    &mut rejected,
+                    rejection,
+                );
+                if rejected_count >= rejection_budget {
                     return Err(format!(
                         "transport batch service exhausted bounded rejection budget {rejection_budget} before accepting {max_batches} batches"
                     ));
@@ -312,7 +369,14 @@ pub(super) fn transport_batch_serve(
             };
             write_event_log_line(writer, &event)?;
         }
-        accepted.push(ack);
+        accepted_count += 1;
+        retain_transport_validator_summary(
+            &mut count,
+            &mut bytes,
+            &mut truncated,
+            &mut accepted,
+            ack,
+        );
     }
 
     Ok(TransportBatchServeReport {
@@ -321,8 +385,8 @@ pub(super) fn transport_batch_serve(
         topology_id: topology.topology_id,
         bind_address,
         event_log: event_log.map(|path| path.display().to_string()),
-        accepted_count: accepted.len() as u64,
-        rejected_count: rejected.len() as u64,
+        accepted_count: accepted_count as u64,
+        rejected_count: rejected_count as u64,
         accepted,
         rejected,
         verified: true,
@@ -335,12 +399,24 @@ pub(super) fn handle_transport_batch_service_connection(
     topology: &NetworkTopology,
     local_status: &StatusReport,
 ) -> Result<TransportBatchAck, String> {
-    let line = read_transport_line(stream, "transport batch service read")?;
-    handle_transport_batch_service_line(stream, data_dir, topology, local_status, &line)
+    let line = read_standalone_transport_frame(stream, "transport batch service read")?;
+    let ack = prepare_transport_batch_ack(data_dir, topology, local_status, &line)?;
+    write_json_line(&mut standalone_transport_writer(stream)?, &ack)?;
+    Ok(ack)
 }
 
-fn handle_transport_batch_service_line(
-    stream: &mut TcpStream,
+fn write_applied_transport_ack(
+    writer: &mut impl std::io::Write,
+    ack: &TransportBatchAck,
+    after_apply: impl FnOnce(u64),
+) -> Result<(), String> {
+    if ack.applied && !ack.already_applied {
+        after_apply(ack.state.block_height);
+    }
+    write_json_line(writer, ack)
+}
+
+fn prepare_transport_batch_ack(
     data_dir: &Path,
     topology: &NetworkTopology,
     local_status: &StatusReport,
@@ -377,7 +453,6 @@ fn handle_transport_batch_service_line(
             &current,
         )
         .map_err(transport_pre_apply_error)?;
-        write_json_line(stream, &ack)?;
         return Ok(ack);
     }
     let inbox = write_transport_batch_payload(data_dir, &envelope)?;
@@ -433,7 +508,6 @@ fn handle_transport_batch_service_line(
             )?
         }
     };
-    write_json_line(stream, &ack)?;
     Ok(ack)
 }
 
@@ -591,18 +665,43 @@ fn transport_batch_send(
         certificate_json,
     };
     let peer_address = socket_address(&peer.host, peer.p2p_port);
-    let mut stream = connect_transport_stream(&peer_address, timeout_ms, "transport batch dial")?;
+    let stream = connect_transport_stream(&peer_address, timeout_ms, "transport batch dial")?;
     set_stream_timeout(&stream, timeout_ms)?;
-    write_json_line(&mut stream, &envelope)?;
+    write_json_line(&mut standalone_transport_writer(&stream)?, &envelope)?;
     // The peer acknowledges only after durable apply. Limit connect and write separately
     // so a slow verifier or a contended store does not trigger overlapping redeliveries.
     stream
-        .set_read_timeout(Some(Duration::from_millis(timeout_ms.max(90_000))))
+        .set_read_timeout(Some(Duration::from_secs(90)))
         .map_err(|error| format!("transport batch apply timeout: {error}"))?;
     let line = read_transport_line(&stream, "transport batch ack read")?;
-    let ack =
+    let mut ack =
         certified_delivery_response(&line, &data_dir, &topology, &local_status, &to, &envelope)?;
     validate_transport_batch_ack(&ack, &topology, &local_status, &to, &envelope)?;
+    bound_transport_hello_summary(&mut ack.state);
+    if let Some(state) = &mut ack.certified_state {
+        bound_transport_hello_summary(state);
+    }
+    if let Some(storage) = &mut ack.storage {
+        for field in [
+            &mut storage.schema,
+            &mut storage.storage_format,
+            &mut storage.storage_schema,
+            &mut storage.backend,
+            &mut storage.backend_version,
+            &mut storage.generation,
+            &mut storage.commitment_version,
+            &mut storage.finalized_block_hash,
+            &mut storage.finalized_state_root,
+            &mut storage.ordered_history_accumulator,
+            &mut storage.integrity_status,
+        ]
+        .into_iter()
+        .chain(&mut storage.migration_packet_root)
+        .chain(&mut storage.reason_code)
+        {
+            *field = transport_text(field, TRANSPORT_DETAIL_BYTES).to_owned();
+        }
+    }
     let sent = TransportBatchSummary {
         from: local_status.node_id.clone(),
         to: to.clone(),
@@ -668,7 +767,10 @@ pub(super) fn transport_batch_send_with_retries(
                 return Ok(report);
             }
             Err(error) => {
-                retry_errors.push(format!("attempt {attempt}: {error}"));
+                retry_errors.push(format!(
+                    "attempt {attempt}: {}",
+                    transport_text(&error, TRANSPORT_DETAIL_BYTES)
+                ));
                 if attempt == max_attempts {
                     return Err(format!(
                         "transport batch send to `{to}` failed after {max_attempts} attempts: {}",
@@ -791,12 +893,8 @@ pub(super) fn transport_block_vote_listen(
     })
 }
 
-// Serve accepted connections on bounded worker threads so one stalled or
-// dead peer cannot wedge a listener (remote DoS hardening). The semaphore
-// caps in-flight handling: while at most `max_in_flight` connections are
-// being served, the accept loop keeps accepting, so a single slow peer never
-// blocks subsequent accepts. New accepts only pause when every slot is busy,
-// and each slot is released at latest by the per-connection read timeout.
+/// Run the standalone vote listener with a bounded set of workers and
+/// return its responses in connection order.
 fn accept_transport_connections_bounded<T: Send + 'static>(
     listener: &TcpListener,
     max_requests: usize,
@@ -805,61 +903,59 @@ fn accept_transport_connections_bounded<T: Send + 'static>(
     context: &str,
     handle_connection: impl Fn(TcpStream) -> Result<T, String> + Send + Sync + 'static,
 ) -> Result<Vec<T>, String> {
-    let max_in_flight = max_in_flight.max(1).min(max_requests);
-    let in_flight_slots = Arc::new((Mutex::new(max_in_flight), Condvar::new()));
     let handle_connection = Arc::new(handle_connection);
-    let mut handles = Vec::with_capacity(max_requests);
-    for _ in 0..max_requests {
-        let (stream, _) = listener
-            .accept()
-            .map_err(|error| format!("{context} accept failed: {error}"))?;
-        set_stream_timeout(&stream, timeout_ms)?;
-        {
-            let (slots, idle) = &*in_flight_slots;
-            let mut slots = slots
-                .lock()
-                .map_err(|_| format!("{context} slot lock poisoned"))?;
-            while *slots == 0 {
-                slots = idle
-                    .wait(slots)
-                    .map_err(|_| format!("{context} slot lock poisoned"))?;
-            }
-            *slots = slots.saturating_sub(1);
-        }
-        let in_flight_slots_for_thread = Arc::clone(&in_flight_slots);
-        let handle_connection_for_thread = Arc::clone(&handle_connection);
-        let context_for_thread = context.to_string();
-        handles.push(thread::spawn(move || {
-            let result = handle_connection_for_thread(stream);
-            let (slots, idle) = &*in_flight_slots_for_thread;
-            {
-                let mut slots = slots
-                    .lock()
-                    .map_err(|_| format!("{context_for_thread} slot lock poisoned"))?;
-                *slots = slots.saturating_add(1);
-            }
-            idle.notify_all();
-            result
-        }));
-    }
-
-    let mut accepted = Vec::with_capacity(max_requests);
+    let mut handles = Vec::new();
+    let mut accepted = BTreeMap::new();
     let mut first_error = None;
-    for handle in handles {
-        match handle.join() {
-            Ok(Ok(response)) => accepted.push(response),
-            Ok(Err(error)) => {
-                first_error.get_or_insert(error);
+    let mut collect = |(index, worker): (usize, thread::JoinHandle<Result<T, String>>)| match worker
+        .join()
+        .unwrap_or_else(|_| Err(format!("{context} worker thread panicked")))
+    {
+        Ok(value) => {
+            accepted.insert(index, value);
+        }
+        Err(error) => {
+            first_error.get_or_insert(error);
+        }
+    };
+    let mut setup_error = None;
+    for index in 0..max_requests {
+        while handles.len() >= max_in_flight.max(1) {
+            if let Some(done) = handles.iter().position(
+                |(_, worker): &(usize, thread::JoinHandle<Result<T, String>>)| worker.is_finished(),
+            ) {
+                collect(handles.swap_remove(done));
+            } else {
+                thread::sleep(Duration::from_millis(10));
             }
-            Err(_) => {
-                first_error.get_or_insert_with(|| format!("{context} worker thread panicked"));
+        }
+        let (stream, _) = match listener.accept() {
+            Ok(connection) => connection,
+            Err(error) => {
+                setup_error = Some(format!("{context} accept failed: {error}"));
+                break;
+            }
+        };
+        if let Err(error) = set_stream_timeout(&stream, timeout_ms) {
+            setup_error = Some(error);
+            break;
+        }
+        let handler = Arc::clone(&handle_connection);
+        match thread::Builder::new().spawn(move || handler(stream)) {
+            Ok(worker) => handles.push((index, worker)),
+            Err(error) => {
+                setup_error = Some(format!("{context} worker setup failed: {error}"));
+                break;
             }
         }
     }
-    if let Some(error) = first_error {
-        return Err(error);
+    for worker in handles {
+        collect(worker);
     }
-    Ok(accepted)
+    match first_error.or(setup_error) {
+        Some(error) => Err(error),
+        None => Ok(accepted.into_values().collect()),
+    }
 }
 
 pub(super) struct TransportValidatorServeProcessGuards {
@@ -945,8 +1041,7 @@ pub(super) fn transport_validator_serve(
         None,
         // A validator coming back pulls the blocks it missed before it votes.
         true,
-        #[cfg(test)]
-        None,
+        &mut None,
         &TRANSPORT_VALIDATOR_SHUTDOWN_REQUESTED,
     )
 }
@@ -970,7 +1065,7 @@ pub(super) fn transport_validator_serve_inner(
     require_signed_proposal: bool,
     prewarmed_for_test: Option<TransportShieldedVerifierPrewarmReport>,
     catch_up_on_start: bool,
-    #[cfg(test)] listener_for_test: Option<TcpListener>,
+    pass_listener: &mut Option<TcpListener>,
     shutdown_signal: &std::sync::atomic::AtomicBool,
 ) -> Result<TransportValidatorServeReport, String> {
     if max_connections == 0 {
@@ -1016,12 +1111,36 @@ pub(super) fn transport_validator_serve_inner(
         identity_status: Some(local_status.clone()),
         ..Default::default()
     }));
-    let active_streams = Arc::new(Mutex::new(BTreeMap::<u64, TcpStream>::new()));
-    let in_flight_slots = Arc::new((
-        Mutex::new(TRANSPORT_VALIDATOR_MAX_IN_FLIGHT.min(max_connections)),
-        Condvar::new(),
-    ));
-    let mut handles = Vec::with_capacity(max_connections);
+    let active_streams: ActiveTransportStreams = Default::default();
+    let mut validators_by_address = BTreeMap::new();
+    for peer in &topology.peers {
+        // Resolve the configured endpoint once per pass. A host which has no
+        // current DNS answer can still use the other-address budget.
+        let addresses: BTreeSet<_> = (peer.host.as_str(), peer.p2p_port)
+            .to_socket_addrs()
+            .into_iter()
+            .flatten()
+            .map(|addr| addr.ip().to_canonical())
+            .collect();
+        for address in addresses {
+            *validators_by_address.entry(address).or_insert(0usize) += 1;
+        }
+    }
+    let permits = |count| Arc::new((Mutex::new(count), Condvar::new()));
+    let group_pools = [0, 1].map(|members| {
+        let slots = transport_address_limits(members, topology.peers.len()).group_slots;
+        (permits(slots), permits(slots.min(max_connections)))
+    });
+
+    // Set once this pass accepts no more: connections waiting for their next
+    // request close, requests already read are answered.
+    let pass_ending = Arc::new(OnceLock::new());
+    // Set on a real shutdown: a request waiting for a slot then stops waiting
+    // and is refused as `connection` (recorded and logged; usually not
+    // delivered, as its stream is shut down in the same step).
+    let shutting_down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut refused_streams = std::collections::VecDeque::<(Instant, TcpStream)>::new();
+    let mut handles: Vec<thread::JoinHandle<Result<(), String>>> = Vec::new();
     let (listener, shielded_verifier_prewarm) = transport_startup_after_prewarm(
         || match prewarmed_for_test {
             Some(report) => Ok(report),
@@ -1031,16 +1150,14 @@ pub(super) fn transport_validator_serve_inner(
             ),
         },
         || {
-            #[cfg(test)]
-            let listener = match listener_for_test {
-                Some(listener) => Ok(listener),
-                None => TcpListener::bind(&bind_address),
+            let listener = match pass_listener {
+                Some(listener) => listener,
+                None => {
+                    pass_listener.insert(TcpListener::bind(&bind_address).map_err(|error| {
+                        format!("transport validator service bind `{bind_address}` failed: {error}")
+                    })?)
+                }
             };
-            #[cfg(not(test))]
-            let listener = TcpListener::bind(&bind_address);
-            let listener = listener.map_err(|error| {
-                format!("transport validator service bind `{bind_address}` failed: {error}")
-            })?;
             listener.set_nonblocking(true).map_err(|error| {
                 format!("transport validator nonblocking accept failed: {error}")
             })?;
@@ -1056,6 +1173,8 @@ pub(super) fn transport_validator_serve_inner(
                     vote_dir: vote_dir.display().to_string(),
                     max_connections,
                     max_in_flight: TRANSPORT_VALIDATOR_MAX_IN_FLIGHT.min(max_connections),
+                    max_open_connections: TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS,
+                    idle_close_ms: TRANSPORT_VALIDATOR_IDLE_CLOSE_MS.min(timeout_ms),
                     max_requests_per_connection:
                         TRANSPORT_VALIDATOR_MAX_REQUESTS_PER_CONNECTION,
                     retained_summary_limit: TRANSPORT_VALIDATOR_RETAINED_SUMMARY_LIMIT,
@@ -1074,30 +1193,109 @@ pub(super) fn transport_validator_serve_inner(
         },
     )?;
     let mut was_shutdown = false;
-    'accept_connections: for connection_index in 1..=max_connections {
-        let connection_index = connection_index as u64;
-        let Some((stream, _)) =
-            accept_transport_validator_connection(&listener, shutdown_signal)?
-        else {
-            was_shutdown = true;
-            break 'accept_connections;
+    // `--max-connections` counts the connections this pass takes; refused
+    // ones (over the open cap, no thread) are counted apart, as rejections,
+    // and do not end the pass. Each accepted socket has its own index.
+    let mut connection_index = 0u64;
+    let mut first_error = None;
+    let mut connection_count = 0;
+    let mut first_refusal = None;
+    while connection_count < max_connections as u64 {
+        let mut index = 0;
+        while index < handles.len() {
+            if handles[index].is_finished() {
+                if let Err(error) = join_transport_worker(
+                    handles.swap_remove(index),
+                    shutdown_signal.load(Ordering::Acquire),
+                ) {
+                    first_error.get_or_insert(error);
+                }
+            } else {
+                index += 1;
+            }
+        }
+        was_shutdown = shutdown_signal.load(Ordering::Acquire);
+        if was_shutdown || first_error.is_some() {
+            break;
+        }
+        let (stream, peer) =
+            match accept_transport_validator_connection(listener, &mut refused_streams) {
+                Ok(Some(connection)) => connection,
+                Ok(None) => {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(error) => {
+                    first_error = Some(format!(
+                        "transport validator service accept failed: {error}"
+                    ));
+                    break;
+                }
+            };
+        connection_index += 1;
+        let address = peer.ip().to_canonical();
+        let members = validators_by_address.get(&address).copied().unwrap_or(0);
+        let known = members != 0;
+        let limits = transport_address_limits(members, topology.peers.len());
+        let (frame_slots, in_flight_slots) = &group_pools[usize::from(known)];
+        let (open_now, address_count, address_slots) = {
+            let active = active_streams.lock().unwrap_or_else(|e| e.into_inner());
+            let mut same_address = active.values().filter(|item| item.address == address);
+            let first = same_address.next();
+            let count = usize::from(first.is_some()) + same_address.count();
+            (
+                active.values().filter(|item| item.known == known).count(),
+                count,
+                first.map(|item| {
+                    (
+                        Arc::clone(&item.request_slots),
+                        Arc::clone(&item.frame_slots),
+                    )
+                }),
+            )
         };
-        set_stream_timeout(&stream, timeout_ms)?;
-        let Some(in_flight_permit) = acquire_transport_validator_in_flight_permit(
-            &in_flight_slots,
-            shutdown_signal,
-        )? else {
-            was_shutdown = true;
-            let _ = stream.shutdown(std::net::Shutdown::Both);
-            break 'accept_connections;
+        if open_now >= limits.group_connections || address_count >= limits.address_connections {
+            let (count, limit) = if address_count >= limits.address_connections {
+                (address_count, limits.address_connections)
+            } else {
+                (open_now, limits.group_connections)
+            };
+            let detail = format!("transport validator service refused the connection: {count} connections open, the limit is {limit}; connect again later");
+            if let Some(refused) = refuse_transport_validator_connection(
+                stream,
+                &topology,
+                &shared_state,
+                &mut first_refusal,
+                connection_index,
+                detail,
+            ) {
+                refused_streams.push_back((Instant::now(), refused));
+            }
+            continue;
+        }
+        if stream.set_nonblocking(false).is_err()
+            || set_stream_timeout(&stream, timeout_ms).is_err()
+        {
+            continue;
+        }
+        let Ok(shutdown_stream) = clone_transport_shutdown_stream(&stream) else {
+            continue;
         };
-        let shutdown_stream = stream.try_clone().map_err(|error| {
-            format!("transport validator shutdown stream clone failed: {error}")
-        })?;
+        let (address_slots, address_frame_slots) = address_slots
+            .unwrap_or_else(|| (permits(limits.address_slots), permits(limits.address_slots)));
         active_streams
             .lock()
-            .map_err(|_| "transport validator active stream lock poisoned".to_string())?
-            .insert(connection_index, shutdown_stream);
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                connection_index,
+                ActiveTransportConnection {
+                    address,
+                    known,
+                    stream: shutdown_stream,
+                    request_slots: Arc::clone(&address_slots),
+                    frame_slots: Arc::clone(&address_frame_slots),
+                },
+            );
         let data_dir_for_thread = data_dir.clone();
         let key_file_for_thread = key_file.clone();
         let vote_dir_for_thread = vote_dir.clone();
@@ -1105,9 +1303,22 @@ pub(super) fn transport_validator_serve_inner(
         let event_writer_for_thread = Arc::clone(&event_writer);
         let shared_state_for_thread = Arc::clone(&shared_state);
         let active_streams_for_thread = Arc::clone(&active_streams);
-        handles.push(thread::spawn(move || {
-            let _in_flight_permit = in_flight_permit;
-            let result = handle_transport_validator_connection(
+        let request_slots = TransportValidatorRequestSlots {
+            slots: Arc::clone(in_flight_slots),
+            frame_slots: Arc::clone(frame_slots),
+            address_slots,
+            address_frame_slots,
+            pass_ending: Arc::clone(&pass_ending),
+            shutting_down: Arc::clone(&shutting_down),
+            idle_close_ms: TRANSPORT_VALIDATOR_IDLE_CLOSE_MS,
+            request_timeout_ms: timeout_ms,
+        };
+        let spawned = transport_validator_connection_thread().spawn(move || {
+            let _connection = TransportValidatorOpenConnection {
+                streams: active_streams_for_thread,
+                index: connection_index,
+            };
+            handle_transport_validator_connection(
                 stream,
                 data_dir_for_thread,
                 key_file_for_thread,
@@ -1117,47 +1328,78 @@ pub(super) fn transport_validator_serve_inner(
                 shared_state_for_thread,
                 connection_index,
                 require_signed_proposal,
-            );
-            match active_streams_for_thread.lock() {
-                Ok(mut streams) => {
-                    streams.remove(&connection_index);
-                }
-                Err(_) if result.is_ok() => {
-                    return Err("transport validator active stream lock poisoned".to_string());
-                }
-                Err(_) => {}
+                &request_slots,
+            )
+        });
+        match spawned {
+            Ok(handle) => {
+                handles.push(handle);
+                connection_count += 1;
             }
-            result
-        }));
+            // The system refused a thread (the unit's `TasksMax`, memory):
+            // the peer gets a `connection` rejection and the service runs on.
+            Err(error) => {
+                let unserved = active_streams
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&connection_index);
+                if let Some(unserved) = unserved {
+                    if let Some(refused) = refuse_transport_validator_connection(
+                        unserved.stream,
+                        &topology,
+                        &shared_state,
+                        &mut first_refusal,
+                        connection_index,
+                        format!(
+                            "transport validator service could not start a thread for the \
+                             connection: {error}; connect again later"
+                        ),
+                    ) {
+                        refused_streams.push_back((Instant::now(), refused));
+                    }
+                }
+            }
+        }
     }
-
+    // A pass end bounds socket I/O. Admitted work can still acquire a slot,
+    // apply a batch, and send its answer. Only a service shutdown cancels it.
+    pass_ending.get_or_init(Instant::now);
+    refused_streams.clear();
     while handles.iter().any(|handle| !handle.is_finished()) {
-        if shutdown_signal.load(Ordering::Acquire) {
+        if first_error.is_some() || shutdown_signal.load(Ordering::Acquire) {
             was_shutdown = true;
-            let streams = active_streams
+            shutting_down.store(true, Ordering::Release);
+            for stream in active_streams
                 .lock()
-                .map_err(|_| "transport validator active stream lock poisoned".to_string())?;
-            for stream in streams.values() {
-                let _ = stream.shutdown(std::net::Shutdown::Both);
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+            {
+                let _ = stream.stream.shutdown(std::net::Shutdown::Both);
             }
+            break;
         }
         thread::sleep(Duration::from_millis(10));
     }
-    let connection_count = handles.len() as u64;
-    let mut first_error = None;
     for handle in handles {
-        match handle.join() {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) if !was_shutdown => {
-                first_error.get_or_insert(error);
-            }
-            Err(_) if !was_shutdown => {
-                first_error.get_or_insert_with(|| {
-                    "transport validator service worker thread panicked".to_string()
-                });
-            }
-            Ok(Err(_)) | Err(_) => {}
+        if let Err(error) = join_transport_worker(handle, was_shutdown) {
+            first_error.get_or_insert(error);
         }
+    }
+    if let Some(rejection) = first_refusal {
+        write_transport_validator_event(
+            &mut *event_writer
+                .lock()
+                .map_err(|_| "transport event log lock poisoned".to_string())?,
+            &local_status,
+            &topology,
+            rejection.connection_index,
+            "connection",
+            None,
+            None,
+            None,
+            None,
+            Some(rejection),
+        )?;
     }
     if let Some(error) = first_error {
         return Err(error);
@@ -1207,6 +1449,554 @@ pub(super) fn transport_validator_serve_inner(
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Stack size a test asks for the connection threads of a service run on
+    /// this thread; an impossible size makes every spawn fail.
+    static CONNECTION_THREAD_STACK_BYTES_FOR_TEST: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Bytes written to `stream` that its peer has not acknowledged yet (Linux
+/// `SIOCOUTQ`): a change shows an answer write still moving. `None` where the
+/// system does not tell; a blocked write then counts as stalled.
+fn transport_stream_unsent_bytes(stream: &TcpStream) -> Option<i64> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let mut unsent: libc::c_int = 0;
+        // SAFETY: TIOCOUTQ (SIOCOUTQ on a socket) writes one int to `unsent`.
+        let result = unsafe { libc::ioctl(stream.as_raw_fd(), libc::TIOCOUTQ, &mut unsent) };
+        (result == 0).then_some(i64::from(unsent))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = stream;
+        None
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Outgoing request threads a test lets start on this thread; every
+    /// later one fails as if the system refused it.
+    pub(super) static CLIENT_THREADS_LEFT_FOR_TEST: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Builder of an outgoing vote or clock-field request thread.
+fn transport_client_thread() -> thread::Builder {
+    let builder = thread::Builder::new();
+    #[cfg(test)]
+    let left = CLIENT_THREADS_LEFT_FOR_TEST.with(|left| {
+        let now = left.get();
+        left.set(now.map(|now| now.saturating_sub(1)));
+        now
+    });
+    #[cfg(test)]
+    let builder = match left {
+        Some(0) => builder.stack_size(usize::MAX / 2),
+        _ => builder,
+    };
+    builder
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_SHUTDOWN_CLONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn clone_transport_shutdown_stream(stream: &TcpStream) -> std::io::Result<TcpStream> {
+    #[cfg(test)]
+    if FAIL_NEXT_SHUTDOWN_CLONE.with(|fail| fail.replace(false)) {
+        return Err(std::io::Error::other("test socket setup"));
+    }
+    stream.try_clone()
+}
+
+fn transport_validator_connection_thread() -> thread::Builder {
+    let builder = thread::Builder::new();
+    #[cfg(test)]
+    let builder = match CONNECTION_THREAD_STACK_BYTES_FOR_TEST.with(std::cell::Cell::get) {
+        Some(bytes) => builder.stack_size(bytes),
+        None => builder,
+    };
+    builder
+}
+
+/// Counts one open connection of the validator service until its handler ends.
+struct TransportValidatorOpenConnection {
+    streams: ActiveTransportStreams,
+    index: u64,
+}
+
+impl Drop for TransportValidatorOpenConnection {
+    fn drop(&mut self) {
+        self.streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.index);
+    }
+}
+
+/// What a connection handler needs to hold a request slot only while it
+/// answers a request (N13).
+struct TransportValidatorRequestSlots {
+    frame_slots: RequestPermits,
+    address_slots: RequestPermits,
+    address_frame_slots: RequestPermits,
+    slots: Arc<(Mutex<usize>, Condvar)>,
+    pass_ending: Arc<OnceLock<Instant>>,
+    shutting_down: Arc<std::sync::atomic::AtomicBool>,
+    idle_close_ms: u64,
+    request_timeout_ms: u64,
+}
+
+/// Waits for the first byte of the next request on an open connection, at
+/// most `idle_close_ms`, then sets `--timeout-ms` per read or write call
+/// (`read_transport_validator_request` bounds the whole read). Once the pass
+/// ends, a connection that has been answered closes at its next poll; a new
+/// connection still gets to send its first request unless it has sent nothing
+/// for `TRANSPORT_VALIDATOR_PASS_END_STALL_MS`. An idle or ending connection
+/// returns the error the read would have returned, so the caller closes it.
+fn wait_for_transport_validator_request(
+    stream: &TcpStream,
+    request_slots: &TransportValidatorRequestSlots,
+    first_request: bool,
+) -> Result<(), String> {
+    let stall = Duration::from_millis(TRANSPORT_VALIDATOR_PASS_END_STALL_MS);
+    let idle_close = Duration::from_millis(
+        request_slots
+            .idle_close_ms
+            .min(request_slots.request_timeout_ms)
+            .max(1),
+    );
+    let poll = Duration::from_millis(TRANSPORT_VALIDATOR_IDLE_POLL_MS).min(idle_close);
+    stream
+        .set_read_timeout(Some(poll))
+        .map_err(|error| format!("transport set read timeout failed: {error}"))?;
+    let started = Instant::now();
+    let mut first_byte = [0u8; 1];
+    loop {
+        if started.elapsed() >= idle_close {
+            return Err("transport validator service read timed out".to_owned());
+        }
+        match stream.peek(&mut first_byte) {
+            Ok(0) => {
+                return Err("transport validator service read returned empty frame".to_string())
+            }
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                if started.elapsed() >= idle_close
+                    || (request_slots.pass_ending.get().is_some()
+                        && (!first_request || started.elapsed() >= stall))
+                {
+                    return Err(format!("transport validator service read failed: {error}"));
+                }
+            }
+            Err(error) => {
+                return Err(format!("transport validator service read failed: {error}"));
+            }
+        }
+    }
+    set_stream_timeout(stream, request_slots.request_timeout_ms)
+}
+
+/// The frame read budget starts at the first byte, including time waiting
+/// for a frame buffer. Answer admission uses a separate set of permits.
+fn read_transport_validator_request(
+    stream: &TcpStream,
+    request_slots: &TransportValidatorRequestSlots,
+    deadline: Instant,
+) -> Result<String, String> {
+    let reader = TransportValidatorRequestReader {
+        stop: None,
+        stream,
+        deadline,
+        pass_ending: &request_slots.pass_ending,
+        last_byte: Instant::now(),
+        idle_close: Duration::from_millis(
+            request_slots
+                .idle_close_ms
+                .min(request_slots.request_timeout_ms)
+                .max(1),
+        ),
+    };
+    let line = read_transport_line_from(reader, "transport validator service read")
+        .map_err(TransportLineReadError::into_message);
+    // A request read in full is processed or rejected, not replaced by a
+    // failed timeout reset (a reset socket gives EINVAL on macOS): the stream
+    // keeps the write timeout set before the read, and the answer write then
+    // fails on its own.
+    let _ = set_stream_timeout(stream, request_slots.request_timeout_ms);
+    line
+}
+
+pub(super) struct TransportValidatorRequestReader<'a> {
+    stop: Option<&'a std::sync::atomic::AtomicBool>,
+    stream: &'a TcpStream,
+    deadline: Instant,
+    pass_ending: &'a OnceLock<Instant>,
+    last_byte: Instant,
+    /// A request that moves no byte for this long is cut, also outside a pass
+    /// end, so a connection that sends a byte and stops frees its place.
+    idle_close: Duration,
+}
+
+impl std::io::Read for TransportValidatorRequestReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let poll = Duration::from_millis(TRANSPORT_VALIDATOR_IDLE_POLL_MS);
+        let stall = Duration::from_millis(TRANSPORT_VALIDATOR_PASS_END_STALL_MS);
+        loop {
+            if self.stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionAborted,
+                    "transport worker stopped",
+                ));
+            }
+            if self.pass_ending.get().is_some() && self.last_byte.elapsed() >= stall {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the request stalled after the pass end (timed out)",
+                ));
+            }
+            if self.last_byte.elapsed() >= self.idle_close {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the request moved no byte for the idle window (timed out)",
+                ));
+            }
+            let deadline = frame_permit_deadline(self.deadline, self.pass_ending);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the request was not complete at its deadline (timed out)",
+                ));
+            }
+            self.stream.set_read_timeout(Some(remaining.min(poll)))?;
+            let mut stream = self.stream;
+            match stream.read(buffer) {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Ok(count) if count > 0 => {
+                    self.last_byte = Instant::now();
+                    if self.last_byte >= frame_permit_deadline(deadline, self.pass_ending) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "transport frame timed out",
+                        ));
+                    }
+                    return Ok(count);
+                }
+                other => return other,
+            }
+        }
+    }
+}
+
+struct WriteAfterStoreRelease<W, L> {
+    socket: W,
+    lease: Option<L>,
+}
+
+impl<W: std::io::Write, L> std::io::Write for WriteAfterStoreRelease<W, L> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        drop(self.lease.take());
+        self.socket.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        drop(self.lease.take());
+        self.socket.flush()
+    }
+}
+
+/// The write budget starts at the first answer byte. Time spent waiting for
+/// a slot, validating or applying a batch cannot consume the peer's I/O budget.
+pub(super) struct TransportValidatorAnswerWriter<'a> {
+    stream: &'a TcpStream,
+    pass_ending: &'a OnceLock<Instant>,
+    timeout: Duration,
+    started: Option<Instant>,
+}
+
+static STANDALONE_PASS: OnceLock<Instant> = OnceLock::new();
+
+pub(super) fn standalone_transport_writer(
+    stream: &TcpStream,
+) -> Result<TransportValidatorAnswerWriter<'_>, String> {
+    Ok(TransportValidatorAnswerWriter {
+        stream,
+        pass_ending: &STANDALONE_PASS,
+        started: None,
+        timeout: stream
+            .write_timeout()
+            .map_err(|e| e.to_string())?
+            .unwrap_or(Duration::from_millis(
+                TRANSPORT_VALIDATOR_PASS_END_HARD_LIMIT_MS,
+            )),
+    })
+}
+
+pub(super) fn standalone_transport_reader<'a>(
+    stream: &'a TcpStream,
+    timeout: Option<Duration>,
+    phase_deadline: Option<Instant>,
+    stop: Option<&'a std::sync::atomic::AtomicBool>,
+) -> TransportValidatorRequestReader<'a> {
+    // Certified delivery allows time for durable apply before the ACK.
+    let hard = Duration::from_secs(90);
+    let budget = timeout.unwrap_or(hard).min(hard);
+    let now = Instant::now();
+    let deadline = now + budget;
+    TransportValidatorRequestReader {
+        stop,
+        stream,
+        deadline: phase_deadline.map_or(deadline, |phase| phase.min(deadline)),
+        pass_ending: &STANDALONE_PASS,
+        last_byte: now,
+        idle_close: budget,
+    }
+}
+
+fn read_standalone_transport_frame(stream: &TcpStream, context: &str) -> Result<String, String> {
+    let end = Instant::now() + Duration::from_millis(TRANSPORT_VALIDATOR_IDLE_CLOSE_MS);
+    read_transport_line_detailed(stream, context, Some(end), None)
+        .map_err(TransportLineReadError::into_message)
+}
+
+fn transport_write_deadline(
+    started: Instant,
+    progress: Instant,
+    timeout: Duration,
+    pass_end: Option<Instant>,
+) -> Instant {
+    let hard = Duration::from_millis(TRANSPORT_VALIDATOR_PASS_END_HARD_LIMIT_MS);
+    let no_progress = Duration::from_millis(TRANSPORT_VALIDATOR_WRITE_PROGRESS_MS);
+    let deadline = (started + timeout.min(hard)).min(progress + no_progress);
+    pass_end.map_or(deadline, |end| deadline.min(end + hard))
+}
+
+#[derive(Clone, Copy)]
+struct TransportAddressLimits {
+    group_connections: usize,
+    group_slots: usize,
+    address_connections: usize,
+    address_slots: usize,
+}
+
+fn transport_address_limits(members: usize, validators: usize) -> TransportAddressLimits {
+    const OTHER_CONNECTIONS: usize = 16;
+    const OTHER_SLOTS: usize = 2;
+    if members == 0 {
+        return TransportAddressLimits {
+            group_connections: OTHER_CONNECTIONS,
+            group_slots: OTHER_SLOTS,
+            address_connections: 4,
+            address_slots: 1,
+        };
+    }
+    let connections = TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS - OTHER_CONNECTIONS;
+    let slots = TRANSPORT_VALIDATOR_MAX_IN_FLIGHT - OTHER_SLOTS;
+    let share = |total: usize, per_member: usize| {
+        (total.saturating_mul(members) / validators.max(1))
+            .clamp(1, total)
+            .min(per_member.saturating_mul(members))
+    };
+    TransportAddressLimits {
+        group_connections: connections,
+        group_slots: slots,
+        address_connections: share(connections, 32),
+        address_slots: share(slots, if members == validators { 4 } else { 2 }),
+    }
+}
+
+fn frame_permit_deadline(deadline: Instant, pass_ending: &OnceLock<Instant>) -> Instant {
+    pass_ending.get().map_or(deadline, |end| {
+        deadline.min(*end + Duration::from_millis(TRANSPORT_VALIDATOR_PASS_END_HARD_LIMIT_MS))
+    })
+}
+
+fn transport_frame_read_budget(timeout_ms: u64) -> Duration {
+    Duration::from_millis(timeout_ms.clamp(1, TRANSPORT_VALIDATOR_IDLE_CLOSE_MS))
+}
+
+impl std::io::Write for TransportValidatorAnswerWriter<'_> {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        let started = *self.started.get_or_insert_with(Instant::now);
+        let poll = Duration::from_millis(TRANSPORT_VALIDATOR_IDLE_POLL_MS);
+        let mut progress = Instant::now();
+        let mut unsent = transport_stream_unsent_bytes(self.stream);
+        loop {
+            let deadline = transport_write_deadline(
+                started,
+                progress,
+                self.timeout,
+                self.pass_ending.get().copied(),
+            );
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                // After the common drain deadline, deliver ready answers with
+                // immediate writes only. This includes work completed after drain.
+                if self.pass_ending.get().is_some_and(|end| {
+                    end.elapsed()
+                        >= Duration::from_millis(TRANSPORT_VALIDATOR_PASS_END_HARD_LIMIT_MS)
+                }) {
+                    self.stream.set_nonblocking(true)?;
+                    if let Ok(count) = (&*self.stream).write(buffer) {
+                        return Ok(count);
+                    }
+                }
+                let _ = self.stream.shutdown(std::net::Shutdown::Write);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "transport answer write timed out",
+                ));
+            }
+            self.stream.set_write_timeout(Some(remaining.min(poll)))?;
+            let mut stream = self.stream;
+            match stream.write(buffer) {
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    // On Linux a write can remain blocked while the peer is
+                    // acknowledging data already queued in the socket.
+                    let queued = transport_stream_unsent_bytes(self.stream);
+                    if queued.zip(unsent).is_some_and(|(now, before)| now < before) {
+                        progress = Instant::now();
+                    }
+                    unsent = queued;
+                }
+                Err(error) => {
+                    let _ = self.stream.shutdown(std::net::Shutdown::Write);
+                    return Err(error);
+                }
+                Ok(count) => return Ok(count),
+            }
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let mut stream = self.stream;
+        stream.flush()
+    }
+}
+
+/// Use one immediate write for an admission refusal. Keep the first example
+/// for the pass event log, and count each refusal in the summary.
+fn refuse_transport_validator_connection(
+    mut stream: TcpStream,
+    topology: &NetworkTopology,
+    shared_state: &Arc<Mutex<TransportValidatorServeSharedState>>,
+    first_refusal: &mut Option<TransportValidatorServeRejection>,
+    connection_index: u64,
+    error: String,
+) -> Option<TcpStream> {
+    let identity = shared_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .identity_status
+        .clone()?;
+    let rejection =
+        cached_transport_rejection(topology, &identity, connection_index, "connection", error);
+    let written = stream.set_nonblocking(true).is_ok()
+        && write_transport_validator_rejection_response(&mut stream, &rejection).is_ok();
+    let _ = stream.shutdown(if written {
+        std::net::Shutdown::Write
+    } else {
+        std::net::Shutdown::Both
+    });
+    first_refusal.get_or_insert_with(|| rejection.clone());
+    shared_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .record_rejection(rejection);
+    written.then_some(stream)
+}
+
+fn cached_transport_rejection(
+    topology: &NetworkTopology,
+    status: &StatusReport,
+    connection_index: u64,
+    kind: &str,
+    error: String,
+) -> TransportValidatorServeRejection {
+    TransportValidatorServeRejection {
+        schema: "postfiat-transport-validator-serve-rejection-v1".to_string(),
+        node_id: status.node_id.clone(),
+        topology_id: topology.topology_id.clone(),
+        connection_index,
+        kind: transport_text(kind, TRANSPORT_KIND_BYTES).to_owned(),
+        error: transport_text(&error, TRANSPORT_DETAIL_BYTES).to_owned(),
+        state: transport_hello(topology, status),
+    }
+}
+
+/// Record a refusal using the cached identity. When a reply is requested,
+/// the write uses immediate mode.
+fn record_cached_transport_refusal(
+    stream: Option<&mut TcpStream>,
+    topology: &NetworkTopology,
+    shared_state: &Arc<Mutex<TransportValidatorServeSharedState>>,
+    event_writer: &Arc<Mutex<Option<std::fs::File>>>,
+    connection_index: u64,
+    kind: &str,
+    error: String,
+) -> Result<bool, String> {
+    let identity_status = shared_state
+        .lock()
+        .map_err(|_| "transport validator service state lock poisoned".to_string())?
+        .identity_status
+        .clone();
+    let Some(identity_status) = identity_status else {
+        return Ok(false);
+    };
+    let rejection =
+        cached_transport_rejection(topology, &identity_status, connection_index, kind, error);
+    let written = stream.is_some_and(|stream| {
+        stream.set_nonblocking(true).is_ok()
+            && write_transport_validator_rejection_response(stream, &rejection).is_ok()
+    });
+    {
+        let mut writer = event_writer
+            .lock()
+            .map_err(|_| "transport validator service event log lock poisoned".to_string())?;
+        write_transport_validator_event(
+            &mut writer,
+            &identity_status,
+            topology,
+            connection_index,
+            kind,
+            None,
+            None,
+            None,
+            None,
+            Some(rejection.clone()),
+        )?;
+    }
+    shared_state
+        .lock()
+        .map_err(|_| "transport validator service state lock poisoned".to_string())?
+        .record_rejection(rejection);
+    Ok(written)
+}
+
 fn transport_connection_idle_or_closed(error: &str) -> bool {
     error.contains("returned empty frame")
         || error.contains("Resource temporarily unavailable")
@@ -1214,6 +2004,85 @@ fn transport_connection_idle_or_closed(error: &str) -> bool {
         || error.contains("WouldBlock")
         || error.contains("Connection reset")
         || error.contains("Broken pipe")
+}
+
+#[cfg(test)]
+static BUSY_REQUEST_DIRS: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+fn transport_request_store_and_status(
+    data_dir: &Path,
+    topology: &NetworkTopology,
+    kind: &str,
+    shared_state: &Mutex<TransportValidatorServeSharedState>,
+) -> Result<
+    (
+        Option<Arc<postfiat_storage::transactional::TransactionalStore>>,
+        StatusReport,
+    ),
+    String,
+> {
+    #[cfg(test)]
+    if BUSY_REQUEST_DIRS.lock().unwrap().remove(data_dir) {
+        return Err("storage_writer_busy".into());
+    }
+    let skip_upfront_store_lease = kind == TRANSPORT_CATCH_UP_READ_REQUEST_SCHEMA
+        || crate::validator_loop::is_validator_loop_schema(kind);
+    let store_lease = if skip_upfront_store_lease || kind == TRANSPORT_BLOCK_PROPOSAL_REQUEST_SCHEMA
+    {
+        None
+    } else {
+        postfiat_node::hold_transactional_store(data_dir)?
+    };
+    // A full status read decodes the whole ledger. Batch and block-vote validation only
+    // uses identity fields from it (node id, chain id, genesis hash, protocol
+    // version), which are fixed for a data directory, so vote requests reuse
+    // the first status this service read. Batch ACKs read fresh post-apply state. Other request kinds get
+    // a fresh status, read after the request arrives.
+    let uses_identity_only = skip_upfront_store_lease
+        || matches!(
+            kind,
+            TRANSPORT_BLOCK_VOTE_REQUEST_SCHEMA
+                | TRANSPORT_BATCH_SCHEMA
+                | TRANSPORT_LATE_VOTE_RELAY_SCHEMA
+                | TRANSPORT_BLOCK_CLOCK_FIELDS_REQUEST_SCHEMA
+        );
+    let cached_identity_status = if uses_identity_only {
+        shared_state
+            .lock()
+            .map_err(|_| "transport validator service state lock poisoned".to_string())?
+            .identity_status
+            .clone()
+    } else {
+        None
+    };
+    let local_status = match cached_identity_status {
+        // Reads and validator-loop inbox envelopes use the identity fields
+        // only, and never touch the store here.
+        Some(identity_status) if skip_upfront_store_lease => identity_status,
+        Some(identity_status) => {
+            // status() recovers an interrupted ordered commit before reading;
+            // keep that guarantee ahead of vote creation.
+            recover_interrupted_ordered_commit(data_dir).map_err(|error| {
+                format!("transport validator service commit recovery failed: {error}")
+            })?;
+            identity_status
+        }
+        None => {
+            let local_status = status(NodeOptions {
+                data_dir: data_dir.to_path_buf(),
+            })
+            .map_err(|error| {
+                format!("transport validator service connection status failed: {error}")
+            })?;
+            validate_status_matches_topology(&local_status, topology)?;
+            shared_state
+                .lock()
+                .map_err(|_| "transport validator service state lock poisoned".to_string())?
+                .identity_status = Some(local_status.clone());
+            local_status
+        }
+    };
+    Ok((store_lease, local_status))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1227,9 +2096,9 @@ fn handle_transport_validator_connection(
     shared_state: Arc<Mutex<TransportValidatorServeSharedState>>,
     connection_index: u64,
     require_signed_proposal: bool,
+    request_slots: &TransportValidatorRequestSlots,
 ) -> Result<(), String> {
     let mut handled_request_count = 0u64;
-    let mut store_lease = None;
     loop {
         if handled_request_count >= TRANSPORT_VALIDATOR_MAX_REQUESTS_PER_CONNECTION {
             break;
@@ -1237,178 +2106,179 @@ fn handle_transport_validator_connection(
         // One store open per request (STO-07): released before blocking on the
         // connection, taken again once a request has arrived so that the status
         // read and the request share it.
-        drop(store_lease.take());
+        // After a pass end a connection finishes the request it was reading,
+        // or its first request, and then closes: it does not start reading
+        // another one, so a peer that keeps sending cannot hold the pass end.
+        if handled_request_count > 0 && request_slots.pass_ending.get().is_some() {
+            break;
+        }
+        let ready = wait_for_transport_validator_request(
+            &stream,
+            request_slots,
+            handled_request_count == 0,
+        );
+        if ready.is_err() {
+            break;
+        }
         let read_start = Instant::now();
-        let line_result = read_transport_line(&stream, "transport validator service read");
+        let deadline = read_start + transport_frame_read_budget(request_slots.request_timeout_ms);
+        let Some(address_frame_permit) = acquire_transport_permit_before(
+            &request_slots.address_frame_slots,
+            &request_slots.shutting_down,
+            Some((deadline, &request_slots.pass_ending)),
+        )?
+        else {
+            break;
+        };
+        let Some(frame_permit) = acquire_transport_permit_before(
+            &request_slots.frame_slots,
+            &request_slots.shutting_down,
+            Some((deadline, &request_slots.pass_ending)),
+        )?
+        else {
+            break;
+        };
+        let line_result = read_transport_validator_request(&stream, request_slots, deadline);
         let transport_read_ms = monotonic_elapsed_ms(read_start);
+        let line = match line_result {
+            Ok(line) => line,
+            Err(error) => {
+                if !transport_connection_idle_or_closed(&error) {
+                    record_cached_transport_refusal(
+                        None,
+                        &topology,
+                        &shared_state,
+                        &event_writer,
+                        connection_index,
+                        "unknown",
+                        error,
+                    )?;
+                }
+                break;
+            }
+        };
+        // A request that has arrived waits for a slot also after the pass has
+        // ended; only a shutdown stops the wait. The request is then refused
+        // as `connection`: recorded and logged, but usually not delivered,
+        // because the same step of the shutdown shuts its stream down. Waiting requests have no order: a
+        // freed slot goes to whichever waiter wakes first, not to the oldest.
+        let _address_permit = acquire_transport_validator_in_flight_permit(
+            &request_slots.address_slots,
+            &request_slots.shutting_down,
+        )?;
+        let Some(_request_slot) = acquire_transport_validator_in_flight_permit(
+            &request_slots.slots,
+            &request_slots.shutting_down,
+        )?
+        else {
+            record_cached_transport_refusal(
+                Some(&mut stream),
+                &topology,
+                &shared_state,
+                &event_writer,
+                connection_index,
+                "connection",
+                "transport validator service is shutting down and did not take the request; \
+                 connect again later"
+                    .to_string(),
+            )?;
+            break;
+        };
+        drop((frame_permit, address_frame_permit));
         // A catch-up read takes the store only inside its own handler, after
         // it is admitted and for as long as it builds its answer: the node's
         // rpc-serve, a separate process, must get the store between reads.
         // Validator-loop inbox messages (tx_share, timeout_vote) only enqueue
         // into memory and never touch the transactional store either.
-        let skip_upfront_store_lease = line_result
-            .as_ref()
-            .ok()
-            .and_then(|line| transport_envelope_schema(line).ok())
-            .is_some_and(|schema| {
-                schema == TRANSPORT_CATCH_UP_READ_REQUEST_SCHEMA
-                    || crate::validator_loop::is_validator_loop_schema(&schema)
-            });
-        if !skip_upfront_store_lease {
-            store_lease = postfiat_node::hold_transactional_store(&data_dir)?;
-        }
-        // A full status read decodes the whole ledger. Batch and block-vote validation only
-        // uses identity fields from it (node id, chain id, genesis hash, protocol
-        // version), which are fixed for a data directory, so vote requests reuse
-        // the first status this service read. Batch ACKs read fresh post-apply state. Other request kinds get
-        // a fresh status, read after the request arrives.
-        let uses_identity_only = line_result
-            .as_ref()
-            .ok()
-            .and_then(|line| transport_envelope_schema(line).ok())
-            .is_some_and(|schema| {
-                matches!(
-                    schema.as_str(),
-                    TRANSPORT_BLOCK_VOTE_REQUEST_SCHEMA
-                        | TRANSPORT_BATCH_SCHEMA
-                        | TRANSPORT_CATCH_UP_READ_REQUEST_SCHEMA
-                        | TRANSPORT_LATE_VOTE_RELAY_SCHEMA
-                        | TRANSPORT_BLOCK_CLOCK_FIELDS_REQUEST_SCHEMA
-                ) || crate::validator_loop::is_validator_loop_schema(&schema)
-            });
-        let cached_identity_status = if uses_identity_only {
-            shared_state
-                .lock()
-                .map_err(|_| "transport validator service state lock poisoned".to_string())?
-                .identity_status
-                .clone()
-        } else {
-            None
-        };
-        let local_status = match cached_identity_status {
-            // Reads and validator-loop inbox envelopes use the identity fields
-            // only, and never touch the store here.
-            Some(identity_status) if skip_upfront_store_lease => identity_status,
-            Some(identity_status) => {
-                // status() recovers an interrupted ordered commit before reading;
-                // keep that guarantee ahead of vote creation.
-                recover_interrupted_ordered_commit(&data_dir).map_err(|error| {
-                    format!("transport validator service commit recovery failed: {error}")
-                })?;
-                identity_status
-            }
-            None => {
-                let local_status = status(NodeOptions {
-                    data_dir: data_dir.clone(),
-                })
-                .map_err(|error| {
-                    format!("transport validator service connection status failed: {error}")
-                })?;
-                validate_status_matches_topology(&local_status, &topology)?;
-                shared_state
-                    .lock()
-                    .map_err(|_| "transport validator service state lock poisoned".to_string())?
-                    .identity_status = Some(local_status.clone());
-                local_status
-            }
-        };
-        let line = match line_result {
-            Ok(line) => line,
-            Err(error) => {
-                if handled_request_count > 0 && transport_connection_idle_or_closed(&error) {
+        let kind = transport_envelope_schema(&line).unwrap_or_else(|_| "unknown".to_owned());
+        let (store_lease, local_status) =
+            match transport_request_store_and_status(&data_dir, &topology, &kind, &shared_state) {
+                Ok(state) => state,
+                Err(error) if error.contains("storage_writer_busy") => {
+                    record_cached_transport_refusal(
+                        Some(&mut stream),
+                        &topology,
+                        &shared_state,
+                        &event_writer,
+                        connection_index,
+                        "connection",
+                        error,
+                    )?;
                     break;
                 }
-                let rejection = transport_validator_rejection(
-                    &data_dir,
-                    &topology,
-                    &local_status,
-                    connection_index,
-                    "unknown",
-                    error,
-                )?;
-                {
-                    let mut writer = event_writer.lock().map_err(|_| {
-                        "transport validator service event log lock poisoned".to_string()
-                    })?;
-                    write_transport_validator_event(
-                        &mut writer,
-                        &local_status,
-                        &topology,
-                        connection_index,
-                        "unknown",
-                        None,
-                        None,
-                        None,
-                        None,
-                        Some(rejection.clone()),
-                    )?;
-                }
-                shared_state
-                    .lock()
-                    .map_err(|_| "transport validator service state lock poisoned".to_string())?
-                    .record_rejection(rejection);
-                break;
-            }
-        };
+                Err(error) => return Err(error),
+            };
         handled_request_count = handled_request_count.saturating_add(1);
-        let kind = transport_envelope_schema(&line).unwrap_or_else(|_| "unknown".to_string());
+        let socket = TransportValidatorAnswerWriter {
+            stream: &stream,
+            pass_ending: &request_slots.pass_ending,
+            timeout: Duration::from_millis(request_slots.request_timeout_ms.max(1)),
+            started: None,
+        };
+        let mut writer = WriteAfterStoreRelease {
+            socket,
+            lease: store_lease,
+        };
         match kind.as_str() {
-            TRANSPORT_BATCH_SCHEMA => match handle_transport_batch_service_line(
-                &mut stream,
-                &data_dir,
-                &topology,
-                &local_status,
-                &line,
-            ) {
-                Ok(ack) => {
-                    if ack.applied && !ack.already_applied {
-                        broadcast_own_attendance_after_apply(
-                            &data_dir,
-                            &key_file,
-                            &topology,
-                            &local_status,
-                            ack.state.block_height,
-                        );
+            TRANSPORT_BATCH_SCHEMA => {
+                match prepare_transport_batch_ack(&data_dir, &topology, &local_status, &line) {
+                    Ok(ack) => {
+                        drop(writer.lease.take());
+                        let delivered = write_applied_transport_ack(&mut writer, &ack, |height| {
+                            broadcast_own_attendance_after_apply(
+                                &data_dir,
+                                &key_file,
+                                &topology,
+                                &local_status,
+                                height,
+                            );
+                        })
+                        .is_ok();
+                        {
+                            let mut writer = event_writer.lock().map_err(|_| {
+                                "transport validator service event log lock poisoned".to_string()
+                            })?;
+                            write_transport_validator_event(
+                                &mut writer,
+                                &local_status,
+                                &topology,
+                                connection_index,
+                                "batch",
+                                Some(ack.clone()),
+                                None,
+                                None,
+                                None,
+                                None,
+                            )?;
+                        }
+                        shared_state
+                            .lock()
+                            .map_err(|_| {
+                                "transport validator service state lock poisoned".to_string()
+                            })?
+                            .record_batch_ack(ack);
+                        if !delivered {
+                            break;
+                        }
                     }
-                    {
-                        let mut writer = event_writer.lock().map_err(|_| {
-                            "transport validator service event log lock poisoned".to_string()
-                        })?;
-                        write_transport_validator_event(
+                    Err(error) => {
+                        record_transport_validator_rejection(
                             &mut writer,
-                            &local_status,
+                            &data_dir,
                             &topology,
+                            &local_status,
                             connection_index,
                             "batch",
-                            Some(ack.clone()),
-                            None,
-                            None,
-                            None,
-                            None,
+                            error,
+                            &event_writer,
+                            &shared_state,
                         )?;
+                        break;
                     }
-                    shared_state
-                        .lock()
-                        .map_err(|_| "transport validator service state lock poisoned".to_string())?
-                        .record_batch_ack(ack);
                 }
-                Err(error) => {
-                    record_transport_validator_rejection(
-                        Some(&mut stream),
-                        &data_dir,
-                        &topology,
-                        &local_status,
-                        connection_index,
-                        "batch",
-                        error,
-                        &event_writer,
-                        &shared_state,
-                    )?;
-                    break;
-                }
-            },
+            }
             TRANSPORT_BLOCK_VOTE_REQUEST_SCHEMA => match handle_transport_block_vote_line(
-                &mut stream,
+                &mut writer,
                 &data_dir,
                 &key_file,
                 &vote_dir,
@@ -1443,7 +2313,7 @@ fn handle_transport_validator_connection(
                 }
                 Err(error) => {
                     record_transport_validator_rejection(
-                        Some(&mut stream),
+                        &mut writer,
                         &data_dir,
                         &topology,
                         &local_status,
@@ -1458,7 +2328,7 @@ fn handle_transport_validator_connection(
             },
             TRANSPORT_BLOCK_PROPOSAL_REQUEST_SCHEMA => {
                 match handle_transport_block_proposal_line(
-                    &mut stream,
+                    &mut writer,
                     &data_dir,
                     &key_file,
                     &vote_dir,
@@ -1493,7 +2363,7 @@ fn handle_transport_validator_connection(
                     }
                     Err(error) => {
                         record_transport_validator_rejection(
-                            Some(&mut stream),
+                            &mut writer,
                             &data_dir,
                             &topology,
                             &local_status,
@@ -1508,7 +2378,7 @@ fn handle_transport_validator_connection(
                 }
             },
             TRANSPORT_HEALTH_REQUEST_SCHEMA => match handle_transport_health_line(
-                &mut stream,
+                &mut writer,
                 &data_dir,
                 &topology,
                 &local_status,
@@ -1539,7 +2409,7 @@ fn handle_transport_validator_connection(
                 }
                 Err(error) => {
                     record_transport_validator_rejection(
-                        Some(&mut stream),
+                        &mut writer,
                         &data_dir,
                         &topology,
                         &local_status,
@@ -1555,25 +2425,18 @@ fn handle_transport_validator_connection(
             TRANSPORT_CATCH_UP_READ_REQUEST_SCHEMA => {
                 let answer =
                     transport_catch_up_read_answer(&data_dir, &topology, &local_status, &line);
-                // Close the store before writing: redb allows one process at a
-                // time, and a slow reader must not hold it from rpc-serve.
-                drop(store_lease.take());
                 match answer {
                     Ok(response_line) => {
-                        if let Err(error) = write_transport_frame(
-                            &mut stream,
-                            &response_line,
-                            "transport catch-up read response",
-                        ) {
-                            if transport_connection_idle_or_closed(&error) {
-                                break;
-                            }
-                            return Err(error);
+                        let written = write_transport_frame(&mut writer, &response_line);
+                        // A failed write is the peer closing, resetting or
+                        // stalling: the connection ends, the service runs on.
+                        if written.is_err() {
+                            break;
                         }
                     }
                     Err(error) => {
                         record_transport_validator_rejection(
-                            Some(&mut stream),
+                            &mut writer,
                             &data_dir,
                             &topology,
                             &local_status,
@@ -1589,14 +2452,14 @@ fn handle_transport_validator_connection(
             }
             TRANSPORT_BLOCK_CLOCK_FIELDS_REQUEST_SCHEMA => {
                 if let Err(error) = handle_transport_block_clock_fields_line(
-                    &mut stream,
+                    &mut writer,
                     &data_dir,
                     &topology,
                     &local_status,
                     &line,
                 ) {
                     record_transport_validator_rejection(
-                        Some(&mut stream),
+                        &mut writer,
                         &data_dir,
                         &topology,
                         &local_status,
@@ -1611,14 +2474,14 @@ fn handle_transport_validator_connection(
             }
             TRANSPORT_LATE_VOTE_RELAY_SCHEMA => {
                 if let Err(error) = handle_transport_late_vote_relay_line(
-                    &mut stream,
+                    &mut writer,
                     &data_dir,
                     &topology,
                     &local_status,
                     &line,
                 ) {
                     record_transport_validator_rejection(
-                        Some(&mut stream),
+                        &mut writer,
                         &data_dir,
                         &topology,
                         &local_status,
@@ -1635,14 +2498,14 @@ fn handle_transport_validator_connection(
             // loop (validator_loop.rs).
             other if crate::validator_loop::is_validator_loop_schema(other) => {
                 if let Err(error) = crate::validator_loop::handle_validator_loop_line(
-                    &mut stream,
+                    &mut writer,
                     &data_dir,
                     &topology,
                     &local_status,
                     &line,
                 ) {
                     record_transport_validator_rejection(
-                        Some(&mut stream),
+                        &mut writer,
                         &data_dir,
                         &topology,
                         &local_status,
@@ -1657,7 +2520,7 @@ fn handle_transport_validator_connection(
             }
             other => {
                 record_transport_validator_rejection(
-                    Some(&mut stream),
+                    &mut writer,
                     &data_dir,
                     &topology,
                     &local_status,
@@ -1676,7 +2539,7 @@ fn handle_transport_validator_connection(
 
 #[allow(clippy::too_many_arguments)]
 fn record_transport_validator_rejection(
-    response_stream: Option<&mut TcpStream>,
+    response_stream: &mut impl std::io::Write,
     data_dir: &Path,
     topology: &NetworkTopology,
     local_status: &StatusReport,
@@ -1694,9 +2557,10 @@ fn record_transport_validator_rejection(
         kind,
         error,
     )?;
-    if let Some(stream) = response_stream {
-        write_transport_validator_rejection_response(stream, &rejection)?;
-    }
+    // A peer that reset or closed its connection does not get the line; that
+    // is a closed connection, not a service error. The rejection is still
+    // recorded and logged.
+    let _ = write_transport_validator_rejection_response(response_stream, &rejection);
     {
         let mut writer = event_writer
             .lock()
@@ -1722,23 +2586,20 @@ fn record_transport_validator_rejection(
 }
 
 fn write_transport_validator_rejection_response(
-    stream: &mut TcpStream,
+    stream: &mut impl std::io::Write,
     rejection: &TransportValidatorServeRejection,
 ) -> Result<(), String> {
-    let json = serde_json::to_string(rejection)
-        .map_err(|error| format!("transport validator rejection serialization failed: {error}"))?;
+    write_json_line(stream, rejection)?;
     stream
-        .write_all(json.as_bytes())
-        .and_then(|_| stream.write_all(b"\n"))
-        .and_then(|_| stream.flush())
-        .map_err(|error| format!("transport validator rejection response write failed: {error}"))
+        .flush()
+        .map_err(|error| format!("transport rejection write failed: {error}"))
 }
 
 /// Keeps a validator's own relayed attendance votes in this validator's
 /// pool. Each vote must be the sender's own and is verified in full before it
 /// is kept (`block_clock::admit_late_votes_to_pool`).
 fn handle_transport_late_vote_relay_line(
-    stream: &mut TcpStream,
+    stream: &mut impl std::io::Write,
     data_dir: &Path,
     topology: &NetworkTopology,
     local_status: &StatusReport,
@@ -1768,7 +2629,7 @@ fn handle_transport_late_vote_relay_line(
 /// kept for a block (`block_clock::remembered_block_clock_fields`). The
 /// asker checks they hash to the root its timeout certificate names.
 fn handle_transport_block_clock_fields_line(
-    stream: &mut TcpStream,
+    stream: &mut impl std::io::Write,
     data_dir: &Path,
     topology: &NetworkTopology,
     local_status: &StatusReport,
@@ -1842,7 +2703,7 @@ fn transport_late_vote_relay_request(
     let line =
         transport_one_shot_exchange(topology, target, &envelope_json, LATE_VOTE_RELAY_TIMEOUT_MS)?;
     let ack: TransportLateVoteRelayAck = serde_json::from_str(&line)
-        .map_err(|error| format!("late vote relay ack from `{target}` parse failed: {error}: {line}"))?;
+        .map_err(|error| format!("late vote relay ack from `{target}` parse failed: {error}"))?;
     if ack.schema != TRANSPORT_LATE_VOTE_RELAY_ACK_SCHEMA || ack.node_id != target {
         return Err(format!("late vote relay ack from `{target}` is malformed"));
     }
@@ -1879,7 +2740,8 @@ pub(super) fn broadcast_own_attendance_after_apply(
     let key_file = key_file.to_path_buf();
     let topology = topology.clone();
     let local_status = local_status.clone();
-    let handle = std::thread::spawn(move || {
+    // Where the system refuses a thread, the vote is not sent this time.
+    let spawned = std::thread::Builder::new().spawn(move || {
         let vote = match postfiat_node::block_clock::own_attendance_after_apply(
             &data_dir,
             &key_file,
@@ -1921,6 +2783,13 @@ pub(super) fn broadcast_own_attendance_after_apply(
             }
         });
     });
+    let handle = match spawned {
+        Ok(handle) => handle,
+        Err(error) => {
+            eprintln!("WARN attendance vote for block {height} not sent: no thread: {error}");
+            return;
+        }
+    };
     let mut pending = match PENDING_ATTENDANCE_BROADCASTS.lock() {
         Ok(pending) => pending,
         Err(poisoned) => poisoned.into_inner(),
@@ -1985,7 +2854,9 @@ pub(super) fn fetch_block_clock_fields_by_root(
             peer.node_id.clone(),
             root.to_string(),
         );
-        let _ = std::thread::spawn(move || {
+        // No thread: this peer is not asked; one answer fewer is awaited.
+        let peer_id = peer.node_id.clone();
+        if let Err(error) = transport_client_thread().spawn(move || {
             let answer = (|| {
                 let frame = frame_message(
                     &network_domain_from_topology(&topology),
@@ -2017,10 +2888,13 @@ pub(super) fn fetch_block_clock_fields_by_root(
                     u64::try_from(remaining).unwrap_or(u64::MAX),
                 )?;
                 serde_json::from_str::<TransportBlockClockFieldsResponse>(&line)
-                    .map_err(|error| format!("{error}: {line}"))
+                    .map_err(|error| error.to_string())
             })();
             let _ = sender.send(answer);
-        });
+        }) {
+            eprintln!("WARN block clock fields not asked of `{peer_id}`: no thread: {error}");
+            asked -= 1;
+        }
     }
     drop(sender);
     for _ in 0..asked {
@@ -2047,7 +2921,7 @@ pub(super) fn fetch_block_clock_fields_by_root(
 }
 
 fn handle_transport_health_line(
-    stream: &mut TcpStream,
+    stream: &mut impl std::io::Write,
     data_dir: &Path,
     topology: &NetworkTopology,
     local_status: &StatusReport,
@@ -2099,10 +2973,10 @@ fn handle_transport_block_vote_connection(
     require_signed_proposal: bool,
 ) -> Result<TransportBlockVoteResponse, String> {
     let read_start = Instant::now();
-    let line = read_transport_line(stream, "transport block vote request read")?;
+    let line = read_standalone_transport_frame(stream, "transport block vote request read")?;
     let transport_read_ms = monotonic_elapsed_ms(read_start);
     handle_transport_block_vote_line(
-        stream,
+        &mut standalone_transport_writer(stream)?,
         data_dir,
         key_file,
         vote_dir,
@@ -2216,7 +3090,7 @@ fn is_verified_precommit_request(
 
 #[allow(clippy::too_many_arguments)]
 fn handle_transport_block_proposal_line(
-    stream: &mut TcpStream,
+    stream: &mut impl std::io::Write,
     data_dir: &Path,
     key_file: &Path,
     vote_dir: &Path,
@@ -2293,7 +3167,7 @@ fn handle_transport_block_proposal_line(
         timeout_certificate_file.as_deref(),
         BLOCK_CLOCK_FIELDS_FETCH_DEADLINE_MS,
     ) {
-        eprintln!("WARN {error}");
+        eprintln!("WARN {}", transport_text(&error, TRANSPORT_DETAIL_BYTES));
     }
     let unsigned = propose_batch_with_required_parent_with_timings(
         BatchProposalOptions {
@@ -2429,7 +3303,7 @@ fn handle_transport_block_proposal_line(
 
 #[allow(clippy::too_many_arguments)]
 fn handle_transport_block_vote_line(
-    stream: &mut TcpStream,
+    stream: &mut impl std::io::Write,
     data_dir: &Path,
     key_file: &Path,
     vote_dir: &Path,
@@ -2740,10 +3614,9 @@ fn handle_transport_block_vote_line(
         .map_err(|error| format!("transport block vote response serialization failed: {error}"))?;
 
     let stage_start = Instant::now();
+    write_transport_frame(stream, &response_json)?;
     stream
-        .write_all(response_json.as_bytes())
-        .and_then(|_| stream.write_all(b"\n"))
-        .and_then(|_| stream.flush())
+        .flush()
         .map_err(|error| format!("transport block vote response write failed: {error}"))?;
     if let Some(response_timings) = response.timings.as_mut() {
         response_timings.transport_write_ms = monotonic_elapsed_ms(stage_start);
@@ -2895,7 +3768,7 @@ pub(super) fn transport_block_vote_request(
     timings.transport_read_ms = transport_read_ms;
 
     let stage_start = Instant::now();
-    let response = parse_transport_block_vote_response(&line)?;
+    let mut response = parse_transport_block_vote_response(&line)?;
     timings.response_json_serde_ms = monotonic_elapsed_ms(stage_start);
 
     let stage_start = Instant::now();
@@ -2932,6 +3805,14 @@ pub(super) fn transport_block_vote_request(
     std::fs::write(&options.vote_file, vote_json.as_bytes())
         .map_err(|error| format!("transport block vote output write failed: {error}"))?;
     timings.vote_file_write_ms = monotonic_elapsed_ms(stage_start);
+    bound_transport_hello_summary(&mut response.state);
+    response.vote_file = transport_text(&response.vote_file, TRANSPORT_DETAIL_BYTES).to_owned();
+    if let Some(remote) = &response.timings {
+        let mut budget = SummaryByteBudget(16 * 1024);
+        if serde_json::to_writer(&mut budget, remote).is_err() {
+            response.timings = None;
+        }
+    }
     timings.remote_handling = response.timings.clone();
     timings.total_ms = monotonic_elapsed_ms(total_start);
     timings.attempt_loop_ms = timings.total_ms;
@@ -3108,6 +3989,22 @@ fn persistent_vote_streams_enabled() -> bool {
     }
 }
 
+/// Whether a pooled stream can no longer carry a request: the peer closed it
+/// (a validator closes a connection idle for `TRANSPORT_VALIDATOR_IDLE_CLOSE_MS`)
+/// or left unread bytes on it. Such a stream is dropped and a fresh one dialed
+/// before any request is written, so the round sees no error.
+pub(super) fn pooled_transport_stream_closed(stream: &TcpStream) -> bool {
+    if stream.set_nonblocking(true).is_err() {
+        return true;
+    }
+    let mut byte = [0u8; 1];
+    let closed = !matches!(
+        stream.peek(&mut byte),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+    );
+    stream.set_nonblocking(false).is_err() || closed
+}
+
 fn transport_vote_stream_pool() -> &'static Mutex<BTreeMap<String, TcpStream>> {
     static POOL: std::sync::OnceLock<Mutex<BTreeMap<String, TcpStream>>> =
         std::sync::OnceLock::new();
@@ -3164,7 +4061,8 @@ fn transport_authenticated_health_request(
     let cached_stream = transport_vote_stream_pool()
         .lock()
         .map_err(|_| "transport health stream pool lock poisoned".to_string())?
-        .remove(&peer_address);
+        .remove(&peer_address)
+        .filter(|stream| !pooled_transport_stream_closed(stream));
     let mut stream = match cached_stream {
         Some(mut stream) => {
             let cached_result = (|| {
@@ -3387,22 +4285,6 @@ pub(super) fn clear_transport_vote_stream_pool_for_test(
     Ok(())
 }
 
-fn write_transport_frame_io(stream: &mut TcpStream, frame_json: &str) -> std::io::Result<()> {
-    stream
-        .write_all(frame_json.as_bytes())
-        .and_then(|_| stream.write_all(b"\n"))
-        .and_then(|_| stream.flush())
-}
-
-fn write_transport_frame(
-    stream: &mut TcpStream,
-    frame_json: &str,
-    context: &str,
-) -> Result<(), String> {
-    write_transport_frame_io(stream, frame_json)
-        .map_err(|error| format!("{context} write failed: {error}"))
-}
-
 enum TransportVoteExchangeError {
     /// The pooled stream was stale or closed by the peer before returning a
     /// response, so falling back to a fresh connection is safe.
@@ -3452,7 +4334,9 @@ fn transport_vote_exchange_on_stream(
         }
     })?;
     let write_start = Instant::now();
-    write_transport_frame_io(stream, envelope_json).map_err(|error| {
+    let mut writer =
+        standalone_transport_writer(stream).map_err(TransportVoteExchangeError::Failed)?;
+    write_transport_frame_io(&mut writer, envelope_json).map_err(|error| {
         let message = format!("transport block vote request write failed: {error}");
         if matches!(
             error.kind(),
@@ -3473,14 +4357,16 @@ fn transport_vote_exchange_on_stream(
         .map_err(TransportVoteExchangeError::Failed)?;
     set_stream_timeout(stream, read_timeout_ms).map_err(TransportVoteExchangeError::Failed)?;
     let read_start = Instant::now();
-    let line = read_transport_line_detailed(stream, "transport block vote response read").map_err(
-        |error| match error {
-            TransportLineReadError::PeerClosed(message) => {
-                TransportVoteExchangeError::StaleStream(message)
-            }
-            TransportLineReadError::Other(message) => TransportVoteExchangeError::Failed(message),
-        },
-    )?;
+    let line =
+        read_transport_line_detailed(stream, "transport block vote response read", deadline, None)
+            .map_err(|error| match error {
+                TransportLineReadError::PeerClosed(message) => {
+                    TransportVoteExchangeError::StaleStream(message)
+                }
+                TransportLineReadError::Other(message) => {
+                    TransportVoteExchangeError::Failed(message)
+                }
+            })?;
     let transport_read_ms = monotonic_elapsed_ms(read_start);
     Ok((line, transport_write_ms, transport_read_ms))
 }
@@ -3498,7 +4384,8 @@ fn transport_block_vote_request_exchange(
                 .lock()
                 .map_err(|_| "transport vote stream pool lock poisoned".to_string())?
                 .remove(peer_address)
-        };
+        }
+        .filter(|stream| !pooled_transport_stream_closed(stream));
         if let Some(mut stream) = cached_stream {
             match transport_vote_exchange_on_stream(
                 &mut stream,
@@ -3633,17 +4520,15 @@ fn transport_block_vote_request_with_retries(
                 // until its deadline, outside the retry budget, unless the
                 // refusal is permanent; an all-votes round, which has no
                 // phase deadline, takes a refusal as final.
-                let refusal = error.starts_with(TRANSPORT_BLOCK_VOTE_REFUSAL_PREFIX);
-                let final_refusal = refusal
-                    && (phase.is_none()
-                        || PERMANENT_VOTE_REFUSALS
-                            .iter()
-                            .any(|permanent| error.contains(permanent)));
-                let retry_until_deadline = refusal && !final_refusal;
-                if !retry_until_deadline {
+                let retry = vote_attempt_retry(&error, phase.is_some());
+                let final_refusal = retry.final_refusal;
+                if retry.budgeted {
                     budgeted_attempts += 1;
                 }
-                let entry = format!("attempt {attempt}: {error}");
+                let entry = format!(
+                    "attempt {attempt}: {}",
+                    transport_text(&error, TRANSPORT_DETAIL_BYTES)
+                );
                 if retry_errors.len() < max_attempts {
                     retry_errors.push(entry);
                 } else if let Some(last) = retry_errors.last_mut() {
@@ -3656,12 +4541,7 @@ fn transport_block_vote_request_with_retries(
                         retry_errors.join("; ")
                     ));
                 }
-                let backoff_ms = if retry_until_deadline {
-                    retry_backoff_ms.max(MIN_REFUSAL_RETRY_BACKOFF_MS)
-                } else {
-                    retry_backoff_ms
-                };
-                let backoff = Duration::from_millis(backoff_ms)
+                let backoff = Duration::from_millis(retry_backoff_ms.max(retry.min_backoff_ms))
                     .min(phase.map_or(Duration::MAX, PeerVotePhase::remaining));
                 if !backoff.is_zero() {
                     let sleep_start = Instant::now();
@@ -3673,6 +4553,46 @@ fn transport_block_vote_request_with_retries(
     }
 }
 
+/// What the retry loop of one vote request does after a failed attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VoteAttemptRetry {
+    /// The answer is final for this request: no further attempt.
+    final_refusal: bool,
+    /// The attempt uses the retry budget (`--send-retries`).
+    budgeted: bool,
+    /// Lowest pause before the next attempt.
+    min_backoff_ms: u64,
+}
+
+fn vote_attempt_retry(error: &str, in_phase: bool) -> VoteAttemptRetry {
+    // The peer's service did not take the connection: never an answer to
+    // the vote. An early-quorum phase asks again until its deadline; an
+    // all-votes round counts it as a failed attempt, as a connect error.
+    if error.starts_with(TRANSPORT_CONNECTION_REFUSAL_PREFIX) {
+        return VoteAttemptRetry {
+            final_refusal: false,
+            budgeted: !in_phase,
+            min_backoff_ms: MIN_CONNECTION_REFUSAL_RETRY_BACKOFF_MS,
+        };
+    }
+    let refusal = error.starts_with(TRANSPORT_BLOCK_VOTE_REFUSAL_PREFIX);
+    let final_refusal = refusal
+        && (!in_phase
+            || PERMANENT_VOTE_REFUSALS
+                .iter()
+                .any(|permanent| error.contains(permanent)));
+    let retry_until_deadline = refusal && !final_refusal;
+    VoteAttemptRetry {
+        final_refusal,
+        budgeted: !retry_until_deadline,
+        min_backoff_ms: if retry_until_deadline {
+            MIN_REFUSAL_RETRY_BACKOFF_MS
+        } else {
+            0
+        },
+    }
+}
+
 /// Refusals that cannot clear for this proposal; every other refusal (most
 /// often a peer that has not applied the parent block yet) is retried until
 /// the phase deadline.
@@ -3681,6 +4601,11 @@ const PERMANENT_VOTE_REFUSALS: &[&str] = &["conflicting block proposal vote alre
 /// Lowest pause between refusals retried until the phase deadline, so a
 /// zero `--retry-backoff-ms` does not turn them into a busy loop.
 const MIN_REFUSAL_RETRY_BACKOFF_MS: u64 = 50;
+
+/// Lowest pause after a `connection` rejection, so a peer at its
+/// open-connection cap is not dialed again at once and each new attempt does
+/// not sign its request again within milliseconds.
+const MIN_CONNECTION_REFUSAL_RETRY_BACKOFF_MS: u64 = 1_000;
 
 /// Default overall deadline of one vote phase (prepare or precommit) in an
 /// early-quorum round (`rpc-serve --finality-vote-phase-deadline-ms`), which is also the total time any one vote request in
@@ -3846,10 +4771,23 @@ fn collect_consensus_v2_precommit_votes(
 ) -> Result<Vec<postfiat_types::ConsensusV2Vote>, String> {
     type PrecommitReply = (String, Result<TransportBlockVoteRequestReport, String>);
     type PrecommitRequest = Box<dyn FnOnce() -> PrecommitReply + Send>;
-    fn spawn_precommit_request(request: PrecommitRequest, sender: mpsc::Sender<PrecommitReply>) {
-        let _ = std::thread::spawn(move || {
+    fn spawn_precommit_request(
+        target: &str,
+        request: PrecommitRequest,
+        sender: mpsc::Sender<PrecommitReply>,
+    ) {
+        // No thread: the peer is not asked, and a failed reply takes it out of
+        // the answers still possible.
+        let failed = sender.clone();
+        if let Err(error) = transport_client_thread().spawn(move || {
             let _ = sender.send(request());
-        });
+        }) {
+            eprintln!("WARN precommit vote request to `{target}` not sent: no thread: {error}");
+            let _ = failed.send((
+                target.to_string(),
+                Err(format!("no thread for the precommit vote request: {error}")),
+            ));
+        }
     }
     let local_vote = create_consensus_v2_precommit_vote(
         &options.data_dir,
@@ -3918,9 +4856,9 @@ fn collect_consensus_v2_precommit_votes(
             .collect::<BTreeSet<_>>();
         let (sender, receiver) = mpsc::channel();
         for target in prepared_targets {
-            spawn_precommit_request(Box::new(precommit_request(target)), sender.clone());
+            spawn_precommit_request(target, Box::new(precommit_request(target)), sender.clone());
         }
-        let late_target_count = late_prepares
+        let mut late_target_count = late_prepares
             .as_ref()
             .map_or(0, |late| late.targets.len());
         if let Some(LatePrepareOutcomes {
@@ -3940,7 +4878,9 @@ fn collect_consensus_v2_precommit_votes(
             let phase = phase.clone();
             let prepare_context = (domain.clone(), validators.clone());
             let proposal = consensus_v2_proposal.clone();
-            let _ = std::thread::spawn(move || {
+            // No thread: late prepare responders are not asked this round and
+            // no longer count as possible answers.
+            if let Err(error) = transport_client_thread().spawn(move || {
                 while !late_requests.is_empty() && !phase.finished() {
                     let wait = phase.remaining().min(Duration::from_millis(100));
                     if wait.is_zero() {
@@ -3951,7 +4891,11 @@ fn collect_consensus_v2_precommit_votes(
                             reject_late_prepare_reply(&mut outcome, &proposal, &prepare_context);
                             if let Some(request) = late_requests.remove(&outcome.target) {
                                 match &outcome.result {
-                                    Ok(_) => spawn_precommit_request(request, sender.clone()),
+                                    Ok(_) => spawn_precommit_request(
+                                        &outcome.target,
+                                        request,
+                                        sender.clone(),
+                                    ),
                                     // No prepare vote, so no precommit: one
                                     // answer fewer the precommit quorum can use.
                                     Err(error) => {
@@ -3975,7 +4919,10 @@ fn collect_consensus_v2_precommit_votes(
                     reject_late_prepare_reply(&mut outcome, &proposal, &prepare_context);
                     let _ = relay.send(outcome);
                 }
-            });
+            }) {
+                eprintln!("WARN late prepare responders not asked for precommit votes: no thread: {error}");
+                late_target_count = 0;
+            }
         }
         drop(sender);
         let mut failures = Vec::new();
@@ -4274,11 +5221,16 @@ fn observe_block_vote_request(
             Some(report.response.vote.vote.vote_id.clone()),
             None,
         ),
-        Err(error) if error.contains("transport block vote rejected by") => (
-            BlockVoteOutcome::Refused,
-            None,
-            Some(vote_refusal_class(error)),
-        ),
+        Err(error)
+            if error.contains("transport block vote rejected by")
+                || error.contains(TRANSPORT_CONNECTION_REFUSAL_PREFIX) =>
+        {
+            (
+                BlockVoteOutcome::Refused,
+                None,
+                Some(vote_refusal_class(error)),
+            )
+        }
         // The validator answered, with a vote the certificates would not
         // accept: checked by the transport (signature, target) or by the
         // early-quorum count (REJECTED_VOTE_REPLY_PREFIX).
@@ -4503,8 +5455,6 @@ pub(super) fn transport_peer_certified_batch_round(
         &options.topology_file,
         options.vote_phase_deadline_ms,
     )?;
-    // One store open per round (STO-07); closed when the round returns.
-    let _store_lease = postfiat_node::hold_transactional_store(&options.data_dir)?;
     let setup_start = Instant::now();
     std::fs::create_dir_all(&options.artifact_dir).map_err(|error| {
         format!(
@@ -4550,8 +5500,9 @@ pub(super) fn transport_peer_certified_batch_round(
         options.timeout_certificate_file.as_deref(),
         BLOCK_CLOCK_FIELDS_FETCH_DEADLINE_MS,
     ) {
-        eprintln!("WARN {error}");
+        eprintln!("WARN {}", transport_text(&error, TRANSPORT_DETAIL_BYTES));
     }
+    let proposal_store = postfiat_node::hold_transactional_store(&options.data_dir)?;
     let unsigned_proposal_options = BatchProposalOptions {
         data_dir: options.data_dir.clone(),
         verify_block_log: false,
@@ -4645,7 +5596,7 @@ pub(super) fn transport_peer_certified_batch_round(
     {
         return Err(reproposal);
     }
-    let (proposal, consensus_v2_proposal) =
+    let (_local_store, proposal, consensus_v2_proposal) =
         if local_proposer {
             let proposal = match options.proposal_key_file.as_ref() {
                 Some(key_file) => sign_verified_block_proposal(
@@ -4679,8 +5630,9 @@ pub(super) fn transport_peer_certified_batch_round(
             } else {
                 None
             };
-            (proposal, consensus_v2_proposal)
+            (proposal_store, proposal, consensus_v2_proposal)
         } else {
+            drop(proposal_store);
             let batch_json = read_transport_payload_file(&options.batch_file)?;
             let target = expected_unsigned_proposal.proposer.clone();
             let max_attempts = options.send_retries.saturating_add(1);
@@ -4719,13 +5671,14 @@ pub(super) fn transport_peer_certified_batch_round(
                     last_error.unwrap_or_else(|| "unknown failure".to_string())
                 )
             })?;
+            let local_store = postfiat_node::hold_transactional_store(&options.data_dir)?;
             let proposal_json =
                 serde_json::to_string_pretty(&response.proposal).map_err(|error| {
                     format!("remote proposal serialization failed: {error}")
                 })?;
             std::fs::write(&proposal_file, proposal_json.as_bytes())
                 .map_err(|error| format!("remote proposal write failed: {error}"))?;
-            (response.proposal, response.consensus_v2_proposal)
+            (local_store, response.proposal, response.consensus_v2_proposal)
         };
     if options.require_signed_proposal && proposal.signature.is_none() {
         return Err(
@@ -4879,7 +5832,10 @@ pub(super) fn transport_peer_certified_batch_round(
             let sender = sender.clone();
             let local_status = local_status.clone();
             let phase = prepare_phase.clone();
-            let _ = std::thread::spawn(move || {
+            // No thread: the peer is not asked, and a failed outcome takes it
+            // out of the pending answers.
+            let failed = (sender.clone(), target.clone(), vote_file.clone());
+            if let Err(error) = transport_client_thread().spawn(move || {
                 let vote_request_start = Instant::now();
                 let result = transport_block_vote_request_with_retries(
                     data_dir,
@@ -4904,7 +5860,16 @@ pub(super) fn transport_peer_certified_batch_round(
                     duration_ms: monotonic_elapsed_ms(vote_request_start),
                     result,
                 });
-            });
+            }) {
+                let (failed, target, vote_file) = failed;
+                eprintln!("WARN prepare vote request to `{target}` not sent: no thread: {error}");
+                let _ = failed.send(TransportPeerVoteRequestOutcome {
+                    target,
+                    vote_file,
+                    duration_ms: 0.0,
+                    result: Err(format!("no thread for the vote request: {error}")),
+                });
+            }
         }
         drop(sender);
 
