@@ -1,0 +1,28 @@
+component = "fastpay"
+method = "spec-fact-check"
+date = "2026-12-05"
+title = "FastPay storage performance specification at the first PR 541 head"
+reviewed_commit = "42d22b0b1d979cb9b272167a91992cf1a429333b"
+reviewer = "Gemini (rv-541)"
+reviewer_kind = "model"
+independent = true
+independence_note = "Codex authored the specification. Gemini fact-checked it against public/main cd480946c."
+brief_sha256 = "not recorded"
+started = "not recorded"
+finished = "not recorded"
+result = "open"
+closed_by = []
+notes = "The reviewer required changes in eight groups covering reveal encoding, activation, checkpoints, reveal indexes, growth tests, migration, readers and benchmark evidence. Counts group the required changes by finding. Independent verification of the revision is pending."
+
+[scope]
+paths = ["docs/specs/fastpay-storage-performance-v1.md", "superstructure/fastpay/component.toml"]
+
+[findings.open]
+blocker = 0
+should-fix = 8
+nit = 0
+
+[findings.closed]
+blocker = 0
+should-fix = 0
+nit = 0
