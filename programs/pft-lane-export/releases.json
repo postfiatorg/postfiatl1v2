@@ -283,6 +283,134 @@
       "program_vkey": "0x001330e502da2e71d539f4b6b59568e22e9e10972caf99e3d73f0b61dd80874a",
       "cargo_lock_sha256": "09f4fcd95bf6183b89af51a3b1613d38e318562678538848e6cf4c9135a33a54",
       "expected": "programs/pft-lane-export/program-info.json"
+    },
+    {
+      "id": "pft-lane-export-v1-20261204",
+      "build_mode": "docker",
+      "build_command": "cargo prove build --docker --tag v6.3.1 --locked --workspace-directory <checkout> --output-directory elf",
+      "source_commit": "4bcc2aa466125e4ded0918d4c63d62a969590e85",
+      "workflow": ".github/workflows/pft-lane-export-identity.yml",
+      "reason": "Refresh pft-lane-export SP1 guest identity at 4bcc2aa46 after compact consensus vote types landed in #490.",
+      "runs": [
+        {
+          "run_id": 47318669091,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "4bcc2aa466125e4ded0918d4c63d62a969590e85",
+          "artifact_id": 15833497012,
+          "artifact_digest": "sha256:51b33a52b249d5a810963b9252a00a3ce3922c956577fccc3e0e03f4a5e1be61"
+        },
+        {
+          "run_id": 47321915935,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "4bcc2aa466125e4ded0918d4c63d62a969590e85",
+          "artifact_id": 15837201706,
+          "artifact_digest": "sha256:fcecd30f392d8bb0ad352bba6c01da01edce97b3763745c81ac7ffabb00decd2"
+        }
+      ],
+      "elf_sha256": "fb4f6eb029940a10e35235107ce37a67a09c8de717f34e5f196d9f35928967aa",
+      "program_vkey": "0x003931d4fdbdb454c15e0cd795c47856f4b2e2b87857a966e7f8468b38d8b2b7",
+      "cargo_lock_sha256": "09f4fcd95bf6183b89af51a3b1613d38e318562678538848e6cf4c9135a33a54",
+      "expected": "programs/pft-lane-export/program-info.json"
+    },
+    {
+      "id": "pft-lane-export-v1-20261204-2",
+      "build_mode": "docker",
+      "build_command": "cargo prove build --docker --tag v6.3.1 --locked --workspace-directory <checkout> --output-directory elf",
+      "source_commit": "45d575c75715485a322b45ff84a676a5b3155923",
+      "workflow": ".github/workflows/pft-lane-export-identity.yml",
+      "reason": "Record pft-lane-export SP1 guest identity after SLH-DSA and signature-registry merges (#514, #512, #517, #515)",
+      "runs": [
+        {
+          "run_id": 47428033949,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "45d575c75715485a322b45ff84a676a5b3155923",
+          "artifact_id": 15891692890,
+          "artifact_digest": "sha256:7bfce12aa067cdb1eaf0e8a25e38254f0098ad3f7fc9325789bddc550f8daa19"
+        },
+        {
+          "run_id": 47431721946,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "45d575c75715485a322b45ff84a676a5b3155923",
+          "artifact_id": 15894447118,
+          "artifact_digest": "sha256:0d598939e29ee724a105a40e8f748861f8affba2cb280b75a1416484684e3c16"
+        }
+      ],
+      "elf_sha256": "6738a844605fe17aa027370778f2f57ca0098fdf17f547972059f0ab157bbdfb",
+      "program_vkey": "0x00dbea750fa75b0101625b7ab5c8949a14f3227a2eee3da68f6c46c9882c4fe7",
+      "cargo_lock_sha256": "09f4fcd95bf6183b89af51a3b1613d38e318562678538848e6cf4c9135a33a54",
+      "expected": "programs/pft-lane-export/program-info.json"
+    },
+    {
+      "id": "pft-lane-export-v1-20261205",
+      "build_mode": "docker",
+      "build_command": "cargo prove build --docker --tag v6.3.1 --locked --workspace-directory <checkout> --output-directory elf",
+      "source_commit": "4f405fce3ac60c39b2106ff1e3267f37580be4e0",
+      "workflow": ".github/workflows/pft-lane-export-identity.yml",
+      "reason": "Record pft-lane-export SP1 guest identity after linked crate changes in #528",
+      "runs": [
+        {
+          "run_id": 47476015626,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "4f405fce3ac60c39b2106ff1e3267f37580be4e0",
+          "artifact_id": 15915509994,
+          "artifact_digest": "sha256:e9e9712562c9f4314277343e4e5978c135a02e570708a71bca4c226f76778a27"
+        },
+        {
+          "run_id": 47481189593,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "4f405fce3ac60c39b2106ff1e3267f37580be4e0",
+          "artifact_id": 15917356177,
+          "artifact_digest": "sha256:bee7961ba0482a0b0ed1f70699b77714e8e0387008f900287710891e20cac41d"
+        }
+      ],
+      "elf_sha256": "39a7df4e60d4146b40a62570fa02ae95e1f823f4929c10c281a4b6c81b485941",
+      "program_vkey": "0x00dbea750fa75b0101625b7ab5c8949a14f3227a2eee3da68f6c46c9882c4fe7",
+      "cargo_lock_sha256": "09f4fcd95bf6183b89af51a3b1613d38e318562678538848e6cf4c9135a33a54",
+      "expected": "programs/pft-lane-export/program-info.json"
+    },
+    {
+      "id": "pft-lane-export-v1-20261205-2",
+      "build_mode": "docker",
+      "build_command": "cargo prove build --docker --tag v6.3.1 --locked --workspace-directory <checkout> --output-directory elf",
+      "source_commit": "6f570456021e79dabe80f6814dfac749d0da2542",
+      "workflow": ".github/workflows/pft-lane-export-identity.yml",
+      "reason": "Refresh after #530 modified crates/pfusdc_proofs/src/lib.rs and Cargo.lock",
+      "runs": [
+        {
+          "run_id": 47498814629,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "6f570456021e79dabe80f6814dfac749d0da2542",
+          "artifact_id": 15924611083,
+          "artifact_digest": "sha256:f4c2989e345e3aa5ecbde19dd21cb6c3a37a3e67fd4588b76656da5266e9971f"
+        },
+        {
+          "run_id": 47500554550,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "6f570456021e79dabe80f6814dfac749d0da2542",
+          "artifact_id": 15925027504,
+          "artifact_digest": "sha256:2c9a918610697ad20d644029e363519d8f39addd2d301c2fe1eec97021069a1d"
+        }
+      ],
+      "elf_sha256": "05867f9de612723a2d58a548ce8de5b67c1342f9ec4251755c82a3c456d85d9b",
+      "program_vkey": "0x0096009bba753dcb98d5dee9d1aba66532a6631833c146120b001caa3e02afbb",
+      "cargo_lock_sha256": "09f4fcd95bf6183b89af51a3b1613d38e318562678538848e6cf4c9135a33a54",
+      "expected": "programs/pft-lane-export/program-info.json"
     }
   ]
 }

@@ -62,6 +62,10 @@ async function main() {
   process.env.ALLOWED_ORIGINS = ORIGIN;
   process.env.WALLET_PROXY_API_TOKEN = TOKEN;
   process.env.WALLET_PROXY_MUTATION_CONCURRENCY = '1';
+  // No waiting: a request past the slot is refused at once, so the refusal
+  // and the slot's release are both visible here. Waiting for a slot is
+  // covered by test_mutation_admission_queue.js.
+  process.env.WALLET_PROXY_MUTATION_QUEUE_LIMIT = '0';
   process.env.WALLET_PROXY_MUTATION_RATE_LIMIT = '10';
 
   const { server } = require('./server');

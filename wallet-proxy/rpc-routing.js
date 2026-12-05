@@ -471,6 +471,58 @@ wss } = runtime;
     const UPSTREAM_IDLE_RETIRE_MS = Number.isFinite(runtime.UPSTREAM_IDLE_RETIRE_MS)
         ? runtime.UPSTREAM_IDLE_RETIRE_MS : 25_000;
     const upstreamClockMs = typeof runtime.upstreamClockMs === 'function' ? runtime.upstreamClockMs : Date.now;
+    // A wallet's finality submit holds its connection until the block is final.
+    // These run side by side on up to this many connections per validator: the
+    // validator loop takes them in turn under its mempool lock and serves each
+    // in its own thread, without a worker process. Every other request keeps one
+    // connection per channel, because rpc-serve refuses, rather than queues, a
+    // caller's fifth worker-served read at once (DEFAULT_RPC_CHILD_DISPATCH_PER_PEER,
+    // crates/node/src/rpc_cli.rs). One proxy holds at most this many plus one per
+    // channel of rpc-serve's 64 connections for all its clients
+    // (MAX_RPC_SERVE_ACTIVE_CONNECTIONS, crates/node/src/main_parts/cli_dispatch.rs).
+    const FINALITY_UPSTREAM_CHANNEL = 'finality';
+    const FINALITY_CONNECTIONS_PER_VALIDATOR = Number.isInteger(runtime.FINALITY_CONNECTIONS_PER_VALIDATOR)
+        && runtime.FINALITY_CONNECTIONS_PER_VALIDATOR >= 1 ? runtime.FINALITY_CONNECTIONS_PER_VALIDATOR : 4;
+    // A request waits at most this long for a free connection or for the
+    // mempool submit gate before it moves to the next validator unwritten;
+    // the web wallet gives up on a submit after 30 s.
+    const UPSTREAM_WAIT_MS = Number.isFinite(runtime.UPSTREAM_WAIT_MS) && runtime.UPSTREAM_WAIT_MS > 0
+        ? runtime.UPSTREAM_WAIT_MS : 10_000;
+    // At most this many requests wait for one validator's finality connections.
+    // Each holds one of the proxy's mutation slots, so the bound is not reached
+    // while WALLET_PROXY_MUTATION_CONCURRENCY stays below it.
+    const UPSTREAM_WAIT_LIMIT = 64;
+    // An extra finality connection idle this long is closed; one stays open.
+    const UPSTREAM_SPARE_IDLE_MS = Number.isFinite(runtime.UPSTREAM_SPARE_IDLE_MS)
+        ? runtime.UPSTREAM_SPARE_IDLE_MS : 5_000;
+    // rpc-serve admits a plain mempool submit only while no other mempool change
+    // holds its lock (try_lock, `rpc_mempool_mutation_busy`,
+    // crates/node/src/atomic_swap_rpc_server.rs), while a finality submit on the
+    // validator loop waits for that lock. So a plain submit never runs beside
+    // another submit from this proxy to the same validator, as when one
+    // connection carried them all; finality submits may run side by side. The
+    // two lists together are rpc-serve's is_mempool_submit_signed_method.
+    const FINALITY_MEMPOOL_SUBMIT_METHODS = new Set([
+        'mempool_submit_signed_transfer_finality',
+        'mempool_submit_signed_payment_v2_finality',
+        'mempool_submit_signed_asset_transaction_finality',
+        'mempool_submit_signed_atomic_swap_transaction_finality',
+        'mempool_submit_fastlane_primary_finality',
+        'mempool_submit_signed_escrow_transaction_finality',
+        'mempool_submit_signed_offer_transaction_finality',
+    ]);
+    const PLAIN_MEMPOOL_SUBMIT_METHODS = new Set([
+        'consensus_v2_timeout_vote',
+        'mempool_submit_signed_transfer',
+        'mempool_submit_signed_payment_v2',
+        'mempool_submit_signed_asset_transaction',
+        'mempool_submit_signed_atomic_swap_transaction',
+        'mempool_submit_fastlane_primary',
+        'mempool_submit_signed_escrow_transaction',
+        'mempool_submit_signed_nft_transaction',
+        'mempool_submit_signed_offer_transaction',
+        'shield_batch_finality',
+    ]);
 
     // A response must answer the request it is matched to. rpc-serve echoes
     // every request id, so a response naming another id means the stream no
@@ -539,6 +591,10 @@ wss } = runtime;
             this.socket = null;
             this.buffer = '';
             this.connecting = false;
+        }
+
+        isIdle() {
+            return !this.current && this.queue.length === 0 && !this.connecting;
         }
 
         _socketReady() {
@@ -695,30 +751,253 @@ wss } = runtime;
         }
     }
 
+    function upstreamBusyError(message) {
+        return createBeforeWriteError(rpcTransportError('rpc_upstream_busy', message));
+    }
+
+    // Up to `laneLimit` connections to one validator, each carrying one request
+    // at a time, so every response still pairs with its request and nothing
+    // written is resent. A request that finds every connection busy waits in
+    // order, at most UPSTREAM_WAIT_MS; one that is still waiting then, or finds
+    // UPSTREAM_WAIT_LIMIT waiting, moves to the next validator unwritten. Once
+    // written, a request has what is left of its timeout. A connect that fails
+    // while no connection is open moves every waiting request on at once, as a
+    // single connection's queue does. A spare connection idle for
+    // UPSTREAM_SPARE_IDLE_MS is closed; one stays open.
+    class UpstreamRpcLanePool {
+        constructor(host, port, laneLimit = FINALITY_CONNECTIONS_PER_VALIDATOR) {
+            this.host = host;
+            this.port = port;
+            this.laneLimit = Math.max(1, laneLimit);
+            this.lanes = [];
+            this.waiting = [];
+            this.trimTimer = null;
+        }
+
+        requestLine(request, timeoutMs = TCP_TIMEOUT_MS) {
+            const lane = this._freeLane();
+            if (lane) return this._send(lane, request, timeoutMs);
+            if (this.waiting.length >= UPSTREAM_WAIT_LIMIT) {
+                return Promise.reject(upstreamBusyError(`RPC queue full for ${this.host}:${this.port}`));
+            }
+            return new Promise((resolve, reject) => {
+                const waiter = { request, timeoutMs, resolve, reject, timer: null, queuedAtMs: upstreamClockMs() };
+                waiter.timer = setTimeout(() => {
+                    const index = this.waiting.indexOf(waiter);
+                    if (index < 0) return;
+                    this.waiting.splice(index, 1);
+                    reject(upstreamBusyError(`no free RPC connection to ${this.host}:${this.port}`));
+                }, Math.min(timeoutMs, UPSTREAM_WAIT_MS));
+                this.waiting.push(waiter);
+            });
+        }
+
+        // Like a single connection's close: nothing waiting moves to another
+        // validator once the proxy shuts its upstream connections.
+        close() {
+            clearTimeout(this.trimTimer);
+            this.trimTimer = null;
+            this._rejectWaiting(rpcTransportError('rpc_connection_closed', `RPC connection closed for ${this.host}:${this.port}`));
+            for (const lane of this.lanes.splice(0)) lane.close();
+        }
+
+        _rejectWaiting(error) {
+            for (const waiter of this.waiting.splice(0)) {
+                clearTimeout(waiter.timer);
+                waiter.reject(error);
+            }
+        }
+
+        _freeLane() {
+            const idle = this.lanes.filter((lane) => lane.isIdle());
+            if (idle.length > 0) return idle.find((lane) => lane._socketReady()) || idle[0];
+            if (this.lanes.length >= this.laneLimit) return null;
+            const lane = new UpstreamRpcConnection(this.host, this.port);
+            this.lanes.push(lane);
+            return lane;
+        }
+
+        _send(lane, request, timeoutMs) {
+            const line = lane.requestLine(request, timeoutMs);
+            line.then(() => this._afterSettle(), (error) => {
+                if (error?.beforeWrite === true && !this.lanes.some((other) => other._socketReady())) {
+                    this._rejectWaiting(createBeforeWriteError(error));
+                }
+                this._afterSettle();
+            });
+            return line;
+        }
+
+        _afterSettle() {
+            while (this.waiting.length > 0) {
+                const lane = this._freeLane();
+                if (!lane) break;
+                const waiter = this.waiting.shift();
+                clearTimeout(waiter.timer);
+                const remainingMs = Math.max(1, waiter.timeoutMs - (upstreamClockMs() - waiter.queuedAtMs));
+                this._send(lane, waiter.request, remainingMs).then(waiter.resolve, waiter.reject);
+            }
+            this._scheduleTrim();
+        }
+
+        _scheduleTrim() {
+            if (this.trimTimer || this.lanes.filter((lane) => lane.isIdle()).length < 2) return;
+            this.trimTimer = setTimeout(() => {
+                this.trimTimer = null;
+                this._trim();
+            }, UPSTREAM_SPARE_IDLE_MS);
+            this.trimTimer.unref?.();
+        }
+
+        _trim() {
+            const idle = this.lanes.filter((lane) => lane.isIdle());
+            const kept = idle.find((lane) => lane._socketReady()) || idle[0];
+            const now = upstreamClockMs();
+            for (const lane of idle) {
+                if (lane === kept || now - lane.lastActivityMs < UPSTREAM_SPARE_IDLE_MS) continue;
+                lane.close();
+                this.lanes.splice(this.lanes.indexOf(lane), 1);
+            }
+            this._scheduleTrim();
+        }
+    }
+
+    // Holds back a mempool submit to one validator until it may run there:
+    // finality submits beside each other, a plain submit alone. Requests are
+    // let through in arrival order, so a waiting plain submit is not passed by
+    // later finality submits.
+    class MempoolSubmitGate {
+        constructor(host, port) {
+            this.host = host;
+            this.port = port;
+            this.finalityRunning = 0;
+            this.plainRunning = false;
+            this.waiting = [];
+        }
+
+        // `send` gets what is left of the request's timeout after its wait.
+        run(kind, timeoutMs, send) {
+            return new Promise((resolve, reject) => {
+                const entry = { kind, send, timeoutMs, resolve, reject, timer: null, queuedAtMs: upstreamClockMs() };
+                if (this.waiting.length === 0 && this._fits(kind)) {
+                    this._start(entry);
+                    return;
+                }
+                entry.timer = setTimeout(() => {
+                    const index = this.waiting.indexOf(entry);
+                    if (index < 0) return;
+                    this.waiting.splice(index, 1);
+                    reject(upstreamBusyError(`mempool submits to ${this.host}:${this.port} still running`));
+                    this._admit();
+                }, Math.min(timeoutMs, UPSTREAM_WAIT_MS));
+                this.waiting.push(entry);
+            });
+        }
+
+        close() {
+            for (const entry of this.waiting.splice(0)) {
+                clearTimeout(entry.timer);
+                entry.reject(rpcTransportError('rpc_connection_closed', `RPC connection closed for ${this.host}:${this.port}`));
+            }
+        }
+
+        // With one finality connection per validator, which a node without a
+        // validator loop needs, every submit runs alone, as on one connection.
+        _fits(kind) {
+            if (this.plainRunning) return false;
+            return kind === 'finality' && FINALITY_CONNECTIONS_PER_VALIDATOR > 1 ? true : this.finalityRunning === 0;
+        }
+
+        _start(entry) {
+            if (entry.kind === 'finality') this.finalityRunning += 1;
+            else this.plainRunning = true;
+            let line;
+            try {
+                line = entry.send(Math.max(1, entry.timeoutMs - (upstreamClockMs() - entry.queuedAtMs)));
+            } catch (error) {
+                line = Promise.reject(error);
+            }
+            const done = () => {
+                if (entry.kind === 'finality') this.finalityRunning -= 1;
+                else this.plainRunning = false;
+                this._admit();
+            };
+            line.then(done, done);
+            line.then(entry.resolve, entry.reject);
+        }
+
+        _admit() {
+            while (this.waiting.length > 0 && this._fits(this.waiting[0].kind)) {
+                const entry = this.waiting.shift();
+                clearTimeout(entry.timer);
+                this._start(entry);
+            }
+        }
+    }
+
+    function mempoolSubmitKind(method) {
+        if (FINALITY_MEMPOOL_SUBMIT_METHODS.has(method)) return 'finality';
+        if (PLAIN_MEMPOOL_SUBMIT_METHODS.has(method)) return 'plain';
+        return null;
+    }
+
     const upstreamRpcConnections = new Map();
+    const mempoolSubmitGates = new Map();
 
     function upstreamRpcConnection(host, port, channel = 'default') {
         const key = upstreamEndpointKey(host, port, channel);
         let connection = upstreamRpcConnections.get(key);
         if (!connection) {
-            connection = new UpstreamRpcConnection(host, port);
+            connection = channel === FINALITY_UPSTREAM_CHANNEL
+                ? new UpstreamRpcLanePool(host, port)
+                : new UpstreamRpcConnection(host, port);
             upstreamRpcConnections.set(key, connection);
         }
         return connection;
     }
 
+    function mempoolSubmitGate(host, port) {
+        const key = `${host}:${port}`;
+        let gate = mempoolSubmitGates.get(key);
+        if (!gate) {
+            gate = new MempoolSubmitGate(host, port);
+            mempoolSubmitGates.set(key, gate);
+        }
+        return gate;
+    }
+
     function closeUpstreamRpcConnections() {
+        for (const gate of mempoolSubmitGates.values()) gate.close();
+        mempoolSubmitGates.clear();
         for (const connection of upstreamRpcConnections.values()) {
             connection.close();
         }
         upstreamRpcConnections.clear();
     }
 
+    // Set at shutdown: nothing new is written after the upstream connections
+    // were closed, also for a request that was waiting behind them.
+    let upstreamStopped = false;
+
+    function stopUpstreamRpc() {
+        upstreamStopped = true;
+        closeUpstreamRpcConnections();
+    }
+
     function rpcTcpRequestLine(host, port, request, timeoutMs = TCP_TIMEOUT_MS, channel = 'default') {
+        if (upstreamStopped) {
+            return Promise.reject(rpcTransportError('rpc_connection_closed', 'the proxy is shutting down'));
+        }
         if (!ENABLE_UPSTREAM_KEEPALIVE) {
             return rpcTcpRequestOneShotLine(host, port, request, timeoutMs);
         }
-        return upstreamRpcConnection(host, port, channel).requestLine(request, timeoutMs);
+        const kind = mempoolSubmitKind(request?.method);
+        if (!kind) return upstreamRpcConnection(host, port, channel).requestLine(request, timeoutMs);
+        return mempoolSubmitGate(host, port).run(
+            kind,
+            timeoutMs,
+            (remainingMs) => upstreamRpcConnection(host, port, channel).requestLine(request, remainingMs),
+        );
     }
 
     async function rpcTcpRequest(host, port, request, timeoutMs = TCP_TIMEOUT_MS, channel = 'default') {
@@ -1164,7 +1443,8 @@ wss } = runtime;
                 // Fail over only when TCP connect failed before any request bytes
                 // were written. Once bytes are written, keep single-shot semantics.
                 if (RPC_FLEET_CONFIGURED && error && error.beforeWrite === true) {
-                    markEndpointUnhealthy(endpoint);
+                    // A full queue means the validator is busy, not unreachable.
+                    if (error.transportClass !== 'rpc_upstream_busy') markEndpointUnhealthy(endpoint);
                     lastError = error;
                     continue;
                 }
@@ -2520,6 +2800,13 @@ wss } = runtime;
 
 
     return { readFastpayFenceStatuses, UPSTREAM_IDLE_RETIRE_MS, UPSTREAM_MAX_REQUESTS_PER_CONNECTION, UpstreamRpcConnection,
+FINALITY_MEMPOOL_SUBMIT_METHODS,
+FINALITY_UPSTREAM_CHANNEL,
+MempoolSubmitGate,
+PLAIN_MEMPOOL_SUBMIT_METHODS,
+mempoolSubmitKind,
+stopUpstreamRpc,
+UpstreamRpcLanePool,
 addProxyRouteEvent,
 bftQuorumThreshold,
 broadcastFastpayMutation,

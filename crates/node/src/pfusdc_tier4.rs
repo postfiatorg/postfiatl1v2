@@ -392,6 +392,92 @@ pub fn pftl_uniswap_receipt_witness(
     Ok(witness)
 }
 
+/// The V2 export guest's input for the proof-only checkpoint that ends at
+/// `target_block_id`. The V1 segment carries the archived text of a transition
+/// block only; this input also carries the archived text of every other
+/// interior block and of the target, because the V2 guest opens each signed
+/// payload hash against its text. The input is built here and not verified.
+pub fn pftl_uniswap_checkpoint_proof_input_v2(
+    options: PfUsdcCheckpointWitnessOptions,
+) -> io::Result<postfiat_pftl_uniswap_proofs::v2::ExportProofInput> {
+    use postfiat_pftl_uniswap_proofs::{
+        v2::ExportProofInput, PftlUniswapCheckpointProofWitnessV1,
+        PFTL_UNISWAP_CHECKPOINT_PROOF_WITNESS_SCHEMA_V1,
+    };
+
+    validate_lower_hex_len(
+        "prior_checkpoint_block_id",
+        &options.prior_checkpoint_block_id,
+        96,
+    )
+    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    validate_lower_hex_len("target_block_id", &options.target_block_id, 96)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let store = NodeStore::new(options.data_dir);
+    let genesis = store.read_genesis()?;
+    let governance = store.read_governance()?;
+    let blocks = store.read_blocks()?;
+    let block = blocks
+        .blocks
+        .iter()
+        .find(|candidate| candidate.header.block_hash == options.target_block_id)
+        .cloned()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "target block is unavailable"))?;
+    let mut segment = pfusdc_export_finality_segment(
+        &store,
+        &genesis,
+        &governance,
+        &blocks,
+        options.prior_checkpoint_block_id,
+        &block,
+    )?;
+    let archive = store.read_batch_archive()?;
+    let archived = |candidate: &BlockRecord| -> io::Result<String> {
+        archive
+            .find(&candidate.header.batch_kind, &candidate.header.batch_id)
+            .map(|entry| entry.payload_json.clone())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "block {} batch payload is not archived",
+                        candidate.header.height
+                    ),
+                )
+            })
+    };
+    for step in &mut segment.finality_ancestry {
+        step.governance_payload_json = archived(&step.block)?;
+    }
+    let target_payload_json = archived(&block)?;
+    Ok(ExportProofInput::Checkpoint {
+        target_payload_json,
+        witness: Box::new(PftlUniswapCheckpointProofWitnessV1 {
+            schema: PFTL_UNISWAP_CHECKPOINT_PROOF_WITNESS_SCHEMA_V1.to_string(),
+            chain_id: genesis.chain_id.clone(),
+            genesis_hash: genesis_hash(&genesis),
+            protocol_version: genesis.protocol_version,
+            prior_checkpoint_block_id: segment.prior_checkpoint_block_id,
+            finality_ancestry: segment.finality_ancestry,
+            block,
+            committee_epoch: segment.committee_epoch,
+            committee: segment.committee,
+        }),
+    })
+}
+
+/// [`pftl_uniswap_checkpoint_proof_input_v2`], verified by the V2 export
+/// guest's statement check before it is returned.
+pub fn pftl_uniswap_checkpoint_witness_v2(
+    options: PfUsdcCheckpointWitnessOptions,
+) -> io::Result<postfiat_pftl_uniswap_proofs::v2::ExportProofInput> {
+    let input = pftl_uniswap_checkpoint_proof_input_v2(options)?;
+    input
+        .verify()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    Ok(input)
+}
+
 pub(super) fn pfusdc_export_finality_segment(
     store: &NodeStore,
     genesis: &Genesis,

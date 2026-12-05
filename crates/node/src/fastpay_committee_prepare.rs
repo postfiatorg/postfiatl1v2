@@ -54,15 +54,29 @@ pub(super) fn fastpay_committee_health_for_status(
     governance: &GovernanceState,
     height: u64,
 ) -> Option<postfiat_types::FastPayCommitteeHealthV1> {
+    fastpay_committee_health_from(data_dir, ledger, governance, height, None)
+}
+
+/// [`fastpay_committee_health_for_status`] with the registry a commit is
+/// writing (`committed_registry`) in place of `validator_registry.json`,
+/// which the commit mirrors only afterwards.
+pub(super) fn fastpay_committee_health_from(
+    data_dir: &Path,
+    ledger: &LedgerState,
+    governance: &GovernanceState,
+    height: u64,
+    committed_registry: Option<&ValidatorRegistry>,
+) -> Option<postfiat_types::FastPayCommitteeHealthV1> {
     if ledger.fastpay_recovery_committees.is_empty() {
         return None;
     }
     // The signing path's list: the next block's active set with its current
     // keys, so health counts exactly the validators that can sign.
-    let inputs = load_active_validator_pubkeys(data_dir).map(|registered| {
-        let active: Vec<String> = registered.iter().map(|(id, _)| id.clone()).collect();
-        (active, registered)
-    });
+    let inputs =
+        load_active_validator_pubkeys_from(data_dir, committed_registry).map(|registered| {
+            let active: Vec<String> = registered.iter().map(|(id, _)| id.clone()).collect();
+            (active, registered)
+        });
     Some(match inputs {
         Ok((active, registered)) => postfiat_types::fastpay_committee_health_v1(
             &ledger.fastpay_recovery_committees,

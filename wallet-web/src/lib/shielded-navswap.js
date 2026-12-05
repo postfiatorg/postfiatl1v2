@@ -693,32 +693,47 @@ function hasSoundCircuitsCutoverContext(expected = {}) {
   return false;
 }
 
-export function normalizeLocalProverReadiness(payload = {}) {
+function resolveProverGeneration(soundCircuits, chainState) {
+  if (soundCircuits?.error != null) {
+    throw new Error(`Local prover reported a sound_circuits error: ${soundCircuits.error}`);
+  }
+  const mirror = resolveAssetOrchardSoundCircuitsState({soundCircuits});
+  if (!Object.hasOwn(soundCircuits, 'effective_height') || typeof soundCircuits.active_at_next_height !== 'boolean') {
+    throw new Error('Incomplete local prover sound_circuits state');
+  }
+  if (mirror.activation_height !== chainState.activation_height || mirror.active !== chainState.active) {
+    throw new Error('Local prover generation disagrees with chain status');
+  }
+  for (const key of ['swap_circuit_id', 'private_egress_circuit_id', 'private_primary_circuit_id']) {
+    if (soundCircuits[key] !== mirror[key]) {
+      throw new Error(`Local prover ${key} disagrees with its generation`);
+    }
+  }
+  return mirror;
+}
+
+export function normalizeLocalProverReadiness(payload = {}, chainStatus = payload?.chain_status) {
   const readiness = isPlainObject(payload) ? payload : {};
   const circuitId = stringField(readiness, ['circuit_id', 'circuitId']);
   const poolId = stringField(readiness, ['pool_id', 'poolId'], ASSET_ORCHARD_POOL_ID);
   const k = integerField(readiness, ['k', 'circuit_k']);
-  const paramsHash = stringField(readiness, ['params_hash', 'paramsHash']);
-  const vkHash = stringField(readiness, ['vk_hash', 'vkHash']);
+  const warmSwap = readiness.prover_warm?.circuits?.swap;
+  const paramsHash = stringField(readiness, ['params_hash', 'paramsHash']) || stringField(warmSwap || {}, ['params_hash']);
+  const vkHash = stringField(readiness, ['vk_hash', 'vkHash']) || stringField(warmSwap || {}, ['vk_hash']);
   const provingKeyHash = stringField(readiness, ['proving_key_hash', 'provingKeyHash', 'pk_hash']);
-  const hasRawSoundCircuits = (
-    (Object.prototype.hasOwnProperty.call(readiness, 'sound_circuits') && readiness.sound_circuits !== undefined && readiness.sound_circuits !== null)
-    || (isPlainObject(readiness.service_readiness)
-      && Object.prototype.hasOwnProperty.call(readiness.service_readiness, 'sound_circuits')
-      && readiness.service_readiness.sound_circuits !== undefined
-      && readiness.service_readiness.sound_circuits !== null)
-  );
-  const rawSoundCircuits = readiness.sound_circuits !== undefined && readiness.sound_circuits !== null
-    ? readiness.sound_circuits
-    : readiness.service_readiness?.sound_circuits ?? null;
+  const rawSoundCircuits = readiness.sound_circuits ?? readiness.service_readiness?.sound_circuits;
   let soundCircuits = null;
   let soundCircuitsError = null;
-  if (hasRawSoundCircuits) {
-    try {
-      soundCircuits = resolveAssetOrchardSoundCircuitsState({ soundCircuits: rawSoundCircuits });
-    } catch (error) {
-      soundCircuitsError = error?.message || 'invalid sound_circuits readiness';
+  let chainState;
+  try {
+    chainState = resolveAssetOrchardSoundCircuitsState({chainStatus});
+    if (rawSoundCircuits != null) {
+      soundCircuits = resolveProverGeneration(rawSoundCircuits, chainState);
+    } else if (chainState.activation_height !== null) {
+      soundCircuitsError = 'local prover omitted sound_circuits for a governed activation height';
     }
+  } catch (error) {
+    soundCircuitsError = error.message;
   }
   const missing = [];
   if (!poolId) missing.push('pool_id');
@@ -727,11 +742,13 @@ export function normalizeLocalProverReadiness(payload = {}) {
   if (!paramsHash) missing.push('params_hash');
   if (!vkHash) missing.push('vk_hash');
   if (boolField(readiness, ['local_only', 'localOnly'], false) !== true) missing.push('local_only');
-  if (soundCircuitsError) missing.push('sound_circuits');
+  if (!chainState) missing.push('chain_status');
+  else if (soundCircuitsError) missing.push('sound_circuits');
   return {
     local_only: boolField(readiness, ['local_only', 'localOnly'], false),
     ready: boolField(readiness, ['ready'], false) && missing.length === 0,
-    status: stringField(readiness, ['status'], missing.length ? 'not_ready' : 'ready'),
+    status: !chainState ? 'chain_status_unavailable'
+      : soundCircuitsError ? 'not_ready' : stringField(readiness, ['status'], missing.length ? 'not_ready' : 'ready'),
     pool_id: poolId,
     circuit_id: circuitId,
     k,
@@ -774,21 +791,45 @@ export async function shieldedPrivateEgressDisclosureHash(disclosure, { cryptoIm
   return Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
+function readinessChainStatus(expected) {
+  if (expected.chainStatus !== undefined || !hasSoundCircuitsCutoverContext(expected)) return expected.chainStatus;
+  const state = resolveAssetOrchardSoundCircuitsState(expected);
+  return {block_height: state.next_height - 1, asset_orchard_sound_circuits_v1_activation_height: state.activation_height};
+}
+
 export class LocalAssetOrchardProverClient {
   constructor({
     baseUrl = 'http://127.0.0.1:8789',
+    capabilitiesUrl = '/api/navswap/capabilities',
+    proxyAuthToken = '',
     fetchImpl = globalThis.fetch,
   } = {}) {
     assertLocalProverUrl(baseUrl);
     if (typeof fetchImpl !== 'function') throw new Error('Local prover fetch implementation is required');
     this.baseUrl = String(baseUrl).replace(/\/+$/, '');
+    this.capabilitiesUrl = capabilitiesUrl;
+    this.proxyAuthToken = proxyAuthToken;
     this.fetchImpl = fetchImpl;
     this._seenIngressRecipients = new Set();
   }
 
-  async readiness() {
+  async readiness(chainStatus) {
     const payload = await this._request('GET', '/asset-orchard/readiness');
-    return normalizeLocalProverReadiness(payload);
+    if (chainStatus === undefined && payload.chain_status == null) {
+      const headers = { Accept: 'application/json' };
+      if (this.proxyAuthToken) headers.Authorization = `Bearer ${this.proxyAuthToken}`;
+      try {
+        const response = await this.fetchImpl(this.capabilitiesUrl, { headers });
+        if (response.ok) {
+          const caps = await response.json();
+          chainStatus = caps?.ok === false ? null : caps?.chain_status;
+        }
+      } catch {
+        // The gateway is unavailable. The prover alone cannot confirm its generation.
+        chainStatus = null;
+      }
+    }
+    return normalizeLocalProverReadiness(payload, chainStatus);
   }
 
   async buildSwapAction(body, expected = {}) {
@@ -814,7 +855,7 @@ export class LocalAssetOrchardProverClient {
       action_json_bytes: payload?.action_json_bytes || actionJson.length,
       verification,
       vault_update: payload?.vault_update || null,
-      readiness: payload?.readiness ? normalizeLocalProverReadiness(payload.readiness) : null,
+      readiness: payload?.readiness ? normalizeLocalProverReadiness(payload.readiness, readinessChainStatus(expected)) : null,
     };
   }
 
@@ -849,7 +890,7 @@ export class LocalAssetOrchardProverClient {
       egress_json_bytes: payload?.egress_json_bytes || egressJson.length,
       verification,
       vault_update: payload?.vault_update || null,
-      readiness: payload?.readiness ? normalizeLocalProverReadiness(payload.readiness) : null,
+      readiness: payload?.readiness ? normalizeLocalProverReadiness(payload.readiness, readinessChainStatus(expected)) : null,
     };
   }
 
@@ -1075,7 +1116,7 @@ function assertLocalProverUrl(baseUrl) {
   }
 }
 
-export function normalizeShieldedNavswapCapability(rawCapability = {}) {
+export function normalizeShieldedNavswapCapability(rawCapability = {}, chainStatus = rawCapability?.chain_status) {
   const capability = isPlainObject(rawCapability) ? rawCapability : {};
   const registry = normalizeShieldedAssetRegistry(capability);
   const supportedPairs = normalizeShieldedSupportedPairs(capability, registry);
@@ -1084,6 +1125,7 @@ export function normalizeShieldedNavswapCapability(rawCapability = {}) {
   const adapterCanQuote = capability.can_quote === true && supportedPairs.some(pair => pair.ok);
   const proverReadiness = normalizeLocalProverReadiness(
     capability.local_prover || capability.localProver || capability.prover_readiness || {},
+    chainStatus,
   );
   const disabledReasons = [];
   if (capability.enabled !== true) {
@@ -1150,7 +1192,7 @@ export function normalizeShieldedNavswapCapability(rawCapability = {}) {
 export function normalizeShieldedCapabilitiesEnvelope(envelope = {}) {
   const caps = isPlainObject(envelope) ? { ...envelope } : {};
   const routes = isPlainObject(caps.routes) ? { ...caps.routes } : {};
-  routes[SHIELDED_NAVSWAP_ROUTE] = normalizeShieldedNavswapCapability(routes[SHIELDED_NAVSWAP_ROUTE] || {});
+  routes[SHIELDED_NAVSWAP_ROUTE] = normalizeShieldedNavswapCapability(routes[SHIELDED_NAVSWAP_ROUTE] || {}, envelope?.chain_status);
   return {
     ...caps,
     routes,

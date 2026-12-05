@@ -2764,6 +2764,18 @@ fn apply_transactional_ordered_commit_delta(
         )
         .into_iter()
         .collect::<Vec<_>>();
+    // No read summary while the tip moves: readers fall back to the store
+    // until this commit's summary and tip sidecar are both written. A summary
+    // that cannot be removed would stay matched with the old tip sidecar and
+    // be answered for the old tip, so the transactional database commit does
+    // not start (on the journal path the block is already journaled and in
+    // the legacy store).
+    crate::rpc_read_summary::remove_rpc_read_summary(store.data_dir()).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("the transactional database commit did not start: {error}"),
+        )
+    })?;
     let outcome = transactional
         .commit_finalized_block(postfiat_storage::CommitFinalizedBlock {
             expected_tip: &expected_tip,
@@ -2821,6 +2833,26 @@ fn apply_transactional_ordered_commit_delta(
                 fee_v1_activation,
                 base_pending_unanchored_count,
             );
+            let governance = match journal.governance.as_ref() {
+                Some(governance) => Some(std::borrow::Cow::Borrowed(governance)),
+                None => transactional
+                    .governance()
+                    .ok()
+                    .flatten()
+                    .map(std::borrow::Cow::Owned),
+            };
+            if let Some(governance) = governance {
+                crate::rpc_read_summary::write_rpc_read_summary(
+                    store,
+                    genesis,
+                    &updated_meta,
+                    transactional.database_path(),
+                    journal.block.header.block_time_ms,
+                    ledger.as_ref(),
+                    governance.as_ref(),
+                    journal.validator_registry.as_ref(),
+                );
+            }
         }
         let db_path = transactional.database_path().to_path_buf();
         drop(transactional);

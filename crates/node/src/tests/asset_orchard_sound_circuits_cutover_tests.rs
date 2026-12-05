@@ -319,23 +319,45 @@ fn set_governed_sound_circuits_height_for_test(
 ) {
     let genesis = store.read_genesis().expect("genesis");
     let mut governance = store.read_governance().expect("governance");
-    governance.amendments.retain(|amendment| {
-        amendment.kind != GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT
-    });
+    set_governed_activation_height_for_test(
+        &genesis,
+        &mut governance,
+        GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
+        activation_height,
+    );
+    store.write_governance(&governance).expect("write governance");
+    let mut tip = store.read_chain_tip().expect("read tip");
+    tip.height = tip_height;
+    tip.state_root = current_replicated_state_root(store, &genesis).expect("state root");
+    store.write_chain_tip(&tip).expect("write tip");
+}
+
+/// Replaces the governed activation height of `kind` in `governance` (none
+/// when `activation_height` is `None`), as a ratified amendment would set it.
+pub(super) fn set_governed_activation_height_for_test(
+    genesis: &Genesis,
+    governance: &mut GovernanceState,
+    kind: &str,
+    activation_height: Option<u64>,
+) {
+    governance
+        .amendments
+        .retain(|amendment| amendment.kind != kind);
     if let Some(height) = activation_height {
+        let id = format!("{kind}-{height}");
         governance.apply(GovernanceAmendment {
-            amendment_id: format!("sound-circuits-{height}"),
+            amendment_id: id.clone(),
             chain_id: genesis.chain_id.clone(),
-            genesis_hash: genesis_hash(&genesis),
+            genesis_hash: genesis_hash(genesis),
             protocol_version: genesis.protocol_version,
             instance_id: "cutover-test".to_string(),
-            proposal_id: format!("sound-circuits-{height}"),
-            certificate_id: format!("sound-circuits-{height}"),
+            proposal_id: id.clone(),
+            certificate_id: id,
             proposer: "validator-0".to_string(),
             validators: vec!["validator-0".to_string()],
             quorum: 1,
-            kind: GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT.to_string(),
-            value: height as u32,
+            kind: kind.to_string(),
+            value: u32::try_from(height).expect("activation height fits an amendment value"),
             activation_height: 0,
             veto_until_height: 0,
             paused: false,
@@ -344,11 +366,81 @@ fn set_governed_sound_circuits_height_for_test(
             signed_authorizations: Vec::new(),
         });
     }
-    store.write_governance(&governance).expect("write governance");
-    let mut tip = store.read_chain_tip().expect("read tip");
-    tip.height = tip_height;
-    tip.state_root = current_replicated_state_root(store, &genesis).expect("state root");
-    store.write_chain_tip(&tip).expect("write tip");
+}
+
+#[test]
+fn atomic_assembly_checks_every_orchard_circuit_at_the_next_height() {
+    let fixture = pricing_read_fixture(700, |_, _| {});
+    let store = NodeStore::new(&fixture.data_dir);
+    let genesis = store.read_genesis().unwrap();
+    let mut governance = store.read_governance().unwrap();
+    set_governed_activation_height_for_test(
+        &genesis,
+        &mut governance,
+        GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT,
+        Some(1),
+    );
+    store.write_governance(&governance).unwrap();
+    let source = fixture.data_dir.join("source.json");
+    for tip in [708, 709] {
+        set_governed_sound_circuits_height_for_test(&store, Some(710), tip);
+        let active = tip == 709;
+        let swap_id = postfiat_privacy_orchard::active_asset_orchard_swap_circuit_id(active);
+        let current =
+            postfiat_privacy_orchard::active_asset_orchard_private_egress_circuit_id(active);
+        let wrong =
+            postfiat_privacy_orchard::active_asset_orchard_private_egress_circuit_id(!active);
+        let other_swap = postfiat_privacy_orchard::active_asset_orchard_swap_circuit_id(!active);
+        let assemble = |action| {
+            let batch = build_shielded_action_batch(&genesis, vec![action]).unwrap();
+            write_shielded_action_batch_file(&source, &batch).unwrap();
+            create_shielded_atomic_batch(ShieldedAtomicBatchOptions {
+                data_dir: fixture.data_dir.clone(),
+                source_batch_files: vec![source.clone()],
+                batch_file: fixture.data_dir.join("atomic.json"),
+            })
+        };
+        for (id, ok) in [(swap_id, true), (other_swap, false)] {
+            assert_eq!(
+                assemble(ShieldedAction::ShieldedSwapV1(cutover_swap_payload(
+                    &genesis, id
+                )))
+                .is_ok(),
+                ok
+            );
+        }
+        for (id, ok) in [(current, true), (wrong, false)] {
+            assert_eq!(
+                assemble(ShieldedAction::AssetOrchardPrivateEgressV1(
+                    cutover_private_egress_payload(&genesis, "a651", id)
+                ))
+                .is_ok(),
+                ok
+            );
+        }
+        for (outer, inner, ok) in [
+            (current, current, true),
+            (current, wrong, false),
+            (wrong, current, false),
+        ] {
+            for (schema, to_action) in [
+                (
+                    ASSET_ORCHARD_PRIVATE_PRIMARY_ISSUE_ACTION_SCHEMA_V1,
+                    ShieldedAction::AssetOrchardPrivatePrimaryIssueV1 as fn(_) -> _,
+                ),
+                (
+                    ASSET_ORCHARD_PRIVATE_PRIMARY_REDEEM_ACTION_SCHEMA_V1,
+                    ShieldedAction::AssetOrchardPrivatePrimaryRedeemV1,
+                ),
+            ] {
+                let action = cutover_private_primary_payload_with_inner(
+                    &genesis, "route", "pfUSDC", "a651", schema, outer, inner,
+                );
+                assert_eq!(assemble(to_action(action)).is_ok(), ok);
+            }
+        }
+    }
+    fs::remove_dir_all(&fixture.data_dir).unwrap();
 }
 
 #[test]

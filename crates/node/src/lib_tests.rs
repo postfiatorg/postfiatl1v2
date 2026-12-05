@@ -39,6 +39,7 @@ mod tests {
     mod fastpay_commitment_versions;
     mod orchard_transfer_escrow;
     mod replicated_state_activation;
+    mod rpc_read_summary_commit_tests;
     mod rejected_fee_require_memo;
     mod lifecycle_checkpoint_tests;
     mod private_primary_replay_gate_tests;
@@ -47,6 +48,7 @@ mod tests {
     mod pq_pool_state;
     mod pq_payment_accounting;
     mod pq_payment_activation;
+    mod mempool_admission_pending_view;
     mod transfer_fee_quote_pending_recipient;
     mod signer_two_user_units;
     mod genesis_external_lane_tests;

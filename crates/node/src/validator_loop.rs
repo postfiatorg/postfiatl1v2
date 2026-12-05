@@ -827,7 +827,18 @@ fn admit_with_stale_retry_with_lease(
     loop {
         match admit() {
             Err(error)
-                if error.to_string().contains("stale pending")
+                if postfiat_storage::is_admission_version_conflict(&error)
+                    && attempt < STALE_ADMISSION_ATTEMPTS =>
+            {
+                // A concurrent durable write invalidated the dry run. Reopen the
+                // current version and check the candidate on its ledger again.
+                attempt += 1;
+                drop(store_lease.take());
+                thread::sleep(Duration::from_millis(STALE_ADMISSION_PAUSE_MS));
+            }
+            Err(error)
+                if error.kind() == io::ErrorKind::InvalidInput
+                    && error.to_string().contains("stale pending")
                     && attempt < STALE_ADMISSION_ATTEMPTS =>
             {
                 attempt += 1;
@@ -2848,7 +2859,7 @@ pub(crate) fn rpc_submit_via_validator_loop(
             }
             if immediate_finality.is_none() {
                 let admit_start = Instant::now();
-                let _ = postfiat_node::prune_unexecutable_mempool_entries(&context.data_dir);
+                let _ = postfiat_node::prepare_finality_admission(&context.data_dir);
                 let admitted =
                     admit_with_stale_retry_with_lease(&context.data_dir, &mut store_lease, || {
                         (submit.admit)(&context.data_dir)
@@ -3188,3 +3199,353 @@ where
 #[cfg(test)]
 #[path = "validator_loop_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod admission_route_tests {
+    use super::*;
+    use postfiat_crypto_provider::{
+        address_from_public_key, bytes_to_hex, ml_dsa_65_keygen_from_seed, ml_dsa_65_sign,
+    };
+    use postfiat_types::{Account, MempoolEntry, MempoolState, SignedTransfer, UnsignedTransfer};
+
+    fn counts() -> (u64, u64) {
+        (
+            postfiat_crypto_provider::take_signature_verifications(),
+            postfiat_storage::take_mempool_reads(),
+        )
+    }
+
+    fn check_startup_and_replica(
+        dir: &Path,
+        context: &mut RpcServeConnectionContext,
+        entry: &MempoolEntry,
+    ) {
+        // Start a real RPC reader with a populated durable queue.
+        let mut initial = MempoolState::empty();
+        initial.pending.push(entry.clone());
+        NodeStore::new(dir).write_mempool(&initial).unwrap();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let options =
+            crate::rpc_serve_request_tests::node_serving_read_only_options(dir, port, false);
+        let server =
+            thread::spawn(move || crate::rpc_serve_inner(options, Some(listener)).unwrap());
+        let status = crate::rpc_serve_request_tests::send_loopback_rpc(
+            port,
+            &RpcRequest::new("ready", "status", serde_json::json!({})),
+        );
+        assert!(status.ok, "{:?}", status.error);
+        server.join().unwrap();
+        counts();
+        let owner = &entry.transfer.unsigned.from;
+        let request = RpcRequest::new(
+            "first-quote",
+            "offer_fee_quote",
+            serde_json::json!({
+                "source": owner,
+                "operation_json": serde_json::json!({"operation":"offer_cancel", "offer_id":"cd".repeat(48), "owner":owner}).to_string(),
+            }),
+        );
+        let response = crate::run_admission_rpc(&request, context);
+        assert!(response.ok, "{:?}", response.error);
+        assert_eq!(response.result.unwrap()["mempool_pending_for_sender"], 1);
+        assert_eq!(counts(), (0, 0), "startup checkpoint");
+
+        context.rpc_profile = crate::RpcServeProfile::PrivateReplica;
+        context.health_cache = Default::default();
+        counts();
+        let _ = crate::rpc_replica_lag_refusal("escrow_fee_quote", "replica", context);
+        assert_eq!(
+            context
+                .health_cache
+                .lock()
+                .unwrap()
+                .status
+                .as_ref()
+                .unwrap()
+                .mempool_pending,
+            1
+        );
+        assert_eq!(counts(), (0, 0), "replica admission status");
+        context.rpc_profile = crate::RpcServeProfile::Standard;
+    }
+
+    fn check_inline_parameters(context: &RpcServeConnectionContext) {
+        for (method, key) in [
+            ("mempool_submit_signed_transfer", "transfer_file"),
+            ("mempool_submit_fastlane_primary", "fastlane_primary_file"),
+        ] {
+            let request =
+                RpcRequest::new("inline", method, serde_json::json!({(key): "local-input"}));
+            let response = crate::run_serialized_rpc_mempool_submit(1, &request, context);
+            assert_eq!(response.error.unwrap().code, "rpc_protocol_error");
+        }
+    }
+
+    fn check_concurrent_submits(
+        dir: &Path,
+        context: &RpcServeConnectionContext,
+        entries: [&MempoolEntry; 2],
+    ) {
+        let store = NodeStore::new(dir);
+        let share = |entry: &MempoolEntry| {
+            let mut share = MempoolState::empty();
+            share.pending.push(entry.clone());
+            share
+        };
+        for peer in [false, true] {
+            for same in [false, true] {
+                store.write_mempool(&MempoolState::empty()).unwrap();
+                let competing = share(entries[usize::from(!same)]);
+                let path = dir.to_owned();
+                postfiat_storage::BEFORE_MEMPOOL_MUTATION.with(|hook| {
+                    hook.set(Some(Box::new(move || {
+                        thread::spawn(move || {
+                            let mut ack = ValidatorLoopAck::default();
+                            admit_shared_entries(&path, &competing, &mut ack);
+                            assert_eq!((ack.admitted, ack.refused), (1, 0), "{ack:?}");
+                        })
+                        .join()
+                        .unwrap();
+                    })))
+                });
+                counts();
+                if peer {
+                    let mut ack = ValidatorLoopAck::default();
+                    admit_shared_entries(dir, &share(entries[0]), &mut ack);
+                    assert_eq!(
+                        (ack.admitted, ack.already_known, ack.refused),
+                        (u64::from(!same), u64::from(same), 0),
+                        "{ack:?}"
+                    );
+                } else {
+                    let request = RpcRequest::new(
+                        "admit",
+                        "mempool_submit_signed_transfer",
+                        serde_json::json!({"signed_transfer_json": serde_json::to_string(&entries[0].transfer).unwrap()}),
+                    );
+                    let response = crate::run_serialized_rpc_mempool_submit(1, &request, context);
+                    assert_eq!(response.ok, !same, "{:?}", response.error);
+                    if same {
+                        assert!(response.error.unwrap().message.contains("already pending"));
+                    }
+                }
+                assert!(
+                    counts().0 > 0,
+                    "signature verification ran on dispatch thread"
+                );
+                let actual = store.read_mempool().unwrap();
+                assert_eq!(actual.pending.len(), if same { 1 } else { 2 });
+                assert!(actual.pending.contains(entries[0]));
+                if !same {
+                    assert!(actual.pending.contains(entries[1]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rpc_admission_and_quote_use_the_current_snapshot() {
+        // This measures a warm, single-store RPC server. Other node tests open
+        // independent chains and legitimately evict the process-wide checkpoints.
+        const CHILD: &str = "POSTFIAT_TEST_ADMISSION_SNAPSHOT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "validator_loop::admission_route_tests::rpc_admission_and_quote_use_the_current_snapshot", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let mut context = crate::child_dispatch_limit_tests::child_dispatch_test_context(2, 1);
+        let dir = std::env::temp_dir().join(format!(
+            "admission-route-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        context.data_dir = dir.clone();
+        postfiat_node::init(postfiat_node::InitOptions {
+            data_dir: dir.clone(),
+            chain_id: "postfiat-local".into(),
+            node_id: "validator-0".into(),
+            validator_count: 1,
+        })
+        .unwrap();
+        let store = NodeStore::new(&dir);
+        let genesis = store.read_genesis().unwrap();
+        let mut ledger = store.read_ledger().unwrap();
+        let mut pending = Vec::new();
+        let mut candidate = None;
+        for index in 0..17 {
+            let key = ml_dsa_65_keygen_from_seed(&[80 + index; 32]);
+            let sender = address_from_public_key(&key.public_key);
+            ledger.accounts.push(Account::new(
+                &sender,
+                50_000_000,
+                Some(bytes_to_hex(&key.public_key)),
+            ));
+            let sign = |sequence| {
+                let unsigned = UnsignedTransfer {
+                    chain_id: genesis.chain_id.clone(),
+                    genesis_hash: postfiat_execution::genesis_hash(&genesis),
+                    protocol_version: genesis.protocol_version,
+                    address_namespace: postfiat_types::ADDRESS_NAMESPACE.into(),
+                    transaction_kind: postfiat_types::TRANSFER_TRANSACTION_KIND.into(),
+                    signature_algorithm_id: postfiat_crypto_provider::ML_DSA_65_ALGORITHM.into(),
+                    from: sender.clone(),
+                    to: sender.clone(),
+                    amount: 1,
+                    fee: 100,
+                    sequence,
+                };
+                SignedTransfer {
+                    algorithm_id: unsigned.signature_algorithm_id.clone(),
+                    public_key_hex: bytes_to_hex(&key.public_key),
+                    signature_hex: bytes_to_hex(
+                        &ml_dsa_65_sign(&key.private_key, &unsigned.signing_bytes()).unwrap(),
+                    ),
+                    unsigned,
+                }
+            };
+            if index == 16 {
+                candidate = Some(sign(2));
+            } else {
+                for seq in 1..=64 {
+                    let signed = sign(seq);
+                    pending.push(MempoolEntry::new(
+                        postfiat_execution::transfer_tx_id(&signed),
+                        signed,
+                    ));
+                }
+            }
+        }
+        store.write_ledger(&ledger).unwrap();
+        let candidate = candidate.unwrap();
+        let signed = serde_json::to_string(&candidate).unwrap();
+        std::fs::create_dir_all(validator_loop_dir(&dir)).unwrap();
+        check_startup_and_replica(&dir, &mut context, &pending[0]);
+        check_inline_parameters(&context);
+        check_concurrent_submits(&dir, &context, [&pending[0], &pending[64]]);
+        for n in [0, 256, 1023] {
+            let mut pool = MempoolState::empty();
+            pool.pending = pending[..n].to_vec();
+            store.write_mempool(&pool).unwrap();
+            postfiat_node::prepare_finality_admission(&dir).unwrap();
+            write_heartbeat(
+                &dir,
+                &ValidatorLoopHeartbeat {
+                    schema: "test".into(),
+                    node_id: "validator-0".into(),
+                    pid: std::process::id(),
+                    unix_ms: unix_ms(),
+                    height: 0,
+                    view: 0,
+                },
+            );
+            for method in [
+                "mempool_submit_signed_transfer",
+                "mempool_submit_signed_transfer_finality",
+            ] {
+                let request = RpcRequest::new(
+                    "admit",
+                    method,
+                    serde_json::json!({"signed_transfer_json": signed}),
+                );
+                counts();
+                crate::rpc_dispatch::ADMISSION_DISPATCHES.with(|n| n.set(0));
+                let response = crate::run_serialized_rpc_mempool_submit(1, &request, &context);
+                if method == "mempool_submit_signed_transfer" {
+                    assert_eq!(
+                        crate::rpc_dispatch::ADMISSION_DISPATCHES.with(|n| n.get()),
+                        1
+                    );
+                }
+                assert!(!response.ok, "{method}");
+                assert!(
+                    response.error.unwrap().message.contains("bad_sequence"),
+                    "{method}"
+                );
+                assert_eq!(counts(), (0, 0), "{method} at {n}");
+            }
+            let op = postfiat_types::EscrowTransactionOperation::EscrowCreate(
+                postfiat_types::EscrowCreateOperation {
+                    owner: candidate.unsigned.from.clone(),
+                    recipient: pending[0].transfer.unsigned.from.clone(),
+                    asset_id: postfiat_execution::NATIVE_PFT_ESCROW_ASSET_ID.into(),
+                    amount: 1,
+                    condition: "admission-route".into(),
+                    finish_after: 0,
+                    cancel_after: 10000,
+                },
+            );
+            let owner = &candidate.unsigned.from;
+            let operations = [
+                ("escrow_fee_quote", serde_json::to_value(&op).unwrap()),
+                (
+                    "asset_fee_quote",
+                    serde_json::json!({"operation":"account_set", "account":owner, "set_flags":1}),
+                ),
+                (
+                    "nft_fee_quote",
+                    serde_json::json!({"operation":"nft_burn", "nft_id":"ab".repeat(48), "owner":owner}),
+                ),
+                (
+                    "offer_fee_quote",
+                    serde_json::json!({"operation":"offer_cancel", "offer_id":"cd".repeat(48), "owner":owner}),
+                ),
+            ];
+            for (method, op) in operations {
+                for pinned in [false, true] {
+                    let mut params =
+                        serde_json::json!({"source":owner, "operation_json":op.to_string()});
+                    if pinned {
+                        params["proxy_required_current_height"] = serde_json::json!(0);
+                    }
+                    let request = RpcRequest::new("quote", method, params);
+                    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+                    let mut client =
+                        std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+                    client
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let (stream, _) = listener.accept().unwrap();
+                    crate::write_json_line(&mut client, &request).unwrap();
+                    let mut server =
+                        std::io::BufReader::new(crate::RpcServeDeadlineStream::new(stream, 5000));
+                    counts();
+                    let event = crate::handle_rpc_serve_connection(&mut server, 1, &mut context);
+                    assert_eq!(counts(), (0, 0), "{method} at {n} (pinned={pinned})");
+                    let mut line = String::new();
+                    std::io::BufRead::read_line(&mut std::io::BufReader::new(client), &mut line)
+                        .unwrap();
+                    let response: RpcResponse = serde_json::from_str(&line).unwrap();
+                    assert!(response.ok, "{method}: {:?}", response.error);
+                    assert_eq!(event.handler_mode.as_deref(), Some("in_process_read"));
+                    if let Some(reference) = std::env::var_os("POSTFIAT_ADMISSION_REFERENCE_NODE") {
+                        let output = std::process::Command::new(reference)
+                            .args(["rpc", "--id", "quote", "--method", method, "--data-dir"])
+                            .arg(&dir)
+                            .args(["--source", owner, "--operation-json", &op.to_string()])
+                            .output()
+                            .unwrap();
+                        let expected: serde_json::Value =
+                            serde_json::from_slice(&output.stdout).unwrap();
+                        assert!(output.status.success(), "{method}: {expected}");
+                        assert_eq!(
+                            serde_json::to_value(&response).unwrap(),
+                            expected,
+                            "{method}"
+                        );
+                    }
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
