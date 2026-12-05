@@ -3996,7 +3996,7 @@ mod transport_cli_tests {
         .expect("write derived block hash topology");
         create_transfer_batch(BatchTransferOptions {
             data_dir: data_dir.clone(),
-            key_file: None,
+            key_file: Some(data_dir.join(postfiat_node::FAUCET_KEY_FILE)),
             to: "pf1111111111111111111111111111111111111111".to_string(),
             amount: 100,
             batch_file: batch_file.clone(),

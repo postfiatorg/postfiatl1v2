@@ -1758,10 +1758,20 @@ mod request_slot_tests {
             "connections that sent one byte still held the cap after {elapsed:?}: {:?}",
             answer.map(|line| line.chars().take(160).collect::<String>())
         );
-        assert!(
-            pooled_transport_stream_closed(&stopped[0]),
-            "a connection that sent one byte and stopped is still open"
-        );
+        // Any worker can free the first place. Check each original peer
+        // for EOF within the same overall deadline, in any completion order.
+        for stream in stopped
+            .iter_mut()
+            .take(TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS)
+        {
+            let remaining = Duration::from_secs(20)
+                .checked_sub(started.elapsed())
+                .expect("idle connections must close within the deadline");
+            stream
+                .set_read_timeout(Some(remaining))
+                .expect("read timeout");
+            assert_eq!(stream.read(&mut [0]).expect("idle connection close"), 0);
+        }
     }
 
     #[test]
