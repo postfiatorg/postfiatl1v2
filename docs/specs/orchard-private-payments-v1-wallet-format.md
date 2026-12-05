@@ -211,7 +211,7 @@ The wallet reads the committed tip and schedule from its configured chain-status
 | All certified outputs match | Mark the matching pending output spendable. If the batch also contains private egress, mark it egressed. Discard other candidate outputs for that swap. |
 | Recovery after restart | Load the saved prepared batch for the certified batch ID and apply the same checks. |
 
-[`pftl_swapd.rs:1063,1198`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/bin/pftl_swapd.rs#L1063) · [`pftl_swapd.rs:3441,3446,3451`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/bin/pftl_swapd.rs#L3441)
+[`pftl_swapd.rs:855,1063`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/bin/pftl_swapd.rs#L855) · [`pftl_swapd.rs:3441,3446,3451`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/bin/pftl_swapd.rs#L3441)
 
 <a id="rule-r34"></a>
 
@@ -239,7 +239,7 @@ The wallet reads the committed tip and schedule from its configured chain-status
 
 The SDK checks a swap JSON file locally before sending its original path.
 
-[`navswap-shielded.js:1110`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/wallet-proxy/navswap-shielded.js#L1110) (gateway readiness) · [`shielded-navswap.js:695,701`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/wallet-web/src/lib/shielded-navswap.js#L695) (browser readiness) and [`rpc_sdk/src/main.rs:645`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/rpc_sdk/src/main.rs#L645) · [`shielded-navswap.test.js:385`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/wallet-web/src/lib/shielded-navswap.test.js#L385) (browser) and [`rpc_sdk/src/main.rs:4285`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/rpc_sdk/src/main.rs#L4285) (SDK)
+[`navswap-shielded.js:1110`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/wallet-proxy/navswap-shielded.js#L1110) (gateway readiness) · [`shielded-navswap.js:696,701`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/wallet-web/src/lib/shielded-navswap.js#L696) (browser readiness) and [`rpc_sdk/src/main.rs:645`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/rpc_sdk/src/main.rs#L645) · [`shielded-navswap.test.js:385`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/wallet-web/src/lib/shielded-navswap.test.js#L385) (browser) and [`rpc_sdk/src/main.rs:4285`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/rpc_sdk/src/main.rs#L4285) (SDK)
 
 <a id="rule-r36"></a>
 
@@ -249,7 +249,7 @@ The SDK checks a swap JSON file locally before sending its original path.
 
 <a id="rule-r37"></a>
 
-**R37. RPC permissions.** *RPC service.* Public admission accepts ingress v2, swap and private egress. Disclosed egress and private-primary use the batch executor; remote batch creation requires separate permission. A live validator block loop must refuse `private_action_submit` before reservation, including local-CLI submissions. Enabled receipt reads remain available. Before dispatching a reservation, verify local proposer status.
+**R37. RPC permissions.** *RPC service.* Public admission accepts ingress v2, swap and private egress. Disclosed egress and private-primary use the batch executor; remote batch creation requires separate permission. A live validator block loop refuses both `private_action_submit` and `shield_batch_finality`, including local-CLI submissions, and proposes no shielded batch. Enabled receipt reads remain available. Before dispatching a reservation, verify local proposer status.
 
 [`rpc_cli.rs:2618`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/rpc_cli.rs#L2618) · [`private_action_rpc.rs:155,328,387`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/private_action_rpc.rs#L155) · `test-rpc-method-inventory`; [`private_action_rpc.rs:733`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/private_action_rpc.rs#L733)
 
