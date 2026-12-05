@@ -5,7 +5,7 @@ use rayon::prelude::*;
 use sha2::Digest as _;
 use sha3::Digest as _;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{File, OpenOptions},
     io::{BufWriter, Read, Write},
     os::{fd::AsRawFd, unix::fs::FileExt},
@@ -327,11 +327,11 @@ fn pread(pos: u64, base: &File, log: &File) -> Vec<u8> {
     f.read_exact_at(&mut v, (pos & !LOG) >> 16).unwrap();
     v
 }
-fn physical_reads() -> u64 {
+fn io_bytes(field: &str) -> u64 {
     std::fs::read_to_string("/proc/self/io")
         .unwrap()
         .lines()
-        .find_map(|s| s.strip_prefix("read_bytes: "))
+        .find_map(|s| s.strip_prefix(field))
         .unwrap()
         .parse()
         .unwrap()
@@ -358,22 +358,29 @@ struct Input {
     key: Vec<u8>,
     value: Vec<u8>,
 }
-fn inputs(size: &mut u64, seed: &mut u64, rev: u64) -> Vec<Input> {
+fn inputs(size: &mut u64, seed: &mut u64, rev: u64, count: usize) -> Vec<Input> {
     let old = *size;
-    (0..1000)
+    // Preserve the original 1,000-operation stream for cross-machine root comparison.
+    let mut seen = HashSet::new();
+    (0..count)
         .map(|s| {
-            let id = match s % 4 {
-                0 | 1 => (mix(seed) % old.div_ceil(11)) * 11,
-                2 => loop {
-                    let id = mix(seed) % old;
-                    if id % 11 != 0 {
-                        break id;
+            let id = loop {
+                let candidate = match s % 4 {
+                    0 | 1 => (mix(seed) % old.div_ceil(11)) * 11,
+                    2 => loop {
+                        let id = mix(seed) % old;
+                        if id % 11 != 0 {
+                            break id;
+                        }
+                    },
+                    _ => {
+                        let id = *size;
+                        *size += 1;
+                        id
                     }
-                },
-                _ => {
-                    let id = *size;
-                    *size += 1;
-                    id
+                };
+                if count == 1000 || seen.insert(candidate) {
+                    break candidate;
                 }
             };
             Input {
@@ -384,7 +391,15 @@ fn inputs(size: &mut u64, seed: &mut u64, rev: u64) -> Vec<Input> {
         })
         .collect()
 }
-fn run<const N: usize>(dir: &Path, base_size: u64, idx: &mut Index<N>, mode: &str, rounds: usize) {
+fn run<const N: usize>(
+    dir: &Path,
+    base_size: u64,
+    idx: &mut Index<N>,
+    mode: &str,
+    rounds: usize,
+    count: usize,
+    detail: bool,
+) {
     let shape = idx.shape;
     let initial = idx.root();
     eprintln!(
@@ -449,7 +464,7 @@ fn run<const N: usize>(dir: &Path, base_size: u64, idx: &mut Index<N>, mode: &st
         let rev = b as u64 + 1;
         let old_size = size;
         let value_rev = base_size.div_ceil(200_000) + 1 + rev;
-        let data = inputs(&mut size, &mut seed, value_rev);
+        let data = inputs(&mut size, &mut seed, value_rev, count);
         // Fixture preparation and explicit cache controls are outside the timed block.
         let old_ram: Vec<_> = if !disk {
             data.iter()
@@ -474,7 +489,8 @@ fn run<const N: usize>(dir: &Path, base_size: u64, idx: &mut Index<N>, mode: &st
                 }
             }
         }
-        let bytes_before = physical_reads();
+        let writes_before = detail.then(|| io_bytes("write_bytes: "));
+        let bytes_before = io_bytes("read_bytes: ");
         let t = Instant::now();
         let keys: Vec<[u8; N]> = data.par_iter().map(|u| digest(3, &[&u.key])).collect();
         let found: Vec<_> = keys.iter().map(|k| idx.get(k)).collect();
@@ -578,7 +594,21 @@ fn run<const N: usize>(dir: &Path, base_size: u64, idx: &mut Index<N>, mode: &st
         trusted_parent = root;
         let write = ms(w);
         let total = ms(t);
-        let reads = physical_reads() - bytes_before;
+        let reads = io_bytes("read_bytes: ") - bytes_before;
+        if let Some(writes_before) = writes_before {
+            let writes = io_bytes("write_bytes: ") - writes_before;
+            let unique = data.iter().map(|u| u.id).collect::<HashSet<_>>().len();
+            let tagged_read_bytes: usize = fetched.iter().flatten().map(Vec::len).sum();
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let rss_kib = status
+                .lines()
+                .find_map(|s| s.strip_prefix("VmRSS:"))
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap();
+            eprintln!("io\t{base_size}\t{N}\t{mode}\t{count}\t{b}\t{unique}\t{tagged_read_bytes}\t{writes}\t{rss_kib}");
+        }
         println!("{base_size}\t{shape:?}\t{N}\t{mode}\t{b}\t{}\t{read:.3}\t{hash:.3}\t{write:.3}\t{total:.3}\t{reads}\t{}\t{}",perf::load(),record.len(),hex(&root));
         for ((u, k), old) in data.into_iter().zip(changes).zip(found) {
             revisions.insert(u.id, value_rev);
@@ -690,7 +720,15 @@ fn validate_log<const N: usize>(dir: &Path, index: &mut Index<N>, end: &[u8; N],
     let mut tail = [0];
     assert_eq!(f.read(&mut tail).unwrap(), 0);
 }
-fn suite<const N: usize>(dir: &Path, size: u64, shapes: &[Shape], modes: &[&str], rounds: usize) {
+fn suite<const N: usize>(
+    dir: &Path,
+    size: u64,
+    shapes: &[Shape],
+    modes: &[&str],
+    rounds: usize,
+    counts: &[usize],
+    detail: bool,
+) {
     let mut index = Index::<N>::build(size, shapes[0]);
     for &shape in shapes {
         if index.shape != shape {
@@ -700,7 +738,15 @@ fn suite<const N: usize>(dir: &Path, size: u64, shapes: &[Shape], modes: &[&str]
             if mode == "accounts" && shape != Shape::Binary {
                 continue;
             }
-            run(dir, size, &mut index, mode, rounds);
+            for &count in counts {
+                // Additional cap probes start from the same restored index.
+                let blocks = if counts.len() > 1 && count != counts[0] {
+                    1
+                } else {
+                    rounds
+                };
+                run(dir, size, &mut index, mode, blocks, count, detail);
+            }
         }
     }
 }
@@ -722,11 +768,41 @@ fn main() {
         .collect();
     let modes: Vec<_> = a[5].split(',').collect();
     let rounds = a.get(6).map_or(ROUNDS, |v| v.parse().unwrap());
+    // An optional comma-separated list enables per-block I/O and RSS evidence.
+    let counts: Vec<usize> = a
+        .get(7)
+        .map_or("1000", String::as_str)
+        .split(',')
+        .map(|s| s.parse().unwrap())
+        .collect();
+    for &count in &counts {
+        assert!(count > 0 && count % 4 == 0);
+        if count != 1000 {
+            assert!(count as u64 / 2 <= size.div_ceil(11));
+            assert!(count as u64 / 4 <= size - size.div_ceil(11));
+        }
+    }
     if a[4] == "sha3" {
-        suite::<48>(dir, size, &shapes, &modes, rounds);
+        suite::<48>(
+            dir,
+            size,
+            &shapes,
+            &modes,
+            rounds,
+            &counts,
+            a.get(7).is_some(),
+        );
     } else {
         assert_eq!(a[4], "sha256");
-        suite::<32>(dir, size, &shapes, &modes, rounds);
+        suite::<32>(
+            dir,
+            size,
+            &shapes,
+            &modes,
+            rounds,
+            &counts,
+            a.get(7).is_some(),
+        );
     }
 }
 

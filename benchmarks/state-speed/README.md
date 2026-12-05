@@ -32,3 +32,19 @@ The runner executes the configurations serially and limits timed processes to fo
 - The integrated candidate reads tagged values by location from a packed checkpoint or its own WAL, checks the original SHA3-384 local row MAC and the committed value hash, applies the entire block, appends the changed values and both roots, and fsyncs. The node index is reconstructible from the checkpoint and journal. The warm condition preloads the exact old values. The cold condition hints eviction of the whole clean checkpoint before every block and records physical reads. The accounts condition pins checkpoint account bytes in application memory and issues the same cold hint for other checkpoint values. Sixteen blocking readers and four compute workers share the four logical CPUs. The memory-only condition stages input value bytes in RAM outside timing and performs no storage calls on the timed path.
 
 The durable samples measure ledger state only. Persistent historical proofs, production indexes, checkpointing under concurrent load, process-kill recovery, admission, consensus and finality require separate measurements.
+
+## Quiet NVMe confirmation
+
+The [quiet-machine measurements](results/quiet/summary.md) cover 1M, 11M and 21M entries, the binary SHA3-384 and SHA-256 trees, cold and warm values, and the input-cap probes. The runner also compares append-plus-sync modes on the benchmark filesystem. From this directory on the measurement machine, use fresh scratch and sample directories, set the release target path and select two physical cores with both SMT siblings. The CPU list below is for the measured Ryzen. The device-counter paths in the sync probe identify its NVMe namespace and XFS partition.
+
+```sh
+python3 prepare.py
+cargo build --release --locked --bin tree
+cargo test --release --locked --lib --bin tree
+export BENCH_CPUS=0,1,16,17
+bash quiet/run.sh "$SPEED_DATA" "$SPEED_SAMPLES"
+bash quiet/machine.sh > "$SPEED_SAMPLES/machine.txt"
+python3 quiet/collect.py "$SPEED_SAMPLES" "$SPEED_RESULTS"
+```
+
+Set `CARGO_TARGET_DIR`, `SPEED_DATA`, `SPEED_SAMPLES` and `SPEED_RESULTS` before running. The collector checks each block against its I/O sample, verifies cache behavior and compares roots with the original benchmark. With optional change counts, the tree binary measures the first count for the requested rounds and each subsequent count for one block, restoring the baseline between groups.
