@@ -49,7 +49,7 @@ fn fastpay_certificates_match_main_archive() {
     let snapshot = store
         .transactional_store()
         .unwrap()
-        .read_snapshot()
+        .read_snapshot_holding()
         .unwrap();
     assert_eq!(snapshot.meta().finalized_block_hash, replay.tip_hash);
     assert_eq!(snapshot.meta().finalized_state_root, replay.state_root);

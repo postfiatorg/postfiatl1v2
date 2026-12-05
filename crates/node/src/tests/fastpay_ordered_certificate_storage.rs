@@ -12,8 +12,7 @@ use postfiat_types::{
 fn fastpay_ordered_v1_and_v2_persist_the_selected_proof() {
     let (root, dirs, owner) = active_fastpay_fixture();
     let node = NodeStore::new(&dirs[0]);
-    let mut cert = active_fastpay_transfer(&dirs, &owner);
-    cert.votes.reverse(); // Historical bodies retain arrival order.
+    let cert = active_fastpay_transfer(&dirs, &owner);
     let signed = SignedOwnedTransferOrderV3 {
         order: cert.order.clone(),
         owner_pubkey_hex: cert.owner_pubkey_hex.clone(),
@@ -72,7 +71,6 @@ fn signed_unwrap(
     let keys = read_validator_key_file(&node.data_dir().join(VALIDATOR_KEYS_FILE)).unwrap();
     let votes = keys.validators[..5]
         .iter()
-        .rev()
         .map(|key| postfiat_types::OwnedUnwrapVote {
             validator_id: key.node_id.clone(),
             signature_hex: sign(&hex_to_bytes(&key.private_key_hex).unwrap()),
@@ -123,7 +121,8 @@ fn check_decision(
         let rules = postfiat_execution::AssetExecutionCompatibility::strict()
             .with_fastpay_recovery_v2_activation_height(recovery_v2.then_some(1));
         let mut ledger = node.read_ledger().unwrap();
-        assert!(execute(&mut ledger, &reveal, 11, rules).accepted);
+        let revealed = execute(&mut ledger, &reveal, 11, rules);
+        assert!(revealed.accepted, "{revealed:?}");
         // Start a disposable storage fixture at the cut after the reveal.
         // Its suffix carries just the ordered decision and no direct effects.
         let storage = node

@@ -3154,7 +3154,10 @@ pub(super) fn active_fastpay_transfer(
 #[test]
 fn fastpay_active_storage_transfer_restart_and_six_validator_anchor() {
     let (root, dirs, owner) = active_fastpay_fixture();
-    let certificate = active_fastpay_transfer(&dirs, &owner);
+    let mut certificate = active_fastpay_transfer(&dirs, &owner);
+    // Direct witnesses can arrive unsorted. The shadow must reproduce their
+    // original bytes even after the recipient spends and a new node restores.
+    certificate.votes.reverse();
     let cert_json = serde_json::to_string(&certificate).unwrap();
     let mut expected = postfiat_execution::owned_transfer_output_objects(
         &certificate.owner_pubkey_hex,
@@ -3177,11 +3180,12 @@ fn fastpay_active_storage_transfer_restart_and_six_validator_anchor() {
         let view = read_fastpay_ledger(&NodeStore::new(dir)).unwrap();
         assert_eq!(view.owned_objects, expected);
         assert_eq!(store.read_ledger().unwrap(), canonical);
-        let snapshot = store.transactional_store().unwrap().read_snapshot().unwrap();
+        let snapshot = store.transactional_store().unwrap().read_snapshot_holding().unwrap();
         assert!(snapshot
             .fastpay_certificate(&certificate.order.recovery.lock_id)
             .unwrap()
             .is_none());
+        drop(snapshot);
         assert_eq!(store.read_chain_tip().unwrap(), tip);
         assert_eq!(
             owned_objects(OwnedObjectsOptions {
