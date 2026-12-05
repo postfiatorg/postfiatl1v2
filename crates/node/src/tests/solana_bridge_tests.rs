@@ -278,7 +278,7 @@ fn key_only_revision_inherits_the_proved_client() {
 
 #[cfg(feature = "new-devnet-accounts")]
 #[test]
-fn solana_deposit_from_an_appointed_everyday_key() {
+fn solana_proofs_from_an_appointed_everyday_key() {
     use postfiat_crypto_provider::signature::{keygen_from_seed, root_key_from_seeds, sign};
     use postfiat_types::root_accounts::{everyday_context, ChainHash, RootAddress, EVERYDAY};
 
@@ -296,18 +296,23 @@ fn solana_deposit_from_an_appointed_everyday_key() {
     let profile = profile();
     governance.apply(amendment(SOLANA_ACTIVATION_HEIGHT, 10, 0));
     assert!(activate_route(&mut governance, &mut ledger, &profile).accepted);
-    let mut tx = signed_proof(&genesis, &ledger, &profile, &original, SOLANA_DEPOSIT_PROOF, 1);
-    tx.unsigned.source = public.to_string();
-    let AssetTransactionOperation::SolanaBridgeProof(op) = &mut tx.unsigned.operation else { unreachable!() };
-    op.submitter = public.to_string();
-    tx.algorithm_id = EVERYDAY.algorithm_id().into();
-    tx.unsigned.signature_algorithm_id = tx.algorithm_id.clone();
-    tx.public_key_hex = bytes_to_hex(&key.public_key);
-    tx.signature_hex = "00".repeat(EVERYDAY.signature_len());
-    for _ in 0..3 { tx.unsigned.fee = minimum_asset_transaction_fee_for_ledger(&ledger, &tx); }
-    tx.signature_hex = bytes_to_hex(&sign(EVERYDAY, &key.private_key, &everyday_context(1), &tx.unsigned.signing_bytes()).unwrap());
-    let receipt = execute_route_candidate(&genesis, &governance, &mut ledger, tx, 10);
-    assert!(receipt.accepted, "{receipt:?}");
-    assert_eq!(ledger.trustlines[0].balance, 5_000_000);
-    eprintln!("PROFILE_RECEIPT\tsolana_bridge_proof_v1\ttrue\taccepted\tGroth16 deposit credited");
+    for (kind, expected) in [(SOLANA_DEPOSIT_PROOF, "solana_route_mismatch"), (SOLANA_HANDOFF_PROOF, "accepted")] {
+        let mut tx = signed_proof(&genesis, &ledger, &profile, &original, kind, 1);
+        tx.unsigned.source = public.to_string();
+        let AssetTransactionOperation::SolanaBridgeProof(op) = &mut tx.unsigned.operation else { unreachable!() };
+        op.submitter = public.to_string();
+        tx.algorithm_id = EVERYDAY.algorithm_id().into();
+        tx.unsigned.signature_algorithm_id = tx.algorithm_id.clone();
+        tx.public_key_hex = bytes_to_hex(&key.public_key);
+        tx.signature_hex = "00".repeat(EVERYDAY.signature_len());
+        for _ in 0..3 { tx.unsigned.fee = minimum_asset_transaction_fee_for_ledger(&ledger, &tx); }
+        tx.signature_hex = bytes_to_hex(&sign(EVERYDAY, &key.private_key, &everyday_context(1), &tx.unsigned.signing_bytes()).unwrap());
+        let receipt = execute_route_candidate(&genesis, &governance, &mut ledger, tx, 10);
+        assert_eq!(receipt.code, expected, "{receipt:?}");
+        eprintln!("PROFILE_RECEIPT\tsolana_bridge_proof_v1\t{}\t{}\t{}", receipt.accepted, receipt.code, receipt.message);
+    }
+    // The handoff is valid for the original Solana client. The deposit proof
+    // targets the historical Post Fiat genesis and must not credit this chain.
+    assert_eq!(ledger.solana_route.as_ref().unwrap().client.epoch, 1);
+    assert!(ledger.trustlines.is_empty());
 }

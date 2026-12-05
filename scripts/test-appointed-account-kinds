@@ -22,7 +22,7 @@ business_refusals = {
 checks = [
     ("postfiat-execution", {"PFT_TEST_ROOT_ACCOUNTS": "1"}, []),
     ("postfiat-execution", {"PFT_TEST_REPLAY_ACCOUNT_FIXTURES": "1"}, []),
-    ("postfiat-node", {}, ["solana_deposit_from_an_appointed_everyday_key"]),
+    ("postfiat-node", {}, ["solana_proofs_from_an_appointed_everyday_key"]),
 ]
 failed = False
 for package, extra, filters in checks:
