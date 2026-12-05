@@ -32,14 +32,12 @@ Printed:
 from __future__ import annotations
 
 import argparse
-import base64
 import json
-import struct
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
-from postfiat_rpc.compact_votes import compact_positions
+from postfiat_rpc.compact_votes import commit_vote_slots, compact_positions, compact_records
 
 FRAME_CAP = 4_194_304
 # BLOCK_CERTIFICATE_FILE_SCHEMA, crates/node/src/lifecycle_queries.rs.
@@ -179,19 +177,13 @@ def account(block: dict, batch: dict | None) -> dict:
     parts.sort(key=lambda part: next(i for i, prefix in enumerate(order) if part[0].startswith(prefix)))
 
     vote_tables = {}
-    certificate_kinds = (
-        ("block certificate", "BlockCertificateVote", header["certificate"], 1),
-        ("prepare_qc", "ConsensusV2Vote", commit.get("prepare_qc"), 2),
-        ("precommit_qc", "ConsensusV2Vote", commit.get("precommit_qc"), 3),
-        ("timeout", "ConsensusV2TimeoutVote", commit.get("timeout_certificate"), 4),
-    )
-    for label, vote_type, cert, kind in certificate_kinds:
-        if not cert:
-            continue
-        if "vote_set" in cert:
-            vote_member(cert, kind)
-            raw = base64.b64decode(cert["vote_set"], validate=True)
-            _, _, signature_length = struct.unpack_from(">HBH", raw, 54)
+    certificate = header["certificate"]
+    vote_slots = [("block certificate", certificate, 1), *commit_vote_slots(commit)]
+    for label, cert, kind in vote_slots:
+        if "vote_set" in cert or "signature_set" in cert:
+            root = cert["registry_root"] if kind == 1 else cert["domain"]["committee_root"]
+            names = commit["prepare_qc"]["validators"] if kind == 5 else cert["validators"]
+            _, _, signature_length = compact_records(cert, kind, names, root)[0]
             fields = [("signer_position", 2), ("scheme_tag", 1), ("signature_length", 2),
                       ("signature", signature_length)]
             vote_tables[f"{label} vote (compact binary record)"] = {
@@ -201,9 +193,15 @@ def account(block: dict, batch: dict | None) -> dict:
                 "fields": fields,
             }
             continue
-        if not cert.get("votes"):
-            continue
-        vote = cert["votes"][0]
+        if kind == 5:
+            vote_type = "ConsensusV2Signature"
+            vote = cert["signature"]
+        else:
+            if not cert.get("votes"):
+                continue
+            vote_type = {1: "BlockCertificateVote", 2: "ConsensusV2Vote", 3: "ConsensusV2Vote",
+                         4: "ConsensusV2TimeoutVote"}[kind]
+            vote = cert["votes"][0]
         name = f"{label} vote ({vote_type})"
         rows = flatten(vote)
         if sum(n for _, n in rows) != size(vote):

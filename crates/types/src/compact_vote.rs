@@ -415,6 +415,19 @@ impl CompactVoteSet {
         Ok(set)
     }
 
+    pub(crate) fn check_slot_header(
+        &self,
+        kind: CompactVoteSetKind,
+        root: &str,
+    ) -> Result<(), String> {
+        self.validate().map_err(|e| e.to_string())?;
+        if self.kind != kind || postfiat_crypto_provider::bytes_to_hex(&self.committee_root) != root
+        {
+            return Err("compact vote slot or committee mismatch".into());
+        }
+        Ok(())
+    }
+
     /// Check all positions before a caller resolves any key or verifies any signature.
     pub fn check_slot(
         &self,
@@ -422,10 +435,8 @@ impl CompactVoteSet {
         root: &str,
         validators: &[String],
     ) -> Result<(), String> {
-        self.validate().map_err(|e| e.to_string())?;
-        if self.kind != kind
-            || postfiat_crypto_provider::bytes_to_hex(&self.committee_root) != root
-            || usize::from(self.committee_size) != validators.len()
+        self.check_slot_header(kind, root)?;
+        if usize::from(self.committee_size) != validators.len()
             || validators.windows(2).any(|w| w[0] >= w[1])
         {
             return Err("compact vote slot or committee mismatch".into());

@@ -206,7 +206,17 @@ fn validate_metrics_result(result: &Value) -> Result<(), RpcResponseValidationEr
     Ok(())
 }
 
-fn validate_ledger_result(result: &Value) -> Result<(), RpcResponseValidationError> {
+pub fn validate_ledger_response_at(
+    response: &RpcResponse,
+    committees: &[FinalityCommitteeAtHeight<'_>],
+) -> Result<(), RpcResponseValidationError> {
+    validate_ledger_result(public_response_result(response)?, Some(committees))
+}
+
+fn validate_ledger_result(
+    result: &Value,
+    committees: Option<&[FinalityCommitteeAtHeight<'_>]>,
+) -> Result<(), RpcResponseValidationError> {
     expect_string_eq(result, "schema", LEDGER_SCHEMA)?;
     clean_string_field(result, "chain_id")?;
     lower_hex_field(result, "genesis_hash", 96)?;
@@ -229,7 +239,8 @@ fn validate_ledger_result(result: &Value) -> Result<(), RpcResponseValidationErr
             "expected returned_block_count to match blocks length",
         ));
     }
-    validate_blocks_result(field(result, "blocks")?)?;
+    validate_range_genesis(result, committees)?;
+    validate_block_range(blocks, committees)?;
     Ok(())
 }
 
@@ -2829,7 +2840,10 @@ fn validate_tx_finality_with_committee(
     let receipt_index = u64_field(result, "receipt_index")?;
     let receipt_count = nonzero_u64_field(result, "receipt_count")?;
     let block = field(result, "block")?;
-    validate_blocks_with_committee(&Value::Array(vec![block.clone()]), committee)?;
+    validate_block_range(
+        std::slice::from_ref(block),
+        committee.map(std::slice::from_ref),
+    )?;
     let block_height = nonzero_u64_field(block, "header.height")?;
     if block_height > block_count {
         return Err(invalid_result(
@@ -2883,45 +2897,38 @@ pub fn validate_blocks_response_at(
     committees: &[FinalityCommitteeAtHeight<'_>],
 ) -> Result<(), RpcResponseValidationError> {
     let result = public_response_result(response)?;
-    let blocks = result_array(result, "result")?;
-    if blocks.len() != committees.len() {
+    validate_block_range(result_array(result, "result")?, Some(committees))
+}
+
+fn validate_blocks_result(result: &Value) -> Result<(), RpcResponseValidationError> {
+    validate_block_range(result_array(result, "result")?, None)
+}
+
+fn validate_range_genesis(
+    result: &Value,
+    committees: Option<&[FinalityCommitteeAtHeight<'_>]>,
+) -> Result<(), RpcResponseValidationError> {
+    let genesis_hash = string_field(result, "genesis_hash")?;
+    if committees.is_some_and(|range| range.iter().any(|ctx| ctx.genesis_hash != genesis_hash)) {
+        return Err(invalid_result("genesis_hash", "expected trusted genesis"));
+    }
+    Ok(())
+}
+
+fn validate_block_range(
+    blocks: &[Value],
+    committees: Option<&[FinalityCommitteeAtHeight<'_>]>,
+) -> Result<(), RpcResponseValidationError> {
+    if committees.is_some_and(|range| range.len() != blocks.len()) {
         return Err(invalid_result(
             "result",
             "expected a committee for each block",
         ));
     }
-    let mut previous = None;
-    for (block, ctx) in blocks.iter().zip(committees) {
-        if ctx.activation_height == Some(0) {
-            return Err(invalid_result(
-                "activation_height",
-                "activation must be positive",
-            ));
-        }
-        validate_block_parent_hash(
-            block,
-            ctx.height,
-            previous.map(|(h, _)| h),
-            previous.map(|(_, hash)| hash),
-        )?;
-        validate_blocks_with_committee(&Value::Array(vec![block.clone()]), Some(ctx))?;
-        previous = Some((ctx.height, string_field(block, "header.block_hash")?));
-    }
-    Ok(())
-}
-
-fn validate_blocks_result(result: &Value) -> Result<(), RpcResponseValidationError> {
-    validate_blocks_with_committee(result, None)
-}
-
-fn validate_blocks_with_committee(
-    result: &Value,
-    committee: Option<&FinalityCommitteeAtHeight<'_>>,
-) -> Result<(), RpcResponseValidationError> {
-    let blocks = result_array(result, "result")?;
     let mut previous_height = None;
     let mut previous_block_hash = None;
-    for block in blocks {
+    for (index, block) in blocks.iter().enumerate() {
+        let committee = committees.map(|range| &range[index]);
         let height = nonzero_u64_field(block, "header.height")?;
         validate_block_parent_hash(block, height, previous_height, previous_block_hash)?;
         let batch_kind = nonempty_string_field(block, "header.batch_kind")?;
@@ -2953,7 +2960,7 @@ fn validate_blocks_with_committee(
         lower_hex_field(block, "header.certificate_id", 96)?;
         let cert = field(block, "header.certificate")?;
         if let Some(ctx) = committee {
-            if height != ctx.height {
+            if height != ctx.height || ctx.activation_height == Some(0) {
                 return Err(invalid_result(
                     "header.height",
                     "expected trusted committee height",
@@ -3148,7 +3155,17 @@ fn validate_batch_archive_result(
     Ok(())
 }
 
-fn validate_archive_window_result(result: &Value) -> Result<(), RpcResponseValidationError> {
+pub fn validate_archive_window_response_at(
+    response: &RpcResponse,
+    committees: &[FinalityCommitteeAtHeight<'_>],
+) -> Result<(), RpcResponseValidationError> {
+    validate_archive_window_result(public_response_result(response)?, Some(committees))
+}
+
+fn validate_archive_window_result(
+    result: &Value,
+    committees: Option<&[FinalityCommitteeAtHeight<'_>]>,
+) -> Result<(), RpcResponseValidationError> {
     expect_string_eq(result, "schema", HISTORY_ARCHIVE_WINDOW_SCHEMA)?;
     lower_hex_field(result, "bundle_hash", 96)?;
     let proof = field(result, "proof")?;
@@ -3188,7 +3205,8 @@ fn validate_archive_window_result(result: &Value) -> Result<(), RpcResponseValid
         ));
     }
 
-    validate_blocks_result(&Value::Array(blocks.clone()))?;
+    validate_range_genesis(proof, committees)?;
+    validate_block_range(blocks, committees)?;
     validate_batch_archive_result(&Value::Array(batches.clone()), None)?;
     validate_receipts_result(&Value::Array(receipts.clone()))?;
     if let Some(first_block) = blocks.first() {

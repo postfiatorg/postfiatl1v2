@@ -142,13 +142,29 @@ fn historical_vote_committee(
     genesis: &Genesis,
     height: u64,
 ) -> io::Result<(Vec<String>, ValidatorRegistry, u64)> {
-    let (governance, registry) = validator_set_state_for_block(store, genesis, height)?;
+    let governance = store.read_governance()?;
+    crate::solana_exit_governance::verify_checker_activation(
+        genesis,
+        &governance,
+        || store.read_ledger(),
+        height,
+    )?;
+    let registry = read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
     let epoch = 1 + governance
         .validator_registry_updates
         .iter()
         .filter(|update| update.activation_height < height)
         .count() as u64;
-    let committee = crate::block_clock::committee_at(&governance, &registry, height)?;
+    let (names, registry) = vote_registry_at(&governance, &registry, height)?;
+    Ok((names, registry, epoch))
+}
+
+pub(crate) fn vote_registry_at(
+    governance: &GovernanceState,
+    registry: &ValidatorRegistry,
+    height: u64,
+) -> io::Result<(Vec<String>, ValidatorRegistry)> {
+    let committee = crate::block_clock::committee_at(governance, registry, height)?;
     let records = committee
         .validators
         .iter()
@@ -170,7 +186,7 @@ fn historical_vote_committee(
         validators: records,
     };
     validate_validator_registry_for_validators(&registry, &committee.validators)?;
-    Ok((committee.validators, registry, epoch))
+    Ok((committee.validators, registry))
 }
 
 pub(crate) fn vote_context_at(
@@ -186,12 +202,23 @@ pub(crate) fn vote_context_at(
     }
     let store = NodeStore::new(data_dir);
     let (_, registry, epoch) = historical_vote_committee(&store, genesis, height)?;
+    consensus_context(genesis, &registry, epoch)
+}
+
+fn consensus_context(
+    genesis: &Genesis,
+    registry: &ValidatorRegistry,
+    epoch: u64,
+) -> io::Result<(
+    postfiat_types::ConsensusV2Domain,
+    postfiat_ordering_fast::ConsensusV2ValidatorSet,
+)> {
     let records = registry
         .validators
-        .into_iter()
+        .iter()
         .map(|record| postfiat_ordering_fast::ConsensusV2Validator {
-            validator_id: record.node_id,
-            public_key_hex: record.public_key_hex,
+            validator_id: record.node_id.clone(),
+            public_key_hex: record.public_key_hex.clone(),
         })
         .collect();
     let mut set =
@@ -248,7 +275,7 @@ pub(crate) fn check_transport_certificate_file(
         }
         return Ok(());
     }
-    let (names, registry) = committee_for_vote_height(&store, genesis, file.block_height)?;
+    let (names, registry, epoch) = historical_vote_committee(&store, genesis, file.block_height)?;
     let root = validator_registry_root(&registry, &names)?;
     let CertificateVotes::Compact { vote_set } = &file.certificate.votes else {
         return Err(invalid("missing compact block certificate"));
@@ -270,7 +297,7 @@ pub(crate) fn check_transport_certificate_file(
         .consensus_v2_commit
         .as_ref()
         .ok_or_else(|| invalid("missing compact consensus commit"))?;
-    let (domain, set) = vote_context_at(data_dir, genesis, file.block_height)?;
+    let (domain, set) = consensus_context(genesis, &registry, epoch)?;
     if commit.proposal.round.height != file.block_height
         || commit.proposal.round.view != file.view
         || commit.proposal.proposer != file.proposer
@@ -301,9 +328,9 @@ pub fn compact_vote_registry_at(data_dir: &Path, height: u64) -> io::Result<serd
             "expected a committed compact-vote height",
         ));
     }
-    let (names, registry) = committee_for_vote_height(&store, &genesis, height)?;
+    let (names, registry, epoch) = historical_vote_committee(&store, &genesis, height)?;
     let root = validator_registry_root(&registry, &names)?;
-    let (domain, _) = vote_context_at(data_dir, &genesis, height)?;
+    let (domain, _) = consensus_context(&genesis, &registry, epoch)?;
     Ok(
         serde_json::json!({"schema":"postfiat-validators-v1","height":height,"chain_id":domain.chain_id,
         "genesis_hash":domain.genesis_hash,"protocol_version":domain.protocol_version,

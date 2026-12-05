@@ -272,6 +272,12 @@ impl Serialize for ConsensusV2Proposal {
                 map.serialize_entry("signature", signature)?
             }
             ProposalSignature::Compact { signature_set } => {
+                signature_set
+                    .check_slot_header(
+                        CompactVoteSetKind::ProposalSignature,
+                        &self.domain.committee_root,
+                    )
+                    .map_err(serde::ser::Error::custom)?;
                 map.serialize_entry("signature_set", signature_set)?
             }
         }

@@ -1600,9 +1600,7 @@ pub(super) fn status_report_from_parts(parts: StatusReportParts<'_>) -> StatusRe
             block_tip_time_ms,
             crate::block_clock::unix_now_ms(),
         ),
-        compact_vote_activation_height: genesis
-            .compact_vote_activation_height
-            .filter(|height| block_height >= *height),
+        compact_vote_activation_height: genesis.compact_vote_activation_height,
         late_vote_window_ms: postfiat_types::block_clock_active_at(genesis, block_height)
             .then(|| postfiat_types::late_vote_window_ms(genesis)),
         mempool_pending,

@@ -1093,6 +1093,14 @@ fn compact_view_change_preserves_the_signed_high_qc() {
     validators
         .set_proposal_signature(&mut proposal, signature)
         .unwrap();
+    let mut different_slot = proposal.clone();
+    if let ProposalSignature::Compact { signature_set } = &mut different_slot.signature {
+        signature_set.kind = postfiat_types::compact_vote::CompactVoteSetKind::Prepare;
+    }
+    assert!(serde_json::to_value(&different_slot).is_err());
+    let mut different_root = proposal.clone();
+    different_root.domain.committee_root = "ff".repeat(48);
+    assert!(serde_json::to_value(&different_root).is_err());
     let mut wire = serde_json::to_value(&proposal).unwrap();
     assert!(wire.get("signature").is_none());
     let parsed = serde_json::from_value(wire.clone()).unwrap();

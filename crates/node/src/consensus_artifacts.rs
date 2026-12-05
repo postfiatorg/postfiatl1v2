@@ -2,7 +2,9 @@ use super::*;
 #[path = "consensus_artifacts_compact.rs"]
 mod compact;
 pub(crate) use compact::check_transport_certificate_file;
-pub(super) use compact::{block_votes_for_height, committee_for_vote_height, vote_context_at};
+pub(super) use compact::{
+    block_votes_for_height, committee_for_vote_height, vote_context_at, vote_registry_at,
+};
 pub use compact::{check_transport_certificate, compact_vote_registry_at};
 use compact::{compact_block_certificate_id, resolve_block_votes};
 

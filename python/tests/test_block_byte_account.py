@@ -100,8 +100,12 @@ class BlockByteAccountTest(unittest.TestCase):
                 certificate["domain"] = {"committee_root": root.hex()}
             raw = struct.pack(">BB48sHHHBH", 1, kind, root, 1, 1, 0, 1, 3309) + bytes(3309)
             certificate["vote_set"] = base64.b64encode(raw).decode()
+        proposal_raw = struct.pack(">BB48sHHHBH", 1, 5, root, 1, 1, 0, 1, 3309) + bytes(3309)
+        commit["proposal"] = {"signature_set": base64.b64encode(proposal_raw).decode(),
+                              "proposer": "validator-0", "domain": {"committee_root": root.hex()}}
+        commit["prior_qcs"] = [commit["prepare_qc"], commit["precommit_qc"]]
         report = module.account(record, None)
-        self.assertEqual(len(report["votes"]), 4)
+        self.assertEqual(len(report["votes"]), 7)
         for name, table in report["votes"].items():
             self.assertIn("compact binary record", name)
             self.assertEqual(table["bytes"], 3314)

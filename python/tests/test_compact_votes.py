@@ -46,3 +46,21 @@ def test_quorum_certificate_reader_refuses_other_slots(kind):
     cert = {"validators": ["a"], "quorum": 1, "vote_set": base64.b64encode(raw).decode()}
     with pytest.raises(ValueError, match="certificate kind"):
         compact_positions(cert, kind, cert["validators"], root.hex())
+
+
+def test_variable_length_records_and_registry_scheme():
+    names = ["a", "b", "c"]
+    root = bytes(48)
+    header = struct.pack(">BB48sHH", 1, 1, root, 3, 3)
+    rows = b"".join(struct.pack(">HBH", i, tag, length) + bytes(length)
+                    for i, (tag, length) in enumerate([(2, 4627), (1, 3309), (3, 29792)]))
+    cert = {"quorum": 3, "validators": names, "registry_root": root.hex(),
+            "vote_set": base64.b64encode(header + rows).decode()}
+    assert compact_positions(cert, 1, names, root.hex()) == [0, 1, 2]
+    registry = {"height": 8, "registry_root": root.hex(), "validators": [
+        {"node_id": n, "algorithm_id": "ML-DSA-65", "public_key_hex": "00" * 1952} for n in names]}
+    with pytest.raises(ValueError, match="registered key"):
+        compact_voters(cert, 1, registry, 8)
+    for truncated in (header + rows[:-1], header + rows + b"x", header + rows[:2]):
+        with pytest.raises(ValueError):
+            compact_positions(dict(cert, vote_set=base64.b64encode(truncated).decode()), 1, names, root.hex())

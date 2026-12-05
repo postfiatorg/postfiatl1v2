@@ -2771,7 +2771,7 @@ fn handle_transport_block_vote_line(
     Ok(response)
 }
 
-fn check_request_vote_sets(
+pub(super) fn check_request_vote_sets(
     data_dir: &Path,
     block_height: u64,
     view: u64,

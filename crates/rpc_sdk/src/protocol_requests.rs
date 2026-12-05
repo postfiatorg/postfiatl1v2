@@ -869,7 +869,15 @@ pub fn blocks_request_from_height(
 }
 
 pub fn validators_request(id: impl Into<String>) -> RpcRequest {
-    RpcRequest::empty(id, METHOD_VALIDATORS)
+    validators_request_at(id, None)
+}
+
+pub fn validators_request_at(id: impl Into<String>, height: Option<u64>) -> RpcRequest {
+    let request = RpcRequest::empty(id, METHOD_VALIDATORS);
+    match height {
+        Some(h) => request.with_param_value("height", u64_value(h)),
+        None => request,
+    }
 }
 
 pub fn manifests_request(id: impl Into<String>) -> RpcRequest {

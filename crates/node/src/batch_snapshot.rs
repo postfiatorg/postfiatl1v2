@@ -1647,12 +1647,23 @@ pub fn verify_finalized_checkpoint(
         &live_validator_registry,
         &active_validator_ids(&next_governance)?,
     )?;
-    let validator_ids = active_validator_ids(&governance)?;
-    let validator_registry = validator_registry_for_committed_block(
-        &live_validator_registry,
-        &governance,
-        checkpoint.header.height,
-    )?;
+    let (validator_ids, validator_registry) = if genesis.compact_votes_at(checkpoint.header.height)
+    {
+        consensus_artifacts::vote_registry_at(
+            &governance,
+            &live_validator_registry,
+            checkpoint.header.height,
+        )?
+    } else {
+        (
+            active_validator_ids(&governance)?,
+            validator_registry_for_committed_block(
+                &live_validator_registry,
+                &governance,
+                checkpoint.header.height,
+            )?,
+        )
+    };
     validate_validator_registry_for_validators(&validator_registry, &validator_ids)?;
     verify_block_certificate_evidence(&genesis, checkpoint, &validator_registry, &validator_ids)?;
     let validators = validator_ids

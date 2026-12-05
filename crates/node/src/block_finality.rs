@@ -2813,8 +2813,8 @@ pub fn read_block_vote_for_verified_proposal(
     let genesis = store.read_genesis()?;
     validate_block_proposal_file(proposal, &genesis)?;
     verify_block_proposal_signature_if_present(&store, proposal)?;
-    let governance =
-        governance_with_due_validator_registry_activations(&store, &genesis, proposal.block_height)?;
+    let (governance, registry) =
+        proposal_signing_registry(&store, &genesis, proposal.block_height)?;
     validate_bridge_exit_root_activation(proposal, &genesis, &governance)?;
     validate_external_lane_export_root_activation(proposal, &genesis, &governance)?;
     crate::block_clock::validate_block_clock_presence(
@@ -2840,7 +2840,6 @@ pub fn read_block_vote_for_verified_proposal(
         target.block_hash.as_deref(),
         target.proposal_hash.as_deref(),
     )?;
-    let registry = read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
     let registry_root = validator_registry_root(&registry, &target.validators)?;
     verify_block_certificate_vote_for_evidence(
         &genesis,
@@ -3721,11 +3720,11 @@ pub fn verify_block_timeout_vote_file(
 ) -> io::Result<()> {
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis()?;
-    let (governance, registry) =
-        validator_set_state_for_block(&store, &genesis, vote.block_height)?;
     let (validators, registry) = if genesis.compact_vote_activation_height.is_some() {
         consensus_artifacts::committee_for_vote_height(&store, &genesis, vote.block_height)?
     } else {
+        let (governance, registry) =
+            validator_set_state_for_block(&store, &genesis, vote.block_height)?;
         (active_validator_ids(&governance)?, registry)
     };
     validate_block_timeout_vote_file_for_target(
@@ -3803,11 +3802,11 @@ pub fn verify_block_timeout_certificate(
 ) -> io::Result<()> {
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis()?;
-    let (governance, registry) =
-        validator_set_state_for_block(&store, &genesis, certificate.block_height)?;
     let (validators, registry) = if genesis.compact_vote_activation_height.is_some() {
         consensus_artifacts::committee_for_vote_height(&store, &genesis, certificate.block_height)?
     } else {
+        let (governance, registry) =
+            validator_set_state_for_block(&store, &genesis, certificate.block_height)?;
         (active_validator_ids(&governance)?, registry)
     };
     verify_block_timeout_certificate_material(&genesis, &registry, &validators, certificate)?;
@@ -3865,8 +3864,6 @@ pub fn verify_consensus_v2_already_applied_certificate(
             "incoming consensus v2 certificate block clock fields differ from stored block",
         ));
     }
-    let (governance, registry) =
-        validator_set_state_for_block(&store, &genesis, stored_block.header.height)?;
     let (validators, registry) = if genesis.compact_vote_activation_height.is_some() {
         consensus_artifacts::committee_for_vote_height(
             &store,
@@ -3874,6 +3871,8 @@ pub fn verify_consensus_v2_already_applied_certificate(
             stored_block.header.height,
         )?
     } else {
+        let (governance, registry) =
+            validator_set_state_for_block(&store, &genesis, stored_block.header.height)?;
         (active_validator_ids(&governance)?, registry)
     };
     let mut candidate_block = stored_block.clone();
@@ -5284,9 +5283,25 @@ mod external_lane_export_root_entry_point_tests {
                 aggregate_prevalidated_verified_block_certificate(options, &wrong, &wrong),
                 expected,
             );
-            assert!(!certificate_file.exists(), "a certificate was written for height {height}");
+            assert!(
+                !certificate_file.exists(),
+                "a certificate was written for height {height}"
+            );
         }
     }
+}
+
+fn proposal_signing_registry(
+    store: &NodeStore,
+    genesis: &Genesis,
+    height: u64,
+) -> io::Result<(GovernanceState, ValidatorRegistry)> {
+    if genesis.compact_votes_at(height) {
+        return validator_set_state_for_block(store, genesis, height);
+    }
+    let governance = governance_with_due_validator_registry_activations(store, genesis, height)?;
+    let registry = read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
+    Ok((governance, registry))
 }
 
 fn sign_block_proposal_file(
@@ -5318,8 +5333,7 @@ fn sign_block_proposal_file(
         ));
     }
     let genesis = store.read_genesis()?;
-    let governance =
-        governance_with_due_validator_registry_activations(store, &genesis, proposal.block_height)?;
+    let (governance, registry) = proposal_signing_registry(store, &genesis, proposal.block_height)?;
     validate_bridge_exit_root_activation(proposal, &genesis, &governance)?;
     validate_external_lane_export_root_activation(proposal, &genesis, &governance)?;
     let validators = active_validator_ids(&governance)?;
@@ -5335,7 +5349,6 @@ fn sign_block_proposal_file(
             ),
         ));
     }
-    let registry = read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
     let registry_record = validator_registry_record(&registry, &key_record.node_id)?;
     if key_record.algorithm_id != registry_record.algorithm_id
         || key_record.public_key_hex != registry_record.public_key_hex
@@ -5507,8 +5520,7 @@ fn verify_block_proposal_signature_if_present(
         ));
     }
     let genesis = store.read_genesis()?;
-    let governance =
-        governance_with_due_validator_registry_activations(store, &genesis, proposal.block_height)?;
+    let (governance, registry) = proposal_signing_registry(store, &genesis, proposal.block_height)?;
     validate_bridge_exit_root_activation(proposal, &genesis, &governance)?;
     validate_external_lane_export_root_activation(proposal, &genesis, &governance)?;
     let validators = active_validator_ids(&governance)?;
@@ -5524,7 +5536,6 @@ fn verify_block_proposal_signature_if_present(
             ),
         ));
     }
-    let registry = read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
     let registry_record = validator_registry_record(&registry, &signature.signer)?;
     if signature.algorithm_id != registry_record.algorithm_id {
         return Err(io::Error::new(
@@ -5620,11 +5631,16 @@ fn validate_block_proposal_timeout_evidence(
         )
     })?;
     let certificate = read_block_timeout_certificate_file(timeout_certificate_file)?;
-    let governance = store.read_governance()?;
-    let validators = active_validator_ids(&governance)?;
-    let registry = read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
-    verify_block_timeout_certificate_material(&genesis, &registry, &validators, &certificate)?;
-    verify_consensus_v2_timeout_extension(store.data_dir(), &genesis, &certificate)?;
+    if genesis.compact_votes_at(certificate.block_height) {
+        verify_block_timeout_certificate(store.data_dir(), &certificate)?;
+    } else {
+        let governance = store.read_governance()?;
+        let validators = active_validator_ids(&governance)?;
+        let registry =
+            read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
+        verify_block_timeout_certificate_material(&genesis, &registry, &validators, &certificate)?;
+        verify_consensus_v2_timeout_extension(store.data_dir(), &genesis, &certificate)?;
+    }
     if certificate.block_height != proposal.block_height
         || certificate
             .view

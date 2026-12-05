@@ -63,6 +63,9 @@ pub fn live_consensus_v2_context(
     let next_height = committed_height
         .checked_add(1)
         .ok_or_else(|| invalid_data("consensus v2 next height overflow"))?;
+    if genesis.compact_votes_at(next_height) {
+        return crate::consensus_artifacts::vote_context_at(data_dir, &genesis, next_height);
+    }
     let (governance, registry) = validator_set_state_for_block(&store, &genesis, next_height)?;
     let committee_epoch = 1u64
         .checked_add(

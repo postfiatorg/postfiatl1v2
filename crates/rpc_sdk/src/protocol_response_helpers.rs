@@ -97,7 +97,7 @@ pub fn validate_response_kind_with_context(
         RpcResponseKind::Status => validate_status_result(result),
         RpcResponseKind::ServerInfo => validate_server_info_result(result),
         RpcResponseKind::Metrics => validate_metrics_result(result),
-        RpcResponseKind::Ledger => validate_ledger_result(result),
+        RpcResponseKind::Ledger => validate_ledger_result(result, None),
         RpcResponseKind::VerifyState => validate_state_verification_result(result),
         RpcResponseKind::VerifyBlocks => validate_block_log_verification_result(result),
         RpcResponseKind::VerifyBridge => validate_bridge_verification_result(result),
@@ -141,7 +141,7 @@ pub fn validate_response_kind_with_context(
         RpcResponseKind::BatchArchive => {
             validate_batch_archive_result(result, batch_archive_context)
         }
-        RpcResponseKind::ArchiveWindow => validate_archive_window_result(result),
+        RpcResponseKind::ArchiveWindow => validate_archive_window_result(result, None),
         RpcResponseKind::MempoolSubmitTransfer => validate_mempool_entry_result(result),
         RpcResponseKind::MempoolSubmitSignedTransfer => validate_mempool_entry_result(result),
         RpcResponseKind::MempoolSubmitSignedPaymentV2 => {
