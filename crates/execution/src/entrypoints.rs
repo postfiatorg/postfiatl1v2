@@ -1155,6 +1155,25 @@ fn execute_asset_transaction_with_checked_preimage(
         block_height,
         compatibility,
     );
+    settle_asset_transaction(genesis, ledger, transaction, block_height, compatibility,
+        tx_id, minimum_fee, state_expansion_fee,
+        orchard_balances, paired_orchard_credit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settle_asset_transaction(
+    genesis: &Genesis,
+    ledger: &mut LedgerState,
+    transaction: &SignedAssetTransaction,
+    block_height: u64,
+    compatibility: AssetExecutionCompatibility,
+    tx_id: String,
+    minimum_fee: u64,
+    state_expansion_fee: u64,
+    orchard_balances: &[AssetOrchardAssetBalance],
+    paired_orchard_credit: u64,
+) -> Receipt {
     if transaction.unsigned.fee < minimum_fee {
         return Receipt::rejected(
             tx_id,
@@ -1170,6 +1189,9 @@ fn execute_asset_transaction_with_checked_preimage(
         );
     }
 
+    let Some(source) = ledger.account(&transaction.unsigned.source) else {
+        return Receipt::rejected(tx_id, "missing_sender", "source account does not exist");
+    };
     if source.balance < transaction.unsigned.fee {
         return Receipt::rejected(
             tx_id,
@@ -1202,7 +1224,7 @@ fn execute_asset_transaction_with_checked_preimage(
         source.public_key_hex = Some(transaction.public_key_hex.clone());
     }
     source.balance = source_after_fee;
-    source.sequence = expected_sequence;
+    source.sequence = transaction.unsigned.sequence;
 
     let mut bridge_hold_events = Vec::new();
     if let Err((code, message)) = apply_asset_operation(
@@ -1898,6 +1920,22 @@ fn execute_escrow_transaction_inner(
 
     let state_expansion_fee = escrow_transaction_state_expansion_fee(ledger, transaction);
     let minimum_fee = minimum_escrow_transaction_fee_for_ledger(ledger, transaction);
+    settle_escrow_transaction(genesis, ledger, transaction, block_height, compatibility,
+        tx_id, minimum_fee, state_expansion_fee,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settle_escrow_transaction(
+    genesis: &Genesis,
+    ledger: &mut LedgerState,
+    transaction: &SignedEscrowTransaction,
+    block_height: u64,
+    compatibility: AssetExecutionCompatibility,
+    tx_id: String,
+    minimum_fee: u64,
+    state_expansion_fee: u64,
+) -> Receipt {
     if transaction.unsigned.fee < minimum_fee {
         return Receipt::rejected(
             tx_id,
@@ -1913,6 +1951,9 @@ fn execute_escrow_transaction_inner(
         );
     }
 
+    let Some(source) = ledger.account(&transaction.unsigned.source) else {
+        return Receipt::rejected(tx_id, "missing_sender", "source account does not exist");
+    };
     if source.balance < transaction.unsigned.fee {
         return Receipt::rejected(
             tx_id,
@@ -1945,7 +1986,7 @@ fn execute_escrow_transaction_inner(
         source.public_key_hex = Some(transaction.public_key_hex.clone());
     }
     source.balance = source_after_fee;
-    source.sequence = expected_sequence;
+    source.sequence = transaction.unsigned.sequence;
 
     if let Err((code, message)) = apply_escrow_operation(
         genesis,
@@ -2137,6 +2178,22 @@ fn execute_nft_transaction_inner(
 
     let state_expansion_fee = nft_transaction_state_expansion_fee(ledger, transaction);
     let minimum_fee = minimum_nft_transaction_fee_for_ledger(ledger, transaction);
+    settle_nft_transaction(genesis, ledger, transaction, block_height, compatibility,
+        tx_id, minimum_fee, state_expansion_fee,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settle_nft_transaction(
+    genesis: &Genesis,
+    ledger: &mut LedgerState,
+    transaction: &SignedNftTransaction,
+    block_height: u64,
+    compatibility: AssetExecutionCompatibility,
+    tx_id: String,
+    minimum_fee: u64,
+    state_expansion_fee: u64,
+) -> Receipt {
     if transaction.unsigned.fee < minimum_fee {
         return Receipt::rejected(
             tx_id,
@@ -2152,6 +2209,9 @@ fn execute_nft_transaction_inner(
         );
     }
 
+    let Some(source) = ledger.account(&transaction.unsigned.source) else {
+        return Receipt::rejected(tx_id, "missing_sender", "source account does not exist");
+    };
     if source.balance < transaction.unsigned.fee {
         return Receipt::rejected(
             tx_id,
@@ -2184,7 +2244,7 @@ fn execute_nft_transaction_inner(
         source.public_key_hex = Some(transaction.public_key_hex.clone());
     }
     source.balance = source_after_fee;
-    source.sequence = expected_sequence;
+    source.sequence = transaction.unsigned.sequence;
 
     if let Err((code, message)) = apply_nft_operation(
         genesis,
@@ -2390,6 +2450,22 @@ pub fn execute_offer_transaction_with_compatibility(
     let state_expansion_fee =
         offer_transaction_state_expansion_fee(ledger, transaction, block_height);
     let minimum_fee = minimum_offer_transaction_fee_for_ledger(ledger, transaction, block_height);
+    settle_offer_transaction(genesis, ledger, transaction, block_height, compatibility,
+        tx_id, minimum_fee, state_expansion_fee,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settle_offer_transaction(
+    genesis: &Genesis,
+    ledger: &mut LedgerState,
+    transaction: &SignedOfferTransaction,
+    block_height: u64,
+    compatibility: AssetExecutionCompatibility,
+    tx_id: String,
+    minimum_fee: u64,
+    state_expansion_fee: u64,
+) -> Receipt {
     if transaction.unsigned.fee < minimum_fee {
         return Receipt::rejected(
             tx_id,
@@ -2405,6 +2481,9 @@ pub fn execute_offer_transaction_with_compatibility(
         );
     }
 
+    let Some(source) = ledger.account(&transaction.unsigned.source) else {
+        return Receipt::rejected(tx_id, "missing_sender", "source account does not exist");
+    };
     if source.balance < transaction.unsigned.fee {
         return Receipt::rejected(
             tx_id,
@@ -2437,7 +2516,7 @@ pub fn execute_offer_transaction_with_compatibility(
         source.public_key_hex = Some(transaction.public_key_hex.clone());
     }
     source.balance = source_after_fee;
-    source.sequence = expected_sequence;
+    source.sequence = transaction.unsigned.sequence;
 
     let offer_outcome = match apply_offer_operation(
         genesis,

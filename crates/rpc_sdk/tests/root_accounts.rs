@@ -369,7 +369,7 @@ fn business_fields(tag: u8) -> Vec<u8> {
         _ => panic!("no such business tag"),
     }
 }
-fn exercise_ordinary_kind(kind: &str) -> std::result::Result<(), String> {
+fn exercise_ordinary_kind(kind: &str, root_budget: u64) -> std::result::Result<(), String> {
     use postfiat_types::*;
     let tag = match kind {
         TRANSFER_TRANSACTION_KIND => 1,
@@ -390,6 +390,7 @@ fn exercise_ordinary_kind(kind: &str) -> std::result::Result<(), String> {
     let w = wallet();
     let mut rows = w.bound();
     let mut block = w.block();
+    block.budget.root_verifications = root_budget;
     let receipt = block
         .apply_row_transaction(&mut rows, &w.business(tag, fields, 1))
         .map_err(|reason| format!("{kind}: {reason}"))?;
@@ -410,7 +411,7 @@ fn ordinary_account_row_operations_execute_with_the_everyday_key() {
         postfiat_types::PAYMENT_V2_TRANSACTION_KIND,
         postfiat_types::ACCOUNT_SET_TRANSACTION_KIND,
     ] {
-        exercise_ordinary_kind(kind).unwrap();
+        exercise_ordinary_kind(kind, 0).unwrap();
     }
 }
 
@@ -444,17 +445,27 @@ fn collect_kinds(dir: &Path, kinds: &mut BTreeSet<String>) {
     }
 }
 #[test]
-#[ignore = "full devnet activation check; requires canonical fixtures and dispatch for every kind"]
 fn every_transaction_kind_accepts_ordinary_everyday_key() {
+    run_kind_gate(3);
+}
+
+#[test]
+fn ordinary_account_never_needs_root_for_any_transaction_kind() {
+    run_kind_gate(0);
+}
+
+fn run_kind_gate(root_budget: u64) {
     let mut kinds = BTreeSet::new();
     collect_kinds(
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("../types/src"),
         &mut kinds,
     );
-    assert!(!kinds.is_empty());
+    assert_eq!(kinds.len(), 71);
+    // This asset operation has a literal wire name rather than a named kind constant.
+    kinds.insert("solana_bridge_proof_v1".into());
     let missing: Vec<_> = kinds
         .iter()
-        .filter_map(|kind| exercise_ordinary_kind(kind).err())
+        .filter_map(|kind| exercise_ordinary_kind(kind, root_budget).err())
         .collect();
     assert!(
         missing.is_empty(),
