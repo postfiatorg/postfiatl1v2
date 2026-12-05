@@ -41,32 +41,7 @@ pub(super) fn build_block_proposal_from_state<T: Serialize>(
         .map(|receipt| receipt.tx_id.clone())
         .collect::<Vec<_>>();
     validate_unique_receipt_ids(&receipt_ids, "block proposal")?;
-    postfiat_storage::validate_state_file_value_size("replicated ledger state", plan.ledger)?;
-    postfiat_storage::validate_state_file_value_size(
-        "replicated governance state",
-        plan.governance,
-    )?;
-    postfiat_storage::validate_state_file_value_size("replicated shielded state", plan.shielded)?;
-    postfiat_storage::validate_state_file_value_size("replicated bridge state", plan.bridge)?;
-
-    let state_root = match plan.ordered_history {
-        Some(ordered_history) => replicated_state_root_v2(
-            plan.genesis,
-            plan.governance,
-            plan.ledger,
-            ordered_history,
-            plan.shielded,
-            plan.bridge,
-        )?,
-        None => replicated_state_root(
-            plan.genesis,
-            plan.governance,
-            plan.ledger,
-            plan.ordered_batches,
-            plan.shielded,
-            plan.bridge,
-        )?,
-    };
+    let state_root = crate::block_state_work::proposal_root(&plan)?;
     let payload_json = serde_json::to_string(plan.payload).map_err(invalid_data)?;
     let payload_hash =
         batch_archive_payload_hash(plan.genesis, plan.batch_kind, plan.batch_id, &payload_json)?;
