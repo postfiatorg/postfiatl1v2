@@ -136,6 +136,18 @@ fn run_serialized_rpc_mempool_submit(
 /// Shares the local dispatcher's parameter parsing, result and event format.
 fn run_admission_rpc(request: &RpcRequest, context: &RpcServeConnectionContext) -> RpcResponse {
     let is_quote = rpc_dispatch::is_operation_quote(&request.method);
+    for (file, inline) in [
+        ("transfer_file", "signed_transfer_json"),
+        ("fastlane_primary_file", "fastlane_primary_json"),
+    ] {
+        if request.params.get(file).is_some() {
+            return rpc_serve_error_response(
+                &request.id,
+                "rpc_protocol_error",
+                &format!("remote mempool submit requires {inline}"),
+            );
+        }
+    }
     let _dispatch_guard = if is_quote {
         match try_acquire_rpc_serve_child_dispatch(context) {
             Ok(guard) => Some(guard),
@@ -165,58 +177,6 @@ fn run_admission_rpc(request: &RpcRequest, context: &RpcServeConnectionContext) 
             _ if is_quote => &["source", "operation_json", "sequence"],
             _ => return Err("unsupported admission method".to_owned()),
         };
-        let file_input = match request.method.as_str() {
-            "mempool_submit_signed_transfer" => Some(("transfer_file", "signed_transfer_json")),
-            "mempool_submit_fastlane_primary" => {
-                Some(("fastlane_primary_file", "fastlane_primary_json"))
-            }
-            _ => None,
-        };
-        if let Some((file_key, inline_key)) = file_input {
-            if let Some(path) = params.get(file_key).and_then(serde_json::Value::as_str) {
-                if params.get(inline_key).is_some_and(|v| !v.is_null()) {
-                    return Err(format!("use only one of {file_key} or {inline_key}"));
-                }
-                let mut options = std::fs::OpenOptions::new();
-                options.read(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
-                }
-                let file = options
-                    .open(path)
-                    .map_err(|e| format!("read {file_key}: {e}"))?;
-                let meta = file
-                    .metadata()
-                    .map_err(|e| format!("read {file_key}: {e}"))?;
-                // Local JSON inputs can include whitespace and the full FastLane certificate.
-                let limit = 8 * 1024 * 1024;
-                if !meta.is_file() || meta.len() > limit {
-                    return Err(format!(
-                        "{file_key} must be a bounded regular transaction file"
-                    ));
-                }
-                let mut payload = String::new();
-                std::io::Read::take(file, limit + 1)
-                    .read_to_string(&mut payload)
-                    .map_err(|e| format!("read {file_key}: {e}"))?;
-                if payload.len() as u64 > limit {
-                    return Err(format!("{file_key} exceeds the signed transaction limit"));
-                }
-                // Decode locally and expose only a generic diagnostic for an unrelated file.
-                fn compact<T: serde::de::DeserializeOwned + serde::Serialize>(text: &str) -> Result<String, String> {
-                    let signed: T = serde_json::from_str(text).map_err(|_| "file does not contain the requested transaction".to_owned())?;
-                    serde_json::to_string(&signed).map_err(|e| e.to_string())
-                }
-                let payload = if file_key == "transfer_file" {
-                    compact::<postfiat_types::SignedTransfer>(&payload)?
-                } else {
-                    compact::<postfiat_types::FastLanePrimaryTransactionV1>(&payload)?
-                };
-                flags.extend([format!("--{}", inline_key.replace('_', "-")), payload]);
-            }
-        }
         for &field in fields {
             if let Some(value) = params.get(field) {
                 rpc_dispatch::append_rpc_param_flags(&mut flags, field, value)?;

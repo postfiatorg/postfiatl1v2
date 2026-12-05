@@ -1235,16 +1235,28 @@ fn admission_snapshot_checks_file_replacement_and_integrity() {
     const WRITER: &str = "POSTFIAT_TEST_ADMISSION_SNAPSHOT_WRITER";
     if std::env::var_os(WRITER).is_some() {
         let cwd = std::env::current_dir().unwrap();
-        assert!(cwd.starts_with(std::env::temp_dir()));
-        assert!(cwd.file_name().unwrap().to_string_lossy().contains("admission-snapshot-version"));
+        assert!(cwd
+            .canonicalize()
+            .unwrap()
+            .starts_with(std::env::temp_dir().canonicalize().unwrap()));
+        assert!(cwd
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .contains("admission-snapshot-version"));
         let store = NodeStore::try_new(cwd).unwrap();
-        let pending = store.read_mempool().unwrap();
+        let mut pending = store.read_mempool().unwrap();
+        assert!(pending.pending.pop().is_some());
         store.write_mempool(&pending).unwrap();
         return;
     }
 
     let net = init_net("admission-snapshot-version");
-    let state = MempoolState::empty();
+    let mut state = MempoolState::empty();
+    let signed = sign_transfer(&net, &net.faucet, &key_from_seed(413).address, 1, 100, 1);
+    state
+        .pending
+        .push(MempoolEntry::new(transfer_tx_id(&signed), signed));
     net.store.write_mempool(&state).unwrap();
     let first = admission_snapshot(&net.store).unwrap();
     assert!(std::sync::Arc::ptr_eq(
@@ -1257,7 +1269,14 @@ fn admission_snapshot_checks_file_replacement_and_integrity() {
         .env(WRITER, "1")
         .output()
         .unwrap();
-    assert!(writer.status.success(), "{}", String::from_utf8_lossy(&writer.stderr));
+    assert!(
+        writer.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&writer.stdout),
+        String::from_utf8_lossy(&writer.stderr)
+    );
+    assert!(admission_snapshot(&net.store).unwrap().is_empty());
+    assert_eq!(first.len(), 1);
 
     assert!(!std::sync::Arc::ptr_eq(
         &first,
@@ -1270,9 +1289,129 @@ fn admission_snapshot_checks_file_replacement_and_integrity() {
     let path = net.data_dir.join(postfiat_storage::MEMPOOL_FILE);
     let mut bytes = fs::read(&path).unwrap();
     bytes[0] ^= 1;
-    fs::write(&path, bytes).unwrap();
+    let replacement = path.with_extension("replacement");
+    fs::write(&replacement, bytes).unwrap();
+    fs::rename(replacement, &path).unwrap();
     assert!(admission_snapshot(&net.store).is_err());
     fs::remove_file(&path).unwrap();
     assert!(admission_snapshot(&net.store).unwrap().is_empty());
     fs::remove_dir_all(net.data_dir).unwrap();
+}
+
+#[test]
+fn concurrent_prefix_readers_keep_completed_escrow_checkpoint() {
+    use crate::mempool_pending_view::{PendingExecution, PendingStage};
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let net = init_net("admission-concurrent-prefix");
+    let sender = key_from_seed(403);
+    fund(&net, std::slice::from_ref(&sender), FUNDING);
+    let base = net.store.read_ledger().unwrap();
+    let escrow = sign_escrow_create(&net, &base, &sender, &net.faucet.address, 1, 1, 7);
+    submit_escrow(&net, &escrow).unwrap();
+    view_test::drop_view(&base);
+    let snapshot = admission_snapshot(&net.store).unwrap();
+    let execution = PendingExecution {
+        genesis: &net.genesis,
+        block_height: next_block_height_from_chain_tip(&net.store, &net.genesis).unwrap(),
+        compatibility: asset_execution_compatibility_from_store(&net.store).unwrap(),
+        orchard_balances: &[],
+    };
+    let read = |stage| snapshot.checkpoint(&base, &execution, stage).unwrap();
+    read(PendingStage::Transfers);
+    std::thread::scope(|scope| {
+        let (started, wait) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        let read = &read;
+        let rebuild = scope.spawn(move || {
+            view_test::set_shadow_check(false);
+            view_test::BEFORE_NEXT_EXECUTOR.with(|hook| {
+                hook.set(Some(Box::new(move || {
+                    started.send(()).unwrap();
+                    paused.recv_timeout(Duration::from_secs(10)).unwrap();
+                })))
+            });
+            read(PendingStage::Escrows)
+        });
+        wait.recv_timeout(Duration::from_secs(10)).unwrap();
+        std::thread::scope(|readers| {
+            for _ in 0..2 {
+                readers.spawn(|| read(PendingStage::Transfers));
+            }
+        });
+        resume.send(()).unwrap();
+        let built = rebuild.join().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&built, &read(PendingStage::Escrows)));
+    });
+    let previous = std::sync::Arc::downgrade(&read(PendingStage::Escrows));
+    assert!(previous.upgrade().is_some());
+    snapshot
+        .checkpoint(
+            &base,
+            &PendingExecution {
+                block_height: execution.block_height + 1,
+                ..execution
+            },
+            PendingStage::Transfers,
+        )
+        .unwrap();
+    assert!(previous.upgrade().is_none());
+    fs::remove_dir_all(net.data_dir).unwrap();
+}
+
+#[test]
+fn finality_receipt_checks_follow_legacy_appends_and_transactional_commits() {
+    let count = || crate::mempool_proposals::RECEIPT_LOOKUPS.with(|n| n.replace(0));
+    let legacy = init_net("admission-receipt-legacy");
+    let tx = sign_transfer(&legacy, &legacy.faucet, &legacy.faucet.address, 1, 100, 1);
+    let entry = submit_transfer(&legacy, &tx).unwrap();
+    count();
+    prepare_finality_admission(&legacy.data_dir).unwrap();
+    assert_eq!(count(), 1);
+    prepare_finality_admission(&legacy.data_dir).unwrap();
+    assert_eq!(count(), 0);
+    legacy
+        .store
+        .append_receipt(Receipt::accepted(&entry.tx_id, "applied"))
+        .unwrap();
+    prepare_finality_admission(&legacy.data_dir).unwrap();
+    assert!(count() > 0);
+    assert!(legacy.store.read_mempool().unwrap().is_empty());
+    fs::remove_dir_all(legacy.data_dir).unwrap();
+
+    let chain = super::rpc_read_summary_commit_tests::SummaryChain::new("admission-receipts");
+    let net = open_net(chain.dir.clone());
+    let tx = sign_transfer(&net, &net.faucet, &net.faucet.address, 1, 100, 1);
+    submit_transfer(&net, &tx).unwrap();
+    let pending = admission_snapshot(&net.store).unwrap();
+    count();
+    prepare_finality_admission(&chain.dir).unwrap();
+    assert_eq!(count(), 1);
+    prepare_finality_admission(&chain.dir).unwrap();
+    assert_eq!(count(), 0);
+    chain.commit_block();
+    assert!(std::sync::Arc::ptr_eq(
+        &pending,
+        &admission_snapshot(&net.store).unwrap()
+    ));
+    prepare_finality_admission(&chain.dir).unwrap();
+    assert!(count() > 0);
+    assert!(net.store.read_mempool().unwrap().is_empty());
+    fs::remove_dir_all(&chain.root).unwrap();
+}
+
+#[test]
+fn admission_version_backoff_has_a_fixed_attempt_budget() {
+    for (kind, expected) in [
+        (io::ErrorKind::WouldBlock, 3),
+        (io::ErrorKind::InvalidInput, 1),
+    ] {
+        let mut attempts = 0;
+        let result: io::Result<()> = retry_admission_version(|| {
+            attempts += 1;
+            Err(io::Error::from(kind))
+        });
+        assert_eq!(result.unwrap_err().kind(), kind);
+        assert_eq!(attempts, expected);
+    }
 }

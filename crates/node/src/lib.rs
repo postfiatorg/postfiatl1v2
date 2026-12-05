@@ -362,7 +362,7 @@ mod admission_snapshot;
 #[cfg(test)]
 mod mempool_admission_legacy;
 use admission_snapshot::admission_snapshot;
-pub use admission_snapshot::warm_admission_quotes;
+pub use admission_snapshot::{retry_admission_version, warm_admission_quotes};
 mod mempool_pending_view;
 mod mempool_proposals;
 

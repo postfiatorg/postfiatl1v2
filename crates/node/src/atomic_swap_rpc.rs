@@ -147,8 +147,7 @@ pub fn atomic_swap_fee_quote(
     options: AtomicSwapFeeQuoteOptions,
 ) -> io::Result<AtomicSwapFeeQuoteReport> {
     let store = NodeStore::new(&options.data_dir);
-    let mut coherent_snapshot = None;
-    for _ in 0..3 {
+    let (parent, genesis, ledger, mempool) = retry_admission_version(|| {
         let _lease = store.transactional_store_lease()?;
         recover_ordered_commit_journal(&store)?;
         let genesis = store.read_genesis()?;
@@ -163,15 +162,12 @@ pub fn atomic_swap_fee_quote(
             && (std::sync::Arc::ptr_eq(&mempool, &mempool_after)
                 || mempool.state == mempool_after.state)
         {
-            coherent_snapshot = Some((before, genesis, ledger, mempool));
-            break;
+            return Ok((before, genesis, ledger, mempool));
         }
-    }
-    let (parent, genesis, ledger, mempool) = coherent_snapshot.ok_or_else(|| {
-        io::Error::new(
+        Err(io::Error::new(
             io::ErrorKind::WouldBlock,
             "atomic swap fee quote could not obtain a coherent ledger/mempool parent snapshot",
-        )
+        ))
     })?;
     let quote_height = parent.height.checked_add(1).ok_or_else(|| {
         io::Error::new(

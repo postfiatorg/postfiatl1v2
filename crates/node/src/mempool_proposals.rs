@@ -327,8 +327,16 @@ fn admit_signed_transfer_to_mempool(
         after_candidate
     };
     let entry = MempoolEntry::new(tx_id, signed);
-    mempool.append(&store, |state| state.pending.push(entry.clone()))?;
-    record_admitted_entry(&ledger, &mempool, &execution, &entry, after_candidate);
+    let updated = mempool.append(&store, |state| state.pending.push(entry.clone()))?;
+    record_admitted_entry(
+        &ledger,
+        &execution,
+        &before,
+        &mempool.state,
+        &updated,
+        &entry,
+        after_candidate,
+    );
     Ok(entry)
 }
 
@@ -440,8 +448,16 @@ fn admit_signed_payment_v2_to_mempool(
         after_candidate
     };
     let entry = MempoolPaymentV2Entry::new(tx_id, signed);
-    mempool.append(&store, |state| state.pending_payment_v2.push(entry.clone()))?;
-    record_admitted_entry(&ledger, &mempool, &execution, &entry, after_candidate);
+    let updated = mempool.append(&store, |state| state.pending_payment_v2.push(entry.clone()))?;
+    record_admitted_entry(
+        &ledger,
+        &execution,
+        &before,
+        &mempool.state,
+        &updated,
+        &entry,
+        after_candidate,
+    );
     Ok(entry)
 }
 
@@ -577,13 +593,21 @@ fn admit_signed_asset_transaction_to_mempool(
         )
     })?;
     let entry = MempoolAssetTransactionEntry::new(tx_id, signed);
-    mempool.append(&store, |state| {
+    let updated = mempool.append(&store, |state| {
         state.pending_asset_transactions.push(entry.clone())
     })?;
     // The stored asset checkpoint ran with the balances the asset executor
     // could observe before this entry: none when no asset was pending.
     if !mempool.pending_asset_transactions.is_empty() || orchard_balances.is_empty() {
-        record_admitted_entry(&ledger, &mempool, &execution, &entry, after_candidate);
+        record_admitted_entry(
+            &ledger,
+            &execution,
+            &before,
+            &mempool.state,
+            &updated,
+            &entry,
+            after_candidate,
+        );
     }
     Ok(entry)
 }
@@ -681,6 +705,8 @@ pub(super) fn admit_signed_atomic_swap_to_mempool(
         .checkpoint(&ledger, &execution, PendingStage::AtomicSwaps)
         .map_err(|stale| stale.into_error_with_code("mempool admission"))?;
     precheck_atomic_swap_owners(&before, &signed).map_err(|(code, message)| {
+        #[cfg(test)]
+        crate::mempool_pending_view::test_support::count_precheck_refusal();
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("mempool atomic swap entry `{tx_id}` is not executable: {code}: {message}"),
@@ -715,10 +741,18 @@ pub(super) fn admit_signed_atomic_swap_to_mempool(
         compatibility,
         VerifiedPrefix::ThroughAtomicSwaps,
     )?;
-    mempool.append(&store, |state| {
+    let updated = mempool.append(&store, |state| {
         state.pending_atomic_swaps.push(entry.clone())
     })?;
-    record_admitted_entry(&ledger, &mempool, &execution, &entry, candidate_ledger);
+    record_admitted_entry(
+        &ledger,
+        &execution,
+        &before,
+        &mempool.state,
+        &updated,
+        &entry,
+        candidate_ledger,
+    );
     Ok(entry)
 }
 
@@ -808,7 +842,10 @@ pub fn admit_fastlane_primary_to_mempool(
     let before = mempool
         .checkpoint(&ledger, &execution, PendingStage::FastLane)
         .map_err(|stale| stale.into_error_with_code("mempool dry-run"))?;
-    precheck_fastlane_deposit(&before, &transaction)?;
+    precheck_fastlane_deposit(&before, &transaction).inspect_err(|_| {
+        #[cfg(test)]
+        crate::mempool_pending_view::test_support::count_precheck_refusal();
+    })?;
     let mut dry_run_ledger = (*before).clone();
     let receipt = admission_exec::fastlane_primary(
         &genesis,
@@ -833,10 +870,18 @@ pub fn admit_fastlane_primary_to_mempool(
         )
     })?;
     let entry = MempoolFastLanePrimaryEntry::new(tx_id, transaction);
-    mempool.append(&store, |state| {
+    let updated = mempool.append(&store, |state| {
         state.pending_fastlane_primary.push(entry.clone())
     })?;
-    record_admitted_entry(&ledger, &mempool, &execution, &entry, dry_run_ledger);
+    record_admitted_entry(
+        &ledger,
+        &execution,
+        &before,
+        &mempool.state,
+        &updated,
+        &entry,
+        dry_run_ledger,
+    );
     Ok(entry)
 }
 
@@ -951,11 +996,19 @@ fn admit_signed_escrow_transaction_to_mempool(
         &mut dry_run_ledger,
     )?;
     let entry = MempoolEscrowTransactionEntry::new(tx_id, signed);
-    mempool.append(&store, |state| {
+    let updated = mempool.append(&store, |state| {
         state.pending_escrow_transactions.push(entry.clone())
     })?;
     if strict_prefix {
-        record_admitted_entry(&ledger, &mempool, &execution, &entry, after_candidate);
+        record_admitted_entry(
+            &ledger,
+            &execution,
+            &before,
+            &mempool.state,
+            &updated,
+            &entry,
+            after_candidate,
+        );
     }
     Ok(entry)
 }
@@ -1030,10 +1083,18 @@ fn admit_signed_nft_transaction_to_mempool(
         ));
     }
     let entry = MempoolNftTransactionEntry::new(tx_id, signed);
-    mempool.append(&store, |state| {
+    let updated = mempool.append(&store, |state| {
         state.pending_nft_transactions.push(entry.clone())
     })?;
-    record_admitted_entry(&ledger, &mempool, &execution, &entry, dry_run_ledger);
+    record_admitted_entry(
+        &ledger,
+        &execution,
+        &before,
+        &mempool.state,
+        &updated,
+        &entry,
+        dry_run_ledger,
+    );
     Ok(entry)
 }
 
@@ -1106,10 +1167,18 @@ fn admit_signed_offer_transaction_to_mempool(
     }
 
     let entry = MempoolOfferTransactionEntry::new(tx_id, signed);
-    mempool.append(&store, |state| {
+    let updated = mempool.append(&store, |state| {
         state.pending_offer_transactions.push(entry.clone())
     })?;
-    record_admitted_entry(&ledger, &mempool, &execution, &entry, dry_run_ledger);
+    record_admitted_entry(
+        &ledger,
+        &execution,
+        &before,
+        &mempool.state,
+        &updated,
+        &entry,
+        dry_run_ledger,
+    );
     Ok(entry)
 }
 
@@ -1762,13 +1831,18 @@ pub fn prepare_finality_admission(data_dir: &Path) -> io::Result<()> {
     } else {
         None
     };
-    let meta = tx_store.map(|s| s.meta()).transpose()?;
-    let previously_checked = meta.is_some()
-        && *pending
-            .checked_receipts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            == meta;
+    use crate::admission_snapshot::ReceiptVersion;
+    let version = match tx_store {
+        Some(store) => ReceiptVersion::Transactional(Box::new(store.meta()?)),
+        None => ReceiptVersion::Legacy(Box::new(store.admission_receipt_files()?)),
+    };
+    let mut checked = pending
+        .checked_receipts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let previously_checked = checked
+        .as_ref()
+        .is_some_and(|old| old.same_version(&version));
     let mut committed = false;
     if !previously_checked {
         let mut legacy = None;
@@ -1779,12 +1853,10 @@ pub fn prepare_finality_admission(data_dir: &Path) -> io::Result<()> {
             }
         }
         if !committed {
-            *pending
-                .checked_receipts
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = meta;
+            *checked = Some(version);
         }
     }
+    drop(checked);
     if !sorted
         || committed
         || pending
@@ -3167,12 +3239,17 @@ fn sort_mempool_families_by_sender_sequence(mempool: &mut MempoolState) -> bool 
     reordered
 }
 
+#[cfg(test)]
+std::thread_local! { pub(super) static RECEIPT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 fn is_tx_committed(
     store: &NodeStore,
     transactional: Option<&postfiat_storage::TransactionalStore>,
     legacy_ids: &mut Option<HashSet<String>>,
     tx_id: &str,
 ) -> io::Result<bool> {
+    #[cfg(test)]
+    RECEIPT_LOOKUPS.with(|n| n.set(n.get() + 1));
     if tx_id.is_empty() {
         return Ok(false);
     }

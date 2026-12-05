@@ -7,13 +7,29 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 pub(super) struct AdmissionSnapshot {
+    path: PathBuf,
     file: AdmissionMempoolFile,
     pub state: Arc<MempoolState>,
     pub(super) ids: HashSet<String>,
     pub(super) sorted: std::sync::OnceLock<bool>,
-    pub(super) checked_receipts: Mutex<Option<postfiat_storage::TransactionalStoreMetaV1>>,
+    pub(super) checked_receipts: Mutex<Option<ReceiptVersion>>,
     tolerant_escrow: Mutex<Option<EscrowPrefix>>,
     senders: HashMap<String, SenderPending>,
+}
+
+pub(super) enum ReceiptVersion {
+    Transactional(Box<postfiat_storage::TransactionalStoreMetaV1>),
+    Legacy(Box<postfiat_storage::AdmissionReceiptFiles>),
+}
+
+impl ReceiptVersion {
+    pub fn same_version(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Transactional(a), Self::Transactional(b)) => a == b,
+            (Self::Legacy(a), Self::Legacy(b)) => a.same_version(b),
+            _ => false,
+        }
+    }
 }
 
 struct EscrowPrefix {
@@ -37,7 +53,7 @@ impl std::ops::Deref for AdmissionSnapshot {
 }
 
 impl AdmissionSnapshot {
-    fn new(state: MempoolState, file: AdmissionMempoolFile) -> Self {
+    fn new(path: &Path, state: Arc<MempoolState>, file: AdmissionMempoolFile) -> Self {
         let mut senders = HashMap::<String, SenderPending>::new();
         let mut ids = HashSet::new();
         let mut add = |sender: &str, sequence, swap, count| {
@@ -109,7 +125,8 @@ impl AdmissionSnapshot {
         }
         Self {
             file,
-            state: Arc::new(state),
+            state,
+            path: path.to_owned(),
             senders,
             ids,
             tolerant_escrow: Mutex::default(),
@@ -134,7 +151,11 @@ impl AdmissionSnapshot {
     }
     // A concurrent process may have changed the file during the dry run. Never
     // publish against a different version, even if only its order changed.
-    pub fn append(&self, store: &NodeStore, add: impl FnOnce(&mut MempoolState)) -> io::Result<()> {
+    pub fn append(
+        &self,
+        store: &NodeStore,
+        add: impl FnOnce(&mut MempoolState),
+    ) -> io::Result<Arc<MempoolState>> {
         let _lock = store.lock_mempool_mutation()?;
         let current = store.open_admission_mempool()?;
         #[cfg(unix)]
@@ -149,7 +170,20 @@ impl AdmissionSnapshot {
         }
         let mut updated = (*self.state).clone();
         add(&mut updated);
-        store.write_mempool_unlocked(&updated)
+        let file = store.write_admission_mempool_unlocked(&updated)?;
+        let updated = Arc::new(updated);
+        if let Some(file) = file {
+            let snapshot = Arc::new(AdmissionSnapshot::new(
+                store.data_dir(),
+                updated.clone(),
+                file,
+            ));
+            let mut files = FILES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache_snapshot(&mut files, snapshot);
+        }
+        Ok(updated)
     }
     pub fn contains_tx(&self, id: &str) -> bool {
         self.ids.contains(id)
@@ -208,44 +242,50 @@ impl AdmissionSnapshot {
         execution: &PendingExecution<'_>,
         stage: PendingStage,
     ) -> Result<Arc<LedgerState>, StalePending> {
-        snapshot_checkpoint(base, &self.state, execution, stage)
+        snapshot_checkpoint(&self.path, base, &self.state, execution, stage)
     }
 }
 
-struct CachedFile {
-    path: PathBuf,
-    snapshot: Arc<AdmissionSnapshot>,
-}
-
-static FILES: Mutex<VecDeque<CachedFile>> = Mutex::new(VecDeque::new());
+static FILES: Mutex<VecDeque<Arc<AdmissionSnapshot>>> = Mutex::new(VecDeque::new());
 
 pub(super) fn admission_snapshot(store: &NodeStore) -> io::Result<Arc<AdmissionSnapshot>> {
+    let prior = FILES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|s| s.path == store.data_dir())
+        .cloned();
     let mut opened = store.open_admission_mempool()?;
-    {
-        let files = FILES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(file) = files
-            .iter()
-            .find(|f| f.path == store.data_dir() && f.snapshot.file.same_version(&opened))
-        {
-            return Ok(file.snapshot.clone());
-        }
+    if let Some(hit) = prior.as_ref().filter(|s| s.file.same_version(&opened)) {
+        return Ok(hit.clone());
     }
     let state = store.read_admission_mempool(&mut opened)?;
-    let snapshot = Arc::new(AdmissionSnapshot::new(state, opened));
+    let snapshot = Arc::new(AdmissionSnapshot::new(
+        store.data_dir(),
+        Arc::new(state),
+        opened,
+    ));
     let mut files = FILES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    files.retain(|f| f.path != store.data_dir());
+    if let Some(current) = files.iter().find(|s| s.path == store.data_dir()) {
+        if current.file.same_version(&snapshot.file) {
+            return Ok(current.clone());
+        }
+        if !prior.as_ref().is_some_and(|old| Arc::ptr_eq(old, current)) {
+            return Ok(snapshot);
+        }
+    }
+    cache_snapshot(&mut files, snapshot.clone());
+    Ok(snapshot)
+}
+
+fn cache_snapshot(files: &mut VecDeque<Arc<AdmissionSnapshot>>, snapshot: Arc<AdmissionSnapshot>) {
+    files.retain(|s| s.path != snapshot.path);
     if files.len() >= if cfg!(test) { 512 } else { 4 } {
         files.pop_front();
     }
-    files.push_back(CachedFile {
-        path: store.data_dir().to_owned(),
-        snapshot: snapshot.clone(),
-    });
-    Ok(snapshot)
+    files.push_back(snapshot);
 }
 
 /// Load the pending ledger once before a long-lived RPC reader starts serving.
@@ -269,4 +309,17 @@ pub fn warm_admission_quotes(data_dir: &Path) -> io::Result<()> {
     };
     let _ = snapshot.checkpoint(&base, &execution, PendingStage::Offers);
     Ok(())
+}
+
+/// Re-run an operation against the current admission inputs after contention.
+pub fn retry_admission_version<T>(mut run: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for delay_ms in [2, 8] {
+        match run() {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            result => return result,
+        }
+    }
+    run()
 }

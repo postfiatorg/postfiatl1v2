@@ -440,10 +440,11 @@ fn swap_and_fastlane_admission_check_available_balances() {
     let net = init_net("admission-deposit-balances");
     let keys: Vec<_> = (620..626).map(key_from_seed).collect();
     fund(&net, &keys, FUNDING);
-    let (swap, low_fee) = super::super::atomic_swap_consensus::install_admission_swap_fixture(
-        &net.store,
-        &keys[2].address,
-    );
+    let (mut swap, mut low_fee) =
+        super::super::atomic_swap_consensus::install_admission_swap_fixture(
+            &net.store,
+            &keys[2].address,
+        );
     let (domain, rule, issued) = install_deposit_rules(&net, &keys);
     let submit_swap = |tx: &SignedAtomicSwapTransaction| {
         submit_signed_atomic_swap_transaction_json_to_mempool(
@@ -453,10 +454,16 @@ fn swap_and_fastlane_admission_check_available_balances() {
             },
         )
     };
+    flip_signature(&mut low_fee.authorization_0.signature_hex);
+    flip_signature(&mut swap.authorization_0.signature_hex);
+    view_test::take_precheck_refusals();
+    postfiat_crypto_provider::take_signature_verifications();
     assert!(submit_swap(&low_fee)
         .unwrap_err()
         .to_string()
         .contains("fee_too_low"));
+    assert_eq!(view_test::take_precheck_refusals(), 1);
+    assert_eq!(postfiat_crypto_provider::take_signature_verifications(), 0);
     let mut ledger = net.store.read_ledger().unwrap();
     let leg = &swap.unsigned.leg_0;
     let row = ledger
@@ -477,13 +484,36 @@ fn swap_and_fastlane_admission_check_available_balances() {
         .unwrap_err()
         .to_string()
         .contains("insufficient_issued_balance"));
-    for (key, rule) in [(&keys[3], &rule), (&keys[5], &issued)] {
-        view_test::take_executor_runs();
-        let err =
-            admit_fastlane_primary_to_mempool(&net.data_dir, sign_deposit(key, &domain, rule, 1))
-                .unwrap_err();
-        assert!(err.to_string().contains("InsufficientBalance"), "{err}");
-        assert_eq!(view_test::take_executor_runs(), 0);
+    assert_eq!(view_test::take_precheck_refusals(), 1);
+    assert_eq!(postfiat_crypto_provider::take_signature_verifications(), 0);
+    let owned = super::super::fastpay_payment_safety::signed_owned_deposit_for_test(
+        &net.genesis,
+        &keys[3],
+        hex_to_bytes(&keys[2].public_key_hex).unwrap(),
+        1,
+        12,
+        [1; 32],
+    );
+    for (mut tx, reason) in [
+        (
+            sign_deposit(&keys[3], &domain, &rule, 1),
+            "InsufficientBalance",
+        ),
+        (
+            sign_deposit(&keys[5], &domain, &issued, 1),
+            "InsufficientBalance",
+        ),
+        (owned, "NotConserved"),
+    ] {
+        match &mut tx.operation {
+            FastLanePrimaryOperationV1::Deposit { signed } => signed.signature[0] ^= 1,
+            FastLanePrimaryOperationV1::OwnedDeposit { signed } => signed.signature[0] ^= 1,
+            _ => unreachable!(),
+        }
+        let err = admit_fastlane_primary_to_mempool(&net.data_dir, tx).unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
+        assert_eq!(view_test::take_precheck_refusals(), 1);
+        assert_eq!(postfiat_crypto_provider::take_signature_verifications(), 0);
     }
     assert!(net.store.read_mempool().unwrap().is_empty());
     assert_eq!(net.store.read_ledger().unwrap(), ledger);
@@ -549,8 +579,18 @@ fn mixed_admission_work_by_pending_count() {
             .to_string()
             .contains("bad_sequence"));
         assert_eq!(counts(), (0, 0));
+        let mut invalid = swap.clone();
+        flip_signature(&mut invalid.authorization_0.signature_hex);
+        let error = submit_swap(&invalid).unwrap_err();
+        assert!(error.to_string().contains("signature"), "{error}");
+        let (verified, reads) = counts();
+        assert!((1..=2).contains(&verified));
+        assert_eq!(reads, 0);
         submit_escrow(&net, &good).unwrap();
         assert_eq!(counts(), (1, 0));
+        let snapshot = admission_snapshot(&net.store).unwrap();
+        assert_eq!(snapshot.pending_escrow_transactions.len(), 1);
+        assert_eq!(counts(), (0, 0));
         net.store.write_mempool(&state).unwrap();
         prepare_finality_admission(&net.data_dir).unwrap();
         counts();
@@ -558,6 +598,29 @@ fn mixed_admission_work_by_pending_count() {
         let cost = counts();
         eprintln!("swap admission {n}: {cost:?}");
         assert_eq!(cost, (2 + u64::from(n != 0), 0));
+    }
+    let mut state = MempoolState::empty();
+    let stale = sign_deposit(&keys[3], &domain, &rule, 3);
+    state
+        .pending_fastlane_primary
+        .push(MempoolFastLanePrimaryEntry::new(
+            bytes_to_hex(&stale.tx_id().unwrap().0),
+            stale,
+        ));
+    state
+        .pending_escrow_transactions
+        .push(MempoolEscrowTransactionEntry::new(
+            escrow_transaction_tx_id(&good),
+            good.clone(),
+        ));
+    net.store.write_mempool(&state).unwrap();
+    let future = sign_escrow_create(&net, &ledger, &keys[6], &keys[0].address, 1, 3, 2);
+    for warm in [false, true] {
+        counts();
+        let error = submit_escrow(&net, &future).unwrap_err();
+        assert!(error.to_string().contains("bad_sequence"), "{error}");
+        let (verified, _) = counts();
+        assert_eq!(verified == 0, warm);
     }
     view_test::set_shadow_check(true);
     fs::remove_dir_all(net.data_dir).unwrap();

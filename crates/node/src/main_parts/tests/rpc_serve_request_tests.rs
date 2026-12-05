@@ -5,7 +5,7 @@ mod rpc_serve_request_tests {
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn send_loopback_rpc(port: u16, request: &RpcRequest) -> RpcResponse {
+    pub(super) fn send_loopback_rpc(port: u16, request: &RpcRequest) -> RpcResponse {
         let mut stream = (0..100)
             .find_map(|_| match TcpStream::connect(("127.0.0.1", port)) {
                 Ok(stream) => Some(stream),
@@ -28,7 +28,11 @@ mod rpc_serve_request_tests {
         serde_json::from_str(&response_line).expect("parse RPC response")
     }
 
-    fn node_serving_read_only_options(root: &Path, port: u16, keep_alive: bool) -> RpcServeOptions {
+    pub(super) fn node_serving_read_only_options(
+        root: &Path,
+        port: u16,
+        keep_alive: bool,
+    ) -> RpcServeOptions {
         RpcServeOptions {
             data_dir: root.to_path_buf(),
             spool_dir: root.join("runtime/rpc-spool"),
