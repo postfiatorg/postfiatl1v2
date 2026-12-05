@@ -2,6 +2,7 @@
 """Run the Part S Linux storage qualification on fresh scratch space."""
 import argparse
 import csv
+import hashlib
 import json
 import math
 import os
@@ -14,6 +15,16 @@ from pathlib import Path
 SIZES = (1_000_000, 11_000_000, 21_000_000)
 
 
+# SHA-256 of the 30 concatenated raw SHA3-384 roots, in block order.
+# Independent source: d9341af3c, benchmarks/state-speed/results/quiet/blocks.tsv,
+# Binary shape, digest_bytes=48, changes=1000. Both cache arms have the same roots.
+PUBLISHED_ROOT_SERIES = {
+    1_000_000: "5df691e2084f90843ff1e009f947f225739d7e99b353d5621ddc61a93d9b7ae7",
+    11_000_000: "b26ed63ad4b5d935a8b2db3fee6bd9caf1bb380ba554795a9fe2bcf2444095be",
+    21_000_000: "88909a1287014d60fc80d9f9a0eb0002119ca001466f67505a278289579e0a47",
+}
+
+
 def violations(row):
     def number(field):
         return int(row[field])
@@ -22,7 +33,7 @@ def violations(row):
     # Four traversals per requested mutation/read allow independent parent
     # authentication and both sides of the copy-on-write update path.
     budget = 4 * (number("requested") + 100) * (number("entries").bit_length() + 6)
-    if number("walked") or not 0 < number("nodes") <= budget:
+    if number("walked") or any(not 0 < number(metric) <= budget for metric in ("nodes", "hashes")):
         errors.append("foreground tree work")
     if number("journal_bytes") != number("expected_bytes") or number("syncs") != 1:
         errors.append("journal bytes or sync count")
@@ -65,6 +76,10 @@ def gate(out):
             expected = [(group, i) for group, count in required.items() for i in range(count)]
             if observed != expected:
                 failures.append((entries, mode, "incomplete samples"))
+            if mode != "controls":
+                roots = b"".join(bytes.fromhex(r["root"]) for r in rows if r["cohort"] == "mixed")
+                if hashlib.sha256(roots).hexdigest() != PUBLISHED_ROOT_SERIES[entries]:
+                    failures.append((entries, mode, "published root series"))
             for row in rows:
                 if int(row["entries"]) != entries or row["mode"] != mode:
                     failures.append((entries, mode, "sample identity"))
@@ -72,6 +87,9 @@ def gate(out):
                 if mode == "controls":
                     if "foreground tree work" not in errors:
                         failures.append((entries, mode, row["cohort"], "scan passed"))
+                    other = [error for error in errors if error != "foreground tree work"]
+                    if other:
+                        failures.append((entries, mode, row["cohort"], other))
                 elif errors:
                     failures.append((entries, mode, row["cohort"], row["block"], errors))
         for cold, warm in zip(by_mode[entries, "cold"], by_mode[entries, "warm"], strict=True):

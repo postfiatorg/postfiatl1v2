@@ -4,7 +4,7 @@ The default library exposes the SHA3-384 S1 bare root and domain wrapper in [Par
 
 ## Storage candidate awaiting specification corrections
 
-The independent review of the pinned revision found five open storage rules. The optional `storage-candidate` feature exposes the research implementation used for crash and growth measurements. Its retry contract, checkpoint sort key, tail classification, generation archive and segment lifecycle need a corrected specification before the storage API can be released.
+The independent review of the pinned revision found five open storage rules. The optional `storage-candidate` feature exposes the research implementation used for crash and growth measurements. The revised [Part S at 39e6a3370](https://github.com/postfiatorg/postfiatl1v2/blob/39e6a33704b2031d9c50bd37636798ed67d086ac/docs/specs/ledger-state-by-key-v1.md) changes the retry contract, checkpoint format, tail classification, archive and segment lifecycle. The candidate implements the earlier PFCHK2 format.
 
 ## Exercising the candidate
 
