@@ -1238,7 +1238,7 @@ def test_compare_does_not_fail_a_run_of_unchanged_code_on_a_step_too_short_to_ju
     assert (confirm["change_pct"], confirm["verdict"]) == (10.53, "not decided")
     assert "too few observations for a small change" in confirm["reason"]
     assert out["not_enough_evidence_by_kind"] == {"too few observations": out["not_decided"]}
-    assert "rest on fewer than 40 observations" in report.headline(out)
+    assert "1 rests on fewer than 40 observations" in report.headline(out)
     out = report.compare(many("run3x3", 5.448), references)
     confirm = row(out, "time to confirm, median")
     assert (confirm["verdict"], confirm["decides"]) == ("worse", True)
@@ -1289,6 +1289,53 @@ def test_compare_sizes_at_one_vote_tuple_that_every_run_has():
     del legacy["steps"][0]["blocks"]["one_transaction_record_bytes_by_votes"]
     out = report.compare(new_build(), [result_fixture(run_id="o1"), legacy])
     assert out["verdict"] == "NOT DECIDED"
+
+
+def test_the_headline_counts_the_numbers_it_judged_and_names_what_it_could_not_judge():
+    """Found on 5 December, reading a committed comparison against its own
+    headline: of two runs of one binary it said "38 numbers that could be
+    judged"; 19 were judged and 19 rows were only listed or not measured. The
+    size of a step whose one-transaction block not every run had fell into
+    "(other)"."""
+
+    old = [result_fixture(run_id="o1"), result_fixture(run_id="o2")]
+    new = new_build()
+    new["steps"][0]["blocks"]["one_transaction_record_bytes_by_votes"] = [one_tx((4, 4, 4), 3, 130_000)]
+    out = report.compare(new, old)
+    assert (out["verdict"], out["regressions"]) == ("NOT DECIDED", [])
+    assert (out["rows_judged"], out["rows_listed"], out["not_decided"]) == (13, 2, 1)
+    assert out["rows_judged"] + out["rows_listed"] + out["not_decided"] == len(out["rows"])
+    assert out["not_enough_evidence_by_kind"] == {report.WHY_SIZE: 1}
+    assert report.headline(out) == (
+        "NOT DECIDED (not enough evidence): no regression in the 13 numbers judged "
+        "(2 rows are listed only or not measured), and 1 could not be judged: "
+        "1 is the size of a block that not every run has. This is not a pass, and not a regression.")
+
+    # The workload of a step with no fixed count, as the long run, is listed, not judged.
+    by_blocks = copy.deepcopy(old + [new])
+    for run in by_blocks:
+        run["steps"][0]["workload"]["target"] = {"blocks": 600}
+    out = report.compare(by_blocks[2], by_blocks[:2])
+    assert (out["rows_judged"], out["rows_listed"], out["not_decided"]) == (12, 3, 1)
+    assert "(3 rows are listed only or not measured)" in report.headline(out)
+
+    # A number the new run withheld, and one that an earlier run lacks, are each named.
+    withheld = new_build()
+    withheld["steps"][0]["time_to_confirm_s"] = {"withheld": "clock error too large", "count": 50, "median": None}
+    one_old = copy.deepcopy(old)
+    one_old[1]["steps"][0]["time_until_final_s"]["p95"] = None
+    out = report.compare(withheld, one_old)
+    assert out["verdict"] == "NOT DECIDED"
+    assert out["not_enough_evidence_by_kind"] == {report.WHY_WITHHELD: 2, report.WHY_ABSENT: 1}
+    assert ("and 3 could not be judged: 1 is absent from an earlier run; "
+            "2 are withheld in the new run for a stated reason.") in report.headline(out)
+
+    # A pass counts the same way.
+    same = new_build()
+    same["steps"][0]["blocks"]["one_transaction_record_bytes_by_votes"] = [one_tx((3, 3, 3), 45, 100_000)]
+    out = report.compare(same, old)
+    assert (out["verdict"], out["rows_judged"], out["rows_listed"], out["not_decided"]) == ("PASS", 14, 2, 0)
+    assert report.headline(out) == "PASS: every number judged, times against the measured spread"
 
 
 def test_compare_fails_when_the_new_run_lacks_a_number_or_a_step():

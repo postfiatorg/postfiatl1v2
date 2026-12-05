@@ -1159,6 +1159,8 @@ class Run:
             "not_judged": [{"number": row["number"], "reason": row.get("reason")} for row in report["rows"]
                            if row["verdict"] == "not decided"],
             "rows_not_judged": report["not_decided"], "rows_worse": report["worse_that_decide"],
+            "rows_judged": report["rows_judged"], "rows_listed": report.get("rows_listed", 0),
+            "not_judged_by_kind": report.get("not_enough_evidence_by_kind") or {},
             "rows": report["rows"],
         }
         # The outcome is the stricter of the run's own result and the comparison (the one rule

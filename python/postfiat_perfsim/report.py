@@ -37,6 +37,16 @@ WHY_UNJUDGED = "fewer than ten observations"
 WHY_TOO_FEW = "too few observations"
 WHY_ONE_REFERENCE = "one earlier run"
 WHY_NOISY = "earlier runs too far apart"
+WHY_SIZE = "a block that is not the same in every run"
+WHY_WITHHELD = "withheld in the new run"
+WHY_ABSENT = "absent from an earlier run"
+
+# A row is judged when a verdict was reached on it. Rows that only list a value,
+# or that neither run measured, are not numbers "that could be judged": the
+# headline of a comparison counts them apart, so that it never says more was
+# judged than was.
+JUDGED_VERDICTS = ("same", "more", "better", "new")
+LISTED_VERDICTS = ("info", "not measured")
 
 
 def fmt(value: Any, unit: str = "") -> str:
@@ -728,9 +738,15 @@ def brief(row: dict[str, Any]) -> dict[str, Any]:
 
 
 def why_key(row: dict[str, Any]) -> str:
+    """The kind of "not enough evidence" a row rests on. Every reason a row can
+    give has a kind of its own: nothing falls into an unnamed rest."""
+    if row.get("kind") == "size":
+        return WHY_SIZE
     reason = row.get("reason") or ""
     for key, text in ((WHY_UNJUDGED, "never judged"), (WHY_TOO_FEW, "too few observations"),
-                      (WHY_NOISY, "earlier runs differ by"), (WHY_ONE_REFERENCE, "one earlier run")):
+                      (WHY_NOISY, "earlier runs differ by"), (WHY_ONE_REFERENCE, "one earlier run"),
+                      (WHY_WITHHELD, "withheld in the new run"), (WHY_ABSENT, "do not have this number"),
+                      (WHY_ABSENT, "lacks this number")):
         if text in reason:
             return key
     return "other"
@@ -823,8 +839,8 @@ def compare(new: dict[str, Any] | list[dict[str, Any]], old: dict[str, Any] | li
         verdict = "PASS"
     binaries = {(dig(run, ("build", "node_binary_sha256")), dig(run, ("build", "sdk_binary_sha256")))
                 for run in new_runs + old_runs}
-    listed = sum(1 for row in rows if row["verdict"] in ("not measured", "info", "same", "more", "better", "new")
-                 or row.get("judged"))
+    judged = [row for row in rows if row["verdict"] in JUDGED_VERDICTS]
+    listed = [row for row in rows if row["verdict"] in LISTED_VERDICTS]
     return {
         "verdict": verdict, "exit_code": EXIT[verdict], "pass": verdict == "PASS",
         "comparable": not reasons, "not_comparable_because": reasons,
@@ -849,7 +865,7 @@ def compare(new: dict[str, Any] | list[dict[str, Any]], old: dict[str, Any] | li
         "times_judged_against_a_measured_spread": not reasons and any(
             row.get("judged") and row["kind"] in ("time", "rate") for row in rows),
         "rows": rows, "worse_that_decide": len(regressions), "not_decided": len(unjudged),
-        "rows_judged": listed,
+        "rows_judged": len(judged), "rows_listed": len(listed),
         "regressions": [dict(brief(row), evidence=row.get("evidence"), reason=row.get("reason"))
                         for row in regressions],
         "not_enough_evidence": [dict(brief(row), reason=row.get("reason")) for row in unjudged],
@@ -869,15 +885,36 @@ def headline(report: dict[str, Any]) -> str:
                 "(a regression)" + (f"; {report['not_decided']} could not be judged (not enough evidence)"
                                     if report["not_decided"] else ""))
     if verdict == "NOT DECIDED":
+        # How many numbers were judged, how many rows were only listed, and why each number that was
+        # not judged was not. A reader must not take a listed row for a judged number.
         kinds = report.get("not_enough_evidence_by_kind") or {}
-        parts = [f"{count} are never judged (fewer than {GROSS_MIN_OBSERVATIONS} observations)"
-                 if key == WHY_UNJUDGED
-                 else f"{count} rest on fewer than {TIME_MIN_OBSERVATIONS} observations" if key == WHY_TOO_FEW
-                 else f"{count} have earlier runs too far apart to see a small change" if key == WHY_NOISY
-                 else f"{count} have one earlier run only" if key == WHY_ONE_REFERENCE else f"{count} ({key})"
-                 for key, count in kinds.items()]
-        return (f"NOT DECIDED (not enough evidence): no regression in the {report['rows_judged']} numbers "
-                f"that could be judged, and {report['not_decided']} could not be judged: "
+        words = {WHY_UNJUDGED: ("is never judged", "are never judged"),
+                 WHY_TOO_FEW: ("rests on fewer than", "rest on fewer than"),
+                 WHY_NOISY: ("has earlier runs too far apart to see a small change",
+                            "have earlier runs too far apart to see a small change"),
+                 WHY_ONE_REFERENCE: ("has one earlier run only", "have one earlier run only"),
+                 WHY_SIZE: ("is the size of a block that not every run has",
+                           "are sizes of a block that not every run has"),
+                 WHY_WITHHELD: ("is withheld in the new run for a stated reason",
+                               "are withheld in the new run for a stated reason"),
+                 WHY_ABSENT: ("is absent from an earlier run", "are absent from an earlier run")}
+        parts = []
+        for key, count in kinds.items():
+            if key not in words:
+                parts.append(f"{count} ({key})")
+                continue
+            text = f"{count} {words[key][0 if count == 1 else 1]}"
+            if key == WHY_UNJUDGED:
+                text += f" (fewer than {GROSS_MIN_OBSERVATIONS} observations)"
+            elif key == WHY_TOO_FEW:
+                text += f" {TIME_MIN_OBSERVATIONS} observations"
+            parts.append(text)
+        listed = ("" if not report.get("rows_listed") else
+                  f" ({report['rows_listed']} {'row' if report['rows_listed'] == 1 else 'rows'} "
+                  "are listed only or not measured)")
+        numbers = "number" if report["rows_judged"] == 1 else "numbers"
+        return (f"NOT DECIDED (not enough evidence): no regression in the {report['rows_judged']} {numbers} "
+                f"judged{listed}, and {report['not_decided']} could not be judged: "
                 + "; ".join(parts) + ". This is not a pass, and not a regression.")
     return "PASS: every number judged, times against the measured spread"
 
