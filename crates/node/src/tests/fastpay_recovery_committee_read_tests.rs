@@ -63,7 +63,7 @@ fn two_epoch_fixture(name: &str) -> (std::path::PathBuf, postfiat_types::LedgerS
         max_validity_blocks: 20,
         max_recovery_blocks: 20,
     });
-    ledger.fastpay_recovery_committees = vec![committee(1, 10, 100, 1), committee(2, 101, 200, 11)];
+    ledger.fastpay_recovery_committees = postfiat_types::ledger_vec(vec![committee(1, 10, 100, 1), committee(2, 101, 200, 11)]);
     store.write_ledger(&ledger).expect("write ledger");
     (data_dir, ledger)
 }

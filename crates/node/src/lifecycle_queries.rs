@@ -953,7 +953,7 @@ pub(super) fn init_with_genesis(
 pub fn genesis_ledger_state(genesis: &Genesis, faucet_account: Account) -> io::Result<LedgerState> {
     validate_genesis_faucet_balance(&faucet_account, genesis)?;
     let mut ledger = LedgerState::new(vec![faucet_account]);
-    ledger.external_lanes = genesis.genesis_external_lane_states();
+    ledger.external_lanes = postfiat_types::ledger_vec(genesis.genesis_external_lane_states());
     Ok(ledger)
 }
 

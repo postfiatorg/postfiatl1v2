@@ -89,7 +89,7 @@ pub fn build_fastlane_checkpoint(
         deposit_preimage.extend_from_slice(&deposit_id.0);
     }
     let mut redeemed_preimage = Vec::new();
-    let mut redeemed = ledger.redeemed_fast_lane_exit_claims.clone();
+    let mut redeemed = ledger.redeemed_fast_lane_exit_claims.to_vec();
     redeemed.sort();
     redeemed.dedup();
     for claim_id in redeemed {
@@ -259,7 +259,7 @@ pub fn anchor_fastlane_checkpoint(
     for deposit_id in deposits {
         deposit_preimage.extend_from_slice(&deposit_id.0);
     }
-    let mut redeemed = ledger.redeemed_fast_lane_exit_claims.clone();
+    let mut redeemed = ledger.redeemed_fast_lane_exit_claims.to_vec();
     redeemed.sort();
     redeemed.dedup();
     let mut redeemed_preimage = Vec::new();

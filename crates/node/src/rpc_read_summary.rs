@@ -172,7 +172,7 @@ fn build_rpc_read_summary(
             committed_registry,
         ),
         fastpay_recovery_policy: ledger.fastpay_recovery_policy.clone(),
-        fastpay_recovery_committees: ledger.fastpay_recovery_committees.clone(),
+        fastpay_recovery_committees: ledger.fastpay_recovery_committees.to_vec(),
     })
 }
 

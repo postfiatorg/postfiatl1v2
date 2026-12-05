@@ -2619,7 +2619,7 @@ fn matching_confirmed_fence<'a>(
 }
 
 fn restore_fastpay_swap_removed_inputs(
-    owned_objects: &mut Vec<postfiat_types::OwnedObject>,
+    owned_objects: &mut postfiat_types::LedgerVec<postfiat_types::OwnedObject>,
     prior_objects: &[FastPayPriorObjectV1],
 ) -> io::Result<()> {
     for prior in prior_objects {
@@ -3470,7 +3470,7 @@ mod burn5_recovery_tests {
         let mut ledger = LedgerState::empty();
         let mut other = object.clone();
         other.id = "22".repeat(48);
-        ledger.owned_objects = vec![other.clone(), object.clone()];
+        ledger.owned_objects = postfiat_types::ledger_vec(vec![other.clone(), object.clone()]);
         let inputs = vec![
             postfiat_types::OwnedObjectRef {
                 id: object.id.clone(),
@@ -3499,7 +3499,7 @@ mod burn5_recovery_tests {
                 spare_2.clone(),
             ],
         ] {
-            ledger.owned_objects = objects;
+            ledger.owned_objects = postfiat_types::ledger_vec(objects);
             let certificate = postfiat_types::OwnedTransferCertificateV3 {
                 order: postfiat_types::OwnedTransferOrderV3 {
                     domain: postfiat_types::OwnedCertificateDomain {

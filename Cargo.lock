@@ -3333,6 +3333,7 @@ dependencies = [
  "postfiat-privacy-binius-wallet",
  "postfiat-privacy-orchard",
  "postfiat-rpc-sdk",
+ "postfiat-state-engine",
  "postfiat-storage",
  "postfiat-types",
  "rand 0.8.8",
@@ -3344,6 +3345,7 @@ dependencies = [
  "sha2 0.10.9",
  "sha3 0.11.0",
  "socket2 0.6.5",
+ "tempfile",
  "zeroize",
 ]
 
@@ -3523,6 +3525,7 @@ dependencies = [
  "base64 0.22.1",
  "imbl",
  "postfiat-crypto-provider",
+ "proptest",
  "serde",
  "serde_cbor",
  "serde_json",

@@ -1459,7 +1459,7 @@ fn external_lane_export_root_orders_leaves_by_receipt_across_lanes() {
     let mut old = packet("base-other", 0, "0d");
     old.exported_at_height = 8;
     second.exports = vec![old, packet("base-other", 1, "0b")];
-    ledger.external_lanes = vec![first, second];
+    ledger.external_lanes = postfiat_types::ledger_vec(vec![first, second]);
     let receipts = ["0a", "0e", "0b", "0c"]
         .iter()
         .map(|tx| export_receipt(&tx.repeat(48), *tx != "0e"))

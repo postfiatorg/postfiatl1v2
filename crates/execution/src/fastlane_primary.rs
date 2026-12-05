@@ -710,7 +710,7 @@ mod tests {
             public_key_hex: None,
             flags: 0,
         }]);
-        ledger.owned_objects = vec![
+        ledger.owned_objects = postfiat_types::ledger_vec(vec![
             OwnedObject {
                 id: "occupied-object".to_string(),
                 version: 1,
@@ -719,7 +719,7 @@ mod tests {
                 asset: "PFT".to_string(),
             };
             postfiat_types::MAX_OWNED_OBJECTS
-        ];
+        ]);
         let account_before = ledger.accounts[0].clone();
         let deposit = OwnedDepositV1 {
             domain: FastSwapChainDomainV1 {
