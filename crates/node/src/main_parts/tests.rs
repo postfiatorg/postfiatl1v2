@@ -14,6 +14,7 @@ mod pq_rehearsal_issue;
 include!("tests/private_action_proof_six_validator_tests.rs");
 include!("tests/private_action_pricing_six_validator_tests.rs");
 include!("tests/validator_set_change_tests.rs");
+include!("tests/pftl_uniswap_export_rotation_tests.rs");
 include!("tests/quorum_delivery_six_validator_tests.rs");
 
 #[test]

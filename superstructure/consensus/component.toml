@@ -14,6 +14,9 @@ path = "docs/governance/cobalt-research-spec.md"
 # The node crate also holds consensus code: votes, vote locks, finality and the Cobalt runtime. These files are claimed here, file by file. The most specific claim wins.
 paths = [
     "crates/consensus_cobalt", "crates/cobalt_decision_oracle",
+    "crates/types/src/compact_vote.rs",
+    "crates/types/src/compact_vote/",
+    "scripts/compact-vote-size-model",
     "crates/node/src/consensus_artifacts.rs",
     "crates/node/src/consensus_v2_finality.rs",
     "crates/node/src/consensus_v2_store.rs",
@@ -30,7 +33,13 @@ paths = [
     "crates/node/src/storage_vote_guard.rs",
     "crates/node/src/vote_locks.rs",
 ]
-keywords = ["cobalt"]   # source files that name one of these belong to this component
+keywords = ["cobalt", "compact_vote", "CompactVote", "compact vote", "compact-vote", "vote bloat"]   # source files that name one of these belong to this component
+
+[[docs]]
+path = "docs/specs/consensus-compact-vote-v1.md"
+
+[[docs]]
+path = "docs/status/vote-bloat-work-state.md"
 
 [[docs]]
 path = "docs/governance/cobalt-activate-or-retire-research-spec.md"

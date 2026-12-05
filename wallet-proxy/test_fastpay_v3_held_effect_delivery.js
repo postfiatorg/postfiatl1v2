@@ -38,6 +38,19 @@ async function main() {
               block_height: 100, block_tip_hash: 'tip', state_root: 'root',
               validator_id: validatorId, validator_count: VALIDATOR_COUNT, chain_id: 'postfiat-wan-devnet',
             };
+          } else if (request.method === 'fastpay_recovery_committee') {
+            result = {
+              schema: 'postfiat-fastpay-recovery-committee-v1',
+              active: true,
+              committee: {
+                committee_epoch: 1,
+                registry_root: 'root-epoch-1',
+                quorum: 5,
+                validators: Array.from({ length: VALIDATOR_COUNT }, (_, idx) => ({
+                  validator_id: `validator-${idx}`,
+                })),
+              },
+            };
           } else {
             const lock = JSON.parse(request.params.cert_json).order.recovery.lock_id;
             const key = `${validatorId}/${lock}`;

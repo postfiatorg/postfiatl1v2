@@ -168,7 +168,7 @@
                 asset_id: asset_id.clone(),
                 amount: ingress_amount,
                 fee: 0,
-                note_seed_hex: bytes_to_hex(&[31u8; 32]),
+                note_seed_hex: Some(bytes_to_hex(&[31u8; 32])),
                 encrypted_output_hex: None,
                 ingress_file: ingress_file.clone(),
                 note_file: data_dir.join("ingress-note.json"),

@@ -13,6 +13,7 @@ are still active is the owner's decision.
 
 ## Active
 
+- [NAVCoin MetaMask Ethereum export qualification](active/MILESTONE-navcoin-metamask-roundtrip.md)
 - [PFT as an ERC-20 on Base: the Coinbase listing path](active/pft-erc20-base-listing-milestone.md): this lane's priority from 2026-10-26
 - [User-proven shielded actions (W-1): the wallet app's private path](active/user-proven-shielded-actions-milestone.md)
 - [Next Validator Release Plan (after the conference)](active/next-validator-release-plan-20261005.md)

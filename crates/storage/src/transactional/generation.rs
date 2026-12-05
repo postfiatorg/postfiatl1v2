@@ -45,6 +45,25 @@ pub struct GenerationVerificationReport {
     pub verification: LogicalIntegrityReport,
 }
 
+/// The node-local read summary (`postfiat-node`'s `rpc_read_summary.v1`). It
+/// is derived from the store meta; a tool that changes the meta outside a
+/// block commit removes it.
+pub const RPC_READ_SUMMARY_FILE: &str = "rpc_read_summary.v1";
+
+/// Removes `data_dir`'s read summary and flushes the removal; a missing
+/// summary is not an error, but its directory is still flushed: an earlier
+/// attempt may have removed it and then failed to flush, and no attempt
+/// returns before the removal is durable.
+pub fn remove_rpc_read_summary(data_dir: &Path) -> io::Result<()> {
+    let path = data_dir.join(RPC_READ_SUMMARY_FILE);
+    match std::fs::remove_file(&path) {
+        // The directory flush is Unix-only, as for every other removal here.
+        Ok(()) => crate::sync_parent_dir(&path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => crate::sync_parent_dir(&path),
+        Err(error) => Err(error),
+    }
+}
+
 /// Run the authenticated logical scan using an existing generation and its node-local
 /// key. Opening for maintenance must never initialize a missing key or redb database.
 pub fn verify_existing_generation(
@@ -95,6 +114,9 @@ pub fn verify_existing_generation(
             "unexpected transactional chain, genesis or protocol",
         ));
     }
+    // The node's read summary carries the meta this scan changes; readers
+    // fall back to the store until the next commit writes a new one.
+    remove_rpc_read_summary(data_dir)?;
     let verification = database.verify_and_mark_full_integrity()?;
     let metadata = database.meta()?;
     if metadata.last_full_verification_height != Some(verification.finalized_height)

@@ -10,6 +10,9 @@ publish = false
 [lib]
 path = "src/lib.rs"
 
+[features]
+experimental-slh = ["postfiat-crypto-provider/experimental-slh"]
+
 [dependencies]
 curve25519-dalek = { version = "4.1.3", default-features = false }
 postfiat-bridge = { path = "../bridge" }

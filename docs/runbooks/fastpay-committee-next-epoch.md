@@ -78,7 +78,10 @@ What this means:
 This runbook is written for the live fleet as it is today: release
 `train-a-r9`, key-file mode (`validator_keys.json` in each data directory), and
 no validator block loop. Blocks come only from certified rounds started by
-hand or by the wallet proxy.
+hand or by the wallet proxy. This assumes the deployed proxy: the wallet proxy
+on `main` since #415 no longer routes a request to the validator whose turn it
+is, and its pull request says not to deploy it for validators without the
+block loop.
 
 - **The commands need a newer release.** `train-a-r9` lacks:
   - `fastpay-committee-check`;

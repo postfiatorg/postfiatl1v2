@@ -11,6 +11,15 @@ use std::{
 
 mod address;
 pub use address::*;
+pub mod signature;
+pub use signature::{
+    AllowedSchemes, SignatureError, SignatureFamily, SignatureKeyPair, SignatureScheme,
+    MAX_SIGNATURE_CONTEXT_BYTES, ML_DSA_65_PRIVATE_KEY_BYTES, ML_DSA_87_ALGORITHM,
+    ML_DSA_87_PRIVATE_KEY_BYTES, ML_DSA_87_PUBLIC_KEY_BYTES, ML_DSA_87_SIGNATURE_BYTES,
+    SLH_DSA_256S_PRIVATE_KEY_BYTES, SLH_DSA_256S_PUBLIC_KEY_BYTES, SLH_DSA_256S_SIGNATURE_BYTES,
+    SLH_DSA_SHA2_256S_ALGORITHM, SLH_DSA_SHAKE_256S_ALGORITHM,
+    UNSUPPORTED_SIGNATURE_ALGORITHM_CODE,
+};
 
 pub const CRATE_PURPOSE: &str = "versioned post-quantum crypto provider interfaces";
 pub const ML_DSA_65_ALGORITHM: &str = "ML-DSA-65";
@@ -21,11 +30,21 @@ pub const BLOCK_CERTIFICATE_SIGNATURE_CONTEXT: &[u8] = b"postfiat-l1-v2/block-ce
 pub const BRIDGE_WITNESS_SIGNATURE_CONTEXT: &[u8] = b"postfiat-l1-v2/bridge-witness/v1";
 pub const ADMISSION_RECEIPT_SIGNATURE_CONTEXT: &[u8] = b"postfiat-l1-v2/admission-receipt/v1";
 
-#[derive(Debug)]
 pub struct MlDsa65KeyPair {
     pub public_key: Vec<u8>,
     pub private_key: Zeroizing<Vec<u8>>,
 }
+
+impl std::fmt::Debug for MlDsa65KeyPair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MlDsa65KeyPair")
+            .field("public_key_len", &self.public_key.len())
+            .finish_non_exhaustive()
+    }
+}
+
+// The private field owns a Zeroizing<Vec<u8>> and wipes its allocation on drop.
+impl zeroize::ZeroizeOnDrop for MlDsa65KeyPair {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CryptoError {
@@ -108,6 +127,8 @@ pub fn ml_dsa_65_verify_with_context(
     signature: &[u8],
     context: &[u8],
 ) -> bool {
+    #[cfg(feature = "admission-work-counts")]
+    WORK_COUNT.with(|n| n.set(n.get() + 1));
     #[cfg(feature = "sp1-cycle-tracking")]
     sp1_zkvm::io::write(1, b"cycle-tracker-report-start:mldsa.verify.total\n");
     let verified = (|| {
@@ -599,4 +620,12 @@ mod tests {
         let decoded = hex_to_bytes(&encoded).expect("decode");
         assert_eq!(decoded, bytes);
     }
+}
+
+#[cfg(feature = "admission-work-counts")]
+std::thread_local! { static WORK_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(feature = "admission-work-counts")]
+pub fn take_signature_verifications() -> u64 {
+    WORK_COUNT.with(|n| n.replace(0))
 }

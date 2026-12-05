@@ -880,6 +880,69 @@ fn build_orchard_deposit_action_file(
     Ok(BuiltOrchardDepositAction { file, report })
 }
 
+pub const ASSET_ORCHARD_INGRESS_REUSED_NOTE_SEED: &str = "asset_orchard_ingress_reused_note_seed";
+
+pub fn generate_random_asset_orchard_note_seed_hex() -> io::Result<String> {
+    use std::io::Read;
+    let mut bytes = [0u8; 32];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes_to_hex(&bytes))
+}
+
+fn used_asset_orchard_ingress_seed_digests(
+) -> &'static std::sync::Mutex<std::collections::HashSet<(PathBuf, String)>> {
+    static USED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<(PathBuf, String)>>,
+    > = std::sync::OnceLock::new();
+    USED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn asset_orchard_ingress_seed_guard_key(data_dir: &Path, note_seed_hex: &str) -> (PathBuf, String) {
+    let dir_key = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    let digest = bytes_to_hex(&hash_bytes(
+        "postfiat.asset_orchard.note_seed_reuse_guard.v1",
+        note_seed_hex.trim().to_ascii_lowercase().as_bytes(),
+    ));
+    (dir_key, digest)
+}
+
+fn ensure_asset_orchard_ingress_note_seed_fresh(
+    store: &NodeStore,
+    data_dir: &Path,
+    note_seed_hex: &str,
+    wallet_note: &AssetOrchardWalletNote,
+) -> io::Result<(PathBuf, String)> {
+    let guard_key = asset_orchard_ingress_seed_guard_key(data_dir, note_seed_hex);
+    {
+        let used = used_asset_orchard_ingress_seed_digests()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if used.contains(&guard_key) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{ASSET_ORCHARD_INGRESS_REUSED_NOTE_SEED}: AssetOrchard ingress note seed was already used in this process; generate a fresh 32-byte note seed for every deposit"
+                ),
+            ));
+        }
+    }
+    let shielded = store.read_shielded()?;
+    let cmx = wallet_note.output_commitment.as_hex();
+    if shielded
+        .orchard
+        .as_ref()
+        .is_some_and(|pool| pool.output_commitments.iter().any(|existing| existing == cmx))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{ASSET_ORCHARD_INGRESS_REUSED_NOTE_SEED}: AssetOrchard ingress note seed produces an output commitment already present in the shielded pool; generate a fresh 32-byte note seed for every deposit"
+            ),
+        ));
+    }
+    Ok(guard_key)
+}
+
 pub fn create_asset_orchard_ingress(
     options: AssetOrchardIngressCreateOptions,
 ) -> io::Result<AssetOrchardIngressReport> {
@@ -978,15 +1041,30 @@ pub fn create_asset_orchard_ingress(
     let burn_transaction_id = asset_transaction_tx_id(&burn_transaction);
     let genesis_hash_32 = asset_orchard_domain_genesis_hash(&genesis_hash(&genesis))
         .map_err(invalid_data)?;
+    let note_seed_hex = match options.note_seed_hex {
+        Some(explicit) => {
+            eprintln!(
+                "warning: explicit note_seed_hex supplied; a note seed must never be reused across deposits"
+            );
+            explicit
+        }
+        None => generate_random_asset_orchard_note_seed_hex()?,
+    };
     let wallet_note = build_asset_orchard_wallet_note(
         &genesis.chain_id,
         genesis_hash_32,
         genesis.protocol_version,
         &options.asset_id,
         options.amount,
-        &options.note_seed_hex,
+        &note_seed_hex,
     )
     .map_err(invalid_data)?;
+    let seed_guard_key = ensure_asset_orchard_ingress_note_seed_fresh(
+        &store,
+        &options.data_dir,
+        &note_seed_hex,
+        &wallet_note,
+    )?;
     let encrypted_output = bytes_to_hex(
         &encrypt_asset_orchard_wallet_note(
             &genesis.chain_id,
@@ -998,6 +1076,9 @@ pub fn create_asset_orchard_ingress(
         .to_bytes()
         .map_err(invalid_data)?,
     );
+    let attach_commitment_opening = asset_execution_compatibility
+        .orchard_ingress_binding_v1_activation_height
+        .is_some();
     let payload = AssetOrchardIngressV2ActionPayload {
         burn_transaction,
         pool_id: ASSET_ORCHARD_POOL_ID_V1.to_string(),
@@ -1005,8 +1086,18 @@ pub fn create_asset_orchard_ingress(
         amount: options.amount,
         output_commitment: wallet_note.output_commitment.as_hex().to_string(),
         encrypted_output,
+        commitment_opening: attach_commitment_opening.then(|| {
+            asset_orchard_ingress_commitment_opening_from_public(&wallet_note.note)
+        }),
     };
     validate_asset_orchard_ingress_v2_payload(&payload)?;
+    if attach_commitment_opening {
+        validate_asset_orchard_ingress_v2_commitment_binding(&genesis, &payload).map_err(
+            |(code, message)| {
+                io::Error::new(io::ErrorKind::InvalidInput, format!("{code}: {message}"))
+            },
+        )?;
+    }
     let ingress_file = AssetOrchardIngressFile {
         schema: ASSET_ORCHARD_INGRESS_FILE_SCHEMA.to_string(),
         payload,
@@ -1014,6 +1105,10 @@ pub fn create_asset_orchard_ingress(
     let ingress_json = serde_json::to_string_pretty(&ingress_file).map_err(invalid_data)?;
     atomic_write(&options.ingress_file, format!("{ingress_json}\n"))?;
     write_asset_orchard_wallet_note_file(&options.note_file, &wallet_note)?;
+    used_asset_orchard_ingress_seed_digests()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(seed_guard_key);
     Ok(AssetOrchardIngressReport {
         schema: ASSET_ORCHARD_INGRESS_REPORT_SCHEMA.to_string(),
         ingress_file: options.ingress_file.display().to_string(),
@@ -1039,8 +1134,26 @@ pub fn create_asset_orchard_ingress_batch(
 ) -> io::Result<ShieldedActionBatch> {
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
+    let governance = store.read_governance()?;
     let file = read_asset_orchard_ingress_file(&options.ingress_file)?;
     validate_asset_orchard_ingress_v2_payload(&file.payload)?;
+    if file.payload.commitment_opening.is_some() {
+        if postfiat_types::orchard_ingress_binding_v1_activation_height(&genesis, &governance)
+            .is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{ASSET_ORCHARD_INGRESS_V2_COMMITMENT_OPENING_NOT_ACTIVE}: AssetOrchard ingress v2 commitment_opening is refused while orchard_ingress_binding_v1_activation_height is unset"
+                ),
+            ));
+        }
+        validate_asset_orchard_ingress_v2_commitment_binding(&genesis, &file.payload).map_err(
+            |(code, message)| {
+                io::Error::new(io::ErrorKind::InvalidInput, format!("{code}: {message}"))
+            },
+        )?;
+    }
     let batch = build_shielded_action_batch(
         &genesis,
         vec![ShieldedAction::AssetOrchardIngressV2(file.payload)],
@@ -1196,6 +1309,112 @@ fn asset_orchard_batch_local_commitments(
     Ok(combined)
 }
 
+pub fn sound_circuits_v1_state_for_next_block_in_data_dir(
+    data_dir: &Path,
+) -> io::Result<(Option<u64>, u64, bool)> {
+    let store = NodeStore::new(data_dir);
+    let genesis = store.read_genesis()?;
+    sound_circuits_v1_state_for_next_block(&store, &genesis)
+}
+
+pub(crate) fn sound_circuits_v1_state_for_next_block(
+    store: &NodeStore,
+    genesis: &Genesis,
+) -> io::Result<(Option<u64>, u64, bool)> {
+    // Hold one scoped lease so governance, chain tip, and history checkpoint
+    // share a single transactional store open (or reuse a caller's lease).
+    let _store_lease = store.transactional_store_lease()?;
+    let governance = store.read_governance()?;
+    let chain_tip = read_chain_tip_or_reconstruct_for_genesis_read_only(store, genesis)?;
+    let next_height = chain_tip
+        .height
+        .checked_add(1)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block height overflow"))?;
+    let activation_height = governance.asset_orchard_sound_circuits_v1_activation_height();
+    let active = asset_execution_compatibility_for_genesis_and_governance(genesis, &governance)
+        .asset_orchard_sound_circuits_v1_active(next_height);
+    Ok((activation_height, next_height, active))
+}
+
+pub(crate) fn sound_circuits_v1_active_for_next_block(
+    store: &NodeStore,
+    genesis: &Genesis,
+) -> io::Result<bool> {
+    sound_circuits_v1_state_for_next_block(store, genesis).map(|(_, _, active)| active)
+}
+
+pub fn should_prewarm_pre_cutover_asset_orchard_verifying_keys(data_dir: &Path) -> bool {
+    !sound_circuits_v1_state_for_next_block_in_data_dir(data_dir)
+        .map(|(_, _, active)| active)
+        .unwrap_or(false)
+}
+
+/// Derive the pre-cutover verifier prewarm decision from an already-read
+/// [`StatusReport`] without reopening the store.
+pub fn should_prewarm_pre_cutover_asset_orchard_verifying_keys_for_status(
+    status: &StatusReport,
+) -> bool {
+    let Some(next_height) = status.block_height.checked_add(1) else {
+        return true;
+    };
+    !AssetExecutionCompatibility::strict()
+        .with_asset_orchard_sound_circuits_v1_activation_height(
+            status.asset_orchard_sound_circuits_v1_activation_height,
+        )
+        .asset_orchard_sound_circuits_v1_active(next_height)
+}
+
+pub fn prewarm_asset_orchard_verifying_keys(
+    include_pre_cutover: bool,
+    warm_swap: bool,
+    warm_private_egress: bool,
+) -> Result<(), String> {
+    if warm_swap {
+        let verifying_key = postfiat_privacy_orchard::AssetOrchardSwapVerifyingKey::cached()
+            .map_err(|error| format!("shielded verifier prewarm failed: {error}"))?;
+        verifying_key
+            .metadata()
+            .validate_release_pin()
+            .map_err(|error| format!("shielded verifier release pin failed: {error}"))?;
+        if include_pre_cutover {
+            let pre_cutover_vk =
+                postfiat_privacy_orchard::AssetOrchardSwapVerifyingKey::cached_for_pre_cutover()
+                    .map_err(|error| {
+                        format!("pre-cutover swap verifier prewarm failed: {error}")
+                    })?;
+            pre_cutover_vk
+                .metadata()
+                .validate_release_pin()
+                .map_err(|error| {
+                    format!("pre-cutover swap verifier release pin failed: {error}")
+                })?;
+        }
+    }
+    if warm_private_egress {
+        let private_egress_verifying_key =
+            postfiat_privacy_orchard::AssetOrchardPrivateEgressVerifyingKey::cached()
+                .map_err(|error| format!("private-egress verifier prewarm failed: {error}"))?;
+        private_egress_verifying_key
+            .metadata()
+            .validate_release_pin()
+            .map_err(|error| format!("private-egress verifier release pin failed: {error}"))?;
+        if include_pre_cutover {
+            let pre_cutover_vk =
+                postfiat_privacy_orchard::AssetOrchardPrivateEgressVerifyingKey::cached_for_pre_cutover()
+                    .map_err(|error| {
+                        format!("pre-cutover private-egress verifier prewarm failed: {error}")
+                    })?;
+            pre_cutover_vk
+                .metadata()
+                .validate_release_pin()
+                .map_err(|error| {
+                    format!("pre-cutover private-egress verifier release pin failed: {error}")
+                })?;
+        }
+    }
+    Ok(())
+}
+
 pub fn create_asset_orchard_private_egress(
     options: AssetOrchardPrivateEgressCreateOptions,
 ) -> io::Result<AssetOrchardPrivateEgressReport> {
@@ -1209,19 +1428,23 @@ pub fn create_asset_orchard_private_egress(
     )?;
 
     let stage_start = std::time::Instant::now();
-    let store = NodeStore::new(&options.data_dir);
-    let genesis = store.read_genesis()?;
-    let shielded = store.read_shielded()?;
-    let pool = shielded
-        .orchard
-        .as_ref()
-        .filter(|pool| pool.pool_id == ASSET_ORCHARD_POOL_ID_V1)
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "AssetOrchard pool is empty; ingress asset-typed notes before private egress",
-            )
-        })?;
+    let (genesis, pool, sound_circuits_active) = {
+        let store = NodeStore::new(&options.data_dir);
+        let _store_lease = store.transactional_store_lease()?;
+        let genesis = store.read_genesis()?;
+        let shielded = store.read_shielded()?;
+        let pool = shielded
+            .orchard
+            .filter(|pool| pool.pool_id == ASSET_ORCHARD_POOL_ID_V1)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "AssetOrchard pool is empty; ingress asset-typed notes before private egress",
+                )
+            })?;
+        let sound_circuits_active = sound_circuits_v1_active_for_next_block(&store, &genesis)?;
+        (genesis, pool, sound_circuits_active)
+    };
     timing.store_state_load_ms = node_timing_elapsed_ms(stage_start);
 
     let stage_start = std::time::Instant::now();
@@ -1239,7 +1462,7 @@ pub fn create_asset_orchard_private_egress(
         &pool.output_commitments,
         &options.pending_output_commitments,
     )?;
-    let built = build_asset_orchard_private_egress_action(
+    let built = build_asset_orchard_private_egress_action_with_cutover(
         &genesis.chain_id,
         genesis_hash_32,
         genesis.protocol_version,
@@ -1251,6 +1474,7 @@ pub fn create_asset_orchard_private_egress(
         &options.policy_id,
         &options.disclosure_hash,
         &pool_output_commitments,
+        sound_circuits_active,
     )
     .map_err(invalid_data)?;
     timing.action_build_ms = node_timing_elapsed_ms(stage_start);
@@ -1259,13 +1483,14 @@ pub fn create_asset_orchard_private_egress(
     reset_asset_orchard_private_egress_timings();
     let stage_start = std::time::Instant::now();
     let domain = orchard_authorizing_domain(&genesis, &built.action.pool_id)?;
-    verify_serialized_asset_orchard_private_egress_action(
+    verify_serialized_asset_orchard_private_egress_action_with_cutover(
         &built.action,
         &domain,
         &options.to,
         &asset_id,
         &options.policy_id,
         &options.disclosure_hash,
+        sound_circuits_active,
     )
     .map_err(invalid_data)?;
     timing.serialized_action_verification_ms = node_timing_elapsed_ms(stage_start);
@@ -1281,7 +1506,11 @@ pub fn create_asset_orchard_private_egress(
         options.policy_id.clone(),
         options.disclosure_hash.clone(),
     );
-    validate_asset_orchard_private_egress_payload_for_genesis(&genesis, &payload)?;
+    validate_asset_orchard_private_egress_payload_for_genesis_with_cutover(
+        &genesis,
+        &payload,
+        sound_circuits_active,
+    )?;
     timing.payload_genesis_validation_ms = node_timing_elapsed_ms(stage_start);
     timing.payload_genesis_validation_breakdown =
         take_asset_orchard_private_egress_timings();
@@ -1334,9 +1563,14 @@ pub fn create_asset_orchard_private_egress_batch(
     let file = read_asset_orchard_private_egress_file(&options.egress_file)?;
     timing.egress_file_read_ms = node_timing_elapsed_ms(stage_start);
 
+    let sound_circuits_active = sound_circuits_v1_active_for_next_block(&store, &genesis)?;
     reset_asset_orchard_private_egress_timings();
     let stage_start = std::time::Instant::now();
-    validate_asset_orchard_private_egress_payload_for_genesis(&genesis, &file.payload)?;
+    validate_asset_orchard_private_egress_payload_for_genesis_with_cutover(
+        &genesis,
+        &file.payload,
+        sound_circuits_active,
+    )?;
     timing.payload_genesis_validation_ms = node_timing_elapsed_ms(stage_start);
     timing.payload_genesis_validation_breakdown =
         take_asset_orchard_private_egress_timings();
@@ -1369,20 +1603,24 @@ pub fn create_asset_orchard_private_primary_issue(
         options.overwrite,
         "AssetOrchard private-primary output note file",
     )?;
-    let store = NodeStore::new(&options.data_dir);
-    let genesis = store.read_genesis()?;
-    let ledger = store.read_ledger()?;
-    let shielded = store.read_shielded()?;
-    let pool = shielded
-        .orchard
-        .as_ref()
-        .filter(|pool| pool.pool_id == ASSET_ORCHARD_POOL_ID_V1)
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "AssetOrchard pool is empty; ingress private settlement before private-primary issue",
-            )
-        })?;
+    let (genesis, ledger, pool, sound_circuits_active) = {
+        let store = NodeStore::new(&options.data_dir);
+        let _store_lease = store.transactional_store_lease()?;
+        let genesis = store.read_genesis()?;
+        let ledger = store.read_ledger()?;
+        let shielded = store.read_shielded()?;
+        let pool = shielded
+            .orchard
+            .filter(|pool| pool.pool_id == ASSET_ORCHARD_POOL_ID_V1)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "AssetOrchard pool is empty; ingress private settlement before private-primary issue",
+                )
+            })?;
+        let sound_circuits_active = sound_circuits_v1_active_for_next_block(&store, &genesis)?;
+        (genesis, ledger, pool, sound_circuits_active)
+    };
     let route = ledger
         .pftl_uniswap_routes
         .iter()
@@ -1408,7 +1646,7 @@ pub fn create_asset_orchard_private_primary_issue(
         &pool.output_commitments,
         &options.pending_output_commitments,
     )?;
-    let built = build_asset_orchard_private_primary_issue_action(
+    let built = build_asset_orchard_private_primary_issue_action_with_cutover(
         &genesis.chain_id,
         genesis_hash_32,
         genesis.protocol_version,
@@ -1430,18 +1668,23 @@ pub fn create_asset_orchard_private_primary_issue(
         &route.settlement_asset_id,
         &route.native_nav_asset_id,
         &pool_output_commitments,
+        sound_circuits_active,
     )
     .map_err(invalid_data)?;
     let domain = orchard_authorizing_domain(&genesis, &built.action.pool_id)?;
-    verify_serialized_asset_orchard_private_primary_issue_action(
+    verify_serialized_asset_orchard_private_primary_issue_action_with_cutover(
         &built.action,
         &domain,
         &route.settlement_asset_id,
         &route.native_nav_asset_id,
+        sound_circuits_active,
     )
     .map_err(invalid_data)?;
     let payload = asset_orchard_private_primary_issue_payload_from_action(&built.action)?;
-    validate_asset_orchard_private_primary_issue_payload(&payload)?;
+    validate_asset_orchard_private_primary_issue_payload_for_cutover(
+        &payload,
+        sound_circuits_active,
+    )?;
     let file = AssetOrchardPrivatePrimaryIssueFile {
         schema: ASSET_ORCHARD_PRIVATE_PRIMARY_ISSUE_FILE_SCHEMA.to_string(),
         payload,
@@ -1483,7 +1726,28 @@ pub fn create_asset_orchard_private_primary_issue_batch(
             "AssetOrchard private-primary issue file schema mismatch",
         ));
     }
-    validate_asset_orchard_private_primary_issue_payload(&file.payload)?;
+    let sound_circuits_active = sound_circuits_v1_active_for_next_block(&store, &genesis)?;
+    validate_asset_orchard_private_primary_issue_payload_for_cutover(
+        &file.payload,
+        sound_circuits_active,
+    )?;
+    let expected_circuit_id =
+        postfiat_privacy_orchard::active_asset_orchard_private_egress_circuit_id(
+            sound_circuits_active,
+        );
+    let inner_action: AssetOrchardPrivateEgressAction =
+        serde_json::from_str(&file.payload.output_validity_action_json).map_err(invalid_data)?;
+    if file.payload.circuit_id != expected_circuit_id
+        || inner_action.circuit_id != expected_circuit_id
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "AssetOrchard private-primary issue batch requires active circuit `{expected_circuit_id}`, got outer `{}` and inner `{}`",
+                file.payload.circuit_id, inner_action.circuit_id
+            ),
+        ));
+    }
     let batch = build_shielded_action_batch(
         &genesis,
         vec![ShieldedAction::AssetOrchardPrivatePrimaryIssueV1(
@@ -1507,20 +1771,24 @@ pub fn create_asset_orchard_private_primary_redeem(
         options.overwrite,
         "AssetOrchard private-primary redeem output note file",
     )?;
-    let store = NodeStore::new(&options.data_dir);
-    let genesis = store.read_genesis()?;
-    let ledger = store.read_ledger()?;
-    let shielded = store.read_shielded()?;
-    let pool = shielded
-        .orchard
-        .as_ref()
-        .filter(|pool| pool.pool_id == ASSET_ORCHARD_POOL_ID_V1)
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "AssetOrchard pool is empty; ingress private NAV before private-primary redemption",
-            )
-        })?;
+    let (genesis, ledger, pool, sound_circuits_active) = {
+        let store = NodeStore::new(&options.data_dir);
+        let _store_lease = store.transactional_store_lease()?;
+        let genesis = store.read_genesis()?;
+        let ledger = store.read_ledger()?;
+        let shielded = store.read_shielded()?;
+        let pool = shielded
+            .orchard
+            .filter(|pool| pool.pool_id == ASSET_ORCHARD_POOL_ID_V1)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "AssetOrchard pool is empty; ingress private NAV before private-primary redemption",
+                )
+            })?;
+        let sound_circuits_active = sound_circuits_v1_active_for_next_block(&store, &genesis)?;
+        (genesis, ledger, pool, sound_circuits_active)
+    };
     let route = ledger
         .pftl_uniswap_routes
         .iter()
@@ -1546,7 +1814,7 @@ pub fn create_asset_orchard_private_primary_redeem(
         &pool.output_commitments,
         &options.pending_output_commitments,
     )?;
-    let built = build_asset_orchard_private_primary_redeem_action(
+    let built = build_asset_orchard_private_primary_redeem_action_with_cutover(
         &genesis.chain_id,
         genesis_hash_32,
         genesis.protocol_version,
@@ -1568,18 +1836,23 @@ pub fn create_asset_orchard_private_primary_redeem(
         &route.settlement_asset_id,
         &route.native_nav_asset_id,
         &pool_output_commitments,
+        sound_circuits_active,
     )
     .map_err(invalid_data)?;
     let domain = orchard_authorizing_domain(&genesis, &built.action.pool_id)?;
-    verify_serialized_asset_orchard_private_primary_issue_action(
+    verify_serialized_asset_orchard_private_primary_issue_action_with_cutover(
         &built.action,
         &domain,
         &route.settlement_asset_id,
         &route.native_nav_asset_id,
+        sound_circuits_active,
     )
     .map_err(invalid_data)?;
     let payload = asset_orchard_private_primary_issue_payload_from_action(&built.action)?;
-    validate_asset_orchard_private_primary_redeem_payload(&payload)?;
+    validate_asset_orchard_private_primary_redeem_payload_for_cutover(
+        &payload,
+        sound_circuits_active,
+    )?;
     let file = AssetOrchardPrivatePrimaryRedeemFile {
         schema: ASSET_ORCHARD_PRIVATE_PRIMARY_REDEEM_FILE_SCHEMA.to_string(),
         payload,
@@ -1621,7 +1894,28 @@ pub fn create_asset_orchard_private_primary_redeem_batch(
             "AssetOrchard private-primary redeem file schema mismatch",
         ));
     }
-    validate_asset_orchard_private_primary_redeem_payload(&file.payload)?;
+    let sound_circuits_active = sound_circuits_v1_active_for_next_block(&store, &genesis)?;
+    validate_asset_orchard_private_primary_redeem_payload_for_cutover(
+        &file.payload,
+        sound_circuits_active,
+    )?;
+    let expected_circuit_id =
+        postfiat_privacy_orchard::active_asset_orchard_private_egress_circuit_id(
+            sound_circuits_active,
+        );
+    let inner_action: AssetOrchardPrivateEgressAction =
+        serde_json::from_str(&file.payload.output_validity_action_json).map_err(invalid_data)?;
+    if file.payload.circuit_id != expected_circuit_id
+        || inner_action.circuit_id != expected_circuit_id
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "AssetOrchard private-primary redeem batch requires active circuit `{expected_circuit_id}`, got outer `{}` and inner `{}`",
+                file.payload.circuit_id, inner_action.circuit_id
+            ),
+        ));
+    }
     let batch = build_shielded_action_batch(
         &genesis,
         vec![ShieldedAction::AssetOrchardPrivatePrimaryRedeemV1(
@@ -1778,19 +2072,23 @@ pub fn create_asset_orchard_swap_action_verified(
         )?;
     }
 
-    let store = NodeStore::new(&options.data_dir);
-    let genesis = store.read_genesis()?;
-    let shielded = store.read_shielded()?;
-    let pool = shielded
-        .orchard
-        .as_ref()
-        .filter(|pool| pool.pool_id == ASSET_ORCHARD_POOL_ID_V1)
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "AssetOrchard pool is empty; ingress asset-typed notes before swapping",
-            )
-        })?;
+    let (genesis, pool, sound_circuits_active) = {
+        let store = NodeStore::new(&options.data_dir);
+        let _store_lease = store.transactional_store_lease()?;
+        let genesis = store.read_genesis()?;
+        let shielded = store.read_shielded()?;
+        let pool = shielded
+            .orchard
+            .filter(|pool| pool.pool_id == ASSET_ORCHARD_POOL_ID_V1)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "AssetOrchard pool is empty; ingress asset-typed notes before swapping",
+                )
+            })?;
+        let sound_circuits_active = sound_circuits_v1_active_for_next_block(&store, &genesis)?;
+        (genesis, pool, sound_circuits_active)
+    };
     let input_notes = [
         read_json_file::<AssetOrchardWalletNote>(
             &options.input_note_files[0],
@@ -1803,7 +2101,7 @@ pub fn create_asset_orchard_swap_action_verified(
     ];
     let genesis_hash_32 = asset_orchard_domain_genesis_hash(&genesis_hash(&genesis))
         .map_err(invalid_data)?;
-    let built = build_asset_orchard_swap_action(
+    let built = build_asset_orchard_swap_action_with_cutover(
         &genesis.chain_id,
         genesis_hash_32,
         genesis.protocol_version,
@@ -1817,10 +2115,16 @@ pub fn create_asset_orchard_swap_action_verified(
             &options.pricing_claim_file,
             "AssetOrchard pricing claim",
         )?,
+        sound_circuits_active,
     )
     .map_err(invalid_data)?;
     let domain = orchard_authorizing_domain(&genesis, &built.action.pool_id)?;
-    verify_serialized_asset_orchard_swap_action(&built.action, &domain).map_err(invalid_data)?;
+    verify_serialized_asset_orchard_swap_action_with_cutover(
+        &built.action,
+        &domain,
+        sound_circuits_active,
+    )
+    .map_err(invalid_data)?;
 
     let action_json = serde_json::to_string_pretty(&built.action).map_err(invalid_data)?;
     atomic_write(&options.action_file, format!("{action_json}\n"))?;
@@ -1967,6 +2271,18 @@ fn asset_orchard_ingress_note_from_public(
         asset_tag_lo: note.asset_tag_lo,
         asset_tag_hi: note.asset_tag_hi,
         value: note.value,
+        rho: note.rho.as_hex().to_string(),
+        psi: note.psi.as_hex().to_string(),
+        rcm: note.rcm.expose_secret().clone(),
+    }
+}
+
+fn asset_orchard_ingress_commitment_opening_from_public(
+    note: &AssetOrchardPublicNoteOpening,
+) -> AssetOrchardIngressCommitmentOpening {
+    AssetOrchardIngressCommitmentOpening {
+        g_d: note.g_d.as_hex().to_string(),
+        pk_d: note.pk_d.as_hex().to_string(),
         rho: note.rho.as_hex().to_string(),
         psi: note.psi.as_hex().to_string(),
         rcm: note.rcm.expose_secret().clone(),
@@ -3287,6 +3603,96 @@ fn validate_asset_orchard_ingress_v2_payload(
     Ok(())
 }
 
+fn validate_asset_orchard_ingress_v2_commitment_binding(
+    genesis: &Genesis,
+    payload: &AssetOrchardIngressV2ActionPayload,
+) -> Result<(), (&'static str, String)> {
+    let Some(opening) = payload.commitment_opening.as_ref() else {
+        return Err((
+            "asset_orchard_ingress_v2_missing_commitment_opening",
+            "AssetOrchard ingress v2 requires commitment_opening once orchard_ingress_binding_v1 is active"
+                .to_string(),
+        ));
+    };
+    let expected_tag = AssetTag::derive(&payload.asset_id).map_err(|error| {
+        (
+            "asset_orchard_ingress_v2_invalid_commitment_opening",
+            format!("AssetOrchard ingress v2 asset tag derivation failed: {error}"),
+        )
+    })?;
+    let note = AssetOrchardPublicNoteOpening {
+        diversifier: "00".repeat(postfiat_privacy_orchard::ASSET_ORCHARD_DIVERSIFIER_BYTES),
+        g_d: AssetOrchardPoint::parse_hex(opening.g_d.clone()).map_err(|error| {
+            (
+                "asset_orchard_ingress_v2_invalid_commitment_opening",
+                format!("AssetOrchard ingress v2 commitment opening g_d is invalid: {error}"),
+            )
+        })?,
+        pk_d: AssetOrchardPoint::parse_hex(opening.pk_d.clone()).map_err(|error| {
+            (
+                "asset_orchard_ingress_v2_invalid_commitment_opening",
+                format!("AssetOrchard ingress v2 commitment opening pk_d is invalid: {error}"),
+            )
+        })?,
+        asset_tag_lo: expected_tag.lo,
+        asset_tag_hi: expected_tag.hi,
+        value: payload.amount,
+        rho: AssetOrchardFieldElement::parse_hex(opening.rho.clone()).map_err(|error| {
+            (
+                "asset_orchard_ingress_v2_invalid_commitment_opening",
+                format!("AssetOrchard ingress v2 commitment opening rho is invalid: {error}"),
+            )
+        })?,
+        psi: AssetOrchardFieldElement::parse_hex(opening.psi.clone()).map_err(|error| {
+            (
+                "asset_orchard_ingress_v2_invalid_commitment_opening",
+                format!("AssetOrchard ingress v2 commitment opening psi is invalid: {error}"),
+            )
+        })?,
+        rcm: postfiat_privacy_orchard::asset_orchard::AssetOrchardSecret::new(opening.rcm.clone()),
+    };
+    note.validate_for_asset(&payload.asset_id, payload.amount)
+        .map_err(|error| {
+            (
+                "asset_orchard_ingress_v2_invalid_commitment_opening",
+                format!("AssetOrchard ingress v2 commitment opening is invalid: {error}"),
+            )
+        })?;
+    let genesis_hash_32 = asset_orchard_domain_genesis_hash(&genesis_hash(genesis)).map_err(
+        |error| {
+            (
+                "asset_orchard_ingress_v2_invalid_commitment_opening",
+                format!("AssetOrchard ingress v2 domain genesis hash failed: {error}"),
+            )
+        },
+    )?;
+    let pool_domain = AssetOrchardSwapAction::expected_pool_domain(
+        &genesis.chain_id,
+        genesis_hash_32,
+        genesis.protocol_version,
+    )
+    .map_err(|error| {
+        (
+            "asset_orchard_ingress_v2_invalid_commitment_opening",
+            format!("AssetOrchard ingress v2 pool domain derivation failed: {error}"),
+        )
+    })?;
+    let expected_cmx = note.cmx(pool_domain).map_err(|error| {
+        (
+            "asset_orchard_ingress_v2_invalid_commitment_opening",
+            format!("AssetOrchard ingress v2 commitment computation failed: {error}"),
+        )
+    })?;
+    if expected_cmx.as_hex() != payload.output_commitment {
+        return Err((
+            "asset_orchard_ingress_v2_commitment_mismatch",
+            "AssetOrchard ingress v2 output commitment does not open to the burned asset and amount"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_asset_orchard_ingress_payload_for_genesis(
     genesis: &Genesis,
     payload: &AssetOrchardIngressActionPayload,
@@ -3435,8 +3841,9 @@ fn validate_asset_orchard_egress_payload_for_genesis(
     .map_err(invalid_data)
 }
 
-fn validate_asset_orchard_private_egress_payload(
+fn validate_asset_orchard_private_egress_payload_for_cutover(
     payload: &AssetOrchardPrivateEgressActionPayload,
+    sound_circuits_active: bool,
 ) -> io::Result<()> {
     if payload.pool_id != ASSET_ORCHARD_POOL_ID_V1 {
         return Err(io::Error::new(
@@ -3478,30 +3885,35 @@ fn validate_asset_orchard_private_egress_payload(
         ));
     }
     let action = asset_orchard_private_egress_action_from_payload(payload)?;
-    action.validate().map_err(invalid_data)
+    action
+        .validate_for_sound_circuits(sound_circuits_active)
+        .map_err(invalid_data)
 }
 
-fn validate_asset_orchard_private_egress_payload_for_genesis(
+fn validate_asset_orchard_private_egress_payload_for_genesis_with_cutover(
     genesis: &Genesis,
     payload: &AssetOrchardPrivateEgressActionPayload,
+    sound_circuits_active: bool,
 ) -> io::Result<()> {
-    validate_asset_orchard_private_egress_payload(payload)?;
+    validate_asset_orchard_private_egress_payload_for_cutover(payload, sound_circuits_active)?;
     let action = asset_orchard_private_egress_action_from_payload(payload)?;
     let domain = orchard_authorizing_domain(genesis, &payload.pool_id)?;
-    verify_serialized_asset_orchard_private_egress_action(
+    verify_serialized_asset_orchard_private_egress_action_with_cutover(
         &action,
         &domain,
         &payload.to,
         &payload.asset_id,
         &payload.policy_id,
         &payload.disclosure_hash,
+        sound_circuits_active,
     )
     .map(|_| ())
     .map_err(invalid_data)
 }
 
-fn validate_asset_orchard_private_primary_issue_payload(
+fn validate_asset_orchard_private_primary_issue_payload_for_cutover(
     payload: &AssetOrchardPrivatePrimaryIssueActionPayload,
+    sound_circuits_active: bool,
 ) -> io::Result<()> {
     if payload.schema != ASSET_ORCHARD_PRIVATE_PRIMARY_ISSUE_ACTION_SCHEMA_V1 {
         return Err(io::Error::new(
@@ -3509,11 +3921,12 @@ fn validate_asset_orchard_private_primary_issue_payload(
             "AssetOrchard private-primary issue schema mismatch",
         ));
     }
-    validate_asset_orchard_private_primary_payload(payload)
+    validate_asset_orchard_private_primary_payload_for_cutover(payload, sound_circuits_active)
 }
 
-fn validate_asset_orchard_private_primary_redeem_payload(
+fn validate_asset_orchard_private_primary_redeem_payload_for_cutover(
     payload: &AssetOrchardPrivatePrimaryRedeemActionPayload,
+    sound_circuits_active: bool,
 ) -> io::Result<()> {
     if payload.schema != ASSET_ORCHARD_PRIVATE_PRIMARY_REDEEM_ACTION_SCHEMA_V1 {
         return Err(io::Error::new(
@@ -3521,11 +3934,12 @@ fn validate_asset_orchard_private_primary_redeem_payload(
             "AssetOrchard private-primary redeem schema mismatch",
         ));
     }
-    validate_asset_orchard_private_primary_payload(payload)
+    validate_asset_orchard_private_primary_payload_for_cutover(payload, sound_circuits_active)
 }
 
-fn validate_asset_orchard_private_primary_payload(
+fn validate_asset_orchard_private_primary_payload_for_cutover(
     payload: &AssetOrchardPrivatePrimaryIssueActionPayload,
+    sound_circuits_active: bool,
 ) -> io::Result<()> {
     if payload.pool_id != ASSET_ORCHARD_POOL_ID_V1 {
         return Err(io::Error::new(
@@ -3542,7 +3956,9 @@ fn validate_asset_orchard_private_primary_payload(
         ));
     }
     let action = asset_orchard_private_primary_issue_action_from_payload(payload)?;
-    action.validate().map_err(invalid_data)
+    action
+        .validate_for_sound_circuits(sound_circuits_active)
+        .map_err(invalid_data)
 }
 
 fn asset_orchard_public_note_from_ingress(

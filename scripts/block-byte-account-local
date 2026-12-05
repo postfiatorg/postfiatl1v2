@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Make one-transfer blocks on a local chain of N validators, then count their bytes.
+
+  scripts/block-byte-account-local --bin target/release/postfiat-node --validators 6
+      [--rounds 3] [--work-dir DIR] [--vote-policy full|quorum-fast]
+
+As issue #356 was measured: one `transport-validator-serve` process per
+validator on loopback, a fresh consensus v2 chain, blocks made by
+`tx-latency-benchmark` with one transfer each and, by default, the `full`
+vote policy (every validator's vote in each certificate). Then
+`scripts/block-byte-account` runs on validator-0's last block.
+
+Nothing here touches a chain other than the one it creates in the work dir.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+
+def run(binary, *args, timeout=900):
+    result = subprocess.run([binary, *args], capture_output=True, text=True, timeout=timeout)
+    if result.returncode != 0:
+        raise SystemExit(f"{args[0]} failed ({result.returncode}): {result.stderr.strip()[-2000:]}")
+    return result
+
+
+def free_base_port(count):
+    for base in range(31000, 60000, 200):
+        sockets = []
+        try:
+            for index in range(count):
+                for port in (base + 2 * index, base + 100 + index):
+                    sock = socket.socket()
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    sock.bind(("127.0.0.1", port))
+                    sockets.append(sock)
+            return base
+        except OSError:
+            continue
+        finally:
+            for sock in sockets:
+                sock.close()
+    raise SystemExit("no free port range")
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--bin", required=True)
+    parser.add_argument("--validators", type=int, default=6)
+    parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--vote-policy", default="full", choices=("full", "quorum-fast"))
+    parser.add_argument("--work-dir", type=Path)
+    args = parser.parse_args(argv)
+    if args.validators > 49:
+        raise SystemExit("--validators above 49 overlaps the rpc port range")
+    binary = os.path.abspath(args.bin)
+    n = args.validators
+    work = args.work_dir or Path(f"/tmp/block-byte-account-{n}-{time.time_ns()}")
+    work.mkdir(parents=True, exist_ok=False)
+    dirs = [work / f"validator-{i}" for i in range(n)]
+    topology = work / "topology.json"
+    faucet_key = work / "faucet_key.json"
+    chain_id = f"postfiat-block-byte-account-{n}"
+    base = free_base_port(n)
+    print(f"binary {binary}\nwork dir {work}\nvalidators {n}, rounds {args.rounds}, policy {args.vote_policy}", flush=True)
+
+    run(binary, "init-consensus-v2", "--data-dir", str(dirs[0]), "--chain-id", chain_id,
+        "--node-id", "validator-0", "--validators", str(n), "--activation-height", "1",
+        "--faucet-key-output", str(faucet_key))
+    snapshot = work / "bootstrap-snapshot"
+    run(binary, "snapshot-export", "--data-dir", str(dirs[0]), "--snapshot-dir", str(snapshot))
+    for index in range(1, n):
+        run(binary, "snapshot-import", "--data-dir", str(dirs[index]), "--snapshot-dir",
+            str(snapshot), "--node-id", f"validator-{index}")
+        # The snapshot leaves keys out; this local test chain shares one key file.
+        target = dirs[index] / "validator_keys.json"
+        shutil.copy2(dirs[0] / "validator_keys.json", target)
+        os.chmod(target, 0o600)
+    run(binary, "topology-consensus-v2", "--chain-id", chain_id, "--validators", str(n),
+        "--base-port", str(base), "--rpc-base-port", str(base + 100), "--hosts",
+        ",".join(["127.0.0.1"] * n), "--output", str(topology), "--activation-height", "1")
+
+    procs = []
+    try:
+        for index in range(n):
+            log = open(work / f"validator-{index}.log", "a")
+            # A validator binds only with its shielded verifiers warm.
+            env = dict(os.environ, POSTFIAT_PREWARM_SHIELDED_VERIFIER="1",
+                       POSTFIAT_TRANSPORT_VALIDATOR_READY_FILE=str(work / f"validator-{index}.ready.json"))
+            procs.append(subprocess.Popen(
+                [binary, "transport-validator-serve", "--unsafe-devnet-file-signer",
+                 "--unsafe-devnet-json-storage", "--data-dir", str(dirs[index]), "--topology",
+                 str(topology), "--key-file", str(dirs[index] / "validator_keys.json"),
+                 "--vote-dir", str(dirs[index] / "transport_votes"), "--bind-host", "127.0.0.1",
+                 "--max-connections", "100000", "--timeout-ms", "60000"],
+                stdout=log, stderr=log, env=env))
+        deadline = time.time() + 900
+        for index in range(n):
+            while not (work / f"validator-{index}.ready.json").exists():
+                if procs[index].poll() is not None or time.time() > deadline:
+                    raise SystemExit(f"validator-{index} did not become ready; see its log")
+                time.sleep(0.2)
+        wallet = json.loads(faucet_key.read_text())
+        address = wallet.get("address") or wallet.get("wallet_address")
+        if not address:
+            raise SystemExit(f"no address in {faucet_key}: keys {sorted(wallet)}")
+        run(binary, "tx-latency-benchmark", "--base-dir", str(work), "--topology", str(topology),
+            "--wallet-key-file", str(faucet_key), "--wallet-address", address,
+            "--recipient", "pf" + "d" * 40, "--amount", "10", "--validators", str(n),
+            "--rounds", str(args.rounds), "--vote-policy", args.vote_policy,
+            "--artifact-root", str(work / "artifacts"), "--report", str(work / "report.json"),
+            "--build-mode", "release", "--timeout-ms", "90000", "--send-retries", "16",
+            "--retry-backoff-ms", "100", timeout=3600)
+    finally:
+        for proc in procs:
+            proc.terminate()
+        for proc in procs:
+            try:
+                proc.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+    report = json.loads((work / "report.json").read_text())
+    rounds = report.get("iterations", [])
+    print(f"benchmark: {len(rounds)} blocks, votes per certificate "
+          f"{sorted({r.get('vote_count') for r in rounds})}, all rounds ok "
+          f"{report.get('checks', {}).get('all_rounds_ok')}; report {work / 'report.json'}", flush=True)
+    return subprocess.call([sys.executable, str(HERE / "block-byte-account"), str(dirs[0])])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

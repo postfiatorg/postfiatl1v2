@@ -220,6 +220,36 @@ pub struct VerifiedPftlFinalityV1 {
     pub transition_start_root: String,
 }
 
+/// Which number a validator-registry update's signed governance
+/// authorizations carry as their committee epoch.
+///
+/// Post Fiat L1 signs a block and a governance authorization with different
+/// numbers for the same committee. The consensus-v2 domain of the block at
+/// height `h` carries one more than the registry updates activated below `h`
+/// (`crates/node/src/block_replay_wallet.rs`, block certificate replay). A
+/// Foundation authorization for an update proposed in that block carries the
+/// count alone (`crates/node/src/governance.rs`,
+/// `sign_validator_registry_update_authorization`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegistryAuthorizationEpoch {
+    /// Equal to the committing block's consensus-v2 domain epoch. The verifiers
+    /// built on [`verify_pftl_finality_segment_v1`] keep this rule.
+    BlockDomainEpoch,
+    /// One below the committing block's consensus-v2 domain epoch, which is the
+    /// number of registry updates activated below the block that proposes the
+    /// update.
+    ActivatedBelowProposal,
+}
+
+impl RegistryAuthorizationEpoch {
+    fn expected(self, block_domain_epoch: u64) -> Option<u64> {
+        match self {
+            Self::BlockDomainEpoch => Some(block_domain_epoch),
+            Self::ActivatedBelowProposal => block_domain_epoch.checked_sub(1),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn verify_pftl_finality_segment_v1(
     chain_id: &str,
@@ -230,6 +260,38 @@ pub fn verify_pftl_finality_segment_v1(
     target_block: &postfiat_types::BlockRecord,
     target_committee_epoch: u64,
     target_committee: &[ValidatorRegistryEntry],
+) -> Result<VerifiedPftlFinalityV1, String> {
+    verify_pftl_finality_segment(
+        chain_id,
+        genesis_hash,
+        protocol_version,
+        prior_checkpoint_block_id,
+        ancestry,
+        target_block,
+        target_committee_epoch,
+        target_committee,
+        RegistryAuthorizationEpoch::BlockDomainEpoch,
+    )
+}
+
+/// Verify a finality segment from `prior_checkpoint_block_id` to
+/// `target_block`, checking each committee transition under `authorization_epoch`.
+///
+/// With [`RegistryAuthorizationEpoch::BlockDomainEpoch`] this is
+/// [`verify_pftl_finality_segment_v1`]. With
+/// [`RegistryAuthorizationEpoch::ActivatedBelowProposal`] the transition block
+/// must also hold no governance action other than its one registry update.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_pftl_finality_segment(
+    chain_id: &str,
+    genesis_hash: &str,
+    protocol_version: u32,
+    prior_checkpoint_block_id: &str,
+    ancestry: &[PfUsdcEgressFinalityStepV1],
+    target_block: &postfiat_types::BlockRecord,
+    target_committee_epoch: u64,
+    target_committee: &[ValidatorRegistryEntry],
+    authorization_epoch: RegistryAuthorizationEpoch,
 ) -> Result<VerifiedPftlFinalityV1, String> {
     let mut cursor = prior_checkpoint_block_id.to_string();
     let mut expected_committee: Option<(
@@ -283,6 +345,7 @@ pub fn verify_pftl_finality_segment_v1(
                 step,
                 &step_committee,
                 &next,
+                authorization_epoch,
             )?;
             if transition_start_root.is_empty() {
                 transition_start_root = step_committee.committee_root.clone();
@@ -453,6 +516,7 @@ fn verify_committee_transition(
     step: &PfUsdcEgressFinalityStepV1,
     old_set: &ConsensusV2ValidatorSet,
     new_set: &ConsensusV2ValidatorSet,
+    authorization_epoch: RegistryAuthorizationEpoch,
 ) -> Result<(), String> {
     let expected_next_epoch = step
         .committee_epoch
@@ -465,8 +529,19 @@ fn verify_committee_transition(
     }
     let batch: GovernanceActionBatch = serde_json::from_str(&step.governance_payload_json)
         .map_err(|error| format!("invalid committee transition governance payload: {error}"))?;
+    // The later action lists arrived after the first guests. Under the chain's
+    // rule a transition block holds the one registry update and nothing else.
+    let only_registry_update = match authorization_epoch {
+        RegistryAuthorizationEpoch::BlockDomainEpoch => true,
+        RegistryAuthorizationEpoch::ActivatedBelowProposal => {
+            batch.cobalt_authority_transitions.is_empty()
+                && batch.storage_commitment_activations.is_empty()
+                && batch.storage_commitment_cancellations.is_empty()
+        }
+    };
     if batch.batch_id != step.block.header.batch_id
         || batch.validator_registry_updates.len() != 1
+        || !only_registry_update
         || !batch.amendments.is_empty()
         || !batch.governance_agent_dry_runs.is_empty()
         || !batch.fastswap_bootstraps.is_empty()
@@ -532,11 +607,16 @@ fn verify_committee_transition(
     {
         return Err("committee registry update does not bind old/new committees".to_string());
     }
+    // `step.committee_epoch` is the domain epoch the old committee's quorum
+    // signed for this block, and `proposal_height` is the block's height.
+    let expected_authorization_epoch = authorization_epoch
+        .expected(step.committee_epoch)
+        .ok_or_else(|| "committee transition has no authorization epoch".to_string())?;
     verify_registry_update_authorizations(
         update,
         &step.committee,
         old_set,
-        step.committee_epoch,
+        expected_authorization_epoch,
         step.block.header.height,
     )
 }

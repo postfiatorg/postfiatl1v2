@@ -45,9 +45,12 @@ def completed(argv: list[str], stdout: str = "") -> subprocess.CompletedProcess[
 
 
 class FakeRunner:
-    def __init__(self, remote_hash_output: str = "") -> None:
+    def __init__(
+        self, remote_hash_output: str = "", two_user: frozenset[str] = frozenset()
+    ) -> None:
         self.calls: list[tuple[list[str], str | None]] = []
         self.remote_hash_output = remote_hash_output
+        self.two_user = two_user
 
     def run(self, argv, *, input_text=None, capture=True):
         args = list(argv)
@@ -98,6 +101,9 @@ class FakeRunner:
                     {
                         "schema": "postfiat-safe-rollout-committee-roster-v1",
                         "node_id": validator_id,
+                        "signer_mode": (
+                            "two-user" if validator_id in self.two_user else "key-file"
+                        ),
                         "local_signer_valid": True,
                         "local_signer_matches_registry": True,
                         "registry_root": "registry-a",
@@ -827,7 +833,7 @@ class SafeRolloutTests(unittest.TestCase):
         self._enable_signer_for_validators({"validator-1"})
         state_file = self.root / "rollout-state.json"
         self._write_ready_state(state_file, canary="validator-1")
-        runner = FakeRunner()
+        runner = FakeRunner(two_user=frozenset({"validator-1"}))
         state = apply_next(argparse.Namespace(state_file=state_file), runner)
         self.assertEqual(["validator-1"], state["applied"])
         scp_destinations = [
@@ -930,7 +936,10 @@ class SafeRolloutTests(unittest.TestCase):
                 return super().run(argv, input_text=input_text, capture=capture)
 
         with self.assertRaises(subprocess.CalledProcessError):
-            apply_next(argparse.Namespace(state_file=state_file), FailingLifecycleRunner())
+            apply_next(
+                argparse.Namespace(state_file=state_file),
+                FailingLifecycleRunner(two_user=frozenset({"validator-1"})),
+            )
         persisted = json.loads(state_file.read_text(encoding="utf-8"))
         self.assertEqual([], persisted["applied"])
 
@@ -956,14 +965,15 @@ class SafeRolloutTests(unittest.TestCase):
             canary_validator_id="validator-1",
             ssh_user="root",
         )
-        state = preflight(preflight_args, FakeRunner())
+        two_user = frozenset({"validator-1"})
+        state = preflight(preflight_args, FakeRunner(two_user=two_user))
         self.assertEqual(13, len(state["preflight"]["diff"]["validator-1"]))
         self.assertEqual(11, len(state["preflight"]["diff"]["validator-0"]))
 
         state["backup"] = {"verified": True}
         state_file.write_text(json.dumps(state), encoding="utf-8")
 
-        signer_runner = FakeRunner()
+        signer_runner = FakeRunner(two_user=two_user)
         state = apply_next(argparse.Namespace(state_file=state_file), signer_runner)
         self.assertEqual(["validator-1"], state["applied"])
         signer_lifecycle = next(
@@ -975,7 +985,7 @@ class SafeRolloutTests(unittest.TestCase):
         )
         self.assertIn("systemctl start postfiat-validator-1-signer.service", signer_lifecycle)
 
-        key_file_runner = FakeRunner()
+        key_file_runner = FakeRunner(two_user=two_user)
         state = apply_next(argparse.Namespace(state_file=state_file), key_file_runner)
         self.assertEqual(["validator-1", "validator-0"], state["applied"])
         key_file_scp = [
@@ -993,6 +1003,106 @@ class SafeRolloutTests(unittest.TestCase):
         )
         self.assertNotIn("signer.service", key_file_lifecycle)
         self.assertIn("systemctl start postfiat-validator-0.service", key_file_lifecycle)
+
+    def _assert_signer_shape_refused(
+        self, runner: FakeRunner, pattern: str
+    ) -> None:
+        state_file = self.root / "rollout-state.json"
+        args = argparse.Namespace(
+            state_file=state_file,
+            inventory_file=self.inventory,
+            vultr_api_key_file=self.root / "api-key",
+            stage_report=self.stage_report,
+            canary_validator_id="validator-1",
+            ssh_user="root",
+        )
+        with self.assertRaisesRegex(SafetyError, pattern):
+            preflight(args, runner)
+        self.assertFalse(state_file.exists())
+        # A state written by an older preflight is refused before any mutation.
+        self._write_ready_state(state_file, canary="validator-1")
+        runner.calls.clear()
+        with self.assertRaisesRegex(SafetyError, pattern):
+            apply_next(argparse.Namespace(state_file=state_file), runner)
+        self.assertFalse(any(call[0] == "scp" for call, _ in runner.calls))
+        self.assertFalse(
+            any(script and "systemctl stop" in script for _, script in runner.calls)
+        )
+        self.assertEqual(
+            [], json.loads(state_file.read_text(encoding="utf-8"))["applied"]
+        )
+
+    @patch("postfiat_ops.safe_rollout.query_vultr_inventory")
+    @patch("postfiat_ops.safe_rollout.fleet_convergence")
+    @patch("postfiat_ops.safe_rollout.remote_hashes")
+    def test_two_user_row_on_key_file_host_is_refused(
+        self, mock_hashes, mock_convergence, mock_cloud
+    ) -> None:
+        mock_hashes.return_value = {}
+        mock_convergence.return_value = {"verified": True, "validator_count": 6}
+        mock_cloud.return_value = [
+            {"validator_id": f"validator-{index}"} for index in range(6)
+        ]
+        # The runbook's default stage on the live key-file fleet.
+        self._enable_signer_for_validators({"validator-1"})
+        self._assert_signer_shape_refused(
+            FakeRunner(), "validator-1.*two-user.*key-file"
+        )
+
+    @patch("postfiat_ops.safe_rollout.query_vultr_inventory")
+    @patch("postfiat_ops.safe_rollout.fleet_convergence")
+    @patch("postfiat_ops.safe_rollout.remote_hashes")
+    def test_key_file_row_on_two_user_host_is_refused(
+        self, mock_hashes, mock_convergence, mock_cloud
+    ) -> None:
+        mock_hashes.return_value = {}
+        mock_convergence.return_value = {"verified": True, "validator_count": 6}
+        mock_cloud.return_value = [
+            {"validator_id": f"validator-{index}"} for index in range(6)
+        ]
+        self._assert_signer_shape_refused(
+            FakeRunner(two_user=frozenset({"validator-1"})),
+            "validator-1.*key-file.*two-user",
+        )
+
+    @patch("postfiat_ops.safe_rollout.query_vultr_inventory")
+    @patch("postfiat_ops.safe_rollout.fleet_convergence")
+    @patch("postfiat_ops.safe_rollout.remote_hashes")
+    def test_matching_signer_shapes_pass_preflight(
+        self, mock_hashes, mock_convergence, mock_cloud
+    ) -> None:
+        mock_hashes.return_value = {}
+        mock_convergence.return_value = {"verified": True, "validator_count": 6}
+        mock_cloud.return_value = [
+            {"validator_id": f"validator-{index}"} for index in range(6)
+        ]
+        for two_user in (frozenset(), frozenset({"validator-1", "validator-4"})):
+            with self.subTest(two_user=sorted(two_user)):
+                self._enable_signer_for_validators(set(two_user))
+                state_file = self.root / f"state-{len(two_user)}.json"
+                args = argparse.Namespace(
+                    state_file=state_file,
+                    inventory_file=self.inventory,
+                    vultr_api_key_file=self.root / "api-key",
+                    stage_report=self.stage_report,
+                    canary_validator_id="validator-1",
+                    ssh_user="root",
+                )
+                state = preflight(args, FakeRunner(two_user=two_user))
+                self.assertEqual(
+                    {
+                        f"validator-{index}": (
+                            "two-user"
+                            if f"validator-{index}" in two_user
+                            else "key-file"
+                        )
+                        for index in range(6)
+                    },
+                    {
+                        roster["node_id"]: roster["signer_mode"]
+                        for roster in state["preflight"]["committee_rosters"]
+                    },
+                )
 
 
 class _FakeSignerServer:

@@ -25,7 +25,11 @@ Validator changes must be:
    at least ⌊2n/3⌋ + 1 of the `n` active validators; before that height a
    node accepts the quorum the update declares, see the
    [activation runbook](../runbooks/governance-bft-quorum-v1-activation.md));
-4. ordered by consensus and activated at a valid height;
+4. ordered by consensus and activated at a valid height (past the same
+   height, on `main` since #401, one update at a time: a new update is refused
+   while another is pending, and an update must be able to activate on the
+   current registry within 100,000 blocks; a pending update cannot be
+   cancelled);
 5. replayable from ordered lifecycle records.
 
 Cobalt trust-graph and transition checks describe the stronger target

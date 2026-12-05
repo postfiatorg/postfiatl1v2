@@ -131,14 +131,16 @@ use postfiat_privacy_orchard::DEFAULT_MAX_ORCHARD_ACTIONS;
 use postfiat_privacy_orchard::{
     asset_orchard_accounting_commitment_sum, asset_orchard_domain_genesis_hash,
     asset_orchard_scalar_from_hex, asset_orchard_wallet_note_nullifier,
-    build_asset_orchard_disclosed_egress_authorization, build_asset_orchard_private_egress_action,
-    build_asset_orchard_private_primary_issue_action,
-    build_asset_orchard_private_primary_redeem_action, build_asset_orchard_swap_action,
-    build_asset_orchard_wallet_note, decrypt_asset_orchard_wallet_note,
-    encrypt_asset_orchard_wallet_note, orchard_anchor_from_commitments,
-    orchard_authorizing_sighash_with_external_binding, orchard_build_output_action,
-    orchard_build_output_action_test_vector, orchard_build_output_action_with_external_binding,
-    orchard_build_spend_action, orchard_build_withdraw_action, orchard_bundle_from_action,
+    build_asset_orchard_disclosed_egress_authorization,
+    build_asset_orchard_private_egress_action_with_cutover,
+    build_asset_orchard_private_primary_issue_action_with_cutover,
+    build_asset_orchard_private_primary_redeem_action_with_cutover,
+    build_asset_orchard_swap_action_with_cutover, build_asset_orchard_wallet_note,
+    decrypt_asset_orchard_wallet_note, encrypt_asset_orchard_wallet_note,
+    orchard_anchor_from_commitments, orchard_authorizing_sighash_with_external_binding,
+    orchard_build_output_action, orchard_build_output_action_test_vector,
+    orchard_build_output_action_with_external_binding, orchard_build_spend_action,
+    orchard_build_withdraw_action, orchard_bundle_from_action,
     orchard_default_address_from_full_viewing_key, orchard_default_address_from_spending_key,
     orchard_empty_anchor, orchard_frontier_snapshot_append_commitments,
     orchard_frontier_snapshot_from_commitments, orchard_full_viewing_key_from_spending_key,
@@ -146,11 +148,12 @@ use postfiat_privacy_orchard::{
     orchard_scan_encrypted_outputs_with_spending_key, orchard_spending_key_from_zip32_seed,
     reset_asset_orchard_private_egress_timings, reset_asset_orchard_swap_timings,
     take_asset_orchard_private_egress_timings, take_asset_orchard_swap_timings,
-    verify_asset_orchard_disclosed_egress, verify_serialized_asset_orchard_private_egress_action,
-    verify_serialized_asset_orchard_private_egress_action_for_archive_replay,
-    verify_serialized_asset_orchard_private_primary_issue_action,
-    verify_serialized_asset_orchard_swap_action,
-    verify_serialized_asset_orchard_swap_action_for_archive_replay,
+    verify_asset_orchard_disclosed_egress,
+    verify_serialized_asset_orchard_private_egress_action_for_execution,
+    verify_serialized_asset_orchard_private_egress_action_with_cutover,
+    verify_serialized_asset_orchard_private_primary_issue_action_with_cutover,
+    verify_serialized_asset_orchard_swap_action_for_execution,
+    verify_serialized_asset_orchard_swap_action_with_cutover,
     verify_serialized_orchard_action_with_built_key, verify_serialized_shielded_swap_action,
     AssetOrchardBoundedBytes, AssetOrchardDisclosedEgressCheck,
     AssetOrchardDisclosedEgressPreimage, AssetOrchardFieldElement, AssetOrchardPoint,
@@ -190,7 +193,8 @@ use postfiat_types::{
     vault_bridge_route_binding, vault_bridge_source_root_for_asset, Account, AssetBurnOperation,
     AssetCreateOperation, AssetDefinition, AssetOrchardAssetBalance,
     AssetOrchardEgressActionPayload, AssetOrchardEncryptedOutputRecord,
-    AssetOrchardIngressActionPayload, AssetOrchardIngressNote, AssetOrchardIngressV2ActionPayload,
+    AssetOrchardIngressActionPayload, AssetOrchardIngressCommitmentOpening,
+    AssetOrchardIngressNote, AssetOrchardIngressV2ActionPayload,
     AssetOrchardPrivateEgressActionPayload, AssetOrchardPrivatePrimaryIssueActionPayload,
     AssetOrchardPrivatePrimaryRedeemActionPayload, AssetTransactionOperation,
     AtomicSettlementTemplate, AtomicSettlementTemplateLeg, BatchArchive, BatchArchiveEntry,
@@ -240,6 +244,7 @@ use postfiat_types::{
     GOVERNANCE_AMENDMENT_ROLLBACK_SCHEMA, GOVERNANCE_AMENDMENT_SUPERSESSION_SCHEMA,
     GOVERNANCE_KIND_ASSET_ORCHARD_PRICING_ENFORCEMENT_ACTIVATION_HEIGHT,
     GOVERNANCE_KIND_ASSET_ORCHARD_PRICING_MAX_NAV_AGE_BLOCKS,
+    GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
     GOVERNANCE_KIND_ATOMIC_SWAP_ACTIVATION_HEIGHT, GOVERNANCE_KIND_ATOMIC_SWAP_PAUSE,
     GOVERNANCE_KIND_AUTHORITY_MODE, GOVERNANCE_KIND_BRIDGE_EXIT_ROOT_ACTIVATION_HEIGHT,
     GOVERNANCE_KIND_BRIDGE_VERIFICATION_ACTIVATION_HEIGHT, GOVERNANCE_KIND_BRIDGE_WITNESS_EPOCH,
@@ -288,6 +293,11 @@ mod yolo_target_queries;
 pub use yolo_target_queries::*;
 mod lifecycle_queries;
 pub use lifecycle_queries::*;
+mod rpc_read_summary;
+pub use rpc_read_summary::{
+    read_admission_status, read_status, remove_rpc_read_summary_at_start_up,
+    status_from_rpc_read_summary,
+};
 mod asset_orchard_pricing_reads;
 pub use asset_orchard_pricing_reads::*;
 mod private_pool_reads;
@@ -348,18 +358,23 @@ use lifecycle_queries::{
     build_history_checkpoint_state, build_history_prune_artifacts, read_history_prune_journal,
     write_history_checkpoint_state_file, write_history_prune_pending_file,
 };
+mod admission_snapshot;
+#[cfg(test)]
+mod mempool_admission_legacy;
+use admission_snapshot::admission_snapshot;
+pub use admission_snapshot::{retry_admission_version, warm_admission_quotes};
+mod mempool_pending_view;
 mod mempool_proposals;
-use mempool_proposals::mempool_admission_limit_refusal;
+
 use mempool_proposals::{
-    admission_base_ledger, apply_pending_before_new_asset_transaction,
-    apply_pending_before_new_transfer, build_ordered_batch_proposal_with_timings,
-    ledger_after_executable_mempool, mempool_pending_count_for_sender,
-    normalize_block_proposal_batch_kind, proposed_ordered_state, PendingPrefix,
+    admission_base_ledger, build_ordered_batch_proposal_with_timings,
+    ledger_after_executable_mempool, normalize_block_proposal_batch_kind, proposed_ordered_state,
 };
 pub use mempool_proposals::{
     admit_fastlane_primary_to_mempool, check_operator_batch_submission, create_mempool_batch,
-    create_mempool_batch_with_max_bytes, create_signed_asset_transaction_batch,
-    create_transfer_batch, fastlane_primary_receipt_is_success, mempool_state, propose_batch,
+    create_mempool_batch_with_max_bytes, create_mempool_batch_with_max_bytes_retaining_pending,
+    create_signed_asset_transaction_batch, create_transfer_batch,
+    fastlane_primary_receipt_is_success, mempool_state, prepare_finality_admission, propose_batch,
     propose_batch_with_required_parent_with_timings, propose_batch_with_timings,
     prune_unexecutable_mempool_entries, recipient_address_error_code,
     reconcile_terminal_mempool_entries, submit_signed_asset_transaction_json_to_mempool,
@@ -533,15 +548,18 @@ use execution_actions::{
     asset_orchard_swap_pricing_plan_with_enforcement, atomic_swap_activation_height_for_chain,
     bridge_exit_root_activation_height_for_chain, bridge_verification_activation_height_for_chain,
     bridge_witness_registry_error, consume_fx_fix_swap_plan, debug_shielded_pool_disabled_receipt,
-    enforce_asset_orchard_at_nav_pricing_rules, ensure_atomic_shielded_batch_accepted,
-    ensure_atomic_swap_batch_allowed, ensure_governance_batch_lifecycle_ready,
+    enforce_asset_orchard_at_nav_pricing_rules,
+    ensure_asset_orchard_sound_circuits_v1_activation_earlier,
+    ensure_atomic_shielded_batch_accepted, ensure_atomic_swap_batch_allowed,
+    ensure_governance_batch_lifecycle_ready, ensure_orchard_ingress_binding_v1_activation_earlier,
     execute_asset_orchard_egress_action, execute_asset_orchard_ingress_action,
-    execute_asset_orchard_private_egress_action, execute_asset_transaction_for_archive_replay,
-    execute_bridge_batch, execute_governance_batch, execute_orchard_deposit_shielded_action,
-    execute_orchard_shielded_action, execute_orchard_withdraw_shielded_action,
-    execute_shielded_batch, execute_shielded_swap_action,
+    execute_asset_orchard_ingress_v2_action, execute_asset_orchard_private_egress_action,
+    execute_asset_transaction_for_archive_replay, execute_bridge_batch, execute_governance_batch,
+    execute_orchard_deposit_shielded_action, execute_orchard_shielded_action,
+    execute_orchard_withdraw_shielded_action, execute_shielded_batch, execute_shielded_swap_action,
     execute_transparent_batch_for_archive_replay, execute_transparent_batch_with_orchard,
-    expected_governance_amendment_rollbacks, expected_governance_amendment_supersessions,
+    expected_governance_amendment_rollbacks_with_previous,
+    expected_governance_amendment_supersessions_with_previous,
     external_lane_committee_amendment_rejection, governance_agent_dry_run_amendment_id,
     governance_agent_dry_run_record, governance_agent_dry_run_record_id,
     governance_agent_dry_run_rejection, governance_amendment_activation_record,
@@ -553,10 +571,9 @@ use execution_actions::{
     pfusdc_source_series_activation_height_for_chain, validate_governance_agent_dry_run_amendment,
     validate_governance_agent_dry_run_record, validate_vault_bridge_route_profile_against_ledger,
     verify_governance_amendment_activation_record, verify_governance_amendment_activation_records,
-    verify_governance_amendment_rollback_record,
-    verify_governance_amendment_rollback_record_for_domain,
-    verify_governance_amendment_rollback_records, verify_governance_amendment_supersession_record,
-    verify_governance_amendment_supersession_record_for_domain,
+    verify_governance_amendment_rollback_record_for_domain_with_previous,
+    verify_governance_amendment_rollback_records,
+    verify_governance_amendment_supersession_record_for_domain_with_previous,
     verify_governance_amendment_supersession_records, ArchivedAssetOrchardSwapReplayAction,
     AssetOrchardPricingEnforcement, ASSET_ORCHARD_NAV_USD_E8_ACTIVATION_HEIGHT,
 };
@@ -652,10 +669,11 @@ use consensus_artifacts::{
     read_shielded_action_batch_file, read_signed_transfer_file, read_snapshot_manifest,
     read_validator_registry_entry_file, read_validator_registry_update_file,
     record_pending_checkpoint, reject_operator_manifest_private_material,
-    resolve_governance_genesis_path, resolve_governance_replay_path, set_active_validator_ids,
-    set_private_file_permissions, shielded_action_rejection_id, shielded_error,
-    shielded_state_error, tx_finality_proof_id, unix_now, validate_active_validator_ids,
-    validate_block_certificate_vote_set, validate_block_timeout_vote_set, validate_finality_tx_id,
+    reject_unset_orchard_ingress_binding_openings, resolve_governance_genesis_path,
+    resolve_governance_replay_path, set_active_validator_ids, set_private_file_permissions,
+    shielded_action_rejection_id, shielded_error, shielded_state_error, tx_finality_proof_id,
+    unix_now, validate_active_validator_ids, validate_block_certificate_vote_set,
+    validate_block_timeout_vote_set, validate_finality_tx_id,
     validate_governance_genesis_cobalt_trust, validate_governance_genesis_manifest_ref,
     validate_governance_genesis_quorum, validate_hex_string, validate_manifest_text_field,
     validate_operator_cobalt_trust_binding, validate_operator_manifest_fields,
@@ -673,6 +691,7 @@ use consensus_artifacts::{
     write_operator_manifest_file, write_shielded_action_batch_file, write_snapshot_manifest,
     write_validator_registry_update_file, BlockVoteTarget, GovernanceGenesisBundleHashPayload,
     OperatorManifestHashPayload, OperatorManifestSigningPayload,
+    ASSET_ORCHARD_INGRESS_V2_COMMITMENT_OPENING_NOT_ACTIVE,
 };
 #[cfg(test)]
 use consensus_artifacts::{load_validator_pubkeys, write_signed_transfer_file};

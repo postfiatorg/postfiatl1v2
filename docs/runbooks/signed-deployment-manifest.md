@@ -68,6 +68,9 @@ two-user`), it also writes `postfiat-<validator>-signer.service` and
 row in `stage-report.json`. Pass `--signer-shape key-file` for local test
 networks, or `--key-file-validators ID,...` to keep selected validators on
 key-file units during a mixed rollout. Key-file rows omit `signer_unit_file`.
+A host must be moved by [validator-signer-move.md](validator-signer-move.md)
+before its row may be two-user; `safe-rollout` refuses any row whose shape
+differs from the host's reported `signer_mode`.
 The host-local `/etc/postfiat/signer/<validator>.env` file holds only
 `POSTFIAT_SIGNER_ALLOW_PEER_UID` and is never staged or bound by the manifest.
 

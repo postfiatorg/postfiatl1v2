@@ -113,15 +113,17 @@ fn single_signer_fee_claim_debit(
         || claim.protocol_version != genesis.protocol_version
         || claim.address_namespace != ADDRESS_NAMESPACE
         || claim.transaction_kind != claim.expected_transaction_kind
-        || claim.signature_algorithm_id != ML_DSA_65_ALGORITHM
         || claim.envelope_algorithm_id != claim.signature_algorithm_id
     {
         return None;
     }
+    let scheme = AllowedSchemes::default()
+        .parse(claim.signature_algorithm_id)
+        .ok()?;
     let public_key = hex_to_bytes(claim.public_key_hex).ok()?;
     let signature = hex_to_bytes(claim.signature_hex).ok()?;
     if address_from_public_key(&public_key) != claim.payer
-        || !ml_dsa_65_verify(&public_key, claim.signing_bytes, &signature)
+        || !verify_account_signature(scheme, &public_key, claim.signing_bytes, &signature)
     {
         return None;
     }
@@ -489,13 +491,15 @@ pub fn claim_rejected_atomic_swap_fee(
         || unsigned.genesis_hash != genesis_hash(genesis)
         || unsigned.protocol_version != genesis.protocol_version
         || unsigned.address_namespace != ADDRESS_NAMESPACE
-        || unsigned.signature_algorithm_id != ML_DSA_65_ALGORITHM
         || compatibility.atomic_swap_paused
         || !compatibility.atomic_swap_active(block_height)
         || block_height > unsigned.expires_at_height
     {
         return receipt;
     }
+    let Ok(scheme) = AllowedSchemes::default().parse(&unsigned.signature_algorithm_id) else {
+        return receipt;
+    };
     let minimum_fee_0 =
         minimum_atomic_swap_leg_fee_for_ledger(ledger, transaction, &unsigned.leg_0);
     let minimum_fee_1 =
@@ -514,6 +518,7 @@ pub fn claim_rejected_atomic_swap_fee(
             ledger,
             &unsigned.leg_0,
             &transaction.authorization_0,
+            scheme,
             &signing_bytes,
             minimum_fee_0,
         ),
@@ -521,6 +526,7 @@ pub fn claim_rejected_atomic_swap_fee(
             ledger,
             &unsigned.leg_1,
             &transaction.authorization_1,
+            scheme,
             &signing_bytes,
             minimum_fee_1,
         ),

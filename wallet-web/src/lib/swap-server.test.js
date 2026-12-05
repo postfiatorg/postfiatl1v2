@@ -598,6 +598,20 @@ test('SwapServer rejects shielded private material before endpoint submission', 
       /forbidden private wallet material/,
     );
     await assert.rejects(
+      () => client.submitShieldedNavswapSwap({
+        route: 'shielded_navswap',
+        wallet_address: 'pfwallet',
+        commitment_opening: {
+          g_d: '22'.repeat(32),
+          pk_d: '33'.repeat(32),
+          rho: '44'.repeat(32),
+          psi: '55'.repeat(32),
+          rcm: '66'.repeat(32),
+        },
+      }),
+      /forbidden private wallet material/,
+    );
+    await assert.rejects(
       () => client.submitShieldedNavswapEgress({
         route: 'shielded_navswap',
         wallet_address: 'pfwallet',
