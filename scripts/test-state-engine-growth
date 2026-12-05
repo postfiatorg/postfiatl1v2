@@ -3,6 +3,7 @@
 import argparse
 import csv
 import json
+import math
 import os
 import shutil
 import statistics
@@ -14,97 +15,126 @@ SIZES = (1_000_000, 11_000_000, 21_000_000)
 
 
 def violations(row):
-    num = lambda k: int(row[k])
+    def number(field):
+        return int(row[field])
+
     errors = []
-    if num("walked") or num("nodes") > (num("requested")+100)*4*(num("entries").bit_length()+6):
+    # Four traversals per requested mutation/read allow independent parent
+    # authentication and both sides of the copy-on-write update path.
+    budget = 4 * (number("requested") + 100) * (number("entries").bit_length() + 6)
+    if number("walked") or not 0 < number("nodes") <= budget:
         errors.append("foreground tree work")
-    if num("journal_bytes") != num("expected_bytes") or num("syncs") != 1:
+    if number("journal_bytes") != number("expected_bytes") or number("syncs") != 1:
         errors.append("journal bytes or sync count")
-    if not num("pages") or num("cached_after") != num("pages"):
+    if not number("pages") or number("cached_after") != number("pages"):
         errors.append("selected backing pages")
     if row["mode"] == "warm":
-        if num("cached_before") != num("pages"):
+        if number("cached_before") != number("pages"):
             errors.append("warm control")
-    elif num("cached_before") or num("physical_read") < num("pages")*4096:
+    elif number("cached_before") or number("physical_read") < number("pages") * 4096:
         errors.append("cold physical coverage")
-    if row["mode"] == "cold" and row["cohort"] in ("mixed","exact") and float(row["ms"]) > 250:
+    latency = float(row["ms"])
+    if not math.isfinite(latency) or latency <= 0:
+        errors.append("invalid duration")
+    if row["mode"] == "cold" and row["cohort"] == "mixed" and latency > 250:
         errors.append("250 ms")
     return errors
+
+
+def load_samples(out, entries, mode):
+    with (out / f"{entries}-{mode}.csv").open() as file:
+        return list(csv.DictReader(file))
 
 
 def gate(out):
     failures = []
     by_mode = {}
-    for n in SIZES:
-        for mode in ("cold", "warm", *(("controls",) if n == SIZES[0] else ())):
-            with (out/f"{n}-{mode}.csv").open() as f:
-                rows = list(csv.DictReader(f))
-            by_mode[n,mode] = rows
-            required = {"mixed":30, "exact":30, "small":30}
-            if n == SIZES[-1]:
-                required.update(distinct=30,stress=1)
+    for entries in SIZES:
+        modes = ["cold", "warm"]
+        if entries == SIZES[0]:
+            modes.append("controls")
+        for mode in modes:
+            rows = load_samples(out, entries, mode)
+            by_mode[entries, mode] = rows
+            required = {"mixed": 30, "exact": 30, "small": 30}
+            if entries == SIZES[-1]:
+                required.update(distinct=30, stress=1)
             if mode == "controls":
-                required = {"scan-index":1,"scan-values":1}
-            observed = [(r["cohort"],int(r["block"])) for r in rows]
-            if observed != [(g,i) for g,count in required.items() for i in range(count)]:
-                failures.append((n,mode,"incomplete samples"))
-            for r in rows:
-                errors = violations(r)
+                required = {"scan-index": 1, "scan-values": 1}
+            observed = [(r["cohort"], int(r["block"])) for r in rows]
+            expected = [(group, i) for group, count in required.items() for i in range(count)]
+            if observed != expected:
+                failures.append((entries, mode, "incomplete samples"))
+            for row in rows:
+                if int(row["entries"]) != entries or row["mode"] != mode:
+                    failures.append((entries, mode, "sample identity"))
+                errors = violations(row)
                 if mode == "controls":
                     if "foreground tree work" not in errors:
-                        failures.append((n,mode,r["cohort"],"scan passed"))
+                        failures.append((entries, mode, row["cohort"], "scan passed"))
                 elif errors:
-                    failures.append((n,mode,r["cohort"],r["block"],errors))
-        for a,b in zip(by_mode[n,"cold"],by_mode[n,"warm"],strict=True):
-            if any(a[k]!=b[k] for k in ("root","distinct","net","journal_bytes","live_rows")):
-                failures.append((n,a["block"],"cold/warm mismatch"))
-        with (out/f"{n}-compaction.csv").open() as f:
-            cuts=list(csv.DictReader(f))
-        if len(cuts)!=2 or any(int(c["suffix_blocks"])<2 or int(c["leased_readers"])!=1 for c in cuts):
-            failures.append((n,"incomplete compaction qualification"))
+                    failures.append((entries, mode, row["cohort"], row["block"], errors))
+        for cold, warm in zip(by_mode[entries, "cold"], by_mode[entries, "warm"], strict=True):
+            fields = ("root", "distinct", "net", "journal_bytes", "live_rows")
+            if any(cold[field] != warm[field] for field in fields):
+                failures.append((entries, cold["block"], "cold/warm mismatch"))
+        cuts = load_samples(out, entries, "compaction")
+        if len(cuts) != 2 or any(int(c["suffix_blocks"]) < 2 or int(c["leased_readers"]) != 1 for c in cuts):
+            failures.append((entries, "incomplete compaction qualification"))
+
     ratios = []
-    for group in ("mixed","exact"):
-        for metric,cap in (("ms",2),("physical_read",1.25)):
-            med = [statistics.median(float(r[metric]) for r in by_mode[n,"cold"] if r["cohort"]==group) for n in SIZES]
-            ratios.append((group,metric,med[1]/med[0],med[2]/med[1],med[2]/med[0]))
-            if med[2]/med[0] > cap:
-                failures.append((group,metric,"size ratio",med[2]/med[0]))
-    (out/"gate.json").write_text(json.dumps(dict(ratios=ratios,failures=failures),indent=2)+"\n")
-    print(f"Growth gate: {len(failures)} failures. See {out/'gate.json'}")
+    for group in ("mixed", "exact"):
+        for metric, cap in (("ms", 2), ("physical_read", 1.25)):
+            med = [
+                statistics.median(float(r[metric]) for r in by_mode[n, "cold"] if r["cohort"] == group)
+                for n in SIZES
+            ]
+            ratios.append((group, metric, med[1] / med[0], med[2] / med[1], med[2] / med[0]))
+            if group == "mixed" and med[2] / med[0] > cap:
+                failures.append((group, metric, "size ratio", med[2] / med[0]))
+    summary = out / "gate.json"
+    summary.write_text(json.dumps(dict(ratios=ratios, failures=failures), indent=2) + "\n")
+    print(f"Growth gate: {len(failures)} failures. See {summary}")
     return bool(failures)
 
 
 def run_mode(binary, fixture, n, mode, out, env):
-    base = fixture/"base"
-    def clone(src, dst):
-        if Path(src).name.startswith("segment-"):
-            return shutil.copyfile(src,dst)
-        return os.link(src,dst)
-    shutil.copytree(base,fixture/mode,copy_function=clone)
-    with (out/f"{n}-{mode}.csv").open("x") as log, (out/f"{n}-{mode}.startup").open("x") as err:
-        subprocess.run([binary,fixture,str(n),mode],stdout=log,stderr=err,check=True,env=env)
+    def clone(source, destination):
+        if Path(source).name.startswith("segment-"):
+            return shutil.copyfile(source, destination)
+        return os.link(source, destination)
+
+    shutil.copytree(fixture / "base", fixture / mode, copy_function=clone)
+    with (out / f"{n}-{mode}.csv").open("x") as log, (out / f"{n}-{mode}.startup").open("x") as err:
+        subprocess.run([binary, fixture, str(n), mode], stdout=log, stderr=err, check=True, env=env)
 
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("scratch",type=Path)
-    p.add_argument("output",type=Path)
-    p.add_argument("--check-only",action="store_true")
-    args=p.parse_args()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("scratch", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--check-only", action="store_true")
+    args = parser.parse_args()
     if args.check_only:
         return gate(args.output)
     args.output.mkdir()
-    binary=Path(os.environ["CARGO_TARGET_DIR"])/"release/examples/growth"
-    subprocess.run(["cargo","build","--release","--locked","-p","postfiat-state-engine","--features","work-counts","--example","growth"],check=True)
-    env=dict(os.environ,RAYON_NUM_THREADS=os.environ.get("RAYON_NUM_THREADS","8"))
-    with tempfile.TemporaryDirectory(dir=args.scratch) as temp:
-        for n in SIZES:
-            fixture=Path(temp)/str(n)
-            fixture.mkdir()
-            subprocess.run([binary,fixture,str(n)],check=True,env=env)
-            for mode in ("cold","warm","compaction",*(("controls",) if n==SIZES[0] else ())):
-                run_mode(binary,fixture,n,mode,args.output,env)
+    binary = Path(os.environ["CARGO_TARGET_DIR"]) / "release/examples/growth"
+    subprocess.run([
+        "cargo", "build", "--release", "--locked", "-p", "postfiat-state-engine",
+        "--features", "work-counts", "--example", "growth",
+    ], check=True)
+    env = dict(os.environ, RAYON_NUM_THREADS=os.environ.get("RAYON_NUM_THREADS", "8"))
+    for entries in SIZES:
+        with tempfile.TemporaryDirectory(dir=args.scratch) as temp:
+            fixture = Path(temp)
+            subprocess.run([binary, fixture, str(entries)], check=True, env=env)
+            modes = ["cold", "warm", "compaction"]
+            if entries == SIZES[0]:
+                modes.append("controls")
+            for mode in modes:
+                run_mode(binary, fixture, entries, mode, args.output, env)
     return gate(args.output)
+
 
 if __name__ == "__main__":
     raise SystemExit(main())

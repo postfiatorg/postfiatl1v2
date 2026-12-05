@@ -11,6 +11,13 @@ pub(crate) fn hash(tag: u8, parts: &[&[u8]]) -> Hash {
     }
     h.finalize().into()
 }
+pub(crate) fn sealed_length(value_bytes: usize) -> Result<u32> {
+    u32::try_from(value_bytes)
+        .ok()
+        .and_then(|n| n.checked_add(49))
+        .ok_or_else(|| bad("sealed value length"))
+}
+/// Bind the bare tree root to the chain ID, genesis digest and active version.
 pub fn wrap(chain: &[u8], genesis: &Hash, version: u32, bare: &Hash) -> Result<Hash> {
     let len = u16::try_from(chain.len()).map_err(|_| bad("chain ID length"))?;
     Ok(hash(
@@ -37,14 +44,14 @@ pub fn bare_root<K: AsRef<[u8]>, V: AsRef<[u8]>>(
     let mut entries = Vec::new();
     for (k, v) in rows {
         u32::try_from(k.as_ref().len()).map_err(|_| bad("key length"))?;
-        u32::try_from(v.as_ref().len())
-            .ok()
-            .and_then(|n| n.checked_add(49))
-            .ok_or_else(|| bad("sealed value length"))?;
+        sealed_length(v.as_ref().len())?;
         let p = hash(3, &[k.as_ref()]);
         entries.push((p, hash(0, &[&p, &hash(2, &[v.as_ref()])])));
     }
     entries.par_sort_unstable_by_key(|row| row.0);
+    if entries.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(bad("duplicate or colliding paths"));
+    }
     sorted_fold(
         &entries,
         0,
@@ -79,5 +86,17 @@ pub(crate) fn sorted_fold<E: Sync, N: Send>(
             };
             Ok(branch(l?, r?))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sealed_frame_boundaries_without_giant_allocations() {
+        let max = u32::MAX as usize - 49;
+        assert_eq!(sealed_length(max).unwrap(), u32::MAX);
+        assert!(sealed_length(max + 1).is_err());
+        assert!(sealed_length(usize::MAX).is_err());
     }
 }

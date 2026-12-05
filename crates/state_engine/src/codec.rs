@@ -22,7 +22,7 @@ fn mac(c: &Config, k: &[u8], v: &[u8]) -> Result<Hmac<Sha3_384>> {
     Ok(m)
 }
 pub(crate) fn seal(c: &Config, k: &[u8], v: &[u8]) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(checked(v.len(), 49)?);
+    let mut out = Vec::with_capacity(digest::sealed_length(v.len())? as usize);
     out.push(1);
     out.extend(mac(c, k, v)?.finalize().into_bytes());
     out.extend(v);
@@ -111,7 +111,9 @@ pub(crate) fn stage(
     for change in &b.changes {
         let (k, v) = change.parts();
         length(k.len())?;
-        length(checked(v.map_or(0, <[u8]>::len), 49)?)?;
+        if let Some(v) = v {
+            digest::sealed_length(v.len())?;
+        }
         memory = checked(
             memory,
             checked(checked(k.len(), v.map_or(0, <[u8]>::len))?, 512)?,

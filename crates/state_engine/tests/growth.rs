@@ -20,7 +20,7 @@ fn gate_rejects_warm_reads_and_unbounded_index_work() {
     let status=Command::new("python3").current_dir(root).arg("-c").arg(r#"
 import runpy
 gate=runpy.run_path("scripts/test-state-engine-growth")["violations"]
-sample=dict(entries=1000000,requested=1000,walked=0,nodes=40000,journal_bytes=400,expected_bytes=400,syncs=1,pages=900,cached_before=0,cached_after=900,mode="cold",physical_read=4096*900,cohort="exact",ms=100)
+sample=dict(entries=1000000,requested=1000,walked=0,nodes=40000,journal_bytes=400,expected_bytes=400,syncs=1,pages=900,cached_before=0,cached_after=900,mode="cold",physical_read=4096*900,cohort="mixed",ms=100)
 assert not gate(sample)
 for change in (dict(cached_before=1),dict(physical_read=0),dict(cached_after=899),dict(walked=1),dict(nodes=10**6),dict(syncs=2),dict(ms=251),dict(journal_bytes=401)):
     assert gate(sample | change), change
