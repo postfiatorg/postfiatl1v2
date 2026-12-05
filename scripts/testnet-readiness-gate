@@ -38,9 +38,20 @@ write_certificate_metrics() {
   while IFS= read -r -d '' certificate_file; do
     local bytes
     bytes="$(wc -c <"$certificate_file" | tr -d ' ')"
+    local compact_count
+    compact_count="$(PYTHONPATH=python python3 - "$certificate_file" <<'PYCODE'
+import json, sys
+from postfiat_rpc.compact_votes import compact_positions
+with open(sys.argv[1]) as f:
+    certificate = json.load(f)["certificate"]
+print(len(compact_positions(certificate, 1, certificate["validators"], certificate["registry_root"]))
+      if "vote_set" in certificate else "null")
+PYCODE
+)"
     jq -c \
       --arg path "$certificate_file" \
       --argjson bytes "$bytes" \
+      --argjson compact_count "$compact_count" \
       '(.certificate // {}) as $certificate
         | ($certificate.votes // []) as $votes
         | {
@@ -49,9 +60,9 @@ write_certificate_metrics() {
           block_height: (.block_height // null),
           certificate_id: (.certificate_id // ""),
           registry_root: ($certificate.registry_root // ""),
-          vote_count: ($votes | length),
+          vote_count: ($compact_count // ($votes | length)),
           votes_with_registry_root: (
-            $votes | map(select((.registry_root // "") != "")) | length
+            $compact_count // ($votes | map(select((.registry_root // "") != "")) | length)
           ),
           votes_with_public_key_hex: (
             $votes

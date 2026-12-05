@@ -925,7 +925,7 @@ fn superseded_unapplied_rotation_history_replays_for_checkpoint_export() {
     .expect("snapshot export over superseded unapplied rotation history");
 
     let mut invalid_signature = blocks;
-    let vote = &mut invalid_signature.blocks[1].header.certificate.votes[0];
+    let vote = &mut invalid_signature.blocks[1].header.certificate.votes.legacy_mut().unwrap()[0];
     vote.signature_hex = "00".repeat(vote.signature_hex.len() / 2);
     NodeStore::new(&data_dir)
         .write_blocks(&invalid_signature)

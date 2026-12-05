@@ -2769,6 +2769,12 @@ fn validate_tx_finality_result_with_schema(
     result: &Value,
     schema: &str,
 ) -> Result<(), RpcResponseValidationError> {
+    validate_tx_finality_with_committee(result, schema, None)
+}
+
+fn validate_tx_finality_with_committee(
+    result: &Value, schema: &str, committee: Option<&FinalityCommitteeAtHeight<'_>>,
+) -> Result<(), RpcResponseValidationError> {
     expect_string_eq(result, "schema", schema)?;
     lower_hex_field(result, "proof_id", 96)?;
     clean_string_field(result, "chain_id")?;
@@ -2811,7 +2817,7 @@ fn validate_tx_finality_result_with_schema(
     let receipt_index = u64_field(result, "receipt_index")?;
     let receipt_count = nonzero_u64_field(result, "receipt_count")?;
     let block = field(result, "block")?;
-    validate_blocks_result(&Value::Array(vec![block.clone()]))?;
+    validate_blocks_with_committee(&Value::Array(vec![block.clone()]), committee)?;
     let block_height = nonzero_u64_field(block, "header.height")?;
     if block_height > block_count {
         return Err(invalid_result(
@@ -2859,6 +2865,10 @@ fn validate_tx_finality_result_with_schema(
 }
 
 fn validate_blocks_result(result: &Value) -> Result<(), RpcResponseValidationError> {
+    validate_blocks_with_committee(result, None)
+}
+
+fn validate_blocks_with_committee(result: &Value, committee: Option<&FinalityCommitteeAtHeight<'_>>) -> Result<(), RpcResponseValidationError> {
     let blocks = result_array(result, "result")?;
     let mut previous_height = None;
     let mut previous_block_hash = None;
@@ -2892,7 +2902,19 @@ fn validate_blocks_result(result: &Value) -> Result<(), RpcResponseValidationErr
             clean_string_entry(receipt_id, "receipt_ids")?;
         }
         lower_hex_field(block, "header.certificate_id", 96)?;
-        validate_block_certificate_fields(field(block, "header.certificate")?)?;
+        let cert = field(block, "header.certificate")?;
+        if let Some(ctx) = committee {
+            if height != ctx.height {
+                return Err(invalid_result("header.height", "expected trusted committee height"));
+            }
+            if ctx.activation_height.is_some_and(|start| height >= start) {
+                checked_compact_block_vote_count(cert, ctx)?;
+            } else {
+                validate_block_certificate_fields(cert)?;
+            }
+        } else {
+            validate_block_certificate_fields(cert)?;
+        }
         previous_height = Some(height);
         previous_block_hash = Some(string_field(block, "header.block_hash")?);
     }
@@ -2952,6 +2974,9 @@ fn validate_block_parent_hash(
 fn validate_block_certificate_fields(
     certificate: &Value,
 ) -> Result<(), RpcResponseValidationError> {
+    if certificate.get("vote_set").is_some() {
+        return Err(invalid_result("vote_set", "compact block requires a trusted committee and activation height"));
+    }
     let quorum = nonzero_u64_field(certificate, "quorum")?;
     lower_hex_field(certificate, "registry_root", 96)?;
     let registry_root = string_field(certificate, "registry_root")?;

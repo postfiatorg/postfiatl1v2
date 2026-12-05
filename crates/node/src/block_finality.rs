@@ -2922,7 +2922,11 @@ fn create_block_vote_for_target_with_timings(
     timings.validator_membership_ms = node_timing_elapsed_ms(stage_start);
 
     let stage_start = std::time::Instant::now();
-    let registry = read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
+    let registry = if genesis.compact_vote_activation_height.is_some() {
+        let (validators,registry) = consensus_artifacts::committee_for_vote_height(store,genesis,target.evidence.height)?;
+        if validators != target.validators { return Err(io::Error::new(io::ErrorKind::InvalidData,"block vote committee differs from committee at height")); }
+        registry
+    } else {read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?};
     timings.registry_read_ms = node_timing_elapsed_ms(stage_start);
 
     let stage_start = std::time::Instant::now();
@@ -3135,7 +3139,11 @@ fn aggregate_block_certificate_for_target(
     target: BlockVoteTarget,
     options: &BlockCertificateOptions,
 ) -> io::Result<BlockCertificateFile> {
-    let registry = read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
+    let registry = if genesis.compact_vote_activation_height.is_some() {
+        let (validators,registry) = consensus_artifacts::committee_for_vote_height(store,genesis,target.evidence.height)?;
+        if validators != target.validators { return Err(io::Error::new(io::ErrorKind::InvalidData,"block vote committee differs from committee at height")); }
+        registry
+    } else {read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?};
 
     let mut votes_by_validator = HashMap::<String, BlockCertificateVote>::new();
     for vote_file in &options.vote_files {
@@ -3192,10 +3200,10 @@ fn aggregate_block_certificate_for_target(
     }
 
     let certificate = BlockCertificate {
+        votes: consensus_artifacts::block_votes_for_height(genesis,target.evidence.height,&registry_root,&target.validators,votes)?,
         validators: target.validators,
         quorum,
         registry_root,
-        votes,
     };
     let evidence_ref = target.evidence.as_evidence();
     let certificate_id = block_certificate_id(genesis, &evidence_ref, &certificate)?;
@@ -3244,8 +3252,10 @@ pub fn reconstruct_block_certificate_from_archive(
 ) -> io::Result<BlockCertificateFile> {
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
-    let registry = read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
     let block: BlockRecord = read_json_file(&options.block_file, "block record")?;
+    let (validators,registry) = if genesis.compact_vote_activation_height.is_some() {
+        consensus_artifacts::committee_for_vote_height(&store,&genesis,block.header.height)?
+    } else { (block.header.certificate.validators.clone(),read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?) };
     let payload_json = read_bounded_json_text_file(&options.batch_file, "archived batch payload")?;
     serde_json::from_str::<serde_json::Value>(&payload_json).map_err(|error| {
         io::Error::new(
@@ -3287,7 +3297,7 @@ pub fn reconstruct_block_certificate_from_archive(
         &certificate_file,
         Some(&proposal_hash),
         &registry,
-        &block.header.certificate.validators,
+        &validators,
     )?;
     write_block_certificate_file(&options.certificate_file, &certificate_file)?;
     Ok(certificate_file)
@@ -3671,7 +3681,9 @@ pub fn verify_block_timeout_vote_file(
     let genesis = store.read_genesis()?;
     let (governance, registry) =
         validator_set_state_for_block(&store, &genesis, vote.block_height)?;
-    let validators = active_validator_ids(&governance)?;
+    let (validators,registry) = if genesis.compact_vote_activation_height.is_some() {
+        consensus_artifacts::committee_for_vote_height(&store,&genesis,vote.block_height)?
+    } else { (active_validator_ids(&governance)?,registry) };
     validate_block_timeout_vote_file_for_target(
         vote,
         &genesis,
@@ -3713,7 +3725,7 @@ pub fn verify_block_timeout_vote_file(
             "consensus v2 timeout vote does not match its legacy envelope",
         ));
     }
-    let (domain, consensus_v2_validators) = live_consensus_v2_context(data_dir)?;
+    let (domain, consensus_v2_validators) = consensus_artifacts::vote_context_at(data_dir,&genesis,vote.block_height)?;
     let mut graph = read_consensus_v2_qc_graph_for_refs(
         data_dir,
         &domain,
@@ -3748,7 +3760,9 @@ pub fn verify_block_timeout_certificate(
     let genesis = store.read_genesis()?;
     let (governance, registry) =
         validator_set_state_for_block(&store, &genesis, certificate.block_height)?;
-    let validators = active_validator_ids(&governance)?;
+    let (validators,registry) = if genesis.compact_vote_activation_height.is_some() {
+        consensus_artifacts::committee_for_vote_height(&store,&genesis,certificate.block_height)?
+    } else { (active_validator_ids(&governance)?,registry) };
     verify_block_timeout_certificate_material(&genesis, &registry, &validators, certificate)?;
     verify_consensus_v2_timeout_extension(data_dir, &genesis, certificate)?;
     Ok(())
@@ -3806,7 +3820,9 @@ pub fn verify_consensus_v2_already_applied_certificate(
     }
     let (governance, registry) =
         validator_set_state_for_block(&store, &genesis, stored_block.header.height)?;
-    let validators = active_validator_ids(&governance)?;
+    let (validators,registry) = if genesis.compact_vote_activation_height.is_some() {
+        consensus_artifacts::committee_for_vote_height(&store,&genesis,stored_block.header.height)?
+    } else { (active_validator_ids(&governance)?,registry) };
     let mut candidate_block = stored_block.clone();
     candidate_block.header.view = certificate.view;
     candidate_block.header.proposer = certificate.proposer.clone();
@@ -3814,7 +3830,7 @@ pub fn verify_consensus_v2_already_applied_certificate(
     candidate_block.header.certificate = certificate.certificate.clone();
     candidate_block.header.consensus_v2_commit = Some(incoming_commit.clone());
     verify_block_certificate_evidence(&genesis, &candidate_block, &registry, &validators)?;
-    let (domain, consensus_v2_validators) = live_consensus_v2_context(data_dir)?;
+    let (domain, consensus_v2_validators) = consensus_artifacts::vote_context_at(data_dir,&genesis,stored_block.header.height)?;
     if domain != incoming_commit.proposal.domain {
         return Err(err(
             "incoming consensus v2 commit domain does not match active committee",
@@ -3879,7 +3895,7 @@ fn verify_consensus_v2_timeout_extension(
                         "activated timeout certificate omitted consensus v2 evidence",
                     )
                 })?;
-        let (domain, validators) = live_consensus_v2_context(data_dir)?;
+        let (domain, validators) = consensus_artifacts::vote_context_at(data_dir,genesis,certificate.block_height)?;
         let mut graph = read_consensus_v2_qc_graph_for_timeout_certificate(
             data_dir,
             &domain,
@@ -3895,9 +3911,7 @@ fn verify_consensus_v2_timeout_extension(
             &validators,
             consensus_v2_certificate.round,
             &consensus_v2_certificate
-                .votes
-                .iter()
-                .filter_map(|vote| vote.high_qc.as_ref())
+                .votes.high_qcs()
                 .collect::<Vec<_>>(),
             &certificate.consensus_v2_high_qcs,
             &format!(

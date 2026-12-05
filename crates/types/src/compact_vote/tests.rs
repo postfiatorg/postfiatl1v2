@@ -486,6 +486,10 @@ fn certificate_sizes_match_the_spec() {
 /// measured chains: chain id `postfiat-block-byte-account-{n}`, block 3, every
 /// hash 96 hexadecimal characters, validators named in text order.
 fn today_prepare_votes(n: u16, scheme: SignatureScheme) -> usize {
+    serde_json::to_vec(&prepare_votes(n, scheme)).unwrap().len()
+}
+
+fn prepare_votes(n: u16, scheme: SignatureScheme) -> Vec<ConsensusV2Vote> {
     let domain = ConsensusV2Domain {
         schema: CONSENSUS_V2_DOMAIN_SCHEMA.to_string(),
         chain_id: format!("postfiat-block-byte-account-{n}"),
@@ -509,7 +513,7 @@ fn today_prepare_votes(n: u16, scheme: SignatureScheme) -> usize {
         .map(|index| format!("validator-{index}"))
         .collect::<Vec<_>>();
     names.sort();
-    let votes = names
+    names
         .into_iter()
         .map(|validator| ConsensusV2Vote {
             schema: CONSENSUS_V2_VOTE_SCHEMA.to_string(),
@@ -525,10 +529,65 @@ fn today_prepare_votes(n: u16, scheme: SignatureScheme) -> usize {
                 signature_hex: "0".repeat(2 * scheme.signature_len()),
             },
         })
-        .collect::<Vec<_>>();
-    serde_json::to_vec(&votes).unwrap().len()
+        .collect()
 }
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[test]
+fn complete_block_certificate_sizes() {
+    use crate::{BlockCertificate, BlockCertificateVote};
+    for scheme in [ML_DSA_65, ML_DSA_87] {
+        for n in [6u16, 16, 25, 35] {
+            let mut names = (0..n).map(|i| format!("validator-{i}")).collect::<Vec<_>>();
+            names.sort();
+            let root = hex(&committee_root());
+            let votes = names
+                .iter()
+                .map(|name| BlockCertificateVote {
+                    vote_id: "6".repeat(96),
+                    validator: name.clone(),
+                    accept: true,
+                    algorithm_id: scheme.algorithm_id().to_owned(),
+                    registry_root: root.clone(),
+                    public_key_hex: String::new(),
+                    signature_hex: "ab".repeat(scheme.signature_len()),
+                })
+                .collect::<Vec<_>>();
+            let vote_bytes = serde_json::to_vec(&votes[0]).unwrap().len();
+            let set = vote_set(
+                CompactVoteSetKind::BlockCertificate,
+                n,
+                &(0..n).collect::<Vec<_>>(),
+                scheme,
+            );
+            let certificate = BlockCertificate {
+                validators: names,
+                quorum: usize::from(n) * 2 / 3 + 1,
+                registry_root: root,
+                votes: votes.into(),
+            };
+            let before = serde_json::to_vec(&certificate).unwrap().len();
+            let compact = BlockCertificate {
+                votes: crate::CertificateVotes::Compact {
+                    vote_set: set.clone(),
+                },
+                ..certificate
+            };
+            let after = serde_json::to_vec(&compact).unwrap().len();
+            assert!(after < before);
+            let raw = set.encode().unwrap().len();
+            assert_eq!(raw, 54 + usize::from(n) * (5 + scheme.signature_len()));
+            let prepare = serde_json::to_vec(&prepare_votes(n, scheme)[0])
+                .unwrap()
+                .len();
+            eprintln!(
+                "SIZE {} {n} {vote_bytes} {} {before} {after} {raw} {prepare}",
+                scheme.algorithm_id(),
+                5 + scheme.signature_len()
+            );
+        }
+    }
 }

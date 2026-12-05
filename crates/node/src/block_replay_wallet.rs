@@ -354,8 +354,10 @@ pub(super) fn verify_blocks_from_store(
                     })
                 })
                 .collect::<io::Result<Vec<_>>>()?;
-            let validators = postfiat_ordering_fast::ConsensusV2ValidatorSet::try_new(validators)
-                .map_err(invalid_data)?;
+            let mut validators =
+                postfiat_ordering_fast::ConsensusV2ValidatorSet::try_new(validators)
+                    .map_err(invalid_data)?;
+            validators.compact_vote_activation_height = genesis.compact_vote_activation_height;
             let committee_epoch = 1u64
                 .checked_add(
                     certificate_governance

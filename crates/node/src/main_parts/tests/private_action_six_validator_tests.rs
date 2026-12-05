@@ -862,7 +862,7 @@ mod private_action_six_validator_tests {
             && block
                 .header
                 .certificate
-                .votes
+                .votes.legacy().unwrap()
                 .iter()
                 .filter(|vote| vote.accept)
                 .count()

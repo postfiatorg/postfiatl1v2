@@ -947,7 +947,7 @@ fn init_then_run_once() {
         .expect("latest block for certificate tamper")
         .header
         .certificate
-        .votes[0]
+        .votes.legacy_mut().unwrap()[0]
         .vote_id = "tampered-block-vote".to_string();
     store
         .write_blocks(&blocks_with_certificate_tamper)

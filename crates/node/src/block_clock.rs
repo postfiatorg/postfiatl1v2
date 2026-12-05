@@ -84,23 +84,21 @@ pub(crate) fn validate_block_clock_presence(
 /// Only the attendance read uses it: two nodes may hold different
 /// certificates for the same committed block (a view change), so no rule may.
 pub fn counted_in_certificate(block: &BlockRecord, validator: &str) -> bool {
-    block
-        .header
-        .certificate
+    let certificate = &block.header.certificate;
+    certificate
         .votes
-        .iter()
-        .any(|vote| vote.validator == validator)
+        .voters(&certificate.validators)
+        .any(|name| name == validator)
         || block
             .header
             .consensus_v2_commit
             .as_ref()
             .is_some_and(|commit| {
-                commit
-                    .prepare_qc
-                    .votes
-                    .iter()
-                    .chain(commit.precommit_qc.votes.iter())
-                    .any(|vote| vote.validator == validator)
+                [&commit.prepare_qc, &commit.precommit_qc].iter().any(|qc| {
+                    qc.votes
+                        .voters(&qc.validators)
+                        .any(|name| name == validator)
+                })
             })
 }
 
@@ -126,7 +124,7 @@ impl Committee {
             })
     }
 
-    fn key(&self, validator: &str) -> Option<&(String, String)> {
+    pub(crate) fn key(&self, validator: &str) -> Option<&(String, String)> {
         self.keys.get(validator)
     }
 }

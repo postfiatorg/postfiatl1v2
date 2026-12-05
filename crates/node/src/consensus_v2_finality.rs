@@ -77,18 +77,34 @@ pub fn create_consensus_v2_proposal_for_block(
         valid_qc,
         timeout_certificate_id,
         proposer: key.node_id.clone(),
-        signature: signature_shell(&key.node_id, &key.public_key_hex),
+        signature: signature_shell(&key.node_id, &key.public_key_hex).into(),
     };
+    let merge_height = live_consensus_v2_timeout_qc_merge_activation_height(data_dir)?;
+    if validators.compact_at(proposal.round.height) {
+        postfiat_ordering_fast::verify_consensus_v2_proposal_evidence(
+            &domain,
+            &validators,
+            &proposal,
+            timeout_certificate,
+            &graph,
+            merge_height,
+        )
+        .map_err(ordering_error)?;
+    }
     let message = consensus_v2_proposal_signing_bytes(&proposal).map_err(ordering_error)?;
-    proposal.signature.signature_hex =
+    let mut signature = signature_shell(&key.node_id, &key.public_key_hex);
+    signature.signature_hex =
         bytes_to_hex(&signer.sign(&key.node_id, CONSENSUS_V2_PROPOSAL_CONTEXT, &message)?);
+    validators
+        .set_proposal_signature(&mut proposal, signature)
+        .map_err(ordering_error)?;
     verify_consensus_v2_proposal(
         &domain,
         &validators,
         &proposal,
         timeout_certificate,
         &graph,
-        live_consensus_v2_timeout_qc_merge_activation_height(data_dir)?,
+        merge_height,
     )
     .map_err(ordering_error)?;
     verify_consensus_v2_proposal_matches_block(block_proposal, &proposal)?;
@@ -357,11 +373,7 @@ pub fn assemble_consensus_v2_commit(
         prior_references.push(reference);
     }
     if let Some(certificate) = timeout_certificate.as_ref() {
-        for vote in &certificate.votes {
-            if let Some(reference) = vote.high_qc.as_ref() {
-                prior_references.push(reference);
-            }
-        }
+        prior_references.extend(certificate.votes.high_qcs());
     }
     prior_references.sort_by(|left, right| left.certificate_id.cmp(&right.certificate_id));
     prior_references.dedup_by(|left, right| left.certificate_id == right.certificate_id);
@@ -839,14 +851,18 @@ mod tests {
         let original_stored_qc =
             std::fs::read(&stored_qc_path).expect("read stored view-0 prepare QC");
         let mut tampered_stored_qc = prepare_qc.clone();
-        tampered_stored_qc.votes[0]
+        tampered_stored_qc.votes.legacy_mut().unwrap()[0]
             .signature
             .signature_hex
             .replace_range(0..2, "00");
-        if tampered_stored_qc.votes[0].signature.signature_hex
-            == prepare_qc.votes[0].signature.signature_hex
+        if tampered_stored_qc.votes.legacy_mut().unwrap()[0]
+            .signature
+            .signature_hex
+            == prepare_qc.votes.legacy().unwrap()[0]
+                .signature
+                .signature_hex
         {
-            tampered_stored_qc.votes[0]
+            tampered_stored_qc.votes.legacy_mut().unwrap()[0]
                 .signature
                 .signature_hex
                 .replace_range(0..2, "ff");

@@ -2317,7 +2317,7 @@ mod transport_batch_payload_tests {
             assert_eq!(entry.answered_after_quorum, entry.validator == late, "{entry:?}");
             let certificate_vote = certificate
                 .certificate
-                .votes
+                .votes.legacy().unwrap()
                 .iter()
                 .find(|vote| vote.validator == entry.validator);
             if entry.validator == late {
@@ -6054,6 +6054,7 @@ mod transport_batch_payload_tests {
             block_height: 6,
             block_tip_hash: "tip".to_string(),
             block_tip_time_ms: None,
+            compact_vote_activation_height: None,
             clock_warning: None,
             late_vote_window_ms: None,
             mempool_pending: 0,

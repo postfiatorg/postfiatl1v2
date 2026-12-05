@@ -3122,7 +3122,7 @@ mod tests {
                 validators: commit.precommit_qc.validators.clone(),
                 quorum: commit.precommit_qc.quorum,
                 registry_root: String::new(),
-                votes: Vec::new(),
+                votes: Vec::new().into(),
             },
             fastpay_pre_state_effects: Vec::new(),
             consensus_v2_commit: Some(commit),
@@ -3334,6 +3334,8 @@ mod tests {
                 .expect("fixture commit")
                 .proposal
                 .signature
+                .legacy_mut()
+                .unwrap()
                 .signature_hex,
         );
         assert_processed_finality_rejected(
@@ -3349,7 +3351,9 @@ mod tests {
                 .as_mut()
                 .expect("fixture commit")
                 .prepare_qc
-                .votes[0]
+                .votes
+                .legacy_mut()
+                .unwrap()[0]
                 .signature
                 .signature_hex,
         );
@@ -3366,6 +3370,8 @@ mod tests {
             .expect("fixture commit")
             .precommit_qc
             .votes
+            .legacy_mut()
+            .unwrap()
             .pop();
         assert_processed_finality_rejected(
             &fixture,
@@ -3380,7 +3386,9 @@ mod tests {
                 .as_mut()
                 .expect("fixture commit")
                 .precommit_qc
-                .votes[0]
+                .votes
+                .legacy_mut()
+                .unwrap()[0]
                 .signature
                 .signature_hex,
         );

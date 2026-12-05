@@ -1600,6 +1600,9 @@ pub(super) fn status_report_from_parts(parts: StatusReportParts<'_>) -> StatusRe
             block_tip_time_ms,
             crate::block_clock::unix_now_ms(),
         ),
+        compact_vote_activation_height: genesis
+            .compact_vote_activation_height
+            .filter(|height| block_height >= *height),
         late_vote_window_ms: postfiat_types::block_clock_active_at(genesis, block_height)
             .then(|| postfiat_types::late_vote_window_ms(genesis)),
         mempool_pending,
@@ -2119,12 +2122,15 @@ pub fn metrics(options: NodeOptions) -> io::Result<NodeMetrics> {
     let local_recent_certificate_vote_count = recent_blocks
         .iter()
         .filter(|block| {
-            block
-                .header
-                .certificate
-                .votes
-                .iter()
-                .any(|vote| vote.accept && vote.validator == status_report.node_id)
+            let certificate = &block.header.certificate;
+            match &certificate.votes {
+                postfiat_types::CertificateVotes::Legacy { votes } => votes
+                    .iter()
+                    .any(|vote| vote.accept && vote.validator == status_report.node_id),
+                votes => votes
+                    .voters(&certificate.validators)
+                    .any(|name| name == status_report.node_id),
+            }
         })
         .count() as u64;
     let local_recent_certificate_participation_ppm = if recent_blocks.is_empty() {

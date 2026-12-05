@@ -2963,7 +2963,6 @@ fn validate_request_params(
         | RpcRequestKind::VerifyShielded
         | RpcRequestKind::AccountTxIndexStatus
         | RpcRequestKind::Fee
-        | RpcRequestKind::Validators
         | RpcRequestKind::Manifests => {
             if request.params.as_object().is_some_and(Map::is_empty) {
                 Ok(())
@@ -2973,6 +2972,12 @@ fn validate_request_params(
                     "expected empty object params",
                 ))
             }
+        }
+        RpcRequestKind::Validators => {
+            let params = request_params(&request.params)?;
+            require_only_params(params,&["height"])?;
+            optional_u64_param(params,"height")?;
+            Ok(())
         }
         RpcRequestKind::ValidateLocalKeys { validators } => {
             validate_local_key_request_params(&request.params, validators)

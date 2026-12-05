@@ -1,4 +1,9 @@
 use super::*;
+#[path = "consensus_artifacts_compact.rs"]
+mod compact;
+pub(super) use compact::{block_votes_for_height, committee_for_vote_height, vote_context_at};
+pub use compact::{check_transport_certificate, compact_vote_registry_at};
+use compact::{compact_block_certificate_id, resolve_block_votes};
 
 impl OwnedBlockEvidence {
     pub(super) fn from_block(block: &BlockRecord) -> Self {
@@ -406,8 +411,8 @@ pub(super) fn block_certificate(
     let certificate = BlockCertificate {
         validators: validators.to_vec(),
         quorum,
+        votes: block_votes_for_height(genesis, evidence.height, &registry_root, validators, votes)?,
         registry_root,
-        votes,
     };
     let certificate_id = block_certificate_id(genesis, evidence, &certificate)?;
     Ok((certificate_id, certificate))
@@ -509,11 +514,14 @@ pub(super) fn verify_external_block_certificate_timed(
     }
 
     let stage_start = std::time::Instant::now();
-    validate_block_certificate_vote_set(
-        &certificate_file.certificate.votes,
+    let votes = resolve_block_votes(
+        genesis,
+        evidence,
+        &certificate_file.certificate,
+        validator_registry,
         expected_validators,
-        "external block certificate",
     )?;
+    validate_block_certificate_vote_set(&votes, expected_validators, "external block certificate")?;
     if let Some(timings) = &mut timings {
         timings.certificate_vote_set_ms = apply_batch_elapsed_ms(stage_start);
     }
@@ -530,7 +538,7 @@ pub(super) fn verify_external_block_certificate_timed(
     }
 
     let stage_start = std::time::Instant::now();
-    for vote in &certificate_file.certificate.votes {
+    for vote in votes.iter() {
         verify_block_certificate_vote_for_evidence(
             genesis,
             evidence,
@@ -592,6 +600,23 @@ pub(super) fn verify_preverified_external_block_certificate_timed(
     expected_validators: &[String],
     mut timings: Option<&mut ApplyBatchPrepareTimingReport>,
 ) -> io::Result<(String, BlockCertificate)> {
+    if genesis.compact_votes_at(evidence.height) {
+        return verify_external_block_certificate_timed(
+            genesis,
+            evidence,
+            certificate_file,
+            expected_proposal_hash,
+            validator_registry,
+            expected_validators,
+            timings,
+        );
+    }
+    let votes = certificate_file.certificate.votes.legacy().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected compact block certificate",
+        )
+    })?;
     let stage_start = std::time::Instant::now();
     if certificate_file.schema != BLOCK_CERTIFICATE_FILE_SCHEMA {
         return Err(io::Error::new(
@@ -661,7 +686,7 @@ pub(super) fn verify_preverified_external_block_certificate_timed(
 
     let stage_start = std::time::Instant::now();
     validate_block_certificate_vote_set(
-        &certificate_file.certificate.votes,
+        votes,
         expected_validators,
         "preverified block certificate",
     )?;
@@ -676,7 +701,7 @@ pub(super) fn verify_preverified_external_block_certificate_timed(
         expected_validators,
         "preverified block certificate",
     )?;
-    for vote in &certificate_file.certificate.votes {
+    for vote in votes {
         if vote.registry_root != registry_root {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -764,18 +789,21 @@ pub(super) fn verify_block_certificate_evidence(
         ));
     }
     let vote_set_context = format!("block {} certificate", block.header.height);
-    validate_block_certificate_vote_set(
-        &block.header.certificate.votes,
+    let votes = resolve_block_votes(
+        genesis,
+        &BlockEvidence::from_block(block),
+        &block.header.certificate,
+        validator_registry,
         expected_validators,
-        &vote_set_context,
     )?;
+    validate_block_certificate_vote_set(&votes, expected_validators, &vote_set_context)?;
     let registry_root = certificate_registry_root_or_legacy(
         &block.header.certificate.registry_root,
         validator_registry,
         expected_validators,
         &vote_set_context,
     )?;
-    for vote in &block.header.certificate.votes {
+    for vote in votes.iter() {
         verify_block_certificate_vote(
             genesis,
             block,
@@ -874,12 +902,30 @@ pub(super) fn verify_block_certificate_vote_for_evidence(
     }
     let public_key = hex_to_bytes(&registry_record.public_key_hex).map_err(invalid_data)?;
     let signature = hex_to_bytes(&vote.signature_hex).map_err(invalid_data)?;
-    if !ml_dsa_65_verify_with_context(
-        &public_key,
-        &message,
-        &signature,
-        BLOCK_CERTIFICATE_SIGNATURE_CONTEXT,
-    ) {
+    let verified = if genesis.compact_votes_at(evidence.height) {
+        use postfiat_crypto_provider::signature::{verify, SignatureScheme};
+        let scheme = SignatureScheme::from_algorithm_id(&registry_record.algorithm_id)
+            .filter(|scheme| *scheme == SignatureScheme::MlDsa65)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "unsupported committee scheme")
+            })?;
+        verify(
+            scheme,
+            &public_key,
+            BLOCK_CERTIFICATE_SIGNATURE_CONTEXT,
+            &message,
+            &signature,
+        )
+        .is_ok()
+    } else {
+        ml_dsa_65_verify_with_context(
+            &public_key,
+            &message,
+            &signature,
+            BLOCK_CERTIFICATE_SIGNATURE_CONTEXT,
+        )
+    };
+    if !verified {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
@@ -1663,6 +1709,31 @@ pub(super) fn block_certificate_id(
     evidence: &BlockEvidence<'_>,
     certificate: &BlockCertificate,
 ) -> io::Result<String> {
+    let votes = match &certificate.votes {
+        postfiat_types::CertificateVotes::Compact { vote_set }
+            if genesis.compact_votes_at(evidence.height) =>
+        {
+            return compact_block_certificate_id(
+                &genesis.chain_id,
+                &genesis_hash(genesis),
+                genesis.protocol_version,
+                evidence,
+                certificate,
+                vote_set,
+            )
+        }
+        postfiat_types::CertificateVotes::Legacy { votes }
+            if !genesis.compact_votes_at(evidence.height) =>
+        {
+            votes
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "block certificate format differs from activation height",
+            ))
+        }
+    };
     if !evidence.fastpay_pre_state_effects.is_empty() {
         let encoded = serde_json::to_vec(&(
             "postfiat.block_certificate.v4",
@@ -1683,11 +1754,7 @@ pub(super) fn block_certificate_id(
                 evidence.receipt_ids,
                 evidence.fastpay_pre_state_effects,
             ),
-            (
-                &certificate.validators,
-                certificate.quorum,
-                &certificate.votes,
-            ),
+            (&certificate.validators, certificate.quorum, votes),
         ))
         .map_err(invalid_data)?;
         return Ok(hash_hex("postfiat.block_certificate.local.v4", &encoded));
@@ -1707,7 +1774,7 @@ pub(super) fn block_certificate_id(
             evidence.receipt_ids,
             &certificate.validators,
             certificate.quorum,
-            &certificate.votes,
+            votes,
         ))
         .map_err(invalid_data)?;
         return Ok(hash_hex("postfiat.block_certificate.local.v2", &encoded));
@@ -1727,7 +1794,7 @@ pub(super) fn block_certificate_id(
         evidence.receipt_ids,
         &certificate.validators,
         certificate.quorum,
-        &certificate.votes,
+        votes,
     ))
     .map_err(invalid_data)?;
     Ok(hash_hex("postfiat.block_certificate.local.v3", &encoded))

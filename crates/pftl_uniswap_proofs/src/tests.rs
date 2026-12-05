@@ -508,14 +508,16 @@ mod export_v2 {
         .enumerate()
         {
             let mut input = rotation();
-            let votes = &mut checkpoint_mut(&mut input).finality_ancestry[1]
+            let votes = checkpoint_mut(&mut input).finality_ancestry[1]
                 .block
                 .header
                 .consensus_v2_commit
                 .as_mut()
                 .unwrap()
                 .precommit_qc
-                .votes;
+                .votes
+                .legacy_mut()
+                .unwrap();
             match case {
                 0 => {
                     votes.pop();

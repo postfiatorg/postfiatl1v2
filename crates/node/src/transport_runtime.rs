@@ -566,8 +566,8 @@ fn transport_batch_send(
         .map(read_transport_payload_file)
         .transpose()?;
     if let Some(certificate_json) = certificate_json.as_ref() {
-        serde_json::from_str::<serde_json::Value>(certificate_json)
-            .map_err(|error| format!("transport batch certificate is not valid JSON: {error}"))?;
+        postfiat_node::check_transport_certificate(&data_dir, certificate_json)
+            .map_err(|error| format!("transport batch certificate: {error}"))?;
     }
     let framed_payload =
         transport_batch_frame_payload(&payload_json, certificate_json.as_deref(), &batch_kind)?;

@@ -75,8 +75,9 @@ pub fn live_consensus_v2_context(
             public_key_hex,
         })
         .collect::<Vec<_>>();
-    let validators = ConsensusV2ValidatorSet::try_new(validators)
+    let mut validators = ConsensusV2ValidatorSet::try_new(validators)
         .map_err(|error| invalid_data(format!("consensus v2 validator set: {error}")))?;
+    validators.compact_vote_activation_height = genesis.compact_vote_activation_height;
     let live_genesis_hash = genesis_hash(&genesis);
     let domain = consensus_v2_domain(
         genesis.chain_id,
@@ -296,7 +297,9 @@ pub fn persist_consensus_v2_qc(
     data_dir: &Path,
     certificate: &ConsensusV2QuorumCertificate,
 ) -> io::Result<ConsensusV2QcRef> {
-    let (domain, validators) = live_consensus_v2_context(data_dir)?;
+    let genesis = NodeStore::new(data_dir).read_genesis()?;
+    let (domain, validators) =
+        crate::consensus_artifacts::vote_context_at(data_dir, &genesis, certificate.round.height)?;
     if certificate.domain != domain {
         return Err(invalid_data("consensus v2 QC does not use live domain"));
     }
@@ -427,11 +430,7 @@ pub fn consensus_v2_timeout_certificate_high_qcs(
     certificate: &ConsensusV2TimeoutCertificate,
 ) -> Result<Vec<ConsensusV2QuorumCertificate>, postfiat_ordering_fast::OrderingError> {
     let mut qcs = Vec::new();
-    for reference in certificate
-        .votes
-        .iter()
-        .filter_map(|vote| vote.high_qc.as_ref())
-    {
+    for reference in certificate.votes.high_qcs() {
         let qc = graph.resolve_verified(domain, validators, reference)?;
         if !qcs.contains(qc) {
             qcs.push(qc.clone());
@@ -600,12 +599,10 @@ pub fn read_consensus_v2_qc_graph_for_timeout_certificate(
     validators: &ConsensusV2ValidatorSet,
     certificate: &ConsensusV2TimeoutCertificate,
 ) -> io::Result<ConsensusV2QcGraph> {
-    let references = certificate.high_qc.iter().chain(
-        certificate
-            .votes
-            .iter()
-            .filter_map(|vote| vote.high_qc.as_ref()),
-    );
+    let references = certificate
+        .high_qc
+        .iter()
+        .chain(certificate.votes.high_qcs());
     read_consensus_v2_qc_graph_for_refs(data_dir, domain, validators, references)
 }
 
@@ -626,12 +623,11 @@ pub fn read_consensus_v2_qc_graph_for_proposal(
     let references = valid_qc
         .into_iter()
         .chain(timeout_certificate.and_then(|certificate| certificate.high_qc.as_ref()))
-        .chain(timeout_certificate.into_iter().flat_map(|certificate| {
-            certificate
-                .votes
-                .iter()
-                .filter_map(|vote| vote.high_qc.as_ref())
-        }));
+        .chain(
+            timeout_certificate
+                .into_iter()
+                .flat_map(|certificate| certificate.votes.high_qcs()),
+        );
     read_consensus_v2_qc_graph_for_refs(data_dir, domain, validators, references)
 }
 
@@ -1042,11 +1038,12 @@ mod tests {
                 signer: proposer,
                 public_key_hex: key.public_key_hex.clone(),
                 signature_hex: "00".to_string(),
-            },
+            }
+            .into(),
         };
         let signing_bytes =
             consensus_v2_proposal_signing_bytes(&proposal).expect("proposal signing bytes");
-        proposal.signature.signature_hex = bytes_to_hex(
+        proposal.signature.legacy_mut().unwrap().signature_hex = bytes_to_hex(
             &ml_dsa_65_sign_with_context(
                 &hex_to_bytes(&key.private_key_hex).expect("private key"),
                 &signing_bytes,
@@ -1161,14 +1158,18 @@ mod tests {
         )
         .expect("prepare QC");
         let mut tampered_qc = prepare_qc.clone();
-        tampered_qc.votes[0]
+        tampered_qc.votes.legacy_mut().unwrap()[0]
             .signature
             .signature_hex
             .replace_range(0..2, "00");
-        if tampered_qc.votes[0].signature.signature_hex
-            == prepare_qc.votes[0].signature.signature_hex
+        if tampered_qc.votes.legacy_mut().unwrap()[0]
+            .signature
+            .signature_hex
+            == prepare_qc.votes.legacy().unwrap()[0]
+                .signature
+                .signature_hex
         {
-            tampered_qc.votes[0]
+            tampered_qc.votes.legacy_mut().unwrap()[0]
                 .signature
                 .signature_hex
                 .replace_range(0..2, "ff");
@@ -1596,12 +1597,16 @@ mod tests {
         // 3. 1-byte signature tamper fails closed even if an intact legacy copy exists.
         std::fs::write(&legacy_path, &original_bytes).expect("write intact legacy copy");
         let mut tampered_qc = qc_one.clone();
-        tampered_qc.votes[0]
+        tampered_qc.votes.legacy_mut().unwrap()[0]
             .signature
             .signature_hex
             .replace_range(0..2, "00");
-        if tampered_qc.votes[0].signature.signature_hex == qc_one.votes[0].signature.signature_hex {
-            tampered_qc.votes[0]
+        if tampered_qc.votes.legacy_mut().unwrap()[0]
+            .signature
+            .signature_hex
+            == qc_one.votes.legacy().unwrap()[0].signature.signature_hex
+        {
+            tampered_qc.votes.legacy_mut().unwrap()[0]
                 .signature
                 .signature_hex
                 .replace_range(0..2, "ff");
