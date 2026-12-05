@@ -48,7 +48,8 @@ pub fn create_consensus_v2_proposal_for_block(
         block_proposal.block_height,
         Some(&block_proposal.parent_hash),
     )?;
-    let (domain, validators) = live_consensus_v2_context(data_dir)?;
+    let (domain, validators) =
+        crate::signing_context_for_height(data_dir, block_proposal.block_height)?;
     let valid_qc = timeout_certificate.and_then(|certificate| certificate.high_qc.clone());
     let graph = read_consensus_v2_qc_graph_for_proposal(
         data_dir,
@@ -66,6 +67,12 @@ pub fn create_consensus_v2_proposal_for_block(
         CONSENSUS_V2_PROPOSAL_CONTEXT,
         Some(&block_proposal.proposer),
     )?;
+    check_signer_key(
+        &validators,
+        block_proposal.block_height,
+        &key.node_id,
+        &key.public_key_hex,
+    )?;
     let mut proposal = ConsensusV2Proposal {
         schema: CONSENSUS_V2_PROPOSAL_SCHEMA.to_string(),
         domain: domain.clone(),
@@ -77,18 +84,34 @@ pub fn create_consensus_v2_proposal_for_block(
         valid_qc,
         timeout_certificate_id,
         proposer: key.node_id.clone(),
-        signature: signature_shell(&key.node_id, &key.public_key_hex),
+        signature: signature_shell(&key.node_id, &key.public_key_hex).into(),
     };
+    let merge_height = live_consensus_v2_timeout_qc_merge_activation_height(data_dir)?;
+    if validators.compact_at(proposal.round.height) {
+        postfiat_ordering_fast::verify_consensus_v2_proposal_evidence(
+            &domain,
+            &validators,
+            &proposal,
+            timeout_certificate,
+            &graph,
+            merge_height,
+        )
+        .map_err(ordering_error)?;
+    }
     let message = consensus_v2_proposal_signing_bytes(&proposal).map_err(ordering_error)?;
-    proposal.signature.signature_hex =
+    let mut signature = signature_shell(&key.node_id, &key.public_key_hex);
+    signature.signature_hex =
         bytes_to_hex(&signer.sign(&key.node_id, CONSENSUS_V2_PROPOSAL_CONTEXT, &message)?);
+    validators
+        .set_proposal_signature(&mut proposal, signature)
+        .map_err(ordering_error)?;
     verify_consensus_v2_proposal(
         &domain,
         &validators,
         &proposal,
         timeout_certificate,
         &graph,
-        live_consensus_v2_timeout_qc_merge_activation_height(data_dir)?,
+        merge_height,
     )
     .map_err(ordering_error)?;
     verify_consensus_v2_proposal_matches_block(block_proposal, &proposal)?;
@@ -293,6 +316,12 @@ pub fn create_consensus_v2_timeout_vote(
             let signer = validator_signer_for(key_file)?;
             let key =
                 signer.validator_key(CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT, Some(validator_id))?;
+            check_signer_key(
+                authorized_validators,
+                round.height,
+                &key.node_id,
+                &key.public_key_hex,
+            )?;
             let mut vote = ConsensusV2TimeoutVote {
                 schema: CONSENSUS_V2_TIMEOUT_VOTE_SCHEMA.to_string(),
                 domain: authorized_domain.clone(),
@@ -327,7 +356,7 @@ pub fn certify_and_persist_consensus_v2_votes(
     block: Option<postfiat_types::ConsensusV2BlockRef>,
     votes: Vec<ConsensusV2Vote>,
 ) -> io::Result<ConsensusV2QuorumCertificate> {
-    let (domain, validators) = live_consensus_v2_context(data_dir)?;
+    let (domain, validators) = crate::consensus_v2_context_for_height(data_dir, round.height)?;
     let certificate = certify_consensus_v2_votes(&domain, &validators, round, phase, block, votes)
         .map_err(ordering_error)?;
     persist_consensus_v2_qc(data_dir, &certificate)?;
@@ -343,7 +372,8 @@ pub fn assemble_consensus_v2_commit(
     precommit_qc: ConsensusV2QuorumCertificate,
 ) -> io::Result<ConsensusV2Commit> {
     verify_consensus_v2_proposal_matches_block(block_proposal, &proposal)?;
-    let (domain, validators) = live_consensus_v2_context(data_dir)?;
+    let (domain, validators) =
+        crate::consensus_v2_context_for_height(data_dir, proposal.round.height)?;
     let graph = read_consensus_v2_qc_graph_for_proposal(
         data_dir,
         &domain,
@@ -357,11 +387,7 @@ pub fn assemble_consensus_v2_commit(
         prior_references.push(reference);
     }
     if let Some(certificate) = timeout_certificate.as_ref() {
-        for vote in &certificate.votes {
-            if let Some(reference) = vote.high_qc.as_ref() {
-                prior_references.push(reference);
-            }
-        }
+        prior_references.extend(certificate.votes.high_qcs());
     }
     prior_references.sort_by(|left, right| left.certificate_id.cmp(&right.certificate_id));
     prior_references.dedup_by(|left, right| left.certificate_id == right.certificate_id);
@@ -391,7 +417,8 @@ pub fn verify_consensus_v2_commit_for_block(
     block_proposal: &BlockProposalFile,
     commit: &ConsensusV2Commit,
 ) -> io::Result<()> {
-    let (domain, validators) = live_consensus_v2_context(data_dir)?;
+    let (domain, validators) =
+        crate::consensus_v2_context_for_height(data_dir, block_proposal.block_height)?;
     let graph = read_consensus_v2_qc_graph_for_proposal(
         data_dir,
         &domain,
@@ -471,6 +498,25 @@ pub fn write_consensus_v2_block_certificate_file(
     write_block_certificate_file(path, certificate)
 }
 
+fn check_signer_key(
+    validators: &ConsensusV2ValidatorSet,
+    height: u64,
+    name: &str,
+    key: &str,
+) -> io::Result<()> {
+    if validators.compact_at(height)
+        && !validators
+            .validators
+            .iter()
+            .any(|v| v.validator_id == name && v.public_key_hex == key)
+    {
+        return Err(invalid_data(
+            "local signer key differs from certifying registry",
+        ));
+    }
+    Ok(())
+}
+
 fn sign_consensus_v2_vote(
     key_file: &Path,
     validator_id: &str,
@@ -482,6 +528,7 @@ fn sign_consensus_v2_vote(
 ) -> io::Result<ConsensusV2Vote> {
     let signer = validator_signer_for(key_file)?;
     let key = signer.validator_key(CONSENSUS_V2_VOTE_CONTEXT, Some(validator_id))?;
+    check_signer_key(validators, round.height, &key.node_id, &key.public_key_hex)?;
     let mut vote = ConsensusV2Vote {
         schema: CONSENSUS_V2_VOTE_SCHEMA.to_string(),
         domain,
@@ -839,14 +886,18 @@ mod tests {
         let original_stored_qc =
             std::fs::read(&stored_qc_path).expect("read stored view-0 prepare QC");
         let mut tampered_stored_qc = prepare_qc.clone();
-        tampered_stored_qc.votes[0]
+        tampered_stored_qc.votes.legacy_mut().unwrap()[0]
             .signature
             .signature_hex
             .replace_range(0..2, "00");
-        if tampered_stored_qc.votes[0].signature.signature_hex
-            == prepare_qc.votes[0].signature.signature_hex
+        if tampered_stored_qc.votes.legacy_mut().unwrap()[0]
+            .signature
+            .signature_hex
+            == prepare_qc.votes.legacy().unwrap()[0]
+                .signature
+                .signature_hex
         {
-            tampered_stored_qc.votes[0]
+            tampered_stored_qc.votes.legacy_mut().unwrap()[0]
                 .signature
                 .signature_hex
                 .replace_range(0..2, "ff");

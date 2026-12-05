@@ -62,6 +62,10 @@ fn reserve_ports(count: usize) -> (u16, Vec<TcpListener>, Vec<TcpListener>) {
 
 impl LoopTestNet {
     fn create(label: &str) -> Self {
+        Self::with_compact_activation(label, None)
+    }
+
+    fn with_compact_activation(label: &str, compact_height: Option<u64>) -> Self {
         let root = std::env::temp_dir().join(format!(
             "postfiat-validator-loop-{label}-{}-{}",
             std::process::id(),
@@ -70,21 +74,22 @@ impl LoopTestNet {
                 .expect("clock")
                 .as_nanos()
         ));
+        std::fs::create_dir_all(&root).unwrap();
+        let genesis_file = root.join("test-genesis.json");
+        let mut genesis =
+            postfiat_types::Genesis::new_with_validator_count(CHAIN_ID, VALIDATORS as u32);
+        genesis.consensus_v2_activation_height = Some(1);
+        genesis.heartbeat_block_activation_height = Some(1);
+        genesis.compact_vote_activation_height = compact_height;
+        std::fs::write(&genesis_file, genesis.to_json().unwrap()).unwrap();
         let data_dirs = (0..VALIDATORS)
             .map(|index| {
                 let data_dir = root.join(format!("validator-{index}"));
-                postfiat_node::init_consensus_v2_with_heartbeat_activation(
-                    InitConsensusV2Options {
-                        data_dir: data_dir.clone(),
-                        chain_id: CHAIN_ID.to_string(),
-                        node_id: format!("validator-{index}"),
-                        validator_count: VALIDATORS as u32,
-                        // Consensus v2 (and so view changes) from the first block.
-                        activation_height: 1,
-                        storage_activation_height: None,
-                    },
-                    Some(1),
-                )
+                postfiat_node::init_from_genesis_file(postfiat_node::InitFromGenesisFileOptions {
+                    data_dir: data_dir.clone(),
+                    node_id: format!("validator-{index}"),
+                    genesis_file: genesis_file.clone(),
+                })
                 .expect("init validator");
                 data_dir
             })
@@ -136,18 +141,14 @@ impl LoopTestNet {
         }
         let topology_file = root.join("topology.json");
         let (base_port, listeners, rpc_listeners) = reserve_ports(VALIDATORS);
-        postfiat_node::write_consensus_v2_topology_with_heartbeat_activation(
-            TopologyConsensusV2Options {
-                chain_id: CHAIN_ID.to_string(),
-                validators: VALIDATORS as u32,
+        postfiat_node::write_topology_from_genesis_file(
+            postfiat_node::TopologyFromGenesisFileOptions {
+                genesis_file,
                 base_port,
                 rpc_base_port: Some(base_port.saturating_add(100)),
                 hosts: Some(vec!["127.0.0.1".to_string(); VALIDATORS]),
                 output_file: topology_file.clone(),
-                activation_height: 1,
-                storage_activation_height: None,
             },
-            Some(1),
         )
         .expect("write topology");
         let (_, validators) = live_consensus_v2_context(&data_dirs[0]).expect("consensus context");
@@ -1661,7 +1662,7 @@ fn consensus_v2_proof_id_excludes_view_proposer_and_certificate_and_heartbeat_ac
 
     // Forged alternate view-1 certificate must be rejected.
     let mut forged = cert_v1.clone();
-    forged.certificate.votes[0].signature_hex = "00".repeat(32);
+    forged.certificate.votes.legacy_mut().unwrap()[0].signature_hex = "00".repeat(32);
     let mut forged_env = env_v1.clone();
     forged_env.certificate_json = Some(serde_json::to_string(&forged).expect("forged json"));
     assert!(
@@ -4008,7 +4009,7 @@ fn voter_refuses_oversized_fresh_batch_and_exempts_precommit_and_high_qc_repropo
         high_qc: Some(forged_qc_ref.clone()),
         validators: vec!["validator-0".to_string()],
         quorum: 1,
-        votes: Vec::new(),
+        votes: Vec::new().into(),
         certificate_id: "11".repeat(32),
     };
     let forged_tc_file_value = BlockTimeoutCertificateFile {
@@ -4108,7 +4109,7 @@ fn voter_refuses_oversized_fresh_batch_and_exempts_precommit_and_high_qc_repropo
         block: Some(v2_prop.block.clone()),
         validators: vec!["validator-0".to_string()],
         quorum: 1,
-        votes: Vec::new(),
+        votes: Vec::new().into(),
         certificate_id: "44".repeat(32),
     };
     let forged_precommit = transport_block_vote_request(TransportBlockVoteRequestOptions {
@@ -5104,4 +5105,114 @@ fn empty_health_cache() -> Mutex<crate::RpcServeHealthCache> {
         status_checked_at: None,
         mempool_checked_at: None,
     })
+}
+
+#[test]
+#[ignore = "six-validator network; run with the other validator-loop tests"]
+fn compact_certificates_cross_activation_and_restore_from_snapshot() {
+    let _guard = VALIDATOR_LOOP_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut net = LoopTestNet::with_compact_activation("compact-certificates", Some(2));
+    let config = loop_config(net.topology_file.clone(), 1000, 30_000);
+    net.start_all(&config);
+    let all = (0..VALIDATORS).collect::<Vec<_>>();
+    let reached = net.wait_all_at_least(&all, 3, Duration::from_secs(90));
+    net.stop_all();
+    assert!(
+        reached,
+        "all six validators must durably apply the mixed-height chain"
+    );
+    net.assert_no_fork(&all);
+    for block in net.blocks(0) {
+        let header = serde_json::to_value(&block.header).unwrap();
+        let compact = block.header.height >= 2;
+        for qc in [
+            &header["certificate"],
+            &header["consensus_v2_commit"]["prepare_qc"],
+            &header["consensus_v2_commit"]["precommit_qc"],
+        ] {
+            assert_eq!(qc.get("vote_set").is_some(), compact);
+            assert_eq!(qc.get("votes").is_none(), compact);
+        }
+        assert_eq!(
+            header["consensus_v2_commit"]["proposal"]
+                .get("signature_set")
+                .is_some(),
+            compact
+        );
+    }
+    let block = net.blocks(0).remove(1);
+    let h = &block.header;
+    let genesis = NodeStore::new(&net.data_dirs[0]).read_genesis().unwrap();
+    let mut file = BlockCertificateFile {
+        schema: "postfiat.block_certificate.v1".into(),
+        chain_id: genesis.chain_id.clone(),
+        genesis_hash: h
+            .consensus_v2_commit
+            .as_ref()
+            .unwrap()
+            .proposal
+            .domain
+            .genesis_hash
+            .clone(),
+        protocol_version: genesis.protocol_version,
+        block_height: h.height,
+        view: h.view,
+        proposer: h.proposer.clone(),
+        block_hash: Some(h.block_hash.clone()),
+        proposal_hash: None,
+        certificate_id: h.certificate_id.clone(),
+        certificate: h.certificate.clone(),
+        fastpay_pre_state_effects: block.fastpay_pre_state_effects.clone(),
+        consensus_v2_commit: h.consensus_v2_commit.clone(),
+        block_time_ms: h.block_time_ms,
+        late_votes: h.late_votes.clone(),
+    };
+    postfiat_node::verify_consensus_v2_already_applied_certificate(
+        &net.data_dirs[0],
+        &block,
+        &file,
+    )
+    .unwrap();
+    let mut wire = serde_json::to_value(&file).unwrap();
+    postfiat_node::check_transport_certificate(&net.data_dirs[0], &wire.to_string()).unwrap();
+    let mut undersized = postfiat_types::compact_vote::CompactVoteSet::from_base64(
+        wire["certificate"]["vote_set"].as_str().unwrap(),
+    )
+    .unwrap();
+    undersized.votes.truncate(file.certificate.quorum - 1);
+    wire["certificate"]["vote_set"] = serde_json::json!(undersized.to_base64().unwrap());
+    assert!(
+        postfiat_node::check_transport_certificate(&net.data_dirs[0], &wire.to_string()).is_err()
+    );
+    let postfiat_types::CertificateVotes::Compact { vote_set } = &mut file.certificate.votes else {
+        panic!("expected compact votes")
+    };
+    // Preserve the canonical positions but attach the second signer's signature to the first slot.
+    vote_set.votes[0].signature = vote_set.votes[1].signature.clone();
+    assert!(
+        postfiat_node::verify_consensus_v2_already_applied_certificate(
+            &net.data_dirs[0],
+            &block,
+            &file
+        )
+        .is_err()
+    );
+    let snapshot_dir = net.root.join("mixed-snapshot");
+    let restored = net.root.join("mixed-restored");
+    export_snapshot(SnapshotExportOptions {
+        data_dir: net.data_dirs[0].clone(),
+        snapshot_dir: snapshot_dir.clone(),
+    })
+    .unwrap();
+    import_snapshot(SnapshotImportOptions {
+        data_dir: restored.clone(),
+        snapshot_dir,
+        node_id: None,
+    })
+    .unwrap();
+    let report = verify_blocks(NodeOptions { data_dir: restored }).unwrap();
+    assert!(report.verified);
+    assert_eq!(report.block_count as usize, net.blocks(0).len());
 }

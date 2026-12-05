@@ -367,6 +367,8 @@ pub struct Genesis {
     pub atomic_swap_activation_height: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consensus_v2_activation_height: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_vote_activation_height: Option<u64>,
     /// Native PFT reserved at genesis for claims held outside PFTL. Absent on
     /// every existing chain, so their genesis bytes and hash are unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -469,6 +471,11 @@ pub fn orchard_ingress_binding_v1_activation_height(
 }
 
 impl Genesis {
+    pub fn compact_votes_at(&self, height: u64) -> bool {
+        self.compact_vote_activation_height
+            .is_some_and(|activation| height >= activation)
+    }
+
     pub fn new(chain_id: impl Into<String>) -> Self {
         Self {
             chain_id: chain_id.into(),
@@ -482,6 +489,7 @@ impl Genesis {
             pfusdc_source_series_activation_height: None,
             atomic_swap_activation_height: None,
             consensus_v2_activation_height: None,
+            compact_vote_activation_height: None,
             external_lanes: None,
             external_lane_export_root_activation_height: None,
             consensus_v2_timeout_qc_merge_activation_height: None,
@@ -507,6 +515,7 @@ impl Genesis {
             pfusdc_source_series_activation_height: None,
             atomic_swap_activation_height: None,
             consensus_v2_activation_height: None,
+            compact_vote_activation_height: None,
             external_lanes: None,
             external_lane_export_root_activation_height: None,
             consensus_v2_timeout_qc_merge_activation_height: None,
@@ -574,6 +583,17 @@ impl Genesis {
             return Err(
                 "genesis orchard_ingress_binding_v1_activation_height must be positive".to_string(),
             );
+        }
+        if let Some(height) = self.compact_vote_activation_height {
+            if height == 0
+                || self
+                    .consensus_v2_activation_height
+                    .is_none_or(|v2| v2 > height)
+            {
+                return Err(
+                    "compact votes require a positive height with consensus v2 active".into(),
+                );
+            }
         }
         if let Some(activation) = self.block_clock_activation_height {
             if activation == 0 {
@@ -813,6 +833,9 @@ pub struct StatusReport {
     /// on; observers read it here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub late_vote_window_ms: Option<u64>,
+    /// Once active, readers use this genesis height for historical artifacts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_vote_activation_height: Option<u64>,
     pub mempool_pending: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage: Option<StorageStatusReportV1>,
@@ -890,13 +913,14 @@ pub struct BlockCertificateVote {
     pub signature_hex: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct BlockCertificate {
     pub validators: Vec<String>,
     pub quorum: usize,
     #[serde(default)]
     pub registry_root: String,
-    pub votes: Vec<BlockCertificateVote>,
+    #[serde(flatten)]
+    pub votes: CertificateVotes<BlockCertificateVote>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

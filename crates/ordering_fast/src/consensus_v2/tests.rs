@@ -263,10 +263,10 @@ fn signed_proposal(
         valid_qc,
         timeout_certificate_id,
         proposer: proposer.clone(),
-        signature: empty_signature(&validators.validators[index]),
+        signature: empty_signature(&validators.validators[index]).into(),
     };
     let message = consensus_v2_proposal_signing_bytes(&proposal).expect("proposal bytes");
-    proposal.signature.signature_hex = bytes_to_hex(
+    proposal.signature.legacy_mut().unwrap().signature_hex = bytes_to_hex(
         &ml_dsa_65_sign_with_context(
             &keys[index].private_key,
             &message,
@@ -887,4 +887,224 @@ fn adversarial_delay_loss_duplication_reorder_partition_byzantine_and_restart_ar
         )
         .is_err());
     }
+}
+
+#[test]
+fn compact_quorum_uses_the_height_and_the_certifying_key() {
+    let (mut validators, mut keys) = committee(4);
+    validators.compact_vote_activation_height = Some(10);
+    let domain_value = domain(&validators);
+    for height in [9, 10] {
+        let round = ConsensusV2Round { height, view: 0 };
+        let phase = ConsensusV2Phase::Prepare;
+        let votes = signed_votes(&domain_value, &validators, &keys, round, phase, None);
+        let qc = certify_consensus_v2_votes(&domain_value, &validators, round, phase, None, votes)
+            .unwrap();
+        let wire = serde_json::to_value(&qc).unwrap();
+        assert_eq!(wire.get("votes").is_some(), height < 10);
+        assert_eq!(wire.get("vote_set").is_some(), height >= 10);
+        let decoded = serde_json::from_value(wire.clone()).unwrap();
+        verify_consensus_v2_qc(&domain_value, &validators, &decoded).unwrap();
+        let mut opposite = validators.clone();
+        opposite.compact_vote_activation_height = if height == 9 { Some(1) } else { None };
+        assert!(verify_consensus_v2_qc(&domain_value, &opposite, &decoded).is_err());
+        if height == 10 {
+            let mut changed = wire;
+            let mut set = postfiat_types::compact_vote::CompactVoteSet::from_base64(
+                changed["vote_set"].as_str().unwrap(),
+            )
+            .unwrap();
+            set.votes[2].signer_position = 3;
+            changed["vote_set"] = set.to_base64().unwrap().into();
+            let changed = serde_json::from_value(changed).unwrap();
+            let err = verify_consensus_v2_qc(&domain_value, &validators, &changed).unwrap_err();
+            assert!(err.to_string().contains("signature verification"), "{err}");
+            let graph = ConsensusV2QcGraph::default();
+            let timeout_votes = signed_timeout_votes(&domain_value, &validators, &keys, round, &[]);
+            let tc = certify_consensus_v2_timeouts(
+                &domain_value,
+                &validators,
+                round,
+                ConsensusV2Phase::Precommit,
+                timeout_votes,
+                &graph,
+                None,
+            )
+            .unwrap();
+            let mut records = validators.validators.clone();
+            keys[0] = ml_dsa_65_keygen_from_seed(&[99; 32]);
+            records[0].public_key_hex = bytes_to_hex(&keys[0].public_key);
+            let mut rotated = ConsensusV2ValidatorSet::try_new(records).unwrap();
+            rotated.compact_vote_activation_height = Some(10);
+            let after = domain(&rotated);
+            assert!(verify_consensus_v2_qc(&after, &rotated, &decoded).is_err());
+            assert!(
+                verify_consensus_v2_timeout_certificate(&after, &rotated, &tc, &graph, None)
+                    .is_err()
+            );
+            verify_consensus_v2_timeout_certificate(&domain_value, &validators, &tc, &graph, None)
+                .unwrap();
+            let next = ConsensusV2Round {
+                height: round.height + 1,
+                view: 0,
+            };
+            let new_votes = signed_votes(&after, &rotated, &keys, next, phase, None);
+            let new_qc =
+                certify_consensus_v2_votes(&after, &rotated, next, phase, None, new_votes).unwrap();
+            verify_consensus_v2_qc(&after, &rotated, &new_qc).unwrap();
+            assert!(verify_consensus_v2_qc(&domain_value, &validators, &new_qc).is_err());
+            verify_consensus_v2_qc(&domain_value, &validators, &decoded).unwrap();
+        }
+    }
+}
+
+#[test]
+fn compact_qc_and_timeout_ids_match_section_4_6() {
+    use postfiat_crypto_provider::signature::SignatureScheme;
+    use postfiat_types::compact_vote::{CompactVote, CompactVoteSet};
+    let root = std::array::from_fn(|i| i as u8);
+    let set = CompactVoteSet {
+        kind: Kind::Prepare,
+        committee_root: root,
+        committee_size: 4,
+        votes: [0u16, 1, 3]
+            .into_iter()
+            .map(|p| CompactVote {
+                signer_position: p,
+                scheme: SignatureScheme::MlDsa65,
+                signature: (0..3309).map(|i| (i + p) as u8).collect(),
+            })
+            .collect(),
+    };
+    let domain = ConsensusV2Domain {
+        schema: CONSENSUS_V2_DOMAIN_SCHEMA.into(),
+        chain_id: "postfiat-compact-vote-vector".into(),
+        genesis_hash: "a".repeat(96),
+        protocol_version: 1,
+        committee_epoch: 1,
+        committee_root: bytes_to_hex(&root),
+    };
+    let block = ConsensusV2BlockRef {
+        height: 3,
+        block_id: "c".repeat(96),
+        parent_block_id: "d".repeat(96),
+        payload_hash: "e".repeat(96),
+        state_root: "f".repeat(96),
+        bridge_exit_root: None,
+        pftl_uniswap_receipt_root: None,
+        external_lane_export_root: None,
+        time_and_late_votes_root: None,
+    };
+    let round = ConsensusV2Round { height: 3, view: 0 };
+    let validators = (0..4).map(|i| format!("validator-{i}")).collect::<Vec<_>>();
+    let mut qc = ConsensusV2QuorumCertificate {
+        schema: CONSENSUS_V2_QC_SCHEMA.into(),
+        domain: domain.clone(),
+        round,
+        phase: ConsensusV2Phase::Prepare,
+        block: Some(block),
+        validators: validators.clone(),
+        quorum: 3,
+        votes: CertificateVotes::Compact {
+            vote_set: set.clone(),
+        },
+        certificate_id: String::new(),
+    };
+    qc.certificate_id = consensus_v2_qc_id(&qc).unwrap();
+    assert_eq!(qc.certificate_id,"1d595a73f042c9acaa1d92a4773807bc98b99335c6d4eed2493be9a1b7cc029bd4e2febd295bb14ab956a53819ca2720");
+    let high = Some(consensus_v2_qc_ref(&qc).unwrap());
+    let tc = ConsensusV2TimeoutCertificate {
+        schema: CONSENSUS_V2_TC_SCHEMA.into(),
+        domain,
+        round,
+        phase: ConsensusV2Phase::Precommit,
+        high_qc: high.clone(),
+        validators,
+        quorum: 3,
+        votes: TimeoutVotes::Compact {
+            vote_set: CompactVoteSet {
+                kind: Kind::TimeoutCertificate,
+                ..set
+            },
+            vote_high_qcs: vec![high.clone(), None, high],
+        },
+        certificate_id: String::new(),
+    };
+    assert_eq!(consensus_v2_tc_id(&tc).unwrap(),"a8b3d8df05d38bb48d335c0d757ad50dc2572747c9391df79ed18939e495d7bf42dd597e184b67bbaa958e1854b34ab7");
+}
+
+#[test]
+fn compact_view_change_preserves_the_signed_high_qc() {
+    let (mut validators, keys) = committee(4);
+    validators.compact_vote_activation_height = Some(9);
+    let d = domain(&validators);
+    let round = ConsensusV2Round { height: 9, view: 0 };
+    let block =
+        consensus_v2_block_ref(&d, 9, "1".repeat(96), "2".repeat(96), "3".repeat(96)).unwrap();
+    let phase = ConsensusV2Phase::Prepare;
+    let votes = signed_votes(&d, &validators, &keys, round, phase, Some(block.clone()));
+    let qc = certify_consensus_v2_votes(&d, &validators, round, phase, Some(block.clone()), votes)
+        .unwrap();
+    let mut graph = ConsensusV2QcGraph::default();
+    let high = graph.insert_verified(&d, &validators, qc).unwrap();
+    let high_qcs = [None, Some(high.clone()), Some(high.clone())];
+    let timeouts = signed_timeout_votes(&d, &validators, &keys, round, &high_qcs);
+    let tc = certify_consensus_v2_timeouts(
+        &d,
+        &validators,
+        round,
+        ConsensusV2Phase::Precommit,
+        timeouts,
+        &graph,
+        None,
+    )
+    .unwrap();
+    let wire = serde_json::to_value(&tc).unwrap();
+    assert_eq!(
+        wire["vote_high_qcs"],
+        serde_json::to_value(high_qcs).unwrap()
+    );
+    let decoded = serde_json::from_value(wire.clone()).unwrap();
+    verify_consensus_v2_timeout_certificate(&d, &validators, &decoded, &graph, None).unwrap();
+    let mut reordered = wire;
+    reordered["vote_high_qcs"]
+        .as_array_mut()
+        .unwrap()
+        .swap(0, 1);
+    assert!(verify_consensus_v2_timeout_certificate(
+        &d,
+        &validators,
+        &serde_json::from_value(reordered).unwrap(),
+        &graph,
+        None
+    )
+    .is_err());
+    let next = ConsensusV2Round { height: 9, view: 1 };
+    let mut proposal = signed_proposal(
+        &d,
+        &validators,
+        &keys,
+        next,
+        block,
+        Some(high),
+        Some(tc.certificate_id.clone()),
+    );
+    let signature = proposal.signature.legacy_mut().unwrap().clone();
+    validators
+        .set_proposal_signature(&mut proposal, signature)
+        .unwrap();
+    let mut different_slot = proposal.clone();
+    if let ProposalSignature::Compact { signature_set } = &mut different_slot.signature {
+        signature_set.kind = postfiat_types::compact_vote::CompactVoteSetKind::Prepare;
+    }
+    assert!(serde_json::to_value(&different_slot).is_err());
+    let mut different_root = proposal.clone();
+    different_root.domain.committee_root = "ff".repeat(48);
+    assert!(serde_json::to_value(&different_root).is_err());
+    let mut wire = serde_json::to_value(&proposal).unwrap();
+    assert!(wire.get("signature").is_none());
+    let parsed = serde_json::from_value(wire.clone()).unwrap();
+    verify_consensus_v2_proposal(&d, &validators, &parsed, Some(&tc), &graph, None).unwrap();
+    wire["signature"] = serde_json::to_value(empty_signature(&validators.validators[0])).unwrap();
+    assert!(serde_json::from_value::<ConsensusV2Proposal>(wire).is_err());
 }

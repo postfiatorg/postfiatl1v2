@@ -998,6 +998,22 @@
         assert_eq!(finality_summary.validator_count, 1);
         assert_eq!(finality_summary.vote_count, 1);
 
+        let names = vec![String::from("validator-0")];
+        let mut ctx = FinalityCommitteeAtHeight { height: 1, genesis_hash: hex96, activation_height: Some(1), validators: &names, registry_root: hex96 };
+        assert!(decode_tx_finality_summary_at(&tx, &ctx).is_err());
+        let mut compact = tx.clone();
+        let cert = compact.result.as_mut().unwrap()["block"]["header"]["certificate"].as_object_mut().unwrap();
+        cert.remove("votes");
+        let sig = "aa".repeat(3309);
+        let set = postfiat_types::compact_vote::CompactVoteSet::from_signatures(
+            postfiat_types::compact_vote::CompactVoteSetKind::BlockCertificate, hex96, &names,
+            [("validator-0", ML_DSA_65_ALGORITHM, sig.as_str())].into_iter()).unwrap();
+        cert.insert("vote_set".into(), json!(set.to_base64().unwrap()));
+        assert_eq!(decode_tx_finality_summary_at(&compact, &ctx).unwrap().vote_count, 1);
+        assert!(decode_tx_finality_summary(&compact).is_err());
+        ctx.registry_root = other_hex96;
+        assert!(decode_tx_finality_summary_at(&compact, &ctx).is_err());
+
         let mut bad_tx = tx;
         bad_tx.result.as_mut().expect("result")["receipt"]["tx_id"] = json!(other_hex96);
         assert!(matches!(

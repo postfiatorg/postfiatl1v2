@@ -1252,8 +1252,10 @@ class PostFiatRpcClient:
             raise RpcProtocolError("shield_batch_orchard_deposit result must be an object")
         return result
 
-    def validators(self) -> dict[str, Any]:
-        return self._call("validators")
+    def validators(self, height: int | None = None) -> dict[str, Any]:
+        if height is None:
+            return self._call("validators")
+        return self._call("validators", {"height": height})
 
     def owned_objects(
         self,

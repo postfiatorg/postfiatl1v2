@@ -84,23 +84,21 @@ pub(crate) fn validate_block_clock_presence(
 /// Only the attendance read uses it: two nodes may hold different
 /// certificates for the same committed block (a view change), so no rule may.
 pub fn counted_in_certificate(block: &BlockRecord, validator: &str) -> bool {
-    block
-        .header
-        .certificate
+    let certificate = &block.header.certificate;
+    certificate
         .votes
-        .iter()
-        .any(|vote| vote.validator == validator)
+        .voters(&certificate.validators)
+        .any(|name| name == validator)
         || block
             .header
             .consensus_v2_commit
             .as_ref()
             .is_some_and(|commit| {
-                commit
-                    .prepare_qc
-                    .votes
-                    .iter()
-                    .chain(commit.precommit_qc.votes.iter())
-                    .any(|vote| vote.validator == validator)
+                [&commit.prepare_qc, &commit.precommit_qc].iter().any(|qc| {
+                    qc.votes
+                        .voters(&qc.validators)
+                        .any(|name| name == validator)
+                })
             })
 }
 
@@ -126,51 +124,55 @@ impl Committee {
             })
     }
 
-    fn key(&self, validator: &str) -> Option<&(String, String)> {
+    pub(crate) fn key(&self, validator: &str) -> Option<&(String, String)> {
         self.keys.get(validator)
     }
 }
 
-/// The committee in force at `height`: today's registry and validators with
-/// every registry update not yet in force at `height` undone. An update
-/// applies to blocks above its `activation_height`, and records the
-/// validators and the subject's key before it, so the state at `height` is
-/// read from the first such update; validators no update touches keep
-/// today's key. A rotation or removal after a block therefore changes nothing
-/// about who could vote for that block, and with which key.
+/// Governance records both sides of each transition. The transition at R is
+/// effective for R+1. Equal activation heights retain governance order.
 pub(crate) fn committee_at(
     governance: &GovernanceState,
     registry: &ValidatorRegistry,
     height: u64,
 ) -> io::Result<Committee> {
-    let mut later = governance
-        .validator_registry_updates
-        .iter()
-        .enumerate()
-        .filter(|(_, update)| update.activation_height >= height)
-        .collect::<Vec<_>>();
-    later.sort_by_key(|(index, update)| (update.activation_height, *index));
-    let validators = match later.first() {
-        Some((_, update)) => validator_registry_update_previous_validators(update),
-        None => active_validator_ids(governance)?,
+    let mut updates: Vec<_> = governance.validator_registry_updates.iter().collect();
+    updates.sort_by_key(|update| update.activation_height);
+    let boundary = updates.partition_point(|update| update.activation_height < height);
+    let (past, future) = updates.split_at(boundary);
+    let changes_membership = |update: &&ValidatorRegistryUpdateRecord| {
+        update.previous_validators != update.new_validators
     };
+    let validators = if let Some(update) = future.iter().copied().find(changes_membership) {
+        validator_registry_update_previous_validators(update)
+    } else if let Some(update) = past.iter().rev().copied().find(changes_membership) {
+        validator_registry_update_new_validators(update)
+    } else {
+        active_validator_ids(governance)?
+    };
+    // For each subject, the last effective record (or the first pending
+    // predecessor) is authoritative. Untouched members keep their registered key.
+    let mut records = BTreeMap::new();
+    for update in future.iter().rev() {
+        records.insert(&update.subject_node_id, update.previous_record.as_ref());
+    }
+    for update in past {
+        records.insert(&update.subject_node_id, update.new_record.as_ref());
+    }
     let mut keys = BTreeMap::new();
     for validator in &validators {
-        let earlier_record = later
-            .iter()
-            .find(|(_, update)| &update.subject_node_id == validator)
-            .map(|(_, update)| update.previous_record.clone());
-        let key = match earlier_record {
-            Some(Some(record)) => Some((record.algorithm_id, record.public_key_hex)),
-            Some(None) => None,
+        let key = match records.get(validator) {
+            Some(record) => record
+                .filter(|r| r.active && r.node_id == *validator)
+                .map(|r| (&r.algorithm_id, &r.public_key_hex)),
             None => registry
                 .validators
                 .iter()
-                .find(|record| &record.node_id == validator)
-                .map(|record| (record.algorithm_id.clone(), record.public_key_hex.clone())),
+                .find(|r| r.node_id == *validator)
+                .map(|r| (&r.algorithm_id, &r.public_key_hex)),
         };
-        if let Some(key) = key {
-            keys.insert(validator.clone(), key);
+        if let Some((scheme, key)) = key {
+            keys.insert(validator.clone(), (scheme.clone(), key.clone()));
         }
     }
     Ok(Committee { validators, keys })

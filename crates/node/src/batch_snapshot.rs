@@ -1647,12 +1647,23 @@ pub fn verify_finalized_checkpoint(
         &live_validator_registry,
         &active_validator_ids(&next_governance)?,
     )?;
-    let validator_ids = active_validator_ids(&governance)?;
-    let validator_registry = validator_registry_for_committed_block(
-        &live_validator_registry,
-        &governance,
-        checkpoint.header.height,
-    )?;
+    let (validator_ids, validator_registry) = if genesis.compact_votes_at(checkpoint.header.height)
+    {
+        consensus_artifacts::vote_registry_at(
+            &governance,
+            &live_validator_registry,
+            checkpoint.header.height,
+        )?
+    } else {
+        (
+            active_validator_ids(&governance)?,
+            validator_registry_for_committed_block(
+                &live_validator_registry,
+                &governance,
+                checkpoint.header.height,
+            )?,
+        )
+    };
     validate_validator_registry_for_validators(&validator_registry, &validator_ids)?;
     verify_block_certificate_evidence(&genesis, checkpoint, &validator_registry, &validator_ids)?;
     let validators = validator_ids
@@ -1665,8 +1676,9 @@ pub fn verify_finalized_checkpoint(
             })
         })
         .collect::<io::Result<Vec<_>>>()?;
-    let validators = postfiat_ordering_fast::ConsensusV2ValidatorSet::try_new(validators)
+    let mut validators = postfiat_ordering_fast::ConsensusV2ValidatorSet::try_new(validators)
         .map_err(invalid_data)?;
+    validators.compact_vote_activation_height = genesis.compact_vote_activation_height;
     let committee_epoch = 1u64
         .checked_add(
             governance
@@ -3484,6 +3496,25 @@ pub(crate) fn read_consensus_v2_artifact_snapshot(
     Ok(snapshot)
 }
 
+fn check_snapshot_qc(data_dir: &Path, directory: &str, bytes: &[u8]) -> io::Result<()> {
+    if directory == CONSENSUS_V2_QC_DIR {
+        let genesis = NodeStore::new(data_dir).read_genesis()?;
+        if genesis.compact_vote_activation_height.is_none() {
+            let entry: serde_json::Value = serde_json::from_slice(bytes).map_err(invalid_data)?;
+            if entry.get("vote_set").is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected compact QC in legacy snapshot",
+                ));
+            }
+            return Ok(());
+        }
+        let qc = serde_json::from_slice(bytes).map_err(invalid_data)?;
+        crate::consensus_v2_store::check_historical_qc(data_dir, &qc)?;
+    }
+    Ok(())
+}
+
 fn consensus_v2_artifact_snapshot_bytes(data_dir: &Path, directory: &str) -> io::Result<Vec<u8>> {
     let source_dir = data_dir.join(directory);
     let mut paths = match std::fs::read_dir(&source_dir) {
@@ -3525,6 +3556,7 @@ fn consensus_v2_artifact_snapshot_bytes(data_dir: &Path, directory: &str) -> io:
                 ),
             )
         })?;
+        check_snapshot_qc(data_dir, directory, &bytes)?;
         files.push(ConsensusV2ArtifactSnapshotFile {
             name,
             bytes_hex: bytes_to_hex(&bytes),
@@ -3601,6 +3633,7 @@ fn restore_consensus_v2_artifact_snapshot(
             ));
         }
         serde_json::from_slice::<serde_json::Value>(&bytes).map_err(invalid_data)?;
+        check_snapshot_qc(data_dir, expected_directory, &bytes)?;
         atomic_write(target.join(&file.name), bytes)?;
         prior_name = Some(file.name);
     }

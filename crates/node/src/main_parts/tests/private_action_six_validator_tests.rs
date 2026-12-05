@@ -863,6 +863,8 @@ mod private_action_six_validator_tests {
                 .header
                 .certificate
                 .votes
+                .legacy()
+                .unwrap()
                 .iter()
                 .filter(|vote| vote.accept)
                 .count()

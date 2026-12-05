@@ -293,6 +293,34 @@ pub fn verify_pftl_finality_segment(
     target_committee: &[ValidatorRegistryEntry],
     authorization_epoch: RegistryAuthorizationEpoch,
 ) -> Result<VerifiedPftlFinalityV1, String> {
+    verify_pftl_finality_segment_at(
+        chain_id,
+        genesis_hash,
+        protocol_version,
+        prior_checkpoint_block_id,
+        ancestry,
+        target_block,
+        target_committee_epoch,
+        target_committee,
+        authorization_epoch,
+        None,
+    )
+}
+
+/// The caller authenticates the compact activation height against the segment's genesis hash.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_pftl_finality_segment_at(
+    chain_id: &str,
+    genesis_hash: &str,
+    protocol_version: u32,
+    prior_checkpoint_block_id: &str,
+    ancestry: &[PfUsdcEgressFinalityStepV1],
+    target_block: &postfiat_types::BlockRecord,
+    target_committee_epoch: u64,
+    target_committee: &[ValidatorRegistryEntry],
+    authorization_epoch: RegistryAuthorizationEpoch,
+    compact_vote_activation_height: Option<u64>,
+) -> Result<VerifiedPftlFinalityV1, String> {
     let mut cursor = prior_checkpoint_block_id.to_string();
     let mut expected_committee: Option<(
         u64,
@@ -301,29 +329,31 @@ pub fn verify_pftl_finality_segment(
     )> = None;
     let mut transition_start_root = String::new();
     for step in ancestry {
-        let step_committee =
-            if let Some((expected_epoch, expected_records, expected_set)) = &expected_committee {
-                if step.committee_epoch != *expected_epoch {
+        let step_committee = if let Some((expected_epoch, expected_records, expected_set)) =
+            &expected_committee
+        {
+            if step.committee_epoch != *expected_epoch {
+                return Err("finality ancestry changes committee without proof".to_string());
+            }
+            if step.committee == *expected_records {
+                expected_set.clone()
+            } else {
+                let candidate =
+                    consensus_committee(&step.committee, compact_vote_activation_height)?;
+                if candidate.committee_root != expected_set.committee_root {
                     return Err("finality ancestry changes committee without proof".to_string());
                 }
-                if step.committee == *expected_records {
-                    expected_set.clone()
-                } else {
-                    let candidate = consensus_committee(&step.committee)?;
-                    if candidate.committee_root != expected_set.committee_root {
-                        return Err("finality ancestry changes committee without proof".to_string());
-                    }
-                    candidate
-                }
-            } else {
-                let candidate = consensus_committee(&step.committee)?;
-                expected_committee = Some((
-                    step.committee_epoch,
-                    step.committee.clone(),
-                    candidate.clone(),
-                ));
                 candidate
-            };
+            }
+        } else {
+            let candidate = consensus_committee(&step.committee, compact_vote_activation_height)?;
+            expected_committee = Some((
+                step.committee_epoch,
+                step.committee.clone(),
+                candidate.clone(),
+            ));
+            candidate
+        };
         let committed = verify_finalized_ancestry_block(
             chain_id,
             genesis_hash,
@@ -337,7 +367,7 @@ pub fn verify_pftl_finality_segment(
         }
         cursor = committed.block_id;
         if !step.next_committee.is_empty() {
-            let next = consensus_committee(&step.next_committee)?;
+            let next = consensus_committee(&step.next_committee, compact_vote_activation_height)?;
             verify_committee_transition(
                 chain_id,
                 genesis_hash,
@@ -363,14 +393,14 @@ pub fn verify_pftl_finality_segment(
         if target_committee == expected_records.as_slice() {
             expected_set.clone()
         } else {
-            let candidate = consensus_committee(target_committee)?;
+            let candidate = consensus_committee(target_committee, compact_vote_activation_height)?;
             if candidate.committee_root != expected_set.committee_root {
                 return Err("target block committee does not follow proved ancestry".to_string());
             }
             candidate
         }
     } else {
-        consensus_committee(target_committee)?
+        consensus_committee(target_committee, compact_vote_activation_height)?
     };
     let committed_block = verify_finalized_block(
         chain_id,
@@ -435,6 +465,7 @@ fn verify_finalized_ancestry_block(
 
 fn consensus_committee(
     records: &[ValidatorRegistryEntry],
+    compact_vote_activation_height: Option<u64>,
 ) -> Result<ConsensusV2ValidatorSet, String> {
     let mut validator_ids = BTreeSet::new();
     let validators = records
@@ -454,8 +485,10 @@ fn consensus_committee(
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    ConsensusV2ValidatorSet::try_new(validators)
-        .map_err(|error| format!("invalid egress witness committee: {error}"))
+    let mut set = ConsensusV2ValidatorSet::try_new(validators)
+        .map_err(|error| format!("invalid egress witness committee: {error}"))?;
+    set.compact_vote_activation_height = compact_vote_activation_height;
+    Ok(set)
 }
 
 fn verify_finalized_block(

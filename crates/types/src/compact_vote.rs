@@ -7,8 +7,7 @@
 //! key and the scheme up in the signer's committee record. The fields every
 //! vote of a certificate shares stay in the certificate.
 //!
-//! Types, the canonical encoder and the decoder only. Nothing in a validator
-//! writes, sends or checks a vote set yet.
+//! Certificate writers and verifiers select this codec at the genesis activation height.
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use postfiat_crypto_provider::signature::SignatureScheme;
@@ -57,7 +56,7 @@ impl CompactVoteSetKind {
 }
 
 /// The scheme tag of Section 4.1. The two SLH-DSA tags are reserved: they
-/// decode, and the vote check, not written yet, must refuse them while no
+/// decode, and the committee verifier refuses them while no
 /// committee record names an SLH-DSA scheme (rules B4 and B12).
 pub const fn compact_scheme_tag(scheme: SignatureScheme) -> u8 {
     match scheme {
@@ -364,3 +363,97 @@ impl CompactVoteSet {
 
 #[cfg(test)]
 mod tests;
+
+impl serde::Serialize for CompactVoteSet {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_base64().map_err(serde::ser::Error::custom)?)
+    }
+}
+impl<'de> serde::Deserialize<'de> for CompactVoteSet {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = <std::borrow::Cow<'de, str> as serde::Deserialize>::deserialize(deserializer)?;
+        Self::from_base64(&text).map_err(serde::de::Error::custom)
+    }
+}
+
+impl CompactVoteSet {
+    /// Pack signatures in certifying committee order. Callers check their individual
+    /// vote targets and signatures before aggregating.
+    pub fn from_signatures<'a>(
+        kind: CompactVoteSetKind,
+        root: &str,
+        validators: &[String],
+        signatures: impl Iterator<Item = (&'a str, &'a str, &'a str)>,
+    ) -> Result<Self, String> {
+        let committee_root = postfiat_crypto_provider::hex_to_bytes(root)
+            .map_err(|e| e.to_string())?
+            .try_into()
+            .map_err(|_| "invalid compact committee root")?;
+        let committee_size =
+            u16::try_from(validators.len()).map_err(|_| "compact committee too large")?;
+        let votes = signatures
+            .map(|(name, algorithm, signature)| {
+                let position = validators
+                    .binary_search_by(|v| v.as_str().cmp(name))
+                    .map_err(|_| "compact signer outside committee")?;
+                Ok(CompactVote {
+                    signer_position: position as u16,
+                    scheme: SignatureScheme::from_algorithm_id(algorithm)
+                        .ok_or("unknown compact signature scheme")?,
+                    signature: postfiat_crypto_provider::hex_to_bytes(signature)
+                        .map_err(|e| e.to_string())?,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let set = Self {
+            kind,
+            committee_root,
+            committee_size,
+            votes,
+        };
+        set.check_slot(kind, root, validators)?;
+        Ok(set)
+    }
+
+    pub(crate) fn check_slot_header(
+        &self,
+        kind: CompactVoteSetKind,
+        root: &str,
+    ) -> Result<(), String> {
+        self.validate().map_err(|e| e.to_string())?;
+        if self.kind != kind || postfiat_crypto_provider::bytes_to_hex(&self.committee_root) != root
+        {
+            return Err("compact vote slot or committee mismatch".into());
+        }
+        Ok(())
+    }
+
+    /// Check all positions before a caller resolves any key or verifies any signature.
+    pub fn check_slot(
+        &self,
+        kind: CompactVoteSetKind,
+        root: &str,
+        validators: &[String],
+    ) -> Result<(), String> {
+        self.check_slot_header(kind, root)?;
+        if usize::from(self.committee_size) != validators.len()
+            || validators.windows(2).any(|w| w[0] >= w[1])
+        {
+            return Err("compact vote slot or committee mismatch".into());
+        }
+        if kind != CompactVoteSetKind::ProposalSignature
+            && self.votes.len() < validators.len() * 2 / 3 + 1
+        {
+            return Err("compact vote set below quorum".into());
+        }
+        Ok(())
+    }
+
+    pub fn append_id_field(&self, preimage: &mut Vec<u8>) -> Result<(), CompactVoteSetError> {
+        let raw = self.encode()?;
+        preimage.extend_from_slice(format!("vote_set={}:", raw.len()).as_bytes());
+        preimage.extend_from_slice(&raw);
+        preimage.push(b'\n');
+        Ok(())
+    }
+}

@@ -869,7 +869,15 @@ pub fn blocks_request_from_height(
 }
 
 pub fn validators_request(id: impl Into<String>) -> RpcRequest {
-    RpcRequest::empty(id, METHOD_VALIDATORS)
+    validators_request_at(id, None)
+}
+
+pub fn validators_request_at(id: impl Into<String>, height: Option<u64>) -> RpcRequest {
+    let request = RpcRequest::empty(id, METHOD_VALIDATORS);
+    match height {
+        Some(h) => request.with_param_value("height", u64_value(h)),
+        None => request,
+    }
 }
 
 pub fn manifests_request(id: impl Into<String>) -> RpcRequest {
@@ -2963,7 +2971,6 @@ fn validate_request_params(
         | RpcRequestKind::VerifyShielded
         | RpcRequestKind::AccountTxIndexStatus
         | RpcRequestKind::Fee
-        | RpcRequestKind::Validators
         | RpcRequestKind::Manifests => {
             if request.params.as_object().is_some_and(Map::is_empty) {
                 Ok(())
@@ -2973,6 +2980,12 @@ fn validate_request_params(
                     "expected empty object params",
                 ))
             }
+        }
+        RpcRequestKind::Validators => {
+            let params = request_params(&request.params)?;
+            require_only_params(params, &["height"])?;
+            optional_u64_param(params, "height")?;
+            Ok(())
         }
         RpcRequestKind::ValidateLocalKeys { validators } => {
             validate_local_key_request_params(&request.params, validators)

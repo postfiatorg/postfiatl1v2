@@ -1,5 +1,7 @@
 #![allow(clippy::large_enum_variant, clippy::too_many_arguments)]
 
+mod certificate_votes;
+pub use certificate_votes::*;
 pub mod compact_vote;
 pub mod pq_address;
 pub mod pq_payment;

@@ -72,6 +72,10 @@ mod validator_set_change_tests {
     }
 
     fn net() -> Net {
+        net_with_compact(None)
+    }
+
+    fn net_with_compact(compact: Option<u64>) -> Net {
         let root = std::env::temp_dir().join(format!(
             "postfiat-validator-set-change-{}-{}",
             std::process::id(),
@@ -83,14 +87,17 @@ mod validator_set_change_tests {
         let dirs = (0..7)
             .map(|index| root.join(format!("validator-{index}")))
             .collect::<Vec<_>>();
+        std::fs::create_dir_all(&root).unwrap();
+        let genesis_file = root.join("genesis-fixture.json");
+        let mut genesis = postfiat_types::Genesis::new_with_validator_count(CHAIN_ID, 6);
+        genesis.consensus_v2_activation_height = Some(2);
+        genesis.compact_vote_activation_height = compact;
+        std::fs::write(&genesis_file, genesis.to_json().unwrap()).unwrap();
         for (index, dir) in dirs.iter().enumerate().take(6) {
-            init_consensus_v2(InitConsensusV2Options {
+            postfiat_node::init_from_genesis_file(postfiat_node::InitFromGenesisFileOptions {
                 data_dir: dir.clone(),
-                chain_id: CHAIN_ID.to_string(),
                 node_id: format!("validator-{index}"),
-                validator_count: 6,
-                activation_height: 2,
-                storage_activation_height: None,
+                genesis_file: genesis_file.clone(),
             })
             .expect("init validator");
         }
@@ -137,16 +144,15 @@ mod validator_set_change_tests {
         let topology_file = root.join("topology.json");
         let (base_port, listeners) = reserve_ports(7);
         prewarm_shielded_verifier_cache("validator set change test").expect("prewarm verifier");
-        let topology = write_consensus_v2_topology(TopologyConsensusV2Options {
-            chain_id: CHAIN_ID.to_string(),
-            validators: 6,
-            base_port,
-            rpc_base_port: Some(base_port.saturating_add(100)),
-            hosts: Some(vec!["127.0.0.1".to_string(); 6]),
-            output_file: topology_file.clone(),
-            activation_height: 2,
-            storage_activation_height: None,
-        })
+        let topology = postfiat_node::write_topology_from_genesis_file(
+            postfiat_node::TopologyFromGenesisFileOptions {
+                genesis_file,
+                base_port,
+                rpc_base_port: Some(base_port.saturating_add(100)),
+                hosts: Some(vec!["127.0.0.1".to_string(); 6]),
+                output_file: topology_file.clone(),
+            },
+        )
         .expect("topology");
         // Admission changes the peer list and its authenticated topology ID,
         // while the genesis domain stays the same.
@@ -377,6 +383,25 @@ mod validator_set_change_tests {
             new: Option<ValidatorRegistryEntry>,
             new_validators: Vec<String>,
         ) -> String {
+            self.registry_round_at(
+                op,
+                subject,
+                previous,
+                new,
+                new_validators,
+                self.height() + 1,
+            )
+        }
+
+        fn registry_round_at(
+            &self,
+            op: &str,
+            subject: &str,
+            previous: Option<ValidatorRegistryEntry>,
+            new: Option<ValidatorRegistryEntry>,
+            new_validators: Vec<String>,
+            activation_height: u64,
+        ) -> String {
             let active = self.active();
             let height = self.height() + 1;
             let registry_path = self.dirs[0].join(VALIDATOR_REGISTRY_FILE);
@@ -434,7 +459,7 @@ mod validator_set_change_tests {
                 data_dir: self.dirs[0].clone(),
                 validators: active.clone(),
                 support: active.clone(),
-                activation_height: height,
+                activation_height,
                 previous_registry_root: previous_root,
                 new_registry_root: new_root,
                 previous_validators: active.clone(),
@@ -643,13 +668,332 @@ mod validator_set_change_tests {
         ids
     }
 
+    /// Four ordinary governance histories share a genesis and differ by one
+    /// scheduled change. Each produces its own signed evidence for block 6.
+    #[test]
+    #[ignore = "four local six-validator governance histories"]
+    fn compact_artifacts_use_the_scheduled_committee_at_their_height() {
+        const R: u64 = 5;
+        const H: u64 = R + 1;
+        let mut net = net_with_compact(Some(2));
+        assert_eq!(
+            status(NodeOptions {
+                data_dir: net.dirs[0].clone()
+            })
+            .unwrap()
+            .compact_vote_activation_height,
+            Some(2)
+        );
+        net.transfer_round();
+        let seed_snapshot = net.snapshot(0, "common");
+        let initial_keys = net.keys.clone();
+        let faucet = net.dirs[0].join("faucet_key.json");
+        let root = net.root.clone();
+        let topology = std::fs::read(&net.topology_file).unwrap();
+        let mut histories = Vec::new();
+        for (label, operation, subject) in [
+            ("rotation", "rotate_key", 1),
+            ("removal", "remove", 1),
+            ("admission", "admit", 6),
+            ("control", "rotate_key", 2),
+        ] {
+            net.root = root.join(label);
+            std::fs::create_dir(&net.root).unwrap();
+            net.keys.clone_from(&initial_keys);
+            std::fs::write(&net.topology_file, &topology).unwrap();
+            net.dirs = (0..7)
+                .map(|i| net.root.join(format!("validator-{i}")))
+                .collect();
+            for (i, dir) in net.dirs.iter().take(6).enumerate() {
+                restore(&seed_snapshot, dir, &format!("validator-{i}"));
+                write_private_json(
+                    &dir.join(VALIDATOR_KEYS_FILE),
+                    &ValidatorKeyFile {
+                        validators: vec![net.keys[i].clone()],
+                    },
+                );
+            }
+            std::fs::copy(&faucet, net.dirs[0].join("faucet_key.json")).unwrap();
+            let id = format!("validator-{subject}");
+            let mut replacement = net.keys[subject].clone();
+            if operation == "rotate_key" {
+                let key = postfiat_crypto_provider::ml_dsa_65_keygen_from_seed(&[113; 32]);
+                replacement.public_key_hex = bytes_to_hex(&key.public_key);
+                replacement.private_key_hex = bytes_to_hex(&key.private_key);
+            }
+            let mut next_record = net.entry(subject, true);
+            next_record
+                .public_key_hex
+                .clone_from(&replacement.public_key_hex);
+            let mut members = net.active();
+            if operation == "remove" {
+                members.retain(|name| name != &id);
+            }
+            if operation == "admit" {
+                members.push(id.clone());
+            }
+            net.registry_round_at(
+                operation,
+                &id,
+                (operation != "admit").then(|| net.entry(subject, true)),
+                (operation != "remove").then_some(next_record),
+                members.clone(),
+                R,
+            );
+            let lagging = net.root.join("receiver-h2");
+            restore(&net.snapshot(0, "scheduled"), &lagging, "validator-0");
+            let before = postfiat_node::consensus_v2_context_for_height(&lagging, R).unwrap();
+            assert_eq!(before.0.committee_epoch, 1);
+            assert_eq!(
+                before.1.validators[1].public_key_hex,
+                initial_keys[1].public_key_hex
+            );
+            for _ in 3..=R {
+                net.transfer_round();
+            }
+            net.keys[subject] = replacement;
+            if operation == "admit" {
+                std::fs::write(
+                    &net.topology_file,
+                    serde_json::to_vec(&net.full_topology).unwrap(),
+                )
+                .unwrap();
+                net.sync_from_primary(subject);
+            } else if operation == "rotate_key" {
+                write_private_json(
+                    &net.dirs[subject].join(VALIDATOR_KEYS_FILE),
+                    &ValidatorKeyFile {
+                        validators: vec![net.keys[subject].clone()],
+                    },
+                );
+            }
+            let at_boundary = net.root.join("receiver-h5");
+            restore(&net.snapshot(0, "boundary"), &at_boundary, "validator-0");
+            net.transfer_round();
+            let file = net
+                .root
+                .join(format!("h{H}-artifacts/block-certificate.json"));
+            let json = std::fs::read_to_string(file).unwrap();
+            let file: BlockCertificateFile = serde_json::from_str(&json).unwrap();
+            let commit = file.consensus_v2_commit.as_ref().unwrap();
+            let mut timeout_votes = Vec::new();
+            let mut vote_files = Vec::new();
+            let mut prepares = Vec::new();
+            for member in &members {
+                let key_file = net.key_file(Net::index(member));
+                let vote_file = net.root.join(format!("{member}-timeout.json"));
+                // Each validator records its own timeout on its own copy.
+                let voter = net.root.join(format!("{member}-timeout-store"));
+                restore(&net.root.join("boundary-validator-0"), &voter, member);
+                prepares.push(
+                    postfiat_node::create_consensus_v2_prepare_vote(
+                        &voter,
+                        &commit.proposal,
+                        None,
+                        &key_file,
+                        member,
+                    )
+                    .unwrap(),
+                );
+                timeout_votes.push(
+                    postfiat_node::create_block_timeout_vote(BlockTimeoutVoteOptions {
+                        data_dir: voter,
+                        verify_block_log: false,
+                        key_file,
+                        validator_id: Some(member.clone()),
+                        block_height: H,
+                        view: 1,
+                        high_qc_id: "genesis".into(),
+                        vote_file: vote_file.clone(),
+                    })
+                    .unwrap(),
+                );
+                vote_files.push(vote_file);
+            }
+            let tc = postfiat_node::aggregate_block_timeout_certificate(
+                BlockTimeoutCertificateOptions {
+                    data_dir: at_boundary.clone(),
+                    verify_block_log: false,
+                    block_height: H,
+                    view: 1,
+                    vote_files,
+                    certificate_file: net.root.join("timeout.json"),
+                },
+            )
+            .unwrap();
+            let caught_up = net.dirs[0].clone();
+            // Every source has both durable sidecars, including replicas that
+            // received the commit without collecting the individual QCs.
+            for qc in [&commit.prepare_qc, &commit.precommit_qc] {
+                postfiat_node::persist_consensus_v2_qc(&caught_up, qc).unwrap();
+            }
+            let expected = postfiat_node::consensus_v2_context_for_height(&caught_up, H).unwrap();
+            assert_eq!(expected.0.committee_epoch, 2);
+            assert_eq!(expected.1.validator_ids(), members);
+            if operation != "remove" {
+                assert_eq!(
+                    expected
+                        .1
+                        .validators
+                        .iter()
+                        .find(|v| v.validator_id == id)
+                        .unwrap()
+                        .public_key_hex,
+                    net.keys[subject].public_key_hex
+                );
+            }
+            for receiver in [&lagging, &at_boundary, &caught_up] {
+                assert_eq!(
+                    postfiat_node::consensus_v2_context_for_height(receiver, H).unwrap(),
+                    expected
+                );
+                assert_eq!(
+                    postfiat_node::consensus_v2_context_for_height(receiver, R).unwrap(),
+                    before
+                );
+            }
+            histories.push((
+                [lagging, at_boundary, caught_up],
+                json,
+                commit.clone(),
+                prepares,
+                timeout_votes,
+                tc,
+            ));
+        }
+        for (i, (receivers, ..)) in histories.iter().enumerate() {
+            for receiver in receivers {
+                let (domain, set) =
+                    postfiat_node::consensus_v2_context_for_height(receiver, H).unwrap();
+                for (j, (source, json, commit, prepares, timeouts, tc)) in
+                    histories.iter().enumerate()
+                {
+                    let agrees = i == j;
+                    let artifacts = source[2].parent().unwrap().join(format!("h{H}-artifacts"));
+                    let proposal: BlockProposalFile = serde_json::from_slice(
+                        &std::fs::read(artifacts.join("block-proposal.json")).unwrap(),
+                    )
+                    .unwrap();
+                    for id in &commit.prepare_qc.validators {
+                        let path = artifacts
+                            .join("votes")
+                            .join(format!("{id}.block_vote.json"));
+                        assert_eq!(
+                            postfiat_node::read_block_vote_for_verified_proposal(
+                                receiver, &proposal, &path
+                            )
+                            .is_ok(),
+                            agrees
+                        );
+                    }
+                    for vote in prepares {
+                        assert_eq!(
+                            postfiat_ordering_fast::verify_consensus_v2_vote(&domain, &set, vote)
+                                .is_ok(),
+                            agrees
+                        );
+                    }
+                    assert_eq!(
+                        postfiat_node::check_transport_certificate(receiver, json).is_ok(),
+                        agrees
+                    );
+                    for vote in timeouts {
+                        assert_eq!(
+                            postfiat_node::verify_block_timeout_vote_file(receiver, vote).is_ok(),
+                            agrees
+                        );
+                    }
+                    assert_eq!(
+                        postfiat_node::verify_block_timeout_certificate(receiver, tc).is_ok(),
+                        agrees
+                    );
+                    let request = TransportConsensusV2VoteRequest {
+                        phase: postfiat_types::ConsensusV2Phase::Precommit,
+                        proposal: commit.proposal.clone(),
+                        prepare_qc: Some(commit.prepare_qc.clone()),
+                        timeout_certificate: None,
+                    };
+                    assert_eq!(
+                        crate::transport_runtime::check_request_vote_sets(
+                            receiver,
+                            H,
+                            0,
+                            None,
+                            Some(&request)
+                        )
+                        .is_ok(),
+                        agrees
+                    );
+                    for qc in [&commit.prepare_qc, &commit.precommit_qc] {
+                        let result = postfiat_node::persist_consensus_v2_qc(receiver, qc);
+                        assert_eq!(result.is_ok(), agrees);
+                        let reference = postfiat_ordering_fast::consensus_v2_qc_ref(qc).unwrap();
+                        let mut copied = None;
+                        if !agrees {
+                            let filename = std::fs::read_dir(
+                                source[2].join(postfiat_node::CONSENSUS_V2_QC_DIR),
+                            )
+                            .unwrap()
+                            .map(|entry| entry.unwrap().file_name())
+                            .find(|name| {
+                                name.to_string_lossy()
+                                    .ends_with(&format!("{}.json", qc.certificate_id))
+                            })
+                            .unwrap();
+                            let target = receiver.join(postfiat_node::CONSENSUS_V2_QC_DIR);
+                            std::fs::create_dir_all(&target).unwrap();
+                            let path = target.join(&filename);
+                            std::fs::copy(
+                                source[2]
+                                    .join(postfiat_node::CONSENSUS_V2_QC_DIR)
+                                    .join(&filename),
+                                &path,
+                            )
+                            .unwrap();
+                            copied = Some(path);
+                        }
+                        let stored = postfiat_node::read_stored_consensus_v2_qc(
+                            receiver, &qc.domain, &reference,
+                        );
+                        if agrees {
+                            assert_eq!(stored.unwrap().as_ref(), Some(qc));
+                        } else {
+                            assert!(stored.is_err());
+                            std::fs::remove_file(copied.unwrap()).unwrap();
+                        }
+                    }
+                }
+            }
+        }
+        net.root = root;
+    }
+
+    fn restore(snapshot: &Path, directory: &Path, node_id: &str) {
+        import_snapshot(SnapshotImportOptions {
+            data_dir: directory.to_owned(),
+            snapshot_dir: snapshot.to_owned(),
+            node_id: Some(node_id.to_owned()),
+        })
+        .expect("restore test replica");
+    }
+
     /// A validator switched off before a key rotation pulls the rotation and
     /// the next block, certified under the new key, in one window: each block
     /// is checked against the registry in force at its height.
     #[test]
     #[ignore = "a real-transport network; CI runs it alone (rust-ci.yml)"]
     fn a_returning_validator_pulls_one_window_across_a_key_rotation() {
-        let mut net = net();
+        rotation_window(None);
+    }
+
+    #[test]
+    #[ignore = "six loopback peers across a registry rotation"]
+    fn compact_rotation_window_checks_delayed_evidence() {
+        rotation_window(Some(3));
+    }
+
+    fn rotation_window(compact: Option<u64>) {
+        let mut net = net_with_compact(compact);
         net.transfer_round();
         net.transfer_round();
         let before = net.snapshot(5, "before-rotation");
@@ -679,6 +1023,29 @@ mod validator_set_change_tests {
             .pull_one_window(5, before)
             .unwrap_or_else(|error| panic!("pull across the key rotation: {error}"));
         assert_eq!(height, 4);
+        if compact.is_some() {
+            let old = postfiat_node::compact_vote_registry_at(&net.dirs[5], 3).unwrap();
+            let new = postfiat_node::compact_vote_registry_at(&net.dirs[5], 4).unwrap();
+            assert_ne!(old["registry_root"], new["registry_root"]);
+            assert_ne!(old["committee_root"], new["committee_root"]);
+            for h in [3u64, 4] {
+                let block = NodeStore::new(&net.dirs[5]).read_blocks().unwrap().blocks
+                    [(h - 1) as usize]
+                    .clone();
+                let (domain, set) =
+                    postfiat_node::consensus_v2_context_for_height(&net.dirs[5], h).unwrap();
+                let commit = block.header.consensus_v2_commit.unwrap();
+                assert!(commit.precommit_qc.votes.legacy().is_none());
+                postfiat_ordering_fast::verify_consensus_v2_commit(
+                    &domain,
+                    &set,
+                    &commit,
+                    &Default::default(),
+                    None,
+                )
+                .unwrap();
+            }
+        }
         net.assert_same_tip(5);
     }
 
