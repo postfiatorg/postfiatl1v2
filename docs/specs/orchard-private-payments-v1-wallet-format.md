@@ -1,4 +1,4 @@
-# Orchard reference wallet encoding
+# Orchard reference wallet and service requirements
 
 This is the wallet companion to the [Orchard payment specification](orchard-private-payments-v1.md). The [common encodings](orchard-private-payments-v1.md#common-encodings) define canonical field and scalar hashing. Consensus verifies the commitment, proof and ciphertext binding. The following format governs construction and recovery in the reference wallet.
 
@@ -167,3 +167,90 @@ ciphertext_and_tag          # plaintext length plus 16-byte tag
 A reference-wallet decoder MUST authenticate before parsing, validate the decoded note against the local pool domain, require its commitment to equal the expected chain commitment, rebuild the note from the scanning seed and decoded `rho`, and accept it only if the complete rebuilt wallet record matches.
 
 In the checked encryption fixture the SHA3-256 digest of the entire envelope is `1df41ba0f38a66decb84814ec9c29f3088976b6a2f4b258693bf2c2df4d5c4d7`. The test also decrypts the envelope and matches its output commitment. [Encoding and round-trip fixture](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard_note_encryption.rs#L395)
+
+## Client and service procedures
+
+These procedures specify the reference implementation. Each rule has the same identifier in the [payment specification](orchard-private-payments-v1.md#governance-clients-and-rpc).
+
+<a id="rule-r29"></a>
+
+**R29. Fresh deposit material.** *Deposit builder.* Without an explicit seed, generate a fresh note seed. Omit the opening while `H` is unset. Once `H` is known, include it even before cutover; consensus accepts it there only if valid. Preserve the original burn and note when retrying the same deposit.
+
+[`orchard_policy_actions.rs:1051,3606`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/orchard_policy_actions.rs#L1051) · [`orchard_ingress_binding_v1_rollout_decoupling_admission_window_replay_and_seed_freshness`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/tests/asset_orchard_ingress_binding_tests.rs#L1968)
+
+
+**Client state.** A reservation stores the exact action bytes under an intent ID before dispatch. A receipt reports what a node knows about that intent. A prepared batch is the attempt-specific file saved by the builder. A certified batch is the batch identified by its commitment record and certificate. The wallet uses that batch ID to recover the matching prepared file. The builder's success response alone cannot identify the final output.
+
+The wallet reads the committed tip and schedule from its configured chain-status RPC. The local prover reports **readiness** for the next block. A **final Orchard code** below means a source has finished checking those bytes and returned one of R34's three named codes.
+
+<a id="rule-r31"></a>
+
+**R31. Boundary reporting and key readiness.** *Node and prover.* Status reports activation at the committed tip; readiness reports rules and generations for the next block. Status must agree with direct store state, using the store when an older summary omits `S`. A prover may prebuild new keys while serving old keys and must retire old keys at cutover.
+
+[`rpc_read_summary.rs:254`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/rpc_read_summary.rs#L254) · [`asset_orchard_local_service.rs:654`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/bin/asset_orchard_local_service.rs#L654) · [`rpc_read_summary_commit_tests.rs:654,711`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/tests/rpc_read_summary_commit_tests.rs#L654) · [`asset_orchard_sound_circuits_cutover_tests.rs:1510`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/tests/asset_orchard_sound_circuits_cutover_tests.rs#L1510)
+
+<a id="rule-r32"></a>
+
+**R32. Batch assembly and retry.** *Batch builder.* Select H and S for the intended block. Check every outer proof ID and each primary output-validity ID before accepting a prepared batch. Both batch builders apply these checks.
+
+| Builder observes | Required action |
+| --- | --- |
+| The next block requires an opening missing from a prepared deposit | Recover it from the retained original note. Keep the original burn, attach the opening and recompute the batch ID. |
+| A cached primary proof names a generation that the intended block will refuse | Reject the cached response. Rebuild for that height and preserve the note files from the earlier attempt. |
+| A swap attempt appears stale | Check whether the reserved swap was included. If inclusion is unresolved, keep the attempt pending. If confirmed absent, finalize it with `accepted: false` and use a new request ID. [Builder response](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/bin/asset_orchard_local_service.rs#L1885) |
+
+[`shielded_batch_actions.rs:271,337`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/shielded_batch_actions.rs#L271) · [`asset_orchard_local_service.rs:1546`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/bin/asset_orchard_local_service.rs#L1546) · [`asset_orchard_sound_circuits_cutover_tests.rs:372`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/tests/asset_orchard_sound_circuits_cutover_tests.rs#L372) · [`pftl_swapd.rs:3888`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/bin/pftl_swapd.rs#L3888)
+
+<a id="rule-r33"></a>
+
+**R33. Certified output selection.** *Wallet.* Read the primary output commitments from the certified batch and match them in the local note index for that swap.
+
+| Wallet observes | Required action |
+| --- | --- |
+| A certified primary output is absent from the index, belongs to another swap or is already discarded | Stop. Do not promote a candidate from an earlier proof response. |
+| All certified outputs match | Mark the matching pending output spendable. If the batch also contains private egress, mark it egressed. Discard other candidate outputs for that swap. |
+| Recovery after restart | Load the saved prepared batch for the certified batch ID and apply the same checks. |
+
+[`pftl_swapd.rs:1063,1198`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/bin/pftl_swapd.rs#L1063) · [`pftl_swapd.rs:3441,3446,3451`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/bin/pftl_swapd.rs#L3441)
+
+<a id="rule-r34"></a>
+
+**R34. Gateway preflight and retry.** *Gateway.* Before dispatch, read each source's chain status. Check the opening requirement or circuit generation for its next block. Consensus verifies the contents. The three final Orchard codes are `asset_orchard_legacy_circuit_replay_only`, `asset_orchard_private_egress_legacy_circuit_replay_only` and `asset_orchard_ingress_v2_missing_commitment_opening`.
+
+| Gateway observes | Required action |
+| --- | --- |
+| Fresh action, preflight passes | Send the saved action bytes to that source. |
+| Fresh action, every source returns the same final Orchard code | Return HTTP 409 with that code. Conflicting final codes give an unknown state. An unavailable source cannot establish unanimous refusal. |
+| Retry, preflight now gives a final code | Query the receipt for the original intent first. A matching existing record supplies that source's state. A failed lookup is inconclusive. |
+| Receipt is `pending_unknown` or `abandoned` on that retry | Resubmit the saved bytes so the node can check batches ordered through a peer. A wallet must explicitly resubmit a gateway-abandoned intent before it is queued again. |
+
+[`private-actions.js:240,537`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/wallet-proxy/private-actions.js#L240) · [`private-actions.js:551,566,685`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/wallet-proxy/private-actions.js#L551) (retry) · [`test_private_actions.js`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/wallet-proxy/test_private_actions.js) · [`shielded-navswap.test.js:385`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/wallet-web/src/lib/shielded-navswap.test.js#L385)
+
+<a id="rule-r35"></a>
+
+**R35. Prover readiness.** *Browser and SDK.* Read chain status first. Compute the required generation from the tip plus one and S. Compare it with the local prover's `sound_circuits` record.
+
+| Browser observes | Required action |
+| --- | --- |
+| Chain status missing or malformed | Return `chain_status_unavailable` and keep readiness false. |
+| Prover omits `sound_circuits` | Accept this older form only when chain status says S is unset. Otherwise keep readiness false. |
+| Prover reports an error, an incomplete record, a different S, a different next-block generation, or a wrong swap, private-egress or primary circuit ID | Keep readiness false. Different tip heights alone are acceptable when both select the same next-block generation. |
+| Schedule and IDs agree | Report ready only if the service also reports ready, is local-only, names its pool and circuit, reports k = 15, and provides parameter and verifying-key hashes. |
+
+The SDK checks a swap JSON file locally before sending its original path.
+
+[`navswap-shielded.js:1110`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/wallet-proxy/navswap-shielded.js#L1110) (gateway readiness) · [`shielded-navswap.js:695,701`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/wallet-web/src/lib/shielded-navswap.js#L695) (browser readiness) and [`rpc_sdk/src/main.rs:645`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/rpc_sdk/src/main.rs#L645) · [`shielded-navswap.test.js:385`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/wallet-web/src/lib/shielded-navswap.test.js#L385) (browser) and [`rpc_sdk/src/main.rs:4285`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/rpc_sdk/src/main.rs#L4285) (SDK)
+
+<a id="rule-r36"></a>
+
+**R36. Dependency and startup checks.** *Build and verifier.* Compare vendored Halo2 inventory and patch against pinned upstream code, including packaged manifest and lockfile. Prewarming is optional: a disabled master switch skips both keys; when enabled, each component switch controls its own key.
+
+[`verify-vendored-halo2:34,60`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/scripts/verify-vendored-halo2#L34) · [`transport_cli.rs:746`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/transport_cli.rs#L746) · `test-verify-vendored-halo2`; [`transport_cli.rs:821`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/transport_cli.rs#L821)
+
+<a id="rule-r37"></a>
+
+**R37. RPC permissions.** *RPC service.* Public admission accepts ingress v2, swap and private egress. Disclosed egress and private-primary use the batch executor; remote batch creation requires separate permission. A live validator block loop must refuse `private_action_submit` before reservation, including local-CLI submissions. Enabled receipt reads remain available. Before dispatching a reservation, verify local proposer status.
+
+[`rpc_cli.rs:2618`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/rpc_cli.rs#L2618) · [`private_action_rpc.rs:155,328,387`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/private_action_rpc.rs#L155) · `test-rpc-method-inventory`; [`private_action_rpc.rs:733`](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/private_action_rpc.rs#L733)
+
+No separate proposer-status regression was identified.

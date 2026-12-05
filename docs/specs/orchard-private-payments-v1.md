@@ -4,50 +4,11 @@ Asset-Orchard moves value between public accounts and a private note pool. A dep
 
 **Status at 5 December 2026.** On devnet-2, deposit binding began at block 2263 and the repaired circuits began at 2264. The repository records a rehearsal and no live deposit, swap or private withdrawal under those rules. Orchard has **0 of 3 required reviews passed**. [Recorded chain status](#which-rules-are-in-force)
 
-| Term | Meaning |
-| --- | --- |
-| Note | Commits to one asset, a positive 64-bit amount, an owner and randomness. A note's commitment and encrypted output are public. |
-| Anchor | Retained Merkle root against which the spender proves note membership. |
-| Nullifier | One-use public spend marker. The same note gives the same nullifier. |
-| H and S | H starts deposit binding and the disclosed-withdrawal policy check. S selects swap v5 and one-note v3 proofs. The including block determines which rule applies. |
-| NAVCoin and settlement asset | A NAVCoin represents governed net asset value. Primary issue accepts the settlement asset. Primary redemption returns it. |
-| Reserve packet, band and FX fix | The packet supplies the pricing reference for an epoch. The band limits deviation in basis points. A foreign-exchange fix sets a negotiated rate and limits when and how much can be filled. |
-| B23 facility | The route's v2 primary-market policy names a spread recipient. Redemption uses the public facility path so that the management credit is booked. |
-| PQ pool | A separate post-quantum ledger. Upstream Orchard, Asset-Orchard and the cleartext debug pool also keep distinct records. |
-
-R1–R25 and R38–R41 specify protocol and ledger rules. R26–R28 specify historical and debug behavior. R29–R37 bind their named builders, governance, clients and services. The dated repair index and chain record are evidence about those rules. Validators use the [activation tables](#actions-state-and-activation), [state transitions](#pool-state-and-transitions) and [wire specification](#wire-specification). Wallet developers also use [R29–R35](#rule-r29) and the [wallet format](orchard-private-payments-v1-wallet-format.md). The dated [repair index](#repairs-merged-to-main-and-where-the-spec-states-them) links rules and tests to main revision `cd480946c5ea48a96d1ca20aafbcfe77341dc210`. A dagger (†) marks an opt-in test.
-
-## What a payment reveals and whom the holder trusts
-
-| Action | Public consensus data | Not disclosed by the action | What observers can link | Governing rules |
-| --- | --- | --- | --- | --- |
-| Deposit | Burn sender, asset, amount, output commitment and ciphertext; a bound deposit also publishes `g_d`, `pk_d`, `rho`, `psi` and `rcm` | Spending keys, `nk`, `rivk`, note seed and nullifier | Reused address points can link bound deposits. The commitment is linked to the public burn | R19, R20, R29 |
-| Swap | Domain, anchor, nullifiers, randomized keys, output commitments and ciphertexts, accounting commitments, asset-tag limbs, price ratio and pricing claim | Note openings, proof witnesses and amounts in isolation | The reference builder publishes its two input commitment references. Known input amounts can reveal the trade amounts. A known base fixes the quote, while rounding may leave several possible bases for a quote | R7–R18 |
-| Private withdrawal | Recipient, asset, amount, policy data, nullifier, randomized key and proof statement | Note opening, owner keys and Merkle path | Its nullifier identifies this exit. Whole-note amounts can match a public deposit or primary output | R15, R17, R20–R22 |
-| Disclosed withdrawal | Recipient, asset, amount, opening, nullifier, public spend key `ak`, nullifier key `nk`, viewing-key randomness `rivk`, randomized key and signature | Spend signing key and note seed | The note is opened. Reusing its viewing material can expose other incoming notes and link their later spends | R15, R20, R22–R23 |
-| Private-primary issue or redemption | Route, parties, both assets and quantities, epochs, policy and pricing references, spent nullifier, output commitment and ciphertext, output-validity statement and binding | Spending keys and private opening randomness for both notes | The published output nullifier links the new note to its later spend | R13, R15–R17, R20, R24, R38–R41 |
-
-A swap cannot split or merge notes. A public withdrawal of an unusual amount can narrow its possible source to earlier public deposits or primary outputs in that asset. Equal amounts and intervening swaps prevent that comparison from establishing ownership. A primary output's published nullifier links it directly to its later spend.
-
-A bound deposit reveals the data needed to recompute its commitment. Observers still lack the spend signing key and nullifier key. A disclosed withdrawal exposes `ak`, `nk` and `rivk` under R23. Together they expose incoming viewing authority for notes that reuse that key material. Other incoming ciphertexts under the same viewing key can lose confidentiality. If the matching note data is known, spends can also be linked. The spend signing secret is separate. The reference wallet derives note-specific material from its seed (R29). Consensus binds ciphertext bytes to the action. It cannot prove decryption, exclusive custody or deletion by the builder. A recipient who already has a valid wallet note can spend it even if its ciphertext becomes unavailable.
-
-### How the reference builder constructs a swap
-
-Each input wallet holds its own note opening and spend authorization material. The reference implementation takes both complete wallet notes into one process. It checks both notes, constructs both Merkle witnesses against the same anchor, builds the two outputs from supplied seeds, proves the swap and signs for both inputs. The local proving service supplies fresh output seeds. The other participant does not need to receive the first participant's keys. The shared builder sees the input material and the new notes. [Two-note builder](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard_action_builders.rs#L1954) · [Local service](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/bin/asset_orchard_local_service.rs#L1986)
-
-For the holders, this delegates spend authority to the builder. The signatures establish control of the two note keys. They do not establish that two people approved the quoted terms independently. Under the stated cryptographic assumptions, the validator still checks membership, spend authority, whole-note conservation and governed pricing. It rejects reused nullifiers. An observer sees the public statement and signatures. A recipient's ability to recover an output and the builder's deletion of its copies are outside those checks.
-
-**What the public accounting records reveal.** The reference builder puts each spent note's actual commitment in its signed input record. Both such references in the [public swap fixture](fixtures/orchard-swap-v5-public.json) match its two input notes. Users of this builder therefore reveal which earlier commitments supplied the swap, even though the openings remain private. The output references must match the two proven outputs. R18 also checks that the point sums balance. The validator does not independently prove that each signed input reference names the private witness. [Record construction](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard.rs#L2230) · [Node checks](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/orchard_state_application.rs#L1139)
-
-**Assumptions and evidence.** Production relies on correct circuits, signature and hash functions, release keys and atomic state updates. Public accounting commitments check point sums but cannot independently authenticate private input references. Pre-H deposits and pre-S proofs remain accepted history. Per-asset pool balances cap withdrawals. They cannot guarantee funds for every historical note. Earlier note values cannot all be inferred from roots or nullifier counts. No audit opening all early devnet-2 notes is recorded. The height-1900 report counted 177 outputs and 165 nullifiers. [Pool observation](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/docs/privacy/overview.md#L62)
-
-The debug Lean model proves limited one-time-spend and aggregate-conservation properties for a separate cleartext pool. It omits production cryptography, per-asset sums, fixed-width overflow and Rust failure behavior. There is no refinement proof connecting it to production. The recorded code review is non-independent. No spec fact-check or constraint-soundness review has passed. [Manifest-branch requirements](https://github.com/postfiatorg/postfiatl1v2/blob/71986ba807a8fa212483510349b834d0a40429df/superstructure/orchard/component.toml)
-
 ## Repairs merged to main and where the spec states them
 
 This index covers 20 November through 5 December 2026. On devnet-2, H = 2263 and S = 2264. The [chain record](#which-rules-are-in-force) distinguishes activation, rehearsal and live use. Other switches govern the rows that name them. All code and test lines use [the same main commit](https://github.com/postfiatorg/postfiatl1v2/tree/cd480946c5ea48a96d1ca20aafbcfe77341dc210).
 
-<details markdown="1">
+<details open markdown="1">
 <summary>Repair index by change, rule, activation, code and test</summary>
 
 | Change | What the rule requires | Activation | Code on main | Test or record |
@@ -74,15 +35,58 @@ This index covers 20 November through 5 December 2026. On devnet-2, H = 2263 and
 
 </details>
 
+## Privacy by action
+
+**What stays private.** Validators verify a swap without seeing its note openings. The reference builder sees both parties' spend material and publishes the actual input commitment references. A deposit used by that builder can therefore be linked to its swap. A primary output publishes its own future spend marker. A disclosed withdrawal publishes viewing material as well as the opening. A private withdrawal ordinarily hides the spent commitment, although its public asset and amount can narrow the possibilities. These distinctions matter even if every proof verifies.
+
+| Term | Meaning |
+| --- | --- |
+| Note | Commits to one asset, a positive 64-bit amount, an owner and randomness. A note's commitment and encrypted output are public. |
+| Anchor | Retained Merkle root against which the spender proves note membership. |
+| Nullifier | One-use public spend marker. The same note gives the same nullifier. |
+| H and S | H starts deposit binding and the disclosed-withdrawal policy check. S selects swap v5 and one-note v3 proofs. The including block determines which rule applies. |
+| NAVCoin and settlement asset | A NAVCoin represents governed net asset value. Primary issue accepts the settlement asset. Primary redemption returns it. |
+| Reserve packet, band and FX fix | The packet supplies the pricing reference for an epoch. The band limits deviation in basis points. A foreign-exchange fix sets a negotiated rate and limits when and how much can be filled. |
+| B23 facility | A governed NAVCoin issuance and redemption facility with a named spread recipient in its v2 policy. It uses the public redemption path to book that recipient’s management credit. |
+| PQ pool | A separate post-quantum ledger. Upstream Orchard, Asset-Orchard and the cleartext debug pool also keep distinct records. |
+
+R1–R25 and R38–R41 specify protocol and ledger rules. R26–R28 specify historical and debug behavior. R29–R37 bind their named builders, governance, clients and services. The dated repair index and chain record are evidence about those rules. Validators use the [activation tables](#actions-state-and-activation), [state transitions](#pool-state-and-transitions) and [wire specification](#wire-specification). Wallet developers also use [R29–R35](#rule-r29) and the [wallet format](orchard-private-payments-v1-wallet-format.md). The dated [repair index](#repairs-merged-to-main-and-where-the-spec-states-them) links rules and tests to main revision `cd480946c5ea48a96d1ca20aafbcfe77341dc210`. A dagger (†) marks an opt-in test.
+
+### Public fields and guarantees
+
+| Action | Public consensus data | Not disclosed by the action | What observers can link | Governing rules |
+| --- | --- | --- | --- | --- |
+| Deposit | Burn sender, asset, amount, output commitment and ciphertext; a bound deposit also publishes `g_d`, `pk_d`, `rho`, `psi` and `rcm` | Spending keys, `nk`, `rivk`, note seed and nullifier | Reused address points can link bound deposits. The commitment is linked to the public burn | R19, R20, R29 |
+| Swap | Domain, anchor, nullifiers, randomized keys, output commitments and ciphertexts, accounting commitments, asset-tag limbs, price ratio and pricing claim | Note openings, proof witnesses and amounts in isolation | The reference builder publishes its two input commitment references. Known input amounts can reveal the trade amounts. A known base fixes the quote, while rounding may leave several possible bases for a quote | R7–R18 |
+| Private withdrawal | Recipient, asset, amount, policy data, nullifier, randomized key and proof statement | Note opening, owner keys and Merkle path | Its nullifier identifies this exit. Whole-note amounts can match a public deposit or primary output | R15, R17, R20–R22 |
+| Disclosed withdrawal | Recipient, asset, amount, opening, nullifier, public spend key `ak`, nullifier key `nk`, viewing-key randomness `rivk`, randomized key and signature | Spend signing key and note seed | The note is opened. Reusing its viewing material can expose other incoming notes and link their later spends | R15, R20, R22–R23 |
+| Private-primary issue or redemption | Route, parties, both assets and quantities, epochs, policy and pricing references, spent nullifier, output commitment and ciphertext, output-validity statement and binding | Spending keys and private opening randomness for both notes | The published output nullifier links the new note to its later spend | R13, R15–R17, R20, R24, R38–R41 |
+
+A swap cannot split or merge notes. A public withdrawal of an unusual amount can narrow its possible source to earlier public deposits or primary outputs in that asset. Equal amounts and intervening swaps prevent that comparison from establishing ownership. A primary output's published nullifier links it directly to its later spend.
+
+The deposit opening lets anyone recompute the note commitment. The signing and nullifier keys stay private. A disclosed withdrawal exposes `ak`, `nk` and `rivk` under R23. Together they expose incoming viewing authority for notes that reuse that key material. Other incoming ciphertexts under the same viewing key can lose confidentiality. If the matching note data is known, spends can also be linked. The spend signing secret is separate. The reference wallet derives note-specific material from its seed (R29). Consensus binds ciphertext bytes to the action. It cannot prove decryption, exclusive custody or deletion by the builder. A recipient who already has a valid wallet note can spend it even if its ciphertext becomes unavailable.
+
+### How the reference builder constructs a swap
+
+Each input wallet holds its own note opening and spend authorization material. The reference implementation takes both complete wallet notes into one process. It checks both notes, constructs both Merkle witnesses against the same anchor, builds the two outputs from supplied seeds, proves the swap and signs for both inputs. The local proving service supplies fresh output seeds. The other participant does not need to receive the first participant's keys. The shared builder sees the input material and the new notes. [Two-note builder](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard_action_builders.rs#L1954) · [Local service](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/bin/asset_orchard_local_service.rs#L1986)
+
+For the holders, this delegates spend authority to the builder. The signatures establish control of the two note keys. They do not establish that two people approved the quoted terms independently. Under the stated cryptographic assumptions, the validator still checks membership, spend authority, whole-note conservation and governed pricing. It rejects reused nullifiers. An observer sees the public statement and signatures. A recipient's ability to recover an output and the builder's deletion of its copies are outside those checks.
+
+**What the public accounting records reveal.** The reference builder puts each spent note's actual commitment in its signed input record. Both such references in the [public swap fixture](fixtures/orchard-swap-v5-public.json) match its two input notes. Users of this builder therefore reveal which earlier commitments supplied the swap, even though the openings remain private. The output references must match the two proven outputs. R18 also checks that the point sums balance. The validator does not independently prove that each signed input reference names the private witness. [Record construction](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard.rs#L2230) · [Node checks](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/orchard_state_application.rs#L1139)
+
+**Assumptions and evidence.** Production relies on correct circuits, signature and hash functions, release keys and atomic state updates. Public accounting commitments check point sums but cannot independently authenticate private input references. Pre-H deposits and pre-S proofs remain accepted history. Per-asset pool balances cap withdrawals. They cannot guarantee funds for every historical note. Earlier note values cannot all be inferred from roots or nullifier counts. No audit opening all early devnet-2 notes is recorded. The height-1900 report counted 177 outputs and 165 nullifiers. [Pool observation](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/docs/privacy/overview.md#L62)
+
+The debug Lean model proves limited one-time-spend and aggregate-conservation properties for a separate cleartext pool. It omits production cryptography, per-asset sums, fixed-width overflow and Rust failure behavior. There is no refinement proof connecting it to production. The recorded code review is non-independent. No spec fact-check or constraint-soundness review has passed. [Manifest-branch requirements](https://github.com/postfiatorg/postfiatl1v2/blob/71986ba807a8fa212483510349b834d0a40429df/superstructure/orchard/component.toml)
+
 ## Worked payment from deposit to withdrawal
 
-Assume an empty pool, H and S active, eligible accounts and a governed price of two `pfUSDC` atoms per `a651` atom. This is a hypothetical ledger example. The separate swap fixture exercises proof verification and the commitment tree.
+Assume an empty pool, H and S active, eligible accounts and a governed price of two units of B per unit of A. A and B stand for registered issued-asset IDs. Amounts below are in their smallest units. This is a hypothetical ledger example. The separate swap fixture exercises proof verification and the commitment tree.
 
 | Action | What passes | Pool balance after the action |
 | --- | --- | --- |
-| Alice deposits 10 `a651`. Bob deposits 20 `pfUSDC`. | Each signed burn names the asset and amount. Each opening recomputes the new note commitment (R19). Both commitments are appended. | 10 `a651`, 20 `pfUSDC` |
-| They swap both whole notes. | The 10-atom base input requires a 20-atom quote. Two nullifiers are spent. Alice gets the 20-atom note and Bob the 10-atom note. Neither note is split and the proof fee is zero (R7–R18). | 10 `a651`, 20 `pfUSDC` |
-| Alice withdraws 20 `pfUSDC` to an eligible public recipient. | Her proof binds the recipient, asset, amount and applicable policy. The node checks the unused nullifier, retained anchor and pool balance. It credits the recipient and records the spend together (R15, R17, R20–R22, R39). | 10 `a651`, 0 `pfUSDC` |
+| Alice deposits 10 A. Bob deposits 20 B. | Each signed burn names the asset and amount. Each opening recomputes the new note commitment (R19). Both commitments are appended. | 10 A, 20 B |
+| They swap both whole notes. | The 10-atom base input requires a 20-atom quote. Two nullifiers are spent. Alice gets the 20-atom note and Bob the 10-atom note. Neither note is split and the proof fee is zero (R7–R18). | 10 A, 20 B |
+| Alice withdraws 20 B to an eligible public recipient. | Her proof binds the recipient, asset, amount and applicable policy. The node checks the unused nullifier, retained anchor and pool balance. It credits the recipient and records the spend together (R15, R17, R20–R22, R39). | 10 A, 0 B |
 
 ## Actions, state and activation
 
@@ -288,7 +292,7 @@ The cited test reaches disclosed withdrawal. Duplicate-nullifier replay lacks a 
 
 <a id="rule-r17"></a>
 
-**R17. Retained anchor.** *Consensus node.* Require the anchor in retained-root history. If no history exists, use the current root, or the empty root when there are no outputs. The reference implementation does not prune this history.
+**R17. Retained anchor.** *Consensus node.* Test the spend anchor against `root_history`, whose records pair each retained root with its cumulative output count. Only when that history is empty, accept the current computed root, or the empty root if there are no outputs. The separate `accepted_anchors` list records anchors used by successful swaps. It cannot establish retention. The reference implementation does not prune root history.
 
 [`orchard_state_application.rs:2245`][source-103] · [`six_validators_refuse_pricing_rule_and_stale_anchor_swaps`][source-104] †
 
@@ -382,7 +386,7 @@ For example, if `N/D = 100.2`, the issue multiplier is 10,100 bps and the redemp
 
 <a id="rule-r29"></a>
 
-**R29. Fresh deposit material.** *Deposit builder.* Without an explicit seed, generate a fresh note seed. Omit the opening while `H` is unset. Once `H` is known, include it even before cutover; consensus accepts it there only if valid. Preserve the original burn and note when retrying the same deposit.
+**R29. Fresh deposit material.** *Deposit builder.* Use fresh material for each new deposit unless the caller supplies a seed. Keep the same burn and note on retry. Omit the opening while H is unset. Include it once H is scheduled. [Full procedure](orchard-private-payments-v1-wallet-format.md#rule-r29)
 
 [`orchard_policy_actions.rs:1051,3606`][source-135] · [`orchard_ingress_binding_v1_rollout_decoupling_admission_window_replay_and_seed_freshness`][source-136]
 
@@ -394,81 +398,47 @@ Suppose block 100 schedules S for 200. A proposal at block 120 for 250 cannot mo
 
 [`core_chain.rs:458`][source-12] · [`shielded_bridge_governance.rs:1957`][source-13] · [`execution_actions.rs:3843`][source-14] · [`asset_orchard_ingress_binding_tests.rs:1101`][source-15] · [`asset_orchard_sound_circuits_cutover_tests.rs:2668`][source-16] · [`governance_amendment_replay_tests.rs:611`][source-17]
 
-**Client state.** A reservation stores the exact action bytes under an intent ID before dispatch. A receipt reports what a node knows about that intent. A prepared batch is the attempt-specific file saved by the builder. A certified batch is the batch identified by its commitment record and certificate. The wallet uses that batch ID to recover the matching prepared file. The builder's success response alone cannot identify the final output.
-
-The wallet reads the committed tip and schedule from its configured chain-status RPC. The local prover reports **readiness** for the next block. A **final Orchard code** below means a source has finished checking those bytes and returned one of R34's three named codes.
-
 <a id="rule-r31"></a>
 
-**R31. Boundary reporting and key readiness.** *Node and prover.* Status reports activation at the committed tip; readiness reports rules and generations for the next block. Status must agree with direct store state, using the store when an older summary omits `S`. A prover may prebuild new keys while serving old keys and must retire old keys at cutover.
+**R31. Boundary reporting and key readiness.** *Node and prover.* Report activation at the committed tip. A prover prepares for the next block. Consult the store if an earlier status summary lacks S. Retire old keys at cutover. [Full procedure](orchard-private-payments-v1-wallet-format.md#rule-r31)
 
 [`rpc_read_summary.rs:254`][source-18] · [`asset_orchard_local_service.rs:654`][source-19] · [`rpc_read_summary_commit_tests.rs:654,711`][source-20] · [`asset_orchard_sound_circuits_cutover_tests.rs:1510`][source-21]
 
 <a id="rule-r32"></a>
 
-**R32. Batch assembly and retry.** *Batch builder.* Select H and S for the intended block. Check every outer proof ID and each primary output-validity ID before accepting a prepared batch. Both batch builders apply these checks.
-
-| Builder observes | Required action |
-| --- | --- |
-| The next block requires an opening missing from a prepared deposit | Recover it from the retained original note. Keep the original burn, attach the opening and recompute the batch ID. |
-| A cached primary proof names a generation that the intended block will refuse | Reject the cached response. Rebuild for that height and preserve the note files from the earlier attempt. |
-| A swap attempt appears stale | Check whether the reserved swap was included. If inclusion is unresolved, keep the attempt pending. If confirmed absent, finalize it with `accepted: false` and use a new request ID. [Builder response](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/bin/asset_orchard_local_service.rs#L1885) |
+**R32. Batch assembly and retry.** *Batch builder.* Both builders check opening presence and the outer and inner circuit IDs for the intended block. Recover a newly required opening from the retained note and recompute the batch ID. Preserve note files when re-proving. Resolve inclusion before replacing the attempt. [Full procedure](orchard-private-payments-v1-wallet-format.md#rule-r32)
 
 [`shielded_batch_actions.rs:271,337`][source-22] · [`asset_orchard_local_service.rs:1546`][source-23] · [`asset_orchard_sound_circuits_cutover_tests.rs:372`][source-24] · [`pftl_swapd.rs:3888`][source-25]
 
 <a id="rule-r33"></a>
 
-**R33. Certified output selection.** *Wallet.* Read the primary output commitments from the certified batch and match them in the local note index for that swap.
-
-| Wallet observes | Required action |
-| --- | --- |
-| A certified primary output is absent from the index, belongs to another swap or is already discarded | Stop. Do not promote a candidate from an earlier proof response. |
-| All certified outputs match | Mark the matching pending output spendable. If the batch also contains private egress, mark it egressed. Discard other candidate outputs for that swap. |
-| Recovery after restart | Load the saved prepared batch for the certified batch ID and apply the same checks. |
+**R33. Certified output selection.** *Wallet.* Promote only the output identified by the certified batch. Mark it egressed if the batch also exits it. Discard superseded candidates and stop if the certified output cannot be identified. [Full procedure](orchard-private-payments-v1-wallet-format.md#rule-r33)
 
 [`pftl_swapd.rs:1063,1198`][source-26] · [`pftl_swapd.rs:3441,3446,3451`][source-27]
 
 <a id="rule-r34"></a>
 
-**R34. Gateway preflight and retry.** *Gateway.* Before dispatch, read each source's chain status. Check the opening requirement or circuit generation for its next block. Consensus verifies the contents. The three final Orchard codes are `asset_orchard_legacy_circuit_replay_only`, `asset_orchard_private_egress_legacy_circuit_replay_only` and `asset_orchard_ingress_v2_missing_commitment_opening`.
-
-| Gateway observes | Required action |
-| --- | --- |
-| Fresh action, preflight passes | Send the saved action bytes to that source. |
-| Fresh action, every source returns the same final Orchard code | Return HTTP 409 with that code. Conflicting final codes give an unknown state. An unavailable source cannot establish unanimous refusal. |
-| Retry, preflight now gives a final code | Query the receipt for the original intent first. A matching existing record supplies that source's state. A failed lookup is inconclusive. |
-| Receipt is `pending_unknown` or `abandoned` on that retry | Resubmit the saved bytes so the node can check batches ordered through a peer. A wallet must explicitly resubmit a gateway-abandoned intent before it is queued again. |
+**R34. Gateway preflight and retry.** *Gateway.* On a retry that now fails preflight, query the receipt for the reserved intent. Use a matching existing record. For an unknown or abandoned node receipt, the gateway resubmits its reserved bytes for an inclusion check. A gateway-abandoned intent needs an explicit wallet retry. Unanimous permanent Orchard refusals give HTTP 409. [Full procedure](orchard-private-payments-v1-wallet-format.md#rule-r34)
 
 [`private-actions.js:240,537`][source-28] · [`private-actions.js:551,566,685`][source-139] (retry) · [`test_private_actions.js`][source-137] · [`shielded-navswap.test.js:385`][source-32]
 
 <a id="rule-r35"></a>
 
-**R35. Prover readiness.** *Browser and SDK.* Read chain status first. Compute the required generation from the tip plus one and S. Compare it with the local prover's `sound_circuits` record.
-
-| Browser observes | Required action |
-| --- | --- |
-| Chain status missing or malformed | Return `chain_status_unavailable` and keep readiness false. |
-| Prover omits `sound_circuits` | Accept this older form only when chain status says S is unset. Otherwise keep readiness false. |
-| Prover reports an error, an incomplete record, a different S, a different next-block generation, or a wrong swap, private-egress or primary circuit ID | Keep readiness false. Different tip heights alone are acceptable when both select the same next-block generation. |
-| Schedule and IDs agree | Report ready only if the service also reports ready, is local-only, names its pool and circuit, reports k = 15, and provides parameter and verifying-key hashes. |
-
-The SDK checks a swap JSON file locally before sending its original path.
+**R35. Prover readiness.** *Browser and SDK.* Compare the prover’s effective S and all three next-block IDs with trusted chain status. Allow a missing prover schedule only when chain status says S is unset. Different tips may agree on the same generation. Missing trusted status means unverified readiness. Validate the SDK swap file locally before sending its path. [Full procedure](orchard-private-payments-v1-wallet-format.md#rule-r35)
 
 [`navswap-shielded.js:1110`][source-29] (gateway readiness) · [`shielded-navswap.js:695,701`][source-30] (browser readiness) and [`rpc_sdk/src/main.rs:645`][source-31] · [`shielded-navswap.test.js:385`][source-32] (browser) and [`rpc_sdk/src/main.rs:4285`][source-33] (SDK)
 
 <a id="rule-r36"></a>
 
-**R36. Dependency and startup checks.** *Build and verifier.* Compare vendored Halo2 inventory and patch against pinned upstream code, including packaged manifest and lockfile. Prewarming is optional: a disabled master switch skips both keys; when enabled, each component switch controls its own key.
+**R36. Dependency and startup checks.** *Build and verifier.* Check the vendored Halo2 patch and dependency inventory against the release source. The master prewarm switch governs both keys. When enabled, the component switches select which keys to prewarm. [Full procedure](orchard-private-payments-v1-wallet-format.md#rule-r36)
 
 [`verify-vendored-halo2:34,60`][source-138] · [`transport_cli.rs:746`][source-34] · `test-verify-vendored-halo2`; [`transport_cli.rs:821`][source-35]
 
 <a id="rule-r37"></a>
 
-**R37. RPC permissions.** *RPC service.* Public admission accepts ingress v2, swap and private egress. Disclosed egress and private-primary use the batch executor; remote batch creation requires separate permission. A live validator block loop must refuse `private_action_submit` before reservation, including local-CLI submissions. Enabled receipt reads remain available. Before dispatching a reservation, verify local proposer status.
+**R37. RPC permissions.** *RPC service.* Public admission permits ingress v2, swap and private egress. Remote batch creation has its own permission. An active validator loop refuses private submission before reservation. Check proposer status before dispatch. Enabled receipt reads remain available. [Full procedure](orchard-private-payments-v1-wallet-format.md#rule-r37)
 
 [`rpc_cli.rs:2618`][source-36] · [`private_action_rpc.rs:155,328,387`][source-37] · `test-rpc-method-inventory`; [`private_action_rpc.rs:733`][source-38]
-
-No separate proposer-status regression was identified.
 
 ## Public-ledger constraints
 
@@ -504,7 +474,7 @@ Use these encodings for cross-implementation checks. The [reference wallet forma
 
 A batch tags each action with a JSON `kind`. Deposit uses `asset_orchard_ingress_v2`. A swap uses `shielded_swap_v1` and a string named `swap_json` containing the serialized swap proof action. Disclosed and private withdrawals use `asset_orchard_egress_v1` and `asset_orchard_private_egress_v1`. Primary actions use `asset_orchard_private_primary_issue_v1` or `asset_orchard_private_primary_redeem_v1`. [Batch variants](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/types/src/shielded_bridge_governance.rs#L696)
 
-The table gives the complete member list for each record. `version` and `band_bps` are unsigned 16-bit JSON integers. Other fields in the integer column are unsigned 64-bit JSON integers. Tag limbs are strings of exactly 32 hexadecimal digits. The transport decoder accepts either case for these digits; the canonical serializer emits lowercase. Other fixed-byte cryptographic values use their own validated hex encodings. Transport member order does not affect the signed bytes. The typed primary output action is reserialized in declaration order as specified below.
+The table gives the complete member list for each record. `version` and `band_bps` are unsigned 16-bit JSON integers. Other fields in the integer column are unsigned 64-bit JSON integers. Tag limbs are strings of exactly 32 hexadecimal digits. The transport decoder accepts either case for these digits; the canonical serializer emits lowercase. Other fixed-byte cryptographic values use their own validated hex encodings. The wire examples use synthetic proof-domain identifiers such as `a651` and `pfUSDC`. In a public issued-asset burn the registered ID is 96 lowercase hexadecimal digits. Transport member order does not affect the signed bytes. The typed primary output action is reserialized in declaration order as specified below.
 
 | Record | JSON integers | Tag limbs | Other JSON strings | Objects and arrays |
 | --- | --- | --- | --- | --- |
@@ -518,6 +488,8 @@ The table gives the complete member list for each record. `version` and `band_bp
 | Private withdrawal | `version`, `amount`, `fee` | `asset_tag_lo`, `asset_tag_hi` | `schema`, `pool_id`, `to`, `asset_id`, `policy_id`, `disclosure_hash`, `proof_system_id`, `circuit_id`, `pool_domain`, `anchor`, `nullifier`, `randomized_verification_key`, `exit_binding_hash`, `proof`, `spend_authorization_signature` | — |
 | One-note proof action | `version`, `amount`, `fee` | `asset_tag_lo`, `asset_tag_hi` | `schema`, `pool_id`, `proof_system_id`, `circuit_id`, `pool_domain`, `anchor`, `nullifier`, `randomized_verification_key`, `exit_binding_hash`, `proof`, `spend_authorization_signature` | — |
 | Primary issue or redemption | `version`, `route_epoch`, `policy_epoch`, `pricing_nav_epoch`, `mint_amount_atoms`, `settlement_value_atoms`, `expires_at_height` | `settlement_asset_tag_lo`, `settlement_asset_tag_hi`, `native_nav_asset_tag_lo`, `native_nav_asset_tag_hi` | `schema`, `pool_id`, `route_id`, `subscriber`, `ethereum_recipient`, `reservation_id`, `subscription_nonce`, `policy_hash`, `pricing_reserve_packet_hash`, `output_commitment`, `encrypted_output`, `output_validity_action_json`, `proof_system_id`, `circuit_id`, `pool_domain`, `anchor`, `nullifier`, `randomized_verification_key`, `primary_binding_hash`, `proof`, `spend_authorization_signature` | — |
+
+For deposit batch IDs, serialize the burn object in this order: `unsigned, algorithm_id, public_key_hex, signature_hex`. Inside `unsigned` the order is `chain_id, genesis_hash, protocol_version, address_namespace, transaction_kind, signature_algorithm_id, source, fee, sequence, operation, owner, issuer, asset_id, amount`. The last five fields form the flattened burn operation. Its `operation` tag is `"asset_burn"`. The source must equal the burn owner. The issued asset ID (96 lowercase hex digits) and amount must match the deposit. `protocol_version` is an unsigned 32-bit integer. Fee, sequence and amount are unsigned 64-bit integers. All other values here are strings. [Unsigned record](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/types/src/transactions_mempool_receipts.rs#L4590) · [Burn fields](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/types/src/transactions_mempool_receipts.rs#L529) · [Deposit checks](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/node/src/orchard_policy_actions.rs#L3585)
 
 The inner proof records use lowercase hex with two digits per byte and no prefix or whitespace. Field elements, scalars and compressed keys occupy 32 bytes. A binding hash and a spend signature each occupy 64 bytes. A diversifier occupies 11 bytes. An encrypted output is 1–4,096 bytes and a proof is 1–1,048,576 bytes. The 16-byte tag limb has its own case rule above. In primary actions the reservation ID, policy hash and pricing packet hash each contain 48 bytes. The subscription nonce contains 32. [Hex parsing](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard.rs#L4418) · [Typed limits](https://github.com/postfiatorg/postfiatl1v2/blob/cd480946c5ea48a96d1ca20aafbcfe77341dc210/crates/privacy_orchard/src/asset_orchard.rs#L166)
 
@@ -536,7 +508,7 @@ The node parses the outer action into its typed variant. For the batch ID it ser
 | Primary issue or redemption | `version`, `schema`, `pool_id`, `route_id`, `subscriber`, `ethereum_recipient`, `reservation_id`, `subscription_nonce`, `route_epoch`, `policy_epoch`, `policy_hash`, `pricing_nav_epoch`, `pricing_reserve_packet_hash`, `mint_amount_atoms`, `settlement_value_atoms`, `expires_at_height`, `output_commitment`, `encrypted_output`, `output_validity_action_json`, `proof_system_id`, `circuit_id`, `pool_domain`, `anchor`, `nullifier`, `randomized_verification_key`, `settlement_asset_tag_lo`, `settlement_asset_tag_hi`, `native_nav_asset_tag_lo`, `native_nav_asset_tag_hi`, `primary_binding_hash`, `proof`, `spend_authorization_signature` |
 
 
-For a deposit opening the nested order is `g_d, pk_d, rho, psi, rcm`. For a disclosed note it is `diversifier, g_d, pk_d, asset_tag_lo, asset_tag_hi, value, rho, psi, rcm`. The signed burn uses the typed public transaction. The batch hash commits to the literal contents of an embedded `swap_json` or `output_validity_action_json` string. Formatting around a parsed outer field disappears. Formatting inside those strings survives, with JSON escaping in the outer serialization. The primary proof binding uses a different rule: it parses the inner output-validity action and serializes its typed fields in their defined order. The sorted inner swap in the worked example is one permitted string. Different inner formatting changes the batch ID.
+For a deposit opening the nested order is `g_d, pk_d, rho, psi, rcm`. For a disclosed note it is `diversifier, g_d, pk_d, asset_tag_lo, asset_tag_hi, value, rho, psi, rcm`. The signed burn uses the typed public transaction. The batch hash commits to the literal contents of an embedded `swap_json` or `output_validity_action_json` string. Formatting around a parsed outer field disappears. Formatting inside those strings survives, with JSON escaping in the outer serialization. The primary proof binding uses a different rule: it parses the inner output-validity action and serializes its typed fields in their defined order. The sorted inner swap in the worked example is one permitted string. Two text encodings can describe the same signed swap proof and produce different batch IDs. A client following an existing reservation must therefore keep the original embedded string.
 
 ### Proof system and parameter selection
 
@@ -890,7 +862,7 @@ The reference builder fills each input reference from the corresponding spent no
 
 #### Complete public swap vector
 
-The fixture exchanges 10 `a651` atoms for 20 `pfUSDC` atoms at `2/1`. Both input commitments are in its two-leaf tree. With no fee or change, the outputs carry the full 20- and 10-atom values to their new owners. The R8 remainder and slack are both zero. Here the base amount fixes the quote amount exactly.
+The fixture uses synthetic asset IDs valid for the proof library. A live issued-asset burn requires the registered 96-hex-digit ID. In this fixture the swap exchanges 10 `a651` atoms for 20 `pfUSDC` atoms at `2/1`. Both input commitments are in its two-leaf tree. With no fee or change, the outputs carry the full 20- and 10-atom values to their new owners. The R8 remainder and slack are both zero. Here the base amount fixes the quote amount exactly.
 
 The pinned builder created two notes, encrypted the outputs, proved the v5 swap and signed its digest. A second process read back the saved action, verified its proof and both signatures, and rebuilt all 28 public rows. A separate Python encoder reproduced the signature digest, the two ciphertext digests, the pricing digest and the corresponding instance rows. The fixture specifies the isolated chain domain, all public fields, actual proof, signatures and each expected row. Reproving may change randomized bytes. An independent verifier must accept the stored bytes and reproduce the stated digest. No validator or ledger accepted this local example. [Public swap and expected rows](fixtures/orchard-swap-v5-public.json)
 
@@ -972,7 +944,7 @@ For issue, the input uses the settlement tag and `settlement_value_atoms`. The o
 
 Construct the inner exit binding and spend signature first. Use the [private-egress binding](#swap-and-private-egress-action-bindings) and [signature preimage](#private-withdrawal-spend-signature). Use the lowercase output commitment hex as the recipient, the output asset and amount, and a zero fee. The policy text is `private-primary-output-validity-v1` for issue or `private-primary-redeem-output-validity-v1` for redemption. The disclosure field carries the literal route ID. Sign with the new note's randomized spend key. Use the signed nested action, in compact field order, in both the [primary binding](#private-primary-output-action-and-binding) and the [input signature](#private-primary-spend-signature). Sign the latter with the input note's randomized spend key.
 
-The [issue and redemption fixture](fixtures/orchard-primary-v3-public.json) contains both signed public actions, all four proofs, and the four 13-row arrays. It uses an isolated local chain domain. Issue spends 1,005,000 `pfUSDC` atoms to create 1,000,000 `a651` atoms. Redemption spends 1,000,000 `a651` atoms to create 999,500 `pfUSDC` atoms. Each action must pass proof and signature verification. A fresh verifier accepted both actions. A separate byte encoder reproduced the four SHA3-256 digests below. No block inclusion or public-ledger transition was exercised.
+The [issue and redemption fixture](fixtures/orchard-primary-v3-public.json) contains both signed public actions, all four proofs, and the four 13-row arrays. It uses an isolated local chain domain and synthetic asset names for the proof verifier. Issue spends 1,005,000 `pfUSDC` atoms to create 1,000,000 `a651` atoms. Redemption spends 1,000,000 `a651` atoms to create 999,500 `pfUSDC` atoms. Each action must pass proof and signature verification. A fresh verifier accepted both actions. A separate byte encoder reproduced the four SHA3-256 digests below. No block inclusion or public-ledger transition was exercised.
 
 | Operation | Input signature digest | Output-validity signature digest |
 | --- | --- | --- |
@@ -1034,7 +1006,7 @@ The encrypted output contributes decoded bytes. The output-validity action contr
 
 ## Which rules are in force
 
-On 3 December 2026 all six `postfiat-wan-devnet-2` validators ran the `train-a-r10` release. Deposit binding (H) activated at block **2263**. The corrected circuits (S) activated at **2264**. H ties the new note to the burned value. S constrains each range and commitment accumulator across successive circuit rows. The handoff records an archive replay through block 2259 and a separate rehearsal. The pinned repository records **no live deposit, swap or private withdrawal under the new rules**. The handoff predates the wallet and proof-cache changes in #519. It establishes no deployment for them. [Rollout and exercise record][source-1]
+On 3 December 2026 all six `postfiat-wan-devnet-2` validators ran the software release tagged `train-a-r10`. Deposit binding (H) activated at block **2263**. The corrected circuits (S) activated at **2264**. H ties the new note to the burned value. S constrains each range and commitment accumulator across successive circuit rows. The handoff records an archive replay through block 2259 and a separate rehearsal. The pinned repository records **no live deposit, swap or private withdrawal under the new rules**. The handoff predates the wallet and proof-cache changes in #519. It establishes no deployment for them. [Rollout and exercise record][source-1]
 
 No H or S is recorded for another deployed chain, including mainnet. Fixtures choose their own heights. Public submission was off on all six validators on 23 November. That RPC permission is independent of the December consensus activations. [Network status][source-2]
 
