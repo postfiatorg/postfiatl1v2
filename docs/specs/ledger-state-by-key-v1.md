@@ -2,15 +2,15 @@
 
 ## Decision
 
-This decision covers the commitment, its use in a validator and the conditions for carrying existing assets into the new chain. Each has a different result.
+A validator should be able to update a balance and prove it to a wallet without reading the rest of the ledger. The proposed tree does that in an isolated prototype. Three decisions follow.
 
-| Decision | Recommendation | Evidence that would change it |
-|---|---|---|
-| **Which representation should we test?** | Adopt one canonical value per key and the tagged sparse tree for independent test vectors. | Two implementations must agree on empty, singleton, split, deletion, proof and snapshot vectors for each candidate hash. Q1 also needs maximum-depth SP1 guest cycles before selecting a primitive. |
-| **Should the validator switch to keyed state?** | Hold the port, meaning the replacement of the node’s whole-ledger reads, execution and durable commits. Proceed with disposable engine measurements and the [node reader inventory](ledger-state-by-key-v1-sources.md). | The proposed node must pass the [signed workload](#qualification-targets) and the protocol owners must settle the voting, clock and availability rules for its enabled features. |
-| **Can we launch and preserve existing claims?** | Hold genesis and pre-anchor payments. An authenticated balance alone cannot settle a claim or restore a signer. | Domagoj must resolve the [consensus questions](#for-the-consensus-owner-domagoj). The affected owners must demonstrate an independently reconstructed genesis, spendable or settled claims and a complete signing-obligation handoff. |
+1. **Proceed with the commitment vectors.** Encode one value per key. Have two independent implementations produce identical roots, proofs and snapshots under each candidate hash. Before choosing a hash, measure the deepest valid proof in the SP1 proving system.
+2. **Hold the validator port.** Replacing the node's whole-ledger reads and durable writes depends on an engine meeting the latency target at **both** the 11M-entry control and the real 21M-entry workload. The best 11M run took 7.46 times the 250 ms allowance. Approve the workload before testing the next engine.
+3. **Hold launch.** FastPay lets a recipient spend a payment before an ordered block anchors it. The tree can prove inclusion once that block exists. It cannot show that an omitted payment was never acknowledged. The consensus owner must settle that promise before enabling it; migration also requires a verified signing roster and evidence for each carried claim.
 
-The existing node spends more time even on unchanged state as its ledger grows. In PR #506’s 2,259-block archive, the median sum of four-record decode, root, encode and write rose from 20.155 ms to 584.007 ms. Fences guarding previously decided payment inputs occupied 41,502,134 of 47,262,406 ledger JSON bytes (87.8%). A keyed tree replaces that whole-ledger work with updates along touched paths. Its separate problem is getting those writes durably onto disk. [Source measurements](https://github.com/postfiatorg/postfiatl1v2/tree/d5d400b3e9f41e45bb32b09b448c563d4a3a278c/benchmarks/ledger-growth-profile-20261204)
+### What the storage experiment shows
+
+The existing node spends more time even on unchanged state as its ledger grows. In PR #506’s 2,259-block archive, the median sum of four-record decode, root, encode and write rose from 20.155 ms to 584.007 ms. Fences, the records that guard inputs after a FastPay decision, occupied 41,502,134 of 47,262,406 ledger JSON bytes (87.8%). A keyed tree replaces that whole-ledger work with updates along touched paths. Its separate problem is getting those writes durably onto disk. [Source measurements](https://github.com/postfiatorg/postfiatl1v2/tree/d5d400b3e9f41e45bb32b09b448c563d4a3a278c/benchmarks/ledger-growth-profile-20261204)
 
 **The prototype misses the 250 ms budget in every 11M-entry configuration.** These are medians for 1,000 updates in milliseconds. Each block time sums its own phases first. Each paired time adds that sample’s separate prune before taking the median.
 
@@ -24,7 +24,9 @@ The revision removes tree-row integrity tags, authenticates child preimages and 
 
 Both experiments used the shared 32-thread AMD EPYC host, attached ext4 disk, 1 GiB database cache, immediate two-phase commits and 30 samples per group. The 1,080 revised samples cover the same 36 groups as the original. The 11M file grew from 32.91 to 33.02 decimal GB. At 11M, 400 mixed proofs averaged 1,236 bytes; verifying a prehashed fold took a median 24.3 µs. Neither strict proof verification nor full validator execution ran. [All size groups and measurement boundaries](../../benchmarks/ledger-state-by-key-v1/README.md#measured-workload-and-results)
 
-Next measure on **dedicated 4 vCPU, 8 GB RAM and 200 GB local NVMe**, at about 21M real entries. Count flushes, physical bytes per logical update and cache misses while the pruner competes with block, payload and receipt writes. Time admission through durable commit. Compare coalesced writes, bounded reclamation and, if necessary, a WAL/LSM engine one change at a time. Preserve roots and durability. R42 fixes the service, tail, backlog and recovery gates before timing. If no candidate passes, qualify a new founder-approved cap or machine, or stop the port.
+Next measure on **dedicated 4 vCPU, 8 GB RAM and 200 GB local NVMe**, at about 21M real entries. Count flushes, physical bytes per logical update and cache misses while the pruner competes with block, payload and receipt writes. Time admission through durable commit. Compare coalesced writes, bounded reclamation and, if necessary, a WAL/LSM engine one change at a time. Preserve roots and durability. Sign the service, tail, backlog and recovery limits before timing. If no candidate passes, qualify a new founder-approved cap or machine, or stop the port.
+
+### Why a full block changes the payment question
 
 Consider payment P. A quorum acknowledges it, the recipient spends its output in child C, and the next block is full. If deferral is legal, the block commits only its named effects; the signers must still honor P and C. If mandatory inclusion is selected, a voter must reject an omission when the reserved slot is due. The existing node’s rollback assumes unconditional omission veto. D2 asks which promise the new chain can support.
 
@@ -38,7 +40,7 @@ The tree commits to a logical set. Grouping four levels per database row and cho
 
 ### Which budget does the next run test?
 
-The 250 ms allocation, 60 decimal GB state allowance and 4-vCPU, 8 GB, 200 GB validator are proposed service and affordability constraints. They have no protocol status until the founder signs Q2/Q12/Q16. Repeat the nominal 11M case as a controlled comparison. The service test then uses the actual inventory: ten million fences with one fenced-input guard each, plus a million accounts, already produce about 21M entries. At the 11M file’s observed bytes per nominal entry, linear scaling gives roughly **63 GB** (33.02 × 21/11), above the 60 GB allowance. Record sizes, stale versions and freed pages can change that ratio. Only the measured 21M footprint and the remaining space for history, recovery and snapshots decide N9.
+The 250 ms allocation, 60 decimal GB state allowance and 4-vCPU, 8 GB, 200 GB validator are proposed service and affordability constraints. The founder and engineering owners must approve them before qualification. Repeat the nominal 11M case as a controlled comparison. The service test then uses the actual inventory: ten million fences with one fenced-input guard each, plus a million accounts, already produce about 21M entries. At the 11M file’s observed bytes per nominal entry, linear scaling gives roughly **63 GB** (33.02 × 21/11), above the 60 GB allowance. Record sizes, stale versions and freed pages can change that ratio. The 21M measurement decides whether state fits in 60 GB while leaving room for history, recovery and snapshots.
 
 ## Commitment and state model
 
@@ -106,14 +108,7 @@ Fold summaries pairwise with the commitment’s singleton-lifting rule. A count 
 
 ## Rules and acceptance cases
 
-The numbers below also identify fixtures in the [node source inventory](ledger-state-by-key-v1-sources.md), pinned to `bdf79d75d`. Use this table to distinguish what a vector can establish from what requires a protocol decision or a validator.
-
-| Work | Applicable rules | Decision and evidence |
-|---|---|---|
-| Derive the commitment and verify an entry or chunk | R4–R6, R8–R10, R17–R18, R24, R33 | Implement the mathematical construction separately for each hash now. Q1 selects a hash. Q14 and D5 apply when a client authenticates a real checkpoint. |
-| Execute a bounded block and commit it durably | R1–R3, R7, R11–R16, R19, R21–R23, R32, R34–R36, R42–R44 | Q2, Q8, Q9, Q12, Q13, Q16–Q18 govern engine, workload, limits, pricing and old readers. Run the signed qualification before a validator port. |
-| Authenticate a proposal, receipt or signer | R20, R27–R31, R37–R39 | D1–D7 and Q3, Q10, Q11, Q14, Q19 gate voting, availability, reservation, roster and recovery. |
-| Publish a new genesis and preserve its claims | R7, R11, R18, R25–R26, R39–R41, R44 | D1, D3–D5, D7–D8 and Q3–Q7, Q13–Q15, Q18–Q19 require evidence from the old chain, founder and affected lanes. |
+The root, proof and snapshot encodings above are ready for independent vectors. The numbered requirements below give a test oracle for the proposed validator and import. Existing code locations refer to `bdf79d75d`. The linked owner register gives signoff authority for each conditional requirement. [Source inventory and owner register](ledger-state-by-key-v1-sources.md)
 
 ### R1–R10. Execution and commitment
 
@@ -165,9 +160,13 @@ For example, with prior native supply 100 atoms, a 2-atom pre-state burn and a f
 
 **R19. Deterministic work meter.** Derive the final write set by last-write-wins, removing unchanged puts and absent deletes. Charge once for each canonical nibble-prefix position in the union of all changed keys’ pre- and post-state paths, including root through lifted terminal or first empty slot, counting a shared prefix once across all changed keys. Charge delete bytes as `1+4+key length` and put bytes as `1+4+key length+4+value length`. Separately meter reads, writes, absent reads, intermediate no-ops and bytes, range candidates, worst-case signatures, certificates, and canonical wire bytes. For parent leaf prefix `0` and inserted key prefix `8`, insertion and inverse each charge `{root, slot 8}`. Numeric limits require signed owner approval. Check: independent engines report identical charges at each boundary and abort one unit above it.
 
-**R20. Versioned recovery projection.** Subject to D4, dispatch by recovery version. V1 preserves certificate identity because signer subsets can change confirmation. The V2 alternative verifies repeats, deduplicates by `(lock,order digest)`, retains the first certificate digest, records conflicting orders, and blocks ambiguity. Preserve every distinct `(input id,version,reveal identity)` overlap edge while any source reader needs it; unrelated terminal locks cannot clear it.
+**R20. Versioned recovery projection.** A reveal supplies signed evidence for a FastPay recovery decision. Dispatch by the active recovery version, subject to D4. V1 preserves certificate identity because signer subsets can change confirmation. The V2 alternative verifies repeats, deduplicates by `(lock,order digest)`, retains the first certificate digest, records conflicting orders, and blocks ambiguity.
 
-Retry checks preserve owner, expiry, versions, and recovery conditions. Confirmed recovery uses the verified owner; cancellation requires every advanced object at the expected version under the requester. The pre-anchor digest binds domain, epoch, lock, order, operation, inputs, decision, and evidence identity; only a detached proof binds eventual anchor id and height. Check: both versions, changed owners, signer subsets, repeats, conflicts, closed reveals, imported status, and checked `version+1` preserve exact source semantics.
+Preserve every distinct `(input id,version,reveal identity)` overlap edge while any source reader needs it; unrelated terminal locks cannot clear it.
+
+Retry checks preserve owner, expiry, versions, and recovery conditions. Confirmed recovery uses the verified owner; cancellation requires every advanced object at the expected version under the requester.
+
+The pre-anchor digest binds domain, epoch, lock, order, operation, inputs, decision, and evidence identity; only a detached proof binds eventual anchor id and height. Check: both versions, changed owners, signer subsets, repeats, conflicts, closed reveals, imported status, and checked `version+1` preserve exact source semantics.
 
 **R21. Bounded records.** Cap every value at 64 KiB while separating import maxima from new-admission maxima. Partition larger legal source structures by input ordinal, committee member, signer, or `(route,id)`, preserving counts and parent digests. Required reconstructions include 2,048 `(32-byte id,u64 version)` inputs at 80 KiB, next versions at 160 KiB, 128×2,592-byte records at 324 KiB, fifteen 4,627-byte signatures at 69,405 bytes, and 8,192 route nonces at 256 KiB. Check: each reconstructs exactly; only newly admitted rows exceeding their applicable cap fail.
 
@@ -193,7 +192,9 @@ A quorum certificate (QC) authenticates a message under a signing roster. A prep
 
 **R28. Exact voting parent.** A signer possesses the exact committed parent and verifies chain, genesis, version, scheduled activation, full-verification marker, parent hash, finalized height, ordered tip, and cleared obligation journal. Check: wrong parent at the correct height, missing marker, stale ordered tip, or incomplete restart reconciliation keeps voting disabled.
 
-**R29. Durable payment promise.** After acknowledgement, preserve full evidence, promised spendable result, conflicts, and dependency closure across omission, certification, restart, recovery, and roster change. Neither height nor omission discharges the promise. An outstanding vote, prepare lock, or unsent signature that could certify a conflicting result blocks admission. For mandatory inclusion, that includes omission at the reserved height.
+**R29. Durable payment promise.** After acknowledgement, preserve full evidence, promised spendable result, conflicts, and dependency closure across omission, certification, restart, recovery, and roster change. Neither height nor omission discharges the promise.
+
+An outstanding vote, prepare lock, or unsent signature that could certify a conflicting result blocks admission. For mandatory inclusion, that includes omission at the reserved height.
 
 Under deferral, rebuild the spendable overlay from each certified parent while retaining unserved ancestors and children. Contradictions preserve evidence and fence signing. Only D2’s explicit terminal proof releases the obligation. Check: `P` and child `C` remain spendable through several omitting blocks and restart, then anchor without a conflicting certified outcome.
 
@@ -228,13 +229,15 @@ One possible admission mechanism is a reservation in an earlier certified block.
 
 Repeat the first two blocks at G = F. Accept valid votes at h−1 and h−64, reject h−65 and duplicate votes, and obtain the same root after restart or snapshot replay.
 
-**R38. Crash-safe admission and reproposal.** Before releasing an acknowledgement or signature, durably serialize authenticated ancestry, all read/write/absence preconditions, outputs, version fences, reservations, epoch/proposal context, and decision behind a crash-safe signing barrier. Vote and prepare locks, including recorded-but-unsent signatures, constrain timeout reproposals. Use a deterministic bounded dependency frontier and common queue; ancestors reserve first, parent and child occupy distinct slots. Treat absent output ids, balances, caps, policy, supply, and governance as conflicts even when inputs differ. Unknown locks or reservations force refusal. Stop promises when D2’s signed deadline or synchrony assumption cannot be guaranteed. Check: delayed prepare QC, child-first ordering, pre/post-recording crashes, output collision, locked reproposal, and disjoint rotation release no incompatible signature.
+**R38. Crash-safe admission and reproposal.** Persist the decision before sending an acknowledgement or vote. The record binds the proposal and epoch, authenticated ancestors, inputs and absence checks, outputs, version fences and service reservations. Serialize the record with vote and prepare locks in one crash-safe signing barrier. Vote and prepare locks, including recorded-but-unsent signatures, constrain timeout reproposals. Use a deterministic bounded dependency frontier and common queue; ancestors reserve first, parent and child occupy distinct slots. Treat absent output ids, balances, caps, policy, supply, and governance as conflicts even when inputs differ. Unknown locks or reservations force refusal. Stop promises when D2’s signed deadline or synchrony assumption cannot be guaranteed. Check: delayed prepare QC, child-first ordering, pre/post-recording crashes, output collision, locked reproposal, and disjoint rotation release no incompatible signature.
 
-**R39. Cross-epoch drain or handoff.** Subject to D3, impose an admission-and-signature barrier followed by epoch fencing. Every still-capable signer supplies a signed complete inventory binding domain, epoch, cutoff, sequence, and full evidence—or authenticated emptiness. Missing journals, bodies, signers, predecessor seals, or contested assumptions stop migration. Verify continuity, signer identities, bodies, minority records, ancestors, locks, unsent signatures, and the complete union.
+**R39. Cross-epoch drain or handoff.** Subject to D3, impose an admission-and-signature barrier followed by epoch fencing. Every still-capable signer supplies a signed complete inventory binding domain, epoch, cutoff, sequence, and full evidence—or authenticated emptiness.
+
+A missing journal, body, signer or predecessor seal stops this handoff. Stop also if the proposed fault assumption is disputed. Verify continuity, signer identities, bodies, minority records, ancestors, locks, unsent signatures, and the complete union.
 
 Either drain every promise to terminal evidence or transfer the all-signer sealed unresolved union, conflict vetoes, spendable effects, and reservations before incoming votes. A threshold-backed backlog is acceptable only if D3 approves a completeness proof. A minority record clears only with positive proof that it cannot authorize confirmation and that dependencies are cleared; elapsed height is insufficient. Check: off-ledger quorum payment, lost journal, incomplete seal, unavailable archive, minority record, restored disk, and disjoint rotation keep signing fenced until reconstruction, handoff, or drain.
 
-**R40. Imported spendability and backing (D4, D8).** Audit the claim through its first use after migration.
+**R40. Imported spendability and backing (D4, D8).** Audit each subsystem, or lane, through its first post-migration use. Orchard is the existing shielded-note pool; the PQ pool is the separate post-quantum payment system.
 
 - **FastPay.** Carry the original signed bytes, old domain and roster/epoch, order or decision digest, true certified anchor height/id, typed import identity and spent-input guards. The SDK verifies genesis membership or later certified membership under its own new-chain tuple. A valid imported claim must work after old validators retire. Reject forged provenance, cross-domain receipt reuse and repeated execution. Current V2 requires `0 < anchor ≤ observation` and binds the old domain in its registry digest. Select a versioned import proof or authorized old-domain settlement.
 - **Private pools.** Verify the post-quantum (PQ) pool’s immutable page chain, rebuilt indexes, old anchors, spent serials, wallet discovery bodies and reserve backing. The lane owner must demonstrate discovering and spending or exiting a carried note and rejecting an already spent note. Make an explicit carry/exit decision for Orchard as well.
@@ -244,61 +247,23 @@ Test a height-zero import followed by an authorized owner spend, a spent private
 
 **R41. Typed height migration.** Before choosing continuation `G=F` or reset `G=0`, classify every deadline, duration, zero sentinel, historical anchor, activation, foreign height, and signed record. Continuation evaluates local deadlines from `F+1`; reset converts each positive remaining delay to a checked new deadline and marks already-eligible states. Preserve zero as “never,” foreign heights, durations, and original signed bytes. Old permits require original-domain verification plus one-time authorization, authorized reissue, or old-chain settlement. Check: offers, refunds, escrows, challenges, exits, and orders behave identically around expiry; maturity alone never transfers escrow.
 
-**R42. Signed qualification profile.** Before timing, publish payments per second `P`, maximum acknowledgement-to-anchor delay, N1 median `≤250 ms` for 1,000 updates, N2 median `≤20 ms` for ten, tail percentile and timeout, duration `T`, pruning backlog and growth, recovery allowance, and disk reserves; an empty field fails. Run the control and candidate on dedicated 4-vCPU, 8 GB, 200 GB local NVMe against about 21M real rows, completing at least `P×T` payments with six and sixteen validators. Include dependencies, counters, history, evidence, inserts/deletes, competing pruning, memory, categorized disk, restart, kill recovery, and identical durability. Permit final drain only inside the signed lag. Any missed gate rejects the engine/profile and requires a smaller cap, larger validator, or stopped port.
+**R42. Signed qualification profile.** Use the 11M run as the controlled comparison and the 21M run as the service test. Require the same 250 ms and 20 ms medians at both cardinalities. Only the integrated 21M run can qualify the validator. Before timing, publish payments per second `P`, maximum acknowledgement-to-anchor delay, N1 median `≤250 ms` for 1,000 updates, N2 median `≤20 ms` for ten, tail percentile and timeout, duration `T`, pruning backlog and growth, recovery allowance, and disk reserves; an empty field fails. Run the control and candidate on dedicated 4-vCPU, 8 GB, 200 GB local NVMe against about 21M real rows, completing at least `P×T` payments with six and sixteen validators. Include dependencies, counters, history, evidence, inserts/deletes, competing pruning, memory, categorized disk, restart, kill recovery, and identical durability. Permit final drain only inside the signed lag. Any missed gate rejects the engine/profile and requires a smaller cap, larger validator, or stopped port.
 
 **R43. Reproducible measurements.** Publish nominal and actual cardinalities, build, settings, units, raw samples, retention, proof scope, cache state, and timed paths. Use identical seeds and operations, 30 samples per size/update pair, medians of per-block sums, and paired block-plus-prune observations. Every ratio names its denominator. Check: regenerate reports from raw rows; missing samples, mismatched denominators, or substituting the 1,533.025-second prototype flat scan for node timing invalidates the report.
 
 **R44. Exhaustive dependency inventory.** For every enabled execution, admission, signing, replay, and challenge path, enumerate reads, writes, signed preimages, and retention horizons. Replace each historical dependency with a bounded keyed lookup, authenticated bundle input, or authorized lane retirement. Only a D4-approved projection may strip recovery certificates; all other attestations remain through their last reader, including PQ pages, ordered history, vote guards, and bridge activation/redemption evidence. Check: with whole-state tables, caches, local history, or still-required signatures removed, each path succeeds from declared evidence or fails closed.
-
-## Qualification targets
-
-| ID | Proposed validator target |
-|---|---|
-| N1 | 1,000 updates at nominal 11M: median ≤250 ms. |
-| N2 | Ten updates: median ≤20 ms. |
-| N3 | From 110k to 11M: construction hashes and nodes written grow ≤2.5×. |
-| N4 | One reusable staged-root computation per validator per block. |
-| N5 | Mean single-entry proof ≤2,000 bytes. |
-| N6 | Native verification ≤100 µs, including strict decoding and hashing. |
-| N7 | 1 GiB cache within 8 GB total validator RAM. |
-| N8 | Authenticate durable tip and become ready within 2 s without a full scan. |
-| N9 | State and tree ≤60 decimal GB within a 200 GB validator disk. |
-
-The prototype presently supports only N3’s counted construction work and N5’s sampled proof size. N4 and N8 are unmeasured; N6 covers only prehashed mathematical folds; N7 lacks a total-memory proof; N9 requires the 21M-row run.
 
 ## Implementation order
 
 1. Build two independent encoders, proof verifiers and snapshot folds for each hash. Publish vectors from empty to maximum depth, including malformed proofs. Measure SP1 guest cycles before selecting the primitive.
 2. Survey every state and historical evidence reader. Fix each namespace’s byte codec and validate legal import sizes, account identities and typed migration cases before freezing bytes.
 3. Qualify candidate engines against R42, including crash recovery and authenticated reads. Select an engine only after it passes the proposed hardware and service profile. Resolve admission, clock and roster choices before shadowing consensus behavior.
-4. Compare exact receipts and approved state projections on complete old history and on boundary fixtures. Add an offline Python CLI for verifying state and inspecting checkpoints. Its user interface should show the same verified tip and reason a signer is fenced.
+4. Compare exact receipts and approved state projections on complete old history and on boundary fixtures. Add an offline Python CLI for verifying state and inspecting checkpoints. Its user interface should show the same verified tip and reason a signer is fenced. Operators need both during recovery: the CLI can inspect a stopped node, while the interface can show a running node’s sync progress.
 5. Rehearse R26 from the closed manifest with an independent implementation. Before publishing genesis, demonstrate integrated service and recovery on the selected engine, prove backing and spendability for each carried lane, and obtain the named approvals.
 
-## Founder and lane decisions
-
-| ID | Owner and decision | Evidence before approval |
-|---|---|---|
-| Q1 | Consensus and proof owners select raw SHA3-384 or SHA-384. | Two independent vector sets and maximum-depth SP1 cycles for each. |
-| Q2 | Storage owner selects redb or another engine. | Same approved R42 profile, root equivalence and R13 crash boundary. |
-| Q3 | FastPay owner and founder set fence lifetime, evidence availability and archive mirrors. | Show every replay guard and signer-status reader still works after allowed deletion. |
-| Q4 | Private-pool owners decide carry, exit or drain for each pool. | R40 spend/exit, backing and spent-claim rejection fixtures. |
-| Q5 | Signature and asset owners select identity mapping or old-key compatibility. | Injective mappings for every beneficiary, escrow and owner reference, with domain-bound claims. |
-| Q6 | Lane owners and founder sign the disposition of each source namespace. | R26 typed source manifest, authority for disputed claims, lane backing and carry/exit audit. |
-| Q7 | Founder authorizes native supply and named allocations. | Independent audit reconciles old assets, unclaimed custody and new allocations atom for atom. |
-| Q8 | Storage and proof owners set the historical proof window. | Pin roots and nodes under partial prune. Preserve old value bytes when a service promises them (R35). |
-| Q9 | Market and protocol owners approve ordered index bytes, expiration and range-proof needs. | Ties, bounded maintenance, refunds, price changes and crossed residuals (R2). |
-| Q10 | Ordering owner selects parent-bound batch ids or preserves the replay guard. | D7 first-block and replay fixtures. |
-| Q11 | Domagoj owns consensus design and review of shadow execution and validator integration. Assign implementers before either starts. | Reviewed validator storage qualification and approved protocol choices for the affected path. |
-| Q12 | Consensus, storage and FastPay owners set N1/N2, block and admission limits together. | R19/R31/R42 with compulsory work, dependencies, frame limits and service slots. |
-| Q13 | Founder approves the fee and reserve schedule and exhaustion cost. | R22 under the cheapest legal growth workload and cap-edge progress. |
-| Q14 | Operators name trusted checkpoint publishers, maximum age and recovery authority. | Refuse wrong, conflicting or stale pins; verify boundary rosters. |
-| Q15 | Migration and consensus owners choose continued or reset height. | R41 fixtures for both choices, signed deadlines, genesis parent and activation rules. |
-| Q16 | Founder fixes validator hardware, workload/service floor and disk reserves. | Sign R42 before running it; on a profile change publish a new qualification. |
-| Q17 | Storage owner approves single-writer operation and archive/recovery duties. | R13/R34/R35 concurrent reads, process kill and durable publication. |
-| Q18 | Lane owners approve signature projections and retention. | R20/R44 name each signed preimage, reader and challenge horizon. Split still-required attestations by signer. |
-| Q19 | Consensus and FastPay owners name the authority and evidence for restoring a signer. | A lost journal fences voting until R39 proves a complete reconstruction or drain. |
-
 ## For the consensus owner (Domagoj)
+
+Domagoj owns consensus, vote formats and transport. Decide **D1/D5/D6 first**: these determine whether two independently restored nodes can authenticate the same block. Decide **D2/D3/D4 together before issuing a pre-anchor receipt**: the admission rule, signer overlap and retry identity define one promise. Close **D7/D8 before freezing the genesis inputs and proof formats** with the ordering, bridge and wallet owners. The founder and lane-owner signoffs, including projected disk exhaustion and the abort authority for a disputed freeze, are in the [owner register](ledger-state-by-key-v1-sources.md#founder-and-lane-decisions).
 
 **D1. Clock and block identity.** Will the protocol use R37’s one-block-lagged historical id, or bounded authenticated historical-header witnesses? Define genesis-parent mapping, height-one behavior for `G=0` and `G=F`, timestamp initialization, future-drift voting checks, activation handling, and timeout reproposal facts.
 Source: `crates/ordering_fast/src/consensus_v2.rs:343–360`; `crates/node/src/block_finality.rs:4504–4518`; `crates/node/src/block_clock.rs:141–177,409–447,789`; `crates/node/src/consensus_v2_finality.rs:533`.

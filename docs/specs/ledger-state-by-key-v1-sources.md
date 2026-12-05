@@ -117,3 +117,27 @@ Today's ledger is the 53 fields of `LedgerState` (`crates/types/src/market_nav_a
 Slice 2 fixes the exact key of every namespace and proves the conversion on the public snapshot of the live chain (R7).
 
 **The Orchard note tree is not replaced.** Its hash (Sinsemilla) and depth are fixed by the circuit (`crates/privacy_orchard/src/verify.rs:55`). Its frontier becomes one entry. Nullifiers and anchors become keyed entries, so "was this nullifier used" is one read and not a scan.
+
+## Founder and lane decisions
+
+| ID | Owner and decision | Evidence before approval |
+|---|---|---|
+| Q1 | Consensus and proof owners select raw SHA3-384 or SHA-384. | Two independent vector sets and maximum-depth SP1 cycles for each. |
+| Q2 | Storage owner selects redb or another engine. | Same approved R42 profile, root equivalence and R13 crash boundary. |
+| Q3 | FastPay owner and founder set fence lifetime, evidence availability and archive mirrors. | Show every replay guard and signer-status reader still works after allowed deletion. |
+| Q4 | Private-pool owners decide carry, exit or drain for each pool. | R40 spend/exit, backing and spent-claim rejection fixtures. |
+| Q5 | Signature and asset owners select identity mapping or old-key compatibility. | Injective mappings for every beneficiary, escrow and owner reference, with domain-bound claims. |
+| Q6 | Lane owners and founder sign the disposition of each source namespace. | R26 typed source manifest, authority for disputed claims, lane backing and carry/exit audit. |
+| Q7 | Founder authorizes native supply and named allocations. | Independent audit reconciles old assets, unclaimed custody and new allocations atom for atom. |
+| Q8 | Storage and proof owners set the historical proof window. | Pin roots and nodes under partial prune. Preserve old value bytes when a service promises them (R35). |
+| Q9 | Market and protocol owners approve ordered index bytes, expiration and range-proof needs. | Ties, bounded maintenance, refunds, price changes and crossed residuals (R2). |
+| Q10 | Ordering owner selects parent-bound batch ids or preserves the replay guard. | D7 first-block and replay fixtures. |
+| Q11 | Domagoj owns consensus design and review of shadow execution and validator integration. Assign implementers before either starts. | Reviewed validator storage qualification and approved protocol choices for the affected path. |
+| Q12 | Consensus, storage and FastPay owners set N1/N2, block and admission limits together. | R19/R31/R42 with compulsory work, dependencies, frame limits and service slots. |
+| Q13 | Founder approves the fee and reserve schedule and exhaustion cost. | R22 under the cheapest legal growth workload and cap-edge progress. |
+| Q14 | Operators name trusted checkpoint publishers, maximum age and recovery authority. | Refuse wrong, conflicting or stale pins; verify boundary rosters. |
+| Q15 | Migration and consensus owners choose continued or reset height. | R41 fixtures for both choices, signed deadlines, genesis parent and activation rules. |
+| Q16 | Founder fixes validator hardware, workload/service floor and disk reserves. | Sign R42 before running it; on a profile change publish a new qualification. |
+| Q17 | Storage owner approves single-writer operation and archive/recovery duties. | R13/R34/R35 concurrent reads, process kill and durable publication. |
+| Q18 | Lane owners approve signature projections and retention. | R20/R44 name each signed preimage, reader and challenge horizon. Split still-required attestations by signer. |
+| Q19 | Consensus and FastPay owners name the authority and evidence for restoring a signer. | A lost journal fences voting until R39 proves a complete reconstruction or drain. |

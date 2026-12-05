@@ -89,3 +89,19 @@ The two main runs produced identical end-of-stage node counts and proof-size sam
 **Workload calibration.** The archive’s 103 accounts occupy 233,561 JSON bytes (about 2,268 each). The synthetic 840-byte fence is the difference of mean JSON lengths, 53,412 bytes per fence less 52,572 per certificate. At that mean, ten million certificates need 525.72 decimal GB before other history.
 
 **Limits and next measurement.** The 1,533.025 s control flat scan verified a tag and streamed framed key/value bytes for 11,008,310 entries (11,144.4 MB). That is a prototype scan. The source node decodes whole state records, orders protocol fields and hashes a different preimage. In both timed workloads synthetic fences are rewritten and some keys are drawn with replacement. The cold flag hints OS eviction before block and prune and retains redb’s cache; actual device misses were not measured. Shared load gives no causal estimate for the hash choice or disk type. Sequential paired pruning omits writer contention. N4/N8, node execution and validator throughput remain unmeasured. Next run R42 on dedicated 4-vCPU / 8 GB / 200 GB local NVMe with real input indexes and state sizes, competing pruning, block/receipt/payload writes, full admission-to-commit timing and restart. Freeze service and tail thresholds first.
+
+## Qualification targets
+
+| Budget | Proposed validator target |
+|---|---|
+| N1 | 1,000 updates at nominal 11M: median ≤250 ms. |
+| N2 | Ten updates: median ≤20 ms. |
+| N3 | From 110k to 11M: construction hashes and nodes written grow ≤2.5×. |
+| N4 | One reusable staged-root computation per validator per block. |
+| N5 | Mean single-entry proof ≤2,000 bytes. |
+| N6 | Native verification ≤100 µs, including strict decoding and hashing. |
+| N7 | 1 GiB cache within 8 GB total validator RAM. |
+| N8 | Authenticate durable tip and become ready within 2 s without a full scan. |
+| N9 | State and tree ≤60 decimal GB within a 200 GB validator disk. |
+
+The prototype presently supports only N3’s counted construction work and N5’s sampled proof size. N4 and N8 are unmeasured; N6 covers only prehashed mathematical folds; N7 lacks a total-memory proof; N9 requires the 21M-row run.
