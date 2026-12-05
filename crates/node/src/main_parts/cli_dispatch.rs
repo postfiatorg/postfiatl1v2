@@ -918,8 +918,38 @@ options:
 spec: docs/specs/validator-rpc-profiles-v1.md section 4
 ";
 
+/// Flags of `top` that take a value.
+const TOP_VALUE_FLAGS: &[&str] = &[
+    "--rpc-host",
+    "--rpc-port",
+    "--data-dir",
+    "--uptime-feed-url",
+    "--uptime-feed-file",
+    "--observer-keyset-file",
+    "--release-manifest-url",
+    "--release-manifest-file",
+    "--release-keyset-file",
+    "--refresh-ms",
+    "--timeout-ms",
+    "--now-unix",
+];
+
 fn is_help_flag(arg: &str) -> bool {
     matches!(arg, "--help" | "-h" | "help")
+}
+
+/// A help flag in argument position. The argument after a value flag is its
+/// value, so `--data-dir help` names a path and is not a help request.
+fn help_requested(flags: &[String], value_flags: &[&str]) -> bool {
+    let mut index = 0;
+    while index < flags.len() {
+        let arg = flags[index].as_str();
+        if is_help_flag(arg) {
+            return true;
+        }
+        index += if value_flags.contains(&arg) { 2 } else { 1 };
+    }
+    false
 }
 
 /// The first argument `upgrade` does not know, or a value flag with no value.
@@ -945,7 +975,7 @@ fn upgrade_argument_error(flags: &[String]) -> Option<String> {
 
 fn run_upgrade_command(flags: &[String]) -> i32 {
     // Help first: before any lock, keyset, network or file is touched.
-    if flags.iter().any(|arg| is_help_flag(arg)) {
+    if help_requested(flags, UPGRADE_VALUE_FLAGS) {
         print!("{UPGRADE_USAGE}");
         return 0;
     }

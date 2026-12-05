@@ -3699,7 +3699,7 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
         }
         "top" => {
             // Help first: before any connection is made.
-            if flags.iter().any(|arg| is_help_flag(arg)) {
+            if help_requested(flags, TOP_VALUE_FLAGS) {
                 print!("{TOP_USAGE}");
                 return Ok(());
             }

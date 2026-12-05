@@ -178,3 +178,122 @@ fn top_help_prints_help_without_connecting() {
     }
     fs::remove_dir_all(&root).ok();
 }
+
+/// Runs `postfiat-node` with `dir` as its working directory, so a relative
+/// path such as `help` stays inside `dir`.
+fn node_in(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_postfiat-node"))
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("run postfiat-node")
+}
+
+#[test]
+fn help_as_a_flag_value_is_a_value_not_a_help_request() {
+    // `help` after a value flag is that flag's value (a relative path,
+    // resolved inside `root`), so the command runs as it did before #392.
+    let root = unique_dir("help-value");
+    let manifest = root.join("release-manifest-v3.json").display().to_string();
+    let data_dir = root.join("data").display().to_string();
+    for case in [
+        vec!["--data-dir", "help", "--manifest-file", &manifest],
+        vec![
+            "--manifest-file",
+            "help",
+            "--check",
+            "--data-dir",
+            &data_dir,
+        ],
+    ] {
+        // `upgrade_paths` starts with the `--data-dir` pair; the case sets it.
+        let mut args = vec!["upgrade".to_string(), "--json".to_string()];
+        args.extend(case.iter().map(|arg| arg.to_string()));
+        args.extend(upgrade_paths(&root).into_iter().skip(2));
+        let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+        let output = node_in(&root, &args);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !stdout.contains("postfiat-node upgrade [OPTIONS]"),
+            "{args:?} printed the usage: {stdout}"
+        );
+        // The run reaches the keyset step: the keyset under `root` is missing.
+        assert_eq!(output.status.code(), Some(3), "{args:?}: {stdout}");
+        let report: serde_json::Value = serde_json::from_str(&stdout).expect("JSON report");
+        assert_eq!(report["schema"], "postfiat-node-upgrade-report-v1");
+        assert_eq!(report["status"], "refused");
+        assert_eq!(report["error_code"], "release_keyset_unreadable");
+    }
+    fs::remove_dir_all(&root).ok();
+
+    // `top --data-dir help` connects to its RPC port instead of printing help.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking listener");
+    let port = listener
+        .local_addr()
+        .expect("listener addr")
+        .port()
+        .to_string();
+    let root = unique_dir("top-help-value");
+    let output = node_in(
+        &root,
+        &[
+            "top",
+            "--data-dir",
+            "help",
+            "--rpc-port",
+            &port,
+            "--timeout-ms",
+            "500",
+            "--once",
+            "--json",
+        ],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !stdout.contains("postfiat-node top [OPTIONS]"),
+        "`top --data-dir help` printed the usage: {stdout}"
+    );
+    assert_ne!(output.status.code(), Some(0), "{stdout}");
+    assert!(
+        listener.accept().is_ok(),
+        "`top --data-dir help` did not connect to the RPC port"
+    );
+    fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn help_after_other_flags_still_prints_help() {
+    let root = unique_dir("help-after-flags");
+    let data_dir = root.join("data").display().to_string();
+    for help in ["--help", "-h", "help"] {
+        for (command, usage) in [
+            ("upgrade", "postfiat-node upgrade [OPTIONS]"),
+            ("top", "postfiat-node top [OPTIONS]"),
+        ] {
+            for args in [
+                vec![command, help],
+                vec![command, "--data-dir", &data_dir, help],
+                vec![command, "--json", help],
+            ] {
+                let output = node_in(&root, &args);
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert_eq!(
+                    output.status.code(),
+                    Some(0),
+                    "{args:?} must exit 0; stdout: {stdout}; stderr: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert!(stdout.contains(usage), "{args:?}: {stdout}");
+                assert!(
+                    entries(&root).is_empty(),
+                    "{args:?} created {:?}",
+                    entries(&root)
+                );
+            }
+        }
+    }
+    fs::remove_dir_all(&root).ok();
+}
