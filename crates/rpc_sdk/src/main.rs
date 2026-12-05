@@ -1337,15 +1337,15 @@ fn write_wallet_identity(flags: &[String]) -> Result<(), String> {
 
 fn wallet_fee_limit(flags: &[String]) -> Result<postfiat_rpc_sdk::WalletFeeLimit, String> {
     const FLAG: &str = "--max-signed-fee-atoms";
-    let mut matches = flags.chunks(2).filter(|pair| pair[0] == FLAG);
-    let Some(pair) = matches.next() else {
+    let mut matches = flags.iter().enumerate().filter(|(_, arg)| *arg == FLAG);
+    let Some((index, _)) = matches.next() else {
         return Ok(postfiat_rpc_sdk::WalletFeeLimit::default());
     };
     if matches.next().is_some() {
         return Err(format!("duplicate {FLAG}"));
     }
-    let limit = pair
-        .get(1)
+    let limit = flags
+        .get(index + 1)
         .and_then(|value| value.parse::<u64>().ok())
         .ok_or_else(|| format!("{FLAG} requires a u64 atom limit"))?;
     Ok(postfiat_rpc_sdk::WalletFeeLimit(limit))
@@ -4673,6 +4673,8 @@ mod offer_signing_cli_tests {
 
     #[test]
     fn cli_fee_override_is_explicit_and_bounded() {
+        let shifted = ["stray", "--max-signed-fee-atoms", "7"].map(String::from);
+        assert_eq!(wallet_fee_limit(&shifted).unwrap().0, 7);
         let fixture = OfferCli::new("fee-limit");
         let mut flags = vec![
             "--backup-file".into(),

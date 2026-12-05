@@ -53,7 +53,7 @@ test('resolveFastpayRecipientPublicKey reads a published public key from account
           address,
           balance: 0,
           sequence: 0,
-          public_key_hex: OTHER_PUBLIC_KEY,
+          public_key_hex: OTHER_PUBLIC_KEY.toUpperCase(),
         },
       };
     },

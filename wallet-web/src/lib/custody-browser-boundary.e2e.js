@@ -191,6 +191,11 @@ async function startCaptureServer(capture) {
       response.end(fixtureHtml());
       return;
     }
+    if (['reviewed-signing.js', 'tx-builder.js', 'units.js'].some(name => url.pathname === '/wallet-extension/lib/' + name)) {
+      response.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' });
+      response.end(await readFile(join(WALLET_ROOT, '..', url.pathname)));
+      return;
+    }
     if (url.pathname.startsWith('/src/lib/')) {
       const candidate = normalize(join(WALLET_ROOT, url.pathname));
       if (!candidate.startsWith(join(WALLET_ROOT, 'src/lib/'))) {

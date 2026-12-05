@@ -1,3 +1,5 @@
+import { snapshotQuote } from './quote-review.js';
+import { CHAIN_ID, GENESIS_HASH } from './utils.js';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
@@ -106,8 +108,8 @@ test('real WASM parse_rpc_response defines __proto__ as an own data property wit
 });
 
 function transferFixture() {
-  const chainId = 'postfiat-mainnet-test';
-  const genesisHash = '11'.repeat(48);
+  const chainId = CHAIN_ID;
+  const genesisHash = GENESIS_HASH;
   const sender = wasm.wallet_keygen(chainId, '22'.repeat(32), 0);
   const recipient = wasm.wallet_keygen(chainId, '33'.repeat(32), 0);
   const exactAmount = 100000000000000001n;
@@ -195,7 +197,7 @@ test('W5 transfer signing caps the exact fee, including public-key publication',
       /fee exceeds wallet limit/i);
   }
   const builder = new TxBuilder({ transferFeeQuote: async () => ({ ok: true, result: quote }) }, () => wasm);
-  await assert.rejects(builder.publishPublicKey(sender.backup_json, sender.address), /fee exceeds wallet limit/i);
+  await assert.rejects(builder.publishPublicKey(sender.backup_json, sender.address, snapshotQuote(quote)), /fee exceeds wallet limit/i);
   quote.minimum_fee = 100_000;
   assert.equal(wasm.wallet_sign_transfer(sender.backup_json, stringifyRpcJson(quote), intent).unsigned.fee, 100_000);
 });
@@ -298,11 +300,73 @@ test('memo payment keeps the reviewed u64 sequence through the real fields signe
   const { sender, recipient, parsedQuote, exactAmount } = transferFixture();
   const reviewed = { ...parsedQuote.result, sequence: '9007199254740993' };
   const builder = new TxBuilder({
-    submitSignedPaymentV2Finality: async () => ({ ok: true, result: {
-      tx_id: 'fixture', finality: { receipt: { tx_id: 'fixture', accepted: true, code: 'accepted' } },
-    } }),
+    submitSignedPaymentV2Finality: async json => {
+      const tx_id = wasm.wallet_transaction_id('payment_v2', json);
+      return { ok: true, result: { tx_id, finality: { receipt: { tx_id, accepted: true, code: 'accepted' } } } };
+    },
   }, () => wasm);
   const { signed } = await builder.sendTransfer(sender.backup_json, sender.address, recipient.address,
-    exactAmount, { memo_data: 'memo' }, reviewed);
+    exactAmount, { memo_data: 'memo' }, snapshotQuote(reviewed));
   assert.equal(signed.unsigned.sequence, 9007199254740993n);
+});
+
+test('withdrawal cannot fetch a replacement quote when confirm omits the review', async () => {
+  let fetched = false;
+  const builder = new TxBuilder({ assetFeeQuote() { fetched = true; throw Error('unexpected second quote'); } }, () => wasm);
+  await assert.rejects(builder.sendAssetTransfer('{}', 'source', { operation: {} }), /reviewed quote/i);
+  assert.equal(fetched, false);
+});
+
+test('asset and public-key signers refuse a same-chain-ID genesis substitution', async () => {
+  const { sender, parsedQuote } = transferFixture();
+  const quote = { ...parsedQuote.result, genesis_hash: 'dd'.repeat(48), amount: 1, to: sender.address };
+  const operation = { operation: 'trust_set', account: sender.address, issuer: parsedQuote.result.to,
+    asset_id: 'ab'.repeat(48), limit: 10, authorized: false, frozen: false, reserve_paid: 10 };
+  const builder = new TxBuilder({ transferFeeQuote: async () => ({ ok: true, result: quote }) }, () => wasm);
+  await assert.rejects(builder.signAssetTransaction(sender.backup_json, sender.address, {
+    operation, reviewedQuote: snapshotQuote({ ...quote, source: sender.address, operation }),
+  }), /signing network/);
+  await assert.rejects(builder.publishPublicKey(sender.backup_json, sender.address, snapshotQuote(quote)), /signing network/);
+});
+
+test('publication rejects an unrelated submit ID before polling or accepting an inline receipt', async () => {
+  const { sender, parsedQuote } = transferFixture();
+  const quote = { ...parsedQuote.result, amount: 1, to: sender.address };
+  const receipt = { tx_id: 'forged-publish-id', accepted: true, code: 'accepted' };
+  const builder = new TxBuilder({
+    transferFeeQuote: async () => ({ ok: true, result: quote }),
+    submitSignedTransferFinality: async () => ({ ok: true, result: { tx_id: receipt.tx_id, finality: { receipt } } }),
+  }, () => wasm);
+  builder.pollReceipt = () => assert.fail('polled an unrelated ID');
+  await assert.rejects(builder.publishPublicKey(sender.backup_json, sender.address, snapshotQuote(quote)), /transaction ID/);
+});
+
+test('withdrawal Confirm uses the immutable one-atom burn review through real WASM', async () => {
+  const { sender, recipient } = transferFixture();
+  const operation = { operation: 'vault_bridge_burn_to_redeem', owner: sender.address, issuer: recipient.address,
+    asset_id: 'ab'.repeat(48), bucket_id: '12'.repeat(48), amount_atoms: 123, epoch: 1,
+    reserve_packet_hash: 'cd'.repeat(48), destination_ref: 'evm-erc20:1:0x' + 'ab'.repeat(20) };
+  const rpcQuote = { chain_id: CHAIN_ID, genesis_hash: GENESIS_HASH, protocol_version: 1, source: sender.address,
+    operation: structuredClone(operation), sequence: 1, minimum_fee: 1, sender_meets_reserve_after_fee: true };
+  const reviewedQuote = snapshotQuote(rpcQuote);
+  rpcQuote.minimum_fee = 100_000;
+  rpcQuote.genesis_hash = 'ee'.repeat(48);
+  rpcQuote.operation.amount_atoms++;
+  let code = 'accepted';
+  const builder = new TxBuilder({
+    assetFeeQuote: () => assert.fail('Confirm requested a second quote'),
+    submitSignedAssetTransactionFinality: async json => {
+      const tx_id = wasm.wallet_transaction_id('asset', json);
+      return { ok: true, result: { tx_id, finality: { receipt: { tx_id, accepted: true, code } } } };
+    },
+  }, () => wasm);
+  const send = quote => builder.sendAssetTransfer(sender.backup_json, sender.address, { operation, reviewedQuote: quote });
+  await assert.rejects(send(rpcQuote), /reviewed quote snapshot/);
+  const result = await send(reviewedQuote);
+  assert.equal(result.signed.unsigned.fee, 1);
+  for (const [key, value] of Object.entries(operation)) assert.equal(result.signed.unsigned[key], value, key);
+  assert.equal(result.signed.unsigned.genesis_hash, GENESIS_HASH);
+  assert.equal(await builder.hasAcceptedReceipt('asset', result), true);
+  code = 'anything_not_accepted';
+  await assert.rejects(send(reviewedQuote), /accepted receipt code/);
 });

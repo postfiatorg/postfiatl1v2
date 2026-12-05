@@ -1,3 +1,4 @@
+import { GENESIS_HASH } from './utils.js';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -65,7 +66,7 @@ function quote() {
     schema: 'postfiat.pftl_swap.quote.v1',
     quote_id: 'e5'.repeat(48),
     chain_id: 'postfiat-wan-devnet-2',
-    genesis_hash: 'f6'.repeat(48),
+    genesis_hash: GENESIS_HASH,
     protocol_version: 1,
     route_id: ROUTE_ID,
     direction: 'issue',
@@ -213,7 +214,7 @@ function rpcResult(method) {
   if (method === 'status') {
     return {
       chain_id: 'postfiat-local-rehearsal',
-      genesis_hash: 'f6'.repeat(48),
+      genesis_hash: GENESIS_HASH,
       protocol_version: 1,
       block_height: 901,
       mempool_pending: 0,
@@ -424,7 +425,7 @@ async function walletAddressFromIndexedDb(page) {
 }
 
 async function createWallet(page, passphrase) {
-  await page.getByRole('button', { name: 'Create Wallet', exact: true }).click();
+  await page.getByRole('button', { name: 'Create a new wallet', exact: true }).click();
   await page.locator('.pf-seed-display').waitFor();
   const seed = (await page.locator('.pf-seed-display').textContent() || '').trim();
   assert.match(seed, /^[0-9a-f]{64}$/, 'production wallet generated a local seed');
@@ -439,7 +440,6 @@ async function createWallet(page, passphrase) {
 }
 
 async function unlockAndOpenPrivatePrimary(page, passphrase) {
-  await page.getByText('Wallet locked', { exact: true }).waitFor();
   await page.locator('input[placeholder="Passphrase"]').fill(passphrase);
   await page.getByRole('button', { name: 'Unlock', exact: true }).click();
   await page.locator('.pf-shell').waitFor();
@@ -564,6 +564,7 @@ test('journey step 9 resumes the production private-primary recovery component a
     await page.reload({ waitUntil: 'domcontentloaded' });
     await unlockAndOpenPrivatePrimary(page, passphrase);
     const privatePrimary = page.locator('#private-navcoin-primary');
+    page.once('dialog', dialog => dialog.accept());
     await privatePrimary.getByRole('button', { name: /Sign and issue privately/ }).click();
     const pending = await waitForPendingJob(page, residentStorePath, ingress);
     const pendingId = pending.idempotencyKey;

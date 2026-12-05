@@ -1,3 +1,5 @@
+import { assertWalletNetwork } from './utils.js';
+
 const READINESS_SCHEMA = 'postfiat.wallet.pftl_private_swap_readiness.v1';
 const UPSTREAM_READINESS_SCHEMA = 'postfiat.pftl_swap.readiness.v1';
 const QUOTE_SCHEMA = 'postfiat.pftl_swap.quote.v1';
@@ -151,17 +153,19 @@ export function buildPftlPrivateIntent({ quote, walletAddress, controlledWalletI
   };
 }
 
-export function signPftlPrivateIntent({ wasm, backupJson, intent, confirmReview = text => window.confirm(text) } = {}) {
-  if (!wasm?.wallet_sign_pftl_swap_intent) throw new Error('Wallet WASM does not support Private NAVCoin signing');
+export function signPftlPrivateIntent({ wasm, backupJson, intent, reviewedQuote, confirmReview = text => window.confirm(text) } = {}) {
+  assertWalletNetwork(reviewedQuote);
   if (!backupJson) throw new Error('The unlocked wallet backup is unavailable');
   const review = [
     `Sign private ${intent.direction} on ${intent.chain_id}?`,
+    `Genesis: ${intent.genesis_hash}`,
+    `Protocol: ${intent.protocol_version}`,
     `Input: ${intent.input_amount_atoms} ${intent.direction === 'issue' ? 'pfUSDC' : 'NAVCoin'} atoms`,
     `Minimum output: ${intent.minimum_output_amount_atoms} ${intent.direction === 'issue' ? 'NAVCoin' : 'pfUSDC'} atoms`,
     `Maximum fee: ${intent.maximum_fee_atoms} PFT atoms`,
   ].join('\n');
   if (!confirmReview(review)) throw new Error('Private swap cancelled');
-  const signed = wasm.wallet_sign_pftl_swap_intent(backupJson, JSON.stringify(intent));
+  const signed = wasm.signReviewed(backupJson, 'private_primary', reviewedQuote, intent);
   if (signed?.schema !== SIGNED_INTENT_SCHEMA
     || signed?.intent?.idempotency_key !== intent.idempotency_key
     || signed?.intent?.quote_id !== intent.quote_id) {
@@ -232,7 +236,9 @@ export async function completePftlPrivateIntent(
   // Status is deliberately public and omits note references. A same-intent replay
   // returns the committed output reference without creating another swap.
   const committed = await submitPftlPrivateIntent(signedIntent, options);
-  if (committed?.swap?.state !== 'COMMITTED') throw new Error('Committed Private NAVCoin replay was not stable');
+  if (committed?.swap?.idempotency_key !== signedIntent.intent.idempotency_key
+    || committed.swap.quote_id !== signedIntent.intent.quote_id
+    || committed.swap.state !== 'COMMITTED') throw new Error('Committed Private NAVCoin replay was not stable');
   return committed;
 }
 

@@ -1,3 +1,4 @@
+import { assertNetwork, walletApi } from '../../../wallet-extension/lib/reviewed-signing.js';
 import { formatNavcoinUnits, parseNavcoinUnits } from './navcoin-primary-route.js';
 
 // Utility functions for address validation, formatting, etc.
@@ -59,7 +60,7 @@ export function formatAssetBalance(precision, raw) {
 export function parseIssuedAssetAmount(input, precision) {
   if (!validAssetPrecision(precision)) throw new Error('Asset precision is unavailable');
   const decimal = input.trim().replace(/^0+(?=\d)/, '').replace(/^\./, '0.');
-  const atoms = parseNavcoinUnits(decimal, precision);
+  const atoms = decimal.endsWith('.') ? null : parseNavcoinUnits(decimal, precision);
   if (atoms === null || atoms > 0xffff_ffff_ffff_ffffn) {
     throw new Error(`Enter a positive asset amount with at most ${precision} decimal places within the u64 range. Use a period for decimals and no grouping separators`);
   }
@@ -74,7 +75,7 @@ export function parsePftToAtomsBigInt(pftValue, { allowZero = false, allowNegati
   let text = String(pftValue).trim();
   const negative = text.startsWith('-') && allowNegative;
   if (negative) text = text.slice(1);
-  if (!/^(?:\d+(?:\.\d{0,6})?|\.\d{1,6})$/.test(text)) return null;
+  if (!/^(?:\d+(?:\.\d{1,6})?|\.\d{1,6})$/.test(text)) return null;
   const [whole, fraction = ''] = text.split('.');
   const digits = (whole + fraction.padEnd(6, '0')).replace(/^0+/, '');
   if (digits.length > 20) return null;
@@ -153,12 +154,9 @@ export const LEGACY_CHAIN_IDS = Object.freeze(['postfiat-wan-devnet']);
 export const PROTOCOL_VERSION = 1;
 export const ACCOUNT_INDEX = 0;
 
-export function assertWalletNetwork(quote) {
-  if (quote?.chain_id !== CHAIN_ID || quote.genesis_hash !== GENESIS_HASH
-      || quote.protocol_version !== PROTOCOL_VERSION) {
-    throw new Error('Quote does not match the configured signing network');
-  }
-}
+const walletNetwork = Object.freeze({ chain_id: CHAIN_ID, genesis_hash: GENESIS_HASH, protocol_version: PROTOCOL_VERSION });
+export const webWalletApi = wasm => walletApi(wasm, walletNetwork);
+export const assertWalletNetwork = quote => assertNetwork(quote, walletNetwork);
 
 // EVM chain constants for MetaMask bridge
 export const ETH_MAINNET_CHAIN_ID = 1;

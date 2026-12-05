@@ -1,3 +1,5 @@
+import { snapshotQuote } from './quote-review.js';
+import { GENESIS_HASH, webWalletApi } from './utils.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
@@ -16,7 +18,7 @@ const quote = {
   schema: 'postfiat.pftl_swap.quote.v1',
   quote_id: '22'.repeat(48),
   chain_id: 'postfiat-wan-devnet-2',
-  genesis_hash: '33'.repeat(48),
+  genesis_hash: GENESIS_HASH,
   protocol_version: 1,
   route_id: 'pftl-navcoin-primary-v1',
   direction: 'issue',
@@ -40,8 +42,8 @@ test('builds the exact bounded intent and signs only inside WASM', () => {
   });
   let backupSeen = '';
   const signed = signPftlPrivateIntent({
-    confirmReview: () => true,
-    wasm: {
+    reviewedQuote: snapshotQuote(quote), confirmReview: () => true,
+    wasm: webWalletApi({
       wallet_sign_pftl_swap_intent(backup, json) {
         backupSeen = backup;
         return {
@@ -52,7 +54,7 @@ test('builds the exact bounded intent and signs only inside WASM', () => {
           signature_hex: '66',
         };
       },
-    },
+    }),
     backupJson: 'wallet-local-backup',
     intent,
   });
@@ -108,8 +110,8 @@ test('pending execution polls, then same-intent replays committed output referen
     calls.push(path);
     signals.push(options.signal);
     if (calls.length === 1) return response(202, { ok: true, swap: { state: 'PUBLISHED' } });
-    if (calls.length === 2) return response(200, { ok: true, swap: { state: 'COMMITTED' } });
-    return response(200, { ok: true, swap: { state: 'COMMITTED' }, output_note_refs: ['77'.repeat(32)] });
+    if (calls.length === 2) return response(200, { ok: true, swap: { state: 'COMMITTED', quote_id: intent.quote_id, idempotency_key: intent.idempotency_key } });
+    return response(200, { ok: true, swap: { state: 'COMMITTED', quote_id: intent.quote_id, idempotency_key: intent.idempotency_key }, output_note_refs: ['77'.repeat(32)] });
   };
   const controller = new AbortController();
   const completed = await completePftlPrivateIntent(signedIntent, {
@@ -177,8 +179,39 @@ test('private primary reviews the exact input, minimum output and native fee bef
   });
   let review;
   assert.throws(() => signPftlPrivateIntent({
-    intent, backupJson: 'fixture', confirmReview: text => { review = text; return false; },
-    wasm: { wallet_sign_pftl_swap_intent() { assert.fail('signed after cancellation'); } },
+    intent, reviewedQuote: snapshotQuote(quote), backupJson: 'fixture', confirmReview: text => { review = text; return false; },
+    wasm: webWalletApi({ wallet_sign_pftl_swap_intent() { assert.fail('signed after cancellation'); } }),
   }), /cancelled/i);
   for (const value of ['1005000', '1000000', '100 PFT atoms']) assert.ok(review.includes(value));
+});
+
+test('private-primary refuses a reused chain ID with a different genesis or protocol', () => {
+  for (const change of [{ genesis_hash: 'ff'.repeat(48) }, { protocol_version: 99 }]) {
+    const reviewedQuote = { ...quote, ...change };
+    const intent = buildPftlPrivateIntent({ quote: reviewedQuote, walletAddress: WALLET, controlledWalletId: WALLET,
+      inputReference: 'transparent-pfusdc', idempotencyKey: 'domain-test' });
+    assert.throws(() => signPftlPrivateIntent({ reviewedQuote: snapshotQuote(reviewedQuote), intent, backupJson: '{}', confirmReview: () => true,
+      wasm: webWalletApi({ wallet_sign_pftl_swap_intent() { assert.fail('reached WASM'); } }) }), /signing network/);
+  }
+});
+
+test('shipped WASM signs only matching reviewed private-primary terms', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const wasm = await import('../wasm/postfiat_wallet_wasm.js');
+  wasm.initSync({ module: await readFile(new URL('../wasm/postfiat_wallet_wasm_bg.wasm', import.meta.url)) });
+  const wallet = wasm.wallet_keygen(quote.chain_id, '23'.repeat(32), 0);
+  const reviewedQuote = snapshotQuote(quote);
+  const intent = buildPftlPrivateIntent({ quote: reviewedQuote, walletAddress: wallet.address,
+    controlledWalletId: wallet.address, inputReference: 'transparent-pfusdc', idempotencyKey: 'reviewed-private-intent' });
+  const sign = (terms, review) => signPftlPrivateIntent({
+    wasm: webWalletApi(wasm), backupJson: wallet.backup_json, intent: terms, reviewedQuote: review,
+    confirmReview: text => text.includes(GENESIS_HASH) && text.includes('Protocol: 1'),
+  });
+  const signed = sign(intent, reviewedQuote);
+  assert.deepEqual(signed.intent, intent);
+  assert.ok(signed.signature_hex.length > 0);
+  for (const key of ['maximum_fee_atoms', 'input_amount_atoms', 'minimum_output_amount_atoms']) {
+    assert.throws(() => sign({ ...intent, [key]: intent[key] + 1 }, reviewedQuote), /differs from the reviewed quote/);
+  }
+  assert.throws(() => sign(intent, undefined), /reviewed quote/);
 });

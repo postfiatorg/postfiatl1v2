@@ -61,5 +61,5 @@ export async function resolveFastpayRecipientPublicKey({
   if ('pf' + sha3_384DomainHex('postfiat.address.v1', bytes).slice(0, 40) !== value) {
     throw new Error('Published public key does not match the recipient address');
   }
-  return key;
+  return key.toLowerCase();
 }

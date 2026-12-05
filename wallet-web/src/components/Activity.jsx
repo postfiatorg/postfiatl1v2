@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 
-import { loadBridgeJobs } from '../lib/bridge-relay.js';
+import { bridgeJobCompleted, loadBridgeJobs } from '../lib/bridge-relay.js';
 import * as evm from '../lib/evm.js';
 import { loadNavcoinExportJobs } from '../lib/navcoin-export-relay.js';
 import { displayAssetSymbol } from '../lib/navcoin-markets.js';
@@ -25,7 +25,7 @@ function formatAtoms(value, decimals = 6) {
 }
 
 function bridgeStatus(job) {
-  if (job.status === 'accepted' && job.receipt_code === 'ACCEPTED') return ['Completed', 'var(--mint)'];
+  if (bridgeJobCompleted(job)) return ['Completed', 'var(--mint)'];
   if (job.status === 'failed') return ['Failed', 'var(--red)'];
   return ['In progress', 'var(--amber)'];
 }
@@ -58,7 +58,8 @@ export function describeAccountActivity(row, address, markets = [], redemptions 
   const amount = inferredAssetId
     ? formatAssetBalance(decimals, row?.amount)
     : formatAtoms(row?.amount);
-  const accepted = row?.accepted === true;
+  // History rows have no signed envelope for a local transaction-ID check.
+  const indexed = Number.isSafeInteger(row?.block_height) && row.block_height > 0;
   const failed = row?.accepted === false;
   let title = sent ? 'Sent PFT' : 'Received PFT';
   let value = `${sent ? '−' : '+'}${formatAtoms(row?.amount, 6)} PFT`;
@@ -89,7 +90,7 @@ export function describeAccountActivity(row, address, markets = [], redemptions 
     case 'pftl_uniswap_primary_subscribe_v2':
       title = `Bought ${market?.symbol || 'NAV asset'} at verified NAV`;
       value = `−${amount} ${market?.settlementSymbol || symbol}`;
-      detail = 'Primary-market settlement accepted on PFTL';
+      detail = 'Primary-market settlement in account history';
       break;
     case 'pftl_uniswap_export_debit':
       title = `Sent ${market?.symbol || 'NAV asset'} to Ethereum`;
@@ -112,7 +113,7 @@ export function describeAccountActivity(row, address, markets = [], redemptions 
       value = `−${amount} pfUSDC`;
       detail = state === 'settled'
         ? 'Ethereum USDC was claimed and PFTL accounting was settled'
-        : 'PFTL burn accepted; the Ethereum payout is still processing';
+        : 'PFTL burn in account history; Ethereum payout pending';
       break;
     }
     default:
@@ -122,8 +123,8 @@ export function describeAccountActivity(row, address, markets = [], redemptions 
       }
   }
 
-  let status = failed ? 'Failed' : accepted ? 'Accepted' : 'Pending';
-  let color = failed ? 'var(--red)' : accepted ? 'var(--mint)' : 'var(--amber)';
+  let status = failed ? 'Failed' : indexed ? 'Indexed' : 'Pending';
+  let color = failed ? 'var(--red)' : indexed ? 'var(--mint)' : 'var(--amber)';
   if (kind === 'vault_bridge_burn_to_redeem') {
     const job = withdrawalJobs.find(candidate => candidate?.request?.burn_tx_id === row?.tx_id);
     if (job?.status === 'failed') {
@@ -261,7 +262,7 @@ export default function Activity({ rpc, address, markets = [], proxyAuthToken = 
       chainDepositAmounts.set(key, (chainDepositAmounts.get(key) || 0) + 1);
     }
     const unmatchedBridgeJobs = bridgeJobs.filter(job => {
-      if (!(job.status === 'accepted' && job.receipt_code === 'ACCEPTED')) return true;
+      if (!(bridgeJobCompleted(job))) return true;
       const key = String(job.request?.amount_atoms || 0);
       const remaining = chainDepositAmounts.get(key) || 0;
       if (remaining <= 0) return true;

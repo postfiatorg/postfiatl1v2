@@ -6,8 +6,9 @@ import WebSocket from '../wallet-proxy/node_modules/ws/index.js';
 
 import { RpcClient } from '../wallet-web/src/lib/rpc-client.js';
 import { SwapServer } from '../wallet-web/src/lib/swap-server.js';
+import { reviewTerminalQuote } from './wallet-terminal-quote-review.mjs';
 import { TxBuilder } from '../wallet-web/src/lib/tx-builder.js';
-import { submitNavswapPreparedAssetActions } from '../wallet-web/src/lib/navswap-actions.js';
+import { submitNavswapPreparedAssetAction, verifyNavswapPreparedAssetAction } from '../wallet-web/src/lib/navswap-actions.js';
 import { A651_ASSET_ID, PFUSDC_ASSET_ID } from '../wallet-web/src/lib/utils.js';
 import * as wasm from '../wallet-web/src/wasm/postfiat_wallet_wasm.js';
 
@@ -561,12 +562,17 @@ async function main() {
       throw new Error(executionReadiness.next_steps?.[0] || 'NAVSwap route is not ready to submit wallet-owned actions');
     }
 
-    const walletActionResult = await submitNavswapPreparedAssetActions({
-      requests: quote.prepared_action_batch,
-      walletAddress: wallet.address,
-      backupJson: wallet.backupJson,
-      txBuilder,
-    });
+    const requests = quote.prepared_action_batch.actions;
+    if (!Array.isArray(requests) || !requests.length) throw new Error('Expected a nonempty prepared action batch');
+    const verified = requests.map(request => verifyNavswapPreparedAssetAction(request, wallet.address));
+    const submissions = [];
+    for (const [index, action] of verified.entries()) {
+      const reviewedQuote = await reviewTerminalQuote(await txBuilder.quoteAsset(wallet.address, action.operation));
+      submissions.push(await submitNavswapPreparedAssetAction({
+        request: requests[index], walletAddress: wallet.address, backupJson: wallet.backupJson, txBuilder, reviewedQuote,
+      }));
+    }
+    const walletActionResult = { ok: true, count: submissions.length, actions: submissions.map(row => row.navswap_action), submissions };
     await writeJson(path.join(outDir, 'wallet-action-result.json'), walletActionResult);
 
     const runRequest = {

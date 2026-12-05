@@ -144,7 +144,7 @@ export function formatPftAtoms(raw) {
 export function parsePftToAtoms(input) {
   if (!['string', 'number', 'bigint'].includes(typeof input)) return 0n;
   const text = String(input).trim();
-  if (!/^(?:\d+(?:\.\d{0,6})?|\.\d{1,6})$/.test(text)) return 0n;
+  if (!/^(?:\d+(?:\.\d{1,6})?|\.\d{1,6})$/.test(text)) return 0n;
   const [whole, fraction = ''] = text.split('.');
   const digits = (whole + fraction.padEnd(6, '0')).replace(/^0+/, '');
   if (digits.length > 20) return 0n;

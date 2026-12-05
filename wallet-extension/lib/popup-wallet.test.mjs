@@ -216,6 +216,10 @@ test('replacement waits for authenticated decryption and a matching derived addr
   await unlock();
   assert.match(element('unlockError').textContent, /address mismatch/i);
   assert.deepEqual(stored, old, 'previous vault remains usable');
+  await element('cancelImportBtn').click();
+  await unlock();
+  assert.equal(element('walletAddress').textContent, displayAddress(wallet.metadata.address));
+  assert.deepEqual(stored, old);
 });
 
 test('popup requires a matching locally signed ID and accepted receipt code', async t => {

@@ -198,3 +198,19 @@ test('bridge contract preflight binds exact deployed bytecode hash', async () =>
     else globalThis.window = previousWindow;
   }
 });
+
+test('MetaMask success requires the exact submitted transaction hash and success status', async () => {
+  const { waitForReceipt } = await import('./evm.js');
+  const transactionHash = '0x' + 'ab'.repeat(32);
+  const receipt = { blockNumber: '0x1', status: '0x1', transactionHash };
+  const previous = globalThis.window;
+  try {
+    globalThis.window = { ethereum: { request: async () => receipt } };
+    assert.equal(await waitForReceipt(transactionHash), receipt);
+    await assert.rejects(waitForReceipt('0x' + 'cd'.repeat(32)), /failed/);
+    receipt.status = '0x1invalid';
+    await assert.rejects(waitForReceipt(transactionHash), /failed/);
+  } finally {
+    globalThis.window = previous;
+  }
+});

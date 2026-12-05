@@ -1,3 +1,4 @@
+import { hasAcceptedReceipt } from '../../../wallet-extension/lib/reviewed-signing.js';
 // EVM integration via MetaMask (window.ethereum).
 // Handles governed USDC approval and bridge vault deposits on Ethereum.
 // The wallet proxy relays confirmed vault deposits into PFTL.
@@ -453,6 +454,12 @@ export async function depositToEthereumBridge(
   });
 }
 
+function acceptedEthereumReceipt(receipt, txHash) {
+  return hasAcceptedReceipt('ethereum', {
+    tx_id: receipt?.transactionHash?.toLowerCase(), code: receipt?.status, accepted: Boolean(receipt?.blockNumber),
+  }, txHash?.toLowerCase());
+}
+
 export async function waitForReceipt(txHash, timeoutMs = 120000, pollIntervalMs = 3000) {
   if (!hasMetaMask()) throw new Error('MetaMask not found');
   const deadline = Date.now() + timeoutMs;
@@ -463,8 +470,7 @@ export async function waitForReceipt(txHash, timeoutMs = 120000, pollIntervalMs 
         params: [txHash],
       });
       if (receipt && receipt.blockNumber) {
-        const status = Number.parseInt(receipt.status || '0x0', 16);
-        if (status === 1) return receipt;
+        if (acceptedEthereumReceipt(receipt, txHash)) return receipt;
         throw new Error(`Transaction ${txHash} failed (status ${receipt.status})`);
       }
     } catch (e) {
@@ -484,7 +490,7 @@ export async function watchDepositEvent(vaultContract, txHash, expectedRouteBind
     method: 'eth_getTransactionReceipt',
     params: [txHash],
   });
-  if (!receipt || !Array.isArray(receipt.logs)) return null;
+  if (!acceptedEthereumReceipt(receipt, txHash) || !Array.isArray(receipt.logs)) return null;
 
   const eventTopic = keccak256Utf8(DEPOSIT_EVENT_SIGNATURE);
   const vaultAddress = vaultContract.toLowerCase();

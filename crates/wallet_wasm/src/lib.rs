@@ -694,6 +694,19 @@ pub fn wallet_transaction_id(kind: &str, signed_json: &str) -> Result<String, Js
         }
         "asset" => serde_json::from_str(signed_json)
             .map(|tx| postfiat_execution::asset_transaction_tx_id(&tx)),
+        "escrow" => serde_json::from_str(signed_json)
+            .map(|tx| postfiat_execution::escrow_transaction_tx_id(&tx)),
+        "offer" => serde_json::from_str(signed_json)
+            .map(|tx| postfiat_execution::offer_transaction_tx_id(&tx)),
+        "fastlane_primary" => {
+            let tx: postfiat_types::FastLanePrimaryTransactionV1 =
+                serde_json::from_str(signed_json)
+                    .map_err(|_| js_sys::Error::new("Invalid FastLane transaction"))?;
+            return tx
+                .tx_id()
+                .map(|id| bytes_to_hex(&id.0))
+                .map_err(|_| js_sys::Error::new("Invalid FastLane transaction ID").into());
+        }
         _ => return Err(js_sys::Error::new("Unknown signed transaction kind").into()),
     };
     id.map_err(|_| js_sys::Error::new("Invalid signed transaction").into())

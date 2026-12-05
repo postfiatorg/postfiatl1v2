@@ -1,10 +1,10 @@
+import { assertNetwork, walletApi, hasAcceptedReceipt, snapshotQuote, submittedId } from '../lib/reviewed-signing.js';
 import { RpcClient } from '../lib/rpc-client.js';
 import { MIN_PASSPHRASE_LENGTH, keystore, vaultIterations } from '../lib/keystore.js';
 import { assertTransferQuoteMatchesIntent } from '../lib/tx-builder.js';
 import { displayAddress, parseAddress } from '../lib/address.js';
 import {
   formatPftAtoms,
-  normalizeQuoteForWasm,
   parsePftToAtoms,
   stringifyRpcJson,
 } from '../lib/units.js';
@@ -18,6 +18,8 @@ const CURRENT_CHAIN_ID = 'postfiat-wan-devnet-2';
 const CURRENT_GENESIS_HASH = 'ce22ca8c932da0998b484483a09647138a30e0bf44408dd49a8d6d452787ad25521aff3ed334da07e150a7233a3e90a9';
 let signingDomain = null;
 let genesisHash = null;
+let signReviewed = null;
+const configuredNetwork = () => ({ chain_id: signingDomain, genesis_hash: genesisHash, protocol_version: 1 });
 let reviewed = null;
 let reviewVersion = 0;
 let pendingImport = null;
@@ -30,6 +32,7 @@ let pendingBackupJson = null;
 
 function clearSensitiveMemory() {
   currentBackup = null;
+  signReviewed = null;
   pendingImport = null;
   invalidateReview();
   pendingSeed = null;
@@ -105,6 +108,7 @@ function showView(name) {
   ['noWalletView', 'lockedView', 'walletView'].forEach(id => {
     document.getElementById(id).classList.add('hidden');
   });
+  document.getElementById('cancelImportBtn').classList[pendingImport ? 'remove' : 'add']('hidden');
   document.getElementById(name + 'View').classList.remove('hidden');
 }
 
@@ -112,13 +116,14 @@ function showWalletView(domain, pin) {
   invalidateReview();
   signingDomain = domain;
   genesisHash = domain === CURRENT_CHAIN_ID ? CURRENT_GENESIS_HASH : (/^[0-9a-f]{96}$/.test(pin) ? pin : null);
+  signReviewed = walletApi(wasmMod, configuredNetwork()).signReviewed;
   const pinView = document.getElementById('pinGenesisView');
   if (genesisHash) pinView.classList.add('hidden');
   else pinView.classList.remove('hidden');
   document.getElementById('walletNetwork').textContent = domain === CURRENT_CHAIN_ID
     ? domain
     : domain + ' (this address signs on its original network only)';
-  document.getElementById('walletNetwork').textContent += ' · Genesis: ' + (genesisHash || 'pin required to sign');
+  document.getElementById('walletNetwork').textContent += ' · Genesis: ' + (genesisHash || 'pin required to sign') + ' · Protocol: 1';
   showView('wallet');
   // Show the checksummed form; the canonical lowercase form is what is
   // stored, copied and signed.
@@ -304,6 +309,13 @@ document.getElementById('unlockBtn').addEventListener('click', async () => {
   }
 });
 
+document.getElementById('cancelImportBtn').addEventListener('click', async () => {
+  pendingImport = null;
+  document.getElementById('unlockPass').value = '';
+  document.getElementById('unlockError').textContent = '';
+  showView(await keystore.loadWallet() ? 'locked' : 'noWallet');
+});
+
 // --- Lock ---
 document.getElementById('lockBtn').addEventListener('click', () => {
   chrome.runtime.sendMessage({ type: 'lock' });
@@ -384,9 +396,7 @@ document.getElementById('quoteBtn').addEventListener('click', async () => {
     if (version !== reviewVersion || !currentBackup) return;
     const q = quote.result;
     assertTransferQuoteMatchesIntent(q, walletAddress, to, amount);
-    if (q.chain_id !== signingDomain) throw new Error('Quote chain_id differs from the signing network');
-    if (!genesisHash || q.genesis_hash !== genesisHash) throw new Error('Quote does not match the pinned genesis hash');
-    if (q.protocol_version !== 1) throw new Error('Unsupported transfer protocol version');
+    assertNetwork(q, configuredNetwork());
     if (q.sender_meets_reserve_after_transfer !== true) throw new Error('Sender reserve is insufficient or unknown');
     document.getElementById('quoteTo').textContent = to;
     document.getElementById('quoteAmount').textContent = formatPftAtoms(amount) + ' PFT';
@@ -395,7 +405,7 @@ document.getElementById('quoteBtn').addEventListener('click', async () => {
     document.getElementById('quoteTotal').textContent = formatPftAtoms(amount + feeAtoms) + ' PFT';
     document.getElementById('quoteSeq').textContent = q.sequence;
     document.getElementById('quoteAfter').textContent = (q.sender_balance_after_amount_and_fee !== null && q.sender_balance_after_amount_and_fee !== undefined) ? formatPftAtoms(q.sender_balance_after_amount_and_fee) + ' PFT' : '-';
-    reviewed = { json: stringifyRpcJson(normalizeQuoteForWasm(q)), to, amount };
+    reviewed = { quote: snapshotQuote(q), to, amount };
     document.getElementById('quoteView').classList.remove('hidden');
   } catch (e) {
     err.textContent = e.message || String(e);
@@ -427,13 +437,9 @@ document.getElementById('confirmSendBtn').addEventListener('click', async () => 
     if (!reviewed || reviewed.amount !== amount || reviewed.to !== to) {
       throw new Error('Review the current amount and recipient before signing');
     }
-    const { json } = reviewed;
+    const { quote } = reviewed;
     invalidateReview();
-    const signed = wasmMod.wallet_sign_transfer(
-      currentBackup,
-      json,
-      stringifyRpcJson({ from: walletAddress, to, amount }),
-    );
+    const signed = signReviewed(currentBackup, 'transfer', quote, { from: walletAddress, to, amount });
     const signedJson = stringifyRpcJson(signed);
 
     // Submit
@@ -445,8 +451,7 @@ document.getElementById('confirmSendBtn').addEventListener('click', async () => 
       return;
     }
 
-    const txId = wasmMod.wallet_transaction_id('transfer', signedJson);
-    if (submit.result?.tx_id !== txId) throw new Error('Submission transaction ID differs from the signed transfer');
+    const txId = submittedId(wasmMod, 'transfer', signedJson, submit.result);
     success.textContent = 'Submitted! tx_id: ' + txId.slice(0, 16) + '... Polling...';
 
     // Poll for receipt
@@ -460,7 +465,7 @@ document.getElementById('confirmSendBtn').addEventListener('click', async () => 
       }
     }
 
-    if (receipt?.accepted === true && receipt.code === 'accepted') {
+    if (hasAcceptedReceipt('transfer', receipt, txId)) {
       success.textContent = 'Confirmed! tx_id: ' + txId.slice(0, 16) + '...';
     } else if (receipt?.accepted === false) {
       err.textContent = 'Rejected: ' + (receipt.code || '') + ' - ' + (receipt.message || '');

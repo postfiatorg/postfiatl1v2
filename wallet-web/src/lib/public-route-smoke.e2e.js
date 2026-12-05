@@ -399,6 +399,11 @@ test('fresh self-custody wallet adds a trustline and sends a two-decimal issued 
     await idInput.fill(PFUSDC_ASSET_ID);
     await limitInput.fill('1000000');
     assert.equal(await addButton.isDisabled(), false, 'valid id and limit enable the control');
+    page.once('dialog', async dialog => {
+      assert.match(dialog.message(), /trust_set/);
+      assert.match(dialog.message(), /Fee: [0-9]+ PFT atoms/);
+      await dialog.accept();
+    });
     await addButton.click();
     try {
       await page.locator('.pf-success').filter({ hasText: 'Trustline accepted' }).waitFor();
@@ -436,6 +441,11 @@ test('fresh self-custody wallet adds a trustline and sends a two-decimal issued 
     await idInput.fill(A666_ASSET_ID);
     await limitInput.fill('5');
     assert.equal(await addButton.isDisabled(), false);
+    page.once('dialog', async dialog => {
+      assert.match(dialog.message(), /trust_set/);
+      assert.match(dialog.message(), /Fee: [0-9]+ PFT atoms/);
+      await dialog.accept();
+    });
     await addButton.click();
     await page.locator('.pf-error').filter({ hasText: 'Insufficient balance' }).waitFor();
     assert.equal(await page.locator('.pf-success').count(), 0, 'no finalized success is shown for the refused operation');

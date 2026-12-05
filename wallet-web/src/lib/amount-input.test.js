@@ -101,3 +101,12 @@ test('Send checks the configured chain, genesis and protocol before review', () 
   }
   assert.doesNotThrow(() => utils.assertWalletNetwork(domain));
 });
+
+test('Ethereum deposit preserves the literal amount for validation', () => {
+  assert.match(component('Bridge.jsx'), /setAmount\(event.target.value\)/);
+});
+
+test('native and issued amounts require digits after a decimal point', () => {
+  assert.equal(utils.pftToAtoms('1.'), 0n);
+  assert.throws(() => utils.parseIssuedAssetAmount('1.', 6), /asset amount/);
+});

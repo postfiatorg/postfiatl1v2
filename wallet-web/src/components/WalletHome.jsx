@@ -1,3 +1,4 @@
+import { confirmWalletQuote } from '../lib/quote-review.js';
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import * as evm from '../lib/evm.js';
 import { formatAmountInput, formatBalance, formatAssetBalance, validAssetPrecision, shortenAssetId, truncateMiddle, pftToAtoms } from '../lib/utils.js';
@@ -237,26 +238,14 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
     }
     setPublishBusy(true);
     try {
-      const result = await txBuilder.publishPublicKey(backupJson, address);
-      if (result.receipt?.accepted !== true || (result.receipt.code && result.receipt.code !== 'accepted')) {
-        throw new Error(`Activation rejected: ${result.receipt?.code || 'missing accepted receipt code'} ${result.receipt?.message || ''}`.trim());
-      }
+      const reviewedQuote = confirmWalletQuote(await txBuilder.quoteTransfer(address, address, 1));
+      await txBuilder.publishPublicKey(backupJson, address, reviewedQuote);
       await confirmPublishedPublicKey();
       setPublishSuccess('FastPay activated. This wallet can now receive FastPay transfers.');
       onCopy?.('FastPay activated');
     } catch (e) {
-      // A connection can close after the mutation commits but before its
-      // response arrives. Reconcile ledger state before surfacing a retry so
-      // the wallet never blindly resubmits an ambiguous activation.
-      try {
-        await confirmPublishedPublicKey();
-        setPublishSuccess('FastPay activated. This wallet can now receive FastPay transfers.');
-        onCopy?.('FastPay activated');
-        return;
-      } catch (_) {
-        const detail = humanRpcErrorMessage(e, 'Public-key activation failed');
-        setPublishError(`${automatic ? 'Automatic FastPay activation failed' : 'Activation failed'}: ${detail}`);
-      }
+      const detail = humanRpcErrorMessage(e, 'Public-key activation failed');
+      setPublishError(`${automatic ? 'Automatic FastPay activation failed' : 'Activation failed'}: ${detail}`);
     } finally {
       setPublishBusy(false);
     }
@@ -285,11 +274,13 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
     setWrapBusy(true);
     setFastpayRefreshing(true);
     try {
+      const reviewedQuote = confirmWalletQuote(await txBuilder.quoteDeposit(address, publicKeyHex, wrapAmt));
       const result = await txBuilder.depositToFastPay(
         backupJson,
         address,
         publicKeyHex,
         wrapAmt,
+        reviewedQuote,
       );
       setWrapSuccess(`Deposited ${formatBalance(atoms)} PFT to FastPay through consensus. Receipt: ${result.receipt.code}.`);
       setPublishedPublicKey(publicKeyHex);
@@ -329,6 +320,7 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
       const validators = Array.isArray(validatorsResp.result)
         ? validatorsResp.result
         : (validatorsResp.result.validators || []);
+      const reviewedQuote = confirmWalletQuote(await txBuilder.quoteOwned('unwrap', address, wrapAmt, 0));
       const result = await txBuilder.unwrapOwnedTransfer(
         backupJson,
         publicKeyHex,
@@ -337,9 +329,10 @@ export default function WalletHome({ markets = [], rpc, txBuilder, backupJson, a
         wrapAmt,
         0,
         validators,
+        reviewedQuote,
       );
-      setWrapSuccess(`Unwrapped ${formatBalance(atoms)} PFT to Account. ${result.votes?.length || 0} validator votes collected.`);
-      onCopy('Unwrap successful');
+      setWrapSuccess(`FastPay unwrap ${result.status === 'finalized' ? 'finalized' : 'submitted'} for ${formatBalance(atoms)} PFT to Account. ${result.votes?.length || 0} validator votes collected.`);
+      onCopy(`FastPay unwrap ${result.status === 'finalized' ? 'finalized' : 'submitted'}`);
       setWrapAmt('');
       await Promise.allSettled([
         fetchFastpayBalance({ showLoading: false }),

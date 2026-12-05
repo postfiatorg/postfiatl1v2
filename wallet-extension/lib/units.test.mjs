@@ -56,3 +56,5 @@ test('native input refuses rounding, exponents, grouping and overflow', () => {
     assert.equal(parsePftToAtoms(value), 0n, value);
   }
 });
+
+test('incomplete decimal is refused', () => assert.equal(parsePftToAtoms('1.'), 0n));
