@@ -241,13 +241,15 @@ directly on your only copy of the evidence store:
   mutate a pending journal in place.
 
 Freeze the original evidence first, record baseline hashes, require **fresh
-non-existent destinations** for `$AUDIT_WORK_DIR` and `$AUDIT_EXPORT_DIR` (on a
-retry into an existing `$AUDIT_WORK_DIR`, `cp -a "$AUDIT_ORIG_DIR"
-"$AUDIT_WORK_DIR"` would nest the original *inside* `$AUDIT_WORK_DIR`, leaving
-the previous store at its root), fail fast on every copy, verifier, or `jq`
-gate (`set -euo pipefail`), verify `chain_id` and `genesis_hash` against your
-independent trusted source, and check every JSON `verified` field explicitly
-(the CLI prints JSON and exits 0 even if a report sets `"verified": false`):
+non-existent destinations** for `$AUDIT_WORK_DIR`, `$AUDIT_EXPORT_DIR`, and
+`$AUDIT_META_DIR` (on a retry into an existing `$AUDIT_WORK_DIR`, `cp -a
+"$AUDIT_ORIG_DIR" "$AUDIT_WORK_DIR"` would nest the original *inside*
+`$AUDIT_WORK_DIR`, leaving the previous store at its root, and reusing
+`$AUDIT_META_DIR` mixes verification outputs across runs), fail fast on every
+copy, verifier, or `jq` gate (`set -euo pipefail`), verify `chain_id` and
+`genesis_hash` against your independent trusted source, and check every JSON
+`verified` field explicitly (the CLI prints JSON and exits 0 even if a report
+sets `"verified": false`):
 
 ```bash
 set -euo pipefail
@@ -255,7 +257,7 @@ set -euo pipefail
 export AUDIT_ORIG_DIR="/path/to/immutable-evidence-original"
 export AUDIT_WORK_DIR="/path/to/offline-audit-work-$(date -u +%Y%m%dT%H%M%SZ)"
 export AUDIT_EXPORT_DIR="/path/to/offline-audit-export-$(date -u +%Y%m%dT%H%M%SZ)"
-export AUDIT_META_DIR="/path/to/offline-audit-reports"
+export AUDIT_META_DIR="/path/to/offline-audit-reports-$(date -u +%Y%m%dT%H%M%SZ)"
 
 # Network parameters: set from an independent trusted source (not from the store under audit).
 # On postfiat-wan-devnet-2, H_PRE_CUTOVER=2263 (blocks 2263/2264 activated #482/#497).
@@ -263,8 +265,8 @@ export H_PRE_CUTOVER=2263
 export EXPECTED_CHAIN_ID="postfiat-wan-devnet-2"
 export EXPECTED_GENESIS_HASH="<trusted-96-hex-genesis-hash-from-external-source>"
 
-if [ -e "$AUDIT_WORK_DIR" ] || [ -e "$AUDIT_EXPORT_DIR" ]; then
-  echo "ERROR: AUDIT_WORK_DIR and AUDIT_EXPORT_DIR must be fresh non-existent paths" >&2
+if [ -e "$AUDIT_WORK_DIR" ] || [ -e "$AUDIT_EXPORT_DIR" ] || [ -e "$AUDIT_META_DIR" ]; then
+  echo "ERROR: AUDIT_WORK_DIR, AUDIT_EXPORT_DIR, and AUDIT_META_DIR must be fresh non-existent paths" >&2
   exit 1
 fi
 mkdir -p "$AUDIT_META_DIR"
@@ -329,8 +331,14 @@ jq -e -n \
 ```
 
 Record `chain_id`, `genesis_hash` (together with the independent trusted source
-used to verify them), `block_height` (`H_audit`), `block_tip_hash`, and
-`state_root` from `$AUDIT_META_DIR/snapshot-manifest.json`.
+used to verify them), and—for a complete Step 1 archive—the verified audit tip
+`block_height` (`H_audit`), `block_tip_hash`, and `state_root` from
+`$AUDIT_META_DIR/snapshot-manifest.json`. If you recover via a separately
+authenticated prefix below (`H_prefix < H_audit`), keep the originally requested
+audit tip (`H_audit`, and its requested tip hash and state root if known) in
+separate fields from the verified prefix's `block_height` (`H_prefix`),
+`prefix_block_tip_hash`, and `prefix_state_root` rather than relabeling the
+prefix manifest's height as `H_audit`.
 
 ### Partial block coverage (separately authenticated prefix vs. failed store)
 
@@ -340,22 +348,104 @@ example, a missing interior block fails `verify_blocks` inside both
 `verify-state` and `snapshot-export`), **never read or promote surviving files
 from that failed store to verified evidence**:
 
-- **If a separately authenticated unpruned prefix archive is available** (a
-  distinct store or canonical export covering `1..=H_prefix` from genesis that
-  independently passes Step 1's freeze, copy, `verify-state`,
-  `verify-shielded`, trusted `chain_id`/`genesis_hash` check, `history-status`
-  with `block_log_verified == true`, `first_height == 1`, and
-  `count == last_height`, and `snapshot-export`—relaxing only
-  `.local_block_range.last_height >= $h_pre` when `H_prefix < H_PRE_CUTOVER`):
-  record the uncovered tail heights as a block-coverage gap for each affected
-  verdict (`(H_prefix + 1)..=H_PRE_CUTOVER` for Verdict 1 if
-  `H_prefix < H_PRE_CUTOVER`; `(H_prefix + 1)..=H_audit` for Verdict 2 if
-  `H_prefix < H_audit`), continue Steps 2–4 against that verified prefix export
-  (`1..=H_prefix` and its `shielded.json` at `H_prefix`), and apply each
-  verdict's single precedence rule once (a verified discrepancy inside the
-  independently authenticated prefix still takes precedence over the uncovered
-  tail; without a discrepancy, uncovered heights inside a verdict's window
-  leave that verdict `inconclusive`).
+- **If a separately authenticated native prefix store (`$PREFIX_ORIG_DIR`,
+  containing keyed state files and `.integrity.key`) is available:** run Step
+  1's freeze, SHA-256 baseline, copy to a fresh `$AUDIT_WORK_DIR`,
+  `verify-state`, `verify-shielded`, trusted `chain_id`/`genesis_hash` check,
+  `history-status` (requiring `block_log_verified == true`, `first_height == 1`,
+  and `count == last_height`, relaxing only `.local_block_range.last_height >=
+  $h_pre` when `H_prefix < H_PRE_CUTOVER`), `snapshot-export` to a fresh
+  `$AUDIT_EXPORT_DIR`, and manifest-vs-`verify-state` check into a fresh
+  `$AUDIT_META_DIR`.
+- **If a separately authenticated portable canonical prefix export
+  (`$PREFIX_EXPORT`, written by `snapshot-export` with `snapshot_manifest.json`
+  and portable untagged JSON) is available:** do **not** copy portable JSON
+  files directly into a working `--data-dir` for `verify-state` (normal
+  `NodeStore` opening in `verify-state` / `read_genesis` requires keyed
+  `pftmac1:` integrity trailers and refuses untagged JSON). Instead, freeze and
+  hash `$PREFIX_EXPORT`, import it into a fresh non-existent store with
+  full-history `postfiat-node snapshot-import`, and apply Step 1's verification
+  and identity gates to the imported store and frozen export:
+
+    ```bash
+    set -euo pipefail
+
+    # Requires EXPECTED_CHAIN_ID and EXPECTED_GENESIS_HASH from an independent trusted source.
+    export PREFIX_EXPORT="/path/to/immutable-prefix-export"
+    export FRESH_PREFIX_STORE="/path/to/offline-prefix-store-$(date -u +%Y%m%dT%H%M%SZ)"
+    export AUDIT_META_DIR="/path/to/offline-prefix-reports-$(date -u +%Y%m%dT%H%M%SZ)"
+
+    if [ -e "$FRESH_PREFIX_STORE" ] || [ -e "$AUDIT_META_DIR" ]; then
+      echo "ERROR: FRESH_PREFIX_STORE and AUDIT_META_DIR must be fresh non-existent paths" >&2
+      exit 1
+    fi
+    mkdir -p "$AUDIT_META_DIR"
+
+    # 1. Freeze the portable prefix export and record baseline SHA-256 hashes.
+    chmod -R a-w "$PREFIX_EXPORT"
+    (cd "$PREFIX_EXPORT" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) \
+      > "$AUDIT_META_DIR/prefix-export.sha256"
+
+    # 2. Import the portable prefix into a fresh keyed store (validates manifest
+    #    file hashes/lengths, keys state, and runs full-history verification).
+    postfiat-node snapshot-import \
+      --snapshot-dir "$PREFIX_EXPORT" \
+      --data-dir "$FRESH_PREFIX_STORE" \
+      > "$AUDIT_META_DIR/snapshot-import-status.json"
+
+    # 3. Apply Step 1's verification and identity gates to the imported store
+    #    (relaxing only last_height >= $h_pre when H_prefix < H_PRE_CUTOVER).
+    export AUDIT_WORK_DIR="$FRESH_PREFIX_STORE"
+    export AUDIT_EXPORT_DIR="$PREFIX_EXPORT"
+    postfiat-node verify-state --data-dir "$AUDIT_WORK_DIR" \
+      > "$AUDIT_META_DIR/verify-state.json"
+    postfiat-node verify-shielded --data-dir "$AUDIT_WORK_DIR" \
+      > "$AUDIT_META_DIR/verify-shielded.json"
+    postfiat-node history-status --data-dir "$AUDIT_WORK_DIR" \
+      > "$AUDIT_META_DIR/history-status.json"
+
+    jq -e \
+      --arg chain "$EXPECTED_CHAIN_ID" \
+      --arg genesis "$EXPECTED_GENESIS_HASH" \
+      '.verified == true and .block_log.verified == true and .shielded.verified == true
+       and .chain_id == $chain and .genesis_hash == $genesis' \
+      "$AUDIT_META_DIR/verify-state.json"
+    jq -e '.verified == true' "$AUDIT_META_DIR/verify-shielded.json"
+    jq -e \
+      --arg chain "$EXPECTED_CHAIN_ID" \
+      --arg genesis "$EXPECTED_GENESIS_HASH" \
+      '.block_log_verified == true and .chain_id == $chain and .genesis_hash == $genesis
+       and .local_block_range.first_height == 1
+       and .local_block_range.count == .local_block_range.last_height' \
+      "$AUDIT_META_DIR/history-status.json"
+    jq -e -n \
+      --arg chain "$EXPECTED_CHAIN_ID" \
+      --arg genesis "$EXPECTED_GENESIS_HASH" \
+      --slurpfile m "$PREFIX_EXPORT/snapshot_manifest.json" \
+      --slurpfile v "$AUDIT_META_DIR/verify-state.json" \
+      '$m[0].chain_id == $chain and $m[0].genesis_hash == $genesis
+       and $m[0].block_height == $v[0].block_log.block_count
+       and $m[0].block_tip_hash == $v[0].block_log.tip_hash
+       and $m[0].state_root == $v[0].block_log.state_root'
+
+    # 4. Confirm the frozen portable prefix export is unchanged.
+    (cd "$PREFIX_EXPORT" && sha256sum -c "$AUDIT_META_DIR/prefix-export.sha256")
+    ```
+
+- **For either verified prefix (`1..=H_prefix`), keep the originally requested
+  audit tip (`H_audit`) separate from the verified prefix identity:** record the
+  verified prefix's `block_height` (`H_prefix`), `block_tip_hash`
+  (`prefix_block_tip_hash`), and `state_root` (`prefix_state_root`) in separate
+  fields from the originally requested audit tip (`H_audit`). Record the
+  uncovered tail heights as a block-coverage gap for each affected verdict
+  (`(H_prefix + 1)..=H_PRE_CUTOVER` for Verdict 1 if `H_prefix < H_PRE_CUTOVER`;
+  `(H_prefix + 1)..=H_audit` for Verdict 2 if `H_prefix < H_audit`), continue
+  Steps 2–4 against that verified prefix (`1..=H_prefix` and its `shielded.json`
+  at `H_prefix`, so `H_covered = H_prefix`), and apply each verdict's single
+  precedence rule once (a verified discrepancy inside the independently
+  authenticated prefix still takes precedence over the uncovered tail; without a
+  discrepancy, uncovered heights inside a verdict's window leave that verdict
+  `inconclusive`).
 - **If no separately authenticated prefix archive is available:** stop archive
   extraction at the Step 1 failure, record the verification failure and
   unavailable block range as an archive-coverage gap, do not run Step 2 or Step
@@ -401,7 +491,9 @@ Read `$AUDIT_EXPORT_DIR/genesis.json`, `$AUDIT_EXPORT_DIR/blocks.json`,
      verdict's window leaves that verdict `inconclusive`).
    - Record explicitly whether any shielded block exists in any audited empty
      sub-range (for example, `2260..=2263` on `postfiat-wan-devnet-2`) and in
-     `(H_PRE_CUTOVER + 1)..=H_audit` if `H_audit > H_PRE_CUTOVER`.
+     `(H_PRE_CUTOVER + 1)..=H_covered` if `H_covered > H_PRE_CUTOVER` (while
+     recording `(H_prefix + 1)..=H_audit` as an uncovered tail whenever auditing
+     a separately authenticated prefix with `H_prefix < H_audit`).
 2. **Bind every shielded block to its exact archived batch (both canonical
    formats) and ordered receipts.**
    - `batch_archive.json` (`SnapshotBatchArchive`, written via
@@ -460,7 +552,8 @@ Read `$AUDIT_EXPORT_DIR/genesis.json`, `$AUDIT_EXPORT_DIR/blocks.json`,
      consensus-allowlisted legacy receipt-ID drift), and then filter to
      Asset-Orchard actions for Step 2.3.
 3. **Replay every accepted Asset-Orchard action from genesis (`0` balances)
-   through `H_audit` in block/action order:**
+   through `H_covered` (`H_audit`, or `H_prefix` on a separately authenticated
+   prefix) in block/action order:**
    - **Rejected actions (`receipt.accepted == false`):** zero nullifiers, zero
      commitments, zero balance changes.
    - **`asset_orchard_ingress_v1` (replay-only historical ingress) and
@@ -508,11 +601,29 @@ Read `$AUDIT_EXPORT_DIR/genesis.json`, `$AUDIT_EXPORT_DIR/blocks.json`,
      `output_commitment` (must be unique). Again, do **not** add the inner
      `output_validity_action.nullifier` to the spent nullifier set at creation.
 4. **Compare exact ordered outputs, exact sets, and exact balance maps against
-   `$AUDIT_EXPORT_DIR/shielded.json` at `H_audit` (not merely counts):**
-   - Exact ordered list equality for `shielded.orchard.output_commitments`.
-   - Exact set equality for `shielded.orchard.nullifiers`.
-   - Exact per-asset equality for every `(asset_id, ingress_total, egress_total, live_total)`
-     entry in `shielded.orchard.asset_orchard_balances`.
+   `$AUDIT_EXPORT_DIR/shielded.json` at `H_covered` (`H_audit`, or `H_prefix` on
+   a separately authenticated prefix)—not merely counts:**
+   - **If zero accepted Asset-Orchard actions occurred in `1..=H_covered`:** an
+     absent Orchard pool (`shielded.orchard` omitted/`null`, with
+     `verify-shielded.json` reporting `verified == true`, `orchard_pool_id == ""`,
+     `orchard_output_count == 0`, and `orchard_nullifier_count == 0`) or an
+     existing Orchard pool of a different kind (`shielded.orchard.pool_id !=
+     "asset-orchard-v1"`, with empty `asset_orchard_balances` and
+     `asset_orchard_outputs`) is a valid state—record explicitly that
+     Asset-Orchard has no pool/outputs at `H_covered`. Conversely, if
+     `shielded.orchard` has `pool_id == "asset-orchard-v1"` with any
+     commitments, nullifiers, or `asset_orchard_balances`, or if a
+     non-Asset-Orchard pool carries non-empty `asset_orchard_balances` or
+     `asset_orchard_outputs`, that contradicts verified history and requires
+     investigation.
+   - **If one or more accepted Asset-Orchard actions occurred in
+     `1..=H_covered`:** `shielded.orchard` must be present with
+     `pool_id == "asset-orchard-v1"` (an absent pool or different `pool_id`
+     contradicts verified history and requires investigation), and must match:
+     - Exact ordered list equality for `shielded.orchard.output_commitments`.
+     - Exact set equality for `shielded.orchard.nullifiers`.
+     - Exact per-asset equality for every `(asset_id, ingress_total, egress_total, live_total)`
+       entry in `shielded.orchard.asset_orchard_balances`.
 
 Save the complete ordered list of accepted actions, their heights, batch IDs,
 anchors, output commitments, and nullifiers for Step 4.
@@ -557,45 +668,108 @@ jq -e '.verified == true and .block_log.verified == true and .shielded.verified 
   "$AUDIT_META_DIR/verify-state.json" >/dev/null
 jq -e '.verified == true' "$AUDIT_META_DIR/verify-shielded.json" >/dev/null
 
-mkdir -p "$AUDIT_META_DIR/note-status"
-chmod 700 "$AUDIT_META_DIR/note-status"
-: > "$AUDIT_META_DIR/note-status/failed-notes.tsv"
+# Confirm verify-shielded.json agrees with the verified export's shielded.json
+# on Orchard pool identity before running note lookups.
+ORCHARD_POOL_ID="$(jq -r '.orchard_pool_id // ""' "$AUDIT_META_DIR/verify-shielded.json")"
+EXPORT_POOL_ID="$(jq -r '.orchard.pool_id // ""' "$AUDIT_EXPORT_DIR/shielded.json")"
+EXPORT_AO_BALANCES="$(jq -r '(.orchard.asset_orchard_balances // []) | length' "$AUDIT_EXPORT_DIR/shielded.json")"
+EXPORT_AO_OUTPUTS="$(jq -r '(.orchard.asset_orchard_outputs // []) | length' "$AUDIT_EXPORT_DIR/shielded.json")"
+if [ "$ORCHARD_POOL_ID" != "$EXPORT_POOL_ID" ]; then
+  echo "ERROR: verify-shielded orchard_pool_id ('$ORCHARD_POOL_ID') disagrees with export shielded.json ('$EXPORT_POOL_ID')" >&2
+  exit 1
+fi
+if [ "$ORCHARD_POOL_ID" != "asset-orchard-v1" ] && { [ "$EXPORT_AO_BALANCES" != "0" ] || [ "$EXPORT_AO_OUTPUTS" != "0" ]; }; then
+  echo "ERROR: non-Asset-Orchard pool ('$ORCHARD_POOL_ID') has Asset-Orchard balances or outputs; investigate" >&2
+  exit 1
+fi
 
-shopt -s nullglob
-for note_file in "$NOTES_DIR"/*.json; do
-  label="$(basename "$note_file" .json)"
-  tmp_out="$AUDIT_META_DIR/note-status/${label}.status.json.tmp"
-  err_out="$AUDIT_META_DIR/note-status/${label}.err"
-  rm -f "$tmp_out" "$err_out"
+# Isolate every invocation in a fresh 0700 result directory bound to the verified
+# snapshot identity (AssetOrchardNoteStatusReport carries snapshot-dependent
+# pool_output/spent/spendable fields with no height, tip hash, or state root).
+export NOTE_STATUS_DIR
+NOTE_STATUS_DIR="$(mktemp -d "$AUDIT_META_DIR/note-status-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")"
+chmod 700 "$NOTE_STATUS_DIR"
+jq '{chain_id, genesis_hash, block_height: .block_log.block_count, block_tip_hash: .block_log.tip_hash, state_root: .block_log.state_root}' \
+  "$AUDIT_META_DIR/verify-state.json" > "$NOTE_STATUS_DIR/snapshot-identity.json"
+: > "$NOTE_STATUS_DIR/succeeded-notes.tsv"
+: > "$NOTE_STATUS_DIR/failed-notes.tsv"
 
-  if postfiat-node asset-orchard-note-status \
-      --data-dir "$AUDIT_WORK_DIR" \
-      --note-file "$note_file" \
-      > "$tmp_out" 2> "$err_out" \
-    && jq -e '.schema == "postfiat-asset-orchard-note-status-report-v1"' \
-      "$tmp_out" >/dev/null 2>> "$err_out"; then
-    mv "$tmp_out" "$AUDIT_META_DIR/note-status/${label}.status.json"
-    rm -f "$err_out"
-  else
-    rc=$?
-    rm -f "$tmp_out" "$AUDIT_META_DIR/note-status/${label}.status.json"
-    printf '%s\t%s\n' "$label" "$rc" >> "$AUDIT_META_DIR/note-status/failed-notes.tsv"
-  fi
-done
+# Before the first Asset-Orchard deposit (orchard_pool_id == "") or when only a
+# different Orchard pool kind exists (orchard_pool_id != "asset-orchard-v1"),
+# asset-orchard-note-status refuses before opening any note file. If the
+# verified export and Step 2's accepted actions agree Asset-Orchard has zero
+# outputs at the covered height, record that state and skip note lookup.
+if [ "$ORCHARD_POOL_ID" != "asset-orchard-v1" ]; then
+  jq -n --arg pool_id "$ORCHARD_POOL_ID" \
+    '{orchard_pool_id: $pool_id, asset_orchard_pool_present: false, note_lookup_skipped: true}' \
+    > "$NOTE_STATUS_DIR/pool-status.json"
+  echo "INFO: no asset-orchard-v1 pool at covered height (orchard_pool_id='${ORCHARD_POOL_ID}'); confirm Step 2 accepted Asset-Orchard actions == 0, record zero Asset-Orchard outputs, and skip note lookup." >&2
+else
+  jq -n --arg pool_id "$ORCHARD_POOL_ID" \
+    '{orchard_pool_id: $pool_id, asset_orchard_pool_present: true, note_lookup_skipped: false}' \
+    > "$NOTE_STATUS_DIR/pool-status.json"
+
+  shopt -s nullglob
+  for note_file in "$NOTES_DIR"/*.json; do
+    label="$(basename "$note_file" .json)"
+    tmp_out="$NOTE_STATUS_DIR/${label}.status.json.tmp"
+    err_out="$NOTE_STATUS_DIR/${label}.err"
+    rm -f "$tmp_out" "$err_out"
+
+    if postfiat-node asset-orchard-note-status \
+        --data-dir "$AUDIT_WORK_DIR" \
+        --note-file "$note_file" \
+        > "$tmp_out" 2> "$err_out" \
+      && jq -e '.schema == "postfiat-asset-orchard-note-status-report-v1"' \
+        "$tmp_out" >/dev/null 2>> "$err_out"; then
+      mv "$tmp_out" "$NOTE_STATUS_DIR/${label}.status.json"
+      printf '%s\t%s\n' "$label" "$NOTE_STATUS_DIR/${label}.status.json" >> "$NOTE_STATUS_DIR/succeeded-notes.tsv"
+      rm -f "$err_out"
+    else
+      rc=$?
+      rm -f "$tmp_out" "$NOTE_STATUS_DIR/${label}.status.json"
+      printf '%s\t%s\n' "$label" "$rc" >> "$NOTE_STATUS_DIR/failed-notes.tsv"
+    fi
+  done
+fi
 ```
 
-Admit only valid `${label}.status.json` reports produced by successful runs into
-Step 3b and Step 4. Inspect `$AUDIT_META_DIR/note-status/failed-notes.tsv` and
-each `${label}.err` offline (keeping both inside the `0700` confidential
-directory): treat individual unreadable, malformed, or invalid note files as
-**confidential note-evidence gaps** without halting reconciliation of the
-remaining valid notes (and apply each verdict's single precedence rule once so
-verified discrepancies still take precedence over gaps). Keep archive and store
-failures strictly separate: if Step 1's verification gate failed, or if a
-recorded error indicates a store read failure (such as unreadable `genesis` or
-`shielded` state or a missing/mismatched pool in `$AUDIT_WORK_DIR`), stop and
-handle it as an archive-verification failure under Step 1 rather than a note
-gap.
+Consume only the current invocation's `$NOTE_STATUS_DIR`—specifically the valid
+`${label}.status.json` files listed in `$NOTE_STATUS_DIR/succeeded-notes.tsv`,
+verified against `$NOTE_STATUS_DIR/snapshot-identity.json`—into Step 3b and Step
+4. Never reuse a shared `note-status` directory across retries or snapshots:
+`AssetOrchardNoteStatusReport` carries snapshot-dependent `pool_output`,
+`spent`, and `spendable` fields without height, tip hash, or state root, so
+leftover reports from an earlier run cannot be distinguished from current-run
+results.
+
+Inspect `$NOTE_STATUS_DIR/failed-notes.tsv` and each `${label}.err` offline
+(keeping all outputs inside the `0700` confidential directory): treat individual
+unreadable, malformed, or invalid note files as **confidential note-evidence
+gaps** without halting reconciliation of the remaining valid notes (and apply
+each verdict's single precedence rule once so verified discrepancies still take
+precedence over gaps). Keep valid pre-deposit histories distinct from archive
+and store failures:
+
+- **Valid history with no Asset-Orchard pool:** a verified store or prefix that
+  precedes the first Asset-Orchard deposit (`shielded.orchard` omitted, so
+  `verify-shielded.json` reports `verified == true` with `orchard_pool_id == ""`,
+  `orchard_output_count == 0`, and `orchard_nullifier_count == 0`) or carries
+  only a different Orchard pool kind (`orchard_pool_id != "asset-orchard-v1"`,
+  such as legacy `orchard-v1`) is valid when the verified export and Step 2's
+  accepted actions agree that Asset-Orchard has zero outputs at `H_covered`. In
+  both cases, `asset-orchard-note-status` refuses before opening `--note-file`
+  (`AssetOrchard pool is empty; ...`); record `$NOTE_STATUS_DIR/pool-status.json`
+  confirming zero Asset-Orchard outputs at `H_covered` and skip note lookup
+  rather than flagging an archive failure.
+- **Unreadable store or contradicting pool:** if Step 1's verification gate
+  failed, if `$AUDIT_WORK_DIR` fails to read `genesis` or `shielded` state, or
+  if the pool state contradicts verified history (for example, `verify-shielded.json`
+  and `shielded.json` disagree, accepted Asset-Orchard actions exist in
+  `1..=H_covered` while the pool is absent or has a different `pool_id`, or
+  `asset-orchard-note-status` returns a pool-absent error despite
+  `verify-shielded.json` reporting `asset-orchard-v1`), stop and investigate as
+  an archive-verification or state-consistency failure rather than a note gap.
 
 `asset-orchard-note-status` omits signing and viewing secrets (`nk`, `rivk`,
 `spend_auth_signing_key`, `rseed`), but its `AssetOrchardNoteStatusReport` JSON
@@ -660,7 +834,8 @@ Maintain two explicitly distinct evidence levels per `output_commitment`:
    supplies `asset_id`, `amount`, `output_commitment`, authenticated
    `nullifier`, `pool_output == true`, `spent`, and `spendable`. Required for
    matching any **private spend** (swap, private egress, private primary) and
-   for classifying any note as **unspent** at `H_audit`.
+   for classifying any note as **unspent** at `H_covered` (`H_audit`, or
+   `H_prefix` on a separately authenticated prefix).
 2. **Public amount opening only** (from an on-chain `asset_orchard_ingress_v1`
    payload's `note` [`AssetOrchardIngressNote`], **or** from an on-chain
    `asset_orchard_ingress_v2` payload carrying a verified five-field
@@ -695,11 +870,18 @@ authenticated note records, plus any verified on-chain `asset_orchard_ingress_v1
 `note` openings, any verified on-chain `asset_orchard_ingress_v2`
 `commitment_opening` payloads, and any verified on-chain
 `asset_orchard_egress_v1` disclosed-egress openings) against
-`shielded.orchard.output_commitments` at `H_audit`:
+`shielded.orchard.output_commitments` at `H_covered` (`H_audit`, or `H_prefix`
+on a separately authenticated prefix; treating a verified absent or
+non-Asset-Orchard pool with zero accepted Asset-Orchard actions in
+`1..=H_covered` as an empty commitment set `[]`):
 
-- Every commitment in `shielded.orchard.output_commitments` must appear in the
-  unique opened set, and no verified record may refer to an absent commitment
-  (exact set equality; zero unexplained outputs).
+- Every commitment in `shielded.orchard.output_commitments` at `H_covered` must
+  appear in the unique opened set, and no verified record may refer to an absent
+  commitment (exact set equality; zero unexplained outputs). When auditing a
+  separately authenticated prefix with `H_prefix < H_audit`, also retain the
+  uncovered tail block-coverage gaps (`(H_prefix + 1)..=H_PRE_CUTOVER` for
+  Verdict 1 if `H_prefix < H_PRE_CUTOVER`; `(H_prefix + 1)..=H_audit` for
+  Verdict 2).
 - Both `asset_orchard_ingress_v1` and `asset_orchard_ingress_v2`
   `commitment_opening` count **only as public amount openings**: they establish
   deposit `(asset_id, amount)` binding (including for Verdict 1), but unless
@@ -723,7 +905,8 @@ authenticated note records, plus any verified on-chain `asset_orchard_ingress_v1
 
 ### 4b. Reconcile every accepted action in exact transaction order
 
-Walk all accepted Asset-Orchard actions from block 1 through `H_audit` in exact
+Walk all accepted Asset-Orchard actions from block 1 through `H_covered`
+(`H_audit`, or `H_prefix` on a separately authenticated prefix) in exact
 block/batch/action order, maintaining the set of created-so-far unspent
 commitments and the retained Merkle root history (`root_history`). Track
 discrepancies and gaps separately for `1..=H_PRE_CUTOVER` (Verdict 1) and
@@ -827,10 +1010,12 @@ discrepancies and gaps separately for `1..=H_PRE_CUTOVER` (Verdict 1) and
 ### 4c. Complete nullifier reconciliation and non-circular solvency check (Verdict 2)
 
 1. **Exact nullifier match:** Confirm the set of all spent nullifiers matched
-   in Step 4b equals `shielded.orchard.nullifiers` at `H_audit` (zero
-   unexplained spends, zero unmatched on-chain nullifiers).
+   in Step 4b equals `shielded.orchard.nullifiers` at `H_covered` (treating a
+   verified absent or non-Asset-Orchard pool with zero accepted Asset-Orchard
+   actions in `1..=H_covered` as an empty set; zero unexplained spends, zero
+   unmatched on-chain nullifiers).
 2. **Unspent authentication and union-of-assets sum:** Let `U` be the set of
-   unique commitments created in `1..=H_audit` that were never matched to any
+   unique commitments created in `1..=H_covered` that were never matched to any
    spend in Step 4b. Every commitment in `U` **must** have a Step 3
    authenticated note record with ownership consistency verified and
    `report.spendable == true` (a public amount opening from
@@ -841,14 +1026,16 @@ discrepancies and gaps separately for `1..=H_PRE_CUTOVER` (Verdict 1) and
    if any solvency discrepancy is proven in `1..=H_audit`, otherwise
    `inconclusive`). Let `Assets` be the union of
    all `asset_id` values present in `U` and all `asset_id` values present in
-   `shielded.orchard.asset_orchard_balances` (treating any asset absent from
+   `shielded.orchard.asset_orchard_balances` at `H_covered` (empty when no
+   Asset-Orchard pool exists at `H_covered`; treating any asset absent from
    `asset_orchard_balances` as `live_total = 0`).
 3. **Per-asset solvency equality:** For every asset `A` in `Assets`, confirm:
    `sum(report.amount for report in U where report.asset_id == A) == live_total[A]`.
 4. **Verdict 2 gate:** Report **`solvent`** at
    `(H_audit, block_tip_hash, state_root)` **only** when zero
    solvency/accounting discrepancies exist, unexplained outputs = 0,
-   unexplained spends = 0, missing blocks in `1..=H_audit` = 0, notes lacking
+   unexplained spends = 0, missing blocks in `1..=H_audit` = 0 (including zero
+   uncovered tail heights when recovering from a prefix), notes lacking
    required ownership/nullifier authentication = 0, and every asset in `Assets`
    balances exactly. Report **`insolvent / discrepancy`** whenever any verified
    solvency/accounting contradiction occurs (even alongside coverage gaps);
@@ -867,9 +1054,15 @@ wallet note files, private openings, or confidential per-note
   `1..=2263` on `postfiat-wan-devnet-2`), and whether any shielded actions
   occurred in any audited empty sub-range (e.g., `2260..=2263` on
   `postfiat-wan-devnet-2`).
-- **Solvency snapshot identity:** `H_audit`, `block_tip_hash`, `state_root`,
-  and intervening action coverage (`(H_PRE_CUTOVER + 1)..=H_audit` if
-  `H_audit > H_PRE_CUTOVER`).
+- **Requested audit tip (Verdict 2 target):** `H_audit`, `block_tip_hash`,
+  `state_root` (when known for the requested tip), and intervening action
+  coverage (`(H_PRE_CUTOVER + 1)..=H_covered` if `H_covered > H_PRE_CUTOVER`).
+- **Verified prefix identity (when auditing a separately authenticated prefix
+  with `H_prefix < H_audit`):** `H_prefix`, `prefix_block_tip_hash`,
+  `prefix_state_root`, whether an `asset-orchard-v1` pool existed at
+  `H_prefix`, and the uncovered tail ranges (`(H_prefix + 1)..=H_PRE_CUTOVER`
+  for Verdict 1 if `H_prefix < H_PRE_CUTOVER`; `(H_prefix + 1)..=H_audit` for
+  Verdict 2).
 - **Verdict 1 — Observed economic misuse (`1..=H_PRE_CUTOVER`):** `reconciled`
   ("no unexplained economic discrepancy in the covered pre-cutover history"),
   `inconclusive` (naming every missing block, unopened output commitment,
@@ -894,5 +1087,6 @@ linked note reports, or exploit details in public channels.
 
 Remove temporary working copies (`$AUDIT_WORK_DIR`), temporary note copies from
 `$NOTES_DIR`, and temporary confidential status reports from
-`$AUDIT_META_DIR/note-status` when finished (retaining only what is required
-under restricted offline custody if an incident investigation is opened).
+`$NOTE_STATUS_DIR` (and any earlier `$AUDIT_META_DIR/note-status-*` directories)
+when finished (retaining only what is required under restricted offline custody
+if an incident investigation is opened).
