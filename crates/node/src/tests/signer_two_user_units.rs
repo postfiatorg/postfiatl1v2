@@ -68,6 +68,7 @@ fn sha256_file(path: &Path) -> String {
 /// The key-file (single-user) units, byte for byte as before the two-user
 /// shape existed: the digests were measured on `5a69b481a`, the RPC unit's
 /// again after the finality vote deadline and explicit owned-lane switches were added.
+/// The transport unit includes the request-worker task limit.
 /// The live validators run these until they move to the signer; the shape is
 /// no longer the default and is asked for with `--signer-shape key-file`.
 #[test]
@@ -87,7 +88,7 @@ fn key_file_stage_writes_the_single_user_units_unchanged() {
         [
             "dc93f0c8fb8adb580c7debfd078bc1555c461441eac9922627369ac9821e999f",
             "3f010ff03c5430bff047d0e443ab00ec9991480d57af9ac2fa81066c14b32698",
-            "2e3fadc4599e64dc560f61c166eafd8d7d1ffe0d862a9ccc7e44a669e999e391",
+            PINNED_DEFAULT_TRANSPORT_UNITS[0],
             "c7c02c1bfe86ca1f76d893820f7c0db0a11079664d56907ac57a5d8096f3d1d0",
             "579174bdbeb27cbcac0d804750add15da014d23e30c8f69c6e5ff86ae32dc3f9",
         ]
@@ -97,7 +98,7 @@ fn key_file_stage_writes_the_single_user_units_unchanged() {
 
 /// Every validator's key-file transport unit, byte for byte as before the
 /// transport process could sign through the signer: the digests were
-/// measured on `2ef121d54`.
+/// updated for the transport worker limit (`TasksMax=4096`).
 #[test]
 fn key_file_stage_writes_every_transport_unit_unchanged() {
     let root = unique_test_dir("postfiat-two-user-default-transport");
@@ -115,12 +116,12 @@ fn key_file_stage_writes_every_transport_unit_unchanged() {
 }
 
 const PINNED_DEFAULT_TRANSPORT_UNITS: [&str; 6] = [
-    "2e3fadc4599e64dc560f61c166eafd8d7d1ffe0d862a9ccc7e44a669e999e391",
-    "19a85a5001aaff9c49da2481e4817dca6e78a4664df1651eff58fc25c90ddb12",
-    "7ae012d184819cb2e988d58a70fcb6a1f8d2b3c69eb0a9f0d00d876fbed184f1",
-    "727574007721be97fdd03cf821e9fbf11d441219fdfe102a626d95e4b70a2a11",
-    "ff4aa08bff18bf28f41b089982f2193498a1a4bad2e48838307b51e0a2d76427",
-    "fdd5a3412b9f155ca36df62e9f2f236b63ca7dd9da86ad63a730b6c0b316a265",
+    "511e8de31791bdb1785fce7776457e34f6aef4dd95883c218c028ee7136c82f3",
+    "a8d8a010ad3a329f52e5c5b138b9eb79ba2acf08b2c1733a1c93e4f447f4600c",
+    "e77812c8b05dc4358d034a394885c7cdffed3d5c7a2eec9cca2645c65f97d722",
+    "ad2ab56658514bc95ed4b21068eec82cfc40a86f85b4084a9e15c6689e5935e6",
+    "799543c3df247f034af358a0fc63d57ab369002be0648c1842036724bcf288f4",
+    "0afb43ef301d3856e3a8ae9d6bd1f632fb3405824bad902a13b059a76f35e731",
 ];
 
 #[test]

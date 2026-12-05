@@ -48,8 +48,7 @@ pub(crate) const DEFAULT_MAX_VIEW_TIMEOUT_MS: u64 = 300_000;
 const DEFAULT_LOOP_POLL_MS: u64 = 100;
 const DEFAULT_LOOP_ROUND_TIMEOUT_MS: u64 = 15_000;
 /// Connections one `transport-validator-serve` pass accepts before the node
-/// command starts the next pass (the serve keeps one join handle per
-/// connection).
+/// command starts the next pass on the same listener.
 const DEFAULT_NODE_SERVE_CONNECTIONS_PER_PASS: usize = 100_000;
 /// The heartbeat file is rewritten at least this often while the loop runs.
 const HEARTBEAT_FILE_REFRESH_MS: u64 = 1_000;
@@ -437,6 +436,7 @@ fn topic_for_schema(schema: &str) -> Option<&'static str> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn send_validator_loop_message(
     data_dir: &Path,
     topology: &NetworkTopology,
@@ -445,6 +445,7 @@ fn send_validator_loop_message(
     schema: &str,
     body_json: &str,
     timeout_ms: u64,
+    stopping: &std::sync::atomic::AtomicBool,
 ) -> Result<ValidatorLoopAck, String> {
     let topic = topic_for_schema(schema)
         .ok_or_else(|| format!("validator loop schema `{schema}` has no topic"))?;
@@ -470,14 +471,12 @@ fn send_validator_loop_message(
     };
     let envelope_json = serde_json::to_string(&envelope)
         .map_err(|error| format!("validator loop envelope serialization failed: {error}"))?;
-    let mut stream = connect_transport_stream(&address, timeout_ms, "validator loop dial")?;
+    let stream = connect_transport_stream(&address, timeout_ms, "validator loop dial")?;
     set_stream_timeout(&stream, timeout_ms)?;
-    stream
-        .write_all(envelope_json.as_bytes())
-        .and_then(|_| stream.write_all(b"\n"))
-        .and_then(|_| stream.flush())
-        .map_err(|error| format!("validator loop send to `{target}` failed: {error}"))?;
-    let line = read_transport_line(&stream, "validator loop ack read")?;
+    write_transport_frame(&mut standalone_transport_writer(&stream)?, &envelope_json)?;
+    let line =
+        read_transport_line_detailed(&stream, "validator loop ack read", None, Some(stopping))
+            .map_err(TransportLineReadError::into_message)?;
     let _ = stream.shutdown(std::net::Shutdown::Both);
     if let Ok(error) = serde_json::from_str::<serde_json::Value>(&line) {
         if error.get("schema").and_then(serde_json::Value::as_str)
@@ -485,25 +484,30 @@ fn send_validator_loop_message(
         {
             return Err(format!(
                 "validator loop peer `{target}` refused: {}",
-                line.trim()
+                transport_text(line.trim(), TRANSPORT_DETAIL_BYTES)
             ));
         }
     }
-    let ack: ValidatorLoopAck = serde_json::from_str(&line)
+    let mut ack: ValidatorLoopAck = serde_json::from_str(&line)
         .map_err(|error| format!("validator loop ack parse failed: {error}"))?;
     if ack.from != target || ack.to != local_node_id {
         return Err(format!(
             "validator loop ack from `{}` is misaddressed",
-            ack.from
+            transport_text(&ack.from, TRANSPORT_KIND_BYTES)
         ));
     }
+    ack.detail.truncate(4);
+    for detail in &mut ack.detail {
+        *detail = transport_text(detail, TRANSPORT_DETAIL_BYTES).to_owned();
+    }
+    ack.message_id = transport_text(&ack.message_id, TRANSPORT_KIND_BYTES).to_owned();
     Ok(ack)
 }
 
 /// Called by the transport service for the two validator-loop schemas. The
 /// envelope must be signed by a validator in the topology and addressed here.
 pub(crate) fn handle_validator_loop_line(
-    stream: &mut TcpStream,
+    stream: &mut impl std::io::Write,
     data_dir: &Path,
     topology: &NetworkTopology,
     local_status: &StatusReport,
@@ -615,12 +619,9 @@ pub(crate) fn handle_validator_loop_line(
         }
         other => return Err(format!("validator loop schema `{other}` is not supported")),
     }
-    let ack_json = serde_json::to_string(&ack)
-        .map_err(|error| format!("validator loop ack serialization failed: {error}"))?;
+    write_json_line(stream, &ack)?;
     stream
-        .write_all(ack_json.as_bytes())
-        .and_then(|_| stream.write_all(b"\n"))
-        .and_then(|_| stream.flush())
+        .flush()
         .map_err(|error| format!("validator loop ack write failed: {error}"))
 }
 
@@ -1110,7 +1111,9 @@ enum PeerJob {
     Timeout(String),
 }
 
+#[derive(Default)]
 struct PeerWorkers {
+    stopping: Arc<std::sync::atomic::AtomicBool>,
     senders: BTreeMap<String, mpsc::SyncSender<PeerJob>>,
     handles: Vec<thread::JoinHandle<()>>,
 }
@@ -1124,6 +1127,7 @@ impl PeerWorkers {
         timeout_ms: u64,
         events: Arc<Mutex<Option<std::fs::File>>>,
     ) -> Self {
+        let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut senders = BTreeMap::new();
         let mut handles = Vec::new();
         for peer in peers {
@@ -1133,8 +1137,12 @@ impl PeerWorkers {
             let local = local_node_id.to_string();
             let target = peer.clone();
             let events = Arc::clone(&events);
+            let stopping = Arc::clone(&stopping);
             handles.push(thread::spawn(move || {
                 while let Ok(job) = receiver.recv() {
+                    if stopping.load(Ordering::Acquire) {
+                        break;
+                    }
                     let (schema, body, label) = match job {
                         PeerJob::Share(entries) => {
                             let count = entries.len();
@@ -1152,7 +1160,7 @@ impl PeerWorkers {
                         }
                     };
                     let result = send_validator_loop_message(
-                        &data_dir, &topology, &local, &target, schema, &body, timeout_ms,
+                        &data_dir, &topology, &local, &target, schema, &body, timeout_ms, &stopping,
                     );
                     if let Err(error) = result {
                         write_loop_event(
@@ -1166,7 +1174,11 @@ impl PeerWorkers {
             }));
             senders.insert(peer.clone(), sender);
         }
-        Self { senders, handles }
+        Self {
+            stopping,
+            senders,
+            handles,
+        }
     }
 
     fn send(&self, peer: &str, job: PeerJob) {
@@ -1202,6 +1214,7 @@ impl PeerWorkers {
     }
 
     fn stop(self) {
+        self.stopping.store(true, Ordering::Release);
         drop(self.senders);
         for handle in self.handles {
             let _ = handle.join();
@@ -3126,6 +3139,7 @@ pub(crate) fn run_transport_validator_node_cli(flags: &[String]) -> Result<(), S
         signer_socket.as_deref(),
     )?;
     let shutdown = transport_runtime::transport_validator_shutdown_flag();
+    let mut pass_listener = None;
     let coordinated = run_coordinated_loop_and_serve(
         shutdown,
         move |shutdown| run_validator_loop(config, shutdown),
@@ -3142,8 +3156,7 @@ pub(crate) fn run_transport_validator_node_cli(flags: &[String]) -> Result<(), S
                 require_signed_proposal,
                 None,
                 catch_up_on_start,
-                #[cfg(test)]
-                None,
+                &mut pass_listener,
                 shutdown,
             )
             .map(|_| ())

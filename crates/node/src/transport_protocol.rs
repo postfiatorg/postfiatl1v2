@@ -150,19 +150,21 @@ pub(super) fn validate_transport_envelope_auth(
     if auth.schema != TRANSPORT_AUTH_SCHEMA {
         return Err(format!(
             "transport auth schema `{}` is not supported",
-            auth.schema
+            transport_text(&auth.schema, TRANSPORT_KIND_BYTES)
         ));
     }
     if auth.signer != frame.from {
         return Err(format!(
             "transport auth signer `{}` does not match frame sender `{}`",
-            auth.signer, frame.from
+            transport_text(&auth.signer, TRANSPORT_KIND_BYTES),
+            transport_text(&frame.from, TRANSPORT_KIND_BYTES)
         ));
     }
     if auth.algorithm_id != ML_DSA_65_ALGORITHM {
         return Err(format!(
             "transport auth signer `{}` uses unsupported algorithm `{}`",
-            auth.signer, auth.algorithm_id
+            transport_text(&auth.signer, TRANSPORT_KIND_BYTES),
+            transport_text(&auth.algorithm_id, TRANSPORT_KIND_BYTES)
         ));
     }
     let registry = read_transport_validator_registry(data_dir)?;
@@ -172,7 +174,7 @@ pub(super) fn validate_transport_envelope_auth(
     {
         return Err(format!(
             "transport auth signer `{}` does not match validator registry",
-            auth.signer
+            transport_text(&auth.signer, TRANSPORT_KIND_BYTES)
         ));
     }
     let public_key = decode_transport_hex(
@@ -189,7 +191,7 @@ pub(super) fn validate_transport_envelope_auth(
     if !ml_dsa_65_verify_with_context(&public_key, &message, &signature, TRANSPORT_AUTH_CONTEXT) {
         return Err(format!(
             "transport auth signature mismatch for `{}`",
-            auth.signer
+            transport_text(&auth.signer, TRANSPORT_KIND_BYTES)
         ));
     }
     Ok(())
@@ -654,8 +656,26 @@ impl TransportLineReadError {
 pub(super) fn read_transport_line_detailed(
     stream: &TcpStream,
     context: &str,
+    deadline: Option<Instant>,
+    stop: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<String, TransportLineReadError> {
-    let mut reader = BufReader::new(stream);
+    let timeout = stream
+        .read_timeout()
+        .map_err(|error| TransportLineReadError::Other(format!("{context} failed: {error}")))?;
+    let reader = transport_runtime::standalone_transport_reader(stream, timeout, deadline, stop);
+    let result = read_transport_line_from(reader, context);
+    // Persistent callers start the next frame with their configured budget.
+    let _ = stream.set_read_timeout(timeout);
+    result
+}
+
+/// `read_transport_line_detailed` over any byte source, so a caller can bound
+/// the whole read rather than each read call.
+pub(super) fn read_transport_line_from<R: std::io::Read>(
+    source: R,
+    context: &str,
+) -> Result<String, TransportLineReadError> {
+    let mut reader = BufReader::new(source);
     let mut bytes = Vec::new();
     let limit = MAX_TRANSPORT_FRAME_BYTES + 1;
     let read = reader
@@ -700,7 +720,8 @@ pub(super) fn read_transport_line_detailed(
 }
 
 pub(super) fn read_transport_line(stream: &TcpStream, context: &str) -> Result<String, String> {
-    read_transport_line_detailed(stream, context).map_err(TransportLineReadError::into_message)
+    read_transport_line_detailed(stream, context, None, None)
+        .map_err(TransportLineReadError::into_message)
 }
 
 pub(super) fn read_rpc_line<R: BufRead>(reader: &mut R, context: &str) -> Result<String, String> {
@@ -756,24 +777,38 @@ pub(super) fn write_transport_hello(
     stream: &mut TcpStream,
     hello: &TransportHello,
 ) -> Result<(), String> {
-    write_json_line(stream, hello)
+    write_json_line(&mut standalone_transport_writer(stream)?, hello)
 }
 
 pub(super) fn write_json_line<T: serde::Serialize>(
-    stream: &mut TcpStream,
+    stream: &mut impl std::io::Write,
     value: &T,
 ) -> Result<(), String> {
     let json = serde_json::to_string(value)
         .map_err(|error| format!("transport serialization failed: {error}"))?;
-    if json.len() as u64 > MAX_TRANSPORT_FRAME_BYTES {
-        return Err(format!(
-            "transport frame exceeded {MAX_TRANSPORT_FRAME_BYTES} bytes"
+    write_transport_frame(stream, &json)
+}
+
+pub(super) fn write_transport_frame(
+    stream: &mut impl std::io::Write,
+    json: &str,
+) -> Result<(), String> {
+    write_transport_frame_io(stream, json)
+        .map_err(|error| format!("transport write failed: {error}"))
+}
+
+pub(super) fn write_transport_frame_io(
+    stream: &mut impl std::io::Write,
+    json: &str,
+) -> std::io::Result<()> {
+    if json.len() as u64 >= MAX_TRANSPORT_FRAME_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("transport frame exceeded {MAX_TRANSPORT_FRAME_BYTES} bytes"),
         ));
     }
-    stream
-        .write_all(json.as_bytes())
-        .and_then(|_| stream.write_all(b"\n"))
-        .map_err(|error| format!("transport write failed: {error}"))
+    stream.write_all(json.as_bytes())?;
+    stream.write_all(b"\n")
 }
 
 pub(super) fn open_transport_event_log(path: &std::path::Path) -> Result<std::fs::File, String> {
@@ -825,7 +860,7 @@ pub(super) fn write_transport_validator_event(
             node_id: local_status.node_id.clone(),
             topology_id: topology.topology_id.clone(),
             connection_index,
-            kind: kind.to_string(),
+            kind: transport_text(kind, TRANSPORT_KIND_BYTES).to_owned(),
             outcome: outcome.to_string(),
             batch_ack,
             block_vote_response,
@@ -838,6 +873,18 @@ pub(super) fn write_transport_validator_event(
     Ok(())
 }
 
+pub(super) const TRANSPORT_KIND_BYTES: usize = 128;
+pub(super) const TRANSPORT_DETAIL_BYTES: usize = 1024;
+
+pub(super) fn transport_text(text: &str, limit: usize) -> &str {
+    &text[..text.floor_char_boundary(limit.min(text.len()))]
+}
+
+pub(super) fn bound_transport_hello_summary(hello: &mut TransportHello) {
+    hello.state_root = transport_text(&hello.state_root, TRANSPORT_KIND_BYTES).to_owned();
+    hello.block_tip_hash = transport_text(&hello.block_tip_hash, TRANSPORT_KIND_BYTES).to_owned();
+}
+
 pub(super) fn transport_validator_rejection(
     data_dir: &Path,
     topology: &NetworkTopology,
@@ -846,17 +893,24 @@ pub(super) fn transport_validator_rejection(
     kind: &str,
     error: String,
 ) -> Result<TransportValidatorServeRejection, String> {
-    let state_after = status(NodeOptions {
+    let state_after = match status(NodeOptions {
         data_dir: data_dir.to_path_buf(),
-    })
-    .map_err(|error| format!("transport validator service rejection status failed: {error}"))?;
+    }) {
+        Ok(current) => current,
+        Err(error) if error.to_string().contains("storage_writer_busy") => local_status.clone(),
+        Err(error) => {
+            return Err(format!(
+                "transport validator service rejection status failed: {error}"
+            ))
+        }
+    };
     Ok(TransportValidatorServeRejection {
         schema: "postfiat-transport-validator-serve-rejection-v1".to_string(),
         node_id: local_status.node_id.clone(),
         topology_id: topology.topology_id.clone(),
         connection_index,
-        kind: kind.to_string(),
-        error,
+        kind: transport_text(kind, TRANSPORT_KIND_BYTES).to_owned(),
+        error: transport_text(&error, TRANSPORT_DETAIL_BYTES).to_owned(),
         state: transport_hello(topology, &state_after),
     })
 }
@@ -873,6 +927,9 @@ pub(super) fn transport_envelope_schema(line: &str) -> Result<String, String> {
         .ok_or_else(|| "transport envelope is missing string schema".to_string())?;
     if schema.trim().is_empty() {
         return Err("transport envelope schema is empty".to_string());
+    }
+    if schema.len() > TRANSPORT_KIND_BYTES {
+        return Err("transport envelope schema exceeds length limit".to_string());
     }
     Ok(schema.to_string())
 }
@@ -902,7 +959,9 @@ pub(super) fn parse_transport_batch_ack(line: &str) -> Result<TransportBatchAck,
             .map_err(|error| format!("transport validator rejection parse failed: {error}"))?;
         return Err(format!(
             "transport batch rejected by `{}` for `{}`: {}",
-            rejection.node_id, rejection.kind, rejection.error
+            transport_text(&rejection.node_id, TRANSPORT_KIND_BYTES),
+            transport_text(&rejection.kind, TRANSPORT_KIND_BYTES),
+            transport_text(&rejection.error, TRANSPORT_DETAIL_BYTES)
         ));
     }
     if schema != TRANSPORT_BATCH_ACK_SCHEMA {
@@ -945,7 +1004,9 @@ pub(super) fn parse_transport_block_proposal_response(
             .map_err(|error| format!("transport validator rejection parse failed: {error}"))?;
         return Err(format!(
             "transport block proposal rejected by `{}` for `{}`: {}",
-            rejection.node_id, rejection.kind, rejection.error
+            transport_text(&rejection.node_id, TRANSPORT_KIND_BYTES),
+            transport_text(&rejection.kind, TRANSPORT_KIND_BYTES),
+            transport_text(&rejection.error, TRANSPORT_DETAIL_BYTES)
         ));
     }
     if schema != TRANSPORT_BLOCK_PROPOSAL_RESPONSE_SCHEMA {
@@ -961,6 +1022,13 @@ pub(super) fn parse_transport_block_proposal_response(
 /// rejection, as opposed to a transport failure.
 pub(super) const TRANSPORT_BLOCK_VOTE_REFUSAL_PREFIX: &str = "transport block vote rejected by";
 
+/// Prefix of the error for a vote request whose connection the peer's service
+/// did not take (rejection kind `connection`: at its open-connection cap or
+/// shutting down). It says nothing about the vote: the request is tried
+/// again. The changing detail stays in backquotes, out of the record class.
+pub(super) const TRANSPORT_CONNECTION_REFUSAL_PREFIX: &str =
+    "transport vote request connection refused by";
+
 pub(super) fn parse_transport_block_vote_response(
     line: &str,
 ) -> Result<TransportBlockVoteResponse, String> {
@@ -971,9 +1039,19 @@ pub(super) fn parse_transport_block_vote_response(
     if schema == "postfiat-transport-validator-serve-rejection-v1" {
         let rejection: TransportValidatorServeRejection = serde_json::from_str(line)
             .map_err(|error| format!("transport validator rejection parse failed: {error}"))?;
+        if rejection.kind == "connection" {
+            return Err(format!(
+                "{TRANSPORT_CONNECTION_REFUSAL_PREFIX} `{}` (`{}`): connection refused, connect \
+                 again later",
+                transport_text(&rejection.node_id, TRANSPORT_KIND_BYTES),
+                transport_text(&rejection.error, TRANSPORT_DETAIL_BYTES)
+            ));
+        }
         return Err(format!(
             "{TRANSPORT_BLOCK_VOTE_REFUSAL_PREFIX} `{}` for `{}`: {}",
-            rejection.node_id, rejection.kind, rejection.error
+            transport_text(&rejection.node_id, TRANSPORT_KIND_BYTES),
+            transport_text(&rejection.kind, TRANSPORT_KIND_BYTES),
+            transport_text(&rejection.error, TRANSPORT_DETAIL_BYTES)
         ));
     }
     if schema != TRANSPORT_BLOCK_VOTE_RESPONSE_SCHEMA {
@@ -1114,7 +1192,7 @@ pub(super) fn validate_transport_hello(
     if hello.schema != TRANSPORT_HELLO_SCHEMA {
         return Err(format!(
             "transport hello schema `{}` is not supported",
-            hello.schema
+            transport_text(&hello.schema, TRANSPORT_KIND_BYTES)
         ));
     }
     if hello.topology_id != topology.topology_id {
@@ -1123,7 +1201,7 @@ pub(super) fn validate_transport_hello(
     if topology.peer(&hello.node_id).is_none() {
         return Err(format!(
             "transport hello node `{}` is not in topology",
-            hello.node_id
+            transport_text(&hello.node_id, TRANSPORT_KIND_BYTES)
         ));
     }
     if hello.chain_id != local_status.chain_id
@@ -1132,7 +1210,7 @@ pub(super) fn validate_transport_hello(
     {
         return Err(format!(
             "transport hello from `{}` does not match local chain domain",
-            hello.node_id
+            transport_text(&hello.node_id, TRANSPORT_KIND_BYTES)
         ));
     }
     Ok(())
@@ -1146,7 +1224,7 @@ pub(super) fn validate_transport_batch_envelope(
     if envelope.schema != TRANSPORT_BATCH_SCHEMA {
         return Err(format!(
             "transport batch schema `{}` is not supported",
-            envelope.schema
+            transport_text(&envelope.schema, TRANSPORT_KIND_BYTES)
         ));
     }
     if envelope.topology_id != topology.topology_id {
@@ -1162,19 +1240,24 @@ pub(super) fn validate_transport_batch_envelope(
     if envelope.frame.topic != TRANSPORT_BATCH_TOPIC {
         return Err(format!(
             "transport batch topic `{}` is not supported",
-            envelope.frame.topic
+            transport_text(&envelope.frame.topic, TRANSPORT_KIND_BYTES)
         ));
     }
     if envelope.frame.to.as_deref() != Some(local_status.node_id.as_str()) {
         return Err(format!(
             "transport batch target mismatch: expected `{}` got `{:?}`",
-            local_status.node_id, envelope.frame.to
+            local_status.node_id,
+            envelope
+                .frame
+                .to
+                .as_deref()
+                .map(|to| transport_text(to, TRANSPORT_KIND_BYTES))
         ));
     }
     if topology.peer(&envelope.frame.from).is_none() {
         return Err(format!(
             "transport batch sender `{}` is not in topology",
-            envelope.frame.from
+            transport_text(&envelope.frame.from, TRANSPORT_KIND_BYTES)
         ));
     }
     serde_json::from_str::<serde_json::Value>(&envelope.payload_json)
@@ -1213,7 +1296,7 @@ pub(super) fn validate_transport_batch_ack(
     if ack.schema != TRANSPORT_BATCH_ACK_SCHEMA {
         return Err(format!(
             "transport batch ack schema `{}` is not supported",
-            ack.schema
+            transport_text(&ack.schema, TRANSPORT_KIND_BYTES)
         ));
     }
     if ack.topology_id != topology.topology_id {
@@ -1284,7 +1367,7 @@ pub(super) fn validate_transport_block_vote_request(
     if envelope.schema != TRANSPORT_BLOCK_VOTE_REQUEST_SCHEMA {
         return Err(format!(
             "transport block vote request schema `{}` is not supported",
-            envelope.schema
+            transport_text(&envelope.schema, TRANSPORT_KIND_BYTES)
         ));
     }
     if envelope.topology_id != topology.topology_id {
@@ -1293,19 +1376,24 @@ pub(super) fn validate_transport_block_vote_request(
     if envelope.frame.topic != TRANSPORT_BLOCK_VOTE_TOPIC {
         return Err(format!(
             "transport block vote request topic `{}` is not supported",
-            envelope.frame.topic
+            transport_text(&envelope.frame.topic, TRANSPORT_KIND_BYTES)
         ));
     }
     if envelope.frame.to.as_deref() != Some(local_status.node_id.as_str()) {
         return Err(format!(
             "transport block vote request target mismatch: expected `{}` got `{:?}`",
-            local_status.node_id, envelope.frame.to
+            local_status.node_id,
+            envelope
+                .frame
+                .to
+                .as_deref()
+                .map(|to| transport_text(to, TRANSPORT_KIND_BYTES))
         ));
     }
     if topology.peer(&envelope.frame.from).is_none() {
         return Err(format!(
             "transport block vote request sender `{}` is not in topology",
-            envelope.frame.from
+            transport_text(&envelope.frame.from, TRANSPORT_KIND_BYTES)
         ));
     }
     if envelope.block_height == 0 {
@@ -1314,7 +1402,7 @@ pub(super) fn validate_transport_block_vote_request(
     if !is_supported_transport_batch_kind(&envelope.batch_kind) {
         return Err(format!(
             "transport block vote request batch kind `{}` is not supported",
-            envelope.batch_kind
+            transport_text(&envelope.batch_kind, TRANSPORT_KIND_BYTES)
         ));
     }
     serde_json::from_str::<serde_json::Value>(&envelope.batch_json).map_err(|error| {
@@ -1351,7 +1439,7 @@ pub(super) fn validate_transport_block_vote_request(
     if proposal_kind != envelope.batch_kind {
         return Err(format!(
             "transport block vote request proposal batch kind `{proposal_kind}` does not match envelope kind `{}`",
-            envelope.batch_kind
+            transport_text(&envelope.batch_kind, TRANSPORT_KIND_BYTES)
         ));
     }
     if let Some(request) = envelope.consensus_v2.as_ref() {
@@ -1406,7 +1494,7 @@ pub(super) fn validate_transport_block_proposal_request(
     if topology.peer(&envelope.frame.from).is_none() {
         return Err(format!(
             "transport block proposal request sender `{}` is not in topology",
-            envelope.frame.from
+            transport_text(&envelope.frame.from, TRANSPORT_KIND_BYTES)
         ));
     }
     if envelope.block_height == 0
@@ -1420,7 +1508,7 @@ pub(super) fn validate_transport_block_proposal_request(
     if !is_supported_transport_batch_kind(&envelope.batch_kind) {
         return Err(format!(
             "transport block proposal request batch kind `{}` is not supported",
-            envelope.batch_kind
+            transport_text(&envelope.batch_kind, TRANSPORT_KIND_BYTES)
         ));
     }
     serde_json::from_str::<serde_json::Value>(&envelope.batch_json).map_err(|error| {
@@ -1565,7 +1653,7 @@ pub(super) fn validate_transport_block_vote_response(
     if response.schema != TRANSPORT_BLOCK_VOTE_RESPONSE_SCHEMA {
         return Err(format!(
             "transport block vote response schema `{}` is not supported",
-            response.schema
+            transport_text(&response.schema, TRANSPORT_KIND_BYTES)
         ));
     }
     if response.topology_id != topology.topology_id {
@@ -1596,7 +1684,7 @@ pub(super) fn validate_transport_block_vote_response(
     if response.vote.schema != "postfiat.block_vote.v1" {
         return Err(format!(
             "transport block vote response vote schema `{}` is not supported",
-            response.vote.schema
+            transport_text(&response.vote.schema, TRANSPORT_KIND_BYTES)
         ));
     }
     if response.vote.block_hash.is_some() || response.vote.proposal_hash.is_none() {
@@ -1651,7 +1739,8 @@ pub(super) fn default_transport_batch_kind() -> String {
 pub(super) fn validate_transport_batch_kind(batch_kind: &str) -> Result<(), String> {
     if !is_supported_transport_batch_kind(batch_kind) {
         return Err(format!(
-            "transport batch kind `{batch_kind}` is not supported"
+            "transport batch kind `{}` is not supported",
+            transport_text(batch_kind, TRANSPORT_KIND_BYTES)
         ));
     }
     Ok(())
@@ -1860,8 +1949,7 @@ pub(super) fn certified_delivery_response(
             .peer(target)
             .ok_or("unknown certified delivery peer")?;
         let address = socket_address(&target_peer.host, target_peer.rpc_port);
-        let mut stream =
-            connect_transport_stream(&address, 30_000, "legacy duplicate block lookup")?;
+        let stream = connect_transport_stream(&address, 30_000, "legacy duplicate block lookup")?;
         set_stream_timeout(&stream, 30_000)?;
         let id = &envelope.frame.message_id;
         let request = RpcRequest::new(
@@ -1869,7 +1957,7 @@ pub(super) fn certified_delivery_response(
             "blocks",
             serde_json::json!({"from_height":certified.block_height, "limit":1}),
         );
-        write_json_line(&mut stream, &request)?;
+        write_json_line(&mut standalone_transport_writer(&stream)?, &request)?;
         let line = read_transport_line(&stream, "legacy duplicate peer block")?;
         let response: RpcResponse = serde_json::from_str(&line).map_err(|e| e.to_string())?;
         response.validate_protocol().map_err(|e| e.to_string())?;
@@ -2233,8 +2321,13 @@ pub(super) fn connect_transport_stream(
     let connect_timeout_ms = timeout_ms.min(TRANSPORT_CONNECT_TIMEOUT_MAX_MS);
     let timeout = Duration::from_millis(connect_timeout_ms);
     let mut errors = Vec::with_capacity(addresses.len());
+    let deadline = Instant::now() + timeout;
     for address in addresses {
-        match TcpStream::connect_timeout(&address, timeout) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match TcpStream::connect_timeout(&address, remaining) {
             Ok(stream) => return Ok(stream),
             Err(error) => errors.push(format!("{address}: {error}")),
         }
@@ -3973,7 +4066,7 @@ mod transport_cli_tests {
         .expect("write derived block hash topology");
         create_transfer_batch(BatchTransferOptions {
             data_dir: data_dir.clone(),
-            key_file: None,
+            key_file: Some(data_dir.join(postfiat_node::FAUCET_KEY_FILE)),
             to: "pf1111111111111111111111111111111111111111".to_string(),
             amount: 100,
             batch_file: batch_file.clone(),
