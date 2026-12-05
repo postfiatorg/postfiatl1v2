@@ -803,4 +803,5 @@ mod recovery_v2 {
             assert!(!FASTPAY_CANCEL_ATTESTATION_SIGNING_TAG_V1.starts_with(tag));
         }
     }
+    include!("fastpay_reveal_pruning_tests.rs");
 }

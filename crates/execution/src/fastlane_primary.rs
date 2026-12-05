@@ -293,6 +293,9 @@ pub fn execute_fastlane_primary_transaction_with_compatibility(
                 }
             };
             let mut prospective = ledger.clone();
+            if compatibility.fastpay_reveal_pruning_v1_active(finalized_height) {
+                crate::prune_fastpay_recovery_reveals_v1(&mut prospective);
+            }
             let validator_public_keys = committee.validator_public_keys();
             let domain = committee.certificate_domain();
             let context = crate::FastPayRecoveryVerificationContext {
@@ -351,6 +354,9 @@ pub fn execute_fastlane_primary_transaction_with_compatibility(
                 }
             };
             let mut prospective = ledger.clone();
+            if compatibility.fastpay_reveal_pruning_v1_active(finalized_height) {
+                crate::prune_fastpay_recovery_reveals_v1(&mut prospective);
+            }
             let validator_public_keys = committee.validator_public_keys();
             let domain = committee.certificate_domain();
             let context = crate::FastPayRecoveryVerificationContext {
@@ -377,6 +383,9 @@ pub fn execute_fastlane_primary_transaction_with_compatibility(
             };
             match decided {
                 Ok(fence) => {
+                    if compatibility.fastpay_reveal_pruning_v1_active(finalized_height) {
+                        crate::prune_fastpay_recovery_reveals_v1(&mut prospective);
+                    }
                     *ledger = prospective;
                     match fence.decision {
                         postfiat_types::FastPayRecoveryDecisionV1::Confirmed { .. } => {
