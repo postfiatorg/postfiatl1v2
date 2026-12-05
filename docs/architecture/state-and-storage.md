@@ -48,6 +48,45 @@ flowchart LR
   ValidatorRegistry --> GovernanceReplay[Governance replay checks]
 ```
 
+## FastPay fence certificate storage
+
+The ledger keeps a fence for each decided lock. It records the input object IDs and
+versions, their successors, the decision, and the committee. FastPay checks these
+records before spending an input version again. A recovery request can arrive after
+the recovery window closes. For an already confirmed lock, recovery v2 checks the
+request signer against the owner in the original certificate. Cancelled fences
+carry no certificate. [Input-version check](https://github.com/postfiatorg/postfiatl1v2/blob/6f570456021e79dabe80f6814dfac749d0da2542/crates/execution/src/owned_transfer_recovery.rs#L726-L741) and [replay owner check](https://github.com/postfiatorg/postfiatl1v2/blob/6f570456021e79dabe80f6814dfac749d0da2542/crates/execution/src/owned_transfer_recovery.rs#L1142-L1162)
+
+| How the payment was confirmed | Where the certificate can be read |
+|---|---|
+| Direct FastPay, awaiting its first block | The speculative effect carries the certificate for replay and rollback. The anchor is written when a certified block includes the effect. |
+| Direct FastPay, anchored by a block | The transactional store keeps the full effect by lock ID. A retained checkpoint restores that entry from its ledger fence. |
+| Ordered recovery, confirmed from a reveal | Execution writes an ordered-recovery fence. Its certificate is available in the ledger. The block anchor index only covers confirmed consensusless pre-state effects. |
+
+[Ordered confirmation](https://github.com/postfiatorg/postfiatl1v2/blob/6f570456021e79dabe80f6814dfac749d0da2542/crates/execution/src/owned_transfer_recovery.rs#L1462-L1492)
+and the [block evidence rule](https://github.com/postfiatorg/postfiatl1v2/blob/6f570456021e79dabe80f6814dfac749d0da2542/crates/node/src/block_replay_wallet.rs#L3074-L3104)
+explain the difference between the two confirmed cases.
+
+A validator that reopens an intact database retains its existing anchors. A validator
+that restores a retained checkpoint rebuilds them. Pruning clears the index and
+repopulates it from the checkpoint ledger and the remaining blocks. For a direct
+payment whose block was pruned, the checkpoint fence supplies the certificate.
+Removing its copy would also remove the input needed to reconstruct the index.
+[Pruning and rebuild](https://github.com/postfiatorg/postfiatl1v2/blob/6f570456021e79dabe80f6814dfac749d0da2542/crates/storage/src/transactional.rs#L2086-L2137)
+and [checkpoint anchor construction](https://github.com/postfiatorg/postfiatl1v2/blob/6f570456021e79dabe80f6814dfac749d0da2542/crates/storage/src/transactional/fastpay_index.rs#L169-L229)
+
+At archive height 2,259 the compact ledger occupied 47,262,406 bytes. All 777 fences
+were direct, anchored confirmations. Their certificate values accounted for
+40,848,757 bytes. Omitting the certificate field would give about 6.40 MB for that
+ledger and about 825 bytes per fence on average. These are size estimates for that
+sample. Each payment would still add a fence, and the current limit is 65,536 fences.
+[Ledger growth profile and measurement packet](https://github.com/postfiatorg/postfiatl1v2/pull/506)
+
+Before governance can schedule this storage change, validators need a durable source
+for both kinds of confirmed certificate, available during block execution and
+authenticated on checkpoint restore. A release would also need a height-specific
+state commitment, exact historical replay, and mixed-version activation tests.
+
 ## Transactional finality-path store
 
 The storage-scaling milestone selected an embedded transactional `redb`
