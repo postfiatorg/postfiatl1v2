@@ -422,7 +422,9 @@ fn decode_signed_order(buf: &[u8]) -> Result<SignedOwnedTransferOrderV3, String>
         match num {
             1 => {
                 let raw = wire_bytes(&val, "order.owner_pubkey")?;
-                if raw.len() != ML_DSA_65_PUBKEY_BYTES {
+                if raw.len() != ML_DSA_65_PUBKEY_BYTES
+                    && !postfiat_types::root_accounts::is_everyday_public_key_len(raw.len())
+                {
                     return Err(format!(
                         "owner_pubkey must be {ML_DSA_65_PUBKEY_BYTES} bytes, got {}",
                         raw.len()
@@ -432,7 +434,10 @@ fn decode_signed_order(buf: &[u8]) -> Result<SignedOwnedTransferOrderV3, String>
             }
             2 => {
                 let raw = wire_bytes(&val, "order.owner_signature")?;
-                if raw.len() != ML_DSA_65_SIG_BYTES {
+                if raw.len() != ML_DSA_65_SIG_BYTES
+                    && !(cfg!(feature = "new-devnet-accounts")
+                        && raw.len() == postfiat_types::root_accounts::EVERYDAY.signature_len())
+                {
                     return Err(format!(
                         "owner_signature must be {ML_DSA_65_SIG_BYTES} bytes, got {}",
                         raw.len()
@@ -469,7 +474,11 @@ fn decode_signed_order(buf: &[u8]) -> Result<SignedOwnedTransferOrderV3, String>
                     match f {
                         1 => {
                             let raw = wire_bytes(&v, "output.owner_pubkey")?;
-                            if raw.len() != ML_DSA_65_PUBKEY_BYTES {
+                            if raw.len() != ML_DSA_65_PUBKEY_BYTES
+                                && !postfiat_types::root_accounts::is_everyday_public_key_len(
+                                    raw.len(),
+                                )
+                            {
                                 return Err(format!(
                                     "output.owner_pubkey must be {ML_DSA_65_PUBKEY_BYTES} bytes"
                                 ));

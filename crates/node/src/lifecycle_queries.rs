@@ -4343,12 +4343,33 @@ pub fn owned_objects(options: OwnedObjectsOptions) -> io::Result<OwnedObjectsRep
             format!("owner_public_key_hex must be valid hex: {error}"),
         )
     })?;
-    ml_dsa_65_validate_public_key(&owner_public_key).map_err(|error| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("owner_public_key_hex is not a valid ML-DSA-65 public key: {error}"),
+    let legacy_key = || {
+        ml_dsa_validate_public_key(&owner_public_key).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("owner_public_key_hex is not a valid ML-DSA-65 public key: {error}"),
+            )
+        })
+    };
+    #[cfg(feature = "new-devnet-accounts")]
+    if postfiat_types::root_accounts::is_everyday_public_key_len(owner_public_key.len()) {
+        let genesis = NodeStore::try_new(&options.data_dir)?.read_genesis()?;
+        if genesis.root_account_hash.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "everyday object key requires root accounts",
+            ));
+        }
+        postfiat_crypto_provider::signature::validate_public_key(
+            postfiat_types::root_accounts::EVERYDAY,
+            &owner_public_key,
         )
-    })?;
+        .map_err(invalid_data)?;
+    } else {
+        legacy_key()?;
+    }
+    #[cfg(not(feature = "new-devnet-accounts"))]
+    legacy_key()?;
     if let Some(asset) = options.asset.as_ref() {
         validate_query_text_field("asset", asset)?;
     }
@@ -5612,7 +5633,10 @@ pub(super) fn validate_owner_public_key_hex(value: &str) -> io::Result<()> {
         ));
     }
     let expected_len = ML_DSA_65_PUBLIC_KEY_BYTES * 2;
-    if value.len() != expected_len {
+    if value.len() != expected_len
+        && !(value.len().is_multiple_of(2)
+            && postfiat_types::root_accounts::is_everyday_public_key_len(value.len() / 2))
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(

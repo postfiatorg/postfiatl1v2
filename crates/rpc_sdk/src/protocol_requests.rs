@@ -4653,6 +4653,15 @@ fn validate_market_ops_status_request_params(
     Ok(())
 }
 
+fn owned_key_hex_width(received: usize) -> usize {
+    let everyday = postfiat_types::root_accounts::EVERYDAY.public_key_len() * 2;
+    if cfg!(feature = "new-devnet-accounts") && received == everyday {
+        everyday
+    } else {
+        OWNED_OWNER_PUBLIC_KEY_HEX_LEN
+    }
+}
+
 fn validate_owned_objects_request_params(
     params: &Value,
 ) -> Result<(), RpcRequestValidationError> {
@@ -4668,16 +4677,14 @@ fn validate_owned_objects_request_params(
             "include_inventory_revision",
         ],
     )?;
-    // The node decodes the key case-insensitively (crypto_provider hex_to_bytes)
-    // and requires exactly ML_DSA_65_PUBLIC_KEY_BYTES * 2 characters, so this
-    // mirrors that rather than the lowercase-only rule used for asset ids.
+    // Object inventories echo the case-insensitive key supplied by the client.
     let owner_public_key_hex = params
         .get("owner_public_key_hex")
         .and_then(Value::as_str)
         .ok_or_else(|| {
             invalid_request_params("owner_public_key_hex", "expected string value")
         })?;
-    if owner_public_key_hex.len() != OWNED_OWNER_PUBLIC_KEY_HEX_LEN
+    if owner_public_key_hex.len() != owned_key_hex_width(owner_public_key_hex.len())
         || !owner_public_key_hex
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit())

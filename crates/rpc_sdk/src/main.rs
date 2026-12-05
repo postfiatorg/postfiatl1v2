@@ -1944,20 +1944,37 @@ fn write_verified_fastpay_apply_v3(flags: &[String]) -> Result<(), String> {
         .iter()
         .map(|(validator_id, public_key_hex)| (validator_id.clone(), public_key_hex.clone()))
         .collect::<Vec<_>>();
+    // The certificate domain only carries a genesis digest. The caller supplies
+    // the trusted genesis to select the object-owner scheme for offline checks.
+    let allow_everyday = if let Some(path) = flag_value(flags, "--genesis-file") {
+        let json = fs::read_to_string(path).map_err(|err| err.to_string())?;
+        let genesis = postfiat_types::Genesis::from_json(&json).map_err(|err| err.to_string())?;
+        genesis.validate()?;
+        if postfiat_execution::genesis_hash(&genesis) != capabilities.domain.genesis_hash {
+            return Err("FastPay certificate genesis mismatch".into());
+        }
+        genesis.root_account_hash.is_some()
+    } else {
+        false
+    };
+    let context = postfiat_execution::FastPayRecoveryVerificationContext {
+        validator_public_keys: &validator_pks,
+        expected_domain: &capabilities.domain,
+        committee_epoch: capabilities.committee_epoch,
+        policy: &capabilities.policy,
+        quorum: capabilities.quorum,
+    };
     let verified_votes = match operation {
         "transfer" => {
             let certificate = serde_json::from_slice::<postfiat_types::OwnedTransferCertificateV3>(
                 &certificate_raw,
             )
             .map_err(|error| format!("FastPay transfer certificate parse failed: {error}"))?;
-            postfiat_execution::verify_owned_transfer_certificate_v3(
+            postfiat_execution::verify_owned_transfer_certificate_v3_with_owner_profile(
                 &certificate,
-                &validator_pks,
-                &capabilities.domain,
-                capabilities.committee_epoch,
-                &capabilities.policy,
+                context,
                 capabilities.current_height,
-                capabilities.quorum,
+                allow_everyday,
             )
         }
         "unwrap" => {
@@ -1965,14 +1982,11 @@ fn write_verified_fastpay_apply_v3(flags: &[String]) -> Result<(), String> {
                 &certificate_raw,
             )
             .map_err(|error| format!("FastPay unwrap certificate parse failed: {error}"))?;
-            postfiat_execution::verify_owned_unwrap_certificate_v3(
+            postfiat_execution::verify_owned_unwrap_certificate_v3_with_owner_profile(
                 &certificate,
-                &validator_pks,
-                &capabilities.domain,
-                capabilities.committee_epoch,
-                &capabilities.policy,
+                context,
                 capabilities.current_height,
-                capabilities.quorum,
+                allow_everyday,
             )
         }
         _ => unreachable!("operation checked while parsing the certificate"),
@@ -2986,7 +3000,7 @@ fn print_usage() {
   postfiat-rpc-sdk wallet-sign-owned-unwrap --backup-file PATH --order-file PATH --output PATH
   postfiat-rpc-sdk wallet-sign-owned-transfer-v3 --backup-file PATH --order-file PATH --capabilities-file PATH --output PATH
   postfiat-rpc-sdk wallet-sign-owned-unwrap-v3 --backup-file PATH --order-file PATH --capabilities-file PATH --output PATH
-  postfiat-rpc-sdk wallet-verify-fastpay-apply-v3 --operation transfer|unwrap --certificate-file PATH --apply-response-file PATH --capabilities-file PATH [--committee-file PATH] [--validators-file PATH] --output PATH
+  postfiat-rpc-sdk wallet-verify-fastpay-apply-v3 --operation transfer|unwrap --certificate-file PATH --apply-response-file PATH --capabilities-file PATH [--committee-file PATH] [--validators-file PATH] [--genesis-file PATH] --output PATH
 
 Supported request methods: {core_request_methods}.
 FastSwap methods: {fastswap_request_methods}.

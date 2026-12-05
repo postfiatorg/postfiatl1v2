@@ -6402,7 +6402,7 @@ fn validate_owned_objects_result(result: &Value) -> Result<(), RpcResponseValida
     let owner_public_key_hex = hex_field_any_case(
         result,
         "owner_public_key_hex",
-        OWNED_OWNER_PUBLIC_KEY_HEX_LEN,
+        owned_key_hex_width(string_field(result, "owner_public_key_hex")?.len()),
     )?;
     let requested_asset = match result.get("asset") {
         None | Some(Value::Null) => None,

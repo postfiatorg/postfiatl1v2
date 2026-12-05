@@ -20,3 +20,8 @@ pub fn everyday_lane_context(domain: &[u8], epoch: u64) -> Vec<u8> {
     context.extend_from_slice(domain);
     context
 }
+
+/// Recognize the additional owner-key width on length-delimited object wires.
+pub fn is_everyday_public_key_len(bytes: usize) -> bool {
+    cfg!(feature = "new-devnet-accounts") && bytes == EVERYDAY.public_key_len()
+}

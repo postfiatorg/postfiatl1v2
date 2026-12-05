@@ -78,6 +78,20 @@ fn offline_cli_emits_verifiable_controls_and_restores_public_key() {
         .status
         .success());
     let read = |path: &str| std::fs::read(files.path().join(path)).unwrap();
+    assert!(cli(&[
+        "export-root-public",
+        "pftl-test-1",
+        &genesis,
+        "2",
+        "root.json",
+        "faucet-account.json"
+    ])
+    .status
+    .success());
+    let public_account: serde_json::Value =
+        serde_json::from_slice(&read("faucet-account.json")).unwrap();
+    assert_eq!(public_account["address"], id.to_string());
+    assert_eq!(public_account.as_object().unwrap().len(), 2);
     assert_eq!(read("restored"), read("public-a"));
     let appointment = [
         "appoint",
