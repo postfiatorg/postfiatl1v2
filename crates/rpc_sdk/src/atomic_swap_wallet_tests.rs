@@ -99,6 +99,15 @@ fn wallet_dual_signs_exact_atomic_quote_without_exposing_a_balance_row_operation
         assert!(!serialized.contains(forbidden), "found `{forbidden}`");
     }
 
+    let mut foreign = quote.clone();
+    foreign.unsigned_transaction.signature_algorithm_id = "ML-DSA-87".into();
+    let error = wallet_sign_atomic_swap_from_quote(&backup_0, &backup_1, &quote_request, &foreign)
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "atomic swap authorization algorithms must match signature_algorithm_id"
+    );
+
     let reversed = wallet_sign_atomic_swap_from_quote(&backup_1, &backup_0, &quote_request, &quote)
         .expect_err("reversed owners signed the quote");
     assert!(reversed.to_string().contains("leg_0 owner"));

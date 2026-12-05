@@ -60,17 +60,24 @@ pub struct SignedTransfer {
 
 impl SignedTransfer {
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_with_allowed_schemes(&postfiat_crypto_provider::AllowedSchemes::default())
+    }
+
+    pub fn validate_with_allowed_schemes(
+        &self,
+        allowed: &postfiat_crypto_provider::AllowedSchemes,
+    ) -> Result<(), String> {
         self.unsigned.validate()?;
         validate_text_field("transfer.algorithm_id", &self.algorithm_id)?;
         validate_lower_hex_max(
             "transfer.public_key_hex",
             &self.public_key_hex,
-            MAX_TRANSFER_PUBLIC_KEY_HEX_LEN,
+            transfer_public_key_hex_cap(allowed),
         )?;
         validate_lower_hex_max(
             "transfer.signature_hex",
             &self.signature_hex,
-            MAX_TRANSFER_SIGNATURE_HEX_LEN,
+            transfer_signature_hex_cap(allowed),
         )?;
         Ok(())
     }

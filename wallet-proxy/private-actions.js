@@ -13,6 +13,11 @@ const os = require('os');
 const path = require('path');
 const { rpcTransportErrorClass } = require('./rpc-transport-errors');
 
+const {
+    ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER, ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1,
+    ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER, ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1,
+} = require('./navswap-shielded');
+
 const SCHEMA = 'postfiat-private-actions-v1';
 const RECORD_SCHEMA = 'postfiat-private-action-record-v1';
 const ROUTE_PREFIX = '/api/private/v1/';
@@ -42,7 +47,12 @@ const NODE_RECEIPT_SCHEMA = 'postfiat.private_action_receipt.v1';
 //   private_action_wrong_domain   the domain names another chain, genesis, protocol or pool
 //   private_action_hash_mismatch  action_hash is not the canonical hash of the decoded action
 const PRIVATE_SPEND_SCOPE = 'pq-private-spend';
-const FINAL_REFUSALS = new Set(['private_action_rejected', 'private_action_wrong_domain', 'private_action_hash_mismatch']);
+const ORCHARD_FINAL_REFUSALS = new Set([
+    'asset_orchard_legacy_circuit_replay_only',
+    'asset_orchard_private_egress_legacy_circuit_replay_only',
+    'asset_orchard_ingress_v2_missing_commitment_opening',
+]);
+const FINAL_REFUSALS = new Set(['private_action_rejected', 'private_action_wrong_domain', 'private_action_hash_mismatch', ...ORCHARD_FINAL_REFUSALS]);
 // Not reserved: nothing was written on that node, so the reserved bytes are resent later.
 //   private_action_request_invalid  malformed params, scope or sizes
 //   private_intent_mismatch         the node's intent recomputation disagrees with ours
@@ -70,12 +80,17 @@ const SIGNED_BURN = [
     ['unsigned', UNSIGNED_BURN], ['algorithm_id', 'string'],
     ['public_key_hex', 'string'], ['signature_hex', 'string'],
 ];
+const COMMITMENT_OPENING = [
+    ['g_d', 'string'], ['pk_d', 'string'], ['rho', 'string'],
+    ['psi', 'string'], ['rcm', 'string'],
+];
 const KIND_SPECS = {
     pq_payment_v1: [['kind', 'const:pq_payment_v1'], ['body', 'string']],
     asset_orchard_ingress_v2: [
         ['kind', 'const:asset_orchard_ingress_v2'], ['burn_transaction', SIGNED_BURN],
         ['pool_id', 'string'], ['asset_id', 'string'], ['amount', 'u64'],
         ['output_commitment', 'string'], ['encrypted_output', 'string'],
+        ['commitment_opening', COMMITMENT_OPENING, true],
     ],
     shielded_swap_v1: [['kind', 'const:shielded_swap_v1'], ['swap_json', 'string']],
     asset_orchard_private_egress_v1: [
@@ -145,10 +160,11 @@ function serializeObject(value, spec, at) {
     if (Object.keys(value).some((key) => !names.includes(key))) {
         throw refusal(400, 'private_action_unknown_fields', `${at} has a field the action does not define`);
     }
-    if (names.some((name) => !Object.prototype.hasOwnProperty.call(value, name))) {
+    if (spec.some(([name, , optional]) => !optional && !Object.prototype.hasOwnProperty.call(value, name))) {
         throw refusal(400, 'private_action_malformed', `${at} is missing a field`);
     }
-    return `{${spec.map(([name, type]) => `${JSON.stringify(name)}:${serializeField(value[name], type, `${at}.${name}`)}`).join(',')}}`;
+    const present = spec.filter(([name]) => Object.prototype.hasOwnProperty.call(value, name));
+    return `{${present.map(([name, type]) => `${JSON.stringify(name)}:${serializeField(value[name], type, `${at}.${name}`)}`).join(',')}}`;
 }
 
 function exactKeys(value, fields) {
@@ -219,6 +235,32 @@ function parsePublicAction(actionJson, domain) {
         poolId = swap.pool_id;
     }
     return { kind, value, canonical, poolId };
+}
+
+function orchardPreflight(record, status) {
+    const height = status?.block_height;
+    if (!Number.isSafeInteger(height) || height < 0 || !Number.isSafeInteger(height + 1)
+        || !Object.entries(record.domain).every(([k, v]) => status[k] === v)) return 'private_action_status_invalid';
+    const action = JSON.parse(record.action_json);
+    const ingress = action.kind === 'asset_orchard_ingress_v2';
+    const activation = ingress ? status.orchard_ingress_binding_v1_activation_height
+        : status.asset_orchard_sound_circuits_v1_activation_height;
+    if (activation != null && (!Number.isSafeInteger(activation) || activation < 1)) return 'private_action_status_invalid';
+    const active = activation != null && height + 1 >= activation;
+    if (ingress) {
+        if (active && !action.commitment_opening) return 'asset_orchard_ingress_v2_missing_commitment_opening';
+        if (activation == null && action.commitment_opening) return 'asset_orchard_ingress_v2_commitment_opening_not_active';
+        return null;
+    }
+    const swap = action.kind === 'shielded_swap_v1';
+    const id = swap ? JSON.parse(action.swap_json).circuit_id : action.circuit_id;
+    const preCutover = swap ? ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER : ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER;
+    const sound = swap ? ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1 : ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1;
+    if (id === (active ? sound : preCutover)) return null;
+    if ((active && id === preCutover) || id === (swap ? 'asset_orchard.swap.pricing_bound.v3' : 'asset_orchard.private_egress.v1')) {
+        return swap ? 'asset_orchard_legacy_circuit_replay_only' : 'asset_orchard_private_egress_legacy_circuit_replay_only';
+    }
+    return swap ? 'unsupported_asset_orchard_circuit' : 'unsupported_asset_orchard_private_egress_circuit';
 }
 
 function batchIdFor(domain, canonical) {
@@ -447,11 +489,16 @@ function createPrivateActions({ env = process.env, fleet = [], rpcRequest, prefi
         if (record.principal !== request.principal || record.address !== request.address) throw refusal(403, 'private_session_mismatch');
     }
 
-    const submitResponse = (record) => ({
-        ...(prefix !== ROUTE_PREFIX && record.kind === 'pq_payment_v1'
-            ? { statement_id: parsePublicAction(record.action_json, config.domain).statementId } : {}),
-        schema: SCHEMA, intent_id: record.intent_id, state: record.state, batch_id: record.batch_id, action_hash: record.action_hash,
-    });
+    const submitResponse = (record) => {
+        if (record.state === 'rejected' && ORCHARD_FINAL_REFUSALS.has(record.code)) {
+            throw refusal(409, record.code);
+        }
+        return {
+            ...(prefix !== ROUTE_PREFIX && record.kind === 'pq_payment_v1'
+                ? { statement_id: parsePublicAction(record.action_json, config.domain).statementId } : {}),
+            schema: SCHEMA, intent_id: record.intent_id, state: record.state, batch_id: record.batch_id, action_hash: record.action_hash,
+        };
+    };
 
     const nodeDomain = (record) => ({
         chain_id: record.domain.chain_id, genesis_hash: record.domain.genesis_hash,
@@ -474,6 +521,7 @@ function createPrivateActions({ env = process.env, fleet = [], rpcRequest, prefi
         const reserved = entries.filter((entry) => entry?.acknowledged);
         if (reserved.length === 0) {
             if (entries.every((entry) => entry?.final && entry.code === entries[0].code)) return { state: 'rejected', code: entries[0].code };
+            if (entries.every((entry) => entry?.final)) return { state: 'unknown', code: 'private_action_source_mismatch' };
             return { state: 'queued', code: entries.find((entry) => entry?.code)?.code || null };
         }
         const states = new Set(reserved.map((entry) => entry.state));
@@ -486,18 +534,58 @@ function createPrivateActions({ env = process.env, fleet = [], rpcRequest, prefi
         return { state: 'queued', code: null };
     }
 
+    function refreshStoredRefusals(record) {
+        if (inflight.has(record.intent_id) || record.state !== 'queued' || record.kind === 'pq_payment_v1') return;
+        const legacy = Object.values(record.sources || {})
+            .filter(view => view.final === false && ORCHARD_FINAL_REFUSALS.has(view.code));
+        if (!legacy.length) return;
+        for (const view of legacy) view.final = true;
+        Object.assign(record, aggregate(record.sources), { updated_at_ms: Date.now() });
+        store.write(record);
+    }
+
     const unreservedSources = (record) => config.sources
-        .filter((source) => !(record.acknowledged_by || []).includes(source.validatorId));
+        .filter((source) => !(record.acknowledged_by || []).includes(source.validatorId)
+            && !(record.sources?.[source.validatorId]?.final && ORCHARD_FINAL_REFUSALS.has(record.sources[source.validatorId].code)));
+
+    async function dispatchToSource(source, record, params, fresh) {
+        if (record.kind !== 'pq_payment_v1') {
+            const status = await callSource(source, 'status', {});
+            if (!status.ok) return { ...status, final: false };
+            const code = orchardPreflight(record, status.result);
+            if (code) {
+                const final = ORCHARD_FINAL_REFUSALS.has(code);
+                if (final && !fresh) {
+                    // Admission could have succeeded before cutover even if its reply was lost.
+                    const receipt = await callSource(source, 'private_action_receipt', { intent_id: record.intent_id });
+                    if (!receipt.ok) return { ...receipt, final: false };
+                    const report = receipt.result;
+                    if (report?.schema !== NODE_RECEIPT_SCHEMA || report.intent_id !== record.intent_id) {
+                        return { source: source.validatorId, ok: true, result: null }; // binding mismatch
+                    }
+                    if (report.state !== 'pending_unknown' && report.state !== 'abandoned') {
+                        return { source: source.validatorId, ok: true,
+                            result: { schema: NODE_RECORD_SCHEMA, existing: true, record: report.record } };
+                    }
+                    // No local reservation proves nothing about inclusion through a peer.
+                    // Submit the reserved bytes so the node checks its ordered batches.
+                    return callSource(source, 'private_action_submit', params);
+                }
+                return { source: source.validatorId, ok: false, final, code };
+            }
+        }
+        return callSource(source, 'private_action_submit', params);
+    }
 
     // Sends the reserved bytes, never the request's, to every source that does not hold them yet.
-    async function dispatch(intentId) {
+    async function dispatch(intentId, fresh) {
         if (inflight.has(intentId)) return inflight.get(intentId);
         const run = (async () => {
             const record = store.read(intentId);
             const targets = unreservedSources(record);
-            const results = await allSources('private_action_submit', {
+            const results = await Promise.all(targets.map(source => dispatchToSource(source, record, {
                 ...nodeDomain(record), intent_id: record.intent_id, action_json: record.action_json, action_hash: record.action_hash,
-            }, targets);
+            }, fresh)));
             return serialized(() => {
                 const current = store.read(intentId);
                 const views = { ...(current.sources || {}) };
@@ -550,7 +638,9 @@ function createPrivateActions({ env = process.env, fleet = [], rpcRequest, prefi
         let request = validateRequest(body, principal);
         // Bind this exact intent before a submit or a concurrent retry can reach a node.
         const previous = store.read(request.intentId);
-        if (previous) checkOwner(previous, request);
+        if (previous) {
+            checkOwner(previous, request);
+        }
         if (request.capabilityHash && !previous) store.checkCapability(request.intentId, request.capabilityHash);
         let authoritative;
         if (request.kind === 'pq_payment_v1') {
@@ -591,6 +681,7 @@ function createPrivateActions({ env = process.env, fleet = [], rpcRequest, prefi
             const existing = store.read(request.intentId);
             if (existing) {
                 checkOwner(existing, request);
+                refreshStoredRefusals(existing);
                 if (existing.state === 'abandoned') {
                     // The wallet's explicit resubmit of the same bytes after an operator
                     // abandonment: the record goes back to queued and is sent again to the
@@ -641,7 +732,7 @@ function createPrivateActions({ env = process.env, fleet = [], rpcRequest, prefi
             || unreservedSources(current).length === 0) {
             return submitResponse(current);
         }
-        return submitResponse(await dispatch(request.intentId));
+        return submitResponse(await dispatch(request.intentId, reserved.fresh));
     }
 
     function finality(value) {
@@ -665,8 +756,14 @@ function createPrivateActions({ env = process.env, fleet = [], rpcRequest, prefi
                 request = bound;
             }
         }
-        const record = store.read(request.intentId);
-        if (record) checkOwner(record, request);
+        const record = await serialized(() => {
+            const current = store.read(request.intentId);
+            if (current) {
+                checkOwner(current, request);
+                refreshStoredRefusals(current);
+            }
+            return current;
+        });
         const expected = { intent_id: request.intentId, action_hash: request.actionHash, batch_id: request.batchId };
         const pending = (state, code = null) => ({
             schema: SCHEMA, ...expected, state, transaction_id: null, inclusion_height: null, block_hash: null,
@@ -922,7 +1019,14 @@ function createPrivateActions({ env = process.env, fleet = [], rpcRequest, prefi
         }
         let admission = null;
         if (route === 'submit' || route === 'authorize') {
-            admission = auth.admitMutation(authentication.principal);
+            const cancelWaiting = () => auth.cancelWaiting?.(res);
+            res.once('close', cancelWaiting);
+            admission = await auth.admitMutation(authentication.principal, res);
+            res.off('close', cancelWaiting);
+            if (res.destroyed) {
+                admission.release?.();
+                return true;
+            }
             if (!admission.ok) return send(res, 429, { ...error(admission.code), retry_after_ms: admission.retry_after_ms });
         }
         try {

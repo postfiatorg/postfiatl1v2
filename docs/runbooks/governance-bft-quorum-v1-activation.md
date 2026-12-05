@@ -20,6 +20,18 @@ This covers:
 - FastSwap governance bootstraps, FastPay recovery committee installs and
   vault bridge route activations.
 
+From `H` on, only one validator registry update can be pending at a time
+(#401). Each update names the registry root it was signed against, so a second
+one recorded before the first activates could never activate. A governance
+batch may carry one registry update, a new one is refused while another
+recorded update has not activated, and an update is refused unless it would
+activate on the current registry (previous root, resulting registry and
+declared new root) at a height no more than 100,000 blocks ahead. These are
+checked when the batch is admitted and again when it executes (receipt codes
+`validator_registry_update_pending` and
+`validator_registry_update_cannot_activate`). A pending update cannot be
+cancelled: a wrong one blocks registry changes until its height.
+
 Unsigned governance agent dry-run records in a governance batch are refused
 from `H` on. A batch below the quorum is refused when it is proposed, voted on,
 applied, followed and replayed (`governance_bft_quorum_v1: ...`).

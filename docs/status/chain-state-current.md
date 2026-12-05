@@ -92,6 +92,16 @@ Status: **canonical operational-state reference**
     of them. At that review no release had been cut from them. They are listed in
     [Master State](master-state.md#source-changes-after-the-observed-release-2026-12-01).
 
+    **Source update 2 December, not a fleet read:** the merges of 1 to
+    2 December (#371 to #459, `main` at `86ce9f3ed`) are not in
+    `v0.5.0-devnet2` either, and at that review no release had been cut from
+    them. Among them, the validator block loop (#374) and the forward-only
+    wallet proxy (#415) change how blocks are started. The devnet's release has
+    neither, so its blocks still come from certified rounds started by hand
+    or by RPC finality submits through the deployed wallet proxy. They are
+    listed in
+    [Master State](master-state.md#source-changes-after-the-observed-release-2026-12-02).
+
     Reported in the owner's handoff of 30 November, not independently
     exercised here: Task Node's NFT migration screen moved old-chain NFTs to
     this chain, and a Hive governance session ran on 29 November. Neither

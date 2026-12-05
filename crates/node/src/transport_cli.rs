@@ -727,12 +727,31 @@ fn retain_transport_validator_summary<T>(
     *retained_summary_count = (*retained_summary_count).saturating_add(1);
 }
 
+fn prewarm_shielded_verifier_cache_for_status(
+    context: &str,
+    status: &StatusReport,
+) -> Result<TransportShieldedVerifierPrewarmReport, String> {
+    let include_pre_cutover =
+        postfiat_node::should_prewarm_pre_cutover_asset_orchard_verifying_keys_for_status(status);
+    prewarm_shielded_verifier_cache_with_pre_cutover(context, include_pre_cutover)
+}
+
+#[cfg(test)]
 fn prewarm_shielded_verifier_cache(
     context: &str,
 ) -> Result<TransportShieldedVerifierPrewarmReport, String> {
+    prewarm_shielded_verifier_cache_with_pre_cutover(context, true)
+}
+
+fn prewarm_shielded_verifier_cache_with_pre_cutover(
+    context: &str,
+    include_pre_cutover: bool,
+) -> Result<TransportShieldedVerifierPrewarmReport, String> {
     let total_start = Instant::now();
-    let requested = std::env::var_os(PREWARM_SHIELDED_VERIFIER_ENV).is_some();
-    eprintln!("INFO {context} shielded verifier prewarm start requested={requested}");
+    let requested = shielded_prewarm_enabled(PREWARM_SHIELDED_VERIFIER_ENV, false);
+    eprintln!(
+        "INFO {context} shielded verifier prewarm start requested={requested} include_pre_cutover={include_pre_cutover}"
+    );
     let mut report = TransportShieldedVerifierPrewarmReport {
         schema: "postfiat-transport-shielded-verifier-prewarm-v1".to_string(),
         requested,
@@ -751,31 +770,19 @@ fn prewarm_shielded_verifier_cache(
         );
         return Ok(report);
     }
-    if shielded_prewarm_component_enabled(PREWARM_ASSET_ORCHARD_SWAP_VERIFIER_ENV) {
+    if shielded_prewarm_enabled(PREWARM_ASSET_ORCHARD_SWAP_VERIFIER_ENV, true) {
         let stage_start = Instant::now();
-        let verifying_key = postfiat_privacy_orchard::AssetOrchardSwapVerifyingKey::cached()
-            .map_err(|error| format!("{context} shielded verifier prewarm failed: {error}"))?;
-        verifying_key
-            .metadata()
-            .validate_release_pin()
-            .map_err(|error| format!("{context} shielded verifier release pin failed: {error}"))?;
+        postfiat_node::prewarm_asset_orchard_verifying_keys(include_pre_cutover, true, false)
+            .map_err(|error| format!("{context} {error}"))?;
         report.asset_orchard_swap_verifier_ms = Some(monotonic_elapsed_ms(stage_start));
         report.asset_orchard_swap_verifier_warm = true;
     }
 
-    if shielded_prewarm_component_enabled(PREWARM_ASSET_ORCHARD_PRIVATE_EGRESS_VERIFIER_ENV) {
+    if shielded_prewarm_enabled(PREWARM_ASSET_ORCHARD_PRIVATE_EGRESS_VERIFIER_ENV, true) {
         postfiat_privacy_orchard::reset_asset_orchard_private_egress_timings();
         let stage_start = Instant::now();
-        let private_egress_verifying_key =
-            postfiat_privacy_orchard::AssetOrchardPrivateEgressVerifyingKey::cached().map_err(
-                |error| format!("{context} private-egress verifier prewarm failed: {error}"),
-            )?;
-        private_egress_verifying_key
-            .metadata()
-            .validate_release_pin()
-            .map_err(|error| {
-                format!("{context} private-egress verifier release pin failed: {error}")
-            })?;
+        postfiat_node::prewarm_asset_orchard_verifying_keys(include_pre_cutover, false, true)
+            .map_err(|error| format!("{context} {error}"))?;
         report.asset_orchard_private_egress_verifier_ms = Some(monotonic_elapsed_ms(stage_start));
         report.asset_orchard_private_egress_verifier_warm = true;
         report.asset_orchard_private_egress_verifier_breakdown = Some(
@@ -793,14 +800,58 @@ fn prewarm_shielded_verifier_cache(
     Ok(report)
 }
 
-fn shielded_prewarm_component_enabled(env_name: &str) -> bool {
+fn shielded_prewarm_enabled(env_name: &str, default: bool) -> bool {
     std::env::var(env_name)
         .ok()
         .map(|value| {
             let value = value.trim();
-            !(value == "0" || value.eq_ignore_ascii_case("false") || value.eq_ignore_ascii_case("no"))
+            if value.is_empty() {
+                return default;
+            }
+            !(value == "0"
+                || value.eq_ignore_ascii_case("off")
+                || value.eq_ignore_ascii_case("false")
+                || value.eq_ignore_ascii_case("no"))
         })
-        .unwrap_or(true)
+        .unwrap_or(default)
+}
+
+#[cfg(test)]
+#[test]
+fn explicitly_disabled_verifier_prewarm_skips_both_keys() {
+    // Isolate the process environment from the other transport tests.
+    const CHILD: &str = "POSTFIAT_TEST_PREWARM_CHILD";
+    if let Ok(mode) = std::env::var(CHILD) {
+        let requested = mode == "components";
+        assert_eq!(shielded_prewarm_enabled(PREWARM_SHIELDED_VERIFIER_ENV, false), requested);
+        if requested {
+            assert!(!shielded_prewarm_enabled(PREWARM_ASSET_ORCHARD_SWAP_VERIFIER_ENV, true));
+            assert!(!shielded_prewarm_enabled(PREWARM_ASSET_ORCHARD_PRIVATE_EGRESS_VERIFIER_ENV, true));
+        }
+        let report = prewarm_shielded_verifier_cache("disabled test").unwrap();
+        assert_eq!(report.requested, requested);
+        assert!(!report.asset_orchard_swap_verifier_warm);
+        assert!(!report.asset_orchard_private_egress_verifier_warm);
+        return;
+    }
+    for (mode, master, component) in [
+        ("master", "0", "1"),
+        ("master", "false", "1"),
+        ("master", "no", "1"),
+        ("master", "OFF", "1"),
+        ("master", "  ", "1"),
+        ("components", "1", " off "),
+    ] {
+        assert!(std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("explicitly_disabled_verifier_prewarm_skips_both_keys")
+            .env(CHILD, mode)
+            .env(PREWARM_SHIELDED_VERIFIER_ENV, master)
+            .env(PREWARM_ASSET_ORCHARD_SWAP_VERIFIER_ENV, component)
+            .env(PREWARM_ASSET_ORCHARD_PRIVATE_EGRESS_VERIFIER_ENV, component)
+            .status()
+            .unwrap()
+            .success());
+    }
 }
 
 fn transport_startup_after_prewarm<L, P, B, W>(

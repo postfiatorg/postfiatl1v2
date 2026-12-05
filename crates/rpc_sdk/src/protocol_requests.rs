@@ -1,3 +1,5 @@
+#[cfg(test)]
+use postfiat_crypto_provider::{ml_dsa_65_keygen_from_seed, ml_dsa_65_verify};
 use std::fmt;
 use std::fs;
 use std::io;
@@ -5,8 +7,8 @@ use std::path::Path;
 
 use postfiat_crypto_provider::{
     address_from_public_key, bytes_to_hex as crypto_bytes_to_hex, hash_bytes as crypto_hash_bytes,
-    hex_to_bytes as crypto_hex_to_bytes, ml_dsa_65_keygen_from_seed, ml_dsa_65_sign,
-    ml_dsa_65_sign_with_context, ml_dsa_65_verify, ml_dsa_65_verify_with_context,
+    hex_to_bytes as crypto_hex_to_bytes,
+    ml_dsa_65_sign_with_context, ml_dsa_65_verify_with_context,
 };
 use postfiat_types::{
     AssetTransactionOperation, EscrowTransactionOperation, NftTransactionOperation,
@@ -270,7 +272,54 @@ pub const ORCHARD_WITHDRAW_POLICY_ID: &str = "postfiat.orchard.withdraw.v1";
 const ASSET_ORCHARD_SWAP_ACTION_SCHEMA_V1: &str = "postfiat-asset-orchard-swap-action-v1";
 const ASSET_ORCHARD_POOL_ID_V1: &str = "asset-orchard-v1";
 const ASSET_ORCHARD_PROOF_SYSTEM_ID_V1: &str = "postfiat.privacy.asset-orchard-halo2.v1";
-const ASSET_ORCHARD_CIRCUIT_ID_V1: &str = "asset_orchard.swap.pricing_bound.v4";
+pub const ASSET_ORCHARD_SWAP_CIRCUIT_ID_HISTORICAL_V3: &str =
+    "asset_orchard.swap.pricing_bound.v3";
+pub const ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER: &str =
+    "asset_orchard.swap.pricing_bound.v4";
+pub const ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1: &str = "asset_orchard.swap.pricing_bound.v5";
+pub const ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER: &str =
+    "asset_orchard.private_egress.v2";
+pub const ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1: &str =
+    "asset_orchard.private_egress.v3";
+
+/// Returns whether the sound Asset-Orchard circuits (`v5` swap, `v3` private egress/primary)
+/// are active for the next block after `block_height` (`block_height + 1 >= activation_height`).
+/// Returns `false` when `activation_height` is unset (`None`).
+pub fn asset_orchard_sound_circuits_active_for_next_block(
+    block_height: u64,
+    activation_height: Option<u64>,
+) -> bool {
+    activation_height
+        .is_some_and(|height| height > 0 && block_height.saturating_add(1) >= height)
+}
+
+/// Chooses the active Asset-Orchard swap circuit id (`v4` before cutover or unset, `v5` from
+/// the activation height on) from the chain's reported finalized tip `block_height` and
+/// governed `activation_height`.
+pub fn expected_asset_orchard_swap_circuit_id_for_height(
+    block_height: u64,
+    activation_height: Option<u64>,
+) -> &'static str {
+    if asset_orchard_sound_circuits_active_for_next_block(block_height, activation_height) {
+        ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1
+    } else {
+        ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER
+    }
+}
+
+/// Chooses the active Asset-Orchard private-egress / private-primary circuit id (`v2` before
+/// cutover or unset, `v3` from the activation height on) from the chain's reported finalized
+/// tip `block_height` and governed `activation_height`.
+pub fn expected_asset_orchard_private_egress_circuit_id_for_height(
+    block_height: u64,
+    activation_height: Option<u64>,
+) -> &'static str {
+    if asset_orchard_sound_circuits_active_for_next_block(block_height, activation_height) {
+        ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1
+    } else {
+        ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RpcRequest {
@@ -1116,12 +1165,51 @@ pub fn shield_batch_swap_request(
         .with_param_value("batch_file", string_value(batch_file))
 }
 
+pub fn read_shielded_swap_json_file(path: impl AsRef<Path>) -> io::Result<String> {
+    read_bounded_text_file(path.as_ref(), "swap JSON", MAX_RPC_SHIELDED_SWAP_JSON_BYTES)
+}
+
 pub fn shield_batch_swap_json_request(
     id: impl Into<String>,
     swap_json: impl Into<String>,
 ) -> RpcRequest {
     RpcRequest::empty(id, METHOD_SHIELD_BATCH_SWAP)
         .with_param_value("swap_json", string_value(swap_json))
+}
+
+/// Builds a `shield_batch_swap` JSON request after validating that the swap action carries
+/// the exact Asset-Orchard circuit generation required for the next block (`block_height + 1`)
+/// given `activation_height` (`v4` while unset or below the height, `v5` from the height on).
+pub fn shield_batch_swap_json_request_for_height(
+    id: impl Into<String>,
+    swap_json: impl Into<String>,
+    block_height: u64,
+    activation_height: Option<u64>,
+) -> Result<RpcRequest, RpcRequestValidationError> {
+    let swap_json = swap_json.into();
+    validate_asset_orchard_swap_action_json_for_height(
+        &swap_json,
+        block_height,
+        activation_height,
+    )?;
+    Ok(shield_batch_swap_json_request(id, swap_json))
+}
+
+pub fn validate_asset_orchard_swap_action_json_for_height(
+    swap_json: &str,
+    block_height: u64,
+    activation_height: Option<u64>,
+) -> Result<(), RpcRequestValidationError> {
+    let parsed = validate_shielded_swap_json_request_param(swap_json)?;
+    if parsed
+        .as_object()
+        .is_some_and(|obj| obj.contains_key("pool_domain") || obj.contains_key("randomized_verification_keys"))
+    {
+        let expected_circuit_id =
+            expected_asset_orchard_swap_circuit_id_for_height(block_height, activation_height);
+        validate_json_string_eq_field(&parsed, "circuit_id", expected_circuit_id, "swap_json")?;
+    }
+    Ok(())
 }
 
 pub fn apply_shield_batch_request(
@@ -2362,7 +2450,7 @@ pub struct ReceiptSummary {
     pub message: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WalletBackupFile {
     pub schema: String,
     pub algorithm_id: String,
@@ -2373,6 +2461,24 @@ pub struct WalletBackupFile {
     pub key_role: String,
     pub master_seed_hex: String,
 }
+
+impl fmt::Debug for WalletBackupFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WalletBackupFile")
+            .field("schema", &self.schema)
+            .field("algorithm_id", &self.algorithm_id)
+            .field("account_index", &self.account_index)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for WalletBackupFile {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.master_seed_hex);
+    }
+}
+
+impl zeroize::ZeroizeOnDrop for WalletBackupFile {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WalletIdentity {
@@ -3296,11 +3402,54 @@ fn validate_offer_fee_quote_request_params(
     params: &Value,
 ) -> Result<(), RpcRequestValidationError> {
     let params = request_params(params)?;
-    require_only_params(params, &["source", "operation_json", "sequence"])?;
+    // The proxy parent pins are allowed here so that a caller can give the
+    // offer signer the request it sent as it sent it (`validate_proxy_parent_pins`).
+    require_only_params(params, &[
+        "source",
+        "operation_json",
+        "sequence",
+        "proxy_required_current_height",
+        "proxy_required_state_root",
+        "proxy_required_parent_hash",
+        "proxy_readiness_timeout_ms",
+    ])?;
     string_param(params, "source")?;
     string_param(params, "operation_json")?;
     optional_nonzero_u64_param(params, "sequence")?;
-    Ok(())
+    validate_proxy_parent_pins(params)
+}
+
+/// Checks the proxy parent pins of a request as the node's `rpc serve` reads
+/// them before it answers a fee quote (`crates/node/src/rpc_cli.rs`,
+/// `wait_for_rpc_finality_required_parent`). A wallet proxy sends them so that
+/// the quote waits for a parent block it has seen.
+///
+/// - `proxy_required_current_height` is an unsigned integer, when it is given.
+/// - `proxy_required_state_root` and `proxy_required_parent_hash` are absent,
+///   `null` or a string. Absent and `null` both mean "no requirement".
+/// - A string state root or parent hash needs the height: the node rejects one
+///   without it, because the pin is relative to that height.
+/// - `proxy_readiness_timeout_ms` is an unsigned integer, when it is given.
+///
+/// The pins say nothing about what the request asks for. They are accepted so
+/// that a caller can give the offer signer the request it sent, as it sent it.
+fn validate_proxy_parent_pins(
+    params: &Map<String, Value>,
+) -> Result<(), RpcRequestValidationError> {
+    optional_u64_param(params, "proxy_required_current_height")?;
+    let height_is_given = params.contains_key("proxy_required_current_height");
+    for key in ["proxy_required_state_root", "proxy_required_parent_hash"] {
+        if params.get(key).is_some_and(|value| !value.is_null()) {
+            string_param(params, key)?;
+            if !height_is_given {
+                return Err(invalid_request_params(
+                    key,
+                    format!("{key} requires proxy_required_current_height"),
+                ));
+            }
+        }
+    }
+    optional_u64_param(params, "proxy_readiness_timeout_ms")
 }
 
 fn validate_atomic_settlement_template_request_params(
@@ -4036,12 +4185,25 @@ fn validate_asset_orchard_swap_action_json_object(
         ASSET_ORCHARD_PROOF_SYSTEM_ID_V1,
         field_prefix,
     )?;
-    validate_json_string_eq_field(
-        parsed,
-        "circuit_id",
-        ASSET_ORCHARD_CIRCUIT_ID_V1,
-        field_prefix,
-    )?;
+    let circuit_id = parsed
+        .get("circuit_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            invalid_request_params(
+                format!("{field_prefix}.circuit_id"),
+                "expected string",
+            )
+        })?;
+    if circuit_id != ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER
+        && circuit_id != ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1
+    {
+        return Err(invalid_request_params(
+            format!("{field_prefix}.circuit_id"),
+            format!(
+                "expected `{ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER}` or `{ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1}`"
+            ),
+        ));
+    }
     validate_json_lower_hex_field(parsed, "pool_domain", 64, field_prefix)?;
     validate_json_lower_hex_field(parsed, "anchor", 64, field_prefix)?;
     validate_json_hex_array(parsed, "nullifiers", 2, 64, field_prefix)?;

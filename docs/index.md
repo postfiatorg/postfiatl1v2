@@ -65,6 +65,16 @@ release and a fresh read-only fleet read. Sources and limits:
   of validator data directories (#390), and a genesis can set its native
   supply (#391). The full list is in
   [Master State](status/master-state.md#source-changes-after-the-observed-release-2026-12-01).
+- **Source merges, 1 to 2 December (reviewed 2 December at `86ce9f3ed`):**
+  none is in `v0.5.0-devnet2`. Validators can make blocks themselves with
+  `transport-validator-node`: a block loop with many transactions per block
+  and its own view-change timer (#374); the wallet proxy only forwards (#415);
+  FastPay quorum comes from the governed committee in the proxy and both SDKs
+  (#441, #459); release transfers and `init` need explicit key paths (#418).
+  Behind a genesis field: heartbeat blocks (#374) and block time with late
+  votes (#371). Behind the governance BFT height: one pending registry update
+  at a time (#401). The full list is in
+  [Master State](status/master-state.md#source-changes-after-the-observed-release-2026-12-02).
 - **Task Node, reported in the owner's handoff of 30 November:** the NFT
   migration screen moved old-chain NFTs; new portraits still minted on the
   old chain, and browser signing of new-chain NFT transfers remained incomplete.
@@ -122,7 +132,7 @@ dates on [Network Status](status/network-status.md).
 | YOLO target receipts | Implemented and disabled by default; activation needs a future governance amendment. Receipts confer no trading, minting or reserve authority. | [YOLO Target Receipt v1](yolo/target-receipt-v1.md) |
 | RPC and clients | Newline-delimited JSON over TCP; read methods, controlled write methods, account history; Python client and Rust SDK. `blocks`, `receipts` and `tx` are answered by key since #227. | [RPC](rpc/overview.md), [Python](python/quickstart.md) |
 | Wallets | Transparent, issued-asset, FastPay, swap, memo and shielded flows in source and tools. Admission/deployment claims retain their dated observations; the 30 November pass did not exercise a wallet. | [Web Wallet](wallets/web-wallet.md), [Shielded Wallet](wallets/shielded-wallet.md), [Network Status](status/network-status.md) |
-| Validators | A separate software signer, durable double-sign guard, deployment checker and two-user unit generation are implemented; generated units use the separate signer by default since #364. Qualification of the selected release and deployment under two users remain open. | [Validators](validators/overview.md), [Signer Policy](runbooks/public-rpc-operator-policy.md#two-user-units) |
+| Validators | A separate software signer, durable double-sign guard, deployment checker and two-user unit generation are implemented; generated units use the separate signer by default since #364. Since #374, `main` has `transport-validator-node`, with which validators make blocks themselves; the devnet's release predates it. Qualification of the selected release and deployment under two users remain open. | [Validators](validators/overview.md), [Signer Policy](runbooks/public-rpc-operator-policy.md#two-user-units) |
 | PFT on Base | A real Base Sepolia Lock released native PFT on a local six-validator fleet on 2026-11-06; replay was refused and the watcher confirmed backing. The Phase 2 audit remains open. Native export accounting exists behind `exports_enabled`, default off; the export proof program and relay are on `main`, and the Base verifier deployment remains open. | [PFT Token On Base](architecture/pft-token-on-base.md), [Genesis External Lanes](architecture/genesis-external-lanes.md) |
 
 What remains before public launch is listed in the

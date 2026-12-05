@@ -298,9 +298,33 @@ rule does not bound, so `create_offer` and `place_offer` require
 `max_fee_atoms`. `python -m postfiat_rpc.pftl_transfer send` takes `--max-fee-atoms`.
 
 If you call the signer yourself (`postfiat-rpc-sdk wallet-sign-*` or the Rust
-SDK), compare the quote with your request before you sign: only
-`wallet-sign-quote` (plain transfers) is given the request; the asset,
-escrow, NFT and offer signers sign the quote's operation, fee and sequence.
+SDK), compare the quote with your request before you sign. Two signers are
+given the request:
+
+- `wallet-sign-quote` (plain transfers) always takes it.
+- `wallet-sign-offer-transaction` requires it: `--quote-request`, the
+  `offer_fee_quote` request file the caller sent. Without it nothing is
+  signed. It signs only a quote with the same id, `source`, requested
+  `sequence` and operation, compared field by field with the first rule
+  above: a request for `expiration_height` 0 matches the node's quote for an
+  offer with no expiry, which leaves the key out, and a quote that leaves out
+  an expiry the request asked for is refused. A field the signer's own offer
+  types do not have is refused as well, even when the quote carries it: the
+  signature would leave it out, so nothing is signed. The request may carry
+  the proxy parent pins (`proxy_required_current_height` and the other
+  `proxy_required_*` keys).
+
+The same rule holds wherever the offer quote signer is reached. In the Rust
+SDK pass the request to `wallet_sign_offer_transaction_for_request`;
+`wallet_sign_offer_transaction_from_quote` signs nothing. In the browser,
+`wallet_sign_offer_transaction` takes the request as its third argument. A
+caller that already holds the terms it reviewed signs them with
+`wallet_sign_offer_transaction_from_fields` in the Rust SDK, or with
+`wallet_sign_offer_transaction_fields` in the browser. Both take no quote.
+
+The asset, escrow and NFT signers sign the quote's operation, fee and
+sequence. The Python check and the SDK's offer check run the same vectors,
+[`offer-operation-difference-vectors-v1.json`](../fixtures/wallets/offer-operation-difference-vectors-v1.json).
 
 Sequence and mempool rules (`crates/execution/src/entrypoints.rs`,
 `crates/node/src/mempool_proposals.rs`, `crates/node/src/lifecycle_queries.rs`):
@@ -322,6 +346,13 @@ Sequence and mempool rules (`crates/execution/src/entrypoints.rs`,
 - **No expiry.** A signed v1 transfer stays valid until its sequence is used.
   To cancel a signed but unexecuted withdrawal, use up that sequence with
   another transaction.
+- **Batch building (on `main` since #428).** A proposer orders each sender's
+  pending transactions by sequence before it builds a block, so a sender's
+  transactions that reached the mempool out of order still go into one block
+  instead of failing with `bad_sequence`; admission still accepts only a
+  sender's next sequence. A block's batch stays within 1 MiB
+  of compact JSON (`MAX_BATCH_PAYLOAD_BYTES`); what does not fit waits for the
+  next block. The devnet's `v0.5.0-devnet2` predates this.
 
 ## Fees
 

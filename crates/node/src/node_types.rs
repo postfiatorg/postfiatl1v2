@@ -1913,7 +1913,7 @@ pub struct AssetOrchardIngressCreateOptions {
     pub asset_id: String,
     pub amount: u64,
     pub fee: u64,
-    pub note_seed_hex: String,
+    pub note_seed_hex: Option<String>,
     pub encrypted_output_hex: Option<String>,
     pub ingress_file: PathBuf,
     pub note_file: PathBuf,
