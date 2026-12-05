@@ -247,7 +247,7 @@ mod validator_set_change_tests {
                             asset_orchard_private_egress_verifier_breakdown: None,
                         }),
                         false,
-                        Some(listener),
+                        &mut Some(listener),
                         &shutdown,
                     )
                 }));
@@ -605,7 +605,7 @@ mod validator_set_change_tests {
                             asset_orchard_private_egress_verifier_breakdown: None,
                         }),
                         false,
-                        Some(listener),
+                        &mut Some(listener),
                         &stop,
                     )
                 })
@@ -620,6 +620,7 @@ mod validator_set_change_tests {
                     data_dir: self.dirs[index].clone(),
                 })
                 .expect("returning status"),
+                Default::default(),
             );
             let pulled = rpc_catch_up_follow(RpcCatchUpOptions {
                 data_dir: self.dirs[index].clone(),

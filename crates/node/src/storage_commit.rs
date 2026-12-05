@@ -2111,24 +2111,7 @@ pub(super) fn prepare_ordered_commit_timed<T: Serialize>(
     timings.ordered_batches_ms = apply_batch_elapsed_ms(stage_start);
 
     let stage_start = std::time::Instant::now();
-    let simulated_state_root = match plan.ordered_history {
-        Some(ordered_history) => replicated_state_root_v2(
-            plan.genesis,
-            plan.governance,
-            plan.ledger,
-            ordered_history,
-            plan.shielded,
-            plan.bridge,
-        )?,
-        None => replicated_state_root(
-            plan.genesis,
-            plan.governance,
-            plan.ledger,
-            &ordered_batches,
-            plan.shielded,
-            plan.bridge,
-        )?,
-    };
+    let simulated_state_root = crate::block_state_work::commit_root(&plan, &ordered_batches)?;
     timings.state_root_ms = apply_batch_elapsed_ms(stage_start);
 
     let stage_start = std::time::Instant::now();
@@ -2784,35 +2767,39 @@ fn apply_transactional_ordered_commit_delta(
             format!("the transactional database commit did not start: {error}"),
         )
     })?;
-    let outcome = transactional
-        .commit_finalized_block(postfiat_storage::CommitFinalizedBlock {
-            expected_tip: &expected_tip,
-            new_tip: &new_tip,
-            block: &journal.block,
-            receipts: &journal.receipt_delta,
-            archive_entry: &journal.archive_entry,
-            batch_id: &journal.ordered_batch_id,
-            ordered_history: &ordered_history,
-            current_state: postfiat_storage::CurrentStateUpdate {
-                ledger: journal.ledger.as_ref(),
-                governance: journal.governance.as_ref(),
-                shielded: journal.shielded.as_ref(),
-                bridge: journal.bridge.as_ref(),
-                node_state: None,
-                additional: &additional,
+    let (outcome, encoded_ledger) = crate::block_state_work::with_prepared_ledger(|prepared| {
+        transactional.commit_with_encoded_ledger(
+            postfiat_storage::CommitFinalizedBlock {
+                expected_tip: &expected_tip,
+                new_tip: &new_tip,
+                block: &journal.block,
+                receipts: &journal.receipt_delta,
+                archive_entry: &journal.archive_entry,
+                batch_id: &journal.ordered_batch_id,
+                ordered_history: &ordered_history,
+                current_state: postfiat_storage::CurrentStateUpdate {
+                    ledger: journal.ledger.as_ref(),
+                    governance: journal.governance.as_ref(),
+                    shielded: journal.shielded.as_ref(),
+                    bridge: journal.bridge.as_ref(),
+                    node_state: None,
+                    additional: &additional,
+                },
+                scheduled_activation_height,
+                allow_legacy_receipt_id_mismatch: false,
             },
-            scheduled_activation_height,
-            allow_legacy_receipt_id_mismatch: false,
-        })
-        .map_err(io::Error::from)?;
+            prepared,
+        )
+    })
+    .map_err(io::Error::from)?;
     if let Ok(updated_meta) = transactional.meta() {
         let snapshot_ledger = match journal.ledger.as_ref() {
             Some(ledger) => Some(std::borrow::Cow::Borrowed(ledger)),
             None => transactional
-                .ledger()
+                .shared_ledger()
                 .ok()
                 .flatten()
-                .map(std::borrow::Cow::Owned),
+                .map(|ledger| std::borrow::Cow::Owned(std::sync::Arc::unwrap_or_clone(ledger))),
         };
         if let Some(ledger) = snapshot_ledger {
             let _ = crate::fastpay_recovery_node::prune_fastpay_speculative_wal_after_block_commit(
@@ -2833,10 +2820,20 @@ fn apply_transactional_ordered_commit_delta(
                 fastpay_pre_state_effects_for_next_block(store, ledger.as_ref())
                     .map(|effects| effects.len())
                     .unwrap_or(0);
+            let sidecar_encoding = encoded_ledger.or_else(|| {
+                crate::block_state_work::with_prepared_ledger(|prepared| {
+                    prepared.and_then(|p| p.encoding_for(ledger.as_ref()))
+                })
+            });
+            use crate::fastpay_recovery_node::SidecarLedger;
+            let sidecar_ledger = match sidecar_encoding.as_deref() {
+                Some(raw) => SidecarLedger::Encoded(raw),
+                None => SidecarLedger::Decoded(ledger.as_ref()),
+            };
             let _ = crate::fastpay_recovery_node::write_fastpay_ledger_snapshot_sidecar(
                 store.data_dir(),
                 &updated_meta,
-                ledger.as_ref(),
+                sidecar_ledger,
                 genesis,
                 fee_v1_activation,
                 base_pending_unanchored_count,

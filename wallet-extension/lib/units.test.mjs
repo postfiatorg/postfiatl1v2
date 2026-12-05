@@ -50,3 +50,11 @@ test('extension popup formats balances and send quotes via BigInt unit helpers',
   assert.match(popup, /parsePftToAtoms\(document\.getElementById\('sendAmount'\)\.value\)/);
   assert.doesNotMatch(popup, /bal\.toLocaleString\(\)/);
 });
+
+test('native input refuses rounding, exponents, grouping and overflow', () => {
+  for (const value of ['0.0000005', '1e2', '1,23', '1,000', '+1', '18446744073709.551616']) {
+    assert.equal(parsePftToAtoms(value), 0n, value);
+  }
+});
+
+test('incomplete decimal is refused', () => assert.equal(parsePftToAtoms('1.'), 0n));

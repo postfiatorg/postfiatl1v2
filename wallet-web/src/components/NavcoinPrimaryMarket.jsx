@@ -1,3 +1,4 @@
+import { confirmWalletQuote } from '../lib/quote-review.js';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 
 import {
@@ -45,16 +46,8 @@ function assetBalance(result, assetId) {
   return String(row?.balance ?? row?.amount ?? 0);
 }
 
-function requireAccepted(result, label) {
-  if (result?.receipt?.accepted !== true) {
-    const detail = result?.receipt?.message || result?.receipt?.code || 'finality was not confirmed';
-    throw new Error(`${label} was not confirmed: ${detail}`);
-  }
-  return result;
-}
-
 function transactionId(result) {
-  return result?.txId || result?.receipt?.tx_id || 'finalized';
+  return result.txId;
 }
 
 function shortTx(value) {
@@ -284,11 +277,10 @@ export default function NavcoinPrimaryMarket({
   };
 
   const runStep = async (index, operation, label) => {
-    updateStep(index, { state: 'running', detail: 'Requesting fee quote and local signature…' });
-    const result = requireAccepted(
-      await txBuilder.sendAssetTransfer(backupJson, address, { operation }),
-      label,
-    );
+    updateStep(index, { state: 'running', detail: `Review ${label} and its network fee…` });
+    const reviewedQuote = confirmWalletQuote(await txBuilder.quoteAsset(address, operation));
+    const result = await txBuilder.sendAssetTransfer(backupJson, address, { operation, reviewedQuote });
+    await txBuilder.requireAccepted('asset', result);
     updateStep(index, { state: 'done', detail: shortTx(transactionId(result)), txId: transactionId(result) });
     return result;
   };
@@ -575,7 +567,7 @@ export default function NavcoinPrimaryMarket({
     } catch (error) {
       if (issueOperations && reserved && !released && !exported) {
         try {
-          await txBuilder.sendAssetTransfer(backupJson, address, { operation: issueOperations.release });
+          await runStep(2, issueOperations.release, 'Reservation release');
           released = true;
         } catch (_) {
           // Surface the recovery requirement below. Never imply cleanup succeeded.

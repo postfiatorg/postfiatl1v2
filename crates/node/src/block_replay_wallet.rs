@@ -1915,7 +1915,7 @@ fn activate_due_validator_registry_updates_from(
     crate::solana_exit_governance::verify_checker_activation(
         genesis,
         governance,
-        || store.read_ledger(),
+        || store.read_block_ledger(),
         block_height,
     )?;
     let mut registry = match registry {
@@ -2539,6 +2539,25 @@ pub(super) fn verify_replayed_blocks_with_exports(
                 ),
             )
         })?;
+        #[cfg(test)]
+        if std::env::var_os("POSTFIAT_BLOCK_PROFILE_TRACE").is_some() {
+            println!(
+                "REPLAY_ROW {} {} {} {}",
+                block.header.height,
+                block.header.state_root,
+                replay_state_root,
+                replay_receipt_ids.join(",")
+            );
+        }
+        #[cfg(test)]
+        if block.header.height == 2059 && replay_state_root == block.header.state_root {
+            if let Some(path) = std::env::var_os("POSTFIAT_BLOCK_PROFILE_PARENT_LEDGER") {
+                let file = std::fs::File::create_new(path)?;
+                let mut writer = std::io::BufWriter::new(file);
+                serde_json::to_writer(&mut writer, &ledger).map_err(invalid_data)?;
+                std::io::Write::flush(&mut writer)?;
+            }
+        }
         if replay_state_root != block.header.state_root {
             if ordered_history_v2_active {
                 return Err(io::Error::new(
@@ -2935,28 +2954,7 @@ pub(super) fn fastpay_pre_state_effects_for_next_block(
 ) -> io::Result<Vec<postfiat_types::FastPayVersionFenceV1>> {
     if store.transactional_storage_active()? {
         let transactional = store.transactional_store()?;
-        let mut effects = Vec::new();
-        for fence in ledger.fastpay_version_fences.iter().filter(|fence| {
-            fence.origin == postfiat_types::FastPayFenceOriginV1::Consensusless
-                && matches!(
-                    fence.decision,
-                    postfiat_types::FastPayRecoveryDecisionV1::Confirmed { .. }
-                )
-        }) {
-            match transactional.anchored_fastpay_effect(&fence.lock_id)? {
-                Some(anchored) if anchored == *fence => {}
-                Some(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "anchored FastPay effect `{}` conflicts with live ledger evidence",
-                            fence.lock_id
-                        ),
-                    ));
-                }
-                None => effects.push(fence.clone()),
-            }
-        }
+        let mut effects = transactional.unanchored_block_fences(&ledger.fastpay_version_fences)?;
         effects.sort_by(|left, right| left.lock_id.cmp(&right.lock_id));
         if effects.len() > postfiat_types::MAX_FASTPAY_PRE_STATE_EFFECTS_PER_BLOCK {
             return Err(io::Error::new(

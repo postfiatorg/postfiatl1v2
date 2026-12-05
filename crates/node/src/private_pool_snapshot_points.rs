@@ -191,8 +191,10 @@ pub(super) fn record_snapshot_point_after_durable_commit(
             }
             _ => {
                 let ledger = match journal.ledger.as_ref() {
-                    Some(ledger) => ledger.clone(),
-                    None => store.read_ledger()?,
+                    Some(ledger) => std::borrow::Cow::Borrowed(ledger),
+                    None => std::borrow::Cow::Owned(std::sync::Arc::unwrap_or_clone(
+                        store.read_block_ledger()?,
+                    )),
                 };
                 let shielded = match journal.shielded.as_ref() {
                     Some(shielded) => shielded.clone(),

@@ -29,11 +29,18 @@ use crate::integrity::{macs_equal, IntegrityKey, MAC_BYTES};
 use crate::ordered_history::ORDERED_HISTORY_COMMITMENT_SCHEMA;
 use crate::{NodeStore, OrderedHistoryCommitment};
 
+mod block_reads;
+#[cfg(feature = "block-work-counts")]
+pub mod block_work_counts;
 mod canonical_export;
 mod export;
 mod fastpay_index;
 mod generation;
+#[cfg(target_os = "linux")]
+mod idle_reads;
 mod lease;
+#[cfg(feature = "test-ledger-faults")]
+pub mod test_ledger_faults;
 
 pub use canonical_export::CanonicalExportReceiptV1;
 pub use export::CanonicalHistoryIndexEntryV1;
@@ -516,6 +523,7 @@ pub struct TransactionalStore {
     /// Work of the open-time FastPay order backfill, kept apart from
     /// `counters` (the store's exposed work accounting).
     fastpay_backfill_counters: WorkCounterState,
+    block_reads: Arc<Mutex<Option<block_reads::BlockReads>>>,
     _open_record: lease::OpenRecord,
 }
 
@@ -568,9 +576,17 @@ impl TransactionalStore {
         create: bool,
     ) -> StorageResult<Self> {
         let database_path = data_dir.join(TRANSACTIONAL_DATABASE_FILE);
+        let block_reads = Arc::default();
         let database = if create {
             fs::create_dir_all(data_dir).map_err(database_error)?;
-            Database::create(&database_path)
+            #[cfg(target_os = "linux")]
+            {
+                idle_reads::open(&database_path, &integrity_key, Arc::clone(&block_reads))
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                Database::create(&database_path)
+            }
         } else {
             Database::open(&database_path)
         }
@@ -582,6 +598,7 @@ impl TransactionalStore {
             integrity_key,
             counters: Arc::new(WorkCounterState::default()),
             fastpay_backfill_counters: WorkCounterState::default(),
+            block_reads,
             _open_record,
         };
         store.backfill_fastpay_order_index()?;
@@ -687,6 +704,9 @@ impl TransactionalStore {
                 "test crash before the FastPay order backfill commit",
             ));
         }
+        // This open-time migration accounts for its work separately, including
+        // its commit. commit_durable_write would charge the caller's counters.
+        // No decoded entry depends on either index row or the migration marker.
         transaction.commit().map_err(database_error)
     }
 
@@ -712,6 +732,7 @@ impl TransactionalStore {
             integrity_key,
             counters: Arc::new(WorkCounterState::default()),
             fastpay_backfill_counters: WorkCounterState::default(),
+            block_reads: Default::default(),
             _open_record,
         })
     }
@@ -834,6 +855,7 @@ impl TransactionalStore {
         write_current_state(
             &transaction,
             current_state,
+            None,
             &self.integrity_key,
             &self.counters,
         )?;
@@ -931,6 +953,7 @@ impl TransactionalStore {
         write_current_state(
             &transaction,
             current_state,
+            None,
             &self.integrity_key,
             &self.counters,
         )?;
@@ -1136,20 +1159,7 @@ impl TransactionalStore {
         let key = fastpay_anchor_key(lock_id)?;
         let record: Option<StoredFastPayAnchorV1> =
             self.read_json_record(HISTORY_INDEXES, HISTORY_INDEXES_TABLE, &key)?;
-        match record {
-            Some(record)
-                if record.schema == STORED_FASTPAY_ANCHOR_SCHEMA
-                    && record.finalized_height > 0
-                    && record.effect.lock_id == lock_id =>
-            {
-                Ok(Some((record.finalized_height, record.effect)))
-            }
-            Some(_) => Err(StorageError::new(
-                StorageErrorCode::CorruptRecord,
-                "FastPay anchor index has an invalid schema, height, or lock id",
-            )),
-            None => Ok(None),
-        }
+        checked_anchor(record, lock_id)
     }
 
     /// Point lookup of a confirmed FastPay order by its canonical immutable `order_hash`.
@@ -1238,7 +1248,13 @@ impl TransactionalStore {
 
     pub fn current_state<T: DeserializeOwned>(&self, domain: &str) -> StorageResult<Option<T>> {
         self.current_state_raw(domain)?
-            .map(|bytes| decode_json(&bytes))
+            .map(|bytes| {
+                #[cfg(feature = "block-work-counts")]
+                if domain == STATE_LEDGER {
+                    block_work_counts::increment(|c| &mut c.decodes);
+                }
+                decode_json(&bytes)
+            })
             .transpose()
     }
 
@@ -1469,6 +1485,29 @@ impl TransactionalStore {
     where
         F: FnOnce() -> StorageResult<()>,
     {
+        self.commit_and_encode(commit, None, precommit_hook)
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// Return the exact ledger JSON inserted by this transaction. Sidecar
+    /// writers can copy it verbatim without a second serialization.
+    pub fn commit_with_encoded_ledger(
+        &self,
+        commit: CommitFinalizedBlock<'_>,
+        prepared: Option<&crate::PreparedLedger>,
+    ) -> StorageResult<(CommitOutcome, Option<Arc<serde_json::value::RawValue>>)> {
+        self.commit_and_encode(commit, prepared, || Ok(()))
+    }
+
+    fn commit_and_encode<F>(
+        &self,
+        commit: CommitFinalizedBlock<'_>,
+        prepared: Option<&crate::PreparedLedger>,
+        precommit_hook: F,
+    ) -> StorageResult<(CommitOutcome, Option<Arc<serde_json::value::RawValue>>)>
+    where
+        F: FnOnce() -> StorageResult<()>,
+    {
         validate_commit_shape(&commit)?;
         let transaction = self.begin_durable_write()?;
         let mut meta_table = transaction.open_table(META).map_err(database_error)?;
@@ -1483,7 +1522,7 @@ impl TransactionalStore {
                 &self.integrity_key,
                 &self.counters,
             )?;
-            return Ok(CommitOutcome::AlreadyCommitted);
+            return Ok((CommitOutcome::AlreadyCommitted, None));
         }
         if !stored_meta.matches_tip(commit.expected_tip) {
             return Err(StorageError::new(
@@ -1500,9 +1539,10 @@ impl TransactionalStore {
 
         validate_commit_against_meta(&stored_meta, &commit)?;
         ensure_commit_keys_absent(&transaction, &commit, &self.integrity_key, &self.counters)?;
-        write_current_state(
+        let encoded_ledger = write_current_state(
             &transaction,
             commit.current_state,
+            prepared,
             &self.integrity_key,
             &self.counters,
         )?;
@@ -1734,8 +1774,8 @@ impl TransactionalStore {
         );
         new_meta.scheduled_activation_height = commit.scheduled_activation_height;
         new_meta.last_full_verification_height = stored_meta.last_full_verification_height;
-        new_meta.migration_packet_root = stored_meta.migration_packet_root;
-        new_meta.verifier_version = stored_meta.verifier_version;
+        new_meta.migration_packet_root = stored_meta.migration_packet_root.clone();
+        new_meta.verifier_version = stored_meta.verifier_version.clone();
         new_meta.validate()?;
         let meta_bytes = encode_json(&new_meta, MAX_META_BYTES)?;
         insert_authenticated(
@@ -1750,7 +1790,13 @@ impl TransactionalStore {
         drop(meta_table);
         precommit_hook()?;
 
-        self.commit_durable_write(transaction)?;
+        if let Err(error) = self.finish_durable_write(transaction) {
+            // A redb commit error may be reported after the new state reached
+            // disk. Reauthenticate on the next read, including after reopen.
+            *self.block_reads.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return Err(error);
+        }
+        self.advance_block_reads(&stored_meta, &new_meta, &commit);
         // Lets the operator associate the kernel file-lock interval with this
         // exact durable block while tracing on the validator host.
         if std::env::var_os("POSTFIAT_TRACE_COMMIT_LEASE").as_deref()
@@ -1768,7 +1814,7 @@ impl TransactionalStore {
                 );
             }
         }
-        Ok(CommitOutcome::Committed)
+        Ok((CommitOutcome::Committed, encoded_ledger))
     }
 
     /// Atomically discard the authenticated block/archive/receipt prefix while
@@ -2861,6 +2907,7 @@ impl TransactionalStore {
     }
 
     pub fn check_database_integrity(&mut self) -> StorageResult<bool> {
+        *self.block_reads.lock().unwrap_or_else(|e| e.into_inner()) = None;
         match &mut self.database {
             TransactionalDatabase::ReadWrite(database) => {
                 database.check_integrity().map_err(database_error)
@@ -2915,6 +2962,15 @@ impl TransactionalStore {
     }
 
     fn commit_durable_write(&self, transaction: redb::WriteTransaction) -> StorageResult<()> {
+        // Checkpoint anchor backfills can change rows without changing metadata.
+        // Exclude cache hits across the durable boundary, even at the same tip.
+        let mut reads = self.block_reads.lock().unwrap_or_else(|e| e.into_inner());
+        // Invalidate even on error: redb can report an indeterminate commit.
+        *reads = None;
+        self.finish_durable_write(transaction)
+    }
+
+    fn finish_durable_write(&self, transaction: redb::WriteTransaction) -> StorageResult<()> {
         let started = Instant::now();
         transaction.commit().map_err(database_error)?;
         self.counters
@@ -3162,7 +3218,13 @@ impl TransactionalReadSnapshot {
 
     pub fn current_state<T: DeserializeOwned>(&self, domain: &str) -> StorageResult<Option<T>> {
         self.current_state_raw(domain)?
-            .map(|bytes| decode_json(&bytes))
+            .map(|bytes| {
+                #[cfg(feature = "block-work-counts")]
+                if domain == STATE_LEDGER {
+                    block_work_counts::increment(|c| &mut c.decodes);
+                }
+                decode_json(&bytes)
+            })
             .transpose()
     }
 
@@ -3186,6 +3248,26 @@ impl TransactionalReadSnapshot {
         )?
         .map(|raw| decode_json(&raw))
         .transpose()
+    }
+}
+
+fn checked_anchor(
+    record: Option<StoredFastPayAnchorV1>,
+    lock_id: &str,
+) -> StorageResult<Option<(u64, FastPayVersionFenceV1)>> {
+    match record {
+        Some(record)
+            if record.schema == STORED_FASTPAY_ANCHOR_SCHEMA
+                && record.finalized_height > 0
+                && record.effect.lock_id == lock_id =>
+        {
+            Ok(Some((record.finalized_height, record.effect)))
+        }
+        Some(_) => Err(StorageError::new(
+            StorageErrorCode::CorruptRecord,
+            "FastPay anchor index has an invalid schema, height, or lock id",
+        )),
+        None => Ok(None),
     }
 }
 
@@ -3948,15 +4030,39 @@ fn idempotent_conflict(record: &str) -> StorageError {
 fn write_current_state(
     transaction: &redb::WriteTransaction,
     state: CurrentStateUpdate<'_>,
+    prepared: Option<&crate::PreparedLedger>,
     integrity_key: &IntegrityKey,
     counters: &WorkCounterState,
-) -> StorageResult<()> {
+) -> StorageResult<Option<Arc<serde_json::value::RawValue>>> {
     validate_current_state_update(state)?;
     let mut table = transaction
         .open_table(CURRENT_STATE)
         .map_err(database_error)?;
-    if let Some(value) = state.ledger {
-        insert_state_json(&mut table, STATE_LEDGER, value, integrity_key, counters)?;
+    let encoded_ledger = state
+        .ledger
+        .map(
+            |ledger| match prepared.and_then(|p| p.encoding_for(ledger)) {
+                Some(raw) => Ok(raw),
+                None => {
+                    #[cfg(feature = "block-work-counts")]
+                    block_work_counts::ledger_encoded();
+                    serde_json::value::to_raw_value(ledger)
+                        .map(Arc::from)
+                        .map_err(serialization_error)
+                }
+            },
+        )
+        .transpose()?;
+    if let Some(raw) = &encoded_ledger {
+        insert_authenticated(
+            &mut table,
+            CURRENT_STATE_TABLE,
+            STATE_LEDGER.as_bytes(),
+            raw.get().as_bytes(),
+            MAX_CURRENT_STATE_BYTES,
+            integrity_key,
+            counters,
+        )?;
     }
     if let Some(value) = state.governance {
         insert_state_json(&mut table, STATE_GOVERNANCE, value, integrity_key, counters)?;
@@ -3981,7 +4087,7 @@ fn write_current_state(
             counters,
         )?;
     }
-    Ok(())
+    Ok(encoded_ledger)
 }
 
 fn verify_current_state(
@@ -4268,6 +4374,10 @@ fn insert_authenticated(
             format!("value for `{table_name}` exceeds {max_payload} bytes"),
         ));
     }
+    #[cfg(feature = "block-work-counts")]
+    if table_name == CURRENT_STATE_TABLE && key == STATE_LEDGER.as_bytes() {
+        block_work_counts::increment(|c| &mut c.writes);
+    }
     let encoded = authenticated_value(table_name, key, payload, integrity_key)?;
     table
         .insert(key, encoded.as_slice())
@@ -4288,6 +4398,14 @@ fn read_authenticated<T: ReadableTable<&'static [u8], &'static [u8]>>(
     integrity_key: &IntegrityKey,
     counters: &WorkCounterState,
 ) -> StorageResult<Option<Vec<u8>>> {
+    #[cfg(feature = "block-work-counts")]
+    if table_name == CURRENT_STATE_TABLE && key == STATE_LEDGER.as_bytes() {
+        block_work_counts::increment(|c| &mut c.ledger_reads);
+    }
+    #[cfg(feature = "block-work-counts")]
+    if table_name == HISTORY_INDEXES_TABLE && key.starts_with(FASTPAY_ANCHOR_KEY_PREFIX) {
+        block_work_counts::increment(|c| &mut c.anchor_reads);
+    }
     validate_raw_key(key)?;
     counters.page_reads.fetch_add(1, Ordering::Relaxed);
     let Some(value) = table.get(key).map_err(database_error)? else {
@@ -6068,8 +6186,16 @@ mod tests {
                 old_tip.protocol_version,
             )
             .expect("fault genesis commitment");
+            let ledger = LedgerState::empty();
             store
-                .initialize(&old_tip, &old_commitment, CurrentStateUpdate::default())
+                .initialize(
+                    &old_tip,
+                    &old_commitment,
+                    CurrentStateUpdate {
+                        ledger: Some(&ledger),
+                        ..Default::default()
+                    },
+                )
                 .expect("initialize fault store");
             let accepted = receipt("tx-1", true);
             let new_tip = next_tip(1);
@@ -6079,6 +6205,11 @@ mod tests {
             let block = block(vec![accepted.tx_id.clone()]);
             let archive = archive();
 
+            let before = store.shared_ledger().unwrap().unwrap();
+            let mut changed = ledger.clone();
+            changed
+                .fastpay_version_fences
+                .push(confirmed_consensusless_fastpay_effect());
             let error = store
                 .commit_finalized_block_with_precommit_hook(
                     CommitFinalizedBlock {
@@ -6089,7 +6220,10 @@ mod tests {
                         archive_entry: &archive,
                         batch_id: "batch-1",
                         ordered_history: &new_commitment,
-                        current_state: CurrentStateUpdate::default(),
+                        current_state: CurrentStateUpdate {
+                            ledger: Some(&changed),
+                            ..Default::default()
+                        },
                         scheduled_activation_height: None,
                         allow_legacy_receipt_id_mismatch: false,
                     },
@@ -6101,6 +6235,11 @@ mod tests {
                     },
                 )
                 .expect_err("injected durable-write fault must reject");
+            assert!(Arc::ptr_eq(
+                &before,
+                &store.shared_ledger().unwrap().unwrap()
+            ));
+            assert_eq!(*before, store.ledger().unwrap().unwrap());
             assert_eq!(error.reason_code(), "storage_database_error");
             assert!(error.to_string().contains(&format!("injected_{fault}")));
             assert_eq!(store.meta().expect("fault metadata").finalized_height, 0);
@@ -6275,6 +6414,177 @@ mod tests {
                 "{label} forgery received a verification marker"
             );
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn idle_cache_faults_and_evictions() {
+        // Isolate the process-global slot from concurrent storage tests. tmpfs
+        // lets this exercise a real watch on overlayfs CI runners too.
+        let name = "transactional::tests::idle_cache_faults_and_evictions";
+        if std::env::var_os("POSTFIAT_IDLE_FAULT_CHILD").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env("POSTFIAT_IDLE_FAULT_CHILD", "1")
+                .env("TMPDIR", "/dev/shm")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let (dir, store) = committed_two_blocks("idle-faults");
+        let mut before = store.shared_ledger().unwrap().unwrap();
+        let key = store.integrity_key.clone();
+        idle_reads::assert_io_failure_prevents_handoff(&store);
+        drop(store);
+        let warm = TransactionalStore::open(&dir.0).unwrap();
+        assert!(Arc::ptr_eq(
+            &before,
+            &warm.shared_ledger().unwrap().unwrap()
+        ));
+        drop(warm);
+        for cause in ["other store", "read-only opener", "watch failure"] {
+            match cause {
+                "other store" => drop(committed_two_blocks("other-idle-store")),
+                "read-only opener" => drop(
+                    TransactionalStore::open_read_only_with_integrity_key(&dir.0, key.clone())
+                        .unwrap(),
+                ),
+                _ => {
+                    let warm = TransactionalStore::open(&dir.0).unwrap();
+                    assert!(Arc::ptr_eq(
+                        &before,
+                        &warm.shared_ledger().unwrap().unwrap()
+                    ));
+                    idle_reads::FAIL_WATCH.set(true);
+                    drop(warm);
+                    assert!(!idle_reads::FAIL_WATCH.get());
+                }
+            }
+            let cold = TransactionalStore::open(&dir.0).unwrap();
+            assert!(cold.block_reads.lock().unwrap().is_none(), "{cause}");
+            let after = cold.shared_ledger().unwrap().unwrap();
+            assert!(!Arc::ptr_eq(&before, &after), "{cause}");
+            assert_eq!(*before, *after);
+            before = after;
+            drop(cold);
+        }
+
+        let dir = TestDir::new("commit-sync-error");
+        let store = TransactionalStore::open(&dir.0).unwrap();
+        let old = genesis_tip();
+        let history = OrderedHistoryCommitment::genesis(
+            &old.chain_id,
+            &old.genesis_hash,
+            old.protocol_version,
+        )
+        .unwrap();
+        let ledger = LedgerState::empty();
+        store
+            .initialize(
+                &old,
+                &history,
+                CurrentStateUpdate {
+                    ledger: Some(&ledger),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let prior = store.shared_ledger().unwrap().unwrap();
+        let new = next_tip(1);
+        let receipt = receipt("tx-1", true);
+        let candidate = block(vec![receipt.tx_id.clone()]);
+        let archive = archive();
+        let history = history.append("batch-1").unwrap();
+        let error = store
+            .commit_finalized_block_with_precommit_hook(
+                CommitFinalizedBlock {
+                    expected_tip: &old,
+                    new_tip: &new,
+                    block: &candidate,
+                    receipts: &[receipt],
+                    archive_entry: &archive,
+                    batch_id: "batch-1",
+                    ordered_history: &history,
+                    current_state: CurrentStateUpdate::default(),
+                    scheduled_activation_height: None,
+                    allow_legacy_receipt_id_mismatch: false,
+                },
+                || {
+                    idle_reads::FAIL_SYNC.set(true);
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("injected backend sync error"),
+            "{error}"
+        );
+        assert!(!idle_reads::FAIL_SYNC.get());
+        assert!(store.block_reads.lock().unwrap().is_none());
+        drop(store);
+        let reopened = TransactionalStore::open(&dir.0).unwrap();
+        assert!(!Arc::ptr_eq(
+            &prior,
+            &reopened.shared_ledger().unwrap().unwrap()
+        ));
+    }
+
+    #[test]
+    fn dormant_reads_detect_same_tip_changes_by_another_process() {
+        let (dir, store) = committed_two_blocks("dormant-reads");
+        let meta = store.meta().unwrap();
+        let before = store.shared_ledger().unwrap().unwrap();
+        assert!(before.fastpay_version_fences.is_empty());
+        drop(store);
+        let name = "transactional::tests::replace_test_ledger_at_same_tip";
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", name])
+            .env("POSTFIAT_BLOCK_READ_TEST_DIR", &dir.0)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let reopened = TransactionalStore::open(&dir.0).unwrap();
+        assert_eq!(reopened.meta().unwrap(), meta);
+        let after = reopened.shared_ledger().unwrap().unwrap();
+        assert_eq!(
+            after.fastpay_version_fences,
+            [confirmed_consensusless_fastpay_effect()]
+        );
+        assert_eq!(*after, reopened.ledger().unwrap().unwrap());
+    }
+
+    #[test]
+    #[ignore = "child of dormant_reads_detect_same_tip_changes_by_another_process"]
+    fn replace_test_ledger_at_same_tip() {
+        let dir = PathBuf::from(std::env::var_os("POSTFIAT_BLOCK_READ_TEST_DIR").unwrap());
+        let store = TransactionalStore::open(dir).unwrap();
+        let mut ledger = store.ledger().unwrap().unwrap();
+        ledger
+            .fastpay_version_fences
+            .push(confirmed_consensusless_fastpay_effect());
+        let tx = store.begin_durable_write().unwrap();
+        write_current_state(
+            &tx,
+            CurrentStateUpdate {
+                ledger: Some(&ledger),
+                ..Default::default()
+            },
+            None,
+            &store.integrity_key,
+            &store.counters,
+        )
+        .unwrap();
+        store.commit_durable_write(tx).unwrap();
     }
 
     #[test]

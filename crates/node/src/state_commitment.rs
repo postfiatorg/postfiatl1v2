@@ -10,6 +10,11 @@ pub(super) fn effective_storage_commitment_activation_height(
         .or_else(|| governance.storage_commitment_activation_height())
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static BLOCK_ROOT_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn replicated_state_root(
     genesis: &Genesis,
     governance: &GovernanceState,
@@ -18,6 +23,8 @@ pub(super) fn replicated_state_root(
     shielded: &ShieldedState,
     bridge: &BridgeState,
 ) -> io::Result<String> {
+    #[cfg(test)]
+    BLOCK_ROOT_HASHES.with(|count| count.set(count.get() + 1));
     replicated_state_root_with_nav_completeness(
         genesis,
         governance,
@@ -40,6 +47,8 @@ pub(super) fn replicated_state_root_v2(
     shielded: &ShieldedState,
     bridge: &BridgeState,
 ) -> io::Result<String> {
+    #[cfg(test)]
+    BLOCK_ROOT_HASHES.with(|count| count.set(count.get() + 1));
     assert_genesis_commitment_inventory_complete(genesis);
     verify_global_issued_asset_supply_caps_with_non_nav_spread(ledger, shielded, true)?;
     let genesis_hash_hex = genesis_hash(genesis);

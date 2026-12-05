@@ -5584,6 +5584,17 @@
     }
 
     #[test]
+    fn native_wallet_default_fee_limit() {
+        let backup = wallet_backup_from_master_seed("fixture", "51".repeat(32), 0).unwrap();
+        let fields = WalletSignTransferFields {
+            chain_id: "fixture".into(), genesis_hash: "ab".repeat(48), protocol_version: 1,
+            to: format!("pf{}", "12".repeat(20)), amount: 1, fee: 100_001, sequence: 1,
+        };
+        assert!(wallet_sign_transfer_from_fields(&backup, fields).err()
+            .is_some_and(|e| e.to_string().contains("Fee exceeds wallet limit")));
+    }
+
+    #[test]
     fn r2_r5_r22_wallet_restores_v1_backup_and_round_trips_both_transfer_scheme_fields() {
         let backup = wallet_backup_from_master_seed("postfiat-local", "51".repeat(32), 2).unwrap();
         let encoded = serde_json::to_vec(&backup).unwrap();

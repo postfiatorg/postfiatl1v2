@@ -2919,7 +2919,17 @@ pub(super) fn active_fastpay_fixture() -> (
     Vec<PathBuf>,
     postfiat_crypto_provider::MlDsa65KeyPair,
 ) {
-    let root = unique_test_dir("postfiat-fastpay-active-storage");
+    active_fastpay_fixture_with_accounts(unique_test_dir("postfiat-fastpay-active-storage"), 0)
+}
+
+pub(super) fn active_fastpay_fixture_with_accounts(
+    root: PathBuf,
+    extra_accounts: usize,
+) -> (
+    PathBuf,
+    Vec<PathBuf>,
+    postfiat_crypto_provider::MlDsa65KeyPair,
+) {
     let data_dir = root.join("validator-0");
     init_consensus_v2(InitConsensusV2Options {
         data_dir: data_dir.clone(),
@@ -2934,6 +2944,15 @@ pub(super) fn active_fastpay_fixture() -> (
     let genesis = store.read_genesis().unwrap();
     let governance = store.read_governance().unwrap();
     let mut ledger = store.read_ledger().unwrap();
+    for index in 0..extra_accounts {
+        ledger.accounts.push(postfiat_types::Account {
+            address: format!("pf{index:040x}"),
+            balance: 0,
+            sequence: 0,
+            public_key_hex: None,
+            flags: 0,
+        });
+    }
     let mut keys = read_validator_key_file(&data_dir.join(VALIDATOR_KEYS_FILE)).unwrap();
     ledger.fastpay_recovery_policy = Some(postfiat_types::FastPayRecoveryPolicyV1 {
         schema: postfiat_types::FASTPAY_RECOVERY_POLICY_SCHEMA_V1.into(),
