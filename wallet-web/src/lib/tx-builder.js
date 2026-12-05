@@ -367,6 +367,48 @@ export class TxBuilder {
     return { votes, failures };
   }
 
+  async collectFastPayCancelAttestations(signedOrder, capabilities) {
+    const roster = await this.rpc.validators();
+    if (!roster?.ok) throw new Error(`FastPay validator roster unavailable: ${rpcErrorMessage(roster)}`);
+    const validators = Array.isArray(roster.result) ? roster.result : roster.result?.validators;
+    const { quorum } = this.fastPayValidatorContext(validators, capabilities);
+    const order = signedOrder.signed_order.order;
+    const signedOrderJson = stringifyRpcJson(signedOrder);
+    const pending = new Set(validators.map(validator => {
+      const validatorId = validator.node_id || validator.validator_id || validator.id;
+      const request = this.rpc.ownedCancelAttestV3(signedOrderJson, validatorId)
+        .then(resp => ({ resp })).catch(error => ({ error }));
+      return { validatorId, request };
+    }));
+    const attestations = [];
+    const failures = [];
+    while (pending.size > 0 && attestations.length < quorum) {
+      const { item, outcome } = await Promise.race(
+        [...pending].map(item => item.request.then(outcome => ({ item, outcome }))),
+      );
+      pending.delete(item);
+      const attestation = outcome.resp?.result;
+      // The node verifies signatures. Bind each candidate to the distinct roster
+      // member, current committee and retained order before counting it locally.
+      if (
+        outcome.resp?.ok
+        && attestation?.schema === 'postfiat-fastpay-cancel-attestation-v1'
+        && attestation.validator_id === item.validatorId
+        && JSON.stringify(attestation.domain) === JSON.stringify(capabilities.domain)
+        && Number(attestation.committee_epoch) === Number(capabilities.committee_epoch)
+        && attestation.lock_id === order.recovery.lock_id
+        && stringifyRpcJson(attestation.inputs) === stringifyRpcJson(order.inputs)
+        && typeof attestation.signature_hex === 'string'
+        && attestation.signature_hex.length > 0
+      ) {
+        attestations.push(attestation);
+      } else {
+        failures.push(outcome.error?.message || outcome.resp?.error?.message || 'invalid cancel attestation');
+      }
+    }
+    return { attestations, quorum, failures };
+  }
+
   verifyFastPayV3Apply(wasm, response, certificate, certificateDigest, capabilities, validatorContext) {
     const rows = Array.isArray(response?.result?.validators) ? response.result.validators : [];
     const accepted = [];
@@ -491,14 +533,55 @@ export class TxBuilder {
         },
       },
     };
-    const submit = await this.rpc.submitFastlanePrimary(stringifyRpcJson(decision));
+    let submit = await this.rpc.submitFastlanePrimary(stringifyRpcJson(decision));
     if (!submit?.ok || !submit.result?.tx_id) {
       throw new FastPayRecoveryPendingError(
         `FastPay recovery decision submit failed: ${rpcErrorMessage(submit)}`,
         pending,
       );
     }
-    const receipt = await this.pollReceipt(submit.result.tx_id, 30000);
+    let receipt = await this.pollReceipt(submit.result.tx_id, 30000);
+    // Capabilities do not expose the v2 activation height. Keep legacy bytes
+    // and confirmation unchanged, then retry ONCE only after the ordered node
+    // explicitly rejects the empty cancel quorum. A timeout is not a rejection.
+    if (
+      receipt?.accepted === false
+      && receipt.code === 'fastpay_recovery_decision_rejected'
+      && /^FastPay recovery decision rejected: InsufficientQuorum \{ have: 0, need: [1-9]\d* \}$/.test(receipt.message)
+    ) {
+      try {
+        const cancelCapabilities = await this.fastPayRecoveryCapabilities();
+        const { attestations, quorum, failures } = await this.collectFastPayCancelAttestations(
+          signedOrder, cancelCapabilities,
+        );
+        if (attestations.length < quorum) {
+          throw new Error(`FastPay cancellation has ${attestations.length}/${quorum} attestations; retry later. ${failures.join('; ')}`);
+        }
+        // Attestation collection can span blocks or a committee rotation.
+        const fresh = await this.fastPayRecoveryCapabilities();
+        if (
+          fresh.committee_epoch !== cancelCapabilities.committee_epoch
+          || fresh.quorum !== cancelCapabilities.quorum
+          || fresh.validator_count !== cancelCapabilities.validator_count
+          || JSON.stringify(fresh.domain) !== JSON.stringify(cancelCapabilities.domain)
+        ) throw new Error('FastPay cancellation committee changed; retry later');
+        const retryHeight = Number(fresh.current_height) + 1;
+        if (!Number.isSafeInteger(retryHeight) || retryHeight <= 1) {
+          throw new Error('FastPay recovery decision height is invalid');
+        }
+        decision.operation.request.submitted_at_height = retryHeight;
+        decision.operation.request.cancel_attestations = attestations;
+      } catch (error) {
+        throw new FastPayRecoveryPendingError(error.message, pending);
+      }
+      submit = await this.rpc.submitFastlanePrimary(stringifyRpcJson(decision));
+      if (!submit?.ok || !submit.result?.tx_id) {
+        throw new FastPayRecoveryPendingError(
+          `FastPay recovery decision submit failed: ${rpcErrorMessage(submit)}`, pending,
+        );
+      }
+      receipt = await this.pollReceipt(submit.result.tx_id, 30000);
+    }
     if (
       !receipt?.accepted
       || !['fastpay_recovery_confirmed', 'fastpay_recovery_cancelled'].includes(receipt.code)
