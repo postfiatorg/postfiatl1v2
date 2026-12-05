@@ -1,6 +1,6 @@
 # Performance Simulator v1
 
-**Status:** built and run on one machine. LOCAL mode runs end to end. It is not reliable as a default merge gate on a busy shared machine. Check C6 failed three of five `local-6` runs of one unchanged binary. The cause is not established. Every comparison of real, unmodified results ended **NOT DECIDED**. No such comparison has ended PASS or FAIL. MACHINES mode is written and unit-tested and has never been run on any machine. No number in this document is a benchmark result: every run it reports is a LOCAL run, labelled as such. An independent review of the first version (rv-521-2, 4 December) found ten limits in how a run is cleaned up and how its result is judged; each is repaired and has a test (Section 10.2).
+**Status:** built and run on one machine. LOCAL mode runs end to end, but it is not yet a reliable merge gate on a busy shared machine: its long-run check C6 failed three of five runs of one unchanged binary, and the cause is not established. Every comparison of real results so far ended NOT DECIDED; none has ended PASS or FAIL. MACHINES mode, which would produce the numbers that count, is written and unit-tested and has never been run on any machine. No number in this document is a benchmark result: every run it reports is a LOCAL run, labelled as such. The second review of this tool (rv-521-2, 4 December) found ten limits in how a run is cleaned up and how its result is judged; each is repaired and has a test (Section 10.2).
 
 **Version scope:** `postfiatl1v2` `main` at `bdf79d75d`. Every cited file, constant and command is read at that commit, plus the files this change adds.
 
@@ -10,37 +10,30 @@
 
 **Relation to Network Benchmark v1:** that document defines the benchmark. It defines measures M1 to M11, transaction types T1 to T7, loads L0 to L5, worst cases W1 to W7 and the record of a run. This document defines the tool that runs it. Section 3 lists every difference. Network Benchmark v1 rules everywhere else.
 
-**Labels:** M1 to M11 are measures. M1 is the time to confirm. T1 to T7 are transaction types. L0 to L5 are loads. L0 is one sender and L1 is twenty. W1 to W7 are worst cases. W6 is the long run. B1 to B5 are proposed budgets. B5 is a setting: the wait before a dead proposer is skipped. Results fill in B1 to B4. R1 to R11 are repairs that must be merged before a number counts. D1 to D7 are decisions for the owner. This document adds C1 to C10 for pass and fail checks in Section 8, and O1 to O17 for open items in Section 12.
+**Labels.** Network Benchmark v1 names things by a letter and a number, and this document uses those names where it needs them: M1 is the time to confirm, M4 the block size, W6 the long run, R5 this tool and R6 the repair that lets the block loop propose governance and shielded batches. This document adds two names of its own: C1 to C10 are its pass and fail checks (Section 8) and O1 to O17 its open items (Section 12).
 
-**What is reliable today:**
+**What works today**, from a LOCAL run on one machine:
 
-- LOCAL can record block size, validator memory, and the time for one payment, swap or NAV submit sent alone.
-- LOCAL can record whether transactions are answered.
-- A run cannot pass if it did not complete its workload or if its records do not cover the run.
-- LOCAL results may be compared only with LOCAL results from the same template and machine.
-- Size and memory comparisons can decide with the rules in Section 8.3.
-- A gross slowdown can be detected from ten observations.
-- Smaller timing changes need 40 or more observations and two or more earlier runs that agree closely.
-- Otherwise the comparison says NOT DECIDED. It does not say PASS or FAIL.
-- The default `local-6` run is not stable as a gate on a busy shared machine. C6 failed three of five runs of one unchanged binary.
-- Every real comparison of unmodified results has ended NOT DECIDED.
-- The measured-spread comparison path has not been exercised on `local-6`.
-- No number from separate machines exists.
-- No time at 25 validators exists.
-- Capacity is not measured.
-- MACHINES mode has never been run on any machine.
-- Three of eight transaction-type rows are measured. Five are stubbed.
-- The NAV proof is measured without its proof check.
+- Block size, validator memory, and the time for one payment, swap or NAV submit sent alone are recorded and can be checked against an earlier run.
+- A run passes only if every step ran its whole workload and its records cover the run.
+- Between two LOCAL runs of the same template on the same machine, `compare` judges size, memory and counts, and catches a chain twice as slow.
+
+**What does not work yet:**
+
+- A bare `run` fails most of the time on a busy shared machine, on check C6, for reasons not yet known (Sections 8.2 and 11.8).
+- No real comparison has ended PASS or FAIL. A smaller timing change is reported as NOT DECIDED, not enough evidence, because few times rest on enough observations and earlier runs do not agree closely enough (Sections 8.3 and 11.9).
+- MACHINES mode has never been run, so there is no number from separate machines, no time at 25 validators and no measurement of capacity.
+- Three of eight transaction-type rows are measured and five are stubbed; the NAV proof is measured without its proof check.
 
 **What waits for the owner:**
 
-1. Whether this tool is the benchmark command meant by R5, under this name.
-2. Rented machines for the first MACHINES run, open item O1.
+1. Rented machines for the first MACHINES run, at 6 validators (open item O1).
+2. A quiet machine for a few runs, to settle whether the apply-time rise behind the C6 failures is the chain's own (open item O2).
 3. The four budgets of Section 8.3, already requested by Network Benchmark v1 decision D2.
-4. Whether the block loop will learn to propose governance and shielded batches, which the four types that cannot be sent require under decision D7.
-5. The limits of the long-run check C6 on a shared machine, and whether a rise of 8 to 13 % in the apply time over 600 blocks is a fault (open item O2).
+4. Whether this tool is the benchmark command meant by R5, under this name.
+5. Whether the block loop will learn to propose governance and shielded batches, which the four stubbed types need (decision D7).
 
-Nothing else in this document needs a decision.
+**Recommended path.** Settle C6 on a quiet machine first: until a bare `run` passes on unchanged code, its FAIL says little. Then rent six machines for the first MACHINES run and go on to 25. The stubbed types wait for repair R6. Nothing else in this document needs a decision.
 
 
 ## 1. What the simulator is
@@ -58,8 +51,8 @@ The two modes use the same steps. They differ only in how commands reach validat
 
 | Mode | Operation | Current status |
 | --- | --- | --- |
-| LOCAL | Runs N validator processes on the machine that runs the command. | Run end to end on one machine. A bare `run` uses `local-6`. On the busy 32-CPU machine of Section 11, it took 17 to 18 minutes. C6 failed three of five runs of one unchanged binary. |
-| MACHINES | Runs N validators on N inventory machines over SSH, one validator per machine. | Written and unit-tested. MACHINES mode has never been run on any machine. This is the mode intended to produce the numbers requested by Network Benchmark v1. |
+| LOCAL | Runs N validator processes on the machine that runs the command. | Run end to end on one machine, but not reliable as a gate there (see the status above). A bare `run` uses `local-6`, which took 17 to 18 minutes on the busy 32-CPU machine of Section 11. |
+| MACHINES | Runs N validators on N inventory machines over SSH, one validator per machine. | Written and unit-tested, never run. This is the mode intended to produce the numbers requested by Network Benchmark v1. |
 
 
 ### 1.1 Limits
@@ -404,7 +397,7 @@ Otherwise the check is `undecidable` under Section 8.1.
 
 `compare` refuses MACHINES results unless they used the same machine ids in the same order.
 
-MACHINES mode has never been run on any machine. Unit tests use a recording runner, local preflight and a test-owned sshd on a loopback port.
+None of this has met a real machine. Unit tests use a recording runner, the preflight script on this machine and an sshd of the test's own on a loopback port.
 
 
 ### 6.3 How every run ends
@@ -575,7 +568,7 @@ They wait for the owner and are set at 16 validators on separate machines. Resul
 | NOT DECIDED | 3 | No regression was found, but at least one number lacked enough evidence. |
 | NOT COMPARABLE | 4 | The runs cannot be compared under the compatibility rules. |
 
-Every new and old repeat must be a separate run.
+Every new and old repeat must be a separate run. A new run that fails its own checks fails the comparison.
 
 
 #### Decision rules
@@ -599,34 +592,31 @@ The times and rates compared are the medians and 95th percentiles of the time to
 - **Separate, complete references.** Every repeat must be a separate run: one file given twice is one measurement, and the comparison is NOT COMPARABLE. A number that one earlier run has and another lacks is not judged. An earlier run that lacks a step makes the comparison NOT COMPARABLE.
 - **A missing number fails.** A number, or a whole step, that the earlier runs have and the new run lacks is `missing` and fails. Three things are not missing: a percentile that neither side has, because the step is too short for it; a number the new run withheld for a stated reason, which is `not decided`; and a step without a one-transaction block in one of the runs. A step with no block at all in the new run is missing.
 - **Same binary.** When both sides ran the same binaries, the comparison says so in its head: every difference is then spread, not the effect of a change. The head also names the signature algorithm each side's chain used, read from its blocks.
-A comparison is NOT COMPARABLE when runs differ in:
 
-- Mode.
-- Template.
-- Validator count.
-- LOCAL machine id.
-- MACHINES machine ids or order.
-- Binary pair across repeats.
+#### When runs cannot be compared
 
-It is also NOT COMPARABLE when:
+A comparison is NOT COMPARABLE (exit code 4) when:
 
-- An earlier run failed or was interrupted.
-- An earlier run lacks a step.
+- The runs differ in mode, template or validator count.
+- LOCAL runs come from different machines, or MACHINES runs did not use the same machines in the same order.
+- Repeats were not made with one pair of binaries.
+- An earlier run failed or was interrupted, or lacks a step.
 - One file is supplied twice.
-- Either binary is not proven to be the checkout's build.
+- A run's binaries are not proven to be its checkout's build.
 
-A new run that fails its own checks fails the comparison.
+#### Reading a result back
 
-A self-inconsistent result is refused. This includes counts that do not add up, a passed incomplete step, PASS with a failed check, or FAIL with no failed check.
+A result file that disagrees with itself is refused, with exit code 2: counts that do not add up, a step that passed without completing its workload, or a `pass` flag that contradicts the checks.
 
-`run --against OLD --against OLD2` writes the comparison into:
+#### Recording the comparison
 
-- The run's `result.json`.
-- `comparison.json`.
-- `summary.md`.
-- `manifest.json`.
+`run --against OLD --against OLD2` makes the comparison at the end of a passing run and exits with its code. The comparison goes into four files of the run folder, so that whatever reads the result cannot miss it:
 
-`outcome` takes the comparison verdict.
+- `result.json`: the verdict, the exit code and the ids of the earlier runs, under `comparison`. `outcome` takes the comparison's verdict.
+- `comparison.json`: the comparison in full.
+- `summary.md` and `manifest.json`: the verdict and the headline.
+
+The earlier runs are read and checked before anything starts, so a reference that cannot be used stops the run at once.
 
 
 ### 8.4 What counts
@@ -703,12 +693,12 @@ The implementation is in `python/postfiat_perfsim/`. It uses the standard librar
 
 `python/tests/test_performance_simulator.py` contains 139 tests. The repository's Python test job runs them.
 
-Eighty-one tests are new or changed for the second review. Against `77dd3a3fc`, 82 of 139 fail and 57 pass. The 57 passing tests are the 56 unchanged tests plus the wrong-host-key test against a real sshd. On this branch, all 139 pass.
+Of the 137 test functions, 58 are new for the second review and 27 have changed text; others changed through a shared fixture. Run against the code the review was made of, `77dd3a3fc`, 82 of the 139 cases fail and 57 pass. Of the 57 that pass, 51 are tests whose text and fixtures did not change, 5 are tests whose text moved only, and 1 is the wrong-host-key test against a real sshd, which the first version's client refuses as well when no other file holds the machine's key. On this branch all 139 pass.
 
 
 ### 10.2 The ten review findings and their tests
 
-The second review of the first version (rv-521-2) made ten findings. Each is repaired; each has a test in `python/tests/test_performance_simulator.py`.
+The second review (rv-521-2) made ten findings. Each is repaired; each has a test in `python/tests/test_performance_simulator.py`.
 
 | # | Finding | What changed | Test |
 | ---: | --- | --- | --- |
@@ -822,9 +812,6 @@ With the wrong pin:
 A complete MACHINES run is also driven through a stand-in runner. The commands sent to one host, in order, must match `plan`.
 
 Clock tests shift one validator's events and samples by ten seconds. Start and end readings correct them. If movement exceeds a tenth of the block gap, the C6 gap series is `undecidable` while make-block and apply remain judged. With a reading missing, C1 and C6 are `undecidable`, and the run is NOT DECIDED.
-
-MACHINES mode has never been run on any machine.
-
 
 ### 10.8 Identity and signer tests
 
@@ -1122,9 +1109,9 @@ Runs 2 and 4 were flat:
 | 2 | 5.07 % | 0.30 |
 | 4 | -3.75 % | 0.68 |
 
-C6 therefore failed three of five runs of one unchanged binary on 5 December. It also failed one of three runs on 4 December.
+C6 therefore failed three of five runs of one unchanged binary on 5 December.
 
-The failed trend represents an 8 to 13 % rise in apply time over 600 blocks. The cause is not established.
+Between the first and the last quarter the apply time rose by 7.69 to 12.66 %, under the step limit of 20 %. The test that fired was the trend test, which puts that rise at 13 to 16 % over 600 blocks. Whether it is the chain's own doing or the machine's is not established.
 
 Possible chain-side evidence is that every transfer creates one account. Machine-side evidence is inconclusive. Load fell from 11.2 to 7.53 during run 3 and from 10.62 to 7.79 during run 5 while apply time rose. This argues against load but does not rule it out.
 
@@ -1166,7 +1153,7 @@ A comparison using two earlier `local-6` runs to exercise measured spread was no
 ## 12. Open items
 
 - O1. Run MACHINES mode for the first time at 6 validators. This must test SSH timing, real-image preflight, clocks and a returning forward. It needs rented machines and the owner's word.
-- O2. Confirm the proposed limits: C6 at 20 % by step, 20 % per 1,000 blocks by trend and p below 0.01; `compare` at 1 %, 5 %, four times earlier-run spread and at least 10 %, 40 observations, a maximum 50 % timing limit and twice as slow for a gross change. Current evidence comes from one busy machine. C6 failed three of five runs on 5 December, each on the apply time's trend, and one of three on 4 December. They need runs on an idle machine and on separate machines, and the owner's word on whether a rise of 8 to 13 % in the apply time over 600 blocks is a fault.
+- O2. Confirm the proposed limits: C6 at 20 % by step, 20 % per 1,000 blocks by trend and p below 0.01; `compare` at 1 %, 5 %, four times earlier-run spread and at least 10 %, 40 observations, a maximum 50 % timing limit and twice as slow for a gross change. Current evidence comes from one busy machine. C6 failed three of five runs on 5 December, each on the apply time's trend. The limits need runs on an idle machine and on separate machines, and the owner's word on whether a rise of 8 to 13 % in the apply time between quarters is a fault.
 - O3. Use a separate signer service per validator.
 - O4. Implement the four stubbed types after Network Benchmark v1 R6, then add mixed load L5.
 - O5. Add W1 to W5 and W7, L2 to L4, capacity through L3, bytes sent through M5 and the wallet proxy path.
@@ -1194,4 +1181,3 @@ A comparison using two earlier `local-6` runs to exercise measured spread was no
 - Run `scripts/performance-simulation run --build` to repeat the LOCAL run.
 - The tool has run on one machine only: Linux 6.8, 32 CPUs and Python 3.12.
 - The sampler requires Linux because it reads `/proc`.
-- MACHINES mode has never been run on any machine.
