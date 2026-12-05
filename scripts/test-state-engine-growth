@@ -44,8 +44,13 @@ def violations(row):
     if row["mode"] == "warm":
         if number("cached_before") != number("pages"):
             errors.append("warm control")
-    elif number("cached_before") or number("physical_read") < number("pages") * 4096:
+    elif (number("cached_before") or number("physical_read") < number("pages") * 4096
+          or (row["mode"] == "cold" and number("value_worker_read") < number("pages") * 4096)):
         errors.append("cold physical coverage")
+    if row["mode"] == "cold" and number("overlapping_pages"):
+        errors.append("overlapping cold old-value pages")
+    if row["cohort"] in ("small", "exact") and number("pages") != {"small": 8, "exact": 750}[row["cohort"]]:
+        errors.append("unmatched old-read footprint")
     latency = float(row["ms"])
     if not math.isfinite(latency) or latency <= 0:
         errors.append("invalid duration")

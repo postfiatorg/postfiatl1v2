@@ -16,6 +16,16 @@ pub(crate) struct Row {
 impl Row {
     pub fn new(key: Vec<u8>, value: Hash, file: Arc<File>, offset: u64, len: u32) -> Self {
         let path = hash(3, &[&key]);
+        Self::at_path(key, path, value, file, offset, len)
+    }
+    pub fn at_path(
+        key: Vec<u8>,
+        path: Hash,
+        value: Hash,
+        file: Arc<File>,
+        offset: u64,
+        len: u32,
+    ) -> Self {
         let digest = hash(0, &[&path, &value]);
         Self {
             key: key.into(),

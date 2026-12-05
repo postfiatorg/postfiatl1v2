@@ -141,8 +141,8 @@ impl Trace {
                     if exact && size(id) != if j % 2 == 0 { 2000 } else { 840 } {
                         continue;
                     }
-                    if (exact || count == 10)
-                        && (pages(pos).count() != 1 || pages(pos).any(|p| locations.contains(&p)))
+                    if ((exact || count == 10) && pages(pos).count() != 1)
+                        || ((exact || count != 1000) && pages(pos).any(|p| locations.contains(&p)))
                     {
                         continue;
                     }
@@ -226,7 +226,7 @@ pub fn run(dir: &Path, n: u64, mode: &str) -> Result<()> {
     let control = mode == "controls";
     let mut engine = Engine::open(
         &folder,
-        config,
+        config.clone(),
         move |v, e| {
             if control {
                 if v.height() == 0 {
@@ -262,7 +262,7 @@ pub fn run(dir: &Path, n: u64, mode: &str) -> Result<()> {
     if mode == "controls" {
         groups = vec![("scan-index", 1000, 1), ("scan-values", 1000, 1)];
     }
-    println!("entries,mode,cohort,block,requested,distinct,net,ms,physical_read,physical_write,pages,cached_before,cached_after,journal_bytes,expected_bytes,root,hashes,nodes,walked,syncs,logical_read,peak_kib,live_rows,interpret_ms,paths_ms,values_ms,encode_ms,tree_ms,append_ms,sync_ms");
+    println!("entries,mode,cohort,block,requested,distinct,net,ms,physical_read,physical_write,pages,cached_before,cached_after,journal_bytes,expected_bytes,root,hashes,nodes,walked,syncs,logical_read,peak_kib,live_rows,interpret_ms,paths_ms,values_ms,encode_ms,tree_ms,append_ms,sync_ms,value_worker_read,overlapping_pages");
     for (group, count, rounds) in groups {
         for round in 0..rounds {
             let height = engine.view()?.height() + 1;
@@ -294,6 +294,7 @@ pub fn run(dir: &Path, n: u64, mode: &str) -> Result<()> {
                 }
             }
             let cached_before = resident(&files, &needed)?;
+            let worker_before = work::value_worker_read_bytes(&config)?;
             let read = io_count("read_bytes:");
             let written = io_count("write_bytes:");
             let length0 = files[1].metadata()?.len();
@@ -306,6 +307,13 @@ pub fn run(dir: &Path, n: u64, mode: &str) -> Result<()> {
             let [hashes, nodes, walked] = std::array::from_fn(|i| work::counters()[i] - clocks[i]);
             let read = io_count("read_bytes:") - read;
             let written = io_count("write_bytes:") - written;
+            let worker_read = work::value_worker_read_bytes(&config)? - worker_before;
+            let overlap = touched
+                .iter()
+                .copied()
+                .map(|p| pages(p).count())
+                .sum::<usize>()
+                - needed.len();
             let cached_after = resident(&files, &needed)?;
             // Independently account for the grammar and retain offsets of each new sealed value.
             let mut cursor = length0 + 188 + tape.len() as u64;
@@ -338,7 +346,7 @@ pub fn run(dir: &Path, n: u64, mode: &str) -> Result<()> {
             let phases_csv = times.join(",");
             let nsync = syncs.load(Ordering::Relaxed) - sync0;
             let logical: usize = touched.iter().map(|p| p.2).sum();
-            println!("{n},{mode},{group},{round},{count},{distinct},{distinct},{ms:.3},{read},{written},{},{cached_before},{cached_after},{journal},{expected},{},{hashes},{nodes},{walked},{nsync},{logical},{},{},{phases_csv}",needed.len(),hex::encode(view.root()),rss(),view.rows());
+            println!("{n},{mode},{group},{round},{count},{distinct},{distinct},{ms:.3},{read},{written},{},{cached_before},{cached_after},{journal},{expected},{},{hashes},{nodes},{walked},{nsync},{logical},{},{},{phases_csv},{worker_read},{overlap}",needed.len(),hex::encode(view.root()),rss(),view.rows());
         }
     }
     Ok(())

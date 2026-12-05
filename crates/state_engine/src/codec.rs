@@ -189,7 +189,7 @@ pub(crate) fn stage(
     let branches = count
         .checked_mul(384 * 128)
         .ok_or_else(|| bad("branch budget"))?;
-    if checked(checked(memory, size)?, branches)? > c.stage_budget {
+    if checked(checked(checked(memory, size)?, size)?, branches)? > c.stage_budget {
         return Err(bad("tree staging budget"));
     }
     let mut out = Vec::with_capacity(size);
@@ -217,25 +217,34 @@ pub(crate) fn stage(
     out.extend(length(count)?);
     let mut patch = Vec::with_capacity(count);
     let mut rows = parent.rows;
-    for (k, path, v, changed, old) in ops {
-        if !changed {
-            continue;
-        }
+    // MACs and tagged new-value digests are independent. Keep their results
+    // in raw-key order so the serial pass only assigns offsets and emits bytes.
+    let prepared = ops
+        .into_par_iter()
+        .filter(|op| op.3)
+        .map(|(k, path, v, _, old)| {
+            let new = v
+                .map(|bytes| -> Result<_> { Ok((seal(c, k, bytes)?, digest::hash(2, &[bytes]))) })
+                .transpose()?;
+            Ok((k, path, new, old))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for (k, path, v, old) in prepared {
         out.push(if v.is_some() { 1 } else { 2 });
         blob(&mut out, k)?;
         out.push(u8::from(old.is_some()));
         if let Some(h) = old {
             out.extend(h)
         }
-        let node = if let Some(v) = v {
-            let sealed = seal(c, k, v)?;
+        let node = if let Some((sealed, value_hash)) = v {
             out.extend(length(sealed.len())?);
             let pos = offset
                 .checked_add(out.len() as u64)
                 .ok_or_else(|| bad("journal offset"))?;
-            let r = tree::Row::new(
+            let r = tree::Row::at_path(
                 k.to_vec(),
-                digest::hash(2, &[v]),
+                path,
+                value_hash,
                 file.clone(),
                 pos,
                 sealed.len() as u32,

@@ -16,3 +16,21 @@ pub fn scan_index(view: &View) -> Result<()> {
         Ok(())
     })
 }
+
+/// Cumulative physical reads charged by Linux to this engine's dedicated
+/// value-read workers. Sampling a thread's own counters does not read the pack.
+pub fn value_worker_read_bytes(config: &Config) -> Result<u64> {
+    let pool = config
+        .readers
+        .as_ref()
+        .ok_or_else(|| bad("dedicated read workers required"))?;
+    pool.broadcast(|_| {
+        let io = std::fs::read_to_string("/proc/thread-self/io")?;
+        io.lines()
+            .find_map(|l| l.strip_prefix("read_bytes:"))
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .ok_or_else(|| bad("thread I/O counters"))
+    })
+    .into_iter()
+    .sum()
+}
