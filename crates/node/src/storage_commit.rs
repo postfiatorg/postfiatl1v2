@@ -2776,27 +2776,30 @@ fn apply_transactional_ordered_commit_delta(
             format!("the transactional database commit did not start: {error}"),
         )
     })?;
-    let outcome = transactional
-        .commit_finalized_block(postfiat_storage::CommitFinalizedBlock {
-            expected_tip: &expected_tip,
-            new_tip: &new_tip,
-            block: &journal.block,
-            receipts: &journal.receipt_delta,
-            archive_entry: &journal.archive_entry,
-            batch_id: &journal.ordered_batch_id,
-            ordered_history: &ordered_history,
-            current_state: postfiat_storage::CurrentStateUpdate {
-                ledger: journal.ledger.as_ref(),
-                governance: journal.governance.as_ref(),
-                shielded: journal.shielded.as_ref(),
-                bridge: journal.bridge.as_ref(),
-                node_state: None,
-                additional: &additional,
-            },
-            scheduled_activation_height,
-            allow_legacy_receipt_id_mismatch: false,
-        })
-        .map_err(io::Error::from)?;
+    let commit = postfiat_storage::CommitFinalizedBlock {
+        expected_tip: &expected_tip,
+        new_tip: &new_tip,
+        block: &journal.block,
+        receipts: &journal.receipt_delta,
+        archive_entry: &journal.archive_entry,
+        batch_id: &journal.ordered_batch_id,
+        ordered_history: &ordered_history,
+        current_state: postfiat_storage::CurrentStateUpdate {
+            ledger: journal.ledger.as_ref(),
+            governance: journal.governance.as_ref(),
+            shielded: journal.shielded.as_ref(),
+            bridge: journal.bridge.as_ref(),
+            node_state: None,
+            additional: &additional,
+        },
+        scheduled_activation_height,
+        allow_legacy_receipt_id_mismatch: false,
+    };
+    let outcome = if cfg!(test) {
+        transactional.commit_finalized_block(commit)
+    } else {
+        transactional.commit_finalized_block_logging_shadow_faults(commit)
+    }?;
     if let Ok(updated_meta) = transactional.meta() {
         let snapshot_ledger = match journal.ledger.as_ref() {
             Some(ledger) => Some(std::borrow::Cow::Borrowed(ledger)),

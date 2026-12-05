@@ -25,6 +25,7 @@ mod tests {
     mod consensus_history;
     mod atomic_swap_consensus;
     mod fastpay_payment_safety;
+    mod fastpay_ordered_certificate_storage;
     mod owned_lock_wal_format;
     mod fastpay_recovery_committee_read_tests;
     mod owned_objects_cursor_tests;

@@ -2501,6 +2501,8 @@ pub(super) fn verify_replayed_blocks_with_exports(
                 ),
             )
         })?;
+        #[cfg(test)]
+        fastpay_archive_test::record(block, &replay_state_root, &replay_receipt_ids, &receipts);
         if replay_state_root != block.header.state_root {
             if ordered_history_v2_active {
                 return Err(io::Error::new(
@@ -4296,3 +4298,7 @@ mod native_bond_custody_tests {
         .is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "tests/fastpay_certificate_archive.rs"]
+mod fastpay_archive_test;

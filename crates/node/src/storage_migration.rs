@@ -391,29 +391,32 @@ fn rebuild_transactional_storage_with_basis(
             history_base_height: rebuilt_tip.history_base_height,
         };
         let is_final = index + 1 == blocks.blocks.len();
-        target.commit_finalized_block(postfiat_storage::CommitFinalizedBlock {
-            expected_tip: &rebuilt_tip,
-            new_tip: &next_tip,
-            block,
-            receipts: block_receipts,
-            archive_entry,
-            batch_id: &block.header.batch_id,
-            ordered_history: &ordered_history,
-            current_state: if is_final {
-                postfiat_storage::CurrentStateUpdate {
-                    ledger: Some(&ledger),
-                    governance: Some(&governance),
-                    shielded: Some(&shielded),
-                    bridge: Some(&bridge),
-                    node_state: Some(&node_state),
-                    additional: &final_additional,
-                }
-            } else {
-                postfiat_storage::CurrentStateUpdate::default()
+        target.commit_archived_block(
+            postfiat_storage::CommitFinalizedBlock {
+                expected_tip: &rebuilt_tip,
+                new_tip: &next_tip,
+                block,
+                receipts: block_receipts,
+                archive_entry,
+                batch_id: &block.header.batch_id,
+                ordered_history: &ordered_history,
+                current_state: if is_final {
+                    postfiat_storage::CurrentStateUpdate {
+                        ledger: Some(&ledger),
+                        governance: Some(&governance),
+                        shielded: Some(&shielded),
+                        bridge: Some(&bridge),
+                        node_state: Some(&node_state),
+                        additional: &final_additional,
+                    }
+                } else {
+                    postfiat_storage::CurrentStateUpdate::default()
+                },
+                scheduled_activation_height: source_activation_height,
+                allow_legacy_receipt_id_mismatch: true,
             },
-            scheduled_activation_height: source_activation_height,
-            allow_legacy_receipt_id_mismatch: true,
-        })?;
+            &ledger,
+        )?;
         rebuilt_tip = next_tip;
     }
     if rebuilt_tip != source_tip {
