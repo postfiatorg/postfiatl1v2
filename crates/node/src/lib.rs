@@ -292,6 +292,7 @@ pub mod operator_attestations;
 pub use operator_attestations::*;
 mod yolo_target_queries;
 pub use yolo_target_queries::*;
+mod account_block_budget;
 mod lifecycle_queries;
 pub use lifecycle_queries::*;
 mod rpc_read_summary;

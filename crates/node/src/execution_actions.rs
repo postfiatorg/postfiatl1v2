@@ -230,6 +230,7 @@ pub(super) fn execute_transparent_batch_with_limits(
     block_height: u64,
     asset_execution_compatibility: AssetExecutionCompatibility,
     orchard_balances: &[postfiat_types::AssetOrchardAssetBalance],
+    effects: &[postfiat_types::FastPayVersionFenceV1],
 ) -> io::Result<Vec<Receipt>> {
     if genesis.root_account_hash.is_none() {
         return Ok(execute_transparent_batch_with_orchard(
@@ -252,10 +253,14 @@ pub(super) fn execute_transparent_batch_with_limits(
         })
         .collect();
     let domain = mempool_batch_domain(genesis);
+    let external = crate::account_block_budget::anchored_work(effects)?;
     let budget = |success: &dyn Fn(usize) -> bool| {
-        postfiat_mempool_dag::check_account_budget_with_edits(&domain, batch, |i| {
-            edits[i] && success(i)
-        })
+        postfiat_mempool_dag::check_account_budget_with_external_work(
+            &domain,
+            batch,
+            |i| edits[i] && success(i),
+            external,
+        )
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     };
     budget(&|_| true)?;
@@ -903,6 +908,7 @@ pub(super) fn execute_transparent_batch_for_archive_replay(
             block.header.height,
             compatibility,
             orchard_balances,
+            &block.fastpay_pre_state_effects,
         );
     }
     // Same fee-claim and memo rules as live execution of the certified block.

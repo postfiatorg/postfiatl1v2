@@ -335,6 +335,20 @@ fn exercise_epoch(transactional: bool, deposit_only: bool) {
     let mut local_suffix = read_fastpay_ledger(&minority_store).unwrap();
     assert_eq!(local_suffix.account(&recipient).unwrap().balance, 128);
 
+    // Both certificates are genuinely signed and pending first anchoring on this peer.
+    let effects = fastpay_pre_state_effects_for_next_block(&minority_store, &local_suffix).unwrap();
+    assert_eq!(effects.len(), 2);
+    let work = crate::account_block_budget::owner_and_votes(cert.owner_signature_hex.len(), cert.votes.len());
+    let mut capacity = genesis.clone();
+    capacity.account_verification_units = std::num::NonZeroU32::new(
+        (8 * postfiat_types::root_accounts::ROOT_VERIFY_FEE + work) as u32,
+    );
+    crate::account_block_budget::check_direct_capacity(&capacity, &[], work).unwrap();
+    assert!(crate::account_block_budget::check_direct_capacity(&capacity, &effects[..1], work).is_err());
+    let transparent = postfiat_mempool_dag::build_transaction_batch(&mempool_batch_domain(&genesis), vec![]).unwrap().batch;
+    crate::account_block_budget::check_batch(&capacity, &transparent, &effects[..1]).unwrap();
+    assert!(crate::account_block_budget::check_batch(&capacity, &transparent, &effects).is_err());
+
     // Member zero anchors its applied certificate in the actual replacement block.
     owned_unwrap_apply_v3(options(0), &cert_json, &validators[0]).unwrap();
     for (i, id) in validators.iter().enumerate() {

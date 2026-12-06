@@ -1638,6 +1638,7 @@ pub fn apply_shielded_batch_with_replay(
         )?,
         None => fastpay_block_effects(&store, &mut ledger, &shielded)?,
     };
+    crate::account_block_budget::check_batch(&genesis, &batch, &fastpay_pre_state_effects)?;
     let receipts = execute_shielded_batch(
         &genesis,
         &mut ledger,

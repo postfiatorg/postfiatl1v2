@@ -561,11 +561,21 @@ pub(super) fn verify_archived_payload(
     match block.header.batch_kind.as_str() {
         "transparent" => {
             let batch: TransactionBatch = parse_archived_payload(block, archive_entry)?;
+            crate::account_block_budget::check_batch(
+                genesis,
+                &batch,
+                &block.fastpay_pre_state_effects,
+            )?;
             verify_archived_transparent_batch_id(genesis, block, &batch)?;
             verify_archived_payload_receipt_count(block, batch.transaction_count() as u64)
         }
         "governance" => {
             let batch: GovernanceActionBatch = parse_archived_payload(block, archive_entry)?;
+            crate::account_block_budget::check_batch(
+                genesis,
+                &batch,
+                &block.fastpay_pre_state_effects,
+            )?;
             verify_archived_governance_action_batch_id(genesis, &batch)?;
             verify_archived_payload_id(block, &batch.batch_id)?;
             verify_archived_payload_receipt_count(
@@ -582,12 +592,22 @@ pub(super) fn verify_archived_payload(
         }
         "shielded" => {
             let batch: ShieldedActionBatch = parse_archived_payload(block, archive_entry)?;
+            crate::account_block_budget::check_batch(
+                genesis,
+                &batch,
+                &block.fastpay_pre_state_effects,
+            )?;
             verify_shielded_action_batch_id(genesis, &batch)?;
             verify_archived_payload_id(block, &batch.batch_id)?;
             verify_archived_payload_receipt_count(block, batch.actions.len() as u64)
         }
         "bridge" => {
             let batch: BridgeActionBatch = parse_archived_payload(block, archive_entry)?;
+            crate::account_block_budget::check_batch(
+                genesis,
+                &batch,
+                &block.fastpay_pre_state_effects,
+            )?;
             verify_bridge_action_batch_id(genesis, &batch)?;
             verify_archived_payload_id(block, &batch.batch_id)?;
             verify_archived_payload_receipt_count(block, batch.actions.len() as u64)

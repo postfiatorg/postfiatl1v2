@@ -703,6 +703,7 @@ fn apply_batch_with_timings_inner(
         )?,
         None => fastpay_block_effects(&store, &mut ledger, &shielded)?,
     };
+    crate::account_block_budget::check_batch(&genesis, &batch, &fastpay_pre_state_effects)?;
 
     let stage_start = std::time::Instant::now();
     let compatibility =
@@ -720,6 +721,7 @@ fn apply_batch_with_timings_inner(
         block_height,
         compatibility,
         orchard_balances,
+        &fastpay_pre_state_effects,
     )?;
     let execute_batch_ms = apply_batch_elapsed_ms(stage_start);
 
@@ -1118,6 +1120,7 @@ pub fn apply_bridge_batch_with_replay(
         )?,
         None => fastpay_block_effects(&store, &mut ledger, &shielded)?,
     };
+    crate::account_block_budget::check_batch(&genesis, &batch, &fastpay_pre_state_effects)?;
 
     let receipts = execute_bridge_batch(
         &genesis,

@@ -337,7 +337,7 @@ fn reference_for_heartbeat(
 
 /// A direct owner may sign once or combine an everyday witness with the root.
 /// Bound malformed frames by the most expensive complete witnesses they can hold.
-fn direct_owner_work(hex_len: usize) -> u64 {
+pub fn direct_owner_work(hex_len: usize) -> u64 {
     use postfiat_types::root_accounts::{EVERYDAY, ROOT, ROOT_VERIFY_FEE};
     if hex_len < 2 * ROOT.signature_len() {
         1
@@ -498,6 +498,15 @@ pub fn check_account_budget_with_edits(
     batch: &TransactionBatch,
     eligible: impl Fn(usize) -> bool,
 ) -> Result<(), AvailabilityError> {
+    check_account_budget_with_external_work(domain, batch, eligible, 0)
+}
+
+pub fn check_account_budget_with_external_work(
+    domain: &MempoolBatchDomain,
+    batch: &TransactionBatch,
+    eligible: impl Fn(usize) -> bool,
+    external_units: u64,
+) -> Result<(), AvailabilityError> {
     if !domain.root_accounts {
         return Ok(());
     }
@@ -510,7 +519,7 @@ pub fn check_account_budget_with_edits(
         |value| value.get(),
     ));
     let edit_units = 4 * ROOT_VERIFY_FEE;
-    let total = account_verification_units(batch);
+    let total = account_verification_units(batch).saturating_add(external_units);
     if total > limit {
         return Err(AvailabilityError::new(
             "batch exceeds account signature verification budget",

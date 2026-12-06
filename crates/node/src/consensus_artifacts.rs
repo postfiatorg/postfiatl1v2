@@ -2166,10 +2166,8 @@ pub(super) fn verify_development_pq_payments(
 }
 
 /// Charge transparent account signatures embedded in a shielded batch before proof verification.
-fn check_shielded_account_work(genesis: &Genesis, batch: &ShieldedActionBatch) -> io::Result<()> {
-    use postfiat_types::root_accounts::{
-        approval_work, everyday_work, DEFAULT_VERIFICATION_UNITS, ROOT, ROOT_VERIFY_FEE,
-    };
+pub(super) fn shielded_account_work(batch: &ShieldedActionBatch) -> u64 {
+    use postfiat_types::root_accounts::{approval_work, everyday_work, ROOT, ROOT_VERIFY_FEE};
     fn orchard_burn_work(tx: &postfiat_types::SignedAssetTransaction) -> u64 {
         if tx.algorithm_id == ROOT.algorithm_id() {
             ROOT_VERIFY_FEE
@@ -2183,27 +2181,16 @@ fn check_shielded_account_work(genesis: &Genesis, batch: &ShieldedActionBatch) -
             everyday_work(&tx.algorithm_id)
         }
     }
-    let limit = u64::from(
-        genesis
-            .account_verification_units
-            .map_or(DEFAULT_VERIFICATION_UNITS, |value| value.get()),
-    );
-    let mut remaining = limit;
-    for action in &batch.actions {
-        let work = match action {
+    batch
+        .actions
+        .iter()
+        .map(|action| match action {
             ShieldedAction::OrchardDepositV1(p) => everyday_work(&p.funding_transfer.algorithm_id),
             ShieldedAction::AssetOrchardIngressV1(p) => orchard_burn_work(&p.burn_transaction),
             ShieldedAction::AssetOrchardIngressV2(p) => orchard_burn_work(&p.burn_transaction),
-            _ => continue,
-        };
-        remaining = remaining.checked_sub(work).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "shielded funding exceeds the account verification budget",
-            )
-        })?;
-    }
-    Ok(())
+            _ => 0,
+        })
+        .sum()
 }
 
 pub fn verify_shielded_action_batch_id(
@@ -2212,7 +2199,7 @@ pub fn verify_shielded_action_batch_id(
 ) -> io::Result<()> {
     pq_payment_fixture::check_batch_domain(genesis, batch)?;
     if genesis.root_account_hash.is_some() {
-        check_shielded_account_work(genesis, batch)?;
+        crate::account_block_budget::check_total(genesis, 0, shielded_account_work(batch))?;
     }
     verify_development_pq_payments(genesis, batch)?;
     if batch.atomic

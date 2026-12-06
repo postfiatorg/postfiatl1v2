@@ -4009,6 +4009,13 @@ fn create_mempool_batch_with_max_bytes_inner(
     sort_mempool_families_by_sender_sequence(&mut mempool);
     let batch_domain = mempool_batch_domain(&genesis);
     let mut compact_payload = CompactBatchPayloadTracker::new(&batch_domain)?;
+    let external_work =
+        if genesis.root_account_hash.is_some() && !ledger.fastpay_version_fences.is_empty() {
+            let effects = fastpay_pre_state_effects_for_next_block(&store, &ledger)?;
+            crate::account_block_budget::anchored_work(&effects)?
+        } else {
+            0
+        };
     let mut dry_run_ledger = ledger;
     let mut transactions = Vec::new();
     let mut payments_v2 = Vec::new();
@@ -4529,12 +4536,15 @@ fn create_mempool_batch_with_max_bytes_inner(
         offer_transactions,
         heartbeat_height: None,
     };
-    if let Err(error) =
-        postfiat_mempool_dag::check_account_budget_with_edits(&batch_domain, &candidate, |index| {
+    if let Err(error) = postfiat_mempool_dag::check_account_budget_with_external_work(
+        &batch_domain,
+        &candidate,
+        |index| {
             let tx = &candidate.asset_transactions[index].unsigned;
             reserved_edits.contains(&(tx.source.clone(), tx.sequence))
-        })
-    {
+        },
+        external_work,
+    ) {
         if selected_count < 2 {
             return Err(invalid_data(error));
         }
@@ -5112,6 +5122,7 @@ fn build_transparent_batch_proposal(
         }
         None => fastpay_block_effects(store, &mut ledger, &shielded)?,
     };
+    crate::account_block_budget::check_batch(&genesis, &batch, &fastpay_pre_state_effects)?;
     let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, &genesis)?;
     let block_height = chain_tip
         .height
@@ -5141,6 +5152,7 @@ fn build_transparent_batch_proposal(
         block_height,
         compatibility,
         orchard_balances,
+        &fastpay_pre_state_effects,
     )?;
     let batch_id = ordered_reference.batch_id;
     let (proposed_ordered_batches, ordered_history) =
@@ -5184,6 +5196,7 @@ fn build_governance_batch_proposal(
         }
         None => fastpay_block_effects(store, &mut ledger, &shielded)?,
     };
+    crate::account_block_budget::check_batch(&genesis, &batch, &fastpay_pre_state_effects)?;
     let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, &genesis)?;
     let block_height = chain_tip
         .height
@@ -5303,6 +5316,7 @@ fn build_shielded_batch_proposal_with_timings(
         }
         None => fastpay_block_effects(store, &mut ledger, &shielded)?,
     };
+    crate::account_block_budget::check_batch(&genesis, &batch, &fastpay_pre_state_effects)?;
 
     let stage_start = std::time::Instant::now();
     let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, &genesis)?;
@@ -5412,6 +5426,7 @@ fn build_bridge_batch_proposal(
         read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
     let batch = read_bridge_action_batch_file(batch_file)?;
     verify_bridge_action_batch_id(&genesis, &batch)?;
+    crate::account_block_budget::check_batch(&genesis, &batch, &fastpay_pre_state_effects)?;
 
     let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, &genesis)?;
     let block_height = chain_tip
