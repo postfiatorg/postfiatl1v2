@@ -65,6 +65,7 @@ mod appointed_fixture {
     pub(super) struct Actor {
         pub(super) address: String,
         pub(super) root_public: String,
+        pub(super) root_seeds: [u8;96],
         pub(super) everyday: SignatureKeyPair,
     }
     thread_local! {
@@ -76,7 +77,7 @@ mod appointed_fixture {
             actors
                 .entry(label.to_vec())
                 .or_insert_with(|| {
-                    // Deterministic test identities only. Keep no root signing key in the actor.
+                    // Deterministic identities for the account fixture suite.
                     let mut seeds = [0; 96];
                     seeds[..48].copy_from_slice(&hash_bytes("fixture.root", label));
                     let public = root_key_from_seeds(&seeds).public_key;
@@ -88,6 +89,7 @@ mod appointed_fixture {
                         )
                         .to_string(),
                         root_public: bytes_to_hex(&public),
+                        root_seeds: seeds,
                         everyday: keygen_from_seed(EVERYDAY, day_seed[..32].try_into().unwrap())
                             .unwrap(),
                     })
@@ -268,9 +270,14 @@ macro_rules! asset_fixture_entry {
             #[cfg(feature = "new-devnet-accounts")]
             let before = (std::env::var_os("PFT_TEST_REPLAY_ACCOUNT_FIXTURES").is_some() &&
                 genesis.root_account_hash.is_none()).then(|| ledger.clone());
+            #[cfg(feature = "new-devnet-accounts")]
+            let role_snapshot = (genesis.root_account_hash.is_some() && role_probes_enabled()).then(|| ledger.clone());
             let receipt = execute(genesis, ledger, tx);
             #[cfg(feature = "new-devnet-accounts")]
             if receipt.accepted {
+                if let Some(state) = role_snapshot {
+                    probe_guarded_asset(genesis, &state, tx, &execute);
+                }
                 if let Some(state) = before { probe_asset_fixture(genesis, &state, tx, execute); }
             }
             if root_fixture_enabled() && genesis.root_account_hash.is_some() && tx.algorithm_id == postfiat_types::root_accounts::EVERYDAY.algorithm_id() {
@@ -411,11 +418,61 @@ fn probe_asset_fixture(
         )
         .unwrap(),
     );
+    let role_snapshot = role_probes_enabled().then(|| trial.clone());
     let result = execute(&genesis, &mut trial, &signed);
+    if result.accepted {
+        if let Some(state) = role_snapshot { probe_guarded_asset(&genesis, &state, &signed, &execute); }
+    }
     eprintln!(
         "PROFILE_PROBE\t{}\t{}\t{}\t{}",
         signed.unsigned.transaction_kind, result.accepted, result.code, result.message
     );
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+fn role_probes_enabled() -> bool { std::env::var_os("PFT_TEST_GUARDED_ASSET_ROLES").is_some() }
+
+/// Reuse each successful operation's actual pre-state and business inputs for the two signer devices.
+#[cfg(feature = "new-devnet-accounts")]
+fn probe_guarded_asset(
+    genesis: &Genesis, ledger: &LedgerState, tx: &SignedAssetTransaction,
+    execute: &impl Fn(&Genesis, &mut LedgerState, &SignedAssetTransaction) -> Receipt,
+) {
+    use postfiat_crypto_provider::signature::{self, root_key_from_seeds};
+    use postfiat_types::root_accounts::{EVERYDAY, ROOT};
+    use std::sync::{Mutex,OnceLock};
+    static ATTEMPTED: OnceLock<Mutex<std::collections::BTreeSet<String>>> = OnceLock::new();
+    if tx.algorithm_id != EVERYDAY.algorithm_id() || tx.unsigned.uses_root_authority() {return;}
+    let Some(actor) = appointed_fixture::by_address(&tx.unsigned.source) else {return;};
+    let mut state = ledger.clone();
+    initialize_appointment_index(&mut state);
+    let Some(auth) = state.account_mut(&actor.address).and_then(|a| a.root_authority.as_mut()) else {return;};
+    let Some(row) = auth.epochs.last_mut() else { return; };
+    row.guard = true;
+    auth.spending.limit = Some(0);
+    let epoch = auth.epoch;
+    let sequence = auth.root_sequence().checked_add(1).unwrap();
+    let kind = &tx.unsigned.transaction_kind;
+    if !ATTEMPTED.get_or_init(Default::default).lock().unwrap().insert(kind.clone()) { return; }
+    let mut day_state = state.clone();
+    let day = execute(genesis,&mut day_state,tx);
+    assert!(!day.accepted && day_state == state, "{kind}: everyday zero-limit refusal");
+    let mut both = tx.clone();
+    both.unsigned.sequence = sequence;
+    both.algorithm_id = ROOT.algorithm_id().into();
+    both.unsigned.signature_algorithm_id = both.algorithm_id.clone();
+    both.public_key_hex = actor.root_public.clone();
+    both.signature_hex = "00".repeat(ROOT.signature_len());
+    both.unsigned.root_business = Some(postfiat_types::RootBusinessAuthorization {epoch,everyday_approval: Some("00".repeat(EVERYDAY.signature_len()))});
+    for _ in 0..3 {
+        both.unsigned.fee = both.unsigned.fee.max(minimum_asset_transaction_fee_for_ledger(&state,&both));
+    }
+    let approval=signature::sign(EVERYDAY,&actor.everyday.private_key,b"postfiat.account.business.approval.v1",&both.unsigned.business_approval_bytes(epoch)).unwrap();
+    both.unsigned.root_business.as_mut().unwrap().everyday_approval=Some(bytes_to_hex(&approval));
+    let root = root_key_from_seeds(&actor.root_seeds);
+    both.signature_hex=bytes_to_hex(&signature::sign(ROOT,&root.private_key,TX_SIGNATURE_CONTEXT,&both.unsigned.signing_bytes()).unwrap());
+    let result=execute(genesis,&mut state,&both);
+    eprintln!("PROFILE_ROLE_PAIR\t{kind}\t{}\t{}\t{}", day.code, result.code,result.accepted);
 }
 
 #[test]

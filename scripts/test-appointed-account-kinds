@@ -25,6 +25,7 @@ checks = [
     ("postfiat-node", {}, ["solana_proofs_from_an_appointed_everyday_key"]),
     ("postfiat-node", {}, ["six_member_fastpay_certificate_survives_root_key_replacement"]),
 ]
+role_pairs = {}
 failed = False
 for package, extra, filters in checks:
     env = os.environ.copy()
@@ -39,6 +40,11 @@ for package, extra, filters in checks:
         failed = True
         print(result.stdout + result.stderr, file=sys.stderr)
     for line in result.stderr.splitlines():
+        pair = re.search(r"PROFILE_ROLE_PAIR\t([^\t]+)\t([^\t]+)\t([^\t]+)\t(true|false)", line)
+        if pair:
+            kind, day, root, accepted = pair.groups()
+            if kind not in role_pairs or accepted == "true":
+                role_pairs[kind] = (day, root, accepted)
         match = re.search(r"PROFILE_(?:RECEIPT|PROBE)\t([^\t]+)\t(true|false)\t([^\t]+)\t(.+)", line)
         if match:
             kind, accepted, code, message = match.groups()
@@ -54,5 +60,12 @@ for kind, receipts in sorted(rows.items()):
     else:
         failed = True
         print(f"{kind}\tUNVERIFIED\t{receipts or 'no execution receipt'}")
+if os.environ.get("PFT_TEST_GUARDED_ASSET_ROLES"):
+    for kind in sorted(assets):
+        if kind in role_pairs:
+            day, root, accepted = role_pairs[kind]
+            print(f"guard-role\t{kind}\tdaily={day}\tdual={root}\taccepted={accepted}")
+        else:
+            print(f"guard-role\t{kind}\tno successful ordinary fixture replayed")
 print(f"{len(kinds)} kind constants, {len(assets)} ordinary asset variants")
 sys.exit(int(failed))
