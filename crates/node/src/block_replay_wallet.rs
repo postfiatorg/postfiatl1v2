@@ -3069,9 +3069,8 @@ pub(super) fn next_replayable_fastpay_effect_index(
         ledger.fastpay_fence(&effect.lock_id).is_some()
             || effect.inputs.iter().all(|input| {
                 ledger
-                    .owned_objects
-                    .iter()
-                    .any(|object| object.id == input.id && object.version == input.version)
+                    .owned_object(&input.id)
+                    .is_some_and(|object| object.version == input.version)
             })
     })
 }
@@ -3195,12 +3194,10 @@ fn execute_engine_pre_state_effects(
     supplied: &[postfiat_types::FastPayVersionFenceV1],
 ) -> io::Result<Vec<postfiat_types::FastPayVersionFenceV1>> {
     let mut parent = store.read_ledger()?;
-    if supplied.iter().any(|effect| {
-        parent
-            .fastpay_version_fences
-            .iter()
-            .any(|f| f.lock_id == effect.lock_id)
-    }) {
+    if supplied
+        .iter()
+        .any(|effect| parent.fastpay_fence(&effect.lock_id).is_some())
+    {
         return Err(io::Error::other(
             "block includes an already anchored FastPay effect",
         ));

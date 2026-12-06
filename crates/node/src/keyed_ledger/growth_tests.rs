@@ -208,3 +208,42 @@ fn unchanged_shielded_suffix_growth() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "measures cross-record issued-custody and typed asset validation"]
+fn issued_validation_growth() {
+    use postfiat_types::{AssetDefinition, ShieldedState, TrustLine};
+    let issuer = "issuer";
+    let chain = "issued-validation-growth";
+    let asset = AssetDefinition::new(chain, issuer, "USD", 1, 2).unwrap();
+    for count in [1, 1_000, 100_000] {
+        let mut ledger = LedgerState::empty();
+        ledger.asset_definitions.push(asset.clone());
+        ledger.trustlines.extend(
+            (0..count)
+                .map(|i| TrustLine::new(address(i), issuer, &asset.asset_id, 100, 0).unwrap()),
+        );
+        let _mirror = postfiat_types::keyed_ledger::Mirror::new(&mut ledger).unwrap();
+        let shielded = ShieldedState::empty();
+        for trial in 1..=3 {
+            ledger.trustlines[0].balance = trial;
+            let start = Instant::now();
+            ledger.validate_asset_state(chain).unwrap();
+            let asset_check = start.elapsed();
+            let start = Instant::now();
+            super::validation::check_issued_caps(&ledger, &shielded).unwrap();
+            let caps = start.elapsed();
+            let start = Instant::now();
+            assert_eq!(
+                postfiat_execution::issued_asset_supply(&ledger, &asset.asset_id).unwrap(),
+                trial
+            );
+            println!(
+                "ISSUED_VALIDATION {count} {trial} {} {} {}",
+                asset_check.as_nanos(),
+                caps.as_nanos(),
+                start.elapsed().as_nanos()
+            );
+        }
+    }
+}

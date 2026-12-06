@@ -56,19 +56,10 @@ pub(super) fn build_block_proposal_from_state<T: Serialize>(
         plan.receipts,
         block_height,
     )?;
-    let pftl_uniswap_receipt_root = if plan
+    let pftl_uniswap_receipt_root = plan
         .ledger
-        .pftl_uniswap_routes
-        .iter()
-        .any(|route| route.v2.is_some())
-    {
-        Some(
-            postfiat_types::pftl_uniswap_consensus_receipt_root(&plan.ledger.pftl_uniswap_receipts)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
-        )
-    } else {
-        None
-    };
+        .block_pftl_receipt_root()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let external_lane_export_root = external_lane_export_root_for_block(
         plan.genesis,
         plan.governance,

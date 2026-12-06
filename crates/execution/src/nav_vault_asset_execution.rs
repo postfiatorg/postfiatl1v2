@@ -3748,7 +3748,7 @@ fn apply_vault_bridge_mint_from_receipts(
                 "vault bridge asset mint receipt_ids must not contain duplicates".to_string(),
             ));
         }
-        let receipt_index = ledger.vault_bridge_receipt_position(&receipt_id)
+        let receipt_index = ledger.vault_bridge_receipt_position(receipt_id)
             .ok_or_else(|| {
                 (
                     "missing_vault_bridge_receipt",
@@ -4053,7 +4053,7 @@ fn apply_vault_bridge_nav_subscription_allocate_with_compatibility(
             ));
         }
 
-        let supply_allocation_index = ledger.vault_bridge_allocation_position(&supply_allocation_id)
+        let supply_allocation_index = ledger.vault_bridge_allocation_position(supply_allocation_id)
             .ok_or_else(|| {
                 (
                     "missing_vault_bridge_allocation",
@@ -7022,7 +7022,7 @@ fn pftl_uniswap_route_index(
     ledger: &LedgerState,
     route_id: &str,
 ) -> Result<usize, (&'static str, String)> {
-    ledger.pftl_uniswap_route_position(&route_id)
+    ledger.pftl_uniswap_route_position(route_id)
         .ok_or_else(|| {
             (
                 "missing_pftl_uniswap_route",

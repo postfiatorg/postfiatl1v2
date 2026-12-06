@@ -197,14 +197,21 @@ pub(crate) fn ordered_history_state_root(
 /// separate from the v3 hash so it cannot change the envelope preimage.
 fn validate_engine_ledger_commitments(ledger: &LedgerState) -> io::Result<()> {
     assert_ledger_state_commitment_inventory_complete(ledger);
-    let mut beacons = std::collections::BTreeSet::new();
-    for state in &ledger.beacon_finality_states {
-        if !beacons.insert((&state.route_profile_hash, state.route_epoch)) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "duplicate beacon anchor key",
-            ));
-        }
+    #[cfg(feature = "keyed-ledger")]
+    let unique_beacons = ledger.beacon_finality_states.indexed_identities_unique();
+    #[cfg(not(feature = "keyed-ledger"))]
+    let unique_beacons: Option<bool> = None;
+    if !unique_beacons.unwrap_or_else(|| {
+        let mut beacons = std::collections::BTreeSet::new();
+        ledger
+            .beacon_finality_states
+            .iter()
+            .all(|s| beacons.insert((&s.route_profile_hash, s.route_epoch)))
+    }) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "duplicate beacon anchor key",
+        ));
     }
     macro_rules! check_records {
         ($field:ident, $encoder:ident $(, $arg:expr)*) => {{
@@ -271,22 +278,29 @@ fn validate_engine_ledger_commitments(ledger: &LedgerState) -> io::Result<()> {
         serde_json::to_writer(io::sink(), route)?;
     }
     serde_json::to_writer(io::sink(), &ledger.additional_solana_routes)?;
-    for row in &ledger.yolo_target_registrations {
-        serde_json::to_writer(io::sink(), row)?;
+    macro_rules! check_serialized_rows {
+        ($field:ident, $check:expr) => {{
+            #[cfg(feature = "keyed-ledger")]
+            {
+                use crate::keyed_ledger::validation::{check_rows, CheckedRows};
+                static CHECKED: CheckedRows = std::sync::Mutex::new(Vec::new());
+                check_rows(&CHECKED, &ledger.$field, None, $check)?;
+            }
+            #[cfg(not(feature = "keyed-ledger"))]
+            ledger.$field.iter().try_for_each($check)?;
+        }};
     }
-    for row in &ledger.yolo_target_receipts {
-        serde_json::to_writer(io::sink(), row)?;
+    fn json_row<T: serde::Serialize>(row: &T) -> io::Result<()> {
+        serde_json::to_writer(io::sink(), row).map_err(Into::into)
     }
-    for row in &ledger.pftl_uniswap_source_custody {
-        serde_json::to_writer(io::sink(), row)?;
-    }
-    for evidence in ledger
-        .vault_bridge_receipts
-        .iter()
-        .filter_map(|r| r.solana_deposit_evidence.as_ref())
-    {
-        serde_json::to_writer(io::sink(), evidence)?;
-    }
+    check_serialized_rows!(yolo_target_registrations, json_row);
+    check_serialized_rows!(yolo_target_receipts, json_row);
+    check_serialized_rows!(pftl_uniswap_source_custody, json_row);
+    check_serialized_rows!(vault_bridge_receipts, |row| {
+        row.solana_deposit_evidence
+            .as_ref()
+            .map_or(Ok(()), json_row)
+    });
     Ok(())
 }
 

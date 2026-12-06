@@ -52,8 +52,17 @@ text_ids! {
     YoloTargetRegistrationV1 => registration_id, YoloTargetReceiptV1 => registration_id,
     VaultBridgeBucketState => bucket_id, NavAttestor => address [|self| Some(self.bond.into())], FxFixReservationV1 => reservation_id, VaultBridgeReceipt => receipt_id,
     VaultBridgeAllocation => allocation_id, VaultBridgeRedemption => redemption_id,
-    PftlUniswapConsensusRouteState => route_id, PftlUniswapConsensusReceipt => receipt_hash,
+    PftlUniswapConsensusReceipt => receipt_hash,
     ExternalLaneState => lane_id [|self| { self.validate().ok()?; Some(self.remainder_atoms().ok()?.into()) }],
+}
+
+impl LedgerRecord for PftlUniswapConsensusRouteState {
+    fn identity(&self) -> io::Result<Vec<u8>> {
+        Ok(self.route_id.as_bytes().to_vec())
+    }
+    fn index_terms(&self) -> Vec<Vec<u8>> {
+        self.v2.iter().map(|_| b"v2".to_vec()).collect()
+    }
 }
 
 impl LedgerRecord for TrustLine {

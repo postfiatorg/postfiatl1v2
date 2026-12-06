@@ -1064,11 +1064,11 @@ fn apply_prepared_issued_asset_credit(
 }
 
 fn escrow_index(ledger: &LedgerState, escrow_id: &str) -> Option<usize> {
-    ledger.escrow_position(&escrow_id)
+    ledger.escrow_position(escrow_id)
 }
 
 fn offer_index(ledger: &LedgerState, offer_id: &str) -> Option<usize> {
-    ledger.offer_position(&offer_id)
+    ledger.offer_position(offer_id)
 }
 
 fn lock_offer_reserve(

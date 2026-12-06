@@ -180,13 +180,7 @@ pub(super) fn execute(
     {
         return Err(invalid("engine receipts or export commitments differ"));
     }
-    let route_root = ledger
-        .pftl_uniswap_routes
-        .iter()
-        .any(|r| r.v2.is_some())
-        .then(|| postfiat_types::pftl_uniswap_consensus_receipt_root(&ledger.pftl_uniswap_receipts))
-        .transpose()
-        .map_err(invalid)?;
+    let route_root = ledger.block_pftl_receipt_root().map_err(invalid)?;
     if route_root != block.header.pftl_uniswap_receipt_root {
         return Err(invalid("engine PFTL receipt root differs"));
     }

@@ -376,21 +376,31 @@ impl<T: LedgerRecord> LedgerVec<T> {
         if self.is_empty() {
             return Some(0);
         }
+        let j = self.journal.as_ref()?;
+        if !self.indexed_identities_unique()? {
+            return None;
+        }
+        j.keys.iter().try_fold(
+            self.parent_native?.checked_sub(j.removed_native?)?,
+            |total, &slot| total.checked_add(self.inner[slot].native_atoms()?),
+        )
+    }
+
+    /// An armed base was checked by entries/decode. Test candidate identities
+    /// against that base and against the other rows changed by this block.
+    pub fn indexed_identities_unique(&self) -> Option<bool> {
         let index = self.index.as_ref()?;
         let j = self.journal.as_ref()?;
-        let mut sum = self.parent_native?.checked_sub(j.removed_native?)?;
         let mut seen = std::collections::BTreeSet::new();
         for &slot in &j.keys {
-            let row = &self.inner[slot];
-            let key = row.identity().ok()?;
+            let key = self.inner[slot].identity().ok()?;
             if index.by_key.contains_key(&key) && !j.old_keys.contains(&super::key(j.field, &key))
                 || !seen.insert(key)
             {
-                return None;
+                return Some(false);
             }
-            sum = sum.checked_add(row.native_atoms()?)?;
         }
-        Some(sum)
+        Some(true)
     }
 
     fn matching_labels(&self, term: &[u8]) -> Option<OrdSet<u64>> {

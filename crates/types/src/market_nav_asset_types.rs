@@ -4128,6 +4128,29 @@ impl LedgerState {
         self.trustlines.iter().position(|line| line.account == account && line.asset_id == asset_id)
     }
 
+    pub fn block_pftl_receipt_root(&self) -> Result<Option<String>, String> {
+        #[cfg(feature = "keyed-ledger")]
+        if let Some(count) = self.pftl_uniswap_routes.matching_count(b"v2") {
+            if count == 0 { return Ok(None); }
+            // The frozen root sorts the complete set of receipt hashes. Reuse
+            // it across validators' repeated root checks of unchanged receipts.
+            use std::sync::Mutex;
+            static RECENT: Mutex<Vec<(crate::keyed_ledger::CollectionVersion, String)>> =
+                Mutex::new(Vec::new());
+            let version = self.pftl_uniswap_receipts.version();
+            let mut recent = RECENT.lock().unwrap();
+            if let Some((_, root)) = recent.iter().find(|(v, _)| *v == version) {
+                return Ok(Some(root.clone()));
+            }
+            let root = pftl_uniswap_consensus_receipt_root(&self.pftl_uniswap_receipts)?;
+            if recent.len() == 8 { recent.remove(0); }
+            recent.push((version, root.clone()));
+            return Ok(Some(root));
+        }
+        self.pftl_uniswap_routes.iter().any(|route| route.v2.is_some())
+            .then(|| pftl_uniswap_consensus_receipt_root(&self.pftl_uniswap_receipts)).transpose()
+    }
+
     pub fn owned_count_for(&self, owner: &str) -> usize {
         #[cfg(feature="keyed-ledger")]
         if let Some(count) = self.owned_objects.matching_count(owner.as_bytes()) { return count; }

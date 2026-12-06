@@ -1775,13 +1775,15 @@ fn retain_fastpay_speculative_effect(
                 .certificate
                 .as_ref()
                 .map(postfiat_types::FastPayCertificateV1::recovery);
-            let ordered_terminal = ledger.fastpay_version_fences.iter().any(|fence| {
-                fence.lock_id == record.fence.lock_id
-                    && fence.origin == postfiat_types::FastPayFenceOriginV1::OrderedRecovery
-            });
+            let ordered_terminal =
+                ledger
+                    .fastpay_fence(&record.fence.lock_id)
+                    .is_some_and(|fence| {
+                        fence.origin == postfiat_types::FastPayFenceOriginV1::OrderedRecovery
+                    });
             !anchored.contains(&record.fence.lock_id)
                 && !ordered_terminal
-                && (ledger.fastpay_version_fences.contains(&record.fence)
+                && (ledger.fastpay_fence(&record.fence.lock_id) == Some(&record.fence)
                     || recovery.is_some_and(|window| tip_height < window.recovery_closes_at_height))
         });
         journal.effects.push(effect);
@@ -1840,10 +1842,11 @@ fn retain_fastpay_speculative_effect(
             .map_or(true, |retained| retained.height != tip_height)
     });
     let has_ordered_terminal = journal.effects.iter().any(|record| {
-        ledger.fastpay_version_fences.iter().any(|fence| {
-            fence.lock_id == record.fence.lock_id
-                && fence.origin == postfiat_types::FastPayFenceOriginV1::OrderedRecovery
-        })
+        ledger
+            .fastpay_fence(&record.fence.lock_id)
+            .is_some_and(|fence| {
+                fence.origin == postfiat_types::FastPayFenceOriginV1::OrderedRecovery
+            })
     });
 
     let new_chain_hash =
@@ -1872,13 +1875,15 @@ fn retain_fastpay_speculative_effect(
                     .certificate
                     .as_ref()
                     .map(postfiat_types::FastPayCertificateV1::recovery);
-                let ordered_terminal = ledger.fastpay_version_fences.iter().any(|fence| {
-                    fence.lock_id == record.fence.lock_id
-                        && fence.origin == postfiat_types::FastPayFenceOriginV1::OrderedRecovery
-                });
+                let ordered_terminal =
+                    ledger
+                        .fastpay_fence(&record.fence.lock_id)
+                        .is_some_and(|fence| {
+                            fence.origin == postfiat_types::FastPayFenceOriginV1::OrderedRecovery
+                        });
                 !anchored.contains(&record.fence.lock_id)
                     && !ordered_terminal
-                    && (ledger.fastpay_version_fences.contains(&record.fence)
+                    && (ledger.fastpay_fence(&record.fence.lock_id) == Some(&record.fence)
                         || recovery
                             .is_some_and(|window| tip_height < window.recovery_closes_at_height))
             });
@@ -1930,10 +1935,11 @@ pub(super) fn prune_fastpay_speculative_wal_after_block_commit(
             .map_or(true, |retained| retained.height != tip_height)
     });
     let has_ordered_terminal = head.journal.effects.iter().any(|record| {
-        ledger.fastpay_version_fences.iter().any(|fence| {
-            fence.lock_id == record.fence.lock_id
-                && fence.origin == postfiat_types::FastPayFenceOriginV1::OrderedRecovery
-        })
+        ledger
+            .fastpay_fence(&record.fence.lock_id)
+            .is_some_and(|fence| {
+                fence.origin == postfiat_types::FastPayFenceOriginV1::OrderedRecovery
+            })
     });
     if !has_older_height_records && !has_ordered_terminal {
         return Ok(());
@@ -1959,13 +1965,14 @@ pub(super) fn prune_fastpay_speculative_wal_after_block_commit(
             .certificate
             .as_ref()
             .map(postfiat_types::FastPayCertificateV1::recovery);
-        let ordered_terminal = ledger.fastpay_version_fences.iter().any(|fence| {
-            fence.lock_id == record.fence.lock_id
-                && fence.origin == postfiat_types::FastPayFenceOriginV1::OrderedRecovery
-        });
+        let ordered_terminal = ledger
+            .fastpay_fence(&record.fence.lock_id)
+            .is_some_and(|fence| {
+                fence.origin == postfiat_types::FastPayFenceOriginV1::OrderedRecovery
+            });
         !anchored.contains(&record.fence.lock_id)
             && !ordered_terminal
-            && (ledger.fastpay_version_fences.contains(&record.fence)
+            && (ledger.fastpay_fence(&record.fence.lock_id) == Some(&record.fence)
                 || recovery.is_some_and(|window| tip_height < window.recovery_closes_at_height))
     });
     if journal.effects.len() == before_len {

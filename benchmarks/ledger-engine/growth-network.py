@@ -60,7 +60,7 @@ def measure(binary, parent, out, count, blocks):
         for d in dirs:
             (d/"validator_keys.json").write_text(json.dumps(dict(validators=[next(k for k in keys if k["node_id"]==d.name)])))
         topology = p/"topology.json"
-        for base in range(41012,48000,20):
+        for base in range(25012,29000,20):
             sockets=[]
             try:
                 for offset in (0,100):

@@ -80,7 +80,8 @@ def main():
         for i in initial_signers:
             isolate(i)
         with contextlib.ExitStack() as reservations:
-            for base in range(38010, 50000, 20):
+            # Keep restart listeners outside the Linux ephemeral source-port range.
+            for base in range(20010, 22000, 20):
                 sockets = []
                 try:
                     for port in [base+offset+2*i for i in range(6) for offset in (0, 100)]:

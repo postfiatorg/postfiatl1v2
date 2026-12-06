@@ -978,7 +978,7 @@ pub fn unwrap_from_owned(
     owner_pubkey_hex: &str,
     to_address: &str,
 ) -> Result<u64, OwnedTransferError> {
-    let idx = ledger.owned_object_position(&object_id)
+    let idx = ledger.owned_object_position(object_id)
         .ok_or(OwnedTransferError::UnknownInput)?;
     if ledger.owned_objects[idx].owner_pubkey_hex != owner_pubkey_hex {
         return Err(OwnedTransferError::NotOwner);
