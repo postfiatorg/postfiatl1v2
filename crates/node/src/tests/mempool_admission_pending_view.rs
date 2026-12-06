@@ -2084,7 +2084,11 @@ fn guarded_asset_fixture_admission() {
         } else {
             day_error.contains("guard_requires_root") || day_error.contains("guard_limit_exceeded")
         };
-        let ok = refused && dual_error.is_none();
+        let ok = if kind == "vault_bridge_fast_ingress_lifecycle" && dual_error.is_some() {
+            assert_eq!(store.read_mempool().unwrap(), initial_queue);
+            assert_eq!(store.read_ledger().unwrap(), ledger);
+            refused && dual_error.as_deref().is_some_and(|e| e.contains("pfusdc_fast_ingress_lifecycle_public_values_invalid"))
+        } else { refused && dual_error.is_none() };
         eprintln!("PROFILE_ADMISSION\t{label}\t{ok}\t{day_error}\t{}", dual_error.as_deref().unwrap_or("accepted"));
         let rules = crate::execution_actions::asset_execution_compatibility_for_genesis_and_governance(&genesis, &governance)
             .with_rejected_tx_fee_activation_height(Some(1));

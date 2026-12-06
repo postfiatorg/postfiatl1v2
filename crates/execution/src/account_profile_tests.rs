@@ -671,7 +671,18 @@ fn probe_guarded_asset(
         let file = std::fs::File::create(path).unwrap();
         serde_json::to_writer(file, &(genesis, &state, height, tx, &both)).unwrap();
     }
+    let parent = state.clone();
     let result=execute(genesis,&mut state,&both);
+    if matches!(both.unsigned.operation, AssetTransactionOperation::VaultBridgeFastIngressLifecycle(_)) && !result.accepted {
+        assert_eq!(result.code, "pfusdc_fast_ingress_lifecycle_public_values_invalid");
+        assert_eq!(state, parent);
+        let refused = crate::claim_rejected_asset_transaction_fee(genesis, &mut state, tx, day.clone(), height, rules);
+        assert_eq!(refused.fee_charged, 0);
+        assert_eq!(state, parent);
+        let charged = crate::claim_rejected_asset_transaction_fee(genesis, &mut state, &both, result.clone(), height, rules);
+        assert_eq!(charged.fee_burned, both.unsigned.fee);
+        assert_eq!(state, fees);
+    }
     eprintln!("PROFILE_ROLE_PAIR\t{label}\t{}\t{}\t{}", day.code, result.code,result.accepted);
 }
 
@@ -698,12 +709,20 @@ fn fast_ingress_lifecycle_requires_a_bonded_mint() {
         .unwrap(),
     );
     ledger.asset_definitions.push(asset.clone());
+    let fixture: serde_json::Value = serde_json::from_str(include_str!("../tests/fixtures/bonded_lifecycle_age_release.json")).unwrap();
+    let proof = hex_to_bytes(fixture["groth16_proof_hex"].as_str().unwrap()).unwrap();
+    let public_values = hex_to_bytes(fixture["public_values_hex"].as_str().unwrap()).unwrap();
+    let vkey = fixture["program_vkey"].as_str().unwrap();
+    crate::verify_bounded_sp1_groth16_with_config(NAV_PROFILE_VERIFIER_SP1_ARBITRUM_BONDED_V1,
+        NAV_PROFILE_VERIFIER_SP1_ARBITRUM_BONDED_V1, vkey, 4096, 16384, &proof, &public_values).unwrap();
+    let statement = postfiat_types::PfUsdcBondedLifecyclePublicValuesV1::from_canonical_bytes(&public_values).unwrap();
+    assert_ne!(statement.pftl_genesis_hash, genesis_hash(&genesis));
     let op = AssetTransactionOperation::VaultBridgeFastIngressLifecycle(
         postfiat_types::VaultBridgeFastIngressLifecycleOperation {
             operator: sender.clone(),
             asset_id: asset.asset_id.clone(),
-            route_profile_hash: "42".repeat(48),
-            source_assertion_id: "53".repeat(32),
+            route_profile_hash: statement.route_profile_hash.clone(),
+            source_assertion_id: statement.source_assertion_id.clone(),
             source_proof_kind: NAV_PROFILE_VERIFIER_SP1_ARBITRUM_BONDED_V1.into(),
             source_proof_hash: postfiat_types::pfusdc_ingress_proof_hash_v1(&[1]),
             source_public_values_hash: postfiat_types::pfusdc_ingress_public_values_hash_v1(&[2]),
@@ -727,7 +746,7 @@ fn fast_ingress_lifecycle_requires_a_bonded_mint() {
     );
     assert_eq!(initial, ledger);
     let evidence = vault_bridge_evidence(10, "33");
-    let policy = "42".repeat(48);
+    let policy = statement.route_profile_hash;
     let profile = NavProofProfile::new(
         &sender, NAV_PROFILE_VERIFIER_SP1_ARBITRUM_FINALITY_V1,
         format!("vault_bridge:{}", evidence.source_domain()), 100, 2, 100, 0, 0, 0, 0,
@@ -742,6 +761,21 @@ fn fast_ingress_lifecycle_requires_a_bonded_mint() {
         "22".repeat(48), &sender, 1, 100,
     ).unwrap());
     let parent = ledger.clone();
+    #[cfg(feature = "new-devnet-accounts")]
+    if root_fixture_enabled() && role_probes_enabled() {
+        probe_guarded_asset(&genesis, &parent, &tx, 10, AssetExecutionCompatibility::strict(),
+            &|g, l, t| crate::execute_asset_transaction(g, l, t, 10));
+    }
+    let mut foreign = tx.unsigned.operation.clone();
+    let AssetTransactionOperation::VaultBridgeFastIngressLifecycle(op) = &mut foreign else { unreachable!() };
+    op.source_proof_hash = postfiat_types::pfusdc_ingress_proof_hash_v1(&proof);
+    op.source_public_values_hash = postfiat_types::pfusdc_ingress_public_values_hash_v1(&public_values);
+    op.source_proof_bytes = proof;
+    op.source_public_values = public_values;
+    let foreign = signed_asset_transaction_with_minimum_fee(&genesis, &ledger, &key, foreign.transaction_kind(), 1, foreign);
+    let wrong_chain = execute_asset_transaction(&genesis, &mut ledger, &foreign, 10);
+    assert_eq!(wrong_chain.code, "pfusdc_fast_ingress_lifecycle_public_values_mismatch");
+    assert_eq!(ledger, parent);
     let reason = execute_asset_transaction(&genesis, &mut ledger, &tx, 10);
     assert_eq!(reason.code, "pfusdc_fast_ingress_lifecycle_public_values_invalid", "{reason:?}");
     assert_eq!(parent, ledger);
