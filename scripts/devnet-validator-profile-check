@@ -11,6 +11,8 @@ from fixtures.validator_profile_market_workload import (
     submit_market_operation,
 )
 
+from fixtures.validator_profile_vault_workload import submit_vault_operation
+
 import argparse
 import base64
 import copy
@@ -38,6 +40,11 @@ parser.add_argument(
     "--extended-accounts",
     action="store_true",
     help="continue the rehearsal with two funded accounts, trust lines, NFTs, escrow and offers",
+)
+parser.add_argument(
+    "--fixture-tool",
+    type=Path,
+    help="validator_profile_network example for vault observations",
 )
 args = parser.parse_args()
 if args.extended_accounts and not args.root_wallet:
@@ -596,6 +603,10 @@ def account_batch(height, i):
                 second,
                 key,
             )
+        elif height >= 59:
+            submit_vault_operation(
+                height, ledger, run_dir, args.fixture_tool, owner, second, submit
+            )
         elif height >= 49:
             nav = next(
                 a["asset_id"] for a in ledger["asset_definitions"] if a["code"] == "NAV"
@@ -915,7 +926,7 @@ try:
     if args.extended_accounts:
         last = (
             (
-                58
+                (77 if args.fixture_tool else 58)
                 if json.loads(genesis.read_text()).get("atomic_swap_activation_height")
                 else 48
             )

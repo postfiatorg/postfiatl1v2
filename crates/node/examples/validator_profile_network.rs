@@ -17,6 +17,8 @@ use std::{
 use zeroize::Zeroizing;
 #[path = "../../types/test_support/validator_registrations.rs"]
 mod validator_registrations;
+#[path = "validator_profile_network/vault.rs"]
+mod vault;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 fn write(dir: &Path, name: &str, value: &impl Serialize) -> Result<()> {
@@ -56,6 +58,11 @@ fn signer_file(dir: &Path, name: &str, validator_id: &str, key: &SignatureKeyPai
 }
 
 fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("vault-facts") {
+        let arguments = std::env::args().skip(2).collect::<Vec<_>>();
+        println!("{}", vault::facts(&arguments)?);
+        return Ok(());
+    }
     let output = std::env::args_os()
         .nth(1)
         .ok_or("supply a fresh directory for the local network")?;
