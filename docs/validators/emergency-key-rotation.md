@@ -28,6 +28,24 @@ flowchart TD
   Gate -->|rejected or incomplete| Fail
 ```
 
+## Root-key chain profile
+
+A selected genesis registers each validator’s active ML-DSA-87 key, its SLH-DSA-SHA2-256s emergency voting key and a separate SLH peer identity. Each key signs its own slot in the genesis descriptor. The independent governance threshold and public keys are also pinned at genesis.
+
+Build the public action tool with `cargo build --release -p postfiat-node --features new-devnet-accounts --bin validator-profile-action`. Point it at a verified local chain store. It opens the store read-only. The example prepares a rotation for validator 0 at height 100.
+
+```bash
+validator-profile-action "$data_dir" rotate 100 validator-0 "$new_public_key_hex" > change.json
+validator-profile-action "$data_dir" requests change.json > signing-requests.json
+```
+
+1. On each designated signer, decode its context and message from hex and sign with the listed scheme. Place the replacement key’s signature in `replacement_proof`. Place the registered fallback key’s signature in `fallback_approval`. Both fields contain lowercase hexadecimal.
+2. Run `requests` on the updated change. Each governance signer receives a member-specific message covering the rotation and both proofs. Enter its signature as `{"position": 0, "signature": "..."}` in the `governance` array at its actual position. Sort entries by position and meet the genesis threshold.
+3. Run `validator-profile-action "$data_dir" assemble change.json > rotation.batch.json`. The tool checks the proofs, historical roster, next governance nonce and effective height. Submit the resulting batch through the normal certified round with batch kind `governance`. Stage the replacement key for the first effective height.
+4. Query the `validators` RPC at the preceding height and at the effective height. Earlier certificates retain their original roster. New votes from the effective height require the replacement key.
+
+To schedule committee-wide voting retirement, use `retire FIRST_EFFECTIVE` in place of `rotate`. The template commits to the SLH roster. Obtain the governance quorum with `requests` and use `assemble` as above. When superseding a pending roster change, supply its nonce as the final argument to `retire`. Independent FastPay and FastSwap committees follow their own governed epochs.
+
 ## Source
 
 - `docs/runbooks/validator-emergency-key-rotation.md`

@@ -101,3 +101,8 @@ required-features = ["pq-wallet"]
 [[example]]
 name = "validator_profile_network"
 required-features = ["new-devnet-accounts"]
+
+[[bin]]
+name = "validator-profile-action"
+path = "src/bin/validator_profile_action.rs"
+required-features = ["new-devnet-accounts"]
