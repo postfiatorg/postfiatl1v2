@@ -41,7 +41,9 @@ def prepare(args):
     authority = account.get("root_authority") or {}
     epoch = authority.get("epoch", 0)
     max_atoms = (1 << 64) - 1
-    if epoch < 1 or authority.get("everyday_scheme") != "ML-DSA-87" or not account.get("public_key_hex"):
+    scheme = authority.get("everyday_scheme")
+    allowed = ("ML-DSA-87", "SLH-DSA-SHAKE-256s") if args.command == "prepare-pay" else ("ML-DSA-87",)
+    if epoch < 1 or scheme not in allowed or not account.get("public_key_hex"):
         raise ValueError("an appointed everyday key is required")
     if not 0 < args.amount <= max_atoms or (args.fee is not None and not 0 < args.fee <= max_atoms):
         raise ValueError("amount and fee must be positive 64-bit integers")
@@ -58,7 +60,7 @@ def prepare(args):
             raise ValueError("fee is below the quoted minimum")
         body = {"chain_id": chain, "genesis_hash": digest, "protocol_version": version,
                 "address_namespace": "postfiat.address.v1", "transaction_kind": "transparent_transfer",
-                "signature_algorithm_id": "ML-DSA-87", "from": owner, "to": recipient,
+                "signature_algorithm_id": scheme, "from": owner, "to": recipient,
                 "sequence": quote["sequence"], "fee": fee, "amount": args.amount}
     elif args.command == "prepare-deposit":
         destination = args.recipient_key.read_bytes()

@@ -942,13 +942,13 @@ pub(super) fn build_signed_transfer_for_key(
 
 pub(super) fn quote_signed_transfer(
     genesis: &Genesis,
+    scheme: postfiat_crypto_provider::signature::SignatureScheme,
     from: String,
     to: String,
     amount: u64,
     fee: u64,
     sequence: u64,
 ) -> io::Result<SignedTransfer> {
-    let scheme = genesis.account_signature_scheme(false);
     let unsigned = UnsignedTransfer {
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
@@ -989,8 +989,10 @@ pub(super) fn payment_v2_quote_memos(
     Ok(vec![memo])
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn quote_signed_payment_v2(
     genesis: &Genesis,
+    scheme: postfiat_crypto_provider::signature::SignatureScheme,
     from: String,
     to: String,
     amount: u64,
@@ -998,7 +1000,6 @@ pub(super) fn quote_signed_payment_v2(
     sequence: u64,
     memos: Vec<PaymentMemo>,
 ) -> io::Result<SignedPaymentV2> {
-    let scheme = genesis.account_signature_scheme(false);
     let unsigned = UnsignedPaymentV2 {
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
@@ -1032,6 +1033,13 @@ pub(super) fn quote_signed_asset_transaction(
     operation: AssetTransactionOperation,
 ) -> io::Result<SignedAssetTransaction> {
     let scheme = genesis.account_signature_scheme(operation.is_root_control());
+    quote_asset_for_scheme(genesis,scheme,source,fee,sequence,operation)
+}
+
+pub(super) fn quote_asset_for_scheme(
+    genesis: &Genesis, scheme: postfiat_crypto_provider::signature::SignatureScheme,
+    source: String, fee: u64, sequence: u64, operation: AssetTransactionOperation,
+) -> io::Result<SignedAssetTransaction> {
     let transaction_kind = operation.transaction_kind().to_string();
     let unsigned = UnsignedAssetTransaction {
         root_business: None,

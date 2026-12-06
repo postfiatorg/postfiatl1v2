@@ -125,7 +125,9 @@ def exercise(binaries, directory):
     installed = account(owner)
     assert installed["root_authority"]["everyday_scheme"] == suite
     assert installed["root_authority"]["epochs"][0]["superseded_at_height"] == 11
-    intent.update(signature_algorithm_id=suite, fee=1500)
+    quote = node("transfer-fee-quote", "--from", owner.lower(), "--to", intent["to"], "--amount", intent["amount"])
+    assert quote["minimum_fee"] >= 128
+    intent.update(signature_algorithm_id=suite, fee=quote["minimum_fee"])
     write("next-transfer", intent)
     wallet("sign", "transfer", "next-day", 2, "next-transfer", "signed-next")
     submit("transfer", "retired", success=False)
