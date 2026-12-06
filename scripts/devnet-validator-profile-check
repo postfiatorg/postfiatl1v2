@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""Compare six local compact-vote nodes or rehearse the profile schedule.
+
+Build the validator_profile_network example with new-devnet-accounts to
+generate an isolated profile fixture. Each run creates a private directory.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--binary", type=Path, required=True)
+parser.add_argument("--work-dir", type=Path, required=True)
+parser.add_argument("--fixture-dir", type=Path)
+parser.add_argument("--rehearse", action="store_true")
+args = parser.parse_args()
+binary = args.binary.resolve(strict=True)
+fixtures = args.fixture_dir
+if args.rehearse and fixtures is None:
+    parser.error("--rehearse requires --fixture-dir")
+run_dir = Path(tempfile.mkdtemp(dir=args.work_dir, prefix="vote-profile-"))
+topology = run_dir / "topology.json"
+if fixtures:
+    genesis = fixtures / "genesis.json"
+else:
+    genesis = run_dir / "genesis.json"
+    genesis.write_text(
+        json.dumps(
+            dict(
+                chain_id="postfiat-profile-compact-local",
+                protocol_version=1,
+                validator_count=6,
+                consensus_v2_activation_height=1,
+                compact_vote_activation_height=1,
+                heartbeat_block_activation_height=1,
+                replicated_state_v2_activation_height=0,
+                native_supply_atoms=100000000000000000,
+            )
+        )
+    )
+dirs = [run_dir / f"node-{i}" for i in range(6)]
+
+
+def run(*args, timeout=240):
+    r = subprocess.run(
+        [binary, *map(str, args)], capture_output=True, text=True, timeout=timeout
+    )
+    if r.returncode:
+        raise RuntimeError(f"{args[0]} failed: {r.stderr[-2000:]}")
+    return r.stdout
+
+
+def install(i, kind, file):
+    dest = dirs[i] / file
+    tmp = dest.with_suffix(".tmp")
+    shutil.copy2(fixtures / f"validator-{i}-{kind}.json", tmp)
+    tmp.chmod(0o600)
+    tmp.replace(dest)
+
+
+def start(i):
+    ready = run_dir / f"ready-{i}"
+    ready.unlink(missing_ok=True)
+    with (run_dir / f"node-{i}.log").open("a") as log:
+        processes[i] = subprocess.Popen(
+            [
+                binary,
+                "transport-validator-serve",
+                "--unsafe-devnet-file-signer",
+                "--unsafe-devnet-json-storage",
+                "--data-dir",
+                dirs[i],
+                "--topology",
+                topology,
+                "--key-file",
+                dirs[i] / "validator_keys.json",
+                "--vote-dir",
+                dirs[i] / "transport_votes",
+                "--bind-host",
+                "127.0.0.1",
+                "--max-connections",
+                "100000",
+                "--timeout-ms",
+                "120000",
+            ],
+            stdout=log,
+            stderr=log,
+            env=dict(
+                os.environ,
+                POSTFIAT_PREWARM_SHIELDED_VERIFIER="1",
+                POSTFIAT_TRANSPORT_VALIDATOR_READY_FILE=str(ready),
+            ),
+        )
+
+
+def stop(i):
+    p = processes.pop(i, None)
+    if p is None:
+        return
+    if p.poll() is None:
+        p.terminate()
+        try:
+            p.wait(15)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+
+
+def ready(i):
+    until = time.monotonic() + 180
+    while not (run_dir / f"ready-{i}").exists():
+        if processes[i].poll() is not None or time.monotonic() > until:
+            raise RuntimeError(f"validator {i} startup {run_dir}/node-{i}.log")
+        time.sleep(0.1)
+
+
+def hash_domain(domain, b):
+    return hashlib.sha3_384(domain.encode() + b"\0" + b).hexdigest()
+
+
+def heartbeat(h):
+    domain = json.loads(topology.read_text())
+    payload = json.dumps(
+        [
+            domain["chain_id"],
+            domain["genesis_hash"],
+            domain["protocol_version"],
+            "heartbeat",
+            h,
+        ],
+        separators=(",", ":"),
+    ).encode()
+    bid = hash_domain(
+        "postfiat.mempool.heartbeat.batch.v1",
+        (hash_domain("postfiat.mempool.heartbeat.payload.v1", payload) + ":0").encode(),
+    )
+    p = run_dir / f"heartbeat-{h}.json"
+    p.write_text(json.dumps(dict(batch_id=bid, transactions=[], heartbeat_height=h)))
+    return p
+
+
+print(run_dir, flush=True)
+run(
+    "init",
+    "--genesis-file",
+    genesis,
+    "--data-dir",
+    dirs[0],
+    "--node-id",
+    "validator-0",
+    "--faucet-key-output",
+    run_dir / "faucet.json",
+)
+snap = run_dir / "bootstrap"
+run("snapshot-export", "--data-dir", dirs[0], "--snapshot-dir", snap)
+for i in range(1, 6):
+    run(
+        "snapshot-import",
+        "--data-dir",
+        dirs[i],
+        "--snapshot-dir",
+        snap,
+        "--node-id",
+        f"validator-{i}",
+    )
+for i in range(6):
+    if fixtures:
+        install(i, "active", "validator_keys.json")
+        install(i, "link", "validator_link_keys.json")
+    elif i:
+        shutil.copy2(dirs[0] / "validator_keys.json", dirs[i] / "validator_keys.json")
+for base in range(33000, 60500, 137):
+    sockets = []
+    try:
+        for port in [*range(base, base + 6), *range(base + 100, base + 106)]:
+            probe = socket.socket()
+            sockets.append(probe)
+            probe.bind(("127.0.0.1", port))
+        break
+    except OSError:
+        continue
+    finally:
+        for probe in sockets:
+            probe.close()
+else:
+    raise RuntimeError("no available local port range")
+run(
+    "topology",
+    "--genesis-file",
+    genesis,
+    "--base-port",
+    base,
+    "--rpc-base-port",
+    base + 100,
+    "--hosts",
+    ",".join(["127.0.0.1"] * 6),
+    "--output",
+    topology,
+)
+processes = {}
+records = []
+try:
+    for i in range(6):
+        start(i)
+    for i in range(6):
+        ready(i)
+    print("Six validators ready", flush=True)
+    for h in range(1, 9 if args.rehearse else 4):
+        i = h % 6
+        if h == 4:
+            install(0, "new", "validator_keys.json")
+        if h == 5:
+            stop(3)
+            start(3)
+            ready(3)
+        if h == 8:
+            for j in range(6):
+                install(j, "emergency", "validator_keys.json")
+        if args.rehearse and h == 3:
+            stop(5)
+        if args.rehearse and h == 4:
+            start(5)
+            ready(5)
+            deadline = time.monotonic() + 180
+            while (
+                json.loads(run("verify-blocks", "--data-dir", dirs[5]))["block_count"]
+                < 3
+            ):
+                if time.monotonic() > deadline:
+                    raise RuntimeError("late peer did not catch up")
+                time.sleep(1)
+            if (
+                json.loads(run("verify-blocks", "--data-dir", dirs[5]))
+                != records[-1]["root"]
+            ):
+                raise RuntimeError("late peer recovered a different root")
+        kind = "governance" if args.rehearse and h in (2, 6) else "transparent"
+        batch = (
+            fixtures / f"change-{1 if h == 2 else 2}.json"
+            if kind == "governance"
+            else heartbeat(h)
+        )
+        now = time.monotonic()
+        result = json.loads(
+            run(
+                "transport-peer-certified-batch-round",
+                "--data-dir",
+                dirs[i],
+                "--topology",
+                topology,
+                "--batch-kind",
+                kind,
+                "--batch-file",
+                batch,
+                "--key-file",
+                dirs[i] / "validator_keys.json",
+                "--require-local-proposer",
+                "--local-apply-before-certified-send",
+                "--artifact-dir",
+                run_dir / f"round-{h}",
+                "--height",
+                h,
+                "--view",
+                0,
+                "--timeout-ms",
+                "120000",
+                "--send-retries",
+                1,
+                "--retry-backoff-ms",
+                50,
+                *(["--quorum-early-full-propagation"] if len(processes) < 6 else []),
+                timeout=600,
+            )
+        )
+        ms = 1000 * (time.monotonic() - now)
+        roots = [
+            json.loads(run("verify-blocks", "--data-dir", d))
+            for j, d in enumerate(dirs)
+            if j in processes
+        ]
+        assert all(r == roots[0] for r in roots) and roots[0]["block_count"] == h
+        records.append(
+            dict(
+                height=h,
+                elapsed_ms=ms,
+                certification=result.get("certification"),
+                root=roots[0],
+            )
+        )
+        (run_dir / "report.json").write_text(json.dumps(records, indent=2))
+        print(h, kind, ms, roots[0]["state_root"], flush=True)
+finally:
+    for i in list(processes):
+        stop(i)
