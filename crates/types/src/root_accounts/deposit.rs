@@ -41,6 +41,21 @@ impl<'a> DepositWitness<'a> {
         })
     }
 
+    pub fn intent_body(&self, body: &[u8]) -> Vec<u8> {
+        let mut unsigned = vec![if self.everyday.is_some() { 2 } else { 3 }];
+        unsigned.extend(self.epoch.to_be_bytes());
+        unsigned.extend((body.len() as u64).to_be_bytes());
+        unsigned.extend(body);
+        unsigned
+    }
+
+    pub fn intent_id(&self, source: &str, body: &[u8]) -> Option<[u8; 48]> {
+        let key = self.root_key.try_into().ok()?;
+        [super::ChainHash::Sha384, super::ChainHash::Sha3_384].into_iter()
+            .find(|hash| super::RootAddress::derive(*hash, key).to_string() == source)?
+            .intent_digest(&self.intent_body(body))
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut out = b"PFD2".to_vec();
         out.push(if self.everyday.is_some() { 2 } else { 3 });

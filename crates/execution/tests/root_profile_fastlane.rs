@@ -132,10 +132,23 @@ fn guarded_fastlane_deposit_and_first_retired_block_use_the_root_sequence() {
         )
     };
     let both = signed(2, true);
+    let receipt_id = |signed: &SignedFastLaneDepositV1| FastLanePrimaryTransactionV1 {
+        operation: FastLanePrimaryOperationV1::Deposit { signed: signed.clone() },
+    }.tx_id().unwrap();
+    let id = receipt_id(&both);
+    let mut different_witness = both.clone();
+    *different_witness.signature.last_mut().unwrap() ^= 1;
+    assert_eq!(id, receipt_id(&different_witness));
+    assert_ne!(id, receipt_id(&signed(2, false)));
+    let prior = ledger.clone();
+    assert!(apply(&mut ledger, &different_witness, 9).is_err());
+    assert_eq!(ledger, prior);
     let before = ledger.clone();
     assert!(apply(&mut ledger, &signed(2, false), 9).is_err());
     assert_eq!(ledger, before);
-    assert!(apply(&mut ledger, &both, 9).unwrap().accepted);
+    let applied = apply(&mut ledger, &both, 9).unwrap();
+    assert!(applied.accepted);
+    assert_eq!(applied.deposit_id.0, hash.object_digest(b"postfiat.fastlane-deposit.v2", &id.0));
     let before = ledger.clone();
     assert!(apply(&mut ledger, &signed(3, true), 10).is_err());
     assert_eq!(ledger, before);

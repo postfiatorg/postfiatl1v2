@@ -7,7 +7,8 @@ use postfiat_types::{
 
 pub(crate) struct VerifiedDeposit {
     root_key: String,
-    pub intent: [u8; 48],
+    hash: ChainHash,
+    intent: [u8; 48],
 }
 
 impl VerifiedDeposit {
@@ -72,8 +73,13 @@ impl VerifiedDeposit {
         .ok()?;
         Some(Self {
             root_key: root,
-            intent: hash.digest(&[b"postfiat.deposit.intent.v2\0", &message]),
+            hash,
+            intent: hash.intent_digest(&witness.intent_body(body))?,
         })
+    }
+
+    pub fn object_id(&self, domain: &[u8]) -> [u8; 48] {
+        self.hash.object_digest(domain, &self.intent)
     }
 
     pub fn commit(self, account: &mut Account, height: u64, sequence: u64) {

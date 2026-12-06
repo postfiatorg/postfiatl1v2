@@ -1015,6 +1015,22 @@ impl FastLanePrimaryTransactionV1 {
     }
 
     pub fn tx_id(&self) -> Result<FastSwapOpaqueHashV1, FastSwapCodecError> {
+        #[cfg(feature = "new-devnet-accounts")]
+        {
+            use crate::root_accounts::{deposit::DepositWitness, ROOT};
+            let deposit = match &self.operation {
+                FastLanePrimaryOperationV1::Deposit { signed } if signed.algorithm_id == ROOT.algorithm_id() =>
+                    Some((&signed.deposit.source_address, &signed.signature, signed.deposit.signing_bytes()?)),
+                FastLanePrimaryOperationV1::OwnedDeposit { signed } if signed.algorithm_id == ROOT.algorithm_id() =>
+                    Some((&signed.deposit.source_address, &signed.signature, signed.deposit.signing_bytes()?)),
+                _ => None,
+            };
+            if let Some((source, signature, body)) = deposit {
+                let intent = DepositWitness::decode(signature).ok().and_then(|w| w.intent_id(source, &body))
+                    .ok_or(FastSwapCodecError::NonCanonical("deposit intent"))?;
+                return Ok(FastSwapOpaqueHashV1(intent));
+            }
+        }
         Ok(FastSwapOpaqueHashV1(hash48(
             b"postfiat.fastlane.primary_transaction.v1",
             &self.canonical_bytes()?,

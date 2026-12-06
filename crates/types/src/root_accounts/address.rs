@@ -11,6 +11,15 @@ pub enum ChainHash {
     Sha384,
 }
 impl ChainHash {
+    pub fn intent_digest(self, body: &[u8]) -> Option<[u8; 48]> {
+        let len = u32::try_from(body.len()).ok()?.to_be_bytes();
+        Some(self.digest(&[b"\x09postfiat.tx-intent.v2", &len, body]))
+    }
+
+    pub fn object_digest(self, domain: &[u8], intent: &[u8]) -> [u8; 48] {
+        self.digest(&[b"\x0e", domain, intent])
+    }
+
     pub fn digest(self, pieces: &[&[u8]]) -> [u8; 48] {
         match self {
             Self::Sha3_384 => {
@@ -118,9 +127,7 @@ impl AccountIntent {
         let chain_hash = [ChainHash::Sha3_384, ChainHash::Sha384]
             .into_iter()
             .find(|hash| RootAddress::derive(*hash, &key).to_string() == source)?;
-        let bytes = body();
-        let len = u32::try_from(bytes.len()).ok()?.to_be_bytes();
-        let id = bytes_to_hex(&chain_hash.digest(&[b"\x09postfiat.tx-intent.v2", &len, &bytes]));
+        let id = bytes_to_hex(&chain_hash.intent_digest(&body())?);
         Some(Self { chain_hash, id })
     }
 
@@ -135,7 +142,7 @@ impl AccountIntent {
         }
         let digest = hex_to_bytes(&self.id).map_err(|e| e.to_string())?;
         Ok(bytes_to_hex(
-            &self.chain_hash.digest(&[b"\x0e", domain, &digest]),
+            &self.chain_hash.object_digest(domain, &digest),
         ))
     }
 }

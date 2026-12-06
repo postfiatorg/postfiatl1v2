@@ -1231,7 +1231,7 @@ fn apply_owned_deposit_for_profile(
         None
     };
     let object_id = match &root_debit {
-        Some(verified) => bytes_to_hex(&verified.intent[..32]),
+        Some(verified) => bytes_to_hex(&verified.object_id(b"postfiat.owned-deposit.v2")[..32]),
         None => owned_deposit_object_id(deposit)?,
     };
     if ledger

@@ -618,7 +618,7 @@ pub fn execute_fastlane_deposit_with_compatibility(
         }
     }
     let deposit_id = match &root_debit {
-        Some(verified) => postfiat_types::FastSwapDepositIdV1(verified.intent),
+        Some(verified) => postfiat_types::FastSwapDepositIdV1(verified.object_id(b"postfiat.fastlane-deposit.v2")),
         None => deposit
             .deposit_id()
             .map_err(|_| FastLaneBridgeError::Codec)?,
