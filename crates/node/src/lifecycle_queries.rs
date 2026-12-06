@@ -4947,17 +4947,9 @@ pub fn fastpay_fee_quote(options: FastPayFeeQuoteOptions) -> io::Result<FastPayF
     } else {
         (0, 0, 0, 0, 0)
     };
-    let owner_current_object_count = match options.owner_pubkey_hex.as_deref() {
-        Some(pubkey_hex) => {
-            let matches_owner = postfiat_execution::owned_object_filter(&ledger, pubkey_hex);
-            ledger
-                .owned_objects
-                .iter()
-                .filter(|object| matches_owner(object))
-                .count() as u64
-        }
-        None => 0,
-    };
+    let owner_current_object_count = options.owner_pubkey_hex.as_deref().map_or(0, |key| {
+        postfiat_execution::owned_object_count_for_quota(&ledger, key) as u64
+    });
     let global_current_object_count = ledger.owned_objects.len() as u64;
     Ok(FastPayFeeQuoteReport {
         schema: "postfiat-fastpay-fee-quote-v1".to_string(),

@@ -119,9 +119,9 @@ fn ensure_owned_object_capacity_v2(
     }
     let cap_key = |key| {
         if ledger.everyday_key_owners.is_some() {
-            let binding = appointed_binding(ledger, key).ok_or(OwnedTransferError::NotOwner)?;
+            let address = fastpay_output_address(ledger, key, true).ok_or(OwnedTransferError::NotOwner)?;
             ledger
-                .account(&binding.owner)
+                .account(address)
                 .and_then(|a| a.public_key_hex.as_deref())
                 .ok_or(OwnedTransferError::NotOwner)
         } else {
@@ -737,7 +737,17 @@ fn current_appointed_owner<'a>(ledger: &'a LedgerState, key: &str) -> Option<&'a
     account_for_appointed_key(ledger, key).map(|a| a.address.as_str())
 }
 
-/// Resolve the owner once per inventory request, including fee-quote counts.
+/// Fee quotes count all credentials sharing the account's object limit.
+pub fn owned_object_count_for_quota(ledger: &LedgerState, key: &str) -> usize {
+    if ledger.everyday_key_owners.is_none() {
+        let matches_key = owned_object_filter(ledger, key);
+        return ledger.owned_objects.iter().filter(|object| matches_key(object)).count();
+    }
+    let Some(address) = fastpay_output_address(ledger, key, false) else { return 0; };
+    ledger.owned_objects.iter().filter(|object| object.owner_address.as_deref() == Some(address)).count()
+}
+
+/// Resolve the spend credential once per inventory request.
 pub fn owned_object_filter<'a>(
     ledger: &'a LedgerState, key: &'a str,
 ) -> impl Fn(&postfiat_types::OwnedObject) -> bool + 'a {
