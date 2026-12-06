@@ -528,11 +528,13 @@ mod tests {
             serde_json::json!({"node_id": format!("validator-{i}"), "algorithm_id": suite.algorithm_id(),
                                 "public_key_hex": bytes_to_hex(&key.public_key)})
         }).collect::<Vec<_>>();
-        let file = tempfile::NamedTempFile::new().unwrap();
-        serde_json::to_writer(&file, &serde_json::json!({"validators": members})).unwrap();
-        let (committee, _, _) = registry_committee(file.path(), true, &options).unwrap();
+        let file = temp_copy("validator_registry.json", |_| {
+            serde_json::json!({"validators": members}).to_string()
+        });
+        let (committee, _, _) = registry_committee(&file, true, &options).unwrap();
         assert_eq!(committee.domain.signature_scheme(), Ok(suite));
-        assert!(registry_committee(file.path(), false, &options).is_err());
+        assert!(registry_committee(&file, false, &options).is_err());
+        fs::remove_file(file).unwrap();
         assert!(registry_committee(options.registry.as_deref().unwrap(), true, &options).is_err());
     }
 
