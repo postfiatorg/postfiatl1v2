@@ -413,7 +413,7 @@ fn verify_fastpay_committee_batch(
         crate::consensus_artifacts::verify_fastpay_committee_rules_v1_with_min_window(
             independent.is_some(),
             active,
-            lane_registry_at(genesis, governance, registry, slot)?.as_ref(),
+            &lane_registry_at(genesis, governance, registry, slot)?,
             bootstrap,
             min_window_blocks,
         )?;
@@ -471,12 +471,14 @@ pub fn fastpay_committee_prepare(
     let rules_active = governance.fastpay_committee_rules_v1_active(next_block);
     let active = active_validator_ids(&governance)?;
     let lane_registry = lane_registry_at(&genesis, &governance, &registry, next_block)?;
-    let registered = active_validator_pubkeys_in(&lane_registry, &governance)?;
+    let eligible = crate::consensus_artifacts::lane_validator_ids(&lane_registry, &active);
+    let registered =
+        crate::consensus_artifacts::validator_pubkeys_for_ids(&lane_registry, &eligible)?;
     let members = match &options.registry_file {
         Some(path) => read_validator_registry_file(path)?
             .validators
             .into_iter()
-            .filter(|record| active.contains(&record.node_id))
+            .filter(|record| eligible.contains(&record.node_id))
             .map(|record| {
                 if genesis.validator_scheme(&record.algorithm_id).is_err() {
                     return Err(refused(format!(
@@ -487,11 +489,7 @@ pub fn fastpay_committee_prepare(
                 Ok((record.node_id, record.public_key_hex))
             })
             .collect::<io::Result<Vec<_>>>()?,
-        None => registered
-            .iter()
-            .filter(|(id, _)| active.contains(id))
-            .cloned()
-            .collect(),
+        None => registered.clone(),
     };
     let commitment_version = match options.commitment_version {
         None | Some(2) => postfiat_types::FastPayRecoveryCommitmentVersion::V2,
@@ -505,7 +503,7 @@ pub fn fastpay_committee_prepare(
     let prepared = prepare_next_fastpay_committee(FastPayCommitteeInputs {
         ledger: &ledger,
         installing_height: next_block,
-        active_validators: &active,
+        active_validators: &eligible,
         registered_keys: &registered,
         member_keys: &members,
         requested_valid_from_height: options.valid_from_height,
@@ -556,7 +554,7 @@ pub fn fastpay_committee_prepare(
     let health_now = postfiat_types::fastpay_committee_health_v1(
         &ledger.fastpay_recovery_committees,
         tip.height,
-        &active,
+        &eligible,
         &registered,
         settings,
     );
@@ -566,7 +564,7 @@ pub fn fastpay_committee_prepare(
     let health_after = postfiat_types::fastpay_committee_health_v1(
         &rotated.fastpay_recovery_committees,
         record.valid_from_height,
-        &active,
+        &eligible,
         &registered,
         settings.without_expiry(),
     )

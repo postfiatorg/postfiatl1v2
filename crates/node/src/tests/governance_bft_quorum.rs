@@ -1843,3 +1843,81 @@ fn profile_activation_never_reads_the_legacy_registry() {
         );
     }
 }
+
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+fn retired_lane_keeps_only_members_with_an_ml_lane_key() {
+    use postfiat_types::validator_profile::*;
+    let keys = (0..6)
+        .map(|_| postfiat_crypto_provider::signature::keygen(ACTIVE).unwrap())
+        .collect::<Vec<_>>();
+    let mut genesis = Genesis::new_with_validator_count("profile-lane", 6);
+    genesis.validator_profile = Some(ValidatorGenesis {
+        nonce_hex: String::new(),
+        governance: vec![],
+        governance_threshold: 1,
+        validators: keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| ValidatorRegistration {
+                binding: ValidatorBinding {
+                    validator_id: format!("validator-{i}"),
+                    vote_key: bytes_to_hex(&key.public_key),
+                    emergency_key: String::new(),
+                    link_key: String::new(),
+                },
+                vote_proof: String::new(),
+                emergency_proof: String::new(),
+                link_proof: String::new(),
+            })
+            .collect(),
+    });
+    let action = |nonce, first_effective, change| ValidatorChange {
+        nonce,
+        first_effective,
+        change,
+        previous_roster: String::new(),
+        replacement_proof: None,
+        fallback_approval: None,
+        governance: vec![],
+    };
+    let mut governance = GovernanceState::new(7);
+    governance.active_validators = (0..7).map(|i| format!("validator-{i}")).collect();
+    governance.validator_changes = vec![
+        action(
+            1,
+            2,
+            Change::Retire {
+                readiness_digest: String::new(),
+                cancel_rotation_nonce: None,
+            },
+        ),
+        action(
+            2,
+            3,
+            Change::Admit {
+                binding: Box::new(ValidatorBinding {
+                    validator_id: "validator-6".into(),
+                    vote_key: String::new(),
+                    emergency_key: "11".repeat(EMERGENCY.public_key_len()),
+                    link_key: "22".repeat(EMERGENCY.public_key_len()),
+                }),
+                vote_proof: None,
+                emergency_proof: String::new(),
+                link_proof: String::new(),
+            },
+        ),
+    ];
+    let registry = ValidatorRegistry { validators: vec![] };
+    for height in [2, 3, 4] {
+        let lane =
+            crate::consensus_artifacts::lane_registry_at(&genesis, &governance, &registry, height)
+                .unwrap();
+        assert_eq!(lane.validators.len(), 6, "lane roster at height {height}");
+        validate_validator_registry(&lane).unwrap();
+        assert!(lane
+            .validators
+            .iter()
+            .all(|v| v.algorithm_id == ACTIVE.algorithm_id()));
+    }
+}

@@ -3733,7 +3733,7 @@ pub(super) fn fastpay_committee_rules_v1_require_signatures(
 pub(super) fn verify_fastpay_committee_rules_v1(
     independent_approval: bool,
     validators: &[String],
-    registry: &ValidatorRegistry,
+    registry: &std::borrow::Cow<'_, ValidatorRegistry>,
     bootstrap: &postfiat_types::FastPayRecoveryGovernanceBootstrapV1,
 ) -> io::Result<()> {
     verify_fastpay_committee_rules_v1_with_min_window(
@@ -3751,7 +3751,7 @@ pub(super) fn verify_fastpay_committee_rules_v1(
 pub(super) fn verify_fastpay_committee_rules_v1_with_min_window(
     independent_approval: bool,
     validators: &[String],
-    registry: &ValidatorRegistry,
+    registry: &std::borrow::Cow<'_, ValidatorRegistry>,
     bootstrap: &postfiat_types::FastPayRecoveryGovernanceBootstrapV1,
     min_window_blocks: u64,
 ) -> io::Result<()> {
@@ -3797,7 +3797,7 @@ pub(super) fn verify_fastpay_committee_rules_v1_with_min_window(
             committee.quorum
         ));
     }
-    let mut active = validators.to_vec();
+    let mut active = lane_validator_ids(registry, validators);
     active.sort();
     if committee
         .validators
@@ -4118,7 +4118,7 @@ pub(super) fn verify_signed_governance_batch(
             verify_fastpay_committee_rules_v1(
                 batch.profile_approval.is_some(),
                 &validators,
-                lane_registry_at(genesis, governance, registry, proposal_slot)?.as_ref(),
+                &lane_registry_at(genesis, governance, registry, proposal_slot)?,
                 bootstrap,
             )?;
         }
@@ -6151,7 +6151,10 @@ pub(super) fn load_active_validator_pubkeys_from(
         validator_set_state_for_block_from(&store, &genesis, next_height, committed_registry)?;
     if committee_keys {
         let lane = lane_registry_at(&genesis, &governance, &registry, next_height)?;
-        active_validator_pubkeys_in(&lane, &governance)
+        validator_pubkeys_for_ids(
+            &lane,
+            &lane_validator_ids(&lane, &active_validator_ids(&governance)?),
+        )
     } else {
         active_validator_pubkeys_in(&registry, &governance)
     }
@@ -6173,6 +6176,10 @@ pub(super) fn lane_registry_at<'a>(
     let validators = epoch
         .members
         .into_iter()
+        .filter(|member| {
+            epoch.scheme != postfiat_types::validator_profile::EMERGENCY
+                || !member.vote_key.is_empty()
+        })
         .map(|member| ValidatorRegistryRecord {
             node_id: member.validator_id,
             algorithm_id: postfiat_types::validator_profile::ACTIVE
@@ -6184,14 +6191,35 @@ pub(super) fn lane_registry_at<'a>(
     Ok(std::borrow::Cow::Owned(ValidatorRegistry { validators }))
 }
 
+/// A profile lane registry contains exactly the members with lane keys.
+pub(super) fn lane_validator_ids(
+    registry: &std::borrow::Cow<'_, ValidatorRegistry>,
+    active: &[String],
+) -> Vec<String> {
+    match registry {
+        std::borrow::Cow::Owned(lane) => lane
+            .validators
+            .iter()
+            .map(|member| member.node_id.clone())
+            .collect(),
+        std::borrow::Cow::Borrowed(_) => active.to_vec(),
+    }
+}
+
 pub(super) fn active_validator_pubkeys_in(
     registry: &ValidatorRegistry,
     governance: &GovernanceState,
 ) -> io::Result<Vec<(String, String)>> {
-    let validators = active_validator_ids(governance)?;
-    validate_validator_registry_for_validators(registry, &validators)?;
+    validator_pubkeys_for_ids(registry, &active_validator_ids(governance)?)
+}
+
+pub(super) fn validator_pubkeys_for_ids(
+    registry: &ValidatorRegistry,
+    validators: &[String],
+) -> io::Result<Vec<(String, String)>> {
+    validate_validator_registry_for_validators(registry, validators)?;
     Ok(
-        validator_registry_subset_for_validators(registry, &validators)?
+        validator_registry_subset_for_validators(registry, validators)?
             .validators
             .into_iter()
             .map(|record| (record.node_id, record.public_key_hex))
