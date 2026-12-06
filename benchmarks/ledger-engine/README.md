@@ -79,6 +79,28 @@ Set `POSTFIAT_MAIN_LEDGER_SCRATCH` to a new directory path with an existing pare
 
 Regenerate the source inventory with `python3 benchmarks/ledger-engine/transaction-fields.py > benchmarks/ledger-engine/transaction-fields.csv` in a Python environment with `tree-sitter` and `tree-sitter-rust`. The generator checks dispatch coverage against the Rust enums.
 
+## Identity-keyed archive timings
+
+Both histories re-executed all 2,259 archived blocks and verified their historical commitments. The journal and full typed projection agreed at every height in the forward pass. All 2,259 experimental post-block roots also agreed between the two histories. The test reversed the candidate list for each multi-effect block and recorded the successful application sequence. Of 777 effects, 88 blocks contained multiple effects. The sequences differed at heights 269, 271, 273, 2,032, 2,033, 2,034 and 2,035. At height 254 both schedules had to apply lock `6ddcaec0` before `56434acf`. The [per-block table](identity-blocks.csv) gives the two roots, order-change flag and storage phases for every height.
+
+Both replay tips matched the archive producer's 4,292 rows and its bare SBK1 root `235e9099e476d551926f1a109f7345c39de44a62995b030e02987428abe934b7aafd44e0ce19f034e63f959cb559d25b`. An independent Python SHA3-384 fold over the producer's projected rows gave the same root.
+
+The forward pass at `3c94a0389` measured projection through durable submit on ext4 with the paired redb baseline disabled. Across 2,259 blocks the median was 2.230 ms and the nearest-rank p95 was 6.375 ms. Height 1,786 was the maximum at 26.139 ms, including 25.774 ms in sync for two changed entries.
+
+| Height | Changed entries | Projection (ms) | Append (ms) | Sync (ms) | Projection through durable commit (ms) |
+|---:|---:|---:|---:|---:|---:|
+| 100 | 0 | 0.005 | 0.021 | 1.502 | 1.585 |
+| 254 | 8 | 0.111 | 0.094 | 1.600 | 4.406 |
+| 1,000 | 3 | 0.229 | 0.048 | 1.779 | 3.210 |
+| 1,786 | 2 | 0.062 | 0.018 | 25.774 | 26.139 |
+| 1,908 | 3 | 0.116 | 0.035 | 1.676 | 2.330 |
+| 1,941 | 100 | 1.362 | 1.064 | 4.011 | 19.227 |
+| 1,999 | 2 | 0.084 | 0.036 | 4.407 | 4.875 |
+| 2,000 | 2 | 0.017 | 0.019 | 6.377 | 6.655 |
+| 2,259 | 2 | 0.014 | 0.032 | 1.533 | 1.722 |
+
+The original paired harness wrote and synced an approximately 47 MB redb ledger between engine submissions on the same filesystem. Height 2,000 took 125.824 ms in that run. Isolating engine storage brought it to 6.655 ms, including 6.377 ms in the required journal sync. A separate forward run measured 6.032 ms at that height. With the same captured parent and two writes, 60 more forward commits had a median of 1.3065 ms and a p95 of 1.400 ms from submit to return (maximum 1.528 ms). This supports disk contention as the explanation for the old tail. The original timer had no per-phase trace to attribute its 125.824 ms exactly. All observations were made on a shared server.
+
 ## Original position-key benchmark
 
 Both replays verified all 2,259 blocks. Every authenticated engine entry and count matched the full mapping after every block. The archive producer’s ledger.json contained 3,981 position-keyed rows. The digest below was computed from that file. The original run did not record the replayed engine tip digest. The producer digest was `e8177fe238fdc89bb54d0aefd7a0205186a3e8f84151b0ceb8878800cbc66430c103373cfc0523ba372fed1a79a3dc62`.
@@ -94,7 +116,7 @@ Both replays verified all 2,259 blocks. Every authenticated engine entry and cou
 
 ## Isolating height 2,000
 
-Set `POSTFIAT_LEDGER_HEIGHT_2000_CAPTURE` to a fresh directory and run the ignored archive test above. This mode checks all historical blocks and retains the parent rows and the two executed writes at height 2,000. It skips the redb timing pass, compares every row at every height, and samples the full SBK1 fold at four heights. A second replay reverses the pending FastPay list before dependency selection and checks every post-block root against the first replay.
+Set `POSTFIAT_LEDGER_HEIGHT_2000_CAPTURE` to a fresh directory and run the ignored archive test above. This mode checks all historical blocks and retains the parent rows and the two executed writes at height 2,000. Leave the paired baseline disabled to isolate the engine. The test compares every row at every height and samples the full SBK1 fold at four heights. A second replay reverses the pending FastPay list before dependency selection and checks every post-block root against the first replay.
 
 `LEDGER_PHASE_US` gives height, changed keys, projection, interpreter setup, authenticated path lookup, parent value checks, record encoding, tree staging, append, sync, and total microseconds. Capture-file writes are excluded. Phase durations include scheduling and work between the named engine events.
 
