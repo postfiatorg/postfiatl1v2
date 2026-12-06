@@ -481,7 +481,7 @@
         let intent = "a".repeat(MAX_RPC_SIGNED_TRANSFER_JSON_BYTES + 1);
         let rpc = fastswap_preview_request("profile-size", &intent);
         assert!(rpc.validate_protocol().is_err());
-        assert!(rpc.validate_with_validator_profile(true).is_ok());
+        assert_eq!(rpc.validate_with_validator_profile(true).is_ok(), cfg!(feature = "new-devnet-accounts"));
         assert!(fastswap_preview_request("cap", "a".repeat(MAX_PROFILE_COMMITTEE_PARAM_BYTES + 1))
             .validate_with_validator_profile(true).is_err());
         assert!(RpcRequest::empty("ordinary", "status").with_param("signed_intent_json", intent)

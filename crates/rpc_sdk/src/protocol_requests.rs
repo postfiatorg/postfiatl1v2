@@ -412,7 +412,8 @@ impl RpcRequest {
                     max_bytes: MAX_RPC_PARAM_NAME_BYTES,
                 });
             }
-            let committee_payload = selected && is_committee_rpc_method(&self.method)
+            let committee_payload = cfg!(feature = "new-devnet-accounts")
+                && selected && is_committee_rpc_method(&self.method)
                 && matches!(key.as_str(), "signed_intent_json" | "lock_qc_json" | "decision_qc_json"
                     | "precommit_qc_json" | "proposal_json" | "signed_command_json" | "signed_exit_json"
                     | "order_json" | "cert_json" | "order_json_gzip_base64");
