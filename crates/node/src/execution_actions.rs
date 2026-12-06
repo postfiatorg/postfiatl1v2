@@ -1564,6 +1564,59 @@ pub(super) fn execute_ledgerless_archived_governance_batch(
     )
 }
 
+/// Compute the fee payer's next account without publishing a partial governance action.
+pub(super) fn governance_relay_account(
+    genesis: &Genesis,
+    ledger: &LedgerState,
+    batch: &GovernanceActionBatch,
+    height: u64,
+) -> Result<Option<postfiat_types::Account>, String> {
+    let Some(fee) = batch
+        .root_approval
+        .as_ref()
+        .and_then(|approval| approval.relay_fee.as_ref())
+    else {
+        return Ok(None);
+    };
+    let suite = postfiat_types::root_accounts::everyday_scheme(&fee.scheme)
+        .ok_or("unknown governance relay scheme")?;
+    if !ledger.allows_appointment(suite, height) {
+        return Err("governance relay suite retired".into());
+    }
+    let mut payer = ledger
+        .account(&fee.payer)
+        .cloned()
+        .ok_or("missing governance fee payer")?;
+    let auth = payer
+        .root_authority
+        .as_mut()
+        .ok_or("no appointed governance fee payer")?;
+    if auth.epoch != fee.epoch
+        || auth.everyday_scheme != fee.scheme
+        || payer.public_key_hex.as_ref() != Some(&fee.public_key_hex)
+        || payer.sequence.checked_add(1) != Some(fee.sequence)
+    {
+        return Err("governance fee payer epoch, key or spend sequence differs".into());
+    }
+    payer.balance = payer
+        .balance
+        .checked_sub(fee.fee)
+        .filter(|n| *n >= postfiat_execution::ACCOUNT_RESERVE)
+        .ok_or("governance relay fee exceeds available balance")?;
+    auth.spending = auth
+        .spending
+        .after_debit(
+            height,
+            genesis
+                .account_window_blocks
+                .map_or(100, |width| width.get()),
+            fee.fee.into(),
+        )
+        .map_err(str::to_owned)?;
+    payer.sequence = fee.sequence;
+    Ok(Some(payer))
+}
+
 pub(super) fn verify_account_governance(
     genesis: &Genesis,
     state: &GovernanceState,
@@ -1595,6 +1648,14 @@ pub(super) fn verify_account_governance(
         return Err(
             "governance witnesses or successor quorum exceed the verification budget".into(),
         );
+    }
+    if let Some(fee) = &approval.relay_fee {
+        crate::account_block_budget::check_total(
+            genesis,
+            postfiat_types::root_accounts::everyday_work(&fee.scheme),
+            approval.witnesses.len() as u64 * postfiat_types::root_accounts::ROOT_VERIFY_FEE,
+        )
+        .map_err(|e| e.to_string())?;
     }
     let digest = hex_to_bytes(&genesis_hash(genesis))
         .map_err(|e| e.to_string())?
@@ -1633,7 +1694,11 @@ pub(super) fn verify_account_governance(
         .or(state.account_governance_roster.as_ref())
         .unwrap_or(initial);
     let body = postfiat_types::root_accounts::governance_body(hash, &digest, batch)?;
-    approval.verify(roster, state.account_governance_nonce, height, &body)
+    approval.verify(roster, state.account_governance_nonce, height, &body)?;
+    if let Some(fee) = &approval.relay_fee {
+        fee.verify(&body)?;
+    }
+    Ok(())
 }
 
 pub(super) fn execute_governance_batch_with_replay(
@@ -1675,6 +1740,24 @@ pub(super) fn execute_governance_batch_with_replay(
             shadow.scheduled_account_roster = None;
         }
         let mut shadow_ledger = ledger.as_deref().cloned();
+        if let (Some(domain), Some(snapshot)) = (genesis, shadow_ledger.as_mut()) {
+            match governance_relay_account(domain, snapshot, batch, block_height) {
+                Ok(Some(payer)) => {
+                    let address = payer.address.clone();
+                    *snapshot
+                        .account_mut(&address)
+                        .expect("existing relay payer") = payer;
+                }
+                Ok(None) => (),
+                Err(error) => {
+                    return vec![Receipt::rejected(
+                        batch.batch_id.clone(),
+                        "account_governance_refused",
+                        error,
+                    )]
+                }
+            }
+        }
         let mut receipts = execute_governance_actions(
             &mut shadow,
             shadow_ledger.as_mut(),
@@ -1764,6 +1847,13 @@ pub(super) fn execute_governance_batch_with_replay(
                 "empty_governance_batch",
                 "no governance action",
             )];
+        }
+        if let Some(fee) = &approval.relay_fee {
+            let receipt = &mut receipts[0];
+            receipt.fee_charged = fee.fee;
+            receipt.fee_burned = fee.fee;
+            receipt.minimum_fee = postfiat_types::root_accounts::everyday_work(&fee.scheme);
+            receipt.account_reserve = postfiat_execution::ACCOUNT_RESERVE;
         }
         shadow.account_governance_nonce = approval.nonce;
         *governance = shadow;

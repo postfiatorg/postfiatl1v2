@@ -3721,6 +3721,13 @@ pub(super) fn replay_archived_payload(
                     block.header.height,
                 )?;
             }
+            crate::execution_actions::governance_relay_account(
+                genesis,
+                state.ledger,
+                &batch,
+                block.header.height,
+            )
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             Ok(
                 crate::execution_actions::execute_governance_batch_with_replay(
                     state.governance,

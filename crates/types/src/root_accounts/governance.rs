@@ -72,9 +72,55 @@ pub struct GovernanceWitness {
     pub signature_hex: String,
 }
 
+/// A fee payer authorizes this exact governance body using its own spend sequence.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GovernanceRelayFee {
+    pub payer: String,
+    pub epoch: u64,
+    pub sequence: u64,
+    pub fee: u64,
+    pub scheme: String,
+    pub public_key_hex: String,
+    pub signature_hex: String,
+}
+
+impl GovernanceRelayFee {
+    pub fn signed_message(body: &[u8; 48]) -> Vec<u8> {
+        [
+            b"postfiat.account.governance-relay-fee.v1\0".as_slice(),
+            body,
+        ]
+        .concat()
+    }
+
+    pub fn verify(&self, body: &[u8; 48]) -> Result<(), String> {
+        let scheme = super::everyday_scheme(&self.scheme).ok_or("unknown governance fee scheme")?;
+        if self.epoch == 0
+            || self.sequence == 0
+            || self.fee < super::everyday_work(&self.scheme)
+            || !super::RootAddress::is_canonical(&self.payer)
+        {
+            return Err("invalid governance relay fee terms".into());
+        }
+        let key = canonical_hex(&self.public_key_hex, scheme.public_key_len())?;
+        let sig = canonical_hex(&self.signature_hex, scheme.signature_len())?;
+        signature::verify(
+            scheme,
+            &key,
+            &super::everyday_context(self.epoch),
+            &Self::signed_message(body),
+            &sig,
+        )
+        .map_err(|_| "invalid governance relay fee signature".into())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GovernanceApproval {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_fee: Option<GovernanceRelayFee>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub successor: Option<EverydaySuccessor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -180,6 +226,20 @@ pub fn governance_member_message(body: &[u8; 48], id: &str) -> Vec<u8> {
 
 impl GovernanceApproval {
     fn append_schedule(&self, bytes: &mut Vec<u8>) {
+        if let Some(fee) = &self.relay_fee {
+            bytes.extend_from_slice(b"\0postfiat.governance.fee-terms.v1\0");
+            bytes.extend(
+                serde_json::to_vec(&(
+                    &fee.payer,
+                    fee.epoch,
+                    fee.sequence,
+                    fee.fee,
+                    &fee.scheme,
+                    &fee.public_key_hex,
+                ))
+                .expect("fee fields"),
+            );
+        }
         if self.successor.is_some() || self.cancel_parameter_nonce.is_some() {
             bytes.extend_from_slice(b"\0postfiat.account.parameters.v1\0");
             bytes.extend(
@@ -329,6 +389,7 @@ mod tests {
         };
         let mut batch = GovernanceActionBatch::new("account-policy", vec![]);
         batch.root_approval = Some(GovernanceApproval {
+            relay_fee: None,
             successor: None,
             cancel_parameter_nonce: None,
             nonce: 1,

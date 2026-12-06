@@ -76,7 +76,12 @@ impl BatchAccountWork for GovernanceActionBatch {
         let quorum_work = self.root_approval.as_ref().map_or(0, |a| {
             a.witnesses.len() as u64 * root_accounts::ROOT_VERIFY_FEE
         });
-        check_total(genesis, units, quorum_work)
+        let relay = self
+            .root_approval
+            .as_ref()
+            .and_then(|approval| approval.relay_fee.as_ref())
+            .map_or(0, |fee| root_accounts::everyday_work(&fee.scheme));
+        check_total(genesis, units, quorum_work.saturating_add(relay))
     }
 }
 

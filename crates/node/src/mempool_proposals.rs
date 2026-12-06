@@ -5215,6 +5215,8 @@ fn build_governance_batch_proposal(
         .unwrap_or(read_validator_registry_file(
             &store.data_dir().join(VALIDATOR_REGISTRY_FILE),
         )?);
+    crate::execution_actions::governance_relay_account(&genesis, &ledger, &batch, block_height)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     crate::solana_exit_governance::verify_rotation_interlock(
         &genesis,
         &governance,

@@ -279,6 +279,56 @@ def round_trip(binaries, directory):
     assert node("verify-blocks")["block_count"] == 19
     print("Account history returned both created object IDs. Each resolved to the committed object.")
 
+    def governance_fee(label, height, fee):
+        payer = rpc("account", {"address": holder})
+        sequence = payer["sequence"] + 1
+        epoch = payer["root_authority"]["epoch"]
+        wallet("governance-policy", *domain, 1, height, height + 5, "-", label + ".policy")
+        wallet("governance-relay-fee", *domain, "holder-day", holder, epoch, sequence, fee,
+               label + ".policy", label + ".fee")
+        wallet("governance-sign", *domain, "fixture-governor", "local-governor", 0,
+               label + ".fee", label + ".signed")
+        return payer
+
+    before = governance_fee("zero-allowance", 20, 5)
+    run("postfiat-node", "propose-batch", "--data-dir", "chain", "--batch-kind", "governance",
+        "--batch-file", "zero-allowance.signed", "--proposal-file", "zero.proposal",
+        rejected=True, reason="guard_limit_exceeded")
+    assert rpc("account", {"address": holder}) == before
+    authority = before["root_authority"]
+    wallet("payment-limit", *domain, "holder-root", authority["epoch"], 5, 2000, "relay-allowance",
+           authority.get("root_sequence", authority["epoch"]) + 1)
+    submit_asset("relay-allowance")
+    before = governance_fee("permitted-relay", 21, 5)
+    unsigned_fee = read("permitted-relay.signed")
+    fee_terms = unsigned_fee["root_approval"]["relay_fee"]
+    witness = fee_terms["signature_hex"]
+    fee_terms["signature_hex"] = ("1" if witness[0] == "0" else "0") + witness[1:]
+    write("unapproved.relay", unsigned_fee)
+    run("postfiat-node", "propose-batch", "--data-dir", "chain", "--batch-kind", "governance",
+        "--batch-file", "unapproved.relay", "--proposal-file", "unapproved.proposal",
+        rejected=True, reason="invalid governance relay fee signature")
+    assert rpc("account", {"address": holder}) == before
+    changed = read("permitted-relay.signed")
+    changed["root_approval"]["relay_fee"]["fee"] -= 1
+    write("changed.relay", changed)
+    run("postfiat-node", "apply-governance-batch", "--data-dir", "chain",
+        "--batch-file", "changed.relay", rejected=True)
+    assert rpc("account", {"address": holder}) == before
+    node("propose-batch", "--batch-kind", "governance", "--batch-file", "permitted-relay.signed",
+         "--proposal-file", "fee.proposal")
+    receipt, = node("apply-governance-batch", "--batch-file", "permitted-relay.signed")
+    after = rpc("account", {"address": holder})
+    assert receipt["accepted"] and receipt["fee_charged"] == receipt["fee_burned"] == 5
+    assert after["sequence"] == before["sequence"] + 1 and after["balance"] == before["balance"] - 5
+    assert after["root_authority"]["spending"]["used"] == before["root_authority"]["spending"]["used"] + 5
+    run("postfiat-node", "apply-governance-batch", "--data-dir", "chain", "--batch-file",
+        "permitted-relay.signed", rejected=True)
+    assert rpc("account", {"address": holder}) == after
+    replay = node("verify-blocks")
+    assert replay["verified"] and replay["block_count"] == 21
+    print("The governance fee payer authorized five atoms. The node burned them once and replayed all 21 blocks.")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
