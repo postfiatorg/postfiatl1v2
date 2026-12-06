@@ -1532,7 +1532,9 @@ fn exercise_root_admission(member_count: usize) {
         assert_eq!(receipts.len(), count);
         assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
     };
-    let peer = RootBackup::generate(&domain).unwrap();
+    let peer = std::iter::repeat_with(|| RootBackup::generate(&domain).unwrap())
+        .find(|r| member_count != 64 || r.address.0[0] % 64 == 23)
+        .unwrap();
     let peer_key = EverydayBackup::generate().unwrap();
     let submit_payment = |from: &RootBackup, to: &RootBackup, key: &EverydayBackup, amount| {
         let quote = transfer_fee_quote(TransferFeeQuoteOptions {
@@ -1557,10 +1559,13 @@ fn exercise_root_admission(member_count: usize) {
         (Operation::Replace(everyday.consent(&domain, root.address, 1).unwrap()), 2),
     ] {
         if sequence == 2 && member_count > 0 {
-            let members: Vec<_> = (0..member_count).map(|_| (
-                RootBackup::generate(&domain).unwrap(), EverydayBackup::generate().unwrap()
+            let mut members: Vec<_> = (0..member_count).map(|_| (
+                std::iter::repeat_with(|| RootBackup::generate(&domain).unwrap()).find(|r| member_count != 64 || r.address.0[0] % 64 != 23).unwrap(), EverydayBackup::generate().unwrap()
             )).collect();
             if member_count == postfiat_types::root_accounts::MAX_PENDING_ROOT_CONTROLS {
+                // Start from the empty peer so this seeded tip has no earlier receipt journal.
+                let data_dir = other_dir.clone();
+                let store = NodeStore::new(&data_dir);
                 // Seed a persisted pending snapshot. Only the incoming control goes through admission.
                 let mut ledger = store.read_ledger().unwrap();
                 let mut pending = MempoolState::empty();
@@ -1609,8 +1614,21 @@ fn exercise_root_admission(member_count: usize) {
                 let displaced = members.iter().find(|(m, _)| !active.contains(m.address.to_string().as_str())).unwrap();
                 assert_ne!(displaced.0.address.0[0] % 64, peer.address.0[0] % 64);
                 assert!(updated.pending.iter().all(|e| active.contains(e.transfer.unsigned.from.as_str())));
-                assert_eq!(&updated.pending_asset_transactions[..4], &pending.pending_asset_transactions[..4]);
+                assert!(updated.pending_asset_transactions[..4].iter().zip(&pending.pending_asset_transactions).all(|(new, old)| new.tx_id == old.tx_id));
                 assert_eq!(verify_mempool(options).unwrap().pending_count, 127);
+                let batch = create_mempool_batch(MempoolBatchOptions {
+                    data_dir: data_dir.clone(), batch_file: parent.join("priority.json"), max_transactions: 4,
+                }).unwrap();
+                assert_eq!(height, 87);
+                let mut expected: Vec<_> = updated.pending_asset_transactions.iter().map(|e| &e.transaction).collect();
+                expected.sort_by_key(|tx| {
+                    let bucket = tx.unsigned.source.parse::<postfiat_types::root_accounts::RootAddress>().unwrap().0[0] % 64;
+                    (bucket + 64 - 23) % 64
+                });
+                assert_eq!(batch.asset_transactions.iter().map(|tx| &tx.unsigned.source).collect::<Vec<_>>(),
+                    expected[..4].iter().map(|tx| &tx.unsigned.source).collect::<Vec<_>>());
+                let receipts = apply_batch(ApplyBatchOptions { data_dir: data_dir.clone(), batch_file: parent.join("priority.json"), certificate_file: None }).unwrap();
+                assert!(receipts.iter().all(|r| r.accepted));
                 fs::remove_dir_all(parent).unwrap();
                 return;
             }
@@ -1632,6 +1650,8 @@ fn exercise_root_admission(member_count: usize) {
                 view_test::set_shadow_check(true);
                 (count, start.elapsed())
             };
+            let service_height = store.read_chain_tip().unwrap().height + 1;
+            members.sort_by_key(|(member, _)| (u64::from(member.address.0[0]) + 64 - service_height % 64) % 64);
             let (base_runs, base_elapsed) = measure();
             for (member, key) in &members {
                 let signed = sign_control(member, &domain,

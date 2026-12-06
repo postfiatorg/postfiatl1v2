@@ -558,6 +558,15 @@ fn admit_signed_asset_transaction_to_mempool(
         updated.pending_asset_transactions.retain(|e| {
             !e.transaction.unsigned.operation.is_root_control() || active.contains(&e.tx_id)
         });
+        // Pin the first observed turn of controls in a pre-upgrade pending file.
+        for entry in &mut updated.pending_asset_transactions {
+            if entry.transaction.unsigned.operation.is_root_control()
+                && entry.root_control_due_height.is_none()
+            {
+                entry.root_control_due_height =
+                    root_control_due_height(&entry.transaction.unsigned.source, block_height);
+            }
+        }
         let limit = postfiat_types::root_accounts::MAX_PENDING_ROOT_CONTROLS;
         if active.len() >= limit {
             let Some(index) =
@@ -600,7 +609,9 @@ fn admit_signed_asset_transaction_to_mempool(
                 format!("{}: {}", receipt.code, receipt.message),
             ));
         }
-        let entry = MempoolAssetTransactionEntry::new(asset_transaction_tx_id(&signed), signed);
+        let due = root_control_due_height(&signed.unsigned.source, block_height);
+        let mut entry = MempoolAssetTransactionEntry::new(asset_transaction_tx_id(&signed), signed);
+        entry.root_control_due_height = due;
         let execution = PendingExecution {
             genesis: &genesis,
             block_height,
@@ -1403,20 +1414,34 @@ fn precheck_fee_from_source(
     Ok(())
 }
 
+fn root_control_due_height(address: &str, height: u64) -> Option<u64> {
+    use postfiat_types::root_accounts::{RootAddress, MAX_PENDING_ROOT_CONTROLS};
+    let buckets = MAX_PENDING_ROOT_CONTROLS as u64;
+    let bucket = u64::from(address.parse::<RootAddress>().ok()?.0[0]) % buckets;
+    Some(height.saturating_add((bucket + buckets - height % buckets) % buckets))
+}
+
+fn control_service_height(entry: &MempoolAssetTransactionEntry, height: u64) -> u64 {
+    entry
+        .root_control_due_height
+        .or_else(|| root_control_due_height(&entry.transaction.unsigned.source, height))
+        .unwrap_or(u64::MAX)
+}
+
+/// Service uses the first eligible bucket turn at or after admission. Keeping
+/// that height preserves the priority of ties carried over into the next block.
+/// A stable sort gives earlier arrivals precedence at the same service height.
+fn order_root_controls(controls: &mut [MempoolAssetTransactionEntry], height: u64) {
+    controls.sort_by_cached_key(|entry| control_service_height(entry, height));
+}
+
 pub(super) fn root_control_eviction(
     pending: &MempoolState,
     incoming: &str,
     height: u64,
 ) -> Option<usize> {
-    use postfiat_types::root_accounts::{
-        RootAddress, MAX_PENDING_ROOT_CONTROLS, MAX_ROOT_CONTROLS_PER_BATCH,
-    };
-    let distance = |address: &str| {
-        let bucket = usize::from(address.parse::<RootAddress>().ok()?.0[0]);
-        let turn = (height % MAX_PENDING_ROOT_CONTROLS as u64) as usize;
-        Some((bucket + MAX_PENDING_ROOT_CONTROLS - turn) % MAX_PENDING_ROOT_CONTROLS)
-    };
-    let arrival = distance(incoming)?;
+    use postfiat_types::root_accounts::MAX_ROOT_CONTROLS_PER_BATCH;
+    let arrival = root_control_due_height(incoming, height)?;
     pending
         .pending_asset_transactions
         .iter()
@@ -1424,8 +1449,7 @@ pub(super) fn root_control_eviction(
         .filter(|(_, e)| e.transaction.unsigned.operation.is_root_control())
         .skip(MAX_ROOT_CONTROLS_PER_BATCH)
         .filter_map(|(index, entry)| {
-            let account = &entry.transaction.unsigned.source;
-            let rank = distance(account)?;
+            let rank = control_service_height(entry, height);
             (rank > arrival).then_some((rank, index))
         })
         .max()
@@ -4019,10 +4043,11 @@ fn create_mempool_batch_with_max_bytes_inner(
     let mut byte_limit_reached = false;
     let mut deferred_senders = HashSet::<String>::new();
 
-    let (controls, ordinary) = std::mem::take(&mut mempool.pending_asset_transactions)
+    let (mut controls, ordinary) = std::mem::take(&mut mempool.pending_asset_transactions)
         .into_iter()
         .partition::<Vec<_>, _>(|e| e.transaction.unsigned.operation.is_root_control());
     mempool.pending_asset_transactions = ordinary;
+    order_root_controls(&mut controls, block_height);
     for entry in controls {
         if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
             continue;
@@ -5611,6 +5636,107 @@ mod mempool_batch_tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     const SINK_RECIPIENT: &str = "pf0000000000000000000000000000000000000099";
+
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn root_control_service_over_four_rotations() {
+        use postfiat_types::root_accounts::{
+            RootAddress, MAX_PENDING_ROOT_CONTROLS as CAPACITY,
+            MAX_ROOT_CONTROLS_PER_BATCH as SLOTS,
+        };
+        // Unsigned records exercise only local queue selection. The admission
+        // integration test commits signed appointments through the block executor.
+        fn record(bucket: usize, member: usize, height: u64) -> MempoolAssetTransactionEntry {
+            let mut bytes = [0; 32];
+            bytes[0] = bucket as u8;
+            bytes[1] = member as u8;
+            let source = RootAddress(bytes).to_string();
+            let due = root_control_due_height(&source, height);
+            let tx = SignedAssetTransaction {
+                unsigned: postfiat_types::UnsignedAssetTransaction {
+                    chain_id: String::new(),
+                    genesis_hash: String::new(),
+                    protocol_version: 1,
+                    address_namespace: String::new(),
+                    transaction_kind: String::new(),
+                    signature_algorithm_id: String::new(),
+                    source: source.clone(),
+                    fee: 0,
+                    sequence: 1,
+                    operation: AssetTransactionOperation::SetFastPayGuard(
+                        postfiat_types::FastPayGuardEdit {
+                            account: source.clone(),
+                            epoch: 1,
+                            enabled: true,
+                        },
+                    ),
+                },
+                algorithm_id: String::new(),
+                public_key_hex: String::new(),
+                signature_hex: String::new(),
+            };
+            let mut entry = MempoolAssetTransactionEntry::new(source, tx);
+            entry.root_control_due_height = due;
+            entry
+        }
+        let mut pool = MempoolState::empty();
+        let start = 128;
+        for bucket in 0..CAPACITY / SLOTS {
+            for member in 0..SLOTS {
+                pool.pending_asset_transactions
+                    .push(record(bucket, member, start));
+            }
+        }
+        let mut last_served = [start - 1; CAPACITY];
+        let mut max_gap = 0;
+        for height in start..start + 256 {
+            let turn = height as usize % CAPACITY;
+            // The fixed accounts refill first. One other account in every bucket
+            // requests service at every height, including the farthest distance.
+            let refills = (0..SLOTS).map(|m| ((turn + 14) % CAPACITY, m));
+            let arrivals = (0..CAPACITY).rev().map(|d| ((turn + d) % CAPACITY, SLOTS));
+            for (bucket, member) in refills.chain(arrivals) {
+                let entry = record(bucket, member, height);
+                if pool
+                    .pending_asset_transactions
+                    .iter()
+                    .any(|e| e.tx_id == entry.tx_id)
+                {
+                    continue;
+                }
+                if pool.pending_asset_transactions.len() == CAPACITY {
+                    let Some(index) = root_control_eviction(&pool, &entry.tx_id, height) else {
+                        continue;
+                    };
+                    assert!(index >= SLOTS);
+                    assert!(
+                        pool.pending_asset_transactions[index].root_control_due_height
+                            > entry.root_control_due_height
+                    );
+                    pool.pending_asset_transactions.remove(index);
+                }
+                pool.pending_asset_transactions.push(entry);
+            }
+            assert_eq!(pool.pending_asset_transactions.len(), CAPACITY);
+            let mut candidates = pool.pending_asset_transactions.clone();
+            order_root_controls(&mut candidates, height);
+            for winner in &candidates[..SLOTS] {
+                let addr = winner.tx_id.parse::<RootAddress>().unwrap();
+                if usize::from(addr.0[1]) == SLOTS {
+                    let last = &mut last_served[usize::from(addr.0[0])];
+                    max_gap = max_gap.max(height - *last);
+                    *last = height;
+                }
+                pool.pending_asset_transactions
+                    .retain(|e| e.tx_id != winner.tx_id);
+            }
+        }
+        // One full rotation plus at most one full queue of already-due ties.
+        let bound = (CAPACITY + CAPACITY.div_ceil(SLOTS)) as u64;
+        assert!(max_gap <= bound);
+        assert!(last_served.iter().all(|last| start + 255 - last <= bound));
+        eprintln!("256 full batches, all 64 challenger buckets served, longest gap {max_gap}");
+    }
 
     #[test]
     fn guarded_recovery_encoding_boundaries() {
