@@ -32,7 +32,8 @@ parser.add_argument("--work-dir", type=Path, required=True)
 parser.add_argument("--fixture-dir", type=Path)
 parser.add_argument("--rehearse", action="store_true")
 parser.add_argument(
-    "--external-lane", action="store_true",
+    "--external-lane",
+    action="store_true",
     help="exercise a loopback Base receipt and export with a generated --external-lane fixture",
 )
 parser.add_argument(
@@ -490,6 +491,7 @@ def account_batch(height, i):
         )
     elif args.external_lane and height == 10:
         from fixtures.validator_profile_external_lane import release_operation
+
         submit(release_operation(run, dirs, fixtures, run_dir, owner))
     elif args.external_lane and height == 11:
         submit(
@@ -651,7 +653,9 @@ def account_batch(height, i):
             route = "validator-rehearsal-nav"
             if height == 80:
                 nav_id = next(
-                    a["asset_id"] for a in ledger["asset_definitions"] if a["code"] == "NAV"
+                    a["asset_id"]
+                    for a in ledger["asset_definitions"]
+                    if a["code"] == "NAV"
                 )
                 nav = next(a for a in ledger["nav_assets"] if a["asset_id"] == nav_id)
                 submit(
@@ -1013,8 +1017,15 @@ try:
             if (fixtures / "target-proof.json").is_file()
             else (28 if (fixtures / "memo-governance.json").is_file() else 24)
         )
+    governance_files = {
+        2: "change-1.json",
+        3: "fastpay-bootstrap.json",
+        6: "change-3.json",
+        25: "memo-governance.json",
+    }
     if args.external_lane:
         last = 11
+        governance_files[9] = "checkpoint-bootstrap.json"
     for h in range(1, last + 1):
         i = h % 6
         if h == 4:
@@ -1048,23 +1059,13 @@ try:
                 f"Sixth validator joined from genesis and matched all {len(records)} preceding roots",
                 flush=True,
             )
-        checkpoint_bootstrap = args.external_lane and h == 9
-        governance = args.rehearse and (h in (2, 3, 6, 25) or checkpoint_bootstrap)
-        kind = "governance" if governance else "transparent"
-        batch = (
-            (
-                fixtures / "checkpoint-bootstrap.json" if checkpoint_bootstrap
-                else fixtures / "memo-governance.json"
-                if h == 25
-                else (
-                    fixtures / "fastpay-bootstrap.json"
-                    if h == 3
-                    else fixtures / f"change-{1 if h == 2 else 3}.json"
-                )
-            )
-            if kind == "governance"
-            else account_batch(h, i) if args.root_wallet else heartbeat(h)
-        )
+        governance_file = governance_files.get(h) if args.rehearse else None
+        if governance_file:
+            kind = "governance"
+            batch = fixtures / governance_file
+        else:
+            kind = "transparent"
+            batch = account_batch(h, i) if args.root_wallet else heartbeat(h)
         now = time.monotonic()
         result = json.loads(
             run(

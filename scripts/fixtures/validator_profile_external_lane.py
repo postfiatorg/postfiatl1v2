@@ -25,14 +25,21 @@ def release_operation(run, dirs, fixtures, work, owner):
     logs = [
         [
             lock,
-            [keccak(b"Locked(uint64,address,bytes32,bytes,uint64)"), word(7),
-             holder.rjust(32, b"\0"), keccak(recipient)],
+            [
+                keccak(b"Locked(uint64,address,bytes32,bytes,uint64)"),
+                word(7),
+                holder.rjust(32, b"\0"),
+                keccak(recipient),
+            ],
             data,
         ],
         [
             token,
-            [keccak(b"Transfer(address,address,uint256)"), holder.rjust(32, b"\0"),
-             lock.rjust(32, b"\0")],
+            [
+                keccak(b"Transfer(address,address,uint256)"),
+                holder.rjust(32, b"\0"),
+                lock.rjust(32, b"\0"),
+            ],
             word(amount),
         ],
     ]
@@ -40,15 +47,31 @@ def release_operation(run, dirs, fixtures, work, owner):
     block_hash = "0x" + "9a" * 32
     tx = "0x" + "b1" * 32
     receipt = dict(
-        type="0x0", status="0x1", cumulativeGasUsed=hex(21000),
-        logs=[dict(address=hex_data(a), topics=list(map(hex_data, t)), data=hex_data(d))
-              for a, t, d in logs], logsBloom=hex_data(bytes(256)),
-        transactionHash=tx, transactionIndex="0x0", blockHash=block_hash,
+        type="0x0",
+        status="0x1",
+        cumulativeGasUsed=hex(21000),
+        logs=[
+            dict(address=hex_data(a), topics=list(map(hex_data, t)), data=hex_data(d))
+            for a, t, d in logs
+        ],
+        logsBloom=hex_data(bytes(256)),
+        transactionHash=tx,
+        transactionIndex="0x0",
+        blockHash=block_hash,
         blockNumber=hex(1000),
     )
-    block = dict(number=hex(1000), hash=block_hash, transactions=[tx],
-                 receiptsRoot=hex_data(keccak(rlp.encode([bytes.fromhex("2080"), receipt_bytes]))))
-    codes = {hex_data(lock): hex_data(b"local-lock"), hex_data(token): hex_data(b"local-token")}
+    block = dict(
+        number=hex(1000),
+        hash=block_hash,
+        transactions=[tx],
+        receiptsRoot=hex_data(
+            keccak(rlp.encode([bytes.fromhex("2080"), receipt_bytes]))
+        ),
+    )
+    codes = {
+        hex_data(lock): hex_data(b"local-lock"),
+        hex_data(token): hex_data(b"local-token"),
+    }
 
     class Base(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -66,8 +89,12 @@ def release_operation(run, dirs, fixtures, work, owner):
             elif method == "eth_getBlockReceipts":
                 result = [receipt] if params[0] == hex(1000) else None
             else:
-                result = {"eth_chainId": hex(84532), "eth_blockNumber": hex(1100)}[method]
-            body = json.dumps(dict(jsonrpc="2.0", id=request["id"], result=result)).encode()
+                result = {"eth_chainId": hex(84532), "eth_blockNumber": hex(1100)}[
+                    method
+                ]
+            body = json.dumps(
+                dict(jsonrpc="2.0", id=request["id"], result=result)
+            ).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -85,23 +112,66 @@ def release_operation(run, dirs, fixtures, work, owner):
         worker = Thread(target=server.serve_forever)
         worker.start()
         try:
-            run("external-lane-checkpoint-observe", "--data-dir", dirs[0],
-                "--base-rpc", url, "--lane-id", "base-erc20", "--block-number", 1000,
-                "--checkpoint-file", cp)
+            run(
+                "external-lane-checkpoint-observe",
+                "--data-dir",
+                dirs[0],
+                "--base-rpc",
+                url,
+                "--lane-id",
+                "base-erc20",
+                "--block-number",
+                1000,
+                "--checkpoint-file",
+                cp,
+            )
             votes = []
             for i in range(5):
                 vote = work / f"checkpoint-vote-{i}.json"
-                run("external-lane-checkpoint-sign", "--data-dir", dirs[i], "--base-rpc", url,
-                    "--validator", f"validator-{i}", "--validator-key-file",
-                    fixtures / f"validator-{i}-checkpoint.json", "--checkpoint-file", cp,
-                    "--vote-file", vote)
+                run(
+                    "external-lane-checkpoint-sign",
+                    "--data-dir",
+                    dirs[i],
+                    "--base-rpc",
+                    url,
+                    "--validator",
+                    f"validator-{i}",
+                    "--validator-key-file",
+                    fixtures / f"validator-{i}-checkpoint.json",
+                    "--checkpoint-file",
+                    cp,
+                    "--vote-file",
+                    vote,
+                )
                 votes.append(str(vote))
-            run("external-lane-checkpoint-assemble", "--data-dir", dirs[5],
-                "--checkpoint-file", cp, "--vote-files", ",".join(votes),
-                "--certificate-file", cert)
-            run("external-lane-lock-proof", "--data-dir", dirs[5], "--base-rpc", url,
-                "--lane-id", "base-erc20", "--transaction-hash", tx, "--certificate-file", cert,
-                "--submitter", owner, "--operation-file", operation)
+            run(
+                "external-lane-checkpoint-assemble",
+                "--data-dir",
+                dirs[5],
+                "--checkpoint-file",
+                cp,
+                "--vote-files",
+                ",".join(votes),
+                "--certificate-file",
+                cert,
+            )
+            run(
+                "external-lane-lock-proof",
+                "--data-dir",
+                dirs[5],
+                "--base-rpc",
+                url,
+                "--lane-id",
+                "base-erc20",
+                "--transaction-hash",
+                tx,
+                "--certificate-file",
+                cert,
+                "--submitter",
+                owner,
+                "--operation-file",
+                operation,
+            )
         finally:
             server.shutdown()
             worker.join()
