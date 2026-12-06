@@ -335,6 +335,21 @@ fn reference_for_heartbeat(
     })
 }
 
+/// A direct owner may sign once or combine an everyday witness with the root.
+/// Bound malformed frames by the most expensive complete witnesses they can hold.
+fn direct_owner_work(hex_len: usize) -> u64 {
+    use postfiat_types::root_accounts::{EVERYDAY, ROOT, ROOT_VERIFY_FEE};
+    if hex_len < 2 * ROOT.signature_len() {
+        1
+    } else if hex_len < 2 * (ROOT.signature_len() + EVERYDAY.signature_len()) {
+        ROOT_VERIFY_FEE
+    } else if hex_len < 4 * ROOT.signature_len() {
+        ROOT_VERIFY_FEE + 1
+    } else {
+        2 * ROOT_VERIFY_FEE
+    }
+}
+
 /// Charge the worst case for business execution and a separate rejected-fee check.
 /// FastLane certificates keep their own committee validation and size bounds.
 fn account_verification_units(batch: &TransactionBatch) -> u64 {
@@ -431,10 +446,39 @@ fn account_verification_units(batch: &TransactionBatch) -> u64 {
         units += match &tx.operation {
             Lane::OwnedDeposit { signed } => deposit_work(&signed.algorithm_id, &signed.signature),
             Lane::Deposit { signed } => deposit_work(&signed.algorithm_id, &signed.signature),
-            Lane::Redeem { .. }
-            | Lane::FastPayRecoveryReveal { .. }
-            | Lane::FastPayRecoveryDecision { .. } => ROOT_VERIFY_FEE + 1,
-            Lane::AnchorCheckpoint { .. } | Lane::Control { .. } => 0,
+            Lane::Redeem { signed } => signed.exit_effects_qc.votes.len() as u64,
+            Lane::AnchorCheckpoint { certificate } => certificate.votes.len() as u64,
+            Lane::Control { certificate } => {
+                let checkpoint_votes = match &certificate.action {
+                    postfiat_types::FastLaneControlActionV1::ActivateCommittee {
+                        final_checkpoint,
+                        ..
+                    } => final_checkpoint.votes.len(),
+                    _ => 0,
+                };
+                (certificate.votes.len() + checkpoint_votes) as u64
+            }
+            Lane::FastPayRecoveryReveal { certificate } => {
+                use postfiat_types::FastPayCertificateV1::*;
+                let (owner, votes) = match certificate {
+                    Transfer(c) => (&c.owner_signature_hex, c.votes.len()),
+                    Unwrap(c) => (&c.owner_signature_hex, c.votes.len()),
+                };
+                direct_owner_work(owner.len()) + votes as u64
+            }
+            Lane::FastPayRecoveryDecision { request } => {
+                use postfiat_types::FastPaySignedOrderV1::*;
+                let owner = match &request.signed_order {
+                    Transfer(s) => &s.owner_signature_hex,
+                    Unwrap(s) => &s.owner_signature_hex,
+                };
+                // A previous reveal can settle here. Its owner and quorum are
+                // rechecked from ledger state, absent from the submitted frame.
+                let settlement =
+                    2 * ROOT_VERIFY_FEE + postfiat_types::MAX_FASTPAY_RECOVERY_VALIDATORS as u64;
+                direct_owner_work(owner.len())
+                    + settlement.max(request.cancel_attestations.len() as u64)
+            }
         };
     }
     units.saturating_mul(2)
@@ -1585,6 +1629,22 @@ mod tests {
             algorithm_id: "test".to_string(),
             public_key_hex: "00".to_string(),
             signature_hex: "11".to_string(),
+        }
+    }
+
+    #[test]
+    fn direct_owner_budget_accounts_for_both_devices_and_the_successor() {
+        use postfiat_types::root_accounts::{EVERYDAY, ROOT, ROOT_VERIFY_FEE};
+        for (bytes, work) in [
+            (EVERYDAY.signature_len(), 1),
+            (ROOT.signature_len(), ROOT_VERIFY_FEE),
+            (
+                ROOT.signature_len() + EVERYDAY.signature_len(),
+                ROOT_VERIFY_FEE + 1,
+            ),
+            (2 * ROOT.signature_len(), 2 * ROOT_VERIFY_FEE),
+        ] {
+            assert_eq!(direct_owner_work(2 * bytes), work);
         }
     }
 
