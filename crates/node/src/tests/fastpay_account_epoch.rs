@@ -247,6 +247,23 @@ fn six_member_fastpay_certificate_survives_root_key_replacement() {
         postfiat_rpc_sdk::root_accounts::sign_fastpay_guard(&root, &domain, 1, true, 0).unwrap(),
     )
     .unwrap();
+    let minority = root_dir.join("minority-replay");
+    copy_fastpay_node_dir(&options(4).data_dir, &minority);
+    owned_unwrap_apply_v3(NodeOptions { data_dir: minority.clone() }, &cert_json, &validators[4]).unwrap();
+    let minority_store = NodeStore::new(&minority);
+    let mut rolled = read_fastpay_ledger(&minority_store).unwrap();
+    assert_eq!(rolled.account(&recipient).unwrap().balance, 98);
+    reconcile_certified_fastpay_pre_state_effects(&minority_store, &mut rolled, &minority_store.read_shielded().unwrap(), &[]).unwrap();
+    assert!(rolled.account(&recipient).is_none_or(|a| a.balance == 0));
+    assert!(postfiat_execution::execute_asset_transaction(&genesis, &mut rolled, &serde_json::from_str(&rotate).unwrap(), tip + 1).accepted);
+    postfiat_execution::apply_owned_unwrap_certificate_v3(
+        &mut rolled, &cert, postfiat_execution::FastPayRecoveryVerificationContext {
+            validator_public_keys: &committee.validator_public_keys(), expected_domain: &committee.certificate_domain(),
+            committee_epoch: 1, policy: &payload.policy, quorum: committee.quorum,
+        }, tip + 1,
+    ).unwrap();
+    assert_eq!(rolled.account(&recipient).unwrap().balance, 98);
+
     // Member zero anchors its applied certificate in the actual replacement block.
     owned_unwrap_apply_v3(options(0), &cert_json, &validators[0]).unwrap();
     for (i, id) in validators.iter().enumerate() {
@@ -345,9 +362,7 @@ fn six_member_fastpay_certificate_survives_root_key_replacement() {
         98
     );
 
-    // The stalled lock keeps its original order and lock ID. Only the replacement
-    // can authorize its cancellation. After the last committee horizon, no
-    // attestation is needed, isolating the owner's authorization in this check.
+    // Rotation and expiry alone cannot advance a certified input version.
     let mut cancellation_ledger = NodeStore::new(&options(3).data_dir).read_ledger().unwrap();
     let cancel = |ledger: &mut LedgerState, signed_order| {
         let tx = FastLanePrimaryTransactionV1 {
@@ -377,15 +392,13 @@ fn six_member_fastpay_certificate_survives_root_key_replacement() {
         &serde_json::to_vec(&signed.order).unwrap(),
     )
     .unwrap();
-    let allowed = cancel(
+    let before = cancellation_ledger.clone();
+    let denied = cancel(
         &mut cancellation_ledger,
         FastPaySignedOrderV1::Unwrap(serde_json::from_slice(&current).unwrap()),
     );
-    assert_eq!(
-        allowed.code,
-        postfiat_execution::fastlane_primary::FASTPAY_RECOVERY_CANCELLED,
-        "{allowed:?}"
-    );
+    assert!(!denied.accepted && denied.message.contains("InsufficientQuorum"), "{denied:?}");
+    assert_eq!(cancellation_ledger, before);
 
     let recovery = &options(1).data_dir;
     let reveal = FastLanePrimaryTransactionV1 {
@@ -407,7 +420,7 @@ fn six_member_fastpay_certificate_survives_root_key_replacement() {
             request: FastPayRecoveryDecisionRequestV1 {
                 schema: FASTPAY_RECOVERY_DECISION_REQUEST_SCHEMA_V1.into(),
                 submitted_at_height: tip + 3,
-                signed_order,
+                signed_order: FastPaySignedOrderV1::Unwrap(serde_json::from_slice(&current).unwrap()),
                 cancel_attestations: vec![],
             },
         },

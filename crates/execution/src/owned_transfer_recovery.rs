@@ -1132,30 +1132,15 @@ pub fn record_fastpay_recovery_reveal_v1(
     context: FastPayRecoveryVerificationContext<'_>,
     current_height: u64,
 ) -> Result<postfiat_types::FastPayRecoveryRevealV1, OwnedTransferError> {
+    if ledger.everyday_key_owners.is_some() {
+        return record_fastpay_recovery_reveal_v2(ledger, certificate, context, current_height);
+    }
     let recovery = certificate.recovery();
     if current_height <= recovery.expires_at_height {
         return Err(OwnedTransferError::NotYetValid);
     }
     if current_height >= recovery.recovery_closes_at_height {
         return Err(OwnedTransferError::Expired);
-    }
-    if ledger.everyday_key_owners.is_some() {
-        ensure_fastpay_obligation_capacity(ledger, &recovery.lock_id, std::iter::empty())?;
-        for input in certificate.inputs() {
-            let object = ledger
-                .owned_objects
-                .iter()
-                .find(|o| o.id == input.id && o.version == input.version)
-                .ok_or(OwnedTransferError::UnknownInput)?;
-            if !fastpay_input_owned(
-                ledger,
-                object,
-                fastpay_certificate_owner(&certificate),
-                true,
-            ) {
-                return Err(OwnedTransferError::NotOwner);
-            }
-        }
     }
     ensure_fastpay_inputs_unfenced(ledger, certificate.inputs())?;
     if ledger.fastpay_recovery_reveals.len() >= postfiat_types::MAX_FASTPAY_RECOVERY_REVEALS {
@@ -1229,6 +1214,9 @@ pub fn execute_fastpay_recovery_decision_v1(
     context: FastPayRecoveryVerificationContext<'_>,
     current_height: u64,
 ) -> Result<postfiat_types::FastPayVersionFenceV1, OwnedTransferError> {
+    if ledger.everyday_key_owners.is_some() {
+        return execute_fastpay_recovery_decision_v2(ledger, request, context, current_height);
+    }
     request
         .validate_shape()
         .map_err(|_| OwnedTransferError::InvalidRecovery)?;
@@ -1236,16 +1224,6 @@ pub fn execute_fastpay_recovery_decision_v1(
         || current_height < request.signed_order.recovery().recovery_closes_at_height
     {
         return Err(OwnedTransferError::NotYetValid);
-    }
-    if ledger.everyday_key_owners.is_some() {
-        validate_signed_order_v3_owner_and_recovery(
-            ledger,
-            &request.signed_order,
-            context.expected_domain,
-            context.committee_epoch,
-            context.policy,
-            current_height,
-        )?;
     }
     let inputs = request.signed_order.inputs();
     if let Some(existing) = ledger.fastpay_version_fences.iter().find(|fence| {
@@ -1420,21 +1398,21 @@ fn validate_signed_order_v3_owner_and_recovery(
     current_height: u64,
 ) -> Result<(), OwnedTransferError> {
     let lock = &signed_order.recovery().lock_id;
-    let reveal_height = ledger
-        .fastpay_recovery_reveals
-        .iter()
-        .find(|r| &r.lock_id == lock)
-        .map(|r| r.revealed_at_height);
-    let certified = reveal_height.is_some()
-        || ledger
-            .fastpay_version_fences
-            .iter()
-            .any(|f| &f.lock_id == lock && f.certificate.is_some());
-    let suite_height = reveal_height.unwrap_or(current_height);
-    let usage = if certified {
-        FastPayAuthorityUse::Certificate
+    let reveal = ledger.fastpay_recovery_reveals.iter().find(|r| &r.lock_id == lock);
+    let certificate = reveal.map(|r| &r.certificate).or_else(|| {
+        ledger.fastpay_version_fences.iter().find(|f| &f.lock_id == lock)?.certificate.as_ref()
+    });
+    let original_witness = match (certificate, signed_order) {
+        (Some(postfiat_types::FastPayCertificateV1::Transfer(cert)), postfiat_types::FastPaySignedOrderV1::Transfer(signed)) =>
+            cert.owner_pubkey_hex == signed.owner_pubkey_hex && cert.owner_signature_hex == signed.owner_signature_hex,
+        (Some(postfiat_types::FastPayCertificateV1::Unwrap(cert)), postfiat_types::FastPaySignedOrderV1::Unwrap(signed)) =>
+            cert.owner_pubkey_hex == signed.owner_pubkey_hex && cert.owner_signature_hex == signed.owner_signature_hex,
+        _ => false,
+    };
+    let (usage, suite_height) = if original_witness {
+        (FastPayAuthorityUse::Certificate, reveal.map_or(current_height, |r| r.revealed_at_height))
     } else {
-        FastPayAuthorityUse::Cancel
+        (FastPayAuthorityUse::Cancel, current_height)
     };
     match signed_order {
         postfiat_types::FastPaySignedOrderV1::Transfer(signed) => {
@@ -1525,6 +1503,12 @@ fn fastpay_certificate_owner(certificate: &postfiat_types::FastPayCertificateV1)
     }
 }
 
+fn recovery_owner_matches(ledger: &LedgerState, certificate: &postfiat_types::FastPayCertificateV1, key: &str) -> bool {
+    let original = fastpay_certificate_owner(certificate);
+    original == key || appointed_binding(ledger, original)
+        .is_some_and(|binding| current_appointed_owner(ledger, key) == Some(binding.owner.as_str()))
+}
+
 /// An idempotent replay returns an existing fence only to its owner: the key
 /// that signed the certified order (confirmed), or the key that still owns
 /// every advanced object (cancelled). A replay changes no state either way.
@@ -1537,7 +1521,7 @@ fn fastpay_replay_owner_matches(
         postfiat_types::FastPayRecoveryDecisionV1::Confirmed { .. } => fence
             .certificate
             .as_ref()
-            .is_some_and(|certificate| fastpay_certificate_owner(certificate) == owner_pubkey_hex),
+            .is_some_and(|certificate| recovery_owner_matches(ledger, certificate, owner_pubkey_hex)),
         postfiat_types::FastPayRecoveryDecisionV1::Cancelled => {
             !fence.next_versions.is_empty()
                 && fence.next_versions.iter().all(|next| {
@@ -1583,7 +1567,7 @@ pub fn fastpay_cancel_relevant_committees<'a>(
     let horizon = policy
         .max_validity_blocks
         .saturating_add(policy.max_recovery_blocks);
-    ledger
+    let mut relevant: Vec<_> = ledger
         .fastpay_recovery_committees
         .iter()
         .filter(|committee| {
@@ -1593,7 +1577,15 @@ pub fn fastpay_cancel_relevant_committees<'a>(
                     .saturating_add(horizon)
                     >= current_height
         })
-        .collect()
+        .collect();
+    // Root accounts keep the last committee as the witness for a stalled
+    // version once its order window closes. It retains its durable vote locks.
+    if relevant.is_empty() && ledger.everyday_key_owners.is_some() {
+        relevant.extend(ledger.fastpay_recovery_committees.iter()
+            .filter(|c| c.valid_from_height <= current_height)
+            .max_by_key(|c| c.valid_from_height));
+    }
+    relevant
 }
 
 /// One cancel attestation against one validator public key.
@@ -1620,8 +1612,8 @@ pub fn verify_fastpay_cancel_attestation_v1(
 
 /// Checks the cancel attestations of a request. Exactly one committee may be
 /// relevant (`fastpay_cancel_relevant_committees`); while two are (just after
-/// a rotation), cancellation waits (`NotYetValid`). With none, no order on
-/// the inputs can still be certified or revealed, and none are required.
+/// a rotation), cancellation waits (`NotYetValid`). Legacy accounts may cancel
+/// without attestations after all committee horizons expire.
 /// Every attestation must name that committee, the request's lock id and
 /// exactly its inputs, come from a distinct member, and verify; any other
 /// attestation fails the request. Signatures are checked last.
@@ -1633,7 +1625,7 @@ fn verify_fastpay_cancel_attestations_v1(
 ) -> Result<(), OwnedTransferError> {
     let relevant = fastpay_cancel_relevant_committees(ledger, policy, current_height);
     let committee = match relevant.as_slice() {
-        [] if request.cancel_attestations.is_empty() => return Ok(()),
+        [] if ledger.everyday_key_owners.is_none() && request.cancel_attestations.is_empty() => return Ok(()),
         [] => return Err(OwnedTransferError::InvalidRecovery),
         [committee] => *committee,
         _ => return Err(OwnedTransferError::NotYetValid),
@@ -1873,10 +1865,7 @@ pub fn execute_fastpay_recovery_decision_v2(
         {
             return Err(OwnedTransferError::InvalidRecovery);
         }
-        // The request is signed by the key that signed the certified order.
-        if fastpay_certificate_owner(&reveal.certificate)
-            != fastpay_signed_order_owner(&request.signed_order)
-        {
+        if !recovery_owner_matches(ledger, &reveal.certificate, fastpay_signed_order_owner(&request.signed_order)) {
             return Err(OwnedTransferError::OwnerAuthFailed);
         }
         let certificate = reveal.certificate.clone();

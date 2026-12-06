@@ -452,13 +452,11 @@ fn fresh_fastpay_orders_and_recovery_requests_follow_the_address_after_rotation(
                 if active {
                     admission.unwrap();
                     cancel.unwrap();
-                    execute_fastpay_recovery_decision_v1(
-                        &mut state.clone(),
-                        &request,
-                        context,
-                        closes,
-                    )
-                    .unwrap();
+                    for decide in [execute_fastpay_recovery_decision_v1, execute_fastpay_recovery_decision_v2] {
+                        let mut copy = state.clone();
+                        assert!(decide(&mut copy, &request, context, closes).is_err());
+                        assert_eq!(&copy, state);
+                    }
                 } else {
                     assert_eq!(admission, Err(OwnedTransferError::OwnerAuthFailed));
                     assert_eq!(cancel, Err(OwnedTransferError::OwnerAuthFailed));
@@ -733,6 +731,11 @@ mod certified_epoch_tests {
             owner_signature_hex: signed.owner_signature_hex.clone(),
             votes,
         };
+        let mut revealed_before_rotation = ledger.clone();
+        if path == "recovery" {
+            record_fastpay_recovery_reveal_v1(&mut revealed_before_rotation,
+                FastPayCertificateV1::Unwrap(cert.clone()), ctx, 111).unwrap();
+        }
         let guard = path == "guard";
         let new_hex = if guard {
             public.clone()
@@ -786,6 +789,44 @@ mod certified_epoch_tests {
         let wrapped = FastPayCertificateV1::Unwrap(cert.clone());
         ledger.fastpay_recovery_committees.push(committee.clone());
         ledger.fastpay_recovery_policy = Some(policy.clone());
+        if path == "stalled" {
+            // An uncertified order on a separate input can still be cancelled.
+            let mut stalled = cert.order.clone();
+            let mut coin = ledger.owned_objects[0].clone();
+            coin.id = "stalled".into();
+            stalled.inputs[0].id.clone_from(&coin.id);
+            ledger.owned_objects.push(coin);
+            stalled.recovery.lock_id = fastpay_unwrap_lock_id_v1(&stalled);
+            let witness = SignedOwnedUnwrapOrderV3 {
+                owner_pubkey_hex: bytes_to_hex(&next.public_key),
+                owner_signature_hex: bytes_to_hex(&signature::sign(EVERYDAY, &next.private_key,
+                    &everyday_lane_context(OWNED_UNWRAP_CONTEXT_V3, 2),
+                    &owned_unwrap_v3_signing_bytes(&stalled)).unwrap()),
+                order: stalled,
+            };
+            let mut cancel = FastPayRecoveryDecisionRequestV1 {
+                submitted_at_height: 200, signed_order: FastPaySignedOrderV1::Unwrap(witness), ..request
+            };
+            validate_fastpay_cancel_attestation_request_v1(&ledger, &cancel.signed_order, &domain, 7, &policy, 200).unwrap();
+            for (id, validator) in keys.iter().take(committee.quorum) {
+                let mut attestation = FastPayCancelAttestationV1 {
+                    schema: FASTPAY_CANCEL_ATTESTATION_SCHEMA_V1.into(), domain: domain.clone(),
+                    committee_epoch: 7, lock_id: cancel.signed_order.recovery().lock_id.clone(),
+                    inputs: cancel.signed_order.inputs().to_vec(), validator_id: id.clone(), signature_hex: String::new(),
+                };
+                attestation.signature_hex = bytes_to_hex(&ml_dsa_65_sign_with_context(&validator.private_key,
+                    &attestation.signing_bytes().unwrap(), FASTPAY_CANCEL_ATTESTATION_CONTEXT_V1).unwrap());
+                cancel.cancel_attestations.push(attestation);
+            }
+            for decide in [execute_fastpay_recovery_decision_v1, execute_fastpay_recovery_decision_v2] {
+                let mut copy = ledger.clone();
+                let fence = decide(&mut copy, &cancel, ctx, 200).unwrap();
+                assert_eq!(fence.decision, FastPayRecoveryDecisionV1::Cancelled);
+                assert_eq!(copy.owned_objects.iter().find(|o| o.id == "stalled").unwrap().version, 2);
+                assert_eq!(copy.owned_objects.iter().find(|o| o.id == "payment").unwrap().version, 1);
+            }
+            return;
+        }
         if path == "retirement" {
             for stop in [103, 120] {
                 let mut scheduled = ledger.clone();
@@ -863,14 +904,22 @@ mod certified_epoch_tests {
         }
         match path {
             "recovery" => {
-                record_fastpay_recovery_reveal_v2(
-                    &mut ledger,
-                    FastPayCertificateV1::Unwrap(cert),
-                    ctx,
-                    111,
-                )
-                .unwrap();
-                execute_fastpay_recovery_decision_v2(&mut ledger, &request, ctx, 120).unwrap();
+                for v2 in [false, true] {
+                    let reveal = if v2 { record_fastpay_recovery_reveal_v2 } else { record_fastpay_recovery_reveal_v1 };
+                    let decide = if v2 { execute_fastpay_recovery_decision_v2 } else { execute_fastpay_recovery_decision_v1 };
+                    let mut after = ledger.clone();
+                    reveal(&mut after, wrapped.clone(), ctx, 111).unwrap();
+                    decide(&mut after, &request, ctx, 120).unwrap();
+                    assert_eq!(after.account(&recipient).unwrap().balance, 98);
+                    let mut before = ledger.clone();
+                    let authority = before.account_mut(&owner).unwrap().root_authority.as_mut().unwrap();
+                    authority.epochs[0].superseded_at_height = Some(112);
+                    authority.epochs[1].active_from_height = 112;
+                    before.fastpay_recovery_reveals.clone_from(&revealed_before_rotation.fastpay_recovery_reveals);
+                    decide(&mut before, &request, ctx, 120).unwrap();
+                    assert_eq!(before.account(&recipient).unwrap().balance, 98);
+                }
+                return;
             }
             "strict" => {
                 assert!(apply_owned_unwrap_certificate_v3(&mut ledger, &cert, ctx, 101).is_err());
@@ -916,6 +965,10 @@ mod certified_epoch_tests {
     #[test]
     fn certified_epoch_recovery() {
         exercise("recovery");
+    }
+    #[test]
+    fn certified_epoch_stalled_order_recovers_with_committee_attestations() {
+        exercise("stalled");
     }
     #[test]
     fn certified_epoch_guard() {
