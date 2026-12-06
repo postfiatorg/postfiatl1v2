@@ -144,6 +144,67 @@ def release_operation(run, dirs, fixtures, work, owner):
                     vote,
                 )
                 votes.append(str(vote))
+
+            def require_refusal(code, *command):
+                try:
+                    run(*command)
+                except RuntimeError as error:
+                    if code not in str(error):
+                        raise
+                else:
+                    raise ValueError(f"expected {code}")
+
+            legacy = work / "checkpoint-legacy-key.json"
+            run(
+                "operator-onboarding-keygen",
+                "--validator-id",
+                "validator-0",
+                "--master-key-file",
+                work / "checkpoint-legacy-master.json",
+                "--validator-key-file",
+                legacy,
+            )
+            for key in [
+                legacy,
+                fixtures / "validator-0-active.json",
+                fixtures / "validator-0-link.json",
+            ]:
+                require_refusal(
+                    "checkpoint_signing_key_mismatch",
+                    "external-lane-checkpoint-sign",
+                    "--data-dir",
+                    dirs[0],
+                    "--base-rpc",
+                    url,
+                    "--validator",
+                    "validator-0",
+                    "--validator-key-file",
+                    key,
+                    "--checkpoint-file",
+                    cp,
+                    "--vote-file",
+                    work / "unused-checkpoint-vote.json",
+                )
+            for code, subset in [
+                ("checkpoint_votes_below_quorum", votes[:4]),
+                ("checkpoint_vote_duplicate", [votes[0], *votes[:4]]),
+            ]:
+                require_refusal(
+                    code,
+                    "external-lane-checkpoint-assemble",
+                    "--data-dir",
+                    dirs[5],
+                    "--checkpoint-file",
+                    cp,
+                    "--vote-files",
+                    ",".join(subset),
+                    "--certificate-file",
+                    work / "unused-checkpoint-certificate.json",
+                )
+            print(
+                "Checkpoint refused the legacy key, voting key, link key, four votes and a repeated signer",
+                flush=True,
+            )
             run(
                 "external-lane-checkpoint-assemble",
                 "--data-dir",
