@@ -272,3 +272,61 @@ fn registrations_rotation_and_retirement_follow_effective_heights() {
     authorize(&mut admission);
     assert!(admission.check(&g, &domain, &journal, 12).is_err());
 }
+
+#[test]
+fn legacy_roster_actions_are_outside_profile_council_authority() {
+    use serde_json::json;
+    let mut genesis = Genesis::new_with_validator_count("profile-roster-domain", 6);
+    let state = crate::GovernanceState::new(6);
+    // Unsigned skeletons exercise dispatch before either signature verifier.
+    let mut common = json!({
+        "chain_id": "", "genesis_hash": "", "protocol_version": 1, "instance_id": "",
+        "proposal_id": "", "certificate_id": "", "proposer": "", "validators": [],
+        "quorum": 0, "support": [], "votes": []
+    });
+    let mut amendment = common.clone();
+    amendment["amendment_id"] = "".into();
+    amendment["kind"] = crate::GOVERNANCE_KIND_VALIDATOR_SET.into();
+    amendment["value"] = 4.into();
+    for (field, value) in [
+        ("schema", json!("")),
+        ("update_id", json!("")),
+        ("activation_height", json!(2)),
+        ("previous_registry_root", json!("")),
+        ("new_registry_root", json!("")),
+        ("operation", json!("")),
+        ("subject_node_id", json!("")),
+    ] {
+        common[field] = value;
+    }
+    let transition = json!({
+        "schema":"","transition_id":"","chain_id":"","genesis_hash":"",
+        "from_authority_mode":0,"to_authority_mode":0,"transition_kind":"",
+        "old_registry_root":"","cobalt_lock_hash":"","trust_graph_root":"",
+        "cobalt_registry_root":"","amendment_sequence":0,"activation_height":2,
+        "cobalt_protocol_version":0,"authority_scope":"","validators":[],
+        "approval_quorum":0,"approvals":[]
+    });
+    for (field, item) in [
+        ("amendments", amendment),
+        ("validator_registry_updates", common),
+        ("cobalt_authority_transitions", transition),
+    ] {
+        let mut wire = json!({"batch_id": "test"});
+        wire[field] = json!([item]);
+        let batch = serde_json::from_value(wire).unwrap();
+        genesis.validator_profile = None;
+        verify_batch_approval(&genesis, "", &state, &batch, 1).unwrap();
+        genesis.validator_profile = Some(ValidatorGenesis {
+            nonce_hex: String::new(),
+            validators: vec![],
+            governance: vec![],
+            governance_threshold: 1,
+        });
+        assert_eq!(
+            verify_batch_approval(&genesis, "", &state, &batch, 1).unwrap_err(),
+            "profile validator roster requires a validator change",
+            "{field}"
+        );
+    }
+}

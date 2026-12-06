@@ -510,6 +510,16 @@ pub fn verify_batch_approval(
     batch: &crate::GovernanceActionBatch,
     height: u64,
 ) -> Result<(), String> {
+    if genesis.validator_profile.is_some()
+        && (!batch.validator_registry_updates.is_empty()
+            || !batch.cobalt_authority_transitions.is_empty()
+            || batch
+                .amendments
+                .iter()
+                .any(|amendment| amendment.kind == crate::GOVERNANCE_KIND_VALIDATOR_SET))
+    {
+        return Err("profile validator roster requires a validator change".into());
+    }
     match (&genesis.validator_profile, &batch.profile_approval) {
         (None, None) => Ok(()),
         (Some(profile), Some(witness)) if batch.validator_change.is_none() => {

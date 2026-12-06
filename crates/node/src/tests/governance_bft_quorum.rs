@@ -1819,3 +1819,27 @@ fn execute_with_registry(
         Some(&registry),
     )
 }
+
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+fn profile_activation_never_reads_the_legacy_registry() {
+    let store = NodeStore::new(unique_test_dir(
+        "profile-activation-without-legacy-registry",
+    ));
+    let mut genesis = Genesis::new_with_validator_count("profile-activation", 6);
+    let state = GovernanceState::new(6);
+    assert!(live_validator_registry_after_due_updates(&store, &genesis, &state, 3).is_err());
+    genesis.validator_profile = Some(postfiat_types::validator_profile::ValidatorGenesis {
+        nonce_hex: String::new(),
+        validators: Vec::new(),
+        governance: Vec::new(),
+        governance_threshold: 1,
+    });
+    for height in 2..=5 {
+        assert!(
+            live_validator_registry_after_due_updates(&store, &genesis, &state, height)
+                .expect("profile activation uses the validator change journal")
+                .is_none()
+        );
+    }
+}

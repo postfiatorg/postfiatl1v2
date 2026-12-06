@@ -1709,6 +1709,9 @@ pub(super) fn live_validator_registry_after_due_updates(
     governance: &GovernanceState,
     block_height: u64,
 ) -> io::Result<Option<ValidatorRegistry>> {
+    if genesis.validator_profile.is_some() {
+        return Ok(None);
+    }
     let mut registry =
         read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
     let applied_prefix_len = applied_validator_registry_update_prefix_len(
