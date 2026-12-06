@@ -573,7 +573,9 @@ fn probe_guarded_asset(
         route.active_reservations.get(&release.reservation_id).map(|r| r.expires_at_height)
             .or_else(|| route.export_entitlements.get(&release.reservation_id).map(|r| r.expires_at_height))
     } else { None };
-    let label = if expiry.is_some_and(|e| height > e) { format!("{kind}.expired") } else { kind.clone() };
+    let label = if expiry.is_some_and(|e| height > e) { format!("{kind}.expired") }
+        else if matches!(&tx.unsigned.operation, AssetTransactionOperation::VaultBridgeDepositClaim(op) if op.claimer != op.recipient && !crate::everyday_asset_needs_root(&state, &tx.unsigned.operation, height)) {format!("{kind}.relay")}
+        else { kind.clone() };
     if !ATTEMPTED.get_or_init(Default::default).lock().unwrap().insert(label.clone()) { return; }
     if let Some(next) = expiry.filter(|e| height <= *e).and_then(|e| e.checked_add(1)) {
         probe_guarded_asset(genesis,ledger,tx,next,compatibility,&|g,s,t|

@@ -1379,6 +1379,18 @@ fn vault_bridge_deposit_claim_mints_swappable_erc20_bridge_to_recipient() {
             amount_atoms: deposit_amount,
         }),
     );
+    if genesis.root_account_hash.is_some() {
+        let AssetTransactionOperation::VaultBridgeDepositClaim(mut fields) = claim.unsigned.operation.clone() else { unreachable!() };
+        fields.claimer = buyer.clone();
+        let relay = signed_asset_transaction_with_minimum_fee(
+            &genesis, &ledger, &buyer_key, VAULT_BRIDGE_DEPOSIT_CLAIM_TRANSACTION_KIND,
+            ledger.account(&buyer).unwrap().sequence + 1, AssetTransactionOperation::VaultBridgeDepositClaim(fields.clone()));
+        assert!(!crate::everyday_asset_needs_root(&ledger, &relay.unsigned.operation, 10));
+        let receipt = execute_asset_transaction(&genesis, &mut ledger.clone(), &relay, 10);
+        assert!(receipt.accepted, "{}", receipt.message);
+        fields.recipient = buyer.clone();
+        assert!(crate::everyday_asset_needs_root(&ledger, &AssetTransactionOperation::VaultBridgeDepositClaim(fields), 10));
+    }
     let claim_receipt = execute_asset_transaction(&genesis, &mut ledger, &claim, 10);
     assert!(claim_receipt.accepted, "{claim_receipt:?}");
     assert_eq!(

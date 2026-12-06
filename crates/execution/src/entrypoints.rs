@@ -305,7 +305,9 @@ fn everyday_asset_needs_root(ledger: &LedgerState, op: &AssetTransactionOperatio
     match op {
         FundProtection(_) | ExternalLaneReleaseV1(_) | BridgeHoldClaim(_)
         | PftlUniswapDestinationConsume(_) | PftlUniswapRefundSource(_) | PftlUniswapReturnImport(_) => false,
-        VaultBridgeDepositClaim(claim) => claim.claimer != claim.recipient,
+        VaultBridgeDepositClaim(claim) => ledger
+            .vault_bridge_deposit(&claim.asset_id, &claim.evidence_root)
+            .is_none_or(|record| record.evidence.pftl_recipient != claim.recipient),
         PftlUniswapOrderRelease(release) => ledger.pftl_uniswap_routes.iter()
             .find(|route| route.route_id == release.route_id)
             .and_then(|route| route.v2.as_ref())

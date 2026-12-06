@@ -1876,7 +1876,7 @@ fn guarded_asset_fixture_admission() {
                 }).map(|_| ()),
             }
         };
-        if label.ends_with(".expired") || matches!(kind, "external_lane_release_v1" | "bridge_hold_claim" | "escrow_finish" | "offer_prune_ineligible" | "pftl_uniswap_destination_consume" | "pftl_uniswap_refund_source" | "pftl_uniswap_return_import") {
+        if label.ends_with(".relay") || label.ends_with(".expired") || matches!(kind, "external_lane_release_v1" | "bridge_hold_claim" | "escrow_finish" | "offer_prune_ineligible" | "pftl_uniswap_destination_consume" | "pftl_uniswap_refund_source" | "pftl_uniswap_return_import") {
             let sender = day["unsigned"]["source"].as_str().unwrap();
             let initial_queue = store.read_mempool().unwrap();
             let mut scratch = ledger.clone();
