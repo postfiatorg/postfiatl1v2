@@ -363,12 +363,12 @@ impl Engine {
         // CURRENT can only name a digest. Neither type of temp is selectable.
         remove_temps(dir, false, &c)?;
         let guard = File::open(dir.join("archive"))?;
-        let owns_staging = match guard.try_lock() {
-            Ok(()) => true,
-            Err(fs::TryLockError::WouldBlock) => false, // a previous writer's build is still alive
+        let staging = match StagingLock::try_new(guard) {
+            Ok(guard) => Some(guard),
+            Err(fs::TryLockError::WouldBlock) => None, // a previous writer's build is still alive
             Err(fs::TryLockError::Error(error)) => return Err(error),
         };
-        if owns_staging {
+        if staging.is_some() {
             remove_temps(&dir.join("gen"), true, &c)?;
         }
         let verify = Arc::new(verify);
@@ -470,7 +470,7 @@ impl Engine {
         ancestry.reconcile(db.witness.as_deref(), db.view.height)?;
         // Only the authenticated pointers select a generation. Inspect other
         // hash-named directories solely for lease-aware garbage collection.
-        if owns_staging {
+        if staging.is_some() {
             for entry in fs::read_dir(dir.join("gen"))? {
                 let entry = entry?;
                 if let Some(name) = entry.file_name().to_str() {
@@ -770,8 +770,7 @@ impl Engine {
         {
             return Err(bad("checkpoint requires certified cut"));
         }
-        let guard = File::open(self.dir.join("archive"))?;
-        guard.try_lock()?;
+        let guard = StagingLock::try_new(File::open(self.dir.join("archive"))?)?;
         let h = self
             .view
             .height
@@ -919,6 +918,21 @@ impl Engine {
         Ok(())
     }
 }
+struct StagingLock(File);
+
+impl StagingLock {
+    fn try_new(file: File) -> std::result::Result<Self, fs::TryLockError> {
+        file.try_lock()?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for StagingLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// A cut can be written on a background thread while the writer accepts later blocks.
 pub struct Checkpoint {
     overlay: Overlay,
@@ -927,7 +941,7 @@ pub struct Checkpoint {
     cut: View,
     base: View,
     commitment: Sum,
-    guard: File,
+    guard: StagingLock,
     closed: Vec<Segment>,
     tip_evidence: Vec<u8>,
     job: Arc<()>,
@@ -939,7 +953,7 @@ pub struct BuiltCheckpoint {
     rebased: Tree,
     session: Arc<()>,
     _job: Arc<()>,
-    _guard: File,
+    _guard: StagingLock,
     commitment: Sum,
     view: View,
     cut: View,
@@ -1359,4 +1373,21 @@ impl Checkpoint {
             sum,
         })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn replay_and_restart_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = StagingLock::try_new(File::open(dir.path()).unwrap()).unwrap();
+    let inherited = lock.0.try_clone().unwrap();
+    let acquire = || StagingLock::try_new(File::open(dir.path()).unwrap());
+
+    assert!(matches!(acquire(), Err(fs::TryLockError::WouldBlock)));
+    drop(lock);
+    let next = acquire().unwrap();
+    drop(inherited);
+    assert!(matches!(acquire(), Err(fs::TryLockError::WouldBlock)));
+    drop(next);
+    assert!(acquire().is_ok());
 }
