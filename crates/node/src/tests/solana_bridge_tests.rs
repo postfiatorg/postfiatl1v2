@@ -291,6 +291,7 @@ fn solana_proofs_from_an_appointed_everyday_key() {
     ledger.accounts[0].address = public.to_string();
     ledger.accounts[0].public_key_hex = Some(bytes_to_hex(&key.public_key));
     ledger.accounts[0].root_authority = Some(postfiat_types::RootAuthority {
+            free_edit: false, protection_fees: 0,
         root_public_key_hex: bytes_to_hex(&root),
         everyday_scheme: EVERYDAY.algorithm_id().into(),
         epoch: 1,

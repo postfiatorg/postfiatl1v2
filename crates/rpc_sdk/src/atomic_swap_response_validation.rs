@@ -538,7 +538,14 @@ fn validate_signed_atomic_swap_transaction_fields(
         field(transaction, "authorization_0")?,
         field(transaction, "authorization_1")?,
     ] {
-        expect_string_eq(authorization, "algorithm_id", ML_DSA_65_ALGORITHM)?;
+        let owner = string_field(authorization, "owner")?;
+        let algorithm = response_account_algorithm(owner, "atomic_swap");
+        expect_string_eq(authorization, "algorithm_id", algorithm)?;
+        let everyday = postfiat_types::root_accounts::EVERYDAY;
+        if algorithm == everyday.algorithm_id() {
+            lower_hex_field(authorization, "public_key_hex", everyday.public_key_len() * 2)?;
+            lower_hex_field(authorization, "signature_hex", everyday.signature_len() * 2)?;
+        }
         lower_hex_string_field(authorization, "public_key_hex")?;
         lower_hex_string_field(authorization, "signature_hex")?;
     }

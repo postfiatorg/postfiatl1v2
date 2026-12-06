@@ -407,6 +407,7 @@ mod tests {
         state.exit_claims.insert(
             claim_id,
             postfiat_types::FastLaneExitClaimV1 {
+                owner_address: None,
                 exit_claim_id: claim_id,
                 committee: committee.domain.clone(),
                 owner_pubkey: vec![94; 32],

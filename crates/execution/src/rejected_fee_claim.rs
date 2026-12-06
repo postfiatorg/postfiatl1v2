@@ -28,6 +28,7 @@
 /// the feature the transaction uses is disabled at this height (XRPL
 /// `tefMAX_LEDGER` / `temDISABLED`).
 pub const FEE_CLAIM_EXCLUDED_REJECTION_CODES: &[&str] = &[
+    "root_profile_inactive",
     "swap_expired",
     "atomic_swap_paused",
     "atomic_swap_not_active",
@@ -297,10 +298,10 @@ pub fn claim_rejected_asset_transaction_fee(
     block_height: u64,
     compatibility: AssetExecutionCompatibility,
 ) -> Receipt {
-    if !fee_claim_requested(&receipt, block_height, compatibility)
+    if transaction.unsigned.operation.is_root_control() || !fee_claim_requested(&receipt, block_height, compatibility)
         || transaction
-            .validate_with_legacy_vault_bridge_consume_supply_operator(
-                !compatibility.bridge_verification_rules_active(block_height),
+            .validate_for_account_schemes(
+                !compatibility.bridge_verification_rules_active(block_height), &account_schemes(genesis, false),
             )
             .is_err()
     {

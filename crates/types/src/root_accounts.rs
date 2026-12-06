@@ -25,3 +25,21 @@ pub fn everyday_lane_context(domain: &[u8], epoch: u64) -> Vec<u8> {
 pub fn is_everyday_public_key_len(bytes: usize) -> bool {
     cfg!(feature = "new-devnet-accounts") && bytes == EVERYDAY.public_key_len()
 }
+
+pub fn everyday_key_fingerprint(key: &[u8]) -> String {
+    postfiat_crypto_provider::hash_hex("postfiat.account.everyday.identifier.v1", key)
+}
+
+/// Immutable binding used to replay effects a committee already certified.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct KeyAppointment {
+    pub owner: String,
+    pub epoch: u64,
+}
+
+pub const ROOT_VERIFY_FEE: u64 = 128;
+pub const MAX_ROOT_CONTROLS_PER_BATCH: usize = 4;
+pub const MAX_PENDING_ROOT_CONTROLS: usize = 32;
+
+pub const CONSENT_CONTEXT: &[u8] = b"postfiat.account.appointment.consent.v1";
+pub const MAX_ROOT_RPC_BYTES: usize = 80 * 1024;

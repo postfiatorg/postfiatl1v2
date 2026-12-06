@@ -1,12 +1,13 @@
 use postfiat_crypto_provider::{hex_to_bytes, ml_dsa_65_sign_with_context};
 use postfiat_execution::fastswap::{
-    validate_fastswap_admission, validate_fastswap_admission_with_ledger, FastSwapAdmissionError,
-    PreparedFastSwapV1,
+    validate_fastswap_admission_with_ledger, FastSwapAdmissionError, PreparedFastSwapV1,
 };
-use postfiat_execution::fastswap_asset_control::validate_fast_asset_control;
-use postfiat_execution::fastswap_bridge::{
-    validate_fastlane_exit, validate_fastlane_exit_authorization,
+#[cfg(test)]
+use postfiat_execution::{
+    fastswap::validate_fastswap_admission, fastswap_bridge::validate_fastlane_exit,
 };
+
+use postfiat_execution::fastswap_bridge::validate_fastlane_exit_authorization;
 use postfiat_execution::fastswap_checkpoint::{
     build_fastlane_checkpoint, fastlane_checkpoint_drain_ready, fastlane_checkpoint_rotation_ready,
     verify_fastlane_checkpoint_certificate,
@@ -64,6 +65,7 @@ pub(crate) struct FastSwapValidatorServiceV1 {
     /// finalized height, so intent admission enforces the live asset gate
     /// and permit revocations (Train A).
     gate_ledger: Option<std::sync::Arc<LedgerState>>,
+    account_ledger: Option<std::sync::Arc<LedgerState>>,
 }
 
 impl FastSwapValidatorServiceV1 {
@@ -240,6 +242,7 @@ impl FastSwapValidatorServiceV1 {
             committee_active,
             canonical_tip: None,
             gate_ledger: None,
+            account_ledger: None,
         };
         service.refresh_canonical(data_dir)?;
         Ok(service)
@@ -391,6 +394,11 @@ impl FastSwapValidatorServiceV1 {
             .with_asset_gate_v1_activation_height(asset_gate_v1_activation_height)
             .asset_gate_v1_active(tip_after.height)
             .then(|| std::sync::Arc::new(ledger.clone()));
+        self.account_ledger = ledger.everyday_key_owners.as_ref().map(|_| {
+            self.gate_ledger
+                .clone()
+                .unwrap_or_else(|| std::sync::Arc::new(ledger.clone()))
+        });
         self.activation_height = ledger.fastswap_activation_height.unwrap_or(u64::MAX);
         self.committee_active = ledger.fastswap_committees.last() == Some(&self.committee);
         self.canonical_tip = Some(tip_after);
@@ -419,6 +427,7 @@ impl FastSwapValidatorServiceV1 {
             committee_active: true,
             canonical_tip: None,
             gate_ledger: None,
+            account_ledger: None,
         })
     }
 
@@ -433,7 +442,14 @@ impl FastSwapValidatorServiceV1 {
             Some(ledger) => {
                 validate_fastswap_admission_with_ledger(&self.state, ledger, signed, height)
             }
-            None => validate_fastswap_admission(&self.state, signed, height),
+            None => postfiat_execution::fastswap::validate_fastswap_admission_inner(
+                &self.state,
+                self.account_ledger.as_deref(),
+                signed,
+                height,
+                false,
+                false,
+            ),
         }
     }
 
@@ -448,10 +464,13 @@ impl FastSwapValidatorServiceV1 {
         signed: &SignedFastSwapIntentV1,
         height: u64,
     ) -> Result<PreparedFastSwapV1, FastSwapAdmissionError> {
-        postfiat_execution::fastswap::validate_fastswap_certified_effects(
+        postfiat_execution::fastswap::validate_fastswap_admission_inner(
             &self.state,
+            self.account_ledger.as_deref(),
             signed,
             height,
+            false,
+            true,
         )
     }
 
@@ -593,12 +612,18 @@ impl FastSwapValidatorServiceV1 {
                     .ok_or_else(|| invalid_data("applied asset control is missing effects"))?,
             }
         } else {
-            validate_fast_asset_control(&self.state, signed, self.finalized_primary_height)
-                .map_err(|error| {
-                    invalid_input(&format!(
-                        "FastLane asset control admission failed: {error:?}"
-                    ))
-                })?
+            postfiat_execution::fastswap_asset_control::validate_fast_asset_control_with_accounts(
+                &self.state,
+                self.account_ledger.as_deref(),
+                signed,
+                self.finalized_primary_height,
+                false,
+            )
+            .map_err(|error| {
+                invalid_input(&format!(
+                    "FastLane asset control admission failed: {error:?}"
+                ))
+            })?
         };
         let effects_digest = prepared.effects.digest().map_err(codec_error)?;
         if let Some(existing) = self.state.swaps.get(&operation_id) {
@@ -639,11 +664,17 @@ impl FastSwapValidatorServiceV1 {
         signed: &SignedFastAssetControlCommandV1,
     ) -> io::Result<postfiat_types::FastSwapPreviewResponseV1> {
         let effects =
-            validate_fast_asset_control(&self.state, signed, self.finalized_primary_height)
-                .map_err(|error| {
-                    invalid_input(&format!("FastLane asset control preview failed: {error:?}"))
-                })?
-                .effects;
+            postfiat_execution::fastswap_asset_control::validate_fast_asset_control_with_accounts(
+                &self.state,
+                self.account_ledger.as_deref(),
+                signed,
+                self.finalized_primary_height,
+                false,
+            )
+            .map_err(|error| {
+                invalid_input(&format!("FastLane asset control preview failed: {error:?}"))
+            })?
+            .effects;
         Ok(postfiat_types::FastSwapPreviewResponseV1 {
             schema: "postfiat-fastlane-asset-control-preview-v1".to_owned(),
             validator_id: self.validator_id.clone(),
@@ -982,11 +1013,17 @@ impl FastSwapValidatorServiceV1 {
                 .map_err(store_error)?
                 .ok_or_else(|| invalid_data("applied asset control is missing effects"))?
         } else {
-            validate_fast_asset_control(&self.state, signed, self.finalized_primary_height)
-                .map_err(|error| {
-                    invalid_input(&format!("FastLane asset control apply failed: {error:?}"))
-                })?
-                .effects
+            postfiat_execution::fastswap_asset_control::validate_fast_asset_control_with_accounts(
+                &self.state,
+                self.account_ledger.as_deref(),
+                signed,
+                self.finalized_primary_height,
+                true,
+            )
+            .map_err(|error| {
+                invalid_input(&format!("FastLane asset control apply failed: {error:?}"))
+            })?
+            .effects
         };
         if effects.digest().map_err(codec_error)? != verified.effects_digest
             || effects.receipt.code != "fastlane_asset_control_applied"
@@ -1076,7 +1113,14 @@ impl FastSwapValidatorServiceV1 {
                 .map_err(store_error)?;
         }
         let historical_height = signed.command.expires_at_height;
-        let prepared = validate_fast_asset_control(&self.state, signed, historical_height)
+        let prepared =
+            postfiat_execution::fastswap_asset_control::validate_fast_asset_control_with_accounts(
+                &self.state,
+                self.account_ledger.as_deref(),
+                signed,
+                historical_height,
+                true,
+            )
             .map_err(|error| {
                 invalid_data(&format!(
                     "certified asset control cannot reconcile local input: {error:?}"
@@ -1494,7 +1538,12 @@ impl FastSwapValidatorServiceV1 {
             .applied_exit_effects(exit_id)
             .map_err(store_error)?
         {
-            validate_fastlane_exit_authorization(&self.state, signed).map_err(|error| {
+            validate_fastlane_exit_authorization(
+                &self.state,
+                self.account_ledger.as_deref(),
+                signed,
+            )
+            .map_err(|error| {
                 invalid_input(&format!("FastLane exit authorization failed: {error:?}"))
             })?;
             if existing.consumed != signed.intent.inputs
@@ -1509,9 +1558,15 @@ impl FastSwapValidatorServiceV1 {
             }
             existing
         } else {
-            let effects = validate_fastlane_exit(&self.state, signed).map_err(|error| {
-                invalid_input(&format!("FastLane exit admission failed: {error:?}"))
-            })?;
+            let effects =
+                postfiat_execution::fastswap_bridge::validate_fastlane_exit_with_accounts(
+                    &self.state,
+                    self.account_ledger.as_deref(),
+                    signed,
+                )
+                .map_err(|error| {
+                    invalid_input(&format!("FastLane exit admission failed: {error:?}"))
+                })?;
             self.store
                 .apply_exit(&mut self.state, effects.clone())
                 .map_err(store_error)?;

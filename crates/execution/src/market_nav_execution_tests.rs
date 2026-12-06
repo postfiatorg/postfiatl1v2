@@ -1004,14 +1004,6 @@ fn vault_bridge_wraps_counted_source_erc20_receipt_on_pftl() {
             .allocated_atoms()
             .expect("allocated atoms before settlement");
 
-    if root_fixture_enabled() {
-        // The independently verified bridge observation retains its historical ML-DSA-65 authority.
-        let observer = address_from_public_key(&holder_key.public_key);
-        ledger.accounts.push(Account::new(&observer, 1000, Some(bytes_to_hex(&holder_key.public_key))));
-        let mut registration = ledger.nav_attestors.iter().find(|a| a.address == holder).unwrap().clone();
-        registration.address = observer;
-        ledger.nav_attestors.push(registration);
-    }
     let (settlement_receipt_hash, withdrawal_attestation) =
         withdrawal_attestation_for_redemption(&ledger.vault_bridge_redemptions[0], &holder_key);
     let settle = signed_asset_transaction_with_minimum_fee(
@@ -3528,7 +3520,7 @@ fn nav_subscription_vault_bridge_consumes_counted_receipt_allocation_once() {
 
 #[test]
 fn pftl_uniswap_consensus_subscribe_export_and_refund_moves_real_balances() {
-    crate::tests::pin_historical_fixture();
+    let _historical_fixture = crate::tests::pin_historical_fixture();
     // Exercise the complete primary-market and wrapper lifecycle with the
     // independently reproducible, provider-neutral qNAV qualification
     // identity. This is deliberately not an A666/legacy-profile fixture.
@@ -7578,13 +7570,13 @@ fn primary_redeem_source_fixture(source_mode: bool) {
 
 #[test]
 fn pftl_uniswap_v2_primary_redeem_enforces_production_shaped_policy_binding_ar09() {
-    crate::tests::pin_historical_fixture();
+    let _historical_fixture = crate::tests::pin_historical_fixture();
     primary_redeem_source_fixture(false);
 }
 
 #[test]
 fn pftl_source_settlement_roundtrip_preserves_source_and_pooled_custody() {
-    crate::tests::pin_historical_fixture();
+    let _historical_fixture = crate::tests::pin_historical_fixture();
     primary_redeem_source_fixture(true);
 }
 
@@ -8642,7 +8634,7 @@ fn ar07_execute_reserve(
 
 #[test]
 fn ar07_replay_fails_closed() {
-    crate::tests::pin_historical_fixture();
+    let _historical_fixture = crate::tests::pin_historical_fixture();
     let mut fixture = ar07_reserve_fixture();
     let operation = fixture.operation.clone();
     let accepted = ar07_execute_reserve(&mut fixture, operation.clone(), 5);
@@ -8657,7 +8649,7 @@ fn ar07_replay_fails_closed() {
 
 #[test]
 fn ar07_stale_proof_fails_closed() {
-    crate::tests::pin_historical_fixture();
+    let _historical_fixture = crate::tests::pin_historical_fixture();
     let mut fixture = ar07_reserve_fixture();
     let before = fixture.ledger.clone();
     let operation = fixture.operation.clone();
@@ -8783,7 +8775,7 @@ fn ar07_wrong_supply_fails_closed() {
 
 #[test]
 fn ar07_wrong_nav_fails_closed() {
-    crate::tests::pin_historical_fixture();
+    let _historical_fixture = crate::tests::pin_historical_fixture();
     let mut fixture = ar07_reserve_fixture();
     let mut operation = ar07_supply_nav_context_operation(&fixture);
     operation.nav_per_unit = 1_099_999_999;
@@ -8799,7 +8791,7 @@ fn ar07_wrong_nav_fails_closed() {
 
 #[test]
 fn ar07_wrong_packet_fails_closed() {
-    crate::tests::pin_historical_fixture();
+    let _historical_fixture = crate::tests::pin_historical_fixture();
     let mut fixture = ar07_reserve_fixture();
     let mut operation = fixture.operation.clone();
     operation.source_root = "00".repeat(48);

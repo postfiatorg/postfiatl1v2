@@ -1946,16 +1946,47 @@ fn write_verified_fastpay_apply_v3(flags: &[String]) -> Result<(), String> {
         .collect::<Vec<_>>();
     // The certificate domain only carries a genesis digest. The caller supplies
     // the trusted genesis to select the object-owner scheme for offline checks.
-    let allow_everyday = if let Some(path) = flag_value(flags, "--genesis-file") {
+    let owner_account = if let Some(path) = flag_value(flags, "--genesis-file") {
         let json = fs::read_to_string(path).map_err(|err| err.to_string())?;
         let genesis = postfiat_types::Genesis::from_json(&json).map_err(|err| err.to_string())?;
         genesis.validate()?;
         if postfiat_execution::genesis_hash(&genesis) != capabilities.domain.genesis_hash {
             return Err("FastPay certificate genesis mismatch".into());
         }
-        genesis.root_account_hash.is_some()
+        if let Some(hash) = genesis.root_account_hash {
+            let path = flag_value(flags, "--owner-account-file")
+                .ok_or("root profile requires finalized owner account state")?;
+            let account: postfiat_types::Account =
+                serde_json::from_reader(fs::File::open(path).map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?;
+            let root = account
+                .root_authority
+                .as_ref()
+                .ok_or("missing appointment")?;
+            let bytes = postfiat_crypto_provider::hex_to_bytes(&root.root_public_key_hex)
+                .map_err(|e| e.to_string())?;
+            if postfiat_types::root_accounts::RootAddress::derive(
+                hash,
+                bytes
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| "invalid root key")?,
+            )
+            .to_string()
+                != account.address
+            {
+                return Err("owner root address mismatch".into());
+            }
+            Some(account)
+        } else {
+            None
+        }
     } else {
-        false
+        None
+    };
+    let authority = match owner_account.as_ref() {
+        Some(account) => postfiat_execution::OwnedAccountAuthority::Appointed(Some(account)),
+        None => postfiat_execution::OwnedAccountAuthority::Legacy,
     };
     let context = postfiat_execution::FastPayRecoveryVerificationContext {
         validator_public_keys: &validator_pks,
@@ -1974,7 +2005,7 @@ fn write_verified_fastpay_apply_v3(flags: &[String]) -> Result<(), String> {
                 &certificate,
                 context,
                 capabilities.current_height,
-                allow_everyday,
+                authority,
             )
         }
         "unwrap" => {
@@ -1986,7 +2017,7 @@ fn write_verified_fastpay_apply_v3(flags: &[String]) -> Result<(), String> {
                 &certificate,
                 context,
                 capabilities.current_height,
-                allow_everyday,
+                authority,
             )
         }
         _ => unreachable!("operation checked while parsing the certificate"),
@@ -3000,7 +3031,7 @@ fn print_usage() {
   postfiat-rpc-sdk wallet-sign-owned-unwrap --backup-file PATH --order-file PATH --output PATH
   postfiat-rpc-sdk wallet-sign-owned-transfer-v3 --backup-file PATH --order-file PATH --capabilities-file PATH --output PATH
   postfiat-rpc-sdk wallet-sign-owned-unwrap-v3 --backup-file PATH --order-file PATH --capabilities-file PATH --output PATH
-  postfiat-rpc-sdk wallet-verify-fastpay-apply-v3 --operation transfer|unwrap --certificate-file PATH --apply-response-file PATH --capabilities-file PATH [--committee-file PATH] [--validators-file PATH] [--genesis-file PATH] --output PATH
+  postfiat-rpc-sdk wallet-verify-fastpay-apply-v3 --operation transfer|unwrap --certificate-file PATH --apply-response-file PATH --capabilities-file PATH [--committee-file PATH] [--validators-file PATH] [--genesis-file PATH --owner-account-file FINALIZED_ACCOUNT_JSON] --output PATH
 
 Supported request methods: {core_request_methods}.
 FastSwap methods: {fastswap_request_methods}.

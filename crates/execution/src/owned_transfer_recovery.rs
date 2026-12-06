@@ -417,7 +417,7 @@ pub fn verify_owned_transfer_certificate_v3(
     verify_owned_transfer_certificate_v3_with_owner_profile(
         certificate, FastPayRecoveryVerificationContext {
             validator_public_keys: validator_pks, expected_domain, committee_epoch: expected_committee_epoch, policy, quorum,
-        }, current_height, false,
+        }, current_height, OwnedAccountAuthority::Legacy,
     )
 }
 
@@ -425,7 +425,7 @@ pub fn verify_owned_transfer_certificate_v3_with_owner_profile(
     certificate: &postfiat_types::OwnedTransferCertificateV3,
     context: FastPayRecoveryVerificationContext<'_>,
     current_height: u64,
-    allow_everyday: bool,
+    authority: OwnedAccountAuthority<'_>,
 ) -> Result<usize, OwnedTransferError> {
     let FastPayRecoveryVerificationContext { validator_public_keys: validator_pks, expected_domain, committee_epoch: expected_committee_epoch, policy, quorum } = context;
     certificate
@@ -447,7 +447,7 @@ pub fn verify_owned_transfer_certificate_v3_with_owner_profile(
         &certificate.owner_signature_hex,
         &signing_bytes,
         OWNED_TRANSFER_CONTEXT_V3,
-        allow_everyday,
+        authority,
     ) {
         return Err(OwnedTransferError::OwnerAuthFailed);
     }
@@ -483,7 +483,7 @@ pub fn verify_owned_unwrap_certificate_v3(
     verify_owned_unwrap_certificate_v3_with_owner_profile(
         certificate, FastPayRecoveryVerificationContext {
             validator_public_keys: validator_pks, expected_domain, committee_epoch: expected_committee_epoch, policy, quorum,
-        }, current_height, false,
+        }, current_height, OwnedAccountAuthority::Legacy,
     )
 }
 
@@ -491,7 +491,7 @@ pub fn verify_owned_unwrap_certificate_v3_with_owner_profile(
     certificate: &postfiat_types::OwnedUnwrapCertificateV3,
     context: FastPayRecoveryVerificationContext<'_>,
     current_height: u64,
-    allow_everyday: bool,
+    authority: OwnedAccountAuthority<'_>,
 ) -> Result<usize, OwnedTransferError> {
     let FastPayRecoveryVerificationContext { validator_public_keys: validator_pks, expected_domain, committee_epoch: expected_committee_epoch, policy, quorum } = context;
     certificate
@@ -513,7 +513,7 @@ pub fn verify_owned_unwrap_certificate_v3_with_owner_profile(
         &certificate.owner_signature_hex,
         &signing_bytes,
         OWNED_UNWRAP_CONTEXT_V3,
-        allow_everyday,
+        authority,
     ) {
         return Err(OwnedTransferError::OwnerAuthFailed);
     }
@@ -900,6 +900,10 @@ pub fn execute_fastpay_recovery_decision_v1(
     {
         return Err(OwnedTransferError::NotYetValid);
     }
+    if ledger.everyday_key_owners.is_some() {
+        validate_signed_order_v3_owner_and_recovery(ledger, &request.signed_order,
+            context.expected_domain, context.committee_epoch, context.policy, request.signed_order.recovery().expires_at_height)?;
+    }
     let inputs = request.signed_order.inputs();
     if let Some(existing) = ledger.fastpay_version_fences.iter().find(|fence| {
         fence.lock_id == request.signed_order.recovery().lock_id && fence.inputs == inputs
@@ -1158,7 +1162,7 @@ fn fastpay_replay_owner_matches(
                     ledger.owned_objects.iter().any(|object| {
                         object.id == next.id
                             && object.version == next.version
-                            && object.owner_pubkey_hex == owner_pubkey_hex
+                            && current_owned_key(ledger, object) == Some(owner_pubkey_hex)
                     })
                 })
         }

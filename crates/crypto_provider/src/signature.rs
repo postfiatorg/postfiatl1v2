@@ -693,7 +693,7 @@ fn ml_dsa_65_keygen_inner() -> Result<SignatureKeyPair, SignatureError> {
     Ok(SignatureKeyPair {
         scheme,
         public_key: public_key.into_bytes().to_vec(),
-        private_key: Zeroizing::new(private_key.into_bytes().to_vec()),
+        private_key: Zeroizing::new(Zeroizing::new(private_key.into_bytes()).to_vec()),
     })
 }
 
@@ -705,7 +705,7 @@ fn ml_dsa_87_keygen_inner() -> Result<SignatureKeyPair, SignatureError> {
     Ok(SignatureKeyPair {
         scheme,
         public_key: public_key.into_bytes().to_vec(),
-        private_key: Zeroizing::new(private_key.into_bytes().to_vec()),
+        private_key: Zeroizing::new(Zeroizing::new(private_key.into_bytes()).to_vec()),
     })
 }
 
@@ -729,7 +729,7 @@ fn ml_dsa_65_keygen_from_seed_inner(seed: &[u8; 32]) -> SignatureKeyPair {
     SignatureKeyPair {
         scheme: SignatureScheme::MlDsa65,
         public_key: public_key.into_bytes().to_vec(),
-        private_key: Zeroizing::new(private_key.into_bytes().to_vec()),
+        private_key: Zeroizing::new(Zeroizing::new(private_key.into_bytes()).to_vec()),
     }
 }
 
@@ -739,7 +739,7 @@ fn ml_dsa_87_keygen_from_seed_inner(seed: &[u8; 32]) -> SignatureKeyPair {
     SignatureKeyPair {
         scheme: SignatureScheme::MlDsa87,
         public_key: public_key.into_bytes().to_vec(),
-        private_key: Zeroizing::new(private_key.into_bytes().to_vec()),
+        private_key: Zeroizing::new(Zeroizing::new(private_key.into_bytes()).to_vec()),
     }
 }
 

@@ -131,6 +131,7 @@ struct RpcServeOptions {
 }
 
 struct RpcServeConnectionContext {
+    max_request_bytes: usize,
     data_dir: PathBuf,
     spool_dir: PathBuf,
     node_id: String,
@@ -901,7 +902,7 @@ fn handle_rpc_serve_connection(
     context: &mut RpcServeConnectionContext,
 ) -> RpcServeEventRecord {
     let handler_started = Instant::now();
-    let line = match read_rpc_line(reader, "rpc serve read") {
+    let line = match read_rpc_line_bounded(reader, "rpc serve read", context.max_request_bytes) {
         Ok(line) => line,
         Err(error) => {
             let id = format!("remote-{request_index}");
@@ -927,7 +928,7 @@ fn handle_rpc_serve_connection(
             );
         }
     };
-    if let Err(error) = validate_rpc_serve_request_line(&line) {
+    if let Err(error) = validate_rpc_serve_request_line_bounded(&line, context.max_request_bytes) {
         let id = format!("remote-{request_index}");
         let response = rpc_serve_error_response(&id, "rpc_request_too_large", &error);
         let written = send_rpc_serve_reply(reader, &response);
@@ -4134,11 +4135,16 @@ fn validate_rpc_serve_orchard_batch_create_request(request: &RpcRequest) -> Resu
     Ok(())
 }
 
+#[cfg(test)]
 fn validate_rpc_serve_request_line(line: &str) -> Result<(), String> {
+    validate_rpc_serve_request_line_bounded(line, MAX_RPC_REQUEST_BYTES)
+}
+
+fn validate_rpc_serve_request_line_bounded(line: &str, max_bytes: usize) -> Result<(), String> {
     let request = line.strip_suffix('\n').unwrap_or(line);
-    if request.len() > MAX_RPC_REQUEST_BYTES {
+    if request.len() > max_bytes {
         return Err(format!(
-            "rpc request exceeded {MAX_RPC_REQUEST_BYTES} bytes"
+            "rpc request exceeded {max_bytes} bytes"
         ));
     }
     // Other RPC methods have a larger historical frame limit. Inspect just the
@@ -6299,6 +6305,7 @@ mod child_dispatch_limit_tests {
         max_child_dispatch_per_peer: u64,
     ) -> RpcServeConnectionContext {
         RpcServeConnectionContext {
+            max_request_bytes: MAX_RPC_REQUEST_BYTES,
             data_dir: PathBuf::from("child-dispatch-test"),
             spool_dir: PathBuf::from("child-dispatch-test"),
             node_id: "test-node".to_string(),

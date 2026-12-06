@@ -710,8 +710,8 @@
         let key_pair = ml_dsa_65_keygen().expect("keygen");
         let public_key_hex = bytes_to_hex(&key_pair.public_key);
         let from = fixture_address(&key_pair.public_key);
-        let existing = "pfexistingrecipient000000000000000000000".to_string();
-        let new_recipient = "pfnewrecipient0000000000000000000000000".to_string();
+        let existing = fixture_destination("pfexistingrecipient000000000000000000000");
+        let new_recipient = fixture_destination("pfnewrecipient0000000000000000000000000");
         let mut ledger = LedgerState::new(vec![
             fixture_account(from.clone(), 200, Some(public_key_hex.clone())),
             fixture_account(existing.clone(), ACCOUNT_RESERVE, None),
@@ -798,7 +798,7 @@
         let spend = signed_transfer_with_minimum_fee(
             &genesis,
             &wallet_key_pair,
-            "pfwalletrecipient0000000000000000000001".to_string(),
+            fixture_destination("pfwalletrecipient0000000000000000000001"),
             15,
             1,
         );
@@ -832,7 +832,7 @@
         let transfer = signed_transfer(
             &genesis,
             &key_pair,
-            "bridge-recipient-000000000000000000000000".to_string(),
+            fixture_destination("bridge-recipient-000000000000000000000000"),
             25,
             0,
             1,
@@ -859,7 +859,7 @@
         let sender_reserve_transfer = signed_transfer_with_minimum_fee(
             &genesis,
             &key_pair,
-            "bridge-recipient-000000000000000000000000".to_string(),
+            fixture_destination("bridge-recipient-000000000000000000000000"),
             25,
             1,
         );
@@ -878,7 +878,7 @@
         let recipient_reserve_transfer = signed_transfer_with_minimum_fee(
             &genesis,
             &key_pair,
-            "pfdustrecipient000000000000000000000000".to_string(),
+            fixture_destination("pfdustrecipient000000000000000000000000"),
             ACCOUNT_RESERVE - 1,
             1,
         );
@@ -913,6 +913,11 @@
 
         let receipt = execute_transfer(&genesis, &mut ledger, &transfer);
 
+        if root_fixture_enabled() {
+            assert_eq!(receipt.code, "invalid_recipient_address");
+            assert!(ledger.account(FEE_COLLECTOR_ADDRESS).is_none());
+            return;
+        }
         assert!(receipt.accepted, "{receipt:?}");
         assert_eq!(ledger.account(FEE_COLLECTOR_ADDRESS).unwrap().balance, 25);
         assert_eq!(receipt.fee_burned, transfer.unsigned.fee);
@@ -932,7 +937,7 @@
         let transfer = signed_transfer_with_minimum_fee(
             &genesis,
             &key_pair,
-            "bridge-recipient-000000000000000000000000".to_string(),
+            fixture_destination("bridge-recipient-000000000000000000000000"),
             25,
             1,
         );
@@ -975,7 +980,7 @@
         let mut malformed_domain = signed_transfer_with_minimum_fee(
             &genesis,
             &key_pair,
-            "bridge-recipient-000000000000000000000000".to_string(),
+            fixture_destination("bridge-recipient-000000000000000000000000"),
             25,
             1,
         );
@@ -1183,9 +1188,9 @@
 
     #[test]
     fn transfer_default_allowed_schemes_refuses_ml_dsa_87_and_unknown_algorithms() {
-    crate::tests::pin_historical_fixture();
+    let _historical_fixture = crate::tests::pin_historical_fixture();
         let genesis = fixture_genesis("postfiat-local");
-        let recipient = "bridge-recipient-000000000000000000000000".to_string();
+        let recipient = fixture_destination("bridge-recipient-000000000000000000000000");
 
         // Envelope within default hex caps naming ML-DSA-87 reaches scheme parsing
         // and is refused with unsupported_signature_algorithm.
@@ -1244,9 +1249,9 @@
 
     #[test]
     fn transfer_verifies_ml_dsa_87_when_allowed_and_rejects_cross_scheme_confusion() {
-    crate::tests::pin_historical_fixture();
+    let _historical_fixture = crate::tests::pin_historical_fixture();
         let genesis = fixture_genesis("postfiat-local");
-        let recipient = "bridge-recipient-000000000000000000000000".to_string();
+        let recipient = fixture_destination("bridge-recipient-000000000000000000000000");
 
         let kp87 = postfiat_crypto_provider::signature::keygen_from_seed(
             postfiat_crypto_provider::SignatureScheme::MlDsa87,
@@ -2091,7 +2096,7 @@
         let genesis = fixture_genesis("postfiat-local");
         let issuer_key = ml_dsa_65_keygen().expect("issuer keygen");
         let issuer = fixture_address(&issuer_key.public_key);
-        let holder = "stage1-holder".to_string();
+        let holder = fixture_destination("stage1-holder");
         let evidence = vault_bridge_evidence(1_000_000, "c1");
         let policy_hash = "42".repeat(48);
         let profile = postfiat_types::NavProofProfile::new(
@@ -2464,6 +2469,7 @@
 
     #[test]
     fn h94_fabricated_block_admission_stage2_must_flip() {
+        let _historical_fixture = pin_historical_fixture();
         // Stage 2 flips the Stage 1 documentation vector: a structurally valid
         // but fabricated EVM source claim cannot collect an observer-confirmed
         // receipt quorum, so it must not mint.

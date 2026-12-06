@@ -205,7 +205,7 @@
     }
 
     fn vault_bridge_evidence(amount_atoms: u64, deposit_byte: &str) -> VaultBridgeDepositEvidence {
-        let pftl_recipient = "bridge-recipient-000000000000000000000000".to_string();
+        let pftl_recipient = fixture_destination("bridge-recipient-000000000000000000000000");
         let pftl_recipient_hash =
             vault_bridge_pftl_recipient_hash(&pftl_recipient).expect("recipient hash");
         let mut evidence = VaultBridgeDepositEvidence {
@@ -933,7 +933,7 @@
     ) {
         let issuer = "issuer".to_string();
         let observer_key = ml_dsa_65_keygen().expect("observer keygen");
-        let observer = address_from_public_key(&observer_key.public_key);
+        let observer = fixture_address(&observer_key.public_key);
         let asset = AssetDefinition::new("postfiat-local", &issuer, "pfUSDC", 1, 6)
             .expect("stage2 vault bridge asset");
         let asset_id = asset.asset_id.clone();
@@ -1033,10 +1033,10 @@
         let observation_root =
             vault_bridge_withdrawal_execution_observation_root(&observation)
                 .expect("withdrawal observation root");
-        let signature = ml_dsa_65_sign(&observer_key.private_key, &observation.signing_bytes())
+        let signature = fixture_sign(observer_key, &observation.signing_bytes())
             .expect("sign withdrawal observation");
         let attestation = VaultBridgeWithdrawalExecutionAttestation {
-            attestor: address_from_public_key(&observer_key.public_key),
+            attestor: fixture_address(&observer_key.public_key),
             observation_root: observation_root.clone(),
             signature_hex: bytes_to_hex(&signature),
             observation,
@@ -1169,6 +1169,7 @@
             AssetExecutionCompatibility::strict().with_bridge_verification_activation_height(Some(12));
         let mut pre_activation_ledger = pre_activation_ledger;
         apply_vault_bridge_redeem_settle_with_compatibility(
+            &fixture_genesis("postfiat-local"),
             &mut pre_activation_ledger,
             &settle_without_observation,
             11,
@@ -1187,6 +1188,7 @@
             withdrawal_observations: Vec::new(),
         };
         let err = apply_vault_bridge_redeem_settle_with_compatibility(
+            &fixture_genesis("postfiat-local"),
             &mut activation_ledger,
             &settle_without_observation,
             12,
@@ -1722,7 +1724,7 @@
         let key_pair = ml_dsa_65_keygen().expect("keygen");
         let public_key_hex = bytes_to_hex(&key_pair.public_key);
         let from = fixture_address(&key_pair.public_key);
-        let to = "bridge-recipient-000000000000000000000000".to_string();
+        let to = fixture_destination("bridge-recipient-000000000000000000000000");
         let mut ledger = LedgerState::new(vec![fixture_account(
             from.clone(),
             100,
@@ -1781,7 +1783,7 @@
         let key_pair = ml_dsa_65_keygen().expect("keygen");
         let public_key_hex = bytes_to_hex(&key_pair.public_key);
         let from = fixture_address(&key_pair.public_key);
-        let to = "bridge-recipient-000000000000000000000000".to_string();
+        let to = fixture_destination("bridge-recipient-000000000000000000000000");
         let mut ledger = LedgerState::new(vec![fixture_account(
             from.clone(),
             150,

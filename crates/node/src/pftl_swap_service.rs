@@ -240,6 +240,47 @@ pub struct SignedPftlSwapIntentV1 {
 }
 
 impl SignedPftlSwapIntentV1 {
+    pub fn verify_at(&self, data_dir: &Path) -> io::Result<()> {
+        let store = NodeStore::new(data_dir);
+        let genesis = store.read_genesis()?;
+        if genesis.root_account_hash.is_none() {
+            return self.verify();
+        }
+        let scheme = genesis.account_signature_scheme(false);
+        if self.schema != PFTL_SWAP_SIGNED_INTENT_SCHEMA_V1
+            || self.algorithm_id != scheme.algorithm_id()
+            || self.intent.chain_id != genesis.chain_id
+            || self.intent.protocol_version != genesis.protocol_version
+            || self.intent.genesis_hash != genesis_hash(&genesis)
+            || !postfiat_types::root_accounts::RootAddress::is_canonical(&self.intent.principal)
+            || self.public_key_hex.len() != 2 * scheme.public_key_len()
+            || self.signature_hex.len() != 2 * scheme.signature_len()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "invalid root-profile intent",
+            ));
+        }
+        let ledger = store.read_ledger()?;
+        let public = hex_to_bytes(&self.public_key_hex).map_err(invalid_data)?;
+        let signature = hex_to_bytes(&self.signature_hex).map_err(invalid_data)?;
+        if !postfiat_execution::verify_lane_account(
+            &ledger,
+            &self.intent.principal,
+            &self.algorithm_id,
+            &public,
+            PFTL_SWAP_INTENT_SIGNATURE_CONTEXT_V1,
+            &self.intent.signing_bytes()?,
+            &signature,
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "invalid appointed swap principal",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn verify(&self) -> io::Result<()> {
         if self.schema != PFTL_SWAP_SIGNED_INTENT_SCHEMA_V1
             || self.algorithm_id != ML_DSA_65_ALGORITHM
@@ -934,6 +975,22 @@ pub fn find_pftl_swap_intent_replay(
     signed_intent: &SignedPftlSwapIntentV1,
 ) -> io::Result<Option<PftlSwapJournalEntry>> {
     signed_intent.verify()?;
+    lookup_pftl_swap_intent(path, signed_intent)
+}
+
+pub fn find_pftl_swap_intent_replay_at(
+    path: &Path,
+    data_dir: &Path,
+    signed_intent: &SignedPftlSwapIntentV1,
+) -> io::Result<Option<PftlSwapJournalEntry>> {
+    signed_intent.verify_at(data_dir)?;
+    lookup_pftl_swap_intent(path, signed_intent)
+}
+
+fn lookup_pftl_swap_intent(
+    path: &Path,
+    signed_intent: &SignedPftlSwapIntentV1,
+) -> io::Result<Option<PftlSwapJournalEntry>> {
     let Some(existing) = load_pftl_swap_journal(path)?
         .entries
         .get(&signed_intent.intent.idempotency_key)
@@ -1054,8 +1111,7 @@ pub fn authorize_and_journal_pftl_swap_intent(
     expected_wallet_id: &str,
     execution_height: u64,
 ) -> io::Result<(PftlSwapJournalEntry, bool)> {
-    signed_intent.verify()?;
-    if let Some(existing) = find_pftl_swap_intent_replay(path, signed_intent)? {
+    if let Some(existing) = find_pftl_swap_intent_replay_at(path, data_dir, signed_intent)? {
         return Ok((existing, true));
     }
     signed_intent
@@ -1455,9 +1511,11 @@ fn pftl_swap_lower_hex(value: &str, length: usize) -> bool {
 }
 
 fn pftl_swap_postfiat_address(value: &str) -> bool {
-    value
-        .strip_prefix("pf")
-        .is_some_and(|payload| pftl_swap_lower_hex(payload, 40))
+    (cfg!(feature = "new-devnet-accounts")
+        && postfiat_types::root_accounts::RootAddress::is_canonical(value))
+        || value
+            .strip_prefix("pf")
+            .is_some_and(|payload| pftl_swap_lower_hex(payload, 40))
 }
 
 fn pftl_swap_mul_div_ceil(value: u64, multiplier: u32, denominator: u32) -> io::Result<u64> {

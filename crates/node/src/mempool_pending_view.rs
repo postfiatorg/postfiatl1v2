@@ -534,6 +534,22 @@ fn pending_checkpoint_inner(
     version: Option<&Arc<MempoolState>>,
     path: Option<&Path>,
 ) -> Result<Arc<LedgerState>, StalePending> {
+    if execution.genesis.root_account_hash.is_some()
+        && mempool
+            .pending_asset_transactions
+            .iter()
+            .any(|e| e.transaction.unsigned.operation.is_root_control())
+    {
+        let mut pending = mempool.clone();
+        let (controls, ordinary) = pending
+            .pending_asset_transactions
+            .into_iter()
+            .partition::<Vec<_>, _>(|e| e.transaction.unsigned.operation.is_root_control());
+        pending.pending_asset_transactions = ordinary;
+        let mut overlay = base.clone();
+        run_entries(&controls, execution, &mut overlay)?;
+        return pending_checkpoint_inner(&overlay, &pending, execution, upto, None, None);
+    }
     let execution = PendingExecution {
         genesis: execution.genesis,
         block_height: execution.block_height,
@@ -850,7 +866,12 @@ pub(super) fn precheck_signer_account<'a>(
             ));
         }
     }
-    let Some(expected_sequence) = account.sequence.checked_add(1) else {
+    let counter = if role == SignerRole::Root {
+        account.root_authority.as_ref().map_or(0, |a| a.epoch)
+    } else {
+        account.sequence
+    };
+    let Some(expected_sequence) = counter.checked_add(1) else {
         return Err(("sequence_overflow", format!("{noun} sequence is exhausted")));
     };
     if sequence != expected_sequence {

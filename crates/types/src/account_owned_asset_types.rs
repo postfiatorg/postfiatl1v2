@@ -23,6 +23,10 @@ pub struct Account {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RootAuthority {
+    #[serde(default)]
+    pub free_edit: bool,
+    #[serde(default)]
+    pub protection_fees: u64,
     pub root_public_key_hex: String,
     pub everyday_scheme: String,
     pub epoch: u64,
@@ -2836,7 +2840,11 @@ impl VaultBridgeWithdrawalExecutionAttestation {
         validate_lower_hex_max(
             "vault_bridge_withdrawal_attestation.signature_hex",
             &self.signature_hex,
-            MAX_TRANSFER_SIGNATURE_HEX_LEN,
+            if root_accounts::RootAddress::is_canonical(&self.attestor) {
+                root_accounts::EVERYDAY.signature_len() * 2
+            } else {
+                MAX_TRANSFER_SIGNATURE_HEX_LEN
+            },
         )?;
         self.observation.validate()?;
         let expected_root = vault_bridge_withdrawal_execution_observation_root(&self.observation)?;

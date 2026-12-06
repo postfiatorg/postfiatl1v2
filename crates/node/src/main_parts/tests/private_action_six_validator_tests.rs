@@ -493,6 +493,7 @@ mod private_action_six_validator_tests {
             chain_id: genesis.chain_id.clone(),
             genesis_hash: postfiat_execution::genesis_hash(&genesis),
             protocol_version: genesis.protocol_version,
+            root_accounts: genesis.root_account_hash.is_some(),
         };
         let setup = postfiat_mempool_dag::build_mixed_transaction_batch_with_assets(
             &domain,

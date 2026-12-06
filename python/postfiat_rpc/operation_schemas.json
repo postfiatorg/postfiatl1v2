@@ -12,6 +12,7 @@
   "escrow_finish": "EscrowFinishOperation",
   "external_lane_export_v1": "ExternalLaneExportOperationV1",
   "external_lane_release_v1": "ExternalLaneReleaseOperationV1",
+  "fund_protection": "FundProtection",
   "fx_fix_pause_v1": "FxFixPauseOperationV1",
   "fx_fix_register_v1": "FxFixRegisterOperationV1",
   "fx_fix_reservation_create_v1": "FxFixReservationCreateOperationV1",
@@ -194,6 +195,7 @@
   "EverydayKeyAppointment": {
    "account": "required",
    "epoch": "required",
+   "consent_signature_base64": "required",
    "everyday_public_key_base64": "required"
   },
   "ExternalLaneExportOperationV1": {
@@ -219,6 +221,11 @@
    "chain_id": "required",
    "genesis_hash": "required",
    "protocol_version": "required"
+  },
+  "FundProtection": {
+   "source": "required",
+   "recipient": "required",
+   "amount": "required"
   },
   "FxFixPacketV1": {
    "version": "required",

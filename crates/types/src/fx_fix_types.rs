@@ -81,7 +81,7 @@ impl FxFixPacketV1 {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        self.validate_for_signer(root_accounts::EVERYDAY.algorithm_id())
+        self.validate_for_signer(stored_operator_scheme(&self.operator))
     }
 
     fn validate_for_signer(&self, algorithm: &str) -> Result<(), String> {
@@ -257,7 +257,7 @@ impl FxFixReservationV1 {
             &self.fix_packet_hash,
             FX_FIX_PACKET_HASH_HEX_LEN,
         )?;
-        validate_signer_address(root_accounts::EVERYDAY.algorithm_id(), "fx_fix_reservation.operator", &self.operator)?;
+        validate_signer_address(stored_operator_scheme(&self.operator), "fx_fix_reservation.operator", &self.operator)?;
         validate_lower_hex_len(
             "fx_fix_reservation.action_binding_hash",
             &self.action_binding_hash,
@@ -320,7 +320,7 @@ pub fn fx_fix_reservation_id(
         fix_packet_hash,
         FX_FIX_PACKET_HASH_HEX_LEN,
     )?;
-    validate_signer_address(root_accounts::EVERYDAY.algorithm_id(), "fx_fix_reservation.operator", operator)?;
+    validate_signer_address(stored_operator_scheme(operator), "fx_fix_reservation.operator", operator)?;
     validate_lower_hex_len(
         "fx_fix_reservation.action_binding_hash",
         action_binding_hash,
@@ -350,4 +350,15 @@ pub fn fx_fix_reservation_id(
     Digest::update(&mut hasher, [0]);
     Digest::update(&mut hasher, preimage.as_bytes());
     Ok(bytes_to_lower_hex(&hasher.finalize()))
+}
+
+
+// Persisted identifiers include the address itself. Admission validates its shape
+// separately against the scheme selected by genesis.
+fn stored_operator_scheme(operator: &str) -> &'static str {
+    if root_accounts::RootAddress::is_canonical(operator) {
+        root_accounts::EVERYDAY.algorithm_id()
+    } else {
+        postfiat_crypto_provider::ML_DSA_65_ALGORITHM
+    }
 }

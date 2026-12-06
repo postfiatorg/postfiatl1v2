@@ -93,13 +93,35 @@ fn offline_cli_emits_verifiable_controls_and_restores_public_key() {
     assert_eq!(public_account["address"], id.to_string());
     assert_eq!(public_account.as_object().unwrap().len(), 2);
     assert_eq!(read("restored"), read("public-a"));
+    for (epoch, key, out) in [
+        ("0", "online-a", "consent-a"),
+        ("1", "online-b", "consent-b"),
+    ] {
+        assert!(cli(&[
+            "consent",
+            "pftl-test-1",
+            &genesis,
+            "2",
+            &id.to_string(),
+            epoch,
+            key,
+            out
+        ])
+        .status
+        .success());
+    }
+    let consent: postfiat_types::EverydayKeyAppointment =
+        serde_json::from_slice(&read("consent-a")).unwrap();
+    let mut foreign = consent.clone();
+    foreign.account = RootAddress([7; 32]).to_string();
+    assert!(foreign.verify_consent("pftl-test-1", &genesis, 2).is_err());
     let appointment = [
         "appoint",
         "pftl-test-1",
         &genesis,
         "2",
         "root.json",
-        "public-a",
+        "consent-a",
         "400",
         "first.bin",
     ];
@@ -115,17 +137,27 @@ fn offline_cli_emits_verifiable_controls_and_restores_public_key() {
         &genesis,
         "2",
         "root.json",
-        "public-b",
+        "consent-b",
         "2",
         "1",
-        "400",
+        "0",
         "second.bin"
     ])
     .status
     .success());
     let mut ledger = LedgerState::new(vec![Account::new(id.to_string(), 20_000, None)]);
+    ledger.everyday_key_owners = Some(Default::default());
     for (file, public, epoch) in [("first.bin", "public-a", 1), ("second.bin", "public-b", 2)] {
         let tx: SignedAssetTransaction = serde_json::from_slice(&read(file)).unwrap();
+        if epoch == 2 {
+            // An exhausted spend counter, reserve-only balance and memo flag
+            // must not make the prepaid replacement unusable.
+            let account = ledger.account_mut(&id.to_string()).unwrap();
+            account.sequence = u64::MAX;
+            account.balance = postfiat_execution::ACCOUNT_RESERVE;
+            account.flags = postfiat_types::ACCOUNT_FLAG_REQUIRE_MEMO;
+        }
+        let sequence_before = ledger.account(&id.to_string()).unwrap().sequence;
         let receipt = execute_asset_transaction(&chain, &mut ledger, &tx, 1);
         assert!(receipt.accepted, "{receipt:?}");
         let account = ledger.account(&id.to_string()).unwrap();
@@ -135,11 +167,18 @@ fn offline_cli_emits_verifiable_controls_and_restores_public_key() {
         );
         let authority = account.root_authority.as_ref().unwrap();
         assert_eq!(authority.epoch, epoch);
+        assert_eq!(
+            account.sequence, sequence_before,
+            "root edit consumed ordinary sequence"
+        );
         assert_eq!(authority.everyday_scheme, EVERYDAY.algorithm_id());
         let snapshot = ledger.clone();
         assert!(!execute_asset_transaction(&chain, &mut ledger, &tx, 1).accepted);
         assert_eq!(ledger, snapshot);
     }
+    let account = ledger.account_mut(&id.to_string()).unwrap();
+    account.sequence = 0;
+    account.balance = 10_000;
     let daily: postfiat_rpc_sdk::root_accounts::EverydayBackup =
         serde_json::from_slice(&read("online-b")).unwrap();
     let previous: postfiat_rpc_sdk::root_accounts::EverydayBackup =
@@ -155,7 +194,7 @@ fn offline_cli_emits_verifiable_controls_and_restores_public_key() {
         to: format!("pf{}", "03".repeat(32)),
         amount: 10,
         fee: 100,
-        sequence: 3,
+        sequence: 1,
     };
     let sign = |backup: &postfiat_rpc_sdk::root_accounts::EverydayBackup, epoch| {
         postfiat_types::SignedTransfer {
@@ -183,5 +222,23 @@ fn offline_cli_emits_verifiable_controls_and_restores_public_key() {
         assert!(!postfiat_execution::execute_transfer(&chain, &mut ledger, &tx).accepted);
         assert_eq!(ledger, snapshot);
     }
-    assert!(postfiat_execution::execute_transfer(&chain, &mut ledger, &sign(&daily, 2)).accepted);
+    std::fs::write(
+        files.path().join("unsigned.json"),
+        serde_json::to_vec(&unsigned).unwrap(),
+    )
+    .unwrap();
+    let signed = cli(&[
+        "sign-transfer",
+        "online-b",
+        "2",
+        "unsigned.json",
+        "signed.json",
+    ]);
+    assert!(
+        signed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&signed.stderr)
+    );
+    let tx = serde_json::from_slice(&read("signed.json")).unwrap();
+    assert!(postfiat_execution::execute_transfer(&chain, &mut ledger, &tx).accepted);
 }

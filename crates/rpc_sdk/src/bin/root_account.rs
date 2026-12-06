@@ -11,15 +11,19 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const HELP: &str = "postfiat-root-account create CHAIN GENESIS_HEX VERSION ROOT_BACKUP
+const HELP: &str = "postfiat-root-account create CHAIN GENESIS_HEX VERSION ROOT_BACKUP [SHA3-384|SHA-384]
+postfiat-root-account sign-transfer EVERYDAY_BACKUP KEY_EPOCH UNSIGNED_JSON SIGNED_JSON
+postfiat-root-account sign FAMILY EVERYDAY_BACKUP KEY_EPOCH UNSIGNED_JSON OUTPUT_JSON
+Families: transfer, payment, asset, escrow, nft, offer, swap-leg-0 and swap-leg-1.
 postfiat-root-account export-root-public CHAIN GENESIS_HEX VERSION ROOT_BACKUP PUBLIC_ACCOUNT_FILE
 postfiat-root-account everyday EVERYDAY_BACKUP PUBLIC_KEY_FILE
 postfiat-root-account export-public EVERYDAY_BACKUP PUBLIC_KEY_FILE
-postfiat-root-account appoint CHAIN GENESIS_HEX VERSION ROOT_BACKUP PUBLIC_KEY_FILE FEE TX_FILE
-postfiat-root-account replace CHAIN GENESIS_HEX VERSION ROOT_BACKUP PUBLIC_KEY_FILE ACCOUNT_SEQUENCE KEY_EPOCH FEE TX_FILE
+postfiat-root-account consent CHAIN GENESIS_HEX VERSION ROOT_ADDRESS KEY_EPOCH EVERYDAY_BACKUP CONSENT_FILE
+postfiat-root-account appoint CHAIN GENESIS_HEX VERSION ROOT_BACKUP CONSENT_FILE FEE TX_FILE
+postfiat-root-account replace CHAIN GENESIS_HEX VERSION ROOT_BACKUP CONSENT_FILE ROOT_SEQUENCE KEY_EPOCH FEE TX_FILE
 
-create uses SHA3-384. Keep ROOT_BACKUP offline. Run everyday on the everyday device
-and transfer only PUBLIC_KEY_FILE. Store the two unencrypted backups separately.
+Set --chain-hash SHA-384 before the command for SHA-384 genesis. The default is SHA3-384. Keep ROOT_BACKUP offline. Run everyday on the everyday device
+and consent on the everyday device. Transfer the public consent file to the offline root. Store the two unencrypted backups separately.
 All output paths must be new files. replace only prepares the signed control.";
 
 fn create_file(path: &str, bytes: &[u8]) -> Result<(), String> {
@@ -42,8 +46,11 @@ fn create_file(path: &str, bytes: &[u8]) -> Result<(), String> {
 }
 
 fn backup(path: &str, b: &impl Serialize) -> Result<(), String> {
-    let bytes = Zeroizing::new(serde_json::to_vec(b).map_err(|_| "cannot encode backup")?);
-    create_file(path, &bytes)
+    let mut bytes = Zeroizing::new([0u8; 8192]);
+    let mut cursor = std::io::Cursor::new(bytes.as_mut_slice());
+    serde_json::to_writer(&mut cursor, b).map_err(|_| "cannot encode backup")?;
+    let len = cursor.position() as usize;
+    create_file(path, &bytes[..len])
 }
 fn number<T: std::str::FromStr>(s: &str) -> Result<T, String> {
     s.parse().map_err(|_| "invalid unsigned integer".into())
@@ -65,7 +72,7 @@ fn domain(chain: &str, genesis: &str, version: &str) -> Result<Domain, String> {
     Ok(d)
 }
 fn bounded_read(path: &str, limit: usize) -> Result<Zeroizing<Vec<u8>>, String> {
-    let mut out = Zeroizing::new(Vec::new());
+    let mut out = Zeroizing::new(Vec::with_capacity(limit + 1));
     std::fs::File::open(path)
         .and_then(|f| f.take((limit + 1) as u64).read_to_end(&mut out))
         .map_err(|e| format!("read {path}: {e}"))?;
@@ -76,13 +83,25 @@ fn bounded_read(path: &str, limit: usize) -> Result<Zeroizing<Vec<u8>>, String> 
 }
 fn run(args: &[String]) -> Result<(), String> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    match args.as_slice() {
+    let (hash, args) = match args.as_slice() {
+        ["--chain-hash", "SHA-384", rest @ ..] => (ChainHash::Sha384, rest),
+        ["--chain-hash", "SHA3-384", rest @ ..] => (ChainHash::Sha3_384, rest),
+        rest => (ChainHash::Sha3_384, rest),
+    };
+    match args {
         ["--help"] | ["-h"] => {
             println!("{HELP}");
             Ok(())
         }
-        ["create", chain, gen, ver, path] => {
-            let root = RootBackup::generate(&domain(chain, gen, ver)?)?;
+        ["create", chain, gen, ver, path, hash_option @ ..] => {
+            let mut domain = domain(chain, gen, ver)?;
+            domain.chain_hash = match *hash_option {
+                [] => hash,
+                ["SHA3-384"] => ChainHash::Sha3_384,
+                ["SHA-384"] => ChainHash::Sha384,
+                _ => return Err(HELP.into()),
+            };
+            let root = RootBackup::generate(&domain)?;
             backup(path, &root)?;
             println!("{}", root.address.checksummed());
             Ok(())
@@ -96,6 +115,36 @@ fn run(args: &[String]) -> Result<(), String> {
             backup(path, &b)?;
             create_file(public, &key.public_key)
         }
+        ["consent", chain, gen, ver, address, epoch, path, output] => {
+            let key: EverydayBackup = serde_json::from_slice(&bounded_read(path, 8192)?)
+                .map_err(|_| "invalid everyday backup")?;
+            let consent = key.consent(
+                &domain(chain, gen, ver)?,
+                address.parse().map_err(|_| "invalid root address")?,
+                number(epoch)?,
+            )?;
+            create_file(
+                output,
+                &serde_json::to_vec(&consent).map_err(|_| "cannot encode consent")?,
+            )
+        }
+        ["sign-transfer", backup_path, epoch, input, output]
+        | ["sign", _, backup_path, epoch, input, output] => {
+            let family = if args[0] == "sign" {
+                args[1]
+            } else {
+                "transfer"
+            };
+            let key: EverydayBackup = serde_json::from_slice(&bounded_read(backup_path, 8192)?)
+                .map_err(|_| "invalid everyday backup")?;
+            let signed = postfiat_rpc_sdk::root_accounts::sign_everyday_transaction(
+                &key,
+                number(epoch)?,
+                family,
+                &bounded_read(input, 128 * 1024)?,
+            )?;
+            create_file(output, &signed)
+        }
         ["export-public", path, public] => {
             let b: EverydayBackup = serde_json::from_slice(&bounded_read(path, 8192)?)
                 .map_err(|_| "invalid everyday backup")?;
@@ -105,7 +154,7 @@ fn run(args: &[String]) -> Result<(), String> {
             let root: RootBackup = serde_json::from_slice(&bounded_read(path, 4096)?)
                 .map_err(|_| "invalid root backup")?;
             let mut d = domain(chain, gen, ver)?;
-            d.chain_hash = root.chain_hash();
+            d.chain_hash = hash;
             let account = serde_json::json!({"address":root.address.to_string(), "public_key_hex":bytes_to_hex(&root.public_key(&d)?)});
             create_file(
                 output,
@@ -116,18 +165,19 @@ fn run(args: &[String]) -> Result<(), String> {
             let mut d = domain(chain, gen, ver)?;
             let root: RootBackup = serde_json::from_slice(&bounded_read(path, 4096)?)
                 .map_err(|_| "invalid root backup")?;
-            d.chain_hash = root.chain_hash();
-            let pk = bounded_read(public, EVERYDAY.public_key_len())?;
+            d.chain_hash = hash;
+            let consent: postfiat_types::EverydayKeyAppointment =
+                serde_json::from_slice(&bounded_read(public, 12 * 1024)?)
+                    .map_err(|_| "invalid public appointment consent")?;
+            let pk = consent.everyday_key()?;
             let (seq, epoch, fee, output, op) = match (*cmd, tail) {
-                ("appoint", [fee, out]) => {
-                    (1, 0, number(fee)?, out, Operation::Appoint(pk.to_vec()))
-                }
+                ("appoint", [fee, out]) => (1, 0, number(fee)?, out, Operation::Appoint(consent)),
                 ("replace", [seq, epoch, fee, out]) => (
                     number(seq)?,
                     number(epoch)?,
                     number(fee)?,
                     out,
-                    Operation::Replace(pk.to_vec()),
+                    Operation::Replace(consent),
                 ),
                 _ => return Err(HELP.into()),
             };

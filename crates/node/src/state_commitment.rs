@@ -773,6 +773,7 @@ fn validate_issued_supply_custody_inventory(
     // Deliberately exhaustive. Any new replicated field must be classified as
     // live issued custody or explicit non-custody before this code compiles.
     let LedgerState {
+        everyday_key_owners: _,
         accounts: _,
         asset_definitions,
         trustlines,
@@ -1302,6 +1303,14 @@ pub(super) fn append_ledger_state(
     pre_age_release_campaign_commitments: bool,
 ) -> io::Result<()> {
     assert_ledger_state_commitment_inventory_complete(ledger);
+    if let Some(owners) = &ledger.everyday_key_owners {
+        append_canonical_usize(bytes, "ledger.everyday_key_count", owners.len());
+        for (fingerprint, owner) in owners {
+            append_canonical_str(bytes, "ledger.everyday_key", fingerprint);
+            append_canonical_str(bytes, "ledger.everyday_owner", &owner.owner);
+            append_canonical_u64(bytes, "ledger.everyday_epoch", owner.epoch);
+        }
+    }
     let mut accounts = ledger.accounts.iter().collect::<Vec<_>>();
     accounts.sort_by(|left, right| left.address.cmp(&right.address));
     append_canonical_usize(bytes, "ledger.account_count", accounts.len());
@@ -1972,6 +1981,7 @@ pub(super) fn append_ledger_state(
 // build until its state-root commitment and regression are added here.
 fn assert_ledger_state_commitment_inventory_complete(ledger: &LedgerState) {
     let LedgerState {
+        everyday_key_owners: _,
         accounts: _,
         asset_definitions: _,
         trustlines: _,
@@ -2267,6 +2277,12 @@ pub(super) fn append_account(bytes: &mut Vec<u8>, prefix: &str, account: &Accoun
             &authority.everyday_scheme,
         );
         append_canonical_u64(bytes, &format!("{prefix}.key_epoch"), authority.epoch);
+        append_canonical_bool(bytes, &format!("{prefix}.free_edit"), authority.free_edit);
+        append_canonical_u64(
+            bytes,
+            &format!("{prefix}.protection_fees"),
+            authority.protection_fees,
+        );
     }
     if account.flags != 0 {
         append_canonical_u32(bytes, &format!("{prefix}.flags"), account.flags);

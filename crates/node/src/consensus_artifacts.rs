@@ -2037,9 +2037,10 @@ pub(super) fn verify_development_pq_payments(
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         if inner[64..72] != [0; 8] {
             let address = format!("pf{}", bytes_to_hex(&inner[84..104]));
-            if let Some((_, reason)) =
-                postfiat_execution::destination_address_rejection(&[("pq_exit", &address)])
-            {
+            if let Some((_, reason)) = postfiat_execution::destination_address_rejection_for_genesis(
+                genesis,
+                &[("pq_exit", &address)],
+            ) {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
             }
         }
@@ -3265,6 +3266,7 @@ pub(super) fn mempool_batch_domain(genesis: &Genesis) -> MempoolBatchDomain {
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
+        root_accounts: genesis.root_account_hash.is_some(),
     }
 }
 

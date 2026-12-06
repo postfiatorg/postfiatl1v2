@@ -46,7 +46,6 @@ pub const STATUS_ORDER_NOT_CACHED: u32 = 3;
 pub const STATUS_RATE_LIMITED: u32 = 4;
 pub const STATUS_INTERNAL_ERROR: u32 = 5;
 
-const ML_DSA_65_PUBKEY_BYTES: usize = 1952;
 const ML_DSA_65_SIG_BYTES: usize = 3309;
 const HASH_48_BYTES: usize = 48;
 
@@ -407,7 +406,10 @@ fn encode_signed_order(signed: &SignedOwnedTransferOrderV3) -> Result<Vec<u8>, S
     Ok(out)
 }
 
-fn decode_signed_order(buf: &[u8]) -> Result<SignedOwnedTransferOrderV3, String> {
+fn decode_signed_order(
+    buf: &[u8],
+    scheme: postfiat_crypto_provider::SignatureScheme,
+) -> Result<SignedOwnedTransferOrderV3, String> {
     let mut owner_pubkey_raw: Option<Vec<u8>> = None;
     let mut owner_sig_raw: Option<Vec<u8>> = None;
     let mut domain: Option<OwnedCertificateDomain> = None;
@@ -422,11 +424,9 @@ fn decode_signed_order(buf: &[u8]) -> Result<SignedOwnedTransferOrderV3, String>
         match num {
             1 => {
                 let raw = wire_bytes(&val, "order.owner_pubkey")?;
-                if raw.len() != ML_DSA_65_PUBKEY_BYTES
-                    && !postfiat_types::root_accounts::is_everyday_public_key_len(raw.len())
-                {
+                if raw.len() != scheme.public_key_len() {
                     return Err(format!(
-                        "owner_pubkey must be {ML_DSA_65_PUBKEY_BYTES} bytes, got {}",
+                        "owner_pubkey size does not match {scheme:?}, got {}",
                         raw.len()
                     ));
                 }
@@ -434,12 +434,9 @@ fn decode_signed_order(buf: &[u8]) -> Result<SignedOwnedTransferOrderV3, String>
             }
             2 => {
                 let raw = wire_bytes(&val, "order.owner_signature")?;
-                if raw.len() != ML_DSA_65_SIG_BYTES
-                    && !(cfg!(feature = "new-devnet-accounts")
-                        && raw.len() == postfiat_types::root_accounts::EVERYDAY.signature_len())
-                {
+                if raw.len() != scheme.signature_len() {
                     return Err(format!(
-                        "owner_signature must be {ML_DSA_65_SIG_BYTES} bytes, got {}",
+                        "owner_signature size does not match {scheme:?}, got {}",
                         raw.len()
                     ));
                 }
@@ -474,13 +471,9 @@ fn decode_signed_order(buf: &[u8]) -> Result<SignedOwnedTransferOrderV3, String>
                     match f {
                         1 => {
                             let raw = wire_bytes(&v, "output.owner_pubkey")?;
-                            if raw.len() != ML_DSA_65_PUBKEY_BYTES
-                                && !postfiat_types::root_accounts::is_everyday_public_key_len(
-                                    raw.len(),
-                                )
-                            {
+                            if raw.len() != scheme.public_key_len() {
                                 return Err(format!(
-                                    "output.owner_pubkey must be {ML_DSA_65_PUBKEY_BYTES} bytes"
+                                    "output.owner_pubkey size does not match {scheme:?}"
                                 ));
                             }
                             pk = Some(raw.to_vec());
@@ -695,6 +688,13 @@ pub fn decode_fastpay_rpc_v2_frame(
 pub fn decode_fastpay_rpc_v2_body(
     body: &[u8],
 ) -> Result<FastPayRpcV2Request, FastPayRpcV2DecodeError> {
+    decode_fastpay_rpc_v2_body_for_scheme(body, postfiat_crypto_provider::SignatureScheme::MlDsa65)
+}
+
+fn decode_fastpay_rpc_v2_body_for_scheme(
+    body: &[u8],
+    scheme: postfiat_crypto_provider::SignatureScheme,
+) -> Result<FastPayRpcV2Request, FastPayRpcV2DecodeError> {
     if body.is_empty() || body.len() > MAX_FASTPAY_V2_FRAME_BYTES {
         return Err(FastPayRpcV2DecodeError::FrameTooLarge(body.len()));
     }
@@ -754,7 +754,8 @@ pub fn decode_fastpay_rpc_v2_body(
             let raw = sign_bytes.ok_or_else(|| {
                 FastPayRpcV2DecodeError::Malformed("missing sign_req payload".to_string())
             })?;
-            let signed = decode_signed_order(raw).map_err(FastPayRpcV2DecodeError::Malformed)?;
+            let signed =
+                decode_signed_order(raw, scheme).map_err(FastPayRpcV2DecodeError::Malformed)?;
             FastPayRpcV2MethodPayload::OwnedSignV3(signed)
         }
         METHOD_OWNED_APPLY_V3_FAST => {
@@ -812,6 +813,7 @@ pub fn decode_fastpay_rpc_v2_body(
                             decode_signed_order(
                                 wire_bytes(&v, "apply_full.signed_order")
                                     .map_err(FastPayRpcV2DecodeError::Malformed)?,
+                                scheme,
                             )
                             .map_err(FastPayRpcV2DecodeError::Malformed)?,
                         );
@@ -1086,6 +1088,10 @@ fn handle_framed_stream<S: Read + Write>(
     event_log: Option<&Mutex<std::fs::File>>,
     limiter: &PerIpRateLimiter,
 ) {
+    let Ok(genesis) = crate::NodeStore::new(data_dir).read_genesis() else {
+        return;
+    };
+    let scheme = genesis.account_signature_scheme(false);
     let mut header = [0u8; 5];
     loop {
         match stream.read_exact(&mut header) {
@@ -1147,7 +1153,7 @@ fn handle_framed_stream<S: Read + Write>(
             continue;
         }
 
-        let (method_label, response) = match decode_fastpay_rpc_v2_body(&body) {
+        let (method_label, response) = match decode_fastpay_rpc_v2_body_for_scheme(&body, scheme) {
             Ok(req) => {
                 let label = match &req.payload {
                     FastPayRpcV2MethodPayload::OwnedSignV3(_) => "owned_sign_v3_v2",

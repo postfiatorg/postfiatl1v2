@@ -3143,6 +3143,7 @@ pub fn native_pft_supply_breakdown(
     // Deliberately exhaustive. A new ledger or shielded-state field fails the
     // build until it is classified as native custody or explicitly non-native.
     let LedgerState {
+        everyday_key_owners: _,
         accounts,
         asset_definitions: _,
         trustlines: _,
@@ -3227,6 +3228,13 @@ pub fn native_pft_supply_breakdown(
             return Err(duplicate("account", &account.address));
         }
         add(&mut total, u128::from(account.balance), "account balances")?;
+        if let Some(authority) = &account.root_authority {
+            add(
+                &mut total,
+                u128::from(authority.protection_fees),
+                "protected fee reserves",
+            )?;
+        }
     }
     let mut attestor_ids = std::collections::BTreeSet::new();
     for attestor in nav_attestors {

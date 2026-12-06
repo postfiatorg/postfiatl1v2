@@ -431,9 +431,10 @@ fn validate_lower_hex_len(field: &str, value: &str, len: usize) -> Result<(), St
 }
 
 fn validate_signer_address(algorithm: &str, field: &str, value: &str) -> Result<(), String> {
-    if cfg!(feature = "new-devnet-accounts") && algorithm == root_accounts::EVERYDAY.algorithm_id()
-        && root_accounts::RootAddress::is_canonical(value) {
-        return Ok(());
+    if cfg!(feature = "new-devnet-accounts") && algorithm == root_accounts::EVERYDAY.algorithm_id() {
+        return root_accounts::RootAddress::is_canonical(value)
+            .then_some(())
+            .ok_or_else(|| format!("{field} must be a canonical root account address"));
     }
     validate_postfiat_address(field, value)
 }

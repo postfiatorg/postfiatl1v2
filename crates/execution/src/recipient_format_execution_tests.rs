@@ -73,6 +73,11 @@
             // Legacy behavior: the plain entrypoint credits the malformed key.
             let mut legacy_ledger = ledger.clone();
             let legacy = execute_transfer(&genesis, &mut legacy_ledger, &transfer);
+            if genesis.root_account_hash.is_some() {
+                assert_eq!(legacy.code, "invalid_recipient_address");
+                assert_eq!(legacy_ledger, ledger);
+                continue;
+            }
             assert!(legacy.accepted, "{to}: {legacy:?}");
             assert_eq!(legacy_ledger.account(&to).expect("legacy credit").balance, 25);
 
@@ -166,6 +171,11 @@
             );
             let mut legacy_ledger = ledger.clone();
             let legacy = execute_payment_v2(&genesis, &mut legacy_ledger, &payment);
+            if genesis.root_account_hash.is_some() {
+                assert_eq!(legacy.code, "invalid_recipient_address");
+                assert_eq!(legacy_ledger, ledger);
+                continue;
+            }
             assert!(legacy.accepted, "{to}: {legacy:?}");
 
             let mut pre_ledger = ledger.clone();
@@ -254,6 +264,11 @@
                 RECIPIENT_FORMAT_TEST_ACTIVATION_HEIGHT - 1,
                 AssetExecutionCompatibility::strict(),
             );
+            if genesis.root_account_hash.is_some() {
+                assert_eq!(legacy.code, "invalid_recipient_address");
+                assert_eq!(legacy_ledger, ledger);
+                continue;
+            }
             assert!(legacy.accepted, "{to}: {legacy:?}");
 
             let mut pre_ledger = ledger.clone();

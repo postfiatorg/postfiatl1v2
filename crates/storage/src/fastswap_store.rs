@@ -1397,7 +1397,11 @@ fn apply_record(
                     .objects
                     .get(key)
                     .ok_or(FastSwapStoreError::Conflict("exit input is absent"))?;
-                if object.owner_pubkey != effects.claim.owner_pubkey
+                if object.owner_address != effects.claim.owner_address
+                    || !object.matches_owner(
+                        effects.claim.owner_address.as_deref().unwrap_or(""),
+                        &effects.claim.owner_pubkey,
+                    )
                     || object.asset_id != effects.claim.asset_id
                     || object.asset_rule_hash != effects.claim.asset_rule_hash
                     || !matches!(

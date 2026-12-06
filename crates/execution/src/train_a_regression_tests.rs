@@ -35,7 +35,7 @@ use postfiat_types::{
 };
 
 use crate::fastswap_bridge::{
-    asset_definition_hash, execute_fastlane_deposit, FastLaneBridgeError,
+    asset_definition_hash, execute_fastlane_deposit_with_compatibility, FastLaneBridgeError,
 };
 use crate::fastswap_control::{
     execute_fastlane_control_with_compatibility, register_fastlane_asset_rule,
@@ -1178,6 +1178,9 @@ fn fastlane_permit_fixture(revoked_at_height: u64) -> FastLanePermitFixture {
         funded_account(&issuer, 50_000_000),
         funded_account(&holder, 50_000_000),
     ]);
+    if genesis.root_account_hash.is_some() {
+        crate::tests::initialize_appointment_index(&mut ledger);
+    }
     let compat =
         AssetExecutionCompatibility::strict().with_asset_gate_v1_activation_height(Some(1));
     let gated_id = create_gated_asset(
@@ -1378,8 +1381,15 @@ fn pillar8_m1_fastlane_revoke_holder_permit_blocks_deposit() {
     );
 
     // Deposit referencing the revoked permit MUST fail with HolderPermitInvalid!
-    let err = execute_fastlane_deposit(&mut ledger, &signed_deposit, &chain_domain, &rule, 6)
-        .unwrap_err();
+    let err = execute_fastlane_deposit_with_compatibility(
+        &mut ledger,
+        &signed_deposit,
+        &chain_domain,
+        &rule,
+        6,
+        AssetExecutionCompatibility::strict().with_account_profile(&test_genesis()),
+    )
+    .unwrap_err();
     assert_eq!(err, FastLaneBridgeError::HolderPermitInvalid);
 }
 
@@ -1410,20 +1420,22 @@ fn fastlane_deposit_honours_the_recorded_revocation_height() {
     ledger
         .revoked_fast_lane_holder_permits
         .insert(bytes_to_hex(&fixture.permit.permit_id.0), 8);
-    let before = execute_fastlane_deposit(
+    let before = execute_fastlane_deposit_with_compatibility(
         &mut ledger.clone(),
         &fixture.signed_deposit,
         &fixture.chain_domain,
         &fixture.rule,
         6,
+        AssetExecutionCompatibility::strict().with_account_profile(&test_genesis()),
     );
     assert!(before.is_ok(), "{before:?}");
-    let at = execute_fastlane_deposit(
+    let at = execute_fastlane_deposit_with_compatibility(
         &mut ledger,
         &fixture.signed_deposit,
         &fixture.chain_domain,
         &fixture.rule,
         8,
+        AssetExecutionCompatibility::strict().with_account_profile(&test_genesis()),
     );
     assert_eq!(at.unwrap_err(), FastLaneBridgeError::HolderPermitInvalid);
 }
@@ -1532,9 +1544,15 @@ fn fastlane_deposit_checks_the_destination_through_the_asset_gate() {
         signature,
     };
     // Before the gate the old rules apply: the permit alone decides.
-    assert!(
-        execute_fastlane_deposit(&mut ledger.clone(), &signed, &chain_domain, &rule, 6).is_ok()
-    );
+    assert!(execute_fastlane_deposit_with_compatibility(
+        &mut ledger.clone(),
+        &signed,
+        &chain_domain,
+        &rule,
+        6,
+        AssetExecutionCompatibility::strict().with_account_profile(&test_genesis())
+    )
+    .is_ok());
     let before = ledger.clone();
     let refused = crate::fastswap_bridge::execute_fastlane_deposit_with_compatibility(
         &mut ledger,
@@ -1542,7 +1560,7 @@ fn fastlane_deposit_checks_the_destination_through_the_asset_gate() {
         &chain_domain,
         &rule,
         6,
-        compat,
+        compat.with_account_profile(&test_genesis()),
     );
     assert_eq!(
         refused.unwrap_err(),
@@ -1810,8 +1828,11 @@ fn pillar2_fastpay_fee_v1_formula_admission_and_account_soft_cap() {
         max_recovery_blocks: 50,
     };
     let mut single_ledger = LedgerState::new(vec![funded_account(&owner, 1000)]);
+    if crate::tests::root_fixture_enabled() {
+        crate::tests::initialize_appointment_index(&mut single_ledger);
+    }
     single_ledger.owned_objects.push(OwnedObject {
-        owner_address: None,
+        owner_address: crate::tests::root_fixture_enabled().then(|| owner.address.clone()),
         id: "owned-1".to_string(),
         owner_pubkey_hex: owner.public_key_hex.clone(),
         asset: OWNED_NATIVE_ASSET.to_string(),
@@ -1847,7 +1868,7 @@ fn pillar2_fastpay_fee_v1_formula_admission_and_account_soft_cap() {
         &owner.keypair,
         OWNED_TRANSFER_CONTEXT_V3,
         &signing,
-        false,
+        true,
     );
     let signed = SignedOwnedTransferOrderV3 {
         order,

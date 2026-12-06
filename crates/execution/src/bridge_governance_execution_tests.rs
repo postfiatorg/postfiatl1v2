@@ -1885,7 +1885,7 @@
         let key_pair = ml_dsa_65_keygen().expect("keygen");
         let public_key_hex = bytes_to_hex(&key_pair.public_key);
         let from = fixture_address(&key_pair.public_key);
-        let to = "pfnewrecipient0000000000000000000000000".to_string();
+        let to = fixture_destination("pfnewrecipient0000000000000000000000000");
         let ledger = LedgerState::new(vec![fixture_account(from, 200, Some(public_key_hex))]);
         let no_memo = signed_payment_v2(&genesis, &key_pair, to.clone(), 10, 1, 1, Vec::new());
         let with_memo = signed_payment_v2(
@@ -1927,7 +1927,7 @@
     fn payment_v2_tx_id_is_domain_separated_from_legacy_transfer() {
         let genesis = fixture_genesis("postfiat-local");
         let key_pair = ml_dsa_65_keygen().expect("keygen");
-        let to = "bridge-recipient-000000000000000000000000".to_string();
+        let to = fixture_destination("bridge-recipient-000000000000000000000000");
         let transfer = signed_transfer(&genesis, &key_pair, to.clone(), 25, 3, 1);
         let payment = signed_payment_v2(&genesis, &key_pair, to, 25, 3, 1, Vec::new());
 
@@ -1943,7 +1943,7 @@
         let transfer = signed_transfer(
             &genesis,
             &key_pair,
-            "bridge-recipient-000000000000000000000000".to_string(),
+            fixture_destination("bridge-recipient-000000000000000000000000"),
             25,
             3,
             11,

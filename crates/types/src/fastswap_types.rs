@@ -629,6 +629,9 @@ impl FastLaneDepositReceiptV1 {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FastLaneExitClaimV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    pub owner_address: Option<String>,
     pub exit_claim_id: FastSwapExitClaimIdV1,
     pub committee: FastSwapCommitteeDomainV1,
     pub owner_pubkey: Vec<u8>,
@@ -636,6 +639,15 @@ pub struct FastLaneExitClaimV1 {
     pub asset_id: FastAssetIdV1,
     pub asset_rule_hash: FastAssetRuleHashV1,
     pub amount_atoms: u64,
+}
+
+impl FastAssetObjectV1 {
+    pub fn matches_owner(&self, address: &str, key: &[u8]) -> bool {
+        match self.owner_address.as_deref() {
+            Some(owner) => owner == address,
+            None => self.owner_pubkey == key,
+        }
+    }
 }
 
 impl FastLaneExitClaimV1 {
@@ -649,6 +661,9 @@ impl FastLaneExitClaimV1 {
         encoder.fixed(&self.asset_id.0)?;
         encoder.fixed(&self.asset_rule_hash.0)?;
         encoder.u64(self.amount_atoms);
+        if let Some(owner) = &self.owner_address {
+            encoder.string(owner)?;
+        }
         Ok(encoder.finish())
     }
 }

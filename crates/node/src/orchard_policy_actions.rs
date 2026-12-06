@@ -3787,6 +3787,9 @@ fn validate_asset_orchard_egress_payload_for_genesis(
     payload: &AssetOrchardEgressActionPayload,
 ) -> io::Result<()> {
     validate_asset_orchard_egress_payload(payload)?;
+    if genesis.root_account_hash.is_some() && !postfiat_types::root_accounts::RootAddress::is_canonical(&payload.to) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "asset egress requires a root account destination"));
+    }
     let genesis_hash_32 = asset_orchard_domain_genesis_hash(&genesis_hash(genesis))
         .map_err(invalid_data)?;
     let pool_domain = AssetOrchardSwapAction::expected_pool_domain(

@@ -94,7 +94,17 @@ impl AdmissionSnapshot {
                 }
             };
         }
-        source_family!(&state.pending_asset_transactions);
+        for e in &state.pending_asset_transactions {
+            ids.insert(e.tx_id.clone());
+            if !e.transaction.unsigned.operation.is_root_control() {
+                add(
+                    &e.transaction.unsigned.source,
+                    e.transaction.unsigned.sequence,
+                    false,
+                    1,
+                );
+            }
+        }
         source_family!(&state.pending_escrow_transactions);
         source_family!(&state.pending_nft_transactions);
         source_family!(&state.pending_offer_transactions);

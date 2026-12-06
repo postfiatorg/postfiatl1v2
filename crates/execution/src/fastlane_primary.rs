@@ -1,4 +1,4 @@
-use crate::apply_owned_deposit;
+use crate::apply_owned_deposit_for_profile;
 use crate::fastswap_bridge::execute_fastlane_redeem;
 use crate::fastswap_checkpoint::anchor_fastlane_checkpoint;
 
@@ -178,7 +178,12 @@ pub fn execute_fastlane_primary_transaction_with_compatibility(
                      orders now or later, so the funds could not leave the owned lane",
                 );
             }
-            match apply_owned_deposit(ledger, signed, finalized_height) {
+            match apply_owned_deposit_for_profile(
+                ledger,
+                signed,
+                finalized_height,
+                compatibility.root_accounts_active,
+            ) {
                 Ok(_) => Receipt::accepted(tx_id, "signed account-to-FastPay deposit applied")
                     .with_code(OWNED_DEPOSIT_APPLIED)
                     .with_fee_policy(signed.deposit.fee_pft, signed.deposit.fee_pft, 1, 0),
@@ -190,6 +195,17 @@ pub fn execute_fastlane_primary_transaction_with_compatibility(
             }
         }
         FastLanePrimaryOperationV1::Redeem { signed } => {
+            if (compatibility.root_accounts_active || ledger.everyday_key_owners.is_some())
+                && !postfiat_types::root_accounts::RootAddress::is_canonical(
+                    &signed.claim.destination_address,
+                )
+            {
+                return Receipt::rejected(
+                    tx_id,
+                    "invalid_recipient_address",
+                    "redeem requires a root account destination",
+                );
+            }
             let Some(committee) = ledger
                 .fastswap_committees
                 .iter()

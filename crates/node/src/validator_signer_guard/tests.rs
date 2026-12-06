@@ -2472,6 +2472,7 @@ mod fastswap_rule {
             exit_id: FastLaneExitIdV1([6; 48]),
             consumed: vec![object(5, 1)],
             claim: FastLaneExitClaimV1 {
+                owner_address: None,
                 exit_claim_id: FastSwapExitClaimIdV1([6; 48]),
                 committee: domain(),
                 owner_pubkey: vec![1, 2, 3],

@@ -510,7 +510,7 @@ fn b23_partial_fill_cancel_buyer_redeems() {
 
 #[test]
 fn b23_legacy_hash_baseline() {
-    crate::tests::pin_historical_fixture();
+    let _historical_fixture = crate::tests::pin_historical_fixture();
     let (_, mut ledger, _, _) = facility_fixture(false);
     let route = &ledger.pftl_uniswap_routes[0];
     let policy = &route.v2.as_ref().unwrap().primary_market_policy;

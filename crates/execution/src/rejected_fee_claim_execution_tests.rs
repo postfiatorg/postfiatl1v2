@@ -525,12 +525,7 @@ fn asset_escrow_nft_offer_and_atomic_swap_effect_rejections_claim_fees() {
     let mut ledger = atomic.ledger.clone();
     let refusal = execute_atomic_swap_transaction_with_compatibility(
         &atomic.genesis, &mut ledger, &foreign, FEE_CLAIM_HEIGHT, rules);
-    if root_fixture_enabled() {
-        // The unknown scheme cannot encode a root-sized owner address.
-        assert_eq!(refusal.code, "bad_atomic_swap_envelope");
-    } else {
-        assert_receipt_reason(&refusal, "unsupported_signature_algorithm", "unsupported algorithm `unknown`");
-    }
+    assert_receipt_reason(&refusal, "unsupported_signature_algorithm", "unsupported algorithm `unknown`");
     assert_eq!(ledger, atomic.ledger);
 
     let mut wrong_envelope = atomic.transaction.clone();
@@ -889,7 +884,7 @@ fn fee_claim_exclusions_cover_expiry_and_disabled_features_only() {
 
 #[test]
 fn legacy_payment_scheme_errors_preserve_receipt_text_and_ledger() {
-    crate::tests::pin_historical_fixture();
+    let _historical_fixture = crate::tests::pin_historical_fixture();
     let fixture = fee_claim_fixture(1_000);
     let rules = fee_claim_rules(Some(FEE_CLAIM_HEIGHT));
     let valid = signed_payment_v2_with_minimum_fee(
@@ -950,7 +945,7 @@ fn assert_receipt_reason(receipt: &Receipt, code: &str, message: &str) {
 
 #[test]
 fn legacy_fee_claim_refuses_authenticated_ml_dsa_87_payment() {
-    crate::tests::pin_historical_fixture();
+    let _historical_fixture = crate::tests::pin_historical_fixture();
     use postfiat_crypto_provider::{signature, SignatureScheme, TX_SIGNATURE_CONTEXT};
     let scheme = SignatureScheme::MlDsa87;
     let key = signature::keygen_from_seed(scheme, &[7; 32]).unwrap();

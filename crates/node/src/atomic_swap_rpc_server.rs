@@ -13,7 +13,7 @@ fn rpc_serve_destination_address_rejection(
     }
     let reject = |fields: &[(&'static str, &str)]| {
         #[cfg(feature = "new-devnet-accounts")]
-        if fields.iter().any(|(_, address)| postfiat_types::root_accounts::RootAddress::is_canonical(address)) {
+        if !fields.is_empty() {
             if let Ok(genesis) = NodeStore::new(data_dir).read_genesis() {
                 return postfiat_execution::destination_address_rejection_for_genesis(&genesis, fields);
             }

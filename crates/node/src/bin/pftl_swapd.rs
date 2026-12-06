@@ -3,7 +3,7 @@ use postfiat_node::{
     authorize_and_journal_pftl_swap_intent, batch_archive_payload_hash, build_pftl_swap_quote,
     capture_pftl_swap_state_identity, create_asset_orchard_ingress,
     create_asset_orchard_ingress_batch, create_asset_orchard_private_egress_batch,
-    create_shielded_atomic_batch, find_pftl_swap_intent_replay, find_pftl_swap_quote,
+    create_shielded_atomic_batch, find_pftl_swap_intent_replay_at, find_pftl_swap_quote,
     live_consensus_v2_context, live_consensus_v2_timeout_qc_merge_activation_height,
     load_pftl_swap_journal, load_pftl_swap_quote_store, read_consensus_v2_qc_graph_for_proposal,
     record_pftl_swap_stage_timings, recover_pftl_swap_journal,
@@ -457,13 +457,16 @@ fn handle_request(
                     io::Error::new(io::ErrorKind::InvalidInput, "signed_intent is required")
                 })?)
                 .map_err(invalid_data)?;
-            signed_intent.verify()?;
             let existing = {
                 let _private_state = state
                     .private_state_lock
                     .lock()
                     .map_err(|_| invalid_data("private state lock poisoned"))?;
-                find_pftl_swap_intent_replay(&config.journal_file, &signed_intent)?
+                find_pftl_swap_intent_replay_at(
+                    &config.journal_file,
+                    &config.data_dir,
+                    &signed_intent,
+                )?
             };
             if let Some(existing) = existing.as_ref() {
                 let entry = resolve_published_swap(state, &existing.idempotency_key)?;
@@ -1174,6 +1177,7 @@ fn execute_prepublication(
         .count();
     let request_id = pftl_swap_proving_request_id(swap_id);
     let preflight_start = Instant::now();
+    signed_intent.verify_at(&config.data_dir)?;
     revalidate_pftl_swap_quote_for_execution(&config.data_dir, quote)?;
     let build_identity = capture_pftl_swap_state_identity(&config.data_dir)?;
     let preflight_ns = elapsed_ns(preflight_start);
@@ -1231,6 +1235,7 @@ fn execute_prepublication(
     )?;
 
     let final_revalidation_start = Instant::now();
+    signed_intent.verify_at(&config.data_dir)?;
     revalidate_pftl_swap_quote_for_execution(&config.data_dir, quote)?;
     let final_revalidation_ns = elapsed_ns(final_revalidation_start);
     if DAEMON_SHUTDOWN.load(Ordering::Acquire) {

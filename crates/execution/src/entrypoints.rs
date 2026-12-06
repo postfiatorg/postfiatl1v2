@@ -174,17 +174,9 @@ struct OfferFillPlan {
     taker_sends_amount: u64,
 }
 
-fn account_schemes(_genesis: &Genesis, _root_control: bool) -> AllowedSchemes {
-    #[cfg(feature = "new-devnet-accounts")]
-    if _genesis.root_account_hash.is_some() {
-        let scheme = if _root_control {
-            postfiat_types::root_accounts::ROOT
-        } else {
-            postfiat_types::root_accounts::EVERYDAY
-        };
-        return AllowedSchemes::new(scheme, &[]).expect("profile scheme is built");
-    }
-    AllowedSchemes::default()
+fn account_schemes(genesis: &Genesis, root_control: bool) -> AllowedSchemes {
+    AllowedSchemes::new(genesis.account_signature_scheme(root_control), &[])
+        .expect("genesis selects a supported account scheme")
 }
 
 #[derive(Clone, Copy)]
@@ -211,7 +203,7 @@ fn verify_appointed_key(
     message: &[u8],
     signature: &[u8],
 ) -> Result<(), AccountAuthError> {
-    use postfiat_types::root_accounts::{everyday_lane_context, EVERYDAY};
+    use postfiat_types::root_accounts::EVERYDAY;
     let appointment = account
         .root_authority
         .as_ref()
@@ -222,10 +214,15 @@ fn verify_appointed_key(
     {
         return Err(AccountAuthError::SenderMismatch);
     }
+    verify_at_epoch(public_key, domain, message, signature, appointment.epoch)
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+fn verify_at_epoch(public_key: &[u8], domain: &[u8], message: &[u8], signature: &[u8], epoch: u64) -> Result<(), AccountAuthError> {
     verify_signature(
-        EVERYDAY,
+        postfiat_types::root_accounts::EVERYDAY,
         public_key,
-        &everyday_lane_context(domain, appointment.epoch),
+        &postfiat_types::root_accounts::everyday_lane_context(domain, epoch),
         message,
         signature,
     )
@@ -233,7 +230,7 @@ fn verify_appointed_key(
 }
 
 /// The primary lane supplies its existing application domain in addition to the appointment epoch.
-fn verify_lane_account(
+pub fn verify_lane_account(
     ledger: &LedgerState,
     sender: &str,
     algorithm: &str,
@@ -373,6 +370,13 @@ fn execute_transfer_checked(
 
     if let Err(error) = transfer.validate_with_allowed_schemes(allowed_schemes) {
         return Receipt::rejected(tx_id, "bad_transfer_envelope", error);
+    }
+    if genesis.root_account_hash.is_some() {
+        if let Some((code, message)) = destination_address_rejection_for_genesis(
+            genesis, &transfer_destination_addresses(transfer),
+        ) {
+            return Receipt::rejected(tx_id, code, message);
+        }
     }
 
     if transfer.unsigned.chain_id != genesis.chain_id {
@@ -668,6 +672,13 @@ fn execute_payment_v2_checked(
 
     if let Err(error) = payment.validate_with_allowed_schemes(&account_schemes(genesis, false)) {
         return Receipt::rejected(tx_id, "bad_payment_envelope", error);
+    }
+    if genesis.root_account_hash.is_some() {
+        if let Some((code, message)) = destination_address_rejection_for_genesis(
+            genesis, &payment_v2_destination_addresses(payment),
+        ) {
+            return Receipt::rejected(tx_id, code, message);
+        }
     }
 
     if payment.unsigned.chain_id != genesis.chain_id {
@@ -1108,6 +1119,9 @@ fn execute_asset_transaction_with_checked_preimage(
     orchard_balances: &[AssetOrchardAssetBalance],
     paired_orchard_credit: u64,
 ) -> Receipt {
+    if transaction.unsigned.operation.requires_root_profile() && genesis.root_account_hash.is_none() {
+        return Receipt::rejected(tx_id, "root_profile_inactive", "root profile is inactive");
+    }
     let allow_legacy_vault_bridge_consume_supply_operator =
         !compatibility.bridge_verification_rules_active(block_height);
     if let Err(error) = transaction
@@ -1131,7 +1145,7 @@ fn execute_asset_transaction_with_checked_preimage(
         return Receipt::rejected(tx_id, code, error);
     }
 
-    if compatibility.recipient_format_active(block_height) {
+    if genesis.root_account_hash.is_some() || compatibility.recipient_format_active(block_height) {
         if let Some((code, message)) =
             destination_address_rejection_for_genesis(genesis, &asset_transaction_destination_addresses(transaction))
         {
@@ -1206,6 +1220,13 @@ fn execute_asset_transaction_with_checked_preimage(
         Err(error) => return Receipt::rejected(tx_id, "bad_signature", error.to_string()),
     };
 
+    let control = transaction.unsigned.operation.root_appointment();
+    if let Some(op) = control {
+        let epoch = ledger.account(&op.account).and_then(|a| a.root_authority.as_ref()).map_or(0, |a| a.epoch);
+        if epoch != op.epoch || epoch.checked_add(1) != Some(transaction.unsigned.sequence) {
+            return Receipt::rejected(tx_id, "bad_key_epoch", "root sequence or epoch mismatch");
+        }
+    }
     if let Err(error) = verify_account_signature(genesis, ledger, &transaction.unsigned.source,
         scheme, &public_key, signing_bytes, &signature) {
         return error.receipt(tx_id, "asset transaction source does not match public key");
@@ -1225,7 +1246,7 @@ fn execute_asset_transaction_with_checked_preimage(
         }
     }
 
-    let Some(expected_sequence) = source.sequence.checked_add(1) else {
+    let Some(expected_sequence) = control.map_or(source.sequence, |op| op.epoch).checked_add(1) else {
         return Receipt::rejected(
             tx_id,
             "sequence_overflow",
@@ -1255,7 +1276,13 @@ fn execute_asset_transaction_with_checked_preimage(
         block_height,
         compatibility,
     );
-    if transaction.unsigned.fee < minimum_fee {
+    let prepaid = matches!(&transaction.unsigned.operation, AssetTransactionOperation::ReplaceEverydayKey(_))
+        && transaction.unsigned.fee == 0 && source.root_authority.as_ref().is_some_and(|a| a.free_edit);
+    let protected_charge = if control.is_some() {
+        source.root_authority.as_ref().map_or(0, |a| a.protection_fees).min(transaction.unsigned.fee)
+    } else { 0 };
+    let spendable_charge = transaction.unsigned.fee - protected_charge;
+    if transaction.unsigned.fee < minimum_fee && !prepaid {
         return Receipt::rejected(
             tx_id,
             "fee_too_low",
@@ -1270,15 +1297,15 @@ fn execute_asset_transaction_with_checked_preimage(
         );
     }
 
-    if source.balance < transaction.unsigned.fee {
+    if source.balance < spendable_charge {
         return Receipt::rejected(
             tx_id,
             "insufficient_funds",
             "source balance is too low for fee",
         );
     }
-    let source_after_fee = source.balance - transaction.unsigned.fee;
-    if let Some(message) = account_reserve_violation(&transaction.unsigned.source, source_after_fee)
+    let source_after_fee = source.balance - spendable_charge;
+    if let Some(message) = account_reserve_violation(&transaction.unsigned.source, source_after_fee).filter(|_| control.is_none() || spendable_charge != 0)
     {
         return Receipt::rejected(tx_id, "below_account_reserve", message)
             .with_fee_policy_and_state_expansion(
@@ -1302,7 +1329,11 @@ fn execute_asset_transaction_with_checked_preimage(
         source.public_key_hex = Some(transaction.public_key_hex.clone());
     }
     source.balance = source_after_fee;
-    source.sequence = expected_sequence;
+    if control.is_none() {
+        source.sequence = expected_sequence;
+    } else if let Some(authority) = &mut source.root_authority {
+        authority.protection_fees -= protected_charge;
+    }
 
     let mut bridge_hold_events = Vec::new();
     if let Err((code, message)) = apply_asset_operation(
@@ -1433,7 +1464,7 @@ pub fn execute_atomic_swap_transaction_with_compatibility(
             "atomic swap v1 permits holder-to-holder issued-asset legs only",
         );
     }
-    if let Err(error) = transaction.validate() {
+    if let Err(error) = transaction.validate_with_allowed_schemes(&account_schemes(genesis, false)) {
         return Receipt::rejected(tx_id, "bad_atomic_swap_envelope", error);
     }
     if transaction.unsigned.chain_id != genesis.chain_id {
@@ -1875,6 +1906,13 @@ fn execute_escrow_transaction_inner(
     if let Err(error) = transaction.validate_with_allowed_schemes(&account_schemes(genesis, false)) {
         return Receipt::rejected(tx_id, "bad_escrow_transaction_envelope", error);
     }
+    if genesis.root_account_hash.is_some() {
+        if let Some((code, message)) = destination_address_rejection_for_genesis(
+            genesis, &escrow_transaction_destination_addresses(transaction),
+        ) {
+            return Receipt::rejected(tx_id, code, message);
+        }
+    }
 
     if transaction.unsigned.chain_id != genesis.chain_id {
         return Receipt::rejected(
@@ -2103,6 +2141,13 @@ fn execute_nft_transaction_inner(
 
     if let Err(error) = transaction.validate_with_allowed_schemes(&account_schemes(genesis, false)) {
         return Receipt::rejected(tx_id, "bad_nft_transaction_envelope", error);
+    }
+    if genesis.root_account_hash.is_some() {
+        if let Some((code, message)) = destination_address_rejection_for_genesis(
+            genesis, &nft_transaction_destination_addresses(transaction),
+        ) {
+            return Receipt::rejected(tx_id, code, message);
+        }
     }
 
     if transaction.unsigned.chain_id != genesis.chain_id {
@@ -2608,12 +2653,13 @@ pub fn prepare_pq_account_debit_pinned(
 }
 
 pub fn check_pq_recipient(
+    genesis: &Genesis,
     ledger: &LedgerState,
     address: &str,
     height: u64,
     compatibility: AssetExecutionCompatibility,
 ) -> Result<(), &'static str> {
-    if destination_address_rejection(&[("pq_exit", address)]).is_some()
+    if destination_address_rejection_for_genesis(genesis, &[("pq_exit", address)]).is_some()
         || address == FEE_COLLECTOR_ADDRESS
     {
         return Err("pq_recipient_policy");

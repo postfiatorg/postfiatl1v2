@@ -1488,12 +1488,12 @@ fn root_controls_use_the_existing_mempool_and_block_executor() {
         store.read_ledger().unwrap(),
         NodeStore::new(&other_dir).read_ledger().unwrap()
     );
-    let key_a = EverydayBackup::generate().unwrap().restore().unwrap();
+    let key_a = EverydayBackup::generate().unwrap();
     let everyday = EverydayBackup::generate().unwrap();
     let key_b = everyday.restore().unwrap();
     for (operation, sequence) in [
-        (Operation::Appoint(key_a.public_key), 1),
-        (Operation::Replace(key_b.public_key.clone()), 2),
+        (Operation::Appoint(key_a.consent(&domain, root.address, 0).unwrap()), 1),
+        (Operation::Replace(everyday.consent(&domain, root.address, 1).unwrap()), 2),
     ] {
         let json = String::from_utf8(
             sign_control(&root, &domain, operation, sequence, sequence - 1, 400).unwrap(),
@@ -1502,7 +1502,7 @@ fn root_controls_use_the_existing_mempool_and_block_executor() {
         let request = serde_json::json!({"id": "control", "method":"mempool_submit_signed_asset_transaction_finality","params":{"signed_asset_transaction_json": &json}});
         assert!(
             serde_json::to_vec(&request).unwrap().len()
-                <= crate::rpc_http_edge::MAX_RPC_REQUEST_BYTES
+                <= postfiat_types::root_accounts::MAX_ROOT_RPC_BYTES
         );
         submit_signed_asset_transaction_json_to_mempool(SignedAssetTransactionJsonSubmitOptions {
             data_dir: data_dir.clone(),
@@ -1531,6 +1531,12 @@ fn root_controls_use_the_existing_mempool_and_block_executor() {
     let sender = root.address.to_string();
     drop(root);
     let recipient = postfiat_types::root_accounts::RootAddress([7; 32]).to_string();
+    let quote = transfer_fee_quote(TransferFeeQuoteOptions {
+        data_dir: data_dir.clone(), from: sender.clone(), to: recipient.clone(), amount: FUNDING,
+        sequence: None, memo_type: None, memo_format: None, memo_data: None,
+    }).unwrap();
+    let response = postfiat_rpc_sdk::success_response("quote", &quote, vec![]).unwrap();
+    postfiat_rpc_sdk::validate_response_kind(&response, postfiat_rpc_sdk::RpcResponseKind::TransferFeeQuote).unwrap();
     let unsigned = UnsignedTransfer {
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(&genesis),
@@ -1541,8 +1547,8 @@ fn root_controls_use_the_existing_mempool_and_block_executor() {
         from: sender.clone(),
         to: recipient.clone(),
         amount: FUNDING,
-        fee: 400,
-        sequence: 3,
+        fee: quote.minimum_fee,
+        sequence: quote.sequence,
     };
     let tx = SignedTransfer {
         signature_hex: bytes_to_hex(&everyday.sign(2, &unsigned.signing_bytes()).unwrap()),
@@ -1563,7 +1569,7 @@ fn root_controls_use_the_existing_mempool_and_block_executor() {
         Some(bytes_to_hex(&key_b.public_key).as_str())
     );
     assert_eq!(account.root_authority.as_ref().unwrap().epoch, 2);
-    assert_eq!(account.sequence, 3);
+    assert_eq!(account.sequence, 1);
     assert_eq!(state.account(&recipient).unwrap().balance, FUNDING);
     let inventory = owned_objects(OwnedObjectsOptions {
         data_dir: data_dir.clone(),

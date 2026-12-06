@@ -30,8 +30,8 @@ impl Domain {
 }
 
 pub enum Operation {
-    Appoint(Vec<u8>),
-    Replace(Vec<u8>),
+    Appoint(postfiat_types::EverydayKeyAppointment),
+    Replace(postfiat_types::EverydayKeyAppointment),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -73,8 +73,9 @@ impl Drop for RootBackup {
 }
 fn root_seeds(entropy: &[u8; 32]) -> Zeroizing<[u8; 96]> {
     let mut seeds = Zeroizing::new([0; 96]);
-    Hkdf::<Sha384>::new(Some(b"postfiat.root-backup.v1"), entropy)
-        .expand(b"SLH-DSA-SHA2-256s", seeds.as_mut())
+    let (mut prk, hkdf) = Hkdf::<Sha384>::extract(Some(b"postfiat.root-backup.v1"), entropy);
+    prk.as_mut_slice().zeroize();
+    hkdf.expand(b"SLH-DSA-SHA2-256s", seeds.as_mut())
         .expect("valid HKDF output length");
     seeds
 }
@@ -163,6 +164,37 @@ impl EverydayBackup {
             public_hex: bytes_to_hex(&key.public_key),
         })
     }
+    pub fn consent(
+        &self,
+        domain: &Domain,
+        owner: RootAddress,
+        epoch: u64,
+    ) -> Result<postfiat_types::EverydayKeyAppointment> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        domain.validate()?;
+        let key = self.restore()?;
+        let mut appointment = postfiat_types::EverydayKeyAppointment {
+            account: owner.to_string(),
+            epoch,
+            everyday_public_key_base64: STANDARD.encode(&key.public_key),
+            consent_signature_base64: String::new(),
+        };
+        let message = appointment.consent_bytes(
+            &domain.chain_id,
+            &bytes_to_hex(&domain.genesis),
+            domain.protocol_version,
+        );
+        let signature = signature::sign(
+            EVERYDAY,
+            &key.private_key,
+            postfiat_types::root_accounts::CONSENT_CONTEXT,
+            &message,
+        )
+        .map_err(|_| "cannot authorize appointment")?;
+        appointment.consent_signature_base64 = STANDARD.encode(signature);
+        Ok(appointment)
+    }
+
     pub fn restore(&self) -> Result<SignatureKeyPair> {
         if self.profile != 1 || self.scheme != EVERYDAY.algorithm_id() {
             return Err("invalid everyday backup");
@@ -184,23 +216,27 @@ pub fn sign_control(
     fee: u64,
 ) -> Result<Vec<u8>> {
     use postfiat_types::{
-        AssetTransactionOperation, EverydayKeyAppointment, SignedAssetTransaction,
-        UnsignedAssetTransaction, ADDRESS_NAMESPACE,
+        AssetTransactionOperation, SignedAssetTransaction, UnsignedAssetTransaction,
+        ADDRESS_NAMESPACE,
     };
-    let (key, first) = match &op {
-        Operation::Appoint(key) if epoch == 0 => (key, true),
-        Operation::Replace(key) if epoch > 0 && epoch < u64::MAX => (key, false),
+    let (appointment, first) = match op {
+        Operation::Appoint(consent) if epoch == 0 => (consent, true),
+        Operation::Replace(consent) if (1..u64::MAX).contains(&epoch) => (consent, false),
         _ => return Err("invalid key epoch"),
     };
-    signature::validate_public_key(EVERYDAY, key).map_err(|_| "invalid everyday key")?;
-    let appointment = EverydayKeyAppointment {
-        account: backup.address.to_string(),
-        epoch,
-        everyday_public_key_base64: base64::Engine::encode(
-            &base64::engine::general_purpose::STANDARD,
-            key,
-        ),
-    };
+    if appointment.account != backup.address.to_string()
+        || appointment.epoch != epoch
+        || sequence != epoch + 1
+    {
+        return Err("consent does not name the expected root account and epoch");
+    }
+    appointment
+        .verify_consent(
+            &domain.chain_id,
+            &bytes_to_hex(&domain.genesis),
+            domain.protocol_version,
+        )
+        .map_err(|_| "invalid appointment consent")?;
     let operation = if first {
         AssetTransactionOperation::AppointEverydayKey(appointment)
     } else {
@@ -245,6 +281,122 @@ impl EverydayBackup {
         let context = postfiat_types::root_accounts::everyday_context(epoch);
         signature::sign(EVERYDAY, &key.private_key, &context, preimage)
             .map_err(|_| "cannot sign transaction")
+    }
+}
+
+/// Sign an existing typed transaction on the everyday device. An atomic swap
+/// returns one authorization that the two parties can assemble in its envelope.
+pub fn sign_everyday_transaction(
+    backup: &EverydayBackup,
+    epoch: u64,
+    family: &str,
+    input: &[u8],
+) -> std::result::Result<Vec<u8>, String> {
+    use postfiat_types::*;
+    let key = backup.restore()?;
+    let sign = |scheme: &str, source: &str, bytes: &[u8]| -> std::result::Result<String, String> {
+        if epoch == 0 || scheme != EVERYDAY.algorithm_id() || !RootAddress::is_canonical(source) {
+            return Err("expected an appointed root-profile account".into());
+        }
+        signature::sign(
+            EVERYDAY,
+            &key.private_key,
+            &postfiat_types::root_accounts::everyday_context(epoch),
+            bytes,
+        )
+        .map(|sig| bytes_to_hex(&sig))
+        .map_err(|err| err.to_string())
+    };
+    macro_rules! account_tx {
+        ($unsigned:ty, $signed:ident, $source:ident, $destinations:expr) => {{
+            let unsigned: $unsigned = serde_json::from_slice(input).map_err(|e| e.to_string())?;
+            unsigned.validate()?;
+            let signature_hex = sign(
+                &unsigned.signature_algorithm_id,
+                &unsigned.$source,
+                &unsigned.signing_bytes(),
+            )?;
+            let signed = $signed {
+                unsigned,
+                signature_hex,
+                algorithm_id: EVERYDAY.algorithm_id().into(),
+                public_key_hex: bytes_to_hex(&key.public_key),
+            };
+            if $destinations(&signed)
+                .iter()
+                .any(|(_, dest)| !RootAddress::is_canonical(dest))
+            {
+                return Err("expected a canonical root account destination".into());
+            }
+            serde_json::to_vec(&signed).map_err(|e| e.to_string())
+        }};
+    }
+    match family {
+        "transfer" => account_tx!(
+            UnsignedTransfer,
+            SignedTransfer,
+            from,
+            postfiat_execution::transfer_destination_addresses
+        ),
+        "payment" => account_tx!(
+            UnsignedPaymentV2,
+            SignedPaymentV2,
+            from,
+            postfiat_execution::payment_v2_destination_addresses
+        ),
+        "escrow" => account_tx!(
+            UnsignedEscrowTransaction,
+            SignedEscrowTransaction,
+            source,
+            postfiat_execution::escrow_transaction_destination_addresses
+        ),
+        "nft" => account_tx!(
+            UnsignedNftTransaction,
+            SignedNftTransaction,
+            source,
+            postfiat_execution::nft_transaction_destination_addresses
+        ),
+        "offer" => account_tx!(
+            UnsignedOfferTransaction,
+            SignedOfferTransaction,
+            source,
+            |_tx: &SignedOfferTransaction| Vec::<(&str, &str)>::new()
+        ),
+        "asset" => {
+            let unsigned: UnsignedAssetTransaction =
+                serde_json::from_slice(input).map_err(|e| e.to_string())?;
+            if unsigned.operation.is_root_control() {
+                return Err("root controls require the offline root device".into());
+            }
+            account_tx!(
+                UnsignedAssetTransaction,
+                SignedAssetTransaction,
+                source,
+                postfiat_execution::asset_transaction_destination_addresses
+            )
+        }
+        "swap-leg-0" | "swap-leg-1" => {
+            let unsigned: UnsignedAtomicSwapTransaction =
+                serde_json::from_slice(input).map_err(|e| e.to_string())?;
+            unsigned.validate()?;
+            let owner = if family == "swap-leg-0" {
+                &unsigned.leg_0.owner
+            } else {
+                &unsigned.leg_1.owner
+            };
+            let auth = AtomicSwapAuthorization {
+                owner: owner.clone(),
+                algorithm_id: EVERYDAY.algorithm_id().into(),
+                public_key_hex: bytes_to_hex(&key.public_key),
+                signature_hex: sign(
+                    &unsigned.signature_algorithm_id,
+                    owner,
+                    &unsigned.signing_bytes(),
+                )?,
+            };
+            serde_json::to_vec(&auth).map_err(|e| e.to_string())
+        }
+        _ => Err("unknown transaction family".into()),
     }
 }
 

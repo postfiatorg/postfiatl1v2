@@ -129,7 +129,9 @@ pub fn destination_address_rejection_for_genesis(
         if postfiat_types::root_accounts::RootAddress::is_canonical(value) {
             None
         } else {
-            destination_address_rejection(&[(name, value)])
+            Some(("invalid_recipient_address", format!(
+                "{name} requires a canonical 32-byte root account address"
+            )))
         }
     })
 }

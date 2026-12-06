@@ -196,7 +196,7 @@ fn atomic_swap_tx_id_covers_every_envelope_and_authorization_field() {
 
 #[test]
 fn atomic_swap_both_parties_sign_the_identical_whole_trade_preimage() {
-    crate::tests::pin_historical_fixture();
+    let _historical_fixture = crate::tests::pin_historical_fixture();
     let key_0 = postfiat_crypto_provider::ml_dsa_65_keygen_from_seed(&[0x31; 32]);
     let key_1 = postfiat_crypto_provider::ml_dsa_65_keygen_from_seed(&[0x32; 32]);
     let mut transaction = atomic_swap_hash_fixture();

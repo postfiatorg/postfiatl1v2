@@ -495,6 +495,7 @@ fn fuzz_fastswap_auxiliary_codecs(iterations: usize) -> Result<FuzzTargetReport,
         nonce: [32; 32],
     };
     let exit_claim = FastLaneExitClaimV1 {
+        owner_address: None,
         exit_claim_id: postfiat_types::FastSwapExitClaimIdV1([33; 48]),
         committee: signed.intent.domain.clone(),
         owner_pubkey: signed.intent.party_0.owner_pubkey.clone(),

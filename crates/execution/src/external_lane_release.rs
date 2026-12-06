@@ -1709,7 +1709,7 @@ mod proof_tests {
             fx.ledger.accounts[0].balance,
             Some(fixture_public(&key)),
         );
-        let recipient = postfiat_crypto_provider::address_from_public_key(&fx.keys[0].public_key);
+        let recipient = fixture_address(&fx.keys[0].public_key);
         let amount = crate::ACCOUNT_RESERVE + 100;
         let (root, receipt_proof) = locked_receipt(LOCK, 7, &recipient, amount);
         let proof = EthereumExternalEventProofV1 {

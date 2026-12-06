@@ -562,7 +562,7 @@ fn b23_rev3_escrow_finish_buyer_redeems_and_cancel_conserves() {
 
 #[test]
 fn b23_rev3_funding_signing_bytes_keep_absent_extension_unchanged() {
-    crate::tests::pin_historical_fixture();
+    let _historical_fixture = crate::tests::pin_historical_fixture();
     let (genesis, ledger, key, mut op) = rev3_funding_fixture();
     op.funding_sequence = None;
     let tx = signed_asset_transaction_with_minimum_fee(

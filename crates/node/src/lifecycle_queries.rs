@@ -747,6 +747,8 @@ pub(super) fn root_faucet_account(
     })?;
     let mut account = Account::new(RootAddress::derive(hash, root).to_string(), balance, None);
     account.root_authority = Some(postfiat_types::RootAuthority {
+        free_edit: false,
+        protection_fees: 0,
         root_public_key_hex: bytes_to_hex(public_key),
         everyday_scheme: EVERYDAY.algorithm_id().into(),
         epoch: 0,
@@ -1048,6 +1050,7 @@ pub(super) fn init_with_genesis(
 pub fn genesis_ledger_state(genesis: &Genesis, faucet_account: Account) -> io::Result<LedgerState> {
     validate_genesis_faucet_balance(&faucet_account, genesis)?;
     let mut ledger = LedgerState::new(vec![faucet_account]);
+    ledger.everyday_key_owners = genesis.root_account_hash.map(|_| Default::default());
     ledger.external_lanes = genesis.genesis_external_lane_states();
     Ok(ledger)
 }
@@ -2558,12 +2561,12 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
     }
     let operation: AssetTransactionOperation =
         serde_json::from_str(&options.operation_json).map_err(invalid_data)?;
-    operation
-        .validate()
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
+    let scheme = genesis.account_signature_scheme(operation.is_root_control());
+    operation
+        .validate_for_signer(scheme.algorithm_id())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let ledger = admission_base_ledger(&store)?;
     let mempool = admission_snapshot(&store)?;
     let source_not_found = || {
@@ -2655,6 +2658,12 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
                 "sequence must be nonzero",
             ));
         }
+        None if operation.is_root_control() => sender
+            .root_authority
+            .as_ref()
+            .map_or(0, |a| a.epoch)
+            .checked_add(1)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "root sequence overflow"))?,
         None => mempool.next_sequence(&options.source, base_sequence.unwrap_or(sender.sequence))?,
     };
     let mempool_pending_for_sender = mempool.count(&options.source);
@@ -4420,13 +4429,21 @@ pub fn owned_objects(options: OwnedObjectsOptions) -> io::Result<OwnedObjectsRep
     drop(commit_lock);
     let mut objects = ledger
         .owned_objects
-        .into_iter()
+        .iter()
         .filter(|object| {
-            object.owner_pubkey_hex == options.owner_public_key_hex
+            postfiat_execution::current_owned_key(&ledger, object)
+                == Some(options.owner_public_key_hex.as_str())
                 && options
                     .asset
                     .as_ref()
                     .is_none_or(|asset| object.asset == *asset)
+        })
+        .cloned()
+        .map(|mut object| {
+            object
+                .owner_pubkey_hex
+                .clone_from(&options.owner_public_key_hex);
+            object
         })
         .collect::<Vec<_>>();
     objects.sort_by(|left, right| {
@@ -4836,7 +4853,9 @@ pub fn fastpay_fee_quote(options: FastPayFeeQuoteOptions) -> io::Result<FastPayF
         Some(pubkey_hex) => ledger
             .owned_objects
             .iter()
-            .filter(|object| object.owner_pubkey_hex == pubkey_hex)
+            .filter(|object| {
+                postfiat_execution::current_owned_key(&ledger, object) == Some(pubkey_hex)
+            })
             .count() as u64,
         None => 0,
     };

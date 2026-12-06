@@ -545,6 +545,16 @@ impl Genesis {
         self
     }
 
+    pub fn account_signature_scheme(&self, root_control: bool) -> postfiat_crypto_provider::signature::SignatureScheme {
+        if self.root_account_hash.is_none() {
+            postfiat_crypto_provider::signature::SignatureScheme::MlDsa65
+        } else if root_control {
+            root_accounts::ROOT
+        } else {
+            root_accounts::EVERYDAY
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         #[cfg(not(feature = "new-devnet-accounts"))]
         if self.root_account_hash.is_some() {
@@ -1229,17 +1239,13 @@ impl BatchArchiveEntry {
 }
 
 fn account_envelope_schemes(_algorithm: &str) -> postfiat_crypto_provider::AllowedSchemes {
-    #[cfg(feature = "new-devnet-accounts")]
-    for scheme in [root_accounts::EVERYDAY, root_accounts::ROOT] {
-        if _algorithm == scheme.algorithm_id() {
-            return postfiat_crypto_provider::AllowedSchemes::new(scheme, &[]).expect("built account scheme");
-        }
+    account_operation_schemes(_algorithm, false)
+}
+
+fn account_operation_schemes(algorithm: &str, root_control: bool) -> postfiat_crypto_provider::AllowedSchemes {
+    let scheme = if root_control { root_accounts::ROOT } else { root_accounts::EVERYDAY };
+    if cfg!(feature = "new-devnet-accounts") && scheme.is_built() && algorithm == scheme.algorithm_id() {
+        return postfiat_crypto_provider::AllowedSchemes::new(scheme, &[]).expect("scheme is built");
     }
     postfiat_crypto_provider::AllowedSchemes::default()
-}
-fn account_public_key_hex_cap(algorithm: &str) -> usize {
-    transfer_public_key_hex_cap(&account_envelope_schemes(algorithm))
-}
-fn account_signature_hex_cap(algorithm: &str) -> usize {
-    transfer_signature_hex_cap(&account_envelope_schemes(algorithm))
 }
