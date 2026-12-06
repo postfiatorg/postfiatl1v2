@@ -197,17 +197,21 @@ pub(crate) fn ordered_history_state_root(
 /// separate from the v3 hash so it cannot change the envelope preimage.
 fn validate_engine_ledger_commitments(ledger: &LedgerState) -> io::Result<()> {
     assert_ledger_state_commitment_inventory_complete(ledger);
-    #[cfg(feature = "keyed-ledger")]
-    let unique_beacons = ledger.beacon_finality_states.indexed_identities_unique();
-    #[cfg(not(feature = "keyed-ledger"))]
-    let unique_beacons: Option<bool> = None;
-    if !unique_beacons.unwrap_or_else(|| {
+    let scan_beacons = || {
         let mut beacons = std::collections::BTreeSet::new();
         ledger
             .beacon_finality_states
             .iter()
             .all(|s| beacons.insert((&s.route_profile_hash, s.route_epoch)))
-    }) {
+    };
+    #[cfg(feature = "keyed-ledger")]
+    let unique_beacons = ledger
+        .beacon_finality_states
+        .indexed_identities_unique()
+        .unwrap_or_else(scan_beacons);
+    #[cfg(not(feature = "keyed-ledger"))]
+    let unique_beacons = scan_beacons();
+    if !unique_beacons {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "duplicate beacon anchor key",
