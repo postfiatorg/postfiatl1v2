@@ -223,7 +223,7 @@
    "protocol_version": "required"
   },
   "FundProtection": {
-   "source": "required",
+   "funder": "required",
    "recipient": "required",
    "amount": "required"
   },

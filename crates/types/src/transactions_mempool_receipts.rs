@@ -3962,7 +3962,7 @@ impl EverydayKeyAppointment {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FundProtection {
-    pub source: String,
+    pub funder: String,
     pub recipient: String,
     pub amount: u64,
 }
@@ -4312,6 +4312,17 @@ impl AssetTransactionOperation {
         matches!(self, Self::AppointEverydayKey(_) | Self::ReplaceEverydayKey(_))
     }
 
+    /// After appointment, a root edit can only consume funds the everyday signer cannot spend.
+    pub fn spendable_fee(&self, source: &Account, fee: u64) -> Result<u64, &'static str> {
+        if matches!(self, Self::ReplaceEverydayKey(_)) {
+            if fee > source.root_authority.as_ref().map_or(0, |auth| auth.protection_fees) {
+                return Err("insufficient_protection_fees");
+            }
+            return Ok(0);
+        }
+        Ok(fee)
+    }
+
     pub fn transaction_kind(&self) -> &'static str {
         match self {
             Self::YoloTargetRegisterV1(_) => YOLO_TARGET_REGISTER_TRANSACTION_KIND_V1,
@@ -4413,7 +4424,7 @@ impl AssetTransactionOperation {
             Self::IssuedPaymentV2(operation) => operation.validate(),
             Self::AppointEverydayKey(op) | Self::ReplaceEverydayKey(op) => op.validate(),
             Self::FundProtection(op) => {
-                if !root_accounts::RootAddress::is_canonical(&op.recipient) || op.amount == 0 {
+                if !root_accounts::RootAddress::is_canonical(&op.funder) || !root_accounts::RootAddress::is_canonical(&op.recipient) || op.amount == 0 {
                     return Err("fund_protection requires a root recipient and a positive amount".into());
                 }
                 Ok(())
@@ -4491,7 +4502,7 @@ impl AssetTransactionOperation {
             Self::IssuedPayment(operation) => operation.from == source,
             Self::IssuedPaymentV2(operation) => operation.from == source,
             Self::AppointEverydayKey(op) | Self::ReplaceEverydayKey(op) => op.account == source,
-            Self::FundProtection(op) => op.source == source,
+            Self::FundProtection(op) => op.funder == source,
             Self::AccountSet(operation) => operation.account == source,
             Self::AssetBurn(operation) => operation.owner == source,
             Self::AssetClawback(operation) => operation.issuer == source,
@@ -4574,7 +4585,7 @@ impl AssetTransactionOperation {
                 bytes.extend_from_slice(&operation.signing_bytes())
             }
             Self::AppointEverydayKey(op) | Self::ReplaceEverydayKey(op) => bytes.extend(op.signing_bytes()),
-            Self::FundProtection(op) => bytes.extend(format!("source={}\nrecipient={}\namount={}\n", op.source, op.recipient, op.amount).as_bytes()),
+            Self::FundProtection(op) => bytes.extend(format!("funder={}\nrecipient={}\namount={}\n", op.funder, op.recipient, op.amount).as_bytes()),
             Self::AccountSet(operation) => bytes.extend_from_slice(&operation.signing_bytes()),
             Self::AssetBurn(operation) => bytes.extend_from_slice(&operation.signing_bytes()),
             Self::AssetClawback(operation) => bytes.extend_from_slice(&operation.signing_bytes()),

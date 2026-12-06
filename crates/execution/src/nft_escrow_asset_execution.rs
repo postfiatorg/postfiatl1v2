@@ -1706,7 +1706,7 @@ fn apply_asset_operation(
             )
         }
         AssetTransactionOperation::FundProtection(op) => {
-            let source = ledger.account_mut(&op.source).ok_or(("missing_sender", "missing funding account".into()))?;
+            let source = ledger.account_mut(&op.funder).ok_or(("missing_sender", "missing funding account".into()))?;
             source.balance = source.balance.checked_sub(op.amount).filter(|balance| *balance >= ACCOUNT_RESERVE)
                 .ok_or(("insufficient_funds", "funding must preserve the account reserve".into()))?;
             let authority = ledger.account_mut(&op.recipient).and_then(|a| a.root_authority.as_mut()).filter(|a| a.epoch > 0)

@@ -1278,10 +1278,11 @@ fn execute_asset_transaction_with_checked_preimage(
     );
     let prepaid = matches!(&transaction.unsigned.operation, AssetTransactionOperation::ReplaceEverydayKey(_))
         && transaction.unsigned.fee == 0 && source.root_authority.as_ref().is_some_and(|a| a.free_edit);
-    let protected_charge = if control.is_some() {
-        source.root_authority.as_ref().map_or(0, |a| a.protection_fees).min(transaction.unsigned.fee)
-    } else { 0 };
-    let spendable_charge = transaction.unsigned.fee - protected_charge;
+    let spendable_charge = match transaction.unsigned.operation.spendable_fee(source, transaction.unsigned.fee) {
+        Ok(amount) => amount,
+        Err(code) => return Receipt::rejected(tx_id, code, "replacement requires a prepaid edit or protected fees"),
+    };
+    let protected_charge = transaction.unsigned.fee - spendable_charge;
     if transaction.unsigned.fee < minimum_fee && !prepaid {
         return Receipt::rejected(
             tx_id,

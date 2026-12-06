@@ -485,7 +485,7 @@ mod appointment_invariants {
         let to = fixture_address(&recipient.public_key);
         let mut ledger = LedgerState::new(vec![fixture_account(&from, 1000, None), fixture_account(&to, 100, None)]);
         initialize_appointment_index(&mut ledger);
-        let op = AssetTransactionOperation::FundProtection(postfiat_types::FundProtection {source: from.clone(), recipient: to.clone(), amount: 100});
+        let op = AssetTransactionOperation::FundProtection(postfiat_types::FundProtection {funder: from.clone(), recipient: to.clone(), amount: 100});
         let signed = signed_asset_transaction_with_minimum_fee(&genesis, &ledger, &sponsor, "fund_protection", 1, op);
         assert!(execute_asset_transaction(&genesis, &mut ledger, &signed, 1).accepted);
         let receiver = ledger.account(&to).unwrap();

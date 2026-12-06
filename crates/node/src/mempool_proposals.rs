@@ -1446,8 +1446,14 @@ fn precheck_asset_transaction(
         if signed.unsigned.fee >= minimum_fee {
             let spendable = signed
                 .unsigned
-                .fee
-                .saturating_sub(auth.map_or(0, |a| a.protection_fees));
+                .operation
+                .spendable_fee(source, signed.unsigned.fee)
+                .map_err(|code| {
+                    (
+                        code,
+                        "replacement requires a prepaid edit or protected fees".into(),
+                    )
+                })?;
             if spendable == 0 {
                 return Ok(());
             }

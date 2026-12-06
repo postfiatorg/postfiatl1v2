@@ -2726,16 +2726,14 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
             .as_ref()
             .is_some_and(|authority| authority.free_edit);
     let minimum_fee = if prepaid { 0 } else { minimum_fee };
-    let spendable_fee = if root_control {
-        minimum_fee.saturating_sub(
-            sender
-                .root_authority
-                .as_ref()
-                .map_or(0, |a| a.protection_fees),
-        )
-    } else {
-        minimum_fee
-    };
+    let spendable_fee = operation
+        .spendable_fee(sender, minimum_fee)
+        .map_err(|code| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{code}: replacement requires {minimum_fee} protected atoms"),
+            )
+        })?;
     let sender_balance_after_fee = sender.balance.checked_sub(spendable_fee);
     let sender_meets_reserve_after_fee = (root_control && spendable_fee == 0)
         || sender_balance_after_fee.is_some_and(|balance| {
