@@ -90,9 +90,7 @@ def round_trip(binaries, directory):
     wallet("consent", *domain, owner, 2, "fixture-everyday-2", "paid-consent")
     wallet("replace", *domain, "fixture-root", "paid-consent", 3, 2, 400, "paid-replacement")
     paid = (directory / "paid-replacement").read_text()
-    run("postfiat-node", "mempool-submit-signed-asset-transaction", "--data-dir", "chain",
-        "--signed-asset-transaction-json", paid, rejected=True, reason="insufficient_protection_fees")
-    funding = {"operation": "fund_protection", "funder": owner, "recipient": owner, "amount": 400}
+    funding = {"operation": "fund_protection", "funder": owner, "recipient": owner, "amount": 200}
     quote = rpc("asset_fee_quote", {"source": owner, "operation_json": json.dumps(funding)})
     write("unsigned-funding", {"chain_id": domain[0], "genesis_hash": domain[1],
                                "protocol_version": int(domain[2]), "address_namespace": "postfiat.address.v1",

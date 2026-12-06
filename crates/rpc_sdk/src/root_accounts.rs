@@ -223,7 +223,8 @@ pub fn sign_control(
     };
     if appointment.account != backup.address.to_string()
         || appointment.epoch != epoch
-        || sequence != epoch + 1
+        || (first && sequence != 1)
+        || sequence <= epoch
     {
         return Err("consent does not name the expected root account and epoch");
     }
@@ -249,12 +250,35 @@ pub fn sign_fastpay_guard(
     enabled: bool,
     fee: u64,
 ) -> Result<Vec<u8>> {
+    sign_spending_guard(
+        backup,
+        domain,
+        epoch,
+        epoch.checked_add(1).ok_or("key epoch exhausted")?,
+        enabled,
+        None,
+        fee,
+    )
+}
+
+pub fn sign_spending_guard(
+    backup: &RootBackup,
+    domain: &Domain,
+    epoch: u64,
+    sequence: u64,
+    enabled: bool,
+    limit: Option<u64>,
+    fee: u64,
+) -> Result<Vec<u8>> {
     if epoch == 0 {
         return Err("guard requires an appointed account");
     }
-    let sequence = epoch.checked_add(1).ok_or("key epoch exhausted")?;
+    if sequence <= epoch {
+        return Err("invalid root sequence");
+    }
     let operation = postfiat_types::AssetTransactionOperation::SetFastPayGuard(
         postfiat_types::FastPayGuardEdit {
+            limit,
             account: backup.address.to_string(),
             epoch,
             enabled,
@@ -362,7 +386,10 @@ pub fn sign_everyday_transaction(
     }
     macro_rules! fastpay_order {
         ($order:ty, $signed:ident, $lock:path, $bytes:path, $context:path) => {{
-            let order: $order = serde_json::from_slice(input).map_err(|e| e.to_string())?;
+            let mut order: $order = serde_json::from_slice(input).map_err(|e| e.to_string())?;
+            if order.recovery.lock_id.is_empty() {
+                order.recovery.lock_id = $lock(&order);
+            }
             let eligible_epoch = order.recovery.owner_key_epoch.is_some_and(|original| {
                 original != 0
                     && (original == epoch
@@ -383,6 +410,27 @@ pub fn sign_everyday_transaction(
         }};
     }
     match family {
+        "owned-deposit" => {
+            let deposit: OwnedDepositV1 =
+                serde_json::from_slice(input).map_err(|e| e.to_string())?;
+            let owner = deposit
+                .source_address
+                .parse()
+                .map_err(|_| "invalid deposit owner")?;
+            let chain = deposit.domain.chain_id.clone();
+            let digest = bytes_to_hex(&deposit.domain.genesis_hash.0);
+            let account = crate::WalletAccount::Appointed {
+                backup,
+                chain_id: &chain,
+                genesis_hash: &digest,
+                protocol_version: deposit.domain.protocol_version,
+                owner,
+                epoch,
+            };
+            let signed =
+                crate::wallet_sign_owned_deposit(account, deposit).map_err(|e| e.to_string())?;
+            serde_json::to_vec(&signed).map_err(|e| e.to_string())
+        }
         "fastpay-transfer" | "fastpay-cancel-transfer" => fastpay_order!(
             OwnedTransferOrderV3,
             SignedOwnedTransferOrderV3,
@@ -521,5 +569,122 @@ mod tests {
             bytes_to_hex(&Sha256::digest(&seeds[..])),
             "407f89c07fe0ba784a74d1b93bb84d293b42ea5012af4a238abeee4920204402"
         );
+    }
+}
+
+pub fn approve_payment(
+    key: &EverydayBackup,
+    domain: &Domain,
+    payment: &mut postfiat_types::RootPayment,
+    sequence: u64,
+    fee: u64,
+) -> Result<()> {
+    let message = payment.approval_bytes(
+        &domain.chain_id,
+        &bytes_to_hex(&domain.genesis),
+        domain.protocol_version,
+        sequence,
+        fee,
+    );
+    let sig = signature::sign(
+        EVERYDAY,
+        &key.restore()?.private_key,
+        b"postfiat.account.payment.approval.v1",
+        &message,
+    )
+    .map_err(|_| "cannot approve payment")?;
+    payment.everyday_approval = Some(bytes_to_hex(&sig));
+    Ok(())
+}
+
+pub fn sign_root_payment(
+    root: &RootBackup,
+    domain: &Domain,
+    payment: postfiat_types::RootPayment,
+    sequence: u64,
+    fee: u64,
+) -> Result<Vec<u8>> {
+    if payment.account != root.address.to_string() || sequence == 0 {
+        return Err("payment must name the signing account and a positive sequence");
+    }
+    sign_root_operation(
+        root,
+        domain,
+        postfiat_types::AssetTransactionOperation::RootPayment(payment),
+        sequence,
+        fee,
+    )
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GovernanceBackup {
+    entropy: [u8; 32],
+}
+
+impl Drop for GovernanceBackup {
+    fn drop(&mut self) {
+        self.entropy.zeroize();
+    }
+}
+
+impl GovernanceBackup {
+    pub fn generate() -> Result<Self> {
+        Ok(Self {
+            entropy: *random_entropy()?,
+        })
+    }
+
+    fn key(&self) -> SignatureKeyPair {
+        let mut seeds = Zeroizing::new([0; 96]);
+        let (mut prk, hkdf) =
+            Hkdf::<Sha384>::extract(Some(b"postfiat.governance-backup.v1"), &self.entropy);
+        prk.as_mut_slice().zeroize();
+        hkdf.expand(ROOT.algorithm_id().as_bytes(), seeds.as_mut())
+            .expect("valid HKDF length");
+        signature::root_key_from_seeds(&seeds)
+    }
+
+    pub fn member(&self, id: String) -> postfiat_types::root_accounts::GovernanceMember {
+        postfiat_types::root_accounts::GovernanceMember {
+            id,
+            public_key_hex: bytes_to_hex(&self.key().public_key),
+        }
+    }
+
+    pub fn approve(
+        &self,
+        domain: &Domain,
+        batch: &mut postfiat_types::GovernanceActionBatch,
+        id: &str,
+        position: u16,
+    ) -> std::result::Result<(), String> {
+        use postfiat_types::root_accounts::{
+            governance_body, governance_member_message, GovernanceWitness, GOVERNANCE_CONTEXT,
+        };
+        let body = governance_body(domain.chain_hash, &domain.genesis, batch)?;
+        let auth = batch
+            .root_approval
+            .as_mut()
+            .ok_or("missing governance proposal")?;
+        if auth
+            .witnesses
+            .last()
+            .is_some_and(|w| w.position >= position)
+        {
+            return Err("sign in increasing roster order".into());
+        }
+        let sig = signature::sign(
+            ROOT,
+            &self.key().private_key,
+            GOVERNANCE_CONTEXT,
+            &governance_member_message(&body, id),
+        )
+        .map_err(|e| e.to_string())?;
+        auth.witnesses.push(GovernanceWitness {
+            position,
+            signature_hex: bytes_to_hex(&sig),
+        });
+        Ok(())
     }
 }
