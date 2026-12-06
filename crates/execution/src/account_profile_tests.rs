@@ -327,6 +327,10 @@ macro_rules! object_fixture_entry {
                     for _ in 0..3 {
                         dual.unsigned.fee = dual.unsigned.fee.max(object_fixture_entry!(@fee $fee, &state, &dual, $height));
                     }
+                    // Preserve the business fixture's spendable funds after the larger signed fee.
+                    let funding = dual.unsigned.fee - tx.unsigned.fee;
+                    let payer = state.account_mut(&actor.address).unwrap();
+                    payer.balance = payer.balance.checked_add(funding).unwrap();
                     let bytes = postfiat_types::RootBusinessAuthorization::approval_bytes(dual.unsigned.business_signing_bytes(), epoch);
                     let witness = signature::sign(EVERYDAY, &actor.everyday.private_key,
                         b"postfiat.account.business.approval.v1", &bytes).unwrap();
@@ -341,7 +345,9 @@ macro_rules! object_fixture_entry {
                     let mut fees = state.clone();
                     assert_eq!(crate::$claim(genesis,&mut fees,tx,failure(tx),height,rules).fee_charged,0,"{kind}");
                     assert_eq!(fees,state);
-                    assert_eq!(crate::$claim(genesis,&mut fees,&dual,failure(&dual),height,rules).fee_charged,dual.unsigned.fee,"{kind}");
+                    let paired = crate::$name(genesis,&mut state.clone(),&dual,$($arg),*);
+                    assert_eq!(crate::$claim(genesis,&mut fees,&dual,failure(&dual),height,rules).fee_charged,dual.unsigned.fee,
+                        "{kind} execution {}: {}",paired.code,paired.message);
                     let mut day_state = state.clone();
                     let day = crate::$name(genesis,&mut day_state,tx,$($arg),*);
                     assert!(!day.accepted && day_state == state,"{kind}: zero allowance");
@@ -349,7 +355,7 @@ macro_rules! object_fixture_entry {
                         let file = std::fs::File::create(std::path::Path::new(&dir).join(format!("{kind}.json"))).unwrap();
                         serde_json::to_writer(file,&(genesis,&state,height,tx,&dual)).unwrap();
                     }
-                    let paired = crate::$name(genesis,&mut state,&dual,$($arg),*);
+                    assert!(paired.accepted, "{kind}: {} {}", paired.code, paired.message);
                     eprintln!("PROFILE_ROLE_PAIR\t{kind}\t{}\t{}\t{}",day.code,paired.code,paired.accepted);
                 }
             }

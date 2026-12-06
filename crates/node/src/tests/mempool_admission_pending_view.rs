@@ -1785,18 +1785,20 @@ fn guarded_asset_fixture_admission() {
     for path in paths {
         let (genesis, ledger, height, day, dual): Pair =
             serde_json::from_reader(fs::File::open(&path).unwrap()).unwrap();
-        let kind = day["unsigned"]["transaction_kind"].as_str().unwrap();
+        let kind = path.file_stem().unwrap().to_str().unwrap();
         let data_dir = unique_test_dir("account-admission-pair");
         let store = NodeStore::new(&data_dir);
         store.init(&genesis, &NodeState::initialized("fixture")).unwrap();
         let mut governance = store.read_governance().unwrap();
-        for feature in [
-            postfiat_types::GOVERNANCE_KIND_REQUIRE_MEMO_V2_ACTIVATION_HEIGHT,
-            postfiat_types::GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT,
-            postfiat_types::GOVERNANCE_KIND_EXTERNAL_LANE_EXPORT_ROOT_ACTIVATION_HEIGHT,
-            postfiat_types::GOVERNANCE_KIND_YOLO_TARGET_ACTIVATION_HEIGHT,
-            postfiat_types::GOVERNANCE_KIND_ATOMIC_SWAP_ACTIVATION_HEIGHT,
-        ] {
+        let features: &[&str] = match kind {
+            "account_set" | "issued_payment_v2" => &[postfiat_types::GOVERNANCE_KIND_REQUIRE_MEMO_V2_ACTIVATION_HEIGHT],
+            "bridge_hold_claim" | "bridge_hold_return" => &[postfiat_types::GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT],
+            "external_lane_export_v1" => &[postfiat_types::GOVERNANCE_KIND_EXTERNAL_LANE_EXPORT_ROOT_ACTIVATION_HEIGHT],
+            "yolo_target_register_v1" | "yolo_target_submit_v1" => &[postfiat_types::GOVERNANCE_KIND_YOLO_TARGET_ACTIVATION_HEIGHT],
+            "atomic_swap" => &[postfiat_types::GOVERNANCE_KIND_ATOMIC_SWAP_ACTIVATION_HEIGHT],
+            _ => &[],
+        };
+        for feature in features {
             let mut row = super::vault_bridge_governed_route::amendment(feature, 1, 0);
             row.chain_id.clone_from(&genesis.chain_id);
             row.genesis_hash = genesis_hash(&genesis);
@@ -1819,6 +1821,9 @@ fn guarded_asset_fixture_admission() {
         let submit = |tx: &serde_json::Value| {
             let json = serde_json::to_string(tx).unwrap();
             match kind {
+                "atomic_swap" => submit_signed_atomic_swap_transaction_json_to_mempool(SignedAtomicSwapTransactionJsonSubmitOptions {
+                    data_dir: data_dir.clone(), signed_atomic_swap_transaction_json: json,
+                }).map(|_| ()),
                 "escrow_create" | "escrow_cancel" | "escrow_finish" =>
                     submit_signed_escrow_transaction_json_to_mempool(SignedEscrowTransactionJsonSubmitOptions {
                         data_dir: data_dir.clone(), signed_escrow_transaction_json: json,

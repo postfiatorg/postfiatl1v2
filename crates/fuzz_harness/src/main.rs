@@ -781,6 +781,7 @@ fn signed_fuzz_atomic_swap() -> Result<SignedAtomicSwapTransaction, Box<dyn Erro
         expires_at_height: 100,
         swap_nonce: repeated_hex('2'),
         leg_0: AtomicSwapLeg {
+            root_authority: None,
             owner: owner_0.clone(),
             recipient: owner_1.clone(),
             issuer: address_from_public_key(&issuer_0_key.public_key),
@@ -790,6 +791,7 @@ fn signed_fuzz_atomic_swap() -> Result<SignedAtomicSwapTransaction, Box<dyn Erro
             fee: 1_000,
         },
         leg_1: AtomicSwapLeg {
+            root_authority: None,
             owner: owner_1.clone(),
             recipient: owner_0.clone(),
             issuer: address_from_public_key(&issuer_1_key.public_key),
@@ -805,12 +807,14 @@ fn signed_fuzz_atomic_swap() -> Result<SignedAtomicSwapTransaction, Box<dyn Erro
     let transaction = SignedAtomicSwapTransaction {
         unsigned,
         authorization_0: AtomicSwapAuthorization {
+            everyday_approval: None,
             owner: owner_0,
             algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
             public_key_hex: bytes_to_hex(&owner_0_key.public_key),
             signature_hex: bytes_to_hex(&signature_0),
         },
         authorization_1: AtomicSwapAuthorization {
+            everyday_approval: None,
             owner: owner_1,
             algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
             public_key_hex: bytes_to_hex(&owner_1_key.public_key),

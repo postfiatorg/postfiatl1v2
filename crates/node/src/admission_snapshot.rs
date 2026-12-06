@@ -164,13 +164,13 @@ impl AdmissionSnapshot {
             ids.insert(e.tx_id.clone());
             let a = &e.transaction.unsigned.leg_0;
             let b = &e.transaction.unsigned.leg_1;
-            add(&a.owner, a.sequence, true, 1, false);
+            add(&a.owner, a.sequence, true, 1, a.root_authority.is_some());
             add(
                 &b.owner,
                 b.sequence,
                 true,
                 u64::from(a.owner != b.owner),
-                false,
+                b.root_authority.is_some(),
             );
         }
         for e in &state.pending_fastlane_primary {

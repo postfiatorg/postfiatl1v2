@@ -5034,8 +5034,25 @@ impl SignedAssetTransaction {
     }
 }
 
+/// The mode and epoch of each owner are covered by both signatures on the swap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SwapRootAuthority {
+    Dual { epoch: u64 },
+    Recovery { epoch: u64 },
+}
+
+impl SwapRootAuthority {
+    pub fn epoch(self) -> u64 {
+        match self { Self::Dual { epoch } | Self::Recovery { epoch } => epoch }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AtomicSwapLeg {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    pub root_authority: Option<SwapRootAuthority>,
     pub owner: String,
     pub recipient: String,
     pub issuer: String,
@@ -5047,6 +5064,9 @@ pub struct AtomicSwapLeg {
 
 impl AtomicSwapLeg {
     fn validate(&self, field: &str, algorithm: &str) -> Result<(), String> {
+        if self.root_authority.is_some() && (!cfg!(feature = "new-devnet-accounts") || algorithm != root_accounts::EVERYDAY.algorithm_id()) {
+            return Err(format!("{field} root authority requires an appointed-account swap"));
+        }
         validate_signer_address(algorithm, &format!("{field}.owner"), &self.owner)?;
         validate_signer_address(algorithm, &format!("{field}.recipient"), &self.recipient)?;
         validate_signer_address(algorithm, &format!("{field}.issuer"), &self.issuer)?;
@@ -5067,7 +5087,7 @@ impl AtomicSwapLeg {
     }
 
     fn signing_bytes(&self) -> Vec<u8> {
-        format!(
+        let mut bytes = format!(
             "owner={}\nrecipient={}\nissuer={}\nasset_id={}\namount={}\nsequence={}\nfee={}\n",
             self.owner,
             self.recipient,
@@ -5077,7 +5097,13 @@ impl AtomicSwapLeg {
             self.sequence,
             self.fee
         )
-        .into_bytes()
+        .into_bytes();
+        if let Some(role) = self.root_authority {
+            bytes.extend_from_slice(b"swap-account-mode\0");
+            bytes.push(match role { SwapRootAuthority::Dual { .. } => 2, SwapRootAuthority::Recovery { .. } => 3 });
+            bytes.extend_from_slice(&role.epoch().to_be_bytes());
+        }
+        bytes
     }
 }
 
@@ -5164,6 +5190,9 @@ impl UnsignedAtomicSwapTransaction {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AtomicSwapAuthorization {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    pub everyday_approval: Option<String>,
     pub owner: String,
     pub algorithm_id: String,
     pub public_key_hex: String,
@@ -5186,7 +5215,15 @@ impl AtomicSwapAuthorization {
         )
     }
 
+    pub fn root_business(&self, leg: &AtomicSwapLeg) -> Option<RootBusinessAuthorization> {
+        leg.root_authority.map(|role| RootBusinessAuthorization { epoch: role.epoch(), everyday_approval: self.everyday_approval.clone() })
+    }
+
     fn append_tx_id_preimage_bytes(&self, bytes: &mut Vec<u8>) {
+        if let Some(extra) = &self.everyday_approval {
+            bytes.extend_from_slice(b"swap-everyday-approval\0");
+            bytes.extend_from_slice(extra.as_bytes());
+        }
         bytes.extend_from_slice(b"algorithm=");
         bytes.extend_from_slice(self.algorithm_id.as_bytes());
         bytes.extend_from_slice(b"\npublic_key=");
@@ -5211,23 +5248,29 @@ impl SignedAtomicSwapTransaction {
 
     pub fn validate_with_allowed_schemes(&self, allowed: &postfiat_crypto_provider::AllowedSchemes) -> Result<(), String> {
         self.unsigned.validate_for_signer(allowed.default_scheme().algorithm_id())?;
-        self.authorization_0
-            .validate("atomic_swap.authorization_0", allowed)?;
-        self.authorization_1
-            .validate("atomic_swap.authorization_1", allowed)?;
-        if self.authorization_0.owner != self.unsigned.leg_0.owner {
-            return Err("atomic_swap.authorization_0 owner must match leg_0 owner".to_string());
-        }
-        if self.authorization_1.owner != self.unsigned.leg_1.owner {
-            return Err("atomic_swap.authorization_1 owner must match leg_1 owner".to_string());
-        }
-        if self.authorization_0.algorithm_id != self.unsigned.signature_algorithm_id
-            || self.authorization_1.algorithm_id != self.unsigned.signature_algorithm_id
-        {
-            return Err(
-                "atomic_swap authorization algorithms must match signature_algorithm_id"
-                    .to_string(),
-            );
+        for (field, leg, auth) in [
+            ("atomic_swap.authorization_0", &self.unsigned.leg_0, &self.authorization_0),
+            ("atomic_swap.authorization_1", &self.unsigned.leg_1, &self.authorization_1),
+        ] {
+            if auth.owner != leg.owner {
+                return Err(format!("{field} owner must match its leg owner"));
+            }
+            if let Some(mode) = leg.root_authority {
+                if auth.algorithm_id != root_accounts::ROOT.algorithm_id()
+                    || matches!(mode, SwapRootAuthority::Dual { .. }) != auth.everyday_approval.is_some() {
+                    return Err(format!("{field} does not match signed root mode"));
+                }
+                let role = auth.root_business(leg).expect("signed root mode");
+                role.validate(&auth.algorithm_id, &leg.owner)?;
+                let root = account_operation_schemes(&auth.algorithm_id, true);
+                validate_lower_hex_len("swap root public key", &auth.public_key_hex, 2 * root.default_scheme().public_key_len())?;
+                validate_lower_hex_len("swap root signature", &auth.signature_hex, 2 * root.default_scheme().signature_len())?;
+            } else {
+                if auth.algorithm_id != self.unsigned.signature_algorithm_id || auth.everyday_approval.is_some() {
+                    return Err("atomic_swap authorization algorithms must match signature_algorithm_id".into());
+                }
+                auth.validate(field, allowed)?;
+            }
         }
         Ok(())
     }

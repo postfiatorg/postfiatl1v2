@@ -81,12 +81,14 @@ pub fn wallet_sign_atomic_swap_from_quote_with_fee_limit<'a>(
     )?;
     let signed = postfiat_types::SignedAtomicSwapTransaction {
         authorization_0: postfiat_types::AtomicSwapAuthorization {
+            everyday_approval: None,
             owner: owner_0,
             algorithm_id: key_0.scheme.algorithm_id().to_string(),
             public_key_hex: crypto_bytes_to_hex(&key_0.public_key),
             signature_hex: crypto_bytes_to_hex(&signature_0),
         },
         authorization_1: postfiat_types::AtomicSwapAuthorization {
+            everyday_approval: None,
             owner: owner_1,
             algorithm_id: key_1.scheme.algorithm_id().to_string(),
             public_key_hex: crypto_bytes_to_hex(&key_1.public_key),

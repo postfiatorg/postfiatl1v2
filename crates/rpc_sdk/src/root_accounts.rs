@@ -529,12 +529,17 @@ pub fn sign_everyday_transaction(
             let unsigned: UnsignedAtomicSwapTransaction =
                 serde_json::from_slice(input).map_err(|e| e.to_string())?;
             unsigned.validate()?;
-            let owner = if family == "swap-leg-0" {
-                &unsigned.leg_0.owner
+            let leg = if family == "swap-leg-0" {
+                &unsigned.leg_0
             } else {
-                &unsigned.leg_1.owner
+                &unsigned.leg_1
             };
+            if leg.root_authority.is_some() {
+                return Err("swap leg requires its declared root approval".into());
+            }
+            let owner = &leg.owner;
             let auth = AtomicSwapAuthorization {
+                everyday_approval: None,
                 owner: owner.clone(),
                 algorithm_id: EVERYDAY.algorithm_id().into(),
                 public_key_hex: bytes_to_hex(&key.public_key),

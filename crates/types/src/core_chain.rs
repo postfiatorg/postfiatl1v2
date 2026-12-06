@@ -357,6 +357,9 @@ pub struct Genesis {
     pub account_window_blocks: Option<std::num::NonZeroU64>,
     #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_verification_units: Option<std::num::NonZeroU32>,
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_governance: Option<root_accounts::GovernanceRoster>,
     pub chain_id: String,
     pub protocol_version: u32,
@@ -510,6 +513,7 @@ impl Genesis {
             block_clock_activation_height: None,
             root_account_hash: None,
             account_window_blocks: None,
+            account_verification_units: None,
             account_governance: None,
             late_vote_window_ms: None,
         }
@@ -539,6 +543,7 @@ impl Genesis {
             block_clock_activation_height: None,
             root_account_hash: None,
             account_window_blocks: None,
+            account_verification_units: None,
             account_governance: None,
             late_vote_window_ms: None,
         }
@@ -587,6 +592,11 @@ impl Genesis {
                 return Err("account governance requires root accounts and state commitment v2 at genesis".into());
             }
             roster.validate()?;
+        }
+        if let Some(limit) = self.account_verification_units {
+            if self.root_account_hash.is_none() || u64::from(limit.get()) < 2 * (root_accounts::ROOT_VERIFY_FEE + 1) {
+                return Err("account verification budget must fit an authenticated account edit on a root-account genesis".into());
+            }
         }
         if self.account_window_blocks.is_some() && self.root_account_hash.is_none() {
             return Err("account window requires the root account profile".into());

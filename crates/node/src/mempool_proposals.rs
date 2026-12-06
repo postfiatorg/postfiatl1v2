@@ -742,6 +742,15 @@ fn admit_signed_asset_transaction_to_mempool(
     Ok(entry)
 }
 
+pub(super) fn swap_json_byte_limit(tx: &SignedAtomicSwapTransaction) -> usize {
+    let root_legs = [&tx.unsigned.leg_0, &tx.unsigned.leg_1]
+        .iter()
+        .filter(|leg| leg.root_authority.is_some())
+        .count();
+    MAX_SIGNED_TRANSFER_JSON_BYTES
+        + root_legs * 2 * postfiat_types::root_accounts::ROOT.signature_len()
+}
+
 #[allow(dead_code)] // P4 exposes the already-consensus-gated parsed admission path.
 pub(super) fn admit_signed_atomic_swap_to_mempool(
     data_dir: &Path,
@@ -751,7 +760,7 @@ pub(super) fn admit_signed_atomic_swap_to_mempool(
         .validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let encoded = serde_json::to_vec(&signed).map_err(invalid_data)?;
-    if encoded.len() > MAX_SIGNED_TRANSFER_JSON_BYTES {
+    if encoded.len() > swap_json_byte_limit(&signed) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("signed atomic swap JSON exceeds {MAX_SIGNED_TRANSFER_JSON_BYTES} bytes"),
@@ -808,7 +817,7 @@ pub(super) fn admit_signed_atomic_swap_to_mempool(
         }
     }
     for leg in [&signed.unsigned.leg_0, &signed.unsigned.leg_1] {
-        if mempool.has_sender_sequence(&leg.owner, leg.sequence) {
+        if mempool.has_account_sequence(&leg.owner, leg.sequence, leg.root_authority.is_some()) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 format!(
@@ -1663,7 +1672,16 @@ fn precheck_atomic_swap_owners(
                 format!("atomic swap owner account `{}` does not exist", leg.owner),
             ));
         };
-        if let Some(stored_public_key) = account.public_key_hex.as_deref() {
+        let root = leg.root_authority.is_some();
+        let bound = if root {
+            account
+                .root_authority
+                .as_ref()
+                .map(|a| a.root_public_key_hex.as_str())
+        } else {
+            account.public_key_hex.as_deref()
+        };
+        if let Some(stored_public_key) = bound {
             if stored_public_key != authorization.public_key_hex {
                 return Err((
                     "sender_key_mismatch",
@@ -1674,7 +1692,15 @@ fn precheck_atomic_swap_owners(
                 ));
             }
         }
-        let Some(expected_sequence) = account.sequence.checked_add(1) else {
+        let previous = if root {
+            account
+                .root_authority
+                .as_ref()
+                .map_or(0, |a| a.root_sequence())
+        } else {
+            account.sequence
+        };
+        let Some(expected_sequence) = previous.checked_add(1) else {
             return Err((
                 "sequence_overflow",
                 format!("atomic swap owner `{}` sequence cannot advance", leg.owner),
@@ -5318,6 +5344,7 @@ mod burn5_tests {
             genesis_hash: "ab".repeat(48),
             protocol_version: 1,
             root_accounts: false,
+            account_verification_units: None,
         };
         let heartbeat = postfiat_mempool_dag::build_heartbeat_batch(&domain, 5)
             .expect("heartbeat")
@@ -5649,6 +5676,7 @@ mod mempool_batch_tests {
             genesis_hash: "ab".repeat(48),
             protocol_version: 1,
             root_accounts: false,
+            account_verification_units: None,
         };
         let mut tracker = CompactBatchPayloadTracker::new(&domain).expect("tracker");
 

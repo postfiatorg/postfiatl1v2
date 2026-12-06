@@ -3364,6 +3364,7 @@ pub(super) fn mempool_batch_domain(genesis: &Genesis) -> MempoolBatchDomain {
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
         root_accounts: genesis.root_account_hash.is_some(),
+        account_verification_units: genesis.account_verification_units,
     }
 }
 

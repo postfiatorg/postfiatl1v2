@@ -18,6 +18,7 @@ fn wallet_dual_signs_exact_atomic_quote_without_exposing_a_balance_row_operation
         expires_at_height: 99,
         swap_nonce: "dd".repeat(48),
         leg_0: postfiat_types::AtomicSwapLeg {
+            root_authority: None,
             owner: owner_0.address.clone(),
             recipient: owner_1.address.clone(),
             issuer: format!("pf{}", "33".repeat(20)),
@@ -27,6 +28,7 @@ fn wallet_dual_signs_exact_atomic_quote_without_exposing_a_balance_row_operation
             fee: 22,
         },
         leg_1: postfiat_types::AtomicSwapLeg {
+            root_authority: None,
             owner: owner_1.address.clone(),
             recipient: owner_0.address.clone(),
             issuer: format!("pf{}", "44".repeat(20)),

@@ -1507,6 +1507,7 @@ fn execute_asset_transaction_with_checked_preimage(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AtomicSwapOwnerPreparation {
+    height: u64,
     spending: Option<postfiat_types::root_accounts::SpendingMeter>,
     balance_after_fee: u64,
     pre_sequence: u64,
@@ -1766,6 +1767,13 @@ fn prepare_atomic_swap_owner(
     block_height: u64,
     minimum_fee: u64,
 ) -> Result<AtomicSwapOwnerPreparation, (&'static str, String)> {
+    let root = leg.root_authority.is_some();
+    let scheme = if root {
+        if genesis.root_account_hash.is_none() {
+            return Err(("root_profile_inactive", "root account profile is inactive".into()));
+        }
+        postfiat_types::root_accounts::ROOT
+    } else { scheme };
     if authorization.algorithm_id != scheme.algorithm_id() {
         return Err((
             "signature_algorithm_mismatch",
@@ -1788,15 +1796,14 @@ fn prepare_atomic_swap_owner(
             format!("atomic swap owner account `{}` does not exist", leg.owner),
         )
     })?;
-    if let Some(stored_public_key) = account.public_key_hex.as_deref() {
-        if stored_public_key != authorization.public_key_hex {
-            return Err((
-                "sender_key_mismatch",
-                format!("atomic swap owner `{}` public key does not match ledger", leg.owner),
-            ));
-        }
-    }
-    let expected_sequence = account.sequence.checked_add(1).ok_or_else(|| {
+    let auth = authorization.root_business(leg);
+    let previous = family_signer_counter(ledger, account, &authorization.public_key_hex, auth.as_ref(),
+        block_height, || signing_bytes.to_vec()).map_err(|(code, message)| {
+            if code == "sender_key_mismatch" {
+                (code, format!("atomic swap owner `{}` public key does not match ledger", leg.owner))
+            } else { (code, message) }
+        })?;
+    let expected_sequence = previous.checked_add(1).ok_or_else(|| {
         (
             "sequence_overflow",
             format!("atomic swap owner `{}` sequence cannot advance", leg.owner),
@@ -1826,7 +1833,7 @@ fn prepare_atomic_swap_owner(
     if let Some(message) = account_reserve_violation(&leg.owner, balance_after_fee) {
         return Err(("below_account_reserve", message));
     }
-    let spending = if genesis.root_account_hash.is_some() {
+    let spending = if !root && genesis.root_account_hash.is_some() {
         if account.spending_guard_enabled() { return Err(("guard_requires_root", "guarded swap leg requires root approval".into())); }
         let auth = account.root_authority.as_ref().ok_or(("missing_account_authority", "missing appointment".to_string()))?;
         let width = genesis.account_window_blocks.map_or(100, |width| width.get());
@@ -1835,7 +1842,8 @@ fn prepare_atomic_swap_owner(
     Ok(AtomicSwapOwnerPreparation {
         spending,
         balance_after_fee,
-        pre_sequence: account.sequence,
+        pre_sequence: previous,
+        height: block_height,
     })
 }
 
@@ -1851,14 +1859,11 @@ fn apply_atomic_swap_owner_fee(
             format!("atomic swap owner account `{}` disappeared", leg.owner),
         )
     })?;
-    if account.public_key_hex.is_none() {
-        account.public_key_hex = Some(authorization.public_key_hex.clone());
-    }
+    commit_family_signer(account, leg.root_authority.is_some(), &authorization.public_key_hex, prepared.height, leg.sequence);
     if let (Some(auth), Some(spending)) = (&mut account.root_authority, prepared.spending) {
         auth.spending = spending;
     }
     account.balance = prepared.balance_after_fee;
-    account.sequence = leg.sequence;
     Ok(())
 }
 

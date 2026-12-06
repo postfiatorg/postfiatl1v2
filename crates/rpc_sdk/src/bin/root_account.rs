@@ -22,9 +22,10 @@ postfiat-root-account governance-sign CHAIN GENESIS_HEX VERSION BACKUP MEMBER_ID
 postfiat-root-account approve-deposit EVERYDAY_BACKUP EPOCH UNSIGNED_DEPOSIT_JSON APPROVAL_FILE
 postfiat-root-account cosign-deposit ROOT_BACKUP APPROVAL_FILE SIGNED_FILE
 postfiat-root-account recover-deposit ROOT_BACKUP EPOCH UNSIGNED_DEPOSIT_JSON SIGNED_FILE
-postfiat-root-account approve-object escrow|offer|nft EVERYDAY_BACKUP KEY_EPOCH UNSIGNED_FILE APPROVAL_FILE
-postfiat-root-account cosign-object escrow|offer|nft ROOT_BACKUP APPROVAL_FILE TX_FILE
-postfiat-root-account recover-object escrow|offer|nft ROOT_BACKUP KEY_EPOCH UNSIGNED_FILE TX_FILE
+postfiat-root-account assemble-swap UNSIGNED_FILE AUTHORIZATION_0 AUTHORIZATION_1 TX_FILE
+postfiat-root-account approve-object escrow|offer|nft|swap-leg-0|swap-leg-1 EVERYDAY_BACKUP KEY_EPOCH UNSIGNED_FILE APPROVAL_FILE
+postfiat-root-account cosign-object escrow|offer|nft|swap-leg-0|swap-leg-1 ROOT_BACKUP APPROVAL_FILE TX_FILE
+postfiat-root-account recover-object escrow|offer|nft|swap-leg-0|swap-leg-1 ROOT_BACKUP KEY_EPOCH UNSIGNED_FILE TX_FILE
 postfiat-root-account approve-business EVERYDAY_BACKUP EPOCH UNSIGNED_ASSET_JSON APPROVAL_FILE
 postfiat-root-account cosign-business ROOT_BACKUP APPROVAL_FILE SIGNED_FILE
 postfiat-root-account recover-business ROOT_BACKUP EPOCH UNSIGNED_ASSET_JSON SIGNED_FILE
@@ -301,6 +302,18 @@ fn run(args: &[String]) -> Result<(), String> {
                 output,
                 &serde_json::to_vec(&signed).map_err(|_| "cannot encode signed deposit")?,
             )
+        }
+        ["assemble-swap", intent, first, second, path] => {
+            let tx = postfiat_types::SignedAtomicSwapTransaction {
+                unsigned: serde_json::from_slice(&bounded_read(intent, 128 * 1024)?)
+                    .map_err(|e| e.to_string())?,
+                authorization_0: serde_json::from_slice(&bounded_read(first, 128 * 1024)?)
+                    .map_err(|e| e.to_string())?,
+                authorization_1: serde_json::from_slice(&bounded_read(second, 128 * 1024)?)
+                    .map_err(|e| e.to_string())?,
+            };
+            tx.validate()?;
+            create_file(path, &serde_json::to_vec(&tx).map_err(|e| e.to_string())?)
         }
         ["approve-object", family, path, epoch, input, output] => {
             use postfiat_rpc_sdk::root_accounts::objects::{sign, Signer};

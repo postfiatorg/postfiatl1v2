@@ -625,6 +625,11 @@ pub fn claim_rejected_atomic_swap_fee(
     ) else {
         return receipt;
     };
+    if [&unsigned.leg_0, &unsigned.leg_1].iter().any(|leg| {
+        leg.root_authority.is_some() && ledger.account(&leg.owner).and_then(|a| a.root_authority.as_ref()).is_none_or(|a| a.epoch == 0)
+    }) {
+        return receipt;
+    }
     let signing_bytes = unsigned.signing_bytes();
     let (Ok(prepared_0), Ok(prepared_1)) = (
         prepare_atomic_swap_owner(

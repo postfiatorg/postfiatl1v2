@@ -158,7 +158,7 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     submit = commands.add_parser("submit", help="Submit a signed transaction to the current proposer and wait for its receipt")
     submit.add_argument("endpoint", help="Proposer RPC host:port")
-    submit.add_argument("kind", choices=("transfer", "asset", "deposit", "escrow", "nft", "offer"))
+    submit.add_argument("kind", choices=("transfer", "asset", "deposit", "escrow", "nft", "offer", "swap"))
     submit.add_argument("transaction", type=Path, help="Signed transaction JSON")
     fastpay = commands.add_parser("fastpay", help="Collect committee signatures for a signed order and apply its certificate")
     fastpay.add_argument("topology", type=Path, help="Network topology JSON with committee RPC endpoints")
@@ -206,6 +206,7 @@ def main():
         method, field = {
             "transfer": ("mempool_submit_signed_transfer_finality", "signed_transfer_json"),
             "asset": ("mempool_submit_signed_asset_transaction_finality", "signed_asset_transaction_json"),
+            "swap": ("mempool_submit_signed_atomic_swap_transaction_finality", "signed_atomic_swap_transaction_json"),
             "escrow": ("mempool_submit_signed_escrow_transaction_finality", "signed_escrow_transaction_json"),
             "offer": ("mempool_submit_signed_offer_transaction_finality", "signed_offer_transaction_json"),
             "nft": ("mempool_submit_signed_nft_transaction", "signed_nft_transaction_json"),

@@ -2093,6 +2093,7 @@ fn assert_ledger_state_commitment_inventory_complete(ledger: &LedgerState) {
 fn assert_genesis_commitment_inventory_complete(genesis: &Genesis) {
     let Genesis {
         account_window_blocks: _,
+        account_verification_units: _,
         account_governance: _,
         root_account_hash: _, // Committed by genesis_hash.
         chain_id: _,

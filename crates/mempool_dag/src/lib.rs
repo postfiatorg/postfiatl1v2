@@ -20,6 +20,7 @@ pub struct BatchReference {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MempoolBatchDomain {
     pub root_accounts: bool,
+    pub account_verification_units: Option<std::num::NonZeroU32>,
     pub chain_id: String,
     pub genesis_hash: String,
     pub protocol_version: u32,
@@ -320,10 +321,96 @@ fn reference_for_heartbeat(
     })
 }
 
+/// Charge the worst case for business execution and a separate rejected-fee check.
+/// FastLane certificates keep their own committee validation and size bounds.
+fn account_verification_units(batch: &TransactionBatch) -> u64 {
+    use postfiat_types::root_accounts::{ROOT, ROOT_VERIFY_FEE};
+    use postfiat_types::{AssetTransactionOperation as Asset, FastLanePrimaryOperationV1 as Lane};
+    let role_cost = |root: bool, dual: bool| {
+        if root {
+            ROOT_VERIFY_FEE + u64::from(dual)
+        } else {
+            1
+        }
+    };
+    let family_cost = |auth: Option<&postfiat_types::RootBusinessAuthorization>| {
+        role_cost(
+            auth.is_some(),
+            auth.is_some_and(|a| a.everyday_approval.is_some()),
+        )
+    };
+    let mut units = (batch.transactions.len() + batch.payments_v2.len()) as u64;
+    for tx in &batch.asset_transactions {
+        let extra = match &tx.unsigned.operation {
+            Asset::RootPayment(op) => op.everyday_approval.is_some(),
+            Asset::AppointEverydayKey(_) | Asset::ReplaceEverydayKey(_) => true,
+            _ => tx
+                .unsigned
+                .root_business
+                .as_ref()
+                .is_some_and(|a| a.everyday_approval.is_some()),
+        };
+        units += role_cost(tx.unsigned.uses_root_authority(), extra);
+    }
+    for auth in batch
+        .escrow_transactions
+        .iter()
+        .map(|t| &t.unsigned.root_business)
+        .chain(
+            batch
+                .nft_transactions
+                .iter()
+                .map(|t| &t.unsigned.root_business),
+        )
+        .chain(
+            batch
+                .offer_transactions
+                .iter()
+                .map(|t| &t.unsigned.root_business),
+        )
+    {
+        units += family_cost(auth.as_ref());
+    }
+    for tx in &batch.atomic_swap_transactions {
+        for leg in [&tx.unsigned.leg_0, &tx.unsigned.leg_1] {
+            units += role_cost(
+                leg.root_authority.is_some(),
+                matches!(
+                    leg.root_authority,
+                    Some(postfiat_types::SwapRootAuthority::Dual { .. })
+                ),
+            );
+        }
+    }
+    for tx in &batch.fastlane_primary_transactions {
+        units += match &tx.operation {
+            Lane::OwnedDeposit { signed } => {
+                role_cost(signed.algorithm_id == ROOT.algorithm_id(), true)
+            }
+            Lane::Deposit { signed } => role_cost(signed.algorithm_id == ROOT.algorithm_id(), true),
+            Lane::Redeem { .. }
+            | Lane::FastPayRecoveryReveal { .. }
+            | Lane::FastPayRecoveryDecision { .. } => ROOT_VERIFY_FEE + 1,
+            Lane::AnchorCheckpoint { .. } | Lane::Control { .. } => 0,
+        };
+    }
+    units.saturating_mul(2)
+}
+
 pub fn reference_for_batch(
     domain: &MempoolBatchDomain,
     batch: &TransactionBatch,
 ) -> Result<BatchReference, AvailabilityError> {
+    if domain.root_accounts {
+        let limit = domain
+            .account_verification_units
+            .map_or(4096, |value| value.get());
+        if account_verification_units(batch) > u64::from(limit) {
+            return Err(AvailabilityError::new(
+                "batch exceeds account signature verification budget",
+            ));
+        }
+    }
     if let Some(height) = batch.heartbeat_height {
         if !batch.is_empty() {
             return Err(AvailabilityError::new(
@@ -1196,7 +1283,9 @@ fn validate_escrow_transaction_domain(
     index: usize,
 ) -> Result<(), AvailabilityError> {
     transaction
-        .validate_with_allowed_schemes(&domain.account_schemes(false)?)
+        .validate_with_allowed_schemes(
+            &domain.account_schemes(transaction.unsigned.root_business.is_some())?,
+        )
         .map_err(|error| {
             AvailabilityError::new(format!("batch escrow transaction {index}: {error}"))
         })?;
@@ -1227,7 +1316,9 @@ fn validate_nft_transaction_domain(
     index: usize,
 ) -> Result<(), AvailabilityError> {
     transaction
-        .validate_with_allowed_schemes(&domain.account_schemes(false)?)
+        .validate_with_allowed_schemes(
+            &domain.account_schemes(transaction.unsigned.root_business.is_some())?,
+        )
         .map_err(|error| {
             AvailabilityError::new(format!("batch nft transaction {index}: {error}"))
         })?;
@@ -1258,7 +1349,9 @@ fn validate_offer_transaction_domain(
     index: usize,
 ) -> Result<(), AvailabilityError> {
     transaction
-        .validate_with_allowed_schemes(&domain.account_schemes(false)?)
+        .validate_with_allowed_schemes(
+            &domain.account_schemes(transaction.unsigned.root_business.is_some())?,
+        )
         .map_err(|error| {
             AvailabilityError::new(format!("batch offer transaction {index}: {error}"))
         })?;
@@ -1343,6 +1436,7 @@ mod tests {
             genesis_hash: TEST_GENESIS_HASH.to_string(),
             protocol_version: 1,
             root_accounts: false,
+            account_verification_units: None,
         }
     }
 
@@ -1365,6 +1459,35 @@ mod tests {
             public_key_hex: "00".to_string(),
             signature_hex: "11".to_string(),
         }
+    }
+
+    #[test]
+    fn account_work_budget_counts_fee_rechecks_and_both_business_signers() {
+        let mut domain = batch_domain("postfiat-local");
+        domain.root_accounts = true;
+        let mut asset = signed_asset(1);
+        asset.unsigned.root_business = Some(postfiat_types::RootBusinessAuthorization {
+            epoch: 1,
+            everyday_approval: Some(String::new()),
+        });
+        let batch = TransactionBatch::new_with_asset_transactions(
+            "fixture",
+            vec![signed(1)],
+            vec![],
+            vec![asset],
+        );
+        let cost = 2 * (postfiat_types::root_accounts::ROOT_VERIFY_FEE + 2);
+        assert_eq!(account_verification_units(&batch), cost);
+        domain.account_verification_units = std::num::NonZeroU32::new(cost as u32 - 1);
+        assert!(reference_for_batch(&domain, &batch)
+            .unwrap_err()
+            .to_string()
+            .contains("verification budget"));
+        domain.account_verification_units = std::num::NonZeroU32::new(cost as u32);
+        assert!(!reference_for_batch(&domain, &batch)
+            .unwrap_err()
+            .to_string()
+            .contains("verification budget"));
     }
 
     fn heavy_signed(sequence: u64) -> SignedTransfer {
@@ -1421,6 +1544,7 @@ mod tests {
                 expires_at_height: 25,
                 swap_nonce: "04".repeat(48),
                 leg_0: AtomicSwapLeg {
+                    root_authority: None,
                     owner: owner_0.clone(),
                     recipient: owner_1.clone(),
                     issuer: format!("pf{}", "05".repeat(20)),
@@ -1430,6 +1554,7 @@ mod tests {
                     fee: 1,
                 },
                 leg_1: AtomicSwapLeg {
+                    root_authority: None,
                     owner: owner_1.clone(),
                     recipient: owner_0.clone(),
                     issuer: format!("pf{}", "07".repeat(20)),
@@ -1440,12 +1565,14 @@ mod tests {
                 },
             },
             authorization_0: AtomicSwapAuthorization {
+                everyday_approval: None,
                 owner: owner_0,
                 algorithm_id: "test".to_string(),
                 public_key_hex: "09".to_string(),
                 signature_hex: "0a".to_string(),
             },
             authorization_1: AtomicSwapAuthorization {
+                everyday_approval: None,
                 owner: owner_1,
                 algorithm_id: "test".to_string(),
                 public_key_hex: "0b".to_string(),
