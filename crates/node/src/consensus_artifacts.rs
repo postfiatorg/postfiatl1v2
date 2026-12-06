@@ -5642,7 +5642,7 @@ pub fn owned_unwrap_sign(
 }
 
 /// A profile operator can retain the ML committee signer across a vote-suite change.
-pub(super) fn local_lane_key_path(data_dir: &std::path::Path) -> std::path::PathBuf {
+pub fn local_lane_key_path(data_dir: &std::path::Path) -> std::path::PathBuf {
     let lane = data_dir.join("committee_keys.json");
     if lane.exists() {
         lane

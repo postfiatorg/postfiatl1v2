@@ -123,7 +123,12 @@ impl FastSwapValidatorServiceV1 {
             }
             FastSwapSigningKeyV1::Signer(signer)
         } else {
-            let secret_key = load_validator_secret_key(data_dir, validator_id)?;
+            let key_path = if ledger.everyday_key_owners.is_some() {
+                postfiat_node::local_lane_key_path(data_dir)
+            } else {
+                data_dir.join("validator_keys.json")
+            };
+            let secret_key = load_validator_secret_key(&key_path, validator_id)?;
             let self_check = postfiat_crypto_provider::signature::sign(
                 committee
                     .domain
@@ -2069,9 +2074,9 @@ fn read_fastlane_base_state(path: &Path) -> io::Result<FastLaneStateV1> {
 /// FastSwap signs with the key file in this process. A process in validator
 /// signer (socket) mode refuses to read it, so FastSwap does not run there
 /// (`validator_signer_file_refused_in_socket_mode`).
-fn load_validator_secret_key(data_dir: &Path, validator_id: &str) -> io::Result<Vec<u8>> {
-    postfiat_node::refuse_key_file_in_socket_mode(&data_dir.join("validator_keys.json"))?;
-    let file: serde_json::Value = read_bounded_json(&data_dir.join("validator_keys.json"))?;
+fn load_validator_secret_key(path: &Path, validator_id: &str) -> io::Result<Vec<u8>> {
+    postfiat_node::refuse_key_file_in_socket_mode(path)?;
+    let file: serde_json::Value = read_bounded_json(path)?;
     let private_key_hex = file
         .get("validators")
         .and_then(serde_json::Value::as_array)
