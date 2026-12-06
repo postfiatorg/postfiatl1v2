@@ -174,21 +174,106 @@ def main():
                     node("orchard-deposit-create","--data-dir",d,"--key-file",key,"--recipient-key-file",orchard,
                          "--deposit-file",deposit,"--amount","40","--fee","2")
                     node("shield-batch-orchard-deposit","--data-dir",d,"--deposit-file",deposit,"--batch-file",batch)
-                elif args.fastpay_fixture and height == 2:
+                elif args.fastpay_fixture and height in (10, 11):
+                    kind = "shielded"
+                    orchard = root/"orchard-key.json"
+                    action = root/f"orchard-action-{height}.json"
+                    scan = node("orchard-scan", "--data-dir", d, "--key-file", orchard)
+                    note = max((r for r in scan["outputs"] if not r["spent"]), key=lambda r:r["value"])
+                    if height == 10:
+                        node("orchard-spend-create", "--data-dir", d, "--key-file", orchard, "--input-output-index", note["output_index"],
+                             "--recipient-key-file", orchard, "--amount", "25", "--fee", "2", "--action-file", action)
+                        node("shield-batch-orchard", "--data-dir", d, "--action-file", action, "--batch-file", batch)
+                    else:
+                        destination = json.loads(faucet.read_text())["address"]
+                        node("orchard-withdraw-create", "--data-dir", d, "--key-file", orchard, "--input-output-index", note["output_index"],
+                             "--to", destination, "--amount", "10", "--fee", "2", "--action-file", action)
+                        node("shield-batch-orchard-withdraw", "--data-dir", d, "--action-file", action, "--to", destination,
+                             "--amount", "10", "--fee", "2", "--batch-file", batch)
+                elif args.fastpay_fixture and height == 14:
+                    seed = root/"holder-seed"
+                    seed.write_text(os.urandom(32).hex())
+                    holder = node("wallet-keygen", "--master-seed-hex-file", seed, "--chain-id", args.chain,
+                                  "--key-file", root/"holder.json", "--backup-file", root/"holder-backup.json")
+                    node("batch-transfer", "--data-dir", d, "--key-file", key, "--to", holder["address"], "--amount", 1000000, "--batch-file", batch)
+                elif args.fastpay_fixture and 12 <= height <= 23:
+                    issuer = json.loads(faucet.read_text())["address"]
+                    holder = json.loads((root/"holder.json").read_text())["address"] if height >= 15 else None
+                    family = "asset"
+                    signer = "faucet"
+                    if height == 12:
+                        family = "payment"
+                    elif height == 13:
+                        op = dict(operation="asset_create", issuer=issuer, code="ROW", version=1, precision=2)
+                    elif height in (15,16,19):
+                        asset = node("issuer-assets", "--data-dir", d, "--issuer", issuer)["assets"][0]["asset_id"]
+                        if height == 15:
+                            signer = "holder"
+                            op = dict(operation="trust_set", account=holder, issuer=issuer, asset_id=asset, limit=1000000, reserve_paid=10)
+                        elif height == 16:
+                            op = dict(operation="issued_payment", issuer=issuer, asset_id=asset, amount=1000, **{"from":issuer, "to":holder})
+                        else:
+                            family, signer = "offer", "holder"
+                            op = dict(operation="offer_create", owner=holder, taker_gets_asset_id=asset, taker_gets_amount=20,
+                                      taker_pays_asset_id="PFT", taker_pays_amount=10)
+                    elif height in (17,18):
+                        family = "escrow"
+                        if height == 17:
+                            op = dict(operation="escrow_create", owner=issuer, recipient=holder, asset_id="PFT",
+                                      amount=100, finish_after=18, cancel_after=25)
+                        else:
+                            signer = "holder"
+                            escrow = node("account-escrows", "--data-dir", d, "--account", issuer)["escrows"][0]["escrow_id"]
+                            op = dict(operation="escrow_finish", owner=issuer, recipient=holder, escrow_id=escrow)
+                    elif height == 20:
+                        family, signer = "offer", "holder"
+                        offer = node("account-offers", "--data-dir", d, "--account", holder)["offers"][0]["offer_id"]
+                        op = dict(operation="offer_cancel", owner=holder, offer_id=offer)
+                    else:
+                        family = "nft"
+                        if height == 21:
+                            op = dict(operation="nft_mint", issuer=issuer, owner=issuer, collection_id="engine", serial=1, metadata_hash="42", flags=1)
+                        elif height == 22:
+                            nft = node("account-nfts", "--data-dir", d, "--account", issuer)["nfts"][0]["nft_id"]
+                            op = dict(operation="nft_transfer", nft_id=nft, **{"from":issuer, "to":holder})
+                        else:
+                            signer = "holder"
+                            nft = node("account-nfts", "--data-dir", d, "--account", holder)["nfts"][0]["nft_id"]
+                            op = dict(operation="nft_burn", nft_id=nft, owner=holder)
+                    if family in ("nft","payment"):
+                        (root/"fixture-signer.json").write_text(json.dumps(signer))
+                        if family == "nft":
+                            (root/"operation.json").write_text(json.dumps(op))
+                        fixture(family, i)
+                        signed = json.loads((root/"wallet-signed.json").read_text())
+                    else:
+                        source = issuer if signer == "faucet" else holder
+                        quote = node(f"{family}-fee-quote", "--data-dir", d, "--source", source, "--operation-json",json.dumps(op))
+                        quote_file = root/"wallet-quote.json"
+                        quote_file.write_text(json.dumps(quote))
+                        signed = node(f"wallet-sign-{family}-transaction","--key-file",root/f"{signer}.json","--quote-file",quote_file)
+                    cmd = "payment-v2" if family == "payment" else f"{family}-transaction"
+                    node(f"mempool-submit-signed-{cmd}", "--data-dir", d, f"--signed-{cmd}-json", json.dumps(signed))
+                    node("mempool-batch","--data-dir", d,"--max-transactions","1","--batch-file",batch)
+                elif args.fastpay_fixture and height == 26:
+                    fixture("heartbeat", i)
+                elif args.fastpay_fixture and height in (2, 24):
                     fixture("deposit", i)
                 else:
-                    if args.fastpay_fixture and height in (3,4):
-                        fixture("order",i)
-                        for n in range(6): stop(n)
-                        for n in range(5): fixture("sign",n)
+                    if args.fastpay_fixture and height in (3, 4, 25):
+                        prefix = "unwrap-" if height == 25 else ""
+                        fixture(prefix + "order", i)
+                        # Direct FastPay runs while the other five validator listeners stay online.
+                        for n in range(5): fixture(prefix + "sign", n)
                         order=json.loads((root/"order.json").read_text())
                         order["votes"]=[json.loads((root/f"fastpay-vote-{dirs[n].name}.json").read_text()) for n in range(5)]
                         (root/"certificate.json").write_text(json.dumps(order))
-                        for n in (range(5) if height==3 else (0,)): fixture("apply",n)
-                        for n in range(6):
-                            if n != i: start(n)
-                        for n in range(6):
-                            if n != i: wait(n)
+                        for n in ((0,) if height == 4 else range(5)): fixture(prefix + "apply", n)
+                        # Restart the peer that alone applied the second effect.
+                        if height == 4:
+                            stop(0)
+                            start(0)
+                            wait(0)
                         if height==4: extra=["--allow-peer-failures","--quorum-early-full-propagation"]
                     node("batch-transfer", "--data-dir", d, "--key-file", key,
                          "--to", "pf"+"a"*40, "--amount", 100, "--batch-file", batch)
@@ -199,7 +284,7 @@ def main():
                     "--timeout-ms", 90000, *extra)
                 report["process_wall_ms"] = (time.monotonic()-started)*1000
                 save(f"round-{height}.json", report)
-                assert report["round_ok"] and report["local_accepted_count"] == 1, height
+                assert report["round_ok"] and report["local_accepted_count"] == (0 if args.fastpay_fixture and height == 26 else 1), height
                 print(f"Certified height {height}", flush=True)
                 if height == 2 and not args.bootstrap_with_init:
                     late = (i+1)%6
@@ -225,12 +310,19 @@ def main():
                 if args.fastpay_fixture:
                     assert len(blocks[2]["fastpay_pre_state_effects"]) == 1
                     assert not blocks[3].get("fastpay_pre_state_effects")
+                    if args.blocks >= 25:
+                        assert len(blocks[24]["fastpay_pre_state_effects"]) == 1
                 history = [(b["header"]["height"], b["header"]["block_hash"], b["header"]["state_root"]) for b in blocks]
                 assert len(history) == args.blocks
                 histories.append(history)
             assert all(history == histories[0] for history in histories)
             save("six-histories.json", histories)
             print(f"All six roots agree at all {args.blocks} heights", flush=True)
+            if args.fastpay_fixture:
+                verified = node("verify-blocks", "--data-dir", dirs[0])
+                assert verified["verified"] and verified["block_count"] == args.blocks
+                assert verified["state_root"] == histories[0][-1][2]
+                save("verified-blocks.json", verified)
         finally:
             for i in list(procs):
                 stop(i)
