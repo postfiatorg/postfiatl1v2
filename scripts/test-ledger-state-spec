@@ -87,6 +87,17 @@ def extend_archive(previous, first, last, segment):
 
 
 class SpecificationVectors(unittest.TestCase):
+    def test_checkpoint_format(self):
+        spec = (SPECS / "ledger-state-by-key-v1.md").read_text()
+        recovery = spec.split("**R6.", 1)[1].split("**R7.", 1)[0]
+        checkpoint = spec.split("**R7.", 1)[1].split("## 1.", 1)[0]
+        self.assertNotIn("restore the authenticated live changes", recovery)
+        self.assertIn("refuse publication", recovery)
+        for name in ("engine-publication-v1", "engine-anchor-chunk-v1", "cut.json",
+                     "engine-anchor-<manifest>", "immutable snapshot"):
+            with self.subTest(field=name):
+                self.assertIn(name, checkpoint)
+
     def test_storage_vectors(self):
         spec = (SPECS / "ledger-state-by-key-v1.md").read_text()
         at1 = {b"a": b""}
