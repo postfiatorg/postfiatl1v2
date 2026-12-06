@@ -469,9 +469,31 @@ pub fn compact_vote_registry_at(data_dir: &Path, height: u64) -> io::Result<serd
             "expected a committed compact-vote height",
         ));
     }
-    let (names, registry, epoch, governance) = historical_vote_committee(&store, &genesis, height)?;
+    compact_registry_response(&store, &genesis, height)
+}
+
+pub fn next_profile_vote_registry(data_dir: &Path) -> io::Result<Option<serde_json::Value>> {
+    let store = NodeStore::try_new_read_only(data_dir)?;
+    let genesis = store.read_genesis()?;
+    if genesis.validator_profile.is_none() {
+        return Ok(None);
+    }
+    let tip = read_chain_tip_or_reconstruct_for_genesis_read_only(&store, &genesis)?;
+    let height = tip
+        .height
+        .checked_add(1)
+        .ok_or_else(|| invalid_data("block height overflow"))?;
+    compact_registry_response(&store, &genesis, height).map(Some)
+}
+
+fn compact_registry_response(
+    store: &NodeStore,
+    genesis: &Genesis,
+    height: u64,
+) -> io::Result<serde_json::Value> {
+    let (names, registry, epoch, governance) = historical_vote_committee(store, genesis, height)?;
     let root = validator_registry_root(&registry, &names)?;
-    let (domain, _) = consensus_context(&genesis, &registry, epoch, &governance, height)?;
+    let (domain, _) = consensus_context(genesis, &registry, epoch, &governance, height)?;
     let mut response = serde_json::json!({"schema":"postfiat-validators-v1","height":height,"chain_id":domain.chain_id,
         "genesis_hash":domain.genesis_hash,"protocol_version":domain.protocol_version,
         "validator_count":names.len(),"registry_root":root,"committee_root":domain.committee_root,

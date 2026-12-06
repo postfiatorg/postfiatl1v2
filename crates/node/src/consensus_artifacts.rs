@@ -6,7 +6,9 @@ pub(super) use compact::{
     block_votes_for_height, committee_for_vote_height, precommit_reference,
     validator_set_for_height, vote_context_at, vote_registry_at,
 };
-pub use compact::{check_transport_certificate, compact_vote_registry_at};
+pub use compact::{
+    check_transport_certificate, compact_vote_registry_at, next_profile_vote_registry,
+};
 use compact::{compact_block_certificate_id, resolve_block_votes};
 
 impl OwnedBlockEvidence {

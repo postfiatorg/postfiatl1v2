@@ -2899,6 +2899,13 @@ pub(super) fn rpc_fee_alias(data_dir: PathBuf) -> Result<serde_json::Value, Stri
 }
 
 pub(super) fn rpc_validators_alias(data_dir: PathBuf) -> Result<serde_json::Value, String> {
+    #[cfg(feature = "new-devnet-accounts")]
+    if let Some(registry) =
+        postfiat_node::next_profile_vote_registry(&data_dir).map_err(|e| e.to_string())?
+    {
+        return Ok(registry);
+    }
+
     let status_report = status(NodeOptions {
         data_dir: data_dir.clone(),
     })

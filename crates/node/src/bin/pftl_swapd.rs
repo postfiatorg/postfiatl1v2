@@ -1017,9 +1017,31 @@ fn verify_processed_swap_finality(
             "processed swap finality does not commit its signed proposal",
         ));
     }
-    let genesis = NodeStore::new(&config.data_dir).read_genesis()?;
-    let expected_payload_hash =
+    let store = NodeStore::try_new_read_only(&config.data_dir)?;
+    let genesis = store.read_genesis()?;
+    let archive_hash =
         batch_archive_payload_hash(&genesis, "shielded", batch_hash, processed_payload)?;
+    let expected_payload_hash = if genesis.validator_profile.is_some() {
+        let block = store
+            .read_blocks_window(Some(committed_block.height), 1)?
+            .into_iter()
+            .next()
+            .filter(|block| {
+                block.header.height == committed_block.height
+                    && block.header.block_hash == committed_block.block_id
+                    && block.header.batch_kind == "shielded"
+                    && block.header.batch_id == batch_hash
+            })
+            .ok_or_else(|| invalid_data("processed swap has no matching committed block"))?;
+        postfiat_node::finality_payload_commitment(
+            &genesis,
+            &archive_hash,
+            &block.receipt_ids,
+            &block.fastpay_pre_state_effects,
+        )?
+    } else {
+        archive_hash
+    };
     if committed_block.payload_hash != expected_payload_hash
         || certificate.block_height != commit.proposal.round.height
         || certificate.view != commit.proposal.round.view
@@ -2890,6 +2912,29 @@ mod tests {
         payload: String,
         certificate: BlockCertificateFile,
         root: PathBuf,
+    }
+
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    #[ignore = "requires a local profile store and its processed shielded batch"]
+    fn processed_profile_block_binds_its_archived_payload() {
+        let mut config = test_config("profile-block");
+        let temp_root = config.data_dir.parent().unwrap().to_path_buf();
+        config.data_dir = PathBuf::from(env::var_os("POSTFIAT_TEST_PROFILE_DATA_DIR").unwrap());
+        let path = PathBuf::from(env::var_os("POSTFIAT_TEST_PROCESSED_BATCH").unwrap());
+        config.processed_batch_dir = path.parent().unwrap().to_path_buf();
+        let batch: ShieldedActionBatch = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let payload = serde_json::to_string(&batch).unwrap();
+        verify_processed_swap_finality(&config, &batch.batch_id, &payload).unwrap();
+        let mut other = batch.clone();
+        other.atomic = !other.atomic;
+        assert!(verify_processed_swap_finality(
+            &config,
+            &batch.batch_id,
+            &serde_json::to_string(&other).unwrap()
+        )
+        .is_err());
+        fs::remove_dir_all(temp_root).unwrap();
     }
 
     fn test_root(label: &str) -> PathBuf {

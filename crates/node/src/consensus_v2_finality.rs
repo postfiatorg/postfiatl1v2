@@ -549,7 +549,7 @@ fn sign_consensus_v2_vote(
 
 /// The V2 proposal and both QCs cover the exact archive payload, ordered receipts
 /// and FastPay evidence on the registered validator profile.
-pub(crate) fn finality_payload_commitment(
+pub fn finality_payload_commitment(
     genesis: &Genesis,
     payload: &str,
     receipts: &[String],
