@@ -340,16 +340,29 @@ pub(super) fn verify_business(
     auth: &postfiat_types::RootBusinessAuthorization,
     height: u64,
 ) -> Result<(), &'static str> {
+    verify_business_approval(ledger, &tx.unsigned.source, auth, height, || {
+        tx.unsigned.business_approval_bytes(auth.epoch)
+    })
+}
+
+pub(super) fn verify_business_approval(
+    ledger: &LedgerState,
+    source: &str,
+    auth: &postfiat_types::RootBusinessAuthorization,
+    height: u64,
+    message: impl FnOnce() -> Vec<u8>,
+) -> Result<(), &'static str> {
+    let payer = ledger.account(source).ok_or("missing_sender")?;
+    if auth.epoch != payer.root_authority.as_ref().map_or(0, |a| a.epoch) {
+        return Err("bad_key_epoch");
+    }
     match (&auth.everyday_approval, ledger.everyday_retired(height)) {
         (Some(approval), false) => {
-            let payer = ledger
-                .account(&tx.unsigned.source)
-                .ok_or("missing_sender")?;
             let current = payer
                 .root_authority
                 .as_ref()
                 .ok_or("missing_account_authority")?;
-            if current.epoch != auth.epoch || current.everyday_scheme != EVERYDAY.algorithm_id() {
+            if current.everyday_scheme != EVERYDAY.algorithm_id() {
                 return Err("bad_key_epoch");
             }
             let pk = postfiat_crypto_provider::hex_to_bytes(
@@ -365,7 +378,7 @@ pub(super) fn verify_business(
                 EVERYDAY,
                 &pk,
                 b"postfiat.account.business.approval.v1",
-                &tx.unsigned.business_approval_bytes(auth.epoch),
+                &message(),
                 &sig,
             )
             .map_err(|_| "bad_signature")

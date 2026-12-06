@@ -4850,6 +4850,35 @@ pub struct RootBusinessAuthorization {
     pub everyday_approval: Option<String>,
 }
 
+impl RootBusinessAuthorization {
+    pub fn approval_bytes(mut body: Vec<u8>, epoch: u64) -> Vec<u8> {
+        body.extend_from_slice(b"postfiat.account.business.approval.v1\0");
+        body.push(2);
+        body.extend_from_slice(&epoch.to_be_bytes());
+        body
+    }
+
+    fn append_witness(&self, body: &mut Vec<u8>) {
+        body.extend_from_slice(b"postfiat.account.business.root.v1\0");
+        body.push(if self.everyday_approval.is_some() { 2 } else { 3 });
+        body.extend_from_slice(&self.epoch.to_be_bytes());
+        if let Some(signature) = &self.everyday_approval {
+            body.extend_from_slice(signature.as_bytes());
+        }
+    }
+
+    fn validate(&self, scheme: &str, source: &str) -> Result<(), String> {
+        if !cfg!(feature = "new-devnet-accounts") || scheme != root_accounts::ROOT.algorithm_id()
+            || !root_accounts::RootAddress::is_canonical(source) {
+            return Err("business authorization requires a root account business operation".into());
+        }
+        if let Some(sig) = &self.everyday_approval {
+            validate_lower_hex_len("asset.everyday_approval", sig, 2 * root_accounts::EVERYDAY.signature_len())?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnsignedAssetTransaction {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4876,11 +4905,7 @@ impl UnsignedAssetTransaction {
     pub fn uses_root_authority(&self) -> bool { self.root_epoch().is_some() }
 
     pub fn business_approval_bytes(&self, epoch: u64) -> Vec<u8> {
-        let mut bytes = self.business_signing_bytes();
-        bytes.extend_from_slice(b"postfiat.account.business.approval.v1\0");
-        bytes.push(2);
-        bytes.extend_from_slice(&epoch.to_be_bytes());
-        bytes
+        RootBusinessAuthorization::approval_bytes(self.business_signing_bytes(), epoch)
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -4896,14 +4921,10 @@ impl UnsignedAssetTransaction {
 
     fn validate_for_signer(&self, allow_legacy_vault_bridge_consume_supply_operator: bool, algorithm: &str) -> Result<(), String> {
         if let Some(auth) = &self.root_business {
-            if !cfg!(feature = "new-devnet-accounts") || self.operation.is_root_control()
-                || self.signature_algorithm_id != root_accounts::ROOT.algorithm_id()
-                || !root_accounts::RootAddress::is_canonical(&self.source) {
+            if self.operation.is_root_control() {
                 return Err("business authorization requires a root account business operation".into());
             }
-            if let Some(sig) = &auth.everyday_approval {
-                validate_lower_hex_len("asset.everyday_approval", sig, 2 * root_accounts::EVERYDAY.signature_len())?;
-            }
+            auth.validate(&self.signature_algorithm_id, &self.source)?;
         }
         validate_text_field("asset_tx.chain_id", &self.chain_id)?;
         validate_lower_hex_len("asset_tx.genesis_hash", &self.genesis_hash, 96)?;
@@ -4940,10 +4961,7 @@ impl UnsignedAssetTransaction {
     pub fn signing_bytes(&self) -> Vec<u8> {
         let mut out = self.business_signing_bytes();
         if let Some(auth) = &self.root_business {
-            out.extend_from_slice(b"postfiat.account.business.root.v1\0");
-            out.push(if auth.everyday_approval.is_some() { 2 } else { 3 });
-            out.extend_from_slice(&auth.epoch.to_be_bytes());
-            if let Some(sig) = &auth.everyday_approval { out.extend_from_slice(sig.as_bytes()); }
+            auth.append_witness(&mut out);
         }
         out
     }
@@ -5395,6 +5413,9 @@ impl EscrowTransactionOperation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnsignedEscrowTransaction {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    pub root_business: Option<RootBusinessAuthorization>,
     pub chain_id: String,
     pub genesis_hash: String,
     pub protocol_version: u32,
@@ -5410,6 +5431,9 @@ pub struct UnsignedEscrowTransaction {
 
 impl UnsignedEscrowTransaction {
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(auth) = &self.root_business {
+            auth.validate(&self.signature_algorithm_id, &self.source)?;
+        }
         validate_text_field("escrow_tx.chain_id", &self.chain_id)?;
         validate_lower_hex_len("escrow_tx.genesis_hash", &self.genesis_hash, 96)?;
         if self.protocol_version == 0 {
@@ -5436,6 +5460,14 @@ impl UnsignedEscrowTransaction {
     }
 
     pub fn signing_bytes(&self) -> Vec<u8> {
+        let mut bytes = self.business_signing_bytes();
+        if let Some(auth) = &self.root_business {
+            auth.append_witness(&mut bytes);
+        }
+        bytes
+    }
+
+    pub fn business_signing_bytes(&self) -> Vec<u8> {
         let mut out = format!(
             "postfiat.escrow_transaction.v1\nchain_id={}\ngenesis_hash={}\nprotocol_version={}\naddress_namespace={}\ntransaction_kind={}\nsignature_algorithm_id={}\nsource={}\nfee={}\nsequence={}\n",
             self.chain_id,
@@ -5464,7 +5496,7 @@ pub struct SignedEscrowTransaction {
 
 impl SignedEscrowTransaction {
     pub fn validate(&self) -> Result<(), String> {
-        self.validate_with_allowed_schemes(&account_envelope_schemes(&self.algorithm_id))
+        self.validate_with_allowed_schemes(&account_operation_schemes(&self.algorithm_id, self.unsigned.root_business.is_some()))
     }
 
     pub fn validate_with_allowed_schemes(&self, allowed: &postfiat_crypto_provider::AllowedSchemes) -> Result<(), String> {
@@ -5697,6 +5729,9 @@ impl NftTransactionOperation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnsignedNftTransaction {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    pub root_business: Option<RootBusinessAuthorization>,
     pub chain_id: String,
     pub genesis_hash: String,
     pub protocol_version: u32,
@@ -5712,6 +5747,9 @@ pub struct UnsignedNftTransaction {
 
 impl UnsignedNftTransaction {
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(auth) = &self.root_business {
+            auth.validate(&self.signature_algorithm_id, &self.source)?;
+        }
         validate_text_field("nft_tx.chain_id", &self.chain_id)?;
         validate_lower_hex_len("nft_tx.genesis_hash", &self.genesis_hash, 96)?;
         if self.protocol_version == 0 {
@@ -5738,6 +5776,14 @@ impl UnsignedNftTransaction {
     }
 
     pub fn signing_bytes(&self) -> Vec<u8> {
+        let mut bytes = self.business_signing_bytes();
+        if let Some(auth) = &self.root_business {
+            auth.append_witness(&mut bytes);
+        }
+        bytes
+    }
+
+    pub fn business_signing_bytes(&self) -> Vec<u8> {
         let mut out = format!(
             "postfiat.nft_transaction.v1\nchain_id={}\ngenesis_hash={}\nprotocol_version={}\naddress_namespace={}\ntransaction_kind={}\nsignature_algorithm_id={}\nsource={}\nfee={}\nsequence={}\n",
             self.chain_id,
@@ -5766,7 +5812,7 @@ pub struct SignedNftTransaction {
 
 impl SignedNftTransaction {
     pub fn validate(&self) -> Result<(), String> {
-        self.validate_with_allowed_schemes(&account_envelope_schemes(&self.algorithm_id))
+        self.validate_with_allowed_schemes(&account_operation_schemes(&self.algorithm_id, self.unsigned.root_business.is_some()))
     }
 
     pub fn validate_with_allowed_schemes(&self, allowed: &postfiat_crypto_provider::AllowedSchemes) -> Result<(), String> {
@@ -5956,6 +6002,9 @@ impl OfferTransactionOperation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnsignedOfferTransaction {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    pub root_business: Option<RootBusinessAuthorization>,
     pub chain_id: String,
     pub genesis_hash: String,
     pub protocol_version: u32,
@@ -5971,6 +6020,9 @@ pub struct UnsignedOfferTransaction {
 
 impl UnsignedOfferTransaction {
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(auth) = &self.root_business {
+            auth.validate(&self.signature_algorithm_id, &self.source)?;
+        }
         validate_text_field("offer_tx.chain_id", &self.chain_id)?;
         validate_lower_hex_len("offer_tx.genesis_hash", &self.genesis_hash, 96)?;
         if self.protocol_version == 0 {
@@ -5997,6 +6049,14 @@ impl UnsignedOfferTransaction {
     }
 
     pub fn signing_bytes(&self) -> Vec<u8> {
+        let mut bytes = self.business_signing_bytes();
+        if let Some(auth) = &self.root_business {
+            auth.append_witness(&mut bytes);
+        }
+        bytes
+    }
+
+    pub fn business_signing_bytes(&self) -> Vec<u8> {
         let mut out = format!(
             "postfiat.offer_transaction.v1\nchain_id={}\ngenesis_hash={}\nprotocol_version={}\naddress_namespace={}\ntransaction_kind={}\nsignature_algorithm_id={}\nsource={}\nfee={}\nsequence={}\n",
             self.chain_id,
@@ -6025,7 +6085,7 @@ pub struct SignedOfferTransaction {
 
 impl SignedOfferTransaction {
     pub fn validate(&self) -> Result<(), String> {
-        self.validate_with_allowed_schemes(&account_envelope_schemes(&self.algorithm_id))
+        self.validate_with_allowed_schemes(&account_operation_schemes(&self.algorithm_id, self.unsigned.root_business.is_some()))
     }
 
     pub fn validate_with_allowed_schemes(&self, allowed: &postfiat_crypto_provider::AllowedSchemes) -> Result<(), String> {

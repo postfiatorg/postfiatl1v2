@@ -1,5 +1,6 @@
 //! Offline new-devnet wallet formats. Root and everyday backups must be kept separately.
 pub mod deposit;
+pub mod objects;
 use hkdf::Hkdf;
 use postfiat_crypto_provider::{
     bytes_to_hex,

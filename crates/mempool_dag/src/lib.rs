@@ -1457,6 +1457,7 @@ mod tests {
     fn signed_escrow(sequence: u64) -> SignedEscrowTransaction {
         SignedEscrowTransaction {
             unsigned: UnsignedEscrowTransaction {
+                root_business: None,
                 chain_id: "postfiat-local".to_string(),
                 genesis_hash: TEST_GENESIS_HASH.to_string(),
                 protocol_version: 1,
@@ -1485,6 +1486,7 @@ mod tests {
     fn signed_nft(sequence: u64) -> SignedNftTransaction {
         SignedNftTransaction {
             unsigned: UnsignedNftTransaction {
+                root_business: None,
                 chain_id: "postfiat-local".to_string(),
                 genesis_hash: TEST_GENESIS_HASH.to_string(),
                 protocol_version: 1,
@@ -1515,6 +1517,7 @@ mod tests {
     fn signed_offer(sequence: u64) -> SignedOfferTransaction {
         SignedOfferTransaction {
             unsigned: UnsignedOfferTransaction {
+                root_business: None,
                 chain_id: "postfiat-local".to_string(),
                 genesis_hash: TEST_GENESIS_HASH.to_string(),
                 protocol_version: 1,

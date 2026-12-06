@@ -131,6 +131,7 @@ fn sign_escrow_tx(
     operation: EscrowTransactionOperation,
 ) -> SignedEscrowTransaction {
     let unsigned = UnsignedEscrowTransaction {
+        root_business: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
@@ -161,6 +162,7 @@ fn sign_nft_tx(
     operation: NftTransactionOperation,
 ) -> SignedNftTransaction {
     let unsigned = UnsignedNftTransaction {
+        root_business: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
@@ -190,6 +192,7 @@ fn sign_offer_tx(
     operation: OfferTransactionOperation,
 ) -> SignedOfferTransaction {
     let unsigned = UnsignedOfferTransaction {
+        root_business: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,

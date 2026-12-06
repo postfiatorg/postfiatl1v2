@@ -4190,6 +4190,7 @@ pub fn wallet_sign_escrow_transaction(
     let private_key =
         Zeroizing::new(hex_to_bytes(&key_file.private_key_hex).map_err(invalid_data)?);
     let unsigned = UnsignedEscrowTransaction {
+        root_business: None,
         chain_id: options.chain_id,
         genesis_hash: options.genesis_hash,
         protocol_version: options.protocol_version,
@@ -4261,6 +4262,7 @@ pub fn wallet_sign_offer_transaction(
     let private_key =
         Zeroizing::new(hex_to_bytes(&key_file.private_key_hex).map_err(invalid_data)?);
     let unsigned = UnsignedOfferTransaction {
+        root_business: None,
         chain_id: options.chain_id,
         genesis_hash: options.genesis_hash,
         protocol_version: options.protocol_version,

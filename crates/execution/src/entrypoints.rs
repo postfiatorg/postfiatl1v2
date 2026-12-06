@@ -1975,6 +1975,51 @@ fn legacy_domainless_withdrawal_packet_state_error(ledger: &LedgerState) -> Opti
         .map(|_| "vault_bridge_withdrawal_packet.source_chain_id must be nonzero".to_string())
 }
 
+/// Account-side checks shared by escrow, offer and NFT transactions and their fee claims.
+/// The caller has verified the primary signature over the complete typed envelope.
+fn family_signer_counter(
+    ledger: &LedgerState,
+    source: &postfiat_types::Account,
+    public_key_hex: &str,
+    auth: Option<&postfiat_types::RootBusinessAuthorization>,
+    height: u64,
+    body: impl FnOnce() -> Vec<u8>,
+) -> Result<u64, (&'static str, String)> {
+    if let Some(auth) = auth {
+        #[cfg(feature = "new-devnet-accounts")]
+        {
+            root_accounts::verify_business_approval(ledger, &source.address, auth, height, || {
+                postfiat_types::RootBusinessAuthorization::approval_bytes(body(), auth.epoch)
+            }).map_err(|code| (code, "account business authorization refused".into()))?;
+            return Ok(source.root_authority.as_ref().map_or(0, |a| a.root_sequence()));
+        }
+        #[cfg(not(feature = "new-devnet-accounts"))]
+        {
+            let _ = (ledger, auth, height, body);
+            return Err(("root_profile_inactive", "root account profile is inactive".into()));
+        }
+    }
+    if source.public_key_hex.as_deref().is_some_and(|bound| bound != public_key_hex) {
+        return Err(("sender_key_mismatch", "source public key does not match ledger account".into()));
+    }
+    Ok(source.sequence)
+}
+
+fn commit_family_signer(source: &mut postfiat_types::Account, root: bool, key: &str, height: u64, sequence: u64) {
+    #[cfg(feature = "new-devnet-accounts")]
+    if root {
+        root_accounts::bind_recovered_account(source, key, height);
+        let auth = source.root_authority.as_mut().expect("verified account root");
+        auth.root_sequence = (sequence != auth.epoch).then_some(sequence);
+        return;
+    }
+    let _ = (root, height);
+    if source.public_key_hex.is_none() {
+        source.public_key_hex = Some(key.to_owned());
+    }
+    source.sequence = sequence;
+}
+
 pub fn execute_escrow_transaction(
     genesis: &Genesis,
     ledger: &mut LedgerState,
@@ -1999,7 +2044,11 @@ fn execute_escrow_transaction_inner(
 ) -> Receipt {
     let tx_id = escrow_transaction_tx_id(transaction);
 
-    if let Err(error) = transaction.validate_with_allowed_schemes(&account_schemes(genesis, false)) {
+    let root = transaction.unsigned.root_business.is_some();
+    if root && genesis.root_account_hash.is_none() {
+        return Receipt::rejected(tx_id, "root_profile_inactive", "root account profile is inactive");
+    }
+    if let Err(error) = transaction.validate_with_allowed_schemes(&account_schemes(genesis, root)) {
         return Receipt::rejected(tx_id, "bad_escrow_transaction_envelope", error);
     }
     if genesis.root_account_hash.is_some() {
@@ -2055,7 +2104,7 @@ fn execute_escrow_transaction_inner(
         );
     }
 
-    let scheme = match account_schemes(genesis, false).parse(&transaction.unsigned.signature_algorithm_id) {
+    let scheme = match account_schemes(genesis, root).parse(&transaction.unsigned.signature_algorithm_id) {
         Ok(scheme) => scheme,
         Err(error) => return Receipt::rejected(tx_id, error.code(), error.to_string()),
     };
@@ -2086,17 +2135,12 @@ fn execute_escrow_transaction_inner(
         return Receipt::rejected(tx_id, "missing_sender", "source account does not exist");
     };
 
-    if let Some(source_public_key_hex) = source.public_key_hex.as_deref() {
-        if source_public_key_hex != transaction.public_key_hex.as_str() {
-            return Receipt::rejected(
-                tx_id,
-                "sender_key_mismatch",
-                "source public key does not match ledger account",
-            );
-        }
-    }
-
-    let Some(expected_sequence) = source.sequence.checked_add(1) else {
+    let counter = match family_signer_counter(ledger, source, &transaction.public_key_hex,
+        transaction.unsigned.root_business.as_ref(), block_height, || transaction.unsigned.business_signing_bytes()) {
+        Ok(counter) => counter,
+        Err((code, message)) => return Receipt::rejected(tx_id, code, message),
+    };
+    let Some(expected_sequence) = counter.checked_add(1) else {
         return Receipt::rejected(
             tx_id,
             "sequence_overflow",
@@ -2159,18 +2203,17 @@ fn execute_escrow_transaction_inner(
             "source account does not exist before state mutation",
         );
     };
-    if source.public_key_hex.is_none() {
-        source.public_key_hex = Some(transaction.public_key_hex.clone());
-    }
+    commit_family_signer(source, root, &transaction.public_key_hex, block_height, expected_sequence);
     source.balance = source_after_fee;
-    source.sequence = expected_sequence;
 
     let native = u128::from(transaction.unsigned.fee) + match &transaction.unsigned.operation {
         EscrowTransactionOperation::EscrowCreate(create) if create.asset_id == NATIVE_PFT_ESCROW_ASSET_ID => u128::from(create.amount),
         _ => 0
     };
-    if let Err(code) = check_guarded_debit(genesis, source, block_height, native, !matches!(transaction.unsigned.operation, EscrowTransactionOperation::EscrowFinish(_))) {
-        return Receipt::rejected(tx_id, code, "account spending policy");
+    if !root {
+        if let Err(code) = check_guarded_debit(genesis, source, block_height, native, !matches!(transaction.unsigned.operation, EscrowTransactionOperation::EscrowFinish(_))) {
+            return Receipt::rejected(tx_id, code, "account spending policy");
+        }
     }
     if let Err((code, message)) = apply_escrow_operation(
         genesis,
@@ -2242,7 +2285,11 @@ fn execute_nft_transaction_inner(
 ) -> Receipt {
     let tx_id = nft_transaction_tx_id(transaction);
 
-    if let Err(error) = transaction.validate_with_allowed_schemes(&account_schemes(genesis, false)) {
+    let root = transaction.unsigned.root_business.is_some();
+    if root && genesis.root_account_hash.is_none() {
+        return Receipt::rejected(tx_id, "root_profile_inactive", "root account profile is inactive");
+    }
+    if let Err(error) = transaction.validate_with_allowed_schemes(&account_schemes(genesis, root)) {
         return Receipt::rejected(tx_id, "bad_nft_transaction_envelope", error);
     }
     if genesis.root_account_hash.is_some() {
@@ -2298,7 +2345,7 @@ fn execute_nft_transaction_inner(
         );
     }
 
-    let scheme = match account_schemes(genesis, false).parse(&transaction.unsigned.signature_algorithm_id) {
+    let scheme = match account_schemes(genesis, root).parse(&transaction.unsigned.signature_algorithm_id) {
         Ok(scheme) => scheme,
         Err(error) => return Receipt::rejected(tx_id, error.code(), error.to_string()),
     };
@@ -2329,17 +2376,12 @@ fn execute_nft_transaction_inner(
         return Receipt::rejected(tx_id, "missing_sender", "source account does not exist");
     };
 
-    if let Some(source_public_key_hex) = source.public_key_hex.as_deref() {
-        if source_public_key_hex != transaction.public_key_hex.as_str() {
-            return Receipt::rejected(
-                tx_id,
-                "sender_key_mismatch",
-                "source public key does not match ledger account",
-            );
-        }
-    }
-
-    let Some(expected_sequence) = source.sequence.checked_add(1) else {
+    let counter = match family_signer_counter(ledger, source, &transaction.public_key_hex,
+        transaction.unsigned.root_business.as_ref(), block_height, || transaction.unsigned.business_signing_bytes()) {
+        Ok(counter) => counter,
+        Err((code, message)) => return Receipt::rejected(tx_id, code, message),
+    };
+    let Some(expected_sequence) = counter.checked_add(1) else {
         return Receipt::rejected(
             tx_id,
             "sequence_overflow",
@@ -2402,19 +2444,18 @@ fn execute_nft_transaction_inner(
             "source account does not exist before state mutation",
         );
     };
-    if source.public_key_hex.is_none() {
-        source.public_key_hex = Some(transaction.public_key_hex.clone());
-    }
+    commit_family_signer(source, root, &transaction.public_key_hex, block_height, expected_sequence);
     source.balance = source_after_fee;
-    source.sequence = expected_sequence;
 
     let issuer_fee = match &transaction.unsigned.operation {
         NftTransactionOperation::NftTransfer(op) => op.issuer_transfer_fee,
         _ => 0,
     };
     let native = u128::from(transaction.unsigned.fee) + u128::from(issuer_fee);
-    if let Err(code) = check_guarded_debit(genesis, source, block_height, native, true) {
-        return Receipt::rejected(tx_id, code, "account spending policy");
+    if !root {
+        if let Err(code) = check_guarded_debit(genesis, source, block_height, native, true) {
+            return Receipt::rejected(tx_id, code, "account spending policy");
+        }
     }
     if let Err((code, message)) = apply_nft_operation(
         genesis,
@@ -2490,7 +2531,11 @@ pub fn execute_offer_transaction_with_compatibility(
 ) -> Receipt {
     let tx_id = offer_transaction_tx_id(transaction);
 
-    if let Err(error) = transaction.validate_with_allowed_schemes(&account_schemes(genesis, false)) {
+    let root = transaction.unsigned.root_business.is_some();
+    if root && genesis.root_account_hash.is_none() {
+        return Receipt::rejected(tx_id, "root_profile_inactive", "root account profile is inactive");
+    }
+    if let Err(error) = transaction.validate_with_allowed_schemes(&account_schemes(genesis, root)) {
         let code = match &transaction.unsigned.operation {
             OfferTransactionOperation::OfferPruneIneligible(op)
                 if op.offer_ids.is_empty()
@@ -2548,7 +2593,7 @@ pub fn execute_offer_transaction_with_compatibility(
         );
     }
 
-    let scheme = match account_schemes(genesis, false).parse(&transaction.unsigned.signature_algorithm_id) {
+    let scheme = match account_schemes(genesis, root).parse(&transaction.unsigned.signature_algorithm_id) {
         Ok(scheme) => scheme,
         Err(error) => return Receipt::rejected(tx_id, error.code(), error.to_string()),
     };
@@ -2579,17 +2624,12 @@ pub fn execute_offer_transaction_with_compatibility(
         return Receipt::rejected(tx_id, "missing_sender", "source account does not exist");
     };
 
-    if let Some(source_public_key_hex) = source.public_key_hex.as_deref() {
-        if source_public_key_hex != transaction.public_key_hex.as_str() {
-            return Receipt::rejected(
-                tx_id,
-                "sender_key_mismatch",
-                "source public key does not match ledger account",
-            );
-        }
-    }
-
-    let Some(expected_sequence) = source.sequence.checked_add(1) else {
+    let counter = match family_signer_counter(ledger, source, &transaction.public_key_hex,
+        transaction.unsigned.root_business.as_ref(), block_height, || transaction.unsigned.business_signing_bytes()) {
+        Ok(counter) => counter,
+        Err((code, message)) => return Receipt::rejected(tx_id, code, message),
+    };
+    let Some(expected_sequence) = counter.checked_add(1) else {
         return Receipt::rejected(
             tx_id,
             "sequence_overflow",
@@ -2653,11 +2693,8 @@ pub fn execute_offer_transaction_with_compatibility(
             "source account does not exist before state mutation",
         );
     };
-    if source.public_key_hex.is_none() {
-        source.public_key_hex = Some(transaction.public_key_hex.clone());
-    }
+    commit_family_signer(source, root, &transaction.public_key_hex, block_height, expected_sequence);
     source.balance = source_after_fee;
-    source.sequence = expected_sequence;
 
     let native = u128::from(transaction.unsigned.fee) + match &transaction.unsigned.operation {
         OfferTransactionOperation::OfferCreate(create) => {
@@ -2665,8 +2702,10 @@ pub fn execute_offer_transaction_with_compatibility(
         },
         _ => 0
     };
-    if let Err(code) = check_guarded_debit(genesis, source, block_height, native, !matches!(transaction.unsigned.operation, OfferTransactionOperation::OfferPruneIneligible(_))) {
-        return Receipt::rejected(tx_id, code, "account spending policy");
+    if !root {
+        if let Err(code) = check_guarded_debit(genesis, source, block_height, native, !matches!(transaction.unsigned.operation, OfferTransactionOperation::OfferPruneIneligible(_))) {
+            return Receipt::rejected(tx_id, code, "account spending policy");
+        }
     }
     let offer_outcome = match apply_offer_operation(
         genesis,
@@ -2687,7 +2726,7 @@ pub fn execute_offer_transaction_with_compatibility(
                     );
             }
         };
-    if genesis.root_account_hash.is_some()
+    if !root && genesis.root_account_hash.is_some()
         && matches!(transaction.unsigned.operation, OfferTransactionOperation::OfferCreate(_))
         && offer_outcome.offer_id.is_some()
     {

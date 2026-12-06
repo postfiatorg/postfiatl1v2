@@ -1120,6 +1120,7 @@ fn asset_create_unsigned() -> UnsignedAssetTransaction {
 
 fn escrow_create_unsigned() -> UnsignedEscrowTransaction {
     UnsignedEscrowTransaction {
+        root_business: None,
         chain_id: "postfiat-local".to_string(),
         genesis_hash: "a".repeat(96),
         protocol_version: 1,
@@ -1143,6 +1144,7 @@ fn escrow_create_unsigned() -> UnsignedEscrowTransaction {
 
 fn nft_mint_unsigned() -> UnsignedNftTransaction {
     UnsignedNftTransaction {
+        root_business: None,
         chain_id: "postfiat-local".to_string(),
         genesis_hash: "a".repeat(96),
         protocol_version: 1,
@@ -1168,6 +1170,7 @@ fn nft_mint_unsigned() -> UnsignedNftTransaction {
 
 fn offer_create_unsigned() -> UnsignedOfferTransaction {
     UnsignedOfferTransaction {
+        root_business: None,
         chain_id: "postfiat-local".to_string(),
         genesis_hash: "a".repeat(96),
         protocol_version: 1,

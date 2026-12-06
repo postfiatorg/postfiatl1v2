@@ -555,9 +555,9 @@ fn admit_signed_asset_transaction_to_mempool(
             ));
         }
         let mut updated = (*mempool.state).clone();
-        updated.pending_asset_transactions.retain(|e| {
-            !e.transaction.unsigned.uses_root_authority() || active.contains(&e.tx_id)
-        });
+        updated
+            .pending_asset_transactions
+            .retain(|e| !e.transaction.unsigned.uses_root_authority() || active.contains(&e.tx_id));
         let limit = postfiat_types::root_accounts::MAX_PENDING_ROOT_CONTROLS;
         if active.len() >= limit {
             let Some(index) =
@@ -916,17 +916,21 @@ pub fn admit_fastlane_primary_to_mempool(
         ));
     }
     let account_debit = match &transaction.operation {
-        postfiat_types::FastLanePrimaryOperationV1::Deposit { signed } => {
-            Some((&signed.deposit.source_address, signed.deposit.sequence))
-        }
-        postfiat_types::FastLanePrimaryOperationV1::OwnedDeposit { signed } => {
-            Some((&signed.deposit.source_address, signed.deposit.sequence))
-        }
+        postfiat_types::FastLanePrimaryOperationV1::Deposit { signed } => Some((
+            &signed.deposit.source_address,
+            signed.deposit.sequence,
+            signed.algorithm_id == postfiat_types::root_accounts::ROOT.algorithm_id(),
+        )),
+        postfiat_types::FastLanePrimaryOperationV1::OwnedDeposit { signed } => Some((
+            &signed.deposit.source_address,
+            signed.deposit.sequence,
+            signed.algorithm_id == postfiat_types::root_accounts::ROOT.algorithm_id(),
+        )),
         _ => None,
     };
-    if let Some((source_address, sequence)) = account_debit {
+    if let Some((source_address, sequence, root)) = account_debit {
         mempool.enforce_limits(source_address)?;
-        if mempool.has_sender_sequence(source_address, sequence) {
+        if mempool.has_account_sequence(source_address, sequence, root) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "FastLane primary sender sequence is already pending",
@@ -1022,7 +1026,11 @@ fn admit_signed_escrow_transaction_to_mempool(
             format!("transaction `{tx_id}` is already pending"),
         ));
     }
-    if mempool.has_sender_sequence(&signed.unsigned.source, signed.unsigned.sequence) {
+    if mempool.has_account_sequence(
+        &signed.unsigned.source,
+        signed.unsigned.sequence,
+        signed.unsigned.root_business.is_some(),
+    ) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!(
@@ -1152,7 +1160,11 @@ fn admit_signed_nft_transaction_to_mempool(
             format!("transaction `{tx_id}` is already pending"),
         ));
     }
-    if mempool.has_sender_sequence(&signed.unsigned.source, signed.unsigned.sequence) {
+    if mempool.has_account_sequence(
+        &signed.unsigned.source,
+        signed.unsigned.sequence,
+        signed.unsigned.root_business.is_some(),
+    ) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!(
@@ -1236,7 +1248,11 @@ fn admit_signed_offer_transaction_to_mempool(
             format!("transaction `{tx_id}` is already pending"),
         ));
     }
-    if mempool.has_sender_sequence(&signed.unsigned.source, signed.unsigned.sequence) {
+    if mempool.has_account_sequence(
+        &signed.unsigned.source,
+        signed.unsigned.sequence,
+        signed.unsigned.root_business.is_some(),
+    ) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!(
@@ -1576,7 +1592,11 @@ fn precheck_escrow_transaction(
         &signed.unsigned.source,
         &signed.public_key_hex,
         signed.unsigned.sequence,
-        SignerRole::Source,
+        if signed.unsigned.root_business.is_some() {
+            SignerRole::Root
+        } else {
+            SignerRole::Source
+        },
     )?;
     let minimum_fee = postfiat_execution::minimum_escrow_transaction_fee_for_ledger(ledger, signed);
     precheck_fee_from_source(source, signed.unsigned.fee, minimum_fee, "escrow")
@@ -1591,7 +1611,11 @@ fn precheck_nft_transaction(
         &signed.unsigned.source,
         &signed.public_key_hex,
         signed.unsigned.sequence,
-        SignerRole::Source,
+        if signed.unsigned.root_business.is_some() {
+            SignerRole::Root
+        } else {
+            SignerRole::Source
+        },
     )?;
     let minimum_fee = postfiat_execution::minimum_nft_transaction_fee_for_ledger(ledger, signed);
     precheck_fee_from_source(source, signed.unsigned.fee, minimum_fee, "nft")
@@ -1798,7 +1822,11 @@ fn precheck_offer_transaction(
         &signed.unsigned.source,
         &signed.public_key_hex,
         signed.unsigned.sequence,
-        SignerRole::Source,
+        if signed.unsigned.root_business.is_some() {
+            SignerRole::Root
+        } else {
+            SignerRole::Source
+        },
     )?;
     let minimum_fee =
         postfiat_execution::minimum_offer_transaction_fee_for_ledger(ledger, signed, block_height);
@@ -5387,6 +5415,7 @@ mod burn5_tests {
     fn offer_entry(sender: &str, sequence: u64) -> MempoolOfferTransactionEntry {
         let transaction = SignedOfferTransaction {
             unsigned: postfiat_types::UnsignedOfferTransaction {
+                root_business: None,
                 chain_id: "quota-test".to_string(),
                 genesis_hash: String::new(),
                 protocol_version: 1,

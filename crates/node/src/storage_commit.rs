@@ -1067,6 +1067,7 @@ pub(super) fn quote_signed_escrow_transaction(
     let scheme = genesis.account_signature_scheme(false);
     let transaction_kind = operation.transaction_kind().to_string();
     let unsigned = UnsignedEscrowTransaction {
+        root_business: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
@@ -1099,6 +1100,7 @@ pub(super) fn quote_signed_nft_transaction(
     let scheme = genesis.account_signature_scheme(false);
     let transaction_kind = operation.transaction_kind().to_string();
     let unsigned = UnsignedNftTransaction {
+        root_business: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
@@ -1131,6 +1133,7 @@ pub(super) fn quote_signed_offer_transaction(
     let scheme = genesis.account_signature_scheme(false);
     let transaction_kind = operation.transaction_kind().to_string();
     let unsigned = UnsignedOfferTransaction {
+        root_business: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,

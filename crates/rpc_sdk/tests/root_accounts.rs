@@ -254,18 +254,41 @@ fn offline_cli_emits_verifiable_controls_and_restores_public_key() {
         ("without-memo", None, "tec_destination_memo_required"),
     ] {
         let approval = format!("{name}.approval");
-        let mut args = vec!["approve-payment", "pftl-test-1", &unsigned.genesis_hash, "2",
-            "online-b", &display, "2", "3", &display, "25", "1000", &approval];
+        let mut args = vec![
+            "approve-payment",
+            "pftl-test-1",
+            &unsigned.genesis_hash,
+            "2",
+            "online-b",
+            &display,
+            "2",
+            "3",
+            &display,
+            "25",
+            "1000",
+            &approval,
+        ];
         args.extend(memo_file);
         assert!(cli(&args).status.success());
-        assert!(cli(&["cosign-payment", "pftl-test-1", &unsigned.genesis_hash, "2",
-            "root.json", &approval, name]).status.success());
+        assert!(cli(&[
+            "cosign-payment",
+            "pftl-test-1",
+            &unsigned.genesis_hash,
+            "2",
+            "root.json",
+            &approval,
+            name
+        ])
+        .status
+        .success());
         let tx: SignedAssetTransaction = serde_json::from_slice(&read(name)).unwrap();
         let mut trial = ledger.clone();
         let receipt = postfiat_execution::execute_asset_transaction_with_compatibility(
-            &chain, &mut trial, &tx, 3, rules);
+            &chain, &mut trial, &tx, 3, rules,
+        );
         let receipt = postfiat_execution::claim_rejected_asset_transaction_fee(
-            &chain, &mut trial, &tx, receipt, 3, rules);
+            &chain, &mut trial, &tx, receipt, 3, rules,
+        );
         assert_eq!(receipt.code, expected);
         let payer = trial.account(&address).unwrap();
         let before = ledger.account(&address).unwrap();
@@ -273,7 +296,9 @@ fn offline_cli_emits_verifiable_controls_and_restores_public_key() {
         assert_eq!(payer.sequence, before.sequence);
         let authority = payer.root_authority.as_ref().unwrap();
         assert_eq!(authority.root_sequence(), 3);
-        assert_eq!(authority.spending, before.root_authority.as_ref().unwrap().spending);
+        assert_eq!(
+            authority.spending,
+            before.root_authority.as_ref().unwrap().spending
+        );
     }
-
 }

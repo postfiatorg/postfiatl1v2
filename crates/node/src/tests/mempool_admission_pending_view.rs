@@ -1769,3 +1769,57 @@ fn exercise_root_admission(member_count: usize) {
     assert!(verify_blocks(NodeOptions { data_dir }).unwrap().verified);
     fs::remove_dir_all(parent).unwrap();
 }
+
+/// Runs the signed pairs from the execution inventory through the node's JSON entry point.
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+#[ignore = "requires signed fixtures from scripts/test-appointed-account-kinds"]
+fn guarded_asset_fixture_admission() {
+    type Pair = (Genesis, LedgerState, u64, serde_json::Value, serde_json::Value);
+    let directory = std::env::var_os("PFT_TEST_AUTHORITY_FIXTURES").unwrap();
+    let mut paths: Vec<_> = fs::read_dir(directory).unwrap()
+        .map(|entry| entry.unwrap().path()).collect();
+    paths.sort();
+    assert!(!paths.is_empty());
+    let mut failures = Vec::new();
+    for path in paths {
+        let (genesis, ledger, height, day, dual): Pair =
+            serde_json::from_reader(fs::File::open(&path).unwrap()).unwrap();
+        let kind = day["unsigned"]["transaction_kind"].as_str().unwrap();
+        let data_dir = unique_test_dir("account-admission-pair");
+        let store = NodeStore::new(&data_dir);
+        store.init(&genesis, &NodeState::initialized("fixture")).unwrap();
+        store.write_ledger(&ledger).unwrap();
+        let mut tip = reconstruct_chain_tip_for_genesis(&store, &genesis).unwrap();
+        tip.height = height - 1;
+        store.write_chain_tip(&tip).unwrap();
+        let submit = |tx: &serde_json::Value| {
+            let json = serde_json::to_string(tx).unwrap();
+            match kind {
+                "escrow_create" | "escrow_cancel" | "escrow_finish" =>
+                    submit_signed_escrow_transaction_json_to_mempool(SignedEscrowTransactionJsonSubmitOptions {
+                        data_dir: data_dir.clone(), signed_escrow_transaction_json: json,
+                    }).map(|_| ()),
+                "offer_create" | "offer_cancel" | "offer_prune_ineligible" =>
+                    submit_signed_offer_transaction_json_to_mempool(SignedOfferTransactionJsonSubmitOptions {
+                        data_dir: data_dir.clone(), signed_offer_transaction_json: json,
+                    }).map(|_| ()),
+                "nft_mint" | "nft_transfer" | "nft_burn" =>
+                    submit_signed_nft_transaction_json_to_mempool(SignedNftTransactionJsonSubmitOptions {
+                        data_dir: data_dir.clone(), signed_nft_transaction_json: json,
+                    }).map(|_| ()),
+                _ => submit_signed_asset_transaction_json_to_mempool(SignedAssetTransactionJsonSubmitOptions {
+                    data_dir: data_dir.clone(), signed_asset_transaction_json: json,
+                }).map(|_| ()),
+            }
+        };
+        let day_error = submit(&day).err().map(|error| error.to_string()).unwrap_or_default();
+        let dual_error = submit(&dual).err().map(|error| error.to_string());
+        let ok = (day_error.contains("guard_requires_root") || day_error.contains("guard_limit_exceeded"))
+            && dual_error.is_none();
+        eprintln!("PROFILE_ADMISSION\t{kind}\t{ok}\t{day_error}\t{}", dual_error.as_deref().unwrap_or("accepted"));
+        if !ok { failures.push(kind.to_owned()); }
+        fs::remove_dir_all(data_dir).unwrap();
+    }
+    assert!(failures.is_empty(), "unqualified admission fixtures: {failures:?}");
+}

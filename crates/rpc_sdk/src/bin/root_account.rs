@@ -22,6 +22,9 @@ postfiat-root-account governance-sign CHAIN GENESIS_HEX VERSION BACKUP MEMBER_ID
 postfiat-root-account approve-deposit EVERYDAY_BACKUP EPOCH UNSIGNED_DEPOSIT_JSON APPROVAL_FILE
 postfiat-root-account cosign-deposit ROOT_BACKUP APPROVAL_FILE SIGNED_FILE
 postfiat-root-account recover-deposit ROOT_BACKUP EPOCH UNSIGNED_DEPOSIT_JSON SIGNED_FILE
+postfiat-root-account approve-object escrow|offer|nft EVERYDAY_BACKUP KEY_EPOCH UNSIGNED_FILE APPROVAL_FILE
+postfiat-root-account cosign-object escrow|offer|nft ROOT_BACKUP APPROVAL_FILE TX_FILE
+postfiat-root-account recover-object escrow|offer|nft ROOT_BACKUP KEY_EPOCH UNSIGNED_FILE TX_FILE
 postfiat-root-account approve-business EVERYDAY_BACKUP EPOCH UNSIGNED_ASSET_JSON APPROVAL_FILE
 postfiat-root-account cosign-business ROOT_BACKUP APPROVAL_FILE SIGNED_FILE
 postfiat-root-account recover-business ROOT_BACKUP EPOCH UNSIGNED_ASSET_JSON SIGNED_FILE
@@ -285,6 +288,34 @@ fn run(args: &[String]) -> Result<(), String> {
                 &serde_json::to_vec(&signed).map_err(|_| "cannot encode signed deposit")?,
             )
         }
+        ["approve-object", family, path, epoch, input, output] => {
+            use postfiat_rpc_sdk::root_accounts::objects::{sign, Signer};
+            let key = serde_json::from_slice(&bounded_read(path, 8192)?)
+                .map_err(|_| "invalid everyday backup")?;
+            create_file(
+                output,
+                &sign(
+                    family,
+                    &bounded_read(input, 128 * 1024)?,
+                    Signer::Approve(&key, number(epoch)?),
+                )?,
+            )
+        }
+        ["cosign-object", family, path, input, output]
+        | ["recover-object", family, path, _, input, output] => {
+            use postfiat_rpc_sdk::root_accounts::objects::{sign, Signer};
+            let key = serde_json::from_slice(&bounded_read(path, 4096)?)
+                .map_err(|_| "invalid root backup")?;
+            let signer = if args[0] == "cosign-object" {
+                Signer::Cosign(&key)
+            } else {
+                Signer::Recover(&key, number(args[3])?)
+            };
+            create_file(
+                output,
+                &sign(family, &bounded_read(input, 128 * 1024)?, signer)?,
+            )
+        }
         ["approve-business", path, epoch, input, output] => {
             let key: EverydayBackup = serde_json::from_slice(&bounded_read(path, 8192)?)
                 .map_err(|_| "invalid everyday backup")?;
@@ -390,7 +421,8 @@ fn run(args: &[String]) -> Result<(), String> {
                 )?,
             )
         }
-        ["recover-payment", chain, gen, ver, path, epoch, seq, recipient, amount, fee, output, memo_file @ ..] => {
+        ["recover-payment", chain, gen, ver, path, epoch, seq, recipient, amount, fee, output, memo_file @ ..] =>
+        {
             let mut d = domain(chain, gen, ver)?;
             d.chain_hash = hash;
             let root: RootBackup = serde_json::from_slice(&bounded_read(path, 4096)?)

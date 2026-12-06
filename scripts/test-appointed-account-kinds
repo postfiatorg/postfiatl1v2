@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 TYPES = ROOT / "crates/types/src"
@@ -25,6 +26,13 @@ checks = [
     ("postfiat-node", {}, ["solana_proofs_from_an_appointed_everyday_key"]),
     ("postfiat-node", {}, ["six_member_fastpay_certificate_survives_root_key_replacement"]),
 ]
+guarded = bool(os.environ.get("PFT_TEST_GUARDED_ASSET_ROLES"))
+fixture_directory = tempfile.TemporaryDirectory(prefix="pft-signed-pairs-") if guarded else None
+if fixture_directory:
+    for _, env, _ in checks:
+        env["PFT_TEST_AUTHORITY_FIXTURES"] = fixture_directory.name
+    checks.append(("postfiat-node", {"PFT_TEST_AUTHORITY_FIXTURES": fixture_directory.name},
+                   ["guarded_asset_fixture_admission"]))
 role_pairs = {}
 failed = False
 for package, extra, filters in checks:
@@ -35,11 +43,15 @@ for package, extra, filters in checks:
     # Rust's test output writes test names and diagnostics on separate streams.
     cmd = ["cargo", "test", "--locked", "--release", "-p", package, "--features",
            "new-devnet-accounts", "--lib", *filters, "--", "--nocapture"]
+    if filters == ["guarded_asset_fixture_admission"]:
+        cmd.append("--ignored")
     result = subprocess.run(cmd, cwd=ROOT, env=env, text=True, capture_output=True)
     if result.returncode:
         failed = True
         print(result.stdout + result.stderr, file=sys.stderr)
     for line in result.stderr.splitlines():
+        if line.startswith("PROFILE_ADMISSION\t"):
+            print(line)
         pair = re.search(r"PROFILE_ROLE_PAIR\t([^\t]+)\t([^\t]+)\t([^\t]+)\t(true|false)", line)
         if pair:
             kind, day, root, accepted = pair.groups()
@@ -68,4 +80,6 @@ if os.environ.get("PFT_TEST_GUARDED_ASSET_ROLES"):
         else:
             print(f"guard-role\t{kind}\tno successful ordinary fixture replayed")
 print(f"{len(kinds)} kind constants, {len(assets)} ordinary asset variants")
+if fixture_directory:
+    fixture_directory.cleanup()
 sys.exit(int(failed))

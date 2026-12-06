@@ -30,19 +30,22 @@ pub(crate) fn fixture_profile(mut genesis: Genesis) -> Genesis {
     if root_fixture_enabled() {
         genesis.root_account_hash = Some(postfiat_types::root_accounts::ChainHash::Sha3_384);
         #[cfg(feature = "new-devnet-accounts")]
-        {
-            use postfiat_types::root_accounts::{GovernanceMember, GovernanceRoster};
-            static ROSTER: std::sync::OnceLock<GovernanceRoster> = std::sync::OnceLock::new();
-            genesis.account_governance = Some(ROSTER.get_or_init(|| {
-                let key = postfiat_crypto_provider::signature::root_key_from_seeds(&[193; 96]);
-                GovernanceRoster {
-                    members: vec![GovernanceMember { id: "fixture-governor".into(), public_key_hex: bytes_to_hex(&key.public_key) }],
-                    threshold: 1,
-                }
-            }).clone());
-        }
+        install_fixture_governance(&mut genesis);
     }
     genesis
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+fn install_fixture_governance(genesis: &mut Genesis) {
+    use postfiat_types::root_accounts::{GovernanceMember, GovernanceRoster};
+    static ROSTER: std::sync::OnceLock<GovernanceRoster> = std::sync::OnceLock::new();
+    genesis.account_governance = Some(ROSTER.get_or_init(|| {
+        let key = postfiat_crypto_provider::signature::root_key_from_seeds(&[193; 96]);
+        GovernanceRoster {
+            members: vec![GovernanceMember { id: "fixture-governor".into(), public_key_hex: bytes_to_hex(&key.public_key) }],
+            threshold: 1,
+        }
+    }).clone());
 }
 
 pub(crate) fn fixture_algorithm() -> &'static str {
@@ -264,9 +267,9 @@ single_signer_entry!(execute_transfer_with_compatibility, SignedTransfer, height
 single_signer_entry!(execute_payment_v2, SignedPaymentV2);
 single_signer_entry!(execute_payment_v2_with_compatibility, SignedPaymentV2, height: u64, rules: AssetExecutionCompatibility);
 macro_rules! asset_fixture_entry {
-    ($name:ident $(, $arg:ident: $ty:ty)*) => {
-        pub(crate) fn $name(genesis: &Genesis, ledger: &mut LedgerState, tx: &SignedAssetTransaction, $($arg: $ty),*) -> Receipt {
-            let execute = |g: &Genesis, l: &mut LedgerState, t: &SignedAssetTransaction| crate::$name(g, l, t, $($arg),*);
+    ($name:ident, $height:ident: u64 $(, $arg:ident: $ty:ty)*; $rules:expr) => {
+        pub(crate) fn $name(genesis: &Genesis, ledger: &mut LedgerState, tx: &SignedAssetTransaction, $height: u64, $($arg: $ty),*) -> Receipt {
+            let execute = |g: &Genesis, l: &mut LedgerState, t: &SignedAssetTransaction| crate::$name(g, l, t, $height, $($arg),*);
             #[cfg(feature = "new-devnet-accounts")]
             let before = (std::env::var_os("PFT_TEST_REPLAY_ACCOUNT_FIXTURES").is_some() &&
                 genesis.root_account_hash.is_none()).then(|| ledger.clone());
@@ -276,9 +279,9 @@ macro_rules! asset_fixture_entry {
             #[cfg(feature = "new-devnet-accounts")]
             if receipt.accepted {
                 if let Some(state) = role_snapshot {
-                    probe_guarded_asset(genesis, &state, tx, &execute);
+                    probe_guarded_asset(genesis, &state, tx, $height, $rules, &execute);
                 }
-                if let Some(state) = before { probe_asset_fixture(genesis, &state, tx, execute); }
+                if let Some(state) = before { probe_asset_fixture(genesis, &state, tx, $height, $rules, execute); }
             }
             if root_fixture_enabled() && genesis.root_account_hash.is_some() && tx.algorithm_id == postfiat_types::root_accounts::EVERYDAY.algorithm_id() {
                 eprintln!("PROFILE_RECEIPT\t{}\t{}\t{}\t{}", tx.unsigned.transaction_kind, receipt.accepted, receipt.code, receipt.message);
@@ -287,15 +290,89 @@ macro_rules! asset_fixture_entry {
         }
     };
 }
-asset_fixture_entry!(execute_asset_transaction, height: u64);
-asset_fixture_entry!(execute_asset_transaction_with_compatibility, height: u64, rules: AssetExecutionCompatibility);
-asset_fixture_entry!(execute_asset_transaction_with_unverified_pftl_uniswap_fixture, height: u64);
-single_signer_entry!(execute_escrow_transaction, SignedEscrowTransaction, height: u64);
-single_signer_entry!(execute_nft_transaction, SignedNftTransaction);
-single_signer_entry!(execute_offer_transaction, SignedOfferTransaction, height: u64);
-profile_entry!(execute_atomic_swap_transaction_with_compatibility, SignedAtomicSwapTransaction, |_: &SignedAtomicSwapTransaction| "atomic_swap", height: u64, rules: AssetExecutionCompatibility);
+asset_fixture_entry!(execute_asset_transaction, height: u64; AssetExecutionCompatibility::strict());
+asset_fixture_entry!(execute_asset_transaction_with_compatibility, height: u64, rules: AssetExecutionCompatibility; rules);
+asset_fixture_entry!(execute_asset_transaction_with_unverified_pftl_uniswap_fixture, height: u64; AssetExecutionCompatibility::strict().with_unverified_pftl_uniswap_bridge_fixture());
+// Exercise the same signed fixture through ordinary and root-authorized execution.
+macro_rules! object_fixture_entry {
+    ($name:ident, $tx:ty, $fee:ident, $claim:ident, $txid:ident; $height:expr; $($arg:ident: $ty:ty),*) => {
+        pub(crate) fn $name(genesis: &Genesis, ledger: &mut LedgerState, tx: &$tx, $($arg: $ty),*) -> Receipt {
+            #[cfg(feature = "new-devnet-accounts")]
+            let before = (role_probes_enabled() && root_fixture_enabled() && genesis.root_account_hash.is_some())
+                .then(|| ledger.clone());
+            let result = crate::$name(genesis, ledger, tx, $($arg),*);
+            if result.accepted && root_fixture_enabled() && genesis.root_account_hash.is_some() {
+                eprintln!("PROFILE_RECEIPT\t{}\ttrue\t{}\t{}", tx.unsigned.transaction_kind, result.code, result.message);
+                #[cfg(feature = "new-devnet-accounts")]
+                if let Some(mut state) = before {
+                    use postfiat_types::root_accounts::{EVERYDAY, ROOT};
+                    use postfiat_crypto_provider::signature;
+                    let kind = &tx.unsigned.transaction_kind;
+                    let Some(actor) = appointed_fixture::by_address(&tx.unsigned.source) else { return result; };
+                    if tx.algorithm_id != EVERYDAY.algorithm_id() || !first_object_probe(kind) { return result; }
+                    initialize_appointment_index(&mut state);
+                    let auth = state.account_mut(&actor.address).unwrap().root_authority.as_mut().unwrap();
+                    auth.epochs.last_mut().unwrap().guard = true;
+                    auth.spending.limit = Some(0);
+                    let mut dual = tx.clone();
+                    dual.unsigned.sequence = auth.root_sequence() + 1;
+                    dual.algorithm_id = ROOT.algorithm_id().into();
+                    dual.unsigned.signature_algorithm_id = dual.algorithm_id.clone();
+                    dual.public_key_hex = actor.root_public.clone();
+                    dual.signature_hex = "00".repeat(ROOT.signature_len());
+                    let epoch = auth.epoch;
+                    dual.unsigned.root_business = Some(postfiat_types::RootBusinessAuthorization {
+                        epoch, everyday_approval: Some("00".repeat(EVERYDAY.signature_len())),
+                    });
+                    for _ in 0..3 {
+                        dual.unsigned.fee = dual.unsigned.fee.max(object_fixture_entry!(@fee $fee, &state, &dual, $height));
+                    }
+                    let bytes = postfiat_types::RootBusinessAuthorization::approval_bytes(dual.unsigned.business_signing_bytes(), epoch);
+                    let witness = signature::sign(EVERYDAY, &actor.everyday.private_key,
+                        b"postfiat.account.business.approval.v1", &bytes).unwrap();
+                    dual.unsigned.root_business.as_mut().unwrap().everyday_approval = Some(bytes_to_hex(&witness));
+                    let root = signature::root_key_from_seeds(&actor.root_seeds);
+                    dual.signature_hex = bytes_to_hex(&signature::sign(ROOT, &root.private_key, TX_SIGNATURE_CONTEXT,
+                        &dual.unsigned.signing_bytes()).unwrap());
+                    let height: u64 = $height;
+                    let height = height.max(1);
+                    let rules = AssetExecutionCompatibility::strict().with_rejected_tx_fee_activation_height(Some(1));
+                    let failure = |t: &$tx| Receipt::rejected($txid(t), "insufficient_funds", "unable to settle");
+                    let mut fees = state.clone();
+                    assert_eq!(crate::$claim(genesis,&mut fees,tx,failure(tx),height,rules).fee_charged,0,"{kind}");
+                    assert_eq!(fees,state);
+                    assert_eq!(crate::$claim(genesis,&mut fees,&dual,failure(&dual),height,rules).fee_charged,dual.unsigned.fee,"{kind}");
+                    let mut day_state = state.clone();
+                    let day = crate::$name(genesis,&mut day_state,tx,$($arg),*);
+                    assert!(!day.accepted && day_state == state,"{kind}: zero allowance");
+                    if let Some(dir) = std::env::var_os("PFT_TEST_AUTHORITY_FIXTURES") {
+                        let file = std::fs::File::create(std::path::Path::new(&dir).join(format!("{kind}.json"))).unwrap();
+                        serde_json::to_writer(file,&(genesis,&state,height,tx,&dual)).unwrap();
+                    }
+                    let paired = crate::$name(genesis,&mut state,&dual,$($arg),*);
+                    eprintln!("PROFILE_ROLE_PAIR\t{kind}\t{}\t{}\t{}",day.code,paired.code,paired.accepted);
+                }
+            }
+            result
+        }
+    };
+    (@fee minimum_offer_transaction_fee_for_ledger, $state:expr, $tx:expr, $height:expr) => {
+        minimum_offer_transaction_fee_for_ledger($state,$tx,$height)
+    };
+    (@fee $fee:ident, $state:expr, $tx:expr, $height:expr) => { $fee($state,$tx) };
+}
 
-single_signer_entry!(execute_offer_transaction_with_compatibility, SignedOfferTransaction, height: u64, rules: AssetExecutionCompatibility);
+#[cfg(feature = "new-devnet-accounts")]
+fn first_object_probe(kind: &str) -> bool {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeSet<String>>> = std::sync::OnceLock::new();
+    SEEN.get_or_init(Default::default).lock().unwrap().insert(kind.into())
+}
+
+object_fixture_entry!(execute_escrow_transaction, SignedEscrowTransaction, minimum_escrow_transaction_fee_for_ledger, claim_rejected_escrow_transaction_fee, escrow_transaction_tx_id; height; height: u64);
+object_fixture_entry!(execute_nft_transaction, SignedNftTransaction, minimum_nft_transaction_fee_for_ledger, claim_rejected_nft_transaction_fee, nft_transaction_tx_id; 1; );
+object_fixture_entry!(execute_offer_transaction, SignedOfferTransaction, minimum_offer_transaction_fee_for_ledger, claim_rejected_offer_transaction_fee, offer_transaction_tx_id; height; height: u64);
+object_fixture_entry!(execute_offer_transaction_with_compatibility, SignedOfferTransaction, minimum_offer_transaction_fee_for_ledger, claim_rejected_offer_transaction_fee, offer_transaction_tx_id; height; height: u64, rules: AssetExecutionCompatibility);
+profile_entry!(execute_atomic_swap_transaction_with_compatibility, SignedAtomicSwapTransaction, |_: &SignedAtomicSwapTransaction| "atomic_swap", height: u64, rules: AssetExecutionCompatibility);
 
 /// Some real-proof fixtures pin the genesis or issuer identity and cannot be rebuilt
 /// on another genesis. Run their individual transactions against the corresponding
@@ -305,6 +382,8 @@ fn probe_asset_fixture(
     genesis: &Genesis,
     ledger: &LedgerState,
     tx: &SignedAssetTransaction,
+    height: u64,
+    compatibility: AssetExecutionCompatibility,
     execute: impl Fn(&Genesis, &mut LedgerState, &SignedAssetTransaction) -> Receipt,
 ) {
     use postfiat_types::root_accounts::{everyday_context, ChainHash, EVERYDAY};
@@ -322,6 +401,7 @@ fn probe_asset_fixture(
     }
     let mut genesis = genesis.clone();
     genesis.root_account_hash = Some(ChainHash::Sha3_384);
+    install_fixture_governance(&mut genesis);
     let old = &tx.unsigned.source;
     let Ok(pk) = hex_to_bytes(&tx.public_key_hex) else {
         return;
@@ -421,7 +501,7 @@ fn probe_asset_fixture(
     let role_snapshot = role_probes_enabled().then(|| trial.clone());
     let result = execute(&genesis, &mut trial, &signed);
     if result.accepted {
-        if let Some(state) = role_snapshot { probe_guarded_asset(&genesis, &state, &signed, &execute); }
+        if let Some(state) = role_snapshot { probe_guarded_asset(&genesis, &state, &signed, height, compatibility, &execute); }
     }
     eprintln!(
         "PROFILE_PROBE\t{}\t{}\t{}\t{}",
@@ -436,6 +516,8 @@ fn role_probes_enabled() -> bool { std::env::var_os("PFT_TEST_GUARDED_ASSET_ROLE
 #[cfg(feature = "new-devnet-accounts")]
 fn probe_guarded_asset(
     genesis: &Genesis, ledger: &LedgerState, tx: &SignedAssetTransaction,
+    height: u64,
+    compatibility: AssetExecutionCompatibility,
     execute: &impl Fn(&Genesis, &mut LedgerState, &SignedAssetTransaction) -> Receipt,
 ) {
     use postfiat_crypto_provider::signature::{self, root_key_from_seeds};
@@ -465,12 +547,32 @@ fn probe_guarded_asset(
     both.signature_hex = "00".repeat(ROOT.signature_len());
     both.unsigned.root_business = Some(postfiat_types::RootBusinessAuthorization {epoch,everyday_approval: Some("00".repeat(EVERYDAY.signature_len()))});
     for _ in 0..3 {
-        both.unsigned.fee = both.unsigned.fee.max(minimum_asset_transaction_fee_for_ledger(&state,&both));
+        both.unsigned.fee = both.unsigned.fee.max(minimum_asset_transaction_fee_for_ledger_with_compatibility(&state,&both,height,compatibility));
     }
     let approval=signature::sign(EVERYDAY,&actor.everyday.private_key,b"postfiat.account.business.approval.v1",&both.unsigned.business_approval_bytes(epoch)).unwrap();
     both.unsigned.root_business.as_mut().unwrap().everyday_approval=Some(bytes_to_hex(&approval));
     let root = root_key_from_seeds(&actor.root_seeds);
     both.signature_hex=bytes_to_hex(&signature::sign(ROOT,&root.private_key,TX_SIGNATURE_CONTEXT,&both.unsigned.signing_bytes()).unwrap());
+    // Independently exercise fee authorization using a fee-eligible business rejection.
+    let rules = compatibility.with_rejected_tx_fee_activation_height(Some(1));
+    let business_failure = |tx: &SignedAssetTransaction| Receipt::rejected(
+        asset_transaction_tx_id(tx), "insufficient_funds", "business debit exceeds balance");
+    let height = height.max(1);
+    let mut fees = state.clone();
+    let day_fee = crate::claim_rejected_asset_transaction_fee(genesis, &mut fees, tx, business_failure(tx), height, rules);
+    assert_eq!(day_fee.fee_charged, 0, "{kind}");
+    assert_eq!(fees, state, "{kind}");
+    let dual_fee = crate::claim_rejected_asset_transaction_fee(genesis, &mut fees, &both, business_failure(&both), height, rules);
+    assert_eq!(dual_fee.fee_charged, both.unsigned.fee, "{kind}: {}", dual_fee.code);
+    let payer = fees.account(&actor.address).unwrap();
+    assert_eq!(payer.root_authority.as_ref().unwrap().root_sequence(), sequence);
+    assert_eq!(payer.sequence, state.account(&actor.address).unwrap().sequence);
+    assert_eq!(payer.balance, state.account(&actor.address).unwrap().balance - both.unsigned.fee);
+    if let Some(directory) = std::env::var_os("PFT_TEST_AUTHORITY_FIXTURES") {
+        let path = std::path::Path::new(&directory).join(format!("{kind}.json"));
+        let file = std::fs::File::create(path).unwrap();
+        serde_json::to_writer(file, &(genesis, &state, height, tx, &both)).unwrap();
+    }
     let result=execute(genesis,&mut state,&both);
     eprintln!("PROFILE_ROLE_PAIR\t{kind}\t{}\t{}\t{}", day.code, result.code,result.accepted);
 }

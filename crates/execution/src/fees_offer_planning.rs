@@ -283,7 +283,9 @@ pub fn minimum_escrow_transaction_fee(transaction: &SignedEscrowTransaction) -> 
     let byte_fee = u64::try_from(quanta)
         .unwrap_or(u64::MAX)
         .saturating_mul(TRANSFER_FEE_PER_QUANTUM);
-    MIN_TRANSFER_FEE.max(byte_fee)
+    let verify_fee = transaction.unsigned.root_business.as_ref().map_or(0, |auth|
+        postfiat_types::root_accounts::ROOT_VERIFY_FEE + u64::from(auth.everyday_approval.is_some()));
+    MIN_TRANSFER_FEE.max(byte_fee).saturating_add(verify_fee)
 }
 
 pub fn escrow_transaction_state_expansion_fee(
@@ -327,7 +329,9 @@ pub fn minimum_nft_transaction_fee(transaction: &SignedNftTransaction) -> u64 {
     let byte_fee = u64::try_from(quanta)
         .unwrap_or(u64::MAX)
         .saturating_mul(TRANSFER_FEE_PER_QUANTUM);
-    MIN_TRANSFER_FEE.max(byte_fee)
+    let verify_fee = transaction.unsigned.root_business.as_ref().map_or(0, |auth|
+        postfiat_types::root_accounts::ROOT_VERIFY_FEE + u64::from(auth.everyday_approval.is_some()));
+    MIN_TRANSFER_FEE.max(byte_fee).saturating_add(verify_fee)
 }
 
 pub fn nft_transaction_state_expansion_fee(
@@ -372,7 +376,9 @@ pub fn minimum_offer_transaction_fee(transaction: &SignedOfferTransaction) -> u6
     let byte_fee = u64::try_from(quanta)
         .unwrap_or(u64::MAX)
         .saturating_mul(TRANSFER_FEE_PER_QUANTUM);
-    MIN_TRANSFER_FEE.max(byte_fee)
+    let verify_fee = transaction.unsigned.root_business.as_ref().map_or(0, |auth|
+        postfiat_types::root_accounts::ROOT_VERIFY_FEE + u64::from(auth.everyday_approval.is_some()));
+    MIN_TRANSFER_FEE.max(byte_fee).saturating_add(verify_fee)
 }
 
 pub fn offer_transaction_state_expansion_fee(

@@ -1381,6 +1381,7 @@
     ) -> SignedEscrowTransaction {
         let public_key_hex = fixture_public(key_pair);
         let unsigned = UnsignedEscrowTransaction {
+            root_business: None,
             chain_id: genesis.chain_id.clone(),
             genesis_hash: genesis_hash(genesis),
             protocol_version: genesis.protocol_version,
@@ -1439,6 +1440,7 @@
     ) -> SignedNftTransaction {
         let public_key_hex = fixture_public(key_pair);
         let unsigned = UnsignedNftTransaction {
+            root_business: None,
             chain_id: genesis.chain_id.clone(),
             genesis_hash: genesis_hash(genesis),
             protocol_version: genesis.protocol_version,
@@ -1497,6 +1499,7 @@
     ) -> SignedOfferTransaction {
         let public_key_hex = fixture_public(key_pair);
         let unsigned = UnsignedOfferTransaction {
+            root_business: None,
             chain_id: genesis.chain_id.clone(),
             genesis_hash: genesis_hash(genesis),
             protocol_version: genesis.protocol_version,
