@@ -1542,6 +1542,9 @@ pub(super) mod release_path {
             validator_id: Some(proposer),
         })
         .expect("proposal");
+        let certificate_file = data_dir.join(format!("{label}.certificate.json"));
+        let profile = NodeStore::new(&data_dir).read_genesis().unwrap().validator_profile.is_some();
+        let legacy = (!profile).then(|| {
         let validator_count = NodeStore::new(&data_dir).read_genesis().expect("genesis").validator_count;
         let vote_files = local_validator_ids(validator_count)
             .expect("validator ids")
@@ -1563,8 +1566,7 @@ pub(super) mod release_path {
                 vote_file
             })
             .collect();
-        let certificate_file = data_dir.join(format!("{label}.certificate.json"));
-        let mut certificate = aggregate_block_certificate(BlockCertificateOptions {
+        aggregate_block_certificate(BlockCertificateOptions {
             data_dir: data_dir.clone(),
             verify_block_log: false,
             batch_file: Some(batch_file.to_path_buf()),
@@ -1574,7 +1576,8 @@ pub(super) mod release_path {
             vote_files,
             certificate_file: certificate_file.clone(),
         })
-        .expect("block certificate");
+        .expect("block certificate")
+        });
         let consensus_proposal =
             create_consensus_v2_proposal_for_block(&data_dir, &proposal, None, &key_file)
                 .expect("consensus v2 proposal");
@@ -1623,17 +1626,13 @@ pub(super) mod release_path {
         };
         let prepare_qc = qc(postfiat_types::ConsensusV2Phase::Prepare);
         let precommit_qc = qc(postfiat_types::ConsensusV2Phase::Precommit);
-        certificate.consensus_v2_commit = Some(
-            assemble_consensus_v2_commit(
-                &data_dir,
-                &proposal,
-                consensus_proposal,
-                None,
-                prepare_qc,
-                precommit_qc,
-            )
-            .expect("consensus v2 commit"),
-        );
+        let commit = assemble_consensus_v2_commit(&data_dir, &proposal, consensus_proposal, None, prepare_qc, precommit_qc).expect("consensus v2 commit");
+        let certificate = if let Some(mut certificate) = legacy {
+            certificate.consensus_v2_commit = Some(commit);
+            certificate
+        } else {
+            VerifiedBlockCertificateFile::from_profile_commit(&data_dir, &proposal, commit).expect("profile block certificate").as_block_certificate_file().clone()
+        };
         write_block_certificate_file(&certificate_file, &certificate).expect("write certificate");
         certificate_file
     }

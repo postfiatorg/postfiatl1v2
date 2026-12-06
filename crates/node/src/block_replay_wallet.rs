@@ -410,8 +410,20 @@ pub(super) fn verify_blocks_from_store(
                 };
             if committed.height != block.header.height
                 || committed.parent_block_id != expected_parent
-                || committed.payload_hash != payload_hash
+                || committed.payload_hash
+                    != crate::consensus_v2_finality::finality_payload_commitment(
+                        &genesis,
+                        &payload_hash,
+                        &block.receipt_ids,
+                        &block.fastpay_pre_state_effects,
+                    )?
                 || committed.state_root != block.header.state_root
+                || (genesis.validator_profile.is_some()
+                    && (committed.bridge_exit_root != block.header.bridge_exit_root
+                        || committed.pftl_uniswap_receipt_root
+                            != block.header.pftl_uniswap_receipt_root
+                        || committed.external_lane_export_root
+                            != block.header.external_lane_export_root))
                 || committed.time_and_late_votes_root != block_evidence.time_and_late_votes_root
                 || commit.proposal.proposer != block.header.proposer
                 || commit.proposal.round.view != block.header.view

@@ -61,7 +61,7 @@ pub fn create_consensus_v2_proposal_for_block(
     )?;
     let timeout_certificate_id =
         timeout_certificate.map(|certificate| certificate.certificate_id.clone());
-    let block = consensus_v2_block_ref_for_proposal(&domain, block_proposal)?;
+    let block = consensus_v2_block_ref_for_proposal(data_dir, &domain, block_proposal)?;
     let signer = validator_signer_for(key_file)?;
     let key = signer.validator_key(
         CONSENSUS_V2_PROPOSAL_CONTEXT,
@@ -114,7 +114,7 @@ pub fn create_consensus_v2_proposal_for_block(
         merge_height,
     )
     .map_err(ordering_error)?;
-    verify_consensus_v2_proposal_matches_block(block_proposal, &proposal)?;
+    verify_consensus_v2_proposal_matches_block(data_dir, block_proposal, &proposal)?;
     Ok(proposal)
 }
 
@@ -136,7 +136,7 @@ pub fn consensus_v2_required_reproposal(
         return Ok(None);
     };
     let (domain, _) = live_consensus_v2_context(data_dir)?;
-    let block = consensus_v2_block_ref_for_proposal(&domain, block_proposal)?;
+    let block = consensus_v2_block_ref_for_proposal(data_dir, &domain, block_proposal)?;
     if block == high_qc.block {
         return Ok(None);
     }
@@ -154,9 +154,11 @@ pub fn consensus_v2_required_reproposal(
 }
 
 fn consensus_v2_block_ref_for_proposal(
+    data_dir: &Path,
     domain: &postfiat_types::ConsensusV2Domain,
     block_proposal: &BlockProposalFile,
 ) -> io::Result<postfiat_types::ConsensusV2BlockRef> {
+    let payload = proposal_payload_commitment(data_dir, block_proposal)?;
     let parent_block_id = consensus_v2_parent_block_id(domain, block_proposal)?;
     if let Some(time_root) = postfiat_types::block_time_and_late_votes_root_for(
         block_proposal.block_time_ms,
@@ -166,7 +168,7 @@ fn consensus_v2_block_ref_for_proposal(
             domain,
             block_proposal.block_height,
             parent_block_id,
-            block_proposal.payload_hash.clone(),
+            payload,
             block_proposal.state_root.clone(),
             block_proposal.bridge_exit_root.clone(),
             block_proposal.pftl_uniswap_receipt_root.clone(),
@@ -180,7 +182,7 @@ fn consensus_v2_block_ref_for_proposal(
             domain,
             block_proposal.block_height,
             parent_block_id,
-            block_proposal.payload_hash.clone(),
+            payload,
             block_proposal.state_root.clone(),
             block_proposal.bridge_exit_root.clone(),
             block_proposal.pftl_uniswap_receipt_root.clone(),
@@ -191,7 +193,7 @@ fn consensus_v2_block_ref_for_proposal(
             domain,
             block_proposal.block_height,
             parent_block_id,
-            block_proposal.payload_hash.clone(),
+            payload,
             block_proposal.state_root.clone(),
             block_proposal.bridge_exit_root.clone(),
             receipt_root,
@@ -202,7 +204,7 @@ fn consensus_v2_block_ref_for_proposal(
                 domain,
                 block_proposal.block_height,
                 parent_block_id,
-                block_proposal.payload_hash.clone(),
+                payload,
                 block_proposal.state_root.clone(),
                 bridge_exit_root,
             ),
@@ -210,7 +212,7 @@ fn consensus_v2_block_ref_for_proposal(
                 domain,
                 block_proposal.block_height,
                 parent_block_id,
-                block_proposal.payload_hash.clone(),
+                payload,
                 block_proposal.state_root.clone(),
             ),
         }
@@ -371,7 +373,7 @@ pub fn assemble_consensus_v2_commit(
     prepare_qc: ConsensusV2QuorumCertificate,
     precommit_qc: ConsensusV2QuorumCertificate,
 ) -> io::Result<ConsensusV2Commit> {
-    verify_consensus_v2_proposal_matches_block(block_proposal, &proposal)?;
+    verify_consensus_v2_proposal_matches_block(data_dir, block_proposal, &proposal)?;
     let (domain, validators) =
         crate::consensus_v2_context_for_height(data_dir, proposal.round.height)?;
     let graph = read_consensus_v2_qc_graph_for_proposal(
@@ -435,7 +437,7 @@ pub fn verify_consensus_v2_commit_for_block(
         live_consensus_v2_timeout_qc_merge_activation_height(data_dir)?,
     )
     .map_err(ordering_error)?;
-    verify_consensus_v2_proposal_matches_block(block_proposal, &commit.proposal)?;
+    verify_consensus_v2_proposal_matches_block(data_dir, block_proposal, &commit.proposal)?;
     if committed != commit.proposal.block {
         return Err(invalid_data(
             "consensus v2 commit block does not match signed proposal",
@@ -545,7 +547,43 @@ fn sign_consensus_v2_vote(
     Ok(vote)
 }
 
+/// The V2 proposal and both QCs cover the exact archive payload, ordered receipts
+/// and FastPay evidence on the registered validator profile.
+pub(crate) fn finality_payload_commitment(
+    genesis: &Genesis,
+    payload: &str,
+    receipts: &[String],
+    effects: &[postfiat_types::FastPayVersionFenceV1],
+) -> io::Result<String> {
+    let Some(hash) = genesis.root_account_hash else {
+        return Ok(payload.to_owned());
+    };
+    let fields = serde_json::to_vec(&(payload, receipts, effects)).map_err(io::Error::other)?;
+    Ok(bytes_to_hex(
+        &hash.digest(&[b"postfiat.finality.payload.v1", &fields]),
+    ))
+}
+
+fn proposal_payload_commitment(data_dir: &Path, block: &BlockProposalFile) -> io::Result<String> {
+    #[cfg(feature = "new-devnet-accounts")]
+    {
+        let genesis = postfiat_storage::NodeStore::new(data_dir).read_genesis()?;
+        finality_payload_commitment(
+            &genesis,
+            &block.payload_hash,
+            &block.receipt_ids,
+            &block.fastpay_pre_state_effects,
+        )
+    }
+    #[cfg(not(feature = "new-devnet-accounts"))]
+    {
+        let _ = data_dir;
+        Ok(block.payload_hash.clone())
+    }
+}
+
 pub fn verify_consensus_v2_proposal_matches_block(
+    data_dir: &Path,
     block: &BlockProposalFile,
     proposal: &ConsensusV2Proposal,
 ) -> io::Result<()> {
@@ -555,7 +593,7 @@ pub fn verify_consensus_v2_proposal_matches_block(
         || proposal.proposer != block.proposer
         || proposal.block.height != block.block_height
         || proposal.block.parent_block_id != expected_parent
-        || proposal.block.payload_hash != block.payload_hash
+        || proposal.block.payload_hash != proposal_payload_commitment(data_dir, block)?
         || proposal.block.state_root != block.state_root
         || proposal.block.bridge_exit_root != block.bridge_exit_root
         || proposal.block.pftl_uniswap_receipt_root != block.pftl_uniswap_receipt_root

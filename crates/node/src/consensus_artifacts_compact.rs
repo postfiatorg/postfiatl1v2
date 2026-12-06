@@ -12,6 +12,11 @@ pub(crate) fn block_votes_for_height(
     validators: &[String],
     votes: Vec<BlockCertificateVote>,
 ) -> io::Result<CertificateVotes<BlockCertificateVote>> {
+    if genesis.validator_profile.is_some() {
+        return Err(invalid_data(
+            "profile block certificate requires consensus V2 precommit",
+        ));
+    }
     if !genesis.compact_votes_at(height) {
         return Ok(votes.into());
     }
@@ -29,6 +34,54 @@ pub(crate) fn block_votes_for_height(
     )
     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     Ok(CertificateVotes::Compact { vote_set })
+}
+
+pub(crate) fn precommit_reference(
+    commit: &postfiat_types::ConsensusV2Commit,
+) -> io::Result<postfiat_types::PrecommitReference> {
+    let qc = &commit.precommit_qc;
+    let CertificateVotes::Compact { vote_set } = &qc.votes else {
+        return Err(invalid_data(
+            "profile block requires compact precommit votes",
+        ));
+    };
+    vote_set
+        .check_slot(
+            CompactVoteSetKind::Precommit,
+            &qc.domain.committee_root,
+            &qc.validators,
+        )
+        .map_err(invalid_data)?;
+    Ok(postfiat_types::PrecommitReference {
+        certificate_id: qc.certificate_id.clone(),
+        signer_positions: vote_set.votes.iter().map(|v| v.signer_position).collect(),
+    })
+}
+
+/// The signed votes occur once, in the commit. The block's attendance index
+/// must reproduce their ordered positions and exact certificate ID.
+pub(super) fn check_precommit_reference(
+    certificate: &BlockCertificate,
+    id: &str,
+    commit: Option<&postfiat_types::ConsensusV2Commit>,
+    registry: &ValidatorRegistry,
+    validators: &[String],
+) -> io::Result<()> {
+    let commit = commit.ok_or_else(|| invalid_data("profile block requires finality commit"))?;
+    let expected = precommit_reference(commit)?;
+    if !matches!(&certificate.votes, CertificateVotes::Precommit { precommit } if *precommit == expected)
+        || expected.certificate_id != id
+        || certificate.registry_root != validator_registry_root(registry, validators)?
+        || certificate.validators != validators
+        || commit.precommit_qc.validators != validators
+        || certificate.quorum != block_certificate_quorum(validators)?
+        || certificate.quorum != commit.precommit_qc.quorum
+    {
+        return Err(invalid_data(
+            "profile block differs from its signed precommit",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn resolve_block_votes<'a>(
@@ -350,24 +403,36 @@ pub(crate) fn check_transport_certificate_file(
     let (names, registry, epoch, governance) =
         historical_vote_committee(&store, genesis, file.block_height)?;
     let root = validator_registry_root(&registry, &names)?;
-    let CertificateVotes::Compact { vote_set } = &file.certificate.votes else {
-        return Err(invalid("missing compact block certificate"));
-    };
-    if file.certificate.validators != names
-        || file.certificate.registry_root != root
-        || file.certificate.quorum != names.len() * 2 / 3 + 1
-        || vote_set.votes.iter().any(|v| {
-            names
-                .get(usize::from(v.signer_position))
-                .and_then(|id| registry.validators.iter().find(|r| &r.node_id == id))
-                .is_none_or(|r| genesis.validator_scheme(&r.algorithm_id).ok() != Some(v.scheme))
-        })
-    {
-        return Err(invalid("compact block certificate committee mismatch"));
+    if genesis.validator_profile.is_some() {
+        check_precommit_reference(
+            &file.certificate,
+            &file.certificate_id,
+            file.consensus_v2_commit.as_ref(),
+            &registry,
+            &names,
+        )?;
+    } else {
+        let CertificateVotes::Compact { vote_set } = &file.certificate.votes else {
+            return Err(invalid("missing compact block certificate"));
+        };
+        if file.certificate.validators != names
+            || file.certificate.registry_root != root
+            || file.certificate.quorum != names.len() * 2 / 3 + 1
+            || vote_set.votes.iter().any(|v| {
+                names
+                    .get(usize::from(v.signer_position))
+                    .and_then(|id| registry.validators.iter().find(|r| &r.node_id == id))
+                    .is_none_or(|r| {
+                        genesis.validator_scheme(&r.algorithm_id).ok() != Some(v.scheme)
+                    })
+            })
+        {
+            return Err(invalid("compact block certificate committee mismatch"));
+        }
+        vote_set
+            .check_slot(CompactVoteSetKind::BlockCertificate, &root, &names)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     }
-    vote_set
-        .check_slot(CompactVoteSetKind::BlockCertificate, &root, &names)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let commit = file
         .consensus_v2_commit
         .as_ref()

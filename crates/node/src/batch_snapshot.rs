@@ -392,6 +392,50 @@ impl VerifiedBlockCertificateFile {
         &self.certificate_file
     }
 
+    pub fn from_profile_commit(
+        data_dir: &Path,
+        proposal: &BlockProposalFile,
+        commit: postfiat_types::ConsensusV2Commit,
+    ) -> io::Result<Self> {
+        let store = NodeStore::new(data_dir);
+        let genesis = store.read_genesis()?;
+        if genesis.validator_profile.is_none() {
+            return Err(invalid_data(
+                "precommit reference requires the registered validator profile",
+            ));
+        }
+        verify_consensus_v2_commit_for_block(data_dir, proposal, &commit)?;
+        let (validators, registry) = consensus_artifacts::committee_for_vote_height(
+            &store,
+            &genesis,
+            proposal.block_height,
+        )?;
+        let precommit = consensus_artifacts::precommit_reference(&commit)?;
+        let certificate_file = BlockCertificateFile {
+            schema: BLOCK_CERTIFICATE_FILE_SCHEMA.into(),
+            chain_id: genesis.chain_id.clone(),
+            genesis_hash: genesis_hash(&genesis),
+            protocol_version: genesis.protocol_version,
+            block_height: proposal.block_height,
+            view: proposal.view,
+            proposer: proposal.proposer.clone(),
+            block_hash: None,
+            proposal_hash: Some(block_proposal_hash(proposal)?),
+            certificate_id: precommit.certificate_id.clone(),
+            certificate: BlockCertificate {
+                registry_root: validator_registry_root(&registry, &validators)?,
+                quorum: block_certificate_quorum(&validators)?,
+                validators,
+                votes: postfiat_types::CertificateVotes::Precommit { precommit },
+            },
+            fastpay_pre_state_effects: proposal.fastpay_pre_state_effects.clone(),
+            consensus_v2_commit: Some(commit),
+            block_time_ms: proposal.block_time_ms,
+            late_votes: proposal.late_votes.clone(),
+        };
+        Ok(Self { certificate_file })
+    }
+
     pub fn attach_consensus_v2_commit(
         mut self,
         data_dir: &Path,
@@ -1731,7 +1775,13 @@ pub fn verify_finalized_checkpoint(
         };
     if committed.height != checkpoint.header.height
         || committed.parent_block_id != expected_parent
-        || committed.payload_hash != payload_hash
+        || committed.payload_hash
+            != crate::consensus_v2_finality::finality_payload_commitment(
+                &genesis,
+                &payload_hash,
+                &checkpoint.receipt_ids,
+                &checkpoint.fastpay_pre_state_effects,
+            )?
         || committed.state_root != checkpoint.header.state_root
         || committed.bridge_exit_root != checkpoint.header.bridge_exit_root
         || committed.block_id != checkpoint.header.block_hash

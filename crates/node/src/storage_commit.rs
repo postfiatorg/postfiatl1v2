@@ -2466,7 +2466,13 @@ pub(super) fn prepare_ordered_commit_timed<T: Serialize>(
             || commit.proposal.round.view != view
             || commit.proposal.proposer != proposer
             || commit.proposal.block.parent_block_id != expected_parent
-            || commit.proposal.block.payload_hash != payload_hash
+            || commit.proposal.block.payload_hash
+                != crate::consensus_v2_finality::finality_payload_commitment(
+                    plan.genesis,
+                    &payload_hash,
+                    block_evidence.receipt_ids,
+                    block_evidence.fastpay_pre_state_effects,
+                )?
             || commit.proposal.block.state_root != evidence_state_root
             || commit.proposal.block.bridge_exit_root != evidence_bridge_exit_root
             || commit.proposal.block.pftl_uniswap_receipt_root != evidence_pftl_uniswap_receipt_root

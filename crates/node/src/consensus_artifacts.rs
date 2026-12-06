@@ -3,8 +3,8 @@ use super::*;
 mod compact;
 pub(crate) use compact::check_transport_certificate_file;
 pub(super) use compact::{
-    block_votes_for_height, committee_for_vote_height, validator_set_for_height, vote_context_at,
-    vote_registry_at,
+    block_votes_for_height, committee_for_vote_height, precommit_reference,
+    validator_set_for_height, vote_context_at, vote_registry_at,
 };
 pub use compact::{check_transport_certificate, compact_vote_registry_at};
 use compact::{compact_block_certificate_id, resolve_block_votes};
@@ -532,44 +532,57 @@ pub(super) fn verify_external_block_certificate_timed(
     }
 
     let stage_start = std::time::Instant::now();
-    let votes = resolve_block_votes(
-        genesis,
-        evidence,
-        &certificate_file.certificate,
-        validator_registry,
-        expected_validators,
-    )?;
-    validate_block_certificate_vote_set(&votes, expected_validators, "external block certificate")?;
-    if let Some(timings) = &mut timings {
-        timings.certificate_vote_set_ms = apply_batch_elapsed_ms(stage_start);
-    }
-
-    let stage_start = std::time::Instant::now();
-    let registry_root = certificate_registry_root(
-        &certificate_file.certificate.registry_root,
-        validator_registry,
-        expected_validators,
-        "external block certificate",
-    )?;
-    if let Some(timings) = &mut timings {
-        timings.certificate_registry_root_ms = apply_batch_elapsed_ms(stage_start);
-    }
-
-    let stage_start = std::time::Instant::now();
-    for vote in votes.iter() {
-        verify_block_certificate_vote_for_evidence(
+    if genesis.validator_profile.is_some() {
+        compact::check_precommit_reference(
+            &certificate_file.certificate,
+            &certificate_file.certificate_id,
+            certificate_file.consensus_v2_commit.as_ref(),
+            validator_registry,
+            expected_validators,
+        )?;
+    } else {
+        let votes = resolve_block_votes(
             genesis,
             evidence,
+            &certificate_file.certificate,
             validator_registry,
-            vote,
-            &vote.validator,
-            &registry_root,
+            expected_validators,
         )?;
-    }
-    if let Some(timings) = &mut timings {
-        timings.certificate_vote_signature_ms = apply_batch_elapsed_ms(stage_start);
-    }
+        validate_block_certificate_vote_set(
+            &votes,
+            expected_validators,
+            "external block certificate",
+        )?;
+        if let Some(timings) = &mut timings {
+            timings.certificate_vote_set_ms = apply_batch_elapsed_ms(stage_start);
+        }
 
+        let stage_start = std::time::Instant::now();
+        let registry_root = certificate_registry_root(
+            &certificate_file.certificate.registry_root,
+            validator_registry,
+            expected_validators,
+            "external block certificate",
+        )?;
+        if let Some(timings) = &mut timings {
+            timings.certificate_registry_root_ms = apply_batch_elapsed_ms(stage_start);
+        }
+
+        let stage_start = std::time::Instant::now();
+        for vote in votes.iter() {
+            verify_block_certificate_vote_for_evidence(
+                genesis,
+                evidence,
+                validator_registry,
+                vote,
+                &vote.validator,
+                &registry_root,
+            )?;
+        }
+        if let Some(timings) = &mut timings {
+            timings.certificate_vote_signature_ms = apply_batch_elapsed_ms(stage_start);
+        }
+    }
     let stage_start = std::time::Instant::now();
     let certificate_id = block_certificate_id(genesis, evidence, &certificate_file.certificate)?;
     if certificate_file.certificate_id != certificate_id {
@@ -805,6 +818,15 @@ pub(super) fn verify_block_certificate_evidence(
                 block.header.height
             ),
         ));
+    }
+    if genesis.validator_profile.is_some() {
+        return compact::check_precommit_reference(
+            &block.header.certificate,
+            &block.header.certificate_id,
+            block.header.consensus_v2_commit.as_ref(),
+            validator_registry,
+            expected_validators,
+        );
     }
     let vote_set_context = format!("block {} certificate", block.header.height);
     let votes = resolve_block_votes(
@@ -1731,6 +1753,14 @@ pub(super) fn block_certificate_id(
     evidence: &BlockEvidence<'_>,
     certificate: &BlockCertificate,
 ) -> io::Result<String> {
+    if genesis.validator_profile.is_some() {
+        return match &certificate.votes {
+            postfiat_types::CertificateVotes::Precommit { precommit } => {
+                Ok(precommit.certificate_id.clone())
+            }
+            _ => Err(invalid_data("profile block requires a precommit reference")),
+        };
+    }
     let votes = match &certificate.votes {
         postfiat_types::CertificateVotes::Compact { vote_set }
             if genesis.compact_votes_at(evidence.height) =>

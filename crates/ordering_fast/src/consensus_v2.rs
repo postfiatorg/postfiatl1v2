@@ -1570,6 +1570,9 @@ fn consensus_v2_qc_id(certificate: &ConsensusV2QuorumCertificate) -> Result<Stri
     }
     append_usize_field(&mut bytes, "quorum", certificate.quorum);
     let domain = match &certificate.votes {
+        CertificateVotes::Precommit { .. } => {
+            return Err(OrderingError::new("expected signed quorum votes"))
+        }
         CertificateVotes::Legacy { votes } => {
             append_usize_field(&mut bytes, "vote_count", votes.len());
             for vote in votes {

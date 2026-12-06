@@ -3382,6 +3382,18 @@ pub fn reconstruct_block_certificate_from_archive(
         &block.header.batch_id,
         &payload_json,
     )?;
+    if genesis.validator_profile.is_some() {
+        let commit = block.header.consensus_v2_commit.as_ref().ok_or_else(|| invalid_data("profile archive requires finality commit"))?;
+        let expected = crate::consensus_v2_finality::finality_payload_commitment(&genesis, &payload_hash, &block.receipt_ids, &block.fastpay_pre_state_effects)?;
+        if commit.proposal.block.payload_hash != expected
+            || commit.proposal.block.bridge_exit_root != block.header.bridge_exit_root
+            || commit.proposal.block.pftl_uniswap_receipt_root != block.header.pftl_uniswap_receipt_root
+            || commit.proposal.block.external_lane_export_root != block.header.external_lane_export_root
+            || commit.proposal.block.time_and_late_votes_root != optional_time_and_late_votes_root(block.header.block_time_ms, &block.header.late_votes)
+        {
+            return Err(invalid_data("profile archive differs from signed block contents"));
+        }
+    }
     let evidence = BlockEvidence::from_block(&block);
     let proposal_hash = block_proposal_hash_from_evidence(&genesis, &evidence, &payload_hash)?;
     let certificate_file = BlockCertificateFile {

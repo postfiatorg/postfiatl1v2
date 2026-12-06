@@ -1590,6 +1590,9 @@ pub fn verify_governance_replay_package(
             } else {
                 None
             };
+            if genesis.validator_profile.is_some() {
+                return Err(invalid_data("legacy registry replay bundle cannot attest a profile registry transition"));
+            }
             // This offline package supplies a verified update and its two registries.
             let expected = validator_registry_update_new_validators(&update);
             let projected;

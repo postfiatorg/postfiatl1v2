@@ -6,6 +6,8 @@ generate an isolated profile fixture. Each run creates a private directory.
 """
 
 import argparse
+import base64
+import copy
 import hashlib
 import json
 import os
@@ -406,6 +408,52 @@ def account_batch(height, i):
     return batch
 
 
+def check_finality_artifacts(height):
+    blocks = [json.loads(line)["record"] for line in (dirs[0] / "blocks.append.jsonl").read_text().splitlines()]
+    archived = [json.loads(line)["record"] for line in (dirs[0] / "batch_archive.append.jsonl").read_text().splitlines()]
+    block = blocks[height - 1]
+    header = block["header"]
+    payload = next(row["payload_json"] for row in archived if row["batch_id"] == header["batch_id"] and row["batch_kind"] == header["batch_kind"])
+    batch_file = run_dir / "archive-check.batch.json"
+    batch_file.write_text(payload)
+    block_file = run_dir / "archive-check.block.json"
+    output = run_dir / "archive-check.certificate.json"
+
+    def reconstruct(label, candidate, accepted):
+        block_file.write_text(json.dumps(candidate))
+        result = subprocess.run([binary, "block-certificate-from-archive", "--data-dir", dirs[0], "--batch-file", batch_file, "--block-file", block_file, "--certificate-file", output], capture_output=True, text=True, timeout=120)
+        if (result.returncode == 0) != accepted:
+            raise RuntimeError(f"archive {label}: unexpected status {result.returncode}, {result.stderr[:300]}")
+        print(f"archive height {height} {label} accepted={accepted}", flush=True)
+
+    reconstruct("historical certificate", block, True)
+    bad = copy.deepcopy(block)
+    bad["header"]["certificate"]["precommit"]["signer_positions"].reverse()
+    reconstruct("reordered attendance index", bad, False)
+    bad = copy.deepcopy(block)
+    outer = bad["header"]["certificate"]
+    del outer["precommit"]
+    record = bytearray(base64.b64decode(header["consensus_v2_commit"]["precommit_qc"]["vote_set"]))
+    record[1] = 1
+    record[2:50] = bytes.fromhex(outer["registry_root"])
+    outer["vote_set"] = base64.b64encode(record).decode()
+    reconstruct("legacy certificate kind", bad, False)
+    for role, field in [("proposal", "signature_set"), ("prepare_qc", "vote_set"), ("precommit_qc", "vote_set")]:
+        bad = copy.deepcopy(block)
+        target = bad["header"]["consensus_v2_commit"][role]
+        record = bytearray(base64.b64decode(target[field]))
+        record[-1] ^= 1
+        target[field] = base64.b64encode(record).decode()
+        reconstruct(f"{role} signature", bad, False)
+    bad = copy.deepcopy(block)
+    bad["receipt_ids"].append("00" * 48)
+    reconstruct("different ordered receipts", bad, False)
+    if "fastpay_pre_state_effects" in block:
+        bad = copy.deepcopy(block)
+        del bad["fastpay_pre_state_effects"]
+        reconstruct("different FastPay evidence", bad, False)
+
+
 print(run_dir, flush=True)
 run(
     "init",
@@ -575,6 +623,8 @@ try:
         (run_dir / "report.json").write_text(json.dumps(records, indent=2))
         print(h, kind, ms, roots[0]["state_root"], flush=True)
     if args.rehearse:
+        for height in (1, 4, 7, 8):
+            check_finality_artifacts(height)
         for height, identity, accepted in [
             (4, "active", False),
             (7, "emergency", False),
