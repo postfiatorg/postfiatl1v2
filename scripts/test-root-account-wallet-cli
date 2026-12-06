@@ -213,6 +213,13 @@ def round_trip(binaries, directory):
     assert before_holder == rpc("account", {"address": holder})
     expected = simulate_ingress("holder.dual", "holder-dual.batch")
     assert expected["all_accepted"], expected["receipts"]
+    oversized = read("holder-dual.batch")
+    oversized["actions"] *= 32  # Each dual burn requires 129 verification units.
+    write("holder-over-budget.batch", oversized)
+    run("postfiat-node", "propose-batch", "--data-dir", "chain", "--batch-kind", "shielded",
+        "--batch-file", "holder-over-budget.batch", "--proposal-file", "over-budget.proposal",
+        rejected=True, reason="shielded funding exceeds the account verification budget")
+    assert before_holder == rpc("account", {"address": holder})
     node("propose-batch", "--batch-kind", "shielded", "--batch-file", "holder-dual.batch", "--proposal-file", "holder-dual.proposal")
     receipt, = node("apply-shield-batch", "--batch-file", "holder-dual.batch")
     assert receipt["accepted"], receipt
