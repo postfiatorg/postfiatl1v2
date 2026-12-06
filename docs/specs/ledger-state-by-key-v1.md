@@ -1,8 +1,88 @@
 # Part S. Ledger state by key
 
-A block should pay for the entries it touches. The writer reads those entries, updates their paths to the root, appends one journal record and syncs it before acknowledging the block. A reader sees either the old block or the new one. A background checkpoint can walk all live entries. Neither the writer nor the checkpoint needs to walk all past blocks.
+A block should pay for the entries it touches. The writer reads those entries, updates their paths to the root, appends one journal record and syncs it before acknowledging the block. A reader sees either the old block or the new one. A background checkpoint can walk all live entries. An incremental pack build visits only the WAL suffix since its installed parent pack. Portable full-history export and import also authenticate the historical evidence described in R7.
 
 This is the proposed SBK1 storage contract for a new chain. A standalone engine can implement it with a test interpreter. A validator needs the signed-input interpreter in [Part R](ledger-rows-and-execution-v1.md) and [Part B](block-and-vote-format-v1.md). The published measurements at the end are from an earlier prototype.
+
+## Carried-over profile
+
+**R1. Block commitment.** Use the field order and checks of `replicated_state_root_v2` under `postfiat.replicated_state.v3`. Where v2 calls `append_ledger_state`, call `append_canonical_bytes_commitment(bytes, "ledger_engine_root", wrapped)` with the engine's raw 48-byte wrapped root. This helper emits the length and its domain-separated digest. Proposal, vote and precommit preview the candidate on its committed parent. Commit must reproduce that wrapped root and the certified v3 root.
+
+**R1b. Validation.** Keep global supply, ordered-history domain and activation, and shielded domain checks. Explicitly validate every fallible ledger encoding the active v2 path uses, including beacon identity uniqueness, finality and campaign records, external lanes, Solana routes, FastLane records, FastPay committee ordering and versioned reveal and fence encodings.
+
+**R2. Rows.** Project the ledger fields selected by `append_ledger_state` with flags `(true, true, false, false, true, false, false)`. Encode their typed records using R3. Authenticate predecessor links for vault receipts, buckets and deposits, PFTL Uniswap routes, FastPay recovery and FastSwap committees, FastLane checkpoint anchors, Ethereum/Arbitrum and Arc finality states, and fast ingress campaigns. Preserve execution order. Exclude data derived from the current block's own ID.
+
+The complete typed NAV asset row includes `finalized_at_height`. For unordered collections the identity fixes lookup, and the order of insertion has no effect on the wrapped root.
+
+**R3. Row codec version 1.** A key consists of its one-byte unsigned tag followed immediately by its identity. UTF-8 identities have no length prefix. Composite JSON identities are compact UTF-8 JSON arrays. Values are the compact JSON encoding of the typed record, in declaration order with the protocol type's Serde defaults and omission rules. Decode and re-encode must reproduce the bytes. Duplicate and orphan rows fail validation.
+
+| Tag | Collection or value | Identity after tag |
+|---:|---|---|
+| 1–6 | accounts, asset definitions, trust lines, escrows, NFTs, offers | UTF-8 address, asset_id, trustline_id, escrow_id, nft_id, offer_id respectively |
+| 7–13 | NAV assets, reserve packets, redemptions, proof profiles, YOLO registrations, YOLO receipts, NAV attestors | UTF-8 asset_id, packet_id, redemption_id, profile_id, registration_id, registration_id, address |
+| 14 | Market Ops policy | JSON array of program_id, policy_hash, parameter_hash, venue_id, pool_config_hash, hook_code_hash, activation_epoch |
+| 15–17 | Market Ops envelope, FX fix state, FX reservation | JSON [asset_id, epoch], UTF-8 packet.packet_hash, UTF-8 reservation_id |
+| 18–21 | Vault bridge receipt, bucket, allocation, redemption | UTF-8 receipt_id, bucket_id, allocation_id, redemption_id |
+| 22–24 | Vault deposit, PFTL route, PFTL source custody | JSON [asset_id, evidence_root], UTF-8 route_id, JSON [route_id, asset_id] |
+| 25–27 | Collected private fees, PFTL receipt, owned object | UTF-8 map key, receipt_hash, id |
+| 28–31 | FastPay recovery policy, recovery committee, reveal metadata, fence metadata | Empty suffix, big-endian committee_epoch, UTF-8 certificate_digest, UTF-8 lock_id |
+| 32–37 | FastLane reserve, deposit, redeemed exit claim, asset rule, holder permit, FastSwap policy | Raw asset ID, deposit ID, claim ID, rule hash, permit ID, policy hash |
+| 38–41 | FastSwap committee, FastLane prepare fence, checkpoint anchor, FastSwap activation height | Big-endian committee_epoch, concatenated big-endian committee_epoch and policy_epoch, raw first vote checkpoint ID, empty suffix |
+| 42–45 | Ethereum/Arbitrum, Arc, beacon finality, Solana route | First three use JSON [route_profile_hash, route_epoch]. Solana uses an empty suffix |
+| 46–48 | Additional Solana routes, fast ingress campaigns, external lanes | UTF-8 map key, JSON [route_profile_hash, route_epoch], UTF-8 lane_id |
+| 49–53 | NFTs by ID, used NFT serials, collection policies, asset bridge holds, revoked FastLane permits | UTF-8 map key |
+| 54–55 | Reveal and fence certificate bodies | UTF-8 certificate digest |
+
+Optional singleton fields emit a row when present. Each predecessor tag is the data tag plus 128. Tags 146, 147, 150, 151, 157, 166, 168, 170, 171 and 175 use the same identity suffix as their data rows. The value is JSON `null` for the first item or the preceding suffix as a JSON byte array. Reconstruction requires a single chain covering every entry.
+
+Tags 30 and 31 begin with byte 0 for an absent body or 1 followed by a four-byte big-endian length and UTF-8 digest for a present body. The remaining bytes are a compact JSON array. The reveal array contains schema, lock_id, order_digest, certificate_digest, revealed_at_height. The fence array contains schema, operation, origin, committee_epoch, registry_root, lock_id, inputs, decision, decided_at_height, next_versions. Each referenced body is a complete typed certificate in its own namespace.
+
+For `crates/types/tests/fixtures/all_ledger_fields.json`, take SHA3-384 of all rows in ascending unsigned raw-key order, appending u32be(key length), key, u32be(value length), value per row. The digest is `fcae1f9439afff954b422b12df2ce664a581864dd89472f559f3c73ea0369e221908cc190569349d85122c84e6c0332a`. A different row codec requires an activation rule.
+
+**R4. FastPay.** Pre-block transfers and their journal retain their existing user-visible behavior. Proposal, vote, precommit, certified commit and replay execute from the committed engine parent plus the block's own verified pre-state effects. Restart reconstructs the speculative view by applying journaled effects on that parent. Saved vector positions have no authority across views.
+
+**R5. Genesis.** The new devnet sets `ledger_engine_activation_height`, `ordered_history_v2_activation_height` and `replicated_state_v2_activation_height` to 1. Reject all other engine activation or row-version combinations. Absent engine fields preserve legacy genesis bytes, roots and behavior. Initialize the height-zero engine from the typed genesis ledger, independently fold its rows and verify its wrapped root against the pinned genesis domain. No block certificate exists at height zero. The engine profile bypasses the whole-ledger JSON limit in `PreparedLedger::new`.
+
+The chain ID is at most 64 UTF-8 octets. Height zero records the legacy v1 replicated state root in the chain tip. Certified successors use v3. Governance, shielded and bridge state must fit the ordinary state-file limits on proposal and commit. The optional growth-fixture build reserves the chain IDs `ledger-engine-growth-1`, `ledger-engine-growth-1000000` and `ledger-engine-growth-5000000`.
+
+**R6. Live and replay execution parity.** Before the redb commit, independently execute the certified payload on its authenticated parent, including due registry activation and the block's own FastPay effects. Check the certificate, outgoing committee, export commitments, native custody transition, ordered receipts, keyed changes, non-ledger domains, wrapped root and v3 state root against the live candidate. The successor uses the activated committee. Report the height and differing field on a disagreement and refuse publication.
+
+The same redb transaction commits the certified block, payload, non-ledger state, receipts and pending record. The pending record is CBOR with fields `evidence`, `changes` and `receipts`. It shares the 256 MiB current-state bound. The redb value envelope is version byte 1, a 48-byte HMAC-SHA3-384 and the payload. Its domain is `postfiat.transactional-store.value.v1`. The binding length-prefixes table name, key and payload with u16be, u32be and u64be. The table is `meta_v1` and the key is `engine-publication-pending-v1`.
+
+During restart recovery, independently execute the missing suffix or verify the already-appended WAL. Compare the evidence, ordered changes and complete receipts to the pending record. Refuse publication on a mismatch, including a certificate, committee, supply or root failure. Restore the registry mirror from authenticated redb state. Clear the pending record only after engine and registry durability.
+
+A parked writer releases its exclusive lock and holds the file descriptor for its `PARKED` token. Under the reacquired lock, reuse the writer only if the token's device and inode match that descriptor. Otherwise reopen and authenticate both stores. A background checkpoint may install only into the writer session that captured it.
+
+Accepted bridge Domain and Pause receipts may repeat a domain ID across engine-profile blocks, up to 1,024 occurrences per ID. The occurrence metadata records `domain_edit`. An empty committed heartbeat on this profile is checked against the committed proposal identity.
+
+**R7. Checkpoint format and restart recovery.** Every certified block binds the wrapped root. Publish the block before scheduling the background checkpoint. At height 1 and each subsequent multiple of 256, capture an immutable snapshot of the engine, domains and clock. A worker with an isolated verifier replays the closed suffix, builds the pack and writes its anchor. Under a short writer barrier it installs the checked pack, publishes its layout and advances the verifier base. Cold recovery of a pending commit may also schedule a cut. Explicit export waits for the selected cut.
+
+At installation, clear the previous replay cursor and keep one immutable typed base bound to the installed block hash and wrapped root. The live ledger, row projection and checkpoint worker share unchanged collection nodes. The worker independently executes the closed suffix from that base. A cold reopen captures the base as it verifies the selected pack. Release the retired index off the commit path. On GNU/Linux the worker then asks glibc to return free allocator pages to the operating system before collection. Collect superseded packs and closed WAL segments after outstanding readers release them. Keep the origin pack, selected pack, live suffix, selected anchor chunks and historical evidence archive. Prune superseded anchor manifests and chunks with no selected reference. Reopen from the authenticated origin metadata and selected pack. Older anchors without origin metadata require the genesis fold.
+
+| On disk | Contents and verification |
+|---|---|
+| `Evidence` | Compact JSON in field order `parent, post, block, archive, wrapped`. The first two fields are hex SHA3-384 under `postfiat.ledger_engine.replay_inputs.v1` over compact JSON with governance, shielded, bridge, history and registry in that order. The v1 JSON encoding ends in the reserved literal `"applied_updates":[]` for byte compatibility. Registry activation derives from governance and the authenticated registry. Historical embedded parent/post objects are accepted. The WAL or manifest checksum protects the encoding. The interpreter authenticates the certificate, replay and roots. |
+| `RestartAnchor` | JSON with `height, block_hash, domains, clock, origin`. The clock holds recent certified block records. The optional origin object holds hex `genesis, faucet, wrapped, state`. The faucet digest uses `postfiat.ledger_engine.origin_faucet.v1` over the serialized public faucet input. Hydrate PQ indexes from their immutable pages. |
+| `engine-anchor-<manifest>` | The suffix is lowercase hex of the selected PFCHK3 manifest SHA-256. The file contains an ordered JSON array of chunk tags. The final line is `pftmac1:<hex>`. The HMAC-SHA3-384 domain is `postfiat.storage.state-file.v1:engine-anchor-<manifest>`. Use the node-local integrity key. |
+| Anchor chunks | Each filename is the hex HMAC-SHA3-384 of up to 1 MiB of raw anchor bytes under `engine-anchor-chunk-v1`. Verify the ordered tags before decoding the assembled anchor. Both anchor MACs separate the domain and payload with a zero octet. |
+| `engine-publication-v1` | Authenticated JSON in redb `meta_v1` using the R6 value envelope. It binds height, block hash, genesis and installed manifest pointers, installed height, manifest limit and the lengths and SHA-256 digests of the live WAL segments. At admission, match the redb identity, read the actual pointers, check the manifest and packed-row digests, and verify suffix membership and contents. A concurrent checkpoint switch and layout publication exclude new read checks on that handle. A pending, missing or inconsistent engine side refuses the read across domains. A verified file digest may be reused only for the same device, inode, length and nanosecond change time. |
+| Portable `cut.json` | Plain JSON serialization of `ChainTipState`. It carries no node-local MAC. Pin genesis, public faucet, genesis registry and expected state root independently. Authenticate each `{height:016x}.json` evidence file through replay from genesis, then compare the complete resulting tip to the cut before publishing the receiver. State-only import still requires a transferable row pack, authenticated cut committee and v3 inputs, recipient resealing and a retained-history boundary in redb. |
+
+Each validation predicate keeps up to eight successful collection versions with their encoding. An exact match reuses the result. A journal descending from a successful version checks touched rows. Other inputs require a full pass. The issued-custody cap cache binds all eleven custody collection versions and the separate ordered Orchard and PQ asset balances. Failures add no entries.
+
+The engine record limit is 134,217,728 bytes.
+
+**Local measurements on implementation `8f975338747646c7225efb25d8e86137ec90a326`.** Six loopback signers certified 532 consecutive native transfers per starting size on a shared host. The ordinary median uses the 528 blocks outside the three cut heights and the restarted proposer's final block. Cut times cover the same signed round through all six acknowledgements. The harness waited for background installation after stopping the round clock. Restart timing starts at process launch and ends at the first persisted vote, with 19 blocks after the last cut.
+
+| Starting accounts | Ordinary median (ms) | Height 1 (ms) | Height 256 (ms) | Height 512 (ms) | Restart to first vote (s) | Largest replica RSS high-water mark (GiB) |
+|---|---:|---:|---:|---:|---:|---:|
+| Fresh (1) | 1,195.0 | 1,265.4 (+5.9%) | 1,219.1 (+2.0%) | 1,210.2 (+1.3%) | 2.04 | 1.60 |
+| 1,000,000 | 1,060.4 | 1,073.6 (+1.2%) | 1,048.4 (-1.1%) | 1,309.8 (+23.5%) | 10.26 | 2.47 |
+| 5,000,000 | 1,006.2 | 1,006.4 (+0.0%) | 1,009.8 (+0.4%) | 1,142.6 (+13.6%) | 42.30 | 5.61 |
+
+Eight of nine cut-height rounds stayed within 15% of their run's ordinary median. At one million accounts, height 512 exceeded it by 23.5%. The preceding 31 ordinary blocks had a 1,269.7 ms median. All six signers acknowledged the cut without a retry. At five million accounts, restart to first vote was 42.30 s against the 42.77 s target.
+
+At all three cuts, all six replicas retained the fixed origin, one selected pack, one active WAL, one anchor manifest and its referenced chunks, and the historical archive. At five million accounts the selected pack occupied 968.19 MiB at each cut. The empty successor WAL reserved 16 MiB. Maximum replica RSS after installation was 3.95, 4.01 and 4.02 GiB at heights 1, 256 and 512. Independent replay and all six stored histories agreed through 512 heights in the separate mixed run, including a restart and a height-two join.
 
 ## 1. From evidence to a published tip
 
