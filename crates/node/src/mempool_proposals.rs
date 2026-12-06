@@ -1694,16 +1694,35 @@ fn precheck_fastlane_deposit(
     let account = ledger
         .account(source)
         .ok_or_else(|| refused("AccountMissing", "UnknownInput"))?;
-    if account.sequence.checked_add(1) != Some(sequence) {
+    let root_debit = genesis.root_account_hash.is_some()
+        && match &transaction.operation {
+            Deposit { signed } => {
+                signed.algorithm_id == postfiat_types::root_accounts::ROOT.algorithm_id()
+            }
+            OwnedDeposit { signed } => {
+                signed.algorithm_id == postfiat_types::root_accounts::ROOT.algorithm_id()
+            }
+            _ => false,
+        };
+    let previous = if root_debit {
+        account
+            .root_authority
+            .as_ref()
+            .map_or(0, |a| a.root_sequence())
+    } else {
+        account.sequence
+    };
+    if previous.checked_add(1) != Some(sequence) {
         return Err(refused("InvalidSequence", "InvalidSequence"));
     }
     if genesis.root_account_hash.is_none() && address_from_public_key(public_key) != *source {
         return Err(refused("SourceKeyMismatch", "OwnerAuthFailed"));
     }
-    if account
-        .public_key_hex
-        .as_ref()
-        .is_some_and(|key| *key != bytes_to_hex(public_key))
+    if !root_debit
+        && account
+            .public_key_hex
+            .as_ref()
+            .is_some_and(|key| *key != bytes_to_hex(public_key))
     {
         return Err(refused("SourceKeyMismatch", "NotOwner"));
     }

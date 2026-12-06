@@ -1181,7 +1181,14 @@ fn apply_owned_deposit_for_profile(
     if deposit.valid_through_height < finalized_height {
         return Err(OwnedTransferError::Expired);
     }
-    if root_accounts_active {
+    let root_debit = if signed.algorithm_id == postfiat_types::root_accounts::ROOT.algorithm_id() {
+        let hash = compatibility.deposit_account_hash.filter(|_| cfg!(feature = "new-devnet-accounts")).ok_or(OwnedTransferError::OwnerAuthFailed)?;
+        Some(crate::deposit_authority::VerifiedDeposit::verify(hash, ledger, &deposit.source_address, &deposit.source_pubkey,
+            &deposit.signing_bytes().map_err(|_| OwnedTransferError::InvalidDomain)?, &signed.signature, finalized_height, deposit.sequence, deposit.fee_pft).ok_or(OwnedTransferError::OwnerAuthFailed)?)
+    } else { None };
+    if root_debit.is_some() {
+        if deposit.destination_owner_pubkey.len() != postfiat_types::root_accounts::EVERYDAY.public_key_len() {return Err(OwnedTransferError::OwnerAuthFailed);}
+    } else if root_accounts_active {
         if ledger.everyday_retired(finalized_height)
             || ledger.account(&deposit.source_address).is_some_and(|a| a.spending_guard_enabled())
             || !crate::verify_lane_account(ledger, &deposit.source_address, &signed.algorithm_id, &deposit.source_pubkey,
@@ -1215,7 +1222,10 @@ fn apply_owned_deposit_for_profile(
     } else {
         None
     };
-    let object_id = owned_deposit_object_id(deposit)?;
+    let object_id = match &root_debit {
+        Some(verified) => bytes_to_hex(&verified.intent[..32]),
+        None => owned_deposit_object_id(deposit)?,
+    };
     if ledger
         .owned_objects
         .iter()
@@ -1228,12 +1238,12 @@ fn apply_owned_deposit_for_profile(
     let account = next
         .account_mut(&deposit.source_address)
         .ok_or(OwnedTransferError::UnknownInput)?;
-    if account.sequence.checked_add(1) != Some(deposit.sequence) {
+    if root_debit.is_none() && account.sequence.checked_add(1) != Some(deposit.sequence) {
         return Err(OwnedTransferError::InvalidSequence);
     }
     let source_pubkey_hex =
         postfiat_crypto_provider::bytes_to_hex(&deposit.source_pubkey);
-    if account
+    if root_debit.is_none() && account
         .public_key_hex
         .as_ref()
         .is_some_and(|public_key| public_key != &source_pubkey_hex)
@@ -1250,12 +1260,16 @@ fn apply_owned_deposit_for_profile(
         .ok_or(OwnedTransferError::NotConserved)?;
     if root_accounts_active {
         if account.balance < crate::ACCOUNT_RESERVE { return Err(OwnedTransferError::NotConserved); }
+        if let Some(verified) = root_debit {
+            verified.commit(account, finalized_height, deposit.sequence);
+        } else {
         let auth = account.root_authority.as_mut().ok_or(OwnedTransferError::OwnerAuthFailed)?;
         auth.spending = auth.spending.after_debit(finalized_height, compatibility.account_window_blocks, debit.into())
             .map_err(|_| OwnedTransferError::NotConserved)?;
-    }
-    account.sequence = deposit.sequence;
-    if account.public_key_hex.is_none() {
+        account.sequence = deposit.sequence;
+        }
+    } else { account.sequence = deposit.sequence; }
+    if !root_accounts_active && account.public_key_hex.is_none() {
         account.public_key_hex = Some(source_pubkey_hex);
     }
     let object = postfiat_types::OwnedObject {

@@ -19,6 +19,9 @@ postfiat-root-account genesis-digest GENESIS_FILE
 postfiat-root-account governance-key MEMBER_ID BACKUP PUBLIC_MEMBER_FILE
 postfiat-root-account governance-policy CHAIN GENESIS_HEX VERSION NONCE INCLUSION_HEIGHT RETIRE_HEIGHT_OR_DASH NEXT_ROSTER_OR_DASH BATCH_FILE
 postfiat-root-account governance-sign CHAIN GENESIS_HEX VERSION BACKUP MEMBER_ID ROSTER_POSITION PROPOSED_BATCH SIGNED_BATCH
+postfiat-root-account approve-deposit EVERYDAY_BACKUP EPOCH UNSIGNED_DEPOSIT_JSON APPROVAL_FILE
+postfiat-root-account cosign-deposit ROOT_BACKUP APPROVAL_FILE SIGNED_FILE
+postfiat-root-account recover-deposit ROOT_BACKUP EPOCH UNSIGNED_DEPOSIT_JSON SIGNED_FILE
 postfiat-root-account approve-business EVERYDAY_BACKUP EPOCH UNSIGNED_ASSET_JSON APPROVAL_FILE
 postfiat-root-account cosign-business ROOT_BACKUP APPROVAL_FILE SIGNED_FILE
 postfiat-root-account recover-business ROOT_BACKUP EPOCH UNSIGNED_ASSET_JSON SIGNED_FILE
@@ -241,6 +244,36 @@ fn run(args: &[String]) -> Result<(), String> {
             create_file(
                 output,
                 &serde_json::to_vec(&account).map_err(|_| "cannot encode public account")?,
+            )
+        }
+        ["approve-deposit", day, epoch, source, output] => {
+            use postfiat_rpc_sdk::root_accounts::deposit;
+            let key = serde_json::from_slice(&bounded_read(day, 8192)?)
+                .map_err(|_| "invalid everyday backup")?;
+            let input = serde_json::from_slice(&bounded_read(source, 1024 * 1024)?)
+                .map_err(|_| "invalid unsigned deposit")?;
+            create_file(
+                output,
+                &serde_json::to_vec(&deposit::approve(&key, number(epoch)?, input)?)
+                    .map_err(|_| "cannot encode deposit approval")?,
+            )
+        }
+        ["cosign-deposit", root, source, output] | ["recover-deposit", root, _, source, output] => {
+            use postfiat_rpc_sdk::root_accounts::deposit;
+            let key = serde_json::from_slice(&bounded_read(root, 4096)?)
+                .map_err(|_| "invalid root backup")?;
+            let raw = bounded_read(source, 1024 * 1024)?;
+            let signed = if args[0] == "cosign-deposit" {
+                let a: deposit::Approval =
+                    serde_json::from_slice(&raw).map_err(|_| "invalid deposit approval")?;
+                deposit::sign(&key, hash, a.epoch, a.input, Some(&a.signature))?
+            } else {
+                let input = serde_json::from_slice(&raw).map_err(|_| "invalid deposit input")?;
+                deposit::sign(&key, hash, number(args[2])?, input, None)?
+            };
+            create_file(
+                output,
+                &serde_json::to_vec(&signed).map_err(|_| "cannot encode signed deposit")?,
             )
         }
         ["approve-business", path, epoch, input, output] => {

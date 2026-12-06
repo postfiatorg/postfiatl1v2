@@ -1,5 +1,6 @@
 //! Root authority for the opt-in account profile.
 mod address;
+pub mod deposit;
 mod governance;
 pub use address::*;
 pub use governance::*;

@@ -476,7 +476,37 @@ pub fn execute_fastlane_deposit_with_compatibility(
     if deposit.amount_atoms == 0 || deposit.fee_pft == 0 {
         return Err(FastLaneBridgeError::ZeroAmount);
     }
-    if root_accounts_active {
+    let root_debit = if signed.algorithm_id == postfiat_types::root_accounts::ROOT.algorithm_id() {
+        let hash = compatibility
+            .deposit_account_hash
+            .filter(|_| cfg!(feature = "new-devnet-accounts"))
+            .ok_or(FastLaneBridgeError::InvalidSignature)?;
+        Some(
+            crate::deposit_authority::VerifiedDeposit::verify(
+                hash,
+                ledger,
+                &deposit.source_address,
+                &deposit.source_pubkey,
+                &deposit
+                    .signing_bytes()
+                    .map_err(|_| FastLaneBridgeError::Codec)?,
+                &signed.signature,
+                finalized_height,
+                deposit.sequence,
+                deposit.fee_pft,
+            )
+            .ok_or(FastLaneBridgeError::InvalidSignature)?,
+        )
+    } else {
+        None
+    };
+    if root_debit.is_some() {
+        if deposit.destination_owner_pubkey.len()
+            != postfiat_types::root_accounts::EVERYDAY.public_key_len()
+        {
+            return Err(FastLaneBridgeError::InvalidSignature);
+        }
+    } else if root_accounts_active {
         if ledger.everyday_retired(finalized_height)
             || ledger
                 .account(&deposit.source_address)
@@ -587,9 +617,12 @@ pub fn execute_fastlane_deposit_with_compatibility(
             return Err(FastLaneBridgeError::TrustlineUnauthorized);
         }
     }
-    let deposit_id = deposit
-        .deposit_id()
-        .map_err(|_| FastLaneBridgeError::Codec)?;
+    let deposit_id = match &root_debit {
+        Some(verified) => postfiat_types::FastSwapDepositIdV1(verified.intent),
+        None => deposit
+            .deposit_id()
+            .map_err(|_| FastLaneBridgeError::Codec)?,
+    };
     if ledger
         .fast_lane_deposit_receipts
         .iter()
@@ -605,13 +638,14 @@ pub fn execute_fastlane_deposit_with_compatibility(
         .position(|account| account.address == deposit.source_address)
         .ok_or(FastLaneBridgeError::AccountMissing)?;
     let account = &next.accounts[account_index];
-    if account.sequence.checked_add(1) != Some(deposit.sequence) {
+    if root_debit.is_none() && account.sequence.checked_add(1) != Some(deposit.sequence) {
         return Err(FastLaneBridgeError::InvalidSequence);
     }
-    if account
-        .public_key_hex
-        .as_ref()
-        .is_some_and(|value| value != &bytes_to_hex(&deposit.source_pubkey))
+    if root_debit.is_none()
+        && account
+            .public_key_hex
+            .as_ref()
+            .is_some_and(|value| value != &bytes_to_hex(&deposit.source_pubkey))
     {
         return Err(FastLaneBridgeError::SourceKeyMismatch);
     }
@@ -625,7 +659,9 @@ pub fn execute_fastlane_deposit_with_compatibility(
             .balance
             .checked_sub(debit)
             .ok_or(FastLaneBridgeError::InsufficientBalance)?;
-        account.sequence = deposit.sequence;
+        if root_debit.is_none() {
+            account.sequence = deposit.sequence;
+        }
     } else {
         let asset_id_hex = bytes_to_hex(&deposit.asset_id.0);
         let definition = next
@@ -663,31 +699,37 @@ pub fn execute_fastlane_deposit_with_compatibility(
             .balance
             .checked_sub(deposit.fee_pft)
             .ok_or(FastLaneBridgeError::InsufficientBalance)?;
-        account.sequence = deposit.sequence;
+        if root_debit.is_none() {
+            account.sequence = deposit.sequence;
+        }
     }
     if root_accounts_active {
         let account = &mut next.accounts[account_index];
         if account.balance < crate::ACCOUNT_RESERVE {
             return Err(FastLaneBridgeError::InsufficientBalance);
         }
-        let auth = account
-            .root_authority
-            .as_mut()
-            .ok_or(FastLaneBridgeError::SourceKeyMismatch)?;
-        let native = u128::from(deposit.fee_pft)
-            + if deposit.asset_id == FastAssetIdV1::native_pft() {
-                u128::from(deposit.amount_atoms)
-            } else {
-                0
-            };
-        auth.spending = auth
-            .spending
-            .after_debit(
-                finalized_height,
-                compatibility.account_window_blocks,
-                native,
-            )
-            .map_err(|_| FastLaneBridgeError::InsufficientBalance)?;
+        if let Some(verified) = root_debit {
+            verified.commit(account, finalized_height, deposit.sequence);
+        } else {
+            let auth = account
+                .root_authority
+                .as_mut()
+                .ok_or(FastLaneBridgeError::SourceKeyMismatch)?;
+            let native = u128::from(deposit.fee_pft)
+                + if deposit.asset_id == FastAssetIdV1::native_pft() {
+                    u128::from(deposit.amount_atoms)
+                } else {
+                    0
+                };
+            auth.spending = auth
+                .spending
+                .after_debit(
+                    finalized_height,
+                    compatibility.account_window_blocks,
+                    native,
+                )
+                .map_err(|_| FastLaneBridgeError::InsufficientBalance)?;
+        }
     }
     add_reserve(
         &mut next.fast_lane_reserves,

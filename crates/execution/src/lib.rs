@@ -8,6 +8,8 @@
 #[cfg(feature = "new-devnet-accounts")]
 pub mod root_accounts;
 
+mod deposit_authority;
+
 pub use postfiat_types::pftl_uniswap_route_state_hash;
 
 include!("entrypoints.rs");

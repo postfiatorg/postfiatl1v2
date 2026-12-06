@@ -1,0 +1,138 @@
+//! Root account authority for an ordered account-to-object deposit.
+use postfiat_crypto_provider::{bytes_to_hex, signature};
+use postfiat_types::{
+    root_accounts::{deposit, ChainHash, RootAddress, EVERYDAY, ROOT},
+    Account, LedgerState,
+};
+
+pub(crate) struct VerifiedDeposit {
+    root_key: String,
+    pub intent: [u8; 48],
+}
+
+impl VerifiedDeposit {
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify(
+        hash: ChainHash,
+        ledger: &LedgerState,
+        source: &str,
+        key: &[u8],
+        body: &[u8],
+        encoded: &[u8],
+        height: u64,
+        sequence: u64,
+        fee: u64,
+    ) -> Option<Self> {
+        let witness = deposit::DepositWitness::decode(encoded).ok()?;
+        let dual = witness.everyday.is_some();
+        let account = ledger.account(source)?;
+        let authority = account.root_authority.as_ref();
+        let root = bytes_to_hex(witness.root_key);
+        if RootAddress::derive(hash, witness.root_key.try_into().ok()?).to_string() != source
+            || authority.is_some_and(|a| a.epoch > 0 && a.root_public_key_hex != root)
+            || authority.map_or(0, |a| a.epoch) != witness.epoch
+            || authority.map_or(0, |a| a.root_sequence()).checked_add(1)? != sequence
+            || dual == ledger.everyday_retired(height)
+        {
+            return None;
+        }
+        let signed_size = body.len().checked_add(encoded.len())?;
+        let minimum = u64::try_from(signed_size.div_ceil(crate::TRANSFER_FEE_BYTE_QUANTUM))
+            .ok()?
+            .checked_mul(crate::TRANSFER_FEE_PER_QUANTUM)?
+            .checked_add(postfiat_types::root_accounts::ROOT_VERIFY_FEE + u64::from(dual))?;
+        if fee < minimum {
+            return None;
+        }
+        if let Some(day) = witness.everyday {
+            if authority?.everyday_scheme != EVERYDAY.algorithm_id()
+                || account.public_key_hex.as_deref() != Some(bytes_to_hex(key).as_str())
+            {
+                return None;
+            }
+            signature::verify(
+                EVERYDAY,
+                key,
+                deposit::CONTEXT,
+                &deposit::signing_bytes(body, witness.epoch, true, 0),
+                day,
+            )
+            .ok()?;
+        } else if key != witness.root_key {
+            return None;
+        }
+        let message = deposit::signing_bytes(body, witness.epoch, dual, u8::from(dual));
+        signature::verify(
+            ROOT,
+            witness.root_key,
+            deposit::CONTEXT,
+            &message,
+            witness.root,
+        )
+        .ok()?;
+        Some(Self {
+            root_key: root,
+            intent: hash.digest(&[b"postfiat.deposit.intent.v2\0", &message]),
+        })
+    }
+
+    pub fn commit(self, account: &mut Account, height: u64, sequence: u64) {
+        #[cfg(feature = "new-devnet-accounts")]
+        crate::root_accounts::bind_recovered_account(account, &self.root_key, height);
+        #[cfg(not(feature = "new-devnet-accounts"))]
+        let _ = (&self.root_key, height);
+        let auth = account
+            .root_authority
+            .as_mut()
+            .expect("verified root deposit binds its source");
+        auth.root_sequence = (sequence != auth.epoch).then_some(sequence);
+    }
+}
+
+#[cfg(all(test, feature = "new-devnet-accounts"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retirement_changes_direct_deposit_authority_at_the_first_effective_height() {
+        let hash = ChainHash::Sha384;
+        let pair = signature::root_key_from_seeds(&[96; 96]);
+        let source =
+            RootAddress::derive(hash, pair.public_key.as_slice().try_into().unwrap()).to_string();
+        let mut ledger = LedgerState::new(vec![]);
+        ledger.ensure_account(&source).balance = 10000;
+        ledger.everyday_retirement_height = Some(10);
+        let body = b"ordered deposit fixture";
+        let message = deposit::signing_bytes(body, 0, false, 0);
+        let sig = signature::sign(ROOT, &pair.private_key, deposit::CONTEXT, &message).unwrap();
+        let encoded = deposit::DepositWitness {
+            epoch: 0,
+            root_key: &pair.public_key,
+            everyday: None,
+            root: &sig,
+        }
+        .encode();
+        let verify = |state: &LedgerState, h, source_body: &[u8], fee| {
+            VerifiedDeposit::verify(
+                hash,
+                state,
+                &source,
+                &pair.public_key,
+                source_body,
+                &encoded,
+                h,
+                1,
+                fee,
+            )
+        };
+        assert!(verify(&ledger, 9, body, 500).is_none());
+        assert!(verify(&ledger, 10, b"changed deposit", 500).is_none());
+        assert!(verify(&ledger, 10, body, 1).is_none());
+        let valid = verify(&ledger, 10, body, 500).unwrap();
+        valid.commit(ledger.ensure_account(&source), 10, 1);
+        assert!(verify(&ledger, 11, body, 500).is_none());
+        let source = ledger.account(&source).unwrap();
+        assert_eq!(source.sequence, 0);
+        assert_eq!(source.root_authority.as_ref().unwrap().root_sequence(), 1);
+    }
+}
