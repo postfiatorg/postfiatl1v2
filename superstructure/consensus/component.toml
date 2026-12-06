@@ -4,11 +4,11 @@ kind = "module"
 core = true
 visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
-summary = "Cobalt Research Specification"
+summary = "Consensus v2 block ordering and finality, block clock, and Cobalt validator-trust governance"
 depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
 
 [spec]
-path = "docs/governance/cobalt-research-spec.md"
+path = "docs/specs/consensus-and-governance-v1.md"
 
 [code]
 # The node crate also holds consensus code: votes, vote locks, finality and the Cobalt runtime. These files are claimed here, file by file. The most specific claim wins.
@@ -43,6 +43,9 @@ path = "docs/specs/block-and-vote-format-v1.md"
 
 [[docs]]
 path = "docs/status/vote-bloat-work-state.md"
+
+[[docs]]
+path = "docs/governance/cobalt-research-spec.md"
 
 [[docs]]
 path = "docs/governance/cobalt-activate-or-retire-research-spec.md"
