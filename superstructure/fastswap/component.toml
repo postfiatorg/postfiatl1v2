@@ -12,12 +12,6 @@ tasks = ["task_7eac304e42345d09ffe9a5d834cafe83"]
 path = "docs/specs/fast-lanes-v1.md"
 
 [[docs]]
-path = "docs/specs/fast-lanes-storage-v1.md"
-
-[[docs]]
-path = "docs/specs/fast-lanes-new-chain-v1.md"
-
-[[docs]]
 path = "docs/specs/fastswap-v1-p0-model.md"
 
 [[proofs]]
