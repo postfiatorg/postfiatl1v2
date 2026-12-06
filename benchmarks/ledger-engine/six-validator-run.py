@@ -125,6 +125,11 @@ def main():
                 except subprocess.TimeoutExpired:
                     p.kill()
                     p.wait()
+        def owned_value(index, owner):
+            inventory = node("owned-objects", "--data-dir", dirs[index],
+                             "--owner-public-key-hex", owner, "--asset", "PFT")
+            return int(inventory["total_value"])
+
         def sign_amendment(amendment, signed, d, height):
             authorizations=[]
             for n in initial_signers:
@@ -300,9 +305,15 @@ def main():
                         for n in ((0,) if height == 4 else range(5)): fixture(prefix + "apply", n)
                         # Restart the peer that alone applied the second effect.
                         if height == 4:
+                            owner = order["owner_pubkey_hex"]
+                            committed_value = owned_value(5, owner)
+                            speculative_value = owned_value(0, owner)
+                            assert speculative_value == committed_value - order["order"]["fee"]
                             stop(0)
                             start(0)
                             wait(0)
+                            recovered_value = owned_value(0, owner)
+                            assert recovered_value == speculative_value
                         if height==4: extra=["--allow-peer-failures","--quorum-early-full-propagation"]
                     node("batch-transfer", "--data-dir", d, "--key-file", key,
                          "--to", "pf"+"a"*40, "--amount", 100, "--batch-file", batch)
@@ -314,6 +325,11 @@ def main():
                 report["process_wall_ms"] = (time.monotonic()-started)*1000
                 save(f"round-{height}.json", report)
                 assert report["round_ok"] and report["local_accepted_count"] == (0 if args.fastpay_fixture and height == 26 else 1), height
+                if args.fastpay_fixture and height == 4:
+                    post_commit_value = owned_value(0, owner)
+                    assert post_commit_value == committed_value
+                    save("minority-restart.json", dict(parent=committed_value, applied=speculative_value,
+                         restarted=recovered_value, after_omission=post_commit_value))
                 if args.late_start and height <= 2:
                     assert report["certification"]["vote_count"] == 5
                     assert {s["to"] for s in report["sends"] if s["verified"]} == {

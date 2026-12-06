@@ -467,7 +467,16 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
     };
     let flags = &args[1..];
     #[cfg(feature = "keyed-ledger")]
-    if command == "transport-validator-node" || command.ends_with("-serve") || command.ends_with("-listen") {
+    if matches!(
+        command,
+        "transport-validator-node"
+            | "transport-validator-serve"
+            | "transport-block-vote-listen"
+            | "transport-batch-serve"
+            | "transport-batch-listen"
+            | "transport-listen"
+            | "rpc-serve"
+    ) {
         let dir = Path::new(flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR));
         if dir.join("genesis.json").is_file() {
             postfiat_node::keyed_ledger::recover_before_service(dir).map_err(|e| format!("storage recovery failed: {e}"))?;
