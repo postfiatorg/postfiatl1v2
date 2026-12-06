@@ -420,6 +420,11 @@ pub struct Genesis {
     /// D1). Only with the block clock; absent means 30 000 ms.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub late_vote_window_ms: Option<u64>,
+    /// Genesis-only selection of the carried-over SBK1 devnet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger_engine_activation_height: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger_engine_row_version: Option<u32>,
 }
 
 /// The earliest of the genesis option and the governed height; one-way.
@@ -499,6 +504,8 @@ impl Genesis {
             heartbeat_block_activation_height: None,
             block_clock_activation_height: None,
             late_vote_window_ms: None,
+            ledger_engine_activation_height: None,
+            ledger_engine_row_version: None,
         }
     }
 
@@ -525,6 +532,8 @@ impl Genesis {
             heartbeat_block_activation_height: None,
             block_clock_activation_height: None,
             late_vote_window_ms: None,
+            ledger_engine_activation_height: None,
+            ledger_engine_row_version: None,
         }
     }
 
@@ -567,6 +576,18 @@ impl Genesis {
                 "genesis consensus_v2_timeout_qc_merge_activation_height must be positive"
                     .to_string(),
             );
+        }
+        match (self.ledger_engine_activation_height, self.ledger_engine_row_version) {
+            (None, None) => {}
+            (Some(1), Some(1)) => {
+                if self.ordered_history_v2_activation_height != Some(1)
+                    || self.replicated_state_v2_activation_height != Some(1)
+                    || self.chain_id.len() > 64
+                {
+                    return Err("ledger engine requires ordered history and replicated state v2 from block one and a chain ID of at most 64 bytes".into());
+                }
+            }
+            _ => return Err("unsupported ledger engine activation height or row version".into()),
         }
         if self.ordered_history_v2_activation_height == Some(0) {
             return Err("genesis ordered_history_v2_activation_height must be positive".to_string());

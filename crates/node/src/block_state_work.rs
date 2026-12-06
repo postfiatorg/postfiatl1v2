@@ -63,6 +63,27 @@ impl State<'_> {
 }
 
 pub(super) fn proposal_root<T>(plan: &BlockProposalPlan<'_, T>) -> io::Result<String> {
+    #[cfg(feature = "keyed-ledger")]
+    if plan.genesis.ledger_engine_activation_height.is_some() {
+        let history = plan
+            .ordered_history
+            .ok_or_else(|| io::Error::other("engine requires ordered history"))?;
+        let wrapped = crate::keyed_ledger::runtime::preview(
+            plan.genesis,
+            plan.block_height,
+            &plan.parent_hash,
+            plan.ledger,
+        )?;
+        return crate::state_commitment::ordered_history_state_root(
+            plan.genesis,
+            plan.governance,
+            plan.ledger,
+            history,
+            plan.shielded,
+            plan.bridge,
+            Some(&wrapped),
+        );
+    }
     let state = State {
         genesis: plan.genesis,
         governance: plan.governance,
@@ -103,6 +124,27 @@ pub(super) fn commit_root<T>(
     plan: &OrderedCommitPlan<'_, T>,
     ordered_batches: &[String],
 ) -> io::Result<String> {
+    #[cfg(feature = "keyed-ledger")]
+    if plan.genesis.ledger_engine_activation_height.is_some() {
+        let history = plan
+            .ordered_history
+            .ok_or_else(|| io::Error::other("engine requires ordered history"))?;
+        let wrapped = crate::keyed_ledger::runtime::preview(
+            plan.genesis,
+            plan.block_height,
+            &plan.parent_hash,
+            plan.ledger,
+        )?;
+        return crate::state_commitment::ordered_history_state_root(
+            plan.genesis,
+            plan.governance,
+            plan.ledger,
+            history,
+            plan.shielded,
+            plan.bridge,
+            Some(&wrapped),
+        );
+    }
     let state = State {
         genesis: plan.genesis,
         governance: plan.governance,

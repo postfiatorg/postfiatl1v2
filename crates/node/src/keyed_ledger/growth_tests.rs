@@ -1,0 +1,158 @@
+//! Component timings on synthetic accounts. Run explicitly on a scratch disk.
+use postfiat_state_engine::{
+    bare_root, wrap, Block, Change, Config, Engine, Hash, Limits, Origin, View,
+};
+use postfiat_storage::PreparedLedger;
+use postfiat_types::{
+    keyed_ledger::{LedgerRecord, Rows},
+    Account, LedgerState,
+};
+use sha3::{Digest, Sha3_384};
+use std::{hint::black_box, io, time::Instant};
+
+const SIZES: [u64; 3] = [1, 1_000_000, 5_000_000];
+
+fn address(index: u64) -> String {
+    format!("pf{index:040x}")
+}
+
+fn account_row(index: u64, balance: u64) -> (Vec<u8>, Vec<u8>) {
+    let mut rows = Rows::new();
+    Account::new(address(index), balance, None)
+        .write_rows(1, &mut rows)
+        .expect("encode account");
+    assert_eq!(rows.len(), 1);
+    rows.pop_first().expect("account row")
+}
+
+fn one_write(height: u64) -> Change {
+    let (key, value) = account_row(0, height + 1);
+    Change::Put(key, value)
+}
+
+// A synthetic engine transition. The fixture supplies the expected wrapped root.
+fn fixture_transition(parent: &View, evidence: &[u8]) -> io::Result<Block> {
+    let root: Hash = evidence
+        .try_into()
+        .map_err(|_| io::Error::other("invalid fixture root"))?;
+    let height = parent.height() + 1;
+    Ok(Block {
+        height,
+        parent: parent.id(),
+        id: Sha3_384::digest(height.to_be_bytes()).into(),
+        version: 1,
+        prior: parent.checkpoint(),
+        due: true,
+        signed_root: Some(root),
+        receipts: vec![],
+        changes: vec![one_write(height)],
+    })
+}
+
+#[test]
+#[ignore = "preloads 5 million rows, writes roughly 1.2 GB on TMPDIR"]
+fn synthetic_account_storage_growth() -> io::Result<()> {
+    let scratch = tempfile::tempdir()?;
+    for count in SIZES {
+        let start = Instant::now();
+        let genesis_root = bare_root((0..count).map(|index| account_row(index, 1)))?;
+        let origin = Origin {
+            chain_id: b"growth".to_vec(),
+            genesis_digest: [0; 48],
+            version: 1,
+            parent_id: [0; 48],
+            wrapped_root: wrap(b"growth", &[0; 48], 1, &genesis_root)?,
+        };
+        let mut sorted: Vec<(Hash, u64)> = (0..count)
+            .map(|index| {
+                // S4 path tag 3 followed by the namespace-1 account key.
+                let mut hash = Sha3_384::new();
+                hash.update([3, 1]);
+                hash.update(address(index));
+                (hash.finalize().into(), index)
+            })
+            .collect();
+        sorted.sort_unstable();
+        let config = Config::new(
+            origin,
+            Limits {
+                record: 1 << 20,
+                stage: 16 << 20,
+                resident: 24usize << 30,
+                leases: 8,
+                disk_reserve: 2 << 30,
+            },
+            &[0; 32],
+        )?;
+        let path = scratch.path().join(count.to_string());
+        let mut store = Engine::create_sorted(
+            &path,
+            config,
+            sorted.into_iter().map(|(_, index)| account_row(index, 1)),
+            fixture_transition,
+            None,
+        )?;
+        assert_eq!(store.view()?.rows(), count);
+        println!("PRELOAD {count} {:.3}", start.elapsed().as_secs_f64());
+        for height in 1u64..=32 {
+            let start = Instant::now();
+            let root = store.preview_wrapped_root(1, vec![one_write(height)])?;
+            let preview = start.elapsed();
+            let start = Instant::now();
+            let id = Sha3_384::digest(height.to_be_bytes()).into();
+            store.submit(height, id, &root)?;
+            let submit = start.elapsed();
+            assert_eq!(store.verify_durable_tip()?, (height, id, root));
+            println!(
+                "SAMPLE {count} {height} {} {}",
+                preview.as_micros(),
+                submit.as_micros()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "constructs and serializes up to 5 million accounts"]
+fn synthetic_execution_collection_growth() {
+    for count in SIZES {
+        let mut ledger = LedgerState::empty();
+        for index in 0..count {
+            ledger.accounts.push(Account::new(address(index), 1, None));
+        }
+        let last = address(count - 1);
+        for trial in 1..=3 {
+            let start = Instant::now();
+            let mut candidate = black_box(&ledger).clone();
+            let clone = start.elapsed();
+            let start = Instant::now();
+            assert!(black_box(&candidate).account(black_box(&last)).is_some());
+            let search = start.elapsed();
+            let start = Instant::now();
+            assert_eq!(black_box(&candidate), black_box(&ledger));
+            let equality = start.elapsed();
+            let start = Instant::now();
+            candidate.accounts[count as usize - 1].balance += 1;
+            black_box(&candidate);
+            let write = start.elapsed();
+            drop(candidate);
+            let start = Instant::now();
+            let prepared = PreparedLedger::new(&ledger);
+            let prepare = start.elapsed();
+            let status = prepared
+                .as_ref()
+                .err()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| "ok".into());
+            println!(
+                "COLLECTION {count} {trial} {} {} {} {} {} {status}",
+                clone.as_nanos(),
+                search.as_nanos(),
+                equality.as_nanos(),
+                prepare.as_nanos(),
+                write.as_nanos()
+            );
+        }
+    }
+}

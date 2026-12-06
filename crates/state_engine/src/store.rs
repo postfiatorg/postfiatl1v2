@@ -551,7 +551,20 @@ impl Engine {
         Ok(db)
     }
     /// Fully replay the installed archive, including when open used a trusted anchor.
+    pub fn installed_height(&self) -> u64 {
+        self.installed_height
+    }
+
     pub fn scrub_archive(&self) -> Result<()> {
+        self.visit_checkpoint_evidence(|_, _| Ok(()))
+    }
+
+    /// Stream the evidence for an installed cut during independent archive replay.
+    /// Publish the destination only after the entire replay succeeds.
+    pub fn visit_checkpoint_evidence(
+        &self,
+        visit: impl Fn(u64, &[u8]) -> Result<()> + Send + Sync + 'static,
+    ) -> Result<()> {
         self.ready()?;
         let c = &self.view.config;
         let pack = Pack::open(&self.dir, self.installed, c.clone())?;
@@ -563,7 +576,18 @@ impl Engine {
             return Err(bad("genesis height"));
         }
         let mut ancestry = Ancestry::new(&self.dir, None, c)?;
-        verify_archive(&self.dir, origin.view, &pack, &*self.verify, &mut ancestry)
+        let verifier = self.verify.clone();
+        verify_archive(
+            &self.dir,
+            origin.view,
+            &pack,
+            &move |parent, bytes| {
+                let block = verifier(parent, bytes)?;
+                visit(block.height, bytes)?;
+                Ok(block)
+            },
+            &mut ancestry,
+        )
     }
     fn scan(
         &mut self,

@@ -1,5 +1,4 @@
-//! Projection helpers for a new-chain ledger. The live node still uses its
-//! configured historical commitment and transactional storage.
+//! Keyed ledger projection and certified storage for the genesis-selected v3 profile.
 use postfiat_state_engine::{bare_root, Change, Hash, View};
 use postfiat_types::{
     keyed_ledger::{entries, Changes, Mirror, Rows},
@@ -78,3 +77,120 @@ mod tests {
 
 #[cfg(test)]
 mod engine_reload_tests;
+
+#[cfg(test)]
+mod commitment_coverage {
+    use super::*;
+    use crate::state_commitment::append_ledger_state;
+
+    fn v2(ledger: &LedgerState) -> io::Result<Vec<u8>> {
+        let mut preimage = Vec::new();
+        append_ledger_state(
+            &mut preimage,
+            ledger,
+            true,
+            true,
+            false,
+            false,
+            true,
+            false,
+            false,
+        )?;
+        Ok(preimage)
+    }
+
+    #[test]
+    fn frozen_nav_row_preserves_execution_height_outside_v2_coverage() -> io::Result<()> {
+        let mut ledger = LedgerState::empty();
+        let mut asset = postfiat_types::NavTrackedAsset::new(
+            "11".repeat(48),
+            "issuer",
+            "reserve",
+            "proof",
+            "USD",
+            "redeemer",
+        )
+        .map_err(io::Error::other)?;
+        asset.finalized_at_height = 7;
+        ledger.nav_assets.push(asset);
+        let before = entries(&ledger)?;
+        let committed = v2(&ledger)?;
+        ledger.nav_assets[0].finalized_at_height = 8;
+        ledger.nav_assets[0].validate().map_err(io::Error::other)?;
+        let after = entries(&ledger)?;
+        assert_eq!(v2(&ledger)?, committed);
+        assert_eq!(
+            before.keys().collect::<Vec<_>>(),
+            after.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(before.len(), 1);
+        assert_ne!(bare_root(before)?, bare_root(after)?);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the imported 2259-block public archive"]
+    fn historical_nav_height_is_in_the_engine_row_and_outside_v2() -> io::Result<()> {
+        let path = std::env::var_os("POSTFIAT_LEDGER_ARCHIVE").expect("archive store");
+        let store = postfiat_storage::NodeStore::try_new_read_only(std::path::PathBuf::from(path))?;
+        assert_eq!(store.read_chain_tip()?.height, 2259);
+        let mut ledger = store.read_ledger()?;
+        let legacy = v2(&ledger)?;
+        let original = full_root(&ledger)?;
+        let asset = ledger
+            .nav_assets
+            .iter_mut()
+            .find(|a| a.finalized_at_height > 0)
+            .expect("finalized NAV asset in archive");
+        let height = asset.finalized_at_height;
+        asset.finalized_at_height = 0;
+        asset.validate().map_err(io::Error::other)?;
+        assert_eq!(v2(&ledger)?, legacy);
+        let modified = full_root(&ledger)?;
+        assert_ne!(original, modified);
+        println!(
+            "NAV finalization height {height} to 0. Original bare {}. Modified bare {}.",
+            postfiat_crypto_provider::bytes_to_hex(&original),
+            postfiat_crypto_provider::bytes_to_hex(&modified)
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod growth_tests;
+
+mod certified;
+pub(crate) mod runtime;
+
+pub fn install_ledger_reader() {
+    postfiat_storage::install_engine_ledger_reader(runtime::parent);
+}
+
+pub(crate) fn wrapped_ledger_root(
+    genesis: &crate::Genesis,
+    ledger: &LedgerState,
+) -> io::Result<Hash> {
+    postfiat_state_engine::wrap(
+        genesis.chain_id.as_bytes(),
+        &certified::digest(&crate::genesis_hash(genesis))?,
+        genesis.protocol_version,
+        &full_root(ledger)?,
+    )
+}
+
+mod checkpoint;
+pub use checkpoint::{export_checkpoint, import_checkpoint};
+
+#[cfg(test)]
+pub(crate) mod fixture_audit;
+
+/// Reconcile the two durable stores before opening any serving sockets.
+pub fn recover_before_service(data_dir: &std::path::Path) -> io::Result<()> {
+    let store = postfiat_storage::NodeStore::try_new(data_dir)?;
+    let genesis = store.read_genesis()?;
+    if genesis.ledger_engine_activation_height.is_some() {
+        runtime::parent(&store, &genesis)?;
+    }
+    Ok(())
+}

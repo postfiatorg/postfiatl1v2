@@ -419,6 +419,8 @@ struct AssetOrchardSwapLiveRoundReport {
 }
 
 fn main() {
+    #[cfg(feature = "keyed-ledger")]
+    postfiat_node::keyed_ledger::install_ledger_reader();
     let args = env::args().skip(1).collect::<Vec<_>>();
     if args.first().is_some_and(|command| command == "upgrade") {
         let code = run_upgrade_command(&args[1..]);
@@ -464,6 +466,13 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
         return Err("missing command".to_string());
     };
     let flags = &args[1..];
+    #[cfg(feature = "keyed-ledger")]
+    if command == "transport-validator-node" || command.ends_with("-serve") || command.ends_with("-listen") {
+        let dir = Path::new(flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR));
+        if dir.join("genesis.json").is_file() {
+            postfiat_node::keyed_ledger::recover_before_service(dir).map_err(|e| format!("storage recovery failed: {e}"))?;
+        }
+    }
 
     match command {
         "transport-validator-node" => validator_loop::run_transport_validator_node_cli(flags),
@@ -842,6 +851,8 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
         | "bridge-batch-pause"
         | "bridge-batch-resume"
         | "apply-bridge-batch"
+        | "engine-checkpoint-export"
+        | "engine-checkpoint-import"
         | "snapshot-export"
         | "snapshot-export-finalized-checkpoint"
         | "snapshot-import"

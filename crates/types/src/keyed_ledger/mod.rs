@@ -234,6 +234,10 @@ impl Mirror {
     }
     /// Use this on a durable block path. A cache miss must recover the authenticated
     /// parent and replay pending FastPay certificates, never arm the post-effect state.
+    pub fn is_attached(&self, ledger: &LedgerState) -> bool {
+        attached(ledger, &self.epoch)
+    }
+
     pub fn pending_attached(&self, ledger: &LedgerState) -> io::Result<Changes> {
         if !attached(ledger, &self.epoch) {
             return Err(bad("detached ledger epoch"));

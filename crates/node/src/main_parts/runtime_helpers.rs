@@ -1021,6 +1021,8 @@ fn print_usage() {
   postfiat-node bridge-batch-pause [--data-dir PATH] [--domain-id ID] --batch-file PATH
   postfiat-node bridge-batch-resume [--data-dir PATH] [--domain-id ID] --batch-file PATH
   postfiat-node apply-bridge-batch [--data-dir PATH] --batch-file PATH [--certificate-file PATH]
+  postfiat-node engine-checkpoint-export --data-dir PATH --snapshot-dir PATH
+  postfiat-node engine-checkpoint-import --data-dir PATH --snapshot-dir PATH --node-id ID --genesis-file PATH --faucet-account-file PATH --genesis-registry-file PATH --expected-state-root HEX
   postfiat-node snapshot-export [--data-dir PATH] --snapshot-dir PATH
   postfiat-node snapshot-export-finalized-checkpoint [--data-dir PATH] --snapshot-dir PATH
   postfiat-node snapshot-import [--data-dir PATH] --snapshot-dir PATH [--node-id ID]
