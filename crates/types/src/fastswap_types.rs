@@ -546,6 +546,7 @@ impl FastLaneDepositV1 {
 pub struct SignedFastLaneDepositV1 {
     pub deposit: FastLaneDepositV1,
     pub algorithm_id: String,
+    #[cfg_attr(feature = "new-devnet-accounts", serde(with = "crate::root_accounts::deposit::wire_signature"))]
     pub signature: Vec<u8>,
 }
 
@@ -590,6 +591,7 @@ impl OwnedDepositV1 {
 pub struct SignedOwnedDepositV1 {
     pub deposit: OwnedDepositV1,
     pub algorithm_id: String,
+    #[cfg_attr(feature = "new-devnet-accounts", serde(with = "crate::root_accounts::deposit::wire_signature"))]
     pub signature: Vec<u8>,
 }
 

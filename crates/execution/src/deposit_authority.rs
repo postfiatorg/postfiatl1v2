@@ -100,6 +100,7 @@ mod tests {
         let source =
             RootAddress::derive(hash, pair.public_key.as_slice().try_into().unwrap()).to_string();
         let mut ledger = LedgerState::new(vec![]);
+        ledger.everyday_key_owners = Some(Default::default());
         ledger.ensure_account(&source).balance = 10000;
         ledger.everyday_retirement_height = Some(10);
         let body = b"ordered deposit fixture";

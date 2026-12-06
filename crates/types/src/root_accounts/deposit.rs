@@ -61,3 +61,85 @@ pub fn signing_bytes(body: &[u8], epoch: u64, dual: bool, slot: u8) -> Vec<u8> {
     out.extend(body);
     out
 }
+
+/// The two ML public keys in a direct deposit already occupy several JSON
+/// kilobytes. Keep the framed witnesses compact in human-readable transports.
+pub mod wire_signature {
+    use super::DepositWitness;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use serde::{de::Error, Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        value: &[u8],
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() && DepositWitness::decode(value).is_ok() {
+            serializer.serialize_str(&format!("PFD2:{}", STANDARD.encode(value)))
+        } else {
+            value.serialize(serializer)
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Vec<u8>, D::Error> {
+        if !deserializer.is_human_readable() {
+            return Vec::deserialize(deserializer);
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Bytes(Vec<u8>),
+            Framed(String),
+        }
+        match Wire::deserialize(deserializer)? {
+            Wire::Bytes(bytes) => Ok(bytes),
+            Wire::Framed(value) => {
+                let encoded = value
+                    .strip_prefix("PFD2:")
+                    .ok_or_else(|| D::Error::custom("unknown deposit witness encoding"))?;
+                let max = 13
+                    + super::ROOT.public_key_len()
+                    + super::ROOT.signature_len()
+                    + super::EVERYDAY.signature_len();
+                if encoded.len() > max.div_ceil(3) * 4 {
+                    return Err(D::Error::custom("deposit witness exceeds its bound"));
+                }
+                let bytes = STANDARD.decode(encoded).map_err(D::Error::custom)?;
+                DepositWitness::decode(&bytes).map_err(D::Error::custom)?;
+                Ok(bytes)
+            }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "new-devnet-accounts"))]
+mod tests {
+    use super::*;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Serialize, Deserialize)]
+    struct Wire(#[serde(with = "wire_signature")] Vec<u8>);
+
+    #[test]
+    fn direct_deposit_witness_wire_preserves_bytes_and_bounds() {
+        let day = vec![1; EVERYDAY.signature_len()];
+        let root = vec![2; ROOT.signature_len()];
+        let encoded = DepositWitness {
+            epoch: 7,
+            root_key: &[3; 64],
+            everyday: Some(&day),
+            root: &root,
+        }
+        .encode();
+        let json = serde_json::to_string(&Wire(encoded.clone())).unwrap();
+        assert!(json.len() < 50_000 && json.starts_with("\"PFD2:"));
+        assert_eq!(serde_json::from_str::<Wire>(&json).unwrap().0, encoded);
+        let mut malformed = encoded.clone();
+        malformed.pop();
+        assert!(DepositWitness::decode(&malformed).is_err());
+        assert!(serde_json::from_str::<Wire>("\"PFD2:AAAA\"").is_err());
+        let legacy = Wire(vec![1, 2, 3]);
+        assert_eq!(serde_json::to_string(&legacy).unwrap(), "[1,2,3]");
+    }
+}
