@@ -95,7 +95,7 @@ const MAX_RECEIVED_TX_IDS: usize = 16_384;
 pub(crate) const DEFAULT_MAX_BLOCK_BYTES: usize = 2_000_000;
 /// Maximum configurable `--max-block-bytes`, reserving over 1 MB of transport
 /// frame headroom for proposals, QCs, TCs, and envelope framing.
-pub(crate) const MAX_VALIDATOR_LOOP_BLOCK_BYTES: usize = 3_000_000;
+pub(crate) use postfiat_node::MAX_VALIDATOR_LOOP_BLOCK_BYTES;
 /// Serialized byte cap per tx-share message (below the 4 MB transport frame limit).
 const MAX_SHARE_BODY_BYTES: usize = 2_000_000;
 /// How many past heights of timeout/round artifacts to keep on disk.

@@ -855,7 +855,7 @@ fn guarded_request_size_limits() {
     let root_dir = unique_root();
     fs::create_dir_all(&root_dir).unwrap();
     let data_dir = root_dir.join("chain");
-    let mut genesis = Genesis::new_with_validator_count("request-size-test", 1);
+    let mut genesis = Genesis::new_with_validator_count("request-size-test", 2);
     genesis.root_account_hash = Some(ChainHash::Sha3_384);
     let domain = Domain {
         chain_id: genesis.chain_id.clone(),
@@ -1266,6 +1266,15 @@ fn guarded_request_size_limits() {
             batch.fastlane_primary_transactions.as_slice(),
             std::slice::from_ref(tx)
         );
+        if serde_json::to_vec(tx).unwrap().len() > postfiat_mempool_dag::MAX_BATCH_PAYLOAD_BYTES {
+            let persisted = fs::read_to_string(&batch_file).unwrap();
+            assert_eq!(
+                persisted.lines().count(),
+                1,
+                "isolated recovery uses compact JSON"
+            );
+            assert!(serde_json::to_vec(&persisted).unwrap().len() <= 3_000_000);
+        }
         let receipts = apply_batch(ApplyBatchOptions {
             data_dir: dir.into(),
             batch_file,
@@ -1338,7 +1347,9 @@ fn guarded_request_size_limits() {
         ledger.fastpay_recovery_committees = vec![committee];
         let store = postfiat_storage::NodeStore::new(&dir);
         store.write_ledger(&ledger).unwrap();
-        store.write_chain_tip(&tip).unwrap();
+        if count != MAX_FASTPAY_RECOVERY_VALIDATORS {
+            store.write_chain_tip(&tip).unwrap();
+        }
         let mut order = OwnedTransferOrderV3 {
             domain: cert_domain.clone(),
             recovery: FastPayOrderRecoveryV1 {
@@ -1348,7 +1359,7 @@ fn guarded_request_size_limits() {
                 lock_id: String::new(),
                 valid_from_height: 3,
                 expires_at_height: 4,
-                recovery_closes_at_height: if decision { 6 } else { 14 },
+                recovery_closes_at_height: if decision { 6 } else { 9 },
             },
             inputs: inputs(0, num_inputs),
             outputs: vec![OwnedOutputSpec {
@@ -1446,10 +1457,354 @@ fn guarded_request_size_limits() {
                     > postfiat_mempool_dag::MAX_BATCH_PAYLOAD_BYTES
             );
         }
-        postfiat_node::admit_fastlane_primary_to_mempool(&dir, tx.clone()).unwrap();
-        commit(&dir, &tx);
+        if count == MAX_FASTPAY_RECOVERY_VALIDATORS {
+            let receiver = RootBackup::generate(&domain).unwrap().address.to_string();
+            let pay = || {
+                let quote =
+                    postfiat_node::transfer_fee_quote(postfiat_node::TransferFeeQuoteOptions {
+                        data_dir: dir.clone(),
+                        from: root.address.to_string(),
+                        to: receiver.clone(),
+                        amount: 10,
+                        sequence: None,
+                        memo_type: None,
+                        memo_format: None,
+                        memo_data: None,
+                    })
+                    .unwrap();
+                let signed = postfiat_rpc_sdk::wallet_sign_transfer_from_fields(
+                    postfiat_rpc_sdk::WalletAccount::Appointed {
+                        backup: &key,
+                        owner: root.address,
+                        epoch: 2,
+                        chain_id: &genesis.chain_id,
+                        genesis_hash: &genesis_hash(&genesis),
+                        protocol_version: genesis.protocol_version,
+                    },
+                    postfiat_rpc_sdk::WalletSignTransferFields {
+                        chain_id: genesis.chain_id.clone(),
+                        genesis_hash: genesis_hash(&genesis),
+                        protocol_version: genesis.protocol_version,
+                        to: receiver.clone(),
+                        amount: 10,
+                        fee: quote.minimum_fee,
+                        sequence: quote.sequence,
+                    },
+                )
+                .unwrap();
+                postfiat_node::submit_signed_transfer_json_to_mempool(
+                    postfiat_node::SignedTransferJsonSubmitOptions {
+                        data_dir: dir.clone(),
+                        signed_transfer_json: serde_json::to_string(&signed).unwrap(),
+                    },
+                )
+                .unwrap();
+            };
+
+            for _ in 0..5 {
+                pay();
+                let path = dir.join("setup-batch.json");
+                postfiat_node::create_mempool_batch(postfiat_node::MempoolBatchOptions {
+                    data_dir: dir.clone(),
+                    batch_file: path.clone(),
+                    max_transactions: 1,
+                })
+                .unwrap();
+                let receipts = postfiat_node::apply_batch(postfiat_node::ApplyBatchOptions {
+                    data_dir: dir.clone(),
+                    batch_file: path,
+                    certificate_file: None,
+                })
+                .unwrap();
+                assert!(receipts[0].accepted);
+            }
+            // An oversized, unsigned fixture must never enter the pending file.
+            let mut invalid = tx.clone();
+            let FastLanePrimaryOperationV1::FastPayRecoveryReveal {
+                certificate: FastPayCertificateV1::Transfer(ref mut certificate),
+            } = invalid.operation
+            else {
+                unreachable!()
+            };
+            certificate.owner_signature_hex = "0".repeat(limit);
+            let error = postfiat_node::admit_fastlane_primary_to_mempool(&dir, invalid.clone())
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("compact transaction size"),
+                "{error}"
+            );
+            assert!(store.read_mempool().unwrap().is_empty());
+            // A snapshot from before the admission check can still be opened.
+            let mut pending = store.read_mempool().unwrap();
+            pending
+                .pending_fastlane_primary
+                .push(MempoolFastLanePrimaryEntry::new(
+                    "obsolete".to_string(),
+                    invalid,
+                ));
+            store.write_mempool(&pending).unwrap();
+            assert_eq!(
+                postfiat_node::prune_unexecutable_mempool_entries(&dir).unwrap(),
+                1
+            );
+            // Exercise the request ceiling over RPC with a valid full-committee reveal.
+            let port = free_port();
+            let ready = dir.join("rpc-ready.json");
+            let mut rpc = Server(
+                rpc_serve_command(&dir, &ready, port, false, 1)
+                    .arg("--allow-mempool-submit")
+                    .spawn()
+                    .unwrap(),
+            );
+            wait_for_file(&ready);
+            let mut json = serde_json::to_string(&tx).unwrap();
+            json.extend(std::iter::repeat_n(' ', limit - json.len()));
+            let request = RpcRequest::empty("full-reveal", "mempool_submit_fastlane_primary")
+                .with_param("fastlane_primary_json", json)
+                .unwrap();
+            let reply = rpc_call(port, &request);
+            assert!(reply.ok, "{:?}", reply.error);
+            assert!(rpc.0.wait().unwrap().success());
+            assert_eq!(
+                store.read_mempool().unwrap().pending_fastlane_primary.len(),
+                1
+            );
+
+            pay();
+            certify_and_replay_recovery(&dir, &tx);
+            assert_eq!(
+                store.read_ledger().unwrap().fastpay_recovery_reveals.len(),
+                1
+            );
+            assert_eq!(store.read_mempool().unwrap().pending.len(), 1);
+            for height in [7, 8] {
+                pay();
+                let path = dir.join("payments.json");
+                let batch =
+                    postfiat_node::create_mempool_batch(postfiat_node::MempoolBatchOptions {
+                        data_dir: dir.clone(),
+                        batch_file: path.clone(),
+                        max_transactions: 4,
+                    })
+                    .unwrap();
+                assert_eq!(batch.transactions.len(), if height == 7 { 2 } else { 1 });
+                let receipts = postfiat_node::apply_batch(postfiat_node::ApplyBatchOptions {
+                    data_dir: dir.clone(),
+                    batch_file: path,
+                    certificate_file: None,
+                })
+                .unwrap();
+                assert!(receipts.iter().all(|r| r.accepted));
+            }
+            assert_eq!(
+                store
+                    .read_ledger()
+                    .unwrap()
+                    .account(&receiver)
+                    .unwrap()
+                    .balance,
+                80
+            );
+        } else {
+            postfiat_node::admit_fastlane_primary_to_mempool(&dir, tx.clone()).unwrap();
+            commit(&dir, &tx);
+        }
     }
     fs::remove_dir_all(root_dir).unwrap();
+}
+
+/// Certify the isolated batch using a remote proposer and voter, then replay the
+/// archived block on a third copy of the five-block fixture prefix.
+#[cfg(feature = "new-devnet-accounts")]
+fn certify_and_replay_recovery(dir: &Path, tx: &postfiat_types::FastLanePrimaryTransactionV1) {
+    use postfiat_node::*;
+    use postfiat_storage::NodeStore;
+    fn copy_fixture(from: &Path, to: &Path) {
+        fs::create_dir(to).unwrap();
+        for entry in fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let dest = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_fixture(&entry.path(), &dest);
+            } else {
+                fs::copy(entry.path(), dest).unwrap();
+            }
+        }
+    }
+    struct Peer(Child);
+    impl Drop for Peer {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let store = NodeStore::new(dir);
+    let batch_file = dir.join("recovery-batch.json");
+    let batch = create_mempool_batch_with_max_bytes_retaining_pending(
+        MempoolBatchOptions {
+            data_dir: dir.into(),
+            batch_file: batch_file.clone(),
+            max_transactions: 64,
+        },
+        Some(2_000_000),
+    )
+    .unwrap();
+    assert_eq!(
+        batch.fastlane_primary_transactions.as_slice(),
+        std::slice::from_ref(tx)
+    );
+    let persisted = fs::read_to_string(&batch_file).unwrap();
+    assert_eq!(persisted.lines().count(), 1);
+    let escaped = serde_json::to_vec(&persisted).unwrap().len();
+    assert!(escaped <= MAX_VALIDATOR_LOOP_BLOCK_BYTES);
+    let proposal = propose_batch(BatchProposalOptions {
+        data_dir: dir.into(),
+        verify_block_log: false,
+        batch_kind: Some("transparent".into()),
+        batch_file: batch_file.clone(),
+        proposal_file: dir.join("unsigned.json"),
+        view: Some(0),
+        timeout_certificate_file: None,
+        key_file: None,
+        validator_id: None,
+    })
+    .unwrap();
+    assert_eq!(proposal.block_height, 6);
+    let peer = dir.with_extension("peer");
+    let replay = dir.with_extension("replay");
+    copy_fixture(dir, &peer);
+    copy_fixture(dir, &replay);
+    let remote = &proposal.proposer;
+    let local = if remote == "validator-0" {
+        "validator-1"
+    } else {
+        "validator-0"
+    };
+    let peer_store = NodeStore::new(&peer);
+    for (store, id) in [(&store, local), (&peer_store, remote)] {
+        store
+            .write_node_state(&postfiat_types::NodeState::initialized(id))
+            .unwrap();
+        remove_rpc_read_summary_at_start_up(store.data_dir()).unwrap();
+    }
+    let genesis = store.read_genesis().unwrap();
+    let mut peers = Vec::new();
+    for id in ["validator-0", "validator-1"] {
+        let port = free_port();
+        peers.push(
+            serde_json::json!({"node_id":id,"host":"127.0.0.1","p2p_port":port,
+            "rpc_port":port,"p2p_address":format!("127.0.0.1:{port}")}),
+        );
+    }
+    let topology = dir.join("topology.json");
+    fs::write(&topology, serde_json::to_vec(&serde_json::json!({
+        "topology_id":"recovery-limits","chain_id":genesis.chain_id,
+        "genesis_hash":postfiat_execution::genesis_hash(&genesis),"protocol_version":genesis.protocol_version,
+        "peers":peers,
+    })).unwrap()).unwrap();
+    let ready = peer.join("transport-ready.json");
+    let mut listener = Peer(
+        Command::new(node_bin())
+            .args([
+                "transport-validator-serve",
+                "--unsafe-devnet-file-signer",
+                "--unsafe-devnet-json-storage",
+                "--bind-host",
+                "127.0.0.1",
+                "--max-connections",
+                "16",
+                "--timeout-ms",
+                "30000",
+            ])
+            .arg("--data-dir")
+            .arg(&peer)
+            .arg("--topology")
+            .arg(&topology)
+            .arg("--key-file")
+            .arg(peer.join("validator_keys.json"))
+            .arg("--vote-dir")
+            .arg(peer.join("votes"))
+            .env("POSTFIAT_TRANSPORT_VALIDATOR_READY_FILE", &ready)
+            .env("POSTFIAT_PREWARM_SHIELDED_VERIFIER", "1")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(180);
+    while !ready.is_file() {
+        assert!(
+            listener.0.try_wait().unwrap().is_none(),
+            "fixture peer exited"
+        );
+        assert!(Instant::now() < deadline, "fixture peer failed to bind");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let artifacts = dir.join("round");
+    let result = Command::new(node_bin())
+        .args([
+            "transport-peer-certified-batch-round",
+            "--timeout-ms",
+            "30000",
+        ])
+        .arg("--data-dir")
+        .arg(dir)
+        .arg("--topology")
+        .arg(topology)
+        .arg("--key-file")
+        .arg(dir.join("validator_keys.json"))
+        .arg("--batch-file")
+        .arg(&batch_file)
+        .arg("--artifact-dir")
+        .arg(&artifacts)
+        .env("POSTFIAT_PREWARM_SHIELDED_VERIFIER", "0")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let round: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(round["round_ok"], true, "{round}");
+    assert_eq!(round["proposal_signature_signer"], remote.as_str());
+    assert_eq!(round["remote_vote_count"], 1);
+    let blocks = store.read_blocks().unwrap();
+    let block = blocks.blocks.last().unwrap();
+    assert_eq!(block.header.height, 6);
+    assert_eq!(
+        peer_store.read_blocks().unwrap().blocks.last().unwrap(),
+        block
+    );
+    let archived = store.read_batch_archive().unwrap();
+    let entry = archived
+        .batches
+        .iter()
+        .find(|e| e.batch_id == batch.batch_id)
+        .unwrap();
+    let path = replay.join("archived-batch.json");
+    let record = replay.join("archived-block.json");
+    fs::write(&path, &entry.payload_json).unwrap();
+    fs::write(&record, serde_json::to_vec(block).unwrap()).unwrap();
+    let replayed = apply_batch_with_replay(
+        ApplyBatchOptions {
+            data_dir: replay.clone(),
+            batch_file: path,
+            certificate_file: Some(artifacts.join("block-certificate.json")),
+        },
+        Some(record),
+    )
+    .unwrap();
+    assert!(replayed.receipts[0].accepted);
+    assert_eq!(
+        NodeStore::new(&replay)
+            .read_blocks()
+            .unwrap()
+            .blocks
+            .last()
+            .unwrap(),
+        block
+    );
+    eprintln!("certified recovery: compact={} escaped={escaped} height={} remote votes=1 archived replay matched", serde_json::to_vec(tx).unwrap().len(),block.header.height);
 }
 
 #[cfg(feature = "new-devnet-accounts")]
