@@ -2359,7 +2359,7 @@ pub(super) fn read_bridge_action_batch_file(path: &Path) -> io::Result<BridgeAct
     read_json_file(path, "bridge action batch")
 }
 
-pub(super) fn build_governance_action_batch(
+pub fn build_governance_action_batch(
     genesis: &Genesis,
     amendments: Vec<GovernanceAmendment>,
     registry_updates: Vec<ValidatorRegistryUpdateRecord>,

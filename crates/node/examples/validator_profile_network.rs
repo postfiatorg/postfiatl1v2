@@ -174,25 +174,44 @@ fn main() -> Result<()> {
         &g,
         postfiat_types::FastPayRecoveryGovernancePayloadV1 { policy, committee },
         names.clone(),
-        names,
+        names.clone(),
         0,
     )?;
-    let mut approval = GovernanceBatchApproval {
-        nonce: 2,
-        inclusion_height: 3,
-        signatures: vec![],
+    let approve = |batch: &mut GovernanceActionBatch, nonce, inclusion_height| -> Result<()> {
+        let mut approval = GovernanceBatchApproval {
+            nonce,
+            inclusion_height,
+            signatures: vec![],
+        };
+        let message = approval.signing_message(&g, &chain, batch, "council-0")?;
+        approval.signatures.push(Approval {
+            position: 0,
+            signature: bytes_to_hex(&sign(
+                EMERGENCY,
+                &gov.private_key,
+                GOVERNANCE_CONTEXT,
+                &message,
+            )?),
+        });
+        batch.profile_approval = Some(approval);
+        Ok(())
     };
-    let message = approval.signing_message(&g, &chain, &batch, "council-0")?;
-    approval.signatures.push(Approval {
-        position: 0,
-        signature: bytes_to_hex(&sign(
-            EMERGENCY,
-            &gov.private_key,
-            GOVERNANCE_CONTEXT,
-            &message,
-        )?),
-    });
-    batch.profile_approval = Some(approval);
+    approve(&mut batch, 2, 3)?;
     write(dir, "fastpay-bootstrap.json", &batch)?;
+    let domain = postfiat_consensus_cobalt::CobaltDomain {
+        chain_id: g.chain_id.clone(),
+        genesis_hash: chain.clone(),
+        protocol_version: g.protocol_version,
+    };
+    let amendment = postfiat_consensus_cobalt::ratify_governance_amendment(
+        &domain,
+        &postfiat_consensus_cobalt::EssentialSubsetConfig::all_of(names.clone()),
+        postfiat_types::GOVERNANCE_KIND_REQUIRE_MEMO_ACTIVATION_HEIGHT,
+        26,
+        names,
+    )?;
+    let mut memo = postfiat_node::build_governance_action_batch(&g, vec![amendment], vec![])?;
+    approve(&mut memo, 4, 25)?;
+    write(dir, "memo-governance.json", &memo)?;
     Ok(())
 }

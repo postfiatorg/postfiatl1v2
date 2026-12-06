@@ -400,7 +400,7 @@ pub(crate) fn committee_for_policy<'a>(
                 && committee.domain.chain.protocol_version == genesis.protocol_version
                 && committee
                     .domain
-                    .matches_validator_profile(genesis.validator_profile.is_some())
+                    .matches_validator_profile(genesis.root_account_hash.is_some())
         })
         .ok_or_else(|| {
             (

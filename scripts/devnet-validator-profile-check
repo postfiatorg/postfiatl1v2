@@ -564,6 +564,62 @@ def account_batch(height, i):
                 second,
                 key,
             )
+        elif height == 26:
+            submit(
+                dict(operation="account_set", account=second, set_flags=1),
+                sender=second,
+                key=key,
+            )
+        elif height == 27:
+            submit(
+                dict(
+                    operation="issued_payment_v2",
+                    issuer=owner,
+                    asset_id=asset,
+                    amount=1,
+                    **{"from": owner, "to": second},
+                    memos=[
+                        dict(
+                            memo_type="74657874",
+                            memo_format="74657874",
+                            memo_data="6f6b",
+                        )
+                    ],
+                )
+            )
+        elif height == 28:
+            memo = dict(memo_type="74657874", memo_format="74657874", memo_data="6f6b")
+            quote = rpc(
+                "transfer_fee_quote",
+                **{"from": owner, "to": second, "amount": 1},
+                **memo,
+            )
+            unsigned = dict(
+                chain_id=domain[0],
+                genesis_hash=domain[1],
+                protocol_version=domain[2],
+                address_namespace="postfiat.address.v1",
+                transaction_kind="payment_v2",
+                signature_algorithm_id="ML-DSA-87",
+                **{"from": owner, "to": second},
+                amount=1,
+                fee=quote["minimum_fee"],
+                sequence=quote["sequence"],
+                memos=[memo],
+            )
+            (run_dir / "payment.json").write_text(json.dumps(unsigned))
+            wallet(
+                "sign",
+                "payment",
+                "daily.json",
+                1,
+                "payment.json",
+                "signed-payment.json",
+            )
+            rpc(
+                "mempool_submit_signed_payment_v2",
+                signed_payment_v2_json=(run_dir / "signed-payment.json").read_text(),
+            )
     else:
         if args.extended_accounts:
             dest = wallet("create", *domain, "second-root.json").strip().lower()
@@ -603,6 +659,22 @@ def account_batch(height, i):
         1,
     )
     return batch
+
+
+def check_history(directory, records):
+    history = [
+        json.loads(line)["record"]["header"]
+        for line in (directory / "blocks.append.jsonl").read_text().splitlines()
+    ]
+    for header, row in zip(history, records, strict=True):
+        if (header["height"], header["state_root"], header["block_hash"]) != (
+            row["height"],
+            row["root"]["state_root"],
+            row["root"]["tip_hash"],
+        ):
+            raise RuntimeError(
+                f"historical root disagreement at height {row['height']}"
+            )
 
 
 def check_finality_artifacts(height):
@@ -747,12 +819,15 @@ run(
 processes = {}
 records = []
 try:
-    for i in range(6):
+    for i in range(5 if args.rehearse else 6):
         start(i)
-    for i in range(6):
+    for i in processes:
         ready(i)
-    print("Six validators ready", flush=True)
-    for h in range(1, 25 if args.extended_accounts else 9 if args.rehearse else 4):
+    print(f"{len(processes)} validators ready", flush=True)
+    last = 8 if args.rehearse else 3
+    if args.extended_accounts:
+        last = 28 if (fixtures / "memo-governance.json").is_file() else 24
+    for h in range(1, last + 1):
         i = h % 6
         if h == 4:
             install(0, "new", "validator_keys.json")
@@ -764,8 +839,6 @@ try:
             for j in range(6):
                 install(j, "active", "committee_keys.json")
                 install(j, "emergency", "validator_keys.json")
-        if args.rehearse and h == 3:
-            stop(5)
         if args.rehearse and h == 4:
             start(5)
             ready(5)
@@ -782,12 +855,21 @@ try:
                 != records[-1]["root"]
             ):
                 raise RuntimeError("late peer recovered a different root")
-        kind = "governance" if args.rehearse and h in (2, 3, 6) else "transparent"
+            check_history(dirs[5], records)
+            print(
+                f"Sixth validator joined from genesis and matched all {len(records)} preceding roots",
+                flush=True,
+            )
+        kind = "governance" if args.rehearse and h in (2, 3, 6, 25) else "transparent"
         batch = (
             (
-                fixtures / "fastpay-bootstrap.json"
-                if h == 3
-                else fixtures / f"change-{1 if h == 2 else 3}.json"
+                fixtures / "memo-governance.json"
+                if h == 25
+                else (
+                    fixtures / "fastpay-bootstrap.json"
+                    if h == 3
+                    else fixtures / f"change-{1 if h == 2 else 3}.json"
+                )
             )
             if kind == "governance"
             else account_batch(h, i) if args.root_wallet else heartbeat(h)
@@ -854,8 +936,58 @@ try:
         (run_dir / "report.json").write_text(json.dumps(records, indent=2))
         print(h, kind, ms, roots[0]["state_root"], flush=True)
     if args.rehearse:
-        for height in (1, 4, 7, 8):
+        for directory in dirs:
+            check_history(directory, records)
+            verified = json.loads(run("verify-state", "--data-dir", directory))
+            if not verified["verified"] or verified["block_log"] != records[-1]["root"]:
+                raise RuntimeError(
+                    "complete state verification disagrees with the certified chain"
+                )
+        print(f"All six histories matched at all {len(records)} heights", flush=True)
+        for height, role in [(1, "active"), (4, "new"), (7, "new"), (8, "emergency")]:
             check_finality_artifacts(height)
+            request = run_dir / "registry-query.json"
+            request.write_text(
+                json.dumps(
+                    dict(
+                        version="postfiat-local-rpc-v1",
+                        id="historical-validators",
+                        method="validators",
+                        params=dict(height=height),
+                    )
+                )
+            )
+            registry = json.loads(
+                run("rpc", "--data-dir", dirs[5], "--request-file", request)
+            )["result"]
+            binding = next(
+                member
+                for member in registry["bindings"]
+                if member["validator_id"] == "validator-0"
+            )
+            record = next(
+                member
+                for member in registry["validators"]
+                if member["node_id"] == "validator-0"
+            )
+
+            def fixture_public(role):
+                return json.loads((fixtures / f"validator-0-{role}.json").read_text())[
+                    "validators"
+                ][0]["public_key_hex"]
+
+            if not (
+                record["public_key_hex"] == fixture_public(role)
+                and binding["emergency_key"] == fixture_public("emergency")
+                and binding["link_key"] == fixture_public("link")
+            ):
+                raise RuntimeError(
+                    f"historical registration mismatch at height {height}"
+                )
+            print(
+                f"historical registry {height} {registry['vote_scheme']} epoch {registry['epoch']}",
+                flush=True,
+            )
         for height, identity, accepted in [
             (4, "active", False),
             (7, "emergency", False),
