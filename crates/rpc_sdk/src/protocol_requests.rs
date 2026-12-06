@@ -236,7 +236,7 @@ pub const MAX_RPC_ASSET_OPERATION_JSON_BYTES: usize = 96 * 1024;
 /// Signed asset envelopes add ML-DSA material to the proof-bearing operation.
 pub const MAX_RPC_SIGNED_ASSET_TRANSACTION_JSON_BYTES: usize = 128 * 1024;
 pub const MAX_RPC_FASTPAY_JSON_BYTES: usize = 64 * 1024;
-pub const MAX_ROOT_FASTPAY_REQUEST_BYTES: usize = 2 * 1024 * 1024;
+pub use postfiat_types::MAX_ROOT_FASTPAY_REQUEST_BYTES;
 pub const MAX_RPC_ORCHARD_ACTION_JSON_BYTES: usize = 48 * 1024;
 pub const MAX_RPC_ORCHARD_DEPOSIT_JSON_BYTES: usize = 48 * 1024;
 pub const MAX_RPC_SHIELDED_SWAP_JSON_BYTES: usize = 8 * 1024 * 1024;
@@ -3311,7 +3311,11 @@ fn validate_request_params(
             &["lock_qc_json", "decision_qc_json", "signed_command_json"],
         ),
         RpcRequestKind::MempoolSubmitFastLanePrimary => {
-            validate_fastswap_string_params(&request.params, &["fastlane_primary_json"])
+            let params = request_params(&request.params)?;
+            require_only_params(params, &["fastlane_primary_json"])?;
+            // Envelope validation already enforced this chain's payload bound.
+            nonempty_string_param(params, "fastlane_primary_json")?;
+            Ok(())
         }
     }
 }

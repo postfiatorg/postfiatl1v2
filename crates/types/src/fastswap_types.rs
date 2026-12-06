@@ -11,6 +11,7 @@ pub const FASTLANE_EXIT_CONTEXT_V1: &[u8] = b"postfiat-l1-v2/fastlane/exit/v1";
 pub const FASTLANE_EXIT_VOTE_CONTEXT_V1: &[u8] = b"postfiat-l1-v2/fastlane/exit-vote/v1";
 pub const FASTSWAP_GOVERNANCE_BOOTSTRAP_KIND_PREFIX_V1: &str = "fastswap_v1_bootstrap:";
 pub const FASTSWAP_MAX_INTENT_BYTES: usize = 128 * 1024;
+pub const MAX_ROOT_FASTPAY_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 pub const FASTSWAP_MAX_ASSET_INPUTS_PER_PARTY: usize = 16;
 pub const FASTSWAP_MAX_FEE_INPUTS_PER_PARTY: usize = 4;
 pub const FASTSWAP_MAX_OUTPUTS: usize = 8;
@@ -961,8 +962,26 @@ pub struct FastLanePrimaryTransactionV1 {
 }
 
 impl FastLanePrimaryTransactionV1 {
+    pub fn canonical_byte_limit(&self, root_accounts: bool) -> usize {
+        let recovery = match &self.operation {
+            FastLanePrimaryOperationV1::FastPayRecoveryReveal { certificate } => Some(certificate.recovery()),
+            FastLanePrimaryOperationV1::FastPayRecoveryDecision { request } => Some(request.signed_order.recovery()),
+            _ => None,
+        };
+        if cfg!(feature = "new-devnet-accounts") && root_accounts
+            && recovery.is_some_and(|r| r.owner_key_epoch.is_some()) {
+            MAX_ROOT_FASTPAY_REQUEST_BYTES
+        } else {
+            FASTSWAP_MAX_INTENT_BYTES
+        }
+    }
+
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, FastSwapCodecError> {
-        let mut encoder = Encoder::new();
+        self.canonical_bytes_for_profile(true)
+    }
+
+    pub fn canonical_bytes_for_profile(&self, root_accounts: bool) -> Result<Vec<u8>, FastSwapCodecError> {
+        let mut encoder = Encoder { bytes: Vec::new(), limit: self.canonical_byte_limit(root_accounts) };
         encoder.fixed(b"PFFASTLANEPRIMARY")?;
         match &self.operation {
             FastLanePrimaryOperationV1::Deposit { signed } => {
@@ -1013,9 +1032,13 @@ impl FastLanePrimaryTransactionV1 {
     }
 
     pub fn tx_id(&self) -> Result<FastSwapOpaqueHashV1, FastSwapCodecError> {
+        self.tx_id_for_profile(true)
+    }
+
+    pub fn tx_id_for_profile(&self, root_accounts: bool) -> Result<FastSwapOpaqueHashV1, FastSwapCodecError> {
         Ok(FastSwapOpaqueHashV1(hash48(
             b"postfiat.fastlane.primary_transaction.v1",
-            &self.canonical_bytes()?,
+            &self.canonical_bytes_for_profile(root_accounts)?,
         )))
     }
 }
@@ -2031,17 +2054,18 @@ fn phase_code(value: FastSwapPhaseV1) -> u8 {
 
 struct Encoder {
     bytes: Vec<u8>,
+    limit: usize,
 }
 
 impl Encoder {
     fn new() -> Self {
-        Self { bytes: Vec::new() }
+        Self { bytes: Vec::new(), limit: FASTSWAP_MAX_INTENT_BYTES }
     }
     fn finish(self) -> Vec<u8> {
         self.bytes
     }
     fn fixed(&mut self, value: &[u8]) -> Result<(), FastSwapCodecError> {
-        if self.bytes.len().saturating_add(value.len()) > FASTSWAP_MAX_INTENT_BYTES {
+        if self.bytes.len().saturating_add(value.len()) > self.limit {
             return Err(FastSwapCodecError::LengthExceeded("canonical bytes"));
         }
         self.bytes.extend_from_slice(value);
