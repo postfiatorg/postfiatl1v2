@@ -448,7 +448,7 @@ fn account_verification_units(batch: &TransactionBatch) -> u64 {
             Lane::Deposit { signed } => deposit_work(&signed.algorithm_id, &signed.signature),
             Lane::Redeem { signed } => signed.exit_effects_qc.votes.len() as u64,
             Lane::AnchorCheckpoint { certificate } => certificate.votes.len() as u64,
-            Lane::Control { certificate } => {
+            Lane::Control { certificate } | Lane::IssuerControl { certificate, .. } => {
                 let checkpoint_votes = match &certificate.action {
                     postfiat_types::FastLaneControlActionV1::ActivateCommittee {
                         final_checkpoint,
@@ -456,7 +456,11 @@ fn account_verification_units(batch: &TransactionBatch) -> u64 {
                     } => final_checkpoint.votes.len(),
                     _ => 0,
                 };
-                (certificate.votes.len() + checkpoint_votes) as u64
+                let issuer_work = match &tx.operation {
+                    Lane::IssuerControl { approval, .. } => approval.verification_work(),
+                    _ => 0,
+                };
+                (certificate.votes.len() + checkpoint_votes) as u64 + issuer_work
             }
             Lane::FastPayRecoveryReveal { certificate } => {
                 use postfiat_types::FastPayCertificateV1::*;
@@ -742,7 +746,8 @@ fn reference_for_batch_with_fastlane_primary(
                     .chain;
                 fastlane_chain_domain_matches(domain, chain)
             }
-            FastLanePrimaryOperationV1::Control { certificate } => {
+            FastLanePrimaryOperationV1::Control { certificate }
+            | FastLanePrimaryOperationV1::IssuerControl { certificate, .. } => {
                 let chain = &certificate
                     .votes
                     .first()

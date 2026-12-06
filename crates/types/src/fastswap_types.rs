@@ -822,6 +822,61 @@ pub struct FastLaneRedeemReceiptV1 {
     pub amount_atoms: u64,
 }
 
+/// Account instruction accompanying an independently certified issuer action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FastLaneIssuerInstruction {
+    pub committee: FastSwapCommitteeDomainV1,
+    pub action: FastLaneControlActionV1,
+    pub issuer: String,
+    pub public_key: Vec<u8>,
+    pub authority: FastSwapOwnerAuthority,
+    pub inclusion_height: u64,
+}
+
+pub const FASTLANE_ISSUER_INSTRUCTION_CONTEXT: &[u8] = b"postfiat.fastlane.issuer-instruction.v1";
+
+impl FastLaneIssuerInstruction {
+    pub fn signing_bytes(&self) -> Result<Vec<u8>, FastSwapCodecError> {
+        if !cfg!(feature = "new-devnet-accounts") || self.authority.epoch() == 0 || self.inclusion_height == 0
+            || !crate::root_accounts::RootAddress::is_canonical(&self.issuer)
+            || !matches!(self.action, FastLaneControlActionV1::RegisterAssetRule { .. }
+                | FastLaneControlActionV1::RegisterHolderPermit { .. } | FastLaneControlActionV1::RevokeHolderPermit { .. }) {
+            return Err(FastSwapCodecError::NonCanonical("issuer instruction"));
+        }
+        let mut encoder = Encoder::new();
+        encoder.fixed(b"PFISSUERCONTROL1")?;
+        encode_domain(&mut encoder, &self.committee)?;
+        encoder.bytes(&self.action.canonical_bytes()?)?;
+        encoder.string(&self.issuer)?;
+        encoder.bytes(&self.public_key)?;
+        encoder.u8(match self.authority { FastSwapOwnerAuthority::Everyday { .. } => 0, FastSwapOwnerAuthority::Dual { .. } => 1, FastSwapOwnerAuthority::Recovery { .. } => 2 });
+        encoder.u64(self.authority.epoch());
+        encoder.u64(self.inclusion_height);
+        Ok(encoder.finish())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedFastLaneIssuerInstruction {
+    pub instruction: FastLaneIssuerInstruction,
+    pub algorithm_id: String,
+    #[cfg_attr(feature = "new-devnet-accounts", serde(with = "crate::root_accounts::deposit::wire_signature"))]
+    pub signature: Vec<u8>,
+}
+
+impl SignedFastLaneIssuerInstruction {
+    pub fn verification_work(&self) -> u64 {
+        use crate::root_accounts::{everyday_work, ROOT_VERIFY_FEE};
+        match self.instruction.authority {
+            FastSwapOwnerAuthority::Everyday { .. } => everyday_work(&self.algorithm_id),
+            FastSwapOwnerAuthority::Dual { .. } => ROOT_VERIFY_FEE * 2,
+            FastSwapOwnerAuthority::Recovery { .. } => ROOT_VERIFY_FEE,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FastLanePrimaryOperationV1 {
@@ -834,6 +889,8 @@ pub enum FastLanePrimaryOperationV1 {
     Control {
         certificate: FastLaneControlCertificateV1,
     },
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    IssuerControl { certificate: FastLaneControlCertificateV1, approval: SignedFastLaneIssuerInstruction },
     FastPayRecoveryReveal {
         certificate: FastPayCertificateV1,
     },
@@ -989,7 +1046,7 @@ impl FastLanePrimaryTransactionV1 {
             _ => None,
         };
         if cfg!(feature = "new-devnet-accounts") && root_accounts
-            && recovery.is_some_and(|r| r.owner_key_epoch.is_some()) {
+            && (recovery.is_some_and(|r| r.owner_key_epoch.is_some()) || matches!(self.operation, FastLanePrimaryOperationV1::IssuerControl { .. })) {
             MAX_ROOT_FASTPAY_REQUEST_BYTES
         } else {
             FASTSWAP_MAX_INTENT_BYTES
@@ -1019,8 +1076,16 @@ impl FastLanePrimaryTransactionV1 {
                 encoder.u8(3);
                 encode_checkpoint_certificate(&mut encoder, certificate)?;
             }
-            FastLanePrimaryOperationV1::Control { certificate } => {
-                encoder.u8(4);
+            FastLanePrimaryOperationV1::Control { certificate } | FastLanePrimaryOperationV1::IssuerControl { certificate, .. } => {
+                if let FastLanePrimaryOperationV1::IssuerControl { approval, .. } = &self.operation {
+                    if !root_accounts || approval.instruction.action != certificate.action { return Err(FastSwapCodecError::NonCanonical("issuer control domain")); }
+                    encoder.u8(8);
+                    encoder.bytes(&approval.instruction.signing_bytes()?)?;
+                    encoder.string(&approval.algorithm_id)?;
+                    encoder.bytes(&approval.signature)?;
+                } else {
+                    encoder.u8(4);
+                }
                 encoder.bytes(&certificate.action.canonical_bytes()?)?;
                 certificate.validate_canonical_order()?;
                 encoder.u16(len_u16(certificate.votes.len(), "control votes")?);
@@ -1658,6 +1723,9 @@ impl FastSwapPolicySnapshotV1 {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FastSwapGovernanceBootstrapPayloadV1 {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip_deserializing))]
+    pub issuer_approvals: Vec<SignedFastLaneIssuerInstruction>,
     pub committee: FastSwapCommitteeV1,
     pub asset_rules: Vec<FastAssetRuleV1>,
     pub policies: Vec<FastSwapPolicySnapshotV1>,
@@ -1669,6 +1737,7 @@ impl FastSwapGovernanceBootstrapPayloadV1 {
         self.committee.validate()?;
         if self.committee.domain.committee_epoch != 1
             || self.activation_height == 0
+            || self.issuer_approvals.len() > self.asset_rules.len()
             || self.asset_rules.len() > FASTSWAP_MAX_OUTPUTS * 8
             || self.policies.len() > FASTSWAP_MAX_OUTPUTS * 8
         {
@@ -1722,6 +1791,14 @@ impl FastSwapGovernanceBootstrapPayloadV1 {
         encoder.u16(len_u16(self.policies.len(), "bootstrap policies")?);
         for policy in &self.policies {
             encoder.fixed(&policy.policy_hash.0)?;
+        }
+        if !self.issuer_approvals.is_empty() {
+            encoder.fixed(b"PFISSUERAPPROVALS1")?;
+            encoder.u16(len_u16(self.issuer_approvals.len(), "issuer approvals")?);
+            for signed in &self.issuer_approvals {
+                let intent = signed.instruction.signing_bytes()?;
+                encoder.fixed(&hash48(b"postfiat.fastlane.bootstrap.issuer.v1", &intent))?;
+            }
         }
         encoder.u64(self.activation_height);
         Ok(encoder.finish())

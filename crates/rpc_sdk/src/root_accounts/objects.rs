@@ -100,9 +100,11 @@ pub fn sign(
     }
     match family {
         "swap-leg-0" | "swap-leg-1" => sign_swap_leg(family == "swap-leg-1", input, signer),
-        "fast-asset-control" | "fastlane-exit" | "fastswap-leg-0" | "fastswap-leg-1" => {
-            sign_lane_instruction(family, input, signer)
-        }
+        "fastlane-issuer-control"
+        | "fast-asset-control"
+        | "fastlane-exit"
+        | "fastswap-leg-0"
+        | "fastswap-leg-1" => sign_lane_instruction(family, input, signer),
         "escrow" => sign_typed!(UnsignedEscrowTransaction, SignedEscrowTransaction),
         "offer" => sign_typed!(UnsignedOfferTransaction, SignedOfferTransaction),
         "nft" => sign_typed!(UnsignedNftTransaction, SignedNftTransaction),
@@ -428,6 +430,24 @@ fn sign_lane_instruction(
         }};
     }
     match family {
+        "fastlane-issuer-control" => instruction!(
+            postfiat_types::FastLaneIssuerInstruction,
+            postfiat_types::FASTLANE_ISSUER_INSTRUCTION_CONTEXT,
+            |tx: &postfiat_types::FastLaneIssuerInstruction| (
+                tx.committee.chain.clone(),
+                tx.issuer.clone(),
+                tx.public_key.clone(),
+                Some(tx.authority),
+                tx.signing_bytes()
+            ),
+            |instruction, algorithm_id, _, signature| {
+                postfiat_types::SignedFastLaneIssuerInstruction {
+                    instruction,
+                    algorithm_id,
+                    signature,
+                }
+            }
+        ),
         "fast-asset-control" => instruction!(
             FastAssetControlCommandV1,
             FASTLANE_ASSET_CONTROL_CONTEXT_V1,

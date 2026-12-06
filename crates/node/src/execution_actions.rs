@@ -1587,8 +1587,7 @@ fn governance_relay_minimum(batch: &GovernanceActionBatch) -> Result<u64, String
     let bytes_fee = raw_bytes
         .div_ceil(postfiat_execution::TRANSFER_FEE_BYTE_QUANTUM)
         .max(1) as u64;
-    let work = fee.verification_work()
-        + approval.witnesses.len() as u64 * postfiat_types::root_accounts::ROOT_VERIFY_FEE;
+    let work = crate::account_block_budget::governance_work(batch);
     Ok(bytes_fee * postfiat_execution::TRANSFER_FEE_PER_QUANTUM + work)
 }
 
@@ -1695,13 +1694,13 @@ pub(super) fn verify_account_governance(
         if fee.fee < governance_relay_minimum(batch)? {
             return Err("governance relay fee below signed size and verification minimum".into());
         }
-        crate::account_block_budget::check_total(
-            genesis,
-            fee.verification_work(),
-            approval.witnesses.len() as u64 * postfiat_types::root_accounts::ROOT_VERIFY_FEE,
-        )
-        .map_err(|e| e.to_string())?;
     }
+    crate::account_block_budget::check_total(
+        genesis,
+        0,
+        crate::account_block_budget::governance_work(batch),
+    )
+    .map_err(|error| error.to_string())?;
     let digest = hex_to_bytes(&genesis_hash(genesis))
         .map_err(|e| e.to_string())?
         .try_into()

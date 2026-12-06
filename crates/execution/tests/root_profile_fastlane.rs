@@ -137,6 +137,7 @@ fn guarded_fastlane_deposit_and_first_retired_block_use_the_root_sequence() {
         }
         .encode_object()
     };
+    exercise_issuer_controls(&ledger, &domain, &address, &day, &root);
     for dual in [true, false] {
         let primary = if dual {
             day.public_key.clone()
@@ -315,4 +316,282 @@ fn guarded_fastlane_deposit_and_first_retired_block_use_the_root_sequence() {
     assert_eq!(source.sequence, 0);
     assert_eq!(source.root_authority.as_ref().unwrap().root_sequence(), 3);
     assert_eq!(ledger.fast_lane_deposit_receipts.len(), 2);
+}
+
+fn exercise_issuer_controls(
+    base: &LedgerState,
+    chain: &FastSwapChainDomainV1,
+    issuer: &str,
+    day: &signature::SignatureKeyPair,
+    root: &signature::SignatureKeyPair,
+) {
+    use postfiat_crypto_provider::{
+        hex_to_bytes, ml_dsa_65_keygen_from_seed, ml_dsa_65_sign_with_context,
+    };
+    use postfiat_execution::fastlane_primary::execute_fastlane_primary_transaction_with_compatibility as apply;
+    use FastLaneControlActionV1 as Action;
+    let mut ledger = base.clone();
+    let keys: Vec<_> = (0..6)
+        .map(|i| ml_dsa_65_keygen_from_seed(&[33 + i; 32]))
+        .collect();
+    let mut committee = FastSwapCommitteeV1 {
+        domain: FastSwapCommitteeDomainV1 {
+            chain: chain.clone(),
+            committee_epoch: 1,
+            fastswap_schema_version: FASTSWAP_SCHEMA_VERSION_V1,
+            validator_count: 6,
+            quorum: 5,
+            committee_root: FastSwapCommitteeRootV1::ZERO,
+        },
+        validators: keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| FastSwapValidatorV1 {
+                validator_id: format!("validator-{i}"),
+                public_key: k.public_key.clone(),
+            })
+            .collect(),
+    };
+    committee.domain.committee_root = committee.computed_root().unwrap();
+    ledger.fastswap_committees.push(committee.clone());
+    let mut definition = AssetDefinition::new(&chain.chain_id, issuer, "AUTH", 1, 6).unwrap();
+    definition.requires_authorization = true;
+    let asset_id = FastAssetIdV1(
+        hex_to_bytes(&definition.asset_id)
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    );
+    let rule = FastAssetRuleV1 {
+        asset_id,
+        asset_definition_hash: postfiat_execution::fastswap_bridge::asset_definition_hash(
+            &definition,
+        )
+        .unwrap(),
+        issuer_address: issuer.into(),
+        issuer_control_pubkey: day.public_key.clone(),
+        requires_authorization: true,
+        freeze_enabled: false,
+        clawback_enabled: false,
+        fast_lane_enabled: true,
+        valid_from_height: 2,
+        valid_through_height: 40,
+    };
+    ledger.asset_definitions.push(definition);
+    let mut permit = FastHolderPermitV1 {
+        permit_id: FastHolderPermitIdV1::ZERO,
+        asset_id,
+        owner_pubkey: day.public_key.clone(),
+        recovery_address: Some(issuer.into()),
+        valid_from_height: 5,
+        valid_through_height: 20,
+        consensus_receipt_digest: FastSwapOpaqueHashV1([31; 48]),
+    };
+    permit.permit_id = permit.computed_id().unwrap();
+    let rules = postfiat_execution::AssetExecutionCompatibility::strict()
+        .with_asset_gate_v1_activation_height(Some(1));
+    for (height, action) in [
+        (4, Action::RegisterAssetRule { rule: rule.clone() }),
+        (
+            5,
+            Action::RegisterHolderPermit {
+                permit: permit.clone(),
+            },
+        ),
+        (
+            10,
+            Action::RevokeHolderPermit {
+                permit_id: permit.permit_id,
+                revoked_at_height: 10,
+                reason_code: "issuer_request".into(),
+            },
+        ),
+    ] {
+        let votes = keys
+            .iter()
+            .take(5)
+            .enumerate()
+            .map(|(i, k)| {
+                let mut vote = FastLaneControlVoteV1 {
+                    committee: committee.domain.clone(),
+                    action_digest: action.digest().unwrap(),
+                    validator_id: format!("validator-{i}"),
+                    signature: vec![],
+                };
+                vote.signature = ml_dsa_65_sign_with_context(
+                    &k.private_key,
+                    &vote.signing_bytes().unwrap(),
+                    FASTLANE_CONTROL_CONTEXT_V1,
+                )
+                .unwrap();
+                vote
+            })
+            .collect();
+        let certificate = FastLaneControlCertificateV1 {
+            action: action.clone(),
+            votes,
+        };
+        let previous = ledger.clone();
+        let bare = FastLanePrimaryTransactionV1 {
+            operation: FastLanePrimaryOperationV1::Control {
+                certificate: certificate.clone(),
+            },
+        };
+        assert!(!apply(&mut ledger, &bare, height, rules).accepted);
+        assert_eq!(ledger, previous);
+        let dual = height < 10;
+        let instruction = FastLaneIssuerInstruction {
+            committee: committee.domain.clone(),
+            action,
+            issuer: issuer.into(),
+            public_key: if dual {
+                day.public_key.clone()
+            } else {
+                root.public_key.clone()
+            },
+            authority: if dual {
+                FastSwapOwnerAuthority::Dual { epoch: 1 }
+            } else {
+                FastSwapOwnerAuthority::Recovery { epoch: 1 }
+            },
+            inclusion_height: height,
+        };
+        let body = instruction.signing_bytes().unwrap();
+        let ctx = FASTLANE_ISSUER_INSTRUCTION_CONTEXT;
+        let everyday = dual.then(|| {
+            signature::sign(
+                EVERYDAY,
+                &day.private_key,
+                ctx,
+                &deposit::signing_bytes(&body, 1, true, 0),
+            )
+            .unwrap()
+        });
+        let sig = signature::sign(
+            ROOT,
+            &root.private_key,
+            ctx,
+            &deposit::signing_bytes(&body, 1, dual, u8::from(dual)),
+        )
+        .unwrap();
+        let signature = deposit::DepositWitness {
+            epoch: 1,
+            root_key: &root.public_key,
+            everyday: everyday.as_deref(),
+            root: &sig,
+        }
+        .encode_object();
+        let signed = SignedFastLaneIssuerInstruction {
+            instruction,
+            algorithm_id: ROOT.algorithm_id().into(),
+            signature,
+        };
+        if height == 4 {
+            let bootstrap = |approvals| {
+                let payload = FastSwapGovernanceBootstrapPayloadV1 {
+                    committee: committee.clone(),
+                    issuer_approvals: approvals,
+                    asset_rules: vec![rule.clone()],
+                    policies: Vec::new(),
+                    activation_height: 8,
+                };
+                let authorities: Vec<_> = committee
+                    .validators
+                    .iter()
+                    .map(|v| v.validator_id.clone())
+                    .collect();
+                let amendment = GovernanceAmendment {
+                    amendment_id: "bootstrap".into(),
+                    chain_id: chain.chain_id.clone(),
+                    genesis_hash: bytes_to_hex(&chain.genesis_hash.0),
+                    protocol_version: chain.protocol_version,
+                    instance_id: "instance".into(),
+                    proposal_id: "proposal".into(),
+                    certificate_id: "certificate".into(),
+                    proposer: authorities[0].clone(),
+                    quorum: 5,
+                    kind: format!(
+                        "{}{}",
+                        FASTSWAP_GOVERNANCE_BOOTSTRAP_KIND_PREFIX_V1,
+                        bytes_to_hex(&payload.bootstrap_id().unwrap().0)
+                    ),
+                    value: FASTSWAP_SCHEMA_VERSION_V1,
+                    activation_height: 0,
+                    veto_until_height: 0,
+                    paused: false,
+                    support: authorities[..5].to_vec(),
+                    votes: vec![],
+                    signed_authorizations: vec![],
+                    validators: authorities,
+                };
+                FastSwapGovernanceBootstrapV1 { amendment, payload }
+            };
+            let mut initial = ledger.clone();
+            initial.fastswap_committees.clear();
+            let previous = initial.clone();
+            use postfiat_execution::fastswap_control::execute_fastswap_governance_bootstrap as apply_bootstrap;
+            assert!(apply_bootstrap(&mut initial, &bootstrap(Vec::new()), height).is_err());
+            assert_eq!(initial, previous);
+            let valid = bootstrap(vec![signed.clone()]);
+            let mut modified = valid.clone();
+            modified.payload.issuer_approvals[0].signature[0] ^= 1;
+            assert_eq!(
+                modified.bootstrap_id().unwrap(),
+                valid.bootstrap_id().unwrap()
+            );
+            assert!(apply_bootstrap(&mut initial, &modified, height).is_err());
+            assert_eq!(initial, previous);
+            apply_bootstrap(&mut initial, &valid, height).unwrap();
+            assert!(initial.fast_lane_asset_rules.contains(&rule));
+        }
+        let tx = FastLanePrimaryTransactionV1 {
+            operation: FastLanePrimaryOperationV1::IssuerControl {
+                certificate: certificate.clone(),
+                approval: signed.clone(),
+            },
+        };
+        assert!(tx.canonical_bytes_for_profile(false).is_err());
+        assert!(!apply(&mut ledger, &tx, height + 1, rules).accepted);
+        assert_eq!(ledger, previous);
+        let mut altered = signed;
+        altered.instruction.authority = FastSwapOwnerAuthority::Everyday { epoch: 1 };
+        altered.instruction.public_key.clone_from(&day.public_key);
+        altered.algorithm_id = EVERYDAY.algorithm_id().into();
+        altered.signature = signature::sign(
+            EVERYDAY,
+            &day.private_key,
+            &postfiat_types::root_accounts::everyday_lane_context(ctx, 1),
+            &altered.instruction.signing_bytes().unwrap(),
+        )
+        .unwrap();
+        let daily = FastLanePrimaryTransactionV1 {
+            operation: FastLanePrimaryOperationV1::IssuerControl {
+                certificate,
+                approval: altered,
+            },
+        };
+        assert!(!apply(&mut ledger, &daily, height, rules).accepted);
+        assert_eq!(ledger, previous);
+        if dual {
+            let mut ordinary = ledger.clone();
+            ordinary
+                .account_mut(issuer)
+                .unwrap()
+                .root_authority
+                .as_mut()
+                .unwrap()
+                .epochs[0]
+                .guard = false;
+            assert!(apply(&mut ordinary, &daily, height, rules).accepted);
+        }
+        let receipt = apply(&mut ledger, &tx, height, rules);
+        assert!(receipt.accepted, "{receipt:?}");
+        assert_eq!(ledger.account(issuer), previous.account(issuer));
+    }
+    assert!(ledger.fast_lane_asset_rules.contains(&rule));
+    assert!(ledger.fast_lane_holder_permits.contains(&permit));
+    assert_eq!(
+        ledger.revoked_fast_lane_holder_permits[&bytes_to_hex(&permit.permit_id.0)],
+        10
+    );
 }

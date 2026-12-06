@@ -27,6 +27,7 @@ postfiat-root-account cosign-deposit ROOT_BACKUP APPROVAL_FILE SIGNED_FILE
 postfiat-root-account recover-deposit ROOT_BACKUP EPOCH UNSIGNED_DEPOSIT_JSON SIGNED_FILE
 postfiat-root-account object-receive RECOVERY_ADDRESS OBJECT_BACKUP DESCRIPTOR_FILE
 postfiat-root-account sign-object-order FAMILY OBJECT_BACKUP EPOCH DESCRIPTOR_FILE UNSIGNED_FILE SIGNED_FILE
+postfiat-root-account attach-issuer-control CONTROL_CERTIFICATE SIGNED_ISSUER_INSTRUCTION OUTPUT_FILE
 postfiat-root-account bind-holder-permit EXPECTED_OWNER_ADDRESS OWNER_PUBLIC_KEY_FILE PERMIT_JSON OUTPUT_JSON
 postfiat-root-account assemble-fastswap UNSIGNED_FILE AUTHORIZATION_0 AUTHORIZATION_1 TX_FILE
 postfiat-root-account assemble-swap UNSIGNED_FILE AUTHORIZATION_0 AUTHORIZATION_1 TX_FILE
@@ -34,9 +35,9 @@ postfiat-root-account recover-owned CHAIN GENESIS_HEX VERSION ROOT_BACKUP EPOCH 
 postfiat-root-account approve-observation CHAIN GENESIS_HEX VERSION EVERYDAY_BACKUP ATTESTOR EPOCH EXPIRY SETTLEMENT_JSON OUTPUT
 postfiat-root-account cosign-observation CHAIN GENESIS_HEX VERSION ROOT_BACKUP ATTESTOR EXPIRY APPROVED_JSON OUTPUT
 postfiat-root-account recover-observation CHAIN GENESIS_HEX VERSION ROOT_BACKUP ATTESTOR EPOCH EXPIRY SETTLEMENT_JSON OUTPUT
-postfiat-root-account approve-object escrow|offer|nft|swap-leg-0|swap-leg-1|fast-asset-control|fastlane-exit|fastswap-leg-0|fastswap-leg-1 EVERYDAY_BACKUP KEY_EPOCH UNSIGNED_FILE APPROVAL_FILE
-postfiat-root-account cosign-object escrow|offer|nft|swap-leg-0|swap-leg-1|fast-asset-control|fastlane-exit|fastswap-leg-0|fastswap-leg-1 ROOT_BACKUP APPROVAL_FILE TX_FILE
-postfiat-root-account recover-object escrow|offer|nft|swap-leg-0|swap-leg-1|fast-asset-control|fastlane-exit|fastswap-leg-0|fastswap-leg-1 ROOT_BACKUP KEY_EPOCH UNSIGNED_FILE TX_FILE
+postfiat-root-account approve-object escrow|offer|nft|swap-leg-0|swap-leg-1|fast-asset-control|fastlane-issuer-control|fastlane-exit|fastswap-leg-0|fastswap-leg-1 EVERYDAY_BACKUP KEY_EPOCH UNSIGNED_FILE APPROVAL_FILE
+postfiat-root-account cosign-object escrow|offer|nft|swap-leg-0|swap-leg-1|fast-asset-control|fastlane-issuer-control|fastlane-exit|fastswap-leg-0|fastswap-leg-1 ROOT_BACKUP APPROVAL_FILE TX_FILE
+postfiat-root-account recover-object escrow|offer|nft|swap-leg-0|swap-leg-1|fast-asset-control|fastlane-issuer-control|fastlane-exit|fastswap-leg-0|fastswap-leg-1 ROOT_BACKUP KEY_EPOCH UNSIGNED_FILE TX_FILE
 postfiat-root-account orchard-burn-intent INGRESS_FILE ROOT_SEQUENCE FEE UNSIGNED_BURN
 postfiat-root-account assemble-orchard-ingress INGRESS_FILE SIGNED_BURN OUTPUT_FILE
 postfiat-root-account approve-business EVERYDAY_BACKUP EPOCH UNSIGNED_ASSET_JSON APPROVAL_FILE
@@ -436,6 +437,26 @@ fn run(args: &[String]) -> Result<(), String> {
             create_file(
                 output,
                 &serde_json::to_vec(&consent).map_err(|_| "cannot encode consent")?,
+            )
+        }
+        ["attach-issuer-control", cert, approval, output] => {
+            use postfiat_types::{FastLanePrimaryOperationV1, FastLanePrimaryTransactionV1};
+            let certificate = serde_json::from_slice(&bounded_read(cert, 1024 * 1024)?)
+                .map_err(|e| e.to_string())?;
+            let approval = serde_json::from_slice(&bounded_read(approval, 512 * 1024)?)
+                .map_err(|e| e.to_string())?;
+            let transaction = FastLanePrimaryTransactionV1 {
+                operation: FastLanePrimaryOperationV1::IssuerControl {
+                    certificate,
+                    approval,
+                },
+            };
+            transaction
+                .canonical_bytes()
+                .map_err(|e| format!("invalid issuer control: {e:?}"))?;
+            create_file(
+                output,
+                &serde_json::to_vec(&transaction).map_err(|e| e.to_string())?,
             )
         }
         ["object-receive", owner, path, output] => {

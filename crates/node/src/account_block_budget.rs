@@ -71,17 +71,27 @@ impl BatchAccountWork for TransactionBatch {
     }
 }
 
+pub(super) fn governance_work(batch: &GovernanceActionBatch) -> u64 {
+    let Some(approval) = &batch.root_approval else {
+        return 0;
+    };
+    let quorum = approval.witnesses.len() as u64 * root_accounts::ROOT_VERIFY_FEE;
+    let relay = approval
+        .relay_fee
+        .as_ref()
+        .map_or(0, |fee| fee.verification_work());
+    batch
+        .fastswap_bootstraps
+        .iter()
+        .flat_map(|bootstrap| &bootstrap.payload.issuer_approvals)
+        .fold(quorum.saturating_add(relay), |work, issuer| {
+            work.saturating_add(issuer.verification_work())
+        })
+}
+
 impl BatchAccountWork for GovernanceActionBatch {
     fn checks_with_effects(&self, genesis: &Genesis, units: u64) -> io::Result<()> {
-        let quorum_work = self.root_approval.as_ref().map_or(0, |a| {
-            a.witnesses.len() as u64 * root_accounts::ROOT_VERIFY_FEE
-        });
-        let relay = self
-            .root_approval
-            .as_ref()
-            .and_then(|approval| approval.relay_fee.as_ref())
-            .map_or(0, |fee| fee.verification_work());
-        check_total(genesis, units, quorum_work.saturating_add(relay))
+        check_total(genesis, units, governance_work(self))
     }
 }
 

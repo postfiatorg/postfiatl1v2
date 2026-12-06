@@ -28,7 +28,8 @@ pub fn fastlane_primary_accepted_receipt_codes(
         FastLanePrimaryOperationV1::OwnedDeposit { .. } => &[OWNED_DEPOSIT_APPLIED],
         FastLanePrimaryOperationV1::Redeem { .. } => &[FASTLANE_EXIT_REDEEMED],
         FastLanePrimaryOperationV1::AnchorCheckpoint { .. } => &[FASTLANE_CHECKPOINT_ANCHORED],
-        FastLanePrimaryOperationV1::Control { .. } => &[FASTLANE_CONTROL_APPLIED],
+        FastLanePrimaryOperationV1::Control { .. }
+        | FastLanePrimaryOperationV1::IssuerControl { .. } => &[FASTLANE_CONTROL_APPLIED],
         FastLanePrimaryOperationV1::FastPayRecoveryReveal { .. } => {
             &[FASTPAY_RECOVERY_CERTIFICATE_REVEALED]
         }
@@ -275,12 +276,18 @@ pub fn execute_fastlane_primary_transaction_with_compatibility(
                 ),
             }
         }
-        FastLanePrimaryOperationV1::Control { certificate } => {
-            match crate::fastswap_control::execute_fastlane_control_with_compatibility(
+        FastLanePrimaryOperationV1::Control { certificate }
+        | FastLanePrimaryOperationV1::IssuerControl { certificate, .. } => {
+            let approval = match &transaction.operation {
+                FastLanePrimaryOperationV1::IssuerControl { approval, .. } => Some(approval),
+                _ => None,
+            };
+            match crate::fastswap_control::execute_control_with_issuer(
                 ledger,
                 certificate,
                 finalized_height,
                 compatibility,
+                approval,
             ) {
                 Ok(()) => Receipt::accepted(tx_id, "FastLane control applied")
                     .with_code(FASTLANE_CONTROL_APPLIED),

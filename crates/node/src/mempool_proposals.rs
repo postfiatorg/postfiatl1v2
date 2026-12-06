@@ -2737,7 +2737,8 @@ fn verify_mempool_with_prefix(
                     })?;
             }
             postfiat_types::FastLanePrimaryOperationV1::AnchorCheckpoint { .. } => {}
-            postfiat_types::FastLanePrimaryOperationV1::Control { .. } => {}
+            postfiat_types::FastLanePrimaryOperationV1::Control { .. }
+            | postfiat_types::FastLanePrimaryOperationV1::IssuerControl { .. } => {}
             postfiat_types::FastLanePrimaryOperationV1::FastPayRecoveryReveal { .. }
             | postfiat_types::FastLanePrimaryOperationV1::FastPayRecoveryDecision { .. } => {}
         }
@@ -6734,6 +6735,7 @@ mod mempool_batch_tests {
 
             if transactional {
                 let payload = postfiat_types::FastSwapGovernanceBootstrapPayloadV1 {
+                    issuer_approvals: Vec::new(),
                     committee: committee.clone(),
                     asset_rules: Vec::new(),
                     policies: Vec::new(),

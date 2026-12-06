@@ -1240,6 +1240,7 @@ pub(super) mod release_path {
         let validator_keys =
             read_validator_key_file(&data_dir.join(VALIDATOR_KEYS_FILE)).expect("validator keys");
         let payload = postfiat_types::FastSwapGovernanceBootstrapPayloadV1 {
+            issuer_approvals: Vec::new(),
             committee: committee.clone(),
             asset_rules: Vec::new(),
             policies: Vec::new(),

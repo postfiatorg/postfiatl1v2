@@ -771,6 +771,7 @@ fn bootstrap_fastswap_committee(harness: &Harness, data_dirs: &[PathBuf]) -> Fas
         .as_u64()
         .expect("committee bootstrap height");
     let payload = FastSwapGovernanceBootstrapPayloadV1 {
+        issuer_approvals: Vec::new(),
         committee: committee.clone(),
         asset_rules: Vec::new(),
         policies: Vec::new(),
