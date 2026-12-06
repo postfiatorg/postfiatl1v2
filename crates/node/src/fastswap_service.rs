@@ -1,4 +1,4 @@
-use postfiat_crypto_provider::{hex_to_bytes, ml_dsa_65_sign_with_context};
+use postfiat_crypto_provider::hex_to_bytes;
 use postfiat_execution::fastswap::{
     validate_fastswap_admission_with_ledger, FastSwapAdmissionError, PreparedFastSwapV1,
 };

@@ -1,0 +1,64 @@
+use postfiat_crypto_provider::{
+    bytes_to_hex,
+    signature::{keygen, sign, SignatureKeyPair},
+};
+use postfiat_types::{validator_profile::*, Genesis};
+pub type ValidatorKeys = (SignatureKeyPair, SignatureKeyPair, SignatureKeyPair);
+pub fn register(
+    g: &mut Genesis,
+) -> Result<(SignatureKeyPair, Vec<ValidatorKeys>), Box<dyn std::error::Error>> {
+    g.consensus_v2_activation_height = Some(1);
+    g.compact_vote_activation_height = Some(1);
+    let gov = keygen(EMERGENCY)?;
+    let mut profile = ValidatorGenesis {
+        nonce_hex: bytes_to_hex(&gov.public_key[..32]),
+        validators: vec![],
+        governance: vec![ProfileGovernanceKey {
+            member_id: "council-0".into(),
+            public_key: bytes_to_hex(&gov.public_key),
+        }],
+        governance_threshold: 1,
+    };
+    let mut keys = vec![];
+    let mut ids = (0..g.validator_count)
+        .map(|i| format!("validator-{i}"))
+        .collect::<Vec<_>>();
+    ids.sort();
+    for id in ids {
+        let active = keygen(ACTIVE)?;
+        let emergency = keygen(EMERGENCY)?;
+        let link = keygen(EMERGENCY)?;
+        profile.validators.push(ValidatorRegistration {
+            binding: ValidatorBinding {
+                validator_id: id,
+                vote_key: bytes_to_hex(&active.public_key),
+                emergency_key: bytes_to_hex(&emergency.public_key),
+                link_key: bytes_to_hex(&link.public_key),
+            },
+            vote_proof: String::new(),
+            emergency_proof: String::new(),
+            link_proof: String::new(),
+        });
+        keys.push((active, emergency, link));
+    }
+    let descriptor = profile.descriptor_digest(g)?;
+    for (m, (active, emergency, link)) in profile.validators.iter_mut().zip(&keys) {
+        for (slot, key, proof) in [
+            (0, active, &mut m.vote_proof),
+            (2, emergency, &mut m.emergency_proof),
+            (3, link, &mut m.link_proof),
+        ] {
+            let msg =
+                ValidatorGenesis::registration_message(&g.chain_id, &descriptor, &m.binding, slot)?;
+            *proof = bytes_to_hex(&sign(
+                key.scheme,
+                &key.private_key,
+                REGISTRATION_CONTEXT,
+                &msg,
+            )?);
+        }
+    }
+    g.validator_profile = Some(profile);
+    g.validate()?;
+    Ok((gov, keys))
+}

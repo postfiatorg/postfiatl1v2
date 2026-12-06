@@ -21,7 +21,14 @@ parser.add_argument("--binary", type=Path, required=True)
 parser.add_argument("--work-dir", type=Path, required=True)
 parser.add_argument("--fixture-dir", type=Path)
 parser.add_argument("--rehearse", action="store_true")
+parser.add_argument(
+    "--root-wallet",
+    type=Path,
+    help="exercise appointed account transactions in the rehearsal",
+)
 args = parser.parse_args()
+if args.root_wallet and not args.rehearse:
+    parser.error("--root-wallet requires --rehearse")
 binary = args.binary.resolve(strict=True)
 fixtures = args.fixture_dir
 if args.rehearse and fixtures is None:
@@ -54,7 +61,7 @@ def run(*args, timeout=240):
         [binary, *map(str, args)], capture_output=True, text=True, timeout=timeout
     )
     if r.returncode:
-        raise RuntimeError(f"{args[0]} failed: {r.stderr[-2000:]}")
+        raise RuntimeError(f"{args[0]} failed: {r.stderr[:1200]}")
     return r.stdout
 
 
@@ -145,6 +152,258 @@ def heartbeat(h):
     p = run_dir / f"heartbeat-{h}.json"
     p.write_text(json.dumps(dict(batch_id=bid, transactions=[], heartbeat_height=h)))
     return p
+
+
+def committee_rpc(j, method, **params):
+    port = base + 100 + j
+    ready_file = run_dir / f"rpc-ready-{j}.json"
+    ready_file.unlink(missing_ok=True)
+    request = dict(
+        version="postfiat-local-rpc-v1",
+        id=method,
+        method=method,
+        params=dict(validator_id=f"validator-{j}", **params),
+    )
+    with (run_dir / f"rpc-{j}.log").open("a") as log:
+        server = subprocess.Popen(
+            [
+                binary,
+                "rpc-serve",
+                "--unsafe-devnet-json-storage",
+                "--data-dir",
+                dirs[j],
+                "--bind-host",
+                "127.0.0.1",
+                "--port",
+                str(port),
+                "--ready-file",
+                ready_file,
+                "--allow-owned-lane",
+                "--max-requests",
+                "1",
+            ],
+            stdout=log,
+            stderr=log,
+        )
+        try:
+            until = time.monotonic() + 30
+            while not ready_file.exists():
+                if server.poll() is not None or time.monotonic() >= until:
+                    raise RuntimeError(f"validator {j} FastPay RPC startup failed")
+                time.sleep(0.02)
+            with socket.create_connection(("127.0.0.1", port), timeout=30) as sock:
+                sock.sendall(json.dumps(request).encode() + b"\n")
+                with sock.makefile("rb") as reader:
+                    response = json.loads(reader.readline())
+            if response.get("error"):
+                raise RuntimeError(f"{method} validator {j}: {response['error']}")
+            return response["result"]
+        finally:
+            if server.poll() is None:
+                server.terminate()
+            server.wait(timeout=15)
+
+
+def account_batch(height, i):
+    def wallet(*arguments):
+        response = subprocess.run(
+            [args.root_wallet, *map(str, arguments)],
+            cwd=run_dir,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return response.stdout
+
+    def rpc(method, **params):
+        request = run_dir / "request.json"
+        request.write_text(
+            json.dumps(
+                dict(
+                    version="postfiat-local-rpc-v1",
+                    id=method,
+                    method=method,
+                    params=params,
+                )
+            )
+        )
+        response = json.loads(
+            run("rpc", "--data-dir", dirs[i], "--request-file", request)
+        )
+        return response["result"]
+
+    def submit_asset(operation):
+        quote = rpc(
+            "asset_fee_quote", source=owner, operation_json=json.dumps(operation)
+        )
+        quote_file = run_dir / "quote.json"
+        quote_file.write_text(json.dumps(quote))
+        signed = run(
+            "wallet-sign-asset-transaction",
+            "--key-file",
+            run_dir / "daily.json",
+            "--account",
+            owner,
+            "--key-epoch",
+            1,
+            "--quote-file",
+            quote_file,
+        )
+        rpc(
+            "mempool_submit_signed_asset_transaction",
+            signed_asset_transaction_json=signed,
+        )
+
+    faucet = json.loads((run_dir / "faucet.json").read_text())
+    owner = faucet["address"].lower()
+    domain = (faucet["chain_id"], faucet["genesis_hex"], faucet["protocol_version"])
+    if height == 1:
+        wallet("everyday", "daily.json", "public.json")
+        wallet("consent", *domain, owner, 0, "daily.json", "consent.json")
+        op = dict(
+            operation="appoint_everyday_key",
+            **json.loads((run_dir / "consent.json").read_text()),
+        )
+        fee = rpc("asset_fee_quote", source=owner, operation_json=json.dumps(op))[
+            "minimum_fee"
+        ]
+        wallet(
+            "appoint", *domain, "faucet.json", "consent.json", fee, "appointment.json"
+        )
+        rpc(
+            "mempool_submit_signed_asset_transaction",
+            signed_asset_transaction_json=(run_dir / "appointment.json").read_text(),
+        )
+    elif height == 4:
+        quote = rpc(
+            "transfer_fee_quote", **{"from": owner, "to": owner, "amount": 1000}
+        )
+        public = list((run_dir / "public.json").read_bytes())
+        deposit = dict(
+            domain=dict(
+                chain_id=domain[0],
+                genesis_hash=list(bytes.fromhex(domain[1])),
+                protocol_version=domain[2],
+            ),
+            source_address=owner,
+            source_pubkey=public,
+            sequence=quote["sequence"],
+            fee_pft=quote["minimum_fee"],
+            destination_owner_pubkey=public,
+            asset="PFT",
+            amount_atoms=1000,
+            valid_through_height=20,
+            nonce=[8] * 32,
+        )
+        (run_dir / "deposit.json").write_text(json.dumps(deposit))
+        wallet(
+            "sign",
+            "fastpay-deposit",
+            "daily.json",
+            1,
+            "deposit.json",
+            "signed-deposit.json",
+        )
+        rpc(
+            "mempool_submit_fastlane_primary",
+            fastlane_primary_json=(run_dir / "signed-deposit.json").read_text(),
+        )
+    elif height == 5:
+        submit_asset(
+            dict(
+                operation="asset_create",
+                issuer=owner,
+                code="TEST",
+                version=1,
+                precision=6,
+                max_supply=1000,
+            )
+        )
+    elif height == 7:
+        ledger = json.JSONDecoder().raw_decode((dirs[i] / "ledger.json").read_text())[0]
+        (obj,) = ledger["owned_objects"]
+        (committee,) = ledger["fastpay_recovery_committees"]
+        order = dict(
+            domain=dict(
+                schema="postfiat-owned-certificate-domain-v3",
+                chain_id=domain[0],
+                genesis_hash=domain[1],
+                protocol_version=domain[2],
+                registry_id=committee["registry_root"],
+            ),
+            recovery=dict(
+                schema="postfiat-fastpay-order-recovery-v1",
+                committee_epoch=1,
+                owner_key_epoch=1,
+                lock_id="",
+                valid_from_height=6,
+                expires_at_height=10,
+                recovery_closes_at_height=15,
+            ),
+            inputs=[dict(id=obj["id"], version=obj["version"])],
+            to_address=owner,
+            amount=999,
+            asset="PFT",
+            fee=1,
+            nonce=1,
+        )
+        (run_dir / "order.json").write_text(json.dumps(order))
+        wallet("fastpay-unwrap-lock", "order.json", "locked.json")
+        wallet(
+            "sign",
+            "fastpay-unwrap",
+            "daily.json",
+            1,
+            "locked.json",
+            "signed-order.json",
+        )
+        order_file = run_dir / "signed-order.json"
+        cert = json.loads(order_file.read_text())
+        cert["votes"] = [
+            committee_rpc(j, "owned_unwrap_sign_v3", order_json=order_file.read_text())
+            for j in range(1, 6)
+        ]
+        if any(
+            len(bytes.fromhex(vote["signature_hex"])) != 4627 for vote in cert["votes"]
+        ):
+            raise RuntimeError(
+                "FastPay committee returned a signature with an unexpected width"
+            )
+        cert_file = run_dir / "unwrap-certificate.json"
+        cert_file.write_text(json.dumps(cert))
+        for j in range(6):
+            committee_rpc(j, "owned_unwrap_apply_v3", cert_json=cert_file.read_text())
+        submit_asset(
+            dict(operation="fund_protection", funder=owner, recipient=owner, amount=400)
+        )
+    else:
+        dest = "pf" + "ab" * 32
+        quote = rpc("transfer_fee_quote", **{"from": owner, "to": dest, "amount": 1000})
+        quote_file = run_dir / "quote.json"
+        quote_file.write_text(json.dumps(quote))
+        signed = run(
+            "wallet-sign-transfer",
+            "--key-file",
+            run_dir / "daily.json",
+            "--account",
+            owner,
+            "--key-epoch",
+            1,
+            "--quote-file",
+            quote_file,
+        )
+        rpc("mempool_submit_signed_transfer", signed_transfer_json=signed)
+    batch = run_dir / f"account-batch-{height}.json"
+    run(
+        "mempool-batch",
+        "--data-dir",
+        dirs[i],
+        "--batch-file",
+        batch,
+        "--max-transactions",
+        1,
+    )
+    return batch
 
 
 print(run_dir, flush=True)
@@ -242,10 +501,16 @@ try:
                 != records[-1]["root"]
             ):
                 raise RuntimeError("late peer recovered a different root")
-        kind = "governance" if args.rehearse and h in (2, 6) else "transparent"
+        kind = "governance" if args.rehearse and h in (2, 3, 6) else "transparent"
         batch = (
-            fixtures / f"change-{1 if h == 2 else 2}.json"
+            (
+                fixtures / "fastpay-bootstrap.json"
+                if h == 3
+                else fixtures / f"change-{1 if h == 2 else 3}.json"
+            )
             if kind == "governance"
+            else account_batch(h, i)
+            if args.root_wallet
             else heartbeat(h)
         )
         now = time.monotonic()
@@ -287,6 +552,18 @@ try:
             if j in processes
         ]
         assert all(r == roots[0] for r in roots) and roots[0]["block_count"] == h
+        if args.root_wallet:
+            for j in processes:
+                receipts = [
+                    json.loads(line)["record"]
+                    for line in (dirs[j] / "receipts.append.jsonl")
+                    .read_text()
+                    .splitlines()
+                ]
+                if not receipts or not all(entry["accepted"] for entry in receipts):
+                    raise RuntimeError(
+                        f"validator {j} rejected a transaction at height {h}: {receipts[-1]['code']}"
+                    )
         records.append(
             dict(
                 height=h,
@@ -297,6 +574,47 @@ try:
         )
         (run_dir / "report.json").write_text(json.dumps(records, indent=2))
         print(h, kind, ms, roots[0]["state_root"], flush=True)
+    if args.rehearse:
+        for height, identity, accepted in [
+            (4, "active", False),
+            (7, "emergency", False),
+            (8, "new", False),
+            (9, "emergency", True),
+            (4, "link", False),
+            (8, "link", False),
+        ]:
+            destination = run_dir / f"timeout-{height}-{identity}.json"
+            try:
+                run(
+                    "block-timeout-vote",
+                    "--data-dir",
+                    dirs[0],
+                    "--validator",
+                    "validator-0",
+                    "--key-file",
+                    fixtures / f"validator-0-{identity}.json",
+                    "--height",
+                    height,
+                    "--view",
+                    100,
+                    "--high-qc",
+                    "local-checkpoint",
+                    "--vote-file",
+                    destination,
+                    "--skip-block-log-verify",
+                )
+            except RuntimeError as error:
+                if accepted or "does not match registry" not in str(error):
+                    raise
+            else:
+                if not accepted:
+                    raise RuntimeError(
+                        f"unexpected timeout approval for {identity} at height {height}"
+                    )
+            print(
+                f"timeout height {height} key {identity} accepted={accepted}",
+                flush=True,
+            )
 finally:
     for i in list(processes):
         stop(i)

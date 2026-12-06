@@ -1392,16 +1392,18 @@ pub(super) fn execute_governance_batch_with_replay(
             .and_then(|genesis| {
                 verify_governance_action_batch_id(genesis, batch)?;
                 change
-                    .check(
+                    .check_with_nonce(
                         genesis,
                         &genesis_hash(genesis),
                         &governance.validator_changes,
                         block_height,
+                        governance.profile_governance_nonce,
                     )
                     .map_err(invalid_data)
             });
         let receipt = match result {
             Ok(()) => {
+                governance.profile_governance_nonce = change.nonce;
                 governance.validator_changes.push(change.clone());
                 Receipt::accepted(batch.batch_id.clone(), "validator change scheduled")
             }
@@ -1412,6 +1414,26 @@ pub(super) fn execute_governance_batch_with_replay(
             ),
         };
         return vec![receipt];
+    }
+    if let Some(genesis) =
+        genesis.filter(|g| g.validator_profile.is_some() || batch.profile_approval.is_some())
+    {
+        if let Err(error) = postfiat_types::validator_profile::verify_batch_approval(
+            genesis,
+            &genesis_hash(genesis),
+            governance,
+            batch,
+            block_height,
+        ) {
+            return vec![Receipt::rejected(
+                batch.batch_id.clone(),
+                "governance_approval_refused",
+                error,
+            )];
+        }
+        if let Some(approval) = &batch.profile_approval {
+            governance.profile_governance_nonce = approval.nonce;
+        }
     }
     let genesis_lanes = genesis.map(Genesis::external_lanes);
     // Fixed before any action executes, as the batch verification sees it.

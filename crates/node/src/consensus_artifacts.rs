@@ -2415,6 +2415,7 @@ pub(super) fn build_governance_action_batch_with_fastswap_bootstraps(
     )?;
     Ok(GovernanceActionBatch {
         validator_change: None,
+        profile_approval: None,
         batch_id,
         amendments,
         validator_registry_updates: registry_updates,
@@ -2682,6 +2683,7 @@ pub fn validator_change_batch_id(
         .as_ref()
         .ok_or_else(|| invalid_data("expected validator change"))?;
     if genesis.root_account_hash.is_none()
+        || batch.profile_approval.is_some()
         || crate::cobalt_handoff::governance_batch_action_count(batch) != 1
     {
         return Err(invalid_data(
@@ -3491,6 +3493,7 @@ pub(super) fn validator_registry_update_authorization_signing_bytes(
 }
 
 fn verify_signed_governance_authorization_set<F>(
+    independent_approval: bool,
     label: &str,
     validators: &[String],
     quorum: usize,
@@ -3506,6 +3509,14 @@ fn verify_signed_governance_authorization_set<F>(
 where
     F: Fn(&SignedGovernanceAuthorizationV2) -> io::Result<Vec<u8>>,
 {
+    if independent_approval {
+        if !authorizations.is_empty() {
+            return Err(invalid_data(
+                "profile governance expects an independent quorum witness",
+            ));
+        }
+        return Ok(());
+    }
     if authorizations.len() != votes.len() || authorizations.len() != support.len() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -3661,11 +3672,13 @@ pub(super) fn fastpay_committee_rules_v1_require_signatures(
 ///   quorum is the BFT quorum for its size;
 /// - its order window is 1,000 to 1,000,000 blocks long.
 pub(super) fn verify_fastpay_committee_rules_v1(
+    independent_approval: bool,
     validators: &[String],
     registry: &ValidatorRegistry,
     bootstrap: &postfiat_types::FastPayRecoveryGovernanceBootstrapV1,
 ) -> io::Result<()> {
     verify_fastpay_committee_rules_v1_with_min_window(
+        independent_approval,
         validators,
         registry,
         bootstrap,
@@ -3677,6 +3690,7 @@ pub(super) fn verify_fastpay_committee_rules_v1(
 /// prepare command's `--min-window-blocks` (test fixtures). The consensus
 /// path always uses `FASTPAY_COMMITTEE_MIN_WINDOW_BLOCKS_V1`.
 pub(super) fn verify_fastpay_committee_rules_v1_with_min_window(
+    independent_approval: bool,
     validators: &[String],
     registry: &ValidatorRegistry,
     bootstrap: &postfiat_types::FastPayRecoveryGovernanceBootstrapV1,
@@ -3685,7 +3699,7 @@ pub(super) fn verify_fastpay_committee_rules_v1_with_min_window(
     let refuse = |message: String| Err(io::Error::new(io::ErrorKind::PermissionDenied, message));
     let required = bft_quorum_threshold(validators.len()).map_err(invalid_data)?;
     if bootstrap.amendment.quorum < required
-        || bootstrap.amendment.signed_authorizations.len() < required
+        || (!independent_approval && bootstrap.amendment.signed_authorizations.len() < required)
     {
         return refuse(format!(
             "fastpay_committee_rules_v1: a FastPay committee install needs signatures from at \
@@ -3803,13 +3817,24 @@ pub(super) fn verify_signed_governance_batch(
     if let Some(change) = &batch.validator_change {
         verify_validator_change_id(genesis, batch)?;
         return change
-            .check(
+            .check_with_nonce(
                 genesis,
                 &genesis_hash(genesis),
                 &governance.validator_changes,
                 proposal_slot,
+                governance.profile_governance_nonce,
             )
             .map_err(invalid_data);
+    }
+    if genesis.validator_profile.is_some() || batch.profile_approval.is_some() {
+        postfiat_types::validator_profile::verify_batch_approval(
+            genesis,
+            &genesis_hash(genesis),
+            governance,
+            batch,
+            proposal_slot,
+        )
+        .map_err(invalid_data)?;
     }
     for amendment in &batch.amendments {
         if let Some((_, message)) =
@@ -3868,7 +3893,10 @@ pub(super) fn verify_signed_governance_batch(
     // authorization-set check below then requires that many distinct valid
     // signatures from them, one per supporter.
     let require_bft = |label: &str, declared: usize, signed: usize| -> io::Result<()> {
-        if bft_quorum_v1 && (declared < bft_required || signed < bft_required) {
+        if bft_quorum_v1
+            && (declared < bft_required
+                || (batch.profile_approval.is_none() && signed < bft_required))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
@@ -3946,6 +3974,7 @@ pub(super) fn verify_signed_governance_batch(
             amendment.signed_authorizations.len(),
         )?;
         verify_signed_governance_authorization_set(
+            batch.profile_approval.is_some(),
             "governance amendment",
             &amendment.validators,
             amendment.quorum,
@@ -3977,6 +4006,7 @@ pub(super) fn verify_signed_governance_batch(
             update.signed_authorizations.len(),
         )?;
         verify_signed_governance_authorization_set(
+            batch.profile_approval.is_some(),
             "validator registry update",
             &update.validators,
             update.quorum,
@@ -4006,6 +4036,7 @@ pub(super) fn verify_signed_governance_batch(
             amendment.signed_authorizations.len(),
         )?;
         verify_signed_governance_authorization_set(
+            batch.profile_approval.is_some(),
             "FastSwap governance bootstrap",
             &amendment.validators,
             amendment.quorum,
@@ -4035,9 +4066,15 @@ pub(super) fn verify_signed_governance_batch(
             amendment.signed_authorizations.len(),
         )?;
         if governance.fastpay_committee_rules_v1_active(proposal_slot) {
-            verify_fastpay_committee_rules_v1(&validators, registry, bootstrap)?;
+            verify_fastpay_committee_rules_v1(
+                batch.profile_approval.is_some(),
+                &validators,
+                registry,
+                bootstrap,
+            )?;
         }
         verify_signed_governance_authorization_set(
+            batch.profile_approval.is_some(),
             "FastPay recovery governance bootstrap",
             &amendment.validators,
             amendment.quorum,
@@ -4086,6 +4123,7 @@ pub(super) fn verify_signed_governance_batch(
             amendment.signed_authorizations.len(),
         )?;
         verify_signed_governance_authorization_set(
+            batch.profile_approval.is_some(),
             "vault bridge route profile activation",
             &amendment.validators,
             amendment.quorum,
@@ -5599,16 +5637,27 @@ pub(super) fn sign_owned_lane_message(
     if let Some(signer) = crate::registered_validator_signer_for_data_dir(data_dir) {
         return signer.sign_with_payload(validator_id, context, message, Some(payload_json));
     }
-    let signer = validator_signer_for(&data_dir.join(VALIDATOR_KEYS_FILE))?;
-    let key = signer.validator_key(context, Some(validator_id))?;
-    if !load_active_validator_pubkeys(data_dir)?
-        .contains(&(validator_id.to_owned(), key.public_key_hex))
+    #[cfg(feature = "new-devnet-accounts")]
+    if NodeStore::new(data_dir)
+        .read_genesis()?
+        .validator_profile
+        .is_some()
     {
-        return Err(invalid_data(
-            "owned-lane signer differs from the current validator registry",
-        ));
+        let signer = validator_signer_for(&data_dir.join(VALIDATOR_KEYS_FILE))?;
+        let key = signer.validator_key(context, Some(validator_id))?;
+        if key.algorithm_id != postfiat_types::validator_profile::ACTIVE.algorithm_id()
+            || !load_active_validator_pubkeys(data_dir)?
+                .contains(&(validator_id.to_owned(), key.public_key_hex))
+        {
+            return Err(invalid_data(
+                "owned-lane signer differs from the active ML committee identity",
+            ));
+        }
+        return signer.sign(validator_id, context, message);
     }
-    signer.sign(validator_id, context, message)
+    let secret_key = load_owned_validator_secret_key(data_dir, validator_id)?;
+    postfiat_crypto_provider::ml_dsa_65_sign_with_context(&secret_key, message, context)
+        .map_err(|error| io::Error::other(format!("owned-lane sign failed: {error}")))
 }
 
 pub(super) fn load_owned_validator_secret_key(

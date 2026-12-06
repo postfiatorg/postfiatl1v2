@@ -407,6 +407,7 @@ fn verify_fastpay_committee_batch(
         false
     } else {
         crate::consensus_artifacts::verify_fastpay_committee_rules_v1_with_min_window(
+            false,
             active,
             registry,
             bootstrap,

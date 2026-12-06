@@ -127,7 +127,7 @@ fn verify_fastpay_fence_status_signature_v2(
 
 /// The client check: a quorum of distinct committee members signed the same
 /// answer for `lock_id` (`postfiat_types::verify_fastpay_fence_status_quorum_v2`
-/// with ML-DSA-65 under the fence status context).
+/// with the registered committee suite under the fence status context).
 pub fn verify_fastpay_fence_status_quorum_ml_dsa_v2(
     statuses: &[postfiat_types::FastPayFenceStatusV2],
     committee: &postfiat_types::FastPayRecoveryCommitteeV1,
@@ -218,8 +218,8 @@ fn fastpay_owner_profile<'a>(
     }
 }
 
-/// The current committee wire uses ML-DSA-65. The owner uses ML-DSA-87
-/// and, when guarded, also supplies the root signature.
+/// Appointed owners and the profile committee use ML-DSA-87. Guarded
+/// orders also depend on the registered root suite.
 fn check_fastpay_suites(
     policy: &postfiat_types::FastPayRecoveryPolicyV1,
     height: u64,
@@ -229,7 +229,6 @@ fn check_fastpay_suites(
     if policy.retired_schemes.iter().any(|(id, stop)| {
             height >= *stop
                 && (id == EVERYDAY.algorithm_id()
-                    || id == SignatureScheme::MlDsa65.algorithm_id()
                     || (guarded && id == ROOT.algorithm_id()))
         })
     {

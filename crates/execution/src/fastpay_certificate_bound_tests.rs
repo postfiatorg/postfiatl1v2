@@ -481,7 +481,7 @@ fn fresh_fastpay_orders_and_recovery_requests_follow_the_address_after_rotation(
 mod certified_epoch_tests {
     use super::*;
     use postfiat_crypto_provider::{
-        bytes_to_hex, ml_dsa_65_keygen_from_seed, ml_dsa_65_sign_with_context, signature,
+        bytes_to_hex, signature,
     };
     use postfiat_types::{root_accounts::*, *};
 
@@ -526,13 +526,13 @@ mod certified_epoch_tests {
             asset: "PFT".into(),
         });
         let keys = (0..6)
-            .map(|i| (format!("member-{i}"), ml_dsa_65_keygen_from_seed(&[i; 32])))
+            .map(|i| (format!("member-{i}"), signature::keygen_from_seed(validator_profile::ACTIVE, &[i; 32]).unwrap()))
             .collect::<Vec<_>>();
         let pks = keys
             .iter()
             .map(|(id, k)| (id.clone(), bytes_to_hex(&k.public_key)))
             .collect::<Vec<_>>();
-        let committee = FastPayRecoveryCommitteeV1::from_public_keys(
+        let committee = FastPayRecoveryCommitteeV1::from_public_keys_for_scheme(
             "chain".into(),
             "11".repeat(48),
             3,
@@ -540,6 +540,7 @@ mod certified_epoch_tests {
             90,
             110,
             pks.clone(),
+            validator_profile::ACTIVE,
         )
         .unwrap();
         let domain = committee.certificate_domain();
@@ -615,10 +616,11 @@ mod certified_epoch_tests {
                 .map(|(id, k)| OwnedTransferVote {
                     validator_id: id.clone(),
                     signature_hex: bytes_to_hex(
-                        &ml_dsa_65_sign_with_context(
+                        &signature::sign(
+                            validator_profile::ACTIVE,
                             &k.private_key,
-                            &bytes,
                             OWNED_TRANSFER_CONTEXT_V3,
+                            &bytes,
                         )
                         .unwrap(),
                     ),
@@ -715,10 +717,11 @@ mod certified_epoch_tests {
                 OwnedUnwrapVote {
                     validator_id: id.clone(),
                     signature_hex: bytes_to_hex(
-                        &ml_dsa_65_sign_with_context(
+                        &signature::sign(
+                            validator_profile::ACTIVE,
                             &k.private_key,
-                            &bytes,
                             OWNED_UNWRAP_CONTEXT_V3,
+                            &bytes,
                         )
                         .unwrap(),
                     ),
@@ -814,8 +817,8 @@ mod certified_epoch_tests {
                     committee_epoch: 7, lock_id: cancel.signed_order.recovery().lock_id.clone(),
                     inputs: cancel.signed_order.inputs().to_vec(), validator_id: id.clone(), signature_hex: String::new(),
                 };
-                attestation.signature_hex = bytes_to_hex(&ml_dsa_65_sign_with_context(&validator.private_key,
-                    &attestation.signing_bytes().unwrap(), FASTPAY_CANCEL_ATTESTATION_CONTEXT_V1).unwrap());
+                attestation.signature_hex = bytes_to_hex(&signature::sign(validator_profile::ACTIVE, &validator.private_key,
+                    FASTPAY_CANCEL_ATTESTATION_CONTEXT_V1, &attestation.signing_bytes().unwrap()).unwrap());
                 cancel.cancel_attestations.push(attestation);
             }
             for decide in [execute_fastpay_recovery_decision_v1, execute_fastpay_recovery_decision_v2] {

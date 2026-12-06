@@ -1398,10 +1398,11 @@ pub(super) fn update_governance_for_certificate_replay(
         return Ok(());
     }
     let batch: GovernanceActionBatch = parse_archived_payload(block, archive_entry)?;
-    if batch
-        .amendments
-        .iter()
-        .any(|a| consensus_artifacts::requires_pq_registry(a, governance, block.header.height))
+    if genesis.validator_profile.is_some()
+        || batch
+            .amendments
+            .iter()
+            .any(|a| consensus_artifacts::requires_pq_registry(a, governance, block.header.height))
         || postfiat_types::governance_bft_quorum_v1_active(genesis, governance, block.header.height)
         || consensus_artifacts::fastpay_committee_rules_v1_require_signatures(
             governance,
@@ -3677,6 +3678,7 @@ pub(super) fn replay_archived_payload(
                     &batch,
                     block.header.height,
                 )
+                || genesis.validator_profile.is_some()
                 || batch.amendments.iter().any(|a| {
                     consensus_artifacts::requires_pq_registry(
                         a,

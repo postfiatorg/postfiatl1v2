@@ -11,6 +11,16 @@ use postfiat_types::{
     *,
 };
 
+mod registrations {
+    include!("../../../types/test_support/validator_registrations.rs");
+}
+
+fn certify(dir: &Path, batch: &Path, kind: &str) -> PathBuf {
+    super::genesis_external_lane_tests::release_path::signed_batch_certificate(
+        dir, batch, "epoch", kind, &dir.join(VALIDATOR_KEYS_FILE),
+    )
+}
+
 fn commit_control(dir: &Path, signed: &str) {
     submit_signed_asset_transaction_json_to_mempool(SignedAssetTransactionJsonSubmitOptions {
         data_dir: dir.to_owned(),
@@ -26,8 +36,8 @@ fn commit_control(dir: &Path, signed: &str) {
     .unwrap();
     let receipts = apply_batch(ApplyBatchOptions {
         data_dir: dir.to_owned(),
+        certificate_file: Some(certify(dir, &batch_file, BATCH_KIND_TRANSPARENT)),
         batch_file,
-        certificate_file: None,
     })
     .unwrap();
     assert_eq!(receipts.len(), 1);
@@ -41,6 +51,7 @@ fn six_member_fastpay_certificate_survives_root_key_replacement() {
     let first = root_dir.join("validator-0");
     let mut genesis = Genesis::new_with_validator_count("postfiat-epoch-test", 6);
     genesis.root_account_hash = Some(ChainHash::Sha3_384);
+    let (council, members) = registrations::register(&mut genesis).unwrap();
     let domain = Domain {
         chain_hash: ChainHash::Sha3_384,
         chain_id: genesis.chain_id.clone(),
@@ -67,8 +78,12 @@ fn six_member_fastpay_certificate_survives_root_key_replacement() {
     )
     .unwrap();
     let validators = local_validator_ids(6).unwrap();
-    let keys = read_validator_key_file(&first.join(VALIDATOR_KEYS_FILE)).unwrap();
-    let committee = FastPayRecoveryCommitteeV1::from_public_keys(
+    let keys = ValidatorKeyFile { validators: validators.iter().zip(members).map(|(id,(key,_,_))| ValidatorKeyRecord {
+        node_id:id.clone(), algorithm_id:key.scheme.algorithm_id().into(), public_key_hex:bytes_to_hex(&key.public_key),
+        private_key_hex:bytes_to_hex(&key.private_key),
+    }).collect() };
+    write_validator_key_file(&first.join(VALIDATOR_KEYS_FILE), &keys).unwrap();
+    let committee = FastPayRecoveryCommitteeV1::from_public_keys_for_scheme(
         genesis.chain_id.clone(),
         genesis_hash(&genesis),
         genesis.protocol_version,
@@ -79,6 +94,7 @@ fn six_member_fastpay_certificate_survives_root_key_replacement() {
             .iter()
             .map(|v| (v.node_id.clone(), v.public_key_hex.clone()))
             .collect(),
+        validator_profile::ACTIVE,
     )
     .unwrap();
     let payload = FastPayRecoveryGovernancePayloadV1 {
@@ -91,28 +107,15 @@ fn six_member_fastpay_certificate_survives_root_key_replacement() {
         },
         committee: committee.clone(),
     };
-    let payload_file = root_dir.join("policy.json");
     let batch_file = root_dir.join("bootstrap.json");
-    atomic_write(&payload_file, serde_json::to_vec(&payload).unwrap()).unwrap();
-    create_fastpay_recovery_governance_bootstrap(FastPayRecoveryGovernanceBootstrapOptions {
-        data_dir: first.clone(),
-        validators: validators.clone(),
-        support: validators.clone(),
-        veto_until_height: 0,
-        payload_file,
-        amendment_file: root_dir.join("amendment.json"),
-        batch_file: batch_file.clone(),
-    })
-    .unwrap();
-    assert!(
-        apply_unsigned_governance_fixture_for_test(ApplyBatchOptions {
-            data_dir: first.clone(),
-            batch_file,
-            certificate_file: None
-        })
-        .unwrap()[0]
-            .accepted
-    );
+    let mut batch = unsigned_fastpay_recovery_governance_batch(&genesis, payload.clone(), validators.clone(), validators.clone(), 0).unwrap();
+    let mut approval = validator_profile::GovernanceBatchApproval {nonce:1,inclusion_height:1,signatures:vec![]};
+    let message=approval.signing_message(&genesis,&genesis_hash(&genesis),&batch,"council-0").unwrap();
+    approval.signatures.push(validator_profile::Approval {position:0, signature:bytes_to_hex(&signature::sign(council.scheme,&council.private_key,validator_profile::GOVERNANCE_CONTEXT,&message).unwrap())});
+    batch.profile_approval=Some(approval);
+    atomic_write(&batch_file,serde_json::to_vec(&batch).unwrap()).unwrap();
+    let cert = certify(&first, &batch_file, BATCH_KIND_GOVERNANCE);
+    assert!(apply_governance_batch(ApplyBatchOptions { data_dir:first.clone(),batch_file,certificate_file:Some(cert) }).unwrap()[0].accepted);
     let old = EverydayBackup::generate().unwrap();
     let replacement = EverydayBackup::generate().unwrap();
     let appoint = sign_control(

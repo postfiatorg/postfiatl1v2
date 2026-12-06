@@ -1915,7 +1915,9 @@ mod owned_transfer_tests {
     #[test]
     fn foreign_domain_certificate_is_rejected_without_state_mutation() {
         let owner = postfiat_crypto_provider::ml_dsa_65_keygen().expect("owner keygen");
-        let validator = postfiat_crypto_provider::ml_dsa_65_keygen().expect("validator keygen");
+        let suite = if crate::tests::root_fixture_enabled() { postfiat_types::validator_profile::ACTIVE }
+            else { postfiat_crypto_provider::signature::SignatureScheme::MlDsa65 };
+        let validator = postfiat_crypto_provider::signature::keygen(suite).expect("validator keygen");
         let owner_pubkey_hex = crate::tests::fixture_public(&owner);
         let order = postfiat_types::OwnedTransferOrder {
             domain: domain(),
@@ -1934,10 +1936,8 @@ mod owned_transfer_tests {
         };
         let signing_bytes = owned_transfer_signing_bytes(&order);
         let owner_signature = crate::tests::fixture_context_sign(&owner, OWNED_TRANSFER_CONTEXT, &signing_bytes, true);
-        let vote_signature = postfiat_crypto_provider::ml_dsa_65_sign_with_context(
-            &validator.private_key,
-            &signing_bytes,
-            OWNED_TRANSFER_CONTEXT,
+        let vote_signature = postfiat_crypto_provider::signature::sign(
+            suite, &validator.private_key, OWNED_TRANSFER_CONTEXT, &signing_bytes
         )
         .expect("validator sign");
         let cert = postfiat_types::OwnedTransferCertificate {
@@ -1975,7 +1975,7 @@ mod owned_transfer_tests {
         assert_eq!(result.created[0].owner_pubkey_hex, owner_pubkey_hex);
         if crate::tests::root_fixture_enabled() {
             assert_eq!(result.created[0].owner_address.as_deref(), Some(address.as_str()));
-            eprintln!("PROFILE_RECEIPT\towned_transfer\ttrue\taccepted\tverified owner and unchanged validator vote");
+            eprintln!("PROFILE_RECEIPT\towned_transfer\ttrue\taccepted\tverified owner and registered validator vote");
         }
     }
 

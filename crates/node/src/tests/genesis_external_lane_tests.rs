@@ -1591,18 +1591,19 @@ pub(super) mod release_path {
                         block: Some(consensus_proposal.block.clone()),
                         validator: key.node_id.clone(),
                         signature: postfiat_types::ConsensusV2Signature {
-                            algorithm_id: ML_DSA_65_ALGORITHM.into(),
+                            algorithm_id: key.algorithm_id.clone(),
                             signer: key.node_id.clone(),
                             public_key_hex: key.public_key_hex.clone(),
                             signature_hex: "00".into(),
                         },
                     };
                     vote.signature.signature_hex = bytes_to_hex(
-                        &postfiat_crypto_provider::ml_dsa_65_sign_with_context(
+                        &postfiat_crypto_provider::signature::sign(
+                            postfiat_types::validator_profile::signer_scheme(&key.algorithm_id).unwrap(),
                             &hex_to_bytes(&key.private_key_hex).expect("key hex"),
+                            postfiat_ordering_fast::CONSENSUS_V2_VOTE_CONTEXT,
                             &postfiat_ordering_fast::consensus_v2_vote_signing_bytes(&vote)
                                 .expect("vote bytes"),
-                            postfiat_ordering_fast::CONSENSUS_V2_VOTE_CONTEXT,
                         )
                         .expect("vote signature"),
                     );

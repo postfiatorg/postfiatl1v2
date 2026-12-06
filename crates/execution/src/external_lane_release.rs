@@ -638,6 +638,10 @@ mod tests {
     pub(super) const RESERVED: u64 = 1_000_000_000;
     pub(super) const LANE_ID: &str = "base-erc20";
 
+    #[cfg(feature = "new-devnet-accounts")]
+    mod registrations {
+        include!("../../types/test_support/validator_registrations.rs");
+    }
     pub(super) fn lane_genesis() -> Genesis {
         let mut genesis = crate::tests::fixture_genesis("postfiat-lane-release");
         genesis.native_supply_atoms = Some(postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS);
@@ -658,6 +662,16 @@ mod tests {
                 exports_enabled: false,
             },
         }]);
+        #[cfg(feature = "new-devnet-accounts")]
+        if genesis.root_account_hash.is_some() {
+            static REGISTERED: std::sync::OnceLock<Genesis> = std::sync::OnceLock::new();
+            return REGISTERED
+                .get_or_init(|| {
+                    registrations::register(&mut genesis).expect("lane validator registration");
+                    genesis
+                })
+                .clone();
+        }
         genesis.validate().expect("lane genesis");
         genesis
     }
@@ -1383,6 +1397,16 @@ mod proof_tests {
         lane.policy.chain_id = chain_id;
         lane.policy.committee_root =
             format!("0x{}", bytes_to_hex(&committee.domain.committee_root.0));
+        #[cfg(feature = "new-devnet-accounts")]
+        if genesis.root_account_hash.is_some() {
+            static REGISTERED: std::sync::OnceLock<Genesis> = std::sync::OnceLock::new();
+            return REGISTERED
+                .get_or_init(|| {
+                    registrations::register(&mut genesis).expect("lane validator registration");
+                    genesis
+                })
+                .clone();
+        }
         genesis.validate().expect("lane genesis");
         committee.domain.chain = genesis_chain_domain(&genesis).expect("domain");
         let mut ledger = lane_ledger(&genesis);

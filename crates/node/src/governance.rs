@@ -674,7 +674,7 @@ pub fn create_fastpay_recovery_governance_bootstrap(
 /// Builds the unsigned governance batch that carries a FastPay recovery
 /// payload. Validator authorizations are added later by
 /// `governance-authorization-sign` and the `-assemble` command.
-pub(crate) fn unsigned_fastpay_recovery_governance_batch(
+pub fn unsigned_fastpay_recovery_governance_batch(
     genesis: &Genesis,
     payload: postfiat_types::FastPayRecoveryGovernancePayloadV1,
     validators: Vec<String>,
@@ -2863,7 +2863,7 @@ fn apply_governance_batch_internal(
     crate::solana_exit_governance::verify_rotation_interlock(
         &genesis, &governance, &ledger, parent_numbered_count, &batch, block_height,
     )?;
-    let verified_registry = if crate::solana_exit_governance::needs_signatures(
+    let verified_registry = if genesis.validator_profile.is_some() || crate::solana_exit_governance::needs_signatures(
         &genesis,
         &batch,
         block_height,

@@ -1130,6 +1130,13 @@ pub(super) struct LegacyJsonShieldedState<'a> {
 }
 
 pub(super) fn append_governance_state(bytes: &mut Vec<u8>, governance: &GovernanceState) {
+    if governance.profile_governance_nonce != 0 {
+        append_canonical_bytes_commitment(
+            bytes,
+            "profile_governance_nonce.v2",
+            &governance.profile_governance_nonce.to_be_bytes(),
+        );
+    }
     if !governance.validator_changes.is_empty() {
         let history =
             serde_json::to_vec(&governance.validator_changes).expect("validator changes serialize");
@@ -2094,6 +2101,7 @@ fn assert_governance_state_commitment_inventory_complete(governance: &Governance
         atomic_swap_paused: _,
         validator_registry_updates: _,
         validator_changes: _,
+        profile_governance_nonce: _,
         cobalt_authority_transitions: _,
         amendment_activation_records: _,
         amendment_supersession_records: _,

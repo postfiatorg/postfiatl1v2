@@ -163,6 +163,19 @@ fn run(args: &[String]) -> Result<(), String> {
                 &serde_json::to_vec(&account).map_err(|_| "cannot encode public account")?,
             )
         }
+        ["fastpay-unwrap-lock", input, output] => {
+            let mut order: postfiat_types::OwnedUnwrapOrderV3 =
+                serde_json::from_slice(&bounded_read(input, 128 * 1024)?)
+                    .map_err(|_| "invalid unsigned FastPay unwrap")?;
+            if !order.recovery.lock_id.is_empty() {
+                return Err("expected a fresh order without a lock ID".into());
+            }
+            order.recovery.lock_id = postfiat_types::fastpay_unwrap_lock_id_v1(&order);
+            create_file(
+                output,
+                &serde_json::to_vec(&order).map_err(|_| "cannot encode FastPay unwrap")?,
+            )
+        }
         ["fastpay-cosign", chain, gen, ver, path, epoch, input, output] => {
             let mut d = domain(chain, gen, ver)?;
             d.chain_hash = hash;

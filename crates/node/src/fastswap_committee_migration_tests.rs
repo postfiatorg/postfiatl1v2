@@ -141,7 +141,7 @@ fn node(shape: Shape) -> Node {
                 validator_id: member.validator_id.clone(),
                 signature: Vec::new(),
             };
-            vote.signature = ml_dsa_65_sign_with_context(
+            vote.signature = postfiat_crypto_provider::ml_dsa_65_sign_with_context(
                 key,
                 &vote.signing_bytes().expect("vote bytes"),
                 FASTLANE_CHECKPOINT_CONTEXT_V1,

@@ -1279,6 +1279,17 @@ pub struct FastPayCancelAttestationV1 {
     pub signature_hex: String,
 }
 
+// The registered committee selects the suite at verification. Only the
+// exact ML-DSA-87 signature width extends the legacy decoder bound.
+fn fastpay_signature_hex_bound(signature: &str) -> usize {
+    let profile_width = crate::validator_profile::ACTIVE.signature_len() * 2;
+    if cfg!(feature = "new-devnet-accounts") && signature.len() == profile_width {
+        profile_width
+    } else {
+        MAX_TRANSFER_SIGNATURE_HEX_LEN
+    }
+}
+
 impl FastPayCancelAttestationV1 {
     pub fn validate_signing_shape(&self) -> Result<(), String> {
         if self.schema != FASTPAY_CANCEL_ATTESTATION_SCHEMA_V1
@@ -1302,7 +1313,7 @@ impl FastPayCancelAttestationV1 {
         validate_lower_hex_max(
             "cancel_attestation.signature_hex",
             &self.signature_hex,
-            MAX_TRANSFER_SIGNATURE_HEX_LEN,
+            fastpay_signature_hex_bound(&self.signature_hex),
         )
     }
 
@@ -1458,7 +1469,7 @@ impl FastPayApplyAckV1 {
         validate_lower_hex_max(
             "fastpay_ack.signature_hex",
             &self.signature_hex,
-            MAX_TRANSFER_SIGNATURE_HEX_LEN,
+            fastpay_signature_hex_bound(&self.signature_hex),
         )
     }
 }
@@ -1900,7 +1911,7 @@ impl FastPayFenceStatusV2 {
         validate_lower_hex_max(
             "fence_status.signature_hex",
             &self.signature_hex,
-            MAX_TRANSFER_SIGNATURE_HEX_LEN,
+            fastpay_signature_hex_bound(&self.signature_hex),
         )
     }
 

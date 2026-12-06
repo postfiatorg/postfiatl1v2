@@ -151,6 +151,23 @@ impl ValidatorChange {
         journal: &[Self],
         included: u64,
     ) -> Result<(), String> {
+        self.check_with_nonce(
+            genesis,
+            genesis_hash,
+            journal,
+            included,
+            journal.last().map_or(0, |change| change.nonce),
+        )
+    }
+
+    pub fn check_with_nonce(
+        &self,
+        genesis: &Genesis,
+        genesis_hash: &str,
+        journal: &[Self],
+        included: u64,
+        last_nonce: u64,
+    ) -> Result<(), String> {
         let profile = genesis
             .validator_profile
             .as_ref()
@@ -159,7 +176,7 @@ impl ValidatorChange {
         if self.first_effective <= included
             || included == 0
             || self.nonce
-                != (journal.len() as u64)
+                != last_nonce
                     .checked_add(1)
                     .ok_or("validator nonce overflow")?
         {
@@ -227,21 +244,30 @@ impl ValidatorChange {
         }
         epoch.apply(self)?;
         epoch.digest(hash)?;
-        if self.governance.len() < usize::from(profile.governance_threshold)
-            || self.governance.len() > profile.governance.len()
-            || self
-                .governance
-                .windows(2)
-                .any(|w| w[0].position >= w[1].position)
+        profile.verify_approvals(&self.governance, |id| {
+            self.approval_message(genesis_hash, id)
+        })
+    }
+}
+
+impl ValidatorGenesis {
+    fn verify_approvals(
+        &self,
+        approvals: &[Approval],
+        message: impl Fn(&str) -> Result<Vec<u8>, String>,
+    ) -> Result<(), String> {
+        if approvals.len() < usize::from(self.governance_threshold)
+            || approvals.len() > self.governance.len()
+            || approvals.windows(2).any(|w| w[0].position >= w[1].position)
         {
             return Err("invalid governance quorum".into());
         }
-        for approval in &self.governance {
-            let member = profile
+        for approval in approvals {
+            let member = self
                 .governance
                 .get(usize::from(approval.position))
                 .ok_or("unknown governance signer")?;
-            let msg = self.approval_message(genesis_hash, &member.member_id)?;
+            let msg = message(&member.member_id)?;
             signature::verify(
                 EMERGENCY,
                 &public_key(EMERGENCY, &member.public_key)?,
@@ -252,5 +278,62 @@ impl ValidatorChange {
             .map_err(|_| "invalid governance approval")?;
         }
         Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GovernanceBatchApproval {
+    pub nonce: u64,
+    pub inclusion_height: u64,
+    pub signatures: Vec<Approval>,
+}
+
+impl GovernanceBatchApproval {
+    pub fn signing_message(
+        &self,
+        genesis: &Genesis,
+        genesis_hash: &str,
+        batch: &crate::GovernanceActionBatch,
+        member: &str,
+    ) -> Result<Vec<u8>, String> {
+        let mut unsigned = batch.clone();
+        unsigned.profile_approval = None;
+        let hash = genesis
+            .root_account_hash
+            .ok_or("missing governance profile")?;
+        let payload = serde_json::to_vec(&unsigned).map_err(|e| e.to_string())?;
+        let mut msg = b"postfiat.governance.batch.v2".to_vec();
+        msg.extend(proof_bytes(genesis_hash, 48)?);
+        msg.extend(self.nonce.to_be_bytes());
+        msg.extend(self.inclusion_height.to_be_bytes());
+        msg.extend(hash.digest(&[&payload]));
+        put_bytes(&mut msg, member.as_bytes())?;
+        msg.push(compact_scheme_tag(EMERGENCY));
+        Ok(msg)
+    }
+}
+
+pub fn verify_batch_approval(
+    genesis: &Genesis,
+    genesis_hash: &str,
+    state: &crate::GovernanceState,
+    batch: &crate::GovernanceActionBatch,
+    height: u64,
+) -> Result<(), String> {
+    match (&genesis.validator_profile, &batch.profile_approval) {
+        (None, None) => Ok(()),
+        (Some(profile), Some(witness)) if batch.validator_change.is_none() => {
+            if height == 0
+                || witness.inclusion_height != height
+                || Some(witness.nonce) != state.profile_governance_nonce.checked_add(1)
+            {
+                return Err("governance batch nonce or inclusion height mismatch".into());
+            }
+            profile.verify_approvals(&witness.signatures, |member| {
+                witness.signing_message(genesis, genesis_hash, batch, member)
+            })
+        }
+        _ => Err("governance approval differs from the genesis profile".into()),
     }
 }

@@ -1,4 +1,4 @@
-//! Generate a disposable six-member genesis and two signed governance batches.
+//! Generate a disposable six-member genesis and signed governance batches.
 use postfiat_crypto_provider::{
     bytes_to_hex,
     signature::{keygen, sign, SignatureKeyPair},
@@ -15,6 +15,8 @@ use std::{
     path::Path,
 };
 use zeroize::Zeroizing;
+#[path = "../../types/test_support/validator_registrations.rs"]
+mod validator_registrations;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 fn write(dir: &Path, name: &str, value: &impl Serialize) -> Result<()> {
@@ -64,57 +66,14 @@ fn main() -> Result<()> {
     g.consensus_v2_activation_height = Some(1);
     g.compact_vote_activation_height = Some(1);
     g.heartbeat_block_activation_height = Some(1);
-    let gov = keygen(EMERGENCY)?;
-    let mut profile = ValidatorGenesis {
-        nonce_hex: bytes_to_hex(&gov.public_key[..32]),
-        validators: vec![],
-        governance: vec![ProfileGovernanceKey {
-            member_id: "council-0".into(),
-            public_key: bytes_to_hex(&gov.public_key),
-        }],
-        governance_threshold: 1,
-    };
-    let mut keys = vec![];
-    for i in 0..6 {
-        let id = format!("validator-{i}");
-        let active = keygen(ACTIVE)?;
-        let emergency = keygen(EMERGENCY)?;
-        let link = keygen(EMERGENCY)?;
-        signer_file(dir, &format!("{id}-active.json"), &id, &active)?;
-        signer_file(dir, &format!("{id}-emergency.json"), &id, &emergency)?;
-        signer_file(dir, &format!("{id}-link.json"), &id, &link)?;
-        profile.validators.push(ValidatorRegistration {
-            binding: ValidatorBinding {
-                validator_id: id,
-                vote_key: bytes_to_hex(&active.public_key),
-                emergency_key: bytes_to_hex(&emergency.public_key),
-                link_key: bytes_to_hex(&link.public_key),
-            },
-            vote_proof: String::new(),
-            emergency_proof: String::new(),
-            link_proof: String::new(),
-        });
-        keys.push((active, emergency, link));
-    }
-    let descriptor = profile.descriptor_digest(&g)?;
-    for (m, (active, emergency, link)) in profile.validators.iter_mut().zip(&keys) {
-        for (slot, key, proof) in [
-            (0, active, &mut m.vote_proof),
-            (2, emergency, &mut m.emergency_proof),
-            (3, link, &mut m.link_proof),
-        ] {
-            let msg =
-                ValidatorGenesis::registration_message(&g.chain_id, &descriptor, &m.binding, slot)?;
-            *proof = bytes_to_hex(&sign(
-                key.scheme,
-                &key.private_key,
-                REGISTRATION_CONTEXT,
-                &msg,
-            )?);
+    let (gov, keys) = validator_registrations::register(&mut g)?;
+    let profile = g.validator_profile.as_ref().ok_or("missing profile")?;
+    for (m, (active, emergency, link)) in profile.validators.iter().zip(&keys) {
+        let id = &m.binding.validator_id;
+        for (role, key) in [("active", active), ("emergency", emergency), ("link", link)] {
+            signer_file(dir, &format!("{id}-{role}.json"), id, key)?;
         }
     }
-    g.validator_profile = Some(profile.clone());
-    g.validate()?;
     write(dir, "genesis.json", &g)?;
     let chain = postfiat_execution::genesis_hash(&g);
     let domain = postfiat_mempool_dag::MempoolBatchDomain {
@@ -131,7 +90,7 @@ fn main() -> Result<()> {
     let mut history = vec![];
     let next = keygen(ACTIVE)?;
     signer_file(dir, "validator-0-new.json", "validator-0", &next)?;
-    for (nonce, included, effective) in [(1, 2, 4), (2, 6, 8)] {
+    for (nonce, included, effective) in [(1, 2, 4), (3, 6, 8)] {
         let epoch = profile.epoch_at(&history, included)?;
         let change = if nonce == 1 {
             Change::Rotate {
@@ -176,12 +135,63 @@ fn main() -> Result<()> {
                 &change.approval_message(&chain, "council-0")?,
             )?),
         });
-        change.check(&g, &chain, &history, included)?;
+        change.check_with_nonce(&g, &chain, &history, included, nonce - 1)?;
         let mut batch = GovernanceActionBatch::new("", vec![]);
         batch.validator_change = Some(change.clone());
         batch.batch_id = postfiat_node::validator_change_batch_id(&g, &batch)?;
         write(dir, &format!("change-{nonce}.json"), &batch)?;
         history.push(change);
     }
+    let names = profile
+        .validators
+        .iter()
+        .map(|r| r.binding.validator_id.clone())
+        .collect::<Vec<_>>();
+    let members = profile
+        .validators
+        .iter()
+        .map(|r| (r.binding.validator_id.clone(), r.binding.vote_key.clone()))
+        .collect();
+    let committee = postfiat_types::FastPayRecoveryCommitteeV1::from_public_keys_for_scheme(
+        g.chain_id.clone(),
+        chain.clone(),
+        g.protocol_version,
+        1,
+        4,
+        10004,
+        members,
+        ACTIVE,
+    )?;
+    let policy = postfiat_types::FastPayRecoveryPolicyV1 {
+        schema: postfiat_types::FASTPAY_RECOVERY_POLICY_SCHEMA_V1.into(),
+        retired_schemes: Default::default(),
+        activation_height: 4,
+        max_validity_blocks: 10,
+        max_recovery_blocks: 10,
+    };
+    let mut batch = postfiat_node::unsigned_fastpay_recovery_governance_batch(
+        &g,
+        postfiat_types::FastPayRecoveryGovernancePayloadV1 { policy, committee },
+        names.clone(),
+        names,
+        0,
+    )?;
+    let mut approval = GovernanceBatchApproval {
+        nonce: 2,
+        inclusion_height: 3,
+        signatures: vec![],
+    };
+    let message = approval.signing_message(&g, &chain, &batch, "council-0")?;
+    approval.signatures.push(Approval {
+        position: 0,
+        signature: bytes_to_hex(&sign(
+            EMERGENCY,
+            &gov.private_key,
+            GOVERNANCE_CONTEXT,
+            &message,
+        )?),
+    });
+    batch.profile_approval = Some(approval);
+    write(dir, "fastpay-bootstrap.json", &batch)?;
     Ok(())
 }
