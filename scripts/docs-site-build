@@ -6,6 +6,7 @@ cd "$ROOT"
 
 scripts/docs-site-evidence-index
 scripts/docs-site-redaction-check
+scripts/check-whitepaper-raw-copy
 if [[ -x "$ROOT/.venv-docs/bin/mkdocs" ]]; then
   "$ROOT/.venv-docs/bin/mkdocs" build --strict
 else
