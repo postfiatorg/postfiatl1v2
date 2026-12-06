@@ -226,26 +226,6 @@ pub(super) fn initiate(
     Session::new(secret.as_ref(), &frame.message_id, peer.into(), link, true)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn directional_records_bind_sequence_and_transcript() {
-        let make =
-            |client, t| Session::new(&[3; 32], t, "peer".into(), "public".into(), client).unwrap();
-        let mut a = make(true, "transcript");
-        let first = a.seal(b"Prepare", 100).unwrap();
-        let second = a.seal(b"Precommit", 100).unwrap();
-        let mut b = make(false, "transcript");
-        assert_eq!(b.open(&first, 100).unwrap(), "Prepare");
-        assert_eq!(b.open(&second, 100).unwrap(), "Precommit");
-        assert!(b.open(&first, 100).is_err());
-        assert!(make(true, "transcript").open(&first, 100).is_err());
-        assert!(make(false, "different").open(&first, 100).is_err());
-        assert!(make(false, "transcript").open(&second, 100).is_err());
-    }
-}
-
 /// The existing handlers produce newline-delimited JSON. Seal each complete
 /// answer, including typed rejections, under the connection's response key.
 pub(super) struct Answer<'a, W> {
@@ -279,5 +259,25 @@ impl<W: std::io::Write> std::io::Write for Answer<'_, W> {
     }
     fn flush(&mut self) -> std::io::Result<()> {
         self.writer.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn directional_records_bind_sequence_and_transcript() {
+        let make =
+            |client, t| Session::new(&[3; 32], t, "peer".into(), "public".into(), client).unwrap();
+        let mut a = make(true, "transcript");
+        let first = a.seal(b"Prepare", 100).unwrap();
+        let second = a.seal(b"Precommit", 100).unwrap();
+        let mut b = make(false, "transcript");
+        assert_eq!(b.open(&first, 100).unwrap(), "Prepare");
+        assert_eq!(b.open(&second, 100).unwrap(), "Precommit");
+        assert!(b.open(&first, 100).is_err());
+        assert!(make(true, "transcript").open(&first, 100).is_err());
+        assert!(make(false, "different").open(&first, 100).is_err());
+        assert!(make(false, "transcript").open(&second, 100).is_err());
     }
 }
