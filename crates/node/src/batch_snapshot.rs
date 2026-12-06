@@ -1555,6 +1555,20 @@ enum SnapshotVerificationBasis {
     FinalizedCheckpoint,
 }
 
+pub(super) fn checkpoint_header_roots_match(
+    profile: bool,
+    committed: &postfiat_types::ConsensusV2BlockRef,
+    header: &BlockHeader,
+) -> bool {
+    committed.bridge_exit_root == header.bridge_exit_root
+        && (!profile
+            || (committed.pftl_uniswap_receipt_root == header.pftl_uniswap_receipt_root
+                && committed.external_lane_export_root == header.external_lane_export_root
+                && (header.block_time_ms.is_some() || header.late_votes.is_empty())
+                && committed.time_and_late_votes_root
+                    == optional_time_and_late_votes_root(header.block_time_ms, &header.late_votes)))
+}
+
 pub fn verify_finalized_checkpoint(
     options: NodeOptions,
 ) -> io::Result<FinalizedCheckpointVerificationReport> {
@@ -1783,7 +1797,11 @@ pub fn verify_finalized_checkpoint(
                 &checkpoint.fastpay_pre_state_effects,
             )?
         || committed.state_root != checkpoint.header.state_root
-        || committed.bridge_exit_root != checkpoint.header.bridge_exit_root
+        || !checkpoint_header_roots_match(
+            genesis.validator_profile.is_some(),
+            &committed,
+            &checkpoint.header,
+        )
         || committed.block_id != checkpoint.header.block_hash
         || commit.proposal.proposer != checkpoint.header.proposer
         || commit.proposal.round.view != checkpoint.header.view

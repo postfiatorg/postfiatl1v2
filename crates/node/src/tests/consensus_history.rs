@@ -5391,3 +5391,62 @@ fn profile_timeout_file_round_trips_committee_sized_qcs() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+fn finalized_checkpoint_binds_profile_header_roots() {
+    use postfiat_types::{ConsensusV2BlockRef, LateBlockVote};
+    let mut h = dummy_block_record(1).header;
+    h.block_time_ms = Some(1200);
+    let reference = ConsensusV2BlockRef {
+        height: h.height,
+        block_id: h.block_hash.clone(),
+        parent_block_id: h.parent_hash.clone(),
+        payload_hash: String::new(),
+        state_root: h.state_root.clone(),
+        bridge_exit_root: None,
+        pftl_uniswap_receipt_root: None,
+        external_lane_export_root: None,
+        time_and_late_votes_root: optional_time_and_late_votes_root(h.block_time_ms, &h.late_votes),
+    };
+    let matches = |header: &BlockHeader| {
+        crate::batch_snapshot::checkpoint_header_roots_match(true, &reference, header)
+    };
+    assert!(matches(&h));
+    let mut receipt = h.clone();
+    receipt.pftl_uniswap_receipt_root = Some("a".repeat(96));
+    let mut exports = h.clone();
+    exports.external_lane_export_root = Some("b".repeat(96));
+    let mut later = h.clone();
+    later.block_time_ms = Some(1201);
+    let mut attendance = h.clone();
+    attendance.late_votes.push(LateBlockVote {
+        block_height: 1,
+        block_id: "c".repeat(96),
+        validator: "validator-1".into(),
+        algorithm_id: postfiat_types::validator_profile::ACTIVE
+            .algorithm_id()
+            .into(),
+        signature_hex: String::new(),
+    });
+    let mut pre_clock = attendance.clone();
+    pre_clock.block_time_ms = None;
+    for (which, header) in [
+        ("receipt", receipt),
+        ("exports", exports),
+        ("clock", later),
+        ("attendance", attendance),
+    ] {
+        assert!(
+            !matches(&header),
+            "checkpoint accepted a different {which} commitment"
+        );
+    }
+    let before = ConsensusV2BlockRef {
+        time_and_late_votes_root: None,
+        ..reference
+    };
+    assert!(!crate::batch_snapshot::checkpoint_header_roots_match(
+        true, &before, &pre_clock
+    ));
+}
