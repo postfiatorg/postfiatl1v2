@@ -4910,6 +4910,144 @@ mod tests {
     }
 
     #[cfg(feature = "new-devnet-accounts")]
+    fn settle_guarded_issuer_controls(
+        fixture: &Fixture,
+        canonical: &Path,
+        original: &LedgerState,
+        root: &postfiat_rpc_sdk::root_accounts::RootBackup,
+        day: &postfiat_rpc_sdk::root_accounts::EverydayBackup,
+    ) {
+        use postfiat_rpc_sdk::root_accounts::objects::{sign, Signer};
+        let store = NodeStore::new(canonical);
+        let mut ledger = original.clone();
+        let mut lane = fixture.base.clone();
+        let mut input = fixture.signed.intent.party_0.asset_inputs[0];
+        let before = lane.objects[&input].clone();
+        let issuer = root.address.to_string();
+        assert_ne!(before.owner_address.as_ref(), Some(&issuer));
+        let public = day.restore().unwrap().public_key.clone();
+        let mut rule = lane.asset_rules.remove(&before.asset_rule_hash).unwrap();
+        rule.issuer_address.clone_from(&issuer);
+        rule.issuer_control_pubkey.clone_from(&public);
+        rule.freeze_enabled = true;
+        rule.clawback_enabled = true;
+        let hash = rule.rule_hash().unwrap();
+        lane.asset_rules.insert(hash, rule);
+        for object in lane
+            .objects
+            .values_mut()
+            .filter(|o| o.asset_rule_hash == before.asset_rule_hash)
+        {
+            object.asset_rule_hash = hash;
+        }
+        ledger.fast_lane_asset_rules = lane.asset_rules.values().cloned().collect();
+        store.write_ledger(&ledger).unwrap();
+        let validators = (0..6)
+            .map(|i| {
+                let id = format!("validator-{i}");
+                let mut service = FastSwapValidatorServiceV1::from_parts(
+                    &fixture.root.join(format!("guarded-issuer-{id}")),
+                    lane.clone(),
+                    fixture.committee.clone(),
+                    id.clone(),
+                    fixture.validator_keys[i].clone(),
+                    110,
+                )
+                .unwrap();
+                service.refresh_canonical(canonical).unwrap();
+                (id, Mutex::new(service))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let transport = InMemoryFastSwapTransport {
+            validators: Arc::new(validators),
+        };
+        for (i, action) in [
+            FastAssetControlActionV1::Freeze,
+            FastAssetControlActionV1::Unfreeze,
+            FastAssetControlActionV1::Clawback,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let command = FastAssetControlCommandV1 {
+                domain: fixture.committee.domain.clone(),
+                action,
+                input,
+                issuer_address: issuer.clone(),
+                issuer_control_pubkey: public.clone(),
+                expires_at_height: 120,
+                nonce: [i as u8 + 1; 32],
+            };
+            let terms = serde_json::to_vec(&command).unwrap();
+            let approval = sign("fast-asset-control", &terms, Signer::Approve(day, 1)).unwrap();
+            let signed: SignedFastAssetControlCommandV1 = serde_json::from_slice(
+                &sign("fast-asset-control", &approval, Signer::Cosign(root)).unwrap(),
+            )
+            .unwrap();
+            let mut invalid = signed.clone();
+            *invalid.signature.last_mut().unwrap() ^= 1;
+            for service in transport.validators.values() {
+                let mut service = service.lock().unwrap();
+                assert!(service.asset_control_prepare(&invalid).is_err());
+                assert!(service.state.objects.contains_key(&input));
+                assert!(service.state.reservations.is_empty());
+            }
+            let expected =
+                preview_fast_asset_control(&signed, &fixture.committee, &transport).unwrap();
+            let mut progress =
+                FastAssetControlWalletProgressV1::new(signed, expected.clone()).unwrap();
+            let result = drive_fast_asset_control_three_wave(
+                &mut progress,
+                &fixture.committee,
+                &transport,
+                |_| Ok(()),
+            )
+            .unwrap();
+            assert_eq!(result.effects, expected);
+            reconcile_fast_asset_control_replication(
+                &mut progress,
+                &fixture.committee,
+                &transport,
+                |_| Ok(()),
+            )
+            .unwrap();
+            assert!(expected.fee_burns.is_empty());
+            assert_eq!(expected.consumed, vec![input]);
+            assert_eq!(expected.created.len(), 1);
+            let output = &expected.created[0];
+            assert_eq!(output.key.version, input.version + 1);
+            assert_eq!(output.amount_atoms, before.amount_atoms);
+            assert_eq!(
+                output.owner_address.as_ref(),
+                if action == FastAssetControlActionV1::Clawback {
+                    Some(&issuer)
+                } else {
+                    before.owner_address.as_ref()
+                }
+            );
+            assert_eq!(
+                matches!(
+                    output.control_state,
+                    postfiat_types::FastAssetControlStateV1::Frozen { .. }
+                ),
+                action == FastAssetControlActionV1::Freeze
+            );
+            for service in transport.validators.values() {
+                let service = service.lock().unwrap();
+                assert!(!service.state.objects.contains_key(&input));
+                assert_eq!(service.state.objects.get(&output.key), Some(output));
+                assert!(
+                    service.state.reservations.is_empty()
+                        && service.state.pending_fee_burns.is_empty()
+                );
+            }
+            input = output.key;
+        }
+        assert_eq!(store.read_ledger().unwrap(), ledger);
+        store.write_ledger(original).unwrap();
+    }
+
+    #[cfg(feature = "new-devnet-accounts")]
     #[test]
     fn account_wallets_settle_mixed_mode_fastswap_and_both_fees() {
         use postfiat_rpc_sdk::root_accounts::{
@@ -5020,6 +5158,7 @@ mod tests {
                 history_base_height: 0,
             })
             .unwrap();
+        settle_guarded_issuer_controls(&fixture, &canonical, &ledger, &roots[1], &days[1]);
         verify_expired_cancel(&fixture, Some(&canonical));
         run_persistent_wallet_driver(fixture, Some(&canonical));
     }
