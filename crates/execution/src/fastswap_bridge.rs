@@ -145,6 +145,33 @@ pub fn validate_fastlane_exit_authorization(
     accounts: Option<&LedgerState>,
     signed: &SignedFastLaneExitIntentV1,
 ) -> Result<(), FastLaneBridgeError> {
+    check_exit_authorization(state, accounts, signed, None)
+}
+
+/// Reissue a vote for the exact exit already recorded in the validator store.
+pub fn validate_applied_fastlane_exit(
+    state: &FastLaneStateV1,
+    accounts: Option<&LedgerState>,
+    signed: &SignedFastLaneExitIntentV1,
+    effects: &FastLaneExitEffectsV1,
+) -> Result<(), FastLaneBridgeError> {
+    if signed
+        .intent
+        .exit_id()
+        .map_err(|_| FastLaneBridgeError::Codec)?
+        != effects.exit_id
+    {
+        return Err(FastLaneBridgeError::ExitClaimMismatch);
+    }
+    check_exit_authorization(state, accounts, signed, Some(effects))
+}
+
+fn check_exit_authorization(
+    state: &FastLaneStateV1,
+    accounts: Option<&LedgerState>,
+    signed: &SignedFastLaneExitIntentV1,
+    applied: Option<&FastLaneExitEffectsV1>,
+) -> Result<(), FastLaneBridgeError> {
     let intent = &signed.intent;
     if intent.committee != state.committee
         || intent.amount_atoms == 0
@@ -157,8 +184,15 @@ pub fn validate_fastlane_exit_authorization(
         .map_err(|_| FastLaneBridgeError::Codec)?;
     if let Some(ledger) = accounts.filter(|l| l.everyday_key_owners.is_some()) {
         if !postfiat_types::root_accounts::RootAddress::is_canonical(&intent.destination_address)
-            || !inputs_name_owner(state, intent.inputs.iter(), &intent.owner_address)
-            || !crate::verify_lane_account(
+            || !match applied {
+                Some(effects) => {
+                    effects.claim.owner_address.as_ref() == Some(&intent.owner_address)
+                        && effects.claim.owner_pubkey == intent.owner_pubkey
+                        && effects.consumed == intent.inputs
+                }
+                None => inputs_name_owner(state, intent.inputs.iter(), &intent.owner_address),
+            }
+            || !crate::fastswap::verify_lane_authority(
                 ledger,
                 &intent.owner_address,
                 &signed.algorithm_id,
@@ -166,6 +200,7 @@ pub fn validate_fastlane_exit_authorization(
                 FASTLANE_EXIT_CONTEXT_V1,
                 &canonical,
                 &signed.signature,
+                applied.is_some(),
             )
         {
             return Err(FastLaneBridgeError::InvalidSignature);

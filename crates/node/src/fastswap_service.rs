@@ -7,7 +7,7 @@ use postfiat_execution::{
     fastswap::validate_fastswap_admission, fastswap_bridge::validate_fastlane_exit,
 };
 
-use postfiat_execution::fastswap_bridge::validate_fastlane_exit_authorization;
+use postfiat_execution::fastswap_bridge::validate_applied_fastlane_exit;
 use postfiat_execution::fastswap_checkpoint::{
     build_fastlane_checkpoint, fastlane_checkpoint_drain_ready, fastlane_checkpoint_rotation_ready,
     verify_fastlane_checkpoint_certificate,
@@ -1467,13 +1467,27 @@ impl FastSwapValidatorServiceV1 {
         if limit == 0 || limit > 100 {
             return Err(invalid_input("FastSwap object limit must be in 1..=100"));
         }
+        let bindings = self
+            .account_ledger
+            .as_ref()
+            .and_then(|l| l.everyday_key_owners.as_ref());
+        let owner = bindings.and_then(|index| {
+            index.get(&postfiat_types::root_accounts::everyday_key_fingerprint(
+                owner_pubkey,
+            ))
+        });
         let mut objects = self
             .state
             .objects
             .iter()
             .filter(|(key, object)| {
                 cursor.is_none_or(|cursor| **key > cursor)
-                    && object.owner_pubkey == owner_pubkey
+                    && match bindings {
+                        Some(_) => owner.is_some_and(|binding| {
+                            object.owner_address.as_ref() == Some(&binding.owner)
+                        }),
+                        None => object.owner_pubkey == owner_pubkey,
+                    }
                     && asset_id.is_none_or(|asset| object.asset_id == asset)
             })
             .map(|(_, object)| object.clone())
@@ -1538,10 +1552,11 @@ impl FastSwapValidatorServiceV1 {
             .applied_exit_effects(exit_id)
             .map_err(store_error)?
         {
-            validate_fastlane_exit_authorization(
+            validate_applied_fastlane_exit(
                 &self.state,
                 self.account_ledger.as_deref(),
                 signed,
+                &existing,
             )
             .map_err(|error| {
                 invalid_input(&format!("FastLane exit authorization failed: {error:?}"))
@@ -4295,6 +4310,144 @@ mod tests {
         }));
         drop(transport);
         fs::remove_dir_all(&fixture.root).expect("cleanup");
+    }
+
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn applied_exit_and_object_query_follow_account_rotation() {
+        use postfiat_crypto_provider::{bytes_to_hex, signature};
+        use postfiat_types::root_accounts::{
+            everyday_key_fingerprint, everyday_lane_context, KeyAppointment, RootAddress, EVERYDAY,
+        };
+        let fixture = fixture();
+        let old = signature::keygen_from_seed(EVERYDAY, &[31; 32]).unwrap();
+        let next = signature::keygen_from_seed(EVERYDAY, &[32; 32]).unwrap();
+        let root = RootAddress([9; 32]).to_string();
+        let offered = &fixture.signed.intent.party_0;
+        let mut base = fixture.base.clone();
+        for input in &offered.asset_inputs {
+            let object = base.objects.get_mut(input).unwrap();
+            object.owner_address = Some(root.clone());
+            object.owner_pubkey.clone_from(&old.public_key);
+        }
+        let make_service = |base: FastLaneStateV1| {
+            FastSwapValidatorServiceV1::from_parts(
+                &fixture.root.join("root-exit"),
+                base,
+                fixture.committee.clone(),
+                "validator-0".to_string(),
+                fixture.validator_keys[0].clone(),
+                110,
+            )
+            .unwrap()
+        };
+        let old_hex = bytes_to_hex(&old.public_key);
+        let mut owner = postfiat_types::Account::new(&root, 1000, Some(old_hex));
+        owner.root_authority = Some(postfiat_types::RootAuthority {
+            epochs: vec![],
+            epoch: 1,
+            everyday_scheme: EVERYDAY.algorithm_id().into(),
+            root_public_key_hex: String::new(),
+            free_edit: true,
+            protection_fees: 0,
+        });
+        let mut ledger = LedgerState::new(vec![owner]);
+        ledger.everyday_key_owners = Some(
+            [(
+                everyday_key_fingerprint(&old.public_key),
+                KeyAppointment {
+                    owner: root.clone(),
+                    epoch: 1,
+                },
+            )]
+            .into(),
+        );
+        let mut node = make_service(base.clone());
+        node.account_ledger = Some(std::sync::Arc::new(ledger.clone()));
+        let intent = FastLaneExitIntentV1 {
+            committee: fixture.committee.domain.clone(),
+            owner_address: root.clone(),
+            owner_pubkey: old.public_key.clone(),
+            inputs: offered.asset_inputs.clone(),
+            asset_id: offered.offered_asset_id,
+            asset_rule_hash: offered.offered_asset_rule_hash,
+            amount_atoms: 10,
+            destination_address: root.clone(),
+            nonce: [31; 32],
+        };
+        let signed = SignedFastLaneExitIntentV1 {
+            signature: signature::sign(
+                EVERYDAY,
+                &old.private_key,
+                &everyday_lane_context(FASTLANE_EXIT_CONTEXT_V1, 1),
+                &intent.canonical_bytes().unwrap(),
+            )
+            .unwrap(),
+            algorithm_id: EVERYDAY.algorithm_id().into(),
+            intent,
+        };
+        let first = node.exit(&signed).unwrap();
+        assert!(offered
+            .asset_inputs
+            .iter()
+            .all(|k| !node.state.objects.contains_key(k)));
+        drop(node);
+        let mut node = make_service(base.clone());
+        // A guard edit advances the epoch while retaining the same everyday key.
+        let mut guarded = ledger.clone();
+        let authority = guarded.accounts[0].root_authority.as_mut().unwrap();
+        authority.epoch = 2;
+        authority
+            .epochs
+            .push(postfiat_types::root_accounts::EverydayEpoch {
+                epoch: 1,
+                public_key_hex: bytes_to_hex(&old.public_key),
+                everyday_scheme: EVERYDAY.algorithm_id().into(),
+                guard: false,
+                active_from_height: 1,
+                superseded_at_height: Some(2),
+            });
+        guarded
+            .everyday_key_owners
+            .as_mut()
+            .unwrap()
+            .get_mut(&everyday_key_fingerprint(&old.public_key))
+            .unwrap()
+            .epoch = 2;
+        node.account_ledger = Some(std::sync::Arc::new(guarded));
+        assert_eq!(
+            first.signing_bytes().unwrap(),
+            node.exit(&signed).unwrap().signing_bytes().unwrap()
+        );
+        ledger.accounts[0].public_key_hex = Some(bytes_to_hex(&next.public_key));
+        ledger.accounts[0].root_authority.as_mut().unwrap().epoch = 2;
+        ledger.everyday_key_owners.as_mut().unwrap().insert(
+            everyday_key_fingerprint(&next.public_key),
+            KeyAppointment {
+                owner: root.clone(),
+                epoch: 2,
+            },
+        );
+        node.account_ledger = Some(std::sync::Arc::new(ledger));
+        assert_eq!(
+            first.signing_bytes().unwrap(),
+            node.exit(&signed).unwrap().signing_bytes().unwrap()
+        );
+        let mut invalid = signed.clone();
+        invalid.signature[0] ^= 1;
+        assert!(node.exit(&invalid).is_err());
+        // A remaining object credited before the replacement is still discoverable.
+        let mut remaining = base.objects[&offered.asset_inputs[0]].clone();
+        remaining.key.version += 1;
+        node.state.objects.insert(remaining.key, remaining.clone());
+        assert_eq!(
+            node.objects(&next.public_key, Some(offered.offered_asset_id), None, 100)
+                .unwrap()
+                .objects,
+            vec![remaining]
+        );
+        drop(node);
+        fs::remove_dir_all(&fixture.root).unwrap();
     }
 
     #[test]

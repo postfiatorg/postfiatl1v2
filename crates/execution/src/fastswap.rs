@@ -424,9 +424,26 @@ pub(super) fn verify_lane_authority(
                     ))
                 })
                 .is_some_and(|binding| {
-                    binding.owner == address
-                        && crate::verify_at_epoch(key, domain, message, signature, binding.epoch)
-                            .is_ok()
+                    if binding.owner != address {
+                        return false;
+                    }
+                    let verifies = |epoch| {
+                        crate::verify_at_epoch(key, domain, message, signature, epoch).is_ok()
+                    };
+                    if verifies(binding.epoch) {
+                        return true;
+                    }
+                    let public = postfiat_crypto_provider::bytes_to_hex(key);
+                    ledger
+                        .account(address)
+                        .and_then(|a| a.root_authority.as_ref())
+                        .is_some_and(|auth| {
+                            auth.epochs.iter().rev().any(|row| {
+                                row.epoch != binding.epoch
+                                    && row.public_key_hex == public
+                                    && verifies(row.epoch)
+                            })
+                        })
                 });
     }
     let _ = certified;
