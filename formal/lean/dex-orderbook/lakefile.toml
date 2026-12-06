@@ -1,0 +1,10 @@
+name = "dex_orderbook"
+version = "0.1.0"
+defaultTargets = ["DexOrderbook", "dex_orderbook_check"]
+
+[[lean_lib]]
+name = "DexOrderbook"
+
+[[lean_exe]]
+name = "dex_orderbook_check"
+root = "Main"

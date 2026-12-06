@@ -1,0 +1,10 @@
+name = "identity_flags"
+version = "0.1.0"
+defaultTargets = ["IdentityFlags", "identity_flags_check"]
+
+[[lean_lib]]
+name = "IdentityFlags"
+
+[[lean_exe]]
+name = "identity_flags_check"
+root = "Main"

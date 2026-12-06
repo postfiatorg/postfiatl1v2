@@ -1,0 +1,10 @@
+id = "tasks"
+title = "Task Node tasks"
+
+[[kpi]]
+name = "Contributor task creators"
+unit = "users/24h"
+measurement = "Distinct accounts in the repository-contributor snapshot that created a task in its trailing 24 hours."
+source = "command:activity-count"
+informational = true
+max_age_seconds = 3600

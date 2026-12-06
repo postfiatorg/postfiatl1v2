@@ -1,0 +1,10 @@
+name = "crypto_provider"
+version = "0.1.0"
+defaultTargets = ["CryptoProvider", "crypto_provider_check"]
+
+[[lean_lib]]
+name = "CryptoProvider"
+
+[[lean_exe]]
+name = "crypto_provider_check"
+root = "Main"

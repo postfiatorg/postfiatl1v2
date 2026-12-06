@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Reproduce the Part S wire vectors and Part B frame table without a node."""
+
+import hashlib
+import hmac
+import re
+import struct
+import unittest
+from pathlib import Path
+
+SPECS = Path(__file__).resolve().parents[1] / "docs/specs"
+EMPTY = bytes(48)
+
+
+def hash384(data):
+    return hashlib.sha3_384(data).digest()
+
+
+def blob(data):
+    return struct.pack(">I", len(data)) + data
+
+
+def state_root(rows):
+    entries = []
+    for key, value in rows.items():
+        path = hash384(b"\x03" + key)
+        value_hash = hash384(b"\x02" + value)
+        leaf = hash384(b"\x00" + path + value_hash)
+        entries.append((int.from_bytes(path, "big"), leaf))
+
+    def fold(group, bit):
+        if not group:
+            return EMPTY
+        if len(group) == 1:
+            return group[0][1]
+        if bit < 0:
+            raise ValueError("distinct keys have identical paths")
+        left = [item for item in group if not item[0] & (1 << bit)]
+        right = [item for item in group if item[0] & (1 << bit)]
+        return hash384(b"\x01" + fold(left, bit - 1) + fold(right, bit - 1))
+
+    return fold(entries, 383)
+
+
+def wrap(root):
+    return hash384(b"\x04postfiat.state.sbk1\x00\x01T" + EMPTY + struct.pack(">I", 1) + root)
+
+
+def sha256(data):
+    return hashlib.sha256(data).digest()
+
+
+def u64(n):
+    return struct.pack(">Q", n)
+
+
+def seal(key, value):
+    prefix = b"postfiat.transactional-store.value.v1\x00\x00\x08state_v1"
+    mac = hmac.digest(bytes(range(32)), prefix + blob(key) + u64(len(value)) + value, "sha3_384")
+    return b"\x01" + mac + value
+
+
+def journal(height, before, after, previous_due, previous_root, due, evidence):
+    ops = []
+    for key in sorted(before.keys() | after.keys()):
+        if before.get(key) == after.get(key):
+            continue
+        old = b"\x01" + hash384(b"\x02" + before[key]) if key in before else b"\x00"
+        if key in after:
+            ops.append(b"\x01" + blob(key) + old + blob(seal(key, after[key])))
+        else:
+            ops.append(b"\x02" + blob(key) + old)
+    root = state_root(after)
+    roots = b"\x01" + root + b"\x01" + wrap(root) if due else b"\x00\x00"
+    # Tape IDs are repeated octets 00, 11, 22, 33.
+    body = b"".join([
+        b"PFWAL2", u64(height), bytes([(height - 1) * 17]) * 48, bytes([height * 17]) * 48,
+        u64(previous_due), previous_root, roots, blob(evidence),
+        struct.pack(">II", 0, len(ops)), *ops,
+    ])
+    prefix = u64(8 + len(body) + 32) + body
+    return prefix + sha256(prefix)
+
+
+def extend_archive(previous, first, last, segment):
+    return sha256(b"PFARC1" + previous + u64(first) + u64(last) + u64(len(segment)) + sha256(segment))
+
+
+class SpecificationVectors(unittest.TestCase):
+    def test_storage_vectors(self):
+        spec = (SPECS / "ledger-state-by-key-v1.md").read_text()
+        at1 = {b"a": b""}
+        at2 = {b"a": b"v", b"b": b"v", b"d": b"", b"e": b"x"}
+        at3 = dict(at2)
+        del at3[b"e"]
+        singleton = state_root(at1)
+        pair = state_root({b"a": b"", b"b": b"v"})
+        self.assertEqual(state_root({}), EMPTY)
+        self.assertNotEqual(singleton, EMPTY)
+        self.assertEqual(pair, state_root({b"b": b"v", b"a": b""}))
+        rec1 = journal(1, {}, at1, 0, wrap(EMPTY), True, b"X")
+        rec2 = journal(2, at1, at2, 1, wrap(singleton), False, b"Y")
+        rec3 = journal(3, at2, at3, 1, wrap(singleton), True, b"Z")
+        self.assertEqual(len(rec1), 377)
+
+        path_order = sorted(at3, key=lambda key: hash384(b"\x03" + key))
+        self.assertEqual(path_order, [b"d", b"a", b"b"])
+        self.assertNotEqual(path_order, sorted(at3))
+        self.assertNotEqual(path_order, sorted(at3, key=hash384))
+        rows = b"".join(blob(key) + blob(seal(key, at3[key])) for key in path_order)
+        a1 = extend_archive(bytes(32), 1, 1, blob(b"X"))
+        a3 = extend_archive(a1, 2, 3, blob(b"Y") + blob(b"Z"))
+        root = state_root(at3)
+        manifest = b"".join([
+            b"PFCHK3", EMPTY, u64(3), bytes([0x33]) * 48, struct.pack(">I", 1),
+            root, wrap(root), u64(len(at3)), u64(len(rows)), sha256(rows), a3,
+            b"\x01" + blob(b"Z"),
+        ])
+        actual = [singleton, pair, wrap(singleton), seal(b"a", b"")[1:], sha256(rec1),
+                  sha256(rec2), sha256(rec3), rows, a3, manifest, sha256(manifest)]
+        expected = re.findall(r"^\| [^|]+ \| ([0-9a-f]+) \|$", spec, re.MULTILINE)
+        self.assertEqual([value.hex() for value in actual], expected)
+
+    def test_frame_table(self):
+        spec = (SPECS / "block-and-vote-format-v1.md").read_text()
+        samples = [row for row in spec.splitlines() if row.startswith("| `n = ")]
+        self.assertEqual(len(samples), 10)
+        limit = 4 * 1024**2
+        payload = 2 * 1024**2
+        for row in samples:
+            columns = row.strip("| ").split("|")
+            n, k = map(int, re.findall(r"\d+", columns[0]))
+            with self.subTest(n=n, k=k):
+                self.assertLessEqual(k, n)
+                vote_set = 54 + k * (5 + 4627)
+                qc = 1 + 16 + 1 + 1 + 657 + 4 + vote_set
+                tc = 1 + 16 + 1 + 723 + 2 + k * 723 + 4 + vote_set
+                proposal = 6138
+                refs = 2 + k * 48
+                live = 4665 + 4 + payload + 4 + proposal + 5 + tc + refs
+                core_commit = 1 + proposal + 2 * (4 + qc) + 5 + tc + refs
+                core = 4665 + 8 + payload + core_commit
+                per_frame = (limit - 4665 - 10) // (4 + qc)
+                frames = (k + per_frame - 1) // per_frame
+                archive = 20 + payload + core_commit + k * (4 + qc - 48)
+                actual = [qc, tc, live, core, limit - core, frames, archive]
+                expected = [int(cell.split()[0].replace(",", "")) for cell in columns[1:]]
+                self.assertEqual(actual, expected)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,10 @@
+name = "message_protocol"
+version = "0.1.0"
+defaultTargets = ["MessageProtocol", "message_protocol_check"]
+
+[[lean_lib]]
+name = "MessageProtocol"
+
+[[lean_exe]]
+name = "message_protocol_check"
+root = "Main"
