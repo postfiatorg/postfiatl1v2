@@ -2841,8 +2841,10 @@ pub fn vault_bridge_withdrawal_execution_observation_root(
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultBridgeWithdrawalExecutionAttestation {
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observer_scheme: Option<String>,
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_grant: Option<WithdrawalObserverGrant>,
     pub attestor: String,

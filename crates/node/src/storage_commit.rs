@@ -1033,12 +1033,16 @@ pub(super) fn quote_signed_asset_transaction(
     operation: AssetTransactionOperation,
 ) -> io::Result<SignedAssetTransaction> {
     let scheme = genesis.account_signature_scheme(operation.is_root_control());
-    quote_asset_for_scheme(genesis,scheme,source,fee,sequence,operation)
+    quote_asset_for_scheme(genesis, scheme, source, fee, sequence, operation)
 }
 
 pub(super) fn quote_asset_for_scheme(
-    genesis: &Genesis, scheme: postfiat_crypto_provider::signature::SignatureScheme,
-    source: String, fee: u64, sequence: u64, operation: AssetTransactionOperation,
+    genesis: &Genesis,
+    scheme: postfiat_crypto_provider::signature::SignatureScheme,
+    source: String,
+    fee: u64,
+    sequence: u64,
+    operation: AssetTransactionOperation,
 ) -> io::Result<SignedAssetTransaction> {
     let transaction_kind = operation.transaction_kind().to_string();
     let unsigned = UnsignedAssetTransaction {

@@ -2370,9 +2370,17 @@ pub fn metrics(options: NodeOptions) -> io::Result<NodeMetrics> {
     })
 }
 
-fn quoted_account_scheme(genesis: &Genesis, sender: &postfiat_types::Account, root: bool) -> postfiat_crypto_provider::signature::SignatureScheme {
+fn quoted_account_scheme(
+    genesis: &Genesis,
+    sender: &postfiat_types::Account,
+    root: bool,
+) -> postfiat_crypto_provider::signature::SignatureScheme {
     if !root && genesis.root_account_hash.is_some() {
-        if let Some(scheme) = sender.root_authority.as_ref().and_then(|a| postfiat_types::root_accounts::everyday_scheme(&a.everyday_scheme)) {
+        if let Some(scheme) = sender
+            .root_authority
+            .as_ref()
+            .and_then(|a| postfiat_types::root_accounts::everyday_scheme(&a.everyday_scheme))
+        {
             return scheme;
         }
     }
@@ -2454,7 +2462,7 @@ pub fn transfer_fee_quote(options: TransferFeeQuoteOptions) -> io::Result<Transf
             if memos.is_empty() {
                 let signed = quote_signed_transfer(
                     &genesis,
-                    quoted_account_scheme(&genesis,sender,false),
+                    quoted_account_scheme(&genesis, sender, false),
                     options.from.clone(),
                     options.to.clone(),
                     options.amount,
@@ -2471,7 +2479,7 @@ pub fn transfer_fee_quote(options: TransferFeeQuoteOptions) -> io::Result<Transf
             } else {
                 let signed = quote_signed_payment_v2(
                     &genesis,
-                    quoted_account_scheme(&genesis,sender,false),
+                    quoted_account_scheme(&genesis, sender, false),
                     options.from.clone(),
                     options.to.clone(),
                     options.amount,
@@ -2730,7 +2738,7 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
     let (base_asset_fee, state_expansion_fee, minimum_fee, weight_bytes) = loop {
         let signed = crate::storage_commit::quote_asset_for_scheme(
             &genesis,
-            quoted_account_scheme(&genesis,sender,operation.is_root_control()),
+            quoted_account_scheme(&genesis, sender, operation.is_root_control()),
             options.source.clone(),
             fee,
             sequence,

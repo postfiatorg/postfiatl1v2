@@ -14,3 +14,13 @@ Baseline `07cfd0694`. The [signature specification](https://github.com/postfiato
 | Wallet | Expose policy, remaining allowance, outstanding rights, mode-specific signing, verified restore and loss recovery. Rehearse the commands against six local processes and measure each root signature and encoded transaction. |
 | Proof interfaces | Solana deposit and PQ funding/exit need new authenticated statements and wallet/prover/verifier vectors. Private note recovery also needs the committed recovery binding and original note witnesses. |
 | Profile qualification | Independent address/state/intent vectors, archive replay, operation inventory and receipt-level exercise of guard and retirement boundaries. The baseline operation inventory includes a bonded fast-ingress business rejection. |
+
+## Running the account wallet
+
+Build the node and wallet with `new-devnet-accounts`. The offline signer lists its arguments with `postfiat-root-account --help`. The Python client lists its RPC commands with `python -m postfiat_rpc.root_account --help`.
+
+* Use `payment-limit` to sign a native allowance or turn the guard off. `inspect` in the Python client shows the committed window, usage and remaining allowance.
+* Use `approve-business` on the everyday device, then `cosign-business` on the root device. For escrow, offers, NFTs and swap legs, use `approve-object` and `cosign-object`. Both owners sign the same swap terms before `assemble-swap`.
+* A withdrawal observer signs its own entry with `approve-observation` and `cosign-observation` before the settlement payer signs. The grant names the redemption and payer and expires at the signed height.
+* After the retirement height a holder can use `recover-payment`. To install the listed successor, generate a new everyday backup with `everyday … SLH-DSA-SHAKE-256s`, obtain its `consent`, then use the root backup with `replace`.
+* Run `scripts/test-root-account-wallet-cli BINARY_DIRECTORY` for the seven-block spending rehearsal. `scripts/test-root-account-retirement BINARY_DIRECTORY` exercises future roster and suite activation, named cancellation, wallet recovery and replay with disposable local keys.
