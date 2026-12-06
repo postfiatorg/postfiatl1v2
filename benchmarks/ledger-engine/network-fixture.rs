@@ -26,7 +26,10 @@ fn main() -> Result<()> {
     let dir = root.join(node);
     let store = NodeStore::try_new(&dir)?;
     let genesis = store.read_genesis()?;
-    if genesis.chain_id != "ledger-engine-local-v1"
+    if !matches!(
+        genesis.chain_id.as_str(),
+        "ledger-engine-local-v1" | "ledger-engine-growth-1"
+    ) || genesis.validator_count != 6
         || genesis.ledger_engine_activation_height != Some(1)
     {
         return Err("requires the disposable six-validator fixture".into());
