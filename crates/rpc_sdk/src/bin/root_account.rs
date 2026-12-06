@@ -3,7 +3,7 @@ use postfiat_crypto_provider::{bytes_to_hex, hex_to_bytes};
 use postfiat_rpc_sdk::root_accounts::{
     sign_control, Domain, EverydayBackup, Operation, RootBackup,
 };
-use postfiat_types::root_accounts::{ChainHash, EVERYDAY};
+use postfiat_types::root_accounts::ChainHash;
 use serde::Serialize;
 use std::{
     io::{Read, Write},

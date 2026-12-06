@@ -368,7 +368,7 @@ fn atomic_swap_applies_both_legs_fees_sequences_and_receipt_once() {
 
 #[test]
 fn fastswap_prefunded_effects_match_w6_asset_deltas_for_the_same_trade() {
-    use crate::fastswap::validate_fastswap_admission;
+    use crate::fastswap::validate_fastswap_admission_with_ledger;
     use crate::fastswap_bridge::asset_definition_hash;
     use postfiat_types::{
         FastAssetControlStateV1, FastAssetIdV1, FastAssetObjectV1,
@@ -567,13 +567,13 @@ fn fastswap_prefunded_effects_match_w6_asset_deltas_for_the_same_trade() {
             role: 0,
             algorithm_id: fixture_algorithm().into(),
             public_key: hex_to_bytes(&fixture_public(&fixture.owner_0_key)).unwrap(),
-            signature: fixture_context_sign(&fixture.owner_0_key, FASTSWAP_INTENT_CONTEXT_V1, &signing_bytes, false),
+            signature: fixture_context_sign(&fixture.owner_0_key, FASTSWAP_INTENT_CONTEXT_V1, &signing_bytes, true),
         },
         authorization_1: FastSwapAuthorizationV1 {
             role: 1,
             algorithm_id: fixture_algorithm().into(),
             public_key: hex_to_bytes(&fixture_public(&fixture.owner_1_key)).unwrap(),
-            signature: fixture_context_sign(&fixture.owner_1_key, FASTSWAP_INTENT_CONTEXT_V1, &signing_bytes, false),
+            signature: fixture_context_sign(&fixture.owner_1_key, FASTSWAP_INTENT_CONTEXT_V1, &signing_bytes, true),
         },
     };
     let state = FastLaneStateV1 {
@@ -593,7 +593,7 @@ fn fastswap_prefunded_effects_match_w6_asset_deltas_for_the_same_trade() {
         pending_fee_burns: BTreeMap::new(),
         anchored_checkpoints: BTreeSet::new(),
     };
-    let effects = validate_fastswap_admission(&state, &signed, 10)
+    let effects = validate_fastswap_admission_with_ledger(&state, &before, &signed, 10)
         .expect("FastSwap equivalent admission")
         .effects;
 
