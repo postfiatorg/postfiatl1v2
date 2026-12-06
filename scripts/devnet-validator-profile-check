@@ -272,7 +272,9 @@ def account_batch(height, i):
     def submit(operation, family="asset", sender=None, key="daily.json"):
         sender = sender or owner
         quote = rpc(
-            f"{family}_fee_quote", source=sender, operation_json=json.dumps(operation)
+            f"{family}_fee_quote",
+            source=sender,
+            operation_json=json.dumps(operation, separators=(",", ":")),
         )
         fee = quote["minimum_fee"]
         unsigned = dict(
@@ -294,7 +296,11 @@ def account_batch(height, i):
         param = f"signed_{family}_transaction_json"
         rpc(
             f"mempool_submit_signed_{family}_transaction",
-            **{param: (run_dir / out_name).read_text()},
+            **{
+                param: json.dumps(
+                    json.loads((run_dir / out_name).read_text()), separators=(",", ":")
+                )
+            },
         )
 
     def appoint(account, backup, key, prefix):
