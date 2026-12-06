@@ -25,10 +25,12 @@ postfiat-root-account governance-sign CHAIN GENESIS_HEX VERSION BACKUP MEMBER_ID
 postfiat-root-account approve-deposit EVERYDAY_BACKUP EPOCH UNSIGNED_DEPOSIT_JSON APPROVAL_FILE
 postfiat-root-account cosign-deposit ROOT_BACKUP APPROVAL_FILE SIGNED_FILE
 postfiat-root-account recover-deposit ROOT_BACKUP EPOCH UNSIGNED_DEPOSIT_JSON SIGNED_FILE
+postfiat-root-account object-receive RECOVERY_ADDRESS OBJECT_BACKUP DESCRIPTOR_FILE
+postfiat-root-account sign-object-order FAMILY OBJECT_BACKUP EPOCH DESCRIPTOR_FILE UNSIGNED_FILE SIGNED_FILE
 postfiat-root-account bind-holder-permit EXPECTED_OWNER_ADDRESS OWNER_PUBLIC_KEY_FILE PERMIT_JSON OUTPUT_JSON
 postfiat-root-account assemble-fastswap UNSIGNED_FILE AUTHORIZATION_0 AUTHORIZATION_1 TX_FILE
 postfiat-root-account assemble-swap UNSIGNED_FILE AUTHORIZATION_0 AUTHORIZATION_1 TX_FILE
-postfiat-root-account recover-owned CHAIN GENESIS_HEX VERSION ROOT_BACKUP EPOCH ROOT_SEQUENCE FEE OBJECT_ID OBJECT_VERSION AMOUNT SIGNED_FILE
+postfiat-root-account recover-owned CHAIN GENESIS_HEX VERSION ROOT_BACKUP EPOCH ROOT_SEQUENCE FEE OBJECT_ID OBJECT_VERSION AMOUNT SIGNED_FILE [REPLACEMENT_DESCRIPTOR_FILE]
 postfiat-root-account approve-observation CHAIN GENESIS_HEX VERSION EVERYDAY_BACKUP ATTESTOR EPOCH EXPIRY SETTLEMENT_JSON OUTPUT
 postfiat-root-account cosign-observation CHAIN GENESIS_HEX VERSION ROOT_BACKUP ATTESTOR EXPIRY APPROVED_JSON OUTPUT
 postfiat-root-account recover-observation CHAIN GENESIS_HEX VERSION ROOT_BACKUP ATTESTOR EPOCH EXPIRY SETTLEMENT_JSON OUTPUT
@@ -436,6 +438,33 @@ fn run(args: &[String]) -> Result<(), String> {
                 &serde_json::to_vec(&consent).map_err(|_| "cannot encode consent")?,
             )
         }
+        ["object-receive", owner, path, output] => {
+            use postfiat_types::root_accounts::{object_key::ObjectKey, RootAddress};
+            let backup: EverydayBackup = serde_json::from_slice(&bounded_read(path, 8192)?)
+                .map_err(|_| "invalid object backup")?;
+            let owner = owner
+                .parse::<RootAddress>()
+                .map_err(|_| "invalid recovery address")?;
+            let key = backup.restore()?;
+            create_file(
+                output,
+                &ObjectKey::encode(owner, key.scheme, &key.public_key)?,
+            )?;
+            println!("{}", owner.checksummed());
+            Ok(())
+        }
+        ["sign-object-order", family, path, epoch, descriptor, input, output] => {
+            let backup: EverydayBackup = serde_json::from_slice(&bounded_read(path, 8192)?)
+                .map_err(|_| "invalid object backup")?;
+            let signed = postfiat_rpc_sdk::root_accounts::sign_transaction_with_object_key(
+                &backup,
+                number(epoch)?,
+                family,
+                &bounded_read(input, 256 * 1024)?,
+                Some(&bounded_read(descriptor, 8192)?),
+            )?;
+            create_file(output, &signed)
+        }
         ["sign-transfer", backup_path, epoch, input, output]
         | ["sign", _, backup_path, epoch, input, output] => {
             let family = if args[0] == "sign" {
@@ -453,12 +482,19 @@ fn run(args: &[String]) -> Result<(), String> {
             )?;
             create_file(output, &signed)
         }
-        ["recover-owned", chain, gen, ver, path, epoch, seq, fee, id, version, amount, output] => {
+        ["recover-owned", chain, gen, ver, path, epoch, seq, fee, id, version, amount, output, descriptor @ ..]
+            if descriptor.len() <= 1 =>
+        {
             let root: RootBackup = serde_json::from_slice(&bounded_read(path, 4096)?)
                 .map_err(|_| "invalid root backup")?;
             let mut d = domain(chain, gen, ver)?;
             d.chain_hash = root.chain_hash();
+            let rebind_descriptor = descriptor
+                .first()
+                .map(|file| bounded_read(file, 8192).map(|bytes| bytes_to_hex(&bytes)))
+                .transpose()?;
             let object = postfiat_types::RecoverOwnedObject {
+                rebind_descriptor,
                 account: root.address.to_string(),
                 epoch: number(epoch)?,
                 asset: "PFT".into(),

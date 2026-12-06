@@ -4039,6 +4039,8 @@ impl RootPayment {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecoverOwnedObject {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebind_descriptor: Option<String>,
     pub account: String,
     pub epoch: u64,
     pub input: OwnedObjectRef,
@@ -4559,6 +4561,13 @@ impl AssetTransactionOperation {
             Self::RecoverOwnedObject(op) => {
                 if !root_accounts::RootAddress::is_canonical(&op.account) || op.epoch == 0 || op.amount == 0 || op.asset != "PFT" || op.input.version == 0 {
                     return Err("invalid native object recovery terms".into());
+                }
+                if let Some(encoded) = &op.rebind_descriptor {
+                    let bytes = postfiat_crypto_provider::hex_to_bytes(encoded).map_err(|_| "invalid replacement descriptor")?;
+                    let object = root_accounts::object_key::ObjectKey::decode(&bytes).ok_or("invalid replacement descriptor")?;
+                    if object.owner.to_string() != op.account || postfiat_crypto_provider::bytes_to_hex(&bytes) != *encoded {
+                        return Err("replacement descriptor must name the recovery owner".into());
+                    }
                 }
                 validate_lower_hex_len("recover_owned_object.input.id", &op.input.id,64)
             }

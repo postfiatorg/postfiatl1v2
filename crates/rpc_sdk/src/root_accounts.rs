@@ -436,8 +436,28 @@ pub fn sign_everyday_transaction(
     family: &str,
     input: &[u8],
 ) -> std::result::Result<Vec<u8>, String> {
+    sign_transaction_with_object_key(backup, epoch, family, input, None)
+}
+
+pub fn sign_transaction_with_object_key(
+    backup: &EverydayBackup,
+    epoch: u64,
+    family: &str,
+    input: &[u8],
+    descriptor: Option<&[u8]>,
+) -> std::result::Result<Vec<u8>, String> {
+    use postfiat_types::root_accounts::object_key::ObjectKey;
     use postfiat_types::*;
     let key = backup.restore()?;
+    if let Some(encoded) = descriptor {
+        let object = ObjectKey::decode(encoded).ok_or("invalid object receive descriptor")?;
+        if object.public_key != key.public_key
+            || object.scheme != key.scheme
+            || !family.starts_with("fastpay-")
+        {
+            return Err("object credential does not match the order signer".into());
+        }
+    }
     let sign = |scheme: &str, source: &str, bytes: &[u8]| -> std::result::Result<String, String> {
         if epoch == 0 || scheme != key.scheme.algorithm_id() || !RootAddress::is_canonical(source) {
             return Err("expected an appointed root-profile account".into());
@@ -490,12 +510,16 @@ pub fn sign_everyday_transaction(
                 return Err("FastPay owner epoch or lock does not match the order".into());
             }
             let context = postfiat_types::root_accounts::everyday_lane_context($context, epoch);
-            let signature =
-                signature::sign(key.scheme, &key.private_key, &context, &$bytes(&order))
-                    .map_err(|e| e.to_string())?;
+            let order_bytes = $bytes(&order);
+            let message = match descriptor {
+                Some(encoded) => ObjectKey::order_message(encoded, &order_bytes),
+                None => order_bytes,
+            };
+            let signature = signature::sign(key.scheme, &key.private_key, &context, &message)
+                .map_err(|e| e.to_string())?;
             serde_json::to_vec(&$signed {
                 order,
-                owner_pubkey_hex: bytes_to_hex(&key.public_key),
+                owner_pubkey_hex: bytes_to_hex(descriptor.unwrap_or(&key.public_key)),
                 owner_signature_hex: bytes_to_hex(&signature),
             })
             .map_err(|e| e.to_string())
@@ -649,7 +673,19 @@ pub fn cosign_fastpay_order(
     } else {
         postfiat_types::root_accounts::SUCCESSOR
     };
-    signature::verify(scheme, &public, &ctx, &bytes, &everyday).map_err(|e| e.to_string())?;
+    let dedicated = postfiat_types::root_accounts::object_key::ObjectKey::decode(&public);
+    let (signer, bytes) = if let Some(object) = dedicated {
+        if object.owner != backup.address || object.scheme != scheme {
+            return Err("object recovery address or suite differs from this signer".into());
+        }
+        (
+            object.public_key,
+            postfiat_types::root_accounts::object_key::ObjectKey::order_message(&public, &bytes),
+        )
+    } else {
+        (public.as_slice(), bytes)
+    };
+    signature::verify(scheme, signer, &ctx, &bytes, &everyday).map_err(|e| e.to_string())?;
     let root = backup.restore(domain)?;
     let approval = sign_hash_witness(&root.private_key, &ctx, &bytes).map_err(|e| e.to_string())?;
     witness.push_str(&bytes_to_hex(&approval));

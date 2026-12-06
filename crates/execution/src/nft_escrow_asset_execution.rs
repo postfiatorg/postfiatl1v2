@@ -1734,6 +1734,19 @@ fn apply_asset_operation(
             #[cfg(feature = "new-devnet-accounts")]
             if genesis.root_account_hash.is_some() {
                 let idx = root_accounts::recoverable_object(ledger,op,block_height).ok_or(("ineligible_owned_recovery","object version, owner, retirement or reservation does not permit recovery".into()))?;
+                if let Some(descriptor) = &op.rebind_descriptor {
+                    let id = transaction.account_intent().and_then(|intent| intent.object_id(b"postfiat.fastpay.rebound-object.v1").ok())
+                        .ok_or(("invalid_object_intent", "missing object recovery intent".into()))?;
+                    let id = id[..64].to_owned();
+                    if ledger.owned_objects.iter().any(|object| object.id == id) {
+                        return Err(("duplicate_output", "object recovery output already exists".into()));
+                    }
+                    let object = &mut ledger.owned_objects[idx];
+                    object.id = id;
+                    object.version = 1;
+                    object.owner_pubkey_hex.clone_from(descriptor);
+                    return Ok(());
+                }
                 let holder = ledger.account_mut(&op.account).ok_or(("missing_sender","missing object owner".into()))?;
                 holder.balance = holder.balance.checked_add(op.amount).ok_or(("amount_overflow","object recovery amount overflow".into()))?;
                 ledger.owned_objects.remove(idx);

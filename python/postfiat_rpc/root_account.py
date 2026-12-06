@@ -34,6 +34,19 @@ def checked_address(display):
     return "pf" + lower
 
 
+def object_recovery_address(public):
+    prefix = b"PFOBJ\x01"
+    if len(public) in (64, 2592):
+        return None
+    if not public.startswith(prefix) or len(public) <= len(prefix):
+        raise ValueError("invalid FastPay receive descriptor")
+    width = {1: 2592, 2: 64}.get(public[len(prefix)])
+    offset = len(prefix) + 1
+    if width is None or len(public) != offset + 32 + width:
+        raise ValueError("invalid FastPay object-key suite or length")
+    return "pf" + public[offset:offset + 32].hex()
+
+
 def prepare(args):
     client, status, genesis = verified_chain(args.endpoint, args.genesis)
     owner = checked_address(args.owner)
@@ -64,7 +77,10 @@ def prepare(args):
                 "sequence": quote["sequence"], "fee": fee, "amount": args.amount}
     elif args.command == "prepare-deposit":
         destination = args.recipient_key.read_bytes()
-        if len(destination) not in (64, 2592) or args.blocks < 1 or args.fee < 1:
+        recovery = object_recovery_address(destination)
+        if getattr(args, "recovery_address", None) and checked_address(args.recovery_address) != recovery:
+            raise ValueError("receive descriptor differs from the expected recovery address")
+        if args.blocks < 1 or args.fee < 1:
             raise ValueError("invalid everyday public key, validity period or fee")
         body = {"domain": {"chain_id": chain, "genesis_hash": list(bytes.fromhex(digest)), "protocol_version": version},
                 "source_address": owner, "source_pubkey": list(bytes.fromhex(account["public_key_hex"])),
@@ -77,7 +93,13 @@ def prepare(args):
         if not committee["active"] or committee["genesis_hash"] != digest or committee["chain_id"] != chain:
             raise ValueError("active FastPay committee does not match genesis")
         committee = committee["committee"]
-        objects = client.owned_objects_all(account["public_key_hex"])["objects"]
+        object_key = account["public_key_hex"]
+        if getattr(args, "object_descriptor", None):
+            public = args.object_descriptor.read_bytes()
+            if object_recovery_address(public) != owner:
+                raise ValueError("selected object descriptor does not belong to this recovery address")
+            object_key = public.hex()
+        objects = client.owned_objects_all(object_key)["objects"]
         coin = next((c for c in objects if c["id"] == args.object_id), None)
         if not coin or coin["asset"] != "PFT" or args.fee < 1 or args.amount + args.fee > coin["value"]:
             raise ValueError("selected native object cannot fund the amount and fee")
@@ -93,7 +115,10 @@ def prepare(args):
                 "amount": args.amount, "fee": args.fee, "nonce": 1 + secrets.randbelow((1 << 63) - 1)}
     with args.output.open("x", encoding="utf-8") as output:
         json.dump(body, output, separators=(",", ":"))
-    print(json.dumps({"unsigned_file": str(args.output), "epoch": epoch, "height": status["block_height"]}))
+    result = {"unsigned_file": str(args.output), "epoch": epoch, "height": status["block_height"]}
+    if args.command == "prepare-deposit" and recovery:
+        result["recovery_address"] = recovery
+    print(json.dumps(result))
     return 0
 
 
@@ -168,7 +193,7 @@ def main():
     fastpay.add_argument("order", type=Path, help="Signed FastPay v3 order JSON")
     objects = commands.add_parser("objects", help="List FastPay objects for an everyday public key")
     objects.add_argument("endpoint", help="RPC host:port")
-    objects.add_argument("public_key", type=Path, help="Raw everyday public-key file")
+    objects.add_argument("public_key", type=Path, help="Raw everyday public key or receive descriptor")
     inspect = commands.add_parser("inspect", help="Show root policy, next-block allowance, reserves, offers, escrows, trustlines and NFTs")
     inspect.add_argument("endpoint", help="RPC host:port")
     inspect.add_argument("address", help="Root account address")
@@ -181,11 +206,13 @@ def main():
         prepare_cmd.add_argument("genesis", type=Path, help="Trusted public root-account genesis file")
         prepare_cmd.add_argument("owner", help="Checksummed source address")
         if name == "prepare-deposit":
-            prepare_cmd.add_argument("recipient_key", type=Path, help="Recipient's appointed everyday public-key file")
+            prepare_cmd.add_argument("recipient_key", type=Path, help="Recipient's appointed everyday public key or receive descriptor")
+            prepare_cmd.add_argument("--recovery-address", help="Expected checksummed address of a dedicated receive descriptor")
             prepare_cmd.add_argument("--blocks", type=int, default=10, help="Deposit validity in blocks")
         else:
             prepare_cmd.add_argument("recipient", help="Checksummed destination address")
         if name == "prepare-unwrap":
+            prepare_cmd.add_argument("--object-descriptor", type=Path, help="Dedicated object credential bound to the source address")
             prepare_cmd.add_argument("object_id", help="Native object ID from the objects command")
             prepare_cmd.add_argument("--valid-blocks", type=int, required=True, help="Number of blocks to expiry")
             prepare_cmd.add_argument("--recovery-blocks", type=int, required=True, help="Number of blocks to recovery close")

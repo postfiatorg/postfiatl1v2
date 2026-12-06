@@ -2761,7 +2761,7 @@ fn validate_protocol_string_len(field: &'static str, value: &str) -> Result<(), 
 
 fn max_rpc_param_string_bytes(method: &str, key: &str) -> usize {
     if cfg!(feature = "new-devnet-accounts") && method == "owned_objects" && key == "owner_public_key_hex" {
-        postfiat_types::root_accounts::EVERYDAY.public_key_len() * 2
+        postfiat_types::root_accounts::object_key::max_descriptor_bytes() * 2
     } else if key == "operation_json" {
         MAX_RPC_ASSET_OPERATION_JSON_BYTES
     } else if key == "signed_asset_transaction_json" {
@@ -2894,7 +2894,7 @@ fn validate_param_value(method: &str, key: &str, value: &Value, root_accounts: b
                     | (METHOD_FASTSWAP_OBJECTS, "owner_pubkey")
                     | ("fastpay_fee_quote", "owner_pubkey_hex")
             ) {
-                postfiat_types::root_accounts::EVERYDAY.public_key_len() * 2
+                postfiat_types::root_accounts::object_key::max_descriptor_bytes() * 2
             } else {
                 max_rpc_param_string_bytes(method, key)
             };
@@ -4755,9 +4755,8 @@ fn validate_market_ops_status_request_params(
 }
 
 fn owned_key_hex_width(received: usize) -> usize {
-    let everyday = postfiat_types::root_accounts::EVERYDAY.public_key_len() * 2;
-    if cfg!(feature = "new-devnet-accounts") && received == everyday {
-        everyday
+    if received.is_multiple_of(2) && (postfiat_types::root_accounts::everyday_scheme_for_key_width(received / 2).is_some() || postfiat_types::root_accounts::object_key::ObjectKey::encoded_width(received / 2)) {
+        received
     } else {
         OWNED_OWNER_PUBLIC_KEY_HEX_LEN
     }

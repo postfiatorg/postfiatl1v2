@@ -2,6 +2,7 @@
 mod address;
 pub mod deposit;
 mod governance;
+pub mod object_key;
 pub use address::*;
 pub use governance::*;
 use postfiat_crypto_provider::signature::SignatureScheme;
@@ -33,8 +34,10 @@ pub fn everyday_lane_context(domain: &[u8], epoch: u64) -> Vec<u8> {
 }
 
 /// Recognize the additional owner-key width on length-delimited object wires.
-pub fn is_everyday_public_key_len(bytes: usize) -> bool {
-    cfg!(feature = "new-devnet-accounts") && bytes == EVERYDAY.public_key_len()
+pub fn everyday_scheme_for_key_width(bytes: usize) -> Option<SignatureScheme> {
+    [EVERYDAY, SUCCESSOR]
+        .into_iter()
+        .find(|scheme| cfg!(feature = "new-devnet-accounts") && scheme.public_key_len() == bytes)
 }
 
 pub fn everyday_key_fingerprint(key: &[u8]) -> String {

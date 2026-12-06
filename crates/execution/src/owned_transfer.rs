@@ -428,18 +428,24 @@ pub enum OwnedAccountAuthority<'a> {
     Appointed(Option<&'a postfiat_types::Account>),
     #[cfg(feature = "new-devnet-accounts")]
     Epoch(&'a postfiat_types::root_accounts::EverydayEpoch, &'a str),
+    #[cfg(feature = "new-devnet-accounts")]
+    ObjectKey(&'a postfiat_types::root_accounts::EverydayEpoch, &'a str, SignatureScheme, &'a str),
 }
 
 impl<'a> OwnedAccountAuthority<'a> {
     fn scheme(self) -> &'a str {
         #[cfg(feature = "new-devnet-accounts")]
-        if let Self::Epoch(row, _) = self { return &row.everyday_scheme; }
+        match self {
+            Self::Epoch(row, _) => return &row.everyday_scheme,
+            Self::ObjectKey(_, _, scheme, _) => return scheme.algorithm_id(),
+            _ => (),
+        }
         postfiat_types::root_accounts::EVERYDAY.algorithm_id()
     }
 
     fn guarded(self) -> bool {
         #[cfg(feature = "new-devnet-accounts")]
-        if let Self::Epoch(row, _) = self {
+        if let Self::Epoch(row, _) | Self::ObjectKey(row, _, _, _) = self {
             return row.guard;
         }
         false
@@ -478,18 +484,24 @@ pub(crate) fn verify_owned_owner_authorization(
         return false;
     };
     #[cfg(feature = "new-devnet-accounts")]
-    if let OwnedAccountAuthority::Epoch(row, root) = authority {
-        use postfiat_types::root_accounts::{everyday_lane_context, everyday_scheme, ROOT};
-        let Some(scheme) = everyday_scheme(&row.everyday_scheme) else { return false; };
-        if row.public_key_hex != owner_pubkey_hex
-        {
-            return false;
-        }
+    if let OwnedAccountAuthority::Epoch(row, root) | OwnedAccountAuthority::ObjectKey(row, root, _, _) = authority {
+        use postfiat_types::root_accounts::{everyday_lane_context, everyday_scheme, object_key::ObjectKey, ROOT};
+        let object_message;
+        let (scheme, signer, signing_bytes) = if let OwnedAccountAuthority::ObjectKey(_, _, scheme, owner) = authority {
+            let Some(descriptor) = ObjectKey::decode(&owner_pk) else { return false; };
+            if descriptor.scheme != scheme || descriptor.owner.to_string() != owner { return false; }
+            object_message = ObjectKey::order_message(&owner_pk, signing_bytes);
+            (scheme, descriptor.public_key, object_message.as_slice())
+        } else {
+            let Some(scheme) = everyday_scheme(&row.everyday_scheme) else { return false; };
+            if row.public_key_hex != owner_pubkey_hex { return false; }
+            (scheme, owner_pk.as_slice(), signing_bytes)
+        };
         let Some((everyday, cosignature)) = owner_sig.split_at_checked(scheme.signature_len())
         else {
             return false;
         };
-        if verify_signature(scheme, &owner_pk, &everyday_lane_context(context,row.epoch), signing_bytes, everyday).is_err() {
+        if verify_signature(scheme, signer, &everyday_lane_context(context,row.epoch), signing_bytes, everyday).is_err() {
             return false;
         }
         return if row.guard {
@@ -648,8 +660,19 @@ pub fn apply_fastpay_transfer_outputs(
 }
 
 /// Only an active appointment can receive a new key-addressed output.
+fn independent_object_owner<'a>(ledger: &'a LedgerState, key: &str) -> Option<(&'a postfiat_types::Account, SignatureScheme)> {
+    use postfiat_types::root_accounts::object_key::ObjectKey;
+    if ledger.everyday_key_owners.is_none() || !ObjectKey::encoded_width(key.len() / 2) { return None; }
+    let bytes = postfiat_crypto_provider::hex_to_bytes(key).ok()?;
+    let descriptor = ObjectKey::decode(&bytes)?;
+    if bytes_to_hex(&bytes) != key || postfiat_crypto_provider::signature::validate_public_key(descriptor.scheme, descriptor.public_key).is_err() { return None; }
+    let account = ledger.account(&descriptor.owner.to_string())?;
+    account.root_authority.as_ref().filter(|row| row.epoch != 0)?;
+    Some((account, descriptor.scheme))
+}
+
 fn appointed_object_owner(ledger: &LedgerState, key: &str) -> Option<String> {
-    current_appointed_owner(ledger, key).map(str::to_owned)
+    fastpay_output_address(ledger, key, false).map(str::to_owned)
 }
 
 fn appointed_binding<'a>(
@@ -680,6 +703,9 @@ fn fastpay_output_address<'a>(
     key: &str,
     certified: bool,
 ) -> Option<&'a str> {
+    if let Some((account, _)) = independent_object_owner(ledger, key) {
+        return Some(&account.address);
+    }
     if certified {
         appointed_binding(ledger, key).map(|binding| binding.owner.as_str())
     } else {
@@ -693,6 +719,11 @@ fn fastpay_input_owned(
     key: &str,
     certified: bool,
 ) -> bool {
+    if postfiat_types::root_accounts::object_key::ObjectKey::encoded_width(object.owner_pubkey_hex.len() / 2)
+        || postfiat_types::root_accounts::object_key::ObjectKey::encoded_width(key.len() / 2) {
+        return object.owner_pubkey_hex == key && independent_object_owner(ledger, key)
+            .is_some_and(|(account, _)| Some(&account.address) == object.owner_address.as_ref());
+    }
     if certified && ledger.everyday_key_owners.is_some() {
         return object
             .owner_address
@@ -714,6 +745,9 @@ pub fn owned_object_filter<'a>(
     let root = ledger.everyday_key_owners.is_some();
     move |object| {
         if root {
+            if postfiat_types::root_accounts::object_key::ObjectKey::encoded_width(object.owner_pubkey_hex.len() / 2) {
+                return key == object.owner_pubkey_hex && object.owner_address.is_some();
+            }
             address.is_some() && object.owner_address.as_deref() == address
         } else {
             object.owner_address.is_none() && object.owner_pubkey_hex == key
@@ -727,6 +761,9 @@ pub fn current_owned_key<'a>(
 ) -> Option<&'a str> {
     match &object.owner_address {
         Some(owner) => {
+            if let Some((account, _)) = independent_object_owner(ledger, &object.owner_pubkey_hex) {
+                return (owner == &account.address).then_some(object.owner_pubkey_hex.as_str());
+            }
             let account = ledger.account(owner)?;
             let appointment = account.root_authority.as_ref()?;
             (appointment.epoch > 0 && postfiat_types::root_accounts::everyday_scheme(&appointment.everyday_scheme).is_some())
@@ -1227,11 +1264,12 @@ fn apply_owned_deposit_for_profile(
         let owner = appointed_object_owner(ledger, &owner_key).ok_or(OwnedTransferError::NotOwner)?;
         let account = ledger.account(&owner).ok_or(OwnedTransferError::NotOwner)?;
         let auth = account.root_authority.as_ref().ok_or(OwnedTransferError::NotOwner)?;
-        let suite = postfiat_types::root_accounts::everyday_scheme(&auth.everyday_scheme).ok_or(OwnedTransferError::NotOwner)?;
+        let suite = independent_object_owner(ledger, &owner_key).map(|(_, scheme)| scheme)
+            .or_else(|| postfiat_types::root_accounts::everyday_scheme(&auth.everyday_scheme)).ok_or(OwnedTransferError::NotOwner)?;
         let first_spend = finalized_height.checked_add(1).ok_or(OwnedTransferError::InvalidRecovery)?;
         if !ledger.allows_appointment(suite, first_spend) { return Err(OwnedTransferError::InvalidRecovery); }
         if let Some(policy) = &ledger.fastpay_recovery_policy {
-            check_fastpay_suites(policy, first_spend, &auth.everyday_scheme, account.spending_guard_enabled())?;
+            check_fastpay_suites(policy, first_spend, suite.algorithm_id(), account.spending_guard_enabled())?;
         }
         Some(owner)
     } else {

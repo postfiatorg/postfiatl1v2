@@ -454,9 +454,7 @@ pub(super) fn recoverable_object(
     height: u64,
 ) -> Option<usize> {
     let holder = ledger.account(&op.account)?;
-    if !ledger.requires_account_recovery(holder, height)
-        || holder.root_authority.as_ref()?.epoch != op.epoch
-    {
+    if holder.root_authority.as_ref()?.epoch != op.epoch {
         return None;
     }
     let idx = ledger
@@ -465,12 +463,48 @@ pub(super) fn recoverable_object(
         .position(|object| object.id == op.input.id && object.version == op.input.version)?;
     let object = &ledger.owned_objects[idx];
     let key = postfiat_crypto_provider::hex_to_bytes(&object.owner_pubkey_hex).ok()?;
-    let binding = ledger.everyday_key_owners.as_ref()?.get(
-        &postfiat_types::root_accounts::everyday_key_fingerprint(&key),
-    )?;
+    if let Some(descriptor) = postfiat_types::root_accounts::object_key::ObjectKey::decode(&key) {
+        if descriptor.owner.to_string() != op.account
+            || !ledger.everyday_retired(height)
+            || ledger.allows_appointment(descriptor.scheme, height)
+        {
+            return None;
+        }
+    } else {
+        let binding = ledger.everyday_key_owners.as_ref()?.get(
+            &postfiat_types::root_accounts::everyday_key_fingerprint(&key),
+        )?;
+        if !ledger.requires_account_recovery(holder, height)
+            || binding.owner != op.account
+            || key.len() != postfiat_types::root_accounts::EVERYDAY.public_key_len()
+        {
+            return None;
+        }
+    }
+    if let Some(encoded) = &op.rebind_descriptor {
+        let incoming = postfiat_crypto_provider::hex_to_bytes(encoded).ok()?;
+        let descriptor = postfiat_types::root_accounts::object_key::ObjectKey::decode(&incoming)?;
+        if descriptor.owner.to_string() != op.account
+            || !ledger.allows_appointment(descriptor.scheme, height.checked_add(1)?)
+            || postfiat_crypto_provider::signature::validate_public_key(
+                descriptor.scheme,
+                descriptor.public_key,
+            )
+            .is_err()
+        {
+            return None;
+        }
+        if let Some(policy) = &ledger.fastpay_recovery_policy {
+            super::check_fastpay_suites(
+                policy,
+                height.checked_add(1)?,
+                descriptor.scheme.algorithm_id(),
+                holder.spending_guard_enabled(),
+            )
+            .ok()?;
+        }
+    }
     if object.owner_address.as_deref() != Some(&op.account)
-        || binding.owner != op.account
-        || key.len() != postfiat_types::root_accounts::EVERYDAY.public_key_len()
         || op.asset != "PFT"
         || object.asset != op.asset
         || object.value != op.amount

@@ -4437,21 +4437,29 @@ pub fn owned_objects(options: OwnedObjectsOptions) -> io::Result<OwnedObjectsRep
         })
     };
     #[cfg(feature = "new-devnet-accounts")]
-    if postfiat_types::root_accounts::is_everyday_public_key_len(owner_public_key.len()) {
-        let genesis = NodeStore::try_new(&options.data_dir)?.read_genesis()?;
-        if genesis.root_account_hash.is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "everyday object key requires root accounts",
-            ));
+    {
+        use postfiat_types::root_accounts::{everyday_scheme_for_key_width, object_key::ObjectKey};
+        let descriptor = ObjectKey::decode(&owner_public_key);
+        let key = descriptor
+            .as_ref()
+            .map(|object| (object.scheme, object.public_key))
+            .or_else(|| {
+                everyday_scheme_for_key_width(owner_public_key.len())
+                    .map(|s| (s, owner_public_key.as_slice()))
+            });
+        if let Some((scheme, public)) = key {
+            let genesis = NodeStore::try_new(&options.data_dir)?.read_genesis()?;
+            if genesis.root_account_hash.is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "profile object key requires root accounts",
+                ));
+            }
+            postfiat_crypto_provider::signature::validate_public_key(scheme, public)
+                .map_err(invalid_data)?;
+        } else {
+            legacy_key()?;
         }
-        postfiat_crypto_provider::signature::validate_public_key(
-            postfiat_types::root_accounts::EVERYDAY,
-            &owner_public_key,
-        )
-        .map_err(invalid_data)?;
-    } else {
-        legacy_key()?;
     }
     #[cfg(not(feature = "new-devnet-accounts"))]
     legacy_key()?;
@@ -4483,7 +4491,9 @@ pub fn owned_objects(options: OwnedObjectsOptions) -> io::Result<OwnedObjectsRep
     recover_ordered_commit_journal_locked(&store, &commit_lock)?;
     let genesis = store.read_genesis()?;
     if genesis.root_account_hash.is_some()
-        && owner_public_key.len() != postfiat_types::root_accounts::EVERYDAY.public_key_len()
+        && postfiat_types::root_accounts::everyday_scheme_for_key_width(owner_public_key.len())
+            .is_none()
+        && postfiat_types::root_accounts::object_key::ObjectKey::decode(&owner_public_key).is_none()
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -5743,7 +5753,11 @@ pub(super) fn validate_owner_public_key_hex(value: &str) -> io::Result<()> {
     let expected_len = ML_DSA_65_PUBLIC_KEY_BYTES * 2;
     if value.len() != expected_len
         && !(value.len().is_multiple_of(2)
-            && postfiat_types::root_accounts::is_everyday_public_key_len(value.len() / 2))
+            && (postfiat_types::root_accounts::everyday_scheme_for_key_width(value.len() / 2)
+                .is_some()
+                || postfiat_types::root_accounts::object_key::ObjectKey::encoded_width(
+                    value.len() / 2,
+                )))
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
