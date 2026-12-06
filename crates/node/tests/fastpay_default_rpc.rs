@@ -57,6 +57,18 @@ fn spawn_rpc_serving(
     disabled: bool,
     max_requests: usize,
 ) -> Child {
+    rpc_serve_command(data_dir, ready_file, port, disabled, max_requests)
+        .spawn()
+        .expect("spawn RPC server")
+}
+
+fn rpc_serve_command(
+    data_dir: &Path,
+    ready_file: &Path,
+    port: u16,
+    disabled: bool,
+    max_requests: usize,
+) -> Command {
     let mut command = Command::new(node_bin());
     let spool_dir = data_dir.join("rpc-spool");
     let port = port.to_string();
@@ -84,11 +96,8 @@ fn spawn_rpc_serving(
     if disabled {
         command.arg("--disable-owned-lane");
     }
+    command.stdout(Stdio::null()).stderr(Stdio::piped());
     command
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn RPC server")
 }
 
 fn rpc_call(port: u16, request: &RpcRequest) -> RpcResponse {
@@ -810,4 +819,790 @@ fn receipt_snapshot_integrity_error_is_returned_not_replaced_by_a_direct_read() 
         let error = reply.error.unwrap();
         assert!(error.message.contains("storage_integrity_failure"), "{chain}: {error:?}");
     }
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+fn guarded_request_size_limits() {
+    use postfiat_crypto_provider::{
+        bytes_to_hex, hex_to_bytes, ml_dsa_65_keygen_from_seed, ml_dsa_65_sign_with_context,
+    };
+    use postfiat_execution::{
+        genesis_hash, owned_transfer_v3_signing_bytes, owned_unwrap_v3_signing_bytes,
+        OWNED_TRANSFER_CONTEXT_V3, OWNED_UNWRAP_CONTEXT_V3,
+    };
+    use postfiat_node::{
+        fastpay_rpc_v2::*, init_chain_from_genesis_file, GenesisFaucetKeyTarget,
+        InitFromGenesisFileOptions,
+    };
+    use postfiat_rpc_sdk::root_accounts::{
+        cosign_fastpay_order, sign_control, sign_everyday_transaction, sign_fastpay_guard, Domain,
+        EverydayBackup, Operation, RootBackup,
+    };
+    use postfiat_types::{
+        root_accounts::{ChainHash, EVERYDAY},
+        *,
+    };
+
+    struct Server(Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let root_dir = unique_root();
+    fs::create_dir_all(&root_dir).unwrap();
+    let data_dir = root_dir.join("chain");
+    let mut genesis = Genesis::new_with_validator_count("request-size-test", 1);
+    genesis.root_account_hash = Some(ChainHash::Sha3_384);
+    let domain = Domain {
+        chain_id: genesis.chain_id.clone(),
+        chain_hash: ChainHash::Sha3_384,
+        genesis: hex_to_bytes(&genesis_hash(&genesis))
+            .unwrap()
+            .try_into()
+            .unwrap(),
+        protocol_version: genesis.protocol_version,
+    };
+    let genesis_file = root_dir.join("genesis.json");
+    fs::write(&genesis_file, serde_json::to_vec(&genesis).unwrap()).unwrap();
+    let backup_file = root_dir.join("fixture.json");
+    init_chain_from_genesis_file(
+        InitFromGenesisFileOptions {
+            data_dir: data_dir.clone(),
+            node_id: "validator-0".into(),
+            genesis_file: genesis_file.clone(),
+        },
+        GenesisFaucetKeyTarget::WriteOutsideDataDir(backup_file.clone()),
+    )
+    .unwrap();
+    let root: RootBackup = serde_json::from_slice(&fs::read(backup_file).unwrap()).unwrap();
+    let key = EverydayBackup::generate().unwrap();
+    let public = bytes_to_hex(&key.restore().unwrap().public_key);
+    let store = postfiat_storage::NodeStore::new(&data_dir);
+    let mut ledger = store.read_ledger().unwrap();
+    let appointment = key.consent(&domain, root.address, 0).unwrap();
+    for (height, control) in [
+        (
+            1,
+            sign_control(&root, &domain, Operation::Appoint(appointment), 1, 0, 1500),
+        ),
+        (2, sign_fastpay_guard(&root, &domain, 1, true, 0)),
+    ] {
+        let tx = serde_json::from_slice(&control.unwrap()).unwrap();
+        let receipt =
+            postfiat_execution::execute_asset_transaction(&genesis, &mut ledger, &tx, height);
+        assert!(receipt.accepted, "{receipt:?}");
+    }
+    let registry: postfiat_node::ValidatorRegistry =
+        serde_json::from_slice(&fs::read(data_dir.join("validator_registry.json")).unwrap())
+            .unwrap();
+    let keys: Vec<_> = (1..MAX_FASTPAY_RECOVERY_VALIDATORS)
+        .map(|i| {
+            (
+                format!("member-{i:03}"),
+                ml_dsa_65_keygen_from_seed(&[i as u8; 32]),
+            )
+        })
+        .collect();
+    let mut public_keys: Vec<_> = keys
+        .iter()
+        .map(|(id, k)| (id.clone(), bytes_to_hex(&k.public_key)))
+        .collect();
+    public_keys.push((
+        "validator-0".into(),
+        registry.validators[0].public_key_hex.clone(),
+    ));
+    let reveal_committee = FastPayRecoveryCommitteeV1::from_public_keys(
+        genesis.chain_id.clone(),
+        genesis_hash(&genesis),
+        genesis.protocol_version,
+        1,
+        1,
+        3,
+        public_keys[..12].to_vec(),
+    )
+    .unwrap();
+    let reveal_domain = reveal_committee.certificate_domain();
+    let reveal_quorum = reveal_committee.quorum;
+
+    let committee = FastPayRecoveryCommitteeV1::from_public_keys(
+        genesis.chain_id.clone(),
+        genesis_hash(&genesis),
+        genesis.protocol_version,
+        2,
+        4,
+        20,
+        public_keys,
+    )
+    .unwrap();
+    let cert_domain = committee.certificate_domain();
+    ledger.fastpay_recovery_committees.push(committee);
+    ledger.fastpay_recovery_policy = Some(FastPayRecoveryPolicyV1 {
+        schema: FASTPAY_RECOVERY_POLICY_SCHEMA_V1.into(),
+        activation_height: 1,
+        max_validity_blocks: 20,
+        max_recovery_blocks: 20,
+        retired_schemes: Default::default(),
+    });
+    let inputs = |start: usize, count: usize| {
+        (start..start + count)
+            .map(|i| OwnedObjectRef {
+                id: format!("{i:096x}"),
+                version: 1,
+            })
+            .collect::<Vec<_>>()
+    };
+    let n = MAX_OWNED_INPUTS_PER_TRANSFER;
+    for input in inputs(0, 3 * n) {
+        ledger.owned_objects.push(OwnedObject {
+            value: 1,
+            id: input.id,
+            version: input.version,
+            asset: "PFT".into(),
+            owner_pubkey_hex: public.clone(),
+            owner_address: Some(root.address.to_string()),
+        });
+    }
+    store.write_ledger(&ledger).unwrap();
+    let mut tip = store.read_chain_tip().unwrap();
+    tip.height = 5;
+    store.write_chain_tip(&tip).unwrap();
+    let recovery = FastPayOrderRecoveryV1 {
+        schema: FASTPAY_ORDER_RECOVERY_SCHEMA_V1.into(),
+        committee_epoch: 2,
+        owner_key_epoch: Some(2),
+        lock_id: String::new(),
+        valid_from_height: 4,
+        expires_at_height: 8,
+        recovery_closes_at_height: 14,
+    };
+    let memos = vec![
+        PaymentMemo {
+            memo_type: String::new(),
+            memo_format: String::new(),
+            memo_data: "ab".repeat(MAX_PAYMENT_MEMO_TOTAL_BYTES / MAX_PAYMENT_MEMOS),
+        };
+        MAX_PAYMENT_MEMOS
+    ];
+    let mut transfer = OwnedTransferOrderV3 {
+        domain: cert_domain.clone(),
+        recovery: recovery.clone(),
+        inputs: inputs(0, n),
+        outputs: (0..MAX_OWNED_OUTPUTS_PER_TRANSFER)
+            .map(|_| OwnedOutputSpec {
+                owner_pubkey_hex: public.clone(),
+                asset: "PFT".into(),
+                value: 1,
+            })
+            .collect(),
+        nonce: 1,
+        fee: (n - MAX_OWNED_OUTPUTS_PER_TRANSFER) as u64,
+        memos: memos.clone(),
+    };
+    transfer.recovery.lock_id = fastpay_transfer_lock_id_v1(&transfer);
+    let mut unwrap = OwnedUnwrapOrderV3 {
+        domain: cert_domain,
+        recovery,
+        inputs: inputs(n, n),
+        to_address: root.address.to_string(),
+        amount: (n - 1) as u64,
+        asset: "PFT".into(),
+        fee: 1,
+        nonce: 2,
+        memos,
+    };
+    unwrap.recovery.lock_id = fastpay_unwrap_lock_id_v1(&unwrap);
+    let sign = |family: &str, order: Vec<u8>| {
+        let bytes = sign_everyday_transaction(&key, 2, family, &order).unwrap();
+        let mut signed = if family == "fastpay-transfer" {
+            FastPaySignedOrderV1::Transfer(serde_json::from_slice(&bytes).unwrap())
+        } else {
+            FastPaySignedOrderV1::Unwrap(serde_json::from_slice(&bytes).unwrap())
+        };
+        cosign_fastpay_order(&root, &domain, 2, &mut signed).unwrap();
+        signed
+    };
+    let mut cancel = unwrap.clone();
+    cancel.inputs = inputs(2 * n, n);
+    cancel.fee = 1;
+    cancel.recovery.expires_at_height = 4;
+    cancel.recovery.lock_id = fastpay_unwrap_lock_id_v1(&cancel);
+    let mut reveal_order = cancel.clone();
+    reveal_order.inputs = inputs(0, 3);
+    reveal_order.amount = 2;
+    reveal_order.domain = reveal_domain;
+    reveal_order.recovery.committee_epoch = 1;
+    reveal_order.recovery.valid_from_height = 3;
+    reveal_order.recovery.lock_id = fastpay_unwrap_lock_id_v1(&reveal_order);
+    let FastPaySignedOrderV1::Unwrap(reveal_signed) =
+        sign("fastpay-unwrap", serde_json::to_vec(&reveal_order).unwrap())
+    else {
+        unreachable!()
+    };
+    let cancel = sign(
+        "fastpay-cancel-unwrap",
+        serde_json::to_vec(&cancel).unwrap(),
+    );
+    let FastPaySignedOrderV1::Transfer(signed_transfer) =
+        sign("fastpay-transfer", serde_json::to_vec(&transfer).unwrap())
+    else {
+        unreachable!()
+    };
+    let FastPaySignedOrderV1::Unwrap(signed_unwrap) =
+        sign("fastpay-unwrap", serde_json::to_vec(&unwrap).unwrap())
+    else {
+        unreachable!()
+    };
+
+    let port = free_port();
+    let ready = root_dir.join("ready.json");
+    let mut server = Server(spawn_rpc_serving(&data_dir, &ready, port, false, 5));
+    wait_for_file(&ready);
+    let call = |method: &str, name: &str, mut body: String| {
+        let limit = postfiat_rpc_sdk::MAX_ROOT_FASTPAY_REQUEST_BYTES;
+        eprintln!("{method} payload={} limit={limit}", body.len());
+        assert!(body.len() <= limit);
+        body.extend(std::iter::repeat_n(' ', limit - body.len()));
+        let request = RpcRequest::empty("size", method)
+            .with_param(name, body)
+            .unwrap()
+            .with_param("validator_id", "validator-0")
+            .unwrap();
+        let response = rpc_call(port, &request);
+        assert!(response.ok, "{method}: {:?}", response.error);
+        response.result.unwrap()
+    };
+    let transfer_vote = call(
+        "owned_sign_v3",
+        "order_json",
+        serde_json::to_string(&signed_transfer).unwrap(),
+    );
+    let unwrap_vote = call(
+        "owned_unwrap_sign_v3",
+        "order_json",
+        serde_json::to_string(&signed_unwrap).unwrap(),
+    );
+    call(
+        "owned_cancel_attest_v3",
+        "order_json",
+        serde_json::to_string(&cancel).unwrap(),
+    );
+    let transfer_bytes = owned_transfer_v3_signing_bytes(&transfer);
+    let unwrap_bytes = owned_unwrap_v3_signing_bytes(&unwrap);
+    let mut transfers: Vec<_> = keys
+        .iter()
+        .map(|(id, k)| OwnedTransferVote {
+            validator_id: id.clone(),
+            signature_hex: bytes_to_hex(
+                &ml_dsa_65_sign_with_context(
+                    &k.private_key,
+                    &transfer_bytes,
+                    OWNED_TRANSFER_CONTEXT_V3,
+                )
+                .unwrap(),
+            ),
+        })
+        .collect();
+    transfers.push(serde_json::from_value(transfer_vote).unwrap());
+    let mut unwraps: Vec<_> = keys
+        .iter()
+        .map(|(id, k)| OwnedUnwrapVote {
+            validator_id: id.clone(),
+            signature_hex: bytes_to_hex(
+                &ml_dsa_65_sign_with_context(
+                    &k.private_key,
+                    &unwrap_bytes,
+                    OWNED_UNWRAP_CONTEXT_V3,
+                )
+                .unwrap(),
+            ),
+        })
+        .collect();
+    unwraps.push(serde_json::from_value(unwrap_vote).unwrap());
+    let cert = OwnedTransferCertificateV3 {
+        order: transfer,
+        owner_pubkey_hex: public.clone(),
+        owner_signature_hex: signed_transfer.owner_signature_hex,
+        votes: transfers,
+    };
+    let cert_json = serde_json::to_string(&cert).unwrap();
+    let req = FastPayRpcV2Request {
+        request_id: 1,
+        validator_id: "validator-0".into(),
+        payload: FastPayRpcV2MethodPayload::OwnedApplyV3Full(cert),
+    };
+    let frame = encode_fastpay_rpc_v2_request_frame_for_scheme(&req, EVERYDAY).unwrap();
+    assert_eq!(
+        decode_fastpay_rpc_v2_frame_for_scheme(&frame, EVERYDAY).unwrap(),
+        req
+    );
+    assert!(decode_fastpay_rpc_v2_frame(&frame).is_err());
+    call("owned_apply_v3", "cert_json", cert_json.clone());
+    let retry = postfiat_node::owned_apply_report(
+        postfiat_node::NodeOptions {
+            data_dir: data_dir.clone(),
+        },
+        &cert_json,
+    )
+    .unwrap();
+    assert_eq!((retry.consumed_count, retry.created_count), (0, 0));
+    let cert = OwnedUnwrapCertificateV3 {
+        order: unwrap,
+        owner_pubkey_hex: public.clone(),
+        owner_signature_hex: signed_unwrap.owner_signature_hex,
+        votes: unwraps,
+    };
+    call(
+        "owned_unwrap_apply_v3",
+        "cert_json",
+        serde_json::to_string(&cert).unwrap(),
+    );
+    let cert_json = serde_json::to_string(&cert).unwrap();
+    let retry = postfiat_node::owned_unwrap_apply_report(
+        postfiat_node::NodeOptions {
+            data_dir: data_dir.clone(),
+        },
+        &cert_json,
+    )
+    .unwrap();
+    assert_eq!((retry.consumed_count, retry.credited), (0, 0));
+    assert!(server.0.wait().unwrap().success());
+    let reveal_dir = root_dir.join("reveal-chain");
+    let public_account = root_dir.join("public-account.json");
+    fs::write(&public_account, serde_json::to_vec(&serde_json::json!({
+        "address": root.address.to_string(), "public_key_hex": bytes_to_hex(&root.public_key(&domain).unwrap())
+    })).unwrap()).unwrap();
+    init_chain_from_genesis_file(
+        InitFromGenesisFileOptions {
+            data_dir: reveal_dir.clone(),
+            node_id: "validator-0".into(),
+            genesis_file: genesis_file.clone(),
+        },
+        GenesisFaucetKeyTarget::PublicAccountFile(public_account.clone()),
+    )
+    .unwrap();
+    let reveal_store = postfiat_storage::NodeStore::new(&reveal_dir);
+    let recovery_inputs = std::mem::take(&mut ledger.owned_objects);
+    ledger.owned_objects = recovery_inputs[..reveal_order.inputs.len()].to_vec();
+    ledger.fastpay_recovery_committees = vec![reveal_committee];
+    reveal_store.write_ledger(&ledger).unwrap();
+    reveal_store.write_chain_tip(&tip).unwrap();
+    let port = free_port();
+    let ready = root_dir.join("reveal-ready.json");
+    let mut server = Server(
+        rpc_serve_command(&reveal_dir, &ready, port, false, 1)
+            .arg("--allow-mempool-submit")
+            .spawn()
+            .unwrap(),
+    );
+    wait_for_file(&ready);
+    let message = owned_unwrap_v3_signing_bytes(&reveal_order);
+    let reveal_cert = OwnedUnwrapCertificateV3 {
+        order: reveal_order,
+        owner_pubkey_hex: reveal_signed.owner_pubkey_hex,
+        owner_signature_hex: reveal_signed.owner_signature_hex,
+        votes: keys[..reveal_quorum]
+            .iter()
+            .map(|(id, k)| OwnedUnwrapVote {
+                validator_id: id.clone(),
+                signature_hex: bytes_to_hex(
+                    &ml_dsa_65_sign_with_context(&k.private_key, &message, OWNED_UNWRAP_CONTEXT_V3)
+                        .unwrap(),
+                ),
+            })
+            .collect(),
+    };
+    let reveal = FastLanePrimaryTransactionV1 {
+        operation: FastLanePrimaryOperationV1::FastPayRecoveryReveal {
+            certificate: FastPayCertificateV1::Unwrap(reveal_cert),
+        },
+    };
+    assert!(reveal.canonical_bytes().unwrap().len() > FASTSWAP_MAX_INTENT_BYTES);
+    let mut json = serde_json::to_string(&reveal).unwrap();
+    let limit = postfiat_rpc_sdk::MAX_ROOT_FASTPAY_REQUEST_BYTES;
+    eprintln!(
+        "reveal canonical={} payload={} limit={limit}",
+        reveal.canonical_bytes().unwrap().len(),
+        json.len()
+    );
+    assert!(json.len() <= limit);
+    json.extend(std::iter::repeat_n(' ', limit - json.len()));
+    let request = RpcRequest::empty("reveal", "mempool_submit_fastlane_primary")
+        .with_param("fastlane_primary_json", json)
+        .unwrap();
+    postfiat_rpc_sdk::validate_request_for_profile(
+        &request,
+        Some("reveal"),
+        Some(postfiat_rpc_sdk::RpcRequestKind::MempoolSubmitFastLanePrimary),
+        true,
+    )
+    .unwrap();
+    let response = rpc_call(port, &request);
+    assert!(response.ok, "reveal: {:?}", response.error);
+    assert_eq!(
+        reveal_store
+            .read_mempool()
+            .unwrap()
+            .pending_fastlane_primary
+            .len(),
+        1
+    );
+    assert!(server.0.wait().unwrap().success());
+    let commit = |dir: &Path, tx: &FastLanePrimaryTransactionV1| {
+        use postfiat_node::{
+            apply_batch, create_mempool_batch, ApplyBatchOptions, MempoolBatchOptions,
+        };
+        let batch_file = dir.join("recovery-batch.json");
+        let batch = create_mempool_batch(MempoolBatchOptions {
+            data_dir: dir.into(),
+            batch_file: batch_file.clone(),
+            max_transactions: 1,
+        })
+        .unwrap();
+        assert_eq!(
+            batch.fastlane_primary_transactions.as_slice(),
+            std::slice::from_ref(tx)
+        );
+        let receipts = apply_batch(ApplyBatchOptions {
+            data_dir: dir.into(),
+            batch_file,
+            certificate_file: None,
+        })
+        .unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert!(receipts[0].accepted, "{receipts:?}");
+        assert_eq!(
+            postfiat_storage::NodeStore::new(dir)
+                .read_blocks()
+                .unwrap()
+                .blocks
+                .last()
+                .unwrap()
+                .receipt_ids,
+            vec![receipts[0].tx_id.clone()]
+        );
+    };
+    commit(&reveal_dir, &reveal);
+
+    for (count, decision) in [
+        (11, false),
+        (11, true),
+        (MAX_FASTPAY_RECOVERY_VALIDATORS, false),
+    ] {
+        let dir = root_dir.join(format!("recovery-{count}-{decision}"));
+        init_chain_from_genesis_file(
+            InitFromGenesisFileOptions {
+                data_dir: dir.clone(),
+                node_id: "validator-0".into(),
+                genesis_file: genesis_file.clone(),
+            },
+            GenesisFaucetKeyTarget::PublicAccountFile(public_account.clone()),
+        )
+        .unwrap();
+        let members: Vec<_> = (0..count)
+            .map(|i| {
+                (
+                    format!("member-{i:03}"),
+                    ml_dsa_65_keygen_from_seed(&[i as u8; 32]),
+                )
+            })
+            .collect();
+        let committee = FastPayRecoveryCommitteeV1::from_public_keys(
+            genesis.chain_id.clone(),
+            genesis_hash(&genesis),
+            genesis.protocol_version,
+            1,
+            1,
+            20,
+            members
+                .iter()
+                .map(|(id, k)| (id.clone(), bytes_to_hex(&k.public_key)))
+                .collect(),
+        )
+        .unwrap();
+        let cert_domain = committee.certificate_domain();
+        let votes = if count == MAX_FASTPAY_RECOVERY_VALIDATORS {
+            count
+        } else {
+            committee.quorum
+        };
+        let num_inputs = if count == MAX_FASTPAY_RECOVERY_VALIDATORS {
+            n
+        } else {
+            1
+        };
+        ledger.owned_objects = recovery_inputs[..num_inputs].to_vec();
+        ledger.fastpay_recovery_committees = vec![committee];
+        let store = postfiat_storage::NodeStore::new(&dir);
+        store.write_ledger(&ledger).unwrap();
+        store.write_chain_tip(&tip).unwrap();
+        let mut order = OwnedTransferOrderV3 {
+            domain: cert_domain.clone(),
+            recovery: FastPayOrderRecoveryV1 {
+                schema: FASTPAY_ORDER_RECOVERY_SCHEMA_V1.into(),
+                committee_epoch: 1,
+                owner_key_epoch: Some(2),
+                lock_id: String::new(),
+                valid_from_height: 3,
+                expires_at_height: 4,
+                recovery_closes_at_height: if decision { 6 } else { 14 },
+            },
+            inputs: inputs(0, num_inputs),
+            outputs: vec![OwnedOutputSpec {
+                owner_pubkey_hex: public.clone(),
+                asset: "PFT".into(),
+                value: num_inputs as u64,
+            }],
+            fee: 0,
+            nonce: 19,
+            memos: vec![],
+        };
+        order.recovery.lock_id = fastpay_transfer_lock_id_v1(&order);
+        let order_json = serde_json::to_vec(&order).unwrap();
+        let family = if decision {
+            "fastpay-cancel-transfer"
+        } else {
+            "fastpay-transfer"
+        };
+        let mut signed_order = FastPaySignedOrderV1::Transfer(
+            serde_json::from_slice(
+                &sign_everyday_transaction(&key, 2, family, &order_json).unwrap(),
+            )
+            .unwrap(),
+        );
+        cosign_fastpay_order(&root, &domain, 2, &mut signed_order).unwrap();
+        let operation = if decision {
+            let cancel_attestations = members[..votes]
+                .iter()
+                .map(|(id, k)| {
+                    let mut a = FastPayCancelAttestationV1 {
+                        schema: FASTPAY_CANCEL_ATTESTATION_SCHEMA_V1.into(),
+                        domain: cert_domain.clone(),
+                        committee_epoch: 1,
+                        lock_id: order.recovery.lock_id.clone(),
+                        inputs: order.inputs.clone(),
+                        validator_id: id.clone(),
+                        signature_hex: String::new(),
+                    };
+                    a.signature_hex = bytes_to_hex(
+                        &ml_dsa_65_sign_with_context(
+                            &k.private_key,
+                            &a.signing_bytes().unwrap(),
+                            FASTPAY_CANCEL_ATTESTATION_CONTEXT_V1,
+                        )
+                        .unwrap(),
+                    );
+                    a
+                })
+                .collect();
+            FastLanePrimaryOperationV1::FastPayRecoveryDecision {
+                request: FastPayRecoveryDecisionRequestV1 {
+                    schema: FASTPAY_RECOVERY_DECISION_REQUEST_SCHEMA_V1.into(),
+                    submitted_at_height: 6,
+                    signed_order,
+                    cancel_attestations,
+                },
+            }
+        } else {
+            let FastPaySignedOrderV1::Transfer(signed) = signed_order else {
+                unreachable!()
+            };
+            let message = owned_transfer_v3_signing_bytes(&order);
+            let votes = members[..votes]
+                .iter()
+                .map(|(id, k)| OwnedTransferVote {
+                    validator_id: id.clone(),
+                    signature_hex: bytes_to_hex(
+                        &ml_dsa_65_sign_with_context(
+                            &k.private_key,
+                            &message,
+                            OWNED_TRANSFER_CONTEXT_V3,
+                        )
+                        .unwrap(),
+                    ),
+                })
+                .collect();
+            FastLanePrimaryOperationV1::FastPayRecoveryReveal {
+                certificate: FastPayCertificateV1::Transfer(OwnedTransferCertificateV3 {
+                    order,
+                    owner_pubkey_hex: signed.owner_pubkey_hex,
+                    owner_signature_hex: signed.owner_signature_hex,
+                    votes,
+                }),
+            }
+        };
+        let tx = FastLanePrimaryTransactionV1 { operation };
+        eprintln!(
+            "members={count} decision={decision} inputs={num_inputs} payload={}",
+            serde_json::to_vec(&tx).unwrap().len()
+        );
+        assert!(tx.canonical_bytes_for_profile(false).is_err());
+        if count == MAX_FASTPAY_RECOVERY_VALIDATORS {
+            assert!(
+                serde_json::to_vec(&tx).unwrap().len()
+                    > postfiat_mempool_dag::MAX_BATCH_PAYLOAD_BYTES
+            );
+        }
+        postfiat_node::admit_fastlane_primary_to_mempool(&dir, tx.clone()).unwrap();
+        commit(&dir, &tx);
+    }
+    fs::remove_dir_all(root_dir).unwrap();
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+fn everyday_public_key_read_requests() {
+    use postfiat_node::{
+        init_chain_from_genesis_file, GenesisFaucetKeyTarget, InitFromGenesisFileOptions,
+    };
+    use postfiat_types::{
+        root_accounts::{ChainHash, EVERYDAY},
+        Genesis,
+    };
+
+    let root = unique_root();
+    fs::create_dir_all(&root).unwrap();
+    let everyday = postfiat_rpc_sdk::root_accounts::EverydayBackup::generate().unwrap();
+    let key = postfiat_crypto_provider::bytes_to_hex(&everyday.restore().unwrap().public_key);
+    assert_eq!(key.len(), EVERYDAY.public_key_len() * 2);
+    let requests = [
+        ("owned_objects", "owner_public_key_hex"),
+        ("fastswap_objects", "owner_pubkey"),
+        ("fastpay_fee_quote", "owner_pubkey_hex"),
+    ];
+    for enabled in [false, true] {
+        let data_dir = root.join(format!("chain-{enabled}"));
+        let genesis_file = root.join("genesis.json");
+        let mut genesis = Genesis::new_with_validator_count("owner-read-test", 4);
+        genesis.root_account_hash = enabled.then_some(ChainHash::Sha3_384);
+        fs::write(&genesis_file, serde_json::to_vec(&genesis).unwrap()).unwrap();
+        init_chain_from_genesis_file(
+            InitFromGenesisFileOptions {
+                data_dir: data_dir.clone(),
+                node_id: "validator-0".into(),
+                genesis_file,
+            },
+            GenesisFaucetKeyTarget::WriteOutsideDataDir(
+                root.join(format!("test-account-{enabled}")),
+            ),
+        )
+        .unwrap();
+        let registry: postfiat_node::ValidatorRegistry =
+            serde_json::from_slice(&fs::read(data_dir.join("validator_registry.json")).unwrap())
+                .unwrap();
+        use postfiat_crypto_provider::hex_to_bytes;
+        use postfiat_types::{
+            FastSwapChainDomainV1, FastSwapCommitteeDomainV1, FastSwapCommitteeRootV1,
+            FastSwapCommitteeV1, FastSwapOpaqueHashV1, FastSwapValidatorV1,
+        };
+        let mut committee = FastSwapCommitteeV1 {
+            domain: FastSwapCommitteeDomainV1 {
+                chain: FastSwapChainDomainV1 {
+                    chain_id: genesis.chain_id.clone(),
+                    genesis_hash: FastSwapOpaqueHashV1(
+                        hex_to_bytes(&postfiat_execution::genesis_hash(&genesis))
+                            .unwrap()
+                            .try_into()
+                            .unwrap(),
+                    ),
+                    protocol_version: genesis.protocol_version,
+                },
+                fastswap_schema_version: 1,
+                committee_epoch: 1,
+                committee_root: FastSwapCommitteeRootV1([0; 48]),
+                validator_count: 4,
+                quorum: 3,
+            },
+            validators: registry
+                .validators
+                .into_iter()
+                .map(|v| FastSwapValidatorV1 {
+                    validator_id: v.node_id,
+                    public_key: hex_to_bytes(&v.public_key_hex).unwrap(),
+                })
+                .collect(),
+        };
+        committee.domain.committee_root = committee.computed_root().unwrap();
+        let store = postfiat_storage::NodeStore::new(&data_dir);
+        let mut ledger = store.read_ledger().unwrap();
+        ledger.fastswap_committees.push(committee);
+        ledger.fastswap_activation_height = Some(1);
+        store.write_ledger(&ledger).unwrap();
+        let port = free_port();
+        let ready = root.join(format!("ready-{enabled}"));
+        let mut server = spawn_rpc_serving(&data_dir, &ready, port, false, requests.len());
+        wait_for_file(&ready);
+        let responses = requests.map(|(method, field)| {
+            let request = RpcRequest::empty("read", method)
+                .with_param(field, &key)
+                .unwrap();
+            (method, rpc_call(port, &request))
+        });
+        assert!(server.wait().unwrap().success());
+        let outcomes = responses.map(|(method, r)| (method, r.ok, r.error));
+        assert!(
+            outcomes.iter().all(|(_, ok, _)| *ok == enabled),
+            "{outcomes:?}"
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+fn request_file_profile_follows_effective_data_dir() {
+    use postfiat_node::{
+        init_chain_from_genesis_file, GenesisFaucetKeyTarget, InitFromGenesisFileOptions,
+    };
+    use postfiat_types::{
+        root_accounts::{ChainHash, EVERYDAY},
+        Genesis,
+    };
+    let parent = unique_root();
+    fs::create_dir_all(&parent).unwrap();
+    let chain = parent.join("root-profile");
+    let legacy = parent.join("legacy");
+    for (data_dir, enabled) in [(&chain, true), (&legacy, false)] {
+        let mut genesis = Genesis::new_with_validator_count("file-read-test", 1);
+        genesis.root_account_hash = enabled.then_some(ChainHash::Sha3_384);
+        let file = parent.join("genesis.json");
+        fs::write(&file, serde_json::to_vec(&genesis).unwrap()).unwrap();
+        init_chain_from_genesis_file(
+            InitFromGenesisFileOptions {
+                data_dir: data_dir.clone(),
+                node_id: "validator-0".into(),
+                genesis_file: file,
+            },
+            GenesisFaucetKeyTarget::WriteOutsideDataDir(
+                parent.join(format!("test-account-{enabled}")),
+            ),
+        )
+        .unwrap();
+    }
+    let path = parent.join("request.json");
+    for (effective, fallback, ok) in [
+        (&chain, None, true),
+        (&chain, Some(&legacy), true),
+        (&legacy, Some(&chain), false),
+    ] {
+        let req = RpcRequest::empty("file", "fastpay_fee_quote")
+            .with_param("data_dir", effective)
+            .unwrap()
+            .with_param("owner_pubkey_hex", "ab".repeat(EVERYDAY.public_key_len()))
+            .unwrap();
+        fs::write(&path, serde_json::to_vec(&req).unwrap()).unwrap();
+        let mut cmd = Command::new(node_bin());
+        cmd.args(["rpc", "--unsafe-devnet-json-storage", "--request-file"])
+            .arg(&path);
+        if let Some(dir) = fallback {
+            cmd.arg("--data-dir").arg(dir);
+        }
+        let out = cmd.output().unwrap();
+        let response: RpcResponse = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(response.ok, ok, "{:?}", response.error);
+    }
+    fs::remove_dir_all(parent).unwrap();
 }

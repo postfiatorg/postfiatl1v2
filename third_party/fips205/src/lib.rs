@@ -434,7 +434,7 @@ macro_rules! functionality {
             }
 
             // Documented in traits.rs
-            fn try_from_bytes(ba: Self::ByteArray) -> Result<Self, &'static str> {
+            fn try_from_bytes(mut ba: Self::ByteArray) -> Result<Self, &'static str> {
                 let mut sk = SlhPrivateKey {
                     sk_seed: [0u8; N],
                     sk_prf: [0u8; N],
@@ -445,6 +445,7 @@ macro_rules! functionality {
                 sk.sk_prf.copy_from_slice(&ba[(SK_LEN / 4)..(SK_LEN / 2)]);
                 sk.pk_seed.copy_from_slice(&ba[(SK_LEN / 2)..(3 * SK_LEN / 4)]);
                 sk.pk_root.copy_from_slice(&ba[(3 * SK_LEN / 4)..]);
+                ba.zeroize();
                 let (sk_test, _) = crate::slh::slh_keygen_internal::<D, H, HP, K, LEN, M, N>(
                     &HASHERS, &sk.sk_seed, &sk.sk_prf, &sk.pk_seed,
                 );

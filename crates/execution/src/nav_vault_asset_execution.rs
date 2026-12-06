@@ -1825,6 +1825,7 @@ fn ensure_vault_bridge_withdrawal_observation_matches(
 }
 
 fn verify_vault_bridge_withdrawal_attestation_signature(
+    genesis: &Genesis,
     ledger: &LedgerState,
     attestation: &VaultBridgeWithdrawalExecutionAttestation,
 ) -> Result<(), (&'static str, String)> {
@@ -1854,11 +1855,14 @@ fn verify_vault_bridge_withdrawal_attestation_signature(
     })?;
     let signature = hex_to_bytes(&attestation.signature_hex)
         .map_err(|error| ("bad_vault_bridge_withdrawal_signature", error.to_string()))?;
-    if !ml_dsa_65_verify(
-        &public_key,
-        &attestation.observation.signing_bytes(),
-        &signature,
-    ) {
+    let message = attestation.observation.signing_bytes();
+    let verified = if genesis.root_account_hash.is_some() {
+        verify_lane_account(ledger, &attestation.attestor, postfiat_types::root_accounts::EVERYDAY.algorithm_id(),
+            &public_key, &[], &message, &signature)
+    } else {
+        ml_dsa_65_verify(&public_key, &message, &signature)
+    };
+    if !verified {
         return Err((
             "vault_bridge_withdrawal_observer_signature_invalid",
             "vault bridge withdrawal observer signature does not verify".to_string(),
@@ -1868,6 +1872,7 @@ fn verify_vault_bridge_withdrawal_attestation_signature(
 }
 
 fn ensure_vault_bridge_withdrawal_observation_quorum(
+    genesis: &Genesis,
     ledger: &LedgerState,
     profile: &NavProofProfile,
     redemption: &VaultBridgeRedemption,
@@ -1897,7 +1902,7 @@ fn ensure_vault_bridge_withdrawal_observation_quorum(
             attestation,
             profile.bridge_observer_min_confirmations,
         )?;
-        verify_vault_bridge_withdrawal_attestation_signature(ledger, attestation)?;
+        verify_vault_bridge_withdrawal_attestation_signature(genesis, ledger, attestation)?;
     }
     Ok(())
 }
@@ -8054,13 +8059,14 @@ fn solana_destination_owner_is_wallet(destination_ref: &str) -> bool {
         })
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn apply_vault_bridge_redeem_settle(
     ledger: &mut LedgerState,
     operation: &VaultBridgeRedeemSettleOperation,
     block_height: u64,
 ) -> Result<(), (&'static str, String)> {
     apply_vault_bridge_redeem_settle_with_compatibility(
+        &crate::tests::fixture_genesis("postfiat-local"),
         ledger,
         operation,
         block_height,
@@ -8069,6 +8075,7 @@ fn apply_vault_bridge_redeem_settle(
 }
 
 fn apply_vault_bridge_redeem_settle_with_compatibility(
+    genesis: &Genesis,
     ledger: &mut LedgerState,
     operation: &VaultBridgeRedeemSettleOperation,
     block_height: u64,
@@ -8155,6 +8162,7 @@ fn apply_vault_bridge_redeem_settle_with_compatibility(
         &bucket.policy_hash,
     )?;
     ensure_vault_bridge_withdrawal_observation_quorum(
+        genesis,
         ledger,
         profile,
         &redemption,

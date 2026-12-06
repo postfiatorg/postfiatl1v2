@@ -26,6 +26,18 @@ jobs:
         run: cargo build --locked --release -p postfiat-node --bin postfiat-node
       - name: Generate a testnet config bundle above ten validators
         run: POSTFIAT_NODE_BIN=target/release/postfiat-node scripts/test-testnet-config-bundle
+      - name: Test opt-in new-devnet account formats and offline signer
+        run: cargo test --locked --release -p postfiat-rpc-sdk --features new-devnet-accounts --test root_accounts
+      - name: Execute the appointed account transaction inventory
+        run: scripts/test-appointed-account-kinds
+      - name: Request size limits
+        run: |
+          cargo test --locked --release -p postfiat-node --features new-devnet-accounts --test fastpay_default_rpc -- guarded_request_size_limits
+          node tools/x402-facilitator/test_request_size_limits.js
+      - name: Replay and restart recovery
+        run: cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- six_member_replay_and_restart_recovery
+      - name: Admission cost and ordering improvement
+        run: cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- admission_cost_and_ordering_improvement
 
   check:
     runs-on: ubuntu-latest

@@ -533,6 +533,10 @@ fn orchard_withdraw_amount_for_apply(
     verified: &VerifiedOrchardBundle,
     payload: &OrchardWithdrawActionPayload,
 ) -> io::Result<Result<OrchardWithdrawApplyPlan, Receipt>> {
+    if genesis.root_account_hash.is_some() && !postfiat_types::root_accounts::RootAddress::is_canonical(&payload.to) {
+        return Ok(Err(Receipt::rejected(orchard_action_receipt_id(genesis, action, verified, "invalid_recipient_address")?,
+            "invalid_recipient_address", "Orchard withdrawal requires a root account recipient")));
+    }
     if let Err(error) = validate_orchard_withdraw_payload(payload) {
         return Ok(Err(Receipt::rejected(
             orchard_action_receipt_id(genesis, action, verified, "orchard_withdraw_bad_payload")?,

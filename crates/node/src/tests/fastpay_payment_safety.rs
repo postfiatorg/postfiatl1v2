@@ -57,6 +57,7 @@ fn owned_sign_fixture(
 
     let mut ledger = postfiat_types::LedgerState::empty();
     ledger.owned_objects.push(postfiat_types::OwnedObject {
+        owner_address: None,
         id: "object-0".to_string(),
         version: 7,
         owner_pubkey_hex: owner_pubkey_hex.clone(),
@@ -196,6 +197,7 @@ fn unsigned_wrap_owned_rejects_every_asset_without_mutation() {
     .expect("write registry");
     let mut ledger = postfiat_types::LedgerState::empty();
     ledger.accounts.push(postfiat_types::Account {
+        root_authority: None,
         address: "pf-alice".to_string(),
         balance: 100,
         sequence: 0,
@@ -233,6 +235,7 @@ fn concurrent_unsigned_wrap_requests_all_reject_without_mutation() {
     std::fs::create_dir_all(&data_dir).expect("create fixture");
     let mut ledger = postfiat_types::LedgerState::empty();
     ledger.accounts.push(postfiat_types::Account {
+        root_authority: None,
         address: "pf-alice".to_string(),
         balance: 1_000,
         sequence: 0,
@@ -334,6 +337,7 @@ fn certified_owned_unwrap_cannot_convert_issued_asset_to_native_balance() {
         .expect("write tip");
     let mut ledger = postfiat_types::LedgerState::empty();
     ledger.owned_objects.push(postfiat_types::OwnedObject {
+        owner_address: None,
         id: "issued-object".to_string(),
         version: 1,
         owner_pubkey_hex: owner_pubkey_hex.clone(),
@@ -855,6 +859,7 @@ pub(super) fn fastpay_committee_fixture(count: usize) -> (
         .expect("write tip");
     let mut ledger = postfiat_types::LedgerState::empty();
     ledger.fastpay_recovery_policy = Some(postfiat_types::FastPayRecoveryPolicyV1 {
+        retired_schemes: Default::default(),
         schema: postfiat_types::FASTPAY_RECOVERY_POLICY_SCHEMA_V1.to_string(),
         activation_height: 90,
         max_validity_blocks: 20,
@@ -881,6 +886,7 @@ pub(super) fn fastpay_committee_fixture(count: usize) -> (
         .expect("build v3 recovery committee"),
     );
     ledger.owned_objects.push(postfiat_types::OwnedObject {
+        owner_address: None,
         id: "v3-node-input".to_string(),
         version: 7,
         owner_pubkey_hex: owner_pubkey_hex.clone(),
@@ -901,6 +907,7 @@ fn fastpay_v3_real_store_persists_certificate_effect_fence_before_signed_ack() {
     let mut order = postfiat_types::OwnedTransferOrderV3 {
         domain: owned_certificate_domain_v3(&data_dir).expect("v3 domain"),
         recovery: postfiat_types::FastPayOrderRecoveryV1 {
+            owner_key_epoch: None,
             schema: postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
             committee_epoch: 1,
             lock_id: "00".repeat(48),
@@ -1044,6 +1051,7 @@ fn fastpay_v3_rotated_registry_preserves_five_signers_without_unauthorized_mutat
         assert_eq!(capabilities.domain, committee.certificate_domain());
 
         let recovery = postfiat_types::FastPayOrderRecoveryV1 {
+            owner_key_epoch: None,
             schema: postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
             committee_epoch: 1,
             lock_id: "00".repeat(48),
@@ -1200,6 +1208,7 @@ fn ordered_fastpay_recovery_cancels_partial_and_withheld_certificates_and_replay
     .expect("ordered recovery committee");
     let payload = postfiat_types::FastPayRecoveryGovernancePayloadV1 {
         policy: postfiat_types::FastPayRecoveryPolicyV1 {
+            retired_schemes: Default::default(),
             schema: postfiat_types::FASTPAY_RECOVERY_POLICY_SCHEMA_V1.to_string(),
             activation_height: 2,
             max_validity_blocks: 2,
@@ -1277,6 +1286,7 @@ fn ordered_fastpay_recovery_cancels_partial_and_withheld_certificates_and_replay
         let mut order = postfiat_types::OwnedTransferOrderV3 {
             domain: committee.certificate_domain(),
             recovery: postfiat_types::FastPayOrderRecoveryV1 {
+                owner_key_epoch: None,
                 schema: postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
                 committee_epoch: committee.committee_epoch,
                 lock_id: "00".repeat(48),
@@ -1812,6 +1822,7 @@ fn six_validator_fastpay_anchor_fixture(rotate_member_five: bool) {
     .expect("six-validator FastPay committee");
     let payload = postfiat_types::FastPayRecoveryGovernancePayloadV1 {
         policy: postfiat_types::FastPayRecoveryPolicyV1 {
+            retired_schemes: Default::default(),
             schema: postfiat_types::FASTPAY_RECOVERY_POLICY_SCHEMA_V1.to_string(),
             activation_height: 2,
             max_validity_blocks: 4,
@@ -1934,6 +1945,7 @@ fn six_validator_fastpay_anchor_fixture(rotate_member_five: bool) {
     let mut order = postfiat_types::OwnedTransferOrderV3 {
         domain: committee.certificate_domain(),
         recovery: postfiat_types::FastPayOrderRecoveryV1 {
+            owner_key_epoch: None,
             schema: postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
             committee_epoch: committee.committee_epoch,
             lock_id: "00".repeat(48),
@@ -2155,6 +2167,7 @@ fn six_validator_fastpay_anchor_fixture(rotate_member_five: bool) {
     let mut minority_order = postfiat_types::OwnedUnwrapOrderV3 {
         domain: committee.certificate_domain(),
         recovery: postfiat_types::FastPayOrderRecoveryV1 {
+            owner_key_epoch: None,
             schema: postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
             committee_epoch: committee.committee_epoch,
             lock_id: "00".repeat(48),
@@ -2649,6 +2662,7 @@ fn owned_apply_uses_public_registry_with_isolated_local_signer() {
         .expect("write tip");
     let mut ledger = postfiat_types::LedgerState::empty();
     ledger.owned_objects.push(postfiat_types::OwnedObject {
+        owner_address: None,
         id: "registry-object".to_string(),
         version: 1,
         owner_pubkey_hex: owner_pubkey_hex.clone(),
@@ -2744,6 +2758,7 @@ fn fastpay_replay_schedules_same_block_object_dependencies_before_lock_id_order(
     let wire_order = vec![&consumer, &producer];
     let mut ledger = postfiat_types::LedgerState::empty();
     ledger.owned_objects.push(postfiat_types::OwnedObject {
+        owner_address: None,
         id: "prior-block-input".to_string(),
         version: 1,
         owner_pubkey_hex: "owner".to_string(),
@@ -2759,6 +2774,7 @@ fn fastpay_replay_schedules_same_block_object_dependencies_before_lock_id_order(
 
     ledger.owned_objects.clear();
     ledger.owned_objects.push(postfiat_types::OwnedObject {
+        owner_address: None,
         id: "same-block-change".to_string(),
         version: 1,
         owner_pubkey_hex: "owner".to_string(),
@@ -2947,6 +2963,7 @@ pub(super) fn active_fastpay_fixture_with_accounts(
     for index in 0..extra_accounts {
         ledger.accounts.push(postfiat_types::Account {
             address: format!("pf{index:040x}"),
+            root_authority: None,
             balance: 0,
             sequence: 0,
             public_key_hex: None,
@@ -2955,6 +2972,7 @@ pub(super) fn active_fastpay_fixture_with_accounts(
     }
     let mut keys = read_validator_key_file(&data_dir.join(VALIDATOR_KEYS_FILE)).unwrap();
     ledger.fastpay_recovery_policy = Some(postfiat_types::FastPayRecoveryPolicyV1 {
+        retired_schemes: Default::default(),
         schema: postfiat_types::FASTPAY_RECOVERY_POLICY_SCHEMA_V1.into(),
         activation_height: 1,
         max_validity_blocks: 20,
@@ -3001,6 +3019,7 @@ pub(super) fn active_fastpay_fixture_with_accounts(
         .unwrap()
         .balance -= 100;
     ledger.owned_objects.push(postfiat_types::OwnedObject {
+        owner_address: None,
         id: "active-fastpay-input".into(),
         version: 1,
         owner_pubkey_hex: bytes_to_hex(&owner.public_key),
@@ -3100,6 +3119,7 @@ pub(super) fn active_fastpay_transfer(
     let mut order = postfiat_types::OwnedTransferOrderV3 {
         domain: committee.certificate_domain(),
         recovery: postfiat_types::FastPayOrderRecoveryV1 {
+            owner_key_epoch: None,
             schema: postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.into(),
             committee_epoch: 1,
             lock_id: "00".repeat(48),
@@ -3623,6 +3643,7 @@ fn fastpay_v3_transactional_apply_avoids_full_block_scan_and_invalidates_cache()
     let mut order2 = postfiat_types::OwnedTransferOrderV3 {
         domain: cert1.order.domain.clone(),
         recovery: postfiat_types::FastPayOrderRecoveryV1 {
+            owner_key_epoch: None,
             schema: postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.into(),
             committee_epoch: cert1.order.recovery.committee_epoch,
             valid_from_height: cert1.order.recovery.valid_from_height,
@@ -3772,6 +3793,7 @@ fn fastpay_v3_w2_zero_redb_opens_torn_wal_tail_and_export_v1() {
     let mut order2 = postfiat_types::OwnedTransferOrderV3 {
         domain: cert1.order.domain.clone(),
         recovery: postfiat_types::FastPayOrderRecoveryV1 {
+            owner_key_epoch: None,
             schema: postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.into(),
             committee_epoch: cert1.order.recovery.committee_epoch,
             valid_from_height: cert1.order.recovery.valid_from_height,
@@ -3945,6 +3967,7 @@ fn fastpay_v3_w4_protobuf_v2_wire_budget_lru_fallback_and_cross_codec_equivocati
     let mut order1 = postfiat_types::OwnedTransferOrderV3 {
         domain: domain.clone(),
         recovery: postfiat_types::FastPayOrderRecoveryV1 {
+            owner_key_epoch: None,
             schema: postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.into(),
             committee_epoch: 1,
             valid_from_height: 1,
@@ -4166,6 +4189,7 @@ fn fastpay_v3_snapshot_sidecar_and_prewarmer_avoid_redb_on_cold_cache() {
     let mut order2 = postfiat_types::OwnedTransferOrderV3 {
         domain: cert1.order.domain.clone(),
         recovery: postfiat_types::FastPayOrderRecoveryV1 {
+            owner_key_epoch: None,
             schema: postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.into(),
             committee_epoch: cert1.order.recovery.committee_epoch,
             valid_from_height: cert1.order.recovery.valid_from_height,
@@ -4251,6 +4275,7 @@ fn cancel_attestation_and_vote_lock_each_other_out() {
     let store = NodeStore::new(&data_dir);
     let mut ledger = store.read_ledger().expect("fixture ledger");
     ledger.owned_objects.push(postfiat_types::OwnedObject {
+        owner_address: None,
         id: "v3-node-input-2".to_string(),
         version: 7,
         owner_pubkey_hex: owner_pubkey_hex.clone(),
@@ -4267,6 +4292,7 @@ fn cancel_attestation_and_vote_lock_each_other_out() {
         let mut order = postfiat_types::OwnedTransferOrderV3 {
             domain: domain.clone(),
             recovery: postfiat_types::FastPayOrderRecoveryV1 {
+                owner_key_epoch: None,
                 schema: postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
                 committee_epoch: 1,
                 lock_id: "00".repeat(48),

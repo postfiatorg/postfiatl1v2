@@ -60,6 +60,10 @@ pub struct SignedTransfer {
 
 impl SignedTransfer {
     pub fn validate(&self) -> Result<(), String> {
+        #[cfg(feature = "new-devnet-accounts")]
+        if root_accounts::RootAddress::is_canonical(&self.unsigned.from) {
+            return self.validate_with_allowed_schemes(&account_envelope_schemes(&self.algorithm_id));
+        }
         self.validate_with_allowed_schemes(&postfiat_crypto_provider::AllowedSchemes::default())
     }
 
@@ -232,17 +236,21 @@ pub struct SignedPaymentV2 {
 
 impl SignedPaymentV2 {
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_with_allowed_schemes(&account_envelope_schemes(&self.algorithm_id))
+    }
+
+    pub fn validate_with_allowed_schemes(&self, allowed: &postfiat_crypto_provider::AllowedSchemes) -> Result<(), String> {
         self.unsigned.validate()?;
         validate_text_field("payment.algorithm_id", &self.algorithm_id)?;
         validate_lower_hex_max(
             "payment.public_key_hex",
             &self.public_key_hex,
-            MAX_TRANSFER_PUBLIC_KEY_HEX_LEN,
+            transfer_public_key_hex_cap(allowed),
         )?;
         validate_lower_hex_max(
             "payment.signature_hex",
             &self.signature_hex,
-            MAX_TRANSFER_SIGNATURE_HEX_LEN,
+            transfer_signature_hex_cap(allowed),
         )?;
         Ok(())
     }
@@ -1011,8 +1019,11 @@ pub struct FxFixRegisterOperationV1 {
 
 impl FxFixRegisterOperationV1 {
     pub fn validate(&self) -> Result<(), String> {
-        validate_postfiat_address("fx_fix_register_v1.operator", &self.operator)?;
-        self.packet.validate()?;
+        self.validate_for_signer("")
+    }
+    fn validate_for_signer(&self, algorithm: &str) -> Result<(), String> {
+        validate_signer_address(algorithm, "fx_fix_register_v1.operator", &self.operator)?;
+        self.packet.validate_for_signer(algorithm)?;
         if self.packet.operator != self.operator {
             return Err("fx_fix_register_v1 operator must match packet operator".to_string());
         }
@@ -1037,7 +1048,10 @@ pub struct FxFixPauseOperationV1 {
 
 impl FxFixPauseOperationV1 {
     pub fn validate(&self) -> Result<(), String> {
-        validate_postfiat_address("fx_fix_pause_v1.operator", &self.operator)?;
+        self.validate_for_signer("")
+    }
+    fn validate_for_signer(&self, algorithm: &str) -> Result<(), String> {
+        validate_signer_address(algorithm, "fx_fix_pause_v1.operator", &self.operator)?;
         validate_lower_hex_len(
             "fx_fix_pause_v1.fix_packet_hash",
             &self.fix_packet_hash,
@@ -1068,7 +1082,10 @@ pub struct FxFixReservationCreateOperationV1 {
 
 impl FxFixReservationCreateOperationV1 {
     pub fn validate(&self) -> Result<(), String> {
-        validate_postfiat_address("fx_fix_reservation_create_v1.operator", &self.operator)?;
+        self.validate_for_signer("")
+    }
+    fn validate_for_signer(&self, algorithm: &str) -> Result<(), String> {
+        validate_signer_address(algorithm, "fx_fix_reservation_create_v1.operator", &self.operator)?;
         validate_lower_hex_len(
             "fx_fix_reservation_create_v1.fix_packet_hash",
             &self.fix_packet_hash,
@@ -1139,7 +1156,10 @@ pub struct FxFixReservationReleaseOperationV1 {
 
 impl FxFixReservationReleaseOperationV1 {
     pub fn validate(&self) -> Result<(), String> {
-        validate_postfiat_address("fx_fix_reservation_release_v1.operator", &self.operator)?;
+        self.validate_for_signer("")
+    }
+    fn validate_for_signer(&self, algorithm: &str) -> Result<(), String> {
+        validate_signer_address(algorithm, "fx_fix_reservation_release_v1.operator", &self.operator)?;
         validate_lower_hex_len(
             "fx_fix_reservation_release_v1.reservation_id",
             &self.reservation_id,
@@ -2347,6 +2367,10 @@ pub struct VaultBridgeRedeemSettleOperation {
 
 impl VaultBridgeRedeemSettleOperation {
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_for_signer("")
+    }
+
+    fn validate_for_signer(&self, algorithm: &str) -> Result<(), String> {
         validate_text_field(
             "vault_bridge_redeem_settle.issuer_or_redemption_account",
             &self.issuer_or_redemption_account,
@@ -2376,6 +2400,13 @@ impl VaultBridgeRedeemSettleOperation {
         }
         let mut attestors = BTreeSet::new();
         for attestation in &self.withdrawal_observations {
+            if algorithm == root_accounts::EVERYDAY.algorithm_id() {
+                if !root_accounts::RootAddress::is_canonical(&attestation.attestor) {
+                    return Err("withdrawal attestor requires a root account address".into());
+                }
+            } else if attestation.signature_hex.len() > MAX_TRANSFER_SIGNATURE_HEX_LEN {
+                return Err("withdrawal attestation signature exceeds legacy limit".into());
+            }
             attestation.validate()?;
             if !attestors.insert(attestation.attestor.clone()) {
                 return Err(
@@ -3769,7 +3800,10 @@ pub struct ExternalLaneExportOperationV1 {
 
 impl ExternalLaneExportOperationV1 {
     pub fn validate(&self) -> Result<(), String> {
-        validate_postfiat_address("external_lane_export_v1.sender", &self.sender)?;
+        self.validate_for_signer("")
+    }
+    fn validate_for_signer(&self, algorithm: &str) -> Result<(), String> {
+        validate_signer_address(algorithm, "external_lane_export_v1.sender", &self.sender)?;
         validate_external_lane_id(&self.lane_id)?;
         if self.amount_atoms == 0 {
             return Err("external_lane_export_v1.amount_atoms must be positive".to_string());
@@ -3817,7 +3851,10 @@ pub struct ExternalLaneReleaseOperationV1 {
 
 impl ExternalLaneReleaseOperationV1 {
     pub fn validate(&self) -> Result<(), String> {
-        validate_postfiat_address("external_lane_release_v1.submitter", &self.submitter)?;
+        self.validate_for_signer("")
+    }
+    fn validate_for_signer(&self, algorithm: &str) -> Result<(), String> {
+        validate_signer_address(algorithm, "external_lane_release_v1.submitter", &self.submitter)?;
         validate_external_lane_id(&self.lane_id)?;
         if !EXTERNAL_LANE_SOURCE_CHAIN_IDS.contains(&self.source_chain_id) {
             return Err(format!(
@@ -3833,7 +3870,7 @@ impl ExternalLaneReleaseOperationV1 {
         if self.amount_atoms == 0 {
             return Err("external_lane_release_v1.amount_atoms must be positive".to_string());
         }
-        validate_postfiat_address("external_lane_release_v1.recipient", &self.recipient)?;
+        validate_signer_address(algorithm, "external_lane_release_v1.recipient", &self.recipient)?;
         self.proof
             .validate_bounds()
             .map_err(|error| format!("external_lane_release_v1 proof: {error:?}"))
@@ -3875,9 +3912,79 @@ fn append_external_event_proof_commitment(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EverydayKeyAppointment {
+    pub account: String,
+    pub epoch: u64,
+    pub consent_signature_base64: String,
+    /// Length-delimited binary key transported in the existing asset envelope.
+    pub everyday_public_key_base64: String,
+}
+impl EverydayKeyAppointment {
+    pub fn consent_bytes(&self, chain: &str, genesis: &str, protocol: u32) -> Vec<u8> {
+        // Separate fields even if a caller supplies arbitrary domain strings.
+        serde_json::to_vec(&(chain, genesis, protocol, &self.account, self.epoch,
+            root_accounts::EVERYDAY.algorithm_id(), &self.everyday_public_key_base64)).expect("tuple of scalars")
+    }
+
+    pub fn verify_consent(&self, chain: &str, genesis: &str, protocol: u32) -> Result<(), String> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let len = root_accounts::EVERYDAY.signature_len();
+        if self.consent_signature_base64.len() != len.div_ceil(3) * 4 { return Err("invalid appointment consent width".into()); }
+        let signature = STANDARD.decode(&self.consent_signature_base64).map_err(|_| "invalid consent encoding")?;
+        postfiat_crypto_provider::signature::verify(root_accounts::EVERYDAY, &self.everyday_key()?, root_accounts::CONSENT_CONTEXT,
+            &self.consent_bytes(chain, genesis, protocol), &signature).map_err(|_| "invalid appointment consent".into())
+    }
+
+    pub fn everyday_key(&self) -> Result<Vec<u8>, String> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let len = root_accounts::EVERYDAY.public_key_len();
+        if self.everyday_public_key_base64.len() != len.div_ceil(3) * 4 {
+            return Err("invalid everyday key length".into());
+        }
+        let key = STANDARD.decode(&self.everyday_public_key_base64)
+            .map_err(|_| "invalid everyday key encoding".to_owned())?;
+        if key.len() != len { return Err("invalid everyday key length".into()); }
+        Ok(key)
+    }
+    fn validate(&self) -> Result<(), String> {
+        validate_text_field("appointment.account", &self.account)?;
+        if self.consent_signature_base64.len() != root_accounts::EVERYDAY.signature_len().div_ceil(3) * 4 {
+            return Err("invalid appointment consent width".into());
+        }
+        self.everyday_key().map(|_| ())
+    }
+    fn signing_bytes(&self) -> Vec<u8> {
+        format!("account={}\nepoch={}\neveryday_public_key_base64={}\nconsent_signature_base64={}\n", self.account, self.epoch, self.everyday_public_key_base64, self.consent_signature_base64).into_bytes()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FastPayGuardEdit {
+    pub account: String,
+    pub epoch: u64,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FundProtection {
+    pub funder: String,
+    pub recipient: String,
+    pub amount: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "operation")]
 pub enum AssetTransactionOperation {
+    #[serde(rename = "fund_protection")]
+    FundProtection(FundProtection),
+    #[serde(rename = "appoint_everyday_key")]
+    AppointEverydayKey(EverydayKeyAppointment),
+    #[serde(rename = "set_fastpay_guard")]
+    SetFastPayGuard(FastPayGuardEdit),
+    #[serde(rename = "replace_everyday_key")]
+    ReplaceEverydayKey(EverydayKeyAppointment),
     #[serde(rename = "yolo_target_register_v1")]
     YoloTargetRegisterV1(YoloTargetRegisterOperationV1),
     #[serde(rename = "yolo_target_submit_v1")]
@@ -4027,6 +4134,14 @@ impl<'de> Deserialize<'de> for AssetTransactionOperation {
             "issued_payment_v2" => {
                 decode_operation!(IssuedPaymentV2Operation, IssuedPaymentV2)
             }
+            #[cfg(feature = "new-devnet-accounts")]
+            "appoint_everyday_key" => decode_operation!(EverydayKeyAppointment, AppointEverydayKey),
+            #[cfg(feature = "new-devnet-accounts")]
+            "set_fastpay_guard" => decode_operation!(FastPayGuardEdit, SetFastPayGuard),
+            #[cfg(feature = "new-devnet-accounts")]
+            "replace_everyday_key" => decode_operation!(EverydayKeyAppointment, ReplaceEverydayKey),
+            #[cfg(feature = "new-devnet-accounts")]
+            "fund_protection" => decode_operation!(FundProtection, FundProtection),
             "account_set" => decode_operation!(AccountSetOperation, AccountSet),
             "asset_burn" => decode_operation!(AssetBurnOperation, AssetBurn),
             "asset_clawback" => decode_operation!(AssetClawbackOperation, AssetClawback),
@@ -4193,6 +4308,46 @@ impl<'de> Deserialize<'de> for AssetTransactionOperation {
 }
 
 impl AssetTransactionOperation {
+    pub fn requires_root_profile(&self) -> bool {
+        self.is_root_control() || matches!(self, Self::FundProtection(_))
+    }
+
+    pub fn root_control_epoch(&self) -> Option<u64> {
+        match self {
+            Self::AppointEverydayKey(op) | Self::ReplaceEverydayKey(op) => Some(op.epoch),
+            Self::SetFastPayGuard(op) => Some(op.epoch),
+            _ => None,
+        }
+    }
+
+    pub fn is_root_control(&self) -> bool {
+        self.root_control_epoch().is_some()
+    }
+
+    pub fn can_use_prepaid_edit(&self) -> bool {
+        matches!(
+            self,
+            Self::ReplaceEverydayKey(_)
+                | Self::SetFastPayGuard(FastPayGuardEdit { enabled: true, .. })
+        )
+    }
+
+    /// After appointment, a root edit can only consume funds the everyday signer cannot spend.
+    pub fn spendable_fee(&self, source: &Account, fee: u64) -> Result<u64, &'static str> {
+        if matches!(self, Self::ReplaceEverydayKey(_) | Self::SetFastPayGuard(_)) {
+            if fee
+                > source
+                    .root_authority
+                    .as_ref()
+                    .map_or(0, |auth| auth.protection_fees)
+            {
+                return Err("insufficient_protection_fees");
+            }
+            return Ok(0);
+        }
+        Ok(fee)
+    }
+
     pub fn transaction_kind(&self) -> &'static str {
         match self {
             Self::YoloTargetRegisterV1(_) => YOLO_TARGET_REGISTER_TRANSACTION_KIND_V1,
@@ -4201,6 +4356,10 @@ impl AssetTransactionOperation {
             Self::TrustSet(_) => TRUST_SET_TRANSACTION_KIND,
             Self::IssuedPayment(_) => ISSUED_PAYMENT_TRANSACTION_KIND,
             Self::IssuedPaymentV2(_) => ISSUED_PAYMENT_V2_TRANSACTION_KIND,
+            Self::FundProtection(_) => "fund_protection",
+            Self::AppointEverydayKey(_) => "appoint_everyday_key",
+            Self::ReplaceEverydayKey(_) => "replace_everyday_key",
+            Self::SetFastPayGuard(_) => "set_fastpay_guard",
             Self::AccountSet(_) => ACCOUNT_SET_TRANSACTION_KIND,
             Self::AssetBurn(_) => ASSET_BURN_TRANSACTION_KIND,
             Self::AssetClawback(_) => ASSET_CLAWBACK_TRANSACTION_KIND,
@@ -4278,6 +4437,10 @@ impl AssetTransactionOperation {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_for_signer("")
+    }
+
+    pub fn validate_for_signer(&self, algorithm: &str) -> Result<(), String> {
         match self {
             Self::YoloTargetRegisterV1(operation) => operation.validate(),
             Self::YoloTargetSubmitV1(operation) => operation.validate(),
@@ -4285,6 +4448,14 @@ impl AssetTransactionOperation {
             Self::TrustSet(operation) => operation.validate(),
             Self::IssuedPayment(operation) => operation.validate(),
             Self::IssuedPaymentV2(operation) => operation.validate(),
+            Self::AppointEverydayKey(op) | Self::ReplaceEverydayKey(op) => op.validate(),
+            Self::SetFastPayGuard(op) => validate_text_field("guard.account", &op.account),
+            Self::FundProtection(op) => {
+                if !root_accounts::RootAddress::is_canonical(&op.funder) || !root_accounts::RootAddress::is_canonical(&op.recipient) || op.amount == 0 {
+                    return Err("fund_protection requires a root recipient and a positive amount".into());
+                }
+                Ok(())
+            }
             Self::AccountSet(operation) => operation.validate(),
             Self::AssetBurn(operation) => operation.validate(),
             Self::AssetClawback(operation) => operation.validate(),
@@ -4294,10 +4465,10 @@ impl AssetTransactionOperation {
             Self::NavEpochFinalize(operation) => operation.validate(),
             Self::MarketOpsPolicyRegister(operation) => operation.validate(),
             Self::MarketOpsFinalize(operation) => operation.validate(),
-            Self::FxFixRegisterV1(operation) => operation.validate(),
-            Self::FxFixPauseV1(operation) => operation.validate(),
-            Self::FxFixReservationCreateV1(operation) => operation.validate(),
-            Self::FxFixReservationReleaseV1(operation) => operation.validate(),
+            Self::FxFixRegisterV1(operation) => operation.validate_for_signer(algorithm),
+            Self::FxFixPauseV1(operation) => operation.validate_for_signer(algorithm),
+            Self::FxFixReservationCreateV1(operation) => operation.validate_for_signer(algorithm),
+            Self::FxFixReservationReleaseV1(operation) => operation.validate_for_signer(algorithm),
             Self::NavMintAtNav(operation) => operation.validate(),
             Self::NavRedeemAtNav(operation) => operation.validate(),
             Self::NavHalt(operation) => operation.validate(),
@@ -4316,7 +4487,7 @@ impl AssetTransactionOperation {
             Self::VaultBridgeReceiptCount(operation) => operation.validate(),
             Self::VaultBridgeMintFromReceipts(operation) => operation.validate(),
             Self::VaultBridgeBurnToRedeem(operation) => operation.validate(),
-            Self::VaultBridgeRedeemSettle(operation) => operation.validate(),
+            Self::VaultBridgeRedeemSettle(operation) => operation.validate_for_signer(algorithm),
             Self::VaultBridgeBucketImpair(operation) => operation.validate(),
             Self::VaultBridgeNavSubscriptionAllocate(operation) => operation.validate(),
             Self::PftlUniswapRouteInit(operation) => operation.validate(),
@@ -4334,8 +4505,8 @@ impl AssetTransactionOperation {
             Self::PftlUniswapRefundSource(operation) => operation.validate(),
             Self::PftlUniswapReturnImport(operation) => operation.validate(),
             Self::PftlUniswapRouteBridgePolicyUpdate(operation) => operation.validate(),
-            Self::ExternalLaneReleaseV1(operation) => operation.validate(),
-            Self::ExternalLaneExportV1(operation) => operation.validate(),
+            Self::ExternalLaneReleaseV1(operation) => operation.validate_for_signer(algorithm),
+            Self::ExternalLaneExportV1(operation) => operation.validate_for_signer(algorithm),
             Self::BridgeHoldClaim(operation) => operation.validate(),
             Self::BridgeHoldReturn(operation) => operation.validate(),
         }
@@ -4357,6 +4528,9 @@ impl AssetTransactionOperation {
             Self::TrustSet(operation) => operation.account == source || operation.issuer == source,
             Self::IssuedPayment(operation) => operation.from == source,
             Self::IssuedPaymentV2(operation) => operation.from == source,
+            Self::AppointEverydayKey(op) | Self::ReplaceEverydayKey(op) => op.account == source,
+            Self::SetFastPayGuard(op) => op.account == source,
+            Self::FundProtection(op) => op.funder == source,
             Self::AccountSet(operation) => operation.account == source,
             Self::AssetBurn(operation) => operation.owner == source,
             Self::AssetClawback(operation) => operation.issuer == source,
@@ -4438,6 +4612,19 @@ impl AssetTransactionOperation {
             Self::IssuedPaymentV2(operation) => {
                 bytes.extend_from_slice(&operation.signing_bytes())
             }
+            Self::AppointEverydayKey(op) | Self::ReplaceEverydayKey(op) => {
+                bytes.extend(op.signing_bytes())
+            }
+            Self::SetFastPayGuard(op) => bytes.extend(
+                serde_json::to_vec(&(&op.account, op.epoch, op.enabled)).expect("scalar tuple"),
+            ),
+            Self::FundProtection(op) => bytes.extend(
+                format!(
+                    "funder={}\nrecipient={}\namount={}\n",
+                    op.funder, op.recipient, op.amount
+                )
+                .as_bytes(),
+            ),
             Self::AccountSet(operation) => bytes.extend_from_slice(&operation.signing_bytes()),
             Self::AssetBurn(operation) => bytes.extend_from_slice(&operation.signing_bytes()),
             Self::AssetClawback(operation) => bytes.extend_from_slice(&operation.signing_bytes()),
@@ -4610,6 +4797,10 @@ impl UnsignedAssetTransaction {
         &self,
         allow_legacy_vault_bridge_consume_supply_operator: bool,
     ) -> Result<(), String> {
+        self.validate_for_signer(allow_legacy_vault_bridge_consume_supply_operator, &self.signature_algorithm_id)
+    }
+
+    fn validate_for_signer(&self, allow_legacy_vault_bridge_consume_supply_operator: bool, algorithm: &str) -> Result<(), String> {
         validate_text_field("asset_tx.chain_id", &self.chain_id)?;
         validate_lower_hex_len("asset_tx.genesis_hash", &self.genesis_hash, 96)?;
         if self.protocol_version == 0 {
@@ -4628,7 +4819,7 @@ impl UnsignedAssetTransaction {
             &self.signature_algorithm_id,
         )?;
         validate_text_field("asset_tx.source", &self.source)?;
-        self.operation.validate()?;
+        self.operation.validate_for_signer(algorithm)?;
         let source_matches = if allow_legacy_vault_bridge_consume_supply_operator {
             self.operation
                 .source_matches_with_legacy_vault_bridge_consume_supply_operator(&self.source, true)
@@ -4677,20 +4868,21 @@ impl SignedAssetTransaction {
         &self,
         allow_legacy_vault_bridge_consume_supply_operator: bool,
     ) -> Result<(), String> {
-        self.unsigned
-            .validate_with_legacy_vault_bridge_consume_supply_operator(
-                allow_legacy_vault_bridge_consume_supply_operator,
-            )?;
+        self.validate_for_account_schemes(allow_legacy_vault_bridge_consume_supply_operator, &account_operation_schemes(&self.algorithm_id, self.unsigned.operation.is_root_control()))
+    }
+
+    pub fn validate_for_account_schemes(&self, allow_legacy_vault_bridge_consume_supply_operator: bool, allowed: &postfiat_crypto_provider::AllowedSchemes) -> Result<(), String> {
+        self.unsigned.validate_for_signer(allow_legacy_vault_bridge_consume_supply_operator, allowed.default_scheme().algorithm_id())?;
         validate_text_field("asset_tx.algorithm_id", &self.algorithm_id)?;
         validate_lower_hex_max(
             "asset_tx.public_key_hex",
             &self.public_key_hex,
-            MAX_TRANSFER_PUBLIC_KEY_HEX_LEN,
+            transfer_public_key_hex_cap(allowed),
         )?;
         validate_lower_hex_max(
             "asset_tx.signature_hex",
             &self.signature_hex,
-            MAX_TRANSFER_SIGNATURE_HEX_LEN,
+            transfer_signature_hex_cap(allowed),
         )?;
         Ok(())
     }
@@ -4720,10 +4912,10 @@ pub struct AtomicSwapLeg {
 }
 
 impl AtomicSwapLeg {
-    fn validate(&self, field: &str) -> Result<(), String> {
-        validate_postfiat_address(&format!("{field}.owner"), &self.owner)?;
-        validate_postfiat_address(&format!("{field}.recipient"), &self.recipient)?;
-        validate_postfiat_address(&format!("{field}.issuer"), &self.issuer)?;
+    fn validate(&self, field: &str, algorithm: &str) -> Result<(), String> {
+        validate_signer_address(algorithm, &format!("{field}.owner"), &self.owner)?;
+        validate_signer_address(algorithm, &format!("{field}.recipient"), &self.recipient)?;
+        validate_signer_address(algorithm, &format!("{field}.issuer"), &self.issuer)?;
         validate_lower_hex_len(
             &format!("{field}.asset_id"),
             &self.asset_id,
@@ -4773,6 +4965,10 @@ pub struct UnsignedAtomicSwapTransaction {
 
 impl UnsignedAtomicSwapTransaction {
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_for_signer(&self.signature_algorithm_id)
+    }
+
+    fn validate_for_signer(&self, algorithm: &str) -> Result<(), String> {
         validate_text_field("atomic_swap.chain_id", &self.chain_id)?;
         validate_lower_hex_len("atomic_swap.genesis_hash", &self.genesis_hash, 96)?;
         if self.protocol_version == 0 {
@@ -4790,8 +4986,8 @@ impl UnsignedAtomicSwapTransaction {
             96,
         )?;
         validate_lower_hex_len("atomic_swap.swap_nonce", &self.swap_nonce, 96)?;
-        self.leg_0.validate("atomic_swap.leg_0")?;
-        self.leg_1.validate("atomic_swap.leg_1")?;
+        self.leg_0.validate("atomic_swap.leg_0", algorithm)?;
+        self.leg_1.validate("atomic_swap.leg_1", algorithm)?;
         if self.leg_0.owner == self.leg_1.owner {
             return Err("atomic_swap owners must differ".to_string());
         }
@@ -4841,18 +5037,18 @@ pub struct AtomicSwapAuthorization {
 }
 
 impl AtomicSwapAuthorization {
-    fn validate(&self, field: &str) -> Result<(), String> {
-        validate_postfiat_address(&format!("{field}.owner"), &self.owner)?;
+    fn validate(&self, field: &str, allowed: &postfiat_crypto_provider::AllowedSchemes) -> Result<(), String> {
+        validate_signer_address(allowed.default_scheme().algorithm_id(), &format!("{field}.owner"), &self.owner)?;
         validate_text_field(&format!("{field}.algorithm_id"), &self.algorithm_id)?;
         validate_lower_hex_max(
             &format!("{field}.public_key_hex"),
             &self.public_key_hex,
-            MAX_TRANSFER_PUBLIC_KEY_HEX_LEN,
+            transfer_public_key_hex_cap(allowed),
         )?;
         validate_lower_hex_max(
             &format!("{field}.signature_hex"),
             &self.signature_hex,
-            MAX_TRANSFER_SIGNATURE_HEX_LEN,
+            transfer_signature_hex_cap(allowed),
         )
     }
 
@@ -4876,11 +5072,15 @@ pub struct SignedAtomicSwapTransaction {
 
 impl SignedAtomicSwapTransaction {
     pub fn validate(&self) -> Result<(), String> {
-        self.unsigned.validate()?;
+        self.validate_with_allowed_schemes(&account_envelope_schemes(&self.unsigned.signature_algorithm_id))
+    }
+
+    pub fn validate_with_allowed_schemes(&self, allowed: &postfiat_crypto_provider::AllowedSchemes) -> Result<(), String> {
+        self.unsigned.validate_for_signer(allowed.default_scheme().algorithm_id())?;
         self.authorization_0
-            .validate("atomic_swap.authorization_0")?;
+            .validate("atomic_swap.authorization_0", allowed)?;
         self.authorization_1
-            .validate("atomic_swap.authorization_1")?;
+            .validate("atomic_swap.authorization_1", allowed)?;
         if self.authorization_0.owner != self.unsigned.leg_0.owner {
             return Err("atomic_swap.authorization_0 owner must match leg_0 owner".to_string());
         }
@@ -5148,17 +5348,21 @@ pub struct SignedEscrowTransaction {
 
 impl SignedEscrowTransaction {
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_with_allowed_schemes(&account_envelope_schemes(&self.algorithm_id))
+    }
+
+    pub fn validate_with_allowed_schemes(&self, allowed: &postfiat_crypto_provider::AllowedSchemes) -> Result<(), String> {
         self.unsigned.validate()?;
         validate_text_field("escrow_tx.algorithm_id", &self.algorithm_id)?;
         validate_lower_hex_max(
             "escrow_tx.public_key_hex",
             &self.public_key_hex,
-            MAX_TRANSFER_PUBLIC_KEY_HEX_LEN,
+            transfer_public_key_hex_cap(allowed),
         )?;
         validate_lower_hex_max(
             "escrow_tx.signature_hex",
             &self.signature_hex,
-            MAX_TRANSFER_SIGNATURE_HEX_LEN,
+            transfer_signature_hex_cap(allowed),
         )?;
         Ok(())
     }
@@ -5446,17 +5650,21 @@ pub struct SignedNftTransaction {
 
 impl SignedNftTransaction {
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_with_allowed_schemes(&account_envelope_schemes(&self.algorithm_id))
+    }
+
+    pub fn validate_with_allowed_schemes(&self, allowed: &postfiat_crypto_provider::AllowedSchemes) -> Result<(), String> {
         self.unsigned.validate()?;
         validate_text_field("nft_tx.algorithm_id", &self.algorithm_id)?;
         validate_lower_hex_max(
             "nft_tx.public_key_hex",
             &self.public_key_hex,
-            MAX_TRANSFER_PUBLIC_KEY_HEX_LEN,
+            transfer_public_key_hex_cap(allowed),
         )?;
         validate_lower_hex_max(
             "nft_tx.signature_hex",
             &self.signature_hex,
-            MAX_TRANSFER_SIGNATURE_HEX_LEN,
+            transfer_signature_hex_cap(allowed),
         )?;
         Ok(())
     }
@@ -5701,17 +5909,21 @@ pub struct SignedOfferTransaction {
 
 impl SignedOfferTransaction {
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_with_allowed_schemes(&account_envelope_schemes(&self.algorithm_id))
+    }
+
+    pub fn validate_with_allowed_schemes(&self, allowed: &postfiat_crypto_provider::AllowedSchemes) -> Result<(), String> {
         self.unsigned.validate()?;
         validate_text_field("offer_tx.algorithm_id", &self.algorithm_id)?;
         validate_lower_hex_max(
             "offer_tx.public_key_hex",
             &self.public_key_hex,
-            MAX_TRANSFER_PUBLIC_KEY_HEX_LEN,
+            transfer_public_key_hex_cap(allowed),
         )?;
         validate_lower_hex_max(
             "offer_tx.signature_hex",
             &self.signature_hex,
-            MAX_TRANSFER_SIGNATURE_HEX_LEN,
+            transfer_signature_hex_cap(allowed),
         )?;
         Ok(())
     }
@@ -6101,6 +6313,10 @@ impl MempoolState {
             .saturating_add(self.pending_offer_transactions.len())
     }
 
+    pub fn ordinary_count(&self) -> usize {
+        self.len() - self.pending_asset_transactions.iter().filter(|entry| entry.transaction.unsigned.operation.is_root_control()).count()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.pending.is_empty()
             && self.pending_payment_v2.is_empty()
@@ -6118,7 +6334,7 @@ impl MempoolState {
         }) || self.pending_payment_v2.iter().any(|entry| {
             entry.payment.unsigned.from == from && entry.payment.unsigned.sequence == sequence
         }) || self.pending_asset_transactions.iter().any(|entry| {
-            entry.transaction.unsigned.source == from
+            !entry.transaction.unsigned.operation.is_root_control() && entry.transaction.unsigned.source == from
                 && entry.transaction.unsigned.sequence == sequence
         }) || self.pending_atomic_swaps.iter().any(|entry| {
             (entry.transaction.unsigned.leg_0.owner == from

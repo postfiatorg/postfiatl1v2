@@ -19,9 +19,31 @@ pub struct BatchReference {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MempoolBatchDomain {
+    pub root_accounts: bool,
     pub chain_id: String,
     pub genesis_hash: String,
     pub protocol_version: u32,
+}
+
+impl MempoolBatchDomain {
+    fn account_schemes(
+        &self,
+        root_control: bool,
+    ) -> Result<postfiat_crypto_provider::AllowedSchemes, AvailabilityError> {
+        if !self.root_accounts {
+            if root_control {
+                return Err(AvailabilityError::new("root controls require root genesis"));
+            }
+            return Ok(postfiat_crypto_provider::AllowedSchemes::default());
+        }
+        let scheme = if root_control {
+            postfiat_types::root_accounts::ROOT
+        } else {
+            postfiat_types::root_accounts::EVERYDAY
+        };
+        postfiat_crypto_provider::AllowedSchemes::new(scheme, &[])
+            .map_err(|error| AvailabilityError::new(error.to_string()))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -411,6 +433,7 @@ fn reference_for_batch_with_fastlane_primary(
     for (index, payment) in batch.payments_v2.iter().enumerate() {
         validate_payment_v2_domain(domain, payment, index)?;
     }
+    validate_control_budget(&batch.asset_transactions)?;
     for (index, transaction) in batch.asset_transactions.iter().enumerate() {
         validate_asset_transaction_domain(domain, transaction, index)?;
     }
@@ -427,9 +450,11 @@ fn reference_for_batch_with_fastlane_primary(
         validate_offer_transaction_domain(domain, transaction, index)?;
     }
     for transaction in &batch.fastlane_primary_transactions {
-        transaction.canonical_bytes().map_err(|error| {
-            AvailabilityError::new(format!("invalid FastLane primary transaction: {error:?}"))
-        })?;
+        transaction
+            .canonical_bytes_for_profile(domain.root_accounts)
+            .map_err(|error| {
+                AvailabilityError::new(format!("invalid FastLane primary transaction: {error:?}"))
+            })?;
         let chain_matches = match &transaction.operation {
             FastLanePrimaryOperationV1::Deposit { signed } => {
                 fastlane_chain_domain_matches(domain, &signed.deposit.domain)
@@ -492,11 +517,28 @@ fn reference_for_batch_with_fastlane_primary(
         &batch.offer_transactions,
     ))
     .map_err(|error| AvailabilityError::new(error.to_string()))?;
-    if payload.len() > MAX_BATCH_PAYLOAD_BYTES {
+    // The proposer isolates a recovery larger than the ordinary compact batch cap.
+    let limit = match batch.fastlane_primary_transactions.as_slice() {
+        [tx] if batch.transaction_count() == 1
+            && tx.canonical_byte_limit(domain.root_accounts)
+                == postfiat_types::MAX_ROOT_FASTPAY_REQUEST_BYTES =>
+        {
+            // Each of the eight transaction families adds a comma and a pair of brackets.
+            let header = serde_json::to_vec(&(
+                &domain.chain_id,
+                &domain.genesis_hash,
+                domain.protocol_version,
+            ))
+            .map_err(|error| AvailabilityError::new(error.to_string()))?;
+            postfiat_types::MAX_ROOT_FASTPAY_REQUEST_BYTES + header.len() + 8 * 3
+        }
+        _ => MAX_BATCH_PAYLOAD_BYTES,
+    };
+    if payload.len() > limit {
         return Err(AvailabilityError::new(format!(
             "batch payload size {} exceeds limit {}",
             payload.len(),
-            MAX_BATCH_PAYLOAD_BYTES
+            limit
         )));
     }
     let payload_hash = hash_hex("postfiat.mempool.payload.fastlane.v1", &payload);
@@ -560,6 +602,7 @@ fn reference_for_mixed_transactions_with_atomic_swaps(
     for (index, payment) in payments_v2.iter().enumerate() {
         validate_payment_v2_domain(domain, payment, index)?;
     }
+    validate_control_budget(asset_transactions)?;
     for (index, transaction) in asset_transactions.iter().enumerate() {
         validate_asset_transaction_domain(domain, transaction, index)?;
     }
@@ -660,6 +703,7 @@ fn reference_for_mixed_transactions_with_assets_and_escrows(
     for (index, payment) in payments_v2.iter().enumerate() {
         validate_payment_v2_domain(domain, payment, index)?;
     }
+    validate_control_budget(asset_transactions)?;
     for (index, transaction) in asset_transactions.iter().enumerate() {
         validate_asset_transaction_domain(domain, transaction, index)?;
     }
@@ -732,6 +776,7 @@ fn reference_for_mixed_transactions_with_assets_escrows_and_nfts(
     for (index, payment) in payments_v2.iter().enumerate() {
         validate_payment_v2_domain(domain, payment, index)?;
     }
+    validate_control_budget(asset_transactions)?;
     for (index, transaction) in asset_transactions.iter().enumerate() {
         validate_asset_transaction_domain(domain, transaction, index)?;
     }
@@ -811,6 +856,7 @@ fn reference_for_mixed_transactions_with_assets_escrows_nfts_and_offers(
     for (index, payment) in payments_v2.iter().enumerate() {
         validate_payment_v2_domain(domain, payment, index)?;
     }
+    validate_control_budget(asset_transactions)?;
     for (index, transaction) in asset_transactions.iter().enumerate() {
         validate_asset_transaction_domain(domain, transaction, index)?;
     }
@@ -889,6 +935,7 @@ fn reference_for_mixed_transactions_with_assets(
     for (index, payment) in payments_v2.iter().enumerate() {
         validate_payment_v2_domain(domain, payment, index)?;
     }
+    validate_control_budget(asset_transactions)?;
     for (index, transaction) in asset_transactions.iter().enumerate() {
         validate_asset_transaction_domain(domain, transaction, index)?;
     }
@@ -1057,7 +1104,7 @@ fn validate_payment_v2_domain(
     index: usize,
 ) -> Result<(), AvailabilityError> {
     payment
-        .validate()
+        .validate_with_allowed_schemes(&domain.account_schemes(false)?)
         .map_err(|error| AvailabilityError::new(format!("batch payment_v2 {index}: {error}")))?;
     if payment.unsigned.chain_id != domain.chain_id {
         return Err(AvailabilityError::new(format!(
@@ -1080,14 +1127,36 @@ fn validate_payment_v2_domain(
     Ok(())
 }
 
+fn validate_control_budget(assets: &[SignedAssetTransaction]) -> Result<(), AvailabilityError> {
+    if assets
+        .iter()
+        .filter(|tx| tx.unsigned.operation.is_root_control())
+        .count()
+        > postfiat_types::root_accounts::MAX_ROOT_CONTROLS_PER_BATCH
+    {
+        return Err(AvailabilityError::new(
+            "protective control verification budget exceeded",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_asset_transaction_domain(
     domain: &MempoolBatchDomain,
     transaction: &SignedAssetTransaction,
     index: usize,
 ) -> Result<(), AvailabilityError> {
-    transaction.validate().map_err(|error| {
-        AvailabilityError::new(format!("batch asset transaction {index}: {error}"))
-    })?;
+    if !domain.root_accounts && transaction.unsigned.operation.requires_root_profile() {
+        return Err(AvailabilityError::new("operation requires root genesis"));
+    }
+    transaction
+        .validate_for_account_schemes(
+            false,
+            &domain.account_schemes(transaction.unsigned.operation.is_root_control())?,
+        )
+        .map_err(|error| {
+            AvailabilityError::new(format!("batch asset transaction {index}: {error}"))
+        })?;
     if transaction.unsigned.chain_id != domain.chain_id {
         return Err(AvailabilityError::new(format!(
             "batch asset transaction {index} chain_id mismatch expected {} got {}",
@@ -1114,9 +1183,11 @@ fn validate_atomic_swap_transaction_domain(
     transaction: &SignedAtomicSwapTransaction,
     index: usize,
 ) -> Result<(), AvailabilityError> {
-    transaction.validate().map_err(|error| {
-        AvailabilityError::new(format!("batch atomic swap transaction {index}: {error}"))
-    })?;
+    transaction
+        .validate_with_allowed_schemes(&domain.account_schemes(false)?)
+        .map_err(|error| {
+            AvailabilityError::new(format!("batch atomic swap transaction {index}: {error}"))
+        })?;
     if transaction.unsigned.chain_id != domain.chain_id {
         return Err(AvailabilityError::new(format!(
             "batch atomic swap transaction {index} chain_id mismatch expected {} got {}",
@@ -1143,9 +1214,11 @@ fn validate_escrow_transaction_domain(
     transaction: &SignedEscrowTransaction,
     index: usize,
 ) -> Result<(), AvailabilityError> {
-    transaction.validate().map_err(|error| {
-        AvailabilityError::new(format!("batch escrow transaction {index}: {error}"))
-    })?;
+    transaction
+        .validate_with_allowed_schemes(&domain.account_schemes(false)?)
+        .map_err(|error| {
+            AvailabilityError::new(format!("batch escrow transaction {index}: {error}"))
+        })?;
     if transaction.unsigned.chain_id != domain.chain_id {
         return Err(AvailabilityError::new(format!(
             "batch escrow transaction {index} chain_id mismatch expected {} got {}",
@@ -1172,9 +1245,11 @@ fn validate_nft_transaction_domain(
     transaction: &SignedNftTransaction,
     index: usize,
 ) -> Result<(), AvailabilityError> {
-    transaction.validate().map_err(|error| {
-        AvailabilityError::new(format!("batch nft transaction {index}: {error}"))
-    })?;
+    transaction
+        .validate_with_allowed_schemes(&domain.account_schemes(false)?)
+        .map_err(|error| {
+            AvailabilityError::new(format!("batch nft transaction {index}: {error}"))
+        })?;
     if transaction.unsigned.chain_id != domain.chain_id {
         return Err(AvailabilityError::new(format!(
             "batch nft transaction {index} chain_id mismatch expected {} got {}",
@@ -1201,9 +1276,11 @@ fn validate_offer_transaction_domain(
     transaction: &SignedOfferTransaction,
     index: usize,
 ) -> Result<(), AvailabilityError> {
-    transaction.validate().map_err(|error| {
-        AvailabilityError::new(format!("batch offer transaction {index}: {error}"))
-    })?;
+    transaction
+        .validate_with_allowed_schemes(&domain.account_schemes(false)?)
+        .map_err(|error| {
+            AvailabilityError::new(format!("batch offer transaction {index}: {error}"))
+        })?;
     if transaction.unsigned.chain_id != domain.chain_id {
         return Err(AvailabilityError::new(format!(
             "batch offer transaction {index} chain_id mismatch expected {} got {}",
@@ -1231,7 +1308,7 @@ fn validate_transaction_domain(
     index: usize,
 ) -> Result<(), AvailabilityError> {
     transaction
-        .validate()
+        .validate_with_allowed_schemes(&domain.account_schemes(false)?)
         .map_err(|error| AvailabilityError::new(format!("batch transaction {index}: {error}")))?;
     if transaction.unsigned.chain_id != domain.chain_id {
         return Err(AvailabilityError::new(format!(
@@ -1284,6 +1361,7 @@ mod tests {
             chain_id: chain_id.to_string(),
             genesis_hash: TEST_GENESIS_HASH.to_string(),
             protocol_version: 1,
+            root_accounts: false,
         }
     }
 

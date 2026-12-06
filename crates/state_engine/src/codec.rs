@@ -1,3 +1,4 @@
+use crate::resources::StoreFile;
 use crate::*;
 use hmac::{Hmac, Mac};
 use rayon::prelude::*;
@@ -5,7 +6,6 @@ use sha2::{Digest, Sha256};
 use sha3::Sha3_384;
 use std::{
     collections::{BTreeMap, HashMap},
-    fs::File,
     sync::Arc,
 };
 pub(crate) fn length(n: usize) -> Result<[u8; 4]> {
@@ -114,7 +114,7 @@ pub(crate) fn stage(
     evidence: &[u8],
     verify: &store::Verify,
     claim: Option<Tip>,
-    file: Arc<File>,
+    file: Arc<StoreFile>,
     offset: u64,
 ) -> Result<Staged> {
     let c = &parent.config;

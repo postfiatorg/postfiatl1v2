@@ -12,6 +12,18 @@ fn rpc_owned_lane_enabled(flags: &[String]) -> Result<bool, String> {
     }
 }
 
+fn signing_appointment(flags: &[String]) -> Result<Option<(postfiat_types::root_accounts::RootAddress, u64)>, String> {
+    match (flag_value(flags, "--account"), flag_value(flags, "--key-epoch")) {
+        (None, None) => Ok(None),
+        #[cfg(feature = "new-devnet-accounts")]
+        (Some(account), Some(epoch)) => Ok(Some((
+            account.parse().map_err(|_| "invalid root account address")?,
+            epoch.parse().map_err(|_| "invalid everyday key epoch")?,
+        ))),
+        _ => Err("appointed signing requires the root-profile build, --account and --key-epoch".into()),
+    }
+}
+
 fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
     match command {
         "transport-certified-send-outbox-resume" => {
@@ -1256,6 +1268,11 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                     }
                 }
                 let quote = read_wallet_sign_transfer_quote_file(Path::new(quote_file))?;
+                if let Some((owner, _)) = signing_appointment(flags)? {
+                    if owner.to_string() != quote.from {
+                        return Err("transfer quote sender does not match the signing account".into());
+                    }
+                }
                 WalletSignTransferOptions {
                     key_file: PathBuf::from(key_file),
                     chain_id: quote.chain_id,
@@ -1298,7 +1315,11 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                     sequence,
                 }
             };
-            let signed = wallet_sign_transfer(sign_options)
+            let signed = match signing_appointment(flags)? {
+                #[cfg(feature = "new-devnet-accounts")]
+                Some((owner, epoch)) => postfiat_node::wallet_sign_transfer_appointed(sign_options, owner, epoch),
+                _ => wallet_sign_transfer(sign_options),
+            }
                 .map_err(|error| format!("wallet-sign-transfer failed: {error}"))?;
             let json = serde_json::to_string_pretty(&signed)
                 .map_err(|error| format!("wallet-sign-transfer serialization failed: {error}"))?;
@@ -1366,7 +1387,11 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                     operation,
                 }
             };
-            let signed = wallet_sign_asset_transaction(sign_options)
+            let signed = match signing_appointment(flags)? {
+                #[cfg(feature = "new-devnet-accounts")]
+                Some((owner, epoch)) => postfiat_node::wallet_sign_asset_transaction_appointed(sign_options, owner, epoch),
+                _ => wallet_sign_asset_transaction(sign_options),
+            }
                 .map_err(|error| format!("wallet-sign-asset-transaction failed: {error}"))?;
             let json = serde_json::to_string_pretty(&signed).map_err(|error| {
                 format!("wallet-sign-asset-transaction serialization failed: {error}")
@@ -1435,7 +1460,11 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                     operation,
                 }
             };
-            let signed = wallet_sign_escrow_transaction(sign_options)
+            let signed = match signing_appointment(flags)? {
+                #[cfg(feature = "new-devnet-accounts")]
+                Some((owner, epoch)) => postfiat_node::wallet_sign_escrow_transaction_appointed(sign_options, owner, epoch),
+                _ => wallet_sign_escrow_transaction(sign_options),
+            }
                 .map_err(|error| format!("wallet-sign-escrow-transaction failed: {error}"))?;
             let json = serde_json::to_string_pretty(&signed).map_err(|error| {
                 format!("wallet-sign-escrow-transaction serialization failed: {error}")
@@ -1504,7 +1533,11 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                     operation,
                 }
             };
-            let signed = wallet_sign_offer_transaction(sign_options)
+            let signed = match signing_appointment(flags)? {
+                #[cfg(feature = "new-devnet-accounts")]
+                Some((owner, epoch)) => postfiat_node::wallet_sign_offer_transaction_appointed(sign_options, owner, epoch),
+                _ => wallet_sign_offer_transaction(sign_options),
+            }
                 .map_err(|error| format!("wallet-sign-offer-transaction failed: {error}"))?;
             let json = serde_json::to_string_pretty(&signed).map_err(|error| {
                 format!("wallet-sign-offer-transaction serialization failed: {error}")

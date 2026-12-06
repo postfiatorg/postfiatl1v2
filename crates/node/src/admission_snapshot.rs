@@ -14,7 +14,51 @@ pub(super) struct AdmissionSnapshot {
     pub(super) sorted: std::sync::OnceLock<bool>,
     pub(super) checked_receipts: Mutex<Option<ReceiptVersion>>,
     tolerant_escrow: Mutex<Option<EscrowPrefix>>,
+    root_prefix: Mutex<Option<VerifiedControlPrefix>>,
+    ordinary_count: usize,
     senders: HashMap<String, SenderPending>,
+}
+
+struct VerifiedControlPrefix {
+    base: LedgerState,
+    genesis: Genesis,
+    height: u64,
+    compatibility: AssetExecutionCompatibility,
+    ledger: Arc<LedgerState>,
+    ordinary: Arc<MempoolState>,
+}
+
+impl VerifiedControlPrefix {
+    fn new(
+        base: &LedgerState,
+        execution: &PendingExecution<'_>,
+        ledger: LedgerState,
+        ordinary: MempoolState,
+    ) -> Self {
+        Self {
+            base: base.clone(),
+            genesis: execution.genesis.clone(),
+            height: execution.block_height,
+            compatibility: execution.compatibility,
+            ledger: Arc::new(ledger),
+            ordinary: Arc::new(ordinary),
+        }
+    }
+
+    fn matches(&self, base: &LedgerState, execution: &PendingExecution<'_>) -> bool {
+        self.height == execution.block_height
+            && self.compatibility == execution.compatibility
+            && self.genesis == *execution.genesis
+            && self.base == *base
+    }
+}
+
+fn ordinary_pending(state: &MempoolState) -> MempoolState {
+    let mut ordinary = state.clone();
+    ordinary
+        .pending_asset_transactions
+        .retain(|e| !e.transaction.unsigned.operation.is_root_control());
+    ordinary
 }
 
 pub(super) enum ReceiptVersion {
@@ -94,7 +138,17 @@ impl AdmissionSnapshot {
                 }
             };
         }
-        source_family!(&state.pending_asset_transactions);
+        for e in &state.pending_asset_transactions {
+            ids.insert(e.tx_id.clone());
+            if !e.transaction.unsigned.operation.is_root_control() {
+                add(
+                    &e.transaction.unsigned.source,
+                    e.transaction.unsigned.sequence,
+                    false,
+                    1,
+                );
+            }
+        }
         source_family!(&state.pending_escrow_transactions);
         source_family!(&state.pending_nft_transactions);
         source_family!(&state.pending_offer_transactions);
@@ -124,12 +178,14 @@ impl AdmissionSnapshot {
             }
         }
         Self {
+            ordinary_count: state.ordinary_count(),
             file,
             state,
             path: path.to_owned(),
             senders,
             ids,
             tolerant_escrow: Mutex::default(),
+            root_prefix: Mutex::default(),
             sorted: Default::default(),
             checked_receipts: Default::default(),
         }
@@ -156,6 +212,28 @@ impl AdmissionSnapshot {
         store: &NodeStore,
         add: impl FnOnce(&mut MempoolState),
     ) -> io::Result<Arc<MempoolState>> {
+        self.append_with_prefix(store, add, None)
+    }
+
+    pub fn append_control(
+        &self,
+        store: &NodeStore,
+        updated: MempoolState,
+        base: &LedgerState,
+        execution: &PendingExecution<'_>,
+        overlay: LedgerState,
+    ) -> io::Result<Arc<MempoolState>> {
+        let prefix =
+            VerifiedControlPrefix::new(base, execution, overlay, ordinary_pending(&updated));
+        self.append_with_prefix(store, |state| *state = updated, Some(prefix))
+    }
+
+    fn append_with_prefix(
+        &self,
+        store: &NodeStore,
+        add: impl FnOnce(&mut MempoolState),
+        prefix: Option<VerifiedControlPrefix>,
+    ) -> io::Result<Arc<MempoolState>> {
         let _lock = store.lock_mempool_mutation()?;
         let current = store.open_admission_mempool()?;
         #[cfg(unix)]
@@ -172,11 +250,9 @@ impl AdmissionSnapshot {
         let file = store.write_admission_mempool_unlocked(&updated)?;
         let updated = Arc::new(updated);
         if let Some(file) = file {
-            let snapshot = Arc::new(AdmissionSnapshot::new(
-                store.data_dir(),
-                updated.clone(),
-                file,
-            ));
+            let mut snapshot = AdmissionSnapshot::new(store.data_dir(), updated.clone(), file);
+            snapshot.root_prefix = Mutex::new(prefix);
+            let snapshot = Arc::new(snapshot);
             let mut files = FILES
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -194,7 +270,7 @@ impl AdmissionSnapshot {
     }
     pub fn limit_refusal(&self, sender: &str) -> Option<(io::ErrorKind, &'static str, String)> {
         crate::mempool_proposals::admission_limit_refusal(
-            self.len(),
+            self.ordinary_count,
             sender,
             self.count(sender),
             self.senders.get(sender).is_some_and(|s| s.swap),
@@ -241,6 +317,41 @@ impl AdmissionSnapshot {
         execution: &PendingExecution<'_>,
         stage: PendingStage,
     ) -> Result<Arc<LedgerState>, StalePending> {
+        if execution.genesis.root_account_hash.is_some() && self.state.len() != self.ordinary_count
+        {
+            let (overlay, ordinary) = {
+                let mut slot = self
+                    .root_prefix
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !slot
+                    .as_ref()
+                    .is_some_and(|prefix| prefix.matches(base, execution))
+                {
+                    let mut ledger = base.clone();
+                    for control in self
+                        .pending_asset_transactions
+                        .iter()
+                        .filter(|e| e.transaction.unsigned.operation.is_root_control())
+                    {
+                        crate::mempool_pending_view::run_entries(
+                            std::slice::from_ref(control),
+                            execution,
+                            &mut ledger,
+                        )?;
+                    }
+                    *slot = Some(VerifiedControlPrefix::new(
+                        base,
+                        execution,
+                        ledger,
+                        ordinary_pending(self),
+                    ));
+                }
+                let prefix = slot.as_ref().expect("verified root controls");
+                (prefix.ledger.clone(), prefix.ordinary.clone())
+            };
+            return snapshot_checkpoint(&self.path, &overlay, &ordinary, execution, stage);
+        }
         snapshot_checkpoint(&self.path, base, &self.state, execution, stage)
     }
 }

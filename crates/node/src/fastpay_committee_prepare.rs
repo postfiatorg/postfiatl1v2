@@ -661,6 +661,7 @@ mod tests {
         genesis_keys[5].1 = stale_key.clone();
         let mut ledger = LedgerState::empty();
         ledger.fastpay_recovery_policy = Some(postfiat_types::FastPayRecoveryPolicyV1 {
+            retired_schemes: Default::default(),
             schema: postfiat_types::FASTPAY_RECOVERY_POLICY_SCHEMA_V1.to_string(),
             activation_height: 11,
             max_validity_blocks: 100,

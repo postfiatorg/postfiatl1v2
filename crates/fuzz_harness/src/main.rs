@@ -495,6 +495,7 @@ fn fuzz_fastswap_auxiliary_codecs(iterations: usize) -> Result<FuzzTargetReport,
         nonce: [32; 32],
     };
     let exit_claim = FastLaneExitClaimV1 {
+        owner_address: None,
         exit_claim_id: postfiat_types::FastSwapExitClaimIdV1([33; 48]),
         committee: signed.intent.domain.clone(),
         owner_pubkey: signed.intent.party_0.owner_pubkey.clone(),
@@ -1073,6 +1074,7 @@ fn fuzz_owned_object_asset_invariants(
 
         let fresh_ledger = || {
             LedgerState::new(vec![Account {
+                root_authority: None,
                 address: "source".to_string(),
                 balance: 1_000,
                 sequence: 0,
@@ -1130,6 +1132,7 @@ fn fuzz_owned_object_asset_invariants(
         collision_ledger
             .owned_objects
             .push(postfiat_types::OwnedObject {
+                owner_address: None,
                 id: "same-id".to_string(),
                 version: 1,
                 owner_pubkey_hex: "existing-owner".to_string(),
@@ -1156,6 +1159,7 @@ fn fuzz_owned_object_asset_invariants(
         issued_unwrap_ledger
             .owned_objects
             .push(postfiat_types::OwnedObject {
+                owner_address: None,
                 id: "issued".to_string(),
                 version: 1,
                 owner_pubkey_hex: "owner".to_string(),
@@ -1173,6 +1177,7 @@ fn fuzz_owned_object_asset_invariants(
         report.assert_invariant(issued_unwrap_ledger == before);
 
         let mut credit_overflow_ledger = LedgerState::new(vec![Account {
+            root_authority: None,
             address: "recipient".to_string(),
             balance: u64::MAX,
             sequence: 0,
@@ -1182,6 +1187,7 @@ fn fuzz_owned_object_asset_invariants(
         credit_overflow_ledger
             .owned_objects
             .push(postfiat_types::OwnedObject {
+                owner_address: None,
                 id: "native".to_string(),
                 version: 1,
                 owner_pubkey_hex: "owner".to_string(),
@@ -1256,6 +1262,7 @@ fn fuzz_owned_object_asset_invariants(
         certified_unwrap_ledger
             .owned_objects
             .push(postfiat_types::OwnedObject {
+                owner_address: None,
                 id: "issued-certified".to_string(),
                 version: 1,
                 owner_pubkey_hex: "owner".to_string(),
@@ -1423,6 +1430,7 @@ fn fuzz_native_supply_invariants(iterations: usize) -> Result<FuzzTargetReport, 
             0,
         )?);
         ledger.owned_objects.push(OwnedObject {
+            owner_address: None,
             id: format!("native-owned-{iteration}"),
             version: 1,
             owner_pubkey_hex: "owner-key".to_string(),
@@ -1557,6 +1565,7 @@ fn fuzz_native_supply_invariants(iterations: usize) -> Result<FuzzTargetReport, 
 
         let mut issued = LedgerState::new(vec![Account::new("issued-exclusion", 1, None)]);
         issued.owned_objects.push(OwnedObject {
+            owner_address: None,
             id: format!("issued-owned-{iteration}"),
             version: 1,
             owner_pubkey_hex: "owner-key".to_string(),
@@ -1666,6 +1675,7 @@ fn fuzz_issued_supply_invariants(iterations: usize) -> Result<FuzzTargetReport, 
 
         let mut unsupported_owned = ledger.clone();
         unsupported_owned.owned_objects.push(OwnedObject {
+            owner_address: None,
             id: format!("issued-owned-{iteration}"),
             version: 1,
             owner_pubkey_hex: "owner-key".to_string(),

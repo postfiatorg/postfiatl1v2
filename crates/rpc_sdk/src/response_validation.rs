@@ -1157,14 +1157,19 @@ fn validate_asset_fee_quote_result(result: &Value) -> Result<(), RpcResponseVali
     u64_field(result, "mempool_pending_for_sender")?;
     nonzero_u64_field(result, "base_asset_fee")?;
     u64_field(result, "state_expansion_fee")?;
-    nonzero_u64_field(result, "minimum_fee")?;
+    if transaction_kind == "replace_everyday_key" {
+        u64_field(result, "minimum_fee")?;
+    } else {
+        nonzero_u64_field(result, "minimum_fee")?;
+    }
     nonzero_u64_field(result, "account_reserve")?;
     nonzero_u64_field(result, "transfer_fee_byte_quantum")?;
     nonzero_u64_field(result, "transfer_fee_per_quantum")?;
     nonzero_u64_field(result, "asset_weight_bytes")?;
     optional_u64_result_field(result, "sender_balance_after_fee")?;
     bool_field(result, "sender_meets_reserve_after_fee")?;
-    validate_asset_operation_fields(field(result, "operation")?, transaction_kind)?;
+    validate_asset_operation_fields(field(result, "operation")?, transaction_kind,
+        response_account_algorithm(string_field(result, "source")?, transaction_kind))?;
     Ok(())
 }
 
@@ -3726,9 +3731,45 @@ fn validate_mempool_batch_result(result: &Value) -> Result<(), RpcResponseValida
     Ok(())
 }
 
+fn response_account_algorithm(owner: &str, kind: &str) -> &'static str {
+    use postfiat_types::root_accounts::{RootAddress, EVERYDAY, ROOT};
+    if cfg!(feature = "new-devnet-accounts") && RootAddress::is_canonical(owner) {
+        if matches!(kind, "appoint_everyday_key" | "replace_everyday_key") {
+            ROOT.algorithm_id()
+        } else {
+            EVERYDAY.algorithm_id()
+        }
+    } else {
+        ML_DSA_65_ALGORITHM
+    }
+}
+
+fn validate_account_algorithm(unsigned: &Value) -> Result<(), RpcResponseValidationError> {
+    let kind = string_field(unsigned, "transaction_kind")?;
+    let owner_field = match kind {
+        TRANSPARENT_TRANSFER_KIND | PAYMENT_V2_TRANSACTION_KIND => "from",
+        _ => "source",
+    };
+    let expected = response_account_algorithm(string_field(unsigned, owner_field)?, kind);
+    expect_string_eq(unsigned, "signature_algorithm_id", expected)
+}
+
+fn validate_account_envelope_key(envelope: &Value) -> Result<(), RpcResponseValidationError> {
+    let unsigned = field(envelope, "unsigned")?;
+    let algorithm = string_field(unsigned, "signature_algorithm_id")?;
+    expect_string_eq(envelope, "algorithm_id", algorithm)?;
+    for scheme in [postfiat_types::root_accounts::EVERYDAY, postfiat_types::root_accounts::ROOT] {
+        if algorithm == scheme.algorithm_id() {
+            lower_hex_field(envelope, "public_key_hex", scheme.public_key_len() * 2)?;
+            lower_hex_field(envelope, "signature_hex", scheme.signature_len() * 2)?;
+        }
+    }
+    Ok(())
+}
+
 fn validate_signed_transfer_fields(transfer: &Value) -> Result<(), RpcResponseValidationError> {
     validate_unsigned_transfer_fields(field(transfer, "unsigned")?)?;
-    expect_string_eq(transfer, "algorithm_id", ML_DSA_65_ALGORITHM)?;
+    validate_account_envelope_key(transfer)?;
     lower_hex_string_field(transfer, "public_key_hex")?;
     lower_hex_string_field(transfer, "signature_hex")?;
     Ok(())
@@ -3740,7 +3781,7 @@ fn validate_unsigned_transfer_fields(unsigned: &Value) -> Result<(), RpcResponse
     nonzero_u32_field(unsigned, "protocol_version")?;
     expect_string_eq(unsigned, "address_namespace", TRANSPARENT_ADDRESS_NAMESPACE)?;
     expect_string_eq(unsigned, "transaction_kind", TRANSPARENT_TRANSFER_KIND)?;
-    expect_string_eq(unsigned, "signature_algorithm_id", ML_DSA_65_ALGORITHM)?;
+    validate_account_algorithm(unsigned)?;
     clean_string_field(unsigned, "from")?;
     clean_string_field(unsigned, "to")?;
     nonzero_u64_field(unsigned, "amount")?;
@@ -3751,7 +3792,7 @@ fn validate_unsigned_transfer_fields(unsigned: &Value) -> Result<(), RpcResponse
 
 fn validate_signed_payment_v2_fields(payment: &Value) -> Result<(), RpcResponseValidationError> {
     validate_unsigned_payment_v2_fields(field(payment, "unsigned")?)?;
-    expect_string_eq(payment, "algorithm_id", ML_DSA_65_ALGORITHM)?;
+    validate_account_envelope_key(payment)?;
     lower_hex_string_field(payment, "public_key_hex")?;
     lower_hex_string_field(payment, "signature_hex")?;
     Ok(())
@@ -3763,7 +3804,7 @@ fn validate_unsigned_payment_v2_fields(unsigned: &Value) -> Result<(), RpcRespon
     nonzero_u32_field(unsigned, "protocol_version")?;
     expect_string_eq(unsigned, "address_namespace", TRANSPARENT_ADDRESS_NAMESPACE)?;
     expect_string_eq(unsigned, "transaction_kind", PAYMENT_V2_TRANSACTION_KIND)?;
-    expect_string_eq(unsigned, "signature_algorithm_id", ML_DSA_65_ALGORITHM)?;
+    validate_account_algorithm(unsigned)?;
     clean_string_field(unsigned, "from")?;
     clean_string_field(unsigned, "to")?;
     nonzero_u64_field(unsigned, "amount")?;
@@ -3804,7 +3845,7 @@ fn validate_signed_asset_transaction_fields(
     transaction: &Value,
 ) -> Result<(), RpcResponseValidationError> {
     validate_unsigned_asset_transaction_fields(field(transaction, "unsigned")?)?;
-    expect_string_eq(transaction, "algorithm_id", ML_DSA_65_ALGORITHM)?;
+    validate_account_envelope_key(transaction)?;
     lower_hex_string_field(transaction, "public_key_hex")?;
     lower_hex_string_field(transaction, "signature_hex")?;
     Ok(())
@@ -3824,11 +3865,21 @@ fn validate_unsigned_asset_transaction_fields(
             "expected supported asset transaction kind",
         ));
     }
-    expect_string_eq(unsigned, "signature_algorithm_id", ML_DSA_65_ALGORITHM)?;
+    validate_account_algorithm(unsigned)?;
     clean_string_field(unsigned, "source")?;
-    nonzero_u64_field(unsigned, "fee")?;
+    if transaction_kind == "replace_everyday_key" {
+        u64_field(unsigned, "fee")?;
+    } else {
+        nonzero_u64_field(unsigned, "fee")?;
+    }
     u64_field(unsigned, "sequence")?;
-    validate_asset_operation_fields(unsigned, transaction_kind)?;
+    // Decode the complete flattened envelope so its common fields are consumed
+    // before an operation with deny_unknown_fields checks its own payload.
+    let transaction: postfiat_types::UnsignedAssetTransaction = serde_json::from_value(unsigned.clone())
+        .map_err(|_| invalid_result("operation", "expected valid asset transaction"))?;
+    validate_typed_asset_operation_fields(
+        unsigned, transaction_kind, &transaction.signature_algorithm_id, &transaction.operation,
+    )?;
     Ok(())
 }
 
@@ -3836,7 +3887,7 @@ fn validate_signed_escrow_transaction_fields(
     transaction: &Value,
 ) -> Result<(), RpcResponseValidationError> {
     validate_unsigned_escrow_transaction_fields(field(transaction, "unsigned")?)?;
-    expect_string_eq(transaction, "algorithm_id", ML_DSA_65_ALGORITHM)?;
+    validate_account_envelope_key(transaction)?;
     lower_hex_string_field(transaction, "public_key_hex")?;
     lower_hex_string_field(transaction, "signature_hex")?;
     Ok(())
@@ -3856,7 +3907,7 @@ fn validate_unsigned_escrow_transaction_fields(
             "expected supported escrow transaction kind",
         ));
     }
-    expect_string_eq(unsigned, "signature_algorithm_id", ML_DSA_65_ALGORITHM)?;
+    validate_account_algorithm(unsigned)?;
     clean_string_field(unsigned, "source")?;
     nonzero_u64_field(unsigned, "fee")?;
     u64_field(unsigned, "sequence")?;
@@ -3868,7 +3919,7 @@ fn validate_signed_nft_transaction_fields(
     transaction: &Value,
 ) -> Result<(), RpcResponseValidationError> {
     validate_unsigned_nft_transaction_fields(field(transaction, "unsigned")?)?;
-    expect_string_eq(transaction, "algorithm_id", ML_DSA_65_ALGORITHM)?;
+    validate_account_envelope_key(transaction)?;
     lower_hex_string_field(transaction, "public_key_hex")?;
     lower_hex_string_field(transaction, "signature_hex")?;
     Ok(())
@@ -3888,7 +3939,7 @@ fn validate_unsigned_nft_transaction_fields(
             "expected supported nft transaction kind",
         ));
     }
-    expect_string_eq(unsigned, "signature_algorithm_id", ML_DSA_65_ALGORITHM)?;
+    validate_account_algorithm(unsigned)?;
     clean_string_field(unsigned, "source")?;
     nonzero_u64_field(unsigned, "fee")?;
     u64_field(unsigned, "sequence")?;
@@ -3900,7 +3951,7 @@ fn validate_signed_offer_transaction_fields(
     transaction: &Value,
 ) -> Result<(), RpcResponseValidationError> {
     validate_unsigned_offer_transaction_fields(field(transaction, "unsigned")?)?;
-    expect_string_eq(transaction, "algorithm_id", ML_DSA_65_ALGORITHM)?;
+    validate_account_envelope_key(transaction)?;
     lower_hex_string_field(transaction, "public_key_hex")?;
     lower_hex_string_field(transaction, "signature_hex")?;
     Ok(())
@@ -3920,7 +3971,7 @@ fn validate_unsigned_offer_transaction_fields(
             "expected supported offer transaction kind",
         ));
     }
-    expect_string_eq(unsigned, "signature_algorithm_id", ML_DSA_65_ALGORITHM)?;
+    validate_account_algorithm(unsigned)?;
     clean_string_field(unsigned, "source")?;
     nonzero_u64_field(unsigned, "fee")?;
     u64_field(unsigned, "sequence")?;
@@ -3931,9 +3982,19 @@ fn validate_unsigned_offer_transaction_fields(
 fn validate_asset_operation_fields(
     value: &Value,
     expected_kind: &str,
+    algorithm: &str,
 ) -> Result<(), RpcResponseValidationError> {
     let typed_operation: AssetTransactionOperation = serde_json::from_value(value.clone())
         .map_err(|_| invalid_result("operation", "expected valid asset operation"))?;
+    validate_typed_asset_operation_fields(value, expected_kind, algorithm, &typed_operation)
+}
+
+fn validate_typed_asset_operation_fields(
+    value: &Value,
+    expected_kind: &str,
+    algorithm: &str,
+    typed_operation: &AssetTransactionOperation,
+) -> Result<(), RpcResponseValidationError> {
     if typed_operation.transaction_kind() != expected_kind {
         return Err(invalid_result(
             "operation",
@@ -3941,7 +4002,7 @@ fn validate_asset_operation_fields(
         ));
     }
     typed_operation
-        .validate()
+        .validate_for_signer(algorithm)
         .map_err(|_| invalid_result("operation", "expected valid asset operation"))?;
     let operation = clean_string_field(value, "operation")?;
     if operation != expected_kind {
@@ -3951,6 +4012,16 @@ fn validate_asset_operation_fields(
         ));
     }
     match operation {
+        "appoint_everyday_key" | "replace_everyday_key" if cfg!(feature = "new-devnet-accounts") => {
+            if algorithm != postfiat_types::root_accounts::ROOT.algorithm_id() {
+                return Err(invalid_result("algorithm_id", "expected root control signature"));
+            }
+        }
+        "fund_protection" if cfg!(feature = "new-devnet-accounts") => {
+            if algorithm != postfiat_types::root_accounts::EVERYDAY.algorithm_id() {
+                return Err(invalid_result("algorithm_id", "expected everyday signature"));
+            }
+        }
         ASSET_CREATE_TRANSACTION_KIND => {
             clean_string_field(value, "issuer")?;
             clean_string_field(value, "code")?;
@@ -4196,6 +4267,9 @@ fn validate_asset_operation_fields(
             nonzero_u64_field(value, "burn_height")?;
             nonzero_u64_field(value, "finalized_height")?;
         }
+        // Each root-profile operation was decoded and validated against its
+        // strongly typed Rust variant above, including proof-carrying variants.
+        _ if cfg!(feature = "new-devnet-accounts") && algorithm == postfiat_types::root_accounts::EVERYDAY.algorithm_id() => {}
         _ => {
             return Err(invalid_result(
                 "operation",
@@ -4342,6 +4416,9 @@ fn validate_offer_operation_fields(
 }
 
 fn is_supported_asset_transaction_kind(kind: &str) -> bool {
+    if cfg!(feature = "new-devnet-accounts") && matches!(kind, "appoint_everyday_key" | "replace_everyday_key" | "fund_protection") {
+        return true;
+    }
     matches!(
         kind,
         ASSET_CREATE_TRANSACTION_KIND
@@ -6500,7 +6577,7 @@ fn validate_owned_objects_result(result: &Value) -> Result<(), RpcResponseValida
     let owner_public_key_hex = hex_field_any_case(
         result,
         "owner_public_key_hex",
-        OWNED_OWNER_PUBLIC_KEY_HEX_LEN,
+        owned_key_hex_width(string_field(result, "owner_public_key_hex")?.len()),
     )?;
     let requested_asset = match result.get("asset") {
         None | Some(Value::Null) => None,

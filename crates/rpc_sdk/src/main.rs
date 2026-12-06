@@ -78,11 +78,11 @@ use postfiat_rpc_sdk::{
     VaultBridgeStatusParams, WalletBackupFile, WalletSignPaymentV2Fields, METHOD_ACCOUNT,
     METHOD_ACCOUNT_ESCROWS, METHOD_ACCOUNT_NFTS, METHOD_ACCOUNT_OFFERS, METHOD_ACCOUNT_TX,
     METHOD_ACCOUNT_TX_INDEX_STATUS, METHOD_APPLY_BATCH, METHOD_APPLY_BRIDGE_BATCH,
-    METHOD_APPLY_SHIELD_BATCH, METHOD_ARCHIVE_WINDOW, METHOD_ATOMIC_SETTLEMENT_TEMPLATE,
-    METHOD_ATOMIC_SWAP_FEE_QUOTE, METHOD_BATCH_ARCHIVE, METHOD_BLOCKS, METHOD_BOOK_OFFERS,
-    METHOD_BRIDGE_BATCH_DOMAIN, METHOD_BRIDGE_BATCH_PAUSE, METHOD_BRIDGE_BATCH_RESUME,
-    METHOD_BRIDGE_BATCH_TRANSFER, METHOD_BRIDGE_STATUS, METHOD_ESCROW_FEE_QUOTE,
-    METHOD_ESCROW_INFO, METHOD_FASTLANE_ASSET_CONTROL_APPLY,
+    METHOD_APPLY_SHIELD_BATCH, METHOD_ARCHIVE_WINDOW, METHOD_ASSET_FEE_QUOTE,
+    METHOD_ATOMIC_SETTLEMENT_TEMPLATE, METHOD_ATOMIC_SWAP_FEE_QUOTE, METHOD_BATCH_ARCHIVE,
+    METHOD_BLOCKS, METHOD_BOOK_OFFERS, METHOD_BRIDGE_BATCH_DOMAIN, METHOD_BRIDGE_BATCH_PAUSE,
+    METHOD_BRIDGE_BATCH_RESUME, METHOD_BRIDGE_BATCH_TRANSFER, METHOD_BRIDGE_STATUS,
+    METHOD_ESCROW_FEE_QUOTE, METHOD_ESCROW_INFO, METHOD_FASTLANE_ASSET_CONTROL_APPLY,
     METHOD_FASTLANE_ASSET_CONTROL_CATCH_UP, METHOD_FASTLANE_ASSET_CONTROL_PREPARE,
     METHOD_FASTLANE_ASSET_CONTROL_PREVIEW, METHOD_FASTLANE_EXIT, METHOD_FASTSWAP_APPLY,
     METHOD_FASTSWAP_CANCEL_APPLY, METHOD_FASTSWAP_CAPABILITIES, METHOD_FASTSWAP_CATCH_UP,
@@ -93,18 +93,20 @@ use postfiat_rpc_sdk::{
     METHOD_FASTSWAP_VOTES, METHOD_FEE, METHOD_ISSUER_NFTS, METHOD_LEDGER, METHOD_MANIFESTS,
     METHOD_MARKET_OPS_STATUS, METHOD_MEMPOOL_BATCH, METHOD_MEMPOOL_STATUS,
     METHOD_MEMPOOL_SUBMIT_FASTLANE_PRIMARY, METHOD_MEMPOOL_SUBMIT_FASTLANE_PRIMARY_FINALITY,
+    METHOD_MEMPOOL_SUBMIT_SIGNED_ASSET_TRANSACTION,
     METHOD_MEMPOOL_SUBMIT_SIGNED_ATOMIC_SWAP_TRANSACTION,
     METHOD_MEMPOOL_SUBMIT_SIGNED_ATOMIC_SWAP_TRANSACTION_FINALITY,
-    METHOD_MEMPOOL_SUBMIT_SIGNED_ESCROW_TRANSACTION,
+    METHOD_MEMPOOL_SUBMIT_SIGNED_ESCROW_TRANSACTION, METHOD_MEMPOOL_SUBMIT_SIGNED_NFT_TRANSACTION,
     METHOD_MEMPOOL_SUBMIT_SIGNED_OFFER_TRANSACTION, METHOD_MEMPOOL_SUBMIT_SIGNED_PAYMENT_V2,
     METHOD_MEMPOOL_SUBMIT_SIGNED_TRANSFER, METHOD_MEMPOOL_SUBMIT_TRANSFER, METHOD_METRICS,
     METHOD_NAVCOIN_BRIDGE_CLAIMS, METHOD_NAVCOIN_BRIDGE_PACKET,
     METHOD_NAVCOIN_BRIDGE_PACKET_PREFLIGHT, METHOD_NAVCOIN_BRIDGE_RECEIPT_REPLAY,
     METHOD_NAVCOIN_BRIDGE_ROUTES, METHOD_NAVCOIN_BRIDGE_SUPPLY_STATUS,
-    METHOD_NAV_RESERVE_PROOF_STATUS, METHOD_NFT_INFO, METHOD_OFFER_FEE_QUOTE, METHOD_OFFER_INFO,
-    METHOD_OWNED_CERTIFICATE, METHOD_OWNED_OBJECTS, METHOD_OWNED_RECOVERY_CAPABILITIES,
-    METHOD_OWNED_RECOVERY_STATUS, METHOD_RECEIPTS, METHOD_SERVER_INFO, METHOD_SHIELD_BATCH_MIGRATE,
-    METHOD_SHIELD_BATCH_MINT, METHOD_SHIELD_BATCH_ORCHARD, METHOD_SHIELD_BATCH_ORCHARD_DEPOSIT,
+    METHOD_NAV_RESERVE_PROOF_STATUS, METHOD_NFT_FEE_QUOTE, METHOD_NFT_INFO, METHOD_OFFER_FEE_QUOTE,
+    METHOD_OFFER_INFO, METHOD_OWNED_CERTIFICATE, METHOD_OWNED_OBJECTS,
+    METHOD_OWNED_RECOVERY_CAPABILITIES, METHOD_OWNED_RECOVERY_STATUS, METHOD_RECEIPTS,
+    METHOD_SERVER_INFO, METHOD_SHIELD_BATCH_MIGRATE, METHOD_SHIELD_BATCH_MINT,
+    METHOD_SHIELD_BATCH_ORCHARD, METHOD_SHIELD_BATCH_ORCHARD_DEPOSIT,
     METHOD_SHIELD_BATCH_ORCHARD_WITHDRAW, METHOD_SHIELD_BATCH_SPEND, METHOD_SHIELD_BATCH_SWAP,
     METHOD_SHIELD_DISCLOSE, METHOD_SHIELD_SCAN, METHOD_SHIELD_TURNSTILE, METHOD_STATUS,
     METHOD_TRANSFER_FEE_QUOTE, METHOD_TX, METHOD_VALIDATE_LOCAL_KEYS, METHOD_VALIDATORS,
@@ -245,6 +247,18 @@ fn write_request(flags: &[String]) -> Result<(), String> {
             flag_value(flags, "--leg-1-issuer").ok_or("missing --leg-1-issuer")?,
             flag_value(flags, "--leg-1-asset-id").ok_or("missing --leg-1-asset-id")?,
             u64_flag(flags, "--leg-1-amount")?,
+        ),
+        METHOD_NFT_FEE_QUOTE => postfiat_rpc_sdk::nft_fee_quote_request(
+            id,
+            flag_value(flags, "--source").ok_or("missing --source")?,
+            flag_value(flags, "--operation-json").ok_or("missing --operation-json")?,
+            optional_u64_flag(flags, "--sequence")?,
+        ),
+        METHOD_ASSET_FEE_QUOTE => postfiat_rpc_sdk::asset_fee_quote_request(
+            id,
+            flag_value(flags, "--source").ok_or("missing --source")?,
+            flag_value(flags, "--operation-json").ok_or("missing --operation-json")?,
+            optional_u64_flag(flags, "--sequence")?,
         ),
         METHOD_ESCROW_FEE_QUOTE => {
             let source = flag_value(flags, "--source").ok_or("missing --source")?;
@@ -432,6 +446,24 @@ fn write_request(flags: &[String]) -> Result<(), String> {
                     );
                 }
             }
+        }
+        METHOD_MEMPOOL_SUBMIT_SIGNED_ASSET_TRANSACTION => {
+            let signed = required_json_input(
+                flags,
+                "--signed-asset-transaction-json",
+                "--signed-asset-transaction-json-file",
+                "signed asset transaction",
+            )?;
+            postfiat_rpc_sdk::mempool_submit_signed_asset_transaction_json_request(id, signed)
+        }
+        METHOD_MEMPOOL_SUBMIT_SIGNED_NFT_TRANSACTION => {
+            let signed = required_json_input(
+                flags,
+                "--signed-nft-transaction-json",
+                "--signed-nft-transaction-json-file",
+                "signed NFT transaction",
+            )?;
+            postfiat_rpc_sdk::mempool_submit_signed_nft_transaction_json_request(id, signed)
         }
         METHOD_MEMPOOL_SUBMIT_SIGNED_ATOMIC_SWAP_TRANSACTION => {
             let signed_json = required_json_input(
@@ -2032,20 +2064,68 @@ fn write_verified_fastpay_apply_v3(flags: &[String]) -> Result<(), String> {
         .iter()
         .map(|(validator_id, public_key_hex)| (validator_id.clone(), public_key_hex.clone()))
         .collect::<Vec<_>>();
+    // The certificate domain only carries a genesis digest. The caller supplies
+    // the trusted genesis to select the object-owner scheme for offline checks.
+    let owner_account = if let Some(path) = flag_value(flags, "--genesis-file") {
+        let json = fs::read_to_string(path).map_err(|err| err.to_string())?;
+        let genesis = postfiat_types::Genesis::from_json(&json).map_err(|err| err.to_string())?;
+        genesis.validate()?;
+        if postfiat_execution::genesis_hash(&genesis) != capabilities.domain.genesis_hash {
+            return Err("FastPay certificate genesis mismatch".into());
+        }
+        if let Some(hash) = genesis.root_account_hash {
+            let path = flag_value(flags, "--owner-account-file")
+                .ok_or("root profile requires finalized owner account state")?;
+            let account: postfiat_types::Account =
+                serde_json::from_reader(fs::File::open(path).map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?;
+            let root = account
+                .root_authority
+                .as_ref()
+                .ok_or("missing appointment")?;
+            let bytes = postfiat_crypto_provider::hex_to_bytes(&root.root_public_key_hex)
+                .map_err(|e| e.to_string())?;
+            if postfiat_types::root_accounts::RootAddress::derive(
+                hash,
+                bytes
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| "invalid root key")?,
+            )
+            .to_string()
+                != account.address
+            {
+                return Err("owner root address mismatch".into());
+            }
+            Some(account)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let authority = match owner_account.as_ref() {
+        Some(account) => postfiat_execution::OwnedAccountAuthority::Appointed(Some(account)),
+        None => postfiat_execution::OwnedAccountAuthority::Legacy,
+    };
+    let context = postfiat_execution::FastPayRecoveryVerificationContext {
+        validator_public_keys: &validator_pks,
+        expected_domain: &capabilities.domain,
+        committee_epoch: capabilities.committee_epoch,
+        policy: &capabilities.policy,
+        quorum: capabilities.quorum,
+    };
     let verified_votes = match operation {
         "transfer" => {
             let certificate = serde_json::from_slice::<postfiat_types::OwnedTransferCertificateV3>(
                 &certificate_raw,
             )
             .map_err(|error| format!("FastPay transfer certificate parse failed: {error}"))?;
-            postfiat_execution::verify_owned_transfer_certificate_v3(
+            postfiat_execution::verify_owned_transfer_certificate_v3_with_owner_profile(
                 &certificate,
-                &validator_pks,
-                &capabilities.domain,
-                capabilities.committee_epoch,
-                &capabilities.policy,
+                context,
                 capabilities.current_height,
-                capabilities.quorum,
+                authority,
             )
         }
         "unwrap" => {
@@ -2053,14 +2133,11 @@ fn write_verified_fastpay_apply_v3(flags: &[String]) -> Result<(), String> {
                 &certificate_raw,
             )
             .map_err(|error| format!("FastPay unwrap certificate parse failed: {error}"))?;
-            postfiat_execution::verify_owned_unwrap_certificate_v3(
+            postfiat_execution::verify_owned_unwrap_certificate_v3_with_owner_profile(
                 &certificate,
-                &validator_pks,
-                &capabilities.domain,
-                capabilities.committee_epoch,
-                &capabilities.policy,
+                context,
                 capabilities.current_height,
-                capabilities.quorum,
+                authority,
             )
         }
         _ => unreachable!("operation checked while parsing the certificate"),
@@ -2392,6 +2469,14 @@ fn request_kind_for_method(kind: &str, flags: &[String]) -> Result<Option<RpcReq
         METHOD_FEE => Ok(Some(RpcRequestKind::Fee)),
         METHOD_TRANSFER_FEE_QUOTE => Ok(Some(RpcRequestKind::TransferFeeQuote)),
         METHOD_ATOMIC_SWAP_FEE_QUOTE => Ok(Some(RpcRequestKind::AtomicSwapFeeQuote)),
+        METHOD_NFT_FEE_QUOTE => Ok(Some(RpcRequestKind::NftFeeQuote)),
+        METHOD_MEMPOOL_SUBMIT_SIGNED_ASSET_TRANSACTION => {
+            Ok(Some(RpcRequestKind::MempoolSubmitSignedAssetTransaction))
+        }
+        METHOD_MEMPOOL_SUBMIT_SIGNED_NFT_TRANSACTION => {
+            Ok(Some(RpcRequestKind::MempoolSubmitSignedNftTransaction))
+        }
+        METHOD_ASSET_FEE_QUOTE => Ok(Some(RpcRequestKind::AssetFeeQuote)),
         METHOD_ESCROW_FEE_QUOTE => Ok(Some(RpcRequestKind::EscrowFeeQuote)),
         METHOD_OFFER_FEE_QUOTE => Ok(Some(RpcRequestKind::OfferFeeQuote)),
         METHOD_ATOMIC_SETTLEMENT_TEMPLATE => Ok(Some(RpcRequestKind::AtomicSettlementTemplate)),
@@ -2546,6 +2631,14 @@ fn response_kind_for_method(
         METHOD_FEE => Ok(Some(RpcResponseKind::Fee)),
         METHOD_TRANSFER_FEE_QUOTE => Ok(Some(RpcResponseKind::TransferFeeQuote)),
         METHOD_ATOMIC_SWAP_FEE_QUOTE => Ok(Some(RpcResponseKind::AtomicSwapFeeQuote)),
+        METHOD_NFT_FEE_QUOTE => Ok(Some(RpcResponseKind::NftFeeQuote)),
+        METHOD_MEMPOOL_SUBMIT_SIGNED_ASSET_TRANSACTION => {
+            Ok(Some(RpcResponseKind::MempoolSubmitSignedAssetTransaction))
+        }
+        METHOD_MEMPOOL_SUBMIT_SIGNED_NFT_TRANSACTION => {
+            Ok(Some(RpcResponseKind::MempoolSubmitSignedNftTransaction))
+        }
+        METHOD_ASSET_FEE_QUOTE => Ok(Some(RpcResponseKind::AssetFeeQuote)),
         METHOD_ESCROW_FEE_QUOTE => Ok(Some(RpcResponseKind::EscrowFeeQuote)),
         METHOD_OFFER_FEE_QUOTE => Ok(Some(RpcResponseKind::OfferFeeQuote)),
         METHOD_ATOMIC_SETTLEMENT_TEMPLATE => Ok(Some(RpcResponseKind::AtomicSettlementTemplate)),
@@ -2934,6 +3027,10 @@ const CORE_REQUEST_METHODS: &[&str] = &[
     METHOD_FEE,
     METHOD_TRANSFER_FEE_QUOTE,
     METHOD_ATOMIC_SWAP_FEE_QUOTE,
+    METHOD_NFT_FEE_QUOTE,
+    METHOD_MEMPOOL_SUBMIT_SIGNED_ASSET_TRANSACTION,
+    METHOD_MEMPOOL_SUBMIT_SIGNED_NFT_TRANSACTION,
+    METHOD_ASSET_FEE_QUOTE,
     METHOD_ESCROW_FEE_QUOTE,
     METHOD_OFFER_FEE_QUOTE,
     METHOD_ATOMIC_SETTLEMENT_TEMPLATE,
@@ -3075,14 +3172,14 @@ fn print_usage() {
   postfiat-rpc-sdk wallet-sign-owned-unwrap --backup-file PATH --order-file PATH --output PATH
   postfiat-rpc-sdk wallet-sign-owned-transfer-v3 --backup-file PATH --order-file PATH --capabilities-file PATH --output PATH
   postfiat-rpc-sdk wallet-sign-owned-unwrap-v3 --backup-file PATH --order-file PATH --capabilities-file PATH --output PATH
-  postfiat-rpc-sdk wallet-verify-fastpay-apply-v3 --operation transfer|unwrap --certificate-file PATH --apply-response-file PATH --capabilities-file PATH [--committee-file PATH] [--validators-file PATH] --output PATH
+  postfiat-rpc-sdk wallet-verify-fastpay-apply-v3 --operation transfer|unwrap --certificate-file PATH --apply-response-file PATH --capabilities-file PATH [--committee-file PATH] [--validators-file PATH] [--genesis-file PATH --owner-account-file FINALIZED_ACCOUNT_JSON] --output PATH
 
 Supported request methods: {core_request_methods}.
 FastSwap methods: {fastswap_request_methods}.
 Supported request kinds: {kind_methods}.
 FastLane primary submit requires exactly one of --fastlane-primary-json or --fastlane-primary-json-file.
 Account_tx request supports --address, --from-height, --to-height, and --limit.
-Escrow_fee_quote request supports --source, --operation-json, and --sequence.
+Asset_fee_quote, nft_fee_quote and escrow_fee_quote requests support --source, --operation-json, and --sequence.
 Offer_fee_quote request supports --source, --operation-json, and --sequence. A request file may also carry the proxy parent pins (proxy_required_current_height, proxy_required_state_root, proxy_required_parent_hash, proxy_readiness_timeout_ms), as the wallet proxy sends them.
 wallet-sign-offer-transaction takes the offer_fee_quote request the caller sent (--quote-request) and signs only a quote that is for that request: same id, source, requested sequence and operation field for field, where a request that asks for expiration_height 0 matches a quote that leaves the key out. Without the request it signs nothing.
 Atomic_settlement_template request supports --left-owner, --left-recipient, --left-asset-id, --left-amount, --right-owner, --right-recipient, --right-asset-id, --right-amount, --condition, --finish-after, --cancel-after, --left-sequence, and --right-sequence.
@@ -3544,6 +3641,7 @@ mod atomic_swap_cli_tests {
             validator_count: 4,
             quorum: 3,
             policy: postfiat_types::FastPayRecoveryPolicyV1 {
+                retired_schemes: Default::default(),
                 schema: postfiat_types::FASTPAY_RECOVERY_POLICY_SCHEMA_V1.to_string(),
                 activation_height: 90,
                 max_validity_blocks: 10,
@@ -3553,6 +3651,7 @@ mod atomic_swap_cli_tests {
         let order = postfiat_types::OwnedTransferOrderV3 {
             domain: domain.clone(),
             recovery: postfiat_types::FastPayOrderRecoveryV1 {
+                owner_key_epoch: None,
                 schema: postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
                 committee_epoch: 7,
                 lock_id: "00".repeat(48),
@@ -3853,6 +3952,7 @@ mod atomic_swap_cli_tests {
             validator_count: 4,
             quorum: 3,
             policy: postfiat_types::FastPayRecoveryPolicyV1 {
+                retired_schemes: Default::default(),
                 schema: postfiat_types::FASTPAY_RECOVERY_POLICY_SCHEMA_V1.to_string(),
                 activation_height: 90,
                 max_validity_blocks: 10,
@@ -3862,6 +3962,7 @@ mod atomic_swap_cli_tests {
         let order = postfiat_types::OwnedTransferOrderV3 {
             domain: domain.clone(),
             recovery: postfiat_types::FastPayOrderRecoveryV1 {
+                owner_key_epoch: None,
                 schema: postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
                 committee_epoch: 7,
                 lock_id: "00".repeat(48),
@@ -4133,6 +4234,7 @@ mod atomic_swap_cli_tests {
             validator_count: 4,
             quorum: 3,
             policy: postfiat_types::FastPayRecoveryPolicyV1 {
+                retired_schemes: Default::default(),
                 schema: postfiat_types::FASTPAY_RECOVERY_POLICY_SCHEMA_V1.to_string(),
                 activation_height: 90,
                 max_validity_blocks: 10,
@@ -4142,6 +4244,7 @@ mod atomic_swap_cli_tests {
         let order = postfiat_types::OwnedTransferOrderV3 {
             domain: domain.clone(),
             recovery: postfiat_types::FastPayOrderRecoveryV1 {
+                owner_key_epoch: None,
                 schema: postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
                 committee_epoch: 7,
                 lock_id: "00".repeat(48),

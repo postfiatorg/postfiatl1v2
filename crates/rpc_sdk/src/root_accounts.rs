@@ -1,0 +1,525 @@
+//! Offline new-devnet wallet formats. Root and everyday backups must be kept separately.
+use hkdf::Hkdf;
+use postfiat_crypto_provider::{
+    bytes_to_hex,
+    signature::{self, SignatureKeyPair},
+};
+use postfiat_types::root_accounts::{ChainHash, Result, RootAddress, EVERYDAY, ROOT};
+use serde::{Deserialize, Serialize};
+use sha2::Sha384;
+use zeroize::{Zeroize, Zeroizing};
+
+#[derive(Debug, Clone)]
+pub struct Domain {
+    pub chain_id: String,
+    pub chain_hash: ChainHash,
+    pub genesis: [u8; 48],
+    pub protocol_version: u32,
+}
+impl Domain {
+    pub fn validate(&self) -> Result<()> {
+        if self.protocol_version == 0
+            || self.chain_id.is_empty()
+            || self.chain_id.len() > 64
+            || self.chain_id.bytes().any(|b| b.is_ascii_control())
+        {
+            return Err("invalid chain domain");
+        }
+        Ok(())
+    }
+}
+
+pub enum Operation {
+    Appoint(postfiat_types::EverydayKeyAppointment),
+    Replace(postfiat_types::EverydayKeyAppointment),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RootBackup {
+    profile: u8,
+    chain_id: String,
+    genesis_hex: String,
+    protocol_version: u32,
+    general_hash: ChainHash,
+    #[serde(with = "display_address")]
+    pub address: RootAddress,
+    entropy: [u8; 32],
+}
+mod display_address {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+    pub fn serialize<S: Serializer>(
+        addr: &RootAddress,
+        s: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_str(&addr.checksummed())
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> std::result::Result<RootAddress, D::Error> {
+        let s = String::deserialize(d)?;
+        let a: RootAddress = s.parse().map_err(serde::de::Error::custom)?;
+        if s != a.checksummed() {
+            return Err(serde::de::Error::custom("expected checksummed address"));
+        }
+        Ok(a)
+    }
+}
+impl Drop for RootBackup {
+    fn drop(&mut self) {
+        self.entropy.zeroize()
+    }
+}
+fn root_seeds(entropy: &[u8; 32]) -> Zeroizing<[u8; 96]> {
+    let mut seeds = Zeroizing::new([0; 96]);
+    let (mut prk, hkdf) = Hkdf::<Sha384>::extract(Some(b"postfiat.root-backup.v1"), entropy);
+    prk.as_mut_slice().zeroize();
+    hkdf.expand(b"SLH-DSA-SHA2-256s", seeds.as_mut())
+        .expect("valid HKDF output length");
+    seeds
+}
+fn random_entropy() -> Result<Zeroizing<[u8; 32]>> {
+    let mut entropy = Zeroizing::new([0; 32]);
+    getrandom::getrandom(entropy.as_mut())
+        .map_err(|_| "operating system randomness unavailable")?;
+    Ok(entropy)
+}
+impl RootBackup {
+    pub fn generate(domain: &Domain) -> Result<Self> {
+        let entropy = random_entropy()?;
+        Self::from_entropy(domain, &entropy)
+    }
+    pub fn from_entropy(domain: &Domain, entropy: &[u8; 32]) -> Result<Self> {
+        domain.validate()?;
+        let key = signature::root_key_from_seeds(&root_seeds(entropy));
+        let address = RootAddress::derive(
+            domain.chain_hash,
+            key.public_key
+                .as_slice()
+                .try_into()
+                .expect("root public key size"),
+        );
+        Ok(Self {
+            profile: 1,
+            chain_id: domain.chain_id.clone(),
+            genesis_hex: bytes_to_hex(&domain.genesis),
+            protocol_version: domain.protocol_version,
+            general_hash: domain.chain_hash,
+            address,
+            entropy: *entropy,
+        })
+    }
+    pub fn chain_hash(&self) -> ChainHash {
+        self.general_hash
+    }
+    pub fn public_key(&self, domain: &Domain) -> Result<Vec<u8>> {
+        Ok(self.restore(domain)?.public_key)
+    }
+    fn restore(&self, domain: &Domain) -> Result<SignatureKeyPair> {
+        if self.profile != 1
+            || self.general_hash != domain.chain_hash
+            || self.chain_id != domain.chain_id
+            || self.protocol_version != domain.protocol_version
+            || self.genesis_hex != bytes_to_hex(&domain.genesis)
+        {
+            return Err("backup domain or version mismatch");
+        }
+        let key = signature::root_key_from_seeds(&root_seeds(&self.entropy));
+        if RootAddress::derive(
+            self.general_hash,
+            key.public_key
+                .as_slice()
+                .try_into()
+                .expect("root public key size"),
+        ) != self.address
+        {
+            return Err("backup address mismatch");
+        }
+        Ok(key)
+    }
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EverydayBackup {
+    profile: u8,
+    scheme: String,
+    seed: [u8; 32],
+    public_hex: String,
+}
+impl Drop for EverydayBackup {
+    fn drop(&mut self) {
+        self.seed.zeroize()
+    }
+}
+impl EverydayBackup {
+    pub fn generate() -> Result<Self> {
+        let seed = random_entropy()?;
+        let key = signature::keygen_from_seed(EVERYDAY, &seed)
+            .map_err(|_| "everyday key generation failed")?;
+        Ok(Self {
+            profile: 1,
+            scheme: EVERYDAY.algorithm_id().into(),
+            seed: *seed,
+            public_hex: bytes_to_hex(&key.public_key),
+        })
+    }
+    pub fn consent(
+        &self,
+        domain: &Domain,
+        owner: RootAddress,
+        epoch: u64,
+    ) -> Result<postfiat_types::EverydayKeyAppointment> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        domain.validate()?;
+        let key = self.restore()?;
+        let mut appointment = postfiat_types::EverydayKeyAppointment {
+            account: owner.to_string(),
+            epoch,
+            everyday_public_key_base64: STANDARD.encode(&key.public_key),
+            consent_signature_base64: String::new(),
+        };
+        let message = appointment.consent_bytes(
+            &domain.chain_id,
+            &bytes_to_hex(&domain.genesis),
+            domain.protocol_version,
+        );
+        let signature = signature::sign(
+            EVERYDAY,
+            &key.private_key,
+            postfiat_types::root_accounts::CONSENT_CONTEXT,
+            &message,
+        )
+        .map_err(|_| "cannot authorize appointment")?;
+        appointment.consent_signature_base64 = STANDARD.encode(signature);
+        Ok(appointment)
+    }
+
+    pub fn restore(&self) -> Result<SignatureKeyPair> {
+        if self.profile != 1 || self.scheme != EVERYDAY.algorithm_id() {
+            return Err("invalid everyday backup");
+        }
+        let key = signature::keygen_from_seed(EVERYDAY, &self.seed)
+            .map_err(|_| "everyday restore failed")?;
+        if bytes_to_hex(&key.public_key) != self.public_hex {
+            return Err("everyday backup key mismatch");
+        }
+        Ok(key)
+    }
+}
+pub fn sign_control(
+    backup: &RootBackup,
+    domain: &Domain,
+    op: Operation,
+    sequence: u64,
+    epoch: u64,
+    fee: u64,
+) -> Result<Vec<u8>> {
+    use postfiat_types::AssetTransactionOperation;
+    let (appointment, first) = match op {
+        Operation::Appoint(consent) if epoch == 0 => (consent, true),
+        Operation::Replace(consent) if (1..u64::MAX).contains(&epoch) => (consent, false),
+        _ => return Err("invalid key epoch"),
+    };
+    if appointment.account != backup.address.to_string()
+        || appointment.epoch != epoch
+        || sequence != epoch + 1
+    {
+        return Err("consent does not name the expected root account and epoch");
+    }
+    appointment
+        .verify_consent(
+            &domain.chain_id,
+            &bytes_to_hex(&domain.genesis),
+            domain.protocol_version,
+        )
+        .map_err(|_| "invalid appointment consent")?;
+    let operation = if first {
+        AssetTransactionOperation::AppointEverydayKey(appointment)
+    } else {
+        AssetTransactionOperation::ReplaceEverydayKey(appointment)
+    };
+    sign_root_operation(backup, domain, operation, sequence, fee)
+}
+
+pub fn sign_fastpay_guard(
+    backup: &RootBackup,
+    domain: &Domain,
+    epoch: u64,
+    enabled: bool,
+    fee: u64,
+) -> Result<Vec<u8>> {
+    if epoch == 0 {
+        return Err("guard requires an appointed account");
+    }
+    let sequence = epoch.checked_add(1).ok_or("key epoch exhausted")?;
+    let operation = postfiat_types::AssetTransactionOperation::SetFastPayGuard(
+        postfiat_types::FastPayGuardEdit {
+            account: backup.address.to_string(),
+            epoch,
+            enabled,
+        },
+    );
+    sign_root_operation(backup, domain, operation, sequence, fee)
+}
+
+fn sign_root_operation(
+    backup: &RootBackup,
+    domain: &Domain,
+    operation: postfiat_types::AssetTransactionOperation,
+    sequence: u64,
+    fee: u64,
+) -> Result<Vec<u8>> {
+    use postfiat_types::{SignedAssetTransaction, UnsignedAssetTransaction, ADDRESS_NAMESPACE};
+    let unsigned = UnsignedAssetTransaction {
+        chain_id: domain.chain_id.clone(),
+        genesis_hash: bytes_to_hex(&domain.genesis),
+        protocol_version: domain.protocol_version,
+        address_namespace: ADDRESS_NAMESPACE.into(),
+        transaction_kind: operation.transaction_kind().into(),
+        signature_algorithm_id: ROOT.algorithm_id().into(),
+        source: backup.address.to_string(),
+        fee,
+        sequence,
+        operation,
+    };
+    unsigned.validate().map_err(|_| "invalid root control")?;
+    let root = backup.restore(domain)?;
+    let sig = signature::sign(
+        ROOT,
+        &root.private_key,
+        postfiat_crypto_provider::TX_SIGNATURE_CONTEXT,
+        &unsigned.signing_bytes(),
+    )
+    .map_err(|_| "cannot sign root control")?;
+    serde_json::to_vec(&SignedAssetTransaction {
+        unsigned,
+        algorithm_id: ROOT.algorithm_id().into(),
+        public_key_hex: bytes_to_hex(&root.public_key),
+        signature_hex: bytes_to_hex(&sig),
+    })
+    .map_err(|_| "cannot encode root control")
+}
+impl EverydayBackup {
+    /// Sign the existing transaction preimage at the account's current appointment.
+    pub fn sign(&self, epoch: u64, preimage: &[u8]) -> Result<Vec<u8>> {
+        if epoch == 0 {
+            return Err("missing everyday appointment");
+        }
+        let key = self.restore()?;
+        let context = postfiat_types::root_accounts::everyday_context(epoch);
+        signature::sign(EVERYDAY, &key.private_key, &context, preimage)
+            .map_err(|_| "cannot sign transaction")
+    }
+}
+
+/// Sign an existing typed transaction on the everyday device. An atomic swap
+/// returns one authorization that the two parties can assemble in its envelope.
+pub fn sign_everyday_transaction(
+    backup: &EverydayBackup,
+    epoch: u64,
+    family: &str,
+    input: &[u8],
+) -> std::result::Result<Vec<u8>, String> {
+    use postfiat_types::*;
+    let key = backup.restore()?;
+    let sign = |scheme: &str, source: &str, bytes: &[u8]| -> std::result::Result<String, String> {
+        if epoch == 0 || scheme != EVERYDAY.algorithm_id() || !RootAddress::is_canonical(source) {
+            return Err("expected an appointed root-profile account".into());
+        }
+        signature::sign(
+            EVERYDAY,
+            &key.private_key,
+            &postfiat_types::root_accounts::everyday_context(epoch),
+            bytes,
+        )
+        .map(|sig| bytes_to_hex(&sig))
+        .map_err(|err| err.to_string())
+    };
+    macro_rules! account_tx {
+        ($unsigned:ty, $signed:ident, $source:ident, $destinations:expr) => {{
+            let unsigned: $unsigned = serde_json::from_slice(input).map_err(|e| e.to_string())?;
+            unsigned.validate()?;
+            let signature_hex = sign(
+                &unsigned.signature_algorithm_id,
+                &unsigned.$source,
+                &unsigned.signing_bytes(),
+            )?;
+            let signed = $signed {
+                unsigned,
+                signature_hex,
+                algorithm_id: EVERYDAY.algorithm_id().into(),
+                public_key_hex: bytes_to_hex(&key.public_key),
+            };
+            if $destinations(&signed)
+                .iter()
+                .any(|(_, dest)| !RootAddress::is_canonical(dest))
+            {
+                return Err("expected a canonical root account destination".into());
+            }
+            serde_json::to_vec(&signed).map_err(|e| e.to_string())
+        }};
+    }
+    macro_rules! fastpay_order {
+        ($order:ty, $signed:ident, $lock:path, $bytes:path, $context:path) => {{
+            let order: $order = serde_json::from_slice(input).map_err(|e| e.to_string())?;
+            let eligible_epoch = order.recovery.owner_key_epoch.is_some_and(|original| {
+                original != 0
+                    && (original == epoch
+                        || (family.starts_with("fastpay-cancel-") && original < epoch))
+            });
+            if !eligible_epoch || order.recovery.lock_id != $lock(&order) {
+                return Err("FastPay owner epoch or lock does not match the order".into());
+            }
+            let context = postfiat_types::root_accounts::everyday_lane_context($context, epoch);
+            let signature = signature::sign(EVERYDAY, &key.private_key, &context, &$bytes(&order))
+                .map_err(|e| e.to_string())?;
+            serde_json::to_vec(&$signed {
+                order,
+                owner_pubkey_hex: bytes_to_hex(&key.public_key),
+                owner_signature_hex: bytes_to_hex(&signature),
+            })
+            .map_err(|e| e.to_string())
+        }};
+    }
+    match family {
+        "fastpay-transfer" | "fastpay-cancel-transfer" => fastpay_order!(
+            OwnedTransferOrderV3,
+            SignedOwnedTransferOrderV3,
+            fastpay_transfer_lock_id_v1,
+            postfiat_execution::owned_transfer_v3_signing_bytes,
+            postfiat_execution::OWNED_TRANSFER_CONTEXT_V3
+        ),
+        "fastpay-unwrap" | "fastpay-cancel-unwrap" => fastpay_order!(
+            OwnedUnwrapOrderV3,
+            SignedOwnedUnwrapOrderV3,
+            fastpay_unwrap_lock_id_v1,
+            postfiat_execution::owned_unwrap_v3_signing_bytes,
+            postfiat_execution::OWNED_UNWRAP_CONTEXT_V3
+        ),
+        "transfer" => account_tx!(
+            UnsignedTransfer,
+            SignedTransfer,
+            from,
+            postfiat_execution::transfer_destination_addresses
+        ),
+        "payment" => account_tx!(
+            UnsignedPaymentV2,
+            SignedPaymentV2,
+            from,
+            postfiat_execution::payment_v2_destination_addresses
+        ),
+        "escrow" => account_tx!(
+            UnsignedEscrowTransaction,
+            SignedEscrowTransaction,
+            source,
+            postfiat_execution::escrow_transaction_destination_addresses
+        ),
+        "nft" => account_tx!(
+            UnsignedNftTransaction,
+            SignedNftTransaction,
+            source,
+            postfiat_execution::nft_transaction_destination_addresses
+        ),
+        "offer" => account_tx!(
+            UnsignedOfferTransaction,
+            SignedOfferTransaction,
+            source,
+            |_tx: &SignedOfferTransaction| Vec::<(&str, &str)>::new()
+        ),
+        "asset" => {
+            let unsigned: UnsignedAssetTransaction =
+                serde_json::from_slice(input).map_err(|e| e.to_string())?;
+            if unsigned.operation.is_root_control() {
+                return Err("root controls require the offline root device".into());
+            }
+            account_tx!(
+                UnsignedAssetTransaction,
+                SignedAssetTransaction,
+                source,
+                postfiat_execution::asset_transaction_destination_addresses
+            )
+        }
+        "swap-leg-0" | "swap-leg-1" => {
+            let unsigned: UnsignedAtomicSwapTransaction =
+                serde_json::from_slice(input).map_err(|e| e.to_string())?;
+            unsigned.validate()?;
+            let owner = if family == "swap-leg-0" {
+                &unsigned.leg_0.owner
+            } else {
+                &unsigned.leg_1.owner
+            };
+            let auth = AtomicSwapAuthorization {
+                owner: owner.clone(),
+                algorithm_id: EVERYDAY.algorithm_id().into(),
+                public_key_hex: bytes_to_hex(&key.public_key),
+                signature_hex: sign(
+                    &unsigned.signature_algorithm_id,
+                    owner,
+                    &unsigned.signing_bytes(),
+                )?,
+            };
+            serde_json::to_vec(&auth).map_err(|e| e.to_string())
+        }
+        _ => Err("unknown transaction family".into()),
+    }
+}
+
+/// Verify the everyday signature before adding offline root approval to the
+/// same typed order. The root never needs the everyday backup.
+pub fn cosign_fastpay_order(
+    backup: &RootBackup,
+    domain: &Domain,
+    epoch: u64,
+    signed: &mut postfiat_types::FastPaySignedOrderV1,
+) -> std::result::Result<(), String> {
+    use postfiat_types::FastPaySignedOrderV1;
+    let chain = signed.domain();
+    if chain.chain_id != domain.chain_id
+        || chain.protocol_version != domain.protocol_version
+        || chain.genesis_hash != bytes_to_hex(&domain.genesis)
+        || epoch == 0
+    {
+        return Err("guard approval domain mismatch".into());
+    }
+    let (bytes, lane, pk, witness) = match signed {
+        FastPaySignedOrderV1::Transfer(v) => (
+            postfiat_execution::owned_transfer_v3_signing_bytes(&v.order),
+            postfiat_execution::OWNED_TRANSFER_CONTEXT_V3,
+            &v.owner_pubkey_hex,
+            &mut v.owner_signature_hex,
+        ),
+        FastPaySignedOrderV1::Unwrap(v) => (
+            postfiat_execution::owned_unwrap_v3_signing_bytes(&v.order),
+            postfiat_execution::OWNED_UNWRAP_CONTEXT_V3,
+            &v.owner_pubkey_hex,
+            &mut v.owner_signature_hex,
+        ),
+    };
+    let ctx = postfiat_types::root_accounts::everyday_lane_context(lane, epoch);
+    let public = postfiat_crypto_provider::hex_to_bytes(pk).map_err(|e| e.to_string())?;
+    let everyday = postfiat_crypto_provider::hex_to_bytes(witness).map_err(|e| e.to_string())?;
+    signature::verify(EVERYDAY, &public, &ctx, &bytes, &everyday).map_err(|e| e.to_string())?;
+    let root = backup.restore(domain)?;
+    let approval =
+        signature::sign(ROOT, &root.private_key, &ctx, &bytes).map_err(|e| e.to_string())?;
+    witness.push_str(&bytes_to_hex(&approval));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    #[test]
+    fn restore_profile_one_spec_vector() {
+        // The HKDF expansion object holds keyed SHA-384 states.
+        fn wiped_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        wiped_on_drop::<sha2::block_api::Sha512VarCore>();
+        let seeds = root_seeds(&std::array::from_fn(|i| i as u8));
+        assert_eq!(
+            bytes_to_hex(&Sha256::digest(&seeds[..])),
+            "407f89c07fe0ba784a74d1b93bb84d293b42ea5012af4a238abeee4920204402"
+        );
+    }
+}

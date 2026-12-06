@@ -948,13 +948,14 @@ pub(super) fn quote_signed_transfer(
     fee: u64,
     sequence: u64,
 ) -> io::Result<SignedTransfer> {
+    let scheme = genesis.account_signature_scheme(false);
     let unsigned = UnsignedTransfer {
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
         address_namespace: postfiat_types::ADDRESS_NAMESPACE.to_string(),
         transaction_kind: postfiat_types::TRANSFER_TRANSACTION_KIND.to_string(),
-        signature_algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        signature_algorithm_id: scheme.algorithm_id().to_string(),
         from,
         to,
         amount,
@@ -966,9 +967,9 @@ pub(super) fn quote_signed_transfer(
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     Ok(SignedTransfer {
         unsigned,
-        algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
-        public_key_hex: "0".repeat(ML_DSA_65_PUBLIC_KEY_BYTES.saturating_mul(2)),
-        signature_hex: "0".repeat(ML_DSA_65_SIGNATURE_BYTES.saturating_mul(2)),
+        algorithm_id: scheme.algorithm_id().to_string(),
+        public_key_hex: "0".repeat(scheme.public_key_len() * 2),
+        signature_hex: "0".repeat(scheme.signature_len() * 2),
     })
 }
 
@@ -997,13 +998,14 @@ pub(super) fn quote_signed_payment_v2(
     sequence: u64,
     memos: Vec<PaymentMemo>,
 ) -> io::Result<SignedPaymentV2> {
+    let scheme = genesis.account_signature_scheme(false);
     let unsigned = UnsignedPaymentV2 {
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
         address_namespace: postfiat_types::ADDRESS_NAMESPACE.to_string(),
         transaction_kind: PAYMENT_V2_TRANSACTION_KIND.to_string(),
-        signature_algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        signature_algorithm_id: scheme.algorithm_id().to_string(),
         from,
         to,
         amount,
@@ -1016,9 +1018,9 @@ pub(super) fn quote_signed_payment_v2(
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     Ok(SignedPaymentV2 {
         unsigned,
-        algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
-        public_key_hex: "0".repeat(ML_DSA_65_PUBLIC_KEY_BYTES.saturating_mul(2)),
-        signature_hex: "0".repeat(ML_DSA_65_SIGNATURE_BYTES.saturating_mul(2)),
+        algorithm_id: scheme.algorithm_id().to_string(),
+        public_key_hex: "0".repeat(scheme.public_key_len() * 2),
+        signature_hex: "0".repeat(scheme.signature_len() * 2),
     })
 }
 
@@ -1029,6 +1031,7 @@ pub(super) fn quote_signed_asset_transaction(
     sequence: u64,
     operation: AssetTransactionOperation,
 ) -> io::Result<SignedAssetTransaction> {
+    let scheme = genesis.account_signature_scheme(operation.is_root_control());
     let transaction_kind = operation.transaction_kind().to_string();
     let unsigned = UnsignedAssetTransaction {
         chain_id: genesis.chain_id.clone(),
@@ -1036,7 +1039,7 @@ pub(super) fn quote_signed_asset_transaction(
         protocol_version: genesis.protocol_version,
         address_namespace: postfiat_types::ADDRESS_NAMESPACE.to_string(),
         transaction_kind,
-        signature_algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        signature_algorithm_id: scheme.algorithm_id().to_string(),
         source,
         fee,
         sequence,
@@ -1047,9 +1050,9 @@ pub(super) fn quote_signed_asset_transaction(
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     Ok(SignedAssetTransaction {
         unsigned,
-        algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
-        public_key_hex: "0".repeat(ML_DSA_65_PUBLIC_KEY_BYTES.saturating_mul(2)),
-        signature_hex: "0".repeat(ML_DSA_65_SIGNATURE_BYTES.saturating_mul(2)),
+        algorithm_id: scheme.algorithm_id().to_string(),
+        public_key_hex: "0".repeat(scheme.public_key_len() * 2),
+        signature_hex: "0".repeat(scheme.signature_len() * 2),
     })
 }
 
@@ -1060,6 +1063,7 @@ pub(super) fn quote_signed_escrow_transaction(
     sequence: u64,
     operation: EscrowTransactionOperation,
 ) -> io::Result<SignedEscrowTransaction> {
+    let scheme = genesis.account_signature_scheme(false);
     let transaction_kind = operation.transaction_kind().to_string();
     let unsigned = UnsignedEscrowTransaction {
         chain_id: genesis.chain_id.clone(),
@@ -1067,7 +1071,7 @@ pub(super) fn quote_signed_escrow_transaction(
         protocol_version: genesis.protocol_version,
         address_namespace: postfiat_types::ADDRESS_NAMESPACE.to_string(),
         transaction_kind,
-        signature_algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        signature_algorithm_id: scheme.algorithm_id().to_string(),
         source,
         fee,
         sequence,
@@ -1078,9 +1082,9 @@ pub(super) fn quote_signed_escrow_transaction(
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     Ok(SignedEscrowTransaction {
         unsigned,
-        algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
-        public_key_hex: "0".repeat(ML_DSA_65_PUBLIC_KEY_BYTES.saturating_mul(2)),
-        signature_hex: "0".repeat(ML_DSA_65_SIGNATURE_BYTES.saturating_mul(2)),
+        algorithm_id: scheme.algorithm_id().to_string(),
+        public_key_hex: "0".repeat(scheme.public_key_len() * 2),
+        signature_hex: "0".repeat(scheme.signature_len() * 2),
     })
 }
 
@@ -1091,6 +1095,7 @@ pub(super) fn quote_signed_nft_transaction(
     sequence: u64,
     operation: NftTransactionOperation,
 ) -> io::Result<SignedNftTransaction> {
+    let scheme = genesis.account_signature_scheme(false);
     let transaction_kind = operation.transaction_kind().to_string();
     let unsigned = UnsignedNftTransaction {
         chain_id: genesis.chain_id.clone(),
@@ -1098,7 +1103,7 @@ pub(super) fn quote_signed_nft_transaction(
         protocol_version: genesis.protocol_version,
         address_namespace: postfiat_types::ADDRESS_NAMESPACE.to_string(),
         transaction_kind,
-        signature_algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        signature_algorithm_id: scheme.algorithm_id().to_string(),
         source,
         fee,
         sequence,
@@ -1109,9 +1114,9 @@ pub(super) fn quote_signed_nft_transaction(
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     Ok(SignedNftTransaction {
         unsigned,
-        algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
-        public_key_hex: "0".repeat(ML_DSA_65_PUBLIC_KEY_BYTES.saturating_mul(2)),
-        signature_hex: "0".repeat(ML_DSA_65_SIGNATURE_BYTES.saturating_mul(2)),
+        algorithm_id: scheme.algorithm_id().to_string(),
+        public_key_hex: "0".repeat(scheme.public_key_len() * 2),
+        signature_hex: "0".repeat(scheme.signature_len() * 2),
     })
 }
 
@@ -1122,6 +1127,7 @@ pub(super) fn quote_signed_offer_transaction(
     sequence: u64,
     operation: OfferTransactionOperation,
 ) -> io::Result<SignedOfferTransaction> {
+    let scheme = genesis.account_signature_scheme(false);
     let transaction_kind = operation.transaction_kind().to_string();
     let unsigned = UnsignedOfferTransaction {
         chain_id: genesis.chain_id.clone(),
@@ -1129,7 +1135,7 @@ pub(super) fn quote_signed_offer_transaction(
         protocol_version: genesis.protocol_version,
         address_namespace: postfiat_types::ADDRESS_NAMESPACE.to_string(),
         transaction_kind,
-        signature_algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        signature_algorithm_id: scheme.algorithm_id().to_string(),
         source,
         fee,
         sequence,
@@ -1140,9 +1146,9 @@ pub(super) fn quote_signed_offer_transaction(
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     Ok(SignedOfferTransaction {
         unsigned,
-        algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
-        public_key_hex: "0".repeat(ML_DSA_65_PUBLIC_KEY_BYTES.saturating_mul(2)),
-        signature_hex: "0".repeat(ML_DSA_65_SIGNATURE_BYTES.saturating_mul(2)),
+        algorithm_id: scheme.algorithm_id().to_string(),
+        public_key_hex: "0".repeat(scheme.public_key_len() * 2),
+        signature_hex: "0".repeat(scheme.signature_len() * 2),
     })
 }
 
@@ -1184,7 +1190,8 @@ pub(super) fn next_pending_sender_sequence(
                 .pending_asset_transactions
                 .iter()
                 .filter_map(|entry| {
-                    (entry.transaction.unsigned.source == sender)
+                    (!entry.transaction.unsigned.operation.is_root_control()
+                        && entry.transaction.unsigned.source == sender)
                         .then_some(entry.transaction.unsigned.sequence)
                 }),
         )
@@ -1243,7 +1250,7 @@ pub(super) fn next_pending_sender_sequence(
     })
 }
 
-fn atomic_write_private_key_bytes(path: &Path, contents: &[u8]) -> io::Result<()> {
+pub(super) fn atomic_write_private_key_bytes(path: &Path, contents: &[u8]) -> io::Result<()> {
     #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -1658,6 +1665,22 @@ pub(super) fn validate_faucet_account(account: &Account) -> io::Result<()> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "faucet account sequence must start at zero",
+        ));
+    }
+    #[cfg(feature = "new-devnet-accounts")]
+    if let Some(root) = &account.root_authority {
+        use postfiat_types::root_accounts::ChainHash;
+        let key = hex_to_bytes(&root.root_public_key_hex).map_err(invalid_data)?;
+        for hash in [ChainHash::Sha384, ChainHash::Sha3_384] {
+            if crate::lifecycle_queries::root_faucet_account(hash, &key, account.balance)?
+                == *account
+            {
+                return Ok(());
+            }
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid genesis root faucet account",
         ));
     }
     let Some(public_key_hex) = account

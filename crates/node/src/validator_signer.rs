@@ -2095,6 +2095,7 @@ mod validator_signer_tests {
                 registry_id: "b".repeat(96),
             },
             recovery: postfiat_types::FastPayOrderRecoveryV1 {
+                owner_key_epoch: None,
                 schema: postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
                 committee_epoch: 1,
                 lock_id: String::new(),
