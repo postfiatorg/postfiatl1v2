@@ -2971,14 +2971,16 @@ fn engine_commit_recovers_each_process_exit() -> io::Result<()> {
         let journal: OrderedCommitDeltaJournal = serde_json::from_reader(std::fs::File::open(dir.path().join("test-expectation.json"))?)?;
         let store = NodeStore::new(dir.path());
         // Redb repairs an interrupted write only on a writer handle.
-        let _database = store.transactional_store()?;
+        drop(store.transactional_store()?);
         let reader = NodeStore::try_new_read_only(dir.path())?;
-        if reader.transactional_store()?.engine_recovery_snapshot()?.1 {
+        let pending = reader.transactional_store()?.engine_recovery_snapshot()?.1;
+        if pending {
             assert!(reader.read_chain_tip().is_err());
             assert!(reader.read_governance().is_err());
             assert!(reader.read_blocks().is_err());
         }
         drop(reader);
+        if pending { crate::keyed_ledger::runtime::verify_pending_redo_for_test(&store, &genesis)?; }
         crate::keyed_ledger::recover_before_service(dir.path())?;
         let tip = store.read_chain_tip()?;
         crate::storage_vote_guard::require_unambiguous_storage_for_vote(dir.path(), tip.height+1, Some(&tip.block_hash))?;

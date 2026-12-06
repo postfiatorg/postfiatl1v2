@@ -530,7 +530,19 @@ pub(crate) fn prepare_commit(
             &journal.archive_entry,
             attached.then_some(journal),
         )?;
-        if execution.receipts != journal.receipt_delta
+        let parent = &runtime.domains;
+        let post = &execution.domains;
+        if &post.governance != journal.governance.as_ref().unwrap_or(&parent.governance)
+            || &post.bridge != journal.bridge.as_ref().unwrap_or(&parent.bridge)
+            || &post.shielded != journal.shielded.as_ref().unwrap_or(&parent.shielded)
+            || &post.registry
+                != journal
+                    .validator_registry
+                    .as_ref()
+                    .unwrap_or(&parent.registry)
+            || journal.ordered_batch_id != journal.block.header.batch_id
+            || journal.height != journal.block.header.height
+            || execution.receipts != journal.receipt_delta
             || (!attached && journal.ledger.as_ref() != Some(&execution.ledger))
         {
             return Err(invalid("candidate differs from the certified execution"));
@@ -601,6 +613,23 @@ pub(crate) fn preview(
             engine_changes(runtime.mirror.pending_attached(ledger)?),
         )
     })
+}
+
+#[cfg(test)]
+pub(crate) fn verify_pending_redo_for_test(store: &NodeStore, genesis: &Genesis) -> io::Result<()> {
+    let db = store.transactional_store()?;
+    let (snapshot, pending) = db.engine_recovery_snapshot()?;
+    assert!(pending);
+    let redo = Redo::load(&snapshot)?.unwrap();
+    let runtime = Runtime::open(store, genesis, false)?;
+    let view = runtime.db.view()?;
+    if view.height() < snapshot.meta().finalized_height {
+        let (execution, _) = redo.restore(store, &runtime.verifier, &view, &redo.evidence)?;
+        let evidence: Evidence = serde_json::from_slice(&redo.evidence)?;
+        let checked = evidence.checked_block(genesis, &view, &execution)?;
+        runtime.db.preflight(&redo.evidence, checked)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
