@@ -394,6 +394,7 @@ fn validate_authorization(
                 state,
                 party.asset_inputs.iter().chain(&party.fee_inputs),
                 &party.owner_address,
+                &party.owner_pubkey,
             )
         {
             return Err(FastSwapAdmissionError::OwnerAddressMismatch(role));
@@ -946,6 +947,37 @@ mod tests {
             }
         }
         assert_eq!(first.effects.fee_burns[0].amount_atoms, 2);
+
+        #[cfg(feature = "new-devnet-accounts")]
+        if crate::tests::root_fixture_enabled() {
+            let party = &mut fixture.signed.intent.party_0;
+            for input in party.asset_inputs.iter().chain(&party.fee_inputs) {
+                fixture.state.objects.get_mut(input).unwrap().owner_address = None;
+            }
+            assert!(validate_fastswap_admission(&fixture.state, &fixture.signed, 110).is_err());
+            let party = &mut fixture.signed.intent.party_0;
+            party.owner_address = address_from_public_key(&party.owner_pubkey);
+            let message = fixture.signed.intent.canonical_bytes().unwrap();
+            for (auth, seed) in [
+                (&mut fixture.signed.authorization_0, 1),
+                (&mut fixture.signed.authorization_1, 2),
+            ] {
+                auth.signature = crate::tests::fixture_context_sign(
+                    &ml_dsa_65_keygen_from_seed(&[seed; 32]),
+                    FASTSWAP_INTENT_CONTEXT_V1,
+                    &message,
+                    false,
+                );
+            }
+            let swap = validate_fastswap_admission(&fixture.state, &fixture.signed, 110)
+                .expect("an unattributed object remains spendable by its owner key");
+            assert!(swap
+                .effects
+                .created
+                .iter()
+                .filter(|o| o.owner_pubkey == fixture.signed.intent.party_0.owner_pubkey)
+                .all(|o| o.owner_address.is_none()));
+        }
     }
 
     #[test]

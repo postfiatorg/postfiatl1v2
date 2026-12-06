@@ -60,7 +60,11 @@ pub struct SignedTransfer {
 
 impl SignedTransfer {
     pub fn validate(&self) -> Result<(), String> {
-        self.validate_with_allowed_schemes(&account_envelope_schemes(&self.algorithm_id))
+        #[cfg(feature = "new-devnet-accounts")]
+        if root_accounts::RootAddress::is_canonical(&self.unsigned.from) {
+            return self.validate_with_allowed_schemes(&account_envelope_schemes(&self.algorithm_id));
+        }
+        self.validate_with_allowed_schemes(&postfiat_crypto_provider::AllowedSchemes::default())
     }
 
     pub fn validate_with_allowed_schemes(

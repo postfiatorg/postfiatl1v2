@@ -119,15 +119,16 @@ pub(super) fn inputs_name_owner<'a>(
     state: &FastLaneStateV1,
     inputs: impl Iterator<Item = &'a FastObjectKeyV1>,
     owner: &str,
+    public_key: &[u8],
 ) -> bool {
+    let key_address = address_from_public_key(public_key);
     let mut inputs = inputs.peekable();
     inputs.peek().is_some()
         && inputs.all(|key| {
-            state
-                .objects
-                .get(key)
-                .and_then(|o| o.owner_address.as_deref())
-                == Some(owner)
+            state.objects.get(key).is_some_and(|object| {
+                object.owner_pubkey == public_key
+                    && object.owner_address.as_deref().unwrap_or(&key_address) == owner
+            })
         })
 }
 
@@ -149,15 +150,19 @@ pub fn validate_fastlane_exit_authorization(
         && signed.algorithm_id == postfiat_types::root_accounts::EVERYDAY.algorithm_id();
     if authenticated_owner {
         #[cfg(feature = "new-devnet-accounts")]
-        if !inputs_name_owner(state, intent.inputs.iter(), &intent.owner_address)
-            || postfiat_crypto_provider::signature::verify(
-                postfiat_types::root_accounts::EVERYDAY,
-                &intent.owner_pubkey,
-                FASTLANE_EXIT_CONTEXT_V1,
-                &canonical,
-                &signed.signature,
-            )
-            .is_err()
+        if !inputs_name_owner(
+            state,
+            intent.inputs.iter(),
+            &intent.owner_address,
+            &intent.owner_pubkey,
+        ) || postfiat_crypto_provider::signature::verify(
+            postfiat_types::root_accounts::EVERYDAY,
+            &intent.owner_pubkey,
+            FASTLANE_EXIT_CONTEXT_V1,
+            &canonical,
+            &signed.signature,
+        )
+        .is_err()
         {
             return Err(FastLaneBridgeError::InvalidSignature);
         }

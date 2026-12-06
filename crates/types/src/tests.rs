@@ -1064,6 +1064,8 @@ fn transfer_hex_caps_track_allowed_schemes_and_preserve_default() {
     };
     assert!(transfer.validate().is_err());
     assert!(transfer.validate_with_allowed_schemes(&allow_87).is_ok());
+    transfer.unsigned.from = format!("pf{}", "a".repeat(64));
+    assert_eq!(transfer.validate().is_ok(), cfg!(feature = "new-devnet-accounts"));
 
     transfer.public_key_hex = "a".repeat(5_186);
     assert!(transfer.validate_with_allowed_schemes(&allow_87).is_err());
