@@ -539,7 +539,16 @@ def account_batch(height, i):
         if args.external_lane and height > prune_height:
             from fixtures.validator_profile_route_workload import route_operation
 
-            route_operation(height - prune_height, ledger, owner, second, asset, submit)
+            route_operation(
+                height - prune_height,
+                ledger,
+                owner,
+                second,
+                asset,
+                submit,
+                run,
+                run_dir,
+            )
         elif args.external_lane and height == prune_height:
             offer = next(
                 o
@@ -1085,7 +1094,7 @@ try:
     if short_lane:
         del governance_files[25]
     if args.external_lane:
-        last = prune_height + 18
+        last = prune_height + 24
         governance_files[checkpoint_height + 3] = "assets-governance.json"
         governance_files[checkpoint_height] = "checkpoint-bootstrap.json"
     for h in range(1, last + 1):

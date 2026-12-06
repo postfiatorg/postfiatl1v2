@@ -1,6 +1,7 @@
 """Certified route, reservation and redemption transactions on the loopback chain."""
 
 import hashlib
+import json
 
 
 def primary_policy(epoch, packet, spread_recipient=None):
@@ -27,7 +28,7 @@ def primary_policy(epoch, packet, spread_recipient=None):
     return policy
 
 
-def route_operation(step, ledger, owner, holder, settlement, submit):
+def route_operation(step, ledger, owner, holder, settlement, submit, run, work):
     def holder_tx(operation):
         submit(operation, sender=holder, key="second-daily.json")
 
@@ -143,6 +144,84 @@ def route_operation(step, ledger, owner, holder, settlement, submit):
         submit(
             dict(operation="nav_mint_at_nav", **issued, **epoch, to=holder, amount=10)
         )
+    elif step in (20, 21, 22):
+        epoch = dict(epoch=1, reserve_packet_hash="b7" * 48)
+        issued = dict(issuer=owner, asset_id=settlement)
+        if step == 20:
+            submit(
+                dict(
+                    operation="nav_reserve_submit",
+                    **issued,
+                    **epoch,
+                    reserve_accounts=[holder],
+                    submitter=owner,
+                    nav_per_unit=1000000,
+                    circulating_supply=1000,
+                    verified_net_assets=1000000000,
+                    proof_profile=profile,
+                    source_root="03" * 48,
+                    attestor_root="04" * 48,
+                )
+            )
+        elif step == 21:
+            holder_tx(
+                dict(
+                    operation="nav_reserve_attest",
+                    attestor=holder,
+                    asset_id=settlement,
+                    **epoch,
+                    observation_root="03" * 48,
+                    **{"pass": True},
+                )
+            )
+        else:
+            submit(dict(operation="nav_epoch_finalize", **issued, **epoch))
+    elif step == 23:
+        v2 = next(
+            r
+            for r in ledger["pftl_uniswap_routes"]
+            if r["route_id"] == route["route_id"]
+        )
+        submit(
+            dict(
+                operation="pftl_uniswap_route_init",
+                operator=owner,
+                route_id="profile-subscription",
+                route_config_digest="b8" * 48,
+                route_trust_class="BFT_CHECKPOINT",
+                native_nav_asset_id=settlement,
+                settlement_asset_id=nav,
+                latest_finalized_nav_epoch=1,
+                live_value_enabled=True,
+                **{
+                    field: v2[field]
+                    for field in (
+                        "handoff_controller",
+                        "settlement_adapter",
+                        "wrapped_navcoin_token",
+                        "ethereum_chain_id",
+                        "route_supply_cap_atoms",
+                        "packet_notional_cap_atoms",
+                        "return_finality_blocks",
+                        "ethereum_verification_policy",
+                    )
+                },
+            )
+        )
+    elif step == 24:
+        holder_tx(
+            dict(
+                operation="pftl_uniswap_primary_subscribe",
+                subscriber=holder,
+                route_id="profile-subscription",
+                settlement_asset_id=nav,
+                subscription_nonce="16" * 32,
+                settlement_value_atoms=2,
+                nav_price_settlement_atoms_per_nav_atom=1,
+                pricing_nav_epoch=1,
+                pricing_reserve_packet_hash="b7" * 48,
+            )
+        )
     elif step == 11:
         committee = ledger["fastswap_committees"][0]["domain"]
         submit(
@@ -242,6 +321,7 @@ def route_operation(step, ledger, owner, holder, settlement, submit):
                     **route,
                     settlement_asset_id=settlement,
                     funding_nonce="43" * 32,
+                    funding_sequence=1,
                     amount_atoms=5,
                 )
             )
@@ -259,6 +339,59 @@ def route_operation(step, ledger, owner, holder, settlement, submit):
                     pricing_nav_epoch=1,
                     pricing_reserve_packet_hash=packet,
                     expires_at_height=400,
+                )
+            )
+        elif step == 19:
+            from eth_hash.auto import keccak
+
+            active = next(
+                r
+                for r in ledger["pftl_uniswap_routes"]
+                if r["route_id"] == route["route_id"]
+            )
+            mint = dict(
+                route_config_digest=active["route_config_digest"],
+                source_packet_hash="46" * 48,
+                reservation_id=reservation,
+                source_receipt_hash="01" * 48,
+                source_receipt_root="02" * 48,
+                settlement_asset_id=settlement,
+                native_nav_asset_id=nav,
+                pricing_reserve_packet_hash=packet,
+                policy_hash_commitment=keccak(
+                    bytes.fromhex(policy["policy_hash"])
+                ).hex(),
+                route_epoch=2,
+                pricing_nav_epoch=1,
+                deadline_seconds=2000000000,
+                nonce="47" * 32,
+                destination_chain_id=active["ethereum_chain_id"],
+                destination_controller=active["handoff_controller"],
+                wrapped_token=active["wrapped_navcoin_token"],
+                ethereum_recipient="0x" + "55" * 20,
+                mint_amount_atoms=2,
+                settlement_value_atoms=2,
+            )
+            path = work / "route-mint-packet.json"
+            path.write_text(json.dumps(mint))
+            digest = json.loads(
+                run("pftl-uniswap-mint-packet-digest", "--packet-file", path)
+            )["packet_digest"]
+            holder_tx(
+                dict(
+                    operation="pftl_uniswap_export_debit",
+                    owner=holder,
+                    **route,
+                    packet_hash=mint["source_packet_hash"],
+                    export_nonce=mint["nonce"],
+                    ethereum_recipient=mint["ethereum_recipient"],
+                    amount_atoms=mint["mint_amount_atoms"],
+                    reservation_id=reservation,
+                    settlement_value_atoms=mint["settlement_value_atoms"],
+                    destination_deadline_seconds=mint["deadline_seconds"],
+                    refund_delay_blocks=2,
+                    ethereum_packet_digest=digest,
+                    ethereum_packet_schema_version=2,
                 )
             )
         else:
