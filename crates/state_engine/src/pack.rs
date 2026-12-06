@@ -1,4 +1,5 @@
 use super::*;
+use crate::resources::StoreFile;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::{
@@ -73,13 +74,14 @@ pub(crate) fn read_blob(f: &mut impl Read, remaining: &mut u64, limit: usize) ->
 }
 /// A shared directory lock survives engine reopen while any pinned view is alive.
 pub(crate) struct Generation {
-    _lease: File,
+    _lease: StoreFile,
 }
 impl Generation {
     pub fn new(path: &Path) -> Result<Self> {
         let lease = File::open(path)?;
-        lease.lock_shared()?;
-        Ok(Self { _lease: lease })
+        Ok(Self {
+            _lease: StoreFile::shared(lease)?,
+        })
     }
 }
 struct HashReader {
@@ -139,7 +141,7 @@ impl Pack {
         if !s.is_empty() {
             return Err(bad("manifest trailer"));
         }
-        let file = Arc::new(File::open(path.join("rows"))?);
+        let file = Arc::new(StoreFile::Plain(File::open(path.join("rows"))?));
         if file.metadata()?.len() != rows_len || rows > rows_len / 57 {
             return Err(bad("pack file bounds or digest"));
         }
@@ -218,7 +220,7 @@ impl Pack {
             }
             producer.join().map_err(|_| bad("pack reader panicked"))?
         })?;
-        rustix::fs::fadvise(&*file, 0, None, rustix::fs::Advice::Random)?;
+        rustix::fs::fadvise(&**file, 0, None, rustix::fs::Advice::Random)?;
         let tree = index.finish(rows, &c)?;
         if tree.digest() != root || wrap(&c.chain, &c.genesis, version, &root)? != wrapped {
             return Err(bad("pack root"));
@@ -423,7 +425,7 @@ pub(crate) fn install(dir: &Path, sum: Sum, c: &Config) -> Result<()> {
 /// file. The input tree is in path order; each bounded batch preserves it.
 pub(crate) fn copy_rows(
     view: &View,
-    file: Arc<File>,
+    file: Arc<StoreFile>,
     mut write: impl FnMut(&Row, &[u8], u64) -> Result<u64>,
 ) -> Result<Tree> {
     let c = &view.config;

@@ -1,21 +1,22 @@
 //! Immutable binary index. A view owns the files behind every reachable leaf.
+use crate::resources::StoreFile;
 use crate::*;
 use rayon::prelude::*;
 
 use crate::digest::{bit, hash, sorted_fold};
-use std::{fs::File, os::unix::fs::FileExt, sync::Arc};
+use std::{os::unix::fs::FileExt, sync::Arc};
 #[derive(Clone)]
 pub(crate) struct Row {
     pub key: Arc<[u8]>,
     pub path: Hash,
     pub value: Hash,
     pub digest: Hash,
-    pub file: Arc<File>,
+    pub file: Arc<StoreFile>,
     pub offset: u64,
     pub len: u32,
 }
 impl Row {
-    pub fn new(key: Vec<u8>, value: Hash, file: Arc<File>, offset: u64, len: u32) -> Self {
+    pub fn new(key: Vec<u8>, value: Hash, file: Arc<StoreFile>, offset: u64, len: u32) -> Self {
         let path = hash(3, &[&key]);
         Self::at_path(key, path, value, file, offset, len)
     }
@@ -23,7 +24,7 @@ impl Row {
         key: Vec<u8>,
         path: Hash,
         value: Hash,
-        file: Arc<File>,
+        file: Arc<StoreFile>,
         offset: u64,
         len: u32,
     ) -> Self {
@@ -60,7 +61,7 @@ impl Row {
         let mut left = &mut slices[..];
         let mut offset = self.offset;
         while !left.is_empty() {
-            match rustix::io::preadv(&*self.file, left, offset) {
+            match rustix::io::preadv(&**self.file, left, offset) {
                 Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
                 Ok(n) => {
                     IoSliceMut::advance_slices(&mut left, n);
@@ -92,7 +93,7 @@ pub(crate) struct Bucket {
     split: u8,
     children: [Hash; 2],
     keys: Box<[u8]>,
-    file: Arc<File>,
+    file: Arc<StoreFile>,
 }
 impl Bucket {
     fn key(&self, i: usize) -> &[u8] {
@@ -572,7 +573,7 @@ mod tests {
     use super::*;
     #[test]
     fn shared_383_bits_and_collision() {
-        let file = Arc::new(tempfile::tempfile().unwrap());
+        let file = Arc::new(StoreFile::Plain(tempfile::tempfile().unwrap()));
         let r = Row::new(vec![], [9; 48], file, 0, 49);
         let mut a = r.clone();
         a.path = [0; 48];

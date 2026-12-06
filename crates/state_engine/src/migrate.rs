@@ -64,8 +64,7 @@ impl Engine {
         verify: impl Fn(&View, &[u8]) -> Result<Block> + Send + Sync + 'static,
         witness: Option<Arc<dyn Witness>>,
     ) -> Result<Self> {
-        let lock = File::open(source)?;
-        lock.try_lock()?;
+        let _lock = crate::resources::StoreFile::exclusive(File::open(source)?)?;
         if dest.try_exists()? {
             return Err(std::io::ErrorKind::AlreadyExists.into());
         }
