@@ -8047,6 +8047,8 @@ fn ar05_active_export_entitlement_blocks_route_epoch_advance_until_closed() {
         let nav = ledger
             .nav_asset_mut(&native_asset_id)
             .expect("AR-05 NAV state");
+        // The finalized NAV includes the forty atoms in flight in the route below.
+        nav.circulating_supply = 40;
         nav.finalized_epoch = 7;
         nav.nav_per_unit = 7_000_000;
         nav.finalized_reserve_packet_hash = reserve_packet_hash.clone();
