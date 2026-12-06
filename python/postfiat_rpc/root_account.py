@@ -171,6 +171,9 @@ def settle_fastpay(args):
         for v in voters
     ]
     certificate = {**order, "votes": votes[:committee["quorum"]]}
+    if args.certificate_only:
+        print(json.dumps({"certificate": certificate}, indent=2))
+        return 0
     encoded = json.dumps(certificate, separators=(",", ":"))
     acknowledgements = [
         peers[v].call_response(prefix + "_apply_v3", {"validator_id": v, "cert_json": encoded})["result"]
@@ -180,17 +183,62 @@ def settle_fastpay(args):
     return 0
 
 
+
+def prepare_recovery(args):
+    _, status, genesis = verified_chain(args.endpoint, args.genesis)
+    record = json.loads(args.certificate.read_text(encoding="utf-8"))
+    certificate = record.get("certificate", record)
+    order = certificate["order"]
+    domain = order["domain"]
+    if (domain["chain_id"], domain["genesis_hash"], domain["protocol_version"]) != (
+        genesis["chain_id"], status["genesis_hash"], genesis["protocol_version"]
+    ):
+        raise ValueError("certificate and endpoint must name the same chain")
+    if not certificate["votes"]:
+        raise ValueError("a certificate with committee votes is required")
+    kind = "unwrap" if "to_address" in order else "transfer"
+    height = status["block_height"] + 1
+    close = order["recovery"]["recovery_closes_at_height"]
+    if args.stage == "reveal":
+        if height <= order["recovery"]["expires_at_height"]:
+            raise ValueError("the signed order can still settle directly")
+        if height >= close:
+            raise ValueError("the certificate reveal window has closed")
+        operation = {"kind": "fast_pay_recovery_reveal",
+                     "certificate": {"operation": kind, "certificate": certificate}}
+    else:
+        if height < close:
+            raise ValueError("the recorded decision height has not arrived")
+        signed = {field: certificate[field] for field in ("order", "owner_pubkey_hex", "owner_signature_hex")}
+        operation = {"kind": "fast_pay_recovery_decision", "request": {
+            "schema": "postfiat-fastpay-recovery-decision-request-v1", "submitted_at_height": height,
+            "signed_order": {"operation": kind, "signed_order": signed},
+        }}
+    with args.output.open("x", encoding="utf-8") as output:
+        json.dump({"operation": operation}, output, separators=(",", ":"))
+    print(json.dumps({"transaction_file": str(args.output), "lock_id": order["recovery"]["lock_id"],
+                      "inclusion_height": height}))
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     submit = commands.add_parser("submit", help="Submit a signed transaction to the current proposer and wait for its receipt")
     submit.add_argument("endpoint", help="Proposer RPC host:port")
-    submit.add_argument("kind", choices=("transfer", "asset", "deposit", "escrow", "nft", "offer", "swap"))
+    submit.add_argument("kind", choices=("transfer", "asset", "deposit", "recovery", "escrow", "nft", "offer", "swap"))
     submit.add_argument("transaction", type=Path, help="Signed transaction JSON")
     fastpay = commands.add_parser("fastpay", help="Collect committee signatures for a signed order and apply its certificate")
     fastpay.add_argument("topology", type=Path, help="Network topology JSON with committee RPC endpoints")
     fastpay.add_argument("family", choices=("transfer", "unwrap"))
     fastpay.add_argument("order", type=Path, help="Signed FastPay v3 order JSON")
+    fastpay.add_argument("--certificate-only", action="store_true", help="Collect votes and return the certificate for ordered recovery")
+    recovery = commands.add_parser("prepare-recovery", help="Relay a certificate reveal or its fixed decision without new owner signatures")
+    recovery.add_argument("endpoint", help="RPC host:port")
+    recovery.add_argument("genesis", type=Path, help="Trusted public genesis")
+    recovery.add_argument("stage", choices=("reveal", "confirm"))
+    recovery.add_argument("certificate", type=Path, help="FastPay certificate JSON or the fastpay command output")
+    recovery.add_argument("output", type=Path, help="New transaction file for submit recovery")
     objects = commands.add_parser("objects", help="List FastPay objects for an everyday public key")
     objects.add_argument("endpoint", help="RPC host:port")
     objects.add_argument("public_key", type=Path, help="Raw everyday public key or receive descriptor")
@@ -222,6 +270,8 @@ def main():
                                  help="Fee in native atoms. Native payment defaults to its current quote")
     args = parser.parse_args()
     try:
+        if args.command == "prepare-recovery":
+            return prepare_recovery(args)
         if args.command.startswith("prepare-"):
             return prepare(args)
         if args.command == "inspect":
@@ -240,6 +290,7 @@ def main():
             "offer": ("mempool_submit_signed_offer_transaction_finality", "signed_offer_transaction_json"),
             "nft": ("mempool_submit_signed_nft_transaction", "signed_nft_transaction_json"),
             "deposit": ("mempool_submit_fastlane_primary_finality", "fastlane_primary_json"),
+            "recovery": ("mempool_submit_fastlane_primary_finality", "fastlane_primary_json"),
         }[args.kind]
         payload = args.transaction.read_text(encoding="utf-8")
         response = PostFiatRpcClient(args.endpoint, timeout_seconds=120).call_response(method, {field: payload})

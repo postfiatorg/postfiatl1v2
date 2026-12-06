@@ -573,6 +573,53 @@ fn exercise_epoch(transactional: bool, deposit_only: bool) {
     };
     let receipt = commit_fastlane_primary_for_test(recovery, "reveal", reveal);
     assert!(receipt.accepted, "{receipt:?}");
+    // A finalized reveal remains payable at its recorded terms after suite retirement.
+    let mut expired = NodeStore::new(recovery).read_ledger().unwrap();
+    let cutoff = tip + 3;
+    expired.everyday_retirement_height = Some(cutoff);
+    let terms = |input: &OwnedObject| RecoverOwnedObject {
+        account: root.address.to_string(),
+        epoch: 2,
+        input: OwnedObjectRef { id: input.id.clone(), version: input.version },
+        asset: input.asset.clone(),
+        amount: input.value,
+        rebind_descriptor: None,
+    };
+    let redeem = |state: &mut LedgerState, op, h| {
+        let wire = postfiat_rpc_sdk::root_accounts::sign_owned_recovery(&root, &domain, op, 3, 2000).unwrap();
+        let signed = serde_json::from_slice(&wire).unwrap();
+        let rules = postfiat_execution::AssetExecutionCompatibility::strict().with_account_profile(&genesis);
+        postfiat_execution::execute_asset_transaction_with_compatibility(&genesis, state, &signed, h, rules)
+    };
+    let original = expired.owned_objects.iter().find(|o| o.id == signed.order.inputs[0].id).unwrap().clone();
+    let before = expired.clone();
+    assert!(!redeem(&mut expired, terms(&original), cutoff).accepted);
+    assert_eq!(expired, before);
+    let late = cutoff + 10;
+    let fixed = FastLanePrimaryTransactionV1 {
+        operation: FastLanePrimaryOperationV1::FastPayRecoveryDecision {
+            request: FastPayRecoveryDecisionRequestV1 {
+                schema: FASTPAY_RECOVERY_DECISION_REQUEST_SCHEMA_V1.into(),
+                submitted_at_height: late,
+                signed_order: FastPaySignedOrderV1::Unwrap(signed.clone()),
+                cancel_attestations: Vec::new(),
+            },
+        },
+    };
+    let receipt = crate::execution_actions::execute_fastlane_primary_for_chain(&genesis, &mut expired, &fixed, late);
+    assert_eq!(receipt.code, postfiat_execution::fastlane_primary::FASTPAY_RECOVERY_CONFIRMED, "{receipt:?}");
+    assert_eq!(expired.account(&recipient).unwrap().balance, 98);
+    let change = expired.owned_objects.iter().find(|o| o.value == 1).unwrap().clone();
+    assert_eq!(change.owner_address, original.owner_address);
+    assert!(!expired.owned_objects.iter().any(|o| o.id == original.id));
+    let balance = expired.account(&root.address.to_string()).unwrap().balance;
+    let receipt = redeem(&mut expired, terms(&change), late + 1);
+    assert!(receipt.accepted, "{receipt:?}");
+    assert_eq!(expired.account(&root.address.to_string()).unwrap().balance, balance + 1 - 2000);
+    let after = expired.clone();
+    assert!(!redeem(&mut expired, terms(&change), late + 1).accepted);
+    assert_eq!(expired, after);
+
     let signed_order = FastPaySignedOrderV1::Unwrap(signed);
     let error =
         owned_cancel_attest_v3_typed(options(1), signed_order.clone(), &validators[1]).unwrap_err();
