@@ -520,15 +520,7 @@ pub(super) fn recoverable_object(
                 .ok()?;
         }
     }
-    if ledger
-        .fastpay_recovery_reveals
-        .iter()
-        .any(|r| r.certificate.inputs().contains(&op.input))
-        || ledger
-            .fastpay_version_fences
-            .iter()
-            .any(|f| f.inputs.contains(&op.input))
-    {
+    if super::owned_version_reserved(ledger, &op.input) {
         return None;
     }
     Some(idx)

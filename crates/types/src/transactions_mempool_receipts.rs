@@ -599,6 +599,10 @@ pub struct AssetClawbackOperation {
     /// When true, also sweep `owner`'s aggregated `(asset_id, owner)` bridge hold.
     #[serde(default, skip_serializing_if = "is_false_bool")]
     pub include_bridge_hold: bool,
+    /// Exact outstanding versions covered by the issuing account's instruction.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    pub owned_inputs: Vec<OwnedObjectRef>,
 }
 
 impl AssetClawbackOperation {
@@ -620,6 +624,7 @@ impl AssetClawbackOperation {
             .offer_ids
             .len()
             .saturating_add(self.escrow_ids.len())
+            .saturating_add(self.owned_inputs.len())
             .saturating_add(usize::from(self.include_bridge_hold));
         if target_count > MAX_CLAWBACK_LOCKED_TARGETS {
             return Err(format!(
@@ -638,6 +643,13 @@ impl AssetClawbackOperation {
             validate_lower_hex_len("asset_clawback.escrow_id", escrow_id, ESCROW_ID_HEX_LEN)?;
             if !seen_escrows.insert(escrow_id.as_str()) {
                 return Err(format!("duplicate asset_clawback escrow_id `{escrow_id}`"));
+            }
+        }
+        let mut seen_owned = BTreeSet::new();
+        for input in &self.owned_inputs {
+            validate_lower_hex_len("asset_clawback.owned_input", &input.id, 64)?;
+            if input.version == 0 || !seen_owned.insert(&input.id) {
+                return Err("invalid or repeated asset_clawback owned version".into());
             }
         }
         Ok(())
@@ -661,6 +673,9 @@ impl AssetClawbackOperation {
         }
         if self.include_bridge_hold {
             bytes.extend_from_slice(b"include_bridge_hold=true\n");
+        }
+        for input in &self.owned_inputs {
+            bytes.extend_from_slice(format!("owned_input={}:{}\n", input.id, input.version).as_bytes());
         }
         bytes
     }

@@ -935,14 +935,19 @@ fn exercise_issued_owned_custody(
         .last_mut()
         .unwrap()
         .clawback_enabled = true;
+    let definition = ledger.asset_definitions.last_mut().unwrap();
+    definition.requires_authorization = true;
+    definition.freeze_enabled = true;
+    ledger.trustlines.last_mut().unwrap().authorized = false;
     let before = ledger.clone();
     assert!(!deposit(&mut ledger, &id, 100).accepted);
     assert_eq!(ledger, before);
-    ledger
-        .asset_definitions
-        .last_mut()
-        .unwrap()
-        .clawback_enabled = false;
+    ledger.trustlines.last_mut().unwrap().authorized = true;
+    ledger.trustlines.last_mut().unwrap().frozen = true;
+    let frozen = ledger.clone();
+    assert!(!deposit(&mut ledger, &id, 100).accepted);
+    assert_eq!(ledger, frozen);
+    ledger.trustlines.last_mut().unwrap().frozen = false;
     let before = ledger.clone();
     assert!(!deposit(&mut ledger, &id, 101).accepted);
     assert_eq!(ledger, before);
@@ -984,6 +989,19 @@ fn exercise_issued_owned_custody(
     );
     assert_eq!(ledger, before);
     order.outputs[0].value += 1;
+    for (authorized, frozen) in [(false, false), (true, true)] {
+        let line = ledger.trustlines.last_mut().unwrap();
+        line.authorized = authorized;
+        line.frozen = frozen;
+        let before = ledger.clone();
+        assert!(postfiat_execution::apply_fastpay_transfer_outputs_at_height(
+            &mut ledger, &order, &public, false, false, Some(height)
+        ).is_err());
+        assert_eq!(ledger, before);
+    }
+    let line = ledger.trustlines.last_mut().unwrap();
+    line.authorized = true;
+    line.frozen = false;
     let transfer = postfiat_execution::apply_fastpay_transfer_outputs_at_height(
         &mut ledger,
         &order,

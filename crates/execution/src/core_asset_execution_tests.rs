@@ -3168,6 +3168,7 @@
             ASSET_CLAWBACK_TRANSACTION_KIND,
             3,
             AssetTransactionOperation::AssetClawback(AssetClawbackOperation {
+                owned_inputs: Vec::new(),
                 owner: holder.clone(),
                 issuer: issuer.clone(),
                 asset_id: no_clawback_asset_id.clone(),
@@ -3263,6 +3264,7 @@
             ASSET_CLAWBACK_TRANSACTION_KIND,
             6,
             AssetTransactionOperation::AssetClawback(AssetClawbackOperation {
+                owned_inputs: Vec::new(),
                 owner: holder.clone(),
                 issuer: issuer.clone(),
                 asset_id: clawback_asset_id.clone(),
@@ -3294,6 +3296,7 @@
             ASSET_CLAWBACK_TRANSACTION_KIND,
             7,
             AssetTransactionOperation::AssetClawback(AssetClawbackOperation {
+                owned_inputs: Vec::new(),
                 owner: holder.clone(),
                 issuer: issuer.clone(),
                 asset_id: clawback_asset_id,
@@ -3316,6 +3319,7 @@
             ASSET_CLAWBACK_TRANSACTION_KIND,
             7,
             AssetTransactionOperation::AssetClawback(AssetClawbackOperation {
+                owned_inputs: Vec::new(),
                 owner: holder,
                 issuer,
                 asset_id: "PFT".to_string(),

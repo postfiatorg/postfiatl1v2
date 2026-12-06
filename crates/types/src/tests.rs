@@ -1417,6 +1417,7 @@ fn asset_transaction_validation_covers_all_asset_operations() {
         transaction_kind: ASSET_CLAWBACK_TRANSACTION_KIND.to_string(),
         source: issuer.to_string(),
         operation: AssetTransactionOperation::AssetClawback(AssetClawbackOperation {
+            owned_inputs: Vec::new(),
             owner: holder.to_string(),
             issuer: issuer.to_string(),
             asset_id: asset_id.clone(),
@@ -1452,6 +1453,7 @@ fn asset_transaction_validation_covers_all_asset_operations() {
 
     let native_pft_clawback = UnsignedAssetTransaction {
         operation: AssetTransactionOperation::AssetClawback(AssetClawbackOperation {
+            owned_inputs: Vec::new(),
             owner: holder.to_string(),
             issuer: issuer.to_string(),
             asset_id: "PFT".to_string(),

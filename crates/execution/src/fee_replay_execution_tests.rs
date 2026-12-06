@@ -2891,6 +2891,7 @@
             (
                 &issuer_key,
                 AssetTransactionOperation::AssetClawback(AssetClawbackOperation {
+                    owned_inputs: Vec::new(),
                     owner: holder.clone(),
                     issuer: issuer.clone(),
                     asset_id: solana_exit::SERIES.into(),

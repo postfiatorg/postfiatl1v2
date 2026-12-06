@@ -670,6 +670,11 @@ pub fn apply_fastpay_transfer_outputs_at_height(
     })
 }
 
+fn owned_version_reserved(ledger: &LedgerState, input: &postfiat_types::OwnedObjectRef) -> bool {
+    ledger.fastpay_recovery_reveals.iter().any(|row| row.certificate.inputs().contains(input))
+        || ledger.fastpay_version_fences.iter().any(|row| row.inputs.contains(input))
+}
+
 /// Issued objects name their owner account so issuer and holder policies also apply in custody.
 fn validate_owned_issued_movement(
     ledger: &LedgerState, id: &str, from: &str, to: &str, height: u64,
@@ -678,11 +683,7 @@ fn validate_owned_issued_movement(
         return Err(OwnedTransferError::UnsupportedAsset);
     }
     let asset = ledger.asset_definition(id).ok_or(OwnedTransferError::UnsupportedAsset)?;
-    // These assets keep their issuer controls in the FastLane that records permits,
-    // freezes and clawbacks. A general owned output cannot represent those rights.
-    if asset.requires_authorization || asset.freeze_enabled || asset.clawback_enabled {
-        return Err(OwnedTransferError::UnsupportedAsset);
-    }
+    // Freeze and authorization follow the recorded owner account on every movement.
     match asset_gate(ledger, asset, Some(from), Some(to), AssetMovementOpKind::IssuedPayment, height) {
         AssetGateOutcome::Allow | AssetGateOutcome::AllowReturnOnly => Ok(()),
         _ => Err(OwnedTransferError::NotOwner),

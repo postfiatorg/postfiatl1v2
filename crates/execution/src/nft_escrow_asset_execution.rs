@@ -1902,10 +1902,13 @@ fn apply_asset_operation(
                 ));
             }
             let gate_active = compatibility.asset_gate_v1_active(block_height);
-            let has_extended_targets = !operation.offer_ids.is_empty()
-                || !operation.escrow_ids.is_empty()
-                || operation.include_bridge_hold;
-            if gate_active {
+            let has_owned = !operation.owned_inputs.is_empty();
+            if has_owned && (!cfg!(feature = "new-devnet-accounts") || !compatibility.root_accounts_active) {
+                return Err(("clawback_target_mismatch", "owned inputs require the account profile".into()));
+            }
+            let has_extended_targets = has_owned || !operation.offer_ids.is_empty()
+                || !operation.escrow_ids.is_empty() || operation.include_bridge_hold;
+            if gate_active || has_owned {
                 match asset_gate(
                     ledger,
                     &asset,
@@ -1928,6 +1931,7 @@ fn apply_asset_operation(
                     .offer_ids
                     .len()
                     .saturating_add(operation.escrow_ids.len())
+                    .saturating_add(operation.owned_inputs.len())
                     .saturating_add(usize::from(operation.include_bridge_hold));
                 if target_count > postfiat_types::MAX_CLAWBACK_LOCKED_TARGETS {
                     return Err((
@@ -1982,6 +1986,16 @@ fn apply_asset_operation(
                         ));
                     }
                     escrow_indices.push(idx);
+                }
+                for input in &operation.owned_inputs {
+                    let matching = ledger.owned_objects.iter().any(|object| {
+                        object.id == input.id && object.version == input.version
+                            && object.asset == operation.asset_id
+                            && object.owner_address.as_ref() == Some(&operation.owner)
+                    });
+                    if !matching || owned_version_reserved(ledger, input) {
+                        return Err(("clawback_target_mismatch", "owned input is absent, reserved or has different terms".into()));
+                    }
                 }
                 // Deterministic sweep order:
                 // 1) Free trustline balance
@@ -2095,6 +2109,22 @@ fn apply_asset_operation(
                             )
                         })?;
                         apply_prepared_issued_asset_credit(ledger, line_idx, after, required);
+                    }
+                }
+                // Sweep the explicitly signed versions after the ordinary custody targets.
+                for input in &operation.owned_inputs {
+                    if remaining == 0 { break; }
+                    let index = ledger.owned_objects.iter().position(|object| object.id == input.id)
+                        .ok_or_else(|| ("clawback_target_mismatch", "owned input was already consumed".to_owned()))?;
+                    let object = &mut ledger.owned_objects[index];
+                    if object.value <= remaining {
+                        remaining -= object.value;
+                        ledger.owned_objects.remove(index);
+                    } else {
+                        object.version = object.version.checked_add(1).ok_or_else(||
+                            ("clawback_target_mismatch", "owned input version exhausted".to_owned()))?;
+                        object.value -= remaining;
+                        remaining = 0;
                     }
                 }
                 if remaining > 0 {

@@ -1081,6 +1081,7 @@ fn pillar8_m1_dex_anti_poisoning_prune_and_bounded_clawback() {
         50_000,
         ASSET_CLAWBACK_TRANSACTION_KIND,
         AssetTransactionOperation::AssetClawback(AssetClawbackOperation {
+            owned_inputs: Vec::new(),
             issuer: issuer.address.clone(),
             owner: bad_maker.address.clone(),
             asset_id: gated_id.clone(),
@@ -1111,6 +1112,7 @@ fn pillar8_m1_dex_anti_poisoning_prune_and_bounded_clawback() {
         50_000,
         ASSET_CLAWBACK_TRANSACTION_KIND,
         AssetTransactionOperation::AssetClawback(AssetClawbackOperation {
+            owned_inputs: Vec::new(),
             issuer: issuer.address.clone(),
             owner: bad_maker.address.clone(),
             asset_id: gated_id.clone(),
@@ -1134,6 +1136,76 @@ fn pillar8_m1_dex_anti_poisoning_prune_and_bounded_clawback() {
         .is_none());
     assert_eq!(ledger.offer(&bad_offer_3).unwrap().state, "canceled");
     assert_eq!(ledger.escrow(&bad_escrow).unwrap().state, "canceled");
+
+    if genesis.root_account_hash.is_some() {
+        let id = "01".repeat(32);
+        ledger
+            .everyday_key_owners
+            .get_or_insert_with(Default::default);
+        let compat = compat.with_account_profile(&genesis);
+        ledger.owned_objects.push(postfiat_types::OwnedObject {
+            id: id.clone(),
+            version: 1,
+            owner_address: Some(bad_maker.address.clone()),
+            owner_pubkey_hex: bad_maker.public_key_hex.clone(),
+            value: 91,
+            asset: gated_id.clone(),
+        });
+        let supply = issued_asset_supply(&ledger, &gated_id).unwrap();
+        let sweep = |state: &mut LedgerState, owner: &str, version, amount| {
+            let transaction = sign_asset_tx(
+                &genesis,
+                &issuer,
+                state.account(&issuer.address).unwrap().sequence + 1,
+                50_000,
+                ASSET_CLAWBACK_TRANSACTION_KIND,
+                AssetTransactionOperation::AssetClawback(AssetClawbackOperation {
+                    owner: owner.into(),
+                    issuer: issuer.address.clone(),
+                    asset_id: gated_id.clone(),
+                    amount,
+                    offer_ids: vec![],
+                    escrow_ids: vec![],
+                    include_bridge_hold: false,
+                    owned_inputs: vec![postfiat_types::OwnedObjectRef {
+                        id: id.clone(),
+                        version,
+                    }],
+                }),
+            );
+            execute_asset_transaction_with_compatibility(&genesis, state, &transaction, 12, compat)
+        };
+        let before = ledger.clone();
+        for (owner, version, amount) in [
+            (&good_maker.address, 1, 5),
+            (&bad_maker.address, 2, 5),
+            (&bad_maker.address, 1, 92),
+        ] {
+            assert!(!sweep(&mut ledger, owner, version, amount).accepted);
+            assert_eq!(ledger, before);
+        }
+        let accepted = sweep(&mut ledger, &bad_maker.address, 1, 31);
+        assert!(accepted.accepted, "{accepted:?}");
+        let object = ledger
+            .owned_objects
+            .iter()
+            .find(|object| object.id == id)
+            .unwrap();
+        assert_eq!((object.version, object.value), (2, 60));
+        assert_eq!(
+            issued_asset_supply(&ledger, &gated_id).unwrap(),
+            supply - 31
+        );
+        let remaining = ledger.clone();
+        assert!(!sweep(&mut ledger, &bad_maker.address, 1, 60).accepted);
+        assert_eq!(ledger, remaining);
+        assert!(sweep(&mut ledger, &bad_maker.address, 2, 60).accepted);
+        assert!(ledger.owned_objects.iter().all(|object| object.id != id));
+        assert_eq!(
+            issued_asset_supply(&ledger, &gated_id).unwrap(),
+            supply - 91
+        );
+    }
 
     // Check offer_prune_ineligible rejects > MAX_OFFER_PRUNE_BATCH.
     let p_seq = ledger.account(&pruner.address).unwrap().sequence + 1;
