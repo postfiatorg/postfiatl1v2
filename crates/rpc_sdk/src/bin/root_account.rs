@@ -12,6 +12,7 @@ use std::{
 use zeroize::Zeroizing;
 
 const HELP: &str = "postfiat-root-account create CHAIN GENESIS_HEX VERSION ROOT_BACKUP [SHA3-384|SHA-384]
+postfiat-root-account verify-backup CHAIN GENESIS_HEX VERSION ROOT_BACKUP EXPECTED_ADDRESS
 postfiat-root-account sign-transfer EVERYDAY_BACKUP KEY_EPOCH UNSIGNED_JSON SIGNED_JSON
 postfiat-root-account sign FAMILY EVERYDAY_BACKUP KEY_EPOCH UNSIGNED_JSON OUTPUT_JSON
 Families: transfer, payment, owned-deposit, asset, escrow, nft, offer, swap-leg-0, swap-leg-1, fastpay-transfer, fastpay-unwrap, fastpay-cancel-transfer and fastpay-cancel-unwrap.
@@ -170,6 +171,27 @@ fn run(args: &[String]) -> Result<(), String> {
     match args {
         ["--help"] | ["-h"] => {
             println!("{HELP}");
+            Ok(())
+        }
+        ["verify-backup", chain, gen, ver, path, expected] => {
+            let root: RootBackup = serde_json::from_slice(&bounded_read(path, 4096)?)
+                .map_err(|_| "invalid root backup")?;
+            let expected: postfiat_types::root_accounts::RootAddress =
+                expected.parse().map_err(|_| "invalid expected address")?;
+            if expected != root.address {
+                return Err("backup does not match the expected address".into());
+            }
+            let mut domain = domain(chain, gen, ver)?;
+            domain.chain_hash = root.chain_hash();
+            let public = root.public_key(&domain)?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "address": expected.checksummed(),
+                    "general_hash": domain.chain_hash,
+                    "public_key_hex": postfiat_crypto_provider::bytes_to_hex(&public),
+                })
+            );
             Ok(())
         }
         ["genesis-digest", file] => {

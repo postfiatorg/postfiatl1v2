@@ -29,3 +29,5 @@ Build the node and wallet with `new-devnet-accounts`. The offline signer lists i
 ### Fund an issued-asset Orchard note
 
 Use `postfiat-node asset-orchard-ingress-create` with the appointed key and a private note-file directory. On the account profile the burn binds the pool, asset, amount, note commitment, encrypted output and optional commitment opening. A guarded holder runs `postfiat-root-account orchard-burn-intent` with the next root sequence and signed fee, approves that intent with `approve-business`, then signs with `cosign-business`. Use `assemble-orchard-ingress` to attach the signed burn to the original delivery. Submit the resulting file with `shield-batch-asset-orchard-ingress`. The CLI rehearsal in `scripts/test-root-account-wallet-cli` includes the funding, submission and replay commands.
+
+To check an offline backup before funding, run `postfiat-root-account verify-backup CHAIN GENESIS_HEX VERSION ROOT_BACKUP EXPECTED_ADDRESS` with the independently recorded address. The command returns the restored public key, checksummed address and chain hash.

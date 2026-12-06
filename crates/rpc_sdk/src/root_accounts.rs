@@ -798,5 +798,28 @@ mod tests {
             bytes_to_hex(&Sha256::digest(&seeds[..])),
             "407f89c07fe0ba784a74d1b93bb84d293b42ea5012af4a238abeee4920204402"
         );
+        // Checked independently with Python HKDF and PQClean SHA2-256s key generation.
+        let public = "c8c8de22101ce134665b4e71bed9851bf256df8d90ed1639f87029ca402aa9b6dc9d3f6cfaf527c1387632728ea1266079a2c383b0db31bcd6a541f6f3ed7eae";
+        for (chain_hash, expected) in [
+            (
+                ChainHash::Sha384,
+                "pf7762168c7ff3049cdf94546c760e11369aa0f1695912f941639d527b697605d6",
+            ),
+            (
+                ChainHash::Sha3_384,
+                "pfa16c83e4e57c2ea39e67992eff78323c42635f687eaf2746cd260970baa5415e",
+            ),
+        ] {
+            let domain = Domain {
+                chain_id: "restore-vector".into(),
+                genesis: [1; 48],
+                protocol_version: 1,
+                chain_hash,
+            };
+            let root =
+                RootBackup::from_entropy(&domain, &std::array::from_fn(|i| i as u8)).unwrap();
+            assert_eq!(root.address.to_string(), expected);
+            assert_eq!(bytes_to_hex(&root.public_key(&domain).unwrap()), public);
+        }
     }
 }
