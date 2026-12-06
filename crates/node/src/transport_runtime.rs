@@ -2039,29 +2039,27 @@ fn transport_request_store_and_status(
     }
     let skip_upfront_store_lease = kind == TRANSPORT_CATCH_UP_READ_REQUEST_SCHEMA
         || crate::validator_loop::is_validator_loop_schema(kind);
-    if !skip_upfront_store_lease {
-        if !matches!(
-            kind,
-            TRANSPORT_BATCH_SCHEMA
-                | TRANSPORT_BLOCK_VOTE_REQUEST_SCHEMA
-                | TRANSPORT_BLOCK_PROPOSAL_REQUEST_SCHEMA
-                | TRANSPORT_HEALTH_REQUEST_SCHEMA
-                | TRANSPORT_BLOCK_CLOCK_FIELDS_REQUEST_SCHEMA
-                | TRANSPORT_LATE_VOTE_RELAY_SCHEMA
-        ) {
-            return Err(format!("transport validator service schema `{kind}` is not supported"));
+    if !skip_upfront_store_lease && !matches!(
+        kind,
+        TRANSPORT_BATCH_SCHEMA
+            | TRANSPORT_BLOCK_VOTE_REQUEST_SCHEMA
+            | TRANSPORT_BLOCK_PROPOSAL_REQUEST_SCHEMA
+            | TRANSPORT_HEALTH_REQUEST_SCHEMA
+            | TRANSPORT_BLOCK_CLOCK_FIELDS_REQUEST_SCHEMA
+            | TRANSPORT_LATE_VOTE_RELAY_SCHEMA
+    ) {
+        return Err(format!("transport validator service schema `{kind}` is not supported"));
+    }
+    #[cfg(feature = "keyed-ledger")]
+    if !skip_upfront_store_lease && data_dir.join("ledger-engine").try_exists().map_err(|e| e.to_string())? {
+        #[derive(serde::Deserialize)]
+        struct SignedFrame {
+            auth: TransportEnvelopeAuth,
+            frame: FramedMessage,
         }
-        #[cfg(feature = "keyed-ledger")]
-        if data_dir.join("ledger-engine").try_exists().map_err(|e| e.to_string())? {
-            #[derive(serde::Deserialize)]
-            struct SignedFrame {
-                auth: TransportEnvelopeAuth,
-                frame: FramedMessage,
-            }
-            let signed: SignedFrame = serde_json::from_str(_line).map_err(|e| e.to_string())?;
-            validate_transport_envelope_auth(Some(&signed.auth), data_dir, topology, &signed.frame)?;
-            postfiat_node::keyed_ledger::check_service_publication(data_dir).map_err(|e| e.to_string())?;
-        }
+        let signed: SignedFrame = serde_json::from_str(_line).map_err(|e| e.to_string())?;
+        validate_transport_envelope_auth(Some(&signed.auth), data_dir, topology, &signed.frame)?;
+        postfiat_node::keyed_ledger::check_service_publication(data_dir).map_err(|e| e.to_string())?;
     }
     let store_lease = if skip_upfront_store_lease || kind == TRANSPORT_BLOCK_PROPOSAL_REQUEST_SCHEMA
     {
