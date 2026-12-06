@@ -65,6 +65,7 @@ pub(super) fn bootstrap(
     genesis: &Genesis,
     hash: &str,
     mut committee: FastSwapCommitteeV1,
+    activation_height: u64,
 ) -> Result<GovernanceActionBatch> {
     committee.domain.chain.genesis_hash = FastSwapOpaqueHashV1(
         hex_to_bytes(hash)?
@@ -80,7 +81,7 @@ pub(super) fn bootstrap(
         committee,
         asset_rules: vec![],
         policies: vec![],
-        activation_height: 10,
+        activation_height,
     };
     let id = payload.bootstrap_id().map_err(|e| format!("{e:?}"))?;
     let kind = format!(

@@ -56,8 +56,13 @@ if args.extended_accounts and not args.root_wallet:
     parser.error("--extended-accounts requires --root-wallet")
 if args.root_wallet and not args.rehearse:
     parser.error("--root-wallet requires --rehearse")
-if args.external_lane and (not args.root_wallet or args.extended_accounts):
-    parser.error("--external-lane requires --root-wallet and its dedicated rehearsal")
+if args.external_lane and not args.root_wallet:
+    parser.error("--external-lane requires --root-wallet")
+if args.external_lane and args.extended_accounts and not args.fixture_tool:
+    parser.error("the extended external lane rehearsal requires --fixture-tool")
+short_lane = args.external_lane and not args.extended_accounts
+checkpoint_height = 9 if short_lane else 82
+prune_height = 17 if short_lane else 87
 binary = args.binary.resolve(strict=True)
 fixtures = args.fixture_dir
 if args.rehearse and fixtures is None:
@@ -495,11 +500,11 @@ def account_batch(height, i):
         submit(
             dict(operation="fund_protection", funder=owner, recipient=owner, amount=400)
         )
-    elif args.external_lane and height == 10:
+    elif args.external_lane and height == checkpoint_height + 1:
         from fixtures.validator_profile_external_lane import release_operation
 
         submit(release_operation(run, dirs, fixtures, run_dir, owner))
-    elif args.external_lane and height == 11:
+    elif args.external_lane and height == checkpoint_height + 2:
         submit(
             dict(
                 operation="external_lane_export_v1",
@@ -516,9 +521,11 @@ def account_batch(height, i):
         asset = next(
             a["asset_id"] for a in ledger["asset_definitions"] if a["code"] == "TEST"
         )
-        if args.external_lane and height == 17:
+        if args.external_lane and height == prune_height:
             offer = next(
-                o for o in ledger["offers"] if o.get("expiration_height") == 17
+                o
+                for o in ledger["offers"]
+                if o.get("expiration_height") == prune_height
             )
             submit(
                 dict(
@@ -528,7 +535,7 @@ def account_batch(height, i):
                 ),
                 family="offer",
             )
-        elif args.external_lane and height == 16:
+        elif args.external_lane and height == prune_height - 1:
             submit(
                 dict(
                     operation="offer_create",
@@ -537,15 +544,15 @@ def account_batch(height, i):
                     taker_gets_amount=2,
                     taker_pays_asset_id="PFT",
                     taker_pays_amount=3,
-                    expiration_height=17,
+                    expiration_height=prune_height,
                 ),
                 "offer",
                 second,
                 key,
             )
-        elif height == 9 or (args.external_lane and height == 13):
+        elif height == 9 or (short_lane and height == 13):
             appoint(second, "second-root.json", key, "second")
-        elif height == 10 or (args.external_lane and height == 14):
+        elif height == 10 or (short_lane and height == 14):
             submit(
                 dict(
                     operation="trust_set",
@@ -558,7 +565,7 @@ def account_batch(height, i):
                 sender=second,
                 key=key,
             )
-        elif height == 11 or (args.external_lane and height == 15):
+        elif height == 11 or (short_lane and height == 15):
             submit(
                 dict(
                     operation="issued_payment",
@@ -1057,9 +1064,9 @@ try:
         25: "memo-governance.json",
     }
     if args.external_lane:
-        last = 17 if (fixtures / "assets-governance.json").is_file() else 11
-        governance_files[12] = "assets-governance.json"
-        governance_files[9] = "checkpoint-bootstrap.json"
+        last = prune_height
+        governance_files[checkpoint_height + 3] = "assets-governance.json"
+        governance_files[checkpoint_height] = "checkpoint-bootstrap.json"
     for h in range(1, last + 1):
         i = h % 6
         if h == 4:

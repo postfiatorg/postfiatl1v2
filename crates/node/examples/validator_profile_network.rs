@@ -76,10 +76,17 @@ fn main() -> Result<()> {
     g.compact_vote_activation_height = Some(1);
     g.heartbeat_block_activation_height = Some(1);
     g.atomic_swap_activation_height = Some(1);
-    let lane_committee = match std::env::args().nth(2).as_deref() {
+    let mode = std::env::args().nth(2);
+    let short_lane = mode.as_deref() == Some("--external-lane");
+    let lane_committee = match mode.as_deref() {
         None => None,
-        Some("--external-lane") => Some(lane::configure(dir, &mut g)?),
-        Some(_) => return Err("expected --external-lane after the output directory".into()),
+        Some("--external-lane" | "--external-lane-extended") => Some(lane::configure(dir, &mut g)?),
+        Some(_) => {
+            return Err(
+                "expected --external-lane or --external-lane-extended after the output directory"
+                    .into(),
+            )
+        }
     };
     let (gov, keys) = validator_registrations::register(&mut g)?;
     let profile = g.validator_profile.as_ref().ok_or("missing profile")?;
@@ -213,8 +220,9 @@ fn main() -> Result<()> {
     };
     let lane_mode = lane_committee.is_some();
     if let Some(committee) = lane_committee {
-        let mut bootstrap = lane::bootstrap(&g, &chain, committee)?;
-        approve(&mut bootstrap, 4, 9)?;
+        let (nonce, height) = if short_lane { (4, 9) } else { (5, 82) };
+        let mut bootstrap = lane::bootstrap(&g, &chain, committee, height + 1)?;
+        approve(&mut bootstrap, nonce, height)?;
         write(dir, "checkpoint-bootstrap.json", &bootstrap)?;
     }
     approve(&mut batch, 2, 3)?;
@@ -225,35 +233,38 @@ fn main() -> Result<()> {
         protocol_version: g.protocol_version,
     };
     if lane_mode {
+        let (nonce, height) = if short_lane { (5, 12) } else { (6, 85) };
         let amendment = postfiat_consensus_cobalt::ratify_governance_amendment(
             &domain,
             &postfiat_consensus_cobalt::EssentialSubsetConfig::all_of(names.clone()),
             postfiat_types::GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT,
-            13,
+            (height + 1) as u32,
             names.clone(),
         )?;
         let mut gate = postfiat_node::build_governance_action_batch(&g, vec![amendment], vec![])?;
-        approve(&mut gate, 5, 12)?;
+        approve(&mut gate, nonce, height)?;
         write(dir, "assets-governance.json", &gate)?;
     }
-    let amendments = [
-        postfiat_types::GOVERNANCE_KIND_REQUIRE_MEMO_V2_ACTIVATION_HEIGHT,
-        postfiat_types::GOVERNANCE_KIND_YOLO_TARGET_ACTIVATION_HEIGHT,
-    ]
-    .into_iter()
-    .map(|kind| {
-        postfiat_consensus_cobalt::ratify_governance_amendment(
-            &domain,
-            &postfiat_consensus_cobalt::EssentialSubsetConfig::all_of(names.clone()),
-            kind,
-            26,
-            names.clone(),
-        )
-    })
-    .collect::<std::result::Result<Vec<_>, _>>()?;
-    let mut memo = postfiat_node::build_governance_action_batch(&g, amendments, vec![])?;
-    approve(&mut memo, 4, 25)?;
-    write(dir, "memo-governance.json", &memo)?;
+    if !short_lane {
+        let amendments = [
+            postfiat_types::GOVERNANCE_KIND_REQUIRE_MEMO_V2_ACTIVATION_HEIGHT,
+            postfiat_types::GOVERNANCE_KIND_YOLO_TARGET_ACTIVATION_HEIGHT,
+        ]
+        .into_iter()
+        .map(|kind| {
+            postfiat_consensus_cobalt::ratify_governance_amendment(
+                &domain,
+                &postfiat_consensus_cobalt::EssentialSubsetConfig::all_of(names.clone()),
+                kind,
+                26,
+                names.clone(),
+            )
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut memo = postfiat_node::build_governance_action_batch(&g, amendments, vec![])?;
+        approve(&mut memo, 4, 25)?;
+        write(dir, "memo-governance.json", &memo)?;
+    }
     let proof: serde_json::Value = serde_json::from_str(include_str!(
         "../../execution/testdata/yolo-target-v1-synthetic-proof.json"
     ))?;
