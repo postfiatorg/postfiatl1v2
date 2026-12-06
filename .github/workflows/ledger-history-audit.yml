@@ -1,0 +1,35 @@
+name: Offline ledger history audit
+on:
+  push:
+    paths: &audit_paths
+      - 'scripts/ledger-history-audit'
+      - 'python/postfiat_ops/ledger_history_audit.py'
+      - 'python/tests/test_ledger_history_audit.py'
+      - 'python/tests/fixtures/ledger_history_audit/**'
+      - 'docs/runbooks/ledger-history-audit.md'
+      - '.github/workflows/ledger-history-audit.yml'
+  pull_request:
+    paths: *audit_paths
+permissions:
+  contents: read
+jobs:
+  fixtures:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Run offline matrix twice and retain inputs, exits and both streams
+        env:
+          AUDIT_EVIDENCE_DIR: audit-evidence
+        run: |
+          set -o pipefail
+          mkdir -p audit-evidence
+          python -m unittest discover -s python/tests -p test_ledger_history_audit.py -v 2>&1 | tee audit-evidence/matrix.log
+          cp docs/runbooks/ledger-history-audit.md audit-evidence/
+          git rev-parse HEAD > audit-evidence/revision.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ledger-history-audit-evidence
+          path: audit-evidence/
