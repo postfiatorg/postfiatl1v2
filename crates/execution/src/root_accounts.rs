@@ -181,7 +181,7 @@ pub(super) fn apply_fastpay_guard(
         .last()
         .filter(|r| {
             r.epoch == edit.epoch
-                && (r.guard != edit.enabled || authority.spending.limit != edit.limit)
+                && (r.guard != edit.enabled || authority.spending.limit != edit.spending_limit())
         })
         .ok_or((
             "bad_guard_edit",
@@ -207,7 +207,7 @@ pub(super) fn apply_fastpay_guard(
     let account = ledger.account_mut(&edit.account).expect("checked account");
     let epochs = advance_epoch(account, epoch, &key, edit.enabled, height)?;
     let auth = account.root_authority.as_mut().expect("checked authority");
-    auth.spending.limit = edit.limit;
+    auth.spending.limit = edit.spending_limit();
     auth.epochs = epochs;
     auth.epoch = epoch;
     auth.free_edit &= fee != 0;

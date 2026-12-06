@@ -3995,6 +3995,13 @@ pub struct FastPayGuardEdit {
     pub enabled: bool,
 }
 
+impl FastPayGuardEdit {
+    /// The original on/off form selects a zero everyday allowance when enabled.
+    pub fn spending_limit(&self) -> Option<u64> {
+        self.enabled.then_some(self.limit.unwrap_or(0))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FundProtection {
     pub funder: String,
@@ -4363,7 +4370,7 @@ impl AssetTransactionOperation {
             Self::ReplaceEverydayKey(_) => true,
             Self::SetFastPayGuard(edit) if edit.enabled => {
                 !auth.epochs.last().is_some_and(|row| row.guard)
-                    || edit.limit.is_some_and(|limit| auth.spending.limit.is_none_or(|old| limit < old))
+                    || edit.spending_limit().is_some_and(|limit| auth.spending.limit.is_some_and(|old| limit < old))
             }
             _ => false,
         }

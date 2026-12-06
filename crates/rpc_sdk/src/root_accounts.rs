@@ -280,7 +280,7 @@ pub fn sign_spending_guard(
     }
     let operation = postfiat_types::AssetTransactionOperation::SetFastPayGuard(
         postfiat_types::FastPayGuardEdit {
-            limit,
+            limit: enabled.then_some(limit.unwrap_or(0)),
             account: backup.address.to_string(),
             epoch,
             enabled,

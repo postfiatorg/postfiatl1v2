@@ -63,10 +63,18 @@ def round_trip(binaries, directory):
         signed_file = f"signed-{epoch}"
         wallet("consent", *domain, owner, epoch, key, consent_file)
         operation = {"operation": action + "_everyday_key", **read(consent_file)}
+        if epoch == 0:
+            operation["initial_limit"] = 10_000
         quote = rpc("asset_fee_quote", {"source": owner, "operation_json": json.dumps(operation)})
         assert quote["sequence"] == epoch + 1 and (quote["minimum_fee"] == 0) == (epoch == 1)
         counters = [epoch + 1, epoch] if epoch else []
-        wallet(action, *domain, "fixture-root", consent_file, *counters, quote["minimum_fee"], signed_file)
+        wallet(action, *domain, "fixture-root", consent_file, *counters, quote["minimum_fee"], signed_file,
+               *([operation["initial_limit"]] if epoch == 0 else []))
+        if epoch == 0:
+            edited = read(signed_file)
+            edited["unsigned"]["initial_limit"] += 1
+            run("postfiat-node", "mempool-submit-signed-asset-transaction", "--data-dir", "chain",
+                "--signed-asset-transaction-json", json.dumps(edited), rejected=True, reason="bad_signature")
         rpc("mempool_submit_signed_asset_transaction", {"signed_asset_transaction_json": (directory / signed_file).read_text()})
         commit(action)
 
@@ -87,6 +95,11 @@ def round_trip(binaries, directory):
     assert node_transfer["unsigned"] == read("current-transfer")["unsigned"]
     rpc("mempool_submit_signed_transfer", {"signed_transfer_json": json.dumps(node_transfer)})
     commit("transfer")
+    def meter():
+        return rpc("account", {"address": owner})["root_authority"]["spending"]
+
+    gross = 1000 + quote["minimum_fee"]
+    assert meter() == {"limit": 10_000, "window": 0, "used": gross}
     wallet("everyday", "fixture-everyday-2", "public-2")
     wallet("consent", *domain, owner, 2, "fixture-everyday-2", "paid-consent")
     wallet("replace", *domain, "fixture-root", "paid-consent", 3, 2, 400, "paid-replacement")
@@ -106,9 +119,12 @@ def round_trip(binaries, directory):
     commit("fund_protection")
     rpc("mempool_submit_signed_asset_transaction", {"signed_asset_transaction_json": paid})
     commit("paid replacement")
+    gross += 200 + quote["minimum_fee"]
+    assert meter() == {"limit": 10_000, "window": 0, "used": gross}
     wallet("payment-limit", *domain, "fixture-root", 3, 0, 1000, "guard", 4)
     rpc("mempool_submit_signed_asset_transaction", {"signed_asset_transaction_json": (directory / "guard").read_text()})
-    commit("enable guard")
+    commit("tighten guard")
+    assert meter() == {"limit": 0, "window": 0, "used": gross}
     tx = {"chain_id": domain[0], "genesis_hash": domain[1], "protocol_version": int(domain[2]),
           "address_namespace": "postfiat.address.v1", "transaction_kind": "asset_create",
           "operation": "asset_create", "issuer": owner, "code": "TEST", "version": 1, "precision": 6,
@@ -123,6 +139,7 @@ def round_trip(binaries, directory):
     wallet("cosign-business", "fixture-root", "create-approval", "dual-create")
     rpc("mempool_submit_signed_asset_transaction", {"signed_asset_transaction_json": (directory / "dual-create").read_text()})
     commit("dual asset creation")
+    assert meter() == {"limit": 0, "window": 0, "used": gross}
     replay = node("verify-blocks")
     assert replay["verified"] and replay["block_count"] == 7
     account = rpc("account", {"address": destination})
