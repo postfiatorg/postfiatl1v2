@@ -148,7 +148,7 @@ Before the changed-account conservation check, the same harness measured 942.57,
 
 With the keyed-ledger feature, candidates share persistent row vectors, identity indexes and ordered maps with their parent. A native transfer copies the changed tree paths and journals the affected identities. Each native custody collection carries its parent total and adjusts it for changed rows. The offline `engine-audit-native-supply` command compares the result with a full scan. Legacy iteration order and persisted predecessor links still govern order-sensitive operations.
 
-The growth harness certifies 20 consecutive transfers, restarts the next proposer, and certifies a 21st. It checks all six state roots and block hashes and records them in the individual round reports. It also records per-validator RSS, restart-to-ready time, and time to the restarted proposer's first vote file. Each validator keeps its own store and signer. The round timer includes proposal, voting and commit. Initialization, restart and client batch construction are timed separately or excluded. The account-count sweep uses native transfers; issued-custody validation and shielded-state hashing have separate component tests. Restart rebuilds in-memory indexes and authenticates the pack.
+The growth harness certifies 20 consecutive transfers, restarts the next proposer, and certifies a 21st. It checks all six state roots and block hashes and records them in the individual round reports. It also records the largest framed WAL record, per-validator RSS, restart-to-ready time, and time to the restarted proposer's first vote file. Each validator keeps its own store and signer. The round timer includes proposal, voting and commit. Initialization, restart and client batch construction are timed separately or excluded. The account-count sweep uses native transfers; issued-custody validation and shielded-state hashing have separate component tests. Restart rebuilds in-memory indexes and authenticates the pack.
 
 | Starting accounts | Median block (ms) | Worst block (ms) | Restart to first vote (s) | Peak sampled RSS per validator (MiB) |
 |---:|---:|---:|---:|---:|
@@ -160,7 +160,7 @@ All 63 transfers certified in view zero. RSS is sampled after each block. Restar
 
 ```sh
 cargo build --locked -p postfiat-node --features keyed-ledger --bin postfiat-node --example engine-network-fixture
-python3 benchmarks/ledger-engine/six-validator-run.py --binary "$CARGO_TARGET_DIR/debug/postfiat-node" --fastpay-fixture "$CARGO_TARGET_DIR/debug/examples/engine-network-fixture" --blocks 26 --work-parent "$SCRATCH" --results "$RESULTS/network"
+python3 benchmarks/ledger-engine/six-validator-run.py --binary "$CARGO_TARGET_DIR/debug/postfiat-node" --fastpay-fixture "$CARGO_TARGET_DIR/debug/examples/engine-network-fixture" --blocks 29 --work-parent "$SCRATCH" --results "$RESULTS/network"
 python3 benchmarks/ledger-engine/six-validator-run.py --binary "$CARGO_TARGET_DIR/debug/postfiat-node" --late-start --blocks 5 --work-parent "$SCRATCH" --results "$RESULTS/late-join"
 python3 benchmarks/ledger-engine/six-validator-run.py --binary "$CARGO_TARGET_DIR/debug/postfiat-node" --cobalt-transition --blocks 3 --work-parent "$SCRATCH" --results "$RESULTS/cobalt"
 cargo build --locked -p postfiat-node --features engine-growth-fixture --bin postfiat-node
