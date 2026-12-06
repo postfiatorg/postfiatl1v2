@@ -57,7 +57,7 @@ Accepted bridge Domain and Pause receipts may repeat a domain ID across engine-p
 
 **R7. Checkpoint format and restart recovery.** Every certified block binds the wrapped root. Publish the block before scheduling the background checkpoint. At height 1 and each subsequent multiple of 256, capture an immutable snapshot of the engine, domains and clock. A worker with an isolated verifier replays the closed suffix, builds the pack and writes its anchor. Under a short writer barrier it installs the checked pack, publishes its layout and advances the verifier base. Cold recovery of a pending commit may also schedule a cut. Explicit export waits for the selected cut.
 
-Clear stale replay-parent state at installation. Release the retired index off the commit path. Collect superseded packs and closed WAL segments after outstanding readers release them. Keep the origin pack, selected pack, live suffix, selected anchor chunks and historical evidence archive. Prune superseded anchor manifests and chunks with no selected reference. Reopen from the authenticated origin metadata and selected pack. Older anchors without origin metadata require the genesis fold.
+At installation, clear the previous replay cursor and keep one immutable typed base bound to the installed block hash and wrapped root. The live ledger, row projection and checkpoint worker share unchanged collection nodes. The worker independently executes the closed suffix from that base. A cold reopen captures the base as it verifies the selected pack. Release the retired index off the commit path. On GNU/Linux the worker then asks glibc to return free allocator pages to the operating system before collection. Collect superseded packs and closed WAL segments after outstanding readers release them. Keep the origin pack, selected pack, live suffix, selected anchor chunks and historical evidence archive. Prune superseded anchor manifests and chunks with no selected reference. Reopen from the authenticated origin metadata and selected pack. Older anchors without origin metadata require the genesis fold.
 
 | On disk | Contents and verification |
 |---|---|
@@ -71,6 +71,18 @@ Clear stale replay-parent state at installation. Release the retired index off t
 Each validation predicate keeps up to eight successful collection versions with their encoding. An exact match reuses the result. A journal descending from a successful version checks touched rows. Other inputs require a full pass. The issued-custody cap cache binds all eleven custody collection versions and the separate ordered Orchard and PQ asset balances. Failures add no entries.
 
 The engine record limit is 134,217,728 bytes.
+
+**Local measurements on implementation `8f975338747646c7225efb25d8e86137ec90a326`.** Six loopback signers certified 532 consecutive native transfers per starting size on a shared host. The ordinary median uses the 528 blocks outside the three cut heights and the restarted proposer's final block. Cut times cover the same signed round through all six acknowledgements. The harness waited for background installation after stopping the round clock. Restart timing starts at process launch and ends at the first persisted vote, with 19 blocks after the last cut.
+
+| Starting accounts | Ordinary median (ms) | Height 1 (ms) | Height 256 (ms) | Height 512 (ms) | Restart to first vote (s) | Largest replica RSS high-water mark (GiB) |
+|---|---:|---:|---:|---:|---:|---:|
+| Fresh (1) | 1,195.0 | 1,265.4 (+5.9%) | 1,219.1 (+2.0%) | 1,210.2 (+1.3%) | 2.04 | 1.60 |
+| 1,000,000 | 1,060.4 | 1,073.6 (+1.2%) | 1,048.4 (-1.1%) | 1,309.8 (+23.5%) | 10.26 | 2.47 |
+| 5,000,000 | 1,006.2 | 1,006.4 (+0.0%) | 1,009.8 (+0.4%) | 1,142.6 (+13.6%) | 42.30 | 5.61 |
+
+Eight of nine cut-height rounds stayed within 15% of their run's ordinary median. At one million accounts, height 512 exceeded it by 23.5%. The preceding 31 ordinary blocks had a 1,269.7 ms median. All six signers acknowledged the cut without a retry. At five million accounts, restart to first vote was 42.30 s against the 42.77 s target.
+
+At all three cuts, all six replicas retained the fixed origin, one selected pack, one active WAL, one anchor manifest and its referenced chunks, and the historical archive. At five million accounts the selected pack occupied 968.19 MiB at each cut. The empty successor WAL reserved 16 MiB. Maximum replica RSS after installation was 3.95, 4.01 and 4.02 GiB at heights 1, 256 and 512. Independent replay and all six stored histories agreed through 512 heights in the separate mixed run, including a restart and a height-two join.
 
 ## 1. From evidence to a published tip
 
