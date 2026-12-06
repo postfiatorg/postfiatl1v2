@@ -23,6 +23,7 @@ postfiat-root-account approve-deposit EVERYDAY_BACKUP EPOCH UNSIGNED_DEPOSIT_JSO
 postfiat-root-account cosign-deposit ROOT_BACKUP APPROVAL_FILE SIGNED_FILE
 postfiat-root-account recover-deposit ROOT_BACKUP EPOCH UNSIGNED_DEPOSIT_JSON SIGNED_FILE
 postfiat-root-account assemble-swap UNSIGNED_FILE AUTHORIZATION_0 AUTHORIZATION_1 TX_FILE
+postfiat-root-account recover-owned CHAIN GENESIS_HEX VERSION ROOT_BACKUP EPOCH ROOT_SEQUENCE FEE OBJECT_ID OBJECT_VERSION AMOUNT SIGNED_FILE
 postfiat-root-account approve-observation CHAIN GENESIS_HEX VERSION EVERYDAY_BACKUP ATTESTOR EPOCH EXPIRY SETTLEMENT_JSON OUTPUT
 postfiat-root-account cosign-observation CHAIN GENESIS_HEX VERSION ROOT_BACKUP ATTESTOR EXPIRY APPROVED_JSON OUTPUT
 postfiat-root-account recover-observation CHAIN GENESIS_HEX VERSION ROOT_BACKUP ATTESTOR EPOCH EXPIRY SETTLEMENT_JSON OUTPUT
@@ -284,6 +285,32 @@ fn run(args: &[String]) -> Result<(), String> {
                 &bounded_read(input, 128 * 1024)?,
             )?;
             create_file(output, &signed)
+        }
+        ["recover-owned", chain, gen, ver, path, epoch, seq, fee, id, version, amount, output] => {
+            let root: RootBackup = serde_json::from_slice(&bounded_read(path, 4096)?)
+                .map_err(|_| "invalid root backup")?;
+            let mut d = domain(chain, gen, ver)?;
+            d.chain_hash = root.chain_hash();
+            let object = postfiat_types::RecoverOwnedObject {
+                account: root.address.to_string(),
+                epoch: number(epoch)?,
+                asset: "PFT".into(),
+                amount: number(amount)?,
+                input: postfiat_types::OwnedObjectRef {
+                    id: (*id).into(),
+                    version: number(version)?,
+                },
+            };
+            create_file(
+                output,
+                &postfiat_rpc_sdk::root_accounts::sign_owned_recovery(
+                    &root,
+                    &d,
+                    object,
+                    number(seq)?,
+                    number(fee)?,
+                )?,
+            )
         }
         ["approve-observation", chain, gen, ver, path, who, epoch, expiry, input, output] => {
             use postfiat_rpc_sdk::root_accounts::objects::{sign_observation, Signer};

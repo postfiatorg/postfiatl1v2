@@ -1652,6 +1652,7 @@ fn account_tx_rows_for_transparent_batch(
                 None,
                 None,
             ),
+            AssetTransactionOperation::RecoverOwnedObject(op) => (op.account.clone(), op.account.clone(), op.amount, None, None, None, None),
             AssetTransactionOperation::RootPayment(op) => (
                 op.account.clone(), op.recipient.clone(), op.amount, None, None, None, None,
             ),

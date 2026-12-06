@@ -418,6 +418,48 @@ pub(super) fn verify_business_approval(
     }
 }
 
+pub(super) fn recoverable_object(
+    ledger: &LedgerState,
+    op: &postfiat_types::RecoverOwnedObject,
+    height: u64,
+) -> Option<usize> {
+    if !ledger.everyday_retired(height)
+        || ledger.account(&op.account)?.root_authority.as_ref()?.epoch != op.epoch
+    {
+        return None;
+    }
+    let idx = ledger
+        .owned_objects
+        .iter()
+        .position(|object| object.id == op.input.id && object.version == op.input.version)?;
+    let object = &ledger.owned_objects[idx];
+    let key = postfiat_crypto_provider::hex_to_bytes(&object.owner_pubkey_hex).ok()?;
+    let binding = ledger.everyday_key_owners.as_ref()?.get(
+        &postfiat_types::root_accounts::everyday_key_fingerprint(&key),
+    )?;
+    if object.owner_address.as_deref() != Some(&op.account)
+        || binding.owner != op.account
+        || key.len() != postfiat_types::root_accounts::EVERYDAY.public_key_len()
+        || op.asset != "PFT"
+        || object.asset != op.asset
+        || object.value != op.amount
+    {
+        return None;
+    }
+    if ledger
+        .fastpay_recovery_reveals
+        .iter()
+        .any(|r| r.certificate.inputs().contains(&op.input))
+        || ledger
+            .fastpay_version_fences
+            .iter()
+            .any(|f| f.inputs.contains(&op.input))
+    {
+        return None;
+    }
+    Some(idx)
+}
+
 pub(super) fn claim_business_fee(
     genesis: &postfiat_types::Genesis,
     ledger: &mut LedgerState,
@@ -468,6 +510,9 @@ pub(super) fn claim_business_fee(
     )
     .ok()?;
     match (&unsigned.operation, &unsigned.root_business) {
+        (AssetTransactionOperation::RecoverOwnedObject(op), None) => {
+            recoverable_object(ledger, op, height)?;
+        }
         (AssetTransactionOperation::RootPayment(payment), None) => {
             verify_payment_mode(
                 payer,

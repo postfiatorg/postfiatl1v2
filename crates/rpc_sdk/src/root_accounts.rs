@@ -267,6 +267,25 @@ pub fn sign_control(
     sign_root_operation(backup, domain, operation, sequence, fee)
 }
 
+pub fn sign_owned_recovery(
+    root: &RootBackup,
+    domain: &Domain,
+    object: postfiat_types::RecoverOwnedObject,
+    sequence: u64,
+    fee: u64,
+) -> Result<Vec<u8>> {
+    if object.account != root.address.to_string() {
+        return Err("object must name this root account");
+    }
+    sign_root_operation(
+        root,
+        domain,
+        postfiat_types::AssetTransactionOperation::RecoverOwnedObject(object),
+        sequence,
+        fee,
+    )
+}
+
 pub fn sign_fastpay_guard(
     backup: &RootBackup,
     domain: &Domain,

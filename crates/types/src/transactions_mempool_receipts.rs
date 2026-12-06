@@ -4024,6 +4024,17 @@ impl RootPayment {
     }
 }
 
+/// Unwrap a single retired, address-bound native object to the same owner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoverOwnedObject {
+    pub account: String,
+    pub epoch: u64,
+    pub input: OwnedObjectRef,
+    pub asset: String,
+    pub amount: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FastPayGuardEdit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4052,6 +4063,8 @@ pub struct FundProtection {
 pub enum AssetTransactionOperation {
     #[serde(rename = "root_native_payment")]
     RootPayment(RootPayment),
+    #[serde(rename = "recover_owned_object_v1")]
+    RecoverOwnedObject(RecoverOwnedObject),
     #[serde(rename = "fund_protection")]
     FundProtection(FundProtection),
     #[serde(rename = "appoint_everyday_key")]
@@ -4213,6 +4226,7 @@ impl<'de> Deserialize<'de> for AssetTransactionOperation {
             "appoint_everyday_key" => decode_operation!(EverydayKeyAppointment, AppointEverydayKey),
             #[cfg(feature = "new-devnet-accounts")]
             #[cfg(feature = "new-devnet-accounts")]
+            "recover_owned_object_v1" if cfg!(feature = "new-devnet-accounts") => decode_operation!(RecoverOwnedObject, RecoverOwnedObject),
             "root_native_payment" => decode_operation!(RootPayment, RootPayment),
             "set_fastpay_guard" => decode_operation!(FastPayGuardEdit, SetFastPayGuard),
             #[cfg(feature = "new-devnet-accounts")]
@@ -4392,6 +4406,7 @@ impl AssetTransactionOperation {
     pub fn root_control_epoch(&self) -> Option<u64> {
         match self {
             Self::AppointEverydayKey(op) | Self::ReplaceEverydayKey(op) => Some(op.epoch),
+            Self::RecoverOwnedObject(op) => Some(op.epoch),
             Self::RootPayment(op) => Some(op.epoch),
             Self::SetFastPayGuard(op) => Some(op.epoch),
             _ => None,
@@ -4438,6 +4453,7 @@ impl AssetTransactionOperation {
             Self::FundProtection(_) => "fund_protection",
             Self::AppointEverydayKey(_) => "appoint_everyday_key",
             Self::ReplaceEverydayKey(_) => "replace_everyday_key",
+            Self::RecoverOwnedObject(_) => "recover_owned_object_v1",
             Self::RootPayment(_) => "root_native_payment",
             Self::SetFastPayGuard(_) => "set_fastpay_guard",
             Self::AccountSet(_) => ACCOUNT_SET_TRANSACTION_KIND,
@@ -4529,6 +4545,12 @@ impl AssetTransactionOperation {
             Self::IssuedPayment(operation) => operation.validate(),
             Self::IssuedPaymentV2(operation) => operation.validate(),
             Self::AppointEverydayKey(op) | Self::ReplaceEverydayKey(op) => op.validate(),
+            Self::RecoverOwnedObject(op) => {
+                if !root_accounts::RootAddress::is_canonical(&op.account) || op.epoch == 0 || op.amount == 0 || op.asset != "PFT" || op.input.version == 0 {
+                    return Err("invalid native object recovery terms".into());
+                }
+                validate_lower_hex_len("recover_owned_object.input.id", &op.input.id,64)
+            }
             Self::RootPayment(op) => {
                 if !root_accounts::RootAddress::is_canonical(&op.account)
                     || !root_accounts::RootAddress::is_canonical(&op.recipient) || op.amount == 0 {
@@ -4625,6 +4647,7 @@ impl AssetTransactionOperation {
             Self::IssuedPayment(operation) => operation.from == source,
             Self::IssuedPaymentV2(operation) => operation.from == source,
             Self::AppointEverydayKey(op) | Self::ReplaceEverydayKey(op) => op.account == source,
+            Self::RecoverOwnedObject(op) => op.account == source,
             Self::RootPayment(op) => op.account == source,
             Self::SetFastPayGuard(op) => op.account == source,
             Self::FundProtection(op) => op.funder == source,
@@ -4712,6 +4735,7 @@ impl AssetTransactionOperation {
             Self::AppointEverydayKey(op) | Self::ReplaceEverydayKey(op) => {
                 bytes.extend(op.signing_bytes())
             }
+            Self::RecoverOwnedObject(op) => bytes.extend(serde_json::to_vec(op).expect("scalar object terms")),
             Self::RootPayment(op) => bytes.extend(serde_json::to_vec(op).expect("scalar payment fields")),
             Self::SetFastPayGuard(op) => {
                 bytes.extend(serde_json::to_vec(&(&op.account, op.epoch, op.enabled)).expect("scalar tuple"));

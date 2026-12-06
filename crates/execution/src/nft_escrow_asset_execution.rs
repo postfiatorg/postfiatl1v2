@@ -1730,6 +1730,18 @@ fn apply_asset_operation(
             authority.protection_fees = authority.protection_fees.checked_add(op.amount).ok_or(("amount_overflow", "fee reserve overflow".into()))?;
             Ok(())
         }
+        AssetTransactionOperation::RecoverOwnedObject(op) => {
+            #[cfg(feature = "new-devnet-accounts")]
+            if genesis.root_account_hash.is_some() {
+                let idx = root_accounts::recoverable_object(ledger,op,block_height).ok_or(("ineligible_owned_recovery","object version, owner, retirement or reservation does not permit recovery".into()))?;
+                let holder = ledger.account_mut(&op.account).ok_or(("missing_sender","missing object owner".into()))?;
+                holder.balance = holder.balance.checked_add(op.amount).ok_or(("amount_overflow","object recovery amount overflow".into()))?;
+                ledger.owned_objects.remove(idx);
+                return Ok(());
+            }
+            let _ = op;
+            Err(("root_profile_inactive","object recovery requires a root account".into()))
+        }
         AssetTransactionOperation::RootPayment(op) => {
             #[cfg(feature = "new-devnet-accounts")]
             if genesis.root_account_hash.is_some() {
