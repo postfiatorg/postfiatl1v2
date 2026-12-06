@@ -2319,6 +2319,7 @@ fn voter_rejects_too_early_heartbeat_prepare_vote_and_allows_after_interval() {
         proposal_file: hb_proposal.clone(),
         timeout_certificate_file: None,
         consensus_v2: Some(TransportConsensusV2VoteRequest {
+            prior_qcs: Vec::new(),
             phase: postfiat_types::ConsensusV2Phase::Prepare,
             proposal: v2_prop.clone(),
             timeout_certificate: None,
@@ -2352,6 +2353,7 @@ fn voter_rejects_too_early_heartbeat_prepare_vote_and_allows_after_interval() {
         proposal_file: hb_proposal,
         timeout_certificate_file: None,
         consensus_v2: Some(TransportConsensusV2VoteRequest {
+            prior_qcs: Vec::new(),
             phase: postfiat_types::ConsensusV2Phase::Prepare,
             proposal: v2_prop,
             timeout_certificate: None,
@@ -3611,13 +3613,26 @@ fn prune_old_vote_request_artifacts_and_enter_height_keep_recent_and_inflight_fi
         target
     };
 
+    if cfg!(feature = "new-devnet-accounts") {
+        let path = requests_dir.join("large-qc.proposal.json");
+        std::fs::write(&path, serde_json::to_vec(&serde_json::json!({
+            "block_height": 1, "valid_qc": "x".repeat(1_400_000),
+        })).unwrap()).unwrap();
+        prune_old_vote_request_artifacts(&vote_dir, 25, false);
+        assert!(path.exists());
+        prune_old_vote_request_artifacts(&vote_dir, 25, true);
+        assert!(!path.exists());
+        write_triplet("h1", 1);
+        write_triplet("h8", 8);
+    }
+
     // Below retention horizon (keep_from == 0): nothing pruned.
-    prune_old_vote_request_artifacts(&vote_dir, VALIDATOR_LOOP_ARTIFACT_RETENTION_HEIGHTS);
+    prune_old_vote_request_artifacts(&vote_dir, VALIDATOR_LOOP_ARTIFACT_RETENTION_HEIGHTS, false);
     assert!(requests_dir.join("h1.proposal.json").exists());
     assert!(requests_dir.join("h8.proposal.json").exists());
 
     // At height 25 (keep_from = 9): heights 1 and 8 pruned; 9, 25, fresh orphans, symlink, empty stem, and unrelated kept.
-    prune_old_vote_request_artifacts(&vote_dir, 25);
+    prune_old_vote_request_artifacts(&vote_dir, 25, false);
     for stem in ["h1", "h8"] {
         assert!(!requests_dir.join(format!("{stem}.proposal.json")).exists());
         assert!(!requests_dir.join(format!("{stem}.batch.json")).exists());
@@ -3872,6 +3887,7 @@ fn voter_refuses_oversized_fresh_batch_and_exempts_precommit_and_high_qc_repropo
         proposal_file: normal_proposal.clone(),
         timeout_certificate_file: None,
         consensus_v2: Some(TransportConsensusV2VoteRequest {
+            prior_qcs: Vec::new(),
             phase: postfiat_types::ConsensusV2Phase::Prepare,
             proposal: v2_prop.clone(),
             timeout_certificate: None,
@@ -3937,6 +3953,7 @@ fn voter_refuses_oversized_fresh_batch_and_exempts_precommit_and_high_qc_repropo
         proposal_file: normal_proposal.clone(),
         timeout_certificate_file: None,
         consensus_v2: Some(TransportConsensusV2VoteRequest {
+            prior_qcs: Vec::new(),
             phase: postfiat_types::ConsensusV2Phase::Prepare,
             proposal: v2_prop.clone(),
             timeout_certificate: None,
@@ -3976,6 +3993,7 @@ fn voter_refuses_oversized_fresh_batch_and_exempts_precommit_and_high_qc_repropo
         proposal_file: normal_proposal.clone(),
         timeout_certificate_file: None,
         consensus_v2: Some(TransportConsensusV2VoteRequest {
+            prior_qcs: Vec::new(),
             phase: postfiat_types::ConsensusV2Phase::Prepare,
             proposal: forged_valid_qc_v2,
             timeout_certificate: None,
@@ -4051,6 +4069,7 @@ fn voter_refuses_oversized_fresh_batch_and_exempts_precommit_and_high_qc_repropo
         proposal_file: forged_v1_proposal_path,
         timeout_certificate_file: Some(forged_tc_path),
         consensus_v2: Some(TransportConsensusV2VoteRequest {
+            prior_qcs: Vec::new(),
             phase: postfiat_types::ConsensusV2Phase::Prepare,
             proposal: forged_v1_v2,
             timeout_certificate: Some(forged_v2_tc),
@@ -4115,6 +4134,7 @@ fn voter_refuses_oversized_fresh_batch_and_exempts_precommit_and_high_qc_repropo
         proposal_file: normal_proposal.clone(),
         timeout_certificate_file: None,
         consensus_v2: Some(TransportConsensusV2VoteRequest {
+            prior_qcs: Vec::new(),
             phase: postfiat_types::ConsensusV2Phase::Precommit,
             proposal: v2_prop.clone(),
             timeout_certificate: None,
@@ -4144,6 +4164,7 @@ fn voter_refuses_oversized_fresh_batch_and_exempts_precommit_and_high_qc_repropo
         proposal_file: normal_proposal.clone(),
         timeout_certificate_file: None,
         consensus_v2: Some(TransportConsensusV2VoteRequest {
+            prior_qcs: Vec::new(),
             phase: postfiat_types::ConsensusV2Phase::Prepare,
             proposal: v2_prop.clone(),
             timeout_certificate: None,
@@ -4179,6 +4200,7 @@ fn voter_refuses_oversized_fresh_batch_and_exempts_precommit_and_high_qc_repropo
         proposal_file: normal_proposal,
         timeout_certificate_file: None,
         consensus_v2: Some(TransportConsensusV2VoteRequest {
+            prior_qcs: Vec::new(),
             phase: postfiat_types::ConsensusV2Phase::Precommit,
             proposal: v2_prop,
             timeout_certificate: None,
@@ -4279,6 +4301,7 @@ fn voter_refuses_oversized_fresh_batch_and_exempts_precommit_and_high_qc_repropo
         proposal_file: real_v1_proposal_path,
         timeout_certificate_file: Some(real_tc_file),
         consensus_v2: Some(TransportConsensusV2VoteRequest {
+            prior_qcs: Vec::new(),
             phase: postfiat_types::ConsensusV2Phase::Prepare,
             proposal: real_v1_v2_prop,
             timeout_certificate: Some(real_v2_tc),

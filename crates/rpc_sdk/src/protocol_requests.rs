@@ -244,6 +244,11 @@ pub fn is_committee_rpc_method(method: &str) -> bool {
     method.starts_with("fastswap_") || method.starts_with("fastlane_asset_control_")
         || method == "fastlane_exit" || method.starts_with("owned_")
 }
+/// These submission paths can carry committee signatures or a shielded proof.
+pub fn is_large_profile_submission(method: &str) -> bool {
+    matches!(method, "mempool_submit_signed_asset_transaction"
+        | "mempool_submit_signed_asset_transaction_finality" | "shield_batch_finality")
+}
 pub const MAX_RPC_ORCHARD_ACTION_JSON_BYTES: usize = 48 * 1024;
 pub const MAX_RPC_ORCHARD_DEPOSIT_JSON_BYTES: usize = 48 * 1024;
 pub const MAX_RPC_SHIELDED_SWAP_JSON_BYTES: usize = 8 * 1024 * 1024;
@@ -417,7 +422,10 @@ impl RpcRequest {
                 && matches!(key.as_str(), "signed_intent_json" | "lock_qc_json" | "decision_qc_json"
                     | "precommit_qc_json" | "proposal_json" | "signed_command_json" | "signed_exit_json"
                     | "order_json" | "cert_json" | "order_json_gzip_base64");
-            let max_bytes = if committee_payload { MAX_PROFILE_COMMITTEE_PARAM_BYTES }
+            let max_bytes = if cfg!(feature = "new-devnet-accounts") && selected
+                && is_large_profile_submission(&self.method) && key == "signed_asset_transaction_json" {
+                MAX_PROFILE_COMMITTEE_FRAME_BYTES
+            } else if committee_payload { MAX_PROFILE_COMMITTEE_PARAM_BYTES }
                 else { max_rpc_param_string_bytes(&self.method, key) };
             validate_param_value(max_bytes, key, value)?;
         }

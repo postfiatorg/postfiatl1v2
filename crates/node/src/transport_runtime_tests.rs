@@ -318,6 +318,7 @@ mod bounded_accept_tests {
             r#"{"kind":"prepare"}"#,
             150,
             None,
+            MAX_TRANSPORT_FRAME_BYTES,
         );
         let still_pooled = transport_vote_stream_pool()
             .lock()
@@ -399,6 +400,7 @@ mod bounded_accept_tests {
             r#"{"kind":"prepare"}"#,
             2_000,
             None,
+            MAX_TRANSPORT_FRAME_BYTES,
         );
         let pooled_fresh = transport_vote_stream_pool()
             .lock()
@@ -471,6 +473,7 @@ mod bounded_accept_tests {
             r#"{"kind":"prepare"}"#,
             2_000,
             Some(expired_deadline),
+            MAX_TRANSPORT_FRAME_BYTES,
         );
         let still_pooled = transport_vote_stream_pool()
             .lock()
@@ -1188,6 +1191,7 @@ mod request_slot_tests {
             &validator.health_request(),
             2_000,
             None,
+            MAX_TRANSPORT_FRAME_BYTES,
         );
         assert!(
             matches!(blind, Err(TransportVoteExchangeError::StaleStream(_))),
@@ -1207,7 +1211,7 @@ mod request_slot_tests {
             .insert(validator.address.clone(), idle);
         let request = validator.health_request();
         let (line, connect_ms, _, _) =
-            transport_block_vote_request_exchange(&validator.address, &request, 5_000, None)
+            transport_block_vote_request_exchange(&validator.address, &request, 5_000, None, MAX_TRANSPORT_FRAME_BYTES)
                 .expect("a closed pooled stream is replaced without an error");
         assert_eq!(
             transport_envelope_schema(&line).expect("answer schema"),

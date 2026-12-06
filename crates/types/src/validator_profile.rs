@@ -6,6 +6,11 @@ use postfiat_crypto_provider::{bytes_to_hex, hex_to_bytes, signature, SignatureS
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+/// Up to 35 distinct prior prepare QCs and the current 35-member SLH commit.
+pub const MAX_PROFILE_BLOCK_BYTES: usize = 64 * 1024 * 1024;
+/// A response with two full blocks or an escaped transport certificate.
+pub const MAX_PROFILE_FRAME_BYTES: usize = 2 * MAX_PROFILE_BLOCK_BYTES;
+
 pub const ACTIVE: SignatureScheme = SignatureScheme::MlDsa87;
 pub const EMERGENCY: SignatureScheme = SignatureScheme::SlhDsaSha2_256s;
 pub const LINK_ENVELOPE_CONTEXT: &[u8] = b"postfiat-l1-v2/validator-link-envelope/v1";

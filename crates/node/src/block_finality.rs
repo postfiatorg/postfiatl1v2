@@ -3566,6 +3566,39 @@ pub fn create_block_timeout_vote(
     Ok(vote)
 }
 
+impl BlockTimeoutCertificateFile {
+    /// Rebuild the local file header solely from the signed profile timeout.
+    /// The normal timeout verifier checks its domain, votes and carried QCs.
+    pub fn from_profile_timeout(
+        timeout: postfiat_types::ConsensusV2TimeoutCertificate,
+        prior_qcs: Vec<postfiat_types::ConsensusV2QuorumCertificate>,
+    ) -> Self {
+        Self {
+            schema: BLOCK_TIMEOUT_CERTIFICATE_FILE_SCHEMA.into(),
+            chain_id: timeout.domain.chain_id.clone(),
+            genesis_hash: timeout.domain.genesis_hash.clone(),
+            protocol_version: timeout.domain.protocol_version,
+            block_height: timeout.round.height,
+            view: timeout.round.view,
+            hotstuff_certificate_id: String::new(),
+            certificate_id: timeout.certificate_id.clone(),
+            certificate: BlockTimeoutCertificate {
+                validators: timeout.validators.clone(),
+                quorum: timeout.quorum,
+                registry_root: timeout.domain.committee_root.clone(),
+                high_qc_id: timeout
+                    .high_qc
+                    .as_ref()
+                    .map(|qc| qc.certificate_id.clone())
+                    .unwrap_or_default(),
+                votes: Vec::new(),
+            },
+            consensus_v2_certificate: Some(timeout),
+            consensus_v2_high_qcs: prior_qcs,
+        }
+    }
+}
+
 pub fn aggregate_block_timeout_certificate(
     options: BlockTimeoutCertificateOptions,
 ) -> io::Result<BlockTimeoutCertificateFile> {
@@ -3785,7 +3818,14 @@ pub fn aggregate_block_timeout_certificate(
     } else {
         None
     };
-    let certificate_file = BlockTimeoutCertificateFile {
+    let certificate_file = if genesis.validator_profile.is_some() {
+        BlockTimeoutCertificateFile::from_profile_timeout(
+            consensus_v2_certificate
+                .ok_or_else(|| invalid_data("missing profile timeout certificate"))?,
+            consensus_v2_high_qcs,
+        )
+    } else {
+        BlockTimeoutCertificateFile {
         schema: BLOCK_TIMEOUT_CERTIFICATE_FILE_SCHEMA.to_string(),
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(&genesis),
@@ -3797,6 +3837,7 @@ pub fn aggregate_block_timeout_certificate(
         certificate,
         consensus_v2_certificate,
         consensus_v2_high_qcs,
+        }
     };
     verify_block_timeout_certificate_material(&genesis, &registry, &validators, &certificate_file)?;
     verify_consensus_v2_timeout_extension(&options.data_dir, &genesis, &certificate_file)?;
@@ -4046,6 +4087,17 @@ fn verify_consensus_v2_timeout_extension(
                 })?;
         let (domain, validators) =
             consensus_artifacts::vote_context_at(data_dir, genesis, certificate.block_height)?;
+        if genesis.validator_profile.is_some() {
+            let mut ids = std::collections::HashSet::new();
+            if certificate.consensus_v2_high_qcs.len() > validators.validators.len()
+                || certificate
+                    .consensus_v2_high_qcs
+                    .iter()
+                    .any(|qc| !ids.insert(&qc.certificate_id))
+            {
+                return Err(invalid_data("too many or repeated profile timeout QCs"));
+            }
+        }
         if genesis.compact_votes_at(certificate.block_height) {
             for qc in &certificate.consensus_v2_high_qcs {
                 if qc.round.height != certificate.block_height {

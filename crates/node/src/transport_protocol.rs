@@ -586,21 +586,20 @@ pub(super) fn decode_transport_hex(
     hex_to_bytes(value).map_err(|error| format!("{label} has invalid hex: {error}"))
 }
 
-pub(super) fn read_transport_payload_file(path: &PathBuf) -> Result<String, String> {
-    let metadata = std::fs::metadata(path).map_err(|error| {
-        format!(
-            "transport payload metadata `{}` failed: {error}",
-            path.display()
-        )
-    })?;
-    if metadata.len() > MAX_TRANSPORT_FRAME_BYTES {
-        return Err(format!(
-            "transport payload `{}` is too large: {} bytes",
-            path.display(),
-            metadata.len()
-        ));
+pub(super) fn transport_frame_limit(data_dir: &Path) -> u64 {
+    if cfg!(feature = "new-devnet-accounts")
+        && postfiat_storage::NodeStore::try_new_read_only(data_dir)
+            .and_then(|store| store.read_genesis())
+            .is_ok_and(|genesis| genesis.validator_profile.is_some())
+    {
+        postfiat_types::validator_profile::MAX_PROFILE_FRAME_BYTES as u64
+    } else {
+        MAX_TRANSPORT_FRAME_BYTES
     }
-    read_bounded_transport_text(path, MAX_TRANSPORT_FRAME_BYTES, "transport payload")
+}
+
+pub(super) fn read_transport_payload_file(path: &Path, limit: u64) -> Result<String, String> {
+    read_bounded_transport_text(path, limit, "transport payload")
 }
 
 pub(super) fn transport_batch_frame_payload(
@@ -714,11 +713,21 @@ pub(super) fn read_transport_line_detailed(
     deadline: Option<Instant>,
     stop: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<String, TransportLineReadError> {
+    read_transport_line_with_limit(stream, context, deadline, stop, MAX_TRANSPORT_FRAME_BYTES)
+}
+
+pub(super) fn read_transport_line_with_limit(
+    stream: &TcpStream,
+    context: &str,
+    deadline: Option<Instant>,
+    stop: Option<&std::sync::atomic::AtomicBool>,
+    max_bytes: u64,
+) -> Result<String, TransportLineReadError> {
     let timeout = stream
         .read_timeout()
         .map_err(|error| TransportLineReadError::Other(format!("{context} failed: {error}")))?;
     let reader = transport_runtime::standalone_transport_reader(stream, timeout, deadline, stop);
-    let result = read_transport_line_from(reader, context);
+    let result = read_transport_line_from(reader, context, max_bytes);
     // Persistent callers start the next frame with their configured budget.
     let _ = stream.set_read_timeout(timeout);
     result
@@ -729,10 +738,11 @@ pub(super) fn read_transport_line_detailed(
 pub(super) fn read_transport_line_from<R: std::io::Read>(
     source: R,
     context: &str,
+    max_bytes: u64,
 ) -> Result<String, TransportLineReadError> {
     let mut reader = BufReader::new(source);
     let mut bytes = Vec::new();
-    let limit = MAX_TRANSPORT_FRAME_BYTES + 1;
+    let limit = max_bytes + 1;
     let read = reader
         .by_ref()
         .take(limit)
@@ -759,9 +769,9 @@ pub(super) fn read_transport_line_from<R: std::io::Read>(
             "{context} returned empty frame"
         )));
     }
-    if bytes.len() as u64 > MAX_TRANSPORT_FRAME_BYTES {
+    if bytes.len() as u64 > max_bytes {
         return Err(TransportLineReadError::Other(format!(
-            "{context} exceeded {MAX_TRANSPORT_FRAME_BYTES} bytes"
+            "{context} exceeded {max_bytes} bytes"
         )));
     }
     if !bytes.ends_with(b"\n") {
@@ -853,18 +863,19 @@ pub(super) fn write_transport_frame(
     stream: &mut impl std::io::Write,
     json: &str,
 ) -> Result<(), String> {
-    write_transport_frame_io(stream, json)
+    write_transport_frame_io(stream, json, MAX_TRANSPORT_FRAME_BYTES)
         .map_err(|error| format!("transport write failed: {error}"))
 }
 
 pub(super) fn write_transport_frame_io(
     stream: &mut impl std::io::Write,
     json: &str,
+    limit: u64,
 ) -> std::io::Result<()> {
-    if json.len() as u64 >= MAX_TRANSPORT_FRAME_BYTES {
+    if json.len() as u64 >= limit {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("transport frame exceeded {MAX_TRANSPORT_FRAME_BYTES} bytes"),
+            format!("transport frame exceeded {limit} bytes"),
         ));
     }
     stream.write_all(json.as_bytes())?;

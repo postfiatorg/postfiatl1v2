@@ -3684,7 +3684,18 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                     None => Ok(default),
                 }
             };
+            let validator_profile = match flag_value(flags, "--genesis-file") {
+                Some(path) => {
+                    let genesis: postfiat_types::Genesis = serde_json::from_reader(
+                        std::fs::File::open(path).map_err(|e| e.to_string())?
+                    ).map_err(|e| e.to_string())?;
+                    genesis.validate()?;
+                    genesis.validator_profile.is_some()
+                }
+                None => false,
+            };
             let options = RpcHttpEdgeOptions {
+                validator_profile,
                 listen_host: flag_value(flags, "--listen-host").unwrap_or("127.0.0.1").to_string(),
                 listen_port: parse_port("--listen-port", 8650)?,
                 upstream_host: flag_value(flags, "--upstream-host").unwrap_or("127.0.0.1").to_string(),

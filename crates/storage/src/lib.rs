@@ -1085,6 +1085,7 @@ impl NodeStore {
         path: PathBuf,
         value: &T,
     ) -> io::Result<()> {
+        let record_limit = self.jsonl_record_limit(&path);
         self.ensure_writable()?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -1098,7 +1099,7 @@ impl NodeStore {
         enforce_serialized_size(
             "JSONL record",
             payload.len() as u64,
-            MAX_JSONL_RECORD_BYTES as u64,
+            record_limit as u64,
         )?;
         let on_disk_len = match fs::metadata(&path) {
             Ok(metadata) => metadata.len(),
@@ -1140,6 +1141,16 @@ impl NodeStore {
             &context,
         )?;
         Ok(())
+    }
+
+    fn jsonl_record_limit(&self, path: &Path) -> usize {
+        if cfg!(feature = "new-devnet-accounts")
+            && path.file_name().is_some_and(|name| name == BLOCKS_APPEND_FILE)
+            && self.read_genesis().is_ok_and(|g| g.validator_profile.is_some())
+        {
+            return postfiat_types::validator_profile::MAX_PROFILE_BLOCK_BYTES;
+        }
+        MAX_JSONL_RECORD_BYTES
     }
 
     fn jsonl_envelope(&self, chain: &str, payload: Vec<u8>) -> JsonlEnvelope {
@@ -1304,6 +1315,7 @@ impl NodeStore {
         path: &Path,
         label: &str,
     ) -> io::Result<Vec<T>> {
+        let record_limit = self.jsonl_record_limit(path);
         let file = match File::open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -1346,19 +1358,19 @@ impl NodeStore {
             line.clear();
             let read = reader
                 .by_ref()
-                .take(MAX_JSONL_RECORD_BYTES as u64 + 2)
+                .take(record_limit as u64 + 2)
                 .read_until(b'\n', &mut line)?;
             if read == 0 {
                 break;
             }
             line_index = line_index.saturating_add(1);
-            if line.len() > MAX_JSONL_RECORD_BYTES.saturating_add(1) {
+            if line.len() > record_limit.saturating_add(1) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
                         "{label} `{}` line {line_index} exceeds {} bytes",
                         path.display(),
-                        MAX_JSONL_RECORD_BYTES
+                        record_limit
                     ),
                 ));
             }
@@ -1648,11 +1660,12 @@ impl NodeStore {
             return Ok(JsonlTail::from_head(&head));
         }
 
+        let record_limit = self.jsonl_record_limit(path);
         let suffix_len = len.saturating_sub(head.byte_offset);
         enforce_serialized_size(
             "JSONL crash suffix",
             suffix_len,
-            MAX_JSONL_RECORD_BYTES as u64 + 1,
+            record_limit as u64 + 1,
         )?;
         let mut open_options = OpenOptions::new();
         open_options.read(true).write(!self.read_only);
@@ -1660,7 +1673,7 @@ impl NodeStore {
         file.seek(SeekFrom::Start(head.byte_offset))?;
         let mut suffix = Vec::with_capacity(suffix_len as usize);
         (&mut file)
-            .take(MAX_JSONL_RECORD_BYTES as u64 + 2)
+            .take(record_limit as u64 + 2)
             .read_to_end(&mut suffix)?;
         self.work_counters
             .crash_suffix_bytes_read
@@ -1726,6 +1739,7 @@ impl NodeStore {
     }
 
     fn read_jsonl_tail_full_v1(&self, path: &Path) -> io::Result<JsonlTail> {
+        let record_limit = self.jsonl_record_limit(path);
         let file = File::open(path)?;
         let len = file.metadata()?.len();
         let mut reader = BufReader::new(file);
@@ -1738,7 +1752,7 @@ impl NodeStore {
             line.clear();
             let read = reader
                 .by_ref()
-                .take(MAX_JSONL_RECORD_BYTES as u64 + 2)
+                .take(record_limit as u64 + 2)
                 .read_until(b'\n', &mut line)?;
             if read == 0 {
                 break;
@@ -1815,6 +1829,7 @@ impl NodeStore {
         if tail.byte_offset == 0 {
             return Ok(());
         }
+        let record_limit = self.jsonl_record_limit(path);
         let file = File::open(path)?;
         let len = file.metadata()?.len();
         let mut reader = BufReader::new(file);
@@ -1827,12 +1842,12 @@ impl NodeStore {
             line.clear();
             let read = reader
                 .by_ref()
-                .take(MAX_JSONL_RECORD_BYTES as u64 + 2)
+                .take(record_limit as u64 + 2)
                 .read_until(b'\n', &mut line)?;
             if read == 0 {
                 break;
             }
-            if line.len() > MAX_JSONL_RECORD_BYTES.saturating_add(1) || !line.ends_with(b"\n") {
+            if line.len() > record_limit.saturating_add(1) || !line.ends_with(b"\n") {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(

@@ -1795,8 +1795,42 @@ pub(super) fn write_block_certificate_file(
     atomic_write(path, format!("{json}\n"))
 }
 
+/// Size the two standalone certificate formats by their on-disk representation.
+fn read_certificate_json<T: DeserializeOwned>(
+    path: &Path,
+    label: &str,
+    is_profile: impl FnOnce(&T) -> bool,
+) -> io::Result<T> {
+    if !cfg!(feature = "new-devnet-accounts")
+        || !std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_LOCAL_JSON_FILE_BYTES)
+    {
+        return read_json_file(path, label);
+    }
+    let limit = postfiat_types::validator_profile::MAX_PROFILE_BLOCK_BYTES as u64;
+    let mut raw = Vec::new();
+    use std::io::Read as _;
+    std::fs::File::open(path)?
+        .take(limit + 1)
+        .read_to_end(&mut raw)?;
+    if raw.len() as u64 > limit {
+        return Err(invalid_data("profile certificate exceeds its size limit"));
+    }
+    let file = serde_json::from_slice(&raw).map_err(invalid_data)?;
+    if !is_profile(&file) {
+        return Err(invalid_data(
+            "certificate exceeds the non-profile size limit",
+        ));
+    }
+    Ok(file)
+}
+
 pub(super) fn read_block_certificate_file(path: &Path) -> io::Result<BlockCertificateFile> {
-    read_json_file(path, "block certificate")
+    read_certificate_json(path, "block certificate", |file: &BlockCertificateFile| {
+        matches!(
+            file.certificate.votes,
+            postfiat_types::CertificateVotes::Precommit { .. }
+        )
+    })
 }
 
 pub(super) fn write_block_timeout_vote_file(
@@ -1822,7 +1856,13 @@ pub(super) fn write_block_timeout_certificate_file(
 pub(super) fn read_block_timeout_certificate_file(
     path: &Path,
 ) -> io::Result<BlockTimeoutCertificateFile> {
-    read_json_file(path, "block timeout certificate")
+    read_certificate_json(
+        path,
+        "block timeout certificate",
+        |file: &BlockTimeoutCertificateFile| {
+            file.certificate.votes.is_empty() && file.consensus_v2_certificate.is_some()
+        },
+    )
 }
 
 pub(super) fn write_block_equivocation_evidence_file(

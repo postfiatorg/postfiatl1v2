@@ -19,6 +19,7 @@ serde_json = { workspace = true, features = ["raw_value"] }
 sha3 = { workspace = true }
 
 [features]
+new-devnet-accounts = ["postfiat-types/new-devnet-accounts"]
 admission-work-counts = []
 block-work-counts = []
 test-ledger-faults = []

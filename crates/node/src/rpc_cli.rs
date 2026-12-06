@@ -1010,6 +1010,7 @@ fn handle_rpc_serve_connection(
     let mut in_process_read_cache_hit = false;
     let selected = context.validator_profile;
     let mut response = if selected && !postfiat_rpc_sdk::is_committee_rpc_method(&method)
+        && !postfiat_rpc_sdk::is_large_profile_submission(&method)
         && line.len() > postfiat_types::root_accounts::MAX_ROOT_RPC_BYTES {
         rpc_serve_error_response(&id, "rpc_request_too_large", "profile request exceeds the account frame limit")
     } else if let Err(error) = request.validate_with_validator_profile(selected) {
@@ -2076,7 +2077,7 @@ fn handle_rpc_serve_connection(
         }
     }
     let (response, written) = match reader.get_ref().writer() {
-        Ok(mut writer) => write_rpc_serve_response(&mut writer, response),
+        Ok(mut writer) => write_rpc_serve_response(&mut writer, response, context.validator_profile),
         Err(_) => (response, false),
     };
     if !written {
@@ -2172,10 +2173,13 @@ fn rpc_serve_connection_must_close(event: &RpcServeEventRecord) -> bool {
 /// so the caller reads an error rather than waiting for its idle timeout and
 /// the connection stays usable. Returns the response and whether its whole
 /// line was written.
-fn write_rpc_serve_response<W: Write>(stream: &mut W, response: RpcResponse) -> (RpcResponse, bool) {
+fn write_rpc_serve_response<W: Write>(stream: &mut W, response: RpcResponse, profile: bool) -> (RpcResponse, bool) {
+    let limit = if profile { postfiat_types::validator_profile::MAX_PROFILE_FRAME_BYTES as u64 }
+        else { MAX_TRANSPORT_FRAME_BYTES };
     let size = match serde_json::to_vec(&response) {
-        Ok(json) if (json.len() as u64) < MAX_TRANSPORT_FRAME_BYTES => {
-            let written = write_rpc_serve_line(stream, &response);
+        Ok(mut json) if (json.len() as u64) < limit => {
+            json.push(b'\n');
+            let written = stream.write_all(&json).and_then(|_| stream.flush()).is_ok();
             return (response, written);
         }
         Ok(json) => json.len(),
@@ -2193,7 +2197,7 @@ fn write_rpc_serve_response<W: Write>(stream: &mut W, response: RpcResponse) -> 
         &response.id,
         "rpc_response_too_large",
         &format!(
-            "rpc response of {size} bytes exceeds the {MAX_TRANSPORT_FRAME_BYTES}-byte frame limit; request less data"
+            "rpc response of {size} bytes exceeds the {limit}-byte frame limit; request less data"
         ),
     );
     let written = write_rpc_serve_line(stream, &response);
@@ -6655,12 +6659,27 @@ mod oversized_reply_tests {
         }
     }
 
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn profile_blocks_reply_survives_transport_framing() {
+        let mut response = rpc_serve_error_response("blocks", "test", "");
+        response.ok = true;
+        response.error = None;
+        response.result = Some(serde_json::json!({"blocks": ["a".repeat(2_826_861), "b".repeat(2_826_861)]}));
+        let mut frame = Vec::new();
+        let (returned, written) = write_rpc_serve_response(&mut frame, response, true);
+        assert!(returned.ok && written);
+        let line = super::read_transport_line_from(&frame[..], "profile blocks",
+            postfiat_types::validator_profile::MAX_PROFILE_FRAME_BYTES as u64).map_err(TransportLineReadError::into_message).unwrap();
+        assert_eq!(serde_json::from_str::<RpcResponse>(&line).unwrap().result, returned.result);
+    }
+
     #[test]
     fn a_write_that_fails_half_way_is_reported_and_closes_the_connection() {
         let response = rpc_serve_error_response("half", "rpc_internal", "x");
-        let (_, written) = write_rpc_serve_response(&mut FailsHalfWay(10), response.clone());
+        let (_, written) = write_rpc_serve_response(&mut FailsHalfWay(10), response.clone(), false);
         assert!(!written);
-        let (_, written) = write_rpc_serve_response(&mut Vec::new(), response.clone());
+        let (_, written) = write_rpc_serve_response(&mut Vec::new(), response.clone(), false);
         assert!(written);
         let event = |code: &str| {
             let response = rpc_serve_error_response("e", code, "x");

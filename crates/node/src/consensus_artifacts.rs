@@ -1090,6 +1090,35 @@ pub(super) fn verify_block_timeout_certificate_material(
         ));
     }
     let expected_quorum = block_certificate_quorum(expected_validators)?;
+    if genesis.validator_profile.is_some() && certificate_file.certificate.votes.is_empty() {
+        let timeout = certificate_file
+            .consensus_v2_certificate
+            .as_ref()
+            .ok_or_else(|| invalid_data("missing profile timeout certificate"))?;
+        if !consensus_v2_active_at(genesis, certificate_file.block_height)
+            || !matches!(timeout.votes, postfiat_types::TimeoutVotes::Compact { .. })
+            || timeout.phase != postfiat_types::ConsensusV2Phase::Precommit
+            || timeout.validators != expected_validators
+            || timeout.quorum != expected_quorum
+            || certificate_file.certificate.quorum != timeout.quorum
+            || certificate_file.certificate.registry_root != timeout.domain.committee_root
+            || certificate_file.certificate.high_qc_id
+                != timeout
+                    .high_qc
+                    .as_ref()
+                    .map(|qc| qc.certificate_id.as_str())
+                    .unwrap_or("")
+            || !certificate_file.hotstuff_certificate_id.is_empty()
+            || certificate_file.certificate_id != timeout.certificate_id
+            || certificate_file.consensus_v2_high_qcs.len() > expected_validators.len()
+        {
+            return Err(invalid_data(
+                "profile timeout header differs from its certificate",
+            ));
+        }
+        // Callers next verify the v2 signatures against the local height's committee.
+        return Ok(());
+    }
     if certificate_file.certificate.quorum != expected_quorum
         || certificate_file.certificate.votes.len() < expected_quorum
         || certificate_file.certificate.votes.len() > expected_validators.len()

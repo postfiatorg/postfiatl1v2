@@ -488,6 +488,17 @@
             .unwrap().validate_with_validator_profile(true).is_err());
     }
 
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn profile_submission_limits_cover_checkpoint_and_proof_payloads() {
+        for bytes in [112_000, 232_000, 2 * 1024 * 1024 + 1024] {
+            let rpc = mempool_submit_signed_asset_transaction_json_request("profile", "x".repeat(bytes));
+            assert!(is_large_profile_submission(&rpc.method));
+            rpc.validate_with_validator_profile(true).unwrap();
+        }
+        assert!(!is_large_profile_submission("mempool_submit_signed_payment_v2"));
+    }
+
     #[test]
     fn atomic_swap_request_validation_rejects_oversize_json() {
         let oversized = mempool_submit_signed_atomic_swap_transaction_json_request(

@@ -362,6 +362,8 @@ struct TransportLateVoteRelayAck {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct TransportConsensusV2VoteRequest {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    prior_qcs: Vec<postfiat_types::ConsensusV2QuorumCertificate>,
     phase: postfiat_types::ConsensusV2Phase,
     proposal: postfiat_types::ConsensusV2Proposal,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1274,6 +1276,11 @@ fn certified_send_outbox_dir(data_dir: &Path) -> PathBuf {
     data_dir.join(CERTIFIED_SEND_OUTBOX_DIR)
 }
 
+fn outbox_frame_limit(path: &Path) -> u64 {
+    path.ancestors().find(|p| p.file_name().is_some_and(|n| n == CERTIFIED_SEND_OUTBOX_DIR))
+        .and_then(Path::parent).map(transport_frame_limit).unwrap_or(MAX_TRANSPORT_FRAME_BYTES)
+}
+
 fn certified_send_completed_dir(data_dir: &Path) -> PathBuf {
     certified_send_outbox_dir(data_dir).join("completed")
 }
@@ -1445,7 +1452,7 @@ fn validate_certified_send_disposable_job_dir(
         let size_limit = if name == "job.json" || name.starts_with(".job.json.") {
             CERTIFIED_SEND_JOB_MAX_BYTES
         } else {
-            MAX_TRANSPORT_FRAME_BYTES
+            outbox_frame_limit(directory)
         };
         if metadata.len() > size_limit {
             return Err(format!(
@@ -1904,14 +1911,15 @@ fn enqueue_durable_certified_send_job(
             certificate_file.display()
         )
     })?;
-    if batch_bytes.len() as u64 > MAX_TRANSPORT_FRAME_BYTES {
+    let limit = transport_frame_limit(data_dir);
+    if batch_bytes.len() as u64 > limit {
         return Err(format!(
-            "certified send batch exceeded {MAX_TRANSPORT_FRAME_BYTES} bytes"
+            "certified send batch exceeded {limit} bytes"
         ));
     }
-    if certificate_bytes.len() as u64 > MAX_TRANSPORT_FRAME_BYTES {
+    if certificate_bytes.len() as u64 > limit {
         return Err(format!(
-            "certified send certificate exceeded {MAX_TRANSPORT_FRAME_BYTES} bytes"
+            "certified send certificate exceeded {limit} bytes"
         ));
     }
     let batch_hash = postfiat_crypto_provider::hash_hex(
@@ -2231,8 +2239,9 @@ fn read_validated_durable_certified_send_payloads(
         .map_err(|error| format!("certified send durable batch read failed: {error}"))?;
     let certificate_bytes = std::fs::read(&certificate_file)
         .map_err(|error| format!("certified send durable certificate read failed: {error}"))?;
-    if batch_bytes.len() as u64 > MAX_TRANSPORT_FRAME_BYTES
-        || certificate_bytes.len() as u64 > MAX_TRANSPORT_FRAME_BYTES
+    let limit = outbox_frame_limit(job_file);
+    if batch_bytes.len() as u64 > limit
+        || certificate_bytes.len() as u64 > limit
     {
         return Err("certified send durable payload exceeded transport bound".to_string());
     }

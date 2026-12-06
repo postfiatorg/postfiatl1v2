@@ -1311,6 +1311,7 @@ pub(crate) struct ValidatorLoopReport {
 }
 
 struct HeightContext {
+    validator_profile: bool,
     validator_ids: Vec<String>,
     quorum: usize,
     consensus_v2_active: bool,
@@ -1407,6 +1408,7 @@ fn height_context(data_dir: &Path, height: u64) -> Result<HeightContext, String>
         .is_some_and(|activation| height >= activation)
         && consensus_v2_active;
     Ok(HeightContext {
+        validator_profile: genesis.validator_profile.is_some(),
         validator_ids: validators.validator_ids(),
         quorum: validators.quorum,
         consensus_v2_active,
@@ -1459,7 +1461,7 @@ fn prune_old_loop_artifacts(loop_dir: &Path, current_height: u64) {
 ///
 /// Serve workers write `.batch.json` before `.proposal.json`, so fresh
 /// orphan files and unparseable `.proposal.json` files are left untouched.
-fn prune_old_vote_request_artifacts(vote_dir: &Path, current_height: u64) {
+fn prune_old_vote_request_artifacts(vote_dir: &Path, current_height: u64, profile: bool) {
     #[derive(serde::Deserialize)]
     struct ProposalHeightOnly {
         block_height: u64,
@@ -1496,7 +1498,7 @@ fn prune_old_vote_request_artifacts(vote_dir: &Path, current_height: u64) {
             }
             let Ok(raw) = read_bounded_transport_text(
                 &entry.path(),
-                MAX_VOTE_REQUEST_PROPOSAL_BYTES,
+                if profile { 2 * 1024 * 1024 } else { MAX_VOTE_REQUEST_PROPOSAL_BYTES },
                 "vote request proposal",
             ) else {
                 continue;
@@ -1781,9 +1783,11 @@ fn enter_height(
     state.timer_extended.retain(|(h, _)| *h >= height);
     state.verified_votes.retain(|(h, _), _| *h >= height);
     state.failed_aggregations.retain(|(h, _, _)| *h >= height);
-    state.context = Some(height_context(&runtime.config.data_dir, height)?);
+    let context = height_context(&runtime.config.data_dir, height)?;
+    let profile = context.validator_profile;
+    state.context = Some(context);
     prune_old_loop_artifacts(&runtime.loop_dir, height);
-    prune_old_vote_request_artifacts(&runtime.config.vote_dir, height);
+    prune_old_vote_request_artifacts(&runtime.config.vote_dir, height, profile);
     let pruned = postfiat_node::prune_unexecutable_mempool_entries(&runtime.config.data_dir)
         .map_err(|error| format!("validator loop mempool prune failed: {error}"))?;
     runtime.event(
