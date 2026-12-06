@@ -146,6 +146,25 @@ def round_trip(binaries, directory):
     assert account["balance"] == 1000
     print("Replayed seven blocks and verified destination balance of 1000 atoms")
 
+    # A bridge simulation has a separate witness and moves bridge-local value.
+    before = rpc("account", {"address": owner})
+    def bridge(kind, name, *arguments, accepted=True):
+        path = name + ".bridge"
+        node("bridge-batch-" + kind, "--domain-id", "example", "--batch-file", path, *arguments)
+        node("propose-batch", "--batch-kind", "bridge", "--batch-file", path, "--proposal-file", name + ".proposal")
+        receipt, = node("apply-bridge-batch", "--batch-file", path)
+        assert receipt["accepted"] == accepted and receipt.get("fee_charged", 0) == 0, receipt["code"]
+        assert rpc("account", {"address": owner}) == before
+        print(name, receipt["code"])
+    bridge("domain", "create-domain", "--inbound-cap", 1000, "--outbound-cap", 1000)
+    move = ["--from", owner, "--to", destination, "--asset-id", "PFT", "--amount", 20]
+    bridge("transfer", "witnessed-transfer", *move, "--witness-id", "first")
+    bridge("pause", "pause-domain")
+    bridge("transfer", "paused-transfer", *move, "--witness-id", "second", accepted=False)
+    replay = node("verify-blocks")
+    assert replay["verified"] and replay["block_count"] == 11
+    print("Replayed four bridge blocks without spending the guarded account or its allowance.")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

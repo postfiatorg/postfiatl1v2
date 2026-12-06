@@ -6303,6 +6303,11 @@ pub(super) fn execute_bridge_batch(
 ) -> Vec<Receipt> {
     let mut receipts = Vec::with_capacity(batch.actions.len());
     for (index, action) in batch.actions.iter().enumerate() {
+        // Each simulation domain can have several updates over its lifetime.
+        let domain_receipt = |domain_id: String| match genesis.root_account_hash {
+            Some(hash) => bytes_to_hex(&hash.digest(&[b"postfiat.bridge.domain-action.v2", batch.batch_id.as_bytes(), &(index as u64).to_be_bytes()])),
+            None => domain_id,
+        };
         let receipt = match action {
             BridgeAction::Domain(action) => match upsert_domain_with_metadata(
                 bridge,
@@ -6317,7 +6322,7 @@ pub(super) fn execute_bridge_batch(
                     outbound_cap: action.outbound_cap,
                 },
             ) {
-                Ok(domain) => Receipt::accepted(domain.domain_id, "bridge domain action applied"),
+                Ok(domain) => Receipt::accepted(domain_receipt(domain.domain_id), "bridge domain action applied"),
                 Err(error) => Receipt::rejected(
                     bridge_action_rejection_id(&batch.batch_id, index, error.code()),
                     error.code(),
@@ -6378,7 +6383,7 @@ pub(super) fn execute_bridge_batch(
             BridgeAction::Pause(action) => {
                 match set_domain_paused(bridge, &action.domain_id, action.paused) {
                     Ok(domain) => Receipt::accepted(
-                        domain.domain_id,
+                        domain_receipt(domain.domain_id),
                         if action.paused {
                             "bridge pause action applied"
                         } else {
