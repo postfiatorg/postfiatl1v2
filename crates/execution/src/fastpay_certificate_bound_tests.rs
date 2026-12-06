@@ -887,6 +887,21 @@ mod certified_epoch_tests {
         );
     }
     #[test]
+    fn certified_epoch_reserves_capacity_once_per_obligation() {
+        let mut ledger = LedgerState::empty();
+        ledger.everyday_key_owners = Some(Default::default());
+        let locks: Vec<_> = (0..MAX_FASTPAY_VERSION_FENCES)
+            .map(|id| id.to_string())
+            .collect();
+        let reservations = || locks.iter().flat_map(|id| [id.as_str(), id.as_str()]);
+        ensure_fastpay_obligation_capacity(&ledger, &locks[0], reservations()).unwrap();
+        assert_eq!(
+            ensure_fastpay_obligation_capacity(&ledger, "another", reservations()),
+            Err(OwnedTransferError::ResourceLimitExceeded)
+        );
+    }
+
+    #[test]
     fn certified_epoch_transfer_follows_both_rotated_accounts() {
         exercise("transfer");
     }

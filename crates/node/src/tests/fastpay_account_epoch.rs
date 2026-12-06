@@ -249,9 +249,9 @@ fn six_member_fastpay_certificate_survives_root_key_replacement() {
     .unwrap();
     // Member zero anchors its applied certificate in the actual replacement block.
     owned_unwrap_apply_v3(options(0), &cert_json, &validators[0]).unwrap();
-    for i in 0..6 {
+    for (i, id) in validators.iter().enumerate() {
         commit_control(&options(i).data_dir, if i == 2 { &guard } else { &rotate });
-        assert!(owned_unwrap_sign_v3(options(i), &signed_json, &validators[i]).is_err());
+        assert!(owned_unwrap_sign_v3(options(i), &signed_json, id).is_err());
     }
     let signed_at = |backup: &EverydayBackup, epoch, start| {
         let mut body = signed.order.clone();
@@ -428,5 +428,16 @@ fn six_member_fastpay_certificate_survives_root_key_replacement() {
         98
     );
     verify_blocks(options(1)).unwrap();
+
+    // A matching local fence cannot bypass the block's actual parent height.
+    let recovering_store = NodeStore::new(recovery);
+    let error = reconcile_certified_fastpay_pre_state_effects(
+        &recovering_store,
+        &mut recovering_store.read_ledger().unwrap(),
+        &recovering_store.read_shielded().unwrap(),
+        &blocks.blocks.last().unwrap().fastpay_pre_state_effects,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("Expired"), "{error}");
     fs::remove_dir_all(root_dir).unwrap();
 }
