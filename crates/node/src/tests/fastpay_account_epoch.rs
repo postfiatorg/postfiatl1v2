@@ -226,7 +226,8 @@ fn exercise_epoch(transactional: bool, deposit_only: bool) {
         let batch_file = root_dir.join("governed-retirement.batch");
         atomic_write(&batch_file,serde_json::to_vec(&policy).unwrap()).unwrap();
         assert!(apply_governance_batch(ApplyBatchOptions { data_dir:first.clone(), batch_file, certificate_file:None }).unwrap()[0].accepted);
-        assert_eq!(verify_blocks(NodeOptions {data_dir:first.clone()}).unwrap().block_count, height);
+        let verified = verify_blocks(NodeOptions { data_dir: first.clone() }).unwrap();
+        assert_eq!(verified.block_count, usize::try_from(height).unwrap());
         fs::remove_dir_all(root_dir).unwrap();
         return;
     }
@@ -1289,4 +1290,156 @@ fn hash_governance_schedules_and_cancels_exact_lane_controls() {
     let settled = ledger.clone();
     assert!(execute_fastlane_control(&mut ledger, &certificate, 8).is_err());
     assert_eq!(ledger, settled);
+
+    // After activation, exercise each administrative action with its normal lane preconditions.
+    let execute_scheduled = |governance: &mut GovernanceState,
+                             ledger: &mut LedgerState,
+                             action: FastLaneControlActionV1,
+                             nonce,
+                             inclusion: u64| {
+        let height = inclusion + 1;
+        let reservation = LaneControlChange::Schedule {
+            committee: committee.domain.clone(),
+            action_digest: action.digest().unwrap(),
+            effective_height: height,
+        };
+        let certificate = cert(action);
+        let before = ledger.clone();
+        assert!(execute_fastlane_control(ledger, &certificate, height).is_err());
+        assert_eq!(*ledger, before);
+        let batch = signed_batch(nonce, inclusion, reservation);
+        let receipts = apply(governance, ledger, &batch, inclusion);
+        assert!(receipts[0].accepted, "{receipts:?}");
+        let mut short = certificate.clone();
+        short.votes.pop();
+        let pending = ledger.clone();
+        assert!(execute_fastlane_control(ledger, &short, height).is_err());
+        assert_eq!(*ledger, pending);
+        execute_fastlane_control(ledger, &certificate, height).unwrap();
+        assert!(ledger.scheduled_lane_control.is_none());
+    };
+    let mut rules = Vec::new();
+    for code in ["ONE", "TWO"] {
+        let definition = AssetDefinition::new(&genesis.chain_id, "issuer", code, 1, 6).unwrap();
+        let rule = FastAssetRuleV1 {
+            asset_id: FastAssetIdV1(
+                hex_to_bytes(&definition.asset_id)
+                    .unwrap()
+                    .try_into()
+                    .unwrap(),
+            ),
+            asset_definition_hash: postfiat_execution::fastswap_bridge::asset_definition_hash(
+                &definition,
+            )
+            .unwrap(),
+            issuer_address: definition.issuer.clone(),
+            issuer_control_pubkey: keys[0].public_key.clone(),
+            requires_authorization: false,
+            freeze_enabled: false,
+            clawback_enabled: false,
+            fast_lane_enabled: true,
+            valid_from_height: 1,
+            valid_through_height: 100,
+        };
+        ledger.asset_definitions.push(definition);
+        postfiat_execution::fastswap_control::register_fastlane_asset_rule(
+            &mut ledger,
+            rule.clone(),
+        )
+        .unwrap();
+        rules.push(rule);
+    }
+    rules.sort_by_key(|rule| rule.asset_id);
+    let mut policy = FastSwapPolicySnapshotV1 {
+        domain: committee.domain.chain.clone(),
+        policy_epoch: 1,
+        policy_hash: FastSwapPolicyHashV1::ZERO,
+        pair_asset_0: rules[0].asset_id,
+        pair_asset_1: rules[1].asset_id,
+        asset_rule_hash_0: rules[0].rule_hash().unwrap(),
+        asset_rule_hash_1: rules[1].rule_hash().unwrap(),
+        price_numerator: 1,
+        price_denominator: 1,
+        rounding: FastSwapQuoteRoundingV1::Exact,
+        nav_epoch: 1,
+        market_envelope_hash: FastSwapMarketEnvelopeHashV1([21; 48]),
+        valid_from_height: 12,
+        valid_through_height: 100,
+        fee_schedule_hash: FastSwapOpaqueHashV1([22; 48]),
+        max_inputs_per_party: 1,
+        max_outputs: 2,
+        paused: false,
+    };
+    policy.policy_hash = policy.computed_hash().unwrap();
+    execute_scheduled(
+        &mut governance,
+        &mut ledger,
+        FastLaneControlActionV1::RegisterPolicy {
+            policy: policy.clone(),
+        },
+        4,
+        11,
+    );
+    assert_eq!(ledger.fastswap_policy_snapshots, vec![policy.clone()]);
+    let fence = FastLanePrepareFenceV1 {
+        committee_epoch: 1,
+        policy_epoch: 1,
+        finalized_primary_height: 14,
+    };
+    execute_scheduled(
+        &mut governance,
+        &mut ledger,
+        FastLaneControlActionV1::StopPrepare {
+            fence: fence.clone(),
+        },
+        5,
+        13,
+    );
+    assert_eq!(ledger.fast_lane_prepare_fences, vec![fence.clone()]);
+
+    let mut lane = FastLaneStateV1::empty(committee.domain.clone());
+    lane.policy_snapshots.insert(policy.policy_hash, policy);
+    lane.prepare_fences.insert(fence.policy_epoch, fence);
+    let checkpoint =
+        postfiat_execution::fastswap_checkpoint::build_fastlane_checkpoint(&lane, &ledger, None, 1)
+            .unwrap();
+    let votes = keys
+        .iter()
+        .take(5)
+        .enumerate()
+        .map(|(i, key)| {
+            let mut vote = FastLaneCheckpointVoteV1 {
+                checkpoint: checkpoint.clone(),
+                validator_id: format!("validator-{i}"),
+                signature: vec![],
+            };
+            vote.signature = postfiat_crypto_provider::ml_dsa_65_sign_with_context(
+                &key.private_key,
+                &vote.signing_bytes().unwrap(),
+                FASTLANE_CHECKPOINT_CONTEXT_V1,
+            )
+            .unwrap();
+            vote
+        })
+        .collect();
+    let final_checkpoint = FastLaneCheckpointCertificateV1 { votes };
+    postfiat_execution::fastswap_checkpoint::anchor_fastlane_checkpoint(
+        &mut ledger,
+        &final_checkpoint,
+    )
+    .unwrap();
+    let mut successor = committee.clone();
+    successor.domain.committee_epoch = 2;
+    successor.domain.committee_root = successor.computed_root().unwrap();
+    execute_scheduled(
+        &mut governance,
+        &mut ledger,
+        FastLaneControlActionV1::ActivateCommittee {
+            committee: successor.clone(),
+            final_checkpoint,
+        },
+        6,
+        15,
+    );
+    assert_eq!(ledger.fastswap_committees.last(), Some(&successor));
 }
