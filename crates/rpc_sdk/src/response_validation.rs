@@ -1157,7 +1157,7 @@ fn validate_asset_fee_quote_result(result: &Value) -> Result<(), RpcResponseVali
     u64_field(result, "mempool_pending_for_sender")?;
     nonzero_u64_field(result, "base_asset_fee")?;
     u64_field(result, "state_expansion_fee")?;
-    if transaction_kind == "replace_everyday_key" {
+    if matches!(transaction_kind, "replace_everyday_key" | "set_fastpay_guard") {
         u64_field(result, "minimum_fee")?;
     } else {
         nonzero_u64_field(result, "minimum_fee")?;
@@ -3867,7 +3867,7 @@ fn validate_unsigned_asset_transaction_fields(
     }
     validate_account_algorithm(unsigned)?;
     clean_string_field(unsigned, "source")?;
-    if transaction_kind == "replace_everyday_key" {
+    if matches!(transaction_kind, "replace_everyday_key" | "set_fastpay_guard") {
         u64_field(unsigned, "fee")?;
     } else {
         nonzero_u64_field(unsigned, "fee")?;
@@ -3877,8 +3877,13 @@ fn validate_unsigned_asset_transaction_fields(
     // before an operation with deny_unknown_fields checks its own payload.
     let transaction: postfiat_types::UnsignedAssetTransaction = serde_json::from_value(unsigned.clone())
         .map_err(|_| invalid_result("operation", "expected valid asset transaction"))?;
+    if transaction.root_business.is_some() {
+        transaction.validate().map_err(|_| invalid_result("operation", "expected valid root business authorization"))?;
+    }
     validate_typed_asset_operation_fields(
-        unsigned, transaction_kind, &transaction.signature_algorithm_id, &transaction.operation,
+        unsigned, transaction_kind,
+        if transaction.root_business.is_some() { postfiat_types::root_accounts::EVERYDAY.algorithm_id() } else { &transaction.signature_algorithm_id },
+        &transaction.operation,
     )?;
     Ok(())
 }
@@ -4012,7 +4017,7 @@ fn validate_typed_asset_operation_fields(
         ));
     }
     match operation {
-        "appoint_everyday_key" | "replace_everyday_key" if cfg!(feature = "new-devnet-accounts") => {
+        "appoint_everyday_key" | "replace_everyday_key" | "set_fastpay_guard" | "root_native_payment" if cfg!(feature = "new-devnet-accounts") => {
             if algorithm != postfiat_types::root_accounts::ROOT.algorithm_id() {
                 return Err(invalid_result("algorithm_id", "expected root control signature"));
             }
@@ -4416,7 +4421,7 @@ fn validate_offer_operation_fields(
 }
 
 fn is_supported_asset_transaction_kind(kind: &str) -> bool {
-    if cfg!(feature = "new-devnet-accounts") && matches!(kind, "appoint_everyday_key" | "replace_everyday_key" | "fund_protection") {
+    if cfg!(feature = "new-devnet-accounts") && matches!(kind, "appoint_everyday_key" | "replace_everyday_key" | "fund_protection" | "set_fastpay_guard" | "root_native_payment") {
         return true;
     }
     matches!(

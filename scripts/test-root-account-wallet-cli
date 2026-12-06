@@ -106,11 +106,28 @@ def round_trip(binaries, directory):
     commit("fund_protection")
     rpc("mempool_submit_signed_asset_transaction", {"signed_asset_transaction_json": paid})
     commit("paid replacement")
+    wallet("payment-limit", *domain, "fixture-root", 3, 0, 1000, "guard", 4)
+    rpc("mempool_submit_signed_asset_transaction", {"signed_asset_transaction_json": (directory / "guard").read_text()})
+    commit("enable guard")
+    tx = {"chain_id": domain[0], "genesis_hash": domain[1], "protocol_version": int(domain[2]),
+          "address_namespace": "postfiat.address.v1", "transaction_kind": "asset_create",
+          "operation": "asset_create", "issuer": owner, "code": "TEST", "version": 1, "precision": 6,
+          "signature_algorithm_id": "ML-DSA-87", "source": owner, "sequence": 3, "fee": 2000}
+    write("ordinary-create", tx)
+    wallet("sign", "asset", "fixture-everyday-2", 4, "ordinary-create", "day-only")
+    run("postfiat-node", "mempool-submit-signed-asset-transaction", "--data-dir", "chain",
+        "--signed-asset-transaction-json", (directory / "day-only").read_text(), rejected=True)
+    tx["sequence"] = 5
+    write("root-create", tx)
+    wallet("approve-business", "fixture-everyday-2", 4, "root-create", "create-approval")
+    wallet("cosign-business", "fixture-root", "create-approval", "dual-create")
+    rpc("mempool_submit_signed_asset_transaction", {"signed_asset_transaction_json": (directory / "dual-create").read_text()})
+    commit("dual asset creation")
     replay = node("verify-blocks")
-    assert replay["verified"] and replay["block_count"] == 5
+    assert replay["verified"] and replay["block_count"] == 7
     account = rpc("account", {"address": destination})
     assert account["balance"] == 1000
-    print("Replayed five blocks and verified destination balance of 1000 atoms")
+    print("Replayed seven blocks and verified destination balance of 1000 atoms")
 
 
 if __name__ == "__main__":
