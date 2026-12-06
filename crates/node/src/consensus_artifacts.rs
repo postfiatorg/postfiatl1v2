@@ -2589,7 +2589,7 @@ fn verify_fastpay_recovery_bootstrap_evidence(
     bootstrap: &postfiat_types::FastPayRecoveryGovernanceBootstrapV1,
 ) -> io::Result<()> {
     bootstrap
-        .validate_payload_binding()
+        .validate_payload_binding_with_profile(genesis.validator_profile.is_some())
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     verify_governance_amendment_evidence(genesis, &bootstrap.amendment)?;
     if bootstrap.payload.committee.chain_id != genesis.chain_id
@@ -3802,6 +3802,15 @@ pub(super) fn verify_fastpay_committee_rules_v1_with_min_window(
             committee.quorum
         ));
     }
+    verify_fastpay_lane_members(registry, lane_members, committee)
+}
+
+fn verify_fastpay_lane_members(
+    registry: &ValidatorRegistry,
+    lane_members: &[String],
+    committee: &postfiat_types::FastPayRecoveryCommitteeV1,
+) -> io::Result<()> {
+    let refuse = |message: String| Err(io::Error::new(io::ErrorKind::PermissionDenied, message));
     let mut active = lane_members.to_vec();
     active.sort();
     if committee
@@ -4119,15 +4128,23 @@ pub(super) fn verify_signed_governance_batch(
             amendment.quorum,
             amendment.signed_authorizations.len(),
         )?;
-        if governance.fastpay_committee_rules_v1_active(proposal_slot) {
+        let committee_rules = governance.fastpay_committee_rules_v1_active(proposal_slot);
+        if committee_rules || genesis.validator_profile.is_some() {
             let lane = lane_registry_at(genesis, governance, registry, proposal_slot)?;
-            verify_fastpay_committee_rules_v1(
-                batch.profile_approval.is_some(),
-                &validators,
-                &lane,
-                &lane_validator_ids(genesis, &lane, &validators),
-                bootstrap,
-            )?;
+            let lane_members = lane_validator_ids(genesis, &lane, &validators);
+            if committee_rules {
+                verify_fastpay_committee_rules_v1(
+                    batch.profile_approval.is_some(),
+                    &validators,
+                    &lane,
+                    &lane_members,
+                    bootstrap,
+                )?;
+            } else if lane_members.len() != validators.len()
+                || bootstrap.payload.committee.validators.len() != validators.len()
+            {
+                verify_fastpay_lane_members(&lane, &lane_members, &bootstrap.payload.committee)?;
+            }
         }
         verify_signed_governance_authorization_set(
             batch.profile_approval.is_some(),
@@ -6131,22 +6148,28 @@ pub(super) fn load_validator_pubkeys(
 pub(super) fn load_active_validator_pubkeys(
     data_dir: &std::path::Path,
 ) -> io::Result<Vec<(String, String)>> {
-    load_active_validator_pubkeys_from(data_dir, None, false)
+    Ok(load_next_validator_keys(data_dir, None, false)?.public_keys)
 }
 
-/// [`load_active_validator_pubkeys`] from `committed_registry` instead of
-/// `validator_registry.json` when given.
+/// Registered lane keys for the next block.
 pub(super) fn load_lane_registry_keys(
     data_dir: &std::path::Path,
 ) -> io::Result<Vec<(String, String)>> {
-    load_active_validator_pubkeys_from(data_dir, None, true)
+    Ok(load_next_validator_keys(data_dir, None, true)?.public_keys)
 }
 
-pub(super) fn load_active_validator_pubkeys_from(
+pub(super) struct NextValidatorKeys {
+    pub(super) active_ids: Vec<String>,
+    pub(super) public_keys: Vec<(String, String)>,
+}
+
+/// Read both sets at one height. After retirement a consensus member can
+/// hold certified effects even when it has no registered lane signing key.
+pub(super) fn load_next_validator_keys(
     data_dir: &std::path::Path,
     committed_registry: Option<&ValidatorRegistry>,
     committee_keys: bool,
-) -> io::Result<Vec<(String, String)>> {
+) -> io::Result<NextValidatorKeys> {
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis()?;
     let tip = read_chain_tip_or_reconstruct_for_genesis_read_only(&store, &genesis)?;
@@ -6156,15 +6179,17 @@ pub(super) fn load_active_validator_pubkeys_from(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block height overflow"))?;
     let (governance, registry) =
         validator_set_state_for_block_from(&store, &genesis, next_height, committed_registry)?;
-    if committee_keys {
+    let active_ids = active_validator_ids(&governance)?;
+    let public_keys = if committee_keys {
         let lane = lane_registry_at(&genesis, &governance, &registry, next_height)?;
-        validator_pubkeys_for_ids(
-            &lane,
-            &lane_validator_ids(&genesis, &lane, &active_validator_ids(&governance)?),
-        )
+        validator_pubkeys_for_ids(&lane, &lane_validator_ids(&genesis, &lane, &active_ids))?
     } else {
-        active_validator_pubkeys_in(&registry, &governance)
-    }
+        validator_pubkeys_for_ids(&registry, &active_ids)?
+    };
+    Ok(NextValidatorKeys {
+        active_ids,
+        public_keys,
+    })
 }
 
 /// The ML committee slot survives a switch of the block voting suite.

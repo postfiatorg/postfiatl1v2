@@ -11,7 +11,7 @@ use postfiat_types::{
     *,
 };
 
-mod registrations {
+pub(super) mod registrations {
     include!("../../../types/test_support/validator_registrations.rs");
 }
 

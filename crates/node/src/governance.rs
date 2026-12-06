@@ -711,7 +711,7 @@ pub fn unsigned_fastpay_recovery_governance_batch(
     .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let bootstrap = postfiat_types::FastPayRecoveryGovernanceBootstrapV1 { amendment, payload };
     bootstrap
-        .validate_payload_binding()
+        .validate_payload_binding_with_profile(genesis.validator_profile.is_some())
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let batch = build_governance_action_batch_with_fastpay_recovery_bootstrap(genesis, bootstrap)?;
     verify_governance_action_batch_id(genesis, &batch)?;
@@ -733,7 +733,7 @@ pub fn assemble_signed_fastpay_recovery_governance_bootstrap(
     let amendment = read_amendment_file(&options.signed_amendment_file)?;
     let bootstrap = postfiat_types::FastPayRecoveryGovernanceBootstrapV1 { amendment, payload };
     bootstrap
-        .validate_payload_binding()
+        .validate_payload_binding_with_profile(genesis.validator_profile.is_some())
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let batch =
         build_governance_action_batch_with_fastpay_recovery_bootstrap(&genesis, bootstrap)?;

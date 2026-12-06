@@ -925,13 +925,22 @@ pub struct FastPayRecoveryGovernanceBootstrapV1 {
 
 impl FastPayRecoveryGovernanceBootstrapV1 {
     pub fn validate_payload_binding(&self) -> Result<(), String> {
-        let validator_ids = self
-            .payload
-            .committee
-            .validators
-            .iter()
-            .map(|validator| validator.validator_id.as_str())
-            .collect::<Vec<_>>();
+        self.validate_payload_binding_with_profile(false)
+    }
+
+    pub fn validate_payload_binding_with_profile(&self, validator_profile: bool) -> Result<(), String> {
+        let voters = &self.amendment.validators;
+        let members = &self.payload.committee.validators;
+        // The signed payload hash commits every lane member and key. The
+        // block verifier resolves the exact eligible subset at this height.
+        let roster_matches = if validator_profile
+            && self.payload.committee.scheme()? == crate::validator_profile::ACTIVE
+        {
+            voters.windows(2).all(|pair| pair[0] < pair[1])
+                && members.iter().all(|member| voters.binary_search(&member.validator_id).is_ok())
+        } else {
+            members.iter().map(|member| &member.validator_id).eq(voters)
+        };
         if self.amendment.kind
             != format!(
                 "{}{}",
@@ -947,8 +956,7 @@ impl FastPayRecoveryGovernanceBootstrapV1 {
             // recovery lane; making the amendment itself wait for that height
             // would make a future activation impossible to stage on chain.
             || self.amendment.activation_height != 0
-            || self.amendment.validators.iter().map(String::as_str).collect::<Vec<_>>()
-                != validator_ids
+            || !roster_matches
             || self.amendment.paused
         {
             return Err("FastPay recovery governance payload binding is invalid".to_string());

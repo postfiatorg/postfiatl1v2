@@ -2081,8 +2081,8 @@ pub(crate) fn fastpay_local_signer_eligible(
     committee: &postfiat_types::FastPayRecoveryCommitteeV1,
     validator_id: &str,
 ) -> io::Result<bool> {
-    let registered = load_lane_registry_keys(data_dir)?;
-    if !registered.iter().any(|(id, _)| id == validator_id) {
+    let roster = load_next_validator_keys(data_dir, None, true)?;
+    if !roster.active_ids.iter().any(|id| id == validator_id) {
         return Err(fastpay_invalid_data(
             "validator is not in the local validator registry",
         ));
@@ -2090,7 +2090,7 @@ pub(crate) fn fastpay_local_signer_eligible(
     Ok(committee
         .validator_public_keys()
         .into_iter()
-        .any(|member| member.0 == validator_id && registered.contains(&member)))
+        .any(|member| member.0 == validator_id && roster.public_keys.contains(&member)))
 }
 
 /// The apply response, built before any durable write: a signed

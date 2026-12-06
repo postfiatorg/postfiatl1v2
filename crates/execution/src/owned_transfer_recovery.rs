@@ -2095,7 +2095,7 @@ pub fn execute_fastpay_recovery_governance_update_with_rules_v1(
     finalized_height: u64,
     committee_rules_v1_active: bool,
 ) -> Result<FastPayRecoveryGovernanceOutcomeV1, String> {
-    bootstrap.validate_payload_binding()?;
+    bootstrap.validate_payload_binding_with_profile(ledger.everyday_key_owners.is_some())?;
     let expected = if ledger.everyday_key_owners.is_some() { postfiat_types::validator_profile::ACTIVE } else { postfiat_crypto_provider::SignatureScheme::MlDsa65 };
     if bootstrap.payload.committee.scheme()? != expected { return Err("FastPay committee suite differs from chain profile".into()); }
     let next_policy = &bootstrap.payload.policy;

@@ -1848,30 +1848,9 @@ fn profile_activation_never_reads_the_legacy_registry() {
 #[test]
 fn retired_lane_keeps_only_members_with_an_ml_lane_key() {
     use postfiat_types::validator_profile::*;
-    let keys = (0..6)
-        .map(|_| postfiat_crypto_provider::signature::keygen(ACTIVE).unwrap())
-        .collect::<Vec<_>>();
     let mut genesis = Genesis::new_with_validator_count("profile-lane", 6);
-    genesis.validator_profile = Some(ValidatorGenesis {
-        nonce_hex: String::new(),
-        governance: vec![],
-        governance_threshold: 1,
-        validators: keys
-            .iter()
-            .enumerate()
-            .map(|(i, key)| ValidatorRegistration {
-                binding: ValidatorBinding {
-                    validator_id: format!("validator-{i}"),
-                    vote_key: bytes_to_hex(&key.public_key),
-                    emergency_key: String::new(),
-                    link_key: String::new(),
-                },
-                vote_proof: String::new(),
-                emergency_proof: String::new(),
-                link_proof: String::new(),
-            })
-            .collect(),
-    });
+    genesis.root_account_hash = Some(postfiat_types::root_accounts::ChainHash::Sha3_384);
+    let (_, keys) = super::fastpay_account_epoch::registrations::register(&mut genesis).unwrap();
     let action = |nonce, first_effective, change| ValidatorChange {
         nonce,
         first_effective,
@@ -1920,4 +1899,91 @@ fn retired_lane_keeps_only_members_with_an_ml_lane_key() {
             .iter()
             .all(|v| v.algorithm_id == ACTIVE.algorithm_id()));
     }
+    let root = unique_test_dir("retired-lane-holder");
+    std::fs::create_dir_all(&root).unwrap();
+    let store = NodeStore::new(&root);
+    store.write_genesis(&genesis).unwrap();
+    store.write_governance(&governance).unwrap();
+    write_validator_registry_file(&root.join(VALIDATOR_REGISTRY_FILE), &registry).unwrap();
+    let committee = postfiat_types::FastPayRecoveryCommitteeV1::from_public_keys_for_scheme(
+        genesis.chain_id.clone(),
+        genesis_hash(&genesis),
+        genesis.protocol_version,
+        1,
+        1,
+        10_000,
+        keys.iter()
+            .enumerate()
+            .map(|(i, (key, _, _))| (format!("validator-{i}"), bytes_to_hex(&key.public_key)))
+            .collect(),
+        ACTIVE,
+    )
+    .unwrap();
+    let active = governance.active_validators.clone();
+    let batch = unsigned_fastpay_recovery_governance_batch(
+        &genesis,
+        postfiat_types::FastPayRecoveryGovernancePayloadV1 {
+            policy: postfiat_types::FastPayRecoveryPolicyV1 {
+                schema: postfiat_types::FASTPAY_RECOVERY_POLICY_SCHEMA_V1.into(),
+                retired_schemes: Default::default(),
+                activation_height: 1,
+                max_validity_blocks: 5,
+                max_recovery_blocks: 5,
+            },
+            committee: committee.clone(),
+        },
+        active.clone(),
+        active.clone(),
+        0,
+    )
+    .expect("full governance roster can install the eligible lane roster");
+    let bootstrap = &batch.fastpay_recovery_bootstraps[0];
+    assert_eq!(bootstrap.amendment.validators, active);
+    assert!(bootstrap.validate_payload_binding().is_err());
+    for height in [2, 3] {
+        store
+            .write_chain_tip(&ChainTipState {
+                schema: CHAIN_TIP_SCHEMA.into(),
+                chain_id: genesis.chain_id.clone(),
+                genesis_hash: genesis_hash(&genesis),
+                protocol_version: genesis.protocol_version,
+                height,
+                block_hash: String::new(),
+                state_root: String::new(),
+                ordered_batch_count: 0,
+                receipt_count: 0,
+                history_base_height: 0,
+            })
+            .unwrap();
+        let eligible =
+            |id| crate::fastpay_recovery_node::fastpay_local_signer_eligible(&root, &committee, id);
+        assert!(eligible("validator-0").unwrap());
+        assert!(!eligible("validator-6").expect("admitted validator must be an unsigned holder"));
+        assert!(eligible("unknown").is_err());
+        let lane = crate::consensus_artifacts::lane_registry_at(
+            &genesis,
+            &governance,
+            &registry,
+            height + 1,
+        )
+        .unwrap();
+        let lane_members = crate::consensus_artifacts::lane_validator_ids(&genesis, &lane, &active);
+        verify_fastpay_committee_rules_v1(true, &active, &lane, &lane_members, bootstrap).unwrap();
+        let key = crate::fastpay_recovery_node::local_fastpay_signer_public_key(
+            &root,
+            &committee,
+            "validator-0",
+        )
+        .unwrap();
+        assert_eq!(key, keys[0].0.public_key);
+        assert!(
+            crate::fastpay_recovery_node::local_fastpay_signer_public_key(
+                &root,
+                &committee,
+                "validator-6"
+            )
+            .is_err()
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }
