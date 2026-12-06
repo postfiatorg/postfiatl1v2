@@ -201,7 +201,17 @@ pub(super) fn verify_blocks_from_store(
     // replayed with (decision D5): recorded below, block by block.
     let mut attendance_committees = crate::block_clock::Committees::replayed();
     let mut block_archive_keys = HashSet::new();
-    for (index, block) in blocks.blocks.iter().enumerate() {
+    let mut verify_certificate = |index: usize,
+                                  block: &BlockRecord,
+                                  parent: Option<&GovernanceState>|
+     -> io::Result<()> {
+        // A hash-governed batch may depend on a fee payer, issued custody or an
+        // installed committee. Its accepted state is available after full block replay.
+        if let Some(parent) = parent {
+            if index > 0 && blocks.blocks[index - 1].header.batch_kind == "governance" {
+                certificate_governance.clone_from(parent);
+            }
+        }
         block_archive_keys.insert((
             block.header.batch_kind.clone(),
             block.header.batch_id.clone(),
@@ -468,15 +478,35 @@ pub(super) fn verify_blocks_from_store(
             }
         }
         verify_archived_payload(&genesis, block, archive_entry)?;
-        update_governance_for_certificate_replay(
-            &mut certificate_governance,
-            &certificate_validator_registry,
-            &genesis,
-            block,
-            archive_entry,
-        )?;
+        if parent.is_none() {
+            update_governance_for_certificate_replay(
+                &mut certificate_governance,
+                &certificate_validator_registry,
+                &genesis,
+                block,
+                archive_entry,
+            )?;
+        }
         parent_hash = block.header.block_hash.clone();
-    }
+        Ok(())
+    };
+    let selected_replay_root = if genesis.root_account_hash.is_some() {
+        Some(verify_replayed_blocks_observing(
+            &store,
+            &genesis,
+            &blocks,
+            &archive,
+            &receipts,
+            policy,
+            &mut |_, _| {},
+            &mut |i, b, state| verify_certificate(i, b, Some(state)),
+        )?)
+    } else {
+        for (index, block) in blocks.blocks.iter().enumerate() {
+            verify_certificate(index, block, None)?;
+        }
+        None
+    };
 
     for (batch_kind, batch_id) in archive_keys {
         if !block_archive_keys.contains(&(batch_kind.clone(), batch_id.clone())) {
@@ -511,8 +541,10 @@ pub(super) fn verify_blocks_from_store(
         }
     }
 
-    let replay_state_root =
-        verify_replayed_blocks(&store, &genesis, &blocks, &archive, &receipts, policy)?;
+    let replay_state_root = match selected_replay_root {
+        Some(root) => root,
+        None => verify_replayed_blocks(&store, &genesis, &blocks, &archive, &receipts, policy)?,
+    };
 
     if let Some(tip) = blocks.blocks.last() {
         if tip.header.state_root != current_state_root && replay_state_root != current_state_root {
@@ -2226,6 +2258,29 @@ pub(super) fn verify_replayed_blocks_with_exports(
     policy: RegistryReplayPolicy<'_>,
     on_exports: &mut dyn FnMut(u64, Vec<postfiat_types::ExternalLaneExportPacket>),
 ) -> io::Result<String> {
+    verify_replayed_blocks_observing(
+        store,
+        genesis,
+        blocks,
+        archive,
+        persisted_receipts,
+        policy,
+        on_exports,
+        &mut |_, _, _| Ok(()),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_replayed_blocks_observing(
+    store: &NodeStore,
+    genesis: &Genesis,
+    blocks: &BlockLog,
+    archive: &BatchArchive,
+    persisted_receipts: &[Receipt],
+    policy: RegistryReplayPolicy<'_>,
+    on_exports: &mut dyn FnMut(u64, Vec<postfiat_types::ExternalLaneExportPacket>),
+    before_block: &mut dyn FnMut(usize, &BlockRecord, &GovernanceState) -> io::Result<()>,
+) -> io::Result<String> {
     let mut persisted_receipts_by_id = BTreeMap::<&str, Vec<&Receipt>>::new();
     for receipt in persisted_receipts {
         persisted_receipts_by_id
@@ -2314,7 +2369,8 @@ pub(super) fn verify_replayed_blocks_with_exports(
     }
     let mut replay_state_root;
 
-    for block in &blocks.blocks {
+    for (index, block) in blocks.blocks.iter().enumerate() {
+        before_block(index, block, &governance)?;
         validate_fastpay_pre_state_effects(&block.fastpay_pre_state_effects)?;
         validate_fastpay_anchor_height(
             &ledger,

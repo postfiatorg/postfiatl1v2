@@ -69,6 +69,7 @@ fn exercise_epoch(transactional: bool, deposit_only: bool) {
     let first = root_dir.join("validator-0");
     let mut genesis = Genesis::new_with_validator_count("postfiat-epoch-test", 6);
     genesis.ordered_history_v2_activation_height = transactional.then_some(1);
+    genesis.governance_bft_quorum_v1_activation_height = deposit_only.then_some(3);
     genesis.root_account_hash = Some(ChainHash::Sha3_384);
     let governor = postfiat_rpc_sdk::root_accounts::GovernanceBackup::generate().unwrap();
     genesis.account_governance = Some(postfiat_types::root_accounts::GovernanceRoster {
@@ -213,6 +214,19 @@ fn exercise_epoch(transactional: bool, deposit_only: bool) {
         }
         exercise_issued_owned_custody(&genesis, &domain, &root, &old, &base, &deposit_tx, &committee, height);
         exercise_independent_object(&genesis, &domain, &root, &old, &base, &deposit_tx, &committee, height);
+        // Replay the second governance nonce after the first batch installed a
+        // FastPay committee in the ledger. The certificate pass needs that accepted parent.
+        let approval: postfiat_types::root_accounts::GovernanceApproval = serde_json::from_value(
+            serde_json::json!({"nonce":2, "inclusion_height":height, "retire_everyday_at":height+10})
+        ).unwrap();
+        let id = postfiat_types::root_accounts::account_policy_batch_id(domain.chain_hash, &domain.genesis, &approval).unwrap();
+        let mut policy = GovernanceActionBatch::new(id, Vec::new());
+        policy.root_approval = Some(approval);
+        governor.approve(&domain, &mut policy, "account-governor", 0).unwrap();
+        let batch_file = root_dir.join("governed-retirement.batch");
+        atomic_write(&batch_file,serde_json::to_vec(&policy).unwrap()).unwrap();
+        assert!(apply_governance_batch(ApplyBatchOptions { data_dir:first.clone(), batch_file, certificate_file:None }).unwrap()[0].accepted);
+        assert_eq!(verify_blocks(NodeOptions {data_dir:first.clone()}).unwrap().block_count, height);
         fs::remove_dir_all(root_dir).unwrap();
         return;
     }
