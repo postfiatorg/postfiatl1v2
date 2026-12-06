@@ -1,5 +1,3 @@
-#[cfg(test)]
-use postfiat_rpc_sdk::write_request_file;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
