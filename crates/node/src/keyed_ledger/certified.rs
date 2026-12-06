@@ -78,6 +78,21 @@ pub(super) struct Evidence {
     wrapped: String,
 }
 
+#[cfg(test)]
+thread_local! {
+    static EXECUTED_HEIGHTS: std::cell::RefCell<Option<Vec<u64>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn trace_executions(f: impl FnOnce() -> io::Result<()>) -> io::Result<Vec<u64>> {
+    EXECUTED_HEIGHTS.with(|slot| {
+        *slot.borrow_mut() = Some(Vec::new());
+        let result = f();
+        let heights = slot.take().unwrap();
+        result.map(|()| heights)
+    })
+}
+
 pub(super) struct Execution {
     pub ledger: LedgerState,
     pub domains: Domains,
@@ -111,6 +126,14 @@ pub(super) fn execute_or_check_candidate(
     use crate::block_replay_wallet as replay;
     let genesis = &verifier.genesis;
     let height = block.header.height;
+    #[cfg(test)]
+    if candidate.is_none() {
+        EXECUTED_HEIGHTS.with(|slot| {
+            if let Some(heights) = slot.borrow_mut().as_mut() {
+                heights.push(height);
+            }
+        });
+    }
     if Some(height) != view.height().checked_add(1)
         || parent.history.count != view.height()
         || (height == 1 && block.header.parent_hash != "genesis")

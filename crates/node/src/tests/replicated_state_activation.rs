@@ -3093,3 +3093,26 @@ fn live_and_replay_execution_parity_checks_domain_size_before_root() {
         assert!(error.to_string().contains("replicated bridge state"), "{error}");
     }
 }
+
+#[cfg(feature = "keyed-ledger")]
+#[test]
+fn checkpoint_format_reopens_only_the_certified_suffix() -> io::Result<()> {
+    let genesis = engine_test_genesis();
+    let dir = tempfile::tempdir()?;
+    init_with_genesis(dir.path().into(), "validator-0".into(), genesis.clone())?;
+    let store = NodeStore::new(dir.path());
+    for height in 1..=2 {
+        let journal = backend_equivalence_transfer_journal(&store, &genesis);
+        let heights = crate::keyed_ledger::trace_executions(|| {
+            crate::storage_commit::apply_transactional_ordered_commit_delta(&store, &genesis, &journal, Some(1))?;
+            Ok(())
+        })?;
+        assert!(heights.is_empty(), "live commit at {height} executed heights {heights:?}");
+    }
+    let heights = crate::keyed_ledger::trace_executions(|| {
+        crate::keyed_ledger::forget_test_parent(dir.path())?;
+        crate::keyed_ledger::recover_before_service(dir.path())
+    })?;
+    assert_eq!(heights, vec![2]);
+    Ok(())
+}

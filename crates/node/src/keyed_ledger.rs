@@ -214,3 +214,11 @@ pub fn recover_before_service(data_dir: &std::path::Path) -> io::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+pub(crate) use certified::trace_executions;
+
+#[cfg(test)]
+pub(crate) fn forget_test_parent(path: &std::path::Path) -> io::Result<()> {
+    runtime::forget(path)
+}
