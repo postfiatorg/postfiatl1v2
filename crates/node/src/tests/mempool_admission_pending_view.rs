@@ -1880,6 +1880,27 @@ fn exercise_root_admission(member_count: usize) {
     fs::remove_dir_all(parent).unwrap();
 }
 
+/// Recheck the same signed request at the independent rejected-fee entry point.
+#[cfg(feature = "new-devnet-accounts")]
+fn fixture_fee_claim(kind: &str, genesis: &Genesis, ledger: &mut LedgerState,
+                     transaction: &serde_json::Value, height: u64,
+                     compatibility: postfiat_execution::AssetExecutionCompatibility, code: &str) -> Receipt {
+    let receipt = Receipt::rejected("fee-fixture", code, "local fee eligibility fixture");
+    macro_rules! claim {
+        ($entry:ident) => { postfiat_execution::$entry(genesis, ledger,
+            &serde_json::from_value(transaction.clone()).unwrap(), receipt, height, compatibility) };
+    }
+    match kind {
+        "transparent_transfer" => claim!(claim_rejected_transfer_fee),
+        "payment_v2" => claim!(claim_rejected_payment_v2_fee),
+        "atomic_swap" => claim!(claim_rejected_atomic_swap_fee),
+        "escrow_create" | "escrow_finish" | "escrow_cancel" => claim!(claim_rejected_escrow_transaction_fee),
+        "nft_mint" | "nft_transfer" | "nft_burn" => claim!(claim_rejected_nft_transaction_fee),
+        "offer_create" | "offer_cancel" | "offer_prune_ineligible" => claim!(claim_rejected_offer_transaction_fee),
+        _ => claim!(claim_rejected_asset_transaction_fee),
+    }
+}
+
 /// Runs the signed pairs from the execution inventory through the node's JSON entry point.
 #[cfg(feature = "new-devnet-accounts")]
 #[test]
@@ -2001,6 +2022,44 @@ fn guarded_asset_fixture_admission() {
         let ok = (day_error.contains("guard_requires_root") || day_error.contains("guard_limit_exceeded"))
             && dual_error.is_none();
         eprintln!("PROFILE_ADMISSION\t{label}\t{ok}\t{day_error}\t{}", dual_error.as_deref().unwrap_or("accepted"));
+        let rules = crate::execution_actions::asset_execution_compatibility_for_genesis_and_governance(&genesis, &governance)
+            .with_rejected_tx_fee_activation_height(Some(1));
+        let mut unchanged = ledger.clone();
+        let mut damaged = dual.clone();
+        let signature = if kind == "atomic_swap" { &mut damaged["authorization_1"]["signature_hex"] }
+            else { &mut damaged["signature_hex"] };
+        let mut bytes = signature.as_str().unwrap().as_bytes().to_vec();
+        bytes[0] = if bytes[0] == b'0' { b'1' } else { b'0' };
+        *signature = serde_json::Value::String(String::from_utf8(bytes).unwrap());
+        let invalid = fixture_fee_claim(kind, &genesis, &mut unchanged, &damaged, height, rules, "business_failure");
+        let guard = fixture_fee_claim(kind, &genesis, &mut unchanged, &day, height, rules, "guard_requires_root");
+        let mut charged = ledger.clone();
+        let positive = fixture_fee_claim(kind, &genesis, &mut charged, &dual, height, rules, "business_failure");
+        let terms = &dual["unsigned"];
+        let payers = if kind == "atomic_swap" {
+            ["leg_0", "leg_1"].iter().map(|leg| (&terms[*leg]["owner"], &terms[*leg]["fee"])).collect::<Vec<_>>()
+        } else {
+            vec![(terms.get("source").unwrap_or(&terms["from"]), &terms["fee"])]
+        };
+        let mut expected = ledger.clone();
+        let mut total = 0;
+        let debit_ok = payers.iter().all(|(payer, fee)| {
+            let address = payer.as_str().unwrap();
+            let fee = fee.as_u64().unwrap();
+            total += fee;
+            let initial = ledger.account(address).unwrap();
+            let after = charged.account(address).unwrap();
+            let before_root = initial.root_authority.as_ref().unwrap().root_sequence();
+            let after_root = after.root_authority.as_ref().unwrap().root_sequence();
+            let has_counter = (after_root.checked_sub(before_root), after.sequence.checked_sub(initial.sequence));
+            *expected.account_mut(address).unwrap() = after.clone();
+            initial.balance.checked_sub(fee) == Some(after.balance)
+                && matches!(has_counter, (Some(1), Some(0)) | (Some(0), Some(1)))
+        });
+        let fees_ok = invalid.fee_burned == 0 && guard.fee_burned == 0 && unchanged == ledger &&
+            debit_ok && charged == expected && total > 0 && positive.fee_burned == total && positive.fee_charged == total;
+        eprintln!("PROFILE_FEE_PAIR\t{label}\t{fees_ok}\tcharged={}\trefused={}\t{}",positive.fee_charged,invalid.fee_charged,positive.code);
+        if !fees_ok { failures.push(format!("{label}: fee eligibility")); }
         if !ok { failures.push(kind.to_owned()); }
         fs::remove_dir_all(data_dir).unwrap();
     }

@@ -50,7 +50,7 @@ for package, extra, filters in checks:
         failed = True
         print(result.stdout + result.stderr, file=sys.stderr)
     for line in result.stderr.splitlines():
-        if line.startswith(("PROFILE_ADMISSION\t", "PROFILE_FUNDED_GUARD\t")):
+        if line.startswith(("PROFILE_ADMISSION\t", "PROFILE_FUNDED_GUARD\t", "PROFILE_FEE_PAIR\t")):
             print(line)
         pair = re.search(r"PROFILE_ROLE_PAIR\t([^\t]+)\t([^\t]+)\t([^\t]+)\t(true|false)", line)
         if pair:
