@@ -1970,6 +1970,8 @@ fn debug_note_relay_preserves_an_appointed_accounts_balance_and_counters() {
     let mut apply = |pool: &mut ShieldedState, action, archive, allowed: bool| {
         let batch = build_shielded_action_batch(&genesis, vec![action]).unwrap();
         verify_shielded_action_batch_id(&genesis, &batch).unwrap();
+        let live = crate::consensus_artifacts::reject_live_legacy_cleartext_shielded_actions(&batch);
+        assert_eq!(live.is_ok(), matches!(batch.actions[0], ShieldedAction::Migrate(_)));
         let before = pool.clone();
         let receipts = execute_shielded_batch(
             &genesis,
