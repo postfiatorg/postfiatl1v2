@@ -2618,7 +2618,7 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
         let (overlay, active) = crate::mempool_proposals::protective_control_view(
             &genesis,
             &ledger,
-            &mempool,
+            &mempool.pending_asset_transactions,
             block_height,
             asset_execution_compatibility,
         );

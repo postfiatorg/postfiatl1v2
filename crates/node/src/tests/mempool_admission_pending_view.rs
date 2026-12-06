@@ -1584,21 +1584,56 @@ fn exercise_root_admission(member_count: usize) {
             let (pending_runs, pending_elapsed) = measure();
             eprintln!("ten quotes: empty={base_elapsed:?}, pending={pending_elapsed:?}, runs={pending_runs}");
             let (last, key) = members.last().unwrap();
-            submit_payment(last, &peer, key, 100);
-            assert_eq!(verify_mempool(NodeOptions {data_dir: data_dir.clone()}).unwrap().pending_count, member_count + 1);
+            let (queued, expected_balance) = if member_count == 5 {
+                // B can spend 11,000 only after the fifth appointment and its funding transfer.
+                let (b, b_key) = &members[0];
+                submit_payment(last, b, key, 6_000);
+                submit_payment(b, &peer, b_key, 11_000);
+                let (c, c_key) = &members[1];
+                let c_key = c_key.restore().unwrap();
+                let deposit = postfiat_types::OwnedDepositV1 {
+                    domain: postfiat_types::FastSwapChainDomainV1 {
+                        chain_id: domain.chain_id.clone(),
+                        genesis_hash: postfiat_types::FastSwapOpaqueHashV1(domain.genesis),
+                        protocol_version: domain.protocol_version,
+                    },
+                    source_address: c.address.to_string(), source_pubkey: c_key.public_key.clone(),
+                    sequence: 1, fee_pft: 1, destination_owner_pubkey: key.restore().unwrap().public_key.clone(),
+                    asset: "PFT".into(), amount_atoms: 17, valid_through_height: 100, nonce: [42; 32],
+                };
+                let signature = postfiat_crypto_provider::signature::sign(
+                    EVERYDAY, &c_key.private_key, &postfiat_types::root_accounts::everyday_lane_context(
+                        postfiat_types::OWNED_DEPOSIT_CONTEXT_V1, 1), &deposit.signing_bytes().unwrap(),
+                ).unwrap();
+                admit_fastlane_primary_to_mempool(&data_dir, postfiat_types::FastLanePrimaryTransactionV1 {
+                    operation: postfiat_types::FastLanePrimaryOperationV1::OwnedDeposit {
+                        signed: postfiat_types::SignedOwnedDepositV1 {deposit, signature, algorithm_id: EVERYDAY.algorithm_id().into()},
+                    },
+                }).unwrap();
+                (3, 11_000)
+            } else {
+                submit_payment(last, &peer, key, 100);
+                (1, 100)
+            };
+            assert_eq!(verify_mempool(NodeOptions {data_dir: data_dir.clone()}).unwrap().pending_count, member_count + queued);
             let mut count = member_count;
             while count > 4 {
                 let batch_file = parent.join("round.json");
                 create_mempool_batch(MempoolBatchOptions {data_dir: data_dir.clone(), batch_file: batch_file.clone(),
-                    max_transactions: member_count + 1}).unwrap();
+                    max_transactions: member_count + queued}).unwrap();
                 let receipts = apply_batch(ApplyBatchOptions {data_dir: data_dir.clone(), batch_file, certificate_file: None}).unwrap();
                 assert_eq!(receipts.len(), 4);
                 assert!(receipts.iter().all(|r| r.accepted));
                 count -= 4;
-                assert_eq!(store.read_mempool().unwrap().len(), count + 1);
+                assert_eq!(store.read_mempool().unwrap().len(), count + queued);
             }
-            include_pending("finish", count + 1);
-            assert_eq!(store.read_ledger().unwrap().account(&peer.address.to_string()).unwrap().balance, 100);
+            include_pending("finish", count + queued);
+            let ledger = store.read_ledger().unwrap();
+            assert_eq!(ledger.account(&peer.address.to_string()).unwrap().balance, expected_balance);
+            if member_count == 5 {
+                let owner = last.address.to_string();
+                assert!(ledger.owned_objects.iter().any(|o| o.owner_address.as_deref() == Some(owner.as_str()) && o.value == 17));
+            }
             assert_eq!(pending_runs, base_runs);
             fs::remove_dir_all(parent).unwrap();
             return;
