@@ -154,16 +154,46 @@ def settle_fastpay(args):
     }
     if not peers:
         raise ValueError("topology has no peers")
+    endpoint = next(iter(peers.values()))
     order_domain = order["order"]["domain"]
-    report = next(iter(peers.values())).fastpay_recovery_committee(order["order"]["recovery"]["committee_epoch"])
-    committee = report["committee"]
-    if (not report["active"] or order_domain["chain_id"] != report["chain_id"]
+    report = endpoint.fastpay_recovery_committee(order["order"]["recovery"]["committee_epoch"])
+    if (not report.get("committee") or order_domain["chain_id"] != report["chain_id"]
             or order_domain["genesis_hash"] != report["genesis_hash"]
-            or order_domain["registry_id"] != committee["registry_root"]):
-        raise ValueError("signed order must name the active committee on this chain")
+            or order_domain["registry_id"] != report["committee"]["registry_root"]):
+        raise ValueError("signed order must name its recorded committee on this chain")
+    cancelling = args.command == "cancel-fastpay"
+    if cancelling:
+        report = endpoint.fastpay_recovery_committee(args.attesting_epoch)
+    if not report.get("committee") or (not cancelling and not report["active"]):
+        raise ValueError("committee is unavailable for this order")
+    committee = report["committee"]
     voters = [member["validator_id"] for member in committee["validators"]]
     if set(voters) - peers.keys():
         raise ValueError("topology is missing committee members")
+    if cancelling:
+        height = endpoint.status()["block_height"] + 1
+        if height < order["order"]["recovery"]["recovery_closes_at_height"]:
+            raise ValueError("the signed order has not reached its decision height")
+        tagged = {"operation": args.family, "signed_order": order}
+        attestations = []
+        for voter in voters:
+            response = peers[voter].call_response("owned_cancel_attest_v3", {
+                "validator_id": voter, "order_json": json.dumps(tagged, separators=(",", ":")),
+            })["result"]
+            if (response["validator_id"] != voter or response["committee_epoch"] != committee["committee_epoch"]
+                    or response["domain"]["registry_id"] != committee["registry_root"]):
+                raise ValueError("cancel attestation names a different committee or validator")
+            attestations.append(response)
+            if len(attestations) == committee["quorum"]:
+                break
+        operation = {"kind": "fast_pay_recovery_decision", "request": {
+            "schema": "postfiat-fastpay-recovery-decision-request-v1", "submitted_at_height": height,
+            "signed_order": tagged, "cancel_attestations": sorted(attestations, key=lambda row: row["validator_id"]),
+        }}
+        with args.output.open("x", encoding="utf-8") as output:
+            json.dump({"operation": operation}, output, separators=(",", ":"))
+        print(json.dumps({"transaction_file": str(args.output), "attestations": len(attestations), "inclusion_height": height}))
+        return 0
     prefix = "owned_unwrap" if args.family == "unwrap" else "owned"
     signed = json.dumps(order, separators=(",", ":"))
     votes = [
@@ -233,6 +263,12 @@ def main():
     fastpay.add_argument("family", choices=("transfer", "unwrap"))
     fastpay.add_argument("order", type=Path, help="Signed FastPay v3 order JSON")
     fastpay.add_argument("--certificate-only", action="store_true", help="Collect votes and return the certificate for ordered recovery")
+    cancel = commands.add_parser("cancel-fastpay", help="Collect cancel attestations for a current-owner-signed, expired order")
+    cancel.add_argument("topology", type=Path, help="Network topology JSON with committee RPC endpoints")
+    cancel.add_argument("family", choices=("transfer", "unwrap"))
+    cancel.add_argument("order", type=Path, help="Current-authority signed FastPay cancellation order")
+    cancel.add_argument("output", type=Path, help="New transaction file for submit recovery")
+    cancel.add_argument("--attesting-epoch", type=int, help="Committee epoch retaining the version locks")
     recovery = commands.add_parser("prepare-recovery", help="Relay a certificate reveal or its fixed decision without new owner signatures")
     recovery.add_argument("endpoint", help="RPC host:port")
     recovery.add_argument("genesis", type=Path, help="Trusted public genesis")
@@ -276,7 +312,7 @@ def main():
             return prepare(args)
         if args.command == "inspect":
             return inspect_account(args)
-        if args.command == "fastpay":
+        if args.command in ("fastpay", "cancel-fastpay"):
             return settle_fastpay(args)
         if args.command == "objects":
             inventory = PostFiatRpcClient(args.endpoint).owned_objects_all(args.public_key.read_bytes().hex())
