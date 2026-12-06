@@ -813,6 +813,26 @@ theorem fenced_persistent_step
   rcases hf with ⟨f, hfm, hrin⟩
   exact ⟨f, by rw [hextra]; exact List.mem_append_left extra hfm, hrin⟩
 
+/-- Across a successful fixed trace, existing fence records survive unchanged and in
+    their original order. Later operations can only append decisions to the history. -/
+theorem traceFixed_fences_append_only
+    {ctx : VerificationContext} {s s' : LedgerState} {ops : List FastPayOp}
+    (h : runTraceFixed ctx s ops = .ok s') :
+    ∃ extra, s'.fences = s.fences ++ extra := by
+  induction ops generalizing s with
+  | nil =>
+    cases h
+    exact ⟨[], (List.append_nil _).symm⟩
+  | cons op rest ih =>
+    unfold runTraceFixed at h
+    cases hstep : stepFixed ctx s op with
+    | error e => simp [hstep, bind, Except.bind] at h
+    | ok mid =>
+      simp only [hstep, bind, Except.bind] at h
+      obtain ⟨first, hfirst⟩ := (stepFixed_safety hstep).1
+      obtain ⟨later, hlater⟩ := ih h
+      exact ⟨first ++ later, by rw [hlater, hfirst, List.append_assoc]⟩
+
 /-- **Multi-Step Trace Safety Theorem:**
     Across ANY arbitrary finite trace `runTraceFixed ctx s ops = .ok s'`:
     1. Every previously fenced `(id, version)` remains fenced forever.
