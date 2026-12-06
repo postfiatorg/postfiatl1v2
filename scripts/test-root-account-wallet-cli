@@ -66,8 +66,7 @@ def round_trip(binaries, directory):
         assert quote["sequence"] == epoch + 1 and (quote["minimum_fee"] == 0) == (epoch == 1)
         counters = [epoch + 1, epoch] if epoch else []
         wallet(action, *domain, "fixture-root", consent_file, *counters, quote["minimum_fee"], signed_file)
-        node("mempool-submit-signed-asset-transaction", "--signed-asset-transaction-json",
-             (directory / signed_file).read_text())
+        rpc("mempool_submit_signed_asset_transaction", {"signed_asset_transaction_json": (directory / signed_file).read_text()})
         commit(action)
 
     destination = "pf" + "ab" * 32
@@ -81,7 +80,7 @@ def round_trip(binaries, directory):
     run("postfiat-node", "mempool-submit-signed-transfer", "--data-dir", "chain",
         "--transfer-file", "retired-transfer", rejected=True)
     wallet("sign", "transfer", "fixture-everyday-1", 2, "unsigned", "current-transfer")
-    node("mempool-submit-signed-transfer", "--transfer-file", "current-transfer")
+    rpc("mempool_submit_signed_transfer", {"signed_transfer_json": (directory / "current-transfer").read_text()})
     commit("transfer")
     wallet("everyday", "fixture-everyday-2", "public-2")
     wallet("consent", *domain, owner, 2, "fixture-everyday-2", "paid-consent")
@@ -96,10 +95,9 @@ def round_trip(binaries, directory):
                                "transaction_kind": "fund_protection", "signature_algorithm_id": "ML-DSA-87",
                                "source": owner, "fee": quote["minimum_fee"], "sequence": quote["sequence"], **funding})
     wallet("sign", "asset", "fixture-everyday-1", 2, "unsigned-funding", "signed-funding")
-    node("mempool-submit-signed-asset-transaction", "--signed-asset-transaction-json",
-         (directory / "signed-funding").read_text())
+    rpc("mempool_submit_signed_asset_transaction", {"signed_asset_transaction_json": (directory / "signed-funding").read_text()})
     commit("fund_protection")
-    node("mempool-submit-signed-asset-transaction", "--signed-asset-transaction-json", paid)
+    rpc("mempool_submit_signed_asset_transaction", {"signed_asset_transaction_json": paid})
     commit("paid replacement")
     replay = node("verify-blocks")
     assert replay["verified"] and replay["block_count"] == 5

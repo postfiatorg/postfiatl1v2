@@ -93,18 +93,20 @@ use postfiat_rpc_sdk::{
     METHOD_FASTSWAP_VOTES, METHOD_FEE, METHOD_ISSUER_NFTS, METHOD_LEDGER, METHOD_MANIFESTS,
     METHOD_MARKET_OPS_STATUS, METHOD_MEMPOOL_BATCH, METHOD_MEMPOOL_STATUS,
     METHOD_MEMPOOL_SUBMIT_FASTLANE_PRIMARY, METHOD_MEMPOOL_SUBMIT_FASTLANE_PRIMARY_FINALITY,
+    METHOD_MEMPOOL_SUBMIT_SIGNED_ASSET_TRANSACTION,
     METHOD_MEMPOOL_SUBMIT_SIGNED_ATOMIC_SWAP_TRANSACTION,
     METHOD_MEMPOOL_SUBMIT_SIGNED_ATOMIC_SWAP_TRANSACTION_FINALITY,
-    METHOD_MEMPOOL_SUBMIT_SIGNED_ESCROW_TRANSACTION,
+    METHOD_MEMPOOL_SUBMIT_SIGNED_ESCROW_TRANSACTION, METHOD_MEMPOOL_SUBMIT_SIGNED_NFT_TRANSACTION,
     METHOD_MEMPOOL_SUBMIT_SIGNED_OFFER_TRANSACTION, METHOD_MEMPOOL_SUBMIT_SIGNED_PAYMENT_V2,
     METHOD_MEMPOOL_SUBMIT_SIGNED_TRANSFER, METHOD_MEMPOOL_SUBMIT_TRANSFER, METHOD_METRICS,
     METHOD_NAVCOIN_BRIDGE_CLAIMS, METHOD_NAVCOIN_BRIDGE_PACKET,
     METHOD_NAVCOIN_BRIDGE_PACKET_PREFLIGHT, METHOD_NAVCOIN_BRIDGE_RECEIPT_REPLAY,
     METHOD_NAVCOIN_BRIDGE_ROUTES, METHOD_NAVCOIN_BRIDGE_SUPPLY_STATUS,
-    METHOD_NAV_RESERVE_PROOF_STATUS, METHOD_NFT_INFO, METHOD_OFFER_FEE_QUOTE, METHOD_OFFER_INFO,
-    METHOD_OWNED_CERTIFICATE, METHOD_OWNED_OBJECTS, METHOD_OWNED_RECOVERY_CAPABILITIES,
-    METHOD_OWNED_RECOVERY_STATUS, METHOD_RECEIPTS, METHOD_SERVER_INFO, METHOD_SHIELD_BATCH_MIGRATE,
-    METHOD_SHIELD_BATCH_MINT, METHOD_SHIELD_BATCH_ORCHARD, METHOD_SHIELD_BATCH_ORCHARD_DEPOSIT,
+    METHOD_NAV_RESERVE_PROOF_STATUS, METHOD_NFT_FEE_QUOTE, METHOD_NFT_INFO, METHOD_OFFER_FEE_QUOTE,
+    METHOD_OFFER_INFO, METHOD_OWNED_CERTIFICATE, METHOD_OWNED_OBJECTS,
+    METHOD_OWNED_RECOVERY_CAPABILITIES, METHOD_OWNED_RECOVERY_STATUS, METHOD_RECEIPTS,
+    METHOD_SERVER_INFO, METHOD_SHIELD_BATCH_MIGRATE, METHOD_SHIELD_BATCH_MINT,
+    METHOD_SHIELD_BATCH_ORCHARD, METHOD_SHIELD_BATCH_ORCHARD_DEPOSIT,
     METHOD_SHIELD_BATCH_ORCHARD_WITHDRAW, METHOD_SHIELD_BATCH_SPEND, METHOD_SHIELD_BATCH_SWAP,
     METHOD_SHIELD_DISCLOSE, METHOD_SHIELD_SCAN, METHOD_SHIELD_TURNSTILE, METHOD_STATUS,
     METHOD_TRANSFER_FEE_QUOTE, METHOD_TX, METHOD_VALIDATE_LOCAL_KEYS, METHOD_VALIDATORS,
@@ -245,6 +247,12 @@ fn write_request(flags: &[String]) -> Result<(), String> {
             flag_value(flags, "--leg-1-issuer").ok_or("missing --leg-1-issuer")?,
             flag_value(flags, "--leg-1-asset-id").ok_or("missing --leg-1-asset-id")?,
             u64_flag(flags, "--leg-1-amount")?,
+        ),
+        METHOD_NFT_FEE_QUOTE => postfiat_rpc_sdk::nft_fee_quote_request(
+            id,
+            flag_value(flags, "--source").ok_or("missing --source")?,
+            flag_value(flags, "--operation-json").ok_or("missing --operation-json")?,
+            optional_u64_flag(flags, "--sequence")?,
         ),
         METHOD_ASSET_FEE_QUOTE => postfiat_rpc_sdk::asset_fee_quote_request(
             id,
@@ -438,6 +446,24 @@ fn write_request(flags: &[String]) -> Result<(), String> {
                     );
                 }
             }
+        }
+        METHOD_MEMPOOL_SUBMIT_SIGNED_ASSET_TRANSACTION => {
+            let signed = required_json_input(
+                flags,
+                "--signed-asset-transaction-json",
+                "--signed-asset-transaction-json-file",
+                "signed asset transaction",
+            )?;
+            postfiat_rpc_sdk::mempool_submit_signed_asset_transaction_json_request(id, signed)
+        }
+        METHOD_MEMPOOL_SUBMIT_SIGNED_NFT_TRANSACTION => {
+            let signed = required_json_input(
+                flags,
+                "--signed-nft-transaction-json",
+                "--signed-nft-transaction-json-file",
+                "signed NFT transaction",
+            )?;
+            postfiat_rpc_sdk::mempool_submit_signed_nft_transaction_json_request(id, signed)
         }
         METHOD_MEMPOOL_SUBMIT_SIGNED_ATOMIC_SWAP_TRANSACTION => {
             let signed_json = required_json_input(
@@ -2443,6 +2469,13 @@ fn request_kind_for_method(kind: &str, flags: &[String]) -> Result<Option<RpcReq
         METHOD_FEE => Ok(Some(RpcRequestKind::Fee)),
         METHOD_TRANSFER_FEE_QUOTE => Ok(Some(RpcRequestKind::TransferFeeQuote)),
         METHOD_ATOMIC_SWAP_FEE_QUOTE => Ok(Some(RpcRequestKind::AtomicSwapFeeQuote)),
+        METHOD_NFT_FEE_QUOTE => Ok(Some(RpcRequestKind::NftFeeQuote)),
+        METHOD_MEMPOOL_SUBMIT_SIGNED_ASSET_TRANSACTION => {
+            Ok(Some(RpcRequestKind::MempoolSubmitSignedAssetTransaction))
+        }
+        METHOD_MEMPOOL_SUBMIT_SIGNED_NFT_TRANSACTION => {
+            Ok(Some(RpcRequestKind::MempoolSubmitSignedNftTransaction))
+        }
         METHOD_ASSET_FEE_QUOTE => Ok(Some(RpcRequestKind::AssetFeeQuote)),
         METHOD_ESCROW_FEE_QUOTE => Ok(Some(RpcRequestKind::EscrowFeeQuote)),
         METHOD_OFFER_FEE_QUOTE => Ok(Some(RpcRequestKind::OfferFeeQuote)),
@@ -2598,6 +2631,13 @@ fn response_kind_for_method(
         METHOD_FEE => Ok(Some(RpcResponseKind::Fee)),
         METHOD_TRANSFER_FEE_QUOTE => Ok(Some(RpcResponseKind::TransferFeeQuote)),
         METHOD_ATOMIC_SWAP_FEE_QUOTE => Ok(Some(RpcResponseKind::AtomicSwapFeeQuote)),
+        METHOD_NFT_FEE_QUOTE => Ok(Some(RpcResponseKind::NftFeeQuote)),
+        METHOD_MEMPOOL_SUBMIT_SIGNED_ASSET_TRANSACTION => {
+            Ok(Some(RpcResponseKind::MempoolSubmitSignedAssetTransaction))
+        }
+        METHOD_MEMPOOL_SUBMIT_SIGNED_NFT_TRANSACTION => {
+            Ok(Some(RpcResponseKind::MempoolSubmitSignedNftTransaction))
+        }
         METHOD_ASSET_FEE_QUOTE => Ok(Some(RpcResponseKind::AssetFeeQuote)),
         METHOD_ESCROW_FEE_QUOTE => Ok(Some(RpcResponseKind::EscrowFeeQuote)),
         METHOD_OFFER_FEE_QUOTE => Ok(Some(RpcResponseKind::OfferFeeQuote)),
@@ -2987,6 +3027,9 @@ const CORE_REQUEST_METHODS: &[&str] = &[
     METHOD_FEE,
     METHOD_TRANSFER_FEE_QUOTE,
     METHOD_ATOMIC_SWAP_FEE_QUOTE,
+    METHOD_NFT_FEE_QUOTE,
+    METHOD_MEMPOOL_SUBMIT_SIGNED_ASSET_TRANSACTION,
+    METHOD_MEMPOOL_SUBMIT_SIGNED_NFT_TRANSACTION,
     METHOD_ASSET_FEE_QUOTE,
     METHOD_ESCROW_FEE_QUOTE,
     METHOD_OFFER_FEE_QUOTE,
@@ -3136,7 +3179,7 @@ FastSwap methods: {fastswap_request_methods}.
 Supported request kinds: {kind_methods}.
 FastLane primary submit requires exactly one of --fastlane-primary-json or --fastlane-primary-json-file.
 Account_tx request supports --address, --from-height, --to-height, and --limit.
-Asset_fee_quote and escrow_fee_quote requests support --source, --operation-json, and --sequence.
+Asset_fee_quote, nft_fee_quote and escrow_fee_quote requests support --source, --operation-json, and --sequence.
 Offer_fee_quote request supports --source, --operation-json, and --sequence. A request file may also carry the proxy parent pins (proxy_required_current_height, proxy_required_state_root, proxy_required_parent_hash, proxy_readiness_timeout_ms), as the wallet proxy sends them.
 wallet-sign-offer-transaction takes the offer_fee_quote request the caller sent (--quote-request) and signs only a quote that is for that request: same id, source, requested sequence and operation field for field, where a request that asks for expiration_height 0 matches a quote that leaves the key out. Without the request it signs nothing.
 Atomic_settlement_template request supports --left-owner, --left-recipient, --left-asset-id, --left-amount, --right-owner, --right-recipient, --right-asset-id, --right-amount, --condition, --finish-after, --cancel-after, --left-sequence, and --right-sequence.
