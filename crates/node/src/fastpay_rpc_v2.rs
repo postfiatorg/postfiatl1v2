@@ -58,9 +58,15 @@ const ML_DSA_65_SIG_BYTES: usize = 3309;
 const HASH_48_BYTES: usize = 48;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameSizeError {
+    pub len: usize,
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FastPayRpcV2DecodeError {
     UnsupportedProtocolVersion(u8),
-    FrameTooLarge(usize),
+    FrameTooLarge(FrameSizeError),
     Malformed(String),
 }
 
@@ -73,11 +79,8 @@ impl std::fmt::Display for FastPayRpcV2DecodeError {
                     "UnsupportedProtocolVersion: got {v}, expected {FASTPAY_RPC_V2_VERSION}"
                 )
             }
-            Self::FrameTooLarge(len) => {
-                write!(
-                    f,
-                    "frame length {len} exceeds cap {MAX_FASTPAY_V2_FRAME_BYTES}"
-                )
+            Self::FrameTooLarge(FrameSizeError { len, limit }) => {
+                write!(f, "frame length {len} exceeds cap {limit}")
             }
             Self::Malformed(msg) => write!(f, "malformed protobuf v2 frame: {msg}"),
         }
@@ -715,8 +718,12 @@ pub fn decode_fastpay_rpc_v2_frame_for_scheme(
         return Err(FastPayRpcV2DecodeError::UnsupportedProtocolVersion(version));
     }
     let len = u32::from_be_bytes([frame[1], frame[2], frame[3], frame[4]]) as usize;
-    if len == 0 || len > frame_limit(scheme) {
-        return Err(FastPayRpcV2DecodeError::FrameTooLarge(len));
+    let limit = frame_limit(scheme);
+    if len == 0 || len > limit {
+        return Err(FastPayRpcV2DecodeError::FrameTooLarge(FrameSizeError {
+            len,
+            limit,
+        }));
     }
     if frame.len() != 5 + len {
         return Err(FastPayRpcV2DecodeError::Malformed(format!(
@@ -737,8 +744,13 @@ fn decode_fastpay_rpc_v2_body_for_scheme(
     body: &[u8],
     scheme: postfiat_crypto_provider::SignatureScheme,
 ) -> Result<FastPayRpcV2Request, FastPayRpcV2DecodeError> {
-    if body.is_empty() || body.len() > frame_limit(scheme) {
-        return Err(FastPayRpcV2DecodeError::FrameTooLarge(body.len()));
+    let len = body.len();
+    let limit = frame_limit(scheme);
+    if len == 0 || len > limit {
+        return Err(FastPayRpcV2DecodeError::FrameTooLarge(FrameSizeError {
+            len,
+            limit,
+        }));
     }
     let fields = decode_wire_fields(body).map_err(FastPayRpcV2DecodeError::Malformed)?;
     let mut request_id = 0u64;
@@ -1389,6 +1401,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn frame_error_reports_profile_limit() {
+        let limit = postfiat_rpc_sdk::MAX_ROOT_FASTPAY_REQUEST_BYTES;
+        let len = limit + 1;
+        let mut header = vec![FASTPAY_RPC_V2_VERSION];
+        header.extend_from_slice(&(len as u32).to_be_bytes());
+        let error = decode_fastpay_rpc_v2_frame_for_scheme(
+            &header,
+            postfiat_types::root_accounts::EVERYDAY,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("frame length {len} exceeds cap {limit}")
+        );
+    }
+
+    #[test]
     fn fastpay_v2_decoder_rejects_bad_version_oversized_and_fuzz_inputs() {
         assert_eq!(
             decode_fastpay_rpc_v2_frame(&[1, 0, 0, 0, 1, 0]),
@@ -1396,7 +1425,10 @@ mod tests {
         );
         assert_eq!(
             decode_fastpay_rpc_v2_frame(&[2, 0x00, 0x01, 0x00, 0x01]),
-            Err(FastPayRpcV2DecodeError::FrameTooLarge(65_537))
+            Err(FastPayRpcV2DecodeError::FrameTooLarge(FrameSizeError {
+                len: 65_537,
+                limit: MAX_FASTPAY_V2_FRAME_BYTES
+            }))
         );
         // Deterministic pseudo-random fuzz corpus: decoder must NEVER panic on arbitrary bytes.
         let mut seed: u64 = 0x5046_5632_CAFE_BABE;

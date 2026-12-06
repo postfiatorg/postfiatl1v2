@@ -583,7 +583,7 @@ fn admit_signed_asset_transaction_to_mempool(
         let (mut overlay, active) = protective_control_view(
             &genesis,
             &ledger,
-            &updated,
+            &updated.pending_asset_transactions,
             block_height,
             asset_execution_compatibility,
         );
@@ -607,9 +607,8 @@ fn admit_signed_asset_transaction_to_mempool(
         let limit = postfiat_types::root_accounts::MAX_PENDING_ROOT_CONTROLS;
         if edit && controls.count() >= limit {
             let Some(index) =
-                root_control_eviction(&updated, &signed.unsigned.source, block_height, |account| {
-                    mempool.count(account) > 0
-                })
+                root_control_eviction(&updated, &signed.unsigned.source, block_height)
+                    .filter(|_| active.len() == limit)
             else {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
@@ -620,7 +619,7 @@ fn admit_signed_asset_transaction_to_mempool(
             overlay = protective_control_view(
                 &genesis,
                 &ledger,
-                &updated,
+                &updated.pending_asset_transactions,
                 block_height,
                 asset_execution_compatibility,
             )
@@ -944,20 +943,20 @@ pub fn admit_fastlane_primary_to_mempool(
     data_dir: &Path,
     transaction: postfiat_types::FastLanePrimaryTransactionV1,
 ) -> io::Result<MempoolFastLanePrimaryEntry> {
-    let encoded = transaction.canonical_bytes().map_err(|error| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("FastLane primary encoding failed: {error:?}"),
-        )
-    })?;
-    if encoded.len() > MAX_SIGNED_TRANSFER_JSON_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("FastLane primary transaction exceeds {MAX_SIGNED_TRANSFER_JSON_BYTES} bytes"),
-        ));
-    }
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis()?;
+    // Computing the ID encodes the transaction under this chain's canonical byte limit.
+    let tx_id = bytes_to_hex(
+        &transaction
+            .tx_id_for_profile(genesis.root_account_hash.is_some())
+            .map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("FastLane primary encoding failed: {error:?}"),
+                )
+            })?
+            .0,
+    );
     let ledger = admission_base_ledger(&store)?;
     let shielded = store.read_shielded()?;
     let mempool = admission_snapshot(&store)?;
@@ -967,17 +966,6 @@ pub fn admit_fastlane_primary_to_mempool(
             "mempool pending limit reached",
         ));
     }
-    let tx_id = bytes_to_hex(
-        &transaction
-            .tx_id()
-            .map_err(|error| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("FastLane tx id failed: {error:?}"),
-                )
-            })?
-            .0,
-    );
     if mempool.contains_tx(&tx_id) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -1504,7 +1492,6 @@ pub(super) fn root_control_eviction(
     pending: &MempoolState,
     incoming: &str,
     height: u64,
-    has_dependents: impl Fn(&str) -> bool,
 ) -> Option<usize> {
     use postfiat_types::root_accounts::{
         RootAddress, MAX_PENDING_ROOT_CONTROLS, MAX_ROOT_CONTROLS_PER_BATCH,
@@ -1524,7 +1511,7 @@ pub(super) fn root_control_eviction(
         .filter_map(|(index, entry)| {
             let account = &entry.transaction.unsigned.source;
             let rank = distance(account)?;
-            (rank > arrival && !has_dependents(account)).then_some((rank, index))
+            (rank > arrival).then_some((rank, index))
         })
         .max()
         .map(|(_, index)| index)
@@ -1534,15 +1521,14 @@ pub(super) fn root_control_eviction(
 pub(super) fn protective_control_view(
     genesis: &Genesis,
     base: &LedgerState,
-    mempool: &MempoolState,
+    asset_entries: &[MempoolAssetTransactionEntry],
     block_height: u64,
     compatibility: AssetExecutionCompatibility,
 ) -> (LedgerState, std::collections::BTreeSet<String>) {
     let mut ledger = base.clone();
     let mut active = std::collections::BTreeSet::new();
     let mut owners = std::collections::BTreeSet::new();
-    for entry in mempool
-        .pending_asset_transactions
+    for entry in asset_entries
         .iter()
         .filter(|e| e.transaction.unsigned.uses_root_authority())
     {
@@ -2669,16 +2655,10 @@ fn verify_mempool_with_prefix(
                 format!("mempool FastLane primary entry {index} has empty tx id"),
             ));
         }
-        entry.transaction.canonical_bytes().map_err(|error| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("FastLane primary encoding failed: {error:?}"),
-            )
-        })?;
         let expected_tx_id = bytes_to_hex(
             &entry
                 .transaction
-                .tx_id()
+                .tx_id_for_profile(genesis.root_account_hash.is_some())
                 .map_err(|error| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -4122,6 +4102,26 @@ fn create_mempool_batch_with_max_bytes_inner(
         }
     }
 
+    let orchard_balances = pending_asset_orchard_balances(&store, &mempool)?;
+    let root_controls_deferred = !deferred_senders.is_empty();
+    if root_controls_deferred {
+        // A deferred appointment can supply another account's funds or destination key.
+        // Validate ordinary entries against all controls before selecting this block's subset.
+        let (mut overlay, _) = protective_control_view(
+            &genesis,
+            &dry_run_ledger,
+            &remaining_asset_transactions,
+            block_height,
+            asset_execution_compatibility,
+        );
+        let execution = PendingExecution {
+            genesis: &genesis,
+            block_height,
+            compatibility: asset_execution_compatibility,
+            orchard_balances: &orchard_balances,
+        };
+        retain_executable_ordinary_entries(&mut mempool, &execution, &mut overlay);
+    }
     let pending = std::mem::take(&mut mempool.pending);
     for entry in pending {
         if selected_count >= options.max_transactions
@@ -4162,6 +4162,8 @@ fn create_mempool_batch_with_max_bytes_inner(
             selected_count = selected_count.saturating_add(1);
             used_bytes = used_bytes.saturating_add(tx_bytes);
             compact_payload.record(BatchPayloadFamily::Transfer, tx_compact_bytes);
+        } else if root_controls_deferred {
+            remaining.push(entry);
         }
     }
     let pending_payment_v2 = std::mem::take(&mut mempool.pending_payment_v2);
@@ -4204,9 +4206,10 @@ fn create_mempool_batch_with_max_bytes_inner(
             selected_count = selected_count.saturating_add(1);
             used_bytes = used_bytes.saturating_add(tx_bytes);
             compact_payload.record(BatchPayloadFamily::PaymentV2, tx_compact_bytes);
+        } else if root_controls_deferred {
+            remaining_payments_v2.push(entry);
         }
     }
-    let orchard_balances = pending_asset_orchard_balances(&store, &mempool)?;
     let pending_asset_transactions = std::mem::take(&mut mempool.pending_asset_transactions);
     let export_bound = external_lane_export_block_bound();
     let mut exports = 0_usize;
@@ -4259,6 +4262,8 @@ fn create_mempool_batch_with_max_bytes_inner(
             selected_count = selected_count.saturating_add(1);
             used_bytes = used_bytes.saturating_add(tx_bytes);
             compact_payload.record(BatchPayloadFamily::Asset, tx_compact_bytes);
+        } else if root_controls_deferred {
+            remaining_asset_transactions.push(entry);
         }
     }
     let pending_atomic_swaps = std::mem::take(&mut mempool.pending_atomic_swaps);
@@ -4307,6 +4312,8 @@ fn create_mempool_batch_with_max_bytes_inner(
             selected_count = selected_count.saturating_add(1);
             used_bytes = used_bytes.saturating_add(tx_bytes);
             compact_payload.record(BatchPayloadFamily::AtomicSwap, tx_compact_bytes);
+        } else if root_controls_deferred {
+            remaining_atomic_swaps.push(entry);
         }
     }
     let pending_fastlane_primary = std::mem::take(&mut mempool.pending_fastlane_primary);
@@ -4348,6 +4355,8 @@ fn create_mempool_batch_with_max_bytes_inner(
             selected_count = selected_count.saturating_add(1);
             used_bytes = used_bytes.saturating_add(tx_bytes);
             compact_payload.record(BatchPayloadFamily::FastLanePrimary, tx_compact_bytes);
+        } else if root_controls_deferred {
+            remaining_fastlane_primary.push(entry);
         }
     }
     let pending_escrow_transactions = std::mem::take(&mut mempool.pending_escrow_transactions);
@@ -4390,6 +4399,8 @@ fn create_mempool_batch_with_max_bytes_inner(
             selected_count = selected_count.saturating_add(1);
             used_bytes = used_bytes.saturating_add(tx_bytes);
             compact_payload.record(BatchPayloadFamily::Escrow, tx_compact_bytes);
+        } else if root_controls_deferred {
+            remaining_escrow_transactions.push(entry);
         }
     }
     let pending_nft_transactions = std::mem::take(&mut mempool.pending_nft_transactions);
@@ -4432,6 +4443,8 @@ fn create_mempool_batch_with_max_bytes_inner(
             selected_count = selected_count.saturating_add(1);
             used_bytes = used_bytes.saturating_add(tx_bytes);
             compact_payload.record(BatchPayloadFamily::Nft, tx_compact_bytes);
+        } else if root_controls_deferred {
+            remaining_nft_transactions.push(entry);
         }
     }
     let pending_offer_transactions = std::mem::take(&mut mempool.pending_offer_transactions);
@@ -4474,6 +4487,8 @@ fn create_mempool_batch_with_max_bytes_inner(
             selected_count = selected_count.saturating_add(1);
             used_bytes = used_bytes.saturating_add(tx_bytes);
             compact_payload.record(BatchPayloadFamily::Offer, tx_compact_bytes);
+        } else if root_controls_deferred {
+            remaining_offer_transactions.push(entry);
         }
     }
     drop(transactional_lease);

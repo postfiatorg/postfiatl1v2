@@ -708,9 +708,11 @@ fn reference_for_batch_with_fastlane_primary(
         validate_offer_transaction_domain(domain, transaction, index)?;
     }
     for transaction in &batch.fastlane_primary_transactions {
-        transaction.canonical_bytes().map_err(|error| {
-            AvailabilityError::new(format!("invalid FastLane primary transaction: {error:?}"))
-        })?;
+        transaction
+            .canonical_bytes_for_profile(domain.root_accounts)
+            .map_err(|error| {
+                AvailabilityError::new(format!("invalid FastLane primary transaction: {error:?}"))
+            })?;
         let chain_matches = match &transaction.operation {
             FastLanePrimaryOperationV1::Deposit { signed } => {
                 fastlane_chain_domain_matches(domain, &signed.deposit.domain)
@@ -773,11 +775,28 @@ fn reference_for_batch_with_fastlane_primary(
         &batch.offer_transactions,
     ))
     .map_err(|error| AvailabilityError::new(error.to_string()))?;
-    if payload.len() > MAX_BATCH_PAYLOAD_BYTES {
+    // The proposer isolates a recovery larger than the ordinary compact batch cap.
+    let limit = match batch.fastlane_primary_transactions.as_slice() {
+        [tx] if batch.transaction_count() == 1
+            && tx.canonical_byte_limit(domain.root_accounts)
+                == postfiat_types::MAX_ROOT_FASTPAY_REQUEST_BYTES =>
+        {
+            // Each of the eight transaction families adds a comma and a pair of brackets.
+            let header = serde_json::to_vec(&(
+                &domain.chain_id,
+                &domain.genesis_hash,
+                domain.protocol_version,
+            ))
+            .map_err(|error| AvailabilityError::new(error.to_string()))?;
+            postfiat_types::MAX_ROOT_FASTPAY_REQUEST_BYTES + header.len() + 8 * 3
+        }
+        _ => MAX_BATCH_PAYLOAD_BYTES,
+    };
+    if payload.len() > limit {
         return Err(AvailabilityError::new(format!(
             "batch payload size {} exceeds limit {}",
             payload.len(),
-            MAX_BATCH_PAYLOAD_BYTES
+            limit
         )));
     }
     let payload_hash = hash_hex("postfiat.mempool.payload.fastlane.v1", &payload);
