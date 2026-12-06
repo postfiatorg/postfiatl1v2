@@ -845,7 +845,7 @@ fn guarded_request_size_limits() {
         InitFromGenesisFileOptions,
     };
     use postfiat_rpc_sdk::root_accounts::{
-        cosign_fastpay_order, sign_control, sign_everyday_transaction, sign_fastpay_guard, Domain,
+        cosign_fastpay_order, sign_control, sign_everyday_transaction, sign_spending_guard, Domain,
         EverydayBackup, Operation, RootBackup,
     };
     use postfiat_types::{
@@ -899,7 +899,11 @@ fn guarded_request_size_limits() {
             1,
             sign_control(&root, &domain, Operation::Appoint(appointment), 1, 0, 1500),
         ),
-        (2, sign_fastpay_guard(&root, &domain, 1, true, 0)),
+        // The size rehearsal interleaves ordinary payments with the recovery.
+        (
+            2,
+            sign_spending_guard(&root, &domain, 1, 2, true, Some(100_000), 0),
+        ),
     ] {
         let tx = serde_json::from_slice(&control.unwrap()).unwrap();
         let receipt =
