@@ -20,16 +20,17 @@ pub fn restore_ledger(view: &View) -> io::Result<(LedgerState, Mirror)> {
 
 /// Rebuild pending FastPay state from a pinned block parent after a cache miss.
 /// The caller supplies the verified pending fences selected for this parent and
-/// its fee activation. The original armed epoch travels through certificate replay.
+/// the parent shielded state and its fee activation for the supply check.
 pub fn restore_fastpay_candidate(
     view: &View,
+    shielded: &crate::ShieldedState,
     effects: &[postfiat_types::FastPayVersionFenceV1],
     fee_activation: Option<u64>,
 ) -> io::Result<(LedgerState, Mirror)> {
     let (mut ledger, mirror) = restore_ledger(view)?;
     crate::block_replay_wallet::replay_confirmed_fastpay_fences_dependency_ordered(
         &mut ledger,
-        &crate::ShieldedState::empty(),
+        shielded,
         effects,
         fee_activation,
     )?;

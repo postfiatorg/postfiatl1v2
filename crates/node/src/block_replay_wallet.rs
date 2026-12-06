@@ -2306,15 +2306,18 @@ pub(super) fn verify_replayed_blocks_with_exports(
             }
         }
         #[cfg(all(test, feature = "keyed-ledger"))]
-        let alternate = if let Some(probe) =
-            keyed_probe.as_ref().filter(|_| block.header.height == 254)
-        {
-            let mut reverse = block.fastpay_pre_state_effects.clone();
-            reverse.reverse();
-            Some(probe.restored_effects(&reverse, governance.fastpay_fee_v1_activation_height())?)
-        } else {
-            None
-        };
+        let alternate =
+            if let Some(probe) = keyed_probe.as_ref().filter(|_| block.header.height == 254) {
+                let mut reverse = block.fastpay_pre_state_effects.clone();
+                reverse.reverse();
+                Some(probe.restored_effects(
+                    &shielded,
+                    &reverse,
+                    governance.fastpay_fee_v1_activation_height(),
+                )?)
+            } else {
+                None
+            };
         let effects = &block.fastpay_pre_state_effects;
         #[cfg(all(test, feature = "keyed-ledger"))]
         let reverse;

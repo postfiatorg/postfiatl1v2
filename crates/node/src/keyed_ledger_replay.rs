@@ -171,11 +171,13 @@ impl Probe {
 
     pub(super) fn restored_effects(
         &self,
+        shielded: &ShieldedState,
         effects: &[postfiat_types::FastPayVersionFenceV1],
         fee_activation: Option<u64>,
     ) -> io::Result<LedgerState> {
         let (child, parent) = crate::keyed_ledger::restore_fastpay_candidate(
             &self.engine.view()?,
+            shielded,
             effects,
             fee_activation,
         )?;
