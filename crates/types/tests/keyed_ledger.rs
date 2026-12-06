@@ -211,7 +211,10 @@ proptest! {
             if let Some(items)=v.as_array_mut().filter(|_| !has_order(field)) { items.reverse(); }
         }
         let other: LedgerState=serde_json::from_value(other).unwrap();
-        prop_assert!(entries(&other).unwrap()==encoded);
+        let reordered = entries(&other).unwrap();
+        prop_assert_eq!(&reordered, &encoded);
+        prop_assert_eq!(postfiat_state_engine::bare_root(reordered).unwrap(),
+                        postfiat_state_engine::bare_root(encoded).unwrap());
     }
 }
 
