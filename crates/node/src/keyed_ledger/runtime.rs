@@ -114,6 +114,7 @@ struct Runtime {
     mirror: Mirror,
     domains: Domains,
     genesis_state_root: String,
+    needs_restart_anchor: bool,
     prepared: Option<(BlockRecord, BatchArchiveEntry, Execution)>,
     signed_tip: Option<(Hash, Hash, String)>,
 }
@@ -204,6 +205,7 @@ impl Runtime {
                 shared.verify(view, bytes)
             }
         };
+        let mut needs_restart_anchor = false;
         let (db, ledger, mirror) = if initialize || !dir.try_exists()? {
             store.require_engine_writer()?;
             let db = Engine::create(
@@ -231,7 +233,10 @@ impl Runtime {
                         manifest: current,
                     })
                 }
-                None => config,
+                None => {
+                    needs_restart_anchor = true;
+                    config
+                }
             };
             verifier.remember_parent(genesis_digest, genesis_wrapped, ledger, mirror);
             let db = Engine::open_wait(&dir, config, verify, None)?;
@@ -257,6 +262,7 @@ impl Runtime {
             mirror,
             domains,
             genesis_state_root,
+            needs_restart_anchor,
             signed_tip,
             prepared: None,
         })
@@ -264,7 +270,9 @@ impl Runtime {
 
     fn install_cut(&mut self, store: &NodeStore) -> io::Result<()> {
         let view = self.db.view()?;
-        if view.height() <= self.db.installed_height() {
+        if view.height() == 0
+            || (view.height() == self.db.installed_height() && !self.needs_restart_anchor)
+        {
             return Ok(());
         }
         let anchor = RestartAnchor {
@@ -273,9 +281,15 @@ impl Runtime {
             domains: self.domains.clone(),
             clock: self.verifier.clock(),
         };
-        let built = self.db.begin_checkpoint(0)?.build()?;
-        store.write_engine_anchor(&built.manifest_digest(), &serde_json::to_vec(&anchor)?)?;
-        self.db.finish_checkpoint(built)?;
+        let bytes = serde_json::to_vec(&anchor)?;
+        if view.height() == self.db.installed_height() {
+            store.write_engine_anchor(&self.db.installed_manifest(), &bytes)?;
+        } else {
+            let built = self.db.begin_checkpoint(0)?.build()?;
+            store.write_engine_anchor(&built.manifest_digest(), &bytes)?;
+            self.db.finish_checkpoint(built)?;
+        }
+        self.needs_restart_anchor = false;
         self.verifier.set_base(view.id(), self.domains.clone())?;
         Ok(())
     }
@@ -422,11 +436,14 @@ impl Runtime {
                 return Err(invalid("certified engine tip differs from redb metadata"));
             }
         }
-        if pending
+        let scheduled_cut = pending
             && (cold_recovery
                 || meta.finalized_height == 1
-                || meta.finalized_height.is_multiple_of(256))
-        {
+                || meta.finalized_height.is_multiple_of(256));
+        let legacy_cut = self.needs_restart_anchor
+            && meta.finalized_height > 0
+            && store.require_engine_writer().is_ok();
+        if scheduled_cut || legacy_cut {
             self.install_cut(store)?;
         }
         if pending {

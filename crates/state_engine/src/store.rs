@@ -586,6 +586,10 @@ impl Engine {
         Ok(db)
     }
     /// Height of the installed checkpoint generation.
+    pub fn installed_manifest(&self) -> [u8; 32] {
+        self.installed
+    }
+
     pub fn installed_height(&self) -> u64 {
         self.installed_height
     }

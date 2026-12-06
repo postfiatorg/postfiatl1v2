@@ -8,7 +8,7 @@ impl NodeStore {
         self.ensure_writable()?;
         let dir = self.data_dir.join("ledger-engine-anchors");
         fs::create_dir_all(&dir)?;
-        sync_parent_dir(&self.data_dir)?;
+        sync_parent_dir(&dir)?;
         let label = format!("engine-anchor-{}", to_hex(manifest));
         let mut tags = Vec::new();
         for chunk in body.chunks(CHUNK) {
