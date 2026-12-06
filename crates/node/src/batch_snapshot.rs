@@ -1797,11 +1797,6 @@ pub fn verify_finalized_checkpoint(
                 &checkpoint.fastpay_pre_state_effects,
             )?
         || committed.state_root != checkpoint.header.state_root
-        || !checkpoint_header_roots_match(
-            genesis.validator_profile.is_some(),
-            &committed,
-            &checkpoint.header,
-        )
         || committed.block_id != checkpoint.header.block_hash
         || commit.proposal.proposer != checkpoint.header.proposer
         || commit.proposal.round.view != checkpoint.header.view
@@ -1810,6 +1805,17 @@ pub fn verify_finalized_checkpoint(
             io::ErrorKind::InvalidData,
             "consensus v2 finality certificate does not bind the exact checkpoint block and state",
         ));
+    }
+
+    if !checkpoint_header_roots_match(
+        genesis.validator_profile.is_some(), &committed, &checkpoint.header,
+    ) {
+        let message = if genesis.validator_profile.is_some() {
+            "finalized checkpoint header commitment mismatch"
+        } else {
+            "consensus v2 finality certificate does not bind the exact checkpoint block and state"
+        };
+        return Err(io::Error::new(io::ErrorKind::InvalidData, message));
     }
 
     Ok(FinalizedCheckpointVerificationReport {

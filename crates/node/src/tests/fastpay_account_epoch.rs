@@ -553,3 +553,100 @@ fn signer_readiness_uses_the_next_profile_epoch() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn persisted_profile_checkpoint_checks_each_header_commitment() {
+    let parent = unique_test_dir("persisted-profile-checkpoint");
+    fs::create_dir_all(&parent).unwrap();
+    let dir = parent.join("node");
+    let backup = parent.join("test-faucet.json");
+    let mut genesis = Genesis::new("persisted-profile-checkpoint");
+    genesis.root_account_hash = Some(ChainHash::Sha3_384);
+    let (_, members) = registrations::register(&mut genesis).unwrap();
+    init_with_genesis_and_faucet(
+        dir.clone(),
+        "validator-0".into(),
+        genesis.clone(),
+        GenesisFaucetKeyTarget::WriteOutsideDataDir(backup.clone()),
+    )
+    .unwrap();
+    let key = &members[0].0;
+    write_validator_key_file(
+        &dir.join(VALIDATOR_KEYS_FILE),
+        &ValidatorKeyFile {
+            validators: vec![ValidatorKeyRecord {
+                node_id: "validator-0".into(),
+                algorithm_id: key.scheme.algorithm_id().into(),
+                public_key_hex: bytes_to_hex(&key.public_key),
+                private_key_hex: bytes_to_hex(&key.private_key),
+            }],
+        },
+    )
+    .unwrap();
+    let domain = Domain {
+        chain_hash: ChainHash::Sha3_384,
+        chain_id: genesis.chain_id.clone(),
+        genesis: hex_to_bytes(&genesis_hash(&genesis))
+            .unwrap()
+            .try_into()
+            .unwrap(),
+        protocol_version: genesis.protocol_version,
+    };
+    let root: RootBackup = serde_json::from_slice(&fs::read(backup).unwrap()).unwrap();
+    let appointment = EverydayBackup::generate()
+        .unwrap()
+        .consent(&domain, root.address, 0)
+        .unwrap();
+    let tx = sign_control(&root, &domain, Operation::Appoint(appointment), 1, 0, 1500).unwrap();
+    commit_control(&dir, std::str::from_utf8(&tx).unwrap());
+    let verify = || {
+        verify_finalized_checkpoint(NodeOptions {
+            data_dir: dir.clone(),
+        })
+    };
+    assert_eq!(verify().unwrap().checkpoint_height, 1);
+    let store = NodeStore::new(&dir);
+    let original = store.read_blocks().unwrap();
+    assert_eq!(original.blocks.len(), 1);
+    assert!(original.blocks[0].header.consensus_v2_commit.is_some());
+    for field in [
+        "pftl_uniswap_receipt_root",
+        "external_lane_export_root",
+        "block_time_ms",
+        "late_votes",
+    ] {
+        let mut damaged = original.clone();
+        let header = &mut damaged.blocks[0].header;
+        match field {
+            "pftl_uniswap_receipt_root" => header.pftl_uniswap_receipt_root = Some("a".repeat(96)),
+            "external_lane_export_root" => header.external_lane_export_root = Some("b".repeat(96)),
+            "block_time_ms" => header.block_time_ms = Some(header.block_time_ms.unwrap_or(0) + 1),
+            "late_votes" => header.late_votes.push(LateBlockVote {
+                block_height: 1,
+                block_id: header.block_hash.clone(),
+                validator: "validator-0".into(),
+                algorithm_id: key.scheme.algorithm_id().into(),
+                signature_hex: String::new(),
+            }),
+            _ => unreachable!(),
+        }
+        store.write_blocks(&damaged).unwrap();
+        assert_eq!(
+            store.read_blocks().unwrap().blocks[0]
+                .header
+                .consensus_v2_commit,
+            original.blocks[0].header.consensus_v2_commit
+        );
+        let error = verify().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            error
+                .to_string()
+                .contains("checkpoint header commitment mismatch"),
+            "{field}: {error}"
+        );
+    }
+    store.write_blocks(&original).unwrap();
+    assert!(verify().unwrap().verified);
+    fs::remove_dir_all(parent).unwrap();
+}
