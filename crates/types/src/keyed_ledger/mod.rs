@@ -11,7 +11,7 @@ use serde::{de::DeserializeOwned, Serialize};
 use std::{collections::BTreeMap, io, sync::Arc};
 pub use tracked::{CollectionVersion, LedgerMap, LedgerOption, LedgerVec};
 
-pub type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
+pub type Rows = imbl::OrdMap<Vec<u8>, Vec<u8>>;
 pub type Changes = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
 
 fn bad(reason: &'static str) -> io::Error {
@@ -187,6 +187,7 @@ impl<T: Serialize + DeserializeOwned> Field for LedgerOption<T> {
 
 /// Byte image of the last projected ledger. The epoch binds per-field journals
 /// to that exact parent. A branch from any older epoch is still diffed safely.
+#[derive(Clone)]
 pub struct Mirror {
     epoch: Arc<()>,
     rows: Rows,
@@ -351,7 +352,14 @@ macro_rules! schema {
                 }
             }
             order::restore(&mut ledger,rows)?;
-            if entries(&ledger)? != *rows { return Err(bad("noncanonical or orphan ledger row")); }
+            // Each account is one unique tag-1 row. Its decoder has already checked
+            // both its canonical bytes and its address against the row key.
+            let accounts = std::mem::take(&mut ledger.accounts);
+            let other_rows = entries(&ledger)?;
+            ledger.accounts = accounts;
+            if !other_rows.iter().eq(rows.range(vec![2]..)) {
+                return Err(bad("noncanonical or orphan ledger row"));
+            }
             Ok(ledger)
         }
 

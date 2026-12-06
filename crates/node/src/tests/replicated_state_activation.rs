@@ -3146,6 +3146,39 @@ fn background_checkpoint() -> io::Result<()> {
 
 #[cfg(feature = "keyed-ledger")]
 #[test]
+fn background_checkpoint_after_restart_recovery() -> io::Result<()> {
+    for reopen in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let genesis = engine_test_genesis();
+        init_with_genesis(dir.path().into(), "validator-0".into(), genesis.clone())?;
+        let store = NodeStore::new(dir.path());
+        let apply = || {
+            let journal = backend_equivalence_transfer_journal(&store, &genesis);
+            crate::storage_commit::apply_transactional_ordered_commit_delta(&store, &genesis, &journal, Some(1))
+        };
+        apply()?;
+        let base = crate::keyed_ledger::export_checkpoint(dir.path(), &dir.path().join("first"))?;
+        let barrier = std::fs::File::open(dir.path().join("ledger-engine/archive"))?;
+        barrier.lock()?;
+        apply()?;
+        if reopen {
+            crate::keyed_ledger::forget_test_parent(dir.path())?;
+            crate::keyed_ledger::recover_before_service(dir.path())?;
+        }
+        apply()?;
+        apply()?;
+        crate::keyed_ledger::FULL_RESTORES.lock().unwrap().insert(base.block_hash.clone(), 0);
+        drop(barrier);
+        let cut = crate::keyed_ledger::export_checkpoint(dir.path(), &dir.path().join("second"))?;
+        assert_eq!(cut.height, 4);
+        let restores = crate::keyed_ledger::FULL_RESTORES.lock().unwrap().remove(&base.block_hash);
+        assert_eq!(restores, Some(0), "background checkpoint");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "keyed-ledger")]
+#[test]
 fn background_checkpoint_restart_recovery() -> io::Result<()> {
     use std::os::unix::process::ExitStatusExt;
     for stage in [

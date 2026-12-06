@@ -22,7 +22,7 @@ fn account_row(index: u64, balance: u64) -> (Vec<u8>, Vec<u8>) {
         .write_rows(1, &mut rows)
         .expect("encode account");
     assert_eq!(rows.len(), 1);
-    rows.pop_first().expect("account row")
+    rows.into_iter().next().expect("account row")
 }
 
 fn one_write(height: u64) -> Change {

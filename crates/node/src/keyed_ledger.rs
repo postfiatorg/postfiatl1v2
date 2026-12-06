@@ -6,9 +6,21 @@ use postfiat_types::{
 };
 use std::io;
 
+#[cfg(test)]
+pub(crate) static FULL_RESTORES: std::sync::Mutex<std::collections::BTreeMap<String, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
 /// Reconstruct the typed ledger from one pinned, authenticated engine view.
 /// Raw identities and explicit order links reconstruct the execution collections.
 pub fn restore_ledger(view: &View) -> io::Result<(LedgerState, Mirror)> {
+    #[cfg(test)]
+    if let Some(count) = FULL_RESTORES
+        .lock()
+        .unwrap()
+        .get_mut(&postfiat_crypto_provider::bytes_to_hex(&view.id()))
+    {
+        *count += 1;
+    }
     let mut rows = Rows::new();
     view.visit(|k, v| {
         rows.insert(k.to_vec(), v.to_vec());

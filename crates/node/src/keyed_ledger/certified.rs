@@ -386,6 +386,7 @@ impl Evidence {
 pub(super) struct Verifier {
     pub genesis: Genesis,
     replay_parent: Mutex<Option<ReplayParent>>,
+    checkpoint_parent: Mutex<Option<ReplayParent>>,
     parents: Mutex<BTreeMap<Hash, u64>>,
     clock: Mutex<Vec<BlockRecord>>,
     origin: (Hash, Domains),
@@ -393,11 +394,23 @@ pub(super) struct Verifier {
     cursor: Mutex<Option<(Hash, Domains)>>,
     prepared: Mutex<Option<(Hash, Hash, Block, Domains)>>,
 }
-struct ReplayParent {
+#[derive(Clone)]
+pub(super) struct ReplayParent {
     id: Hash,
     wrapped: Hash,
     ledger: LedgerState,
     mirror: Mirror,
+}
+
+impl ReplayParent {
+    pub(super) fn snapshot(view: &View, ledger: &LedgerState, mirror: &Mirror) -> Self {
+        Self {
+            id: view.id(),
+            wrapped: view.wrapped(),
+            ledger: ledger.clone(),
+            mirror: mirror.clone(),
+        }
+    }
 }
 
 impl Verifier {
@@ -405,6 +418,7 @@ impl Verifier {
         Ok(Self {
             genesis,
             replay_parent: Mutex::new(None),
+            checkpoint_parent: Mutex::new(None),
             parents: Mutex::new(BTreeMap::from([(id, 0)])),
             clock: Mutex::new(Vec::new()),
             origin: (id, initial),
@@ -421,8 +435,9 @@ impl Verifier {
             base: Mutex::new(self.base.lock().unwrap().clone()),
             cursor: Mutex::new(None),
             clock: Mutex::new(self.clock()),
-            prepared: Mutex::new(self.prepared.lock().unwrap().clone()),
-            replay_parent: Mutex::new(None),
+            prepared: Mutex::new(None),
+            replay_parent: Mutex::new(self.checkpoint_parent.lock().unwrap().clone()),
+            checkpoint_parent: Mutex::new(None),
         }
     }
 
@@ -439,16 +454,38 @@ impl Verifier {
     // A cached execution becomes usable only when a published view confirms
     // both its certified block ID and its wrapped root.
     pub fn take_parent(&self, view: &View) -> io::Result<(LedgerState, Mirror)> {
-        if let Some(parent) = self
+        let (ledger, mirror) = if let Some(parent) = self
             .replay_parent
             .lock()
             .unwrap()
             .take()
             .filter(|parent| parent.id == view.id() && parent.wrapped == view.wrapped())
         {
-            Ok((parent.ledger, parent.mirror))
+            (parent.ledger, parent.mirror)
         } else {
-            super::restore_ledger(view)
+            super::restore_ledger(view)?
+        };
+        self.remember_installed_parent(view, &ledger, &mirror);
+        Ok((ledger, mirror))
+    }
+
+    pub(super) fn remember_installed_parent(
+        &self,
+        view: &View,
+        ledger: &LedgerState,
+        mirror: &Mirror,
+    ) {
+        let installed = self
+            .base
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(self.origin.0, |(id, _)| *id);
+        if view.id() == installed {
+            self.checkpoint_parent
+                .lock()
+                .unwrap()
+                .get_or_insert_with(|| ReplayParent::snapshot(view, ledger, mirror));
         }
     }
 
@@ -526,11 +563,17 @@ impl Verifier {
         Err(invalid("missing authenticated checkpoint parent"))
     }
 
-    pub fn set_base(&self, id: Hash, domains: Domains) -> io::Result<()> {
+    pub fn set_base(
+        &self,
+        id: Hash,
+        domains: Domains,
+        parent: Option<ReplayParent>,
+    ) -> io::Result<()> {
         let mut parents = self.parents.lock().unwrap();
         parents.retain(|_, height| *height > domains.history.count);
         parents.insert(id, domains.history.count);
         self.replay_parent.lock().unwrap().take();
+        *self.checkpoint_parent.lock().unwrap() = parent;
         *self.base.lock().unwrap() = Some((id, domains));
         Ok(())
     }

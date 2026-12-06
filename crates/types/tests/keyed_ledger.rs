@@ -39,6 +39,25 @@ proptest! {
 }
 
 #[test]
+fn background_checkpoint() {
+    let mut ledger = LedgerState::empty();
+    ledger.accounts.push(Account::new("parent", 12, None));
+    let mut live = Mirror::new(&mut ledger).unwrap();
+    let pinned = live.clone();
+    assert!(pinned.rows().ptr_eq(live.rows()));
+    ledger.accounts.push(Account::new("child", 3, None));
+    live.advance(&mut ledger).unwrap();
+    assert_eq!(decode(pinned.rows()).unwrap().accounts.len(), 1);
+    assert_eq!(decode(live.rows()).unwrap().accounts.len(), 2);
+    let mut rows = pinned.rows().clone();
+    let key = [vec![1], b"parent".to_vec()].concat();
+    let mut value = vec![b' '];
+    value.extend_from_slice(&rows[&key]);
+    rows.insert(key, value);
+    assert!(decode(&rows).is_err());
+}
+
+#[test]
 fn rejects_gaps_unknown_tags_and_noncanonical_values() {
     let mut ledger = LedgerState::empty();
     ledger.fastswap_activation_height = Some(7);

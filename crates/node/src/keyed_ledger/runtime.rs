@@ -143,6 +143,7 @@ impl CutJob {
 }
 
 struct CapturedCut {
+    parent: ReplayParent,
     anchor: RestartAnchor,
     checkpoint: Option<postfiat_state_engine::Checkpoint>,
     installed: [u8; 32],
@@ -150,6 +151,7 @@ struct CapturedCut {
 }
 
 struct BuiltCut {
+    parent: ReplayParent,
     anchor: RestartAnchor,
     built: Option<postfiat_state_engine::BuiltCheckpoint>,
     manifest: [u8; 32],
@@ -164,6 +166,7 @@ impl CapturedCut {
             .map_or(self.installed, |cut| cut.manifest_digest());
         store.write_engine_anchor(&manifest, &serde_json::to_vec(&self.anchor)?)?;
         Ok(BuiltCut {
+            parent: self.parent,
             anchor: self.anchor,
             built,
             manifest,
@@ -173,6 +176,7 @@ impl CapturedCut {
 
     fn run(self, store: &NodeStore, path: &Path, job: &CutJob) -> io::Result<()> {
         let BuiltCut {
+            parent,
             anchor,
             built,
             manifest,
@@ -189,7 +193,7 @@ impl CapturedCut {
             })?;
             runtime
                 .verifier
-                .set_base(digest(&anchor.block_hash)?, anchor.domains)?;
+                .set_base(digest(&anchor.block_hash)?, anchor.domains, Some(parent))?;
             runtime.needs_restart_anchor = false;
             store.prune_engine_anchors(&manifest)?;
             Ok(runtime.db.take_index_retirement())
@@ -342,7 +346,7 @@ impl Runtime {
             let config = match anchor {
                 Some((current, anchor)) if Some(anchor.height) != pending_height => {
                     let tip_id = digest(&anchor.block_hash)?;
-                    verifier.set_base(tip_id, anchor.domains)?;
+                    verifier.set_base(tip_id, anchor.domains, None)?;
                     verifier.restore_clock(anchor.clock);
                     config.with_anchor(postfiat_state_engine::Anchor {
                         chain_id: chain.to_vec(),
@@ -364,6 +368,7 @@ impl Runtime {
             let (ledger, mirror) = verifier.take_parent(&db.view()?)?;
             (db, ledger, mirror)
         };
+        verifier.remember_installed_parent(&db.view()?, &ledger, &mirror);
         // A missing record is reconstructed by catch_up using live execution.
         opening_redo.lock().unwrap().take();
         let (domains, signed_tip) = match db.tip_evidence() {
@@ -416,6 +421,7 @@ impl Runtime {
             )
         };
         Ok(CapturedCut {
+            parent: ReplayParent::snapshot(&view, &self.ledger, &self.mirror),
             anchor,
             checkpoint,
             installed,
@@ -472,6 +478,7 @@ impl Runtime {
             return Ok(());
         }
         let BuiltCut {
+            parent,
             anchor,
             built,
             manifest,
@@ -486,7 +493,7 @@ impl Runtime {
             Ok(())
         })?;
         self.verifier
-            .set_base(digest(&anchor.block_hash)?, anchor.domains)?;
+            .set_base(digest(&anchor.block_hash)?, anchor.domains, Some(parent))?;
         self.needs_restart_anchor = false;
         self.db.collect()?;
         store.prune_engine_anchors(&manifest)
