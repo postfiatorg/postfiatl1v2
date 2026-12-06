@@ -732,6 +732,28 @@ mod certified_epoch_tests {
             votes,
         };
         let mut revealed_before_rotation = ledger.clone();
+        if path == "next-block-suites" {
+            let mut scheduled = policy.clone();
+            scheduled.retired_schemes.insert(EVERYDAY.algorithm_id().into(), 103);
+            let with_schedule = FastPayRecoveryVerificationContext {policy: &scheduled, ..ctx};
+            for (tip, allowed) in [(101, true), (102, false), (103, false)] {
+                let result = verify_owned_unwrap_certificate_v3_with_owner_profile(
+                    &cert, with_schedule, tip, OwnedAccountAuthority::Appointed(ledger.account(&owner)),
+                );
+                assert_eq!(result.is_ok(), allowed, "offline verifier at {tip}: {result:?}");
+            }
+            return;
+        }
+        if path == "cancel-suites" {
+            let mut scheduled = policy.clone();
+            scheduled.retired_schemes.insert(EVERYDAY.algorithm_id().into(), 113);
+            let cancel = FastPaySignedOrderV1::Unwrap(signed.clone());
+            for (tip, allowed) in [(111, true), (112, false), (113, false)] {
+                let result = validate_fastpay_cancel_attestation_request_v1(&ledger, &cancel, &domain, 7, &scheduled, tip);
+                assert_eq!(result.is_ok(), allowed, "cancel attestation at {tip}: {result:?}");
+            }
+            return;
+        }
         if path == "recovery" {
             record_fastpay_recovery_reveal_v1(&mut revealed_before_rotation,
                 FastPayCertificateV1::Unwrap(cert.clone()), ctx, 111).unwrap();
@@ -949,6 +971,14 @@ mod certified_epoch_tests {
     #[test]
     fn certified_epoch_transfer_follows_both_rotated_accounts() {
         exercise("transfer");
+    }
+    #[test]
+    fn offline_verifier_next_block_suite_boundary() {
+        exercise("next-block-suites");
+    }
+    #[test]
+    fn cancel_attestation_next_block_suite_boundary() {
+        exercise("cancel-suites");
     }
     #[test]
     fn certified_epoch_suite_retirement() {

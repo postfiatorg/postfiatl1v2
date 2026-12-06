@@ -626,7 +626,9 @@ fn certificate_owner_from_account<'a>(
         let root = account.root_authority.as_ref().ok_or(OwnedTransferError::OwnerAuthFailed)?;
         let epoch = recovery.owner_key_epoch.ok_or(OwnedTransferError::OwnerAuthFailed)?;
         let row = root.epoch_at_start(epoch, recovery.valid_from_height).ok_or(OwnedTransferError::OwnerAuthFailed)?;
-        check_fastpay_suites(policy, height, row.guard)?;
+        // Offline verification receives the finalized tip. The certificate can
+        // first settle in its successor; the order validity window still uses the tip.
+        check_fastpay_suites(policy, height.saturating_add(1), row.guard)?;
         return Ok(OwnedAccountAuthority::Epoch(row, &root.root_public_key_hex));
     }
     let _ = (policy, height);
@@ -1996,7 +1998,7 @@ pub fn validate_fastpay_cancel_attestation_request_v1(
         signed_order.recovery(),
         FastPayAuthorityUse::Cancel,
         policy,
-        current_height,
+        current_height.saturating_add(1),
     )?;
     ensure_fastpay_inputs_unfenced(ledger, signed_order.inputs())?;
     match signed_order {

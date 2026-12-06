@@ -1550,3 +1550,59 @@ fn everyday_public_key_read_requests() {
     }
     fs::remove_dir_all(root).unwrap();
 }
+
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+fn request_file_profile_follows_effective_data_dir() {
+    use postfiat_node::{
+        init_chain_from_genesis_file, GenesisFaucetKeyTarget, InitFromGenesisFileOptions,
+    };
+    use postfiat_types::{
+        root_accounts::{ChainHash, EVERYDAY},
+        Genesis,
+    };
+    let parent = unique_root();
+    fs::create_dir_all(&parent).unwrap();
+    let chain = parent.join("root-profile");
+    let legacy = parent.join("legacy");
+    for (data_dir, enabled) in [(&chain, true), (&legacy, false)] {
+        let mut genesis = Genesis::new_with_validator_count("file-read-test", 1);
+        genesis.root_account_hash = enabled.then_some(ChainHash::Sha3_384);
+        let file = parent.join("genesis.json");
+        fs::write(&file, serde_json::to_vec(&genesis).unwrap()).unwrap();
+        init_chain_from_genesis_file(
+            InitFromGenesisFileOptions {
+                data_dir: data_dir.clone(),
+                node_id: "validator-0".into(),
+                genesis_file: file,
+            },
+            GenesisFaucetKeyTarget::WriteOutsideDataDir(
+                parent.join(format!("test-account-{enabled}")),
+            ),
+        )
+        .unwrap();
+    }
+    let path = parent.join("request.json");
+    for (effective, fallback, ok) in [
+        (&chain, None, true),
+        (&chain, Some(&legacy), true),
+        (&legacy, Some(&chain), false),
+    ] {
+        let req = RpcRequest::empty("file", "fastpay_fee_quote")
+            .with_param("data_dir", effective)
+            .unwrap()
+            .with_param("owner_pubkey_hex", "ab".repeat(EVERYDAY.public_key_len()))
+            .unwrap();
+        fs::write(&path, serde_json::to_vec(&req).unwrap()).unwrap();
+        let mut cmd = Command::new(node_bin());
+        cmd.args(["rpc", "--unsafe-devnet-json-storage", "--request-file"])
+            .arg(&path);
+        if let Some(dir) = fallback {
+            cmd.arg("--data-dir").arg(dir);
+        }
+        let out = cmd.output().unwrap();
+        let response: RpcResponse = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(response.ok, ok, "{:?}", response.error);
+    }
+    fs::remove_dir_all(parent).unwrap();
+}
