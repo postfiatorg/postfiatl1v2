@@ -7528,6 +7528,24 @@ mod tests {
             .expect("initialize lease test store");
     }
 
+    #[cfg(feature = "ledger-engine")]
+    #[test]
+    fn limits_and_deadlines() {
+        let dir = TestDir::new("limits-and-deadlines");
+        let key = lease_test_key(&dir);
+        let held = TransactionalStore::open_with_integrity_key(&dir.0, key).unwrap();
+        lease_initialize(&held);
+        let busy = NodeStore::published_transactional_meta(&dir.0).unwrap_err();
+        assert_eq!(busy.kind(), io::ErrorKind::WouldBlock);
+        drop(held);
+        assert_eq!(
+            NodeStore::published_transactional_meta(&dir.0)
+                .unwrap()
+                .finalized_height,
+            0
+        );
+    }
+
     #[test]
     fn writer_lease_releases_database_when_idle() {
         let dir = TestDir::new("writer-lease-release");

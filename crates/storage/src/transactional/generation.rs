@@ -145,7 +145,29 @@ impl NodeStore {
             return Ok(held.meta()?);
         }
         let reader = Self::try_new_read_only(data_dir)?;
-        Ok(reader.transactional_store()?.meta()?)
+        let budget = lease::writer_lease_deadline().min(std::time::Duration::from_millis(100));
+        let deadline = std::time::Instant::now() + budget;
+        loop {
+            match reader.transactional_store() {
+                Ok(store) => return Ok(store.meta()?),
+                Err(error) if error.is_database_contention() => {
+                    // A local writer may have finished binding its generation while we opened.
+                    if let Some(held) = validated_handle(data_dir) {
+                        return Ok(held.meta()?);
+                    }
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        return Err(StorageError::new(
+                            StorageErrorCode::WriterBusy,
+                            "publication read deadline exhausted",
+                        )
+                        .into());
+                    }
+                    std::thread::sleep(remaining.min(std::time::Duration::from_millis(5)));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 
     pub fn open_transactional_store(&self) -> StorageResult<TransactionalStore> {
