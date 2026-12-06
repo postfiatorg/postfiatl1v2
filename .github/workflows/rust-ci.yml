@@ -42,7 +42,7 @@ jobs:
       - name: cargo check
         run: cargo check --workspace --all-targets --locked
       - name: cargo clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --features postfiat-state-engine/work-counts --locked -- -D warnings
 
   test:
     # The node crate's tests. Those named orchard run in test-node-orchard,
