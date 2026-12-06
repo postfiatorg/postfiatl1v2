@@ -1789,8 +1789,31 @@ fn guarded_asset_fixture_admission() {
         let data_dir = unique_test_dir("account-admission-pair");
         let store = NodeStore::new(&data_dir);
         store.init(&genesis, &NodeState::initialized("fixture")).unwrap();
-        store.write_ledger(&ledger).unwrap();
-        let mut tip = reconstruct_chain_tip_for_genesis(&store, &genesis).unwrap();
+        let mut governance = store.read_governance().unwrap();
+        for feature in [
+            postfiat_types::GOVERNANCE_KIND_REQUIRE_MEMO_V2_ACTIVATION_HEIGHT,
+            postfiat_types::GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT,
+            postfiat_types::GOVERNANCE_KIND_EXTERNAL_LANE_EXPORT_ROOT_ACTIVATION_HEIGHT,
+            postfiat_types::GOVERNANCE_KIND_YOLO_TARGET_ACTIVATION_HEIGHT,
+            postfiat_types::GOVERNANCE_KIND_ATOMIC_SWAP_ACTIVATION_HEIGHT,
+        ] {
+            let mut row = super::vault_bridge_governed_route::amendment(feature, 1, 0);
+            row.chain_id.clone_from(&genesis.chain_id);
+            row.genesis_hash = genesis_hash(&genesis);
+            row.protocol_version = genesis.protocol_version;
+            governance.apply(row);
+        }
+        store.write_governance(&governance).unwrap();
+        let tip = store.write_ledger(&ledger).and_then(|()| reconstruct_chain_tip_for_genesis(&store, &genesis));
+        let mut tip = match tip {
+            Ok(tip) => tip,
+            Err(error) => {
+                eprintln!("PROFILE_ADMISSION\t{kind}\tfalse\tfixture state\t{error}");
+                failures.push(kind.to_owned());
+                fs::remove_dir_all(data_dir).unwrap();
+                continue;
+            }
+        };
         tip.height = height - 1;
         store.write_chain_tip(&tip).unwrap();
         let submit = |tx: &serde_json::Value| {

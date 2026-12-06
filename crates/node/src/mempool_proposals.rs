@@ -127,14 +127,40 @@ pub fn submit_signed_payment_v2_json_to_mempool(
 pub fn submit_signed_asset_transaction_json_to_mempool(
     options: SignedAssetTransactionJsonSubmitOptions,
 ) -> io::Result<MempoolAssetTransactionEntry> {
-    if options.signed_asset_transaction_json.len() > MAX_SIGNED_TRANSFER_JSON_BYTES {
-        return Err(io::Error::new(
+    let length = options.signed_asset_transaction_json.len();
+    let oversized = || {
+        io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("signed asset transaction JSON exceeds {MAX_SIGNED_TRANSFER_JSON_BYTES} bytes"),
-        ));
-    }
+        )
+    };
+    let extra = if length > MAX_SIGNED_TRANSFER_JSON_BYTES {
+        if !cfg!(feature = "new-devnet-accounts")
+            || length
+                > MAX_SIGNED_TRANSFER_JSON_BYTES + postfiat_types::root_accounts::MAX_ROOT_RPC_BYTES
+            || NodeStore::new(&options.data_dir)
+                .read_genesis()?
+                .root_account_hash
+                .is_none()
+        {
+            return Err(oversized());
+        }
+        length - MAX_SIGNED_TRANSFER_JSON_BYTES
+    } else {
+        0
+    };
     let signed: SignedAssetTransaction =
         serde_json::from_str(&options.signed_asset_transaction_json).map_err(invalid_data)?;
+    if extra != 0 {
+        let root = postfiat_types::root_accounts::ROOT;
+        if signed.unsigned.root_business.is_none()
+            || signed.algorithm_id != root.algorithm_id()
+            || signed.signature_hex.len() != 2 * root.signature_len()
+            || extra > 2 * root.signature_len()
+        {
+            return Err(oversized());
+        }
+    }
     admit_signed_asset_transaction_to_mempool(&options.data_dir, signed)
 }
 
