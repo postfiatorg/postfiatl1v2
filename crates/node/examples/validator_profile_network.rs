@@ -203,15 +203,38 @@ fn main() -> Result<()> {
         genesis_hash: chain.clone(),
         protocol_version: g.protocol_version,
     };
-    let amendment = postfiat_consensus_cobalt::ratify_governance_amendment(
-        &domain,
-        &postfiat_consensus_cobalt::EssentialSubsetConfig::all_of(names.clone()),
+    let amendments = [
         postfiat_types::GOVERNANCE_KIND_REQUIRE_MEMO_V2_ACTIVATION_HEIGHT,
-        26,
-        names,
-    )?;
-    let mut memo = postfiat_node::build_governance_action_batch(&g, vec![amendment], vec![])?;
+        postfiat_types::GOVERNANCE_KIND_YOLO_TARGET_ACTIVATION_HEIGHT,
+    ]
+    .into_iter()
+    .map(|kind| {
+        postfiat_consensus_cobalt::ratify_governance_amendment(
+            &domain,
+            &postfiat_consensus_cobalt::EssentialSubsetConfig::all_of(names.clone()),
+            kind,
+            26,
+            names.clone(),
+        )
+    })
+    .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut memo = postfiat_node::build_governance_action_batch(&g, amendments, vec![])?;
     approve(&mut memo, 4, 25)?;
     write(dir, "memo-governance.json", &memo)?;
+    let proof: serde_json::Value = serde_json::from_str(include_str!(
+        "../../execution/testdata/yolo-target-v1-synthetic-proof.json"
+    ))?;
+    let public = postfiat_crypto_provider::hex_to_bytes(
+        proof["publicValuesHex"].as_str().ok_or("public values")?,
+    )?;
+    let values = postfiat_types::YoloTargetPublicValuesV1::decode(&public)?;
+    write(
+        dir,
+        "target-proof.json",
+        &serde_json::json!({
+            "values": values, "public": public, "vkey": proof["program"]["programVkey"],
+            "proof": postfiat_crypto_provider::hex_to_bytes(proof["proofCalldataHex"].as_str().ok_or("proof")?)?
+        }),
+    )?;
     Ok(())
 }

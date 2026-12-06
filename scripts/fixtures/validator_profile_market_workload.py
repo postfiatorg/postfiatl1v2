@@ -1,6 +1,7 @@
 """Ordered, signed market transactions for the six-validator rehearsal."""
 
 import hashlib
+import json
 
 
 def fx_packet(owner, base_asset, quote_asset):
@@ -36,7 +37,9 @@ def fx_packet(owner, base_asset, quote_asset):
     return packet
 
 
-def submit_market_operation(height, ledger, owner, second, second_key, asset, submit):
+def submit_market_operation(
+    height, ledger, owner, second, second_key, asset, submit, fixtures
+):
     if height == 29:
         submit(
             dict(
@@ -95,15 +98,28 @@ def submit_market_operation(height, ledger, owner, second, second_key, asset, su
     elif height == 34:
         submit(
             dict(
+                operation="nav_profile_register",
+                registrant=owner,
+                verifier_kind="multi-fetch-quorum",
+                max_snapshot_age_blocks=100,
+                challenge_window_blocks=2,
+                max_epoch_gap_blocks=100,
+                min_attestations=1,
+                valuation_policy_hash="42" * 48,
+            )
+        )
+    elif height == 35:
+        submit(
+            dict(
                 operation="nav_asset_register",
                 **nav_fields,
                 reserve_operator=owner,
-                proof_profile="nitro-reserve-v0",
+                proof_profile=ledger["nav_proof_profiles"][0]["profile_id"],
                 valuation_unit="usd_1e6",
                 redemption_account=owner,
             )
         )
-    elif height == 35:
+    elif height == 36:
         submit(
             dict(
                 operation="trust_set",
@@ -115,7 +131,7 @@ def submit_market_operation(height, ledger, owner, second, second_key, asset, su
             sender=second,
             key=second_key,
         )
-    elif height == 36:
+    elif height == 37:
         submit(
             dict(
                 operation="nav_attestor_register",
@@ -126,24 +142,39 @@ def submit_market_operation(height, ledger, owner, second, second_key, asset, su
             sender=second,
             key=second_key,
         )
-    elif height == 37:
+    elif height in (38, 45):
         submit(
             dict(
                 operation="nav_reserve_submit",
                 **nav_fields,
-                **epoch,
+                epoch=1 if height == 38 else 2,
+                reserve_packet_hash=packet_hash if height == 38 else "bc" * 48,
+                reserve_accounts=[second],
                 submitter=owner,
                 nav_per_unit=982300,
                 circulating_supply=1000,
                 verified_net_assets=982300000,
-                proof_profile="nitro-reserve-v0",
+                proof_profile=ledger["nav_proof_profiles"][0]["profile_id"],
                 source_root="01" * 48,
                 attestor_root="02" * 48,
             )
         )
-    elif height == 38:
-        submit(dict(operation="nav_epoch_finalize", **nav_fields, **epoch))
     elif height == 39:
+        submit(
+            dict(
+                operation="nav_reserve_attest",
+                attestor=second,
+                asset_id=nav,
+                **epoch,
+                **{"pass": True},
+                observation_root="01" * 48,
+            ),
+            sender=second,
+            key=second_key,
+        )
+    elif height == 40:
+        submit(dict(operation="nav_epoch_finalize", **nav_fields, **epoch))
+    elif height == 41:
         submit(
             dict(
                 operation="nav_mint_at_nav",
@@ -153,7 +184,7 @@ def submit_market_operation(height, ledger, owner, second, second_key, asset, su
                 amount=100,
             )
         )
-    elif height == 40:
+    elif height == 42:
         submit(
             dict(
                 operation="nav_redeem_at_nav",
@@ -165,7 +196,7 @@ def submit_market_operation(height, ledger, owner, second, second_key, asset, su
             sender=second,
             key=second_key,
         )
-    elif height == 41:
+    elif height == 43:
         submit(
             dict(
                 operation="nav_redeem_settle",
@@ -174,7 +205,7 @@ def submit_market_operation(height, ledger, owner, second, second_key, asset, su
                 settlement_receipt_hash="ef" * 48,
             )
         )
-    elif height == 42:
+    elif height == 44:
         submit(
             dict(
                 operation="nav_halt",
@@ -183,18 +214,62 @@ def submit_market_operation(height, ledger, owner, second, second_key, asset, su
                 reason="fixture_complete",
             )
         )
-    elif height == 43:
+    elif height == 46:
         submit(
             dict(
-                operation="nav_profile_register",
-                registrant=owner,
-                verifier_kind="multi-fetch-quorum",
-                max_snapshot_age_blocks=100,
-                challenge_window_blocks=2,
-                max_epoch_gap_blocks=100,
-                min_attestations=1,
-                valuation_policy_hash="42" * 48,
-            )
+                operation="nav_reserve_challenge",
+                challenger=second,
+                asset_id=nav,
+                epoch=2,
+                reserve_packet_hash="bc" * 48,
+                challenge_hash="ef" * 48,
+                bond=1,
+            ),
+            sender=second,
+            key=second_key,
         )
+    elif height in (47, 48):
+        proof = json.loads((fixtures / "target-proof.json").read_text())
+        if height == 47:
+            fields = {
+                k: proof["values"][k]
+                for k in (
+                    "program_sha256",
+                    "methodology_sha256",
+                    "parameter_manifest_sha256",
+                    "collection_manifest_sha256",
+                    "series_id_sha256",
+                    "underlier_id_sha256",
+                    "epoch_sha256",
+                    "prior_state_sha256",
+                )
+            }
+            submit(
+                dict(
+                    operation="yolo_target_register_v1",
+                    registrant=owner,
+                    submitter=second,
+                    **fields,
+                    sp1_program_vkey=proof["vkey"],
+                    replay_id_sha256="ab" * 32,
+                    activation_height=48,
+                )
+            )
+        else:
+            submit(
+                dict(
+                    operation="yolo_target_submit_v1",
+                    submitter=second,
+                    registration_id=ledger["yolo_target_registrations"][0][
+                        "registration_id"
+                    ],
+                    replay_id_sha256="ab" * 32,
+                    values=proof["values"],
+                    sp1_proof_bytes=proof["proof"],
+                    sp1_public_values=proof["public"],
+                ),
+                sender=second,
+                key=second_key,
+            )
     else:
         raise ValueError(f"no market transaction at {height}")
