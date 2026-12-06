@@ -1568,6 +1568,16 @@ fn fastpay_certificate_owner(certificate: &postfiat_types::FastPayCertificateV1)
     }
 }
 
+/// The historical owner descriptor decides the phase; the executing certificate
+/// still verifies all of the signatures required for that descriptor.
+pub fn fastpay_certificate_root_authorized(
+    ledger: &LedgerState,
+    certificate: &postfiat_types::FastPayCertificateV1,
+) -> Result<bool, OwnedTransferError> {
+    fastpay_owner_profile(ledger, fastpay_certificate_owner(certificate),
+        certificate.recovery(), FastPayAuthorityUse::Certificate).map(|owner| owner.guarded())
+}
+
 fn recovery_owner_matches(ledger: &LedgerState, certificate: &postfiat_types::FastPayCertificateV1, key: &str) -> bool {
     let original = fastpay_certificate_owner(certificate);
     original == key || appointed_binding(ledger, original)

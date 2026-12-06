@@ -172,7 +172,7 @@ fn live_and_replayed(
         batch,
         &block,
         governance,
-        &[],
+        &crate::ShieldedState::empty(),
     )
     .expect("archive replay");
     assert_eq!(
@@ -543,7 +543,7 @@ fn issued_payment_v2_uses_recipient_validation_and_exposes_memos() {
         payload_json: serde_json::to_string(&batch).unwrap(),
     };
     let by_tx = receipts.iter().map(|receipt| (receipt.tx_id.as_str(), receipt)).collect();
-    let rows = account_tx_rows_for_archived_block(None, &block, &archive, &by_tx).unwrap();
+    let rows = account_tx_rows_for_archived_block(false, None, &block, &archive, &by_tx).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].memo_count, Some(1));
     assert_eq!(rows[0].memos.as_ref().unwrap()[0].memo_data_text.as_deref(), Some("cust-42"));

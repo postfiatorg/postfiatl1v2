@@ -319,7 +319,7 @@ fn recipient_format_rule_gates_live_execution_and_archive_replay_identically() {
             &batch,
             &block,
             governance,
-            &[],
+            &crate::ShieldedState::empty(),
         )
         .expect("archive replay");
         (receipts, replay_ledger)

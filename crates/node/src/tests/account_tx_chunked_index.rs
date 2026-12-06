@@ -335,7 +335,7 @@ pub(super) fn write_v2_account_tx_index(data_dir: &Path) -> BTreeMap<String, Vec
         from.get_or_insert(block.header.height);
         to = Some(block.header.height);
         blocks += 1;
-        for row in account_tx_rows_for_block(None, block, &archive, &receipt_by_tx).expect("rows") {
+        for row in account_tx_rows_for_block(false, None, block, &archive, &receipt_by_tx).expect("rows") {
             rows += 1;
             accounts
                 .entry(row.from_address.clone())

@@ -556,6 +556,16 @@ fn exercise_epoch(transactional: bool, deposit_only: bool) {
             .balance,
         98
     );
+    let anchor = blocks.blocks.last().unwrap();
+    let fence = &anchor.fastpay_pre_state_effects[0];
+    let FastPayRecoveryDecisionV1::Confirmed { order_digest, .. } = &fence.decision else { unreachable!() };
+    let control_tx: SignedAssetTransaction = serde_json::from_str(&rotate).unwrap();
+    assert_eq!(anchor.receipt_ids, vec![asset_transaction_tx_id(&control_tx), order_digest.clone()]);
+    let direct_finality = tx_finality(TxFinalityQueryOptions {data_dir: options(0).data_dir, tx_id: order_digest.clone(), audit_block_log: false}).unwrap();
+    assert_eq!(direct_finality.receipt_index, 1);
+    assert_eq!(direct_finality.receipt.fee_burned, 1);
+    assert!(!direct_finality.transaction_rows.is_empty());
+    assert!(direct_finality.transaction_rows.iter().all(|row|row.transaction_index == 1));
     let rows = account_tx_rows_for_fastpay_effects(
         Some(&store.read_ledger().unwrap()),
         blocks.blocks.last().unwrap(),

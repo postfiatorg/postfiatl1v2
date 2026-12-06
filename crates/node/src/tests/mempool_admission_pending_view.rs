@@ -1527,12 +1527,25 @@ fn exercise_root_admission(member_count: usize) {
             max_transactions: count,
         })
         .unwrap();
+        let expected_order = (name == "controls-and-transfer").then(|| {
+            let batch: TransactionBatch = serde_json::from_slice(&fs::read(&batch_file).unwrap()).unwrap();
+            let control = |replace| {
+                let tx = batch.asset_transactions.iter().find(|tx| {
+                    matches!(tx.unsigned.operation, AssetTransactionOperation::ReplaceEverydayKey(_)) == replace
+                }).unwrap();
+                asset_transaction_tx_id(tx)
+            };
+            vec![control(true), control(false), transfer_tx_id(&batch.transactions[0])]
+        });
         let receipts = apply_batch(ApplyBatchOptions {
             data_dir: data_dir.clone(),
             batch_file,
             certificate_file: None,
         })
         .unwrap();
+        if let Some(expected) = expected_order {
+            assert_eq!(receipts.iter().map(|r| r.tx_id.clone()).collect::<Vec<_>>(), expected);
+        }
         assert_eq!(receipts.len(), count);
         assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
     };

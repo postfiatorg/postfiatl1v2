@@ -599,7 +599,15 @@ pub(super) fn verify_archived_payload(
                 &block.fastpay_pre_state_effects,
             )?;
             verify_archived_transparent_batch_id(genesis, block, &batch)?;
-            verify_archived_payload_receipt_count(block, batch.transaction_count() as u64)
+            let direct = if genesis.root_account_hash.is_some() {
+                block.fastpay_pre_state_effects.len()
+            } else {
+                0
+            };
+            verify_archived_payload_receipt_count(
+                block,
+                (batch.transaction_count() + direct) as u64,
+            )
         }
         "governance" => {
             let batch: GovernanceActionBatch = parse_archived_payload(block, archive_entry)?;
@@ -2385,21 +2393,23 @@ fn verify_replayed_blocks_observing(
                 ));
             }
         }
-        replay_confirmed_fastpay_fences_dependency_ordered(
-            &mut ledger,
-            &shielded,
-            &block.fastpay_pre_state_effects,
-            governance.fastpay_fee_v1_activation_height(),
-        )
-        .map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!(
-                    "block {} FastPay pre-state replay failed: {error}",
-                    block.header.height
-                ),
+        if genesis.root_account_hash.is_none() || block.header.batch_kind != "transparent" {
+            replay_confirmed_fastpay_fences_dependency_ordered(
+                &mut ledger,
+                &shielded,
+                &block.fastpay_pre_state_effects,
+                governance.fastpay_fee_v1_activation_height(),
             )
-        })?;
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "block {} FastPay pre-state replay failed: {error}",
+                        block.header.height
+                    ),
+                )
+            })?;
+        }
         let native_supply_before = native_pft_live_total(&ledger, &shielded)?;
         if ordered_batches.contains(&block.header.batch_id) {
             return Err(io::Error::new(
@@ -3725,19 +3735,13 @@ pub(super) fn replay_archived_payload(
         "transparent" => {
             let batch: TransactionBatch = parse_archived_payload(block, archive_entry)?;
             verify_archived_transparent_batch_id(genesis, block, &batch)?;
-            let orchard_balances = state
-                .shielded
-                .orchard
-                .as_ref()
-                .map(|pool| pool.asset_orchard_balances.as_slice())
-                .unwrap_or_default();
             let receipts = execute_transparent_batch_for_archive_replay(
                 genesis,
                 state.ledger,
                 &batch,
                 block,
                 state.governance,
-                orchard_balances,
+                state.shielded,
             )?;
             replay_legacy_wan_devnet_nav_profile_ids(genesis, block, state.ledger, &batch)?;
             Ok(receipts)

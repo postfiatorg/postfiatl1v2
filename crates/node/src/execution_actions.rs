@@ -229,9 +229,13 @@ pub(super) fn execute_transparent_batch_with_limits(
     batch: &TransactionBatch,
     block_height: u64,
     asset_execution_compatibility: AssetExecutionCompatibility,
-    orchard_balances: &[postfiat_types::AssetOrchardAssetBalance],
+    shielded: &ShieldedState,
     effects: &[postfiat_types::FastPayVersionFenceV1],
 ) -> io::Result<Vec<Receipt>> {
+    let orchard_balances = shielded
+        .orchard
+        .as_ref()
+        .map_or(&[][..], |p| p.asset_orchard_balances.as_slice());
     if genesis.root_account_hash.is_none() {
         return Ok(execute_transparent_batch_with_orchard(
             genesis,
@@ -264,24 +268,95 @@ pub(super) fn execute_transparent_batch_with_limits(
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     };
     budget(&|_| true)?;
-    let execute = |state: &mut LedgerState| {
-        execute_transparent_batch_with_orchard(
+    if effects.is_empty() && !edits.iter().any(|edit| *edit) {
+        return Ok(execute_transparent_batch_with_orchard(
             genesis,
             governance,
-            state,
+            ledger,
             batch,
             block_height,
             asset_execution_compatibility,
             orchard_balances,
-        )
-    };
-    if !edits.iter().any(|edit| *edit) {
-        return Ok(execute(ledger));
+        ));
     }
     let mut staged = ledger.clone();
-    let receipts = execute(&mut staged);
+    let compatibility =
+        transparent_block_fee_claim_compatibility(asset_execution_compatibility, governance);
+    migrate_nfts_to_keyed_state_if_needed(&mut staged, block_height, compatibility);
+    let mut inputs: Vec<_> = transparent_inputs(batch)
+        .into_iter()
+        .map(|(i, input)| (input.phase(&staged), i, input))
+        .collect();
+    inputs.sort_by_key(|(phase, _, _)| *phase);
+    let mut inputs = inputs.into_iter().peekable();
     let offset = batch.transactions.len() + batch.payments_v2.len();
-    budget(&|index| receipts[offset + index].accepted)?;
+    let mut accepted = vec![false; edits.len()];
+    let mut receipts = Vec::with_capacity(batch.transaction_count() + effects.len());
+    let mut direct = [Vec::new(), Vec::new(), Vec::new()];
+    for effect in effects {
+        let cert = effect.certificate.as_ref().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "missing direct certificate")
+        })?;
+        let guarded = postfiat_execution::fastpay_certificate_root_authorized(&staged, cert)
+            .map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("direct owner phase: {error:?}"),
+                )
+            })?;
+        direct[if guarded { 1 } else { 2 }].push((effect, cert));
+    }
+    for (phase, confirmations) in direct.into_iter().enumerate() {
+        for (effect, cert) in confirmations {
+            crate::block_replay_wallet::validate_fastpay_anchor_height(
+                &staged,
+                std::slice::from_ref(effect),
+                block_height,
+            )?;
+            crate::replay_confirmed_fastpay_fence(
+                &mut staged,
+                shielded,
+                effect,
+                governance.fastpay_fee_v1_activation_height(),
+            )?;
+            let fee = match cert {
+                postfiat_types::FastPayCertificateV1::Transfer(tx) => tx.order.fee,
+                postfiat_types::FastPayCertificateV1::Unwrap(tx) => tx.order.fee,
+            };
+            let postfiat_types::FastPayRecoveryDecisionV1::Confirmed { order_digest, .. } =
+                &effect.decision
+            else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid direct decision",
+                ));
+            };
+            let mut receipt = Receipt::accepted(order_digest, "confirmed direct account order");
+            receipt.fee_charged = fee;
+            receipt.fee_burned = fee;
+            receipts.push(receipt);
+        }
+        while inputs
+            .peek()
+            .is_some_and(|(p, _, _)| usize::from(*p) == phase)
+        {
+            let (_, index, input) = inputs.next().expect("peeked input");
+            let receipt = execute_transparent_input(
+                input,
+                genesis,
+                governance,
+                &mut staged,
+                block_height,
+                compatibility,
+                orchard_balances,
+            );
+            if let Some(slot) = index.checked_sub(offset).and_then(|i| accepted.get_mut(i)) {
+                *slot = receipt.accepted;
+            }
+            receipts.push(receipt);
+        }
+    }
+    budget(&|index| accepted[index])?;
     *ledger = staged;
     Ok(receipts)
 }
@@ -295,9 +370,56 @@ pub(super) fn execute_transparent_batch_with_orchard(
     asset_execution_compatibility: AssetExecutionCompatibility,
     orchard_balances: &[postfiat_types::AssetOrchardAssetBalance],
 ) -> Vec<Receipt> {
+    execute_transparent_inputs(
+        genesis,
+        governance,
+        ledger,
+        batch,
+        block_height,
+        asset_execution_compatibility,
+        orchard_balances,
+    )
+    .into_iter()
+    .map(|(_, receipt)| receipt)
+    .collect()
+}
+
+fn execute_transparent_inputs(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    ledger: &mut LedgerState,
+    batch: &TransactionBatch,
+    block_height: u64,
+    asset_execution_compatibility: AssetExecutionCompatibility,
+    orchard_balances: &[postfiat_types::AssetOrchardAssetBalance],
+) -> Vec<(usize, Receipt)> {
     let compatibility =
         transparent_block_fee_claim_compatibility(asset_execution_compatibility, governance);
     migrate_nfts_to_keyed_state_if_needed(ledger, block_height, compatibility);
+    let mut indexed = transparent_inputs(batch);
+    if genesis.root_account_hash.is_some() {
+        indexed.sort_by_key(|(_, input)| input.phase(ledger));
+    }
+    indexed
+        .into_iter()
+        .map(|(index, input)| {
+            (
+                index,
+                execute_transparent_input(
+                    input,
+                    genesis,
+                    governance,
+                    ledger,
+                    block_height,
+                    compatibility,
+                    orchard_balances,
+                ),
+            )
+        })
+        .collect()
+}
+
+fn transparent_inputs(batch: &TransactionBatch) -> Vec<(usize, TransparentInput<'_>)> {
     let mut inputs = Vec::with_capacity(batch.transaction_count());
     inputs.extend(batch.transactions.iter().map(TransparentInput::Transfer));
     inputs.extend(batch.payments_v2.iter().map(TransparentInput::Payment));
@@ -322,157 +444,157 @@ pub(super) fn execute_transparent_batch_with_orchard(
     );
     inputs.extend(batch.nft_transactions.iter().map(TransparentInput::Nft));
     inputs.extend(batch.offer_transactions.iter().map(TransparentInput::Offer));
-    let mut indexed: Vec<_> = inputs.into_iter().enumerate().collect();
-    if genesis.root_account_hash.is_some() {
-        indexed.sort_by_key(|(_, input)| input.phase(ledger));
+    inputs.into_iter().enumerate().collect()
+}
+
+fn execute_transparent_input(
+    input: TransparentInput<'_>,
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    ledger: &mut LedgerState,
+    block_height: u64,
+    compatibility: AssetExecutionCompatibility,
+    orchard_balances: &[postfiat_types::AssetOrchardAssetBalance],
+) -> Receipt {
+    match input {
+        TransparentInput::Transfer(transfer) => {
+            let receipt = execute_transfer_with_compatibility(
+                genesis,
+                ledger,
+                transfer,
+                block_height,
+                compatibility,
+            );
+            claim_rejected_transfer_fee(
+                genesis,
+                ledger,
+                transfer,
+                receipt,
+                block_height,
+                compatibility,
+            )
+        }
+        TransparentInput::Payment(payment) => {
+            let receipt = execute_payment_v2_with_compatibility(
+                genesis,
+                ledger,
+                payment,
+                block_height,
+                compatibility,
+            );
+            claim_rejected_payment_v2_fee(
+                genesis,
+                ledger,
+                payment,
+                receipt,
+                block_height,
+                compatibility,
+            )
+        }
+        TransparentInput::Asset(transaction) => {
+            let receipt = governed_vault_bridge_route_rejection(
+                transaction,
+                governance,
+                ledger,
+                block_height,
+            )
+            .unwrap_or_else(|| {
+                execute_asset_transaction_with_compatibility_and_orchard(
+                    genesis,
+                    ledger,
+                    transaction,
+                    block_height,
+                    compatibility,
+                    orchard_balances,
+                )
+            });
+            claim_rejected_asset_transaction_fee(
+                genesis,
+                ledger,
+                transaction,
+                receipt,
+                block_height,
+                compatibility,
+            )
+        }
+        TransparentInput::Swap(transaction) => {
+            let receipt = execute_atomic_swap_transaction_with_compatibility(
+                genesis,
+                ledger,
+                transaction,
+                block_height,
+                compatibility,
+            );
+            claim_rejected_atomic_swap_fee(
+                genesis,
+                ledger,
+                transaction,
+                receipt,
+                block_height,
+                compatibility,
+            )
+        }
+        TransparentInput::Lane(transaction) => {
+            execute_fastlane_primary_for_chain_with_compatibility(
+                genesis,
+                ledger,
+                transaction,
+                block_height,
+                compatibility,
+            )
+        }
+        TransparentInput::Escrow(transaction) => {
+            let receipt = execute_escrow_transaction_with_compatibility(
+                genesis,
+                ledger,
+                transaction,
+                block_height,
+                compatibility,
+            );
+            claim_rejected_escrow_transaction_fee(
+                genesis,
+                ledger,
+                transaction,
+                receipt,
+                block_height,
+                compatibility,
+            )
+        }
+        TransparentInput::Nft(transaction) => {
+            let receipt = execute_nft_transaction_with_compatibility(
+                genesis,
+                ledger,
+                transaction,
+                block_height,
+                compatibility,
+            );
+            claim_rejected_nft_transaction_fee(
+                genesis,
+                ledger,
+                transaction,
+                receipt,
+                block_height,
+                compatibility,
+            )
+        }
+        TransparentInput::Offer(transaction) => {
+            let receipt = execute_offer_transaction_with_compatibility(
+                genesis,
+                ledger,
+                transaction,
+                block_height,
+                compatibility,
+            );
+            claim_rejected_offer_transaction_fee(
+                genesis,
+                ledger,
+                transaction,
+                receipt,
+                block_height,
+                compatibility,
+            )
+        }
     }
-    let mut receipts = Vec::with_capacity(indexed.len());
-    for (index, input) in indexed {
-        let receipt = match input {
-            TransparentInput::Transfer(transfer) => {
-                let receipt = execute_transfer_with_compatibility(
-                    genesis,
-                    ledger,
-                    transfer,
-                    block_height,
-                    compatibility,
-                );
-                claim_rejected_transfer_fee(
-                    genesis,
-                    ledger,
-                    transfer,
-                    receipt,
-                    block_height,
-                    compatibility,
-                )
-            }
-            TransparentInput::Payment(payment) => {
-                let receipt = execute_payment_v2_with_compatibility(
-                    genesis,
-                    ledger,
-                    payment,
-                    block_height,
-                    compatibility,
-                );
-                claim_rejected_payment_v2_fee(
-                    genesis,
-                    ledger,
-                    payment,
-                    receipt,
-                    block_height,
-                    compatibility,
-                )
-            }
-            TransparentInput::Asset(transaction) => {
-                let receipt = governed_vault_bridge_route_rejection(
-                    transaction,
-                    governance,
-                    ledger,
-                    block_height,
-                )
-                .unwrap_or_else(|| {
-                    execute_asset_transaction_with_compatibility_and_orchard(
-                        genesis,
-                        ledger,
-                        transaction,
-                        block_height,
-                        compatibility,
-                        orchard_balances,
-                    )
-                });
-                claim_rejected_asset_transaction_fee(
-                    genesis,
-                    ledger,
-                    transaction,
-                    receipt,
-                    block_height,
-                    compatibility,
-                )
-            }
-            TransparentInput::Swap(transaction) => {
-                let receipt = execute_atomic_swap_transaction_with_compatibility(
-                    genesis,
-                    ledger,
-                    transaction,
-                    block_height,
-                    compatibility,
-                );
-                claim_rejected_atomic_swap_fee(
-                    genesis,
-                    ledger,
-                    transaction,
-                    receipt,
-                    block_height,
-                    compatibility,
-                )
-            }
-            TransparentInput::Lane(transaction) => {
-                execute_fastlane_primary_for_chain_with_compatibility(
-                    genesis,
-                    ledger,
-                    transaction,
-                    block_height,
-                    compatibility,
-                )
-            }
-            TransparentInput::Escrow(transaction) => {
-                let receipt = execute_escrow_transaction_with_compatibility(
-                    genesis,
-                    ledger,
-                    transaction,
-                    block_height,
-                    compatibility,
-                );
-                claim_rejected_escrow_transaction_fee(
-                    genesis,
-                    ledger,
-                    transaction,
-                    receipt,
-                    block_height,
-                    compatibility,
-                )
-            }
-            TransparentInput::Nft(transaction) => {
-                let receipt = execute_nft_transaction_with_compatibility(
-                    genesis,
-                    ledger,
-                    transaction,
-                    block_height,
-                    compatibility,
-                );
-                claim_rejected_nft_transaction_fee(
-                    genesis,
-                    ledger,
-                    transaction,
-                    receipt,
-                    block_height,
-                    compatibility,
-                )
-            }
-            TransparentInput::Offer(transaction) => {
-                let receipt = execute_offer_transaction_with_compatibility(
-                    genesis,
-                    ledger,
-                    transaction,
-                    block_height,
-                    compatibility,
-                );
-                claim_rejected_offer_transaction_fee(
-                    genesis,
-                    ledger,
-                    transaction,
-                    receipt,
-                    block_height,
-                    compatibility,
-                )
-            }
-        };
-        receipts.push((index, receipt));
-    }
-    if genesis.root_account_hash.is_some() {
-        receipts.sort_unstable_by_key(|(index, _)| *index);
-    }
-    receipts.into_iter().map(|(_, receipt)| receipt).collect()
 }
 
 fn governed_vault_bridge_route_rejection(
@@ -882,16 +1004,22 @@ pub(super) fn execute_transparent_batch_for_archive_replay(
     batch: &TransactionBatch,
     block: &BlockRecord,
     governance: &GovernanceState,
-    orchard_balances: &[postfiat_types::AssetOrchardAssetBalance],
+    shielded: &ShieldedState,
 ) -> io::Result<Vec<Receipt>> {
-    if block.receipt_ids.len() != batch.transaction_count() {
+    let effects = if genesis.root_account_hash.is_some() {
+        block.fastpay_pre_state_effects.len()
+    } else {
+        0
+    };
+    let expected = batch.transaction_count() + effects;
+    if block.receipt_ids.len() != expected {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "block {} receipt id count {} does not match transparent transaction count {}",
+                "block {} receipt id count {} does not match transparent input count {}",
                 block.header.height,
                 block.receipt_ids.len(),
-                batch.transaction_count()
+                expected
             ),
         ));
     }
@@ -907,10 +1035,14 @@ pub(super) fn execute_transparent_batch_for_archive_replay(
             batch,
             block.header.height,
             compatibility,
-            orchard_balances,
+            shielded,
             &block.fastpay_pre_state_effects,
         );
     }
+    let orchard_balances = shielded
+        .orchard
+        .as_ref()
+        .map_or(&[][..], |p| p.asset_orchard_balances.as_slice());
     // Same fee-claim and memo rules as live execution of the certified block.
     let compatibility = transparent_block_fee_claim_compatibility(compatibility, governance);
     let block_height = block.header.height;
