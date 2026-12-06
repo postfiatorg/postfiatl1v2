@@ -147,6 +147,8 @@ Block time increases with the number of accounts. The ledger journal bounds the 
 ```sh
 cargo build --locked -p postfiat-node --features keyed-ledger --bin postfiat-node --example engine-network-fixture
 python3 benchmarks/ledger-engine/six-validator-run.py --binary "$CARGO_TARGET_DIR/debug/postfiat-node" --fastpay-fixture "$CARGO_TARGET_DIR/debug/examples/engine-network-fixture" --blocks 26 --work-parent "$SCRATCH" --results "$RESULTS/network"
+python3 benchmarks/ledger-engine/six-validator-run.py --binary "$CARGO_TARGET_DIR/debug/postfiat-node" --late-start --blocks 5 --work-parent "$SCRATCH" --results "$RESULTS/late-join"
+python3 benchmarks/ledger-engine/six-validator-run.py --binary "$CARGO_TARGET_DIR/debug/postfiat-node" --cobalt-transition --blocks 3 --work-parent "$SCRATCH" --results "$RESULTS/cobalt"
 cargo build --locked -p postfiat-node --features engine-growth-fixture --bin postfiat-node
 python3 benchmarks/ledger-engine/growth-network.py --binary "$CARGO_TARGET_DIR/debug/postfiat-node" --work-parent "$SCRATCH" --results "$RESULTS/growth"
 ```

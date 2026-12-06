@@ -5166,6 +5166,43 @@ fn collect_consensus_v2_precommit_votes(
     Ok(votes)
 }
 
+/// A certified heartbeat intentionally has no receipts. Match its deterministic
+/// batch ID and the exact durable header before reporting a successful apply.
+fn committed_engine_heartbeat(
+    data_dir: &Path,
+    certification: &BatchCertificateRoundReport,
+    state: &TransportHello,
+) -> Result<bool, String> {
+    if certification.batch_kind != "transparent" || state.block_height != certification.block_height {
+        return Ok(false);
+    }
+    let store = NodeStore::new(data_dir);
+    let genesis = store.read_genesis().map_err(|error| error.to_string())?;
+    if genesis.ledger_engine_activation_height != Some(1) {
+        return Ok(false);
+    }
+    let domain = postfiat_mempool_dag::MempoolBatchDomain {
+        chain_id: certification.chain_id.clone(),
+        genesis_hash: certification.genesis_hash.clone(),
+        protocol_version: certification.protocol_version,
+    };
+    let heartbeat = postfiat_mempool_dag::build_heartbeat_batch(&domain, certification.block_height)
+        .map_err(|error| error.to_string())?;
+    if heartbeat.batch.batch_id != certification.batch_id {
+        return Ok(false);
+    }
+    let block = store.transactional_store().map_err(|error| error.to_string())?
+        .block(certification.block_height).map_err(|error| error.to_string())?;
+    Ok(block.is_some_and(|block| {
+        block.header.batch_id == certification.batch_id
+            && block.header.certificate_id == certification.certificate_id
+            && block.header.block_hash == state.block_tip_hash
+            && block.header.state_root == state.state_root
+            && block.header.receipt_count == 0
+            && block.receipt_ids.is_empty()
+    }))
+}
+
 pub(super) fn transport_certified_batch_round(
     options: TransportCertifiedBatchRoundOptions,
 ) -> Result<TransportCertifiedBatchRoundReport, String> {
@@ -5250,7 +5287,8 @@ pub(super) fn transport_certified_batch_round(
         .filter(|receipt| receipt.accepted)
         .count() as u64;
     let local_rejected_count = local_receipt_count.saturating_sub(local_accepted_count);
-    let local_apply_verified = local_receipt_count > 0
+    let local_apply_verified = (local_receipt_count > 0
+        || committed_engine_heartbeat(&options.data_dir, &certification, &local_state)?)
         && local_rejected_count == 0
         && local_state.block_height == certification.block_height
         && local_state.block_tip_hash != "genesis";
@@ -6718,7 +6756,8 @@ pub(super) fn transport_peer_certified_batch_round(
         .filter(|receipt| receipt.accepted)
         .count() as u64;
     let local_rejected_count = local_receipt_count.saturating_sub(local_accepted_count);
-    let local_apply_verified = local_receipt_count > 0
+    let local_apply_verified = (local_receipt_count > 0
+        || committed_engine_heartbeat(&options.data_dir, &certification, &local_state)?)
         && local_rejected_count == 0
         && local_state.block_height == certification.block_height
         && local_state.block_tip_hash != "genesis";

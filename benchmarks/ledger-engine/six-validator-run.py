@@ -16,11 +16,21 @@ def main():
     parser.add_argument("--binary", required=True, type=Path)
     parser.add_argument("--work-parent", required=True, type=Path)
     parser.add_argument("--results", required=True, type=Path)
-    parser.add_argument("--fastpay-fixture", type=Path)
+    scenario = parser.add_mutually_exclusive_group()
+    scenario.add_argument("--fastpay-fixture", type=Path, help="exercise the signed multi-domain fixture sequence")
     parser.add_argument("--blocks", default=4, type=int)
     parser.add_argument("--chain", default="ledger-engine-local-v1")
     parser.add_argument("--bootstrap-with-init", action="store_true")
+    scenario.add_argument("--late-start", action="store_true",
+                        help="run transfers with five original validators and start validator 5 from the height-2 checkpoint")
+    scenario.add_argument("--cobalt-transition", action="store_true",
+                        help="certify the validator-set, crypto-policy and bridge-witness amendments from devnet-cobalt-transition")
     args = parser.parse_args()
+    if args.cobalt_transition and args.blocks != 3:
+        parser.error("--cobalt-transition requires --blocks 3")
+    if args.late_start and (args.bootstrap_with_init or args.blocks < 3):
+        parser.error("--late-start requires checkpoint bootstrap and at least three blocks")
+    initial_signers = range(5 if args.late_start else 6)
     os.umask(0o077)
     args.results.mkdir(parents=True, exist_ok=True)
 
@@ -54,7 +64,8 @@ def main():
         if not args.bootstrap_with_init:
             snapshot = root / "origin"
             node("engine-checkpoint-export", "--data-dir", dirs[0], "--snapshot-dir", snapshot)
-        for d in dirs[1:]:
+        for index in list(initial_signers)[1:]:
+            d = dirs[index]
             if args.bootstrap_with_init:
                 d.mkdir()
                 (d/"validator_keys.json").write_text(json.dumps(dict(validators=committee)))
@@ -66,7 +77,7 @@ def main():
         def isolate(i):
             (dirs[i]/"validator_keys.json").write_text(json.dumps(dict(validators=[next(
                 r for r in committee if r["node_id"] == dirs[i].name)])))
-        for i in range(6):
+        for i in initial_signers:
             isolate(i)
         with contextlib.ExitStack() as reservations:
             for base in range(38010, 50000, 20):
@@ -114,12 +125,30 @@ def main():
                 except subprocess.TimeoutExpired:
                     p.kill()
                     p.wait()
+        def sign_amendment(amendment, signed, d, height):
+            authorizations=[]
+            for n in initial_signers:
+                signer = dirs[n]
+                stop(n)
+                auth=root/f"auth-{n}.json"
+                node("governance-authorization-sign","--data-dir",signer,"--amendment-file",amendment,
+                     "--validator",signer.name,"--validator-key-file",signer/"validator_keys.json",
+                     "--proposal-slot",height,"--expires-at-height",height+8,"--authorization-file",auth)
+                authorizations.append(str(auth))
+            node("governance-amendment-assemble","--data-dir",d,"--amendment-file",amendment,
+                 "--authorization-files",",".join(authorizations),"--proposal-slot",height,"--output",signed)
+            peers = [index for index in initial_signers if dirs[index] != d]
+            for index in peers:
+                start(index)
+            for index in peers:
+                wait(index)
+
         try:
-            for i in range(6):
+            for i in initial_signers:
                 start(i)
-            for i in range(6):
+            for i in initial_signers:
                 wait(i)
-            print("Six local listeners ready", flush=True)
+            print(f"{len(initial_signers)} local listeners ready", flush=True)
             for height in range(1, args.blocks+1):
                 # The round process owns this signer's directory for the round.
                 # Five resident validator processes receive votes and commits.
@@ -128,7 +157,7 @@ def main():
                 stop(i)
                 batch = root/f"batch-{height}.json"
                 kind = "transparent"
-                extra = []
+                extra = ["--allow-peer-failures"] if args.late_start and height <= 2 else []
                 if args.fastpay_fixture and height == 1:
                     kind = "governance"
                     fixture("committee", i)
@@ -138,22 +167,22 @@ def main():
                     node("fastpay-recovery-governance-bootstrap", "--data-dir", d, "--validators",
                          ",".join(p.name for p in dirs), "--payload-file", payload,
                          "--amendment-file", amendment, "--batch-file", batch)
-                    authorizations=[]
-                    for n, signer in enumerate(dirs):
-                        stop(n)
-                        auth=root/f"auth-{n}.json"
-                        node("governance-authorization-sign","--data-dir",signer,"--amendment-file",amendment,
-                             "--validator",signer.name,"--validator-key-file",signer/"validator_keys.json",
-                             "--proposal-slot",height,"--expires-at-height",height+8,"--authorization-file",auth)
-                        authorizations.append(str(auth))
-                    node("governance-amendment-assemble","--data-dir",d,"--amendment-file",amendment,
-                         "--authorization-files",",".join(authorizations),"--proposal-slot",height,"--output",signed)
+                    sign_amendment(amendment, signed, d, height)
                     node("fastpay-recovery-governance-bootstrap-assemble","--data-dir",d,"--payload-file",payload,
                          "--signed-amendment-file",signed,"--proposal-slot",height,"--batch-file",batch)
-                    for n in range(6):
-                        if n != i: start(n)
-                    for n in range(6):
-                        if n != i: wait(n)
+                elif args.cobalt_transition:
+                    kind = "governance"
+                    command, flag, value = [
+                        ("ratify-validator-set", "--validator-count", 6),
+                        ("ratify-crypto-policy", "--version", 2),
+                        ("ratify-bridge-witness-epoch", "--witness-epoch", 2),
+                    ][height - 1]
+                    validators = ",".join(p.name for p in dirs)
+                    amendment, signed = root/"amendment.json", root/"signed.json"
+                    node(command, "--data-dir", d, "--validators", validators, "--support", validators,
+                         flag, value, "--amendment-file", amendment)
+                    sign_amendment(amendment, signed, d, height)
+                    node("governance-batch", "--data-dir", d, "--amendment-file", signed, "--batch-file", batch)
                 elif args.fastpay_fixture and height in (5,6,7,8):
                     kind = "bridge"
                     if height == 5:
@@ -285,14 +314,22 @@ def main():
                 report["process_wall_ms"] = (time.monotonic()-started)*1000
                 save(f"round-{height}.json", report)
                 assert report["round_ok"] and report["local_accepted_count"] == (0 if args.fastpay_fixture and height == 26 else 1), height
+                if args.late_start and height <= 2:
+                    assert report["certification"]["vote_count"] == 5
+                    assert {s["to"] for s in report["sends"] if s["verified"]} == {
+                        dirs[n].name for n in initial_signers if n != i
+                    }
                 print(f"Certified height {height}", flush=True)
                 if height == 2 and not args.bootstrap_with_init:
-                    late = (i+1)%6
+                    late = 5 if args.late_start else (i+1)%6
                     stop(late)
                     cut = root/"late-cut"
                     exported = node("engine-checkpoint-export", "--data-dir", d, "--snapshot-dir", cut)
                     old = dirs[late].with_name(dirs[late].name+"-retired")
-                    dirs[late].rename(old)
+                    if args.late_start:
+                        assert not dirs[late].exists()
+                    else:
+                        dirs[late].rename(old)
                     joined = restore(dirs[late], cut, exported["state_root"])
                     isolate(late)
                     assert joined == exported
@@ -308,8 +345,10 @@ def main():
                 result = node("blocks", "--data-dir", d)
                 blocks = result["blocks"] if isinstance(result, dict) else result
                 if args.fastpay_fixture:
-                    assert len(blocks[2]["fastpay_pre_state_effects"]) == 1
-                    assert not blocks[3].get("fastpay_pre_state_effects")
+                    if args.blocks >= 3:
+                        assert len(blocks[2]["fastpay_pre_state_effects"]) == 1
+                    if args.blocks >= 4:
+                        assert not blocks[3].get("fastpay_pre_state_effects")
                     if args.blocks >= 25:
                         assert len(blocks[24]["fastpay_pre_state_effects"]) == 1
                 history = [(b["header"]["height"], b["header"]["block_hash"], b["header"]["state_root"]) for b in blocks]
@@ -318,7 +357,7 @@ def main():
             assert all(history == histories[0] for history in histories)
             save("six-histories.json", histories)
             print(f"All six roots agree at all {args.blocks} heights", flush=True)
-            if args.fastpay_fixture:
+            if args.fastpay_fixture or args.cobalt_transition:
                 verified = node("verify-blocks", "--data-dir", dirs[0])
                 assert verified["verified"] and verified["block_count"] == args.blocks
                 assert verified["state_root"] == histories[0][-1][2]

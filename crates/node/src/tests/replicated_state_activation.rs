@@ -2944,10 +2944,16 @@ fn engine_commit_crash_child() -> io::Result<()> {
 fn engine_commit_recovers_each_process_exit() -> io::Result<()> {
     let genesis = engine_test_genesis();
     crate::state_commitment::require_validator_ledger_profile(&genesis)?;
+    // Cargo can replace a linked test binary while this parent is running.
+    // Re-exec the kernel's reference to the running image when available.
+    #[cfg(target_os = "linux")]
+    let executable = PathBuf::from("/proc/self/exe");
+    #[cfg(not(target_os = "linux"))]
+    let executable = std::env::current_exe()?;
     for cut in 1..256 {
         let dir = tempfile::tempdir()?;
-        let status = std::process::Command::new(std::env::current_exe()?)
-            .args(["--exact", "tests::replicated_state_activation::engine_commit_crash_child"])
+        let status = std::process::Command::new(&executable)
+            .args(["--exact", "tests::replicated_state_activation::engine_commit_crash_child", "--nocapture"])
             .env("POSTFIAT_TEST_ENGINE_CHILD_DIR", dir.path())
             .env("POSTFIAT_TEST_ENGINE_TARGET", cut.to_string())
             .output()?;

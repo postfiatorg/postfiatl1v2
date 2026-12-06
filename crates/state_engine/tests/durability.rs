@@ -523,8 +523,20 @@ fn six_spec_recovery_cases() {
     db.apply(b"bx").unwrap();
     assert!(fs::metadata(two).unwrap().len() > 0);
     drop(pin);
-    db.collect().unwrap();
-    assert!(!wal(&d).exists());
+    // collect skips a segment while another file description still holds the
+    // reader lock. A concurrently spawned test child can inherit it until exec.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        db.collect().unwrap();
+        if !wal(&d).exists() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "unpinned WAL was not collected"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
 }
 
 #[test]

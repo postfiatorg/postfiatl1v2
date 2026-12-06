@@ -144,3 +144,103 @@ fn archived_pq_hop_matches_after_authenticated_ledger_reload() {
     assert_eq!(shielded, other_shielded);
     equal(&ledger, &restored);
 }
+
+#[test]
+fn bridge_pause_resume_and_empty_heartbeat_match_after_engine_reload() -> io::Result<()> {
+    let mut genesis = Genesis::new_with_validator_count("ledger-engine-fixtures", 6);
+    genesis.ordered_history_v2_activation_height = Some(1);
+    genesis.replicated_state_v2_activation_height = Some(1);
+    genesis.ledger_engine_activation_height = Some(1);
+    genesis.ledger_engine_row_version = Some(1);
+    genesis.consensus_v2_activation_height = Some(1);
+    genesis.heartbeat_block_activation_height = Some(1);
+    let domain = postfiat_mempool_dag::MempoolBatchDomain {
+        chain_id: genesis.chain_id.clone(),
+        genesis_hash: genesis_hash(&genesis),
+        protocol_version: genesis.protocol_version,
+    };
+    let heartbeat = postfiat_mempool_dag::build_heartbeat_batch(&domain, 4)
+        .unwrap()
+        .batch;
+    let domain_id = "fixture".to_owned();
+    let actions = [
+        BridgeAction::Domain(postfiat_types::BridgeDomainAction {
+            domain_id: domain_id.clone(),
+            name: "local fixture".into(),
+            source_chain: "source".into(),
+            target_chain: "target".into(),
+            bridge_id: "local".into(),
+            door_account: "door".into(),
+            inbound_cap: 100,
+            outbound_cap: 100,
+        }),
+        BridgeAction::Pause(postfiat_types::BridgePauseAction {
+            domain_id: domain_id.clone(),
+            paused: true,
+        }),
+        BridgeAction::Pause(postfiat_types::BridgePauseAction {
+            domain_id,
+            paused: false,
+        }),
+    ];
+    let governance = GovernanceState::new(6);
+    let shielded = ShieldedState::empty();
+    let history = postfiat_storage::OrderedHistoryCommitment::genesis(
+        &genesis.chain_id,
+        &domain.genesis_hash,
+        genesis.protocol_version,
+    )?;
+    let run = |mut ledger: LedgerState| -> io::Result<_> {
+        let mut bridge = BridgeState::empty();
+        let mut history = history.clone();
+        let mut observations = Vec::new();
+        for (index, action) in actions.iter().enumerate() {
+            let batch =
+                BridgeActionBatch::new(format!("fixture-bridge-{index}"), vec![action.clone()]);
+            let receipts = execute_bridge_batch(
+                &genesis,
+                &mut bridge,
+                &batch,
+                0,
+                &ValidatorRegistry { validators: vec![] },
+            );
+            assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
+            history = history.append(&batch.batch_id)?;
+            observations.push((
+                receipts,
+                replicated_state_root_v2(
+                    &genesis,
+                    &governance,
+                    &ledger,
+                    &history,
+                    &shielded,
+                    &bridge,
+                )?,
+            ));
+        }
+        crate::mempool_proposals::require_heartbeat_batch_allowed(&genesis, &heartbeat, 4)?;
+        let heartbeat_receipts = execute_transparent_batch_with_orchard(
+            &genesis,
+            &governance,
+            &mut ledger,
+            &heartbeat,
+            4,
+            AssetExecutionCompatibility::strict(),
+            &[],
+        );
+        assert!(heartbeat_receipts.is_empty());
+        let heartbeat_root = replicated_state_root_v2(
+            &genesis,
+            &governance,
+            &ledger,
+            &history.append(&heartbeat.batch_id)?,
+            &shielded,
+            &bridge,
+        )?;
+        Ok((observations, heartbeat_receipts, heartbeat_root))
+    };
+    let ledger = LedgerState::empty();
+    let other = reload(&ledger);
+    assert_eq!(run(ledger)?, run(other)?);
+    Ok(())
+}
