@@ -43,6 +43,48 @@ def largest_record(segment):
     return largest
 
 
+
+def checkpoint_usage(directory, height):
+    engine = directory / "ledger-engine"
+    manifest = (engine / "CURRENT").read_bytes().hex()
+    generation = engine / "gen" / manifest
+    with (generation / "manifest").open("rb") as stream:
+        stream.seek(54)
+        installed = int.from_bytes(stream.read(8), "big")
+    if installed != height:
+        return None
+    packs = list((engine / "gen").iterdir())
+    segments = list((engine / "wal").iterdir())
+    anchors = list((directory / "ledger-engine-anchors").glob("engine-anchor-*"))
+    if len(packs) != 2 or len(segments) != 1 or len(anchors) != 1:
+        return None
+    return {
+        "height": installed,
+        "pack_bytes": sum(f.stat().st_size for f in generation.iterdir()),
+        "wal_bytes": segments[0].stat().st_size,
+        "anchor_bytes": sum(f.stat().st_size for f in anchors[0].parent.iterdir()),
+        "archive_bytes": sum(f.stat().st_size for f in (engine / "archive").iterdir()),
+    }
+
+
+def measure_checkpoint(dirs, procs, height):
+    started = time.monotonic()
+    while time.monotonic() - started < 600:
+        try:
+            states = [checkpoint_usage(d, height) for d in dirs]
+        except FileNotFoundError:
+            states = [None]
+        if all(states):
+            return {
+                "seconds_after_commit": time.monotonic() - started,
+                "replicas": states,
+                "rss_kib": [resident_kib(proc.pid) for proc in procs.values()],
+            }
+        if any(proc.poll() is not None for proc in procs.values()):
+            raise RuntimeError(f"validator exited during checkpoint at {height}")
+        time.sleep(0.05)
+    raise RuntimeError(f"checkpoint at height {height} did not finish on all validators")
+
 def measure(binary, parent, out, count, blocks):
     if shutil.disk_usage(parent).free < 16 * 1024**3:
         raise RuntimeError("less than 16 GiB free for this six-node scratch run")
@@ -164,6 +206,9 @@ def measure(binary, parent, out, count, blocks):
                     storage_ms=statistics.median(durability), signing_ms=statistics.median(signatures),
                     network_ms=sum(timings[k] for k in ("vote_requests_ms", "consensus_v2_precommit_votes_ms", "certified_sends_ms")),
                     rss_kib=[resident_kib(procs[i].pid) for i in range(6)], after_restart=height > blocks))
+                if height == 1 or height % 256 == 0:
+                    checkpoint = measure_checkpoint(dirs, procs, height)
+                    (out / f"checkpoint-{height}.json").write_text(json.dumps(checkpoint, indent=2) + "\n")
                 (out/"samples.json").write_text(json.dumps(dict(accounts=count, initialization_seconds=initialization,
                     startup_seconds=startup, restart_seconds=restart, restart_to_vote_seconds=restart_to_vote,
                     blocks=samples), indent=2) + "\n")

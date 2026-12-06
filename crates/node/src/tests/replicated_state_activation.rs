@@ -2934,6 +2934,7 @@ fn engine_commit_crash_child() -> io::Result<()> {
     let store = NodeStore::new(&dir);
     let journal = backend_equivalence_transfer_journal(&store, &genesis);
     crate::storage_commit::apply_transactional_ordered_commit_delta(&store, &genesis, &journal, Some(1))?;
+    crate::keyed_ledger::forget_test_parent(&dir)?;
     let journal = backend_equivalence_transfer_journal(&store, &genesis);
     std::fs::write(dir.join("test-expectation.json"), serde_json::to_vec(&journal)?)?;
     std::env::set_var("POSTFIAT_TEST_ENGINE_COMMIT_CUT", std::env::var("POSTFIAT_TEST_ENGINE_TARGET").unwrap());
@@ -3115,4 +3116,72 @@ fn checkpoint_format_reopens_only_the_certified_suffix() -> io::Result<()> {
     })?;
     assert_eq!(heights, vec![2]);
     Ok(())
+}
+
+#[cfg(feature = "keyed-ledger")]
+#[test]
+fn background_checkpoint() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let genesis = engine_test_genesis();
+    init_with_genesis(dir.path().into(), "validator-0".into(), genesis.clone())?;
+    let store = NodeStore::new(dir.path());
+    let engine = dir.path().join("ledger-engine");
+    let original = std::fs::read(engine.join("CURRENT"))?;
+    let barrier = std::fs::File::open(engine.join("archive"))?;
+    barrier.lock()?;
+    let journal = backend_equivalence_transfer_journal(&store, &genesis);
+    crate::storage_commit::apply_transactional_ordered_commit_delta(&store, &genesis, &journal, Some(1))?;
+    assert_eq!(store.read_chain_tip()?.height, 1);
+    assert_eq!(std::fs::read(engine.join("CURRENT"))?, original);
+    drop(barrier);
+    crate::keyed_ledger::recover_before_service(dir.path())?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::fs::read(engine.join("CURRENT"))? == original {
+        assert!(std::time::Instant::now() < deadline, "background checkpoint");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(store.read_chain_tip()?.state_root, journal.block.header.state_root);
+    Ok(())
+}
+
+#[cfg(feature = "keyed-ledger")]
+#[test]
+fn background_checkpoint_restart_recovery() -> io::Result<()> {
+    use std::os::unix::process::ExitStatusExt;
+    for stage in [
+        "segment switch", "checkpoint staging create", "archive rename", "pack sync",
+        "generation rename", "anchor chunk", "anchor manifest", "pointer temp create",
+        "pointer sync", "pointer close", "pointer rename", "retired unlink",
+    ] {
+        let dir = tempfile::tempdir()?;
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "tests::replicated_state_activation::background_checkpoint_child"])
+            .env("POSTFIAT_TEST_ENGINE_CHILD_DIR", dir.path())
+            .env("POSTFIAT_TEST_CHECKPOINT_TARGET", stage)
+            .output()?;
+        assert_eq!(output.status.signal(), Some(libc::SIGKILL), "{stage}: {}", String::from_utf8_lossy(&output.stdout));
+        let store = NodeStore::new(dir.path());
+        crate::keyed_ledger::recover_before_service(dir.path())?;
+        let tip = store.read_chain_tip()?;
+        assert_eq!(tip.height, 1, "{stage}");
+        assert_eq!(tip.state_root, std::fs::read_to_string(dir.path().join("expected-root"))?, "{stage}");
+        crate::storage_vote_guard::require_unambiguous_storage_for_vote(dir.path(), 2, Some(&tip.block_hash))?;
+        crate::keyed_ledger::forget_test_parent(dir.path())?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "keyed-ledger")]
+#[test]
+fn background_checkpoint_child() -> io::Result<()> {
+    let Some(dir) = std::env::var_os("POSTFIAT_TEST_ENGINE_CHILD_DIR") else {return Ok(());};
+    let dir = PathBuf::from(dir);
+    let genesis = engine_test_genesis();
+    init_with_genesis(dir.clone(), "validator-0".into(), genesis.clone())?;
+    let store = NodeStore::new(&dir);
+    let journal = backend_equivalence_transfer_journal(&store, &genesis);
+    std::fs::write(dir.join("expected-root"), &journal.block.header.state_root)?;
+    std::env::set_var("POSTFIAT_TEST_CHECKPOINT_STAGE", std::env::var("POSTFIAT_TEST_CHECKPOINT_TARGET").unwrap());
+    crate::storage_commit::apply_transactional_ordered_commit_delta(&store, &genesis, &journal, Some(1))?;
+    crate::keyed_ledger::forget_test_parent(&dir)
 }

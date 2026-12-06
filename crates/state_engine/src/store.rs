@@ -833,9 +833,6 @@ impl Engine {
     /// node operations so the RPC and validator processes can share a store.
     pub fn park_writer(&mut self) -> Result<()> {
         self.ready()?;
-        if self.compacting.upgrade().is_some() {
-            return Err(bad("cannot park a writer with an outstanding checkpoint"));
-        }
         for worker in self.reclaim.drain(..) {
             worker.join().map_err(|_| bad("index retirement failed"))?;
         }
@@ -1177,6 +1174,15 @@ impl Engine {
         );
         self.stopped = false;
         Ok(())
+    }
+    pub fn take_index_retirement(&mut self) -> impl FnOnce() -> Result<()> + use<> {
+        let workers = std::mem::take(&mut self.reclaim);
+        move || {
+            for worker in workers {
+                worker.join().map_err(|_| bad("index retirement failed"))?;
+            }
+            Ok(())
+        }
     }
     pub fn collect(&mut self) -> Result<()> {
         self.ready()?;
@@ -1556,6 +1562,13 @@ fn install_archive(tmp: &Path, path: &Path, c: &Config) -> Result<()> {
     pack::sync_dir(path.parent().unwrap(), c)
 }
 impl Checkpoint {
+    pub fn with_verifier(
+        mut self,
+        verify: impl Fn(&View, &[u8]) -> Result<Block> + Send + Sync + 'static,
+    ) -> Self {
+        self.verify = Arc::new(verify);
+        self
+    }
     pub fn build(self) -> Result<BuiltCheckpoint> {
         // Keep long background folds out of the foreground Rayon queue.
         rayon::ThreadPoolBuilder::new()

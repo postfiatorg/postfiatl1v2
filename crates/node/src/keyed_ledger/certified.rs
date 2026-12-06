@@ -314,7 +314,7 @@ impl Evidence {
 pub(super) struct Verifier {
     pub genesis: Genesis,
     replay_parent: Mutex<Option<ReplayParent>>,
-    parents: Mutex<BTreeMap<Hash, Hash>>,
+    parents: Mutex<BTreeMap<Hash, u64>>,
     clock: Mutex<Vec<BlockRecord>>,
     origin: (Hash, Domains),
     base: Mutex<Option<(Hash, Domains)>>,
@@ -333,7 +333,7 @@ impl Verifier {
         Ok(Self {
             genesis,
             replay_parent: Mutex::new(None),
-            parents: Mutex::new(BTreeMap::from([(id, initial.digest()?)])),
+            parents: Mutex::new(BTreeMap::from([(id, 0)])),
             clock: Mutex::new(Vec::new()),
             origin: (id, initial),
             base: Mutex::new(None),
@@ -341,6 +341,19 @@ impl Verifier {
             prepared: Mutex::new(None),
         })
     }
+    pub fn for_checkpoint(&self) -> Self {
+        Self {
+            genesis: self.genesis.clone(),
+            origin: self.origin.clone(),
+            parents: Mutex::new(self.parents.lock().unwrap().clone()),
+            base: Mutex::new(self.base.lock().unwrap().clone()),
+            cursor: Mutex::new(None),
+            clock: Mutex::new(self.clock()),
+            prepared: Mutex::new(self.prepared.lock().unwrap().clone()),
+            replay_parent: Mutex::new(None),
+        }
+    }
+
     pub fn remember_parent(&self, id: Hash, wrapped: Hash, ledger: LedgerState, mirror: Mirror) {
         *self.replay_parent.lock().unwrap() = Some(ReplayParent {
             id,
@@ -442,7 +455,10 @@ impl Verifier {
     }
 
     pub fn set_base(&self, id: Hash, domains: Domains) -> io::Result<()> {
-        self.parents.lock().unwrap().insert(id, domains.digest()?);
+        let mut parents = self.parents.lock().unwrap();
+        parents.retain(|_, height| *height > domains.history.count);
+        parents.insert(id, domains.history.count);
+        self.replay_parent.lock().unwrap().take();
         *self.base.lock().unwrap() = Some((id, domains));
         Ok(())
     }
@@ -495,10 +511,7 @@ impl Verifier {
             );
             (checked, execution.domains)
         };
-        self.parents
-            .lock()
-            .unwrap()
-            .insert(block.id, post.digest()?);
+        self.parents.lock().unwrap().insert(block.id, block.height);
         *self.cursor.lock().unwrap() = Some((block.id, post));
         Ok(block)
     }

@@ -5,12 +5,22 @@ use postfiat_state_engine::{bare_root, wrap, Config, Engine, Hash, Limits, Origi
 use postfiat_types::keyed_ledger::Mirror;
 use std::sync::{Arc, LazyLock, Mutex};
 
+#[derive(Clone, Serialize, Deserialize)]
+struct OriginRoots {
+    genesis: String,
+    faucet: String,
+    wrapped: String,
+    state: String,
+}
+
 #[derive(Serialize, Deserialize)]
 struct RestartAnchor {
     height: u64,
     block_hash: String,
     domains: Domains,
     clock: Vec<BlockRecord>,
+    #[serde(default)]
+    origin: Option<OriginRoots>,
 }
 
 impl RestartAnchor {
@@ -80,7 +90,8 @@ struct Runtime {
     ledger: Arc<LedgerState>,
     mirror: Mirror,
     domains: Domains,
-    genesis_state_root: String,
+    origin: OriginRoots,
+    job: Option<Arc<CutJob>>,
     needs_restart_anchor: bool,
     prepared: Option<(BlockRecord, BatchArchiveEntry, Execution)>,
     signed_tip: Option<(Hash, Hash, String)>,
@@ -88,27 +99,171 @@ struct Runtime {
 
 static STORES: LazyLock<Mutex<BTreeMap<PathBuf, Runtime>>> = LazyLock::new(Default::default);
 
+#[derive(Default)]
+struct CutJob {
+    result: Mutex<Option<Result<(), String>>>,
+    ready: std::sync::Condvar,
+}
+
+impl CutJob {
+    fn wait(&self) -> io::Result<()> {
+        self.ready
+            .wait_while(self.result.lock().unwrap(), |r| r.is_none())
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .clone()
+            .map_err(io::Error::other)
+    }
+
+    fn with_writer<T>(
+        &self,
+        path: &Path,
+        run: impl FnOnce(&mut Runtime) -> io::Result<T>,
+    ) -> io::Result<Option<T>> {
+        let mut stores = STORES.lock().unwrap();
+        if !stores
+            .get(path)
+            .and_then(|r| r.job.as_deref())
+            .is_some_and(|job| std::ptr::eq(job, self))
+        {
+            return Ok(None);
+        }
+        let mut runtime = stores.remove(path).unwrap();
+        if !runtime.db.resume_writer()? {
+            return Ok(None);
+        }
+        let result = run(&mut runtime)?;
+        runtime.db.park_writer()?;
+        stores.insert(path.to_owned(), runtime);
+        Ok(Some(result))
+    }
+}
+
+struct CapturedCut {
+    anchor: RestartAnchor,
+    checkpoint: Option<postfiat_state_engine::Checkpoint>,
+    installed: [u8; 32],
+    _archive_guard: Option<std::fs::File>,
+}
+
+struct BuiltCut {
+    anchor: RestartAnchor,
+    built: Option<postfiat_state_engine::BuiltCheckpoint>,
+    manifest: [u8; 32],
+    _guard: Option<std::fs::File>,
+}
+
+impl CapturedCut {
+    fn build(self, store: &NodeStore) -> io::Result<BuiltCut> {
+        let built = self.checkpoint.map(|cut| cut.build()).transpose()?;
+        let manifest = built
+            .as_ref()
+            .map_or(self.installed, |cut| cut.manifest_digest());
+        store.write_engine_anchor(&manifest, &serde_json::to_vec(&self.anchor)?)?;
+        Ok(BuiltCut {
+            anchor: self.anchor,
+            built,
+            manifest,
+            _guard: self._archive_guard,
+        })
+    }
+
+    fn run(self, store: &NodeStore, path: &Path, job: &CutJob) -> io::Result<()> {
+        let BuiltCut {
+            anchor,
+            built,
+            manifest,
+            _guard,
+        } = self.build(store)?;
+        let barrier = store.transactional_store()?;
+        let retirement = job.with_writer(path, |runtime| {
+            if let Some(built) = built {
+                runtime.db.finish_checkpoint(built)?;
+            }
+            runtime
+                .verifier
+                .set_base(digest(&anchor.block_hash)?, anchor.domains)?;
+            runtime.needs_restart_anchor = false;
+            store.prune_engine_anchors(&manifest)?;
+            Ok(runtime.db.take_index_retirement())
+        })?;
+        drop(barrier);
+        if let Some(retire) = retirement {
+            retire()?;
+            job.with_writer(path, |runtime| runtime.db.collect())?;
+        }
+        Ok(())
+    }
+}
+
 impl Runtime {
     fn open(store: &NodeStore, genesis: &Genesis, initialize: bool) -> io::Result<Self> {
         genesis.validate().map_err(invalid)?;
         let genesis_digest = digest(&genesis_hash(genesis))?;
         let faucet = read_genesis_faucet_account_file(store.data_dir(), genesis)?;
-        let mut ledger = genesis_ledger_state(genesis, faucet)?;
-        let mirror = Mirror::new(&mut ledger)?;
         let chain = genesis.chain_id.as_bytes();
+        let dir = store.data_dir().join("ledger-engine");
+        let create = initialize || !dir.try_exists()?;
+        let anchor = if create {
+            None
+        } else {
+            let current = std::fs::read(dir.join("CURRENT"))?
+                .try_into()
+                .map_err(|_| invalid("invalid engine manifest pointer"))?;
+            RestartAnchor::load(store, &current)?.map(|anchor| (current, anchor))
+        };
+        let registry =
+            read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_GENESIS_FILE))?;
+        let domains = Domains::genesis(genesis, registry)?;
+        let faucet_digest = hash_hex(
+            "postfiat.ledger_engine.origin_faucet.v1",
+            &serde_json::to_vec(&faucet)?,
+        );
+        let (roots, seed) = match anchor.as_ref().and_then(|(_, a)| a.origin.as_ref()) {
+            Some(roots) => {
+                if roots.genesis != bytes_to_hex(&genesis_digest) || roots.faucet != faucet_digest {
+                    return Err(invalid("restart origin differs from genesis or faucet"));
+                }
+                digest(&roots.state)?;
+                (roots.clone(), None)
+            }
+            None => {
+                let mut ledger = genesis_ledger_state(genesis, faucet)?;
+                let mirror = Mirror::new(&mut ledger)?;
+                let wrapped = wrap(
+                    chain,
+                    &genesis_digest,
+                    genesis.protocol_version,
+                    &bare_root(mirror.rows())?,
+                )?;
+                let state = replicated_state_root(
+                    genesis,
+                    &domains.governance,
+                    &ledger,
+                    &[],
+                    &domains.shielded,
+                    &domains.bridge,
+                )?;
+                (
+                    OriginRoots {
+                        genesis: bytes_to_hex(&genesis_digest),
+                        faucet: faucet_digest,
+                        wrapped: bytes_to_hex(&wrapped),
+                        state,
+                    },
+                    Some((ledger, mirror)),
+                )
+            }
+        };
+        let genesis_wrapped = digest(&roots.wrapped)?;
         let origin = Origin {
             chain_id: chain.to_vec(),
             genesis_digest,
             version: genesis.protocol_version,
             parent_id: genesis_digest,
-            wrapped_root: wrap(
-                chain,
-                &genesis_digest,
-                genesis.protocol_version,
-                &bare_root(mirror.rows())?,
-            )?,
+            wrapped_root: genesis_wrapped,
         };
-        let genesis_wrapped = origin.wrapped_root;
         let config = Config::new(
             origin,
             Limits {
@@ -121,28 +276,17 @@ impl Runtime {
             &store.ledger_engine_seal_key(),
         )?;
         #[cfg(test)]
-        let config = config.with_io_hook(|_| {
+        let config = config.with_io_hook(|stage| {
+            postfiat_storage::transactional::test_ledger_faults::checkpoint_boundary(stage);
             crash_boundary();
             Ok(())
         });
-        let dir = store.data_dir().join("ledger-engine");
-        let registry =
-            read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_GENESIS_FILE))?;
-        let domains = Domains::genesis(genesis, registry)?;
-        let genesis_state_root = replicated_state_root(
-            genesis,
-            &domains.governance,
-            &ledger,
-            &[],
-            &domains.shielded,
-            &domains.bridge,
-        )?;
         let verifier = Arc::new(Verifier::new(
             genesis.clone(),
             genesis_digest,
             domains.clone(),
         )?);
-        let redo = if !initialize && dir.try_exists()? {
+        let redo = if !create {
             let (snapshot, pending) = store.transactional_store()?.engine_recovery_snapshot()?;
             if pending {
                 Some((
@@ -177,7 +321,8 @@ impl Runtime {
             Ok(checked)
         };
         let mut needs_restart_anchor = false;
-        let (db, ledger, mirror) = if initialize || !dir.try_exists()? {
+        let (db, ledger, mirror) = if create {
+            let (ledger, mirror) = seed.ok_or_else(|| invalid("missing genesis rows"))?;
             store.require_engine_writer()?;
             let db = Engine::create(
                 &dir,
@@ -188,11 +333,8 @@ impl Runtime {
             )?;
             (db, ledger, mirror)
         } else {
-            let current: [u8; 32] = std::fs::read(dir.join("CURRENT"))?
-                .try_into()
-                .map_err(|_| invalid("invalid engine manifest pointer"))?;
-            let config = match RestartAnchor::load(store, &current)? {
-                Some(anchor) if Some(anchor.height) != pending_height => {
+            let config = match anchor {
+                Some((current, anchor)) if Some(anchor.height) != pending_height => {
                     let tip_id = digest(&anchor.block_hash)?;
                     verifier.set_base(tip_id, anchor.domains)?;
                     verifier.restore_clock(anchor.clock);
@@ -209,7 +351,9 @@ impl Runtime {
                     config
                 }
             };
-            verifier.remember_parent(genesis_digest, genesis_wrapped, ledger, mirror);
+            if let Some((ledger, mirror)) = seed {
+                verifier.remember_parent(genesis_digest, genesis_wrapped, ledger, mirror);
+            }
             let db = Engine::open_wait(&dir, config, verify, None)?;
             let (ledger, mirror) = verifier.take_parent(&db.view()?)?;
             (db, ledger, mirror)
@@ -234,37 +378,106 @@ impl Runtime {
             ledger: Arc::new(ledger),
             mirror,
             domains,
-            genesis_state_root,
+            origin: roots,
+            job: None,
             needs_restart_anchor,
             signed_tip,
             prepared: None,
         })
     }
 
-    fn install_cut(&mut self, store: &NodeStore) -> io::Result<()> {
+    fn capture(&mut self, store: &NodeStore) -> io::Result<CapturedCut> {
         let view = self.db.view()?;
-        if view.height() == 0
-            || (view.height() == self.db.installed_height() && !self.needs_restart_anchor)
-        {
-            return Ok(());
-        }
+        let installed = self.db.installed_manifest();
         let anchor = RestartAnchor {
             height: view.height(),
             block_hash: bytes_to_hex(&view.id()),
             domains: self.domains.clone(),
             clock: self.verifier.clock(),
+            origin: Some(self.origin.clone()),
         };
-        let bytes = serde_json::to_vec(&anchor)?;
-        if view.height() == self.db.installed_height() {
-            store.write_engine_anchor(&self.db.installed_manifest(), &bytes)?;
+        let (checkpoint, guard) = if view.height() == self.db.installed_height() {
+            let file = std::fs::File::open(store.data_dir().join("ledger-engine/archive"))?;
+            file.try_lock()?;
+            (None, Some(file))
         } else {
-            let built = self.db.begin_checkpoint(0)?.build()?;
-            store.write_engine_anchor(&built.manifest_digest(), &bytes)?;
+            let cut = self.db.begin_checkpoint(0)?;
+            let verifier = self.verifier.for_checkpoint();
+            (
+                Some(cut.with_verifier(move |view, bytes| verifier.verify(view, bytes))),
+                None,
+            )
+        };
+        Ok(CapturedCut {
+            anchor,
+            checkpoint,
+            installed,
+            _archive_guard: guard,
+        })
+    }
+
+    fn active_cut(&self) -> Option<Arc<CutJob>> {
+        self.job
+            .as_ref()
+            .filter(|job| job.result.lock().unwrap().is_none())
+            .cloned()
+    }
+
+    fn schedule_cut(&mut self, store: &NodeStore, path: &Path) -> io::Result<()> {
+        let height = self.domains.history.count;
+        let installed = self.db.installed_height();
+        if height == 0
+            || self.active_cut().is_some()
+            || store.require_engine_writer().is_err()
+            || (!self.needs_restart_anchor && installed >= (height / 256 * 256).max(1))
+        {
+            return Ok(());
+        }
+        let capture = match self.capture(store) {
+            Ok(cut) => cut,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let job = Arc::new(CutJob::default());
+        let worker = Arc::clone(&job);
+        let store = store.clone();
+        let path = path.to_owned();
+        std::thread::Builder::new()
+            .name("background checkpoint".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    capture.run(&store, &path, &worker)
+                }))
+                .unwrap_or_else(|_| Err(io::Error::other("background checkpoint worker panicked")));
+                if let Err(e) = &result {
+                    eprintln!("background checkpoint: {e}");
+                }
+                *worker.result.lock().unwrap() = Some(result.map_err(|e| e.to_string()));
+                worker.ready.notify_all();
+            })?;
+        self.job = Some(job);
+        Ok(())
+    }
+
+    fn install_cut(&mut self, store: &NodeStore) -> io::Result<()> {
+        let height = self.domains.history.count;
+        if height == 0 || (height == self.db.installed_height() && !self.needs_restart_anchor) {
+            return Ok(());
+        }
+        let BuiltCut {
+            anchor,
+            built,
+            manifest,
+            _guard,
+        } = self.capture(store)?.build(store)?;
+        if let Some(built) = built {
             self.db.finish_checkpoint(built)?;
         }
+        self.verifier
+            .set_base(digest(&anchor.block_hash)?, anchor.domains)?;
         self.needs_restart_anchor = false;
-        self.verifier.set_base(view.id(), self.domains.clone())?;
-        Ok(())
+        self.db.collect()?;
+        store.prune_engine_anchors(&manifest)
     }
 
     fn catch_up(&mut self, store: &NodeStore) -> io::Result<()> {
@@ -391,7 +604,7 @@ impl Runtime {
         }
         if meta.finalized_height == 0
             && (meta.finalized_block_hash != "genesis"
-                || self.genesis_state_root != meta.finalized_state_root)
+                || self.origin.state != meta.finalized_state_root)
         {
             return Err(invalid("redb height-zero root differs from pinned genesis"));
         }
@@ -404,16 +617,7 @@ impl Runtime {
                 return Err(invalid("certified engine tip differs from redb metadata"));
             }
         }
-        let scheduled_cut = pending
-            && (cold_recovery
-                || meta.finalized_height == 1
-                || meta.finalized_height.is_multiple_of(256));
-        let legacy_cut = self.needs_restart_anchor
-            && meta.finalized_height > 0
-            && store.require_engine_writer().is_ok();
-        if scheduled_cut || legacy_cut {
-            self.install_cut(store)?;
-        }
+        self.needs_restart_anchor |= cold_recovery;
         if pending {
             store.require_engine_writer()?;
             let path = store.data_dir().join(VALIDATOR_REGISTRY_FILE);
@@ -456,16 +660,14 @@ fn with_runtime<T>(
                     ledger,
                     mirror,
                     signed_tip,
-                    genesis_state_root,
+                    origin,
                     ..
                 } = cached;
                 drop(db);
                 let mut reopened = Runtime::open(store, genesis, false)?;
                 // An RPC reader can take the writer lease without advancing the block.
                 // Preserve candidate journals only when both authenticated bases match.
-                if signed_tip == reopened.signed_tip
-                    && genesis_state_root == reopened.genesis_state_root
-                {
+                if signed_tip == reopened.signed_tip && origin.state == reopened.origin.state {
                     reopened.ledger = ledger;
                     reopened.mirror = mirror;
                 }
@@ -479,6 +681,7 @@ fn with_runtime<T>(
     }
     runtime.catch_up(store)?;
     let result = run(&mut runtime)?;
+    runtime.schedule_cut(store, &path)?;
     runtime.db.park_writer()?;
     stores.insert(path, runtime);
     Ok(result)
@@ -658,7 +861,20 @@ pub(crate) fn crash_boundary() {
 }
 
 pub(super) fn forget(path: &Path) -> io::Result<()> {
-    STORES.lock().unwrap().remove(&std::fs::canonicalize(path)?);
+    let path = std::fs::canonicalize(path)?;
+    loop {
+        let mut stores = STORES.lock().unwrap();
+        match stores.get(&path).and_then(Runtime::active_cut) {
+            Some(job) => {
+                drop(stores);
+                job.wait()?;
+            }
+            None => {
+                stores.remove(&path);
+                break;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -667,18 +883,24 @@ pub(super) fn checkpoint(
     genesis: &Genesis,
     output: Option<PathBuf>,
 ) -> io::Result<()> {
-    with_runtime(store, genesis, |runtime| {
-        runtime.install_cut(store)?;
-        if output.is_none() {
-            return Ok(());
-        }
-        runtime.db.copy_checkpoint_evidence(move |height, bytes| {
-            if let Some(dir) = &output {
-                atomic_write(dir.join(format!("{height:016x}.json")), bytes)?;
+    loop {
+        let waiting = with_runtime(store, genesis, |runtime| {
+            if let Some(job) = runtime.active_cut() {
+                return Ok(Some(job));
             }
-            Ok(())
-        })
-    })
+            runtime.install_cut(store)?;
+            if let Some(dir) = &output {
+                runtime.db.copy_checkpoint_evidence(|height, bytes| {
+                    atomic_write(dir.join(format!("{height:016x}.json")), bytes)
+                })?;
+            }
+            Ok(None)
+        })?;
+        match waiting {
+            Some(job) => job.wait()?,
+            None => return Ok(()),
+        }
+    }
 }
 
 pub(super) fn verified_journal(
@@ -806,6 +1028,7 @@ mod tests {
             block_hash: "01".repeat(48),
             domains,
             clock: Vec::new(),
+            origin: None,
         };
         let manifest = [7; 32];
         store.write_engine_anchor(&manifest, &serde_json::to_vec(&anchor)?)?;

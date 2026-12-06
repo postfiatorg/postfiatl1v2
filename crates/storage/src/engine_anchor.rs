@@ -16,11 +16,40 @@ impl NodeStore {
             let path = dir.join(&tag);
             // Rewriting also repairs a truncated chunk after an interrupted copy.
             atomic_write(path, chunk)?;
+            #[cfg(feature = "test-ledger-faults")]
+            transactional::test_ledger_faults::checkpoint_boundary("anchor chunk");
             tags.push(tag);
         }
         let bytes =
             self.write_bounded_json_with_mac(&label, &serde_json::to_vec(&tags)?, 1 << 20)?;
-        atomic_write(dir.join(&label), bytes)
+        atomic_write(dir.join(&label), bytes)?;
+        #[cfg(feature = "test-ledger-faults")]
+        transactional::test_ledger_faults::checkpoint_boundary("anchor manifest");
+        Ok(())
+    }
+
+    pub fn prune_engine_anchors(&self, manifest: &[u8; 32]) -> io::Result<()> {
+        self.ensure_writable()?;
+        let dir = self.data_dir.join("ledger-engine-anchors");
+        let label = format!("engine-anchor-{}", to_hex(manifest));
+        let tags: std::collections::BTreeSet<String> =
+            serde_json::from_str(&self.read_body_with_mac(&dir.join(&label), &label)?)?;
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let obsolete_manifest = name != label
+                && name
+                    .strip_prefix("engine-anchor-")
+                    .is_some_and(|digest| digest.len() == 64 && from_hex(digest).is_some());
+            let unused_chunk = name.len() == 2 * integrity::MAC_BYTES
+                && from_hex(name).is_some()
+                && !tags.contains(name);
+            if (obsolete_manifest || unused_chunk) && entry.file_type()?.is_file() {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        sync_parent_dir(&dir.join(&label))
     }
 
     pub fn read_engine_anchor(&self, manifest: &[u8; 32]) -> io::Result<Option<Vec<u8>>> {
