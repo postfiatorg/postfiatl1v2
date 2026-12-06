@@ -154,7 +154,7 @@ pub fn validate_fastswap_at_height(
         validate_fastswap_ledger_asset_gate(ledger, signed, finalized_height)?;
     }
     if signed.intent.owner_authorities.is_some()
-        && !ledger.is_some_and(|l| l.everyday_key_owners.is_some())
+        && ledger.is_none_or(|l| l.everyday_key_owners.is_none())
     {
         return Err(FastSwapAdmissionError::DomainMismatch);
     }
