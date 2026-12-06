@@ -273,3 +273,109 @@ def submit_market_operation(
             )
     else:
         raise ValueError(f"no market transaction at {height}")
+
+
+def market_bundle(run, data_dir, work, asset):
+    policy = {
+        name: [i] * 32
+        for i, name in enumerate(
+            (
+                "program_id",
+                "policy_hash",
+                "parameter_hash",
+                "venue_id",
+                "pool_config_hash",
+                "hook_code_hash",
+            ),
+            1,
+        )
+    }
+    observation = dict(dt_seconds=10, price_usd_e8=982300, volume_usd_e8=100000)
+    inputs = dict(
+        unit_scale=1,
+        floor_factor_bps=10000,
+        alignment_params=dict(
+            policy_min_usd_e8=1000,
+            min_alignment_bps=100,
+            stress_repeat_factor_14d=3,
+            stress_repeat_factor_90d=2,
+            stale_epochs_allowed=1,
+            max_decay_per_epoch_bps=1000,
+        ),
+        previous_required_alignment_reserve_usd_e8=0,
+        cost_to_restore_14d_usd_e8=[1000],
+        cost_to_restore_90d_usd_e8=[1000],
+        reserve_limits=dict(
+            available_alignment_reserve_usd_e8=20000,
+            venue_policy_cap_usd_e8=5000,
+            depth_limited_cap_usd_e8=3000,
+            cooldown_limited_cap_usd_e8=4000,
+        ),
+        mint_limits=dict(
+            policy_max_mint_atoms=50, venue_bid_depth_atoms=12, cooldown_mint_atoms=10
+        ),
+        discount_observations=[observation],
+        premium_observations=[observation],
+    )
+    policy_file, inputs_file = work / "market-policy.json", work / "market-inputs.json"
+    policy_file.write_text(json.dumps(policy))
+    inputs_file.write_text(json.dumps(inputs))
+    run(
+        "market-ops-operation-bundle",
+        "--data-dir",
+        data_dir,
+        "--asset-id",
+        asset,
+        "--bundle",
+        work / "market-bundle",
+        "--policy-file",
+        policy_file,
+        "--policy-inputs-file",
+        inputs_file,
+        "--evm-chain-id",
+        1,
+        "--adapter-address",
+        "11" * 20,
+        "--vault-address",
+        "12" * 20,
+        "--mint-controller-address",
+        "13" * 20,
+        "--funded-alignment-reserve-usd-e8",
+        20000,
+        "--data-window-start",
+        100,
+        "--data-window-end",
+        110,
+        "--valid-after",
+        110,
+        "--expires-at",
+        220,
+    )
+
+
+def atomic_swap(work, ledger, issuer, maker, taker, nav, asset, rpc, wallet):
+    terms = dict(
+        rfq_hash="ab" * 48,
+        market_envelope_hash=ledger["market_ops_envelopes"][0]["envelope_hash"],
+        nav_epoch=1,
+        expires_at_height=100,
+        swap_nonce="bc" * 48,
+    )
+    for i, (start, end, sell) in enumerate(
+        [(maker, taker, nav), (taker, maker, asset)]
+    ):
+        for field, value in dict(
+            owner=start, recipient=end, issuer=issuer, asset_id=sell, amount=1
+        ).items():
+            terms[f"leg_{i}_{field}"] = value
+    unsigned = rpc("atomic_swap_fee_quote", **terms)["unsigned_transaction"]
+    (work / "atomic.json").write_text(json.dumps(unsigned))
+    signed = dict(unsigned=unsigned)
+    for i, key in enumerate(["second-daily.json", "third-daily.json"]):
+        out = f"swap-leg-{i}.json"
+        wallet("sign", f"swap-leg-{i}", key, 1, "atomic.json", out)
+        signed[f"authorization_{i}"] = json.loads((work / out).read_text())
+    rpc(
+        "mempool_submit_signed_atomic_swap_transaction",
+        signed_atomic_swap_transaction_json=json.dumps(signed),
+    )

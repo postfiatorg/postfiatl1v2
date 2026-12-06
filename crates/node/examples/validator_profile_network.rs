@@ -66,6 +66,7 @@ fn main() -> Result<()> {
     g.consensus_v2_activation_height = Some(1);
     g.compact_vote_activation_height = Some(1);
     g.heartbeat_block_activation_height = Some(1);
+    g.atomic_swap_activation_height = Some(1);
     let (gov, keys) = validator_registrations::register(&mut g)?;
     let profile = g.validator_profile.as_ref().ok_or("missing profile")?;
     for (m, (active, emergency, link)) in profile.validators.iter().zip(&keys) {

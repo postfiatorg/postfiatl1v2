@@ -5,7 +5,11 @@ Build the validator_profile_network example with new-devnet-accounts to
 generate an isolated profile fixture. Each run creates a private directory.
 """
 
-from fixtures.validator_profile_market_workload import submit_market_operation
+from fixtures.validator_profile_market_workload import (
+    atomic_swap,
+    market_bundle,
+    submit_market_operation,
+)
 
 import argparse
 import base64
@@ -297,6 +301,30 @@ def account_batch(height, i):
             signed_asset_transaction_json=(run_dir / output).read_text(),
         )
 
+    def fund(dest, amount):
+        quote = rpc(
+            "transfer_fee_quote",
+            **{
+                "from": owner,
+                "to": dest,
+                "amount": amount,
+            },
+        )
+        quote_file = run_dir / "quote.json"
+        quote_file.write_text(json.dumps(quote))
+        signed = run(
+            "wallet-sign-transfer",
+            "--key-file",
+            run_dir / "daily.json",
+            "--account",
+            owner,
+            "--key-epoch",
+            1,
+            "--quote-file",
+            quote_file,
+        )
+        rpc("mempool_submit_signed_transfer", signed_transfer_json=signed)
+
     faucet = json.loads((run_dir / "faucet.json").read_text())
     owner = faucet["address"].lower()
     domain = (faucet["chain_id"], faucet["genesis_hex"], faucet["protocol_version"])
@@ -568,6 +596,78 @@ def account_batch(height, i):
                 second,
                 key,
             )
+        elif height >= 49:
+            nav = next(
+                a["asset_id"] for a in ledger["asset_definitions"] if a["code"] == "NAV"
+            )
+            if height == 49:
+                market_bundle(run, dirs[i], run_dir, nav)
+                submit(
+                    json.loads(
+                        (
+                            run_dir / "market-bundle/policy-register.operation.json"
+                        ).read_text()
+                    )
+                )
+            elif height == 50:
+                submit(
+                    json.loads(
+                        (
+                            run_dir / "market-bundle/market-ops-finalize.operation.json"
+                        ).read_text()
+                    )
+                )
+            elif height == 51:
+                dest = wallet("create", *domain, "third-root.json").strip().lower()
+                (run_dir / "third-address").write_text(dest)
+                fund(dest, 1000000)
+            else:
+                third = (run_dir / "third-address").read_text()
+                if height == 52:
+                    appoint(third, "third-root.json", "third-daily.json", "third")
+                elif height in (53, 54):
+                    submit(
+                        dict(
+                            operation="trust_set",
+                            account=third,
+                            issuer=owner,
+                            asset_id=asset if height == 53 else nav,
+                            limit=1000,
+                            reserve_paid=10,
+                        ),
+                        sender=third,
+                        key="third-daily.json",
+                    )
+                elif height == 55:
+                    submit(
+                        dict(
+                            operation="issued_payment",
+                            issuer=owner,
+                            asset_id=asset,
+                            amount=10,
+                            **{"from": owner, "to": third},
+                        )
+                    )
+                elif height == 56:
+                    submit(
+                        dict(
+                            operation="nav_halt",
+                            issuer=owner,
+                            asset_id=nav,
+                            halted=False,
+                            reason="",
+                        )
+                    )
+                elif height == 57:
+                    submit(
+                        dict(operation="account_set", account=second, clear_flags=1),
+                        sender=second,
+                        key=key,
+                    )
+                elif height == 58:
+                    atomic_swap(
+                        run_dir, ledger, owner, second, third, nav, asset, rpc, wallet
+                    )
         elif height >= 29:
             submit_market_operation(
                 height, ledger, owner, second, key, asset, submit, fixtures
@@ -634,28 +734,7 @@ def account_batch(height, i):
             (run_dir / "second-address").write_text(dest)
         else:
             dest = "pf" + "ab" * 32
-        quote = rpc(
-            "transfer_fee_quote",
-            **{
-                "from": owner,
-                "to": dest,
-                "amount": 1000000 if args.extended_accounts else 1000,
-            },
-        )
-        quote_file = run_dir / "quote.json"
-        quote_file.write_text(json.dumps(quote))
-        signed = run(
-            "wallet-sign-transfer",
-            "--key-file",
-            run_dir / "daily.json",
-            "--account",
-            owner,
-            "--key-epoch",
-            1,
-            "--quote-file",
-            quote_file,
-        )
-        rpc("mempool_submit_signed_transfer", signed_transfer_json=signed)
+        fund(dest, 1000000 if args.extended_accounts else 1000)
     batch = run_dir / f"account-batch-{height}.json"
     run(
         "mempool-batch",
@@ -835,7 +914,11 @@ try:
     last = 8 if args.rehearse else 3
     if args.extended_accounts:
         last = (
-            48
+            (
+                58
+                if json.loads(genesis.read_text()).get("atomic_swap_activation_height")
+                else 48
+            )
             if (fixtures / "target-proof.json").is_file()
             else (28 if (fixtures / "memo-governance.json").is_file() else 24)
         )
