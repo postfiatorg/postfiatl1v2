@@ -583,6 +583,14 @@ pub(super) fn verify_archived_payload(
         }
         "governance" => {
             let batch: GovernanceActionBatch = parse_archived_payload(block, archive_entry)?;
+            if genesis.ledger_engine_activation_height.is_some() {
+                verify_governance_action_batch_id(genesis, &batch)?;
+                verify_archived_payload_id(block, &batch.batch_id)?;
+                return verify_archived_payload_receipt_count(
+                    block,
+                    crate::cobalt_handoff::governance_batch_action_count(&batch) as u64,
+                );
+            }
             verify_archived_governance_action_batch_id(genesis, &batch)?;
             verify_archived_payload_id(block, &batch.batch_id)?;
             verify_archived_payload_receipt_count(
@@ -1708,8 +1716,16 @@ pub(super) fn live_validator_registry_after_due_updates(
     governance: &GovernanceState,
     block_height: u64,
 ) -> io::Result<Option<ValidatorRegistry>> {
-    let mut registry =
-        read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
+    let registry = read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
+    registry_after_due_updates(genesis, governance, block_height, registry)
+}
+
+pub(super) fn registry_after_due_updates(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    block_height: u64,
+    mut registry: ValidatorRegistry,
+) -> io::Result<Option<ValidatorRegistry>> {
     let applied_prefix_len = applied_validator_registry_update_prefix_len(
         &registry,
         &governance.validator_registry_updates,
@@ -1935,10 +1951,19 @@ fn activate_due_validator_registry_updates_from(
         || store.read_block_ledger(),
         block_height,
     )?;
-    let mut registry = match registry {
+    let registry = match registry {
         Some(registry) => registry,
         None => read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?,
     };
+    activate_committed_registry(genesis, governance, block_height, registry)
+}
+
+pub(super) fn activate_committed_registry(
+    genesis: &Genesis,
+    governance: &mut GovernanceState,
+    block_height: u64,
+    mut registry: ValidatorRegistry,
+) -> io::Result<DueValidatorRegistryActivations> {
     let applied_prefix_len = applied_validator_registry_update_prefix_len(
         &registry,
         &governance.validator_registry_updates,
@@ -3768,6 +3793,24 @@ pub(super) fn replay_archived_payload(
     policy: RegistryReplayPolicy<'_>,
     state: ArchivedReplayState<'_>,
 ) -> io::Result<Vec<Receipt>> {
+    execute_block_payload(
+        genesis,
+        block,
+        archive_entry,
+        policy,
+        state,
+        genesis.ledger_engine_activation_height.is_none(),
+    )
+}
+
+pub(super) fn execute_block_payload(
+    genesis: &Genesis,
+    block: &BlockRecord,
+    archive_entry: &BatchArchiveEntry,
+    policy: RegistryReplayPolicy<'_>,
+    state: ArchivedReplayState<'_>,
+    historical: bool,
+) -> io::Result<Vec<Receipt>> {
     crate::solana_exit_governance::verify_checker_activation(
         genesis,
         state.governance,
@@ -3784,6 +3827,22 @@ pub(super) fn replay_archived_payload(
                 .as_ref()
                 .map(|pool| pool.asset_orchard_balances.as_slice())
                 .unwrap_or_default();
+            if !historical {
+                let compatibility = asset_execution_compatibility_for_genesis_and_governance(
+                    genesis,
+                    state.governance,
+                );
+                ensure_atomic_swap_batch_allowed(&batch, block.header.height, compatibility)?;
+                return Ok(execute_transparent_batch_with_orchard(
+                    genesis,
+                    state.governance,
+                    state.ledger,
+                    &batch,
+                    block.header.height,
+                    compatibility,
+                    orchard_balances,
+                ));
+            }
             let receipts = execute_transparent_batch_for_archive_replay(
                 genesis,
                 state.ledger,
@@ -3821,11 +3880,13 @@ pub(super) fn replay_archived_payload(
                     .vault_bridge_route_profile_activations
                     .iter()
                     .any(|activation| !activation.amendment.signed_authorizations.is_empty());
-            if policy.requires_committee_authorization(
-                state.governance,
-                state.validator_registry,
-                &batch,
-            )? || has_v2_authorization
+            if !historical
+                || policy.requires_committee_authorization(
+                    state.governance,
+                    state.validator_registry,
+                    &batch,
+                )?
+                || has_v2_authorization
                 || crate::solana_exit_governance::needs_signatures(
                     genesis,
                     &batch,
@@ -3864,7 +3925,7 @@ pub(super) fn replay_archived_payload(
                     Some(genesis),
                     &batch,
                     block.header.height,
-                    true,
+                    historical,
                     state.shielded.asset_orchard_balances(),
                     Some(state.validator_registry),
                 ),
@@ -3881,17 +3942,18 @@ pub(super) fn replay_archived_payload(
             )?;
             pq_payment_fixture::check_batch_domain(genesis, &batch)?;
             consensus_artifacts::verify_development_pq_payments(genesis, &batch)?;
-            let compatibility =
-                if archived_wan_devnet_legacy_strict_domain_validation_allowed(genesis, block) {
+            let compatibility = if historical {
+                let base = if archived_wan_devnet_legacy_strict_domain_validation_allowed(
+                    genesis, block,
+                ) {
                     AssetExecutionCompatibility::wan_devnet_legacy_strict_domain_validation()
                 } else {
                     AssetExecutionCompatibility::strict()
                 };
-            let compatibility = asset_execution_compatibility_with_chain_activation(
-                compatibility,
-                genesis,
-                state.governance,
-            );
+                asset_execution_compatibility_with_chain_activation(base, genesis, state.governance)
+            } else {
+                asset_execution_compatibility_for_genesis_and_governance(genesis, state.governance)
+            };
             let receipts = execute_shielded_batch(
                 genesis,
                 state.ledger,
@@ -3902,12 +3964,13 @@ pub(super) fn replay_archived_payload(
                 state.governance.orchard_pool_paused,
                 state.governance.shielded_atomic_batch_activation_height(),
                 &state.governance,
-                true,
+                historical,
             );
-            if postfiat_types::pq_rehearsal_domain(&genesis.chain_id, &genesis_hash(genesis))
-                && state
-                    .governance
-                    .pq_fee_schedule_in_force(block.header.height)
+            if !historical
+                || postfiat_types::pq_rehearsal_domain(&genesis.chain_id, &genesis_hash(genesis))
+                    && state
+                        .governance
+                        .pq_fee_schedule_in_force(block.header.height)
             {
                 ensure_atomic_shielded_batch_accepted(&batch, &receipts)?;
             }

@@ -313,7 +313,10 @@ impl NodeStore {
             shared_transactional_store(&directory, self.integrity_key.clone())?
         };
         if let Some(pointer) = pointer.as_ref() {
-            validate_generation_pointer_binding(pointer, &store.meta()?)?;
+            validate_generation_pointer_binding(
+                pointer,
+                store.engine_recovery_snapshot()?.0.meta(),
+            )?;
         }
         if !self.read_only {
             remember_validated_handle(&self.data_dir, &store);

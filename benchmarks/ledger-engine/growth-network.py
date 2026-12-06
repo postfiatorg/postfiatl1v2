@@ -30,6 +30,19 @@ def resident_kib(pid):
     return int(next(line.split()[1] for line in status if line.startswith("VmRSS:")))
 
 
+def largest_record(segment):
+    end = os.fstat(segment.fileno()).st_size
+    segment.seek(0)
+    largest = 0
+    while prefix := segment.read(8):
+        length = int.from_bytes(prefix, "big")
+        if len(prefix) != 8 or length < 8 or segment.tell() - 8 + length > end:
+            raise ValueError("invalid engine WAL record length")
+        largest = max(largest, length)
+        segment.seek(length - 8, 1)
+    return largest
+
+
 def measure(binary, parent, out, count, blocks):
     if shutil.disk_usage(parent).free < 16 * 1024**3:
         raise RuntimeError("less than 16 GiB free for this six-node scratch run")
@@ -56,6 +69,8 @@ def measure(binary, parent, out, count, blocks):
         for d in dirs[1:]:
             subprocess.run(["cp","-a","--reflink=auto",dirs[0],d],check=True)
             run("engine-benchmark-replica","--data-dir",d,"--node-id",d.name)
+        # The height-one cut may unlink its WAL. An open descriptor retains its bytes.
+        first_wal = (dirs[0] / "ledger-engine/wal/0000000000000001").open("rb")
         keys = json.loads((dirs[0]/"validator_keys.json").read_text())["validators"]
         for d in dirs:
             (d/"validator_keys.json").write_text(json.dumps(dict(validators=[next(k for k in keys if k["node_id"]==d.name)])))
@@ -161,6 +176,12 @@ def measure(binary, parent, out, count, blocks):
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait()
+        with first_wal:
+            largest = largest_record(first_wal)
+        for segment in (dirs[0] / "ledger-engine" / "wal").iterdir():
+            with segment.open("rb") as f:
+                largest = max(largest, largest_record(f))
+        (out / "record-size.json").write_text(json.dumps({"largest_wal_record_bytes": largest}) + "\n")
         audit, _ = run("engine-audit-native-supply", "--data-dir", dirs[0])
         (out/"supply-audit.json").write_text(json.dumps(audit, indent=2) + "\n")
 

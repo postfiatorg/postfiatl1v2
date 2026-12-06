@@ -2628,7 +2628,11 @@ pub(super) fn write_ordered_commit_with_journal_timed_locked(
             scheduled_activation_height,
         )?;
         timings.write_blocks_ms = apply_batch_elapsed_ms(stage_start);
-        if let Some(registry) = journal.validator_registry.as_ref() {
+        if let Some(registry) = journal
+            .validator_registry
+            .as_ref()
+            .filter(|_| genesis.ledger_engine_activation_height.is_none())
+        {
             // This file is a compatibility mirror for legacy operator
             // commands. The authenticated transactional value committed above
             // is the durable authority after activation.
@@ -2765,6 +2769,14 @@ pub(super) fn apply_transactional_ordered_commit_delta(
     if genesis.ledger_engine_activation_height.is_some() {
         crate::keyed_ledger::runtime::crash_boundary();
     }
+    #[cfg(feature = "keyed-ledger")]
+    let redo = if genesis.ledger_engine_activation_height.is_some() {
+        crate::keyed_ledger::runtime::prepare_commit(store, genesis, journal)?
+    } else {
+        Vec::new()
+    };
+    #[cfg(not(feature = "keyed-ledger"))]
+    let redo = Vec::new();
     let (outcome, encoded_ledger) = crate::block_state_work::with_prepared_ledger(|prepared| {
         let commit = postfiat_storage::CommitFinalizedBlock {
             expected_tip: &expected_tip,
@@ -2790,7 +2802,7 @@ pub(super) fn apply_transactional_ordered_commit_delta(
         };
         if genesis.ledger_engine_activation_height.is_some() {
             transactional
-                .commit_engine_domains(commit)
+                .commit_engine_domains(commit, &redo)
                 .map(|outcome| (outcome, None))
         } else {
             transactional.commit_with_encoded_ledger(commit, prepared)

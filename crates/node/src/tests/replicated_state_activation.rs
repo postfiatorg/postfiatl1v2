@@ -2933,6 +2933,8 @@ fn engine_commit_crash_child() -> io::Result<()> {
     init_with_genesis(dir.clone(), "validator-0".into(), genesis.clone())?;
     let store = NodeStore::new(&dir);
     let journal = backend_equivalence_transfer_journal(&store, &genesis);
+    crate::storage_commit::apply_transactional_ordered_commit_delta(&store, &genesis, &journal, Some(1))?;
+    let journal = backend_equivalence_transfer_journal(&store, &genesis);
     std::fs::write(dir.join("test-expectation.json"), serde_json::to_vec(&journal)?)?;
     std::env::set_var("POSTFIAT_TEST_ENGINE_COMMIT_CUT", std::env::var("POSTFIAT_TEST_ENGINE_TARGET").unwrap());
     crate::storage_commit::apply_transactional_ordered_commit_delta(&store, &genesis, &journal, Some(1))?;
@@ -2961,21 +2963,31 @@ fn engine_commit_recovers_each_process_exit() -> io::Result<()> {
         if status.status.success() {
             // Simulate a torn final sector with the entire signed evidence body present.
             // The interpreter can validate the evidence before the WAL publishes the view.
-            let wal = dir.path().join("ledger-engine/wal/0000000000000001");
+            let wal = dir.path().join("ledger-engine/wal/0000000000000002");
             let file = std::fs::OpenOptions::new().write(true).open(wal)?;
             file.set_len(file.metadata()?.len() - 1)?;
             file.sync_all()?;
         }
         let journal: OrderedCommitDeltaJournal = serde_json::from_reader(std::fs::File::open(dir.path().join("test-expectation.json"))?)?;
         let store = NodeStore::new(dir.path());
+        // Redb repairs an interrupted write only on a writer handle.
+        let _database = store.transactional_store()?;
+        let reader = NodeStore::try_new_read_only(dir.path())?;
+        if reader.transactional_store()?.engine_recovery_snapshot()?.1 {
+            assert!(reader.read_chain_tip().is_err());
+            assert!(reader.read_governance().is_err());
+            assert!(reader.read_blocks().is_err());
+        }
+        drop(reader);
+        crate::keyed_ledger::recover_before_service(dir.path())?;
         let tip = store.read_chain_tip()?;
         crate::storage_vote_guard::require_unambiguous_storage_for_vote(dir.path(), tip.height+1, Some(&tip.block_hash))?;
-        if tip.height == 0 {
+        if tip.height == 1 {
             crate::storage_commit::apply_transactional_ordered_commit_delta(&store, &genesis, &journal, Some(1))?;
         }
         assert_eq!(store.read_ledger()?, journal.ledger.unwrap());
         assert_eq!(store.read_chain_tip()?.state_root, journal.block.header.state_root);
-        assert_eq!(store.transactional_store()?.block(1)?.unwrap(), journal.block);
+        assert_eq!(store.transactional_store()?.block(2)?.unwrap(), journal.block);
         assert_eq!(current_replicated_state_root(&store, &genesis)?, journal.block.header.state_root);
         if status.status.success() {
             assert!(cut > 3);
@@ -3021,4 +3033,61 @@ fn engine_checkpoint_uses_pinned_committee_and_all_domains() -> io::Result<()> {
     assert!(import(&reject, &registry).is_err());
     assert!(!reject.exists());
     Ok(())
+}
+
+#[cfg(feature = "keyed-ledger")]
+#[test]
+fn restart_recovery_restores_registry_mirror() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let genesis = engine_test_genesis();
+    init_with_genesis(dir.path().into(), "validator-0".into(), genesis.clone())?;
+    let store = NodeStore::new(dir.path());
+    let journal = backend_equivalence_transfer_journal(&store, &genesis);
+    crate::storage_commit::apply_transactional_ordered_commit_delta(&store, &genesis, &journal, Some(1))?;
+    let path = dir.path().join(VALIDATOR_REGISTRY_FILE);
+    let expected = read_validator_registry_file(&path)?;
+    std::fs::remove_file(&path)?;
+    crate::keyed_ledger::recover_before_service(dir.path())?;
+    assert_eq!(read_validator_registry_file(&path)?, expected);
+    Ok(())
+}
+
+#[cfg(feature = "keyed-ledger")]
+#[test]
+fn live_and_replay_execution_parity_checks_candidate_before_publication() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let genesis = engine_test_genesis();
+    init_with_genesis(dir.path().into(), "validator-0".into(), genesis.clone())?;
+    let store = NodeStore::new(dir.path());
+    let mut journal = backend_equivalence_transfer_journal(&store, &genesis);
+    journal.ledger = Some(store.read_ledger()?);
+    assert!(crate::storage_commit::apply_transactional_ordered_commit_delta(&store, &genesis, &journal, Some(1)).is_err());
+    assert_eq!(store.read_chain_tip()?.height, 0);
+    Ok(())
+}
+
+#[cfg(feature = "keyed-ledger")]
+#[test]
+fn live_and_replay_execution_parity_checks_domain_size_before_root() {
+    let genesis = engine_test_genesis();
+    let governance = GovernanceState::new(genesis.validator_count);
+    let ledger = LedgerState::empty();
+    let shielded = ShieldedState::empty();
+    let mut bridge = BridgeState::empty();
+    // Each NUL occupies six JSON bytes. Exercise the estimator with typed state only.
+    bridge.replay_cache.push("\0".repeat(postfiat_storage::MAX_STATE_FILE_BYTES as usize / 6 + 1));
+    let proposal = BlockProposalPlan { genesis: &genesis, governance: &governance,
+        ledger: &ledger, ordered_batches: &[], ordered_history: None, shielded: &shielded, bridge: &bridge,
+        block_height: 1, parent_hash: "genesis".into(), view: 0, batch_kind: BATCH_KIND_TRANSPARENT,
+        batch_id: "test", payload: &(), receipts: &[], fastpay_pre_state_effects: vec![] };
+    let commit = OrderedCommitPlan { genesis: &genesis, governance: &governance, ledger: &ledger,
+        ordered_batches: &[], ordered_history: None, shielded: &shielded, bridge: &bridge, block_height: 1,
+        parent_hash: "genesis".into(), batch_kind: BATCH_KIND_TRANSPARENT, batch_id: "test", payload: &(),
+        batch_receipts: &[], archived_payload_json: None, validator_keys: None, external_certificate: None,
+        external_validator_registry: None, external_certificate_preverified: false, historical_replay: None,
+        certificate_validators: &[], fastpay_pre_state_effects: &[] };
+    for result in [crate::block_state_work::proposal_root(&proposal), crate::block_state_work::commit_root(&commit, &[])] {
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("replicated bridge state"), "{error}");
+    }
 }

@@ -186,12 +186,31 @@ pub use checkpoint::{export_checkpoint, import_checkpoint};
 #[cfg(test)]
 pub(crate) mod fixture_audit;
 
+/// Check request admission, including requests answered from a process-local cache.
+pub fn check_service_publication(data_dir: &std::path::Path) -> io::Result<()> {
+    if data_dir.join("ledger-engine").try_exists()? {
+        let store = postfiat_storage::NodeStore::try_new(data_dir)?;
+        store.transactional_store()?.meta()?;
+    }
+    Ok(())
+}
+
 /// Reconcile the two durable stores before opening any serving sockets.
 pub fn recover_before_service(data_dir: &std::path::Path) -> io::Result<()> {
     let store = postfiat_storage::NodeStore::try_new(data_dir)?;
     let genesis = store.read_genesis()?;
     if genesis.ledger_engine_activation_height.is_some() {
+        let _lock = store.lock_ordered_commit()?;
         runtime::parent(&store, &genesis)?;
+        let bytes = store
+            .transactional_store()?
+            .current_state_raw("validator_registry")?
+            .ok_or_else(|| io::Error::other("missing committed validator registry"))?;
+        let registry = serde_json::from_slice(&bytes)?;
+        let path = data_dir.join(crate::VALIDATOR_REGISTRY_FILE);
+        if crate::read_validator_registry_file(&path).ok().as_ref() != Some(&registry) {
+            crate::write_validator_registry_file(&path, &registry)?;
+        }
     }
     Ok(())
 }

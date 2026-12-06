@@ -1121,7 +1121,14 @@ pub fn apply_bridge_batch_with_replay(
         &mut bridge,
         &batch,
         governance.bridge_witness_epoch,
-        &validator_registry,
+        if genesis.ledger_engine_activation_height.is_some() {
+            due_activations
+                .registry
+                .as_ref()
+                .unwrap_or(&validator_registry)
+        } else {
+            &validator_registry
+        },
     );
     let consensus_proposal = build_block_proposal_from_state(BlockProposalPlan {
         genesis: &genesis,
@@ -1179,7 +1186,10 @@ pub fn apply_bridge_batch_with_replay(
         &store,
         &commit_lock,
         OrderedCommitWrite {
-            ledger: None,
+            ledger: genesis
+                .ledger_engine_activation_height
+                .is_some()
+                .then_some(ledger),
             governance: due_activations.governance_changed.then_some(governance),
             shielded: None,
             bridge: Some(bridge),

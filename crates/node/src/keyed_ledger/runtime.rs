@@ -5,6 +5,108 @@ use postfiat_state_engine::{bare_root, wrap, Config, Engine, Hash, Limits, Origi
 use postfiat_types::keyed_ledger::Mirror;
 use std::sync::{Arc, LazyLock, Mutex};
 
+#[derive(Serialize, Deserialize)]
+struct RestartAnchor {
+    height: u64,
+    block_hash: String,
+    domains: Domains,
+    clock: Vec<BlockRecord>,
+}
+
+impl RestartAnchor {
+    fn load(store: &NodeStore, manifest: &[u8; 32]) -> io::Result<Option<Self>> {
+        let Some(bytes) = store.read_engine_anchor(manifest)? else {
+            return Ok(None);
+        };
+        let mut anchor: Self = serde_json::from_slice(&bytes)?;
+        postfiat_storage::pq_pool::hydrate(store.data_dir(), &mut anchor.domains.shielded)?;
+        Ok(Some(anchor))
+    }
+}
+
+/// Redb commits these already checked values atomically with its certified tip.
+/// Only the missing transition needs recovery. The MAC covers both key and value.
+#[derive(Serialize, Deserialize)]
+struct Redo {
+    evidence: Vec<u8>,
+    changes: postfiat_types::keyed_ledger::Changes,
+    receipts: Vec<Receipt>,
+}
+
+impl Redo {
+    fn load(
+        snapshot: &postfiat_storage::transactional::TransactionalReadSnapshot,
+    ) -> io::Result<Option<Self>> {
+        snapshot
+            .engine_redo()?
+            .map(|bytes| serde_cbor::from_slice(&bytes).map_err(invalid_data))
+            .transpose()
+    }
+
+    fn restore(
+        &self,
+        store: &NodeStore,
+        verifier: &Verifier,
+        view: &postfiat_state_engine::View,
+        bytes: &[u8],
+    ) -> io::Result<(Execution, Mirror)> {
+        if self.evidence != bytes {
+            return Err(invalid("restart evidence differs from live commit"));
+        }
+        let evidence: Evidence = serde_json::from_slice(bytes)?;
+        let (snapshot, pending) = store.transactional_store()?.engine_recovery_snapshot()?;
+        let meta = snapshot.meta();
+        let h = evidence.block.header.height;
+        if !pending
+            || view.height().checked_add(1) != Some(h)
+            || meta.finalized_height != h
+            || snapshot.block(h)?.as_ref() != Some(&evidence.block)
+        {
+            return Err(invalid("restart evidence differs from durable tip"));
+        }
+        let mut domains = verifier.domains(view.id())?;
+        evidence.check_parent(&domains)?;
+        domains.registry = snapshot
+            .current_state("validator_registry")?
+            .ok_or_else(|| invalid("missing registry"))?;
+        domains.governance = snapshot
+            .current_state("governance")?
+            .ok_or_else(|| invalid("missing governance"))?;
+        domains.bridge = snapshot
+            .current_state("bridge")?
+            .ok_or_else(|| invalid("missing bridge"))?;
+        domains.shielded = snapshot
+            .current_state("shielded")?
+            .ok_or_else(|| invalid("missing shielded state"))?;
+        postfiat_storage::pq_pool::hydrate(store.data_dir(), &mut domains.shielded)?;
+        domains.history = meta.ordered_history_commitment();
+        let mut rows = postfiat_types::keyed_ledger::Rows::new();
+        view.visit(|k, v| {
+            rows.insert(k.to_vec(), v.to_vec());
+            Ok(())
+        })?;
+        for (k, v) in &self.changes {
+            match v {
+                Some(v) => {
+                    rows.insert(k.clone(), v.clone());
+                }
+                None => {
+                    rows.remove(k);
+                }
+            }
+        }
+        let (ledger, mirror) = Mirror::from_rows(rows)?;
+        let execution = Execution {
+            ledger,
+            domains,
+            changes: self.changes.clone(),
+            receipts: self.receipts.clone(),
+        };
+        evidence.checked_block(&verifier.genesis, view, &execution)?;
+        Ok((execution, mirror))
+    }
+}
+
 struct Runtime {
     db: Engine,
     verifier: Arc<Verifier>,
@@ -12,6 +114,7 @@ struct Runtime {
     mirror: Mirror,
     domains: Domains,
     genesis_state_root: String,
+    prepared: Option<(BlockRecord, BatchArchiveEntry, Execution)>,
     signed_tip: Option<(Hash, Hash, String)>,
 }
 
@@ -72,8 +175,35 @@ impl Runtime {
             domains.clone(),
         )?);
         let shared = verifier.clone();
-        let verify =
-            move |view: &postfiat_state_engine::View, bytes: &[u8]| shared.verify(view, bytes);
+        let recovery_store = NodeStore::try_new(store.data_dir())?;
+        let verify = move |view: &postfiat_state_engine::View, bytes: &[u8]| match shared
+            .verify(view, bytes)
+        {
+            Ok(block) => Ok(block),
+            Err(error) => {
+                let (snapshot, pending) = recovery_store
+                    .transactional_store()?
+                    .engine_recovery_snapshot()?;
+                if !pending {
+                    return Err(error);
+                }
+                let Some(redo) = Redo::load(&snapshot)? else {
+                    return Err(error);
+                };
+                let (execution, mirror) = redo.restore(&recovery_store, &shared, view, bytes)?;
+                let evidence: Evidence = serde_json::from_slice(bytes)?;
+                let checked = evidence.checked_block(&shared.genesis, view, &execution)?;
+                shared.remember_parent(
+                    checked.id,
+                    checked.signed_root.unwrap(),
+                    execution.ledger,
+                    mirror,
+                );
+                shared.prepare(view, bytes, checked, execution.domains)?;
+                shared.record_recovered_clock(&evidence.block);
+                shared.verify(view, bytes)
+            }
+        };
         let (db, ledger, mirror) = if initialize || !dir.try_exists()? {
             store.require_engine_writer()?;
             let db = Engine::create(
@@ -85,6 +215,24 @@ impl Runtime {
             )?;
             (db, ledger, mirror)
         } else {
+            let current: [u8; 32] = std::fs::read(dir.join("CURRENT"))?
+                .try_into()
+                .map_err(|_| invalid("invalid engine manifest pointer"))?;
+            let config = match RestartAnchor::load(store, &current)? {
+                Some(anchor) => {
+                    let tip_id = digest(&anchor.block_hash)?;
+                    verifier.set_base(tip_id, anchor.domains)?;
+                    verifier.restore_clock(anchor.clock);
+                    config.with_anchor(postfiat_state_engine::Anchor {
+                        chain_id: chain.to_vec(),
+                        genesis_digest,
+                        height: anchor.height,
+                        tip_id,
+                        manifest: current,
+                    })
+                }
+                None => config,
+            };
             verifier.remember_parent(genesis_digest, genesis_wrapped, ledger, mirror);
             let db = Engine::open_wait(&dir, config, verify, None)?;
             let (ledger, mirror) = verifier.take_parent(&db.view()?)?;
@@ -95,7 +243,7 @@ impl Runtime {
                 let evidence: Evidence = serde_json::from_slice(bytes)?;
                 let view = db.view()?;
                 (
-                    evidence.post,
+                    verifier.domains(view.id())?,
                     Some((view.id(), view.wrapped(), evidence.block.header.state_root)),
                 )
             }
@@ -110,7 +258,26 @@ impl Runtime {
             domains,
             genesis_state_root,
             signed_tip,
+            prepared: None,
         })
+    }
+
+    fn install_cut(&mut self, store: &NodeStore) -> io::Result<()> {
+        let view = self.db.view()?;
+        if view.height() <= self.db.installed_height() {
+            return Ok(());
+        }
+        let anchor = RestartAnchor {
+            height: view.height(),
+            block_hash: bytes_to_hex(&view.id()),
+            domains: self.domains.clone(),
+            clock: self.verifier.clock(),
+        };
+        let built = self.db.begin_checkpoint(0)?.build()?;
+        store.write_engine_anchor(&built.manifest_digest(), &serde_json::to_vec(&anchor)?)?;
+        self.db.finish_checkpoint(built)?;
+        self.verifier.set_base(view.id(), self.domains.clone())?;
+        Ok(())
     }
 
     fn catch_up(&mut self, store: &NodeStore) -> io::Result<()> {
@@ -119,8 +286,9 @@ impl Runtime {
                 "engine profile requires transactional redb storage",
             ));
         }
-        let redb = store.transactional_store()?;
-        let meta = redb.meta()?;
+        let writer = store.transactional_store()?;
+        let (redb, pending) = writer.engine_recovery_snapshot()?;
+        let meta = redb.meta();
         let genesis = &self.verifier.genesis;
         if meta.genesis_hash != genesis_hash(genesis)
             || meta.chain_id != genesis.chain_id
@@ -139,6 +307,7 @@ impl Runtime {
         if height < meta.finalized_height {
             store.require_engine_writer()?;
         }
+        let cold_recovery = pending && self.prepared.is_none();
         for height in height + 1..=meta.finalized_height {
             let block = redb
                 .block(height)?
@@ -147,17 +316,58 @@ impl Runtime {
                 .archived_batch(&block.header.batch_kind, &block.header.batch_id)?
                 .ok_or_else(|| invalid("missing replay payload in redb suffix"))?;
             let view = self.db.view()?;
-            let mut execution = execute(
-                &self.verifier,
-                &view,
-                &self.domains,
-                (*self.ledger).clone(),
-                &self.mirror,
-                &block,
-                &archive,
-            )?;
+            let mut recovered_mirror = None;
+            let mut execution = match self.prepared.take() {
+                Some((candidate, payload, result)) if candidate == block && payload == archive => {
+                    result
+                }
+                _ => {
+                    let replay = execute(
+                        &self.verifier,
+                        &view,
+                        &self.domains,
+                        (*self.ledger).clone(),
+                        &self.mirror,
+                        &block,
+                        &archive,
+                    );
+                    if pending && height == meta.finalized_height {
+                        let redo = Redo::load(&redb)?
+                            .ok_or_else(|| invalid("missing committed engine transition"))?;
+                        let evidence: Evidence = serde_json::from_slice(&redo.evidence)?;
+                        if evidence.block != block || evidence.archive != archive {
+                            return Err(invalid("restart payload differs from live commit"));
+                        }
+                        match replay {
+                            Ok(result)
+                                if result.changes == redo.changes
+                                    && result.receipts == redo.receipts
+                                    && evidence.checked_block(genesis, &view, &result).is_ok() =>
+                            {
+                                result
+                            }
+                            _ => {
+                                let (result, mirror) =
+                                    redo.restore(store, &self.verifier, &view, &redo.evidence)?;
+                                self.verifier.record_recovered_clock(&block);
+                                recovered_mirror = Some(mirror);
+                                result
+                            }
+                        }
+                    } else {
+                        replay?
+                    }
+                }
+            };
             for receipt in &execution.receipts {
-                if redb.receipt_at_height(&receipt.tx_id, height)?.as_ref() != Some(receipt) {
+                if redb
+                    .receipt_occurrences_for_tx_id(&receipt.tx_id)?
+                    .into_iter()
+                    .find(|(h, _)| *h == height)
+                    .map(|(_, r)| r)
+                    .as_ref()
+                    != Some(receipt)
+                {
                     return Err(invalid("redb receipt differs from certified block replay"));
                 }
             }
@@ -165,22 +375,23 @@ impl Runtime {
                 genesis.protocol_version,
                 engine_changes(execution.changes.clone()),
             )?;
-            let evidence = Evidence::new(
-                self.domains.clone(),
-                block,
-                archive,
-                execution.domains.clone(),
-                wrapped,
-            );
+            let evidence =
+                Evidence::new(&self.domains, block, archive, &execution.domains, wrapped)?;
             let checked = evidence.checked_block(genesis, &view, &execution)?;
             let id = checked.id;
             let bytes = serde_json::to_vec(&evidence)?;
-            self.verifier.prepare(&view, &bytes, checked)?;
+            self.verifier
+                .prepare(&view, &bytes, checked, execution.domains.clone())?;
             drop(view);
-            self.mirror.advance_after(&mut execution.ledger, |_| {
+            if let Some(mirror) = recovered_mirror {
                 self.db.submit(height, id, &bytes)?;
-                Ok(())
-            })?;
+                self.mirror = mirror;
+            } else {
+                self.mirror.advance_after(&mut execution.ledger, |_| {
+                    self.db.submit(height, id, &bytes)?;
+                    Ok(())
+                })?;
+            }
             self.signed_tip = Some((id, wrapped, evidence.block.header.state_root));
             self.domains = execution.domains;
             self.ledger = Arc::new(execution.ledger);
@@ -188,9 +399,9 @@ impl Runtime {
         if redb.current_state_raw("validator_registry")?.as_deref()
             != Some(serde_json::to_vec(&self.domains.registry)?.as_slice())
             || self.domains.history != meta.ordered_history_commitment()
-            || redb.governance()?.as_ref() != Some(&self.domains.governance)
-            || redb.shielded()?.as_ref() != Some(&self.domains.shielded)
-            || redb.bridge()?.as_ref() != Some(&self.domains.bridge)
+            || redb.current_state("governance")?.as_ref() != Some(&self.domains.governance)
+            || redb.current_state("shielded")?.as_ref() != Some(&self.domains.shielded)
+            || redb.current_state("bridge")?.as_ref() != Some(&self.domains.bridge)
         {
             return Err(invalid(
                 "redb domains differ from independently replayed engine tip",
@@ -210,6 +421,21 @@ impl Runtime {
             {
                 return Err(invalid("certified engine tip differs from redb metadata"));
             }
+        }
+        if pending
+            && (cold_recovery
+                || meta.finalized_height == 1
+                || meta.finalized_height.is_multiple_of(256))
+        {
+            self.install_cut(store)?;
+        }
+        if pending {
+            store.require_engine_writer()?;
+            let path = store.data_dir().join(VALIDATOR_REGISTRY_FILE);
+            if read_validator_registry_file(&path).ok().as_ref() != Some(&self.domains.registry) {
+                write_validator_registry_file(&path, &self.domains.registry)?;
+            }
+            writer.publish_engine_tip(meta.finalized_height, &meta.finalized_block_hash)?;
         }
         Ok(())
     }
@@ -277,6 +503,67 @@ pub fn parent(store: &NodeStore, genesis: &Genesis) -> io::Result<Arc<LedgerStat
     with_runtime(store, genesis, |runtime| Ok(runtime.ledger.clone()))
 }
 
+pub(crate) fn prepare_commit(
+    store: &NodeStore,
+    genesis: &Genesis,
+    journal: &OrderedCommitDeltaJournal,
+) -> io::Result<Vec<u8>> {
+    with_runtime(store, genesis, |runtime| {
+        let view = runtime.db.view()?;
+        if view.height() == journal.height && view.id() == digest(&journal.block.header.block_hash)?
+        {
+            return Ok(Vec::new());
+        }
+        // An in-memory candidate retains its parent epoch. A recovered JSON journal
+        // has no epoch and must be independently executed against the current parent.
+        let attached = journal
+            .ledger
+            .as_ref()
+            .is_none_or(|ledger| runtime.mirror.is_attached(ledger));
+        let execution = execute_or_check_candidate(
+            &runtime.verifier,
+            &view,
+            &runtime.domains,
+            (*runtime.ledger).clone(),
+            &runtime.mirror,
+            &journal.block,
+            &journal.archive_entry,
+            attached.then_some(journal),
+        )?;
+        if execution.receipts != journal.receipt_delta
+            || (!attached && journal.ledger.as_ref() != Some(&execution.ledger))
+        {
+            return Err(invalid("candidate differs from the certified execution"));
+        }
+        let wrapped = runtime.db.preview_wrapped_root(
+            genesis.protocol_version,
+            engine_changes(execution.changes.clone()),
+        )?;
+        let evidence = Evidence::new(
+            &runtime.domains,
+            journal.block.clone(),
+            journal.archive_entry.clone(),
+            &execution.domains,
+            wrapped,
+        )?;
+        let checked = evidence.checked_block(genesis, &view, &execution)?;
+        let bytes = serde_json::to_vec(&evidence)?;
+        runtime.db.preflight(&bytes, checked)?;
+        let redo = serde_cbor::to_vec(&Redo {
+            evidence: bytes,
+            changes: execution.changes.clone(),
+            receipts: execution.receipts.clone(),
+        })
+        .map_err(invalid_data)?;
+        runtime.prepared = Some((
+            journal.block.clone(),
+            journal.archive_entry.clone(),
+            execution,
+        ));
+        Ok(redo)
+    })
+}
+
 pub(crate) fn preview(
     genesis: &Genesis,
     height: u64,
@@ -341,11 +628,11 @@ pub(super) fn checkpoint(
     output: Option<PathBuf>,
 ) -> io::Result<()> {
     with_runtime(store, genesis, |runtime| {
-        if runtime.db.view()?.height() > runtime.db.installed_height() {
-            let built = runtime.db.begin_checkpoint(0)?.build()?;
-            runtime.db.finish_checkpoint(built)?;
+        runtime.install_cut(store)?;
+        if output.is_none() {
+            return Ok(());
         }
-        runtime.db.visit_checkpoint_evidence(move |height, bytes| {
+        runtime.db.copy_checkpoint_evidence(move |height, bytes| {
             if let Some(dir) = &output {
                 atomic_write(dir.join(format!("{height:016x}.json")), bytes)?;
             }
@@ -362,9 +649,7 @@ pub(super) fn verified_journal(
     with_runtime(store, genesis, |runtime| {
         let view = runtime.db.view()?;
         let evidence: Evidence = serde_json::from_slice(bytes)?;
-        if evidence.parent != runtime.domains {
-            return Err(invalid("checkpoint parent domains mismatch"));
-        }
+        evidence.check_parent(&runtime.domains)?;
         let execution = execute(
             &runtime.verifier,
             &view,
@@ -384,7 +669,7 @@ pub(super) fn verified_journal(
         Ok(OrderedCommitDeltaJournal {
             schema: "postfiat-ordered-commit-delta-journal-v1".into(),
             height: checked.height,
-            ledger: None,
+            ledger: Some(execution.ledger),
             governance: Some(execution.domains.governance),
             shielded: Some(execution.domains.shielded),
             bridge: Some(execution.domains.bridge),
@@ -395,4 +680,106 @@ pub(super) fn verified_journal(
             validator_registry: Some(execution.domains.registry),
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checkpoint_format_round_trips_execution_domains() -> io::Result<()> {
+        use postfiat_types::pq_payment::{Chain, PqPayment, PqPool};
+        let dir = tempfile::tempdir()?;
+        let store = NodeStore::try_new(dir.path())?;
+        let genesis = Genesis::new("checkpoint-format");
+        let records = crate::create_validator_key_record("validator-0".into())?;
+        let registry = ValidatorRegistry {
+            validators: vec![ValidatorRegistryRecord {
+                node_id: records.node_id,
+                public_key_hex: records.public_key_hex,
+                algorithm_id: records.algorithm_id,
+            }],
+        };
+        let mut domains = Domains::genesis(&genesis, registry)?;
+        // Exhaustive patterns make additions to the checkpoint domains visible here.
+        let ShieldedState {
+            next_note_position: _,
+            notes: _,
+            nullifiers: _,
+            turnstile_events: _,
+            orchard: _,
+            pq_fixture: _,
+            pq_pool_v1: _,
+        } = &domains.shielded;
+        let BridgeState {
+            domains: _,
+            transfers: _,
+            replay_cache: _,
+        } = &domains.bridge;
+        let GovernanceState {
+            active_validator_count: _,
+            active_validators: _,
+            crypto_policy_version: _,
+            bridge_witness_epoch: _,
+            authority_mode: _,
+            orchard_pool_paused: _,
+            atomic_swap_paused: _,
+            validator_registry_updates: _,
+            cobalt_authority_transitions: _,
+            amendment_activation_records: _,
+            amendment_supersession_records: _,
+            amendment_rollback_records: _,
+            governance_agent_dry_run_records: _,
+            vault_bridge_route_profiles: _,
+            storage_commitment_activations: _,
+            storage_commitment_cancellations: _,
+            amendments: _,
+        } = &domains.governance;
+        let ValidatorRegistry { validators: _ } = &domains.registry;
+        let postfiat_storage::OrderedHistoryCommitment {
+            schema: _,
+            chain_id: _,
+            genesis_hash: _,
+            protocol_version: _,
+            count: _,
+            accumulator: _,
+        } = &domains.history;
+        let payment = PqPayment::from_bytes(std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tools/pft-binius-shielded-pq/l1-vectors/pft-shield.bin"),
+        )?)
+        .map_err(invalid)?;
+        let chain = Chain {
+            id: pq_payment_fixture::CHAIN_ID,
+            genesis: digest(pq_payment_fixture::GENESIS_HASH)?,
+            protocol: 1,
+        };
+        let (pool, _) = crate::pq_pool_state::prepare_pair(&PqPool::default(), &payment, chain, 1)
+            .map_err(invalid)?;
+        domains.shielded.pq_pool_v1 = Some(pool);
+        domains.bridge.replay_cache.push("checkpoint-test".into());
+        domains.governance.orchard_pool_paused = true;
+        domains.history = domains.history.append("batch-1")?;
+        postfiat_storage::pq_pool::persist_pending(dir.path(), &domains.shielded)?;
+        let anchor = RestartAnchor {
+            height: 1,
+            block_hash: "01".repeat(48),
+            domains,
+            clock: Vec::new(),
+        };
+        let manifest = [7; 32];
+        store.write_engine_anchor(&manifest, &serde_json::to_vec(&anchor)?)?;
+        let restored = RestartAnchor::load(&store, &manifest)?.unwrap();
+        assert!(anchor.domains == restored.domains);
+        let PqPool {
+            head,
+            indexes,
+            pending,
+        } = restored.domains.shielded.pq_pool_v1.unwrap();
+        let original = anchor.domains.shielded.pq_pool_v1.unwrap();
+        assert_eq!(head, original.head);
+        assert_eq!(indexes, original.indexes);
+        assert!(pending.is_empty());
+        Ok(())
+    }
 }

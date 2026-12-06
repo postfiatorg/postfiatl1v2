@@ -29,6 +29,8 @@ use postfiat_types::{
 use serde::{Deserialize, Serialize};
 
 pub mod backend_mode;
+#[cfg(feature = "ledger-engine")]
+mod engine_anchor;
 pub mod fastswap_store;
 pub mod integrity;
 mod mempool_file;

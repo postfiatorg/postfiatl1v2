@@ -595,6 +595,45 @@ impl Engine {
         self.tip_evidence.as_deref()
     }
 
+    /// Stream the installed archive against the commitment of the already verified pack.
+    /// The caller publishes its staged output only after this method returns successfully.
+    pub fn copy_checkpoint_evidence(
+        &self,
+        mut copy: impl FnMut(u64, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        self.verify_durable_tip()?;
+        let mut height = 0;
+        let mut commitment = [0; 32];
+        while height < self.installed_height {
+            let first = height + 1;
+            let path = self.dir.join("archive").join(format!("{first:016x}"));
+            let mut input = BufReader::new(File::open(path)?);
+            let len = input.get_ref().metadata()?.len();
+            if len == 0 {
+                return Err(bad("empty checkpoint archive"));
+            }
+            let mut remaining = len;
+            let mut digest = Sha256::new();
+            while remaining > 0 {
+                if height == self.installed_height {
+                    return Err(bad("archive exceeds cut"));
+                }
+                let bytes =
+                    pack::read_blob(&mut input, &mut remaining, self.view.config.record_budget)?;
+                digest.update(codec::length(bytes.len())?);
+                digest.update(&bytes);
+                height += 1;
+                copy(height, &bytes)?;
+            }
+            pack::eof(&mut input)?;
+            commitment = extend_archive(commitment, first, height, len, digest.finalize().into());
+        }
+        if commitment != self.commitment {
+            return Err(bad("checkpoint archive commitment mismatch"));
+        }
+        Ok(())
+    }
+
     /// Fully replay the installed archive, including when open used a trusted anchor.
     pub fn scrub_archive(&self) -> Result<()> {
         self.visit_checkpoint_evidence(|_, _| Ok(()))
@@ -925,6 +964,21 @@ impl Engine {
         .wrapped())
     }
 
+    /// Stage the complete envelope before another store commits its half.
+    pub fn preflight(&self, evidence: &[u8], block: Block) -> Result<usize> {
+        self.ready()?;
+        let wal = self.segments.last().expect("open WAL");
+        let staged = codec::stage(
+            &self.view,
+            evidence,
+            |_, _| Ok(block),
+            None,
+            wal.file.clone(),
+            self.offset,
+        )?;
+        Ok(staged.record.len())
+    }
+
     /// Verify, stage and durably publish the next evidence item.
     pub fn submit(&mut self, h: u64, id: Hash, e: &[u8]) -> Result<Tip> {
         if self.stopped {
@@ -1199,6 +1253,12 @@ pub struct BuiltCheckpoint {
     origin: Sum,
     sum: Sum,
 }
+impl BuiltCheckpoint {
+    pub fn manifest_digest(&self) -> [u8; 32] {
+        self.sum
+    }
+}
+
 type Overlay = Arc<Mutex<BTreeMap<Hash, Tree>>>;
 fn merge_overlay(tree: &Tree, overlay: &Overlay, c: &Config) -> Result<Tree> {
     // Only changed paths enter this merge. A delete carries Tree::Empty.

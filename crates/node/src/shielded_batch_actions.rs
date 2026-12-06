@@ -1644,7 +1644,7 @@ pub fn apply_shielded_batch_with_replay(
         governance.orchard_pool_paused,
         governance.shielded_atomic_batch_activation_height(),
         &governance,
-        historical_replay.is_some(),
+        historical_replay.is_some() && genesis.ledger_engine_activation_height.is_none(),
     );
     pq_payment_fixture::ensure_valid(&batch, &receipts)?;
     ensure_atomic_shielded_batch_accepted(&batch, &receipts)?;

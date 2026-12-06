@@ -54,9 +54,25 @@ impl Domains {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum DomainBinding {
+    Digest(String),
+    Legacy(Box<Domains>),
+}
+
+impl DomainBinding {
+    fn matches(&self, domains: &Domains) -> io::Result<bool> {
+        Ok(match self {
+            Self::Digest(value) => digest(value)? == domains.digest()?,
+            Self::Legacy(value) => value.as_ref() == domains,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 pub(super) struct Evidence {
-    pub parent: Domains,
-    pub post: Domains,
+    parent: DomainBinding,
+    post: DomainBinding,
     pub block: BlockRecord,
     pub archive: BatchArchiveEntry,
     wrapped: String,
@@ -73,10 +89,24 @@ pub(super) fn execute(
     verifier: &Verifier,
     view: &View,
     parent: &Domains,
+    ledger: LedgerState,
+    mirror: &Mirror,
+    block: &BlockRecord,
+    archive: &BatchArchiveEntry,
+) -> io::Result<Execution> {
+    execute_or_check_candidate(verifier, view, parent, ledger, mirror, block, archive, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn execute_or_check_candidate(
+    verifier: &Verifier,
+    view: &View,
+    parent: &Domains,
     mut ledger: LedgerState,
     mirror: &Mirror,
     block: &BlockRecord,
     archive: &BatchArchiveEntry,
+    candidate: Option<&OrderedCommitDeltaJournal>,
 ) -> io::Result<Execution> {
     use crate::block_replay_wallet as replay;
     let genesis = &verifier.genesis;
@@ -93,17 +123,15 @@ pub(super) fn execute(
     let mut post = parent.clone();
     let parent_numbered_count =
         crate::solana_exit_governance::numbered_parent_count(&post.governance);
-    let policy = replay::RegistryReplayPolicy::PinnedOrdered(&[]);
-    let mut applied = post.applied_updates.into_iter().collect();
-    replay::activate_validator_registry_updates_for_height(
+    let due = replay::activate_committed_registry(
         genesis,
-        &mut post.registry,
         &mut post.governance,
-        &mut applied,
-        block,
-        policy,
+        height,
+        post.registry.clone(),
     )?;
-    post.applied_updates = applied.into_iter().collect();
+    if let Some(registry) = due.registry {
+        post.registry = registry;
+    }
     let (committee, registry) = if genesis.compact_votes_at(height) {
         consensus_artifacts::vote_registry_at(&post.governance, &post.registry, height)?
     } else {
@@ -145,20 +173,37 @@ pub(super) fn execute(
         post.governance.fastpay_fee_v1_activation_height(),
     )?;
     let supply = native_pft_live_total(&ledger, &post.shielded)?;
-    let receipts = replay::replay_archived_payload(
-        genesis,
-        block,
-        archive,
-        policy,
-        replay::ArchivedReplayState {
-            parent_numbered_count,
-            governance: &mut post.governance,
-            ledger: &mut ledger,
-            shielded: &mut post.shielded,
-            bridge: &mut post.bridge,
-            validator_registry: &post.registry,
-        },
-    )?;
+    let receipts = if let Some(journal) = candidate {
+        if let Some(value) = &journal.ledger {
+            ledger = value.clone();
+        }
+        if let Some(value) = &journal.governance {
+            post.governance = value.clone();
+        }
+        if let Some(value) = &journal.shielded {
+            post.shielded = value.clone();
+        }
+        if let Some(value) = &journal.bridge {
+            post.bridge = value.clone();
+        }
+        journal.receipt_delta.clone()
+    } else {
+        replay::execute_block_payload(
+            genesis,
+            block,
+            archive,
+            replay::RegistryReplayPolicy::PinnedOrdered(&[]),
+            replay::ArchivedReplayState {
+                parent_numbered_count,
+                governance: &mut post.governance,
+                ledger: &mut ledger,
+                shielded: &mut post.shielded,
+                bridge: &mut post.bridge,
+                validator_registry: &post.registry,
+            },
+            false,
+        )?
+    };
     // pending_attached checks uniqueness against both new and untouched rows.
     let changes = mirror.pending_attached(&ledger)?;
     verify_native_pft_transition(
@@ -184,6 +229,26 @@ pub(super) fn execute(
     if route_root != block.header.pftl_uniswap_receipt_root {
         return Err(invalid("engine PFTL receipt root differs"));
     }
+    if let Some(registry) = replay::registry_after_due_updates(
+        genesis,
+        &post.governance,
+        height,
+        parent.registry.clone(),
+    )? {
+        post.registry = registry;
+    }
+    if let Some(journal) = candidate {
+        if &post.registry
+            != journal
+                .validator_registry
+                .as_ref()
+                .unwrap_or(&parent.registry)
+        {
+            return Err(invalid(
+                "candidate registry differs from the certified transition",
+            ));
+        }
+    }
     post.history = post.history.append(&block.header.batch_id)?;
     Ok(Execution {
         ledger,
@@ -195,19 +260,25 @@ pub(super) fn execute(
 
 impl Evidence {
     pub fn new(
-        parent: Domains,
+        parent: &Domains,
         block: BlockRecord,
         archive: BatchArchiveEntry,
-        post: Domains,
+        post: &Domains,
         wrapped: Hash,
-    ) -> Self {
-        Self {
-            parent,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            parent: DomainBinding::Digest(bytes_to_hex(&parent.digest()?)),
             block,
             archive,
-            post,
+            post: DomainBinding::Digest(bytes_to_hex(&post.digest()?)),
             wrapped: bytes_to_hex(&wrapped),
+        })
+    }
+    pub fn check_parent(&self, parent: &Domains) -> io::Result<()> {
+        if !self.parent.matches(parent)? {
+            return Err(invalid("checkpoint parent domains mismatch"));
         }
+        Ok(())
     }
     pub fn checked_block(
         &self,
@@ -215,7 +286,7 @@ impl Evidence {
         view: &View,
         execution: &Execution,
     ) -> io::Result<Block> {
-        if execution.domains != self.post {
+        if !self.post.matches(&execution.domains)? {
             return Err(invalid(
                 "engine evidence non-ledger domains differ from replay",
             ));
@@ -223,11 +294,11 @@ impl Evidence {
         let wrapped = digest(&self.wrapped)?;
         let root = crate::state_commitment::ordered_history_state_root(
             genesis,
-            &self.post.governance,
+            &execution.domains.governance,
             &execution.ledger,
-            &self.post.history,
-            &self.post.shielded,
-            &self.post.bridge,
+            &execution.domains.history,
+            &execution.domains.shielded,
+            &execution.domains.bridge,
             Some(&wrapped),
         )?;
         if root != self.block.header.state_root {
@@ -260,7 +331,10 @@ pub(super) struct Verifier {
     replay_parent: Mutex<Option<ReplayParent>>,
     parents: Mutex<BTreeMap<Hash, Hash>>,
     clock: Mutex<Vec<BlockRecord>>,
-    prepared: Mutex<Option<(Hash, Hash, Block)>>,
+    origin: (Hash, Domains),
+    base: Mutex<Option<(Hash, Domains)>>,
+    cursor: Mutex<Option<(Hash, Domains)>>,
+    prepared: Mutex<Option<(Hash, Hash, Block, Domains)>>,
 }
 struct ReplayParent {
     id: Hash,
@@ -276,6 +350,9 @@ impl Verifier {
             replay_parent: Mutex::new(None),
             parents: Mutex::new(BTreeMap::from([(id, initial.digest()?)])),
             clock: Mutex::new(Vec::new()),
+            origin: (id, initial),
+            base: Mutex::new(None),
+            cursor: Mutex::new(None),
             prepared: Mutex::new(None),
         })
     }
@@ -359,33 +436,78 @@ impl Verifier {
         Ok(())
     }
 
-    pub fn prepare(&self, view: &View, bytes: &[u8], checked: Block) -> io::Result<()> {
+    pub fn record_recovered_clock(&self, block: &BlockRecord) {
+        if self.genesis.block_clock_activation_height.is_some() {
+            let height = block.header.height;
+            let mut recent = self.clock.lock().unwrap();
+            recent.retain(|r| {
+                r.header.height < height
+                    && r.header.height
+                        >= height.saturating_sub(postfiat_types::LATE_VOTE_MAX_SPAN_BLOCKS)
+            });
+            recent.push(block.clone());
+        }
+    }
+
+    pub fn clock(&self) -> Vec<BlockRecord> {
+        self.clock.lock().unwrap().clone()
+    }
+
+    pub fn restore_clock(&self, clock: Vec<BlockRecord>) {
+        *self.clock.lock().unwrap() = clock;
+    }
+
+    pub fn domains(&self, id: Hash) -> io::Result<Domains> {
+        if self.origin.0 == id {
+            return Ok(self.origin.1.clone());
+        }
+        for slot in [&self.cursor, &self.base] {
+            if let Some((_, value)) = slot.lock().unwrap().as_ref().filter(|(key, _)| *key == id) {
+                return Ok(value.clone());
+            }
+        }
+        Err(invalid("missing authenticated checkpoint parent"))
+    }
+
+    pub fn set_base(&self, id: Hash, domains: Domains) -> io::Result<()> {
+        self.parents.lock().unwrap().insert(id, domains.digest()?);
+        *self.base.lock().unwrap() = Some((id, domains));
+        Ok(())
+    }
+
+    pub fn prepare(
+        &self,
+        view: &View,
+        bytes: &[u8],
+        checked: Block,
+        post: Domains,
+    ) -> io::Result<()> {
         *self.prepared.lock().unwrap() = Some((
             view.id(),
             digest(&hash_hex("postfiat.ledger_engine.evidence.v1", bytes))?,
             checked,
+            post,
         ));
         Ok(())
     }
     pub fn verify(&self, view: &View, bytes: &[u8]) -> io::Result<Block> {
         let evidence: Evidence = serde_json::from_slice(bytes)?;
-        if self.parents.lock().unwrap().get(&view.id()) != Some(&evidence.parent.digest()?) {
-            return Err(invalid(
-                "engine evidence has unauthenticated parent domains",
-            ));
-        }
-        let pending = self.prepared.lock().unwrap().take();
-        let block = if let Some((_, _, block)) = pending.filter(|(id, hash, _)| {
-            *id == view.id()
-                && bytes_to_hex(hash) == hash_hex("postfiat.ledger_engine.evidence.v1", bytes)
-        }) {
-            block
+        let parent = self.domains(view.id())?;
+        evidence.check_parent(&parent)?;
+        let pending = self.prepared.lock().unwrap();
+        let (block, post) = if let Some((_, _, block, post)) =
+            pending.as_ref().filter(|(id, hash, _, _)| {
+                *id == view.id()
+                    && bytes_to_hex(hash) == hash_hex("postfiat.ledger_engine.evidence.v1", bytes)
+            }) {
+            (block.clone(), post.clone())
         } else {
+            drop(pending);
             let (ledger, mut mirror) = self.take_parent(view)?;
             let mut execution = execute(
                 self,
                 view,
-                &evidence.parent,
+                &parent,
                 ledger,
                 &mirror,
                 &evidence.block,
@@ -399,12 +521,13 @@ impl Verifier {
                 execution.ledger,
                 mirror,
             );
-            checked
+            (checked, execution.domains)
         };
         self.parents
             .lock()
             .unwrap()
-            .insert(block.id, evidence.post.digest()?);
+            .insert(block.id, post.digest()?);
+        *self.cursor.lock().unwrap() = Some((block.id, post));
         Ok(block)
     }
 }

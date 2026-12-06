@@ -62,9 +62,21 @@ impl State<'_> {
     }
 }
 
+fn validate_domain_sizes(
+    governance: &GovernanceState,
+    shielded: &ShieldedState,
+    bridge: &BridgeState,
+) -> io::Result<()> {
+    postfiat_storage::validate_state_file_value_size("replicated governance state", governance)?;
+    postfiat_storage::validate_state_file_value_size("replicated shielded state", shielded)?;
+    postfiat_storage::validate_state_file_value_size("replicated bridge state", bridge)?;
+    Ok(())
+}
+
 pub(super) fn proposal_root<T>(plan: &BlockProposalPlan<'_, T>) -> io::Result<String> {
     #[cfg(feature = "keyed-ledger")]
     if plan.genesis.ledger_engine_activation_height.is_some() {
+        validate_domain_sizes(plan.governance, plan.shielded, plan.bridge)?;
         let history = plan
             .ordered_history
             .ok_or_else(|| io::Error::other("engine requires ordered history"))?;
@@ -99,12 +111,7 @@ pub(super) fn proposal_root<T>(plan: &BlockProposalPlan<'_, T>) -> io::Result<St
         return Ok(root);
     }
     let ledger = postfiat_storage::PreparedLedger::new(plan.ledger)?;
-    postfiat_storage::validate_state_file_value_size(
-        "replicated governance state",
-        plan.governance,
-    )?;
-    postfiat_storage::validate_state_file_value_size("replicated shielded state", plan.shielded)?;
-    postfiat_storage::validate_state_file_value_size("replicated bridge state", plan.bridge)?;
+    validate_domain_sizes(plan.governance, plan.shielded, plan.bridge)?;
     let root = state.hash()?;
     let checked = CheckedState {
         genesis: plan.genesis.clone(),
@@ -126,6 +133,7 @@ pub(super) fn commit_root<T>(
 ) -> io::Result<String> {
     #[cfg(feature = "keyed-ledger")]
     if plan.genesis.ledger_engine_activation_height.is_some() {
+        validate_domain_sizes(plan.governance, plan.shielded, plan.bridge)?;
         let history = plan
             .ordered_history
             .ok_or_else(|| io::Error::other("engine requires ordered history"))?;

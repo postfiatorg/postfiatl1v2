@@ -149,6 +149,50 @@ def main():
             for index in peers:
                 wait(index)
 
+        def rotation_batch(proposer, height, batch):
+            subject = dirs[5].name
+            voters = ",".join(d.name for d in dirs)
+            old = json.loads((proposer / "validator_registry.json").read_text())
+            new = json.loads(json.dumps(old))
+            fresh = root / "rotation-origin"
+            node("init", "--data-dir", fresh, "--genesis-file", genesis, "--node-id", subject,
+                 "--faucet-account-file", faucet)
+            signer = next(k for k in json.loads((fresh / "validator_keys.json").read_text())["validators"]
+                          if k["node_id"] == subject)
+            (root / "replacement-signer.json").write_text(json.dumps(dict(validators=[signer])))
+            prior = next(r for r in old["validators"] if r["node_id"] == subject)
+            following = next(r for r in new["validators"] if r["node_id"] == subject)
+            following["public_key_hex"] = signer["public_key_hex"]
+            registry_file = root / "rotation-registry.json"
+            def registry_root(value):
+                registry_file.write_text(json.dumps(value))
+                return node("validator-registry-root", "--data-dir", proposer, "--registry-file", registry_file,
+                            "--validators", voters)["registry_root"]
+            old_entry, new_entry = root / "old-record.json", root / "new-record.json"
+            old_entry.write_text(json.dumps(dict(prior, active=True)))
+            new_entry.write_text(json.dumps(dict(following, active=True)))
+            unsigned, signed = root / "rotation.json", root / "signed-rotation.json"
+            node("validator-registry-update", "--data-dir", proposer, "--validators", voters, "--support", voters,
+                 "--activation-height", height + 1, "--previous-registry-root", registry_root(old),
+                 "--new-registry-root", registry_root(new), "--previous-validators", voters, "--new-validators", voters,
+                 "--operation", "rotate_key", "--subject-node-id", subject, "--previous-record-file", old_entry,
+                 "--new-record-file", new_entry, "--update-file", unsigned)
+            auth = []
+            for n, d in enumerate(dirs):
+                stop(n)
+                path = root / f"registry-authorization-{n}.json"
+                node("validator-registry-authorization-sign", "--data-dir", d, "--update-file", unsigned,
+                     "--validator", d.name, "--validator-key-file", d / "validator_keys.json", "--proposal-slot", height,
+                     "--expires-at-height", height + 8, "--authorization-file", path)
+                auth.append(str(path))
+            node("validator-registry-update-assemble", "--data-dir", proposer, "--update-file", unsigned,
+                 "--authorization-files", ",".join(auth), "--proposal-slot", height, "--output", signed)
+            node("governance-batch", "--data-dir", proposer, "--registry-update-file", signed, "--batch-file", batch)
+            for n, d in enumerate(dirs):
+                if d != proposer:
+                    start(n)
+                    wait(n)
+
         try:
             for i in initial_signers:
                 start(i)
@@ -176,6 +220,9 @@ def main():
                     sign_amendment(amendment, signed, d, height)
                     node("fastpay-recovery-governance-bootstrap-assemble","--data-dir",d,"--payload-file",payload,
                          "--signed-amendment-file",signed,"--proposal-slot",height,"--batch-file",batch)
+                elif args.fastpay_fixture and height == 27:
+                    kind = "governance"
+                    rotation_batch(d, height, batch)
                 elif args.cobalt_transition:
                     kind = "governance"
                     command, flag, value = [
@@ -353,6 +400,16 @@ def main():
                     start(late)
                     wait(late)
                     print(f"Checkpoint join at height {height}", flush=True)
+                if args.fastpay_fixture and height == 28:
+                    stop(5)
+                    replacement = root / "replacement-signer.json"
+                    next_key = json.loads(replacement.read_text())["validators"][0]["public_key_hex"]
+                    for peer in dirs:
+                        records = json.loads((peer / "validator_registry.json").read_text())["validators"]
+                        assert next(r for r in records if r["node_id"] == dirs[5].name)["public_key_hex"] == next_key
+                    (dirs[5] / "validator_keys.json").write_bytes(replacement.read_bytes())
+                    start(5)
+                    wait(5)
                 start(i)
                 wait(i)
             for i in list(procs):

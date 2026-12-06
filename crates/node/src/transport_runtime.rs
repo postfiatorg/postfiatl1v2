@@ -145,6 +145,8 @@ pub(super) fn transport_listen(
             .map_err(|error| format!("transport accept failed: {error}"))?;
         set_stream_timeout(&stream, timeout_ms)?;
         let line = read_standalone_transport_frame(&stream, "transport read")?;
+        #[cfg(feature = "keyed-ledger")]
+        postfiat_node::keyed_ledger::check_service_publication(&data_dir).map_err(|e| e.to_string())?;
         let mut hello = parse_transport_hello(&line)?;
         validate_transport_hello(&hello, &topology, &local_status)?;
         let response = transport_hello(&topology, &local_status);
@@ -400,6 +402,8 @@ pub(super) fn handle_transport_batch_service_connection(
     local_status: &StatusReport,
 ) -> Result<TransportBatchAck, String> {
     let line = read_standalone_transport_frame(stream, "transport batch service read")?;
+    #[cfg(feature = "keyed-ledger")]
+    postfiat_node::keyed_ledger::check_service_publication(data_dir).map_err(|e| e.to_string())?;
     let ack = prepare_transport_batch_ack(data_dir, topology, local_status, &line)?;
     write_json_line(&mut standalone_transport_writer(stream)?, &ack)?;
     Ok(ack)
@@ -2157,6 +2161,8 @@ fn handle_transport_validator_connection(
                 break;
             }
         };
+        #[cfg(feature = "keyed-ledger")]
+        postfiat_node::keyed_ledger::check_service_publication(&data_dir).map_err(|e| e.to_string())?;
         // A request that has arrived waits for a slot also after the pass has
         // ended; only a shutdown stops the wait. The request is then refused
         // as `connection`: recorded and logged, but usually not delivered,
@@ -2975,6 +2981,8 @@ fn handle_transport_block_vote_connection(
     let read_start = Instant::now();
     let line = read_standalone_transport_frame(stream, "transport block vote request read")?;
     let transport_read_ms = monotonic_elapsed_ms(read_start);
+    #[cfg(feature = "keyed-ledger")]
+    postfiat_node::keyed_ledger::check_service_publication(data_dir).map_err(|e| e.to_string())?;
     handle_transport_block_vote_line(
         &mut standalone_transport_writer(stream)?,
         data_dir,

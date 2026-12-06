@@ -67,6 +67,7 @@ pub const TRANSACTIONAL_GENERATION_POINTER_SCHEMA: &str =
 
 const VALUE_SCHEMA_VERSION: u8 = 1;
 const VALUE_MAC_DOMAIN: &[u8] = b"postfiat.transactional-store.value.v1";
+const ENGINE_PENDING: &[u8] = b"engine-publication-pending-v1";
 const META_KEY: &[u8] = b"store-meta-v1";
 const MAX_ID_BYTES: usize = 1024;
 const MAX_DOMAIN_NAME_BYTES: usize = 64;
@@ -975,11 +976,56 @@ impl TransactionalStore {
         self.commit_durable_write(transaction)
     }
 
+    fn published_read(&self) -> StorageResult<ReadTransaction> {
+        let transaction = self.database.begin_read().map_err(database_error)?;
+        if Self::engine_pending(&transaction)? {
+            return Err(StorageError::new(
+                StorageErrorCode::WriterBusy,
+                "engine restart recovery is pending",
+            ));
+        }
+        Ok(transaction)
+    }
+
+    fn engine_pending(transaction: &ReadTransaction) -> StorageResult<bool> {
+        let table = transaction.open_table(META).map_err(database_error)?;
+        Ok(table.get(ENGINE_PENDING).map_err(database_error)?.is_some())
+    }
+
     pub fn read_snapshot(&self) -> StorageResult<TransactionalReadSnapshot> {
+        self.snapshot_from(self.published_read()?)
+    }
+
+    /// Exclusive recovery path. Ordinary readers use a published MVCC snapshot.
+    pub fn engine_recovery_snapshot(&self) -> StorageResult<(TransactionalReadSnapshot, bool)> {
+        let transaction = self.database.begin_read().map_err(database_error)?;
+        let pending = Self::engine_pending(&transaction)?;
+        Ok((self.snapshot_from(transaction)?, pending))
+    }
+
+    pub fn publish_engine_tip(&self, height: u64, block_hash: &str) -> StorageResult<()> {
+        let tx = self.begin_durable_write()?;
+        {
+            let mut table = tx.open_table(META).map_err(database_error)?;
+            let meta = read_meta(&table, &self.integrity_key, &self.counters)?;
+            if meta.finalized_height != height || meta.finalized_block_hash != block_hash {
+                return Err(StorageError::new(
+                    StorageErrorCode::ExpectedTipMismatch,
+                    "engine publication tip changed",
+                ));
+            }
+            table.remove(ENGINE_PENDING).map_err(database_error)?;
+        }
+        self.commit_durable_write(tx)
+    }
+
+    fn snapshot_from(
+        &self,
+        transaction: ReadTransaction,
+    ) -> StorageResult<TransactionalReadSnapshot> {
         self.counters
             .read_transactions
             .fetch_add(1, Ordering::Relaxed);
-        let transaction = self.database.begin_read().map_err(database_error)?;
         let table = transaction.open_table(META).map_err(database_error)?;
         let meta = read_meta(&table, &self.integrity_key, &self.counters)?;
         drop(table);
@@ -1003,7 +1049,7 @@ impl TransactionalStore {
         self.counters
             .read_transactions
             .fetch_add(1, Ordering::Relaxed);
-        let transaction = self.database.begin_read().map_err(database_error)?;
+        let transaction = self.published_read()?;
         let table = transaction.open_table(META).map_err(database_error)?;
         read_meta(&table, &self.integrity_key, &self.counters)
     }
@@ -1013,7 +1059,7 @@ impl TransactionalStore {
         self.counters
             .read_transactions
             .fetch_add(1, Ordering::Relaxed);
-        let transaction = self.database.begin_read().map_err(database_error)?;
+        let transaction = self.published_read()?;
         let table = transaction
             .open_table(ORDERED_BY_ID)
             .map_err(database_error)?;
@@ -1039,7 +1085,7 @@ impl TransactionalStore {
         self.counters
             .read_transactions
             .fetch_add(1, Ordering::Relaxed);
-        let transaction = self.database.begin_read().map_err(database_error)?;
+        let transaction = self.published_read()?;
         let meta_table = transaction.open_table(META).map_err(database_error)?;
         let meta = read_meta(&meta_table, &self.integrity_key, &self.counters)?;
         let ordered = transaction
@@ -1136,7 +1182,7 @@ impl TransactionalStore {
         self.counters
             .read_transactions
             .fetch_add(1, Ordering::Relaxed);
-        let tx = self.database.begin_read().map_err(database_error)?;
+        let tx = self.published_read()?;
         read_archive_with_bodies(&tx, &key, &self.integrity_key, &self.counters)
     }
 
@@ -1232,7 +1278,7 @@ impl TransactionalStore {
         self.counters
             .read_transactions
             .fetch_add(1, Ordering::Relaxed);
-        let transaction = self.database.begin_read().map_err(database_error)?;
+        let transaction = self.published_read()?;
         let table = transaction
             .open_table(CURRENT_STATE)
             .map_err(database_error)?;
@@ -1485,7 +1531,7 @@ impl TransactionalStore {
     where
         F: FnOnce() -> StorageResult<()>,
     {
-        self.commit_and_encode(commit, None, false, precommit_hook)
+        self.commit_and_encode(commit, None, None, precommit_hook)
             .map(|(outcome, _)| outcome)
     }
 
@@ -1496,7 +1542,7 @@ impl TransactionalStore {
         commit: CommitFinalizedBlock<'_>,
         prepared: Option<&crate::PreparedLedger>,
     ) -> StorageResult<(CommitOutcome, Option<Arc<serde_json::value::RawValue>>)> {
-        self.commit_and_encode(commit, prepared, false, || Ok(()))
+        self.commit_and_encode(commit, prepared, None, || Ok(()))
     }
 
     /// The keyed-ledger profile keeps the original bridge receipts. Domain
@@ -1504,8 +1550,9 @@ impl TransactionalStore {
     pub fn commit_engine_domains(
         &self,
         commit: CommitFinalizedBlock<'_>,
+        redo: &[u8],
     ) -> StorageResult<CommitOutcome> {
-        self.commit_and_encode(commit, None, true, || Ok(()))
+        self.commit_and_encode(commit, None, Some(redo), || Ok(()))
             .map(|(outcome, _)| outcome)
     }
 
@@ -1513,7 +1560,7 @@ impl TransactionalStore {
         &self,
         commit: CommitFinalizedBlock<'_>,
         prepared: Option<&crate::PreparedLedger>,
-        engine_domains: bool,
+        engine_redo: Option<&[u8]>,
         precommit_hook: F,
     ) -> StorageResult<(CommitOutcome, Option<Arc<serde_json::value::RawValue>>)>
     where
@@ -1610,16 +1657,17 @@ impl TransactionalStore {
             let mut receipts_table = transaction
                 .open_table(RECEIPTS_BY_ID)
                 .map_err(database_error)?;
-            let bridge_actions = if engine_domains && commit.archive_entry.batch_kind == "bridge" {
-                Some(
-                    decode_json::<postfiat_types::BridgeActionBatch>(
-                        commit.archive_entry.payload_json.as_bytes(),
-                    )?
-                    .actions,
-                )
-            } else {
-                None
-            };
+            let bridge_actions =
+                if engine_redo.is_some() && commit.archive_entry.batch_kind == "bridge" {
+                    Some(
+                        decode_json::<postfiat_types::BridgeActionBatch>(
+                            commit.archive_entry.payload_json.as_bytes(),
+                        )?
+                        .actions,
+                    )
+                } else {
+                    None
+                };
             for (index, (canonical_receipt_id, receipt)) in commit
                 .block
                 .receipt_ids
@@ -1835,6 +1883,17 @@ impl TransactionalStore {
             &self.integrity_key,
             &self.counters,
         )?;
+        if let Some(redo) = engine_redo {
+            insert_authenticated(
+                &mut meta_table,
+                META_TABLE,
+                ENGINE_PENDING,
+                redo,
+                MAX_CURRENT_STATE_BYTES,
+                &self.integrity_key,
+                &self.counters,
+            )?;
+        }
         drop(meta_table);
         precommit_hook()?;
 
@@ -2290,7 +2349,7 @@ impl TransactionalStore {
         self.counters
             .read_transactions
             .fetch_add(1, Ordering::Relaxed);
-        let transaction = self.database.begin_read().map_err(database_error)?;
+        let transaction = self.published_read()?;
         let meta_table = transaction.open_table(META).map_err(database_error)?;
         let meta = read_meta(&meta_table, &self.integrity_key, &self.counters)?;
         drop(meta_table);
@@ -2976,7 +3035,7 @@ impl TransactionalStore {
         self.counters
             .read_transactions
             .fetch_add(1, Ordering::Relaxed);
-        let transaction = self.database.begin_read().map_err(database_error)?;
+        let transaction = self.published_read()?;
         let table = transaction.open_table(definition).map_err(database_error)?;
         read_authenticated(
             &table,
@@ -3033,6 +3092,19 @@ impl TransactionalStore {
 }
 
 impl TransactionalReadSnapshot {
+    /// The authenticated live transition is present only until engine publication.
+    pub fn engine_redo(&self) -> StorageResult<Option<Vec<u8>>> {
+        let table = self.transaction.open_table(META).map_err(database_error)?;
+        read_authenticated(
+            &table,
+            META_TABLE,
+            ENGINE_PENDING,
+            MAX_CURRENT_STATE_BYTES,
+            &self.integrity_key,
+            &self.counters,
+        )
+    }
+
     pub fn meta(&self) -> &TransactionalStoreMetaV1 {
         &self.meta
     }
