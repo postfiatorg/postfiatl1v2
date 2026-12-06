@@ -222,6 +222,28 @@ def round_trip(binaries, directory):
     assert replay["verified"] and replay["block_count"] == 16
     print("Replayed guarded Orchard funding. The signed burn delivered 20 issued atoms and charged 2000 native atoms.")
 
+    # A note holder can exit to a fixed account without changing its account counters.
+    note = directory / "holder.note"
+    run("postfiat-node", "asset-orchard-egress-create", "--data-dir", "chain", "--note-file", note,
+        "--to", holder, "--amount", 21, "--egress-file", "wrong-amount.egress", rejected=True, reason="whole-note")
+    node("asset-orchard-egress-create", "--note-file", note, "--to", holder, "--amount", 20, "--egress-file", "holder.egress")
+    node("shield-batch-asset-orchard-egress", "--egress-file", "holder.egress", "--batch-file", "holder-egress.batch")
+    assert node("shield-batch-simulate", "--batch-file", "holder-egress.batch")["all_accepted"]
+    node("asset-orchard-private-egress-create", "--note-file", note, "--to", holder,
+         "--policy-id", "local-policy", "--disclosure-hash", "34" * 48, "--egress-file", "holder-private.egress")
+    node("shield-batch-asset-orchard-private-egress", "--egress-file", "holder-private.egress", "--batch-file", "holder-private.batch")
+    private = node("shield-batch-simulate", "--batch-file", "holder-private.batch")
+    assert private["all_accepted"], private["receipts"]
+    node("propose-batch", "--batch-kind", "shielded", "--batch-file", "holder-private.batch", "--proposal-file", "private.proposal")
+    receipt, = node("apply-shield-batch", "--batch-file", "holder-private.batch")
+    assert receipt["accepted"] and receipt.get("fee_charged", 0) == 0, receipt
+    spent = node("shield-batch-simulate", "--batch-file", "holder-egress.batch")
+    assert not spent["all_accepted"] and spent["rejection_left_state_unchanged"], spent["receipts"]
+    assert after == rpc("account", {"address": holder})
+    replay = node("verify-blocks")
+    assert replay["verified"] and replay["block_count"] == 17
+    print("Both note exit modes verified. A private proof spent the note once without a native fee or account signature.")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
