@@ -1783,9 +1783,21 @@ fn guarded_asset_fixture_admission() {
     assert!(!paths.is_empty());
     let mut failures = Vec::new();
     for path in paths {
-        let (genesis, ledger, height, day, dual): Pair =
+        let (genesis, mut ledger, height, day, dual): Pair =
             serde_json::from_reader(fs::File::open(&path).unwrap()).unwrap();
         let kind = path.file_stem().unwrap().to_str().unwrap();
+        // Execution examples start partway through the route. Supply in those
+        // snapshots includes tokens already in circulation at the finalized epoch.
+        if matches!(kind, "pftl_uniswap_destination_consume" | "pftl_uniswap_order_release"
+            | "pftl_uniswap_return_import" | "vault_bridge_bucket_impair" | "vault_bridge_redeem_settle") {
+            for i in 0..ledger.nav_assets.len() {
+                let nav = &ledger.nav_assets[i];
+                if nav.finalized_epoch > 0 && nav.circulating_supply == 0 {
+                    let supply = crate::global_issued_asset_supply(&ledger, &ShieldedState::empty(), &nav.asset_id).unwrap();
+                    ledger.nav_assets[i].circulating_supply = supply;
+                }
+            }
+        }
         let data_dir = unique_test_dir("account-admission-pair");
         let store = NodeStore::new(&data_dir);
         store.init(&genesis, &NodeState::initialized("fixture")).unwrap();
@@ -1821,6 +1833,12 @@ fn guarded_asset_fixture_admission() {
         let submit = |tx: &serde_json::Value| {
             let json = serde_json::to_string(tx).unwrap();
             match kind {
+                "transparent_transfer" => submit_signed_transfer_json_to_mempool(SignedTransferJsonSubmitOptions {
+                    data_dir: data_dir.clone(), signed_transfer_json: json,
+                }).map(|_| ()),
+                "payment_v2" => submit_signed_payment_v2_json_to_mempool(SignedPaymentV2JsonSubmitOptions {
+                    data_dir: data_dir.clone(), signed_payment_v2_json: json,
+                }).map(|_| ()),
                 "atomic_swap" => submit_signed_atomic_swap_transaction_json_to_mempool(SignedAtomicSwapTransactionJsonSubmitOptions {
                     data_dir: data_dir.clone(), signed_atomic_swap_transaction_json: json,
                 }).map(|_| ()),
@@ -1841,7 +1859,29 @@ fn guarded_asset_fixture_admission() {
                 }).map(|_| ()),
             }
         };
+        if matches!(kind, "external_lane_release_v1" | "bridge_hold_claim" | "escrow_finish" | "offer_prune_ineligible") {
+            let sender = day["unsigned"]["source"].as_str().unwrap();
+            let initial_queue = store.read_mempool().unwrap();
+            let mut scratch = ledger.clone();
+            scratch.account_mut(sender).unwrap().root_authority.as_mut().unwrap().spending.limit = Some(u64::MAX);
+            store.write_ledger(&scratch).unwrap();
+            let admitted = submit(&day);
+            if let Err(reason) = admitted {
+                eprintln!("PROFILE_FUNDED_GUARD\t{kind}\tfalse\t{reason}");
+                failures.push(kind.to_owned());
+            } else {
+                eprintln!("PROFILE_FUNDED_GUARD\t{kind}\ttrue");
+            }
+            store.write_mempool(&initial_queue).unwrap();
+            store.write_ledger(&ledger).unwrap();
+        }
         let day_error = submit(&day).err().map(|error| error.to_string()).unwrap_or_default();
+        if matches!(kind, "transparent_transfer" | "payment_v2") {
+            let sender = day["unsigned"]["from"].as_str().unwrap();
+            let spending = &mut ledger.account_mut(sender).unwrap().root_authority.as_mut().unwrap().spending;
+            spending.limit = Some(spending.limit.unwrap().checked_add(1).unwrap());
+            store.write_ledger(&ledger).unwrap();
+        }
         let dual_error = submit(&dual).err().map(|error| error.to_string());
         let ok = (day_error.contains("guard_requires_root") || day_error.contains("guard_limit_exceeded"))
             && dual_error.is_none();

@@ -7323,17 +7323,18 @@ fn primary_redeem_source_fixture(source_mode: bool) {
     let mut source_id = None;
     if source_mode {
         let family = ledger.asset_definition(&settlement_asset_id).unwrap().clone();
+        let available = family.max_supply.unwrap() - issued_asset_family_supply(&ledger, &settlement_asset_id).unwrap();
         let domain = "erc20_bridge_vault:1:0x1111111111111111111111111111111111111111:0x2222222222222222222222222222222222222222";
         let mut bucket = VaultBridgeBucketState::new(settlement_asset_id.clone(), domain, "11".repeat(48), 24).unwrap();
-        bucket.gross_receipt_atoms = 100_000_000;
-        bucket.counted_value_atoms = 100_000_000;
-        bucket.outstanding_vault_bridge_atoms = 100_000_000;
+        bucket.gross_receipt_atoms = available;
+        bucket.counted_value_atoms = available;
+        bucket.outstanding_vault_bridge_atoms = available;
         let id = postfiat_types::pfusdc_source_series_id(&genesis.chain_id, &settlement_asset_id, 1,
             "0x1111111111111111111111111111111111111111", "0x2222222222222222222222222222222222222222", 6, &bucket.policy_hash).unwrap();
         let asset = AssetDefinition::new_source_series(&family, &id, &bucket.bucket_id, "Ethereum pfUSDC").unwrap();
         ledger.asset_definitions.push(asset);
         let mut source_line = TrustLine::new(subscriber.clone(), family.issuer.clone(), id.clone(),100_000_000,0).unwrap();
-        source_line.balance=100_000_000;
+        source_line.balance = available;
         ledger.trustlines.push(source_line);
         ledger.vault_bridge_bucket_states.push(bucket);
         policy.policy_epoch = 2;

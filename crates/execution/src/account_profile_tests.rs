@@ -454,8 +454,7 @@ fn probe_asset_fixture(
         }
     }
     let mut trial: LedgerState = serde_json::from_value(state).unwrap();
-    // Carry the same committee membership to the fixture genesis. A third-party
-    // checkpoint signed for the historical genesis will still fail verification.
+    // Carry the fixture committee membership to the selected genesis.
     let fixture_hash = FastSwapOpaqueHashV1(hex_to_bytes(&genesis_hash(&genesis)).unwrap().try_into().unwrap());
     for committee in &mut trial.fastswap_committees {
         committee.domain.chain.genesis_hash = fixture_hash;
@@ -483,6 +482,25 @@ fn probe_asset_fixture(
     let mut unsigned: UnsignedAssetTransaction = serde_json::from_value(fields).unwrap();
     unsigned.genesis_hash = genesis_hash(&genesis);
     unsigned.signature_algorithm_id = EVERYDAY.algorithm_id().into();
+    let event = match &mut unsigned.operation {
+        AssetTransactionOperation::PftlUniswapDestinationConsume(op) => op.external_event_proof.as_mut(),
+        AssetTransactionOperation::PftlUniswapRefundSource(op) => op.external_event_proof.as_mut(),
+        AssetTransactionOperation::PftlUniswapReturnImport(op) => op.external_event_proof.as_mut(),
+        _ => None,
+    };
+    if let Some(proof) = event {
+        let mut checkpoint = proof.checkpoint_certificate.checkpoint.clone();
+        let Some(committee) = trial.fastswap_committees.iter().find(|committee|
+            committee.domain.committee_root == checkpoint.committee_root
+            && committee.domain.committee_epoch == checkpoint.authority_epoch) else { return; };
+        // Only the four deterministic keys of the local Ethereum receipt fixture
+        // can attest its unchanged receipts root on this new fixture chain.
+        let keys: Vec<_> = (0_u8..4).map(|i| ml_dsa_65_keygen_from_seed(&[0x91 + i; 32])).collect();
+        if committee.validators.len() != keys.len() || !committee.validators.iter().zip(&keys)
+            .all(|(v, k)| v.public_key == k.public_key) { return; }
+        checkpoint.pftl_domain = committee.domain.chain.clone();
+        proof.checkpoint_certificate = p0_ethereum_checkpoint_certificate(committee, &keys, checkpoint);
+    }
     let mut signed = SignedAssetTransaction {
         unsigned,
         algorithm_id: EVERYDAY.algorithm_id().into(),
@@ -532,6 +550,15 @@ fn probe_guarded_asset(
     static ATTEMPTED: OnceLock<Mutex<std::collections::BTreeSet<String>>> = OnceLock::new();
     if tx.algorithm_id != EVERYDAY.algorithm_id() || tx.unsigned.uses_root_authority() {return;}
     let Some(actor) = appointed_fixture::by_address(&tx.unsigned.source) else {return;};
+    // Use the execution fixture with the checkpoint and inclusion witness when a
+    // transition depends on Ethereum finality. A local-only simulation cannot
+    // satisfy the admission test.
+    match &tx.unsigned.operation {
+        AssetTransactionOperation::PftlUniswapDestinationConsume(op) if op.external_event_proof.is_none() => return,
+        AssetTransactionOperation::PftlUniswapRefundSource(op) if op.external_event_proof.is_none() => return,
+        AssetTransactionOperation::PftlUniswapReturnImport(op) if op.external_event_proof.is_none() => return,
+        _ => {}
+    }
     let mut state = ledger.clone();
     initialize_appointment_index(&mut state);
     let Some(auth) = state.account_mut(&actor.address).and_then(|a| a.root_authority.as_mut()) else {return;};
@@ -542,9 +569,40 @@ fn probe_guarded_asset(
     let sequence = auth.root_sequence().checked_add(1).unwrap();
     let kind = &tx.unsigned.transaction_kind;
     if !ATTEMPTED.get_or_init(Default::default).lock().unwrap().insert(kind.clone()) { return; }
+    let mut repriced;
+    let tx = if kind == "issued_payment_v2" {
+        repriced = tx.clone();
+        let rules = compatibility.with_asset_gate_v1_activation_height(Some(1));
+        for _ in 0..3 {
+            repriced.unsigned.fee = repriced.unsigned.fee.max(
+                minimum_asset_transaction_fee_for_ledger_with_compatibility(&state, &repriced, height, rules));
+        }
+        repriced.signature_hex = bytes_to_hex(&signature::sign(EVERYDAY, &actor.everyday.private_key,
+            &postfiat_types::root_accounts::everyday_context(epoch), &repriced.unsigned.signing_bytes()).unwrap());
+        &repriced
+    } else { tx };
     let mut day_state = state.clone();
     let day = execute(genesis,&mut day_state,tx);
     assert!(!day.accepted && day_state == state, "{kind}: everyday zero-limit refusal");
+    // A fixed beneficiary may collect with the everyday key when the signed fee fits.
+    if matches!(tx.unsigned.operation, AssetTransactionOperation::ExternalLaneReleaseV1(_)
+        | AssetTransactionOperation::BridgeHoldClaim(_)) {
+        let mut allowed = state.clone();
+        allowed.account_mut(&actor.address).unwrap().root_authority.as_mut().unwrap().spending.limit = Some(u64::MAX);
+        let before = allowed.clone();
+        let receipt = execute(genesis, &mut allowed, tx);
+        assert!(receipt.accepted, "{kind}: {}", receipt.message);
+        let used = allowed.account(&actor.address).unwrap().root_authority.as_ref().unwrap().spending.used;
+        let expected = before.account(&actor.address).unwrap().root_authority.as_ref().unwrap().spending
+            .after_debit(height.max(1), genesis.account_window_blocks.map_or(100, |width| width.get()), u128::from(tx.unsigned.fee)).unwrap();
+        assert_eq!(used, expected.used, "{kind}");
+        let mut fees = before;
+        let reason = Receipt::rejected(asset_transaction_tx_id(tx), "insufficient_funds", "unable to settle");
+        let claim = crate::claim_rejected_asset_transaction_fee(genesis, &mut fees, tx, reason, height.max(1),
+            compatibility.with_rejected_tx_fee_activation_height(Some(1)));
+        assert_eq!(claim.fee_charged, tx.unsigned.fee, "{kind}");
+        assert_eq!(fees.account(&actor.address).unwrap().root_authority.as_ref().unwrap().spending.used, expected.used);
+    }
     let mut both = tx.clone();
     both.unsigned.sequence = sequence;
     both.algorithm_id = ROOT.algorithm_id().into();
@@ -554,6 +612,11 @@ fn probe_guarded_asset(
     both.unsigned.root_business = Some(postfiat_types::RootBusinessAuthorization {epoch,everyday_approval: Some("00".repeat(EVERYDAY.signature_len()))});
     for _ in 0..3 {
         both.unsigned.fee = both.unsigned.fee.max(minimum_asset_transaction_fee_for_ledger_with_compatibility(&state,&both,height,compatibility));
+    }
+    if kind == "issued_payment_v2" {
+        let rules = compatibility.with_asset_gate_v1_activation_height(Some(1));
+        both.unsigned.fee = both.unsigned.fee.max(
+            minimum_asset_transaction_fee_for_ledger_with_compatibility(&state, &both, height, rules));
     }
     let approval=signature::sign(EVERYDAY,&actor.everyday.private_key,b"postfiat.account.business.approval.v1",&both.unsigned.business_approval_bytes(epoch)).unwrap();
     both.unsigned.root_business.as_mut().unwrap().everyday_approval=Some(bytes_to_hex(&approval));
