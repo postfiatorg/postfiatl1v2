@@ -4,11 +4,14 @@ kind = "feature"
 core = true
 visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
-summary = "FastSwapV1 Packet P0 \u2014 executable safety model"
+summary = "Two-owner prefunded swaps, terminal effects, reserve checkpoints and recovery."
 depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
 tasks = ["task_7eac304e42345d09ffe9a5d834cafe83"]
 
 [spec]
+path = "docs/specs/fast-lanes-v1.md"
+
+[[docs]]
 path = "docs/specs/fastswap-v1-p0-model.md"
 
 [[proofs]]
