@@ -14,15 +14,7 @@ import tempfile
 import time
 
 
-def read_rounds(stream, response):
-    lines = []
-    for line in stream:
-        if line.rstrip() == "END-GROWTH-ROUND":
-            response.put("".join(lines))
-            lines.clear()
-        else:
-            lines.append(line)
-    response.put(None)
+from resident_session import read_rounds, receive_round
 
 
 def resident_kib(pid):
@@ -194,12 +186,7 @@ def measure(binary, parent, out, count, blocks):
                             raise RuntimeError(f"restarted validator failed to vote at height {height}")
                         time.sleep(0.01)
                     restart_to_vote = time.monotonic() - restart_start
-                raw = responses[proposer].get(timeout=600)
-                if raw is None:
-                    raise RuntimeError(f"proposer {proposer} exited at height {height}")
-                decoder = json.JSONDecoder()
-                _, offset = decoder.raw_decode(raw)
-                result = json.loads(raw[offset:].strip())
+                result = receive_round(responses[proposer], height)
                 assert result["round_ok"] and result["local_accepted_count"] == 1 and result["all_sends_verified"]
                 if height > blocks:
                     assert vote == Path(result["local_vote_file"])

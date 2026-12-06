@@ -4,11 +4,15 @@ import argparse
 import contextlib
 import json
 import os
+import queue
 from pathlib import Path
 import socket
 import subprocess
 import tempfile
 import time
+import threading
+
+from resident_session import read_rounds, receive_round
 
 
 def main():
@@ -23,6 +27,8 @@ def main():
     parser.add_argument("--bootstrap-with-init", action="store_true")
     parser.add_argument("--late-start", action="store_true",
                         help="start validator 5 from the height-2 checkpoint after the original five certify it")
+    parser.add_argument("--resident-from-height", type=int,
+                        help="keep six rotating signers resident for the remaining transfer heights")
     scenario.add_argument("--cobalt-transition", action="store_true",
                         help="certify the validator-set, crypto-policy and bridge-witness amendments from devnet-cobalt-transition")
     args = parser.parse_args()
@@ -32,6 +38,11 @@ def main():
         parser.error("--cobalt-transition requires --blocks 3")
     if args.late_start and (args.bootstrap_with_init or args.blocks < 3):
         parser.error("--late-start requires checkpoint bootstrap and at least three blocks")
+    if args.resident_from_height is not None:
+        minimum = 30 if args.fastpay_fixture else 3
+        if (args.chain != "ledger-engine-growth-1" or args.cobalt_transition
+                or not minimum <= args.resident_from_height <= args.blocks):
+            parser.error(f"resident transfers require the fresh growth chain and a start height in {minimum}..{args.blocks}")
     initial_signers = range(5 if args.late_start else 6)
     os.umask(0o077)
     args.results.mkdir(parents=True, exist_ok=True)
@@ -104,16 +115,22 @@ def main():
         procs = {}
         def fixture(action, index):
             subprocess.run([args.fastpay_fixture, action, root, dirs[index].name], check=True)
-        def start(i):
+        responses = {}
+        def start(i, resident=False):
             d = dirs[i]
             ready = root / f"ready-{i}"
             ready.unlink(missing_ok=True)
             with (args.results/f"listener-{i}.log").open("a") as log:
-                procs[i] = subprocess.Popen([args.binary, "transport-validator-serve", "--unsafe-devnet-file-signer",
+                command = ["engine-benchmark-session", "--faucet-key-file", key] if resident else ["transport-validator-serve"]
+                procs[i] = subprocess.Popen([args.binary, *command, "--unsafe-devnet-file-signer",
                     "--data-dir", d, "--topology", topology, "--key-file", d/"validator_keys.json",
                     "--vote-dir", d/"votes", "--bind-host", "127.0.0.1", "--max-connections", "10000",
-                    "--timeout-ms", "90000"], stdout=subprocess.DEVNULL, stderr=log,
+                    "--timeout-ms", "90000"], stdout=subprocess.PIPE if resident else subprocess.DEVNULL,
+                    stdin=subprocess.PIPE if resident else None, text=True, stderr=log,
                     env={**os.environ, "POSTFIAT_PREWARM_SHIELDED_VERIFIER": "1", "POSTFIAT_TRANSPORT_VALIDATOR_READY_FILE": str(ready)})
+            if resident:
+                responses[i] = queue.Queue()
+                threading.Thread(target=read_rounds, args=(procs[i].stdout, responses[i]), daemon=True).start()
         def wait(i):
             deadline = time.monotonic()+900
             while not (root/f"ready-{i}").exists():
@@ -196,6 +213,25 @@ def main():
                     start(n)
                     wait(n)
 
+        def observe_checkpoint(height):
+            if args.blocks >= 256 and (height == 1 or height % 256 == 0):
+                selected = {}
+                deadline = time.monotonic() + 600
+                while time.monotonic() < deadline:
+                    for n in list(procs):
+                        engine = dirs[n] / "ledger-engine"
+                        pointer = (engine / "CURRENT").read_bytes().hex()
+                        with (engine / "gen" / pointer / "manifest").open("rb") as manifest:
+                            manifest.seek(54)
+                            cut_height = int.from_bytes(manifest.read(8), "big")
+                        if cut_height == height:
+                            selected[dirs[n].name] = pointer
+                    if len(selected) == len(procs):
+                        break
+                    time.sleep(0.05)
+                assert len(selected) == len(procs), (height, sorted(selected))
+                save(f"checkpoint-{height}.json", selected)
+
         try:
             for i in initial_signers:
                 start(i)
@@ -203,6 +239,27 @@ def main():
                 wait(i)
             print(f"{len(initial_signers)} local listeners ready", flush=True)
             for height in range(1, args.blocks+1):
+                if height == args.resident_from_height:
+                    for n in list(procs):
+                        stop(n)
+                    for n in range(6):
+                        start(n, resident=True)
+                    for n in range(6):
+                        wait(n)
+                if args.resident_from_height is not None and height >= args.resident_from_height:
+                    i = height % 6
+                    procs[i].stdin.write(f"{height}\n")
+                    procs[i].stdin.flush()
+                    result = receive_round(responses[i], height)
+                    assert result["round_ok"] and result["all_sends_verified"] and result["local_accepted_count"] == 1
+                    states = [result["local_state"], *(send["ack"]["certified_state"] for send in result["sends"])]
+                    assert {state["node_id"] for state in states} == {d.name for d in dirs}
+                    assert {state["block_height"] for state in states} == {height}
+                    assert len({(state["state_root"], state["block_tip_hash"]) for state in states}) == 1
+                    save(f"round-{height}.json", result)
+                    observe_checkpoint(height)
+                    print(f"Certified height {height}", flush=True)
+                    continue
                 # The round process owns this signer's directory for the round.
                 # Five resident validator processes receive votes and commits.
                 i = height % 6
@@ -415,23 +472,7 @@ def main():
                     wait(5)
                 start(i)
                 wait(i)
-                if args.blocks >= 256 and (height == 1 or height % 256 == 0):
-                    selected = {}
-                    deadline = time.monotonic() + 600
-                    while time.monotonic() < deadline:
-                        for n in list(procs):
-                            engine = dirs[n] / "ledger-engine"
-                            pointer = (engine / "CURRENT").read_bytes().hex()
-                            with (engine / "gen" / pointer / "manifest").open("rb") as manifest:
-                                manifest.seek(54)
-                                cut_height = int.from_bytes(manifest.read(8), "big")
-                            if cut_height == height:
-                                selected[dirs[n].name] = pointer
-                        if len(selected) == len(procs):
-                            break
-                        time.sleep(0.05)
-                    assert len(selected) == len(procs), (height, sorted(selected))
-                    save(f"checkpoint-{height}.json", selected)
+                observe_checkpoint(height)
             for i in list(procs):
                 stop(i)
             histories = []
