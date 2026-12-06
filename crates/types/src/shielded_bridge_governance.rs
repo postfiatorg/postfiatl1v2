@@ -595,6 +595,21 @@ pub struct AssetOrchardIngressV2ActionPayload {
     pub commitment_opening: Option<AssetOrchardIngressCommitmentOpening>,
 }
 
+/// The signed burn commits to every note-delivery field independently of its witnesses.
+pub fn asset_orchard_account_delivery(
+    hash: root_accounts::ChainHash,
+    pool: &str,
+    asset: &str,
+    amount: u64,
+    commitment: &str,
+    ciphertext: &str,
+    opening: Option<&AssetOrchardIngressCommitmentOpening>,
+) -> String {
+    let fields = serde_json::to_vec(&(pool, asset, amount, commitment, ciphertext, opening))
+        .expect("serializable Orchard delivery fields");
+    postfiat_crypto_provider::bytes_to_hex(&hash.digest(&[b"postfiat.account.orchard.delivery.v1\0", &fields]))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssetOrchardEgressActionPayload {
     pub pool_id: String,

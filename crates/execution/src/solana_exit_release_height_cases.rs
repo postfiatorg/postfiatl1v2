@@ -139,6 +139,7 @@ mod release_height_cases {
             fee: 1_000,
             sequence: 1,
             operation: AssetTransactionOperation::AssetBurn(postfiat_types::AssetBurnOperation {
+                orchard_delivery: None,
                 owner: holder.clone(),
                 issuer: "issuer".into(),
                 asset_id: postfiat_types::solana_exit::SERIES.into(),

@@ -5296,7 +5296,7 @@ pub(super) fn execute_asset_orchard_ingress_v2_action(
         genesis,
         ledger,
         shielded,
-        &asset_orchard_ingress_v2_state_payload(payload),
+        &asset_orchard_ingress_v2_state_payload(genesis.root_account_hash, payload),
         block_height,
         asset_execution_compatibility,
     ) {
@@ -6305,7 +6305,11 @@ pub(super) fn execute_bridge_batch(
     for (index, action) in batch.actions.iter().enumerate() {
         // Each simulation domain can have several updates over its lifetime.
         let domain_receipt = |domain_id: String| match genesis.root_account_hash {
-            Some(hash) => bytes_to_hex(&hash.digest(&[b"postfiat.bridge.domain-action.v2", batch.batch_id.as_bytes(), &(index as u64).to_be_bytes()])),
+            Some(hash) => bytes_to_hex(&hash.digest(&[
+                b"postfiat.bridge.domain-action.v2",
+                batch.batch_id.as_bytes(),
+                &(index as u64).to_be_bytes(),
+            ])),
             None => domain_id,
         };
         let receipt = match action {
@@ -6322,7 +6326,10 @@ pub(super) fn execute_bridge_batch(
                     outbound_cap: action.outbound_cap,
                 },
             ) {
-                Ok(domain) => Receipt::accepted(domain_receipt(domain.domain_id), "bridge domain action applied"),
+                Ok(domain) => Receipt::accepted(
+                    domain_receipt(domain.domain_id),
+                    "bridge domain action applied",
+                ),
                 Err(error) => Receipt::rejected(
                     bridge_action_rejection_id(&batch.batch_id, index, error.code()),
                     error.code(),

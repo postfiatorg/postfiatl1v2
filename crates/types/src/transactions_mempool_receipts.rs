@@ -539,6 +539,9 @@ impl AccountSetOperation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssetBurnOperation {
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchard_delivery: Option<String>,
     pub owner: String,
     pub issuer: String,
     pub asset_id: String,
@@ -547,6 +550,9 @@ pub struct AssetBurnOperation {
 
 impl AssetBurnOperation {
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(digest) = &self.orchard_delivery {
+            validate_lower_hex_len("asset_burn.orchard_delivery", digest, 96)?;
+        }
         validate_text_field("asset_burn.owner", &self.owner)?;
         validate_text_field("asset_burn.issuer", &self.issuer)?;
         validate_lower_hex_len(
@@ -561,11 +567,16 @@ impl AssetBurnOperation {
     }
 
     fn signing_bytes(&self) -> Vec<u8> {
-        format!(
+        let mut bytes = format!(
             "owner={}\nissuer={}\nasset_id={}\namount={}\n",
             self.owner, self.issuer, self.asset_id, self.amount
         )
-        .into_bytes()
+        .into_bytes();
+        if let Some(delivery) = &self.orchard_delivery {
+            bytes.extend_from_slice(b"postfiat.account.orchard-delivery.v1\0");
+            bytes.extend_from_slice(delivery.as_bytes());
+        }
+        bytes
     }
 }
 

@@ -1025,50 +1025,6 @@ pub fn create_asset_orchard_ingress(
                 format!("asset `{}` not found", options.asset_id),
             )
         })?;
-    let burn_operation = AssetTransactionOperation::AssetBurn(AssetBurnOperation {
-        owner: source.clone(),
-        issuer: asset.issuer.clone(),
-        asset_id: options.asset_id.clone(),
-        amount: options.amount,
-    });
-    let mut fee = options.fee;
-    let (minimum_burn_fee, burn_fee) = loop {
-        let quoted = quote_signed_asset_transaction(
-            &genesis,
-            source.clone(),
-            fee,
-            sequence,
-            burn_operation.clone(),
-        )?;
-        let minimum_fee = minimum_asset_transaction_fee(&quoted)
-            .saturating_add(asset_transaction_state_expansion_fee(&quote_ledger, &quoted));
-        if fee >= minimum_fee {
-            break (minimum_fee, fee);
-        }
-        if options.fee != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("minimum AssetOrchard ingress burn fee is {minimum_fee}"),
-            ));
-        }
-        fee = minimum_fee;
-    };
-    let sign_options = WalletSignAssetTransactionOptions {
-        key_file: options.key_file,
-        chain_id: genesis.chain_id.clone(),
-        genesis_hash: genesis_hash(&genesis),
-        protocol_version: genesis.protocol_version,
-        fee: burn_fee,
-        sequence,
-        expected_source: Some(source.clone()),
-        operation: burn_operation,
-    };
-    let burn_transaction = match appointment {
-        #[cfg(feature = "new-devnet-accounts")]
-        Some((owner, epoch)) => wallet_sign_asset_transaction_appointed(sign_options, owner.parse().map_err(io::Error::other)?, epoch),
-        _ => wallet_sign_asset_transaction(sign_options),
-    }?;
-    let burn_transaction_id = asset_transaction_tx_id(&burn_transaction);
     let genesis_hash_32 = asset_orchard_domain_genesis_hash(&genesis_hash(&genesis))
         .map_err(invalid_data)?;
     let note_seed_hex = match options.note_seed_hex {
@@ -1109,6 +1065,54 @@ pub fn create_asset_orchard_ingress(
     let attach_commitment_opening = asset_execution_compatibility
         .orchard_ingress_binding_v1_activation_height
         .is_some();
+    let commitment_opening = attach_commitment_opening.then(|| asset_orchard_ingress_commitment_opening_from_public(&wallet_note.note));
+    let burn_operation = AssetTransactionOperation::AssetBurn(AssetBurnOperation {
+        orchard_delivery: genesis.root_account_hash.map(|hash| postfiat_types::asset_orchard_account_delivery(
+            hash, ASSET_ORCHARD_POOL_ID_V1, &options.asset_id, options.amount, wallet_note.output_commitment.as_hex(),
+            &encrypted_output, commitment_opening.as_ref())),
+        owner: source.clone(),
+        issuer: asset.issuer.clone(),
+        asset_id: options.asset_id.clone(),
+        amount: options.amount,
+    });
+    let mut fee = options.fee;
+    let (minimum_burn_fee, burn_fee) = loop {
+        let quoted = if genesis.root_account_hash.is_some() {
+            let sender = quote_ledger.account(&source).ok_or_else(|| io::Error::other("missing burn source"))?;
+            let scheme = crate::lifecycle_queries::quoted_account_scheme(&genesis, sender, false);
+            crate::storage_commit::quote_asset_for_scheme(&genesis, scheme, source.clone(), fee, sequence, burn_operation.clone())
+        } else {
+            quote_signed_asset_transaction(&genesis, source.clone(), fee, sequence, burn_operation.clone())
+        }?;
+        let minimum_fee = minimum_asset_transaction_fee(&quoted)
+            .saturating_add(asset_transaction_state_expansion_fee(&quote_ledger, &quoted));
+        if fee >= minimum_fee {
+            break (minimum_fee, fee);
+        }
+        if options.fee != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("minimum AssetOrchard ingress burn fee is {minimum_fee}"),
+            ));
+        }
+        fee = minimum_fee;
+    };
+    let sign_options = WalletSignAssetTransactionOptions {
+        key_file: options.key_file,
+        chain_id: genesis.chain_id.clone(),
+        genesis_hash: genesis_hash(&genesis),
+        protocol_version: genesis.protocol_version,
+        fee: burn_fee,
+        sequence,
+        expected_source: Some(source.clone()),
+        operation: burn_operation,
+    };
+    let burn_transaction = match appointment {
+        #[cfg(feature = "new-devnet-accounts")]
+        Some((owner, epoch)) => wallet_sign_asset_transaction_appointed(sign_options, owner.parse().map_err(io::Error::other)?, epoch),
+        _ => wallet_sign_asset_transaction(sign_options),
+    }?;
+    let burn_transaction_id = asset_transaction_tx_id(&burn_transaction);
     let payload = AssetOrchardIngressV2ActionPayload {
         burn_transaction,
         pool_id: ASSET_ORCHARD_POOL_ID_V1.to_string(),
@@ -1116,9 +1120,7 @@ pub fn create_asset_orchard_ingress(
         amount: options.amount,
         output_commitment: wallet_note.output_commitment.as_hex().to_string(),
         encrypted_output,
-        commitment_opening: attach_commitment_opening.then(|| {
-            asset_orchard_ingress_commitment_opening_from_public(&wallet_note.note)
-        }),
+        commitment_opening,
     };
     validate_asset_orchard_ingress_v2_payload(&payload)?;
     if attach_commitment_opening {

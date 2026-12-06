@@ -24,3 +24,8 @@ Build the node and wallet with `new-devnet-accounts`. The offline signer lists i
 * A withdrawal observer signs its own entry with `approve-observation` and `cosign-observation` before the settlement payer signs. The grant names the redemption and payer and expires at the signed height.
 * After the retirement height a holder can use `recover-payment`. To install the listed successor, generate a new everyday backup with `everyday … SLH-DSA-SHAKE-256s`, obtain its `consent`, then use the root backup with `replace`.
 * Run `scripts/test-root-account-wallet-cli BINARY_DIRECTORY` for the seven-block spending rehearsal. `scripts/test-root-account-retirement BINARY_DIRECTORY` exercises future roster and suite activation, named cancellation, wallet recovery and replay with disposable local keys.
+
+
+### Fund an issued-asset Orchard note
+
+Use `postfiat-node asset-orchard-ingress-create` with the appointed key and a private note-file directory. On the account profile the burn binds the pool, asset, amount, note commitment, encrypted output and optional commitment opening. A guarded holder runs `postfiat-root-account orchard-burn-intent` with the next root sequence and signed fee, approves that intent with `approve-business`, then signs with `cosign-business`. Use `assemble-orchard-ingress` to attach the signed burn to the original delivery. Submit the resulting file with `shield-batch-asset-orchard-ingress`. The CLI rehearsal in `scripts/test-root-account-wallet-cli` includes the funding, submission and replay commands.

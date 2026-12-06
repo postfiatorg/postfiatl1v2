@@ -596,6 +596,7 @@ fn pillar8_m1_closes_issued_payment_and_shielded_bypasses_and_preserves_return_o
         50_000,
         ASSET_BURN_TRANSACTION_KIND,
         AssetTransactionOperation::AssetBurn(AssetBurnOperation {
+            orchard_delivery: None,
             owner: alice.address.clone(),
             asset_id: gated_id.clone(),
             issuer: issuer.address.clone(),

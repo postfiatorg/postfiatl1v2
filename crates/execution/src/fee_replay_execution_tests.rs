@@ -2881,6 +2881,7 @@
             (
                 &holder_key,
                 AssetTransactionOperation::AssetBurn(AssetBurnOperation {
+                    orchard_delivery: None,
                     owner: holder.clone(),
                     issuer: issuer.clone(),
                     asset_id: solana_exit::SERIES.into(),

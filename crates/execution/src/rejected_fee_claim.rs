@@ -356,6 +356,10 @@ pub fn claim_rejected_asset_transaction_fee(
     block_height: u64,
     compatibility: AssetExecutionCompatibility,
 ) -> Receipt {
+    if matches!(&transaction.unsigned.operation, AssetTransactionOperation::AssetBurn(burn) if burn.orchard_delivery.is_some()) {
+        // Bound burns execute only in the matching atomic shielded entry.
+        return receipt;
+    }
     if genesis.root_account_hash.is_some()
         && destination_address_rejection_for_genesis(genesis, &asset_transaction_destination_addresses(transaction)).is_some()
     {

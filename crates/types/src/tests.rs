@@ -1403,6 +1403,7 @@ fn asset_transaction_validation_covers_all_asset_operations() {
         transaction_kind: ASSET_BURN_TRANSACTION_KIND.to_string(),
         source: holder.to_string(),
         operation: AssetTransactionOperation::AssetBurn(AssetBurnOperation {
+            orchard_delivery: None,
             owner: holder.to_string(),
             issuer: issuer.to_string(),
             asset_id: asset_id.clone(),

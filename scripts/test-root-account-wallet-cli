@@ -165,6 +165,63 @@ def round_trip(binaries, directory):
     assert replay["verified"] and replay["block_count"] == 11
     print("Replayed four bridge blocks without spending the guarded account or its allowance.")
 
+    holder_display = wallet("create", *domain, "holder-root").strip()
+    holder = holder_display.lower()
+    wallet("everyday", "holder-day", "holder-public")
+    wallet("approve-payment", *domain, "fixture-everyday-2", read("fixture-root")["address"], 4, 6, holder_display, 100_000, 2000, "fund-holder-approval")
+    wallet("cosign-payment", *domain, "fixture-root", "fund-holder-approval", "fund-holder")
+    def submit_asset(path):
+        rpc("mempool_submit_signed_asset_transaction", {"signed_asset_transaction_json": (directory / path).read_text()})
+        commit(path)
+    submit_asset("fund-holder")
+    wallet("consent", *domain, holder, 0, "holder-day", "holder-consent")
+    wallet("appoint", *domain, "holder-root", "holder-consent", 1000, "holder-appointment", 0)
+    submit_asset("holder-appointment")
+    asset = node("issuer-assets", "--issuer", owner)["assets"][0]["asset_id"]
+    def dual_operation(actor, day, root, epoch, sequence, name, fields):
+        write(name + ".unsigned", {"chain_id": domain[0], "genesis_hash": domain[1], "protocol_version": int(domain[2]),
+              "address_namespace": "postfiat.address.v1", "transaction_kind": fields["operation"],
+              "signature_algorithm_id": "ML-DSA-87", "source": actor, "sequence": sequence, "fee": 2000, **fields})
+        wallet("approve-business", day, epoch, name + ".unsigned", name + ".approval")
+        wallet("cosign-business", root, name + ".approval", name)
+        submit_asset(name)
+    dual_operation(holder, "holder-day", "holder-root", 1, 2, "holder-line",
+                   {"operation": "trust_set", "issuer": owner, "asset_id": asset, "account": holder, "limit": 1000, "reserve_paid": 10})
+    dual_operation(owner, "fixture-everyday-2", "fixture-root", 4, 7, "issued-funding",
+                   {"operation": "issued_payment", "from": owner, "to": holder, "issuer": owner, "asset_id": asset, "amount": 80})
+    node("asset-orchard-ingress-create", "--key-file", "holder-day", "--asset-id", asset, "--amount", 20,
+         "--ingress-file", "holder.ingress", "--note-file", directory / "holder.note")
+    wallet("orchard-burn-intent", "holder.ingress", 3, 2000, "holder.burn")
+    wallet("approve-business", "holder-day", 1, "holder.burn", "holder-burn.approval")
+    wallet("cosign-business", "holder-root", "holder-burn.approval", "holder-burn.signed")
+    wallet("assemble-orchard-ingress", "holder.ingress", "holder-burn.signed", "holder.dual")
+    def simulate_ingress(source, name):
+        node("shield-batch-asset-orchard-ingress", "--ingress-file", source, "--batch-file", name)
+        return node("shield-batch-simulate", "--batch-file", name)
+    before_holder = rpc("account", {"address": holder})
+    ordinary = simulate_ingress("holder.ingress", "holder-ordinary.batch")
+    assert not ordinary["all_accepted"] and ordinary["rejection_left_state_unchanged"], ordinary["receipts"]
+    run("postfiat-node", "mempool-submit-signed-asset-transaction", "--data-dir", "chain",
+        "--signed-asset-transaction-json", (directory / "holder-burn.signed").read_text(),
+        rejected=True, reason="orchard_delivery_mismatch")
+    altered = read("holder.dual")
+    encrypted = altered["payload"]["encrypted_output"]
+    altered["payload"]["encrypted_output"] = encrypted[:-2] + ("00" if encrypted[-2:] != "00" else "01")
+    write("holder-altered.ingress", altered)
+    changed = simulate_ingress("holder-altered.ingress", "holder-altered.batch")
+    assert not changed["all_accepted"] and changed["rejection_left_state_unchanged"], changed["receipts"]
+    assert before_holder == rpc("account", {"address": holder})
+    expected = simulate_ingress("holder.dual", "holder-dual.batch")
+    assert expected["all_accepted"], expected["receipts"]
+    node("propose-batch", "--batch-kind", "shielded", "--batch-file", "holder-dual.batch", "--proposal-file", "holder-dual.proposal")
+    receipt, = node("apply-shield-batch", "--batch-file", "holder-dual.batch")
+    assert receipt["accepted"], receipt
+    after = rpc("account", {"address": holder})
+    assert before_holder["balance"] - after["balance"] == 2000
+    replay = node("verify-blocks")
+    assert replay["verified"] and replay["block_count"] == 16
+    print("Replayed guarded Orchard funding. The signed burn delivered 20 issued atoms and charged 2000 native atoms.")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

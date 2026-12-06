@@ -31,6 +31,8 @@ postfiat-root-account recover-observation CHAIN GENESIS_HEX VERSION ROOT_BACKUP 
 postfiat-root-account approve-object escrow|offer|nft|swap-leg-0|swap-leg-1|fast-asset-control|fastlane-exit|fastswap-leg-0|fastswap-leg-1 EVERYDAY_BACKUP KEY_EPOCH UNSIGNED_FILE APPROVAL_FILE
 postfiat-root-account cosign-object escrow|offer|nft|swap-leg-0|swap-leg-1|fast-asset-control|fastlane-exit|fastswap-leg-0|fastswap-leg-1 ROOT_BACKUP APPROVAL_FILE TX_FILE
 postfiat-root-account recover-object escrow|offer|nft|swap-leg-0|swap-leg-1|fast-asset-control|fastlane-exit|fastswap-leg-0|fastswap-leg-1 ROOT_BACKUP KEY_EPOCH UNSIGNED_FILE TX_FILE
+postfiat-root-account orchard-burn-intent INGRESS_FILE ROOT_SEQUENCE FEE UNSIGNED_BURN
+postfiat-root-account assemble-orchard-ingress INGRESS_FILE SIGNED_BURN OUTPUT_FILE
 postfiat-root-account approve-business EVERYDAY_BACKUP EPOCH UNSIGNED_ASSET_JSON APPROVAL_FILE
 postfiat-root-account cosign-business ROOT_BACKUP APPROVAL_FILE SIGNED_FILE
 postfiat-root-account recover-business ROOT_BACKUP EPOCH UNSIGNED_ASSET_JSON SIGNED_FILE
@@ -122,6 +124,42 @@ fn bounded_read(path: &str, limit: usize) -> Result<Zeroizing<Vec<u8>>, String> 
     }
     Ok(out)
 }
+#[derive(serde::Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct OrchardIngressFile {
+    schema: String,
+    payload: postfiat_types::AssetOrchardIngressV2ActionPayload,
+}
+
+fn read_orchard_delivery(path: &str, hash: ChainHash) -> Result<OrchardIngressFile, String> {
+    let file: OrchardIngressFile = serde_json::from_slice(&bounded_read(path, 1024 * 1024)?)
+        .map_err(|e| format!("invalid Orchard ingress: {e}"))?;
+    let p = &file.payload;
+    let postfiat_types::AssetTransactionOperation::AssetBurn(burn) =
+        &p.burn_transaction.unsigned.operation
+    else {
+        return Err("expected an asset burn".into());
+    };
+    let digest = postfiat_types::asset_orchard_account_delivery(
+        hash,
+        &p.pool_id,
+        &p.asset_id,
+        p.amount,
+        &p.output_commitment,
+        &p.encrypted_output,
+        p.commitment_opening.as_ref(),
+    );
+    if file.schema != "postfiat-asset-orchard-ingress-file-v2"
+        || burn.orchard_delivery.as_ref() != Some(&digest)
+        || p.amount != burn.amount
+        || p.asset_id != burn.asset_id
+        || burn.owner != p.burn_transaction.unsigned.source
+    {
+        return Err("Orchard delivery differs from the burn intent".into());
+    }
+    Ok(file)
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let (hash, args) = match args.as_slice() {
@@ -462,6 +500,39 @@ fn run(args: &[String]) -> Result<(), String> {
             create_file(
                 output,
                 &sign(family, &bounded_read(input, 128 * 1024)?, signer)?,
+            )
+        }
+        ["orchard-burn-intent", input, sequence, fee, output] => {
+            let file = read_orchard_delivery(input, hash)?;
+            let mut unsigned = file.payload.burn_transaction.unsigned;
+            unsigned.root_business = None;
+            unsigned.sequence = number(sequence)?;
+            unsigned.fee = number(fee)?;
+            create_file(
+                output,
+                &serde_json::to_vec(&unsigned).map_err(|_| "cannot encode burn")?,
+            )
+        }
+        ["assemble-orchard-ingress", input, signed, output] => {
+            let mut file = read_orchard_delivery(input, hash)?;
+            let burn: postfiat_types::SignedAssetTransaction =
+                serde_json::from_slice(&bounded_read(signed, 256 * 1024)?)
+                    .map_err(|_| "invalid signed burn")?;
+            burn.validate()?;
+            let original = &file.payload.burn_transaction.unsigned;
+            let proposed = &burn.unsigned;
+            if proposed.operation != original.operation
+                || proposed.source != original.source
+                || proposed.chain_id != original.chain_id
+                || proposed.genesis_hash != original.genesis_hash
+                || proposed.protocol_version != original.protocol_version
+            {
+                return Err("signed burn differs from the original delivery or chain".into());
+            }
+            file.payload.burn_transaction = burn;
+            create_file(
+                output,
+                &serde_json::to_vec(&file).map_err(|_| "cannot encode ingress")?,
             )
         }
         ["approve-business", path, epoch, input, output] => {

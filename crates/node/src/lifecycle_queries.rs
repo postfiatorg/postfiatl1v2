@@ -2370,7 +2370,7 @@ pub fn metrics(options: NodeOptions) -> io::Result<NodeMetrics> {
     })
 }
 
-fn quoted_account_scheme(
+pub(super) fn quoted_account_scheme(
     genesis: &Genesis,
     sender: &postfiat_types::Account,
     root: bool,

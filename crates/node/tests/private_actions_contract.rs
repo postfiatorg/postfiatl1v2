@@ -80,6 +80,7 @@ fn burn(genesis: &Genesis) -> SignedAssetTransaction {
             fee: 10,
             sequence: 7,
             operation: AssetTransactionOperation::AssetBurn(AssetBurnOperation {
+                orchard_delivery: None,
                 owner: WALLET.to_string(),
                 issuer: PFUSDC_ISSUER.to_string(),
                 asset_id: PFUSDC_ASSET_ID.to_string(),

@@ -1002,6 +1002,7 @@ pub fn execute_asset_transaction(
         ),
         &[],
         0,
+        None,
     )
 }
 
@@ -1058,6 +1059,7 @@ pub fn execute_asset_transaction_with_compatibility_and_orchard(
         compatibility,
         orchard_balances,
         0,
+        None,
     )
 }
 
@@ -1079,6 +1081,7 @@ pub fn execute_asset_transaction_with_replay_preimage(
         AssetExecutionCompatibility::strict(),
         &[],
         0,
+        None,
     )
 }
 
@@ -1101,6 +1104,7 @@ pub fn execute_asset_transaction_with_replay_preimage_and_compatibility(
         compatibility,
         &[],
         0,
+        None,
     )
 }
 
@@ -1123,6 +1127,7 @@ pub fn execute_asset_transaction_with_replay_compatibility(
         compatibility,
         &[],
         0,
+        None,
     )
 }
 
@@ -1134,6 +1139,17 @@ pub fn execute_asset_orchard_ingress_burn(
     transaction: &SignedAssetTransaction,
     height: u64,
     compatibility: AssetExecutionCompatibility,
+) -> Receipt {
+    execute_asset_orchard_ingress_burn_with_delivery(genesis, ledger, transaction, height, compatibility, None)
+}
+
+pub fn execute_asset_orchard_ingress_burn_with_delivery(
+    genesis: &Genesis,
+    ledger: &mut LedgerState,
+    transaction: &SignedAssetTransaction,
+    height: u64,
+    compatibility: AssetExecutionCompatibility,
+    delivery: Option<&str>,
 ) -> Receipt {
     let paired_credit = match &transaction.unsigned.operation {
         AssetTransactionOperation::AssetBurn(burn)
@@ -1153,6 +1169,7 @@ pub fn execute_asset_orchard_ingress_burn(
         compatibility,
         &[],
         paired_credit,
+        delivery,
     )
 }
 
@@ -1167,7 +1184,14 @@ fn execute_asset_transaction_with_checked_preimage(
     compatibility: AssetExecutionCompatibility,
     orchard_balances: &[AssetOrchardAssetBalance],
     paired_orchard_credit: u64,
+    orchard_delivery: Option<&str>,
 ) -> Receipt {
+    if let AssetTransactionOperation::AssetBurn(burn) = &transaction.unsigned.operation {
+        if burn.orchard_delivery.as_deref() != orchard_delivery
+            || (orchard_delivery.is_some() && genesis.root_account_hash.is_none()) {
+            return Receipt::rejected(tx_id, "orchard_delivery_mismatch", "burn requires the signed Orchard delivery");
+        }
+    }
     if (transaction.unsigned.root_business.is_some() || transaction.unsigned.operation.requires_root_profile()) && genesis.root_account_hash.is_none() {
         return Receipt::rejected(tx_id, "root_profile_inactive", "root profile is inactive");
     }
