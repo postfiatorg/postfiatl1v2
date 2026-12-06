@@ -1447,6 +1447,10 @@ fn root_controls_use_the_existing_mempool_and_block_executor() {
     let data_dir = parent.join("node");
     let mut genesis = Genesis::new("postfiat-local");
     genesis.root_account_hash = Some(ChainHash::Sha3_384);
+    let governor = postfiat_rpc_sdk::root_accounts::GovernanceBackup::generate().unwrap();
+    genesis.account_governance = Some(postfiat_types::root_accounts::GovernanceRoster {
+        members: vec![governor.member("local-governor".into())], threshold: 1,
+    });
     let genesis_file = parent.join("genesis.json");
     fs::write(&genesis_file, serde_json::to_vec(&genesis).unwrap()).unwrap();
     let domain = Domain {

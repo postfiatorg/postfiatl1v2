@@ -2672,6 +2672,12 @@ pub struct GovernanceActionBatch {
 }
 
 impl GovernanceActionBatch {
+    pub fn account_policy_action_count(&self) -> usize {
+        self.root_approval.as_ref().map_or(0, |approval| {
+            usize::from(approval.next_roster.is_some()) + usize::from(approval.retire_everyday_at.is_some())
+        })
+    }
+
     pub fn new(batch_id: impl Into<String>, amendments: Vec<GovernanceAmendment>) -> Self {
         Self {
             root_approval: None,

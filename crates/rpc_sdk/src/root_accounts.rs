@@ -288,6 +288,22 @@ pub fn sign_spending_guard(
     sign_root_operation(backup, domain, operation, sequence, fee)
 }
 
+fn sign_hash_witness(
+    secret: &[u8],
+    context: &[u8],
+    message: &[u8],
+) -> std::result::Result<Vec<u8>, signature::SignatureError> {
+    let started = std::time::Instant::now();
+    let result = signature::sign(ROOT, secret, context, message);
+    if std::env::var_os("POSTFIAT_ROOT_SIGN_TIMING").is_some() {
+        eprintln!(
+            "root_signature_microseconds={}",
+            started.elapsed().as_micros()
+        );
+    }
+    result
+}
+
 fn sign_root_operation(
     backup: &RootBackup,
     domain: &Domain,
@@ -310,8 +326,7 @@ fn sign_root_operation(
     };
     unsigned.validate().map_err(|_| "invalid root control")?;
     let root = backup.restore(domain)?;
-    let sig = signature::sign(
-        ROOT,
+    let sig = sign_hash_witness(
         &root.private_key,
         postfiat_crypto_provider::TX_SIGNATURE_CONTEXT,
         &unsigned.signing_bytes(),
@@ -550,27 +565,9 @@ pub fn cosign_fastpay_order(
     let everyday = postfiat_crypto_provider::hex_to_bytes(witness).map_err(|e| e.to_string())?;
     signature::verify(EVERYDAY, &public, &ctx, &bytes, &everyday).map_err(|e| e.to_string())?;
     let root = backup.restore(domain)?;
-    let approval =
-        signature::sign(ROOT, &root.private_key, &ctx, &bytes).map_err(|e| e.to_string())?;
+    let approval = sign_hash_witness(&root.private_key, &ctx, &bytes).map_err(|e| e.to_string())?;
     witness.push_str(&bytes_to_hex(&approval));
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use sha2::{Digest, Sha256};
-    #[test]
-    fn restore_profile_one_spec_vector() {
-        // The HKDF expansion object holds keyed SHA-384 states.
-        fn wiped_on_drop<T: zeroize::ZeroizeOnDrop>() {}
-        wiped_on_drop::<sha2::block_api::Sha512VarCore>();
-        let seeds = root_seeds(&std::array::from_fn(|i| i as u8));
-        assert_eq!(
-            bytes_to_hex(&Sha256::digest(&seeds[..])),
-            "407f89c07fe0ba784a74d1b93bb84d293b42ea5012af4a238abeee4920204402"
-        );
-    }
 }
 
 pub fn approve_payment(
@@ -675,8 +672,7 @@ impl GovernanceBackup {
         {
             return Err("sign in increasing roster order".into());
         }
-        let sig = signature::sign(
-            ROOT,
+        let sig = sign_hash_witness(
             &self.key().private_key,
             GOVERNANCE_CONTEXT,
             &governance_member_message(&body, id),
@@ -687,5 +683,22 @@ impl GovernanceBackup {
             signature_hex: bytes_to_hex(&sig),
         });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    #[test]
+    fn restore_profile_one_spec_vector() {
+        // The HKDF expansion object holds keyed SHA-384 states.
+        fn wiped_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        wiped_on_drop::<sha2::block_api::Sha512VarCore>();
+        let seeds = root_seeds(&std::array::from_fn(|i| i as u8));
+        assert_eq!(
+            bytes_to_hex(&Sha256::digest(&seeds[..])),
+            "407f89c07fe0ba784a74d1b93bb84d293b42ea5012af4a238abeee4920204402"
+        );
     }
 }

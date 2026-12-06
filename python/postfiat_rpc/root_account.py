@@ -3,9 +3,43 @@
 import argparse
 import json
 import sys
+import subprocess
 from pathlib import Path
 
 from .client import PostFiatRpcClient, RpcClientError
+
+
+def inspect_account(args):
+    """Use the node's exported genesis, whose exact bytes identify its configured window."""
+    client = PostFiatRpcClient(args.endpoint)
+    status = client.status()
+    digest = subprocess.run(
+        ["postfiat-root-account", "genesis-digest", str(args.genesis)], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    if status["genesis_hash"] != digest:
+        raise ValueError("genesis digest differs from the node")
+    genesis = json.loads(args.genesis.read_text(encoding="utf-8"))
+    if not genesis.get("root_account_hash"):
+        raise ValueError("the genesis does not select root accounts")
+    address = args.address.lower()
+    account = client.account(address)
+    auth = account.get("root_authority") or {}
+    meter = auth.get("spending") or {}
+    width = genesis.get("account_window_blocks", 100)
+    window = status["block_height"] // width
+    used = meter.get("used", 0) if meter.get("window", 0) == window else 0
+    limit = meter.get("limit")
+    print(json.dumps({
+        "address": address, "height": status["block_height"], "balance": account["balance"],
+        "spend_sequence": account["sequence"], "root_sequence": auth.get("root_sequence", auth.get("epoch", 0)),
+        "epoch": auth.get("epoch", 0), "guard": bool((auth.get("epochs") or [{}])[-1].get("guard")),
+        "window_for_next_block": window, "window_blocks": width, "used": used,
+        "limit": limit, "remaining": None if limit is None else max(0, limit - used),
+        "prepaid_edit": auth.get("free_edit", False), "protection_fees": auth.get("protection_fees", 0),
+        "offers": client.account_offers(address), "escrows": client.account_escrows(address),
+        "trustlines": client.account_lines(address), "nfts": client.account_nfts(address),
+    }, indent=2))
+    return 0
 
 
 def settle_fastpay(args):
@@ -57,8 +91,14 @@ def main():
     objects = commands.add_parser("objects", help="List FastPay objects for an everyday public key")
     objects.add_argument("endpoint", help="RPC host:port")
     objects.add_argument("public_key", type=Path, help="Raw everyday public-key file")
+    inspect = commands.add_parser("inspect", help="Show root policy, next-block allowance, reserves, offers, escrows, trustlines and NFTs")
+    inspect.add_argument("endpoint", help="RPC host:port")
+    inspect.add_argument("address", help="Root account address")
+    inspect.add_argument("genesis", type=Path, help="Public genesis JSON for this chain")
     args = parser.parse_args()
     try:
+        if args.command == "inspect":
+            return inspect_account(args)
         if args.command == "fastpay":
             return settle_fastpay(args)
         if args.command == "objects":
@@ -75,7 +115,7 @@ def main():
         result = response["result"]["finality"]
         print(json.dumps(result, indent=2))
         return 0 if result["confirmed"] and result["receipt"]["accepted"] else 1
-    except (OSError, ValueError, KeyError, RpcClientError) as error:
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError, RpcClientError) as error:
         print(error, file=sys.stderr)
         return 1
 

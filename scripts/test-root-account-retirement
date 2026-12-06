@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""Exercise hash-authorized account retirement, first binding, root recovery and replay on a new genesis."""
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+
+
+def exercise(binaries, directory):
+    def run(binary, *args, success=True):
+        command = [str(binaries / binary), *map(str, args)]
+        result = subprocess.run(command, cwd=directory, capture_output=True, text=True)
+        if (result.returncode == 0) != success:
+            raise RuntimeError(f"{args[0]} exited {result.returncode}: {result.stderr[:600]}")
+        return result.stdout.strip()
+
+    def wallet(*args):
+        return run("postfiat-root-account", *args)
+
+    def node(action, *args, success=True):
+        out = run("postfiat-node", action, "--data-dir", "node", *args, success=success)
+        return json.loads(out) if success else None
+
+    def read(name):
+        return json.loads((directory / name).read_text())
+
+    def write(name, value):
+        (directory / name).write_text(json.dumps(value))
+
+    def submit(kind, path, success=True):
+        if kind == "transfer":
+            node("mempool-submit-signed-transfer", "--transfer-file", path, success=success)
+        else:
+            node("mempool-submit-signed-asset-transaction", "--signed-asset-transaction-json",
+                 (directory / path).read_text(), success=success)
+
+    def commit(kind, path):
+        submit(kind, path)
+        node("mempool-batch", "--batch-file", "batch", "--max-transactions", 1)
+        receipt, = node("apply-batch", "--batch-file", "batch")
+        assert receipt["accepted"], receipt["code"]
+        print(path, receipt["code"])
+
+    def account(address):
+        return node("account", "--address", address.lower())
+
+    for i in range(2):
+        wallet("governance-key", f"member-{i}", f"governor{i}", f"public{i}")
+    write("genesis", {"chain_id": "account-cutoff", "protocol_version": 1, "validator_count": 1,
+                      "native_supply_atoms": 1000000000, "replicated_state_v2_activation_height": 0,
+                      "root_account_hash": "SHA3-384", "account_window_blocks": 10,
+                      "account_governance": {"members": [read("public0"), read("public1")], "threshold": 2}})
+    initial = node("init", "--genesis-file", "genesis", "--node-id", "validator-0",
+                   "--faucet-key-output", directory / "faucet")
+    domain = ["account-cutoff", initial["genesis_hash"], 1]
+    wallet("governance-policy", *domain, 1, 1, 4, "-", "policy")
+    wallet("governance-sign", *domain, "governor0", "member-0", 0, "policy", "one")
+    node("apply-governance-batch", "--batch-file", "one", success=False)
+    wallet("governance-sign", *domain, "governor1", "member-1", 1, "one", "two")
+    assert node("apply-governance-batch", "--batch-file", "two")[0]["accepted"]
+    node("apply-governance-batch", "--batch-file", "two", success=False)
+    owner = read("faucet")["address"]
+    fresh = wallet("create", *domain, "recipient-root")
+    wallet("everyday", "day", "public-day")
+    wallet("consent", *domain, owner, 0, "day", "consent")
+    wallet("appoint", *domain, "faucet", "consent", 1000, "appointment")
+    commit("asset-transaction", "appointment")
+    wallet("recover-payment", *domain, "faucet", 1, 2, fresh, 5000, 1000, "bound-payment")
+    submit("asset-transaction", "bound-payment", success=False)
+    write("funding", {"chain_id": domain[0], "genesis_hash": domain[1], "protocol_version": 1,
+                      "address_namespace": "postfiat.address.v1", "transaction_kind": "transparent_transfer",
+                      "signature_algorithm_id": "ML-DSA-87", "from": owner.lower(), "to": fresh.lower(),
+                      "amount": 10000, "sequence": 1, "fee": 100})
+    wallet("sign", "transfer", "day", 1, "funding", "signed-funding")
+    commit("transfer", "signed-funding")
+    assert account(fresh)["balance"] == 10000
+    intent = read("funding")
+    intent["sequence"] = 2
+    write("retired-funding", intent)
+    wallet("sign", "transfer", "day", 1, "retired-funding", "retired")
+    submit("transfer", "retired", success=False)
+    commit("asset-transaction", "bound-payment")
+    wallet("recover-payment", *domain, "recipient-root", 0, 1, owner, 500, 1000, "first-binding")
+    commit("asset-transaction", "first-binding")
+    bound = account(fresh)
+    assert bound["sequence"] == 0 and bound["root_authority"]["epoch"] == 1
+    assert bound["balance"] == 13500 and bound["public_key_hex"] is None
+    submit("asset-transaction", "first-binding", success=False)
+    verified = node("verify-blocks")
+    assert verified["verified"] and verified["block_count"] == 5
+    print("Verified five blocks across the first-effective retirement height.")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary_directory", type=Path)
+    with tempfile.TemporaryDirectory(prefix="root-account-retirement-") as tmp:
+        exercise(parser.parse_args().binary_directory.resolve(), Path(tmp))

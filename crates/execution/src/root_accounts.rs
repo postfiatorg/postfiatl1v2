@@ -266,7 +266,14 @@ pub(super) fn apply_payment(
         sender.root_authority = Some(RootAuthority {
             root_sequence: None,
             spending: Default::default(),
-            epochs: Vec::new(),
+            epochs: vec![postfiat_types::root_accounts::EverydayEpoch {
+                epoch: 1,
+                public_key_hex: String::new(),
+                everyday_scheme: String::new(),
+                guard: false,
+                active_from_height: height,
+                superseded_at_height: None,
+            }],
             free_edit: false,
             protection_fees: 0,
             root_public_key_hex: tx.public_key_hex.clone(),

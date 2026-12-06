@@ -15,6 +15,7 @@ const HELP: &str = "postfiat-root-account create CHAIN GENESIS_HEX VERSION ROOT_
 postfiat-root-account sign-transfer EVERYDAY_BACKUP KEY_EPOCH UNSIGNED_JSON SIGNED_JSON
 postfiat-root-account sign FAMILY EVERYDAY_BACKUP KEY_EPOCH UNSIGNED_JSON OUTPUT_JSON
 Families: transfer, payment, owned-deposit, asset, escrow, nft, offer, swap-leg-0, swap-leg-1, fastpay-transfer, fastpay-unwrap, fastpay-cancel-transfer and fastpay-cancel-unwrap.
+postfiat-root-account genesis-digest GENESIS_FILE
 postfiat-root-account governance-key MEMBER_ID BACKUP PUBLIC_MEMBER_FILE
 postfiat-root-account governance-policy CHAIN GENESIS_HEX VERSION NONCE INCLUSION_HEIGHT RETIRE_HEIGHT_OR_DASH NEXT_ROSTER_OR_DASH BATCH_FILE
 postfiat-root-account governance-sign CHAIN GENESIS_HEX VERSION BACKUP MEMBER_ID ROSTER_POSITION PROPOSED_BATCH SIGNED_BATCH
@@ -107,6 +108,13 @@ fn run(args: &[String]) -> Result<(), String> {
     match args {
         ["--help"] | ["-h"] => {
             println!("{HELP}");
+            Ok(())
+        }
+        ["genesis-digest", file] => {
+            let bytes = bounded_read(file, 1024 * 1024)?;
+            let genesis = postfiat_types::Genesis::from_json(std::str::from_utf8(&bytes)
+                .map_err(|_| "invalid genesis text")?).map_err(|error| error.to_string())?;
+            println!("{}", postfiat_execution::genesis_hash(&genesis));
             Ok(())
         }
         ["governance-key", id, path, public] => {

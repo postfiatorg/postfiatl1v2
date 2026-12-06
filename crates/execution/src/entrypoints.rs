@@ -257,6 +257,7 @@ pub fn verify_lane_account(
 }
 
 /// Authenticate an existing transaction preimage against the authority selected in genesis.
+#[allow(clippy::too_many_arguments)]
 fn verify_account_signature(
     genesis: &Genesis,
     ledger: &LedgerState,
@@ -317,11 +318,11 @@ fn everyday_asset_needs_root(ledger: &LedgerState, op: &AssetTransactionOperatio
         FundProtection(_) | ExternalLaneReleaseV1(_) | BridgeHoldClaim(_)
         | PftlUniswapDestinationConsume(_) | PftlUniswapRefundSource(_) | PftlUniswapReturnImport(_) => false,
         VaultBridgeDepositClaim(claim) => claim.claimer != claim.recipient,
-        PftlUniswapOrderRelease(release) => !ledger.pftl_uniswap_routes.iter()
+        PftlUniswapOrderRelease(release) => ledger.pftl_uniswap_routes.iter()
             .find(|route| route.route_id == release.route_id)
             .and_then(|route| route.v2.as_ref())
             .and_then(|v2| v2.active_reservations.get(&release.reservation_id))
-            .is_some_and(|reservation| height > reservation.expires_at_height),
+            .is_none_or(|reservation| height <= reservation.expires_at_height),
         _ => true,
     }
 }
@@ -1745,6 +1746,7 @@ pub fn execute_atomic_swap_transaction_with_compatibility(
         ])
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_atomic_swap_owner(
     genesis: &Genesis,
     ledger: &LedgerState,

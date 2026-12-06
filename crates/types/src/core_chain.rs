@@ -579,6 +579,9 @@ impl Genesis {
         if self.root_account_hash.is_some() {
             return Err("root accounts require the new-devnet-accounts feature".into());
         }
+        if self.root_account_hash.is_some() && self.account_governance.is_none() {
+            return Err("root accounts require an independent governance roster at genesis".into());
+        }
         if let Some(roster) = &self.account_governance {
             if self.root_account_hash.is_none() || self.replicated_state_v2_activation_height != Some(0) {
                 return Err("account governance requires root accounts and state commitment v2 at genesis".into());

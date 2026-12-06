@@ -576,7 +576,8 @@ pub(super) fn verify_archived_payload(
                     + batch.governance_agent_dry_runs.len()
                     + batch.fastswap_bootstraps.len()
                     + batch.fastpay_recovery_bootstraps.len()
-                    + batch.vault_bridge_route_profile_activations.len()) as u64,
+                    + batch.vault_bridge_route_profile_activations.len()
+                    + batch.account_policy_action_count()) as u64,
             )
         }
         "shielded" => {

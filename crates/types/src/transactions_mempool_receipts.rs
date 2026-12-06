@@ -4371,7 +4371,7 @@ impl AssetTransactionOperation {
 
     /// A protective edit uses its ear-marked fees before the spendable balance.
     pub fn spendable_fee(&self, source: &Account, fee: u64) -> u64 {
-        if matches!(self, Self::ReplaceEverydayKey(_) | Self::SetFastPayGuard(_)) {
+        if self.can_use_prepaid_edit(source) {
             fee.saturating_sub(source.root_authority.as_ref().map_or(0, |auth| auth.protection_fees))
         } else {
             fee
