@@ -1596,7 +1596,7 @@ fn account_tx_rows_for_transparent_batch(
                 None,
                 None,
             ),
-            AssetTransactionOperation::FundProtection(op) => (op.source.clone(), op.recipient.clone(), op.amount, None, None, None, None),
+            AssetTransactionOperation::FundProtection(op) => (op.funder.clone(), op.recipient.clone(), op.amount, None, None, None, None),
             AssetTransactionOperation::AppointEverydayKey(op) | AssetTransactionOperation::ReplaceEverydayKey(op) => (
                 unsigned.source.clone(), op.account.clone(), 0, None, None, None, None,
             ),
