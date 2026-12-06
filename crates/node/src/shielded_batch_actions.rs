@@ -73,6 +73,7 @@ pub fn create_orchard_deposit_action_batch(
 ) -> io::Result<ShieldedActionBatch> {
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
+    check_native_orchard_deposit_launch(&genesis)?;
     let file = read_orchard_deposit_action_file(&options.deposit_file)?;
     let domain = orchard_authorizing_domain(&genesis, &file.action.pool_id)?;
     let verified = verify_serialized_orchard_action_with_built_key(&file.action, &domain)

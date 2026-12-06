@@ -513,9 +513,12 @@ mod tests {
     use sha2::{Digest, Sha256};
     #[test]
     fn restore_profile_one_spec_vector() {
+        // The HKDF expansion object holds keyed SHA-384 states.
+        fn wiped_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        wiped_on_drop::<sha2::block_api::Sha512VarCore>();
         let seeds = root_seeds(&std::array::from_fn(|i| i as u8));
         assert_eq!(
-            bytes_to_hex(&Sha256::digest(*seeds)),
+            bytes_to_hex(&Sha256::digest(&seeds[..])),
             "407f89c07fe0ba784a74d1b93bb84d293b42ea5012af4a238abeee4920204402"
         );
     }

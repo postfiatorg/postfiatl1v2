@@ -2849,7 +2849,7 @@ impl VaultBridgeWithdrawalExecutionAttestation {
         validate_lower_hex_max(
             "vault_bridge_withdrawal_attestation.signature_hex",
             &self.signature_hex,
-            if root_accounts::RootAddress::is_canonical(&self.attestor) {
+            if cfg!(feature = "new-devnet-accounts") && root_accounts::RootAddress::is_canonical(&self.attestor) {
                 root_accounts::EVERYDAY.signature_len() * 2
             } else {
                 MAX_TRANSFER_SIGNATURE_HEX_LEN
@@ -2865,6 +2865,33 @@ impl VaultBridgeWithdrawalExecutionAttestation {
         }
         Ok(())
     }
+}
+
+#[test]
+fn standalone_withdrawal_attestation_uses_the_profile_signature_cap() {
+    let observation = VaultBridgeWithdrawalExecutionObservation {
+        tx_exists: true, receipt_status: 1, source_chain_id: 1,
+        vault_address: format!("0x{}", "11".repeat(20)),
+        token_address: format!("0x{}", "22".repeat(20)),
+        recipient: format!("0x{}", "33".repeat(20)), amount_atoms: 1,
+        withdrawal_id: "a".repeat(VAULT_BRIDGE_REDEMPTION_ID_HEX_LEN),
+        withdrawal_packet_hash: "b".repeat(VAULT_BRIDGE_HEX_HASH_LEN),
+        block_hash: "c".repeat(VAULT_BRIDGE_EVM_BYTES32_HEX_LEN),
+        tx_hash: "d".repeat(VAULT_BRIDGE_EVM_BYTES32_HEX_LEN),
+        log_index: 0, confirmation_depth: 1,
+    };
+    let mut attestation = VaultBridgeWithdrawalExecutionAttestation {
+        attestor: root_accounts::RootAddress([4; 32]).to_string(),
+        observation_root: vault_bridge_withdrawal_execution_observation_root(&observation).unwrap(),
+        signature_hex: "ab".repeat(root_accounts::EVERYDAY.signature_len()),
+        observation,
+    };
+    #[cfg(feature = "new-devnet-accounts")]
+    attestation.validate().unwrap();
+    #[cfg(not(feature = "new-devnet-accounts"))]
+    assert!(attestation.validate().unwrap_err().contains("signature_hex"));
+    attestation.signature_hex.truncate(MAX_TRANSFER_SIGNATURE_HEX_LEN);
+    attestation.validate().unwrap();
 }
 
 pub fn vault_bridge_withdrawal_packet_legacy_domainless_hash(

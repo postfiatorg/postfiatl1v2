@@ -99,6 +99,38 @@ fn wallet_dual_signs_exact_atomic_quote_without_exposing_a_balance_row_operation
         assert!(!serialized.contains(forbidden), "found `{forbidden}`");
     }
 
+    #[cfg(feature = "new-devnet-accounts")]
+    {
+        use postfiat_types::root_accounts::{everyday_context, RootAddress, EVERYDAY};
+        let backups = [root_accounts::EverydayBackup::generate().unwrap(), root_accounts::EverydayBackup::generate().unwrap()];
+        let genesis = "aa".repeat(48);
+        let owners = [RootAddress([1; 32]), RootAddress([2; 32])];
+        let signers = [0,1].map(|i| WalletAccount::Appointed {
+            backup: &backups[i], owner: owners[i], chain_id: "postfiat-local", genesis_hash: &genesis,
+            protocol_version: 1, epoch: i as u64 + 2,
+        });
+        let mut rooted = quote.clone();
+        let tx = &mut rooted.unsigned_transaction;
+        tx.signature_algorithm_id = EVERYDAY.algorithm_id().into();
+        let mut request = quote_request.clone();
+        for (i, leg) in [&mut tx.leg_0, &mut tx.leg_1].into_iter().enumerate() {
+            leg.owner = owners[i].to_string();
+            leg.recipient = owners[1-i].to_string();
+            leg.issuer = RootAddress([i as u8 + 3; 32]).to_string();
+            for (name, value) in [("owner", &leg.owner), ("recipient", &leg.recipient), ("issuer", &leg.issuer)] {
+                request.params[format!("leg_{i}_{name}")] = serde_json::json!(value);
+            }
+        }
+        rooted.leg_0.owner.clone_from(&tx.leg_0.owner);
+        rooted.leg_1.owner.clone_from(&tx.leg_1.owner);
+        let signed = wallet_sign_atomic_swap_from_quote(signers[0], signers[1], &request, &rooted).unwrap();
+        for (i, auth) in [&signed.authorization_0, &signed.authorization_1].into_iter().enumerate() {
+            postfiat_crypto_provider::signature::verify(EVERYDAY, &postfiat_crypto_provider::hex_to_bytes(&auth.public_key_hex).unwrap(),
+                &everyday_context(i as u64 + 2), &signed.unsigned.signing_bytes(), &postfiat_crypto_provider::hex_to_bytes(&auth.signature_hex).unwrap()).unwrap();
+        }
+        assert!(wallet_sign_atomic_swap_from_quote_with_fee_limit(WalletFeeLimit(1), signers[0], signers[1], &request, &rooted).is_err());
+    }
+
     let mut foreign = quote.clone();
     foreign.unsigned_transaction.signature_algorithm_id = "ML-DSA-87".into();
     let error = wallet_sign_atomic_swap_from_quote(&backup_0, &backup_1, &quote_request, &foreign)

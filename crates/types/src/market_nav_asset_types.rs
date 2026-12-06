@@ -3767,6 +3767,7 @@ pub struct LedgerState {
     /// Present from root-profile genesis. Retired key fingerprints stay bound so
     /// an outstanding key-only output can never be redirected to another address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
     pub everyday_key_owners: Option<BTreeMap<String, root_accounts::KeyAppointment>>,
     #[serde(default)]
     pub accounts: Vec<Account>,
@@ -5363,5 +5364,19 @@ impl LedgerState {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, not(feature = "new-devnet-accounts")))]
+#[test]
+fn default_ledger_ignores_appointment_index() {
+    let original = LedgerState::new(vec![Account::new("alice", 42, None)]);
+    let plain = serde_json::to_value(&original).unwrap();
+    for index in [serde_json::json!({}), serde_json::json!("unrecognized")] {
+        let mut extended = plain.clone();
+        extended["everyday_key_owners"] = index;
+        let ledger: LedgerState = serde_json::from_value(extended).unwrap();
+        assert_eq!(ledger, original);
+        assert_eq!(serde_json::to_value(ledger).unwrap(), plain);
     }
 }

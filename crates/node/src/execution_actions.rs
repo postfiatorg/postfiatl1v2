@@ -4734,6 +4734,14 @@ pub(super) fn execute_orchard_deposit_shielded_action(
     index: usize,
     payload: &OrchardDepositActionPayload,
 ) -> Receipt {
+    if let Err(error) = check_native_orchard_deposit_launch(genesis) {
+        let code = "orchard_private_pool_disabled_at_launch";
+        return Receipt::rejected(
+            shielded_action_rejection_id(batch_id, index, code),
+            code,
+            error.to_string(),
+        );
+    }
     if let Err(error) = validate_orchard_deposit_payload(payload) {
         return Receipt::rejected(
             shielded_action_rejection_id(batch_id, index, "orchard_deposit_bad_payload"),
@@ -5030,9 +5038,11 @@ pub(super) fn execute_asset_orchard_private_egress_action(
         );
     }
     let sound_circuits_active = compatibility.asset_orchard_sound_circuits_v1_active(block_height);
-    if let Err(error) =
-        validate_asset_orchard_private_egress_payload_for_cutover(payload, sound_circuits_active)
-    {
+    if let Err(error) = validate_asset_orchard_private_egress_payload_for_cutover(
+        genesis,
+        payload,
+        sound_circuits_active,
+    ) {
         return Receipt::rejected(
             shielded_action_rejection_id(
                 batch_id,

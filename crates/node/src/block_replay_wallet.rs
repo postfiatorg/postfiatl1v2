@@ -3877,6 +3877,146 @@ pub fn wallet_restore(options: WalletRestoreOptions) -> io::Result<WalletKeyRepo
     ))
 }
 
+#[cfg(feature = "new-devnet-accounts")]
+pub(super) fn read_everyday_backup(
+    path: &Path,
+) -> io::Result<postfiat_rpc_sdk::root_accounts::EverydayBackup> {
+    use std::io::Read;
+    validate_private_file_permissions(path, "everyday backup")?;
+    let mut data = Zeroizing::new(Vec::with_capacity(8193));
+    std::fs::File::open(path)?
+        .take(8193)
+        .read_to_end(&mut data)?;
+    if data.len() > 8192 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "everyday backup exceeds size limit",
+        ));
+    }
+    serde_json::from_slice(&data)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid everyday backup"))
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+pub fn wallet_sign_transfer_appointed(
+    options: WalletSignTransferOptions,
+    owner: postfiat_types::root_accounts::RootAddress,
+    epoch: u64,
+) -> io::Result<SignedTransfer> {
+    let backup = read_everyday_backup(&options.key_file)?;
+    let wallet = postfiat_rpc_sdk::WalletAccount::Appointed {
+        backup: &backup,
+        owner,
+        epoch,
+        chain_id: &options.chain_id,
+        genesis_hash: &options.genesis_hash,
+        protocol_version: options.protocol_version,
+    };
+    postfiat_rpc_sdk::wallet_sign_transfer_from_fields(
+        wallet,
+        postfiat_rpc_sdk::WalletSignTransferFields {
+            chain_id: options.chain_id.clone(),
+            genesis_hash: options.genesis_hash.clone(),
+            protocol_version: options.protocol_version,
+            to: options.to,
+            amount: options.amount,
+            fee: options.fee,
+            sequence: options.sequence,
+        },
+    )
+    .map_err(invalid_data)
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+pub fn wallet_sign_asset_transaction_appointed(
+    options: WalletSignAssetTransactionOptions,
+    owner: postfiat_types::root_accounts::RootAddress,
+    epoch: u64,
+) -> io::Result<SignedAssetTransaction> {
+    let backup = read_everyday_backup(&options.key_file)?;
+    let wallet = postfiat_rpc_sdk::WalletAccount::Appointed {
+        backup: &backup,
+        owner,
+        epoch,
+        chain_id: &options.chain_id,
+        genesis_hash: &options.genesis_hash,
+        protocol_version: options.protocol_version,
+    };
+    postfiat_rpc_sdk::wallet_sign_asset_transaction_from_fields(
+        wallet,
+        postfiat_rpc_sdk::WalletSignAssetTransactionFields {
+            chain_id: options.chain_id.clone(),
+            genesis_hash: options.genesis_hash.clone(),
+            protocol_version: options.protocol_version,
+            source: options.expected_source.unwrap_or_else(|| owner.to_string()),
+            operation: options.operation,
+            fee: options.fee,
+            sequence: options.sequence,
+        },
+    )
+    .map_err(invalid_data)
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+pub fn wallet_sign_escrow_transaction_appointed(
+    options: WalletSignEscrowTransactionOptions,
+    owner: postfiat_types::root_accounts::RootAddress,
+    epoch: u64,
+) -> io::Result<SignedEscrowTransaction> {
+    let backup = read_everyday_backup(&options.key_file)?;
+    let wallet = postfiat_rpc_sdk::WalletAccount::Appointed {
+        backup: &backup,
+        owner,
+        epoch,
+        chain_id: &options.chain_id,
+        genesis_hash: &options.genesis_hash,
+        protocol_version: options.protocol_version,
+    };
+    postfiat_rpc_sdk::wallet_sign_escrow_transaction_from_fields(
+        wallet,
+        postfiat_rpc_sdk::WalletSignEscrowTransactionFields {
+            chain_id: options.chain_id.clone(),
+            genesis_hash: options.genesis_hash.clone(),
+            protocol_version: options.protocol_version,
+            source: options.expected_source.unwrap_or_else(|| owner.to_string()),
+            operation: options.operation,
+            fee: options.fee,
+            sequence: options.sequence,
+        },
+    )
+    .map_err(invalid_data)
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+pub fn wallet_sign_offer_transaction_appointed(
+    options: WalletSignOfferTransactionOptions,
+    owner: postfiat_types::root_accounts::RootAddress,
+    epoch: u64,
+) -> io::Result<SignedOfferTransaction> {
+    let backup = read_everyday_backup(&options.key_file)?;
+    let wallet = postfiat_rpc_sdk::WalletAccount::Appointed {
+        backup: &backup,
+        owner,
+        epoch,
+        chain_id: &options.chain_id,
+        genesis_hash: &options.genesis_hash,
+        protocol_version: options.protocol_version,
+    };
+    postfiat_rpc_sdk::wallet_sign_offer_transaction_from_fields(
+        wallet,
+        postfiat_rpc_sdk::WalletSignOfferTransactionFields {
+            chain_id: options.chain_id.clone(),
+            genesis_hash: options.genesis_hash.clone(),
+            protocol_version: options.protocol_version,
+            source: options.expected_source.unwrap_or_else(|| owner.to_string()),
+            operation: options.operation,
+            fee: options.fee,
+            sequence: options.sequence,
+        },
+    )
+    .map_err(invalid_data)
+}
+
 pub fn wallet_sign_transfer(options: WalletSignTransferOptions) -> io::Result<SignedTransfer> {
     if options.amount == 0 {
         return Err(io::Error::new(
