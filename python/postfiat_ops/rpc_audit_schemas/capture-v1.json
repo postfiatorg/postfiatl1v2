@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "postfiat.rpc-upgrade-capture.v1"
+    },
+    "release": {
+      "type": "string",
+      "minLength": 1
+    },
+    "methods": {
+      "type": "object",
+      "minProperties": 0,
+      "propertyNames": {
+        "minLength": 1
+      },
+      "additionalProperties": {
+        "type": "object",
+        "minProperties": 1,
+        "propertyNames": {
+          "minLength": 1
+        },
+        "additionalProperties": {
+          "type": "object",
+          "properties": {
+            "params": {
+              "type": "object"
+            },
+            "response": {}
+          },
+          "required": [
+            "params",
+            "response"
+          ],
+          "additionalProperties": false
+        }
+      }
+    }
+  },
+  "required": [
+    "schema",
+    "release",
+    "methods"
+  ],
+  "additionalProperties": false
+}

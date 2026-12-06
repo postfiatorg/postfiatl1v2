@@ -1,0 +1,48 @@
+{
+  "schema": "postfiat.rpc-upgrade-capture.v1",
+  "release": "release-B",
+  "methods": {
+    "fee": {
+      "fee-1": {
+        "params": {},
+        "response": {
+          "version": "postfiat-local-rpc-v1",
+          "id": "fee-1",
+          "ok": true,
+          "result": {
+            "schema": "postfiat-fee-v1",
+            "chain_id": "example",
+            "genesis_hash": "abababababababababababababababababababababababababababababababababababababababababababababababab",
+            "protocol_version": 1,
+            "minimum_transfer_fee": "2",
+            "account_reserve": 4,
+            "transfer_account_creation_fee": 1,
+            "transfer_fee_byte_quantum": 2,
+            "transfer_fee_per_quantum": 1,
+            "burned_fee_total": 10
+          },
+          "error": null,
+          "events": []
+        }
+      }
+    },
+    "account": {
+      "account-1": {
+        "params": {
+          "address": "fixture"
+        },
+        "response": {
+          "version": "postfiat-local-rpc-v1",
+          "id": "account-1",
+          "ok": false,
+          "result": null,
+          "error": {
+            "code": "rpc_error",
+            "message": "fixture account error"
+          },
+          "events": []
+        }
+      }
+    }
+  }
+}
