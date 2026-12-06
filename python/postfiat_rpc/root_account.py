@@ -2,6 +2,8 @@
 
 import argparse
 import json
+import hashlib
+import secrets
 import sys
 import subprocess
 from pathlib import Path
@@ -9,18 +11,92 @@ from pathlib import Path
 from .client import PostFiatRpcClient, RpcClientError
 
 
-def inspect_account(args):
-    """Use the node's exported genesis, whose exact bytes identify its configured window."""
-    client = PostFiatRpcClient(args.endpoint)
+def verified_chain(endpoint, genesis_file):
+    client = PostFiatRpcClient(endpoint)
     status = client.status()
     digest = subprocess.run(
-        ["postfiat-root-account", "genesis-digest", str(args.genesis)], capture_output=True, text=True, check=True
+        ["postfiat-root-account", "genesis-digest", str(genesis_file)], capture_output=True, text=True, check=True
     ).stdout.strip()
-    if status["genesis_hash"] != digest:
-        raise ValueError("genesis digest differs from the node")
-    genesis = json.loads(args.genesis.read_text(encoding="utf-8"))
-    if not genesis.get("root_account_hash"):
-        raise ValueError("the genesis does not select root accounts")
+    genesis = json.loads(genesis_file.read_text(encoding="utf-8"))
+    if status["genesis_hash"] != digest or not genesis.get("root_account_hash"):
+        raise ValueError("endpoint and root-account genesis must match")
+    return client, status, genesis
+
+
+def checked_address(display):
+    lower = display[2:].lower()
+    if len(lower) != 64 or any(c not in "0123456789abcdef" for c in lower):
+        raise ValueError("expected a 32-byte root address")
+    mask = hashlib.sha3_256(b"postfiat.address.checksum.v2\0" + lower.encode()).digest()
+    checked = "".join(c.upper() if mask[i // 2] & (0x80 if i % 2 == 0 else 0x08) else c for i, c in enumerate(lower))
+    if display != "pf" + checked:
+        raise ValueError("expected a checksummed root address")
+    return "pf" + lower
+
+
+def prepare(args):
+    client, status, genesis = verified_chain(args.endpoint, args.genesis)
+    owner = checked_address(args.owner)
+    account = client.account(owner)
+    authority = account.get("root_authority") or {}
+    epoch = authority.get("epoch", 0)
+    max_atoms = (1 << 64) - 1
+    if epoch < 1 or authority.get("everyday_scheme") != "ML-DSA-87" or not account.get("public_key_hex"):
+        raise ValueError("an appointed everyday key is required")
+    if not 0 < args.amount <= max_atoms or (args.fee is not None and not 0 < args.fee <= max_atoms):
+        raise ValueError("amount and fee must be positive 64-bit integers")
+    chain = genesis["chain_id"]
+    digest = status["genesis_hash"]
+    version = genesis["protocol_version"]
+    if args.command == "prepare-pay":
+        recipient = checked_address(args.recipient)
+        quote = client.transfer_fee_quote(owner, recipient, args.amount)
+        if (quote["chain_id"], quote["genesis_hash"], quote["protocol_version"]) != (chain, digest, version):
+            raise ValueError("fee quote and genesis must match")
+        fee = quote["minimum_fee"] if args.fee is None else args.fee
+        if fee < quote["minimum_fee"]:
+            raise ValueError("fee is below the quoted minimum")
+        body = {"chain_id": chain, "genesis_hash": digest, "protocol_version": version,
+                "address_namespace": "postfiat.address.v1", "transaction_kind": "transparent_transfer",
+                "signature_algorithm_id": "ML-DSA-87", "from": owner, "to": recipient,
+                "sequence": quote["sequence"], "fee": fee, "amount": args.amount}
+    elif args.command == "prepare-deposit":
+        destination = args.recipient_key.read_bytes()
+        if len(destination) != 2592 or args.blocks < 1 or args.fee < 1:
+            raise ValueError("invalid everyday public key, validity period or fee")
+        body = {"domain": {"chain_id": chain, "genesis_hash": list(bytes.fromhex(digest)), "protocol_version": version},
+                "source_address": owner, "source_pubkey": list(bytes.fromhex(account["public_key_hex"])),
+                "sequence": account["sequence"] + 1, "fee_pft": args.fee, "destination_owner_pubkey": list(destination),
+                "asset": "PFT", "amount_atoms": args.amount, "valid_through_height": status["block_height"] + args.blocks,
+                "nonce": list(secrets.token_bytes(32))}
+    else:
+        recipient = checked_address(args.recipient)
+        committee = client.fastpay_recovery_committee()
+        if not committee["active"] or committee["genesis_hash"] != digest or committee["chain_id"] != chain:
+            raise ValueError("active FastPay committee does not match genesis")
+        committee = committee["committee"]
+        objects = client.owned_objects_all(account["public_key_hex"])["objects"]
+        coin = next((c for c in objects if c["id"] == args.object_id), None)
+        if not coin or coin["asset"] != "PFT" or args.fee < 1 or args.amount + args.fee > coin["value"]:
+            raise ValueError("selected native object cannot fund the amount and fee")
+        height = status["block_height"]
+        if not 0 < args.valid_blocks < args.recovery_blocks:
+            raise ValueError("recovery close must follow the order expiry")
+        body = {"domain": {"schema": "postfiat-owned-certificate-domain-v3", "chain_id": chain,
+                           "genesis_hash": digest, "protocol_version": version, "registry_id": committee["registry_root"]},
+                "recovery": {"schema": "postfiat-fastpay-order-recovery-v1", "owner_key_epoch": epoch,
+                             "committee_epoch": committee["committee_epoch"], "lock_id": "", "valid_from_height": height,
+                             "expires_at_height": height + args.valid_blocks, "recovery_closes_at_height": height + args.recovery_blocks},
+                "inputs": [{"id": coin["id"], "version": coin["version"]}], "to_address": recipient, "asset": "PFT",
+                "amount": args.amount, "fee": args.fee, "nonce": 1 + secrets.randbelow((1 << 63) - 1)}
+    with args.output.open("x", encoding="utf-8") as output:
+        json.dump(body, output, separators=(",", ":"))
+    print(json.dumps({"unsigned_file": str(args.output), "epoch": epoch, "height": status["block_height"]}))
+    return 0
+
+
+def inspect_account(args):
+    client, status, genesis = verified_chain(args.endpoint, args.genesis)
     address = args.address.lower()
     account = client.account(address)
     auth = account.get("root_authority") or {}
@@ -95,8 +171,30 @@ def main():
     inspect.add_argument("endpoint", help="RPC host:port")
     inspect.add_argument("address", help="Root account address")
     inspect.add_argument("genesis", type=Path, help="Public genesis JSON for this chain")
+    for name, help_text in (("prepare-pay", "Quote a native payment and write its unsigned signer input"),
+                            ("prepare-deposit", "Prepare an everyday native deposit into FastPay"),
+                            ("prepare-unwrap", "Prepare FastPay payment from a selected native object")):
+        prepare_cmd = commands.add_parser(name, help=help_text)
+        prepare_cmd.add_argument("endpoint", help="RPC host:port")
+        prepare_cmd.add_argument("genesis", type=Path, help="Trusted public root-account genesis file")
+        prepare_cmd.add_argument("owner", help="Checksummed source address")
+        if name == "prepare-deposit":
+            prepare_cmd.add_argument("recipient_key", type=Path, help="Recipient's appointed everyday public-key file")
+            prepare_cmd.add_argument("--blocks", type=int, default=10, help="Deposit validity in blocks")
+        else:
+            prepare_cmd.add_argument("recipient", help="Checksummed destination address")
+        if name == "prepare-unwrap":
+            prepare_cmd.add_argument("object_id", help="Native object ID from the objects command")
+            prepare_cmd.add_argument("--valid-blocks", type=int, required=True, help="Number of blocks to expiry")
+            prepare_cmd.add_argument("--recovery-blocks", type=int, required=True, help="Number of blocks to recovery close")
+        prepare_cmd.add_argument("amount", type=int, help="Native atoms")
+        prepare_cmd.add_argument("output", type=Path, help="New file for the offline signer")
+        prepare_cmd.add_argument("--fee", type=int, default=None if name == "prepare-pay" else 1,
+                                 help="Fee in native atoms. Native payment defaults to its current quote")
     args = parser.parse_args()
     try:
+        if args.command.startswith("prepare-"):
+            return prepare(args)
         if args.command == "inspect":
             return inspect_account(args)
         if args.command == "fastpay":
