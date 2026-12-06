@@ -170,7 +170,9 @@ def heartbeat(h):
 
 
 def committee_rpc(j, method, **params):
-    port = base + 100 + j
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
     ready_file = run_dir / f"rpc-ready-{j}.json"
     ready_file.unlink(missing_ok=True)
     request = dict(
