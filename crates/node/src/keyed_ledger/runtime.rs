@@ -93,6 +93,7 @@ struct Runtime {
     origin: OriginRoots,
     job: Option<Arc<CutJob>>,
     needs_restart_anchor: bool,
+    check_publication_on_open: bool,
     prepared: Option<(BlockRecord, BatchArchiveEntry, Execution)>,
     signed_tip: Option<(Hash, Hash, String)>,
 }
@@ -178,9 +179,13 @@ impl CapturedCut {
         } = self.build(store)?;
         let barrier = store.transactional_store()?;
         let retirement = job.with_writer(path, |runtime| {
-            if let Some(built) = built {
-                runtime.db.finish_checkpoint(built)?;
-            }
+            barrier.with_checkpoint_publication(|| {
+                if let Some(built) = built {
+                    runtime.db.finish_checkpoint(built)?;
+                }
+                barrier.publish_engine_tip(&runtime.db.publication()?, false)?;
+                Ok(())
+            })?;
             runtime
                 .verifier
                 .set_base(digest(&anchor.block_hash)?, anchor.domains)?;
@@ -381,6 +386,7 @@ impl Runtime {
             origin: roots,
             job: None,
             needs_restart_anchor,
+            check_publication_on_open: true,
             signed_tip,
             prepared: None,
         })
@@ -470,9 +476,14 @@ impl Runtime {
             manifest,
             _guard,
         } = self.capture(store)?.build(store)?;
-        if let Some(built) = built {
-            self.db.finish_checkpoint(built)?;
-        }
+        let writer = store.transactional_store()?;
+        writer.with_checkpoint_publication(|| {
+            if let Some(built) = built {
+                self.db.finish_checkpoint(built)?;
+            }
+            writer.publish_engine_tip(&self.db.publication()?, false)?;
+            Ok(())
+        })?;
         self.verifier
             .set_base(digest(&anchor.block_hash)?, anchor.domains)?;
         self.needs_restart_anchor = false;
@@ -624,7 +635,14 @@ impl Runtime {
             if read_validator_registry_file(&path).ok().as_ref() != Some(&self.domains.registry) {
                 write_validator_registry_file(&path, &self.domains.registry)?;
             }
-            writer.publish_engine_tip(meta.finalized_height, &meta.finalized_block_hash)?;
+        }
+        if pending || self.check_publication_on_open {
+            let publication = self.db.publication()?;
+            if pending || !redb.matches_publication(&publication)? {
+                store.require_engine_writer()?;
+                writer.publish_engine_tip(&publication, pending)?;
+            }
+            self.check_publication_on_open = false;
         }
         Ok(())
     }
@@ -632,6 +650,7 @@ impl Runtime {
 
 pub(crate) fn initialize(store: &NodeStore, genesis: &Genesis) -> io::Result<()> {
     let mut runtime = Runtime::open(store, genesis, true)?;
+    runtime.catch_up(store)?;
     runtime.db.park_writer()?;
     STORES
         .lock()

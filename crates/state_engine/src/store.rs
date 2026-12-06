@@ -1,6 +1,8 @@
 mod checkpoint_copy;
+mod publication;
 use super::*;
 use pack::{Output, Pack, Sum};
+pub use publication::Publication;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::{
@@ -245,6 +247,7 @@ pub struct Engine {
     reserved_end: u64,
     // The expected checksum comes from independently verified or locally staged bytes.
     tip_record: Option<TipRecord>,
+    segment_sums: BTreeMap<u64, Sha256>,
     installed: Sum,
     installed_height: u64,
     base: View,
@@ -532,6 +535,7 @@ impl Engine {
             offset: 0,
             reserved_end: 0,
             tip_record: None,
+            segment_sums: BTreeMap::new(),
             installed: current,
             installed_height,
             tip_evidence: pack.tip_evidence,
@@ -722,6 +726,7 @@ impl Engine {
             };
             match verify() {
                 Ok(Some((view, e))) => {
+                    self.segment_sums.entry(first).or_default().update(&record);
                     self.tip_record = Some(TipRecord::new(first, pos, &record));
                     self.view = view;
                     self.tip_evidence = Some(e);
@@ -1058,6 +1063,10 @@ impl Engine {
         } else {
             self.overlay.lock().unwrap().clear();
         }
+        self.segment_sums
+            .entry(self.segments.last().unwrap().start)
+            .or_default()
+            .update(&record);
         self.tip_record = Some(TipRecord::new(
             self.segments.last().unwrap().start,
             self.offset,
@@ -1154,6 +1163,7 @@ impl Engine {
                 self.dir.join("gen").join(hex::encode(packed.origin)),
             ))
         }
+        self.segment_sums.retain(|&h, _| h > packed.cut.height);
         self.segments.retain(|s| {
             if s.start <= packed.cut.height {
                 self.retired.push(Retired::Segment(

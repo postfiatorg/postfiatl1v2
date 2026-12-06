@@ -321,6 +321,13 @@ impl NodeStore {
         } else {
             shared_transactional_store(&directory, self.integrity_key.clone())?
         };
+        #[cfg(feature = "ledger-engine")]
+        {
+            let root = fs::canonicalize(&self.data_dir).map_err(database_error)?;
+            if store.node_directory.get_or_init(|| root.clone()) != &root {
+                return Err(database_error("checkpoint format node directory differs"));
+            }
+        }
         if let Some(pointer) = pointer.as_ref() {
             validate_generation_pointer_binding(
                 pointer,

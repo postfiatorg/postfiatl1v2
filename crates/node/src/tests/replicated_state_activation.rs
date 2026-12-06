@@ -3185,3 +3185,44 @@ fn background_checkpoint_child() -> io::Result<()> {
     crate::storage_commit::apply_transactional_ordered_commit_delta(&store, &genesis, &journal, Some(1))?;
     crate::keyed_ledger::forget_test_parent(&dir)
 }
+
+#[cfg(feature = "keyed-ledger")]
+#[test]
+fn checkpoint_format_publication() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let genesis = engine_test_genesis();
+    init_with_genesis(dir.path().into(), "validator-0".into(), genesis.clone())?;
+    let store = NodeStore::new(dir.path());
+    let journal = backend_equivalence_transfer_journal(&store, &genesis);
+    crate::storage_commit::apply_transactional_ordered_commit_delta(&store, &genesis, &journal, Some(1))?;
+    crate::keyed_ledger::forget_test_parent(dir.path())?;
+    drop(store);
+    let reader = NodeStore::try_new_read_only(dir.path())?;
+    assert_eq!(reader.read_chain_tip()?.height, 1);
+    let pointer = dir.path().join("ledger-engine/CURRENT");
+    let original = std::fs::read(&pointer)?;
+    std::fs::write(&pointer, &original[..1])?;
+    let served = [
+        ("service", crate::keyed_ledger::check_service_publication(dir.path()).is_ok()),
+        ("tip", reader.read_chain_tip().is_ok()), ("blocks", reader.read_blocks().is_ok()),
+        ("governance", reader.read_governance().is_ok()), ("bridge", reader.read_bridge().is_ok()),
+        ("shielded", reader.read_shielded().is_ok()), ("ledger", reader.read_ledger().is_ok()),
+    ];
+    assert!(served.iter().all(|(_, ok)| !ok), "checkpoint format: {served:?}");
+    std::fs::write(&pointer, &original)?;
+    assert_eq!(reader.read_chain_tip()?.height, 1);
+    let engine = dir.path().join("ledger-engine");
+    let rows = engine.join("gen").join(bytes_to_hex(&original)).join("rows");
+    let wal = engine.join("wal/0000000000000002");
+    for component in [rows, wal] {
+        let bytes = std::fs::read(&component)?;
+        let mut incomplete = bytes.clone();
+        if let Some(byte) = incomplete.last_mut() { *byte ^= 1; } else { incomplete.push(1); }
+        std::fs::write(&component, incomplete)?;
+        assert!(reader.read_chain_tip().is_err());
+        assert!(reader.read_ledger().is_err());
+        std::fs::write(&component, bytes)?;
+        assert_eq!(reader.read_chain_tip()?.height, 1);
+    }
+    Ok(())
+}

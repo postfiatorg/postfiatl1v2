@@ -186,9 +186,23 @@ pub use checkpoint::{export_checkpoint, import_checkpoint};
 #[cfg(test)]
 pub(crate) mod fixture_audit;
 
+fn uses_engine_publication(data_dir: &std::path::Path) -> io::Result<bool> {
+    if data_dir.join("ledger-engine").try_exists()? {
+        return Ok(true);
+    }
+    if !data_dir.join(postfiat_storage::GENESIS_FILE).try_exists()? {
+        return Ok(false);
+    }
+    let store = postfiat_storage::NodeStore::try_new_read_only(data_dir)?;
+    Ok(store
+        .read_genesis()?
+        .ledger_engine_activation_height
+        .is_some())
+}
+
 /// Check request admission, including requests answered from a process-local cache.
 pub fn check_service_publication(data_dir: &std::path::Path) -> io::Result<()> {
-    if data_dir.join("ledger-engine").try_exists()? {
+    if uses_engine_publication(data_dir)? {
         postfiat_storage::NodeStore::published_transactional_meta(data_dir)?;
     }
     Ok(())

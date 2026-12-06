@@ -508,6 +508,7 @@ impl NodeStore {
         if genesis.ledger_engine_activation_height.is_none() {
             return Ok(None);
         }
+        self.transactional_store()?.meta()?;
         let read = ENGINE_LEDGER_READER
             .get()
             .ok_or_else(|| io::Error::other("engine interpreter is not installed"))?;

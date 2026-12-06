@@ -67,6 +67,7 @@ pub const TRANSACTIONAL_GENERATION_POINTER_SCHEMA: &str =
 
 const VALUE_SCHEMA_VERSION: u8 = 1;
 const VALUE_MAC_DOMAIN: &[u8] = b"postfiat.transactional-store.value.v1";
+const ENGINE_PUBLICATION: &[u8] = b"engine-publication-v1";
 const ENGINE_PENDING: &[u8] = b"engine-publication-pending-v1";
 const META_KEY: &[u8] = b"store-meta-v1";
 const MAX_ID_BYTES: usize = 1024;
@@ -518,6 +519,10 @@ pub struct TransactionalStore {
     // Field order is drop order: the database closes before the close is
     // recorded.
     database_path: PathBuf,
+    #[cfg(feature = "ledger-engine")]
+    node_directory: OnceLock<PathBuf>,
+    #[cfg(feature = "ledger-engine")]
+    checkpoint_publication: std::sync::RwLock<()>,
     database: TransactionalDatabase,
     integrity_key: IntegrityKey,
     counters: Arc<WorkCounterState>,
@@ -595,6 +600,10 @@ impl TransactionalStore {
         let _open_record = lease::record_open(&database_path);
         let store = Self {
             database_path,
+            #[cfg(feature = "ledger-engine")]
+            node_directory: Default::default(),
+            #[cfg(feature = "ledger-engine")]
+            checkpoint_publication: Default::default(),
             database: TransactionalDatabase::ReadWrite(database),
             integrity_key,
             counters: Arc::new(WorkCounterState::default()),
@@ -729,6 +738,10 @@ impl TransactionalStore {
         let _open_record = lease::record_open(&database_path);
         Ok(Self {
             database_path,
+            #[cfg(feature = "ledger-engine")]
+            node_directory: Default::default(),
+            #[cfg(feature = "ledger-engine")]
+            checkpoint_publication: Default::default(),
             database: TransactionalDatabase::ReadOnly(database),
             integrity_key,
             counters: Arc::new(WorkCounterState::default()),
@@ -976,7 +989,21 @@ impl TransactionalStore {
         self.commit_durable_write(transaction)
     }
 
+    #[cfg(feature = "ledger-engine")]
+    pub fn with_checkpoint_publication<T>(
+        &self,
+        install: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<T> {
+        let _barrier = self
+            .checkpoint_publication
+            .write()
+            .map_err(|_| io::Error::other("checkpoint format publication failed"))?;
+        install()
+    }
+
     fn published_read(&self) -> StorageResult<ReadTransaction> {
+        #[cfg(feature = "ledger-engine")]
+        let _barrier = self.checkpoint_publication.read().map_err(database_error)?;
         let transaction = self.database.begin_read().map_err(database_error)?;
         if Self::engine_pending(&transaction)? {
             return Err(StorageError::new(
@@ -984,6 +1011,70 @@ impl TransactionalStore {
                 "engine restart recovery is pending",
             ));
         }
+        let table = transaction.open_table(META).map_err(database_error)?;
+        if table
+            .get(ENGINE_PUBLICATION)
+            .map_err(database_error)?
+            .is_some()
+        {
+            #[cfg(not(feature = "ledger-engine"))]
+            return Err(StorageError::new(
+                StorageErrorCode::IntegrityFailure,
+                "checkpoint format requires the engine profile",
+            ));
+            #[cfg(feature = "ledger-engine")]
+            {
+                let bytes = read_authenticated(
+                    &table,
+                    META_TABLE,
+                    ENGINE_PUBLICATION,
+                    MAX_META_BYTES,
+                    &self.integrity_key,
+                    &self.counters,
+                )?
+                .ok_or_else(|| database_error("checkpoint format missing publication"))?;
+                let publication: postfiat_state_engine::Publication =
+                    serde_json::from_slice(&bytes).map_err(database_error)?;
+                let meta = read_meta(&table, &self.integrity_key, &self.counters)?;
+                let dir = self
+                    .node_directory
+                    .get()
+                    .map(PathBuf::as_path)
+                    .unwrap_or_else(|| self.database_path.parent().unwrap());
+                if publication.height != meta.finalized_height
+                    || publication.block_hash != meta.finalized_block_hash
+                {
+                    return Err(database_error(
+                        "checkpoint format differs from the published tip",
+                    ));
+                }
+                publication
+                    .verify(&dir.join("ledger-engine"))
+                    .map_err(database_error)?;
+            }
+        }
+        #[cfg(feature = "ledger-engine")]
+        if table
+            .get(ENGINE_PUBLICATION)
+            .map_err(database_error)?
+            .is_none()
+        {
+            let root = self
+                .node_directory
+                .get()
+                .map(PathBuf::as_path)
+                .unwrap_or_else(|| self.database_path.parent().unwrap());
+            if root
+                .join("ledger-engine")
+                .try_exists()
+                .map_err(database_error)?
+            {
+                return Err(database_error(
+                    "checkpoint format requires restart recovery",
+                ));
+            }
+        }
+        drop(table);
         Ok(transaction)
     }
 
@@ -1003,17 +1094,37 @@ impl TransactionalStore {
         Ok((self.snapshot_from(transaction)?, pending))
     }
 
-    pub fn publish_engine_tip(&self, height: u64, block_hash: &str) -> StorageResult<()> {
+    #[cfg(feature = "ledger-engine")]
+    pub fn publish_engine_tip(
+        &self,
+        publication: &postfiat_state_engine::Publication,
+        publish_pending: bool,
+    ) -> StorageResult<()> {
         let tx = self.begin_durable_write()?;
         {
             let mut table = tx.open_table(META).map_err(database_error)?;
             let meta = read_meta(&table, &self.integrity_key, &self.counters)?;
-            if meta.finalized_height != height || meta.finalized_block_hash != block_hash {
+            if meta.finalized_height != publication.height
+                || meta.finalized_block_hash != publication.block_hash
+            {
                 return Err(StorageError::new(
                     StorageErrorCode::ExpectedTipMismatch,
                     "engine publication tip changed",
                 ));
             }
+            if !publish_pending && table.get(ENGINE_PENDING).map_err(database_error)?.is_some() {
+                return Err(database_error("restart recovery is pending"));
+            }
+            let bytes = encode_json(publication, MAX_META_BYTES)?;
+            insert_authenticated(
+                &mut table,
+                META_TABLE,
+                ENGINE_PUBLICATION,
+                &bytes,
+                MAX_META_BYTES,
+                &self.integrity_key,
+                &self.counters,
+            )?;
             table.remove(ENGINE_PENDING).map_err(database_error)?;
         }
         self.commit_durable_write(tx)
@@ -3092,6 +3203,23 @@ impl TransactionalStore {
 }
 
 impl TransactionalReadSnapshot {
+    #[cfg(feature = "ledger-engine")]
+    pub fn matches_publication(
+        &self,
+        publication: &postfiat_state_engine::Publication,
+    ) -> StorageResult<bool> {
+        let table = self.transaction.open_table(META).map_err(database_error)?;
+        let bytes = read_authenticated(
+            &table,
+            META_TABLE,
+            ENGINE_PUBLICATION,
+            MAX_META_BYTES,
+            &self.integrity_key,
+            &self.counters,
+        )?;
+        Ok(bytes == Some(encode_json(publication, MAX_META_BYTES)?))
+    }
+
     /// The authenticated live transition is present only until engine publication.
     pub fn engine_redo(&self) -> StorageResult<Option<Vec<u8>>> {
         let table = self.transaction.open_table(META).map_err(database_error)?;
