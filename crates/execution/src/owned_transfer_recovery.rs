@@ -498,7 +498,6 @@ pub fn validate_owned_transfer_v3_admission_with_fee_v1(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn check_independent_output_suites(ledger: &LedgerState, outputs: &[postfiat_types::OwnedOutputSpec], first_spend: u64) -> Result<(), OwnedTransferError> {
     if ledger.everyday_key_owners.is_some() {
         for output in outputs {
@@ -513,6 +512,7 @@ fn check_independent_output_suites(ledger: &LedgerState, outputs: &[postfiat_typ
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_transfer_admission_for(
     ledger: &LedgerState,
     signed: &postfiat_types::SignedOwnedTransferOrderV3,
