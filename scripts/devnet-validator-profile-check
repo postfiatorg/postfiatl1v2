@@ -380,7 +380,7 @@ def account_batch(height, i):
             "mempool_submit_signed_asset_transaction",
             signed_asset_transaction_json=(run_dir / "appointment.json").read_text(),
         )
-    elif height in (4, 23):
+    elif height == 4 or (height == 23 and not short_lane):
         quote = rpc(
             "transfer_fee_quote", **{"from": owner, "to": owner, "amount": 1000}
         )
@@ -428,7 +428,7 @@ def account_batch(height, i):
                 clawback_enabled=args.extended_accounts,
             )
         )
-    elif height in (7, 24):
+    elif height == 7 or (height == 24 and not short_lane):
         transfer = height == 24 and args.extended_accounts
         family = "fastpay-transfer" if transfer else "fastpay-unwrap"
         rpc_prefix = "owned" if transfer else "owned_unwrap"
@@ -1077,6 +1077,8 @@ try:
         6: "change-3.json",
         25: "memo-governance.json",
     }
+    if short_lane:
+        del governance_files[25]
     if args.external_lane:
         last = prune_height + 18
         governance_files[checkpoint_height + 3] = "assets-governance.json"
