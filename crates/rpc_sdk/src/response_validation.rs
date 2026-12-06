@@ -3873,7 +3873,13 @@ fn validate_unsigned_asset_transaction_fields(
         nonzero_u64_field(unsigned, "fee")?;
     }
     u64_field(unsigned, "sequence")?;
-    validate_asset_operation_fields(unsigned, transaction_kind, string_field(unsigned, "signature_algorithm_id")?)?;
+    // Decode the complete flattened envelope so its common fields are consumed
+    // before an operation with deny_unknown_fields checks its own payload.
+    let transaction: postfiat_types::UnsignedAssetTransaction = serde_json::from_value(unsigned.clone())
+        .map_err(|_| invalid_result("operation", "expected valid asset transaction"))?;
+    validate_typed_asset_operation_fields(
+        unsigned, transaction_kind, &transaction.signature_algorithm_id, &transaction.operation,
+    )?;
     Ok(())
 }
 
@@ -3980,6 +3986,15 @@ fn validate_asset_operation_fields(
 ) -> Result<(), RpcResponseValidationError> {
     let typed_operation: AssetTransactionOperation = serde_json::from_value(value.clone())
         .map_err(|_| invalid_result("operation", "expected valid asset operation"))?;
+    validate_typed_asset_operation_fields(value, expected_kind, algorithm, &typed_operation)
+}
+
+fn validate_typed_asset_operation_fields(
+    value: &Value,
+    expected_kind: &str,
+    algorithm: &str,
+    typed_operation: &AssetTransactionOperation,
+) -> Result<(), RpcResponseValidationError> {
     if typed_operation.transaction_kind() != expected_kind {
         return Err(invalid_result(
             "operation",

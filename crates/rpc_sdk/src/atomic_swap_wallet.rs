@@ -53,8 +53,6 @@ pub fn wallet_sign_atomic_swap_from_quote_with_fee_limit(
             unsigned.leg_1.owner
         )));
     }
-    unsigned.validate().map_err(WalletSdkError::new)?;
-    let signing_bytes = unsigned.signing_bytes();
     if unsigned.signature_algorithm_id != key_0.scheme.algorithm_id()
         || unsigned.signature_algorithm_id != key_1.scheme.algorithm_id()
     {
@@ -62,6 +60,8 @@ pub fn wallet_sign_atomic_swap_from_quote_with_fee_limit(
             "atomic swap authorization algorithms must match signature_algorithm_id",
         ));
     }
+    unsigned.validate().map_err(WalletSdkError::new)?;
+    let signing_bytes = unsigned.signing_bytes();
     let error = "atomic swap wallet signature self-verification failed";
     let signature_0 = sign_account_bytes(&key_0, &signing_bytes, error)?;
     let signature_1 = sign_account_bytes(&key_1, &signing_bytes, error)?;
