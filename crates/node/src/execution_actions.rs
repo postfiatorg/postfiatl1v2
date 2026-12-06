@@ -1673,6 +1673,20 @@ pub(super) fn execute_governance_batch_with_replay(
                 rejected.message.clone(),
             )];
         }
+        let policy_receipt_id = |role: &[u8]| {
+            if batch.account_policy_action_count() == 1 {
+                batch.batch_id.clone()
+            } else {
+                let hash = genesis
+                    .and_then(|g| g.root_account_hash)
+                    .expect("verified account governance");
+                bytes_to_hex(&hash.digest(&[
+                    b"postfiat.account.policy.receipt.v1",
+                    batch.batch_id.as_bytes(),
+                    role,
+                ]))
+            }
+        };
         if approval.cancel_parameter_nonce.is_some() {
             shadow.account_parameters = None;
             if let Some(state) = shadow_ledger.as_mut() {
@@ -1689,7 +1703,7 @@ pub(super) fn execute_governance_batch_with_replay(
                 state.account_parameters = Some(row);
             }
             receipts.push(Receipt::accepted(
-                batch.batch_id.clone(),
+                policy_receipt_id(b"successor"),
                 "everyday successor scheduled",
             ));
         }
@@ -1707,7 +1721,7 @@ pub(super) fn execute_governance_batch_with_replay(
                 }
             }
             receipts.push(Receipt::accepted(
-                batch.batch_id.clone(),
+                policy_receipt_id(b"retirement"),
                 "everyday scheme retirement scheduled",
             ));
         }
@@ -1721,7 +1735,7 @@ pub(super) fn execute_governance_batch_with_replay(
                     roster: next.clone(),
                 });
             receipts.push(Receipt::accepted(
-                batch.batch_id.clone(),
+                policy_receipt_id(b"roster"),
                 "governance roster change scheduled",
             ));
         }
