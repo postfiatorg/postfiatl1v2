@@ -1376,6 +1376,7 @@ struct AssetOrchardIngressStatePayload<'a> {
 }
 
 fn asset_orchard_ingress_v1_state_payload(
+    hash: Option<postfiat_types::root_accounts::ChainHash>,
     payload: &AssetOrchardIngressActionPayload,
 ) -> AssetOrchardIngressStatePayload<'_> {
     AssetOrchardIngressStatePayload {
@@ -1385,7 +1386,9 @@ fn asset_orchard_ingress_v1_state_payload(
         amount: payload.amount,
         output_commitment: &payload.output_commitment,
         encrypted_output: &payload.encrypted_output,
-        account_delivery: None,
+        account_delivery: hash.map(|hash| postfiat_types::historical_asset_orchard_delivery(
+            hash, &payload.pool_id, &payload.asset_id, payload.amount, &payload.output_commitment,
+            &payload.encrypted_output, &payload.note)),
         receipt_domain: "postfiat.privacy.asset_orchard_ingress_receipt.v1",
     }
 }

@@ -5371,7 +5371,7 @@ pub(super) fn execute_asset_orchard_ingress_action(
         genesis,
         ledger,
         shielded,
-        &asset_orchard_ingress_v1_state_payload(payload),
+        &asset_orchard_ingress_v1_state_payload(genesis.root_account_hash, payload),
         block_height,
         asset_execution_compatibility,
     ) {

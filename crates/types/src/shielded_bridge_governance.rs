@@ -595,6 +595,16 @@ pub struct AssetOrchardIngressV2ActionPayload {
     pub commitment_opening: Option<AssetOrchardIngressCommitmentOpening>,
 }
 
+/// Archive-only V1 includes the public note opening in its delivery commitment.
+pub fn historical_asset_orchard_delivery(
+    hash: root_accounts::ChainHash, pool: &str, asset: &str, amount: u64, commitment: &str,
+    ciphertext: &str, note: &AssetOrchardIngressNote,
+) -> String {
+    let fields = serde_json::to_vec(&(pool, asset, amount, commitment, ciphertext, note))
+        .expect("serializable historical Orchard fields");
+    postfiat_crypto_provider::bytes_to_hex(&hash.digest(&[b"postfiat.account.orchard.historical-delivery.v1\0", &fields]))
+}
+
 /// The signed burn commits to every note-delivery field independently of its witnesses.
 pub fn asset_orchard_account_delivery(
     hash: root_accounts::ChainHash,
