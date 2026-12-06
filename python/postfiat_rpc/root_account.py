@@ -63,6 +63,9 @@ def prepare(args):
     chain = genesis["chain_id"]
     digest = status["genesis_hash"]
     version = genesis["protocol_version"]
+    asset = getattr(args, "asset", "PFT")
+    if asset != "PFT" and (len(asset) != 96 or any(c not in "0123456789abcdef" for c in asset)):
+        raise ValueError("issued asset ID must be 96 lowercase hexadecimal digits")
     if args.command == "prepare-pay":
         recipient = checked_address(args.recipient)
         quote = client.transfer_fee_quote(owner, recipient, args.amount)
@@ -85,7 +88,7 @@ def prepare(args):
         body = {"domain": {"chain_id": chain, "genesis_hash": list(bytes.fromhex(digest)), "protocol_version": version},
                 "source_address": owner, "source_pubkey": list(bytes.fromhex(account["public_key_hex"])),
                 "sequence": account["sequence"] + 1, "fee_pft": args.fee, "destination_owner_pubkey": list(destination),
-                "asset": "PFT", "amount_atoms": args.amount, "valid_through_height": status["block_height"] + args.blocks,
+                "asset": asset, "amount_atoms": args.amount, "valid_through_height": status["block_height"] + args.blocks,
                 "nonce": list(secrets.token_bytes(32))}
     else:
         recipient = checked_address(args.recipient)
@@ -101,8 +104,18 @@ def prepare(args):
             object_key = public.hex()
         objects = client.owned_objects_all(object_key)["objects"]
         coin = next((c for c in objects if c["id"] == args.object_id), None)
-        if not coin or coin["asset"] != "PFT" or args.fee < 1 or args.amount + args.fee > coin["value"]:
-            raise ValueError("selected native object cannot fund the amount and fee")
+        needed = args.amount + (args.fee if asset == "PFT" else 0)
+        if not coin or coin["asset"] != asset or coin["value"] < needed:
+            raise ValueError("selected object cannot fund the requested amount and fee")
+        inputs = [{"id": coin["id"], "version": coin["version"]}]
+        fee_id = getattr(args, "fee_object", None)
+        if asset != "PFT":
+            fee_coin = next((c for c in objects if c["id"] == fee_id and c["asset"] == "PFT"), None)
+            if not fee_coin or fee_coin["value"] != args.fee:
+                raise ValueError("select a native fee object holding the exact signed fee under the same credential")
+            inputs.append({"id": fee_coin["id"], "version": fee_coin["version"]})
+        elif fee_id:
+            raise ValueError("a separate fee object applies only to issued principal")
         height = status["block_height"]
         if not 0 < args.valid_blocks < args.recovery_blocks:
             raise ValueError("recovery close must follow the order expiry")
@@ -111,7 +124,7 @@ def prepare(args):
                 "recovery": {"schema": "postfiat-fastpay-order-recovery-v1", "owner_key_epoch": epoch,
                              "committee_epoch": committee["committee_epoch"], "lock_id": "", "valid_from_height": height,
                              "expires_at_height": height + args.valid_blocks, "recovery_closes_at_height": height + args.recovery_blocks},
-                "inputs": [{"id": coin["id"], "version": coin["version"]}], "to_address": recipient, "asset": "PFT",
+                "inputs": inputs, "to_address": recipient, "asset": asset,
                 "amount": args.amount, "fee": args.fee, "nonce": 1 + secrets.randbelow((1 << 63) - 1)}
     with args.output.open("x", encoding="utf-8") as output:
         json.dump(body, output, separators=(",", ":"))
@@ -283,12 +296,14 @@ def main():
     inspect.add_argument("address", help="Root account address")
     inspect.add_argument("genesis", type=Path, help="Public genesis JSON for this chain")
     for name, help_text in (("prepare-pay", "Quote a native payment and write its unsigned signer input"),
-                            ("prepare-deposit", "Prepare an everyday native deposit into FastPay"),
-                            ("prepare-unwrap", "Prepare FastPay payment from a selected native object")):
+                            ("prepare-deposit", "Prepare an account deposit into FastPay"),
+                            ("prepare-unwrap", "Prepare FastPay payment from a selected object")):
         prepare_cmd = commands.add_parser(name, help=help_text)
         prepare_cmd.add_argument("endpoint", help="RPC host:port")
         prepare_cmd.add_argument("genesis", type=Path, help="Trusted public root-account genesis file")
         prepare_cmd.add_argument("owner", help="Checksummed source address")
+        if name != "prepare-pay":
+            prepare_cmd.add_argument("--asset", default="PFT", help="PFT or the 96-digit issued asset ID")
         if name == "prepare-deposit":
             prepare_cmd.add_argument("recipient_key", type=Path, help="Recipient's appointed everyday public key or receive descriptor")
             prepare_cmd.add_argument("--recovery-address", help="Expected checksummed address of a dedicated receive descriptor")
@@ -297,10 +312,11 @@ def main():
             prepare_cmd.add_argument("recipient", help="Checksummed destination address")
         if name == "prepare-unwrap":
             prepare_cmd.add_argument("--object-descriptor", type=Path, help="Dedicated object credential bound to the source address")
-            prepare_cmd.add_argument("object_id", help="Native object ID from the objects command")
+            prepare_cmd.add_argument("object_id", help="Principal object ID from the objects command")
+            prepare_cmd.add_argument("--fee-object", help="Exact-value native fee object for an issued payment")
             prepare_cmd.add_argument("--valid-blocks", type=int, required=True, help="Number of blocks to expiry")
             prepare_cmd.add_argument("--recovery-blocks", type=int, required=True, help="Number of blocks to recovery close")
-        prepare_cmd.add_argument("amount", type=int, help="Native atoms")
+        prepare_cmd.add_argument("amount", type=int, help="Amount in atoms of the selected asset")
         prepare_cmd.add_argument("output", type=Path, help="New file for the offline signer")
         prepare_cmd.add_argument("--fee", type=int, default=None if name == "prepare-pay" else 1,
                                  help="Fee in native atoms. Native payment defaults to its current quote")

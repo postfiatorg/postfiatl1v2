@@ -31,7 +31,7 @@ postfiat-root-account attach-issuer-control CONTROL_CERTIFICATE SIGNED_ISSUER_IN
 postfiat-root-account bind-holder-permit EXPECTED_OWNER_ADDRESS OWNER_PUBLIC_KEY_FILE PERMIT_JSON OUTPUT_JSON
 postfiat-root-account assemble-fastswap UNSIGNED_FILE AUTHORIZATION_0 AUTHORIZATION_1 TX_FILE
 postfiat-root-account assemble-swap UNSIGNED_FILE AUTHORIZATION_0 AUTHORIZATION_1 TX_FILE
-postfiat-root-account recover-owned CHAIN GENESIS_HEX VERSION ROOT_BACKUP EPOCH ROOT_SEQUENCE FEE OBJECT_ID OBJECT_VERSION AMOUNT SIGNED_FILE [REPLACEMENT_DESCRIPTOR_FILE]
+postfiat-root-account recover-owned CHAIN GENESIS_HEX VERSION ROOT_BACKUP EPOCH ROOT_SEQUENCE FEE OBJECT_ID OBJECT_VERSION AMOUNT SIGNED_FILE [REPLACEMENT_DESCRIPTOR_FILE] [--asset ISSUED_ASSET_ID]
 postfiat-root-account approve-observation CHAIN GENESIS_HEX VERSION EVERYDAY_BACKUP ATTESTOR EPOCH EXPIRY SETTLEMENT_JSON OUTPUT
 postfiat-root-account cosign-observation CHAIN GENESIS_HEX VERSION ROOT_BACKUP ATTESTOR EXPIRY APPROVED_JSON OUTPUT
 postfiat-root-account recover-observation CHAIN GENESIS_HEX VERSION ROOT_BACKUP ATTESTOR EPOCH EXPIRY SETTLEMENT_JSON OUTPUT
@@ -504,12 +504,21 @@ fn run(args: &[String]) -> Result<(), String> {
             create_file(output, &signed)
         }
         ["recover-owned", chain, gen, ver, path, epoch, seq, fee, id, version, amount, output, descriptor @ ..]
-            if descriptor.len() <= 1 =>
+            if descriptor.len() <= 3 =>
         {
             let root: RootBackup = serde_json::from_slice(&bounded_read(path, 4096)?)
                 .map_err(|_| "invalid root backup")?;
             let mut d = domain(chain, gen, ver)?;
             d.chain_hash = root.chain_hash();
+            let (descriptor, asset) = match descriptor {
+                [files @ .., "--asset", asset] if files.len() <= 1 => (files, *asset),
+                files if files.len() <= 1 => (files, "PFT"),
+                _ => {
+                    return Err(
+                        "expected an optional replacement descriptor and --asset value".into(),
+                    )
+                }
+            };
             let rebind_descriptor = descriptor
                 .first()
                 .map(|file| bounded_read(file, 8192).map(|bytes| bytes_to_hex(&bytes)))
@@ -518,7 +527,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 rebind_descriptor,
                 account: root.address.to_string(),
                 epoch: number(epoch)?,
-                asset: "PFT".into(),
+                asset: asset.into(),
                 amount: number(amount)?,
                 input: postfiat_types::OwnedObjectRef {
                     id: (*id).into(),

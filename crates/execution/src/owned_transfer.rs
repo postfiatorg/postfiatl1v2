@@ -634,8 +634,19 @@ pub fn apply_fastpay_transfer_outputs(
     cap_v2: bool,
     certified: bool,
 ) -> Result<OwnedTransferOutcome, OwnedTransferError> {
+    apply_fastpay_transfer_outputs_at_height(ledger, order, owner_pubkey_hex, cap_v2, certified, None)
+}
+
+pub fn apply_fastpay_transfer_outputs_at_height(
+    ledger: &mut LedgerState,
+    order: &postfiat_types::OwnedTransferOrder,
+    owner_pubkey_hex: &str,
+    cap_v2: bool,
+    certified: bool,
+    height: Option<u64>,
+) -> Result<OwnedTransferOutcome, OwnedTransferError> {
     let mut consume_indices =
-        prepare_fastpay_transfer(ledger, order, owner_pubkey_hex, cap_v2, certified)?;
+        prepare_fastpay_transfer(ledger, order, owner_pubkey_hex, cap_v2, certified, height)?;
 
     let input_owner = common_input_owner(ledger, &consume_indices);
     // Retire consumed inputs (descending so swap_remove keeps earlier indices valid).
@@ -657,6 +668,34 @@ pub fn apply_fastpay_transfer_outputs(
         consumed: order.inputs.len(),
         created,
     })
+}
+
+/// Issued objects name their owner account so issuer and holder policies also apply in custody.
+fn validate_owned_issued_movement(
+    ledger: &LedgerState, id: &str, from: &str, to: &str, height: u64,
+) -> Result<(), OwnedTransferError> {
+    if !cfg!(feature = "new-devnet-accounts") || ledger.everyday_key_owners.is_none() {
+        return Err(OwnedTransferError::UnsupportedAsset);
+    }
+    let asset = ledger.asset_definition(id).ok_or(OwnedTransferError::UnsupportedAsset)?;
+    // These assets keep their issuer controls in the FastLane that records permits,
+    // freezes and clawbacks. A general owned output cannot represent those rights.
+    if asset.requires_authorization || asset.freeze_enabled || asset.clawback_enabled {
+        return Err(OwnedTransferError::UnsupportedAsset);
+    }
+    match asset_gate(ledger, asset, Some(from), Some(to), AssetMovementOpKind::IssuedPayment, height) {
+        AssetGateOutcome::Allow | AssetGateOutcome::AllowReturnOnly => Ok(()),
+        _ => Err(OwnedTransferError::NotOwner),
+    }
+}
+
+fn credit_owned_issued(ledger: &mut LedgerState, recipient: &str, id: &str, amount: u64, height: u64) -> Result<(), OwnedTransferError> {
+    let asset = ledger.asset_definition(id).ok_or(OwnedTransferError::UnsupportedAsset)?;
+    // A transfer back to its issuer redeems that amount of outstanding supply.
+    if asset.issuer == recipient { return Ok(()); }
+    credit_issued_asset_balance_from_custody_gated(ledger, recipient, id, amount,
+        AssetMovementOpKind::FastLaneRedeem, height, AssetExecutionCompatibility::strict().with_asset_gate_v1_activation_height(Some(0)), "FastPay redemption")
+        .map_err(|_| OwnedTransferError::NotConserved)
 }
 
 /// Only an active appointment can receive a new key-addressed output.
@@ -804,7 +843,7 @@ fn prepare_owned_transfer_with_cap_v2(
     owner_pubkey_hex: &str,
     cap_v2: bool,
 ) -> Result<Vec<usize>, OwnedTransferError> {
-    prepare_fastpay_transfer(ledger, order, owner_pubkey_hex, cap_v2, false)
+    prepare_fastpay_transfer(ledger, order, owner_pubkey_hex, cap_v2, false, None)
 }
 
 fn prepare_fastpay_transfer(
@@ -813,6 +852,7 @@ fn prepare_fastpay_transfer(
     owner_pubkey_hex: &str,
     cap_v2: bool,
     certified: bool,
+    height: Option<u64>,
 ) -> Result<Vec<usize>, OwnedTransferError> {
     if order.inputs.is_empty() {
         return Err(OwnedTransferError::EmptyInputs);
@@ -846,7 +886,13 @@ fn prepare_fastpay_transfer(
         )?;
     }
 
+    let issued = if ledger.everyday_key_owners.is_some() {
+        order.outputs.iter().find(|o| o.asset != OWNED_NATIVE_ASSET).map(|o| o.asset.as_str())
+    } else { None };
+    let mut fee_inputs = 0u64;
+    let mut fee_outputs = 0u64;
     let mut input_value = 0u64;
+    let mut output_value = 0u64;
     let mut asset: Option<&str> = None;
     let mut consume_indices = Vec::with_capacity(order.inputs.len());
     let mut input_ids = std::collections::BTreeSet::new();
@@ -866,17 +912,23 @@ fn prepare_fastpay_transfer(
         if !fastpay_input_owned(ledger, object, owner_pubkey_hex, certified) {
             return Err(OwnedTransferError::NotOwner);
         }
-        input_value = input_value
-            .checked_add(object.value)
-            .ok_or(OwnedTransferError::Overflow)?;
-        match asset {
-            None => asset = Some(object.asset.as_str()),
-            Some(expected) if expected == object.asset => {}
-            Some(_) => return Err(OwnedTransferError::MixedAssets),
+        if let Some(principal) = issued {
+            if object.asset == OWNED_NATIVE_ASSET {
+                fee_inputs = fee_inputs.checked_add(object.value).ok_or(OwnedTransferError::Overflow)?;
+            } else if object.asset == principal {
+                input_value = input_value.checked_add(object.value).ok_or(OwnedTransferError::Overflow)?;
+            } else { return Err(OwnedTransferError::MixedAssets); }
+        } else {
+            input_value = input_value.checked_add(object.value).ok_or(OwnedTransferError::Overflow)?;
+            match asset {
+                None => asset = Some(object.asset.as_str()),
+                Some(expected) if expected == object.asset => {}
+                Some(_) => return Err(OwnedTransferError::MixedAssets),
+            }
         }
         consume_indices.push(index);
     }
-    let asset = asset.ok_or(OwnedTransferError::EmptyInputs)?;
+    let asset = issued.or(asset).ok_or(OwnedTransferError::EmptyInputs)?;
     let mut output_ids = std::collections::BTreeSet::new();
     for (index, output) in order.outputs.iter().enumerate() {
         if ledger.everyday_key_owners.is_some()
@@ -884,9 +936,16 @@ fn prepare_fastpay_transfer(
         {
             return Err(OwnedTransferError::NotOwner);
         }
-        if output.asset != asset {
-            return Err(OwnedTransferError::MixedAssets);
-        }
+        if issued.is_some() && output.asset == OWNED_NATIVE_ASSET {
+            fee_outputs = fee_outputs.checked_add(output.value).ok_or(OwnedTransferError::Overflow)?;
+        } else if output.asset == asset {
+            if issued.is_some() {
+                let source = fastpay_output_address(ledger, owner_pubkey_hex, certified).ok_or(OwnedTransferError::NotOwner)?;
+                let recipient = fastpay_output_address(ledger, &output.owner_pubkey_hex, certified).ok_or(OwnedTransferError::NotOwner)?;
+                validate_owned_issued_movement(ledger, asset, source, recipient, height.ok_or(OwnedTransferError::InvalidDomain)?)?;
+            }
+            output_value = output_value.checked_add(output.value).ok_or(OwnedTransferError::Overflow)?;
+        } else { return Err(OwnedTransferError::MixedAssets); }
         if output.value == 0 {
             return Err(OwnedTransferError::NotConserved);
         }
@@ -900,12 +959,12 @@ fn prepare_fastpay_transfer(
             return Err(OwnedTransferError::DuplicateOutput);
         }
     }
-    let output_value = order.outputs.iter().try_fold(0u64, |total, output| {
-        total.checked_add(output.value).ok_or(OwnedTransferError::Overflow)
-    })?;
-    if output_value.checked_add(order.fee) != Some(input_value) {
-        return Err(OwnedTransferError::NotConserved);
-    }
+    let conserved = if issued.is_some() {
+        input_value == output_value && fee_outputs.checked_add(order.fee) == Some(fee_inputs)
+    } else {
+        output_value.checked_add(order.fee) == Some(input_value)
+    };
+    if !conserved { return Err(OwnedTransferError::NotConserved); }
     Ok(consume_indices)
 }
 
@@ -937,12 +996,40 @@ pub fn apply_fastpay_unwrap_outputs(
     cap_v2: bool,
     certified: bool,
 ) -> Result<OwnedUnwrapOutcome, OwnedTransferError> {
+    apply_fastpay_unwrap_outputs_at_height(ledger, order, owner_pubkey_hex, cap_v2, certified, None)
+}
+
+pub fn apply_fastpay_unwrap_outputs_at_height(
+    ledger: &mut LedgerState,
+    order: &postfiat_types::OwnedUnwrapOrder,
+    owner_pubkey_hex: &str,
+    cap_v2: bool,
+    certified: bool,
+    height: Option<u64>,
+) -> Result<OwnedUnwrapOutcome, OwnedTransferError> {
+    if order.asset != OWNED_NATIVE_ASSET {
+        if !cfg!(feature = "new-devnet-accounts") || ledger.everyday_key_owners.is_none() || height.is_none() {
+            return Err(OwnedTransferError::UnsupportedAsset);
+        }
+        let mut staged = ledger.clone();
+        let outcome = settle_fastpay_unwrap(&mut staged, order, owner_pubkey_hex, cap_v2, certified, height)?;
+        *ledger = staged;
+        return Ok(outcome);
+    }
+    settle_fastpay_unwrap(ledger, order, owner_pubkey_hex, cap_v2, certified, height)
+}
+
+fn unwrap_principal(amount: u64, asset: &str, fee: u64) -> Result<u64, OwnedTransferError> {
+    if asset == OWNED_NATIVE_ASSET { amount.checked_add(fee).ok_or(OwnedTransferError::Overflow) } else { Ok(amount) }
+}
+
+fn settle_fastpay_unwrap(
+    ledger: &mut LedgerState, order: &postfiat_types::OwnedUnwrapOrder, owner_pubkey_hex: &str,
+    cap_v2: bool, certified: bool, height: Option<u64>,
+) -> Result<OwnedUnwrapOutcome, OwnedTransferError> {
     let (mut consume_indices, input_value) =
-        prepare_fastpay_unwrap(ledger, order, owner_pubkey_hex, certified)?;
-    let required = order
-        .amount
-        .checked_add(order.fee)
-        .ok_or(OwnedTransferError::Overflow)?;
+        prepare_fastpay_unwrap(ledger, order, owner_pubkey_hex, certified, height)?;
+    let required = unwrap_principal(order.amount, &order.asset, order.fee)?;
     let change = input_value - required;
     if cap_v2 {
         let output_owners: Vec<&str> = if change > 0 {
@@ -964,12 +1051,10 @@ pub fn apply_fastpay_unwrap_outputs(
         )?;
     }
 
-    let credited_balance = ledger
-        .account(&order.to_address)
-        .map(|account| account.balance)
-        .unwrap_or_default()
-        .checked_add(order.amount)
-        .ok_or(OwnedTransferError::Overflow)?;
+    let credited_native = if order.asset == OWNED_NATIVE_ASSET {
+        Some(ledger.account(&order.to_address).map_or(0, |account| account.balance)
+            .checked_add(order.amount).ok_or(OwnedTransferError::Overflow)?)
+    } else { None };
 
     let change_object = if change > 0 {
         let spec = postfiat_types::OwnedOutputSpec {
@@ -998,12 +1083,16 @@ pub fn apply_fastpay_unwrap_outputs(
         ledger.owned_objects.swap_remove(idx);
     }
 
-    let account = ledger.ensure_account(&order.to_address);
-    account.balance = credited_balance;
 
     if let Some(object) = &change_object {
         ledger.owned_objects.push(object.clone());
     }
+    if let Some(balance) = credited_native {
+        ledger.ensure_account(&order.to_address).balance = balance;
+    } else {
+        credit_owned_issued(ledger, &order.to_address, &order.asset, order.amount, height.ok_or(OwnedTransferError::InvalidDomain)?)?;
+    }
+
 
     Ok(OwnedUnwrapOutcome {
         consumed: order.inputs.len(),
@@ -1018,7 +1107,7 @@ fn prepare_owned_unwrap(
     order: &postfiat_types::OwnedUnwrapOrder,
     owner_pubkey_hex: &str,
 ) -> Result<(Vec<usize>, u64), OwnedTransferError> {
-    prepare_fastpay_unwrap(ledger, order, owner_pubkey_hex, false)
+    prepare_fastpay_unwrap(ledger, order, owner_pubkey_hex, false, None)
 }
 
 fn prepare_fastpay_unwrap(
@@ -1026,6 +1115,7 @@ fn prepare_fastpay_unwrap(
     order: &postfiat_types::OwnedUnwrapOrder,
     owner_pubkey_hex: &str,
     certified: bool,
+    height: Option<u64>,
 ) -> Result<(Vec<usize>, u64), OwnedTransferError> {
     if order.inputs.is_empty() {
         return Err(OwnedTransferError::EmptyInputs);
@@ -1036,8 +1126,14 @@ fn prepare_fastpay_unwrap(
     if ledger.everyday_key_owners.is_some() && !postfiat_types::root_accounts::RootAddress::is_canonical(&order.to_address) {
         return Err(OwnedTransferError::InvalidDomain);
     }
-    if order.asset != OWNED_NATIVE_ASSET {
-        return Err(OwnedTransferError::UnsupportedAsset);
+    let issued = order.asset != OWNED_NATIVE_ASSET;
+    if issued {
+        if !cfg!(feature = "new-devnet-accounts") || ledger.everyday_key_owners.is_none() {
+            return Err(OwnedTransferError::UnsupportedAsset);
+        }
+        let h = height.ok_or(OwnedTransferError::UnsupportedAsset)?;
+        let owner = fastpay_output_address(ledger, owner_pubkey_hex, certified).ok_or(OwnedTransferError::NotOwner)?;
+        validate_owned_issued_movement(ledger, &order.asset, owner, &order.to_address, h)?;
     }
     if order.inputs.len() > postfiat_types::MAX_OWNED_INPUTS_PER_TRANSFER {
         return Err(OwnedTransferError::ResourceLimitExceeded);
@@ -1045,6 +1141,7 @@ fn prepare_fastpay_unwrap(
     validate_owned_memos(&order.memos)?;
 
     let mut input_value = 0u64;
+    let mut fee_inputs = 0u64;
     let mut consume_indices = Vec::with_capacity(order.inputs.len());
     let mut input_ids = std::collections::BTreeSet::new();
     for input in &order.inputs {
@@ -1063,20 +1160,16 @@ fn prepare_fastpay_unwrap(
         if !fastpay_input_owned(ledger, object, owner_pubkey_hex, certified) {
             return Err(OwnedTransferError::NotOwner);
         }
-        if object.asset != order.asset {
-            return Err(OwnedTransferError::MixedAssets);
-        }
-        input_value = input_value
-            .checked_add(object.value)
-            .ok_or(OwnedTransferError::Overflow)?;
+        if object.asset == order.asset {
+            input_value = input_value.checked_add(object.value).ok_or(OwnedTransferError::Overflow)?;
+        } else if issued && object.asset == OWNED_NATIVE_ASSET {
+            fee_inputs = fee_inputs.checked_add(object.value).ok_or(OwnedTransferError::Overflow)?;
+        } else { return Err(OwnedTransferError::MixedAssets); }
         consume_indices.push(index);
     }
 
-    let required = order
-        .amount
-        .checked_add(order.fee)
-        .ok_or(OwnedTransferError::Overflow)?;
-    if input_value < required {
+    let required = unwrap_principal(order.amount, &order.asset, order.fee)?;
+    if input_value < required || (issued && fee_inputs != order.fee) {
         return Err(OwnedTransferError::NotConserved);
     }
     let change = input_value - required;
@@ -1226,7 +1319,8 @@ fn apply_owned_deposit_for_profile(
 ) -> Result<postfiat_types::OwnedObject, OwnedTransferError> {
     let root_accounts_active = compatibility.root_accounts_active || ledger.everyday_key_owners.is_some();
     let deposit = &signed.deposit;
-    if deposit.asset != OWNED_NATIVE_ASSET {
+    let issued = deposit.asset != OWNED_NATIVE_ASSET;
+    if issued && (!cfg!(feature = "new-devnet-accounts") || ledger.everyday_key_owners.is_none()) {
         return Err(OwnedTransferError::UnsupportedAsset);
     }
     if deposit.amount_atoms == 0 || deposit.fee_pft == 0 {
@@ -1298,6 +1392,12 @@ fn apply_owned_deposit_for_profile(
     }
     ensure_owned_object_capacity(ledger.owned_objects.len(), 0, 1)?;
     let mut next = ledger.clone();
+    if issued {
+        let recipient = owner_address.as_deref().ok_or(OwnedTransferError::NotOwner)?;
+        validate_owned_issued_movement(&next, &deposit.asset, &deposit.source_address, recipient, finalized_height)?;
+        debit_issued_asset_balance(&mut next, &deposit.source_address, &deposit.asset, deposit.amount_atoms, "FastPay deposit")
+            .map_err(|_| OwnedTransferError::NotConserved)?;
+    }
     let account = next
         .account_mut(&deposit.source_address)
         .ok_or(OwnedTransferError::UnknownInput)?;
@@ -1313,10 +1413,8 @@ fn apply_owned_deposit_for_profile(
     {
         return Err(OwnedTransferError::NotOwner);
     }
-    let debit = deposit
-        .amount_atoms
-        .checked_add(deposit.fee_pft)
-        .ok_or(OwnedTransferError::Overflow)?;
+    let native_amount = if issued { 0 } else { deposit.amount_atoms };
+    let debit = native_amount.checked_add(deposit.fee_pft).ok_or(OwnedTransferError::Overflow)?;
     account.balance = account
         .balance
         .checked_sub(debit)

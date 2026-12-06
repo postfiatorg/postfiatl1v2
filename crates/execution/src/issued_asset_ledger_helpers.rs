@@ -1457,6 +1457,17 @@ fn issued_asset_supply_with_non_nav_spread(
             ));
         }
     }
+    let mut owned_supply = 0u64;
+    if cfg!(feature = "new-devnet-accounts") && ledger.everyday_key_owners.is_some() {
+        let mut ids = std::collections::BTreeSet::new();
+        for object in ledger.owned_objects.iter().filter(|o| o.asset == asset_id) {
+            if !ids.insert(&object.id) {
+                return Err(("issued_supply_duplicate_custody", "duplicate issued FastPay object".into()));
+            }
+            owned_supply = owned_supply.checked_add(object.value)
+                .ok_or_else(|| ("issued_supply_overflow", "issued FastPay object supply overflow".to_string()))?;
+        }
+    }
     let trustline_supply = ledger
         .trustlines
         .iter()
@@ -1616,6 +1627,7 @@ fn issued_asset_supply_with_non_nav_spread(
         })?;
     trustline_supply
         .checked_add(ledger.collected_private_fees.get(asset_id).copied().unwrap_or(0))
+        .and_then(|supply| supply.checked_add(owned_supply))
         .and_then(|supply| supply.checked_add(source_custody))
         .and_then(|supply| supply.checked_add(open_escrow_supply))
         .and_then(|supply| supply.checked_add(open_offer_supply))

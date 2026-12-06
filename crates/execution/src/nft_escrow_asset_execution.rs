@@ -1747,9 +1747,14 @@ fn apply_asset_operation(
                     object.owner_pubkey_hex.clone_from(descriptor);
                     return Ok(());
                 }
-                let holder = ledger.account_mut(&op.account).ok_or(("missing_sender","missing object owner".into()))?;
-                holder.balance = holder.balance.checked_add(op.amount).ok_or(("amount_overflow","object recovery amount overflow".into()))?;
                 ledger.owned_objects.remove(idx);
+                if op.asset == OWNED_NATIVE_ASSET {
+                    let holder = ledger.account_mut(&op.account).ok_or(("missing_sender","missing object owner".into()))?;
+                    holder.balance = holder.balance.checked_add(op.amount).ok_or(("amount_overflow","object recovery amount overflow".into()))?;
+                } else {
+                    credit_owned_issued(ledger, &op.account, &op.asset, op.amount, block_height)
+                        .map_err(|_| ("ineligible_owned_recovery", "issued balance cannot receive this object".into()))?;
+                }
                 return Ok(());
             }
             let _ = op;

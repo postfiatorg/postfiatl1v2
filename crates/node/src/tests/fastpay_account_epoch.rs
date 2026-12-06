@@ -210,6 +210,7 @@ fn exercise_epoch(transactional: bool, deposit_only: bool) {
             assert_eq!(result.accepted, accepted, "{result:?}");
             if !accepted { assert_eq!(ledger, before); }
         }
+        exercise_issued_owned_custody(&genesis, &domain, &root, &old, &base, &deposit_tx, &committee, height);
         exercise_independent_object(&genesis, &domain, &root, &old, &base, &deposit_tx, &committee, height);
         fs::remove_dir_all(root_dir).unwrap();
         return;
@@ -870,4 +871,215 @@ fn exercise_independent_object(
     let committed = ledger.clone();
     assert!(!control(&mut ledger, wire, cutoff + 2).accepted);
     assert_eq!(ledger, committed);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exercise_issued_owned_custody(
+    genesis: &Genesis,
+    domain: &Domain,
+    root: &RootBackup,
+    wallet: &EverydayBackup,
+    base: &LedgerState,
+    template: &FastLanePrimaryTransactionV1,
+    committee: &FastPayRecoveryCommitteeV1,
+    height: u64,
+) {
+    let mut ledger = base.clone();
+    let holder = root.address.to_string();
+    let issuer = RootAddress([9; 32]).to_string();
+    let key = wallet.restore().unwrap();
+    let public = bytes_to_hex(&key.public_key);
+    let mut asset = AssetDefinition::new(&genesis.chain_id, &issuer, "WRP", 1, 0).unwrap();
+    asset.max_supply = Some(100);
+    let id = asset.asset_id.clone();
+    ledger.asset_definitions.push(asset);
+    let mut line = TrustLine::new(&holder, &issuer, &id, 100, 0).unwrap();
+    line.balance = 100;
+    ledger.trustlines.push(line);
+    let deposit = |state: &mut LedgerState, asset: &str, amount: u64| {
+        let mut tx = template.clone();
+        let FastLanePrimaryOperationV1::OwnedDeposit { signed } = &mut tx.operation else {
+            unreachable!()
+        };
+        signed.deposit.asset = asset.into();
+        signed.deposit.amount_atoms = amount;
+        signed.deposit.sequence = state.account(&holder).unwrap().sequence + 1;
+        signed.signature = signature::sign(
+            EVERYDAY,
+            &key.private_key,
+            &everyday_lane_context(OWNED_DEPOSIT_CONTEXT_V1, 1),
+            &signed.deposit.signing_bytes().unwrap(),
+        )
+        .unwrap();
+        crate::execution_actions::execute_fastlane_primary_for_chain(genesis, state, &tx, height)
+    };
+    let native = ledger.account(&holder).unwrap().balance;
+    ledger
+        .asset_definitions
+        .last_mut()
+        .unwrap()
+        .clawback_enabled = true;
+    let before = ledger.clone();
+    assert!(!deposit(&mut ledger, &id, 100).accepted);
+    assert_eq!(ledger, before);
+    ledger
+        .asset_definitions
+        .last_mut()
+        .unwrap()
+        .clawback_enabled = false;
+    let before = ledger.clone();
+    assert!(!deposit(&mut ledger, &id, 101).accepted);
+    assert_eq!(ledger, before);
+    let receipt = deposit(&mut ledger, &id, 100);
+    assert!(receipt.accepted, "{receipt:?}");
+    assert_eq!(ledger.account(&holder).unwrap().balance, native - 1);
+    assert!(deposit(&mut ledger, "PFT", 2).accepted);
+    let issued = ledger.owned_objects[0].clone();
+    let fee = ledger.owned_objects[1].clone();
+    let input = |object: &OwnedObject| OwnedObjectRef {
+        id: object.id.clone(),
+        version: object.version,
+    };
+    let output = |asset: &str, value| OwnedOutputSpec {
+        owner_pubkey_hex: public.clone(),
+        asset: asset.into(),
+        value,
+    };
+    let mut order = OwnedTransferOrder {
+        domain: committee.certificate_domain(),
+        inputs: vec![input(&issued), input(&fee)],
+        outputs: vec![output(&id, 80), output(&id, 20), output("PFT", 1)],
+        fee: 1,
+        nonce: 33,
+        memos: vec![],
+    };
+    let before = ledger.clone();
+    order.outputs[0].value -= 1;
+    assert!(
+        postfiat_execution::apply_fastpay_transfer_outputs_at_height(
+            &mut ledger,
+            &order,
+            &public,
+            false,
+            false,
+            Some(height)
+        )
+        .is_err()
+    );
+    assert_eq!(ledger, before);
+    order.outputs[0].value += 1;
+    let transfer = postfiat_execution::apply_fastpay_transfer_outputs_at_height(
+        &mut ledger,
+        &order,
+        &public,
+        false,
+        false,
+        Some(height),
+    )
+    .unwrap();
+    assert_eq!(
+        postfiat_execution::issued_asset_supply(&ledger, &id).unwrap(),
+        100
+    );
+    let mut unwrap = OwnedUnwrapOrder {
+        domain: committee.certificate_domain(),
+        inputs: vec![input(&transfer.created[0])],
+        to_address: holder.clone(),
+        amount: 45,
+        asset: id.clone(),
+        fee: 1,
+        nonce: 34,
+        memos: vec![],
+    };
+    let before = ledger.clone();
+    assert!(postfiat_execution::apply_fastpay_unwrap_outputs_at_height(
+        &mut ledger,
+        &unwrap,
+        &public,
+        false,
+        false,
+        Some(height)
+    )
+    .is_err());
+    assert_eq!(ledger, before);
+    unwrap.inputs.push(input(&transfer.created[2]));
+    let unwrap_result = postfiat_execution::apply_fastpay_unwrap_outputs_at_height(
+        &mut ledger,
+        &unwrap,
+        &public,
+        false,
+        false,
+        Some(height),
+    )
+    .unwrap();
+    let change = unwrap_result.change_object.unwrap();
+    assert_eq!(change.value, 35);
+    assert_eq!(change.asset, id);
+    assert_eq!(
+        ledger
+            .trustline_for_account_asset(&holder, &id)
+            .unwrap()
+            .balance,
+        45
+    );
+    assert_eq!(ledger.account(&holder).unwrap().balance, native - 4);
+    assert_eq!(
+        postfiat_execution::issued_asset_supply(&ledger, &id).unwrap(),
+        100
+    );
+    ledger.everyday_retirement_height = Some(height);
+    let terms = RecoverOwnedObject {
+        account: holder.clone(),
+        epoch: 1,
+        input: input(&change),
+        asset: id.clone(),
+        amount: 35,
+        rebind_descriptor: None,
+    };
+    let sequence = ledger
+        .account(&holder)
+        .unwrap()
+        .root_authority
+        .as_ref()
+        .unwrap()
+        .root_sequence()
+        + 1;
+    let signed =
+        postfiat_rpc_sdk::root_accounts::sign_owned_recovery(root, domain, terms, sequence, 2000)
+            .unwrap();
+    let tx = serde_json::from_slice(&signed).unwrap();
+    let rules =
+        postfiat_execution::AssetExecutionCompatibility::strict().with_account_profile(genesis);
+    let result = postfiat_execution::execute_asset_transaction_with_compatibility(
+        genesis,
+        &mut ledger,
+        &tx,
+        height,
+        rules,
+    );
+    assert!(result.accepted, "{result:?}");
+    assert_eq!(
+        ledger
+            .trustline_for_account_asset(&holder, &id)
+            .unwrap()
+            .balance,
+        80
+    );
+    assert_eq!(ledger.account(&holder).unwrap().balance, native - 2004);
+    assert_eq!(
+        postfiat_execution::issued_asset_supply(&ledger, &id).unwrap(),
+        100
+    );
+    let settled = ledger.clone();
+    assert!(
+        !postfiat_execution::execute_asset_transaction_with_compatibility(
+            genesis,
+            &mut ledger,
+            &tx,
+            height,
+            rules
+        )
+        .accepted
+    );
+    assert_eq!(ledger, settled);
 }

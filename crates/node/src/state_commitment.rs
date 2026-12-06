@@ -946,7 +946,17 @@ fn validate_issued_supply_custody_inventory(
                 ),
             ));
         }
-        if object.asset != postfiat_execution::OWNED_NATIVE_ASSET {
+        if object.asset != postfiat_execution::OWNED_NATIVE_ASSET
+            && !(cfg!(feature = "new-devnet-accounts")
+                && ledger.everyday_key_owners.is_some()
+                && known(&object.asset)
+                && object.value != 0
+                && object.version != 0
+                && object
+                    .owner_address
+                    .as_deref()
+                    .is_some_and(postfiat_types::root_accounts::RootAddress::is_canonical))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(

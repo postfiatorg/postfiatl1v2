@@ -505,11 +505,20 @@ pub(super) fn recoverable_object(
         }
     }
     if object.owner_address.as_deref() != Some(&op.account)
-        || op.asset != "PFT"
         || object.asset != op.asset
         || object.value != op.amount
     {
         return None;
+    }
+    if op.asset != super::OWNED_NATIVE_ASSET {
+        super::validate_owned_issued_movement(ledger, &op.asset, &op.account, &op.account, height)
+            .ok()?;
+        if op.rebind_descriptor.is_none() {
+            let mut staged = ledger.clone();
+            staged.owned_objects.remove(idx);
+            super::credit_owned_issued(&mut staged, &op.account, &op.asset, op.amount, height)
+                .ok()?;
+        }
     }
     if ledger
         .fastpay_recovery_reveals

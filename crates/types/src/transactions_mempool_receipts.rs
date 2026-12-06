@@ -4559,9 +4559,10 @@ impl AssetTransactionOperation {
             Self::IssuedPaymentV2(operation) => operation.validate(),
             Self::AppointEverydayKey(op) | Self::ReplaceEverydayKey(op) => op.validate(),
             Self::RecoverOwnedObject(op) => {
-                if !root_accounts::RootAddress::is_canonical(&op.account) || op.epoch == 0 || op.amount == 0 || op.asset != "PFT" || op.input.version == 0 {
-                    return Err("invalid native object recovery terms".into());
+                if !root_accounts::RootAddress::is_canonical(&op.account) || op.epoch == 0 || op.amount == 0 || op.input.version == 0 {
+                    return Err("invalid object recovery terms".into());
                 }
+                if op.asset != "PFT" { validate_lower_hex_len("recover_owned_object.asset", &op.asset, ISSUED_ASSET_ID_HEX_LEN)?; }
                 if let Some(encoded) = &op.rebind_descriptor {
                     let bytes = postfiat_crypto_provider::hex_to_bytes(encoded).map_err(|_| "invalid replacement descriptor")?;
                     let object = root_accounts::object_key::ObjectKey::decode(&bytes).ok_or("invalid replacement descriptor")?;

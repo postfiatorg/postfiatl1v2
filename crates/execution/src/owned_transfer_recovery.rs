@@ -153,6 +153,12 @@ enum FastPayAuthorityUse {
     Cancel,
 }
 
+impl FastPayAuthorityUse {
+    fn business_height(self, height: u64) -> u64 {
+        if matches!(self, Self::Vote) { height.saturating_add(1) } else { height }
+    }
+}
+
 fn eligible_fastpay_owner<'a>(
     ledger: &'a LedgerState,
     key: &str,
@@ -163,10 +169,7 @@ fn eligible_fastpay_owner<'a>(
 ) -> Result<OwnedAccountAuthority<'a>, OwnedTransferError> {
     let authority = fastpay_owner_profile(ledger, key, recovery, usage)?;
     if ledger.everyday_key_owners.is_some() {
-        let suite_height = match usage {
-            FastPayAuthorityUse::Vote => height.saturating_add(1),
-            _ => height,
-        };
+        let suite_height = usage.business_height(height);
         if !postfiat_types::root_accounts::everyday_scheme(authority.scheme()).is_some_and(|s|ledger.allows_appointment(s,suite_height)) {
             return Err(OwnedTransferError::InvalidRecovery);
         }
@@ -436,10 +439,7 @@ fn validate_fastpay_unwrap_v3_fee_v1(
     signing_bytes_len: usize,
     input_value: u64,
 ) -> Result<(), OwnedTransferError> {
-    let required_spend = order
-        .amount
-        .checked_add(order.fee)
-        .ok_or(OwnedTransferError::Overflow)?;
+    let required_spend = unwrap_principal(order.amount, &order.asset, order.fee)?;
     let change = input_value
         .checked_sub(required_spend)
         .ok_or(OwnedTransferError::NotConserved)?;
@@ -563,6 +563,7 @@ fn validate_transfer_admission_for(
         &signed.owner_pubkey_hex,
         fee_v1_active,
         matches!(usage, FastPayAuthorityUse::Cancel),
+        Some(usage.business_height(current_height)),
     )
     .map(|_| ())
 }
@@ -645,11 +646,12 @@ fn validate_unwrap_admission_for(
     ) {
         return Err(OwnedTransferError::OwnerAuthFailed);
     }
-    let (_, input_value) = prepare_owned_unwrap(
-        ledger,
-        &unwrap_v3_semantic_order(&signed.order),
-        &signed.owner_pubkey_hex,
-    )?;
+    let semantic = unwrap_v3_semantic_order(&signed.order);
+    let height = Some(usage.business_height(current_height));
+    let (_, input_value) = prepare_fastpay_unwrap(ledger, &semantic, &signed.owner_pubkey_hex, false, height)?;
+    if semantic.asset != OWNED_NATIVE_ASSET {
+        settle_fastpay_unwrap(&mut ledger.clone(), &semantic, &signed.owner_pubkey_hex, fee_v1_active, false, height)?;
+    }
     if fee_v1_active {
         validate_fastpay_unwrap_v3_fee_v1(&signed.order, signing_bytes.len(), input_value)?;
     }
@@ -913,12 +915,13 @@ fn apply_owned_transfer_certificate_v3_at_decision(
     ensure_fastpay_inputs_unfenced(ledger, &certificate.order.inputs)?;
     let fence = transfer_confirmed_fence(certificate, decision_height, origin)?;
     ensure_fastpay_obligation_capacity(ledger, &fence.lock_id, std::iter::empty())?;
-    let outcome = apply_fastpay_transfer_outputs(
+    let outcome = apply_fastpay_transfer_outputs_at_height(
         ledger,
         &transfer_v3_semantic_order(&certificate.order),
         &certificate.owner_pubkey_hex,
         fee_v1_active,
         true,
+        Some(if origin == postfiat_types::FastPayFenceOriginV1::Consensusless { verification_height.saturating_add(1) } else { decision_height }),
     )?;
     ledger.fastpay_version_fences.push(fence);
     Ok(outcome)
@@ -985,12 +988,14 @@ fn apply_owned_unwrap_certificate_v3_at_decision(
             ),
         )?,
     )?;
+    let height = if origin == postfiat_types::FastPayFenceOriginV1::Consensusless { verification_height.saturating_add(1) } else { decision_height };
     if fee_v1_active {
         let (_, input_value) = prepare_fastpay_unwrap(
             ledger,
             &unwrap_v3_semantic_order(&certificate.order),
             &certificate.owner_pubkey_hex,
             true,
+            Some(height),
         )?;
         let signing_bytes_len = owned_unwrap_v3_signing_bytes(&certificate.order).len();
         validate_fastpay_unwrap_v3_fee_v1(&certificate.order, signing_bytes_len, input_value)?;
@@ -998,12 +1003,13 @@ fn apply_owned_unwrap_certificate_v3_at_decision(
     ensure_fastpay_inputs_unfenced(ledger, &certificate.order.inputs)?;
     let fence = unwrap_confirmed_fence(certificate, decision_height, origin)?;
     ensure_fastpay_obligation_capacity(ledger, &fence.lock_id, std::iter::empty())?;
-    let outcome = apply_fastpay_unwrap_outputs(
+    let outcome = apply_fastpay_unwrap_outputs_at_height(
         ledger,
         &unwrap_v3_semantic_order(&certificate.order),
         &certificate.owner_pubkey_hex,
         fee_v1_active,
         true,
+        Some(height),
     )?;
     ledger.fastpay_version_fences.push(fence);
     Ok(outcome)
