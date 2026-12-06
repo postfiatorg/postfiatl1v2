@@ -104,36 +104,14 @@ pub(super) fn execute(
     verifier: &Verifier,
     view: &View,
     parent: &Domains,
-    ledger: LedgerState,
-    mirror: &Mirror,
-    block: &BlockRecord,
-    archive: &BatchArchiveEntry,
-) -> io::Result<Execution> {
-    execute_or_check_candidate(verifier, view, parent, ledger, mirror, block, archive, None)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn execute_or_check_candidate(
-    verifier: &Verifier,
-    view: &View,
-    parent: &Domains,
     mut ledger: LedgerState,
     mirror: &Mirror,
     block: &BlockRecord,
     archive: &BatchArchiveEntry,
-    candidate: Option<&OrderedCommitDeltaJournal>,
 ) -> io::Result<Execution> {
     use crate::block_replay_wallet as replay;
     let genesis = &verifier.genesis;
     let height = block.header.height;
-    #[cfg(test)]
-    if candidate.is_none() {
-        EXECUTED_HEIGHTS.with(|slot| {
-            if let Some(heights) = slot.borrow_mut().as_mut() {
-                heights.push(height);
-            }
-        });
-    }
     if Some(height) != view.height().checked_add(1)
         || parent.history.count != view.height()
         || (height == 1 && block.header.parent_hash != "genesis")
@@ -196,37 +174,33 @@ pub(super) fn execute_or_check_candidate(
         post.governance.fastpay_fee_v1_activation_height(),
     )?;
     let supply = native_pft_live_total(&ledger, &post.shielded)?;
-    let receipts = if let Some(journal) = candidate {
-        if let Some(value) = &journal.ledger {
-            ledger = value.clone();
+    #[cfg(test)]
+    let payload_start = std::time::Instant::now();
+    let receipts = replay::execute_block_payload(
+        genesis,
+        block,
+        archive,
+        replay::RegistryReplayPolicy::PinnedOrdered(&[]),
+        replay::ArchivedReplayState {
+            parent_numbered_count,
+            governance: &mut post.governance,
+            ledger: &mut ledger,
+            shielded: &mut post.shielded,
+            bridge: &mut post.bridge,
+            validator_registry: &post.registry,
+        },
+        false,
+    )?;
+    #[cfg(test)]
+    EXECUTED_HEIGHTS.with(|slot| {
+        if let Some(heights) = slot.borrow_mut().as_mut() {
+            heights.push(height);
+            eprintln!(
+                "live and replay execution parity {height} {} ns",
+                payload_start.elapsed().as_nanos()
+            );
         }
-        if let Some(value) = &journal.governance {
-            post.governance = value.clone();
-        }
-        if let Some(value) = &journal.shielded {
-            post.shielded = value.clone();
-        }
-        if let Some(value) = &journal.bridge {
-            post.bridge = value.clone();
-        }
-        journal.receipt_delta.clone()
-    } else {
-        replay::execute_block_payload(
-            genesis,
-            block,
-            archive,
-            replay::RegistryReplayPolicy::PinnedOrdered(&[]),
-            replay::ArchivedReplayState {
-                parent_numbered_count,
-                governance: &mut post.governance,
-                ledger: &mut ledger,
-                shielded: &mut post.shielded,
-                bridge: &mut post.bridge,
-                validator_registry: &post.registry,
-            },
-            false,
-        )?
-    };
+    });
     // pending_attached checks uniqueness against both new and untouched rows.
     let changes = mirror.pending_attached(&ledger)?;
     verify_native_pft_transition(
@@ -259,18 +233,6 @@ pub(super) fn execute_or_check_candidate(
         parent.registry.clone(),
     )? {
         post.registry = registry;
-    }
-    if let Some(journal) = candidate {
-        if &post.registry
-            != journal
-                .validator_registry
-                .as_ref()
-                .unwrap_or(&parent.registry)
-        {
-            return Err(invalid(
-                "candidate registry differs from the certified transition",
-            ));
-        }
     }
     post.history = post.history.append(&block.header.batch_id)?;
     Ok(Execution {
@@ -457,19 +419,6 @@ impl Verifier {
         )?;
         recent.push(block.clone());
         Ok(())
-    }
-
-    pub fn record_recovered_clock(&self, block: &BlockRecord) {
-        if self.genesis.block_clock_activation_height.is_some() {
-            let height = block.header.height;
-            let mut recent = self.clock.lock().unwrap();
-            recent.retain(|r| {
-                r.header.height < height
-                    && r.header.height
-                        >= height.saturating_sub(postfiat_types::LATE_VOTE_MAX_SPAN_BLOCKS)
-            });
-            recent.push(block.clone());
-        }
     }
 
     pub fn clock(&self) -> Vec<BlockRecord> {

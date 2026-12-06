@@ -3107,7 +3107,7 @@ fn checkpoint_format_reopens_only_the_certified_suffix() -> io::Result<()> {
             crate::storage_commit::apply_transactional_ordered_commit_delta(&store, &genesis, &journal, Some(1))?;
             Ok(())
         })?;
-        assert!(heights.is_empty(), "live commit at {height} executed heights {heights:?}");
+        assert_eq!(heights, vec![height], "live and replay execution parity");
     }
     let heights = crate::keyed_ledger::trace_executions(|| {
         crate::keyed_ledger::forget_test_parent(dir.path())?;

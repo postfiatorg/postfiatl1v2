@@ -43,67 +43,34 @@ impl Redo {
             .transpose()
     }
 
-    fn restore(
-        &self,
-        store: &NodeStore,
-        verifier: &Verifier,
-        view: &postfiat_state_engine::View,
-        bytes: &[u8],
-    ) -> io::Result<(Execution, Mirror)> {
-        if self.evidence != bytes {
-            return Err(invalid("restart evidence differs from live commit"));
-        }
-        let evidence: Evidence = serde_json::from_slice(bytes)?;
-        let (snapshot, pending) = store.transactional_store()?.engine_recovery_snapshot()?;
-        let meta = snapshot.meta();
-        let h = evidence.block.header.height;
-        if !pending
-            || view.height().checked_add(1) != Some(h)
-            || meta.finalized_height != h
-            || snapshot.block(h)?.as_ref() != Some(&evidence.block)
+    fn check(&self, bytes: &[u8], block: &postfiat_state_engine::Block) -> io::Result<()> {
+        let field = if self.evidence != bytes {
+            "evidence"
+        } else if !self
+            .changes
+            .iter()
+            .map(|(k, v)| (k, v.as_ref()))
+            .eq(block.changes.iter().map(|change| match change {
+                postfiat_state_engine::Change::Put(key, value) => (key, Some(value)),
+                postfiat_state_engine::Change::Delete(key) => (key, None),
+            }))
         {
-            return Err(invalid("restart evidence differs from durable tip"));
-        }
-        let mut domains = verifier.domains(view.id())?;
-        evidence.check_parent(&domains)?;
-        domains.registry = snapshot
-            .current_state("validator_registry")?
-            .ok_or_else(|| invalid("missing registry"))?;
-        domains.governance = snapshot
-            .current_state("governance")?
-            .ok_or_else(|| invalid("missing governance"))?;
-        domains.bridge = snapshot
-            .current_state("bridge")?
-            .ok_or_else(|| invalid("missing bridge"))?;
-        domains.shielded = snapshot
-            .current_state("shielded")?
-            .ok_or_else(|| invalid("missing shielded state"))?;
-        postfiat_storage::pq_pool::hydrate(store.data_dir(), &mut domains.shielded)?;
-        domains.history = meta.ordered_history_commitment();
-        let mut rows = postfiat_types::keyed_ledger::Rows::new();
-        view.visit(|k, v| {
-            rows.insert(k.to_vec(), v.to_vec());
-            Ok(())
-        })?;
-        for (k, v) in &self.changes {
-            match v {
-                Some(v) => {
-                    rows.insert(k.clone(), v.clone());
-                }
-                None => {
-                    rows.remove(k);
-                }
-            }
-        }
-        let (ledger, mirror) = Mirror::from_rows(rows)?;
-        let execution = Execution {
-            ledger,
-            domains,
-            changes: self.changes.clone(),
-            receipts: self.receipts.clone(),
+            "ledger changes"
+        } else if self
+            .receipts
+            .iter()
+            .map(serde_json::to_vec)
+            .collect::<Result<Vec<_>, _>>()?
+            != block.receipts
+        {
+            "receipts"
+        } else {
+            return Ok(());
         };
-        evidence.checked_block(&verifier.genesis, view, &execution)?;
-        Ok((execution, mirror))
+        Err(invalid(format!(
+            "restart recovery at height {} differs in {field}",
+            block.height
+        )))
     }
 }
 
@@ -175,38 +142,39 @@ impl Runtime {
             genesis_digest,
             domains.clone(),
         )?);
-        // A durable pending WAL tip must match the locally preflighted receipt
-        // bytes as well as the signed roots. Use redb's authenticated transition
-        // while scanning that record, including an interrupted append.
         let redo = if !initialize && dir.try_exists()? {
-            let (snapshot, _) = store.transactional_store()?.engine_recovery_snapshot()?;
-            Redo::load(&snapshot)?
+            let (snapshot, pending) = store.transactional_store()?.engine_recovery_snapshot()?;
+            if pending {
+                Some((
+                    snapshot.meta().finalized_height,
+                    Redo::load(&snapshot)?
+                        .ok_or_else(|| invalid("missing committed engine transition"))?,
+                ))
+            } else {
+                None
+            }
         } else {
             None
         };
+        let pending_height = redo.as_ref().map(|(h, _)| *h);
         let opening_redo = Arc::new(Mutex::new(redo));
+
         let wal_redo = Arc::clone(&opening_redo);
         let shared = verifier.clone();
-        let recovery_store = store.clone();
         let verify = move |view: &postfiat_state_engine::View, bytes: &[u8]| {
-            let redo = wal_redo
+            let height = view.height().saturating_add(1);
+            let checked = shared
+                .verify(view, bytes)
+                .map_err(|e| invalid(format!("execution at height {height}: {e}")))?;
+            if let Some((_, redo)) = wal_redo
                 .lock()
                 .unwrap()
-                .take_if(|record| record.evidence == bytes);
-            if let Some(redo) = redo {
-                let (execution, mirror) = redo.restore(&recovery_store, &shared, view, bytes)?;
-                let evidence: Evidence = serde_json::from_slice(bytes)?;
-                let checked = evidence.checked_block(&shared.genesis, view, &execution)?;
-                shared.remember_parent(
-                    checked.id,
-                    checked.signed_root.unwrap(),
-                    execution.ledger,
-                    mirror,
-                );
-                shared.prepare(view, bytes, checked, execution.domains)?;
-                shared.record_recovered_clock(&evidence.block);
+                .as_ref()
+                .filter(|(h, _)| *h == height)
+            {
+                redo.check(bytes, &checked)?;
             }
-            shared.verify(view, bytes)
+            Ok(checked)
         };
         let mut needs_restart_anchor = false;
         let (db, ledger, mirror) = if initialize || !dir.try_exists()? {
@@ -224,7 +192,7 @@ impl Runtime {
                 .try_into()
                 .map_err(|_| invalid("invalid engine manifest pointer"))?;
             let config = match RestartAnchor::load(store, &current)? {
-                Some(anchor) => {
+                Some(anchor) if Some(anchor.height) != pending_height => {
                     let tip_id = digest(&anchor.block_hash)?;
                     verifier.set_base(tip_id, anchor.domains)?;
                     verifier.restore_clock(anchor.clock);
@@ -236,7 +204,7 @@ impl Runtime {
                         manifest: current,
                     })
                 }
-                None => {
+                _ => {
                     needs_restart_anchor = true;
                     config
                 }
@@ -335,48 +303,20 @@ impl Runtime {
                 .archived_batch(&block.header.batch_kind, &block.header.batch_id)?
                 .ok_or_else(|| invalid("missing replay payload in redb suffix"))?;
             let view = self.db.view()?;
-            let mut recovered_mirror = None;
             let mut execution = match self.prepared.take() {
                 Some((candidate, payload, result)) if candidate == block && payload == archive => {
                     result
                 }
-                _ => {
-                    let replay = execute(
-                        &self.verifier,
-                        &view,
-                        &self.domains,
-                        (*self.ledger).clone(),
-                        &self.mirror,
-                        &block,
-                        &archive,
-                    );
-                    if pending && height == meta.finalized_height {
-                        let redo = Redo::load(&redb)?
-                            .ok_or_else(|| invalid("missing committed engine transition"))?;
-                        let evidence: Evidence = serde_json::from_slice(&redo.evidence)?;
-                        if evidence.block != block || evidence.archive != archive {
-                            return Err(invalid("restart payload differs from live commit"));
-                        }
-                        match replay {
-                            Ok(result)
-                                if result.changes == redo.changes
-                                    && result.receipts == redo.receipts
-                                    && evidence.checked_block(genesis, &view, &result).is_ok() =>
-                            {
-                                result
-                            }
-                            _ => {
-                                let (result, mirror) =
-                                    redo.restore(store, &self.verifier, &view, &redo.evidence)?;
-                                self.verifier.record_recovered_clock(&block);
-                                recovered_mirror = Some(mirror);
-                                result
-                            }
-                        }
-                    } else {
-                        replay?
-                    }
-                }
+                _ => execute(
+                    &self.verifier,
+                    &view,
+                    &self.domains,
+                    (*self.ledger).clone(),
+                    &self.mirror,
+                    &block,
+                    &archive,
+                )
+                .map_err(|e| invalid(format!("execution at height {height}: {e}")))?,
             };
             for receipt in &execution.receipts {
                 if redb
@@ -387,7 +327,9 @@ impl Runtime {
                     .as_ref()
                     != Some(receipt)
                 {
-                    return Err(invalid("redb receipt differs from certified block replay"));
+                    return Err(invalid(format!(
+                        "restart recovery at height {height} differs in receipts"
+                    )));
                 }
             }
             let wrapped = self.db.preview_wrapped_root(
@@ -396,35 +338,56 @@ impl Runtime {
             )?;
             let evidence =
                 Evidence::new(&self.domains, block, archive, &execution.domains, wrapped)?;
-            let checked = evidence.checked_block(genesis, &view, &execution)?;
+            let checked = evidence
+                .checked_block(genesis, &view, &execution)
+                .map_err(|e| invalid(format!("restart recovery at height {height}: {e}")))?;
             let id = checked.id;
             let bytes = serde_json::to_vec(&evidence)?;
+            if pending && height == meta.finalized_height {
+                Redo::load(&redb)?
+                    .ok_or_else(|| invalid(format!("missing restart record at height {height}")))?
+                    .check(&bytes, &checked)?;
+            }
             self.verifier
                 .prepare(&view, &bytes, checked, execution.domains.clone())?;
             drop(view);
-            if let Some(mirror) = recovered_mirror {
+            self.mirror.advance_after(&mut execution.ledger, |_| {
                 self.db.submit(height, id, &bytes)?;
-                self.mirror = mirror;
-            } else {
-                self.mirror.advance_after(&mut execution.ledger, |_| {
-                    self.db.submit(height, id, &bytes)?;
-                    Ok(())
-                })?;
-            }
+                Ok(())
+            })?;
             self.signed_tip = Some((id, wrapped, evidence.block.header.state_root));
             self.domains = execution.domains;
             self.ledger = Arc::new(execution.ledger);
         }
-        if redb.current_state_raw("validator_registry")?.as_deref()
-            != Some(serde_json::to_vec(&self.domains.registry)?.as_slice())
-            || self.domains.history != meta.ordered_history_commitment()
-            || redb.current_state("governance")?.as_ref() != Some(&self.domains.governance)
-            || redb.current_state("shielded")?.as_ref() != Some(&self.domains.shielded)
-            || redb.current_state("bridge")?.as_ref() != Some(&self.domains.bridge)
-        {
-            return Err(invalid(
-                "redb domains differ from independently replayed engine tip",
-            ));
+        for (agrees, field) in [
+            (
+                redb.current_state_raw("validator_registry")?.as_deref()
+                    == Some(serde_json::to_vec(&self.domains.registry)?.as_slice()),
+                "registry",
+            ),
+            (
+                self.domains.history == meta.ordered_history_commitment(),
+                "history",
+            ),
+            (
+                redb.current_state("governance")?.as_ref() == Some(&self.domains.governance),
+                "governance",
+            ),
+            (
+                redb.current_state("shielded")?.as_ref() == Some(&self.domains.shielded),
+                "shielded",
+            ),
+            (
+                redb.current_state("bridge")?.as_ref() == Some(&self.domains.bridge),
+                "bridge",
+            ),
+        ] {
+            if !agrees {
+                return Err(invalid(format!(
+                    "restart recovery at height {} differs in {field}",
+                    meta.finalized_height
+                )));
+            }
         }
         if meta.finalized_height == 0
             && (meta.finalized_block_hash != "genesis"
@@ -536,13 +499,8 @@ pub(crate) fn prepare_commit(
         {
             return Ok(Vec::new());
         }
-        // An in-memory candidate retains its parent epoch. A recovered JSON journal
-        // has no epoch and must be independently executed against the current parent.
-        let attached = journal
-            .ledger
-            .as_ref()
-            .is_none_or(|ledger| runtime.mirror.is_attached(ledger));
-        let execution = execute_or_check_candidate(
+        let height = journal.height;
+        let execution = execute(
             &runtime.verifier,
             &view,
             &runtime.domains,
@@ -550,24 +508,51 @@ pub(crate) fn prepare_commit(
             &runtime.mirror,
             &journal.block,
             &journal.archive_entry,
-            attached.then_some(journal),
-        )?;
+        )
+        .map_err(|e| invalid(format!("execution at height {height}: {e}")))?;
         let parent = &runtime.domains;
         let post = &execution.domains;
-        if &post.governance != journal.governance.as_ref().unwrap_or(&parent.governance)
-            || &post.bridge != journal.bridge.as_ref().unwrap_or(&parent.bridge)
-            || &post.shielded != journal.shielded.as_ref().unwrap_or(&parent.shielded)
-            || &post.registry
-                != journal
-                    .validator_registry
-                    .as_ref()
-                    .unwrap_or(&parent.registry)
-            || journal.ordered_batch_id != journal.block.header.batch_id
-            || journal.height != journal.block.header.height
-            || execution.receipts != journal.receipt_delta
-            || (!attached && journal.ledger.as_ref() != Some(&execution.ledger))
-        {
-            return Err(invalid("candidate differs from the certified execution"));
+        let same_ledger = match &journal.ledger {
+            Some(ledger) if runtime.mirror.is_attached(ledger) => {
+                runtime.mirror.pending_attached(ledger)? == execution.changes
+            }
+            Some(ledger) => ledger == &execution.ledger,
+            None => execution.changes.is_empty(),
+        };
+        for (agrees, field) in [
+            (same_ledger, "ledger changes"),
+            (
+                &post.governance == journal.governance.as_ref().unwrap_or(&parent.governance),
+                "governance",
+            ),
+            (
+                &post.bridge == journal.bridge.as_ref().unwrap_or(&parent.bridge),
+                "bridge",
+            ),
+            (
+                &post.shielded == journal.shielded.as_ref().unwrap_or(&parent.shielded),
+                "shielded",
+            ),
+            (
+                &post.registry
+                    == journal
+                        .validator_registry
+                        .as_ref()
+                        .unwrap_or(&parent.registry),
+                "registry",
+            ),
+            (
+                journal.ordered_batch_id == journal.block.header.batch_id,
+                "batch id",
+            ),
+            (height == journal.block.header.height, "height"),
+            (execution.receipts == journal.receipt_delta, "receipts"),
+        ] {
+            if !agrees {
+                return Err(invalid(format!(
+                    "live and replay execution parity at height {height} differs in {field}"
+                )));
+            }
         }
         let wrapped = runtime.db.preview_wrapped_root(
             genesis.protocol_version,
@@ -642,25 +627,18 @@ pub(crate) fn verify_pending_redo_for_test(store: &NodeStore, genesis: &Genesis)
     let db = store.transactional_store()?;
     let (snapshot, pending) = db.engine_recovery_snapshot()?;
     assert!(pending);
-    let redo = Redo::load(&snapshot)?.unwrap();
     let mut opened = None;
     let heights = trace_executions(|| {
         opened = Some(Runtime::open(store, genesis, false)?);
         Ok(())
     })?;
     let runtime = opened.unwrap();
-    let view = runtime.db.view()?;
-    if view.height() == snapshot.meta().finalized_height {
+    let height = snapshot.meta().finalized_height;
+    if runtime.db.view()?.height() == height {
         assert!(
-            !heights.contains(&view.height()),
-            "restart must use the stored live transition for the pending WAL tip"
+            heights.contains(&height),
+            "restart recovery at height {height}"
         );
-    }
-    if view.height() < snapshot.meta().finalized_height {
-        let (execution, _) = redo.restore(store, &runtime.verifier, &view, &redo.evidence)?;
-        let evidence: Evidence = serde_json::from_slice(&redo.evidence)?;
-        let checked = evidence.checked_block(genesis, &view, &execution)?;
-        runtime.db.preflight(&redo.evidence, checked)?;
     }
     Ok(())
 }
