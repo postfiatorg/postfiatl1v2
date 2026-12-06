@@ -175,22 +175,25 @@ impl Runtime {
             genesis_digest,
             domains.clone(),
         )?);
+        // A durable pending WAL tip must match the locally preflighted receipt
+        // bytes as well as the signed roots. Use redb's authenticated transition
+        // while scanning that record, including an interrupted append.
+        let redo = if !initialize && dir.try_exists()? {
+            let (snapshot, _) = store.transactional_store()?.engine_recovery_snapshot()?;
+            Redo::load(&snapshot)?
+        } else {
+            None
+        };
+        let opening_redo = Arc::new(Mutex::new(redo));
+        let wal_redo = Arc::clone(&opening_redo);
         let shared = verifier.clone();
-        let recovery_store = NodeStore::try_new(store.data_dir())?;
-        let verify = move |view: &postfiat_state_engine::View, bytes: &[u8]| match shared
-            .verify(view, bytes)
-        {
-            Ok(block) => Ok(block),
-            Err(error) => {
-                let (snapshot, pending) = recovery_store
-                    .transactional_store()?
-                    .engine_recovery_snapshot()?;
-                if !pending {
-                    return Err(error);
-                }
-                let Some(redo) = Redo::load(&snapshot)? else {
-                    return Err(error);
-                };
+        let recovery_store = store.clone();
+        let verify = move |view: &postfiat_state_engine::View, bytes: &[u8]| {
+            let redo = wal_redo
+                .lock()
+                .unwrap()
+                .take_if(|record| record.evidence == bytes);
+            if let Some(redo) = redo {
                 let (execution, mirror) = redo.restore(&recovery_store, &shared, view, bytes)?;
                 let evidence: Evidence = serde_json::from_slice(bytes)?;
                 let checked = evidence.checked_block(&shared.genesis, view, &execution)?;
@@ -202,8 +205,8 @@ impl Runtime {
                 );
                 shared.prepare(view, bytes, checked, execution.domains)?;
                 shared.record_recovered_clock(&evidence.block);
-                shared.verify(view, bytes)
             }
+            shared.verify(view, bytes)
         };
         let mut needs_restart_anchor = false;
         let (db, ledger, mirror) = if initialize || !dir.try_exists()? {
@@ -243,6 +246,8 @@ impl Runtime {
             let (ledger, mirror) = verifier.take_parent(&db.view()?)?;
             (db, ledger, mirror)
         };
+        // A missing record is reconstructed by catch_up using live execution.
+        opening_redo.lock().unwrap().take();
         let (domains, signed_tip) = match db.tip_evidence() {
             Some(bytes) => {
                 let evidence: Evidence = serde_json::from_slice(bytes)?;
@@ -638,8 +643,19 @@ pub(crate) fn verify_pending_redo_for_test(store: &NodeStore, genesis: &Genesis)
     let (snapshot, pending) = db.engine_recovery_snapshot()?;
     assert!(pending);
     let redo = Redo::load(&snapshot)?.unwrap();
-    let runtime = Runtime::open(store, genesis, false)?;
+    let mut opened = None;
+    let heights = trace_executions(|| {
+        opened = Some(Runtime::open(store, genesis, false)?);
+        Ok(())
+    })?;
+    let runtime = opened.unwrap();
     let view = runtime.db.view()?;
+    if view.height() == snapshot.meta().finalized_height {
+        assert!(
+            !heights.contains(&view.height()),
+            "restart must use the stored live transition for the pending WAL tip"
+        );
+    }
     if view.height() < snapshot.meta().finalized_height {
         let (execution, _) = redo.restore(store, &runtime.verifier, &view, &redo.evidence)?;
         let evidence: Evidence = serde_json::from_slice(&redo.evidence)?;
