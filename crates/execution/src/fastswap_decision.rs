@@ -1,4 +1,4 @@
-use postfiat_crypto_provider::{hash_bytes, ml_dsa_65_verify_with_context};
+use postfiat_crypto_provider::hash_bytes;
 use postfiat_types::{
     FastSwapCertificateDigestV1, FastSwapCertificateV1, FastSwapCodecError, FastSwapCommitteeV1,
     FastSwapDecisionV1, FastSwapEffectsDigestV1, FastSwapEquivocationEvidenceV1, FastSwapIdV1,
@@ -125,7 +125,7 @@ pub fn verify_fastswap_new_round_vote(
         .iter()
         .find(|validator| validator.validator_id == vote.validator_id)
         .ok_or(FastSwapDecisionError::UnknownValidator)?;
-    if !ml_dsa_65_verify_with_context(
+    if !committee.verify_member_signature(
         &validator.public_key,
         &vote.signing_bytes()?,
         &vote.signature,
@@ -149,7 +149,7 @@ pub fn verify_fastswap_vote(
         .iter()
         .find(|validator| validator.validator_id == vote.validator_id)
         .ok_or(FastSwapDecisionError::UnknownValidator)?;
-    if !ml_dsa_65_verify_with_context(
+    if !committee.verify_member_signature(
         &validator.public_key,
         &vote.signing_bytes()?,
         &vote.signature,

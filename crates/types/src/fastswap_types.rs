@@ -184,7 +184,14 @@ impl FastSwapCommitteeV1 {
             return Err(FastSwapCodecError::NonCanonical("validator roster"));
         }
         let mut bytes = Vec::new();
+        let scheme = self.domain.signature_scheme()?;
+        if scheme == crate::validator_profile::ACTIVE {
+            bytes.push(crate::compact_vote::compact_scheme_tag(scheme));
+        }
         for validator in &self.validators {
+            if scheme == crate::validator_profile::ACTIVE && validator.public_key.len() != scheme.public_key_len() {
+                return Err(FastSwapCodecError::NonCanonical("validator key width"));
+            }
             append_len_bytes(&mut bytes, validator.validator_id.as_bytes())?;
             append_len_bytes(&mut bytes, &validator.public_key)?;
         }
@@ -202,6 +209,10 @@ impl FastSwapCommitteeV1 {
         Ok(())
     }
 
+    pub fn verify_member_signature(&self, key: &[u8], message: &[u8], signature: &[u8], context: &[u8]) -> bool {
+        self.domain.signature_scheme().is_ok_and(|scheme| postfiat_crypto_provider::signature::verify(scheme, key, context, message, signature).is_ok())
+    }
+
     pub fn state_commitment_bytes(&self) -> Result<Vec<u8>, FastSwapCodecError> {
         self.validate()?;
         let mut encoder = Encoder::new();
@@ -217,12 +228,17 @@ impl FastSwapCommitteeV1 {
 }
 
 impl FastSwapCommitteeDomainV1 {
-    pub fn validate(&self) -> Result<(), FastSwapCodecError> {
-        if self.fastswap_schema_version != FASTSWAP_SCHEMA_VERSION_V1 {
-            return Err(FastSwapCodecError::InvalidSchema(
-                self.fastswap_schema_version,
-            ));
+    pub fn signature_scheme(&self) -> Result<postfiat_crypto_provider::SignatureScheme, FastSwapCodecError> {
+        match self.fastswap_schema_version {
+            FASTSWAP_SCHEMA_VERSION_V1 => Ok(postfiat_crypto_provider::SignatureScheme::MlDsa65),
+            #[cfg(feature = "new-devnet-accounts")]
+            2 => Ok(crate::validator_profile::ACTIVE),
+            n => Err(FastSwapCodecError::InvalidSchema(n)),
         }
+    }
+
+    pub fn validate(&self) -> Result<(), FastSwapCodecError> {
+        self.signature_scheme()?;
         if self.chain.chain_id.is_empty()
             || self.chain.chain_id.len() > FASTSWAP_MAX_STRING_BYTES
         {

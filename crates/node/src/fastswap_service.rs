@@ -90,7 +90,11 @@ impl FastSwapValidatorServiceV1 {
         let mut base = read_fastlane_base_state(&directory.join(FASTSWAP_BASE_STATE))?;
         let committee: FastSwapCommitteeV1 =
             read_bounded_json(&directory.join(FASTSWAP_COMMITTEE))?;
-        if committee.validate().is_err() || committee.domain != base.committee {
+        if committee.validate().is_err()
+            || committee.domain != base.committee
+            || (ledger.everyday_key_owners.is_some()
+                != (committee.domain.fastswap_schema_version == 2))
+        {
             return Err(invalid_data("FastSwap committee/base-state mismatch"));
         }
         let validator = committee
@@ -119,15 +123,19 @@ impl FastSwapValidatorServiceV1 {
             FastSwapSigningKeyV1::Signer(signer)
         } else {
             let secret_key = load_validator_secret_key(data_dir, validator_id)?;
-            let self_check = postfiat_crypto_provider::ml_dsa_65_sign_with_context(
+            let self_check = postfiat_crypto_provider::signature::sign(
+                committee
+                    .domain
+                    .signature_scheme()
+                    .map_err(|_| invalid_data("FastSwap committee scheme"))?,
                 &secret_key,
-                b"fastswap-key-self-check-v1",
                 FASTSWAP_VOTE_CONTEXT_V1,
+                b"fastswap-key-self-check-v1",
             )
             .map_err(|error| {
                 invalid_data(&format!("FastSwap key self-check sign failed: {error}"))
             })?;
-            if !postfiat_crypto_provider::ml_dsa_65_verify_with_context(
+            if !committee.verify_member_signature(
                 &validator.public_key,
                 b"fastswap-key-self-check-v1",
                 &self_check,
@@ -1659,10 +1667,16 @@ impl FastSwapValidatorServiceV1 {
         payload: impl FnOnce() -> postfiat_node::FastSwapSigningPayloadV1,
     ) -> io::Result<Vec<u8>> {
         match &self.key {
-            FastSwapSigningKeyV1::File(secret_key) => {
-                ml_dsa_65_sign_with_context(secret_key, message, context)
-                    .map_err(|error| invalid_data(&format!("FastSwap signing failed: {error}")))
-            }
+            FastSwapSigningKeyV1::File(secret_key) => postfiat_crypto_provider::signature::sign(
+                self.committee
+                    .domain
+                    .signature_scheme()
+                    .map_err(|_| invalid_data("FastSwap committee scheme"))?,
+                secret_key,
+                context,
+                message,
+            )
+            .map_err(|error| invalid_data(&format!("FastSwap signing failed: {error}"))),
             FastSwapSigningKeyV1::Signer(signer) => {
                 let payload = serde_json::to_string(&payload())
                     .map_err(|error| invalid_data(&format!("FastSwap payload: {error}")))?;

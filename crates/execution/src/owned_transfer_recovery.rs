@@ -87,7 +87,7 @@ pub fn verify_fastpay_apply_ack_v1(
     ) else {
         return false;
     };
-    postfiat_crypto_provider::ml_dsa_65_verify_with_context(
+    postfiat_types::validator_profile::verify_committee_key(
         &public_key,
         &bytes,
         &signature,
@@ -117,7 +117,7 @@ fn verify_fastpay_fence_status_signature_v2(
     ) else {
         return false;
     };
-    postfiat_crypto_provider::ml_dsa_65_verify_with_context(
+    postfiat_types::validator_profile::verify_committee_key(
         &public_key,
         bytes,
         &signature,
@@ -346,6 +346,7 @@ pub fn unwrap_v3_semantic_order(
 }
 
 fn verify_fastpay_votes_v3<VoteId, VoteSignature>(
+    scheme: postfiat_crypto_provider::SignatureScheme,
     signing_bytes: &[u8],
     context: &[u8],
     validator_pks: &[(String, String)],
@@ -374,12 +375,7 @@ where
         ) else {
             continue;
         };
-        if postfiat_crypto_provider::ml_dsa_65_verify_with_context(
-            &public_key,
-            signing_bytes,
-            &signature,
-            context,
-        ) {
+        if postfiat_crypto_provider::signature::verify(scheme, &public_key, context, signing_bytes, &signature).is_ok() {
             valid += 1;
         }
     }
@@ -685,6 +681,7 @@ pub fn verify_owned_transfer_certificate_v3_with_owner_profile(
         .map(|vote| (vote.validator_id.as_str(), vote.signature_hex.as_str()))
         .collect::<Vec<_>>();
     let valid = verify_fastpay_votes_v3(
+        authority.committee_scheme(),
         &signing_bytes,
         OWNED_TRANSFER_CONTEXT_V3,
         validator_pks,
@@ -752,6 +749,7 @@ pub fn verify_owned_unwrap_certificate_v3_with_owner_profile(
         .map(|vote| (vote.validator_id.as_str(), vote.signature_hex.as_str()))
         .collect::<Vec<_>>();
     let valid = verify_fastpay_votes_v3(
+        authority.committee_scheme(),
         &signing_bytes,
         OWNED_UNWRAP_CONTEXT_V3,
         validator_pks,
@@ -1602,7 +1600,7 @@ pub fn verify_fastpay_cancel_attestation_v1(
     ) else {
         return false;
     };
-    postfiat_crypto_provider::ml_dsa_65_verify_with_context(
+    postfiat_types::validator_profile::verify_committee_key(
         &public_key,
         &bytes,
         &signature,
@@ -2099,6 +2097,8 @@ pub fn execute_fastpay_recovery_governance_update_with_rules_v1(
     committee_rules_v1_active: bool,
 ) -> Result<FastPayRecoveryGovernanceOutcomeV1, String> {
     bootstrap.validate_payload_binding()?;
+    let expected = if ledger.everyday_key_owners.is_some() { postfiat_types::validator_profile::ACTIVE } else { postfiat_crypto_provider::SignatureScheme::MlDsa65 };
+    if bootstrap.payload.committee.scheme()? != expected { return Err("FastPay committee suite differs from chain profile".into()); }
     let next_policy = &bootstrap.payload.policy;
     if !next_policy.retired_schemes.is_empty() && ledger.everyday_key_owners.is_none() {
         return Err("suite retirement requires the root account profile".into());

@@ -258,7 +258,7 @@ pub fn prepare_next_fastpay_committee(
         ));
     }
 
-    let mut committee = postfiat_types::FastPayRecoveryCommitteeV1::from_public_keys(
+    let mut committee = postfiat_types::FastPayRecoveryCommitteeV1::from_public_keys_for_scheme(
         previous.chain_id.clone(),
         previous.genesis_hash.clone(),
         previous.protocol_version,
@@ -269,6 +269,7 @@ pub fn prepare_next_fastpay_committee(
         valid_from,
         new_orders_through,
         members,
+        previous.scheme()?,
     )?;
     if inputs.commitment_version == postfiat_types::FastPayRecoveryCommitmentVersion::V1 {
         if previous.commitment_version()? == postfiat_types::FastPayRecoveryCommitmentVersion::V2 {
@@ -472,9 +473,9 @@ pub fn fastpay_committee_prepare(
             .into_iter()
             .filter(|record| active.contains(&record.node_id))
             .map(|record| {
-                if record.algorithm_id != ML_DSA_65_ALGORITHM {
+                if genesis.validator_scheme(&record.algorithm_id).is_err() {
                     return Err(refused(format!(
-                        "{} registry key is not ML-DSA-65",
+                        "{} registry key differs from the genesis scheme",
                         record.node_id
                     )));
                 }

@@ -164,6 +164,16 @@ pub struct FastPayRecoveryCommitteeV1 {
 }
 
 impl FastPayRecoveryCommitteeV1 {
+    pub fn scheme(&self) -> Result<postfiat_crypto_provider::SignatureScheme, String> {
+        let first = self.validators.first().ok_or("empty FastPay roster")?;
+        let scheme = crate::validator_profile::signer_scheme(&first.algorithm_id)?;
+        if !matches!(scheme, postfiat_crypto_provider::SignatureScheme::MlDsa65 | crate::validator_profile::ACTIVE)
+            || self.validators.iter().any(|v| v.algorithm_id != first.algorithm_id) {
+            return Err("FastPay committee must use one active ML suite".into());
+        }
+        Ok(scheme)
+    }
+
     pub fn from_public_keys(
         chain_id: String,
         genesis_hash: String,
@@ -171,7 +181,21 @@ impl FastPayRecoveryCommitteeV1 {
         committee_epoch: u64,
         valid_from_height: u64,
         new_orders_through_height: u64,
+        validator_public_keys: Vec<(String, String)>,
+    ) -> Result<Self, String> {
+        Self::from_public_keys_for_scheme(chain_id, genesis_hash, protocol_version, committee_epoch, valid_from_height, new_orders_through_height, validator_public_keys, postfiat_crypto_provider::SignatureScheme::MlDsa65)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_public_keys_for_scheme(
+        chain_id: String,
+        genesis_hash: String,
+        protocol_version: u32,
+        committee_epoch: u64,
+        valid_from_height: u64,
+        new_orders_through_height: u64,
         mut validator_public_keys: Vec<(String, String)>,
+        scheme: postfiat_crypto_provider::SignatureScheme,
     ) -> Result<Self, String> {
         validator_public_keys.sort_by(|left, right| left.0.cmp(&right.0));
         if validator_public_keys
@@ -185,7 +209,7 @@ impl FastPayRecoveryCommitteeV1 {
             .map(
                 |(validator_id, public_key_hex)| FastPayRecoveryValidatorV1 {
                     validator_id,
-                    algorithm_id: FASTSWAP_ML_DSA_65.to_string(),
+                    algorithm_id: scheme.algorithm_id().into(),
                     public_key_hex,
                 },
             )
@@ -250,10 +274,11 @@ impl FastPayRecoveryCommitteeV1 {
             bytes.extend_from_slice(&self.new_orders_through_height.to_be_bytes());
         }
         bytes.extend_from_slice(&(self.validators.len() as u64).to_be_bytes());
+        let scheme = self.scheme()?;
         let mut previous = None;
         for validator in &self.validators {
             if validator.validator_id.is_empty()
-                || validator.algorithm_id != FASTSWAP_ML_DSA_65
+                || (scheme == crate::validator_profile::ACTIVE && (version != FastPayRecoveryCommitmentVersion::V2 || validator.public_key_hex.len() != scheme.public_key_len()*2))
                 || previous.is_some_and(|value| value >= validator.validator_id.as_str())
             {
                 return Err("FastPay recovery validators are not canonical".to_string());
@@ -261,7 +286,7 @@ impl FastPayRecoveryCommitteeV1 {
             validate_lower_hex_max(
                 "fastpay_committee.public_key_hex",
                 &validator.public_key_hex,
-                MAX_TRANSFER_PUBLIC_KEY_HEX_LEN,
+                if scheme == crate::validator_profile::ACTIVE { scheme.public_key_len()*2 } else { MAX_TRANSFER_PUBLIC_KEY_HEX_LEN },
             )?;
             fastpay_commit_text(&mut bytes, &validator.validator_id);
             fastpay_commit_text(&mut bytes, &validator.algorithm_id);

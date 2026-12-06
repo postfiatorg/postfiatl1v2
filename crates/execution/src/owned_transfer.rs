@@ -324,7 +324,7 @@ pub fn verify_owned_certificate_with_owner_profile(
         ) else {
             continue;
         };
-        if postfiat_crypto_provider::ml_dsa_65_verify_with_context(&pk, &bytes, &sig, OWNED_TRANSFER_CONTEXT) {
+        if postfiat_crypto_provider::signature::verify(authority.committee_scheme(), &pk, OWNED_TRANSFER_CONTEXT, &bytes, &sig).is_ok() {
             valid += 1;
         }
     }
@@ -371,7 +371,7 @@ pub fn verify_owned_unwrap_certificate_with_owner_profile(
         ) else {
             continue;
         };
-        if postfiat_crypto_provider::ml_dsa_65_verify_with_context(&pk, &bytes, &sig, OWNED_UNWRAP_CONTEXT) {
+        if postfiat_crypto_provider::signature::verify(authority.committee_scheme(), &pk, OWNED_UNWRAP_CONTEXT, &bytes, &sig).is_ok() {
             valid += 1;
         }
     }
@@ -431,6 +431,10 @@ pub enum OwnedAccountAuthority<'a> {
 }
 
 impl OwnedAccountAuthority<'_> {
+    pub(crate) fn committee_scheme(self) -> postfiat_crypto_provider::SignatureScheme {
+        if matches!(self, Self::Legacy) { postfiat_crypto_provider::SignatureScheme::MlDsa65 } else { postfiat_types::validator_profile::ACTIVE }
+    }
+
     fn guarded(self) -> bool {
         #[cfg(feature = "new-devnet-accounts")]
         if let Self::Epoch(row, _) = self {

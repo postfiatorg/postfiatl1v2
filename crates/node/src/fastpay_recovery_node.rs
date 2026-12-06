@@ -2166,11 +2166,21 @@ fn sign_for_fastpay_committee(
     }
     let public_key = local_fastpay_signer_public_key(data_dir, committee, validator_id)?;
     let secret_key = load_owned_validator_secret_key(data_dir, validator_id)?;
-    let signature = ml_dsa_65_sign_with_context(&secret_key, message, context)
-        .map_err(|error| io::Error::other(format!("FastPay committee sign failed: {error}")))?;
+    let scheme = committee.scheme().map_err(fastpay_invalid_data)?;
+    let signature =
+        postfiat_crypto_provider::signature::sign(scheme, &secret_key, context, message)
+            .map_err(|error| io::Error::other(format!("FastPay committee sign failed: {error}")))?;
     // Public metadata in validator_keys.json does not prove the private key's
     // identity. Verify the actual signature before reserving locks or applying.
-    if !ml_dsa_65_verify_with_context(&public_key, message, &signature, context) {
+    if postfiat_crypto_provider::signature::verify(
+        scheme,
+        &public_key,
+        context,
+        message,
+        &signature,
+    )
+    .is_err()
+    {
         return Err(fastpay_invalid_data(
             "local signing key cannot sign for the replicated FastPay committee",
         ));

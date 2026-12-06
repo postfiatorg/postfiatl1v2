@@ -1,6 +1,5 @@
 use crate::fastswap_bridge::asset_definition_hash;
 use crate::fastswap_checkpoint::verify_fastlane_checkpoint_certificate;
-use postfiat_crypto_provider::ml_dsa_65_verify_with_context;
 use postfiat_types::{
     FastAssetIdV1, FastAssetRuleV1, FastHolderPermitV1, FastLaneCheckpointCertificateV1,
     FastLaneControlActionV1, FastLaneControlCertificateV1, FastLanePrepareFenceV1,
@@ -41,6 +40,14 @@ pub fn execute_fastswap_governance_bootstrap(
     bootstrap: &FastSwapGovernanceBootstrapV1,
     finalized_height: u64,
 ) -> Result<(), FastSwapControlError> {
+    let expected = if ledger.everyday_key_owners.is_some() {
+        2
+    } else {
+        FASTSWAP_SCHEMA_VERSION_V1
+    };
+    if bootstrap.payload.committee.domain.fastswap_schema_version != expected {
+        return Err(FastSwapControlError::InvalidBootstrap);
+    }
     bootstrap
         .validate_payload()
         .map_err(|_| FastSwapControlError::InvalidBootstrap)?;
@@ -122,7 +129,7 @@ pub fn verify_fastlane_control_certificate(
             .iter()
             .find(|validator| validator.validator_id == vote.validator_id)
             .ok_or(FastSwapControlError::InvalidControlCertificate)?;
-        if !ml_dsa_65_verify_with_context(
+        if !committee.verify_member_signature(
             &validator.public_key,
             &vote
                 .signing_bytes()
@@ -420,7 +427,9 @@ pub fn register_fastswap_committee(
         if committee.domain.committee_epoch != previous.domain.committee_epoch.saturating_add(1) {
             return Err(FastSwapControlError::CommitteeEpochGap);
         }
-        if committee.domain.chain != previous.domain.chain {
+        if committee.domain.chain != previous.domain.chain
+            || committee.domain.fastswap_schema_version != previous.domain.fastswap_schema_version
+        {
             return Err(FastSwapControlError::CommitteeChainMismatch);
         }
         let certificate = final_checkpoint.ok_or(FastSwapControlError::MissingFinalCheckpoint)?;
