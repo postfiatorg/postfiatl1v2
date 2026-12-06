@@ -3896,7 +3896,7 @@ pub struct LedgerState {
 
 impl LedgerState {
     pub fn everyday_cutoff(&self) -> Option<u64> {
-        if self.everyday_key_owners.is_none() { return None; }
+        self.everyday_key_owners.as_ref()?;
         let lane = self.fastpay_recovery_policy.as_ref()
             .and_then(|p| p.retired_schemes.get(root_accounts::EVERYDAY.algorithm_id()).copied());
         self.everyday_retirement_height.into_iter().chain(lane).min()

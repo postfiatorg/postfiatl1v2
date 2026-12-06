@@ -477,17 +477,22 @@ pub fn execute_fastlane_deposit_with_compatibility(
         return Err(FastLaneBridgeError::ZeroAmount);
     }
     if root_accounts_active {
-        if !crate::verify_lane_account(
-            ledger,
-            &deposit.source_address,
-            &signed.algorithm_id,
-            &deposit.source_pubkey,
-            FASTLANE_DEPOSIT_CONTEXT_V1,
-            &deposit
-                .signing_bytes()
-                .map_err(|_| FastLaneBridgeError::Codec)?,
-            &signed.signature,
-        ) {
+        if ledger.everyday_retired(finalized_height)
+            || ledger
+                .account(&deposit.source_address)
+                .is_some_and(|a| a.spending_guard_enabled())
+            || !crate::verify_lane_account(
+                ledger,
+                &deposit.source_address,
+                &signed.algorithm_id,
+                &deposit.source_pubkey,
+                FASTLANE_DEPOSIT_CONTEXT_V1,
+                &deposit
+                    .signing_bytes()
+                    .map_err(|_| FastLaneBridgeError::Codec)?,
+                &signed.signature,
+            )
+        {
             return Err(FastLaneBridgeError::InvalidSignature);
         }
     } else {
@@ -659,6 +664,30 @@ pub fn execute_fastlane_deposit_with_compatibility(
             .checked_sub(deposit.fee_pft)
             .ok_or(FastLaneBridgeError::InsufficientBalance)?;
         account.sequence = deposit.sequence;
+    }
+    if root_accounts_active {
+        let account = &mut next.accounts[account_index];
+        if account.balance < crate::ACCOUNT_RESERVE {
+            return Err(FastLaneBridgeError::InsufficientBalance);
+        }
+        let auth = account
+            .root_authority
+            .as_mut()
+            .ok_or(FastLaneBridgeError::SourceKeyMismatch)?;
+        let native = u128::from(deposit.fee_pft)
+            + if deposit.asset_id == FastAssetIdV1::native_pft() {
+                u128::from(deposit.amount_atoms)
+            } else {
+                0
+            };
+        auth.spending = auth
+            .spending
+            .after_debit(
+                finalized_height,
+                compatibility.account_window_blocks,
+                native,
+            )
+            .map_err(|_| FastLaneBridgeError::InsufficientBalance)?;
     }
     add_reserve(
         &mut next.fast_lane_reserves,

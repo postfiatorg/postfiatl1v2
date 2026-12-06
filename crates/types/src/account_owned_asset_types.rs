@@ -471,6 +471,10 @@ pub struct SignedOwnedUnwrapOrder {
 }
 
 impl Account {
+    pub fn spending_guard_enabled(&self) -> bool {
+        self.root_authority.as_ref().and_then(|a| a.epochs.last()).is_some_and(|e| e.guard)
+    }
+
     pub fn new(address: impl Into<String>, balance: u64, public_key_hex: Option<String>) -> Self {
         Self {
             address: address.into(),

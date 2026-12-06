@@ -26,7 +26,7 @@ postfiat-root-account export-root-public CHAIN GENESIS_HEX VERSION ROOT_BACKUP P
 postfiat-root-account everyday EVERYDAY_BACKUP PUBLIC_KEY_FILE
 postfiat-root-account export-public EVERYDAY_BACKUP PUBLIC_KEY_FILE
 postfiat-root-account consent CHAIN GENESIS_HEX VERSION ROOT_ADDRESS KEY_EPOCH EVERYDAY_BACKUP CONSENT_FILE
-postfiat-root-account appoint CHAIN GENESIS_HEX VERSION ROOT_BACKUP CONSENT_FILE FEE TX_FILE
+postfiat-root-account appoint CHAIN GENESIS_HEX VERSION ROOT_BACKUP CONSENT_FILE FEE TX_FILE [INITIAL_LIMIT]
 postfiat-root-account payment-limit CHAIN GENESIS_HEX VERSION ROOT_BACKUP KEY_EPOCH ATOMS|off FEE TX_FILE [ROOT_SEQUENCE]
 postfiat-root-account fastpay-guard CHAIN GENESIS_HEX VERSION ROOT_BACKUP KEY_EPOCH on|off FEE TX_FILE
 postfiat-root-account replace CHAIN GENESIS_HEX VERSION ROOT_BACKUP CONSENT_FILE ROOT_SEQUENCE KEY_EPOCH FEE TX_FILE
@@ -357,11 +357,15 @@ fn run(args: &[String]) -> Result<(), String> {
             let root: RootBackup = serde_json::from_slice(&bounded_read(path, 4096)?)
                 .map_err(|_| "invalid root backup")?;
             d.chain_hash = hash;
-            let consent: postfiat_types::EverydayKeyAppointment =
+            let mut consent: postfiat_types::EverydayKeyAppointment =
                 serde_json::from_slice(&bounded_read(public, 12 * 1024)?)
                     .map_err(|_| "invalid public appointment consent")?;
             let pk = consent.everyday_key()?;
             let (seq, epoch, fee, output, op) = match (*cmd, tail) {
+                ("appoint", [fee, out, limit]) => {
+                    consent.initial_limit = Some(number(limit)?);
+                    (1, 0, number(fee)?, out, Operation::Appoint(consent))
+                }
                 ("appoint", [fee, out]) => (1, 0, number(fee)?, out, Operation::Appoint(consent)),
                 ("replace", [seq, epoch, fee, out]) => (
                     number(seq)?,

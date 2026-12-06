@@ -183,6 +183,7 @@ fn account_schemes(genesis: &Genesis, root_control: bool) -> AllowedSchemes {
 enum AccountAuthError {
     SenderMismatch,
     BadSignature,
+    #[cfg_attr(not(feature = "new-devnet-accounts"), allow(dead_code))]
     Retired,
 }
 impl AccountAuthError {
@@ -308,6 +309,29 @@ fn verify_account_signature(
         signature,
     )
     .map_err(|_| BadSignature)
+}
+
+fn everyday_asset_needs_root(ledger: &LedgerState, op: &AssetTransactionOperation, height: u64) -> bool {
+    use AssetTransactionOperation::*;
+    match op {
+        FundProtection(_) | ExternalLaneReleaseV1(_) | BridgeHoldClaim(_)
+        | PftlUniswapDestinationConsume(_) | PftlUniswapRefundSource(_) | PftlUniswapReturnImport(_) => false,
+        VaultBridgeDepositClaim(claim) => claim.claimer != claim.recipient,
+        PftlUniswapOrderRelease(release) => !ledger.pftl_uniswap_routes.iter()
+            .find(|route| route.route_id == release.route_id)
+            .and_then(|route| route.v2.as_ref())
+            .and_then(|v2| v2.active_reservations.get(&release.reservation_id))
+            .is_some_and(|reservation| height > reservation.expires_at_height),
+        _ => true,
+    }
+}
+
+fn check_guarded_debit(genesis: &Genesis, source: &mut postfiat_types::Account, height: u64,
+    native: u128, discretionary: bool) -> Result<(), &'static str> {
+    if genesis.root_account_hash.is_some() && discretionary && source.spending_guard_enabled() {
+        return Err("guard_requires_root");
+    }
+    meter_native_debit(genesis, source, Some(height), native)
 }
 
 /// Track an everyday-authorized native debit on the committing account.
@@ -1362,6 +1386,15 @@ fn execute_asset_transaction_with_checked_preimage(
     }
     source.balance = source_after_fee;
     if control.is_none() {
+        let op = &transaction.unsigned.operation;
+        let native = u128::from(transaction.unsigned.fee) + match op {
+            AssetTransactionOperation::FundProtection(funding) => u128::from(funding.amount),
+            _ => 0,
+        };
+        if let Err(code) = check_guarded_debit(genesis, source, block_height, native,
+            genesis.root_account_hash.is_some() && everyday_asset_needs_root(ledger, op, block_height)) {
+            return Receipt::rejected(tx_id, code, "account spending policy");
+        }
         source.sequence = expected_sequence;
     } else if let Some(authority) = &mut source.root_authority {
         authority.protection_fees -= protected_charge;
@@ -1464,6 +1497,7 @@ fn execute_asset_transaction_with_checked_preimage(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AtomicSwapOwnerPreparation {
+    spending: Option<postfiat_types::root_accounts::SpendingMeter>,
     balance_after_fee: u64,
     pre_sequence: u64,
 }
@@ -1781,7 +1815,14 @@ fn prepare_atomic_swap_owner(
     if let Some(message) = account_reserve_violation(&leg.owner, balance_after_fee) {
         return Err(("below_account_reserve", message));
     }
+    let spending = if genesis.root_account_hash.is_some() {
+        if account.spending_guard_enabled() { return Err(("guard_requires_root", "guarded swap leg requires root approval".into())); }
+        let auth = account.root_authority.as_ref().ok_or(("missing_account_authority", "missing appointment".to_string()))?;
+        let width = genesis.account_window_blocks.map_or(100, |width| width.get());
+        Some(auth.spending.after_debit(block_height, width, u128::from(leg.fee)).map_err(|code| (code, "swap fee exceeds spending policy".to_string()))?)
+    } else { None };
     Ok(AtomicSwapOwnerPreparation {
+        spending,
         balance_after_fee,
         pre_sequence: account.sequence,
     })
@@ -1801,6 +1842,9 @@ fn apply_atomic_swap_owner_fee(
     })?;
     if account.public_key_hex.is_none() {
         account.public_key_hex = Some(authorization.public_key_hex.clone());
+    }
+    if let (Some(auth), Some(spending)) = (&mut account.root_authority, prepared.spending) {
+        auth.spending = spending;
     }
     account.balance = prepared.balance_after_fee;
     account.sequence = leg.sequence;
@@ -2110,6 +2154,13 @@ fn execute_escrow_transaction_inner(
     source.balance = source_after_fee;
     source.sequence = expected_sequence;
 
+    let native = u128::from(transaction.unsigned.fee) + match &transaction.unsigned.operation {
+        EscrowTransactionOperation::EscrowCreate(create) if create.asset_id == NATIVE_PFT_ESCROW_ASSET_ID => u128::from(create.amount),
+        _ => 0
+    };
+    if let Err(code) = check_guarded_debit(genesis, source, block_height, native, !matches!(transaction.unsigned.operation, EscrowTransactionOperation::EscrowFinish(_))) {
+        return Receipt::rejected(tx_id, code, "account spending policy");
+    }
     if let Err((code, message)) = apply_escrow_operation(
         genesis,
         &mut next_ledger,
@@ -2346,6 +2397,10 @@ fn execute_nft_transaction_inner(
     source.balance = source_after_fee;
     source.sequence = expected_sequence;
 
+    let native = u128::from(transaction.unsigned.fee) + 0;
+    if let Err(code) = check_guarded_debit(genesis, source, block_height, native, true) {
+        return Receipt::rejected(tx_id, code, "account spending policy");
+    }
     if let Err((code, message)) = apply_nft_operation(
         genesis,
         &mut next_ledger,
@@ -2589,6 +2644,16 @@ pub fn execute_offer_transaction_with_compatibility(
     source.balance = source_after_fee;
     source.sequence = expected_sequence;
 
+    let native = u128::from(transaction.unsigned.fee) + match &transaction.unsigned.operation {
+        OfferTransactionOperation::OfferCreate(create) => {
+            u128::from(if create.taker_gets_asset_id == NATIVE_PFT_ESCROW_ASSET_ID {create.taker_gets_amount} else {0})
+                + u128::from(if state_expansion_fee != 0 { OFFER_OBJECT_RESERVE } else { 0 })
+        },
+        _ => 0
+    };
+    if let Err(code) = check_guarded_debit(genesis, source, block_height, native, !matches!(transaction.unsigned.operation, OfferTransactionOperation::OfferPruneIneligible(_))) {
+        return Receipt::rejected(tx_id, code, "account spending policy");
+    }
     let offer_outcome = match apply_offer_operation(
         genesis,
         &mut next_ledger,

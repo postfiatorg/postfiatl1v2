@@ -264,15 +264,20 @@ impl SignedPftlSwapIntentV1 {
         let ledger = store.read_ledger()?;
         let public = hex_to_bytes(&self.public_key_hex).map_err(invalid_data)?;
         let signature = hex_to_bytes(&self.signature_hex).map_err(invalid_data)?;
-        if !postfiat_execution::verify_lane_account(
-            &ledger,
-            &self.intent.principal,
-            &self.algorithm_id,
-            &public,
-            PFTL_SWAP_INTENT_SIGNATURE_CONTEXT_V1,
-            &self.intent.signing_bytes()?,
-            &signature,
-        ) {
+        if ledger.everyday_retired(store.read_chain_tip()?.height)
+            || ledger
+                .account(&self.intent.principal)
+                .is_some_and(|a| a.spending_guard_enabled())
+            || !postfiat_execution::verify_lane_account(
+                &ledger,
+                &self.intent.principal,
+                &self.algorithm_id,
+                &public,
+                PFTL_SWAP_INTENT_SIGNATURE_CONTEXT_V1,
+                &self.intent.signing_bytes()?,
+                &signature,
+            )
+        {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "invalid appointed swap principal",

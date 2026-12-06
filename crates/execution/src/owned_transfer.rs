@@ -1161,16 +1161,16 @@ pub fn apply_owned_deposit(
     signed: &postfiat_types::SignedOwnedDepositV1,
     finalized_height: u64,
 ) -> Result<postfiat_types::OwnedObject, OwnedTransferError> {
-    apply_owned_deposit_for_profile(ledger, signed, finalized_height, false)
+    apply_owned_deposit_for_profile(ledger, signed, finalized_height, crate::AssetExecutionCompatibility::strict())
 }
 
 fn apply_owned_deposit_for_profile(
     ledger: &mut LedgerState,
     signed: &postfiat_types::SignedOwnedDepositV1,
     finalized_height: u64,
-    root_accounts_active: bool,
+    compatibility: crate::AssetExecutionCompatibility,
 ) -> Result<postfiat_types::OwnedObject, OwnedTransferError> {
-    let root_accounts_active = root_accounts_active || ledger.everyday_key_owners.is_some();
+    let root_accounts_active = compatibility.root_accounts_active || ledger.everyday_key_owners.is_some();
     let deposit = &signed.deposit;
     if deposit.asset != OWNED_NATIVE_ASSET {
         return Err(OwnedTransferError::UnsupportedAsset);
@@ -1182,7 +1182,9 @@ fn apply_owned_deposit_for_profile(
         return Err(OwnedTransferError::Expired);
     }
     if root_accounts_active {
-        if !crate::verify_lane_account(ledger, &deposit.source_address, &signed.algorithm_id, &deposit.source_pubkey,
+        if ledger.everyday_retired(finalized_height)
+            || ledger.account(&deposit.source_address).is_some_and(|a| a.spending_guard_enabled())
+            || !crate::verify_lane_account(ledger, &deposit.source_address, &signed.algorithm_id, &deposit.source_pubkey,
         postfiat_types::OWNED_DEPOSIT_CONTEXT_V1, &deposit.signing_bytes().map_err(|_| OwnedTransferError::InvalidDomain)?, &signed.signature) || deposit.destination_owner_pubkey.len() != postfiat_types::root_accounts::EVERYDAY.public_key_len() {
             return Err(OwnedTransferError::OwnerAuthFailed);
         }
@@ -1246,6 +1248,12 @@ fn apply_owned_deposit_for_profile(
         .balance
         .checked_sub(debit)
         .ok_or(OwnedTransferError::NotConserved)?;
+    if root_accounts_active {
+        if account.balance < crate::ACCOUNT_RESERVE { return Err(OwnedTransferError::NotConserved); }
+        let auth = account.root_authority.as_mut().ok_or(OwnedTransferError::OwnerAuthFailed)?;
+        auth.spending = auth.spending.after_debit(finalized_height, compatibility.account_window_blocks, debit.into())
+            .map_err(|_| OwnedTransferError::NotConserved)?;
+    }
     account.sequence = deposit.sequence;
     if account.public_key_hex.is_none() {
         account.public_key_hex = Some(source_pubkey_hex);

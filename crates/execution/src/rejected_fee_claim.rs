@@ -31,6 +31,7 @@ pub const FEE_CLAIM_EXCLUDED_REJECTION_CODES: &[&str] = &[
     "root_profile_inactive",
     "everyday_scheme_retired",
     "guard_limit_exceeded",
+    "guard_requires_root",
     "guard_meter_overflow",
     "bad_guard_height",
     "swap_expired",
@@ -312,6 +313,11 @@ pub fn claim_rejected_asset_transaction_fee(
     block_height: u64,
     compatibility: AssetExecutionCompatibility,
 ) -> Receipt {
+    if genesis.root_account_hash.is_some()
+        && ledger.account(&transaction.unsigned.source).is_some_and(|a| a.spending_guard_enabled())
+        && everyday_asset_needs_root(ledger, &transaction.unsigned.operation, block_height) {
+        return receipt;
+    }
     if transaction.unsigned.operation.is_root_control() || !fee_claim_requested(&receipt, block_height, compatibility)
         || transaction
             .validate_for_account_schemes(
@@ -360,6 +366,11 @@ pub fn claim_rejected_escrow_transaction_fee(
     block_height: u64,
     compatibility: AssetExecutionCompatibility,
 ) -> Receipt {
+    if genesis.root_account_hash.is_some()
+        && ledger.account(&transaction.unsigned.source).is_some_and(|a| a.spending_guard_enabled())
+        && !matches!(transaction.unsigned.operation, EscrowTransactionOperation::EscrowFinish(_)) {
+        return receipt;
+    }
     if !fee_claim_requested(&receipt, block_height, compatibility)
         || transaction.validate().is_err()
     {
@@ -404,6 +415,10 @@ pub fn claim_rejected_nft_transaction_fee(
     block_height: u64,
     compatibility: AssetExecutionCompatibility,
 ) -> Receipt {
+    if genesis.root_account_hash.is_some()
+        && ledger.account(&transaction.unsigned.source).is_some_and(|a| a.spending_guard_enabled()) {
+        return receipt;
+    }
     if !fee_claim_requested(&receipt, block_height, compatibility)
         || transaction.validate().is_err()
     {
@@ -448,6 +463,11 @@ pub fn claim_rejected_offer_transaction_fee(
     block_height: u64,
     compatibility: AssetExecutionCompatibility,
 ) -> Receipt {
+    if genesis.root_account_hash.is_some()
+        && ledger.account(&transaction.unsigned.source).is_some_and(|a| a.spending_guard_enabled())
+        && !matches!(transaction.unsigned.operation, OfferTransactionOperation::OfferPruneIneligible(_)) {
+        return receipt;
+    }
     if !fee_claim_requested(&receipt, block_height, compatibility)
         || transaction.validate().is_err()
     {

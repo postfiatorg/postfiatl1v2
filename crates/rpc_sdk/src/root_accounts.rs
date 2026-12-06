@@ -174,6 +174,7 @@ impl EverydayBackup {
         domain.validate()?;
         let key = self.restore()?;
         let mut appointment = postfiat_types::EverydayKeyAppointment {
+            initial_limit: None,
             account: owner.to_string(),
             epoch,
             everyday_public_key_base64: STANDARD.encode(&key.public_key),

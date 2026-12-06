@@ -132,21 +132,31 @@ fn protective_receipts(
     height: u64,
     compatibility: AssetExecutionCompatibility,
 ) -> std::collections::VecDeque<Receipt> {
-    batch
+    let roots: Vec<_> = batch
         .asset_transactions
         .iter()
         .filter(|tx| tx.unsigned.operation.is_root_control())
-        .map(|tx| {
-            execute_asset_transaction_with_compatibility_and_orchard(
-                genesis,
-                ledger,
-                tx,
-                height,
-                compatibility,
-                &[],
-            )
-        })
-        .collect()
+        .collect();
+    let (protective, other): (Vec<_>, Vec<_>) = roots.iter().enumerate().partition(|(_, tx)| {
+        let op = &tx.unsigned.operation;
+        matches!(op, AssetTransactionOperation::ReplaceEverydayKey(_))
+            || (matches!(op, AssetTransactionOperation::SetFastPayGuard(_))
+                && ledger
+                    .account(&tx.unsigned.source)
+                    .is_some_and(|a| op.can_use_prepaid_edit(a)))
+    });
+    let mut receipts = vec![None; roots.len()];
+    for (index, tx) in protective.into_iter().chain(other) {
+        receipts[index] = Some(execute_asset_transaction_with_compatibility_and_orchard(
+            genesis,
+            ledger,
+            tx,
+            height,
+            compatibility,
+            &[],
+        ));
+    }
+    receipts.into_iter().flatten().collect()
 }
 
 pub(super) fn execute_transparent_batch_with_orchard(

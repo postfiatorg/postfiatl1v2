@@ -30,7 +30,10 @@ pub(super) fn apply_control(
             "control does not match current appointment".into(),
         ));
     }
-    let spending = current.map(|a| a.spending).unwrap_or_default();
+    let mut spending = current.map(|a| a.spending).unwrap_or_default();
+    if first {
+        spending.limit = op.initial_limit;
+    }
     let free_edit = first || (current.is_some_and(|a| a.free_edit) && tx.unsigned.fee > 0);
     let protection_fees = current.map_or(0, |a| a.protection_fees);
     let epoch = op
@@ -59,11 +62,12 @@ pub(super) fn apply_control(
         tx.unsigned.protocol_version,
     )
     .map_err(|error| ("invalid_appointment_consent", error))?;
-    let guard = ledger
-        .account(&op.account)
-        .and_then(|a| a.root_authority.as_ref())
-        .and_then(|a| a.epochs.last())
-        .is_some_and(|e| e.guard);
+    let guard = op.initial_limit.is_some()
+        || ledger
+            .account(&op.account)
+            .and_then(|a| a.root_authority.as_ref())
+            .and_then(|a| a.epochs.last())
+            .is_some_and(|e| e.guard);
     let account = ledger.account_mut(&op.account).expect("checked account");
     let epochs = advance_epoch(account, epoch, &key_hex, guard, block_height)?;
     ledger

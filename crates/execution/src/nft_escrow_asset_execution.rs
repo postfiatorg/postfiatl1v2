@@ -829,6 +829,7 @@ fn refund_issued_asset_escrow_to_owner(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AssetExecutionCompatibility {
     root_accounts_active: bool,
+    account_window_blocks: u64,
     pub allow_legacy_nav_subscription_source_root: bool,
     pub allow_legacy_cash_omitted_sp1_verified_net_assets: bool,
     pub emit_legacy_domainless_withdrawal_packet: bool,
@@ -922,6 +923,7 @@ impl ExternalLaneGovernedInputs {
 impl AssetExecutionCompatibility {
     pub fn with_account_profile(mut self, genesis: &Genesis) -> Self {
         self.root_accounts_active = genesis.root_account_hash.is_some();
+        self.account_window_blocks = genesis.account_window_blocks.map_or(100, |w| w.get());
         self
     }
 
@@ -951,6 +953,7 @@ impl AssetExecutionCompatibility {
     pub const fn strict() -> Self {
         Self {
             root_accounts_active: false,
+            account_window_blocks: 100,
             allow_legacy_nav_subscription_source_root: false,
             allow_legacy_cash_omitted_sp1_verified_net_assets: false,
             emit_legacy_domainless_withdrawal_packet: false,
@@ -992,6 +995,7 @@ impl AssetExecutionCompatibility {
     pub const fn wan_devnet_legacy_replay() -> Self {
         Self {
             root_accounts_active: false,
+            account_window_blocks: 100,
             allow_legacy_nav_subscription_source_root: true,
             allow_legacy_cash_omitted_sp1_verified_net_assets: true,
             emit_legacy_domainless_withdrawal_packet: true,
@@ -1033,6 +1037,7 @@ impl AssetExecutionCompatibility {
     pub const fn wan_devnet_legacy_nav_replay() -> Self {
         Self {
             root_accounts_active: false,
+            account_window_blocks: 100,
             allow_legacy_nav_subscription_source_root: true,
             allow_legacy_cash_omitted_sp1_verified_net_assets: true,
             emit_legacy_domainless_withdrawal_packet: false,
@@ -1074,6 +1079,7 @@ impl AssetExecutionCompatibility {
     pub const fn wan_devnet_legacy_cash_omitted_sp1_replay() -> Self {
         Self {
             root_accounts_active: false,
+            account_window_blocks: 100,
             allow_legacy_nav_subscription_source_root: true,
             allow_legacy_cash_omitted_sp1_verified_net_assets: true,
             emit_legacy_domainless_withdrawal_packet: false,
@@ -1115,6 +1121,7 @@ impl AssetExecutionCompatibility {
     pub const fn wan_devnet_legacy_strict_domain_validation() -> Self {
         Self {
             root_accounts_active: false,
+            account_window_blocks: 100,
             allow_legacy_nav_subscription_source_root: false,
             allow_legacy_cash_omitted_sp1_verified_net_assets: false,
             emit_legacy_domainless_withdrawal_packet: false,

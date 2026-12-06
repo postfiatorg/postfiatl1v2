@@ -1827,6 +1827,7 @@ fn ensure_vault_bridge_withdrawal_observation_matches(
 fn verify_vault_bridge_withdrawal_attestation_signature(
     genesis: &Genesis,
     ledger: &LedgerState,
+    height: u64,
     attestation: &VaultBridgeWithdrawalExecutionAttestation,
 ) -> Result<(), (&'static str, String)> {
     if ledger.nav_attestor(&attestation.attestor).is_none() {
@@ -1857,7 +1858,7 @@ fn verify_vault_bridge_withdrawal_attestation_signature(
         .map_err(|error| ("bad_vault_bridge_withdrawal_signature", error.to_string()))?;
     let message = attestation.observation.signing_bytes();
     let verified = if genesis.root_account_hash.is_some() {
-        verify_lane_account(ledger, &attestation.attestor, postfiat_types::root_accounts::EVERYDAY.algorithm_id(),
+        !ledger.everyday_retired(height) && !account.spending_guard_enabled() && verify_lane_account(ledger, &attestation.attestor, postfiat_types::root_accounts::EVERYDAY.algorithm_id(),
             &public_key, &[], &message, &signature)
     } else {
         ml_dsa_65_verify(&public_key, &message, &signature)
@@ -1902,7 +1903,7 @@ fn ensure_vault_bridge_withdrawal_observation_quorum(
             attestation,
             profile.bridge_observer_min_confirmations,
         )?;
-        verify_vault_bridge_withdrawal_attestation_signature(genesis, ledger, attestation)?;
+        verify_vault_bridge_withdrawal_attestation_signature(genesis, ledger, block_height, attestation)?;
     }
     Ok(())
 }

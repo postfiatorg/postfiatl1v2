@@ -195,6 +195,7 @@
    "wrapped_navcoin_code_hash": "required"
   },
   "EverydayKeyAppointment": {
+   "initial_limit": "option",
    "account": "required",
    "epoch": "required",
    "consent_signature_base64": "required",

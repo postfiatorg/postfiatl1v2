@@ -126,6 +126,19 @@ pub fn validate_fastswap_admission_inner(
     if let Some(ledger) = ledger.filter(|_| enforce_asset_gate && !allow_fenced_certified) {
         validate_fastswap_ledger_asset_gate(ledger, signed, finalized_height)?;
     }
+    if let Some(ledger) =
+        ledger.filter(|l| !allow_fenced_certified && l.everyday_key_owners.is_some())
+    {
+        for (role, party) in [(0, &signed.intent.party_0), (1, &signed.intent.party_1)] {
+            if ledger.everyday_retired(finalized_height)
+                || ledger
+                    .account(&party.owner_address)
+                    .is_some_and(|a| a.spending_guard_enabled())
+            {
+                return Err(FastSwapAdmissionError::AuthorizationInvalid(role));
+            }
+        }
+    }
     validate_reciprocal(signed)?;
     validate_authorization(state, ledger, signed, 0, allow_fenced_certified)?;
     validate_authorization(state, ledger, signed, 1, allow_fenced_certified)?;

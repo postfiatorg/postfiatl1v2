@@ -3915,6 +3915,8 @@ fn append_external_event_proof_commitment(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EverydayKeyAppointment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_limit: Option<u64>,
     pub account: String,
     pub epoch: u64,
     pub consent_signature_base64: String,
@@ -3949,6 +3951,9 @@ impl EverydayKeyAppointment {
         Ok(key)
     }
     fn validate(&self) -> Result<(), String> {
+        if self.epoch != 0 && self.initial_limit.is_some() {
+            return Err("only first appointment can select a spending limit".into());
+        }
         validate_text_field("appointment.account", &self.account)?;
         if self.consent_signature_base64.len() != root_accounts::EVERYDAY.signature_len().div_ceil(3) * 4 {
             return Err("invalid appointment consent width".into());
@@ -3956,7 +3961,9 @@ impl EverydayKeyAppointment {
         self.everyday_key().map(|_| ())
     }
     fn signing_bytes(&self) -> Vec<u8> {
-        format!("account={}\nepoch={}\neveryday_public_key_base64={}\nconsent_signature_base64={}\n", self.account, self.epoch, self.everyday_public_key_base64, self.consent_signature_base64).into_bytes()
+        let mut bytes = format!("account={}\nepoch={}\neveryday_public_key_base64={}\nconsent_signature_base64={}\n", self.account, self.epoch, self.everyday_public_key_base64, self.consent_signature_base64).into_bytes();
+        if let Some(limit) = self.initial_limit { bytes.extend_from_slice(&limit.to_be_bytes()); }
+        bytes
     }
 }
 

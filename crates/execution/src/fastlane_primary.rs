@@ -178,12 +178,7 @@ pub fn execute_fastlane_primary_transaction_with_compatibility(
                      orders now or later, so the funds could not leave the owned lane",
                 );
             }
-            match apply_owned_deposit_for_profile(
-                ledger,
-                signed,
-                finalized_height,
-                compatibility.root_accounts_active,
-            ) {
+            match apply_owned_deposit_for_profile(ledger, signed, finalized_height, compatibility) {
                 Ok(_) => Receipt::accepted(tx_id, "signed account-to-FastPay deposit applied")
                     .with_code(OWNED_DEPOSIT_APPLIED)
                     .with_fee_policy(signed.deposit.fee_pft, signed.deposit.fee_pft, 1, 0),

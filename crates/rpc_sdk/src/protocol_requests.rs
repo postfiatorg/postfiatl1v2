@@ -2724,7 +2724,9 @@ fn validate_protocol_string_len(field: &'static str, value: &str) -> Result<(), 
 }
 
 fn max_rpc_param_string_bytes(method: &str, key: &str) -> usize {
-    if key == "operation_json" {
+    if cfg!(feature = "new-devnet-accounts") && method == "owned_objects" && key == "owner_public_key_hex" {
+        postfiat_types::root_accounts::EVERYDAY.public_key_len() * 2
+    } else if key == "operation_json" {
         MAX_RPC_ASSET_OPERATION_JSON_BYTES
     } else if key == "signed_asset_transaction_json" {
         MAX_RPC_SIGNED_ASSET_TRANSACTION_JSON_BYTES
