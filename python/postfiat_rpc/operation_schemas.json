@@ -53,6 +53,7 @@
   "pftl_uniswap_route_init": "PftlUniswapRouteInitOperation",
   "pftl_uniswap_route_init_v2": "PftlUniswapRouteInitV2Operation",
   "pftl_uniswap_route_pause": "PftlUniswapRoutePauseOperation",
+  "recover_owned_object_v1": "RecoverOwnedObject",
   "replace_everyday_key": "EverydayKeyAppointment",
   "root_native_payment": "RootPayment",
   "set_fastpay_guard": "FastPayGuardEdit",
@@ -81,6 +82,7 @@
    "clear_flags": "int"
   },
   "AssetBurnOperation": {
+   "orchard_delivery": "option",
    "owner": "required",
    "issuer": "required",
    "asset_id": "required",
@@ -93,7 +95,11 @@
    "amount": "required",
    "offer_ids": "vec",
    "escrow_ids": "vec",
-   "include_bridge_hold": "bool"
+   "include_bridge_hold": "bool",
+   "owned_inputs": [
+    "vec",
+    "OwnedObjectRef"
+   ]
   },
   "AssetCreateOperation": {
    "issuer": "required",
@@ -195,6 +201,7 @@
    "wrapped_navcoin_code_hash": "required"
   },
   "EverydayKeyAppointment": {
+   "everyday_scheme": "option",
    "initial_limit": "option",
    "account": "required",
    "epoch": "required",
@@ -569,6 +576,10 @@
    "pruner": "required",
    "offer_ids": "required"
   },
+  "OwnedObjectRef": {
+   "id": "required",
+   "version": "required"
+  },
   "PaymentMemo": {
    "memo_type": "str",
    "memo_format": "str",
@@ -783,11 +794,30 @@
    "route_id": "required",
    "paused": "required"
   },
+  "RecoverOwnedObject": {
+   "rebind_descriptor": "option",
+   "account": "required",
+   "epoch": "required",
+   "input": [
+    "required",
+    "OwnedObjectRef"
+   ],
+   "asset": "required",
+   "amount": "required"
+  },
+  "RootBusinessAuthorization": {
+   "epoch": "required",
+   "everyday_approval": "option"
+  },
   "RootPayment": {
    "account": "required",
    "epoch": "required",
    "recipient": "required",
    "amount": "required",
+   "memos": [
+    "vec",
+    "PaymentMemo"
+   ],
    "everyday_approval": "option"
   },
   "SolanaProofOperation": {
@@ -973,6 +1003,11 @@
    ]
   },
   "VaultBridgeWithdrawalExecutionAttestation": {
+   "observer_scheme": "option",
+   "account_grant": [
+    "option",
+    "WithdrawalObserverGrant"
+   ],
    "attestor": "required",
    "observation_root": "required",
    "signature_hex": "required",
@@ -995,6 +1030,13 @@
    "tx_hash": "required",
    "log_index": "required",
    "confirmation_depth": "int"
+  },
+  "WithdrawalObserverGrant": {
+   "authority": [
+    "required",
+    "RootBusinessAuthorization"
+   ],
+   "expires_at_height": "required"
   },
   "YoloTargetPublicValuesV1": {
    "schema": "required",
