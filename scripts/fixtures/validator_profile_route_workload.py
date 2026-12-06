@@ -227,7 +227,7 @@ def route_operation(step, ledger, owner, holder, settlement, submit):
                     subscriber=holder,
                     **route,
                     reservation_id=reservation,
-                    subscription_nonce="41" * 48,
+                    subscription_nonce="41" * 32,
                     settlement_asset_id=settlement,
                     settlement_value_atoms=2,
                     pricing_nav_epoch=1,
@@ -241,8 +241,7 @@ def route_operation(step, ledger, owner, holder, settlement, submit):
                     funder=holder,
                     **route,
                     settlement_asset_id=settlement,
-                    funding_nonce="43" * 48,
-                    funding_sequence=1,
+                    funding_nonce="43" * 32,
                     amount_atoms=5,
                 )
             )
@@ -254,7 +253,7 @@ def route_operation(step, ledger, owner, holder, settlement, submit):
                     settlement_recipient=holder,
                     **route,
                     **policy,
-                    redemption_nonce="44" * 48,
+                    redemption_nonce="44" * 32,
                     nav_amount_atoms=1,
                     min_settlement_value_atoms=1,
                     pricing_nav_epoch=1,
