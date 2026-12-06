@@ -51,21 +51,22 @@ A count of collection names does not bound the number of rows. For example, one 
 
 ## Replay and timing
 
-The measured public snapshot has SHA-256 `4b8ebb30853f5a7bac00665510cbf517235a25c9d98e4588a0d1249e39144430`. Point `POSTFIAT_LEDGER_ARCHIVE` at its imported, unpruned store. Put `TMPDIR` on a filesystem with room for both scratch databases. Both measured binaries used Rust 1.95.0, the optimized test profile below, and ext4 on the same x86-64 AMD EPYC host. Other tests shared the host. From the repository root run
+The measured public snapshot has SHA-256 `4b8ebb30853f5a7bac00665510cbf517235a25c9d98e4588a0d1249e39144430`. Point `POSTFIAT_LEDGER_ARCHIVE` at its imported, unpruned store. Put `TMPDIR` on a filesystem with room for both scratch databases. The original paired benchmark is available by setting `POSTFIAT_LEDGER_PAIRED_BASELINE=1`. The default run omits that full redb write and sync. Both measured binaries used Rust 1.95.0, the optimized test profile below, and ext4 on the same x86-64 AMD EPYC host. Other tests shared the host. From the repository root run
 
 ```sh
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0
 export CARGO_PROFILE_TEST_OPT_LEVEL=2 CARGO_PROFILE_DEV_OPT_LEVEL=2 RAYON_NUM_THREADS=4
-cargo test --locked -p postfiat-types --features keyed-ledger --test keyed_ledger
+cargo test --locked -p postfiat-types --features keyed-ledger,test-second-release --test keyed_ledger
 cargo test --locked -p postfiat-node --lib --features keyed-ledger \
   keyed_ledger_replay::archived_ledger_rows -- --ignored --exact --nocapture > keyed.log
+python3 benchmarks/ledger-engine/verify-reordered-replay.py keyed.log identity-blocks.csv
 ```
 
 The test opens the archive read-only, checks historical execution and constructs a separate engine at genesis. Each submit consumes the locally executed delta through a test-only callback. The historical block ID identifies the evidence. The old certificates do not sign SBK1 roots. The callback and journal used here are for one uninterrupted measurement, not crash replay. At every height the test authenticates every engine row and compares its bytes and the row count against a fresh full mapping. Four sample heights additionally compare the independently folded bare root and decode the ledger.
 
 The keyed timer runs from net-change calculation through durable submit. Journal marking during execution, transaction execution itself, the full-map oracle and historical root checking are outside it. The paired storage timer uses main's authenticated parent read and decode, pretty-size check, compact encode, prepared-value comparison and authenticated two-phase durable redb write for the ledger alone. The primary historical root timer includes the other state domains and excludes subsequent historical fallback attempts.
 
-To collect independent measurements with main's original collection types, export the pinned main source and add just the timing probes:
+For the original paired comparison, generate `keyed.log` with `POSTFIAT_LEDGER_PAIRED_BASELINE=1`, then export the pinned main source and add the timing probes.
 
 ```sh
 python3 benchmarks/ledger-engine/prepare-main.py "$MAIN_EXPORT"

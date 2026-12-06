@@ -5,6 +5,7 @@ mod order;
 mod tracked;
 use super::LedgerState;
 pub use identity::LedgerRecord;
+pub use order::ORDER_FIELDS;
 use serde::{de::DeserializeOwned, Serialize};
 use std::{collections::BTreeMap, io, sync::Arc};
 pub use tracked::{LedgerMap, LedgerOption, LedgerVec};
@@ -32,6 +33,10 @@ fn key(tag: u8, suffix: &[u8]) -> Vec<u8> {
     k
 }
 trait Field {
+    fn attached(&self, _: &Arc<()>, _: u8) -> bool {
+        false
+    }
+
     fn all(&self, tag: u8, out: &mut Rows) -> io::Result<()>;
     fn restore(&mut self, suffix: &[u8], value: &[u8]) -> io::Result<()>;
     fn arm_field(&mut self, epoch: &Arc<()>, tag: u8);
@@ -62,6 +67,9 @@ impl<T: LedgerRecord> Field for LedgerVec<T> {
         }
         self.push(record);
         Ok(())
+    }
+    fn attached(&self, epoch: &Arc<()>, tag: u8) -> bool {
+        self.touched(epoch, tag).is_some()
     }
     fn arm_field(&mut self, epoch: &Arc<()>, tag: u8) {
         self.arm(epoch, tag);
@@ -109,6 +117,9 @@ impl<T: Serialize + DeserializeOwned> Field for LedgerMap<T> {
         self.insert(k.to_owned(), read(value)?);
         Ok(())
     }
+    fn attached(&self, epoch: &Arc<()>, tag: u8) -> bool {
+        self.touched(epoch, tag).is_some()
+    }
     fn arm_field(&mut self, epoch: &Arc<()>, tag: u8) {
         self.arm(epoch, tag);
     }
@@ -155,6 +166,9 @@ impl<T: Serialize + DeserializeOwned> Field for LedgerOption<T> {
         option.restore(suffix, value)?;
         *self = option.into();
         Ok(())
+    }
+    fn attached(&self, epoch: &Arc<()>, tag: u8) -> bool {
+        self.touched(epoch, tag).is_some()
     }
     fn arm_field(&mut self, epoch: &Arc<()>, tag: u8) {
         self.arm(epoch, tag);
@@ -310,9 +324,8 @@ macro_rules! schema {
         }
 
         fn attached(ledger:&LedgerState, epoch:&Arc<()>) -> bool {
-            // These collections are unrelated. Replacing one namespace in an
-            // otherwise attached candidate still permits a field-local diff.
-            $(ledger.$owner.touched(epoch,$meta).is_some() ||)* ledger.accounts.touched(epoch,1).is_some()
+            $(ledger.$owner.attached(epoch,$meta) ||)*
+            $($(ledger.$field.attached(epoch,$tag) ||)*)* false
         }
         fn arm(ledger: &mut LedgerState, epoch: &Arc<()>) {
             $(ledger.$owner.arm(epoch, $meta);)*

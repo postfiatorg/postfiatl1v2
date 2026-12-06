@@ -12,6 +12,7 @@ use std::{
 thread_local! {
     static ENABLED: Cell<bool> = const { Cell::new(false) };
     static REVERSE: Cell<bool> = const { Cell::new(false) };
+    static APPLICATION_ORDER: std::cell::RefCell<BTreeMap<u64,Vec<String>>> = const {std::cell::RefCell::new(BTreeMap::new())};
     static ROOTS: std::cell::RefCell<Vec<Hash>> = const {std::cell::RefCell::new(Vec::new())};
 }
 pub(super) fn reversed() -> bool {
@@ -85,15 +86,17 @@ impl Probe {
         let capture = std::env::var_os("POSTFIAT_LEDGER_HEIGHT_2000_CAPTURE")
             .map(PathBuf::from)
             .filter(|_| !reversed());
-        // A phase run omits the independent redb benchmark and its disk traffic.
-        let baseline = if capture.is_none() && !reversed() {
-            Some(LedgerWorkFixture::create(
-                &directory.path().join("whole"),
-                ledger,
-            )?)
-        } else {
-            None
-        };
+        // Do not put a full redb ledger write and sync between timed engine commits.
+        // Historical paired measurements can still be reproduced explicitly.
+        let baseline =
+            if std::env::var_os("POSTFIAT_LEDGER_PAIRED_BASELINE").is_some() && !reversed() {
+                Some(LedgerWorkFixture::create(
+                    &directory.path().join("whole"),
+                    ledger,
+                )?)
+            } else {
+                None
+            };
         let rows = entries(ledger)?;
         let digest = hash(&genesis_hash(genesis))?;
         let root = bare_root(&rows)?;
@@ -121,7 +124,7 @@ impl Probe {
             &[0; 32],
         )?;
         let phases = PhaseTimes::default();
-        let config = if capture.is_some() {
+        let config = if !reversed() {
             phases.observe(config)
         } else {
             config
@@ -280,7 +283,7 @@ impl Probe {
         let count = delta.len();
         let fields: std::collections::BTreeSet<u8> = delta.keys().map(|k| k[0]).collect();
         let keyed = started.elapsed() - captured;
-        if self.capture.is_some() {
+        if !reversed() {
             let times = self.phases.microseconds_since(projected + captured);
             println!(
                 "LEDGER_PHASE_US {height},{count},{},{},{}",
@@ -296,6 +299,36 @@ impl Probe {
         let whole = started.elapsed();
 
         let view = self.engine.view()?;
+        if block.fastpay_pre_state_effects.len() > 1 {
+            let ids: std::collections::BTreeSet<_> = block
+                .fastpay_pre_state_effects
+                .iter()
+                .map(|f| &f.lock_id)
+                .collect();
+            let sequence: Vec<_> = ledger
+                .fastpay_version_fences
+                .iter()
+                .filter(|f| ids.contains(&f.lock_id))
+                .map(|f| f.lock_id.clone())
+                .collect();
+            assert_eq!(
+                sequence.len(),
+                ids.len(),
+                "missing applied fence at {height}"
+            );
+            APPLICATION_ORDER.with_borrow_mut(|orders| {
+                if reversed() {
+                    let changed =
+                        orders.remove(&height).expect("forward application order") != sequence;
+                    println!("LEDGER_ORDER {height},{}", u8::from(changed));
+                    if height == 254 {
+                        assert!(changed, "independent unwraps executed in the same order");
+                    }
+                } else {
+                    assert!(orders.insert(height, sequence).is_none());
+                }
+            });
+        }
         let actual = view.root();
         if reversed() {
             ROOTS.with_borrow(|roots| {
@@ -374,6 +407,7 @@ fn archived_ledger_rows() {
     let store = NodeStore::try_new_read_only(PathBuf::from(path)).unwrap();
     ENABLED.set(true);
     ROOTS.with_borrow_mut(Vec::clear);
+    APPLICATION_ORDER.with_borrow_mut(BTreeMap::clear);
     for reverse in [false, true] {
         REVERSE.set(reverse);
         let report = crate::block_replay_wallet::verify_blocks_read_only(&store).unwrap();
@@ -381,6 +415,7 @@ fn archived_ledger_rows() {
         assert_eq!(report.block_count, 2259);
     }
     assert_eq!(ROOTS.with_borrow(Vec::len), 2259);
+    assert!(APPLICATION_ORDER.with_borrow(BTreeMap::is_empty));
     REVERSE.set(false);
     ENABLED.set(false);
 }

@@ -76,6 +76,7 @@ fn changed<T: LedgerRecord>(
 
 macro_rules! ordered_fields {
     ($($tag:literal => $field:ident),+ $(,)?) => {
+        pub const ORDER_FIELDS: &[(u8, &str)] = &[$(($tag, stringify!($field))),+];
         pub(super) fn is_order_tag(tag: u8) -> bool { matches!(tag, $($tag)|+) }
 
         pub(super) fn all(l: &LedgerState, out: &mut Rows) -> io::Result<()> {

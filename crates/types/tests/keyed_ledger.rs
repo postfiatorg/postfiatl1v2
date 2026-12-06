@@ -180,6 +180,10 @@ proptest! {
         let object = doc.as_object_mut().unwrap();
         let full: LedgerState = serde_json::from_value(serde_json::Value::Object(object.clone())).unwrap();
         let full_rows = entries(&full).unwrap();
+        let known: std::collections::BTreeSet<_> = postfiat_types::keyed_ledger::FIELDS.iter().map(|x|x.0)
+            .chain(postfiat_types::keyed_ledger::ORDER_FIELDS.iter().map(|x|x.0)).collect();
+        prop_assert_eq!(known.len(),postfiat_types::keyed_ledger::FIELDS.len()+postfiat_types::keyed_ledger::ORDER_FIELDS.len());
+        prop_assert_eq!(known,full_rows.keys().map(|k|k[0]).collect());
         for (tag,field,kind) in postfiat_types::keyed_ledger::FIELDS {
             prop_assert!(full_rows.keys().any(|k| k[0] == *tag), "missing fixture for {}",field);
             if *kind == "certificate" { continue; }
