@@ -12,6 +12,12 @@ tasks = ["task_0430af999343e31b93002872c2e78f21"]
 path = "docs/specs/fast-lanes-v1.md"
 
 [[docs]]
+path = "docs/specs/fast-lanes-storage-v1.md"
+
+[[docs]]
+path = "docs/specs/fast-lanes-new-chain-v1.md"
+
+[[docs]]
 path = "docs/specs/fastpay-payment-recovery-v1.md"
 
 [code]
