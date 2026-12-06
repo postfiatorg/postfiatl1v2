@@ -69,14 +69,6 @@ pub(super) struct Execution {
     pub changes: Changes,
 }
 
-// The held account balances cancel between the two sides of a block. Check the
-// rest of the custody lanes with the existing exhaustive supply implementation.
-fn non_account_supply(ledger: &LedgerState, shielded: &ShieldedState) -> io::Result<u128> {
-    let mut custody = ledger.clone();
-    custody.accounts = Default::default();
-    native_pft_live_total(&custody, shielded)
-}
-
 pub(super) fn execute(
     verifier: &Verifier,
     view: &View,
@@ -142,11 +134,7 @@ pub(super) fn execute(
     replay::verify_archived_payload(genesis, block, archive)?;
     replay::validate_fastpay_pre_state_effects(&block.fastpay_pre_state_effects)?;
     for fence in &block.fastpay_pre_state_effects {
-        if ledger
-            .fastpay_version_fences
-            .iter()
-            .any(|prior| prior.lock_id == fence.lock_id)
-        {
+        if ledger.fastpay_fence(&fence.lock_id).is_some() {
             return Err(invalid("FastPay pre-state effect already anchored"));
         }
     }
@@ -156,8 +144,7 @@ pub(super) fn execute(
         &block.fastpay_pre_state_effects,
         post.governance.fastpay_fee_v1_activation_height(),
     )?;
-    let before_changes = mirror.pending_attached(&ledger)?;
-    let supply = non_account_supply(&ledger, &post.shielded)?;
+    let supply = native_pft_live_total(&ledger, &post.shielded)?;
     let receipts = replay::replay_archived_payload(
         genesis,
         block,
@@ -174,16 +161,10 @@ pub(super) fn execute(
     )?;
     // pending_attached checks uniqueness against both new and untouched rows.
     let changes = mirror.pending_attached(&ledger)?;
-    let (before_accounts, after_accounts) =
-        mirror.changed_account_totals(&before_changes, &changes)?;
     verify_native_pft_transition(
         height,
-        supply
-            .checked_add(before_accounts)
-            .ok_or_else(|| invalid("native supply overflow"))?,
-        non_account_supply(&ledger, &post.shielded)?
-            .checked_add(after_accounts)
-            .ok_or_else(|| invalid("native supply overflow"))?,
+        supply,
+        native_pft_live_total(&ledger, &post.shielded)?,
         &receipts,
     )?;
     if !receipts.iter().map(|r| &r.tx_id).eq(&block.receipt_ids)
@@ -282,19 +263,54 @@ impl Evidence {
 // execution in this process. It is rebuilt from genesis, including on import.
 pub(super) struct Verifier {
     pub genesis: Genesis,
+    replay_parent: Mutex<Option<ReplayParent>>,
     parents: Mutex<BTreeMap<Hash, Hash>>,
     clock: Mutex<Vec<BlockRecord>>,
     prepared: Mutex<Option<(Hash, Hash, Block)>>,
 }
+struct ReplayParent {
+    id: Hash,
+    wrapped: Hash,
+    ledger: LedgerState,
+    mirror: Mirror,
+}
+
 impl Verifier {
     pub fn new(genesis: Genesis, id: Hash, initial: Domains) -> io::Result<Self> {
         Ok(Self {
             genesis,
+            replay_parent: Mutex::new(None),
             parents: Mutex::new(BTreeMap::from([(id, initial.digest()?)])),
             clock: Mutex::new(Vec::new()),
             prepared: Mutex::new(None),
         })
     }
+    pub fn remember_parent(&self, id: Hash, wrapped: Hash, ledger: LedgerState, mirror: Mirror) {
+        *self.replay_parent.lock().unwrap() = Some(ReplayParent {
+            id,
+            wrapped,
+            ledger,
+            mirror,
+        });
+    }
+
+    // The engine independently checks the staged root *after* its callback.
+    // A cached execution becomes usable only when a published view confirms
+    // both its certified block ID and its wrapped root.
+    pub fn take_parent(&self, view: &View) -> io::Result<(LedgerState, Mirror)> {
+        if let Some(parent) = self
+            .replay_parent
+            .lock()
+            .unwrap()
+            .take()
+            .filter(|parent| parent.id == view.id() && parent.wrapped == view.wrapped())
+        {
+            Ok((parent.ledger, parent.mirror))
+        } else {
+            super::restore_ledger(view)
+        }
+    }
+
     fn check_clock(
         &self,
         block: &BlockRecord,
@@ -371,8 +387,8 @@ impl Verifier {
         }) {
             block
         } else {
-            let (ledger, mirror) = super::restore_ledger(view)?;
-            let execution = execute(
+            let (ledger, mut mirror) = self.take_parent(view)?;
+            let mut execution = execute(
                 self,
                 view,
                 &evidence.parent,
@@ -381,7 +397,15 @@ impl Verifier {
                 &evidence.block,
                 &evidence.archive,
             )?;
-            evidence.checked_block(&self.genesis, view, &execution)?
+            let checked = evidence.checked_block(&self.genesis, view, &execution)?;
+            mirror.advance(&mut execution.ledger)?;
+            self.remember_parent(
+                checked.id,
+                digest(&evidence.wrapped)?,
+                execution.ledger,
+                mirror,
+            );
+            checked
         };
         self.parents
             .lock()

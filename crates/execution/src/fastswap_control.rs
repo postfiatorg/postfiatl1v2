@@ -271,9 +271,7 @@ pub fn register_fastlane_asset_rule(
     } else {
         let asset_hex = postfiat_crypto_provider::bytes_to_hex(&rule.asset_id.0);
         let definition = ledger
-            .asset_definitions
-            .iter()
-            .find(|definition| definition.asset_id == asset_hex)
+            .asset_definition(&asset_hex)
             .ok_or(FastSwapControlError::InvalidRule)?;
         if asset_definition_hash(definition).map_err(|_| FastSwapControlError::InvalidRule)?
             != rule.asset_definition_hash

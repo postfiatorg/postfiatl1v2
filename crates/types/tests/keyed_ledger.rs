@@ -503,3 +503,85 @@ fn changed_account_totals_preserve_the_full_supply_difference() {
         (171, 165)
     );
 }
+
+#[test]
+fn identity_lookup_and_custody_follow_splices_in_independent_candidates() {
+    let mut ledger = LedgerState::new(
+        (0..200)
+            .map(|n| Account::new(n.to_string(), n, None))
+            .collect(),
+    );
+    let mut mirror = Mirror::new(&mut ledger).unwrap();
+    let parent = ledger.clone();
+    ledger.accounts.remove(17);
+    ledger.accounts.swap_remove(26);
+    ledger.account_mut("100").unwrap().address = "renamed".into();
+    ledger.ensure_account("new").balance = 1234;
+    assert!(ledger.account("100").is_none());
+    assert_eq!(ledger.account("renamed").unwrap().balance, 100);
+    for state in [&ledger, &parent] {
+        assert_eq!(
+            state.accounts.native_total(),
+            Some(state.accounts.iter().map(|a| u128::from(a.balance)).sum())
+        );
+        for (slot, row) in state.accounts.iter().enumerate() {
+            assert_eq!(state.account_position(&row.address), Some(slot));
+        }
+    }
+    mirror.advance(&mut ledger).unwrap();
+    assert_eq!(ledger.accounts.native_total(), Some(19900 - 17 - 27 + 1234));
+    assert_eq!(parent.accounts.native_total(), Some(19900));
+    for (slot, row) in ledger.accounts.iter().enumerate() {
+        assert_eq!(ledger.account_position(&row.address), Some(slot));
+    }
+    let mut duplicate = ledger.clone();
+    duplicate.accounts[3].address = "new".into();
+    assert!(duplicate.accounts.native_total().is_none());
+    assert!(mirror.pending_attached(&duplicate).is_err());
+}
+
+#[test]
+fn owner_index_tracks_candidate_changes_across_removals_and_commits() {
+    let mut ledger = LedgerState::empty();
+    for n in 0..75 {
+        ledger.owned_objects.push(postfiat_types::OwnedObject {
+            id: format!("{n:064x}"),
+            version: 1,
+            owner_pubkey_hex: format!("owner{}", n % 3),
+            asset: "PFT".into(),
+            value: n as u64,
+        });
+    }
+    let mut mirror = Mirror::new(&mut ledger).unwrap();
+    let parent = ledger.clone();
+    let check = |state: &LedgerState| {
+        for owner in ["owner0", "owner1", "owner2", "other"] {
+            assert_eq!(
+                state.owned_count_for(owner),
+                state
+                    .owned_objects
+                    .iter()
+                    .filter(|row| row.owner_pubkey_hex == owner)
+                    .count()
+            );
+        }
+        for (pos, row) in state.owned_objects.iter().enumerate() {
+            assert_eq!(state.owned_object_position(&row.id), Some(pos));
+        }
+    };
+    ledger.owned_objects.remove(0);
+    ledger.owned_objects.swap_remove(31);
+    ledger.owned_objects[4].owner_pubkey_hex = "other".into();
+    ledger.owned_objects.pop();
+    check(&ledger);
+    check(&parent);
+    mirror.advance(&mut ledger).unwrap();
+    check(&ledger);
+    ledger
+        .owned_objects
+        .retain(|row| row.owner_pubkey_hex != "owner1");
+    check(&ledger);
+    mirror.advance(&mut ledger).unwrap();
+    check(&ledger);
+    check(&parent);
+}

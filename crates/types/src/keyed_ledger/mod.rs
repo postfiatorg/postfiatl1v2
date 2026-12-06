@@ -5,10 +5,11 @@ mod order;
 mod tracked;
 use super::LedgerState;
 pub use identity::LedgerRecord;
+pub(crate) use identity::{fence_key, pair_key};
 pub use order::ORDER_FIELDS;
 use serde::{de::DeserializeOwned, Serialize};
 use std::{collections::BTreeMap, io, sync::Arc};
-pub use tracked::{LedgerMap, LedgerOption, LedgerVec};
+pub use tracked::{CollectionVersion, LedgerMap, LedgerOption, LedgerVec};
 
 pub type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
 pub type Changes = BTreeMap<Vec<u8>, Option<Vec<u8>>>;

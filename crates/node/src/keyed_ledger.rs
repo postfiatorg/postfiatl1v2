@@ -162,6 +162,7 @@ mod growth_tests;
 
 mod certified;
 pub(crate) mod runtime;
+pub(crate) mod validation;
 
 pub fn install_ledger_reader() {
     postfiat_storage::install_engine_ledger_reader(runtime::parent);

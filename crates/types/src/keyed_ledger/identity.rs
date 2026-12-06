@@ -4,8 +4,17 @@ use crate::*;
 use serde::{de::DeserializeOwned, Serialize};
 use std::io;
 
-pub trait LedgerRecord: Clone + Serialize + DeserializeOwned {
+pub trait LedgerRecord: Clone + Serialize + DeserializeOwned + Send + Sync + 'static {
     fn identity(&self) -> io::Result<Vec<u8>>;
+
+    /// Native atoms held by this row (outside circulation for external lanes).
+    fn native_atoms(&self) -> Option<u128> {
+        Some(0)
+    }
+
+    fn index_terms(&self) -> Vec<Vec<u8>> {
+        Vec::new()
+    }
 
     fn keys(&self, tag: u8) -> io::Result<Vec<Vec<u8>>> {
         Ok(vec![key(tag, &self.identity()?)])
@@ -24,26 +33,64 @@ pub(super) fn insert(rows: &mut Rows, k: Vec<u8>, v: Vec<u8>) -> io::Result<()> 
 }
 
 macro_rules! record {
-    ($ty:ty, |$r:ident| $id:expr) => {
+    ($ty:ty, |$r:ident| $id:expr $(, |$c:ident| $amount:expr)?) => {
         impl LedgerRecord for $ty {
             fn identity(&$r) -> io::Result<Vec<u8>> { $id }
+            $(fn native_atoms(&$c) -> Option<u128> { $amount })?
         }
     }
 }
 macro_rules! text_ids {
-    ($($ty:ty => $field:ident),* $(,)?) => {
-        $(record!($ty, |self| Ok(self.$field.as_bytes().to_vec()));)*
+    ($($ty:ty => $field:ident $( [|$c:ident| $amount:expr] )?),* $(,)?) => {
+        $(record!($ty, |self| Ok(self.$field.as_bytes().to_vec()) $(, |$c| $amount)?);)*
     }
 }
 text_ids! {
-    Account => address, AssetDefinition => asset_id, TrustLine => trustline_id,
-    Escrow => escrow_id, NftDefinition => nft_id, Offer => offer_id, NavTrackedAsset => asset_id,
-    NavReservePacket => packet_id, NavRedemption => redemption_id, NavProofProfile => profile_id,
+    Account => address [|self| Some(self.balance.into())], AssetDefinition => asset_id,
+    Escrow => escrow_id [|self| Some(if self.state == ESCROW_STATE_OPEN && self.asset_id == NATIVE_PFT_ASSET { self.amount.into() } else { 0 })], NftDefinition => nft_id, Offer => offer_id [|self| Some(u128::from(self.reserve_paid) + if self.state == OFFER_STATE_OPEN && self.taker_gets_asset_id == NATIVE_PFT_ASSET { u128::from(self.taker_gets_amount_remaining) } else { 0 })], NavTrackedAsset => asset_id,
+    NavReservePacket => packet_id [|self| Some(self.challenge_bond.into())], NavRedemption => redemption_id, NavProofProfile => profile_id,
     YoloTargetRegistrationV1 => registration_id, YoloTargetReceiptV1 => registration_id,
-    VaultBridgeBucketState => bucket_id, NavAttestor => address, FxFixReservationV1 => reservation_id, VaultBridgeReceipt => receipt_id,
+    VaultBridgeBucketState => bucket_id, NavAttestor => address [|self| Some(self.bond.into())], FxFixReservationV1 => reservation_id, VaultBridgeReceipt => receipt_id,
     VaultBridgeAllocation => allocation_id, VaultBridgeRedemption => redemption_id,
     PftlUniswapConsensusRouteState => route_id, PftlUniswapConsensusReceipt => receipt_hash,
-    OwnedObject => id, ExternalLaneState => lane_id,
+    ExternalLaneState => lane_id [|self| { self.validate().ok()?; Some(self.remainder_atoms().ok()?.into()) }],
+}
+
+impl LedgerRecord for TrustLine {
+    fn identity(&self) -> io::Result<Vec<u8>> {
+        Ok(self.trustline_id.as_bytes().to_vec())
+    }
+    fn index_terms(&self) -> Vec<Vec<u8>> {
+        vec![pair_key(&self.account, &self.asset_id)]
+    }
+}
+impl LedgerRecord for OwnedObject {
+    fn identity(&self) -> io::Result<Vec<u8>> {
+        Ok(self.id.as_bytes().to_vec())
+    }
+    fn native_atoms(&self) -> Option<u128> {
+        Some(if self.asset == NATIVE_PFT_ASSET {
+            self.value.into()
+        } else {
+            0
+        })
+    }
+    fn index_terms(&self) -> Vec<Vec<u8>> {
+        vec![self.owner_pubkey_hex.as_bytes().to_vec()]
+    }
+}
+
+// Framed secondary keys are in-memory only.
+pub(crate) fn pair_key(first: &str, second: &str) -> Vec<u8> {
+    [
+        (first.len() as u64).to_be_bytes().as_slice(),
+        first.as_bytes(),
+        second.as_bytes(),
+    ]
+    .concat()
+}
+pub(crate) fn fence_key(input: &OwnedObjectRef) -> Vec<u8> {
+    [input.id.as_bytes(), &input.version.to_be_bytes()].concat()
 }
 
 record!(MarketOpsPolicyRegistration, |self| encode(&(
@@ -64,10 +111,11 @@ record!(FxFixStateV1, |self| Ok(self
     .packet_hash
     .as_bytes()
     .to_vec()));
-record!(VaultBridgeDepositRecord, |self| encode(&(
-    &self.asset_id,
-    &self.evidence_root
-)));
+record!(
+    VaultBridgeDepositRecord,
+    |self| encode(&(&self.asset_id, &self.evidence_root)),
+    |self| Some(self.challenge_bond.into())
+);
 record!(PftlUniswapSourceCustody, |self| encode(&(
     &self.route_id,
     &self.asset_id
@@ -76,10 +124,15 @@ record!(FastPayRecoveryCommitteeV1, |self| Ok(self
     .committee_epoch
     .to_be_bytes()
     .to_vec()));
-record!(FastLaneReserveBalanceV1, |self| Ok(self
-    .asset_id
-    .0
-    .to_vec()));
+record!(
+    FastLaneReserveBalanceV1,
+    |self| Ok(self.asset_id.0.to_vec()),
+    |self| Some(if self.asset_id == FastAssetIdV1::native_pft() {
+        self.amount_atoms
+    } else {
+        0
+    })
+);
 record!(FastLaneDepositReceiptV1, |self| Ok(self
     .deposit_id
     .0

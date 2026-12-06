@@ -44,15 +44,14 @@ pub type LedgerMap<T> = std::collections::BTreeMap<String, T>;
 pub type LedgerOption<T> = Option<T>;
 
 /// Move an existing vector into the active ledger representation.
+#[cfg(feature = "keyed-ledger")]
+pub fn ledger_vec<T: Clone>(rows: Vec<T>) -> LedgerVec<T> {
+    rows.into()
+}
+
+#[cfg(not(feature = "keyed-ledger"))]
 pub fn ledger_vec<T>(rows: Vec<T>) -> LedgerVec<T> {
-    #[cfg(feature = "keyed-ledger")]
-    {
-        rows.into()
-    }
-    #[cfg(not(feature = "keyed-ledger"))]
-    {
-        rows
-    }
+    rows
 }
 
 /// Move an optional record into the active ledger representation.

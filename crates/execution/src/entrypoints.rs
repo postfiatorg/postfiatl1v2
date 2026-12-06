@@ -149,7 +149,7 @@ pub const OFFER_STATE_EXPANSION_FEE: u64 = 10;
 pub const YOLO_TARGET_REGISTRATION_STATE_EXPANSION_FEE: u64 = 10;
 pub const YOLO_TARGET_RECEIPT_STATE_EXPANSION_FEE: u64 = 10;
 pub const OFFER_MATCH_CROSS_FEE: u64 = 1;
-pub const NATIVE_PFT_ESCROW_ASSET_ID: &str = "PFT";
+pub const NATIVE_PFT_ESCROW_ASSET_ID: &str = postfiat_types::NATIVE_PFT_ASSET;
 // Historical reserved sink address. Fees burn at execution and are not credited here.
 pub const FEE_COLLECTOR_ADDRESS: &str = "pffee000000000000000000000000000000000000";
 

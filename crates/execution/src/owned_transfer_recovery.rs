@@ -749,14 +749,7 @@ fn ensure_fastpay_inputs_unfenced(
     ledger: &LedgerState,
     inputs: &[postfiat_types::OwnedObjectRef],
 ) -> Result<(), OwnedTransferError> {
-    if inputs.iter().any(|input| {
-        ledger.fastpay_version_fences.iter().any(|fence| {
-            fence
-                .inputs
-                .iter()
-                .any(|fenced| fenced.id == input.id && fenced.version == input.version)
-        })
-    }) {
+    if inputs.iter().any(|input| ledger.fastpay_input_fenced(input)) {
         return Err(OwnedTransferError::VersionFenced);
     }
     Ok(())

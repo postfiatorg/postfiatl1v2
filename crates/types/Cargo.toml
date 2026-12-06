@@ -11,7 +11,7 @@ publish = false
 path = "src/lib.rs"
 
 [features]
-keyed-ledger = ["serde/rc"]
+keyed-ledger = ["serde/rc", "imbl/serde"]
 # Lets tests set the second Solana exit release height per thread.
 test-second-release = []
 

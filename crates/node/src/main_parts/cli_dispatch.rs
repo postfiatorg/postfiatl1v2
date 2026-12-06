@@ -461,11 +461,29 @@ fn main() {
     }
 }
 
+#[cfg(feature = "engine-growth-fixture")]
+include!("../../../../benchmarks/ledger-engine/growth-session.rs");
+
 fn run_cli(args: Vec<String>) -> Result<(), String> {
     let Some(command) = args.first().map(String::as_str) else {
         return Err("missing command".to_string());
     };
     let flags = &args[1..];
+    #[cfg(feature = "keyed-ledger")]
+    if command == "engine-audit-native-supply" {
+        let dir = flag_value(flags, "--data-dir").ok_or("missing --data-dir")?;
+        let store = NodeStore::try_new(dir).map_err(|e| e.to_string())?;
+        if store.read_genesis().map_err(|e| e.to_string())?.ledger_engine_activation_height != Some(1) {
+            return Err("requires the ledger engine profile".into());
+        }
+        let ledger = store.read_block_ledger().map_err(|e| e.to_string())?;
+        let shielded = store.read_shielded().map_err(|e| e.to_string())?;
+        let result = postfiat_node::audit_engine_native_supply(&ledger, &shielded).map_err(|e| e.to_string())?;
+        println!("{}", serde_json::to_string(&result).map_err(|e| e.to_string())?);
+        return Ok(());
+    }
+    #[cfg(feature = "engine-growth-fixture")]
+    if command == "engine-benchmark-session" { return run_growth_session(flags); }
     #[cfg(feature = "keyed-ledger")]
     if matches!(
         command,

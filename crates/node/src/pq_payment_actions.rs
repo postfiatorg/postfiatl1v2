@@ -208,9 +208,7 @@ fn enabled_issue<'a>(
         return Err("pq_route_inactive");
     }
     let bucket = ledger
-        .vault_bridge_bucket_states
-        .iter()
-        .find(|b| b.bucket_id == asset.source_bucket_id)
+        .vault_bridge_bucket(&asset.source_bucket_id)
         .ok_or("pq_issue_backing")?;
     if bucket.policy_hash != policy_hash
         || bucket.status != VAULT_BRIDGE_BUCKET_STATUS_ACTIVE

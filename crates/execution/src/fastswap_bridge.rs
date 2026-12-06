@@ -287,9 +287,7 @@ pub fn execute_fastlane_redeem(
     )?;
     if signed.claim.asset_id == FastAssetIdV1::native_pft() {
         let account = next
-            .accounts
-            .iter_mut()
-            .find(|row| row.address == signed.claim.destination_address)
+            .account_mut(&signed.claim.destination_address)
             .ok_or(FastLaneBridgeError::AccountMissing)?;
         account.balance = account
             .balance
@@ -297,11 +295,10 @@ pub fn execute_fastlane_redeem(
             .ok_or(FastLaneBridgeError::AmountOverflow)?;
     } else {
         let asset_hex = bytes_to_hex(&signed.claim.asset_id.0);
-        let definition = next
-            .asset_definitions
-            .iter()
-            .find(|row| row.asset_id == asset_hex)
-            .ok_or(FastLaneBridgeError::AssetDefinitionMismatch)?;
+        let requires_authorization = next
+            .asset_definition(&asset_hex)
+            .ok_or(FastLaneBridgeError::AssetDefinitionMismatch)?
+            .requires_authorization;
         let line = next
             .trustlines
             .iter_mut()
@@ -309,7 +306,7 @@ pub fn execute_fastlane_redeem(
                 row.account == signed.claim.destination_address && row.asset_id == asset_hex
             })
             .ok_or(FastLaneBridgeError::TrustlineMissing)?;
-        if definition.requires_authorization && !line.authorized {
+        if requires_authorization && !line.authorized {
             return Err(FastLaneBridgeError::TrustlineUnauthorized);
         }
         if line.frozen {
@@ -498,9 +495,7 @@ pub fn execute_fastlane_deposit_with_compatibility(
 
     let mut next = ledger.clone();
     let account_index = next
-        .accounts
-        .iter()
-        .position(|account| account.address == deposit.source_address)
+        .account_position(&deposit.source_address)
         .ok_or(FastLaneBridgeError::AccountMissing)?;
     let account = &next.accounts[account_index];
     if account.sequence.checked_add(1) != Some(deposit.sequence) {
@@ -527,9 +522,7 @@ pub fn execute_fastlane_deposit_with_compatibility(
     } else {
         let asset_id_hex = bytes_to_hex(&deposit.asset_id.0);
         let definition = next
-            .asset_definitions
-            .iter()
-            .find(|definition| definition.asset_id == asset_id_hex)
+            .asset_definition(&asset_id_hex)
             .ok_or(FastLaneBridgeError::AssetDefinitionMismatch)?;
         if asset_definition_hash(definition)? != rule.asset_definition_hash
             || definition.issuer != rule.issuer_address

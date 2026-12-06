@@ -481,9 +481,7 @@ fn governed_vault_bridge_route_target(
         }
         AssetTransactionOperation::VaultBridgeRedeemSettle(operation) => {
             let redemption = ledger
-                .vault_bridge_redemptions
-                .iter()
-                .find(|redemption| redemption.redemption_id == operation.redemption_id)
+                .vault_bridge_redemption(&operation.redemption_id)
                 .ok_or_else(|| "vault bridge lifecycle redemption is missing".to_string())?;
             if redemption.asset_id != operation.asset_id {
                 return Err("vault bridge settlement redemption asset mismatch".to_string());

@@ -368,9 +368,8 @@ fn hydrate_fastpay_state_from_snapshot_sidecar(
     for record in &journal.effects {
         if snapshot
             .ledger
-            .fastpay_version_fences
-            .iter()
-            .any(|f| f.lock_id == record.fence.lock_id)
+            .fastpay_fence(&record.fence.lock_id)
+            .is_some()
         {
             continue;
         }
@@ -563,9 +562,8 @@ pub fn prewarm_fastpay_ledger_cache_from_sidecar(data_dir: &std::path::Path) -> 
     for record in &journal.effects {
         if snapshot
             .ledger
-            .fastpay_version_fences
-            .iter()
-            .any(|f| f.lock_id == record.fence.lock_id)
+            .fastpay_fence(&record.fence.lock_id)
+            .is_some()
         {
             continue;
         }
@@ -1394,11 +1392,7 @@ fn read_shared_fastpay_ledger(store: &NodeStore) -> io::Result<std::sync::Arc<Le
         for record in &journal.effects {
             // Finalized ordered recovery/cancellation always wins over an old
             // local certificate retained for recovery and audit.
-            if ledger
-                .fastpay_version_fences
-                .iter()
-                .any(|f| f.lock_id == record.fence.lock_id)
-            {
+            if ledger.fastpay_fence(&record.fence.lock_id).is_some() {
                 continue;
             }
             let (height, sequence) = match &record.retained_tip {
@@ -2741,8 +2735,12 @@ fn rollback_fastpay_speculative_effect(
                 fastpay_invalid_data(format!("FastPay transfer rollback model: {error:?}"))
             })?;
             if ledger.owned_objects.len() < outcome.created.len()
-                || ledger.owned_objects[ledger.owned_objects.len() - outcome.created.len()..]
-                    != outcome.created
+                || !ledger
+                    .owned_objects
+                    .iter()
+                    .rev()
+                    .take(outcome.created.len())
+                    .eq(outcome.created.iter().rev())
             {
                 return Err(fastpay_invalid_data(
                     "FastPay transfer rollback outputs were changed or reordered",
@@ -3188,10 +3186,7 @@ pub fn owned_certificate_v3(options: NodeOptions, selector: &str) -> io::Result<
 pub fn owned_recovery_status_v3(options: NodeOptions, lock_id: &str) -> io::Result<String> {
     validate_hex_string("FastPay lock ID", lock_id, Some(96))?;
     let ledger = read_fastpay_ledger(&NodeStore::new(&options.data_dir))?;
-    let fence = ledger
-        .fastpay_version_fences
-        .iter()
-        .find(|fence| fence.lock_id == lock_id);
+    let fence = ledger.fastpay_fence(&lock_id);
     let reveals = ledger
         .fastpay_recovery_reveals
         .iter()
@@ -3268,11 +3263,7 @@ fn certified_fastpay_fence(
     ledger: &LedgerState,
     lock_id: &str,
 ) -> io::Result<Option<(postfiat_types::FastPayVersionFenceV1, u64)>> {
-    let Some(fence) = ledger
-        .fastpay_version_fences
-        .iter()
-        .find(|fence| fence.lock_id == lock_id)
-    else {
+    let Some(fence) = ledger.fastpay_fence(&lock_id) else {
         return Ok(None);
     };
     if fence.origin == postfiat_types::FastPayFenceOriginV1::OrderedRecovery {

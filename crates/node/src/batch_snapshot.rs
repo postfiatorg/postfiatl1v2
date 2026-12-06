@@ -250,9 +250,7 @@ pub(super) fn bridge_exit_leaves_for_block(
             ));
         }
         let bucket = ledger
-            .vault_bridge_bucket_states
-            .iter()
-            .find(|bucket| bucket.bucket_id == redemption.bucket_id)
+            .vault_bridge_bucket(&redemption.bucket_id)
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,

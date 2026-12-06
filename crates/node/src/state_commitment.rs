@@ -101,6 +101,13 @@ pub(crate) fn ordered_history_state_root(
     #[cfg(test)]
     BLOCK_ROOT_HASHES.with(|count| count.set(count.get() + 1));
     assert_genesis_commitment_inventory_complete(genesis);
+    #[cfg(feature = "keyed-ledger")]
+    if ledger_engine_root.is_some() {
+        crate::keyed_ledger::validation::check_issued_caps(ledger, shielded)?;
+    } else {
+        verify_global_issued_asset_supply_caps_with_non_nav_spread(ledger, shielded, true)?;
+    }
+    #[cfg(not(feature = "keyed-ledger"))]
     verify_global_issued_asset_supply_caps_with_non_nav_spread(ledger, shielded, true)?;
     let genesis_hash_hex = genesis_hash(genesis);
     ordered_history.validate_domain(
@@ -200,12 +207,31 @@ fn validate_engine_ledger_commitments(ledger: &LedgerState) -> io::Result<()> {
         }
     }
     macro_rules! check_records {
-        ($field:ident, $encoder:ident $(, $arg:expr)*) => {
+        ($field:ident, $encoder:ident $(, $arg:expr)*) => {{
+            #[cfg(feature = "keyed-ledger")]
+            {
+                use crate::keyed_ledger::validation::{check_rows, CheckedRows};
+                static CHECKED: CheckedRows = std::sync::Mutex::new(Vec::new());
+                check_rows(&CHECKED, &ledger.$field, encoding_key!($($arg),*), |record| {
+                    record.$encoder($($arg),*).map(|_| ()).map_err(|error|
+                        io::Error::new(io::ErrorKind::InvalidData, format!("{}: {error:?}", stringify!($field))))
+                })?;
+            }
+            #[cfg(not(feature = "keyed-ledger"))]
             for record in ledger.$field.iter() {
                 record.$encoder($($arg),*).map_err(|error| {
                     io::Error::new(io::ErrorKind::InvalidData, format!("{}: {error:?}", stringify!($field)))
                 })?;
             }
+        }};
+    }
+    #[cfg(feature = "keyed-ledger")]
+    macro_rules! encoding_key {
+        () => {
+            None
+        };
+        ($version:expr) => {
+            Some($version)
         };
     }
     check_records!(ethereum_arbitrum_finality_states, state_commitment_bytes);
@@ -225,7 +251,11 @@ fn validate_engine_ledger_commitments(ledger: &LedgerState) -> io::Result<()> {
         &ledger.fastpay_recovery_committees,
     )
     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    check_records!(fastpay_recovery_policy, state_commitment_bytes);
+    if let Some(policy) = &ledger.fastpay_recovery_policy {
+        policy
+            .state_commitment_bytes()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    }
     check_records!(fastpay_recovery_committees, state_commitment_bytes);
     check_records!(
         fastpay_recovery_reveals,

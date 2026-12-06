@@ -1,8 +1,8 @@
 //! The typed engine parent shared by proposal, vote, commit and signing reads.
-use super::{certified::*, engine_changes, restore_ledger};
+use super::{certified::*, engine_changes};
 use crate::*;
 use postfiat_state_engine::{bare_root, wrap, Config, Engine, Hash, Limits, Origin};
-use postfiat_types::keyed_ledger::{entries, Mirror};
+use postfiat_types::keyed_ledger::Mirror;
 use std::sync::{Arc, LazyLock, Mutex};
 
 struct Runtime {
@@ -22,8 +22,8 @@ impl Runtime {
         genesis.validate().map_err(invalid)?;
         let genesis_digest = digest(&genesis_hash(genesis))?;
         let faucet = read_genesis_faucet_account_file(store.data_dir(), genesis)?;
-        let ledger = genesis_ledger_state(genesis, faucet)?;
-        let rows = entries(&ledger)?;
+        let mut ledger = genesis_ledger_state(genesis, faucet)?;
+        let mirror = Mirror::new(&mut ledger)?;
         let chain = genesis.chain_id.as_bytes();
         let origin = Origin {
             chain_id: chain.to_vec(),
@@ -34,9 +34,10 @@ impl Runtime {
                 chain,
                 &genesis_digest,
                 genesis.protocol_version,
-                &bare_root(&rows)?,
+                &bare_root(mirror.rows())?,
             )?,
         };
+        let genesis_wrapped = origin.wrapped_root;
         let config = Config::new(
             origin,
             Limits {
@@ -65,7 +66,6 @@ impl Runtime {
             &domains.shielded,
             &domains.bridge,
         )?;
-        drop(ledger);
         let verifier = Arc::new(Verifier::new(
             genesis.clone(),
             genesis_digest,
@@ -74,14 +74,22 @@ impl Runtime {
         let shared = verifier.clone();
         let verify =
             move |view: &postfiat_state_engine::View, bytes: &[u8]| shared.verify(view, bytes);
-        let db = if initialize || !dir.try_exists()? {
+        let (db, ledger, mirror) = if initialize || !dir.try_exists()? {
             store.require_engine_writer()?;
-            Engine::create(&dir, config, rows.into_iter(), verify, None)?
+            let db = Engine::create(
+                &dir,
+                config,
+                mirror.rows().iter().map(|(k, v)| (k.clone(), v.clone())),
+                verify,
+                None,
+            )?;
+            (db, ledger, mirror)
         } else {
-            drop(rows);
-            Engine::open_wait(&dir, config, verify, None)?
+            verifier.remember_parent(genesis_digest, genesis_wrapped, ledger, mirror);
+            let db = Engine::open_wait(&dir, config, verify, None)?;
+            let (ledger, mirror) = verifier.take_parent(&db.view()?)?;
+            (db, ledger, mirror)
         };
-        let (ledger, mirror) = restore_ledger(&db.view()?)?;
         let (domains, signed_tip) = match db.tip_evidence() {
             Some(bytes) => {
                 let evidence: Evidence = serde_json::from_slice(bytes)?;

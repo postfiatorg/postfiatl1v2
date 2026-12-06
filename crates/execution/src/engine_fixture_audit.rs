@@ -128,6 +128,8 @@ pub(super) fn compare<T: Eq + std::fmt::Debug>(
     let mut restored = reloaded_parent(ledger);
     let mut reversed = restored.clone();
     reverse_unordered(&mut reversed);
+    let mut restored_mirror = postfiat_types::keyed_ledger::Mirror::new(&mut restored).unwrap();
+    let mut reversed_mirror = postfiat_types::keyed_ledger::Mirror::new(&mut reversed).unwrap();
     let original = run(ledger);
     assert_eq!(original, run(&mut restored), "outcome for {kind}");
     assert_eq!(
@@ -135,6 +137,8 @@ pub(super) fn compare<T: Eq + std::fmt::Debug>(
         run(&mut reversed),
         "opposite key order for {kind}"
     );
+    restored_mirror.advance(&mut restored).unwrap();
+    reversed_mirror.advance(&mut reversed).unwrap();
     let root = |l: &LedgerState| {
         postfiat_state_engine::bare_root(postfiat_types::keyed_ledger::entries(l).unwrap()).unwrap()
     };

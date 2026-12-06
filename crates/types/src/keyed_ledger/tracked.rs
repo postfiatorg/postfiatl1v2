@@ -2,14 +2,31 @@
 //! original collection. Clones share each collection until its first mutable
 //! borrow. Every mutable borrow goes through a recording operation.
 use super::LedgerRecord;
-use imbl::OrdSet;
+use imbl::{OrdSet, Vector};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fmt,
     ops::{Deref, Index, IndexMut},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
+
+/// A weak reference pins only the allocation identity. Arc::make_mut
+/// dissociates weak observers even on an otherwise uniquely owned tree.
+#[derive(Clone)]
+pub struct CollectionVersion(std::sync::Weak<dyn Send + Sync>);
+impl PartialEq for CollectionVersion {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+impl Eq for CollectionVersion {}
+impl CollectionVersion {
+    fn of<T: Send + Sync + 'static>(value: &Arc<T>) -> Self {
+        let erased: Arc<dyn Send + Sync> = value.clone();
+        Self(Arc::downgrade(&erased))
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -26,8 +43,15 @@ struct Journal<K: Ord + Clone> {
     keys: OrdSet<K>,
     old_keys: OrdSet<Vec<u8>>,
     invalid: bool,
+    removed_native: Option<u128>,
+    base_version: Option<CollectionVersion>,
 }
 
+impl<C: Send + Sync + 'static, K: Ord + Clone> Tracked<C, K> {
+    pub fn version(&self) -> CollectionVersion {
+        CollectionVersion::of(&self.inner)
+    }
+}
 impl<C, K: Ord + Clone> Tracked<C, K> {
     pub(super) fn arm(&mut self, epoch: &Arc<()>, field: u8) {
         self.journal = Some(Journal {
@@ -36,6 +60,8 @@ impl<C, K: Ord + Clone> Tracked<C, K> {
             keys: OrdSet::new(),
             old_keys: OrdSet::new(),
             invalid: false,
+            removed_native: Some(0),
+            base_version: None,
         });
     }
     pub(super) fn touched(&self, epoch: &Arc<()>, field: u8) -> Option<&OrdSet<K>> {
@@ -98,8 +124,160 @@ where
     }
 }
 
-pub type LedgerVec<T> = Tracked<Vec<T>, usize>;
-pub type LedgerMap<T> = Tracked<BTreeMap<String, T>, String>;
+/// The ordered row sequence is a persistent RRB tree. Slice-only legacy
+/// encoders can request a contiguous snapshot. Point access never builds it.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(transparent, bound(deserialize = "T: Deserialize<'de>"))]
+pub struct LedgerVec<T: Clone> {
+    inner: Arc<Vector<T>>,
+    #[serde(skip)]
+    contiguous: Arc<OnceLock<Vec<T>>>,
+    #[serde(skip)]
+    journal: Option<Journal<usize>>,
+    #[serde(skip)]
+    index: Option<Arc<IdentityIndex>>,
+    #[serde(skip)]
+    parent_native: Option<u128>,
+}
+
+#[derive(Clone)]
+struct IdentityIndex {
+    // Labels are strictly increasing, even after a middle deletion. This
+    // keeps untouched identity mappings valid when positional ranks change.
+    labels: Vector<u64>,
+    by_key: imbl::HashMap<Vec<u8>, u64>,
+    terms: imbl::HashMap<u64, Vec<Vec<u8>>>,
+    groups: imbl::HashMap<Vec<u8>, OrdSet<u64>>,
+}
+
+impl IdentityIndex {
+    fn add_row<T: LedgerRecord>(&mut self, row: &T, label: u64) {
+        if let Ok(id) = row.identity() {
+            self.by_key.insert(id, label);
+        }
+        let terms = row.index_terms();
+        if !terms.is_empty() {
+            for term in &terms {
+                self.groups.entry(term.clone()).or_default().insert(label);
+            }
+            self.terms.insert(label, terms);
+        }
+    }
+    fn remove_row(&mut self, id: &[u8]) {
+        let Some(label) = self.by_key.remove(id) else {
+            return;
+        };
+        if let Some(terms) = self.terms.remove(&label) {
+            for term in terms {
+                if let Some(group) = self.groups.get_mut(&term) {
+                    group.remove(&label);
+                    if group.is_empty() {
+                        self.groups.remove(&term);
+                    }
+                }
+            }
+        }
+    }
+    fn position(&self, label: &u64) -> Option<usize> {
+        let slot = usize::try_from(*label).ok()?;
+        if self.labels.get(slot) == Some(label) {
+            Some(slot)
+        } else {
+            self.labels.binary_search(label).ok()
+        }
+    }
+}
+
+impl<T: Clone> Default for LedgerVec<T> {
+    fn default() -> Self {
+        Vec::new().into()
+    }
+}
+impl<T: Clone> From<Vec<T>> for LedgerVec<T> {
+    fn from(rows: Vec<T>) -> Self {
+        Self {
+            inner: Arc::new(rows.into_iter().collect()),
+            contiguous: Default::default(),
+            journal: None,
+            index: None,
+            parent_native: None,
+        }
+    }
+}
+impl<T: Clone + PartialEq> PartialEq for LedgerVec<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+}
+impl<T: Clone + Eq> Eq for LedgerVec<T> {}
+impl<T: Clone + fmt::Debug> fmt::Debug for LedgerVec<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.inner.fmt(f)
+    }
+}
+impl<T: Clone> LedgerVec<T> {
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+    pub fn get(&self, i: usize) -> Option<&T> {
+        self.inner.get(i)
+    }
+    pub fn iter(&self) -> imbl::vector::Iter<'_, T, imbl::shared_ptr::DefaultSharedPtr> {
+        self.inner.iter()
+    }
+    pub fn first(&self) -> Option<&T> {
+        self.inner.front()
+    }
+    pub fn last(&self) -> Option<&T> {
+        self.inner.back()
+    }
+    pub fn to_vec(&self) -> Vec<T> {
+        self.iter().cloned().collect()
+    }
+    pub fn as_slice(&self) -> &[T] {
+        self.contiguous.get_or_init(|| self.to_vec())
+    }
+    fn invalidate_slice(&mut self) {
+        if self.contiguous.get().is_some() || Arc::strong_count(&self.contiguous) > 1 {
+            self.contiguous = Default::default();
+        }
+    }
+    fn mark(&mut self, slot: usize) {
+        if let Some(j) = &mut self.journal {
+            j.keys.insert(slot);
+        }
+    }
+    pub(super) fn touched(&self, epoch: &Arc<()>, tag: u8) -> Option<&OrdSet<usize>> {
+        self.journal
+            .as_ref()
+            .filter(|j| j.field == tag && Arc::ptr_eq(&j.epoch, epoch))
+            .map(|j| &j.keys)
+    }
+}
+impl<T: Clone> Deref for LedgerVec<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+impl<T: Clone> IntoIterator for LedgerVec<T> {
+    type Item = T;
+    type IntoIter = <Vector<T> as IntoIterator>::IntoIter;
+    fn into_iter(self) -> Self::IntoIter {
+        Arc::unwrap_or_clone(self.inner).into_iter()
+    }
+}
+impl<'a, T: Clone> IntoIterator for &'a LedgerVec<T> {
+    type Item = &'a T;
+    type IntoIter = <&'a Vector<T> as IntoIterator>::IntoIter;
+    fn into_iter(self) -> Self::IntoIter {
+        self.inner.iter()
+    }
+}
+pub type LedgerMap<T> = Tracked<imbl::OrdMap<String, T>, String>;
 pub type LedgerOption<T> = Tracked<Option<T>, ()>;
 
 impl<T: Clone> LedgerOption<T> {
@@ -111,9 +289,9 @@ impl<T: Clone> LedgerOption<T> {
         Arc::unwrap_or_clone(self.inner).unwrap()
     }
 }
-impl<T, I: std::slice::SliceIndex<[T]>> Index<I> for LedgerVec<T> {
-    type Output = I::Output;
-    fn index(&self, index: I) -> &Self::Output {
+impl<T: Clone> Index<usize> for LedgerVec<T> {
+    type Output = T;
+    fn index(&self, index: usize) -> &T {
         &self.inner[index]
     }
 }
@@ -126,6 +304,9 @@ impl<T: LedgerRecord> IndexMut<usize> for LedgerVec<T> {
 impl Journal<usize> {
     fn touch<T: LedgerRecord>(&mut self, i: usize, row: &T) {
         if !self.keys.contains(&i) {
+            self.removed_native = self
+                .removed_native
+                .and_then(|sum| sum.checked_add(row.native_atoms()?));
             match row.keys(self.field) {
                 Ok(keys) => self.old_keys.extend(keys),
                 Err(_) => self.invalid = true,
@@ -136,6 +317,136 @@ impl Journal<usize> {
 }
 
 impl<T: LedgerRecord> LedgerVec<T> {
+    pub fn version(&self) -> CollectionVersion {
+        CollectionVersion::of(&self.inner)
+    }
+
+    /// Only used for predicates on individual rows. Deletions leave no row
+    /// to check. Fail closed to the full iterator for an unrelated version.
+    pub fn edits_since(&self, version: &CollectionVersion) -> Option<impl Iterator<Item = &T>> {
+        let j = self.journal.as_ref()?;
+        if j.base_version.as_ref() != Some(version) || j.invalid {
+            return None;
+        }
+        Some(j.keys.iter().map(|&slot| &self.inner[slot]))
+    }
+
+    pub(super) fn arm(&mut self, epoch: &Arc<()>, tag: u8) {
+        self.parent_native = self.native_total().or_else(|| {
+            self.iter()
+                .try_fold(0u128, |sum, row| sum.checked_add(row.native_atoms()?))
+        });
+        if let (Some(index), Some(j)) = (&mut self.index, &self.journal) {
+            let index = Arc::make_mut(index);
+            for key in &j.old_keys {
+                if key[0] == tag {
+                    index.remove_row(&key[1..]);
+                }
+            }
+            for &slot in &j.keys {
+                index.add_row(&self.inner[slot], index.labels[slot]);
+            }
+        } else {
+            let mut index = IdentityIndex {
+                labels: (0..self.len() as u64).collect(),
+                by_key: Default::default(),
+                groups: Default::default(),
+                terms: Default::default(),
+            };
+            for (slot, row) in self.inner.iter().enumerate() {
+                index.add_row(row, slot as u64);
+            }
+            self.index = Some(Arc::new(index));
+        }
+        self.journal = Some(Journal {
+            epoch: epoch.clone(),
+            field: tag,
+            keys: OrdSet::new(),
+            old_keys: OrdSet::new(),
+            invalid: false,
+            removed_native: Some(0),
+            base_version: Some(self.version()),
+        });
+    }
+
+    /// None requests the independent scan for a detached or malformed candidate.
+    /// The certified parent has unique row identities. Check edits against
+    /// both that index and each other before using its cached custody total.
+    pub fn native_total(&self) -> Option<u128> {
+        if self.is_empty() {
+            return Some(0);
+        }
+        let index = self.index.as_ref()?;
+        let j = self.journal.as_ref()?;
+        let mut sum = self.parent_native?.checked_sub(j.removed_native?)?;
+        let mut seen = std::collections::BTreeSet::new();
+        for &slot in &j.keys {
+            let row = &self.inner[slot];
+            let key = row.identity().ok()?;
+            if index.by_key.contains_key(&key) && !j.old_keys.contains(&super::key(j.field, &key))
+                || !seen.insert(key)
+            {
+                return None;
+            }
+            sum = sum.checked_add(row.native_atoms()?)?;
+        }
+        Some(sum)
+    }
+
+    fn matching_labels(&self, term: &[u8]) -> Option<OrdSet<u64>> {
+        let index = self.index.as_ref()?;
+        let j = self.journal.as_ref()?;
+        let mut matches = index.groups.get(term).cloned().unwrap_or_default();
+        for key in &j.old_keys {
+            if key[0] == j.field {
+                if let Some(label) = index.by_key.get(&key[1..]) {
+                    matches.remove(label);
+                }
+            }
+        }
+        for &slot in &j.keys {
+            if self.inner[slot]
+                .index_terms()
+                .iter()
+                .any(|value| value == term)
+            {
+                matches.insert(index.labels[slot]);
+            }
+        }
+        Some(matches)
+    }
+    pub(crate) fn first_matching(&self, term: &[u8]) -> Option<usize> {
+        let label = self.matching_labels(term)?.get_min().copied()?;
+        self.index.as_ref()?.position(&label)
+    }
+    pub(crate) fn matching_count(&self, term: &[u8]) -> Option<usize> {
+        Some(self.matching_labels(term)?.len())
+    }
+
+    pub(crate) fn has_identity_index(&self) -> bool {
+        self.index.is_some()
+    }
+
+    /// Resolve against this candidate, including identity changes made through
+    /// mutable borrows since its parent was indexed. The journal is block-local.
+    pub fn identity_position(&self, key: &[u8]) -> Option<usize> {
+        let matches = |row: &T| row.identity().is_ok_and(|id| id == key);
+        let (Some(index), Some(journal)) = (&self.index, &self.journal) else {
+            return self.iter().position(matches);
+        };
+        let parent = index
+            .by_key
+            .get(key)
+            .and_then(|label| index.position(label))
+            .filter(|&pos| matches(&self.inner[pos]));
+        let edited = journal
+            .keys
+            .iter()
+            .copied()
+            .find(|&pos| matches(&self.inner[pos]));
+        parent.into_iter().chain(edited).min()
+    }
+
     pub(super) fn edits(
         &self,
         epoch: &Arc<()>,
@@ -146,13 +457,23 @@ impl<T: LedgerRecord> LedgerVec<T> {
         (!journal.invalid).then_some((slots, &journal.old_keys))
     }
     fn touch(&mut self, i: usize) {
+        self.invalidate_slice();
         if let (Some(j), Some(row)) = (&mut self.journal, self.inner.get(i)) {
             j.touch(i, row);
         }
     }
     pub fn push(&mut self, value: T) {
+        self.invalidate_slice();
         self.mark(self.len());
-        Arc::make_mut(&mut self.inner).push(value);
+        if let Some(index) = &mut self.index {
+            let index = Arc::make_mut(index);
+            let label = index
+                .labels
+                .back()
+                .map_or(0, |last| last.checked_add(1).expect("ledger slot overflow"));
+            index.labels.push_back(label);
+        }
+        Arc::make_mut(&mut self.inner).push_back(value);
     }
     pub fn pop(&mut self) -> Option<T> {
         let i = self.len().checked_sub(1)?;
@@ -160,7 +481,11 @@ impl<T: LedgerRecord> LedgerVec<T> {
         if let Some(j) = &mut self.journal {
             j.keys.remove(&i);
         }
-        Arc::make_mut(&mut self.inner).pop()
+        if let Some(index) = &mut self.index {
+            let index = Arc::make_mut(index);
+            index.labels.pop_back();
+        }
+        Arc::make_mut(&mut self.inner).pop_back()
     }
     pub fn get_mut(&mut self, i: usize) -> Option<&mut T> {
         self.touch(i);
@@ -182,7 +507,9 @@ impl<T: LedgerRecord> LedgerVec<T> {
             }
             j.keys = j.keys.iter().map(|i| len - 1 - i).collect();
         }
-        Arc::make_mut(&mut self.inner).reverse();
+        self.invalidate_slice();
+        self.index = None;
+        self.inner = Arc::new(self.inner.iter().rev().cloned().collect());
     }
     pub fn swap_remove(&mut self, i: usize) -> T {
         assert!(
@@ -199,16 +526,26 @@ impl<T: LedgerRecord> LedgerVec<T> {
             self.touch(last);
             self.touch(i + 1);
         }
+        self.touch(last);
         self.touch(i);
         if let Some(j) = &mut self.journal {
-            j.keys.remove(&i);
+            if last != i {
+                j.keys.remove(&i);
+            }
             if j.keys.remove(&last).is_some() && last != i {
                 j.keys.insert(i);
             }
         }
-        Arc::make_mut(&mut self.inner).swap_remove(i)
+        if let Some(index) = &mut self.index {
+            let index = Arc::make_mut(index);
+            index.labels.pop_back();
+        }
+        let rows = Arc::make_mut(&mut self.inner);
+        rows.swap(i, last);
+        rows.pop_back().unwrap()
     }
     pub fn remove(&mut self, i: usize) -> T {
+        assert!(i < self.len());
         if self
             .journal
             .as_ref()
@@ -225,6 +562,10 @@ impl<T: LedgerRecord> LedgerVec<T> {
                 .map(|&k| if k > i { k - 1 } else { k })
                 .collect();
         }
+        if let Some(index) = &mut self.index {
+            let index = Arc::make_mut(index);
+            index.labels.remove(i);
+        }
         Arc::make_mut(&mut self.inner).remove(i)
     }
     pub fn truncate(&mut self, len: usize) {
@@ -236,6 +577,7 @@ impl<T: LedgerRecord> LedgerVec<T> {
         self.truncate(0);
     }
     pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
+        self.invalidate_slice();
         if self.journal.is_none() {
             Arc::make_mut(&mut self.inner).retain(keep);
             return;
@@ -260,12 +602,21 @@ impl<T: LedgerRecord> LedgerVec<T> {
             }
         }
         journal.keys = dirty;
+        if let Some(index) = &mut self.index {
+            let index = Arc::make_mut(index);
+            let mut mask = retained.iter();
+            index.labels.retain(|_| *mask.next().unwrap());
+        }
         let mut mask = retained.into_iter();
         Arc::make_mut(&mut self.inner).retain(|_| mask.next().unwrap());
     }
     pub fn sort_by_key<B: Ord>(&mut self, mut key: impl FnMut(&T) -> B) {
+        self.invalidate_slice();
+        self.index = None;
         let Some(j) = &mut self.journal else {
-            Arc::make_mut(&mut self.inner).sort_by_key(key);
+            let mut rows = self.to_vec();
+            rows.sort_by_key(key);
+            self.inner = Arc::new(rows.into_iter().collect());
             return;
         };
         let mut order: Vec<_> = (0..self.inner.len()).collect();
@@ -301,6 +652,7 @@ impl<T: LedgerRecord> LedgerVec<T> {
         self.sort_by_key(|v| v.clone());
     }
     pub fn iter_mut(&mut self) -> MutRows<'_, T> {
+        self.invalidate_slice();
         MutRows {
             rows: Arc::make_mut(&mut self.inner).iter_mut().enumerate(),
             journal: self.journal.as_mut(),
@@ -314,13 +666,13 @@ impl<T: LedgerRecord> Extend<T> for LedgerVec<T> {
         }
     }
 }
-impl<T> FromIterator<T> for LedgerVec<T> {
+impl<T: Clone> FromIterator<T> for LedgerVec<T> {
     fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
         Vec::from_iter(iter).into()
     }
 }
-pub struct MutRows<'a, T> {
-    rows: std::iter::Enumerate<std::slice::IterMut<'a, T>>,
+pub struct MutRows<'a, T: Clone> {
+    rows: std::iter::Enumerate<imbl::vector::IterMut<'a, T, imbl::shared_ptr::DefaultSharedPtr>>,
     journal: Option<&'a mut Journal<usize>>,
 }
 impl<'a, T: LedgerRecord> MutRows<'a, T> {
@@ -369,21 +721,18 @@ impl<'a, T: LedgerRecord> IntoIterator for &'a mut LedgerVec<T> {
         self.iter_mut()
     }
 }
+impl<T: Clone> From<BTreeMap<String, T>> for LedgerMap<T> {
+    fn from(map: BTreeMap<String, T>) -> Self {
+        map.into_iter().collect::<imbl::OrdMap<_, _>>().into()
+    }
+}
 impl<T: Clone> LedgerMap<T> {
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
     pub fn clear(&mut self) {
         // Wholesale replacement uses the namespace comparison.
         *self = Self::default();
-    }
-    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
-        let journal = &mut self.journal;
-        Arc::make_mut(&mut self.inner)
-            .iter_mut()
-            .map(move |(k, v)| {
-                if let Some(j) = journal {
-                    j.keys.insert(k.clone());
-                }
-                v
-            })
     }
     pub fn insert(&mut self, k: String, v: T) -> Option<T> {
         self.mark(k.clone());
@@ -397,7 +746,10 @@ impl<T: Clone> LedgerMap<T> {
         self.mark(k.into());
         Arc::make_mut(&mut self.inner).get_mut(k)
     }
-    pub fn entry(&mut self, k: String) -> std::collections::btree_map::Entry<'_, String, T> {
+    pub fn entry(
+        &mut self,
+        k: String,
+    ) -> imbl::ordmap::Entry<'_, String, T, imbl::shared_ptr::DefaultSharedPtr> {
         self.mark(k.clone());
         Arc::make_mut(&mut self.inner).entry(k)
     }
@@ -410,14 +762,14 @@ impl<T: Clone> Extend<(String, T)> for LedgerMap<T> {
     }
 }
 
-impl<T: PartialEq> PartialEq<Vec<T>> for LedgerVec<T> {
+impl<T: Clone + PartialEq> PartialEq<Vec<T>> for LedgerVec<T> {
     fn eq(&self, rhs: &Vec<T>) -> bool {
-        self.inner.as_ref() == rhs
+        self.iter().eq(rhs)
     }
 }
-impl<T: PartialEq> PartialEq<LedgerVec<T>> for Vec<T> {
+impl<T: Clone + PartialEq> PartialEq<LedgerVec<T>> for Vec<T> {
     fn eq(&self, rhs: &LedgerVec<T>) -> bool {
-        self == rhs.inner.as_ref()
+        self.iter().eq(rhs.iter())
     }
 }
 

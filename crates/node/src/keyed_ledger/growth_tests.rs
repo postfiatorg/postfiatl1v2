@@ -121,6 +121,7 @@ fn synthetic_execution_collection_growth() {
         for index in 0..count {
             ledger.accounts.push(Account::new(address(index), 1, None));
         }
+        let _parent = postfiat_types::keyed_ledger::Mirror::new(&mut ledger).unwrap();
         let last = address(count - 1);
         for trial in 1..=3 {
             let start = Instant::now();
@@ -163,4 +164,47 @@ fn synthetic_execution_collection_growth() {
             );
         }
     }
+}
+
+// Time the actual v3 envelope with the same ledger projection and a changing
+// history prefix. This isolates records outside the ledger-row commitment.
+#[test]
+#[ignore = "times v3 hashing with up to 100,000 synthetic nullifiers"]
+fn unchanged_shielded_suffix_growth() -> io::Result<()> {
+    use crate::{genesis_hash, Genesis, GovernanceState};
+    use postfiat_storage::OrderedHistoryCommitment;
+    use postfiat_types::{BridgeState, ShieldedState};
+    let mut genesis = Genesis::new_with_validator_count("ledger-envelope-growth", 6);
+    genesis.replicated_state_v2_activation_height = Some(1);
+    genesis.ordered_history_v2_activation_height = Some(1);
+    genesis.ledger_engine_activation_height = Some(1);
+    genesis.ledger_engine_row_version = Some(1);
+    let governance = GovernanceState::new(6);
+    let mut ledger = LedgerState::empty();
+    let _mirror = postfiat_types::keyed_ledger::Mirror::new(&mut ledger)?;
+    let wrapped = super::wrapped_ledger_root(&genesis, &ledger)?;
+    for count in [0, 1_000, 100_000] {
+        let mut shielded = ShieldedState::empty();
+        shielded.nullifiers = (0..count).map(|i| format!("{i:096x}")).collect();
+        let mut history =
+            OrderedHistoryCommitment::genesis(&genesis.chain_id, &genesis_hash(&genesis), 1)?;
+        for height in 1..=5 {
+            history = history.append(&format!("{height:096x}"))?;
+            let start = Instant::now();
+            black_box(crate::state_commitment::ordered_history_state_root(
+                &genesis,
+                &governance,
+                &ledger,
+                &history,
+                &shielded,
+                &BridgeState::empty(),
+                Some(&wrapped),
+            )?);
+            println!(
+                "SHIELDED_SUFFIX {count} {height} {}",
+                start.elapsed().as_nanos()
+            );
+        }
+    }
+    Ok(())
 }

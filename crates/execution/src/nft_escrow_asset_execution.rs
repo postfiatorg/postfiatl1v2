@@ -3335,10 +3335,7 @@ fn apply_asset_operation(
                 transaction.unsigned.sequence,
             )
             .map_err(|error| ("bad_nav_redemption", error))?;
-            if ledger
-                .nav_redemptions
-                .iter()
-                .any(|redemption| redemption.redemption_id == redemption_id)
+            if ledger.nav_redemption(&redemption_id).is_some()
             {
                 return Err((
                     "duplicate_nav_redemption",

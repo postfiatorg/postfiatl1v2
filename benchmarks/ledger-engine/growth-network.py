@@ -1,17 +1,36 @@
 #!/usr/bin/env python3
-"""Time a certified transfer on each six-process disposable benchmark genesis."""
+"""Time consecutive certified transfers on each six-process disposable benchmark genesis."""
 import argparse
 import json
 import os
 from pathlib import Path
 import shutil
 import socket
+import statistics
+import threading
+import queue
 import subprocess
 import tempfile
 import time
 
 
-def measure(binary, parent, out, count):
+def read_rounds(stream, response):
+    lines = []
+    for line in stream:
+        if line.rstrip() == "END-GROWTH-ROUND":
+            response.put("".join(lines))
+            lines.clear()
+        else:
+            lines.append(line)
+    response.put(None)
+
+
+def resident_kib(pid):
+    status = Path(f"/proc/{pid}/status").read_text().splitlines()
+    return int(next(line.split()[1] for line in status if line.startswith("VmRSS:")))
+
+
+def measure(binary, parent, out, count, blocks):
     if shutil.disk_usage(parent).free < 16 * 1024**3:
         raise RuntimeError("less than 16 GiB free for this six-node scratch run")
     out.mkdir(parents=True, exist_ok=True)
@@ -30,7 +49,8 @@ def measure(binary, parent, out, count):
         now=time.monotonic()
         run("init", "--data-dir", dirs[0], "--node-id", dirs[0].name, "--genesis-file", gen,
             "--faucet-key-output", p/"faucet.json")
-        print(f"{count} rows, origin initialization {time.monotonic()-now:.2f}s",flush=True)
+        initialization = time.monotonic() - now
+        print(f"{count} rows, origin initialization {initialization:.2f}s",flush=True)
         # All replicas start from the same *offline disposable* height-zero store.
         # Subsequent writes have independent directories and per-validator keys.
         for d in dirs[1:]:
@@ -39,9 +59,6 @@ def measure(binary, parent, out, count):
         keys = json.loads((dirs[0]/"validator_keys.json").read_text())["validators"]
         for d in dirs:
             (d/"validator_keys.json").write_text(json.dumps(dict(validators=[next(k for k in keys if k["node_id"]==d.name)])))
-        batch = p/"transfer.json"
-        run("batch-transfer","--data-dir",dirs[1],"--key-file",p/"faucet.json","--to","pf"+"a"*40,
-            "--amount","100","--batch-file",batch)
         topology = p/"topology.json"
         for base in range(41012,48000,20):
             sockets=[]
@@ -60,42 +77,80 @@ def measure(binary, parent, out, count):
             raise RuntimeError("no available loopback port block")
         run("topology","--genesis-file",gen,"--base-port",base,"--rpc-base-port",base+100,
             "--hosts",",".join(["127.0.0.1"]*6),"--output",topology)
-        procs=[]
+        procs = {}
         try:
-            for i in (0,2,3,4,5):
+            startup = []
+            responses = {}
+            def start_validator(i):
+                start = time.monotonic()
                 ready=p/f"ready-{i}"
+                ready.unlink(missing_ok=True)
                 d=dirs[i]
-                with (out/f"listener-{i}.log").open("w") as log:
-                    process=subprocess.Popen([binary,"transport-validator-serve","--unsafe-devnet-file-signer",
+                with (out/f"listener-{i}.log").open("a") as log:
+                    process=subprocess.Popen([binary,"engine-benchmark-session","--faucet-key-file",p/"faucet.json","--unsafe-devnet-file-signer",
                         "--data-dir",d,"--topology",topology,"--key-file",d/"validator_keys.json",
                         "--vote-dir",d/"votes","--bind-host","127.0.0.1","--timeout-ms","180000",
-                        "--max-connections","1000"],stderr=log,stdout=subprocess.DEVNULL,
+                        "--max-connections","1000"],stderr=log,stdout=subprocess.PIPE,stdin=subprocess.PIPE,text=True,
                         env={**os.environ,"POSTFIAT_PREWARM_SHIELDED_VERIFIER":"1",
                              "POSTFIAT_TRANSPORT_VALIDATOR_READY_FILE":str(ready)})
-                procs.append(process)
+                procs[i] = process
                 deadline=time.monotonic()+1800
                 while not ready.exists():
                     if process.poll() is not None or time.monotonic()>deadline:
                         raise RuntimeError(f"validator {i} did not become ready")
                     time.sleep(0.1)
-            d=dirs[1]
-            result,err=run("transport-peer-certified-batch-round","--measure-warm-engine","--data-dir",d,
-                "--topology",topology,"--key-file",d/"validator_keys.json","--batch-file",batch,
-                "--require-local-proposer","--artifact-dir",p/"round","--height","1","--timeout-ms","180000")
-            assert f"Warmed {count} authenticated accounts" in err, err[:500]
-            assert result["round_ok"] and result["local_accepted_count"]==1 and len(result["sends"])==5
-            states=[result["local_state"]]+[r["ack"]["certified_state"] for r in result["sends"]]
-            assert len({(r["block_height"],r["state_root"],r["block_tip_hash"]) for r in states})==1
-            assert len({r["node_id"] for r in states})==6
-            (out/"round.json").write_text(json.dumps(result,indent=2)+"\n")
-            print(f"{count} rows, six matching hashes, whole block {result['timings']['total_ms']:.3f}ms",flush=True)
+                response = queue.Queue()
+                responses[i] = response
+                threading.Thread(target=read_rounds, args=(process.stdout, response), daemon=True).start()
+                return time.monotonic() - start
+
+            startup = [start_validator(i) for i in range(6)]
+            restart = None
+            samples = []
+            for height in range(1, blocks + 2):
+                proposer = height % 6
+                if height == blocks + 1:
+                    procs[proposer].stdin.close()
+                    procs[proposer].wait(timeout=30)
+                    restart = start_validator(proposer)
+                procs[proposer].stdin.write(f"{height}\n")
+                procs[proposer].stdin.flush()
+                raw = responses[proposer].get(timeout=600)
+                if raw is None:
+                    raise RuntimeError(f"proposer {proposer} exited at height {height}")
+                decoder = json.JSONDecoder()
+                _, offset = decoder.raw_decode(raw)
+                result = json.loads(raw[offset:].strip())
+                assert result["round_ok"] and result["local_accepted_count"] == 1 and result["all_sends_verified"]
+                states = [result["local_state"]] + [r["ack"]["certified_state"] for r in result["sends"]]
+                assert len(states) == len({r["node_id"] for r in states}) == 6
+                assert {r["block_height"] for r in states} == {height}
+                assert len({(r["state_root"], r["block_tip_hash"]) for r in states}) == 1
+                (out/f"round-{height:02}.json").write_text(json.dumps(result) + "\n")
+                timings = result["timings"]
+                signatures = [target["vote_request_breakdown"]["remote_handling"]["block_vote_breakdown"]["mldsa_signing_ms"]
+                              for target in timings["vote_request_targets"]]
+                durability = [target["transactional_work"]["durable_commit_micros"]/1000
+                              for target in timings["certified_send_targets"]]
+                samples.append(dict(height=height, proposer=proposer, total_ms=timings["total_ms"],
+                    execution_ms=timings["local_apply_breakdown"]["execute_batch_ms"],
+                    storage_ms=statistics.median(durability), signing_ms=statistics.median(signatures),
+                    network_ms=sum(timings[k] for k in ("vote_requests_ms", "consensus_v2_precommit_votes_ms", "certified_sends_ms")),
+                    rss_kib=[resident_kib(procs[i].pid) for i in range(6)], after_restart=height > blocks))
+                (out/"samples.json").write_text(json.dumps(dict(accounts=count, initialization_seconds=initialization,
+                    startup_seconds=startup, restart_seconds=restart, blocks=samples), indent=2) + "\n")
+                print(f"{count} accounts, height {height}, six matching hashes, {timings['total_ms']:.2f} ms", flush=True)
         finally:
-            for proc in procs: proc.terminate()
-            for proc in procs:
+            for proc in procs.values():
+                if not proc.stdin.closed: proc.stdin.close()
+            for proc in procs.values():
                 try: proc.wait(timeout=8)
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait()
+        audit, _ = run("engine-audit-native-supply", "--data-dir", dirs[0])
+        (out/"supply-audit.json").write_text(json.dumps(audit, indent=2) + "\n")
+
 
 
 if __name__ == "__main__":
@@ -104,7 +159,10 @@ if __name__ == "__main__":
     parser.add_argument("--work-parent",type=Path,required=True)
     parser.add_argument("--results",type=Path,required=True)
     parser.add_argument("--sizes",type=int,nargs="+",default=[1,1000000,5000000],choices=[1,1000000,5000000])
+    parser.add_argument("--blocks", type=int, default=20)
     args=parser.parse_args()
+    if args.blocks < 1:
+        parser.error("--blocks must be positive")
     os.umask(0o077)
     for count in args.sizes:
-        measure(args.binary,args.work_parent,args.results/str(count),count)
+        measure(args.binary,args.work_parent,args.results/str(count),count,args.blocks)

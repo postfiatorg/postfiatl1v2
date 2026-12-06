@@ -2885,11 +2885,7 @@ pub(super) fn replay_confirmed_fastpay_fence(
             format!("FastPay confirmed fence is invalid: {error}"),
         )
     })?;
-    if let Some(existing) = ledger
-        .fastpay_version_fences
-        .iter()
-        .find(|fence| fence.lock_id == expected_fence.lock_id)
-    {
+    if let Some(existing) = ledger.fastpay_fence(&expected_fence.lock_id) {
         if existing == expected_fence {
             return Ok(());
         }
@@ -3070,10 +3066,7 @@ pub(super) fn next_replayable_fastpay_effect_index(
     pending: &[&postfiat_types::FastPayVersionFenceV1],
 ) -> Option<usize> {
     pending.iter().position(|effect| {
-        ledger
-            .fastpay_version_fences
-            .iter()
-            .any(|existing| existing.lock_id == effect.lock_id)
+        ledger.fastpay_fence(&effect.lock_id).is_some()
             || effect.inputs.iter().all(|input| {
                 ledger
                     .owned_objects
@@ -3362,6 +3355,68 @@ pub fn native_pft_live_total(ledger: &LedgerState, shielded: &ShieldedState) -> 
 }
 
 pub fn native_pft_supply_breakdown(
+    ledger: &LedgerState,
+    shielded: &ShieldedState,
+) -> io::Result<NativePftSupplyBreakdown> {
+    #[cfg(feature = "keyed-ledger")]
+    if let Some(supply) = incremental_native_supply(ledger, shielded)? {
+        return Ok(supply);
+    }
+    scan_native_pft_supply(ledger, shielded)
+}
+
+#[cfg(feature = "keyed-ledger")]
+fn incremental_native_supply(
+    ledger: &LedgerState,
+    shielded: &ShieldedState,
+) -> io::Result<Option<NativePftSupplyBreakdown>> {
+    let mut circulating =
+        scan_native_pft_supply(&LedgerState::empty(), shielded)?.circulating_atoms;
+    for lane in [
+        ledger.accounts.native_total(),
+        ledger.escrows.native_total(),
+        ledger.offers.native_total(),
+        ledger.nav_attestors.native_total(),
+        ledger.nav_reserve_packets.native_total(),
+        ledger.vault_bridge_deposits.native_total(),
+        ledger.owned_objects.native_total(),
+        ledger.fast_lane_reserves.native_total(),
+    ] {
+        let Some(amount) = lane else {
+            return Ok(None);
+        };
+        circulating = circulating
+            .checked_add(amount)
+            .ok_or_else(|| io::Error::other("native custody overflow"))?;
+    }
+    let Some(remainder) = ledger.external_lanes.native_total() else {
+        return Ok(None);
+    };
+    Ok(Some(NativePftSupplyBreakdown {
+        circulating_atoms: circulating,
+        external_lane_remainder_atoms: remainder,
+        live_total_atoms: circulating
+            .checked_add(remainder)
+            .ok_or_else(|| io::Error::other("native supply overflow"))?,
+    }))
+}
+
+#[cfg(feature = "keyed-ledger")]
+pub fn audit_engine_native_supply(
+    ledger: &LedgerState,
+    shielded: &ShieldedState,
+) -> io::Result<NativePftSupplyBreakdown> {
+    let scan = scan_native_pft_supply(ledger, shielded)?;
+    if incremental_native_supply(ledger, shielded)? != Some(scan) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "engine native supply differs from full audit",
+        ));
+    }
+    Ok(scan)
+}
+
+fn scan_native_pft_supply(
     ledger: &LedgerState,
     shielded: &ShieldedState,
 ) -> io::Result<NativePftSupplyBreakdown> {
@@ -4470,6 +4525,8 @@ mod native_bond_custody_tests {
     fn native_bond_custody_is_conserved_and_duplicate_custody_rejected() {
         let shielded = ShieldedState::empty();
         let mut ledger = LedgerState::new(vec![Account::new("pfbondowner", 100, None)]);
+        #[cfg(feature = "keyed-ledger")]
+        let _mirror = postfiat_types::keyed_ledger::Mirror::new(&mut ledger).unwrap();
         let before = native_pft_live_total(&ledger, &shielded).unwrap();
         ledger.accounts[0].balance -= 7;
         ledger.nav_attestors.push(postfiat_types::NavAttestor {
@@ -4479,6 +4536,13 @@ mod native_bond_custody_tests {
             registered_at_height: 1,
         });
         assert_eq!(native_pft_live_total(&ledger, &shielded).unwrap(), before);
+        #[cfg(feature = "keyed-ledger")]
+        assert_eq!(
+            audit_engine_native_supply(&ledger, &shielded)
+                .unwrap()
+                .live_total_atoms,
+            before
+        );
         let mut packet: postfiat_types::NavReservePacket = serde_json::from_str(include_str!(
             "../testdata/pfeth-reserve-replay/reserve-packet.json"
         ))
@@ -4487,6 +4551,13 @@ mod native_bond_custody_tests {
         ledger.accounts[0].balance -= 11;
         ledger.nav_reserve_packets.push(packet);
         assert_eq!(native_pft_live_total(&ledger, &shielded).unwrap(), before);
+        #[cfg(feature = "keyed-ledger")]
+        assert_eq!(
+            audit_engine_native_supply(&ledger, &shielded)
+                .unwrap()
+                .live_total_atoms,
+            before
+        );
         let mut deposit: postfiat_types::VaultBridgeDepositRecord = serde_json::from_str(
             include_str!("../testdata/pfeth-reserve-replay/deposit.json"),
         )
@@ -4495,6 +4566,13 @@ mod native_bond_custody_tests {
         ledger.accounts[0].balance -= 13;
         ledger.vault_bridge_deposits.push(deposit);
         assert_eq!(native_pft_live_total(&ledger, &shielded).unwrap(), before);
+        #[cfg(feature = "keyed-ledger")]
+        assert_eq!(
+            audit_engine_native_supply(&ledger, &shielded)
+                .unwrap()
+                .live_total_atoms,
+            before
+        );
         for lane in ["attestor", "packet", "deposit"] {
             let mut duplicate = ledger.clone();
             match lane {
@@ -4519,6 +4597,13 @@ mod native_bond_custody_tests {
         ledger.nav_reserve_packets[0].challenge_bond = 0;
         ledger.vault_bridge_deposits[0].challenge_bond = 0;
         assert_eq!(native_pft_live_total(&ledger, &shielded).unwrap(), before);
+        #[cfg(feature = "keyed-ledger")]
+        assert_eq!(
+            audit_engine_native_supply(&ledger, &shielded)
+                .unwrap()
+                .live_total_atoms,
+            before
+        );
         ledger.accounts[0].balance -= 1;
         assert!(verify_native_pft_transition(
             963,

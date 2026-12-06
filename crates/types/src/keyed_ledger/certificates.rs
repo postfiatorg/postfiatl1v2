@@ -4,6 +4,9 @@ use super::*;
 use crate::{FastPayCertificateV1, FastPayRecoveryRevealV1, FastPayVersionFenceV1};
 
 pub(super) trait Certified: Sized {
+    fn index_terms(&self) -> Vec<Vec<u8>> {
+        Vec::new()
+    }
     fn owner_id(&self) -> &str;
     fn body_id(&self) -> Option<&str>;
     fn has_body(&self) -> bool;
@@ -11,6 +14,9 @@ pub(super) trait Certified: Sized {
     fn join(metadata: &[u8], certificate: Option<FastPayCertificateV1>) -> io::Result<Self>;
 }
 impl Certified for FastPayVersionFenceV1 {
+    fn index_terms(&self) -> Vec<Vec<u8>> {
+        self.inputs.iter().map(super::fence_key).collect()
+    }
     fn has_body(&self) -> bool {
         self.certificate.is_some()
     }
@@ -127,7 +133,12 @@ impl Certified for FastPayRecoveryRevealV1 {
     }
 }
 
-impl<T: Certified + Clone + Serialize + DeserializeOwned> LedgerRecord for T {
+impl<T: Certified + Clone + Serialize + DeserializeOwned + Send + Sync + 'static> LedgerRecord
+    for T
+{
+    fn index_terms(&self) -> Vec<Vec<u8>> {
+        Certified::index_terms(self)
+    }
     fn identity(&self) -> io::Result<Vec<u8>> {
         Ok(self.owner_id().as_bytes().to_vec())
     }
@@ -167,7 +178,9 @@ impl<T: Certified + Clone + Serialize + DeserializeOwned> LedgerRecord for T {
     }
 }
 
-pub(super) fn restore<T: Certified + Clone + Serialize + DeserializeOwned>(
+pub(super) fn restore<
+    T: Certified + Clone + Serialize + DeserializeOwned + Send + Sync + 'static,
+>(
     dest: &mut LedgerVec<T>,
     suffix: &[u8],
     value: &[u8],

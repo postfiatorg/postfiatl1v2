@@ -1547,10 +1547,7 @@ fn private_primary_route_v2_mut<'a>(
     ledger: &'a mut LedgerState,
     route_id: &str,
 ) -> io::Result<&'a mut PftlUniswapRouteV2State> {
-    ledger
-        .pftl_uniswap_routes
-        .iter_mut()
-        .find(|route| route.route_id == route_id)
+    ledger.pftl_uniswap_route_mut(&route_id)
         .and_then(|route| route.v2.as_mut())
         .ok_or_else(|| {
             io::Error::new(

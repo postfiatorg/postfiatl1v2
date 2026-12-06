@@ -102,7 +102,7 @@
     "programs/pfeth-eth-mainnet-ingress/src/main.rs": "67782df70bad2a243115c401088d274874cda3e5fa8a96b85a9577546df71469",
     "programs/pfusdc-egress/src/main.rs": "c1cfd019f37a70d7862226f17659e72730bdae4c861f920dd93aba181ad67945",
     "crates/types/src/pfusdc_tier4_types.rs": "3160d5b33ad4a8684158f3f25ab2c5eb33d28228ba2e68036657290834360bae",
-    "crates/execution/src/nav_vault_asset_execution.rs": "0e5b250b551fbb77f07855178cc0f5144c1e0639807eaff0840918a7139d8b9d",
+    "crates/execution/src/nav_vault_asset_execution.rs": "b919f45e550e78076c9053023379a5dae457f2638df4d275be01ce55a34a1951",
     "tools/eth-l1-mainnet-fast-lane-p0/src/main.rs": "68996601ff8caf96364400c077af4be9a1b8f74dadb5f7fe88624efdf5a68229",
     "crates/ethereum-contracts/src/WETHBridgeVaultL1.sol": "7d6a25df0f73e832ea15d2743f110974648323fc574ff78e74f548a7d25eeb12",
     "crates/ethereum-contracts/src/PFTLFinalityVerifierV1.sol": "8e0139eeb4cb41030234c34293099bd8722d2ca53998b5be3b42906dafe60da7",
@@ -116,10 +116,10 @@
     "crates/types/src/b23_ingress_anchor.rs": "d4a5c7626fb04f8bcdd39941753b9d4279e311277eb8739eb24d27599899aac4",
     "crates/types/src/b23_ingress_legacy.rs": "e81b9b41cd905b55f19de6b19bd241925ddb75553ba2d889104bfc05dc06aec3",
     "crates/types/src/account_owned_asset_types.rs": "404d7cdc2bae170f9cdc4bda17b392ef46ede0cf43a4415fde81f3dd2f7ac834",
-    "crates/types/src/market_nav_asset_types.rs": "6731bc2f1616730653d33be51b6a5cb0766599ededaf0b7a1d4b3ad13160f8ff",
+    "crates/types/src/market_nav_asset_types.rs": "7af4436e8f50cb21b309328917473a036d4488d50da2d417f449dc9b020cbc30",
     "crates/ethereum-contracts/src/ERC20BridgeVaultL1.sol": "0ccced8deed6a10d1ec631c7b78cfa14dcf5b5490cf50a9ca4bfcd1cdc6aa08a",
     "crates/execution/src/vault_bridge_profile_resolution.rs": "8ffdb016183c6afce588c08625b00071bab0c231506d1065787a963c9962ae16",
-    "crates/node/src/execution_actions.rs": "bed3942218f0b5ac7f6d52e63a8bda1062471a086cf358d8d0633bade1c6797c"
+    "crates/node/src/execution_actions.rs": "ac5908c182e2a36281ec074ba1c8a969889bb470b5ba2927b3a941026d586fca"
   },
   "systems": [
     {
