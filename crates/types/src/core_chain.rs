@@ -591,6 +591,9 @@ impl Genesis {
             if self.root_account_hash.is_none() || self.replicated_state_v2_activation_height != Some(0) {
                 return Err("account governance requires root accounts and state commitment v2 at genesis".into());
             }
+            if !root_accounts::governance_work_fits(usize::from(roster.threshold), self.account_verification_units) {
+                return Err("governance quorum exceeds genesis verification budget".into());
+            }
             roster.validate()?;
         }
         if let Some(limit) = self.account_verification_units {

@@ -49,6 +49,7 @@ pub struct KeyAppointment {
 }
 
 pub const ROOT_VERIFY_FEE: u64 = 128;
+pub const DEFAULT_VERIFICATION_UNITS: u32 = 4096;
 pub const MAX_PENDING_ROOT_CONTROLS: usize = 64;
 pub const MAX_ROOT_CONTROLS_PER_BATCH: usize = 4;
 

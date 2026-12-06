@@ -461,11 +461,10 @@ pub fn check_account_budget_with_edits(
         root_accounts::{MAX_ROOT_RPC_BYTES, ROOT_VERIFY_FEE},
         AssetTransactionOperation as Asset,
     };
-    let limit = u64::from(
-        domain
-            .account_verification_units
-            .map_or(4096, |value| value.get()),
-    );
+    let limit = u64::from(domain.account_verification_units.map_or(
+        postfiat_types::root_accounts::DEFAULT_VERIFICATION_UNITS,
+        |value| value.get(),
+    ));
     let edit_units = 4 * ROOT_VERIFY_FEE;
     let total = account_verification_units(batch);
     if total > limit {

@@ -48,6 +48,12 @@ impl GovernanceRoster {
     }
 }
 
+/// Check before hashing or decoding any individual governance witnesses.
+pub fn governance_work_fits(signatures: usize, limit: Option<std::num::NonZeroU32>) -> bool {
+    let units = limit.map_or(super::DEFAULT_VERIFICATION_UNITS, |limit| limit.get());
+    signatures <= (u64::from(units) / super::ROOT_VERIFY_FEE) as usize
+}
+
 fn canonical_hex(input: &str, len: usize) -> Result<Vec<u8>, String> {
     if input.len() != 2 * len
         || !input
@@ -306,6 +312,9 @@ mod tests {
 
     #[test]
     fn ordered_governance_members_sign_the_same_batch_at_the_next_nonce() {
+        let capacity = std::num::NonZeroU32::new(256);
+        assert!(governance_work_fits(2, capacity));
+        assert!(!governance_work_fits(3, capacity));
         let keys = [1, 2, 3].map(|seed| signature::root_key_from_seeds(&[seed; 96]));
         let roster = GovernanceRoster {
             members: keys

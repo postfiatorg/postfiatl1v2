@@ -1577,6 +1577,19 @@ pub(super) fn verify_account_governance(
         .root_approval
         .as_ref()
         .ok_or("missing hash-based governance approval")?;
+    if !postfiat_types::root_accounts::governance_work_fits(
+        approval.witnesses.len(),
+        genesis.account_verification_units,
+    ) || approval.next_roster.as_ref().is_some_and(|next| {
+        !postfiat_types::root_accounts::governance_work_fits(
+            usize::from(next.threshold),
+            genesis.account_verification_units,
+        )
+    }) {
+        return Err(
+            "governance witnesses or successor quorum exceed the verification budget".into(),
+        );
+    }
     let digest = hex_to_bytes(&genesis_hash(genesis))
         .map_err(|e| e.to_string())?
         .try_into()
