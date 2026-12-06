@@ -401,6 +401,9 @@ def account_batch(height, i):
             )
         )
     elif height in (7, 24):
+        transfer = height == 24 and args.extended_accounts
+        family = "fastpay-transfer" if transfer else "fastpay-unwrap"
+        rpc_prefix = "owned" if transfer else "owned_unwrap"
         ledger = json.JSONDecoder().raw_decode((dirs[i] / "ledger.json").read_text())[0]
         (obj,) = ledger["owned_objects"]
         (committee,) = ledger["fastpay_recovery_committees"]
@@ -422,17 +425,25 @@ def account_batch(height, i):
                 recovery_closes_at_height=height + 8,
             ),
             inputs=[dict(id=obj["id"], version=obj["version"])],
-            to_address=owner,
-            amount=999,
-            asset="PFT",
             fee=1,
             nonce=height,
         )
+        if transfer:
+            recipient_key = (run_dir / "second-public.bin").read_bytes().hex()
+            order["outputs"] = [
+                dict(
+                    owner_pubkey_hex=recipient_key,
+                    value=obj["value"] - 1,
+                    asset=obj["asset"],
+                )
+            ]
+        else:
+            order.update(to_address=owner, amount=obj["value"] - 1, asset=obj["asset"])
         (run_dir / f"order-{height}.json").write_text(json.dumps(order))
-        wallet("fastpay-unwrap-lock", f"order-{height}.json", f"locked-{height}.json")
+        wallet(f"{family}-lock", f"order-{height}.json", f"locked-{height}.json")
         wallet(
             "sign",
-            "fastpay-unwrap",
+            family,
             "daily.json",
             1,
             f"locked-{height}.json",
@@ -441,7 +452,7 @@ def account_batch(height, i):
         order_file = run_dir / f"signed-order-{height}.json"
         cert = json.loads(order_file.read_text())
         cert["votes"] = [
-            committee_rpc(j, "owned_unwrap_sign_v3", order_json=order_file.read_text())
+            committee_rpc(j, f"{rpc_prefix}_sign_v3", order_json=order_file.read_text())
             for j in range(1, 6)
         ]
         if any(
@@ -450,10 +461,24 @@ def account_batch(height, i):
             raise RuntimeError(
                 "FastPay committee returned a signature with an unexpected width"
             )
-        cert_file = run_dir / f"unwrap-certificate-{height}.json"
+        cert_file = run_dir / f"owned-certificate-{height}.json"
         cert_file.write_text(json.dumps(cert))
         for j in range(6):
-            committee_rpc(j, "owned_unwrap_apply_v3", cert_json=cert_file.read_text())
+            committee_rpc(j, f"{rpc_prefix}_apply_v3", cert_json=cert_file.read_text())
+            if transfer:
+                after = json.JSONDecoder().raw_decode(
+                    (dirs[j] / "ledger.json").read_text()
+                )[0]
+                if not any(
+                    o["owner_pubkey_hex"] == recipient_key
+                    and o["value"] == obj["value"] - 1
+                    for o in after["owned_objects"]
+                ):
+                    raise RuntimeError(f"validator {j} did not apply recipient output")
+        print(
+            f"FastPay {family} at height {height}: five votes, six applications",
+            flush=True,
+        )
         submit(
             dict(operation="fund_protection", funder=owner, recipient=owner, amount=400)
         )
