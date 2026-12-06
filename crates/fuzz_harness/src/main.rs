@@ -713,6 +713,7 @@ fn signed_fuzz_fastswap() -> Result<SignedFastSwapIntentV1, Box<dyn Error>> {
         fee_burn_pft: 1,
     };
     let intent = FastSwapIntentV1 {
+        owner_authorities: None,
         domain: FastSwapCommitteeDomainV1 {
             chain: FastSwapChainDomainV1 {
                 chain_id: "postfiat-fuzz-fastswap".to_owned(),

@@ -1090,8 +1090,25 @@ impl FastSwapPartyV1 {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "mode", deny_unknown_fields)]
+pub enum FastSwapOwnerAuthority {
+    Everyday { epoch: u64 },
+    Dual { epoch: u64 },
+    Recovery { epoch: u64 },
+}
+
+impl FastSwapOwnerAuthority {
+    pub fn epoch(self) -> u64 {
+        match self { Self::Everyday {epoch} | Self::Dual {epoch} | Self::Recovery {epoch} => epoch }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FastSwapIntentV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    pub owner_authorities: Option<[FastSwapOwnerAuthority; 2]>,
     pub domain: FastSwapCommitteeDomainV1,
     pub policy_hash: FastSwapPolicyHashV1,
     pub rfq_hash: FastSwapRfqHashV1,
@@ -1105,6 +1122,9 @@ pub struct FastSwapIntentV1 {
 
 impl FastSwapIntentV1 {
     pub fn validate_canonical_shape(&self) -> Result<(), FastSwapCodecError> {
+        if self.owner_authorities.is_some_and(|roles| !cfg!(feature = "new-devnet-accounts") || roles.iter().any(|role| role.epoch() == 0)) {
+            return Err(FastSwapCodecError::NonCanonical("owner authorities"));
+        }
         self.domain.validate()?;
         self.party_0.validate_bounds()?;
         self.party_1.validate_bounds()?;
@@ -1132,6 +1152,13 @@ impl FastSwapIntentV1 {
         encoder.fixed(&self.nonce)?;
         encode_party(&mut encoder, &self.party_0)?;
         encode_party(&mut encoder, &self.party_1)?;
+        if let Some(roles) = self.owner_authorities {
+            encoder.fixed(b"PFA1")?;
+            for role in roles {
+                encoder.u8(match role { FastSwapOwnerAuthority::Everyday {..} => 0, FastSwapOwnerAuthority::Dual {..} => 1, FastSwapOwnerAuthority::Recovery {..} => 2 });
+                encoder.u64(role.epoch());
+            }
+        }
         let bytes = encoder.finish();
         if bytes.len() > FASTSWAP_MAX_INTENT_BYTES {
             return Err(FastSwapCodecError::LengthExceeded("intent"));
@@ -1154,8 +1181,23 @@ impl FastSwapIntentV1 {
         let nonce = decoder.array()?;
         let party_0 = decode_party(&mut decoder)?;
         let party_1 = decode_party(&mut decoder)?;
+        let owner_authorities = if cfg!(feature = "new-devnet-accounts") && decoder.offset < bytes.len() {
+            decoder.expect_fixed(b"PFA1")?;
+            let mut role = || {
+                let tag = decoder.u8()?;
+                let epoch = decoder.u64()?;
+                match tag {
+                    0 => Ok(FastSwapOwnerAuthority::Everyday {epoch}),
+                    1 => Ok(FastSwapOwnerAuthority::Dual {epoch}),
+                    2 => Ok(FastSwapOwnerAuthority::Recovery {epoch}),
+                    _ => Err(FastSwapCodecError::NonCanonical("owner authority")),
+                }
+            };
+            Some([role()?, role()?])
+        } else { None };
         decoder.finish()?;
         let value = Self {
+            owner_authorities,
             domain,
             policy_hash,
             rfq_hash,
@@ -1173,6 +1215,13 @@ impl FastSwapIntentV1 {
         Ok(value)
     }
 
+    pub fn owner_signing_bytes(&self, role: u8) -> Result<Vec<u8>, FastSwapCodecError> {
+        if role > 1 { return Err(FastSwapCodecError::NonCanonical("owner role")); }
+        let mut bytes = self.canonical_bytes()?;
+        if self.owner_authorities.is_some() { bytes.push(role); }
+        Ok(bytes)
+    }
+
     pub fn intent_id(&self) -> Result<FastSwapIntentIdV1, FastSwapCodecError> {
         Ok(FastSwapIntentIdV1(hash48(
             b"postfiat.fastswap.intent_id.v1",
@@ -1186,6 +1235,7 @@ pub struct FastSwapAuthorizationV1 {
     pub role: u8,
     pub algorithm_id: String,
     pub public_key: Vec<u8>,
+    #[cfg_attr(feature = "new-devnet-accounts", serde(with = "crate::root_accounts::deposit::wire_signature"))]
     pub signature: Vec<u8>,
 }
 
@@ -2401,6 +2451,7 @@ mod fastswap_types_tests {
         first.receives_asset_rule_hash = second.offered_asset_rule_hash;
         second.receives_asset_rule_hash = first.offered_asset_rule_hash;
         FastSwapIntentV1 {
+            owner_authorities: None,
             domain: FastSwapCommitteeDomainV1 {
                 chain: FastSwapChainDomainV1 {
                     chain_id: "postfiat-test".to_owned(),

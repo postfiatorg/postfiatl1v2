@@ -558,6 +558,7 @@ fn fastswap_prefunded_effects_match_w6_asset_deltas_for_the_same_trade() {
         fee_burn_pft: 1,
     };
     let intent = postfiat_types::FastSwapIntentV1 {
+        owner_authorities: None,
         domain: domain.clone(),
         policy_hash: policy.policy_hash,
         rfq_hash: FastSwapRfqHashV1([43; 48]),

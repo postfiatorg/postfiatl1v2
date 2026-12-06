@@ -186,10 +186,18 @@ pub fn wallet_dual_sign_fastswap_intent_with_fee_limit<'a>(
             )));
         }
     }
-    let signing_bytes = intent
-        .canonical_bytes()
-        .map_err(|error| WalletSdkError::new(format!("FastSwap encoding failed: {error:?}")))?;
     let sign_and_verify = |index: usize| -> Result<Vec<u8>, String> {
+        if let Some(terms) = intent.owner_authorities {
+            if !matches!(
+                terms[index],
+                postfiat_types::FastSwapOwnerAuthority::Everyday { .. }
+            ) {
+                return Err("the selected role requires a root authorization".into());
+            }
+        }
+        let signing_bytes = intent
+            .owner_signing_bytes(index as u8)
+            .map_err(|error| format!("FastSwap encoding failed: {error:?}"))?;
         accounts[index]
             .sign(
                 &keys[index],
@@ -384,6 +392,7 @@ mod tests {
             fee_burn_pft: 1,
         };
         let intent = FastSwapIntentV1 {
+            owner_authorities: None,
             domain: FastSwapCommitteeDomainV1 {
                 chain: FastSwapChainDomainV1 {
                     chain_id: chain_id.to_owned(),

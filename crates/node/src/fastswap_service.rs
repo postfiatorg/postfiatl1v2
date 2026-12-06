@@ -464,11 +464,12 @@ impl FastSwapValidatorServiceV1 {
         signed: &SignedFastSwapIntentV1,
         height: u64,
     ) -> Result<PreparedFastSwapV1, FastSwapAdmissionError> {
-        postfiat_execution::fastswap::validate_fastswap_admission_inner(
+        postfiat_execution::fastswap::validate_fastswap_at_height(
             &self.state,
             self.account_ledger.as_deref(),
             signed,
             height,
+            self.finalized_primary_height.saturating_add(1),
             false,
             true,
         )
@@ -2706,6 +2707,7 @@ mod tests {
         let policy_hash = policy.computed_hash().expect("policy hash");
         policy.policy_hash = policy_hash;
         let intent = FastSwapIntentV1 {
+            owner_authorities: None,
             domain: committee.domain.clone(),
             policy_hash,
             rfq_hash: FastSwapRfqHashV1([7; 48]),

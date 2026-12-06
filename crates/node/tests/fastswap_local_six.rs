@@ -338,6 +338,7 @@ fn fixture(
         nonce[..8].copy_from_slice(&u64::try_from(index).expect("swap index").to_be_bytes());
         nonce[31] = 8;
         let intent = FastSwapIntentV1 {
+            owner_authorities: None,
             domain: committee.domain.clone(),
             policy_hash,
             rfq_hash: FastSwapRfqHashV1([7; 48]),

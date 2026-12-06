@@ -271,6 +271,7 @@ fn intent(args: &[String]) -> Result<(), String> {
     .try_into()
     .map_err(|_| "RFQ hash must be 48 bytes".to_owned())?;
     let value = FastSwapIntentV1 {
+        owner_authorities: None,
         domain: payload.committee.domain,
         policy_hash: policy.policy_hash,
         rfq_hash: FastSwapRfqHashV1(rfq),

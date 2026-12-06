@@ -100,7 +100,9 @@ pub fn sign(
     }
     match family {
         "swap-leg-0" | "swap-leg-1" => sign_swap_leg(family == "swap-leg-1", input, signer),
-        "fast-asset-control" | "fastlane-exit" => sign_lane_instruction(family, input, signer),
+        "fast-asset-control" | "fastlane-exit" | "fastswap-leg-0" | "fastswap-leg-1" => {
+            sign_lane_instruction(family, input, signer)
+        }
         "escrow" => sign_typed!(UnsignedEscrowTransaction, SignedEscrowTransaction),
         "offer" => sign_typed!(UnsignedOfferTransaction, SignedOfferTransaction),
         "nft" => sign_typed!(UnsignedNftTransaction, SignedNftTransaction),
@@ -293,9 +295,13 @@ fn sign_lane_instruction(
         SignedFastAssetControlCommandV1, SignedFastLaneExitIntentV1,
         FASTLANE_ASSET_CONTROL_CONTEXT_V1, FASTLANE_EXIT_CONTEXT_V1,
     };
+    use postfiat_types::{
+        FastSwapAuthorizationV1, FastSwapIntentV1, FastSwapOwnerAuthority as Mode,
+        FASTSWAP_INTENT_CONTEXT_V1,
+    };
     macro_rules! instruction {
-        ($ty:ty, $signed:ident, $field:ident, $ctx:expr, $domain:ident, $owner:ident, $public:ident) => {{
-            let (tx, epoch, day): ($ty, _, _) = match signer {
+        ($ty:ty, $ctx:expr, $terms:expr, $wrap:expr) => {{
+            let (tx, epoch, approval): ($ty, _, _) = match signer {
                 Signer::Cosign(_) => {
                     let pair: LaneApproval<$ty> =
                         serde_json::from_slice(input).map_err(|e| e.to_string())?;
@@ -317,100 +323,172 @@ fn sign_lane_instruction(
             if epoch == 0 {
                 return Err("object instructions require a bound owner epoch".into());
             }
-            let body = tx
-                .canonical_bytes()
-                .map_err(|e| format!("invalid lane instruction: {e:?}"))?;
-            if let Signer::Approve(key, _) = signer {
-                let pair = key.restore()?;
-                if pair.public_key != tx.$public {
-                    return Err("instruction does not name the approving key".into());
+            let (chain, owner, public, mode, bytes) = $terms(&tx);
+            if mode.is_some_and(|m: Mode| m.epoch() != epoch) {
+                return Err("unexpected owner epoch".into());
+            }
+            let body = bytes.map_err(|e| format!("invalid lane instruction: {e:?}"))?;
+            let (algorithm, proof) = match signer {
+                Signer::Approve(key, _) => {
+                    let pair = key.restore()?;
+                    if pair.public_key != public {
+                        return Err("instruction does not name the approving key".into());
+                    }
+                    match mode {
+                        Some(Mode::Recovery { .. }) => return Err("root recovery required".into()),
+                        Some(Mode::Everyday { .. }) => {
+                            let context =
+                                postfiat_types::root_accounts::everyday_lane_context($ctx, epoch);
+                            (
+                                pair.scheme,
+                                signature::sign(pair.scheme, &pair.private_key, &context, &body)
+                                    .map_err(|e| e.to_string())?,
+                            )
+                        }
+                        _ => {
+                            let sig = signature::sign(
+                                pair.scheme,
+                                &pair.private_key,
+                                $ctx,
+                                &wire::signing_bytes(&body, epoch, true, 0),
+                            )
+                            .map_err(|e| e.to_string())?;
+                            return serde_json::to_vec(&LaneApproval {
+                                instruction: tx,
+                                epoch,
+                                signature_hex: bytes_to_hex(&sig),
+                            })
+                            .map_err(|e| e.to_string());
+                        }
+                    }
                 }
-                let proof = signature::sign(
-                    pair.scheme,
-                    &pair.private_key,
-                    $ctx,
-                    &wire::signing_bytes(&body, epoch, true, 0),
-                )
-                .map_err(|e| e.to_string())?;
-                return serde_json::to_vec(&LaneApproval {
-                    instruction: tx,
-                    epoch,
-                    signature_hex: bytes_to_hex(&proof),
-                })
-                .map_err(|e| e.to_string());
-            }
-            let root = match signer {
-                Signer::Cosign(root) | Signer::Recover(root, _) => root,
-                _ => unreachable!(),
+                Signer::Cosign(root) | Signer::Recover(root, _) => {
+                    let dual = approval.is_some();
+                    if mode.is_some_and(|m| {
+                        !matches!(
+                            (m, dual),
+                            (Mode::Dual { .. }, true) | (Mode::Recovery { .. }, false)
+                        )
+                    }) {
+                        return Err(
+                            "signed authority mode does not match the selected operation".into(),
+                        );
+                    }
+                    let key = root.restore(&Domain {
+                        chain_hash: root.chain_hash(),
+                        chain_id: chain.chain_id.clone(),
+                        genesis: chain.genesis_hash.0,
+                        protocol_version: chain.protocol_version,
+                    })?;
+                    if root.address.to_string() != owner {
+                        return Err("lane instruction does not name the signing root".into());
+                    }
+                    if let Some(sig) = &approval {
+                        let scheme = if sig.len() == EVERYDAY.signature_len() {
+                            EVERYDAY
+                        } else {
+                            postfiat_types::root_accounts::SUCCESSOR
+                        };
+                        signature::verify(
+                            scheme,
+                            &public,
+                            $ctx,
+                            &wire::signing_bytes(&body, epoch, true, 0),
+                            sig,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    } else if public != key.public_key {
+                        return Err("recovery requires the root public key".into());
+                    }
+                    let sig = sign_hash_witness(
+                        &key.private_key,
+                        $ctx,
+                        &wire::signing_bytes(&body, epoch, dual, u8::from(dual)),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    (
+                        ROOT,
+                        wire::DepositWitness {
+                            epoch,
+                            root_key: &key.public_key,
+                            everyday: approval.as_deref(),
+                            root: &sig,
+                        }
+                        .encode_object(),
+                    )
+                }
             };
-            let chain = &tx.$domain.chain;
-            let key = root.restore(&Domain {
-                chain_hash: root.chain_hash(),
-                chain_id: chain.chain_id.clone(),
-                genesis: chain.genesis_hash.0,
-                protocol_version: chain.protocol_version,
-            })?;
-            if root.address.to_string() != tx.$owner {
-                return Err("lane instruction does not name the signing root".into());
-            }
-            if let Some(sig) = &day {
-                let scheme = if sig.len() == EVERYDAY.signature_len() {
-                    EVERYDAY
-                } else {
-                    postfiat_types::root_accounts::SUCCESSOR
-                };
-                signature::verify(
-                    scheme,
-                    &tx.$public,
-                    $ctx,
-                    &wire::signing_bytes(&body, epoch, true, 0),
-                    sig,
-                )
-                .map_err(|e| e.to_string())?;
-            } else if tx.$public != key.public_key {
-                return Err("recovery requires the root public key".into());
-            }
-            let dual = day.is_some();
-            let signature = sign_hash_witness(
-                &key.private_key,
-                $ctx,
-                &wire::signing_bytes(&body, epoch, dual, u8::from(dual)),
-            )
-            .map_err(|e| e.to_string())?;
-            let proof = wire::DepositWitness {
-                epoch,
-                root_key: &key.public_key,
-                everyday: day.as_deref(),
-                root: &signature,
-            }
-            .encode_object();
-            serde_json::to_vec(&$signed {
-                $field: tx,
-                algorithm_id: ROOT.algorithm_id().into(),
-                signature: proof,
-            })
+            serde_json::to_vec(&$wrap(
+                tx,
+                algorithm.algorithm_id().to_owned(),
+                public,
+                proof,
+            ))
             .map_err(|e| e.to_string())
         }};
     }
-    if family == "fast-asset-control" {
-        instruction!(
+    match family {
+        "fast-asset-control" => instruction!(
             FastAssetControlCommandV1,
-            SignedFastAssetControlCommandV1,
-            command,
             FASTLANE_ASSET_CONTROL_CONTEXT_V1,
-            domain,
-            issuer_address,
-            issuer_control_pubkey
-        )
-    } else {
-        instruction!(
+            |tx: &FastAssetControlCommandV1| (
+                tx.domain.chain.clone(),
+                tx.issuer_address.clone(),
+                tx.issuer_control_pubkey.clone(),
+                None,
+                tx.canonical_bytes()
+            ),
+            |command, algorithm_id, _, signature| SignedFastAssetControlCommandV1 {
+                command,
+                algorithm_id,
+                signature
+            }
+        ),
+        "fastlane-exit" => instruction!(
             FastLaneExitIntentV1,
-            SignedFastLaneExitIntentV1,
-            intent,
             FASTLANE_EXIT_CONTEXT_V1,
-            committee,
-            owner_address,
-            owner_pubkey
-        )
+            |tx: &FastLaneExitIntentV1| (
+                tx.committee.chain.clone(),
+                tx.owner_address.clone(),
+                tx.owner_pubkey.clone(),
+                None,
+                tx.canonical_bytes()
+            ),
+            |intent, algorithm_id, _, signature| SignedFastLaneExitIntentV1 {
+                intent,
+                algorithm_id,
+                signature
+            }
+        ),
+        "fastswap-leg-0" | "fastswap-leg-1" => {
+            let role = u8::from(family == "fastswap-leg-1");
+            instruction!(
+                FastSwapIntentV1,
+                FASTSWAP_INTENT_CONTEXT_V1,
+                |tx: &FastSwapIntentV1| {
+                    let party = if role == 0 { &tx.party_0 } else { &tx.party_1 };
+                    let mode = tx.owner_authorities.map(|roles| roles[usize::from(role)]);
+                    let bytes = mode
+                        .ok_or(postfiat_types::FastSwapCodecError::NonCanonical(
+                            "owner authorities",
+                        ))
+                        .and_then(|_| tx.owner_signing_bytes(role));
+                    (
+                        tx.domain.chain.clone(),
+                        party.owner_address.clone(),
+                        party.owner_pubkey.clone(),
+                        mode,
+                        bytes,
+                    )
+                },
+                |_, algorithm_id, public_key, signature| FastSwapAuthorizationV1 {
+                    role,
+                    algorithm_id,
+                    public_key,
+                    signature
+                }
+            )
+        }
+        _ => Err("unknown lane instruction".into()),
     }
 }

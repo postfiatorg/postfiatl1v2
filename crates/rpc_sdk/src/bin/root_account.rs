@@ -22,14 +22,15 @@ postfiat-root-account governance-sign CHAIN GENESIS_HEX VERSION BACKUP MEMBER_ID
 postfiat-root-account approve-deposit EVERYDAY_BACKUP EPOCH UNSIGNED_DEPOSIT_JSON APPROVAL_FILE
 postfiat-root-account cosign-deposit ROOT_BACKUP APPROVAL_FILE SIGNED_FILE
 postfiat-root-account recover-deposit ROOT_BACKUP EPOCH UNSIGNED_DEPOSIT_JSON SIGNED_FILE
+postfiat-root-account assemble-fastswap UNSIGNED_FILE AUTHORIZATION_0 AUTHORIZATION_1 TX_FILE
 postfiat-root-account assemble-swap UNSIGNED_FILE AUTHORIZATION_0 AUTHORIZATION_1 TX_FILE
 postfiat-root-account recover-owned CHAIN GENESIS_HEX VERSION ROOT_BACKUP EPOCH ROOT_SEQUENCE FEE OBJECT_ID OBJECT_VERSION AMOUNT SIGNED_FILE
 postfiat-root-account approve-observation CHAIN GENESIS_HEX VERSION EVERYDAY_BACKUP ATTESTOR EPOCH EXPIRY SETTLEMENT_JSON OUTPUT
 postfiat-root-account cosign-observation CHAIN GENESIS_HEX VERSION ROOT_BACKUP ATTESTOR EXPIRY APPROVED_JSON OUTPUT
 postfiat-root-account recover-observation CHAIN GENESIS_HEX VERSION ROOT_BACKUP ATTESTOR EPOCH EXPIRY SETTLEMENT_JSON OUTPUT
-postfiat-root-account approve-object escrow|offer|nft|swap-leg-0|swap-leg-1|fast-asset-control|fastlane-exit EVERYDAY_BACKUP KEY_EPOCH UNSIGNED_FILE APPROVAL_FILE
-postfiat-root-account cosign-object escrow|offer|nft|swap-leg-0|swap-leg-1|fast-asset-control|fastlane-exit ROOT_BACKUP APPROVAL_FILE TX_FILE
-postfiat-root-account recover-object escrow|offer|nft|swap-leg-0|swap-leg-1|fast-asset-control|fastlane-exit ROOT_BACKUP KEY_EPOCH UNSIGNED_FILE TX_FILE
+postfiat-root-account approve-object escrow|offer|nft|swap-leg-0|swap-leg-1|fast-asset-control|fastlane-exit|fastswap-leg-0|fastswap-leg-1 EVERYDAY_BACKUP KEY_EPOCH UNSIGNED_FILE APPROVAL_FILE
+postfiat-root-account cosign-object escrow|offer|nft|swap-leg-0|swap-leg-1|fast-asset-control|fastlane-exit|fastswap-leg-0|fastswap-leg-1 ROOT_BACKUP APPROVAL_FILE TX_FILE
+postfiat-root-account recover-object escrow|offer|nft|swap-leg-0|swap-leg-1|fast-asset-control|fastlane-exit|fastswap-leg-0|fastswap-leg-1 ROOT_BACKUP KEY_EPOCH UNSIGNED_FILE TX_FILE
 postfiat-root-account approve-business EVERYDAY_BACKUP EPOCH UNSIGNED_ASSET_JSON APPROVAL_FILE
 postfiat-root-account cosign-business ROOT_BACKUP APPROVAL_FILE SIGNED_FILE
 postfiat-root-account recover-business ROOT_BACKUP EPOCH UNSIGNED_ASSET_JSON SIGNED_FILE
@@ -390,6 +391,37 @@ fn run(args: &[String]) -> Result<(), String> {
             create_file(
                 output,
                 &serde_json::to_vec(&signed).map_err(|_| "cannot encode signed deposit")?,
+            )
+        }
+        ["assemble-fastswap", intent, first, second, path] => {
+            use postfiat_types::{
+                FastSwapAuthorizationV1, FastSwapIntentV1, SignedFastSwapIntentV1,
+            };
+            let intent: FastSwapIntentV1 =
+                serde_json::from_slice(&bounded_read(intent, 1024 * 1024)?)
+                    .map_err(|e| e.to_string())?;
+            intent
+                .validate_canonical_shape()
+                .map_err(|e| format!("invalid intent: {e:?}"))?;
+            let read = |file, role, key: &[u8]| -> Result<FastSwapAuthorizationV1, String> {
+                let auth: FastSwapAuthorizationV1 =
+                    serde_json::from_slice(&bounded_read(file, 128 * 1024)?)
+                        .map_err(|e| e.to_string())?;
+                if auth.role != role || auth.public_key != key {
+                    return Err("unexpected owner authorization".into());
+                }
+                Ok(auth)
+            };
+            let authorization_0 = read(first, 0, &intent.party_0.owner_pubkey)?;
+            let authorization_1 = read(second, 1, &intent.party_1.owner_pubkey)?;
+            create_file(
+                path,
+                &serde_json::to_vec(&SignedFastSwapIntentV1 {
+                    intent,
+                    authorization_0,
+                    authorization_1,
+                })
+                .map_err(|e| e.to_string())?,
             )
         }
         ["assemble-swap", intent, first, second, path] => {
