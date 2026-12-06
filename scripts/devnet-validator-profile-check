@@ -67,6 +67,16 @@ binary = args.binary.resolve(strict=True)
 fixtures = args.fixture_dir
 if args.rehearse and fixtures is None:
     parser.error("--rehearse requires --fixture-dir")
+if args.external_lane:
+    schedule = fixtures / "checkpoint-bootstrap.json"
+    if (
+        not schedule.is_file()
+        or json.loads(schedule.read_text())["profile_approval"]["inclusion_height"]
+        != checkpoint_height
+    ):
+        parser.error(
+            "generate a matching --external-lane or --external-lane-extended fixture"
+        )
 run_dir = Path(tempfile.mkdtemp(dir=args.work_dir, prefix="vote-profile-"))
 topology = run_dir / "topology.json"
 if fixtures:
