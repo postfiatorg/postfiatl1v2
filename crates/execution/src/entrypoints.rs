@@ -321,8 +321,9 @@ fn everyday_asset_needs_root(ledger: &LedgerState, op: &AssetTransactionOperatio
         PftlUniswapOrderRelease(release) => ledger.pftl_uniswap_routes.iter()
             .find(|route| route.route_id == release.route_id)
             .and_then(|route| route.v2.as_ref())
-            .and_then(|v2| v2.active_reservations.get(&release.reservation_id))
-            .is_none_or(|reservation| height <= reservation.expires_at_height),
+            .and_then(|v2| v2.active_reservations.get(&release.reservation_id).map(|r| r.expires_at_height)
+                .or_else(|| v2.export_entitlements.get(&release.reservation_id).map(|r| r.expires_at_height)))
+            .is_none_or(|expiry| height <= expiry),
         _ => true,
     }
 }

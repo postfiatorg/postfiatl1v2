@@ -542,7 +542,7 @@ fn probe_guarded_asset(
     genesis: &Genesis, ledger: &LedgerState, tx: &SignedAssetTransaction,
     height: u64,
     compatibility: AssetExecutionCompatibility,
-    execute: &impl Fn(&Genesis, &mut LedgerState, &SignedAssetTransaction) -> Receipt,
+    execute: &dyn Fn(&Genesis, &mut LedgerState, &SignedAssetTransaction) -> Receipt,
 ) {
     use postfiat_crypto_provider::signature::{self, root_key_from_seeds};
     use postfiat_types::root_accounts::{EVERYDAY, ROOT};
@@ -568,7 +568,17 @@ fn probe_guarded_asset(
     let epoch = auth.epoch;
     let sequence = auth.root_sequence().checked_add(1).unwrap();
     let kind = &tx.unsigned.transaction_kind;
-    if !ATTEMPTED.get_or_init(Default::default).lock().unwrap().insert(kind.clone()) { return; }
+    let expiry = if let AssetTransactionOperation::PftlUniswapOrderRelease(release) = &tx.unsigned.operation {
+        let route = state.pftl_uniswap_routes.iter().find(|r| r.route_id == release.route_id).and_then(|r| r.v2.as_ref()).unwrap();
+        route.active_reservations.get(&release.reservation_id).map(|r| r.expires_at_height)
+            .or_else(|| route.export_entitlements.get(&release.reservation_id).map(|r| r.expires_at_height))
+    } else { None };
+    let label = if expiry.is_some_and(|e| height > e) { format!("{kind}.expired") } else { kind.clone() };
+    if !ATTEMPTED.get_or_init(Default::default).lock().unwrap().insert(label.clone()) { return; }
+    if let Some(next) = expiry.filter(|e| height <= *e).and_then(|e| e.checked_add(1)) {
+        probe_guarded_asset(genesis,ledger,tx,next,compatibility,&|g,s,t|
+            crate::execute_asset_transaction_with_compatibility(g,s,t,next,compatibility));
+    }
     let mut repriced;
     let tx = if kind == "issued_payment_v2" {
         repriced = tx.clone();
@@ -637,12 +647,12 @@ fn probe_guarded_asset(
     assert_eq!(payer.sequence, state.account(&actor.address).unwrap().sequence);
     assert_eq!(payer.balance, state.account(&actor.address).unwrap().balance - both.unsigned.fee);
     if let Some(directory) = std::env::var_os("PFT_TEST_AUTHORITY_FIXTURES") {
-        let path = std::path::Path::new(&directory).join(format!("{kind}.json"));
+        let path = std::path::Path::new(&directory).join(format!("{label}.json"));
         let file = std::fs::File::create(path).unwrap();
         serde_json::to_writer(file, &(genesis, &state, height, tx, &both)).unwrap();
     }
     let result=execute(genesis,&mut state,&both);
-    eprintln!("PROFILE_ROLE_PAIR\t{kind}\t{}\t{}\t{}", day.code, result.code,result.accepted);
+    eprintln!("PROFILE_ROLE_PAIR\t{label}\t{}\t{}\t{}", day.code, result.code,result.accepted);
 }
 
 #[test]

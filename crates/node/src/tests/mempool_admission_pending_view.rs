@@ -1801,7 +1801,8 @@ fn guarded_asset_fixture_admission() {
     for path in paths {
         let (genesis, mut ledger, height, day, dual): Pair =
             serde_json::from_reader(fs::File::open(&path).unwrap()).unwrap();
-        let kind = path.file_stem().unwrap().to_str().unwrap();
+        let label = path.file_stem().unwrap().to_str().unwrap();
+        let kind = label.strip_suffix(".expired").unwrap_or(label);
         // Execution examples start partway through the route. Supply in those
         // snapshots includes tokens already in circulation at the finalized epoch.
         if matches!(kind, "atomic_swap" | "pftl_uniswap_destination_consume" | "pftl_uniswap_order_release"
@@ -1838,7 +1839,7 @@ fn guarded_asset_fixture_admission() {
         let mut tip = match tip {
             Ok(tip) => tip,
             Err(error) => {
-                eprintln!("PROFILE_ADMISSION\t{kind}\tfalse\tfixture state\t{error}");
+                eprintln!("PROFILE_ADMISSION\t{label}\tfalse\tfixture state\t{error}");
                 failures.push(kind.to_owned());
                 fs::remove_dir_all(data_dir).unwrap();
                 continue;
@@ -1875,7 +1876,7 @@ fn guarded_asset_fixture_admission() {
                 }).map(|_| ()),
             }
         };
-        if matches!(kind, "external_lane_release_v1" | "bridge_hold_claim" | "escrow_finish" | "offer_prune_ineligible" | "pftl_uniswap_destination_consume" | "pftl_uniswap_refund_source" | "pftl_uniswap_return_import") {
+        if label.ends_with(".expired") || matches!(kind, "external_lane_release_v1" | "bridge_hold_claim" | "escrow_finish" | "offer_prune_ineligible" | "pftl_uniswap_destination_consume" | "pftl_uniswap_refund_source" | "pftl_uniswap_return_import") {
             let sender = day["unsigned"]["source"].as_str().unwrap();
             let initial_queue = store.read_mempool().unwrap();
             let mut scratch = ledger.clone();
@@ -1883,10 +1884,10 @@ fn guarded_asset_fixture_admission() {
             store.write_ledger(&scratch).unwrap();
             let admitted = submit(&day);
             if let Err(reason) = admitted {
-                eprintln!("PROFILE_FUNDED_GUARD\t{kind}\tfalse\t{reason}");
+                eprintln!("PROFILE_FUNDED_GUARD\t{label}\tfalse\t{reason}");
                 failures.push(kind.to_owned());
             } else {
-                eprintln!("PROFILE_FUNDED_GUARD\t{kind}\ttrue");
+                eprintln!("PROFILE_FUNDED_GUARD\t{label}\ttrue");
             }
             store.write_mempool(&initial_queue).unwrap();
             store.write_ledger(&ledger).unwrap();
@@ -1901,7 +1902,7 @@ fn guarded_asset_fixture_admission() {
         let dual_error = submit(&dual).err().map(|error| error.to_string());
         let ok = (day_error.contains("guard_requires_root") || day_error.contains("guard_limit_exceeded"))
             && dual_error.is_none();
-        eprintln!("PROFILE_ADMISSION\t{kind}\t{ok}\t{day_error}\t{}", dual_error.as_deref().unwrap_or("accepted"));
+        eprintln!("PROFILE_ADMISSION\t{label}\t{ok}\t{day_error}\t{}", dual_error.as_deref().unwrap_or("accepted"));
         if !ok { failures.push(kind.to_owned()); }
         fs::remove_dir_all(data_dir).unwrap();
     }
