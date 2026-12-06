@@ -113,6 +113,48 @@ def exercise(binaries, directory):
     assert verified["verified"] and verified["block_count"] == 8
     print("Verified eight blocks across retirement, governance roster replacement and restoration.")
 
+    # A second genesis starts with the same public roster and no prior schedules.
+    def policy_node(action, *args, success=True):
+        out = run("postfiat-node", action, "--data-dir", "schedule-node", *args, success=success)
+        return json.loads(out) if success else None
+
+    policy_node("init", "--genesis-file", "genesis", "--node-id", "validator-0",
+                "--faucet-key-output", directory / "schedule-faucet")
+
+    def quorum(batch):
+        wallet("governance-sign", *domain, "governor0", "member-0", 0, batch, batch + "-one")
+        wallet("governance-sign", *domain, "governor1", "member-1", 1, batch + "-one", batch + "-two")
+        return batch + "-two"
+
+    def apply(batch, success=True):
+        result = policy_node("apply-governance-batch", "--batch-file", batch, success=success)
+        if success:
+            assert result and all(r["accepted"] for r in result), batch
+
+    wallet("governance-policy", *domain, 1, 1, "-", "successor-roster", "later", 6, "-")
+    apply(quorum("later"))
+    wallet("governance-policy", *domain, 2, 2, 5, "-", "wrong-selector", "-", 9)
+    apply(quorum("wrong-selector"), success=False)
+    wallet("governance-policy", *domain, 2, 2, 5, "-", "emergency", "-", 1)
+    wallet("governance-sign", *domain, "governor2", "successor", 0, "emergency", "premature")
+    apply("premature", success=False)
+    signed = quorum("emergency")
+    altered = read(signed)
+    del altered["root_approval"]["cancel_roster_nonce"]
+    write("altered-selector", altered)
+    apply("altered-selector", success=False)
+    apply(signed)
+    apply(signed, success=False)
+    wallet("governance-policy", *domain, 3, 3, "-", "successor-roster", "rescheduled", 4, "-")
+    apply(quorum("rescheduled"))
+    wallet("governance-policy", *domain, 4, 4, "-", "original-roster", "next", 7, "-")
+    apply(quorum("next"), success=False)
+    wallet("governance-sign", *domain, "governor2", "successor", 0, "next", "new-quorum")
+    apply("new-quorum")
+    check = policy_node("verify-blocks")
+    assert check["verified"] and check["block_count"] == 4
+    print("Replayed four governance blocks across cancellation, fresh scheduling and roster activation.")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

@@ -1153,6 +1153,28 @@ pub(super) fn append_governance_state(bytes: &mut Vec<u8>, governance: &Governan
             append_canonical_str(bytes, "governance.account.key", &member.public_key_hex);
         }
     }
+    if let Some(row) = &governance.scheduled_account_roster {
+        append_canonical_u64(bytes, "governance.account.pending.nonce", row.nonce);
+        append_canonical_u64(bytes, "governance.account.pending.height", row.height);
+        append_canonical_u32(
+            bytes,
+            "governance.account.pending.threshold",
+            u32::from(row.roster.threshold),
+        );
+        append_canonical_usize(
+            bytes,
+            "governance.account.pending.members",
+            row.roster.members.len(),
+        );
+        for member in &row.roster.members {
+            append_canonical_str(bytes, "governance.account.pending.member", &member.id);
+            append_canonical_str(
+                bytes,
+                "governance.account.pending.key",
+                &member.public_key_hex,
+            );
+        }
+    }
     assert_governance_state_commitment_inventory_complete(governance);
     append_canonical_u32(
         bytes,
@@ -2110,6 +2132,7 @@ fn assert_governance_state_commitment_inventory_complete(governance: &Governance
         everyday_retirement_height: _,
         account_governance_nonce: _,
         account_governance_roster: _,
+        scheduled_account_roster: _,
         active_validator_count: _,
         active_validators: _,
         crypto_policy_version: _,

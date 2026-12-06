@@ -1549,6 +1549,9 @@ pub struct GovernanceState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_governance_roster: Option<root_accounts::GovernanceRoster>,
     #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_account_roster: Option<root_accounts::ScheduledGovernanceRoster>,
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub account_governance_nonce: u64,
     pub active_validator_count: u32,
@@ -1590,6 +1593,7 @@ impl GovernanceState {
         Self {
             everyday_retirement_height: None,
             account_governance_roster: None,
+            scheduled_account_roster: None,
             account_governance_nonce: 0,
             active_validator_count,
             active_validators: Vec::new(),

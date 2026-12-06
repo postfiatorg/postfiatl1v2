@@ -17,7 +17,7 @@ postfiat-root-account sign FAMILY EVERYDAY_BACKUP KEY_EPOCH UNSIGNED_JSON OUTPUT
 Families: transfer, payment, owned-deposit, asset, escrow, nft, offer, swap-leg-0, swap-leg-1, fastpay-transfer, fastpay-unwrap, fastpay-cancel-transfer and fastpay-cancel-unwrap.
 postfiat-root-account genesis-digest GENESIS_FILE
 postfiat-root-account governance-key MEMBER_ID BACKUP PUBLIC_MEMBER_FILE
-postfiat-root-account governance-policy CHAIN GENESIS_HEX VERSION NONCE INCLUSION_HEIGHT RETIRE_HEIGHT_OR_DASH NEXT_ROSTER_OR_DASH BATCH_FILE
+postfiat-root-account governance-policy CHAIN GENESIS_HEX VERSION NONCE INCLUSION_HEIGHT RETIRE_HEIGHT_OR_DASH NEXT_ROSTER_OR_DASH BATCH_FILE [ROSTER_HEIGHT_OR_DASH CANCEL_ROSTER_NONCE_OR_DASH]
 postfiat-root-account governance-sign CHAIN GENESIS_HEX VERSION BACKUP MEMBER_ID ROSTER_POSITION PROPOSED_BATCH SIGNED_BATCH
 postfiat-root-account approve-deposit EVERYDAY_BACKUP EPOCH UNSIGNED_DEPOSIT_JSON APPROVAL_FILE
 postfiat-root-account cosign-deposit ROOT_BACKUP APPROVAL_FILE SIGNED_FILE
@@ -149,10 +149,24 @@ fn run(args: &[String]) -> Result<(), String> {
                 &serde_json::to_vec(&member).map_err(|_| "cannot encode governance member")?,
             )
         }
-        ["governance-policy", chain, gen, ver, nonce, height, stop, roster, path] => {
+        ["governance-policy", chain, gen, ver, nonce, height, stop, roster, path, schedule @ ..] => {
             use postfiat_types::root_accounts::{account_policy_batch_id, GovernanceApproval};
             let domain = domain(chain, gen, ver)?;
+            let optional_number = |text: &str| {
+                if text == "-" {
+                    Ok(None)
+                } else {
+                    number(text).map(Some)
+                }
+            };
+            let (roster_effective_height, cancel_roster_nonce) = match *schedule {
+                [] => (None, None),
+                [effective, cancel] => (optional_number(effective)?, optional_number(cancel)?),
+                _ => return Err(HELP.into()),
+            };
             let approval = GovernanceApproval {
+                roster_effective_height,
+                cancel_roster_nonce,
                 nonce: number(nonce)?,
                 inclusion_height: number(height)?,
                 retire_everyday_at: match *stop {

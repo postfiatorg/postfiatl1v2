@@ -1461,7 +1461,14 @@ pub(super) fn verify_account_governance(
             return Err("FastPay policy must use the account retirement height".into());
         }
     }
-    let roster = state.account_governance_roster.as_ref().unwrap_or(initial);
+    approval.validate_schedule(state.scheduled_account_roster.as_ref(), height)?;
+    let roster = state
+        .scheduled_account_roster
+        .as_ref()
+        .filter(|row| row.height <= height)
+        .map(|row| &row.roster)
+        .or(state.account_governance_roster.as_ref())
+        .unwrap_or(initial);
     let body = postfiat_types::root_accounts::governance_body(hash, &digest, batch)?;
     approval.verify(roster, state.account_governance_nonce, height, &body)
 }
@@ -1493,6 +1500,17 @@ pub(super) fn execute_governance_batch_with_replay(
     }
     if let Some(approval) = &batch.root_approval {
         let mut shadow = governance.clone();
+        if shadow
+            .scheduled_account_roster
+            .as_ref()
+            .is_some_and(|row| row.height <= block_height)
+        {
+            shadow.account_governance_roster =
+                shadow.scheduled_account_roster.take().map(|row| row.roster);
+        }
+        if approval.cancel_roster_nonce.is_some() {
+            shadow.scheduled_account_roster = None;
+        }
         let mut shadow_ledger = ledger.as_deref().cloned();
         let mut receipts = execute_governance_actions(
             &mut shadow,
@@ -1530,10 +1548,17 @@ pub(super) fn execute_governance_batch_with_replay(
             ));
         }
         if let Some(next) = &approval.next_roster {
-            shadow.account_governance_roster = Some(next.clone());
+            shadow.scheduled_account_roster =
+                Some(postfiat_types::root_accounts::ScheduledGovernanceRoster {
+                    nonce: approval.nonce,
+                    height: approval
+                        .roster_height()
+                        .expect("validated future roster height"),
+                    roster: next.clone(),
+                });
             receipts.push(Receipt::accepted(
                 batch.batch_id.clone(),
-                "governance roster updated",
+                "governance roster change scheduled",
             ));
         }
         if receipts.is_empty() {

@@ -74,9 +74,21 @@ pub struct GovernanceApproval {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_roster: Option<GovernanceRoster>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roster_effective_height: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_roster_nonce: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retire_everyday_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub witnesses: Vec<GovernanceWitness>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduledGovernanceRoster {
+    pub nonce: u64,
+    pub height: u64,
+    pub roster: GovernanceRoster,
 }
 
 /// The typed batch includes every scheduled effective height and all inner registration proofs.
@@ -91,7 +103,7 @@ pub fn governance_body(
         .ok_or("missing governance authorization")?;
     let mut unsigned = batch.clone();
     unsigned.root_approval = None;
-    let bytes = serde_json::to_vec(&(
+    let mut bytes = serde_json::to_vec(&(
         auth.nonce,
         auth.inclusion_height,
         &auth.next_roster,
@@ -99,6 +111,7 @@ pub fn governance_body(
         unsigned,
     ))
     .map_err(|e| e.to_string())?;
+    auth.append_schedule(&mut bytes);
     Ok(hash.digest(&[
         b"postfiat.account-governance.batch.v1\0",
         genesis_digest,
@@ -115,13 +128,14 @@ pub fn account_policy_batch_id(
     if approval.next_roster.is_none() && approval.retire_everyday_at.is_none() {
         return Err("empty account policy change".into());
     }
-    let fields = serde_json::to_vec(&(
+    let mut fields = serde_json::to_vec(&(
         approval.nonce,
         approval.inclusion_height,
         &approval.next_roster,
         (super::EVERYDAY.algorithm_id(), approval.retire_everyday_at),
     ))
     .map_err(|e| e.to_string())?;
+    approval.append_schedule(&mut fields);
     Ok(postfiat_crypto_provider::bytes_to_hex(&hash.digest(&[
         b"postfiat.account-governance.policy-id.v1\0",
         genesis_digest,
@@ -138,6 +152,48 @@ pub fn governance_member_message(body: &[u8; 48], id: &str) -> Vec<u8> {
 }
 
 impl GovernanceApproval {
+    fn append_schedule(&self, bytes: &mut Vec<u8>) {
+        if self.roster_effective_height.is_some() || self.cancel_roster_nonce.is_some() {
+            bytes.extend_from_slice(b"\0postfiat.governance.schedule.v1\0");
+            for value in [self.roster_effective_height, self.cancel_roster_nonce] {
+                bytes.push(u8::from(value.is_some()));
+                if let Some(number) = value {
+                    bytes.extend_from_slice(&number.to_be_bytes());
+                }
+            }
+        }
+    }
+
+    pub fn roster_height(&self) -> Option<u64> {
+        self.roster_effective_height
+            .or_else(|| self.inclusion_height.checked_add(1))
+    }
+
+    pub fn validate_schedule(
+        &self,
+        pending: Option<&ScheduledGovernanceRoster>,
+        height: u64,
+    ) -> Result<(), String> {
+        let pending = pending.filter(|row| row.height > height);
+        if self.roster_effective_height.is_some() && self.next_roster.is_none() {
+            return Err("roster effective height requires a replacement roster".into());
+        }
+        if let Some(nonce) = self.cancel_roster_nonce {
+            if self.retire_everyday_at.is_none()
+                || self.next_roster.is_some()
+                || !pending.is_some_and(|row| row.nonce == nonce)
+            {
+                return Err("retirement cancellation must name the pending roster nonce".into());
+            }
+        }
+        if self.next_roster.is_some()
+            && (pending.is_some() || self.roster_height().is_none_or(|h| h <= height))
+        {
+            return Err("roster change requires a free slot and a future height".into());
+        }
+        Ok(())
+    }
+
     pub fn verify(
         &self,
         roster: &GovernanceRoster,
@@ -209,6 +265,8 @@ mod tests {
             nonce: 1,
             inclusion_height: 8,
             next_roster: None,
+            roster_effective_height: None,
+            cancel_roster_nonce: None,
             retire_everyday_at: Some(10),
             witnesses: vec![],
         });
