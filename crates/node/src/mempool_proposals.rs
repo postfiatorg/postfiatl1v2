@@ -5884,6 +5884,7 @@ mod mempool_batch_tests {
             let due = root_control_due_height(&source, height);
             let tx = SignedAssetTransaction {
                 unsigned: postfiat_types::UnsignedAssetTransaction {
+                    root_business: None,
                     chain_id: String::new(),
                     genesis_hash: String::new(),
                     protocol_version: 1,
@@ -5898,6 +5899,7 @@ mod mempool_batch_tests {
                             account: source.clone(),
                             epoch: 1,
                             enabled: true,
+                            limit: None,
                         },
                     ),
                 },
