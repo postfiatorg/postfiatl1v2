@@ -447,11 +447,12 @@ fn resolve_validator_id(
         .domain
         .signature_scheme()
         .map_err(|e| format!("committee scheme: {e:?}"))?;
+    let key_file = fastswap_key_file(&options.data_dir, next.domain.matches_validator_profile(true));
     let matches = next
         .validators
         .iter()
         .filter(|validator| {
-            load_validator_secret_key(&options.data_dir, &validator.validator_id).is_ok_and(|key| {
+            load_validator_secret_key(&key_file, &validator.validator_id).is_ok_and(|key| {
                 postfiat_crypto_provider::signature::sign(
                     scheme,
                     &key,

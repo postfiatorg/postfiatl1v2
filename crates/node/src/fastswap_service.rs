@@ -30,7 +30,7 @@ use postfiat_types::{
 use std::collections::BTreeSet;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[path = "fastswap_committee_migration.rs"]
 mod committee_migration;
@@ -123,11 +123,7 @@ impl FastSwapValidatorServiceV1 {
             }
             FastSwapSigningKeyV1::Signer(signer)
         } else {
-            let key_path = if ledger.everyday_key_owners.is_some() {
-                postfiat_node::local_lane_key_path(data_dir)
-            } else {
-                data_dir.join("validator_keys.json")
-            };
+            let key_path = fastswap_key_file(data_dir, ledger.everyday_key_owners.is_some());
             let secret_key = load_validator_secret_key(&key_path, validator_id)?;
             let self_check = postfiat_crypto_provider::signature::sign(
                 committee
@@ -2069,6 +2065,14 @@ fn read_fastlane_base_state(path: &Path) -> io::Result<FastLaneStateV1> {
     }
     let bytes = fs::read(path)?;
     postfiat_storage::fastswap_store::decode_fastlane_state_file(&bytes).map_err(store_error)
+}
+
+fn fastswap_key_file(data_dir: &Path, profile: bool) -> PathBuf {
+    if profile {
+        postfiat_node::local_lane_key_path(data_dir)
+    } else {
+        data_dir.join("validator_keys.json")
+    }
 }
 
 /// FastSwap signs with the key file in this process. A process in validator

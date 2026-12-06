@@ -1447,6 +1447,7 @@ fn root_controls_use_the_existing_mempool_and_block_executor() {
     let data_dir = parent.join("node");
     let mut genesis = Genesis::new("postfiat-local");
     genesis.root_account_hash = Some(ChainHash::Sha3_384);
+    let (_, members) = super::fastpay_account_epoch::registrations::register(&mut genesis).unwrap();
     let genesis_file = parent.join("genesis.json");
     fs::write(&genesis_file, serde_json::to_vec(&genesis).unwrap()).unwrap();
     let domain = Domain {
@@ -1468,6 +1469,16 @@ fn root_controls_use_the_existing_mempool_and_block_executor() {
         GenesisFaucetKeyTarget::WriteOutsideDataDir(backup_path.clone()),
     )
     .unwrap();
+    let vote_key_file = data_dir.join(VALIDATOR_KEYS_FILE);
+    let validator = &members[0].0;
+    write_validator_key_file(&vote_key_file, &ValidatorKeyFile {
+        validators: vec![ValidatorKeyRecord {
+            node_id: "validator-0".into(),
+            algorithm_id: validator.scheme.algorithm_id().into(),
+            public_key_hex: bytes_to_hex(&validator.public_key),
+            private_key_hex: bytes_to_hex(&validator.private_key),
+        }],
+    }).unwrap();
     let root: RootBackup = serde_json::from_slice(&fs::read(backup_path).unwrap()).unwrap();
     let public = parent.join("fixture-public.json");
     fs::write(&public, serde_json::to_vec(&serde_json::json!({
@@ -1499,10 +1510,13 @@ fn root_controls_use_the_existing_mempool_and_block_executor() {
             max_transactions: count,
         })
         .unwrap();
+        let certificate = super::genesis_external_lane_tests::release_path::signed_batch_certificate(
+            &data_dir, &batch_file, name, BATCH_KIND_TRANSPARENT, &vote_key_file,
+        );
         let receipts = apply_batch(ApplyBatchOptions {
             data_dir: data_dir.clone(),
             batch_file,
-            certificate_file: None,
+            certificate_file: Some(certificate),
         })
         .unwrap();
         assert_eq!(receipts.len(), count);
