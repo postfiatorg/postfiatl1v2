@@ -95,7 +95,11 @@ fn load_control_context(data_dir: &Path) -> io::Result<ControlContext> {
     active
         .validate()
         .map_err(|error| refused(format!("{error:?}")))?;
-    if active.domain.chain != chain_domain(&genesis)? {
+    if active.domain.chain != chain_domain(&genesis)?
+        || !active
+            .domain
+            .matches_validator_profile(genesis.validator_profile.is_some())
+    {
         return Err(refused(
             "active FastSwap committee domain does not match genesis",
         ));
@@ -262,7 +266,7 @@ fn registry_committee(
     active: &FastSwapCommitteeV1,
     committee_epoch: u64,
 ) -> io::Result<FastSwapCommitteeV1> {
-    let mut validators = load_active_validator_pubkeys(data_dir)?
+    let mut validators = load_lane_registry_keys(data_dir)?
         .into_iter()
         .map(|(validator_id, public_key_hex)| {
             Ok(FastSwapValidatorV1 {

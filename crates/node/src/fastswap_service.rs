@@ -92,8 +92,9 @@ impl FastSwapValidatorServiceV1 {
             read_bounded_json(&directory.join(FASTSWAP_COMMITTEE))?;
         if committee.validate().is_err()
             || committee.domain != base.committee
-            || (ledger.everyday_key_owners.is_some()
-                != (committee.domain.fastswap_schema_version == 2))
+            || !committee
+                .domain
+                .matches_validator_profile(ledger.everyday_key_owners.is_some())
         {
             return Err(invalid_data("FastSwap committee/base-state mismatch"));
         }

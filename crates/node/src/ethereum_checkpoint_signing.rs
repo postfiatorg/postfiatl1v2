@@ -69,6 +69,7 @@ pub fn observe_ethereum_checkpoint(
 ) -> io::Result<EthereumFinalizedCheckpointV1> {
     let store = NodeStore::new(&options.data_dir);
     let ledger = store.read_ledger()?;
+    let genesis = store.read_genesis()?;
     let route = ledger
         .pftl_uniswap_route(&options.route_id)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "checkpoint route is not live"))?;
@@ -92,6 +93,9 @@ pub fn observe_ethereum_checkpoint(
         .find(|committee| {
             committee.domain.committee_epoch == policy.authority_epoch
                 && committee.domain.committee_root == policy.committee_root
+                && committee
+                    .domain
+                    .matches_validator_profile(genesis.validator_profile.is_some())
         })
         .ok_or_else(|| {
             io::Error::new(
@@ -525,6 +529,9 @@ fn governed_committee_for_checkpoint(
         .find(|committee| {
             committee.domain.committee_epoch == policy.authority_epoch
                 && committee.domain.committee_root == policy.committee_root
+                && committee
+                    .domain
+                    .matches_validator_profile(genesis.validator_profile.is_some())
         })
         .ok_or_else(|| {
             io::Error::new(

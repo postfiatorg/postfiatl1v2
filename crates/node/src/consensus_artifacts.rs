@@ -4089,7 +4089,7 @@ pub(super) fn verify_signed_governance_batch(
             verify_fastpay_committee_rules_v1(
                 batch.profile_approval.is_some(),
                 &validators,
-                registry,
+                lane_registry_at(genesis, governance, registry, proposal_slot)?.as_ref(),
                 bootstrap,
             )?;
         }
@@ -5334,7 +5334,7 @@ pub fn owned_apply_report(options: NodeOptions, cert_json: &str) -> io::Result<O
                 format!("owned-transfer cert parse failed: {error}"),
             )
         })?;
-    let validator_pks = load_active_validator_pubkeys(&options.data_dir)?;
+    let validator_pks = load_lane_registry_keys(&options.data_dir)?;
     let n = validator_pks.len();
     let quorum = bft_quorum_threshold(n).map_err(|error| {
         io::Error::new(
@@ -5450,7 +5450,7 @@ pub fn owned_unwrap_apply_report(
                 format!("owned-unwrap cert parse failed: {error}"),
             )
         })?;
-    let validator_pks = load_active_validator_pubkeys(&options.data_dir)?;
+    let validator_pks = load_lane_registry_keys(&options.data_dir)?;
     let n = validator_pks.len();
     let quorum = bft_quorum_threshold(n).map_err(|error| {
         io::Error::new(
@@ -5641,6 +5641,16 @@ pub fn owned_unwrap_sign(
     .unwrap_or_else(|_| "{}".to_string()))
 }
 
+/// A profile operator can retain the ML committee signer across a vote-suite change.
+pub(super) fn local_lane_key_path(data_dir: &std::path::Path) -> std::path::PathBuf {
+    let lane = data_dir.join("committee_keys.json");
+    if lane.exists() {
+        lane
+    } else {
+        data_dir.join(VALIDATOR_KEYS_FILE)
+    }
+}
+
 /// Signs an owned-lane or FastPay message as `validator_id`. With a validator
 /// signer registered for `data_dir` (`rpc-serve --finality-signer-socket`)
 /// the signer process signs: it re-encodes `payload_json`, requires the same
@@ -5665,12 +5675,12 @@ pub(super) fn sign_owned_lane_message(
         let signer: &dyn crate::validator_signer::ValidatorSigner = if let Some(signer) = &socket {
             signer.as_ref()
         } else {
-            file = validator_signer_for(&data_dir.join(VALIDATOR_KEYS_FILE))?;
+            file = validator_signer_for(&local_lane_key_path(data_dir))?;
             file.as_ref()
         };
         let key = signer.validator_key(context, Some(validator_id))?;
         if key.algorithm_id != postfiat_types::validator_profile::ACTIVE.algorithm_id()
-            || !load_active_validator_pubkeys(data_dir)?
+            || !load_lane_registry_keys(data_dir)?
                 .contains(&(validator_id.to_owned(), key.public_key_hex))
         {
             return Err(invalid_data(
@@ -6085,14 +6095,21 @@ pub(super) fn load_validator_pubkeys(
 pub(super) fn load_active_validator_pubkeys(
     data_dir: &std::path::Path,
 ) -> io::Result<Vec<(String, String)>> {
-    load_active_validator_pubkeys_from(data_dir, None)
+    load_active_validator_pubkeys_from(data_dir, None, false)
 }
 
 /// [`load_active_validator_pubkeys`] from `committed_registry` instead of
 /// `validator_registry.json` when given.
+pub(super) fn load_lane_registry_keys(
+    data_dir: &std::path::Path,
+) -> io::Result<Vec<(String, String)>> {
+    load_active_validator_pubkeys_from(data_dir, None, true)
+}
+
 pub(super) fn load_active_validator_pubkeys_from(
     data_dir: &std::path::Path,
     committed_registry: Option<&ValidatorRegistry>,
+    committee_keys: bool,
 ) -> io::Result<Vec<(String, String)>> {
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis()?;
@@ -6103,7 +6120,39 @@ pub(super) fn load_active_validator_pubkeys_from(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block height overflow"))?;
     let (governance, registry) =
         validator_set_state_for_block_from(&store, &genesis, next_height, committed_registry)?;
-    active_validator_pubkeys_in(&registry, &governance)
+    if committee_keys {
+        let lane = lane_registry_at(&genesis, &governance, &registry, next_height)?;
+        active_validator_pubkeys_in(&lane, &governance)
+    } else {
+        active_validator_pubkeys_in(&registry, &governance)
+    }
+}
+
+/// The ML committee slot survives a switch of the block voting suite.
+pub(super) fn lane_registry_at<'a>(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    registry: &'a ValidatorRegistry,
+    height: u64,
+) -> io::Result<std::borrow::Cow<'a, ValidatorRegistry>> {
+    let Some(profile) = &genesis.validator_profile else {
+        return Ok(std::borrow::Cow::Borrowed(registry));
+    };
+    let epoch = profile
+        .epoch_at(&governance.validator_changes, height)
+        .map_err(invalid_data)?;
+    let validators = epoch
+        .members
+        .into_iter()
+        .map(|member| ValidatorRegistryRecord {
+            node_id: member.validator_id,
+            algorithm_id: postfiat_types::validator_profile::ACTIVE
+                .algorithm_id()
+                .into(),
+            public_key_hex: member.vote_key,
+        })
+        .collect();
+    Ok(std::borrow::Cow::Owned(ValidatorRegistry { validators }))
 }
 
 pub(super) fn active_validator_pubkeys_in(

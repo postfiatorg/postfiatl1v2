@@ -237,6 +237,16 @@ impl FastSwapCommitteeDomainV1 {
         }
     }
 
+    /// Auxiliary committees use their governed epoch and the suite selected at genesis.
+    pub fn matches_validator_profile(&self, selected: bool) -> bool {
+        let expected = if selected {
+            crate::validator_profile::ACTIVE
+        } else {
+            postfiat_crypto_provider::SignatureScheme::MlDsa65
+        };
+        self.signature_scheme() == Ok(expected)
+    }
+
     pub fn validate(&self) -> Result<(), FastSwapCodecError> {
         self.signature_scheme()?;
         if self.chain.chain_id.is_empty()

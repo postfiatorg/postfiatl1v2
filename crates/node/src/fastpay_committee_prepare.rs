@@ -73,7 +73,7 @@ pub(super) fn fastpay_committee_health_from(
     // The signing path's list: the next block's active set with its current
     // keys, so health counts exactly the validators that can sign.
     let inputs =
-        load_active_validator_pubkeys_from(data_dir, committed_registry).map(|registered| {
+        load_active_validator_pubkeys_from(data_dir, committed_registry, true).map(|registered| {
             let active: Vec<String> = registered.iter().map(|(id, _)| id.clone()).collect();
             (active, registered)
         });
@@ -378,7 +378,11 @@ fn verify_fastpay_committee_batch(
         ));
     }
     bootstrap.validate_payload_binding().map_err(refused)?;
-    let signatures = bootstrap.amendment.signed_authorizations.len();
+    let independent = batch.profile_approval.as_ref();
+    let signatures = independent.map_or(
+        bootstrap.amendment.signed_authorizations.len(),
+        |approval| approval.signatures.len(),
+    );
     let slot = match proposal_slot {
         Some(slot) => slot,
         None if signatures == 0 => next_block,
@@ -403,13 +407,13 @@ fn verify_fastpay_committee_batch(
             active.len()
         )));
     }
-    let signatures_checked = if signatures == 0 {
+    let signatures_checked = if signatures == 0 && independent.is_none() {
         false
     } else {
         crate::consensus_artifacts::verify_fastpay_committee_rules_v1_with_min_window(
-            false,
+            independent.is_some(),
             active,
-            registry,
+            lane_registry_at(genesis, governance, registry, slot)?.as_ref(),
             bootstrap,
             min_window_blocks,
         )?;
@@ -436,14 +440,13 @@ fn verify_fastpay_committee_batch(
         "payload_matches_prepared": true,
         "amendment_quorum": bootstrap.amendment.quorum,
         "signatures": signatures,
-        "signatures_required": required,
+        "signatures_required": genesis.validator_profile.as_ref().map_or(required, |profile| usize::from(profile.governance_threshold)),
         "signatures_checked": signatures_checked,
-        "signers": bootstrap
-            .amendment
-            .signed_authorizations
-            .iter()
-            .map(|authorization| authorization.validator.clone())
-            .collect::<Vec<_>>(),
+        "signers": if let (Some(approval), Some(profile)) = (independent, &genesis.validator_profile) {
+            approval.signatures.iter().filter_map(|signature| profile.governance.get(usize::from(signature.position))).map(|key|key.member_id.clone()).collect::<Vec<_>>()
+        } else {
+            bootstrap.amendment.signed_authorizations.iter().map(|authorization|authorization.validator.clone()).collect()
+        },
         "proposal_slot": slot,
         "dry_run": dry_run,
     }))
@@ -467,7 +470,8 @@ pub fn fastpay_committee_prepare(
     let (governance, registry) = validator_set_state_for_block(&store, &genesis, next_block)?;
     let rules_active = governance.fastpay_committee_rules_v1_active(next_block);
     let active = active_validator_ids(&governance)?;
-    let registered = active_validator_pubkeys_in(&registry, &governance)?;
+    let lane_registry = lane_registry_at(&genesis, &governance, &registry, next_block)?;
+    let registered = active_validator_pubkeys_in(&lane_registry, &governance)?;
     let members = match &options.registry_file {
         Some(path) => read_validator_registry_file(path)?
             .validators

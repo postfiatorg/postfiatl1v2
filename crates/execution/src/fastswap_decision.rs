@@ -430,7 +430,7 @@ pub fn recovery_leader(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use postfiat_crypto_provider::{ml_dsa_65_keygen_from_seed, ml_dsa_65_sign_with_context};
+    use postfiat_crypto_provider::signature::{self, SignatureScheme};
     use postfiat_types::{
         FastSwapChainDomainV1, FastSwapCommitteeDomainV1, FastSwapCommitteeRootV1,
         FastSwapOpaqueHashV1, FastSwapValidatorV1, FastSwapVoteV1,
@@ -443,8 +443,13 @@ mod tests {
     }
 
     fn committee() -> CommitteeKeys {
+        let scheme = if crate::tests::root_fixture_enabled() {
+            postfiat_types::validator_profile::ACTIVE
+        } else {
+            SignatureScheme::MlDsa65
+        };
         let keys = (0..6)
-            .map(|index| ml_dsa_65_keygen_from_seed(&[index as u8 + 1; 32]))
+            .map(|index| signature::keygen_from_seed(scheme, &[index as u8 + 1; 32]).unwrap())
             .collect::<Vec<_>>();
         let validators = keys
             .iter()
@@ -461,7 +466,11 @@ mod tests {
                     genesis_hash: FastSwapOpaqueHashV1([1; 48]),
                     protocol_version: 1,
                 },
-                fastswap_schema_version: 1,
+                fastswap_schema_version: if scheme == SignatureScheme::MlDsa65 {
+                    1
+                } else {
+                    2
+                },
                 committee_epoch: 1,
                 committee_root: FastSwapCommitteeRootV1::ZERO,
                 validator_count: 6,
@@ -504,10 +513,11 @@ mod tests {
                     validator_id: validator.validator_id.clone(),
                     signature: Vec::new(),
                 };
-                vote.signature = ml_dsa_65_sign_with_context(
+                vote.signature = signature::sign(
+                    keys.committee.domain.signature_scheme().unwrap(),
                     private_key,
-                    &vote.signing_bytes().expect("vote bytes"),
                     FASTSWAP_VOTE_CONTEXT_V1,
+                    &vote.signing_bytes().expect("vote bytes"),
                 )
                 .expect("vote signature");
                 vote
@@ -646,10 +656,11 @@ mod tests {
                     validator_id: validator.validator_id.clone(),
                     signature: Vec::new(),
                 };
-                vote.signature = ml_dsa_65_sign_with_context(
+                vote.signature = signature::sign(
+                    keys.committee.domain.signature_scheme().unwrap(),
                     private_key,
-                    &vote.signing_bytes().expect("new-round bytes"),
                     FASTSWAP_VOTE_CONTEXT_V1,
+                    &vote.signing_bytes().expect("new-round bytes"),
                 )
                 .expect("new-round sign");
                 vote
@@ -707,10 +718,11 @@ mod tests {
         let first = certificate.votes[0].clone();
         let mut second = first.clone();
         second.effects_digest.0[0] ^= 1;
-        second.signature = ml_dsa_65_sign_with_context(
+        second.signature = signature::sign(
+            keys.committee.domain.signature_scheme().unwrap(),
             &keys.private_keys[0],
-            &second.signing_bytes().expect("conflicting vote bytes"),
             FASTSWAP_VOTE_CONTEXT_V1,
+            &second.signing_bytes().expect("conflicting vote bytes"),
         )
         .expect("conflicting vote signature");
         verify_fastswap_equivocation(

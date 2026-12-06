@@ -28,7 +28,14 @@ parser.add_argument(
     type=Path,
     help="exercise appointed account transactions in the rehearsal",
 )
+parser.add_argument(
+    "--extended-accounts",
+    action="store_true",
+    help="continue the rehearsal with two funded accounts, trust lines, NFTs, escrow and offers",
+)
 args = parser.parse_args()
+if args.extended_accounts and not args.root_wallet:
+    parser.error("--extended-accounts requires --root-wallet")
 if args.root_wallet and not args.rehearse:
     parser.error("--root-wallet requires --rehearse")
 binary = args.binary.resolve(strict=True)
@@ -63,7 +70,13 @@ def run(*args, timeout=240):
         [binary, *map(str, args)], capture_output=True, text=True, timeout=timeout
     )
     if r.returncode:
-        raise RuntimeError(f"{args[0]} failed: {r.stderr[:1200]}")
+        detail = r.stderr[:1200]
+        if args[0] == "rpc" and not detail:
+            try:
+                detail = json.loads(r.stdout)["error"]["message"][:400]
+            except (ValueError, KeyError, TypeError):
+                detail = "no structured RPC response"
+        raise RuntimeError(f"{args[0]} failed: {detail}")
     return r.stdout
 
 
@@ -234,26 +247,50 @@ def account_batch(height, i):
         )
         return response["result"]
 
-    def submit_asset(operation):
+    def submit(operation, family="asset", sender=None, key="daily.json"):
+        sender = sender or owner
         quote = rpc(
-            "asset_fee_quote", source=owner, operation_json=json.dumps(operation)
+            f"{family}_fee_quote", source=sender, operation_json=json.dumps(operation)
         )
-        quote_file = run_dir / "quote.json"
-        quote_file.write_text(json.dumps(quote))
-        signed = run(
-            "wallet-sign-asset-transaction",
-            "--key-file",
-            run_dir / "daily.json",
-            "--account",
-            owner,
-            "--key-epoch",
-            1,
-            "--quote-file",
-            quote_file,
+        fee = quote["minimum_fee"]
+        unsigned = dict(
+            chain_id=domain[0],
+            genesis_hash=domain[1],
+            protocol_version=domain[2],
+            address_namespace="postfiat.address.v1",
+            transaction_kind=operation["operation"],
+            signature_algorithm_id="ML-DSA-87",
+            source=sender,
+            fee=fee,
+            sequence=quote["sequence"],
+            **operation,
         )
+        input_name = f"unsigned-{height}.json"
+        out_name = f"signed-{height}.json"
+        (run_dir / input_name).write_text(json.dumps(unsigned))
+        wallet("sign", family, key, 1, input_name, out_name)
+        param = f"signed_{family}_transaction_json"
+        rpc(
+            f"mempool_submit_signed_{family}_transaction",
+            **{param: (run_dir / out_name).read_text()},
+        )
+
+    def appoint(account, backup, key, prefix):
+        wallet("everyday", key, prefix + "-public.bin")
+        consent = prefix + "-consent.json"
+        wallet("consent", *domain, account, 0, key, consent)
+        op = dict(
+            operation="appoint_everyday_key",
+            **json.loads((run_dir / consent).read_text()),
+        )
+        fee = rpc("asset_fee_quote", source=account, operation_json=json.dumps(op))[
+            "minimum_fee"
+        ]
+        output = prefix + "-appointment.json"
+        wallet("appoint", *domain, backup, consent, fee, output)
         rpc(
             "mempool_submit_signed_asset_transaction",
-            signed_asset_transaction_json=signed,
+            signed_asset_transaction_json=(run_dir / output).read_text(),
         )
 
     faucet = json.loads((run_dir / "faucet.json").read_text())
@@ -276,7 +313,7 @@ def account_batch(height, i):
             "mempool_submit_signed_asset_transaction",
             signed_asset_transaction_json=(run_dir / "appointment.json").read_text(),
         )
-    elif height == 4:
+    elif height in (4, 23):
         quote = rpc(
             "transfer_fee_quote", **{"from": owner, "to": owner, "amount": 1000}
         )
@@ -294,24 +331,26 @@ def account_batch(height, i):
             destination_owner_pubkey=public,
             asset="PFT",
             amount_atoms=1000,
-            valid_through_height=20,
-            nonce=[8] * 32,
+            valid_through_height=height + 16,
+            nonce=[height] * 32,
         )
-        (run_dir / "deposit.json").write_text(json.dumps(deposit))
+        (run_dir / f"deposit-{height}.json").write_text(json.dumps(deposit))
         wallet(
             "sign",
             "fastpay-deposit",
             "daily.json",
             1,
-            "deposit.json",
-            "signed-deposit.json",
+            f"deposit-{height}.json",
+            f"signed-deposit-{height}.json",
         )
         rpc(
             "mempool_submit_fastlane_primary",
-            fastlane_primary_json=(run_dir / "signed-deposit.json").read_text(),
+            fastlane_primary_json=(
+                run_dir / f"signed-deposit-{height}.json"
+            ).read_text(),
         )
     elif height == 5:
-        submit_asset(
+        submit(
             dict(
                 operation="asset_create",
                 issuer=owner,
@@ -319,9 +358,10 @@ def account_batch(height, i):
                 version=1,
                 precision=6,
                 max_supply=1000,
+                clawback_enabled=args.extended_accounts,
             )
         )
-    elif height == 7:
+    elif height in (7, 24):
         ledger = json.JSONDecoder().raw_decode((dirs[i] / "ledger.json").read_text())[0]
         (obj,) = ledger["owned_objects"]
         (committee,) = ledger["fastpay_recovery_committees"]
@@ -338,28 +378,28 @@ def account_batch(height, i):
                 committee_epoch=1,
                 owner_key_epoch=1,
                 lock_id="",
-                valid_from_height=6,
-                expires_at_height=10,
-                recovery_closes_at_height=15,
+                valid_from_height=height - 1,
+                expires_at_height=height + 3,
+                recovery_closes_at_height=height + 8,
             ),
             inputs=[dict(id=obj["id"], version=obj["version"])],
             to_address=owner,
             amount=999,
             asset="PFT",
             fee=1,
-            nonce=1,
+            nonce=height,
         )
-        (run_dir / "order.json").write_text(json.dumps(order))
-        wallet("fastpay-unwrap-lock", "order.json", "locked.json")
+        (run_dir / f"order-{height}.json").write_text(json.dumps(order))
+        wallet("fastpay-unwrap-lock", f"order-{height}.json", f"locked-{height}.json")
         wallet(
             "sign",
             "fastpay-unwrap",
             "daily.json",
             1,
-            "locked.json",
-            "signed-order.json",
+            f"locked-{height}.json",
+            f"signed-order-{height}.json",
         )
-        order_file = run_dir / "signed-order.json"
+        order_file = run_dir / f"signed-order-{height}.json"
         cert = json.loads(order_file.read_text())
         cert["votes"] = [
             committee_rpc(j, "owned_unwrap_sign_v3", order_json=order_file.read_text())
@@ -371,16 +411,173 @@ def account_batch(height, i):
             raise RuntimeError(
                 "FastPay committee returned a signature with an unexpected width"
             )
-        cert_file = run_dir / "unwrap-certificate.json"
+        cert_file = run_dir / f"unwrap-certificate-{height}.json"
         cert_file.write_text(json.dumps(cert))
         for j in range(6):
             committee_rpc(j, "owned_unwrap_apply_v3", cert_json=cert_file.read_text())
-        submit_asset(
+        submit(
             dict(operation="fund_protection", funder=owner, recipient=owner, amount=400)
         )
+    elif height > 8:
+        second = (run_dir / "second-address").read_text()
+        key = "second-daily.json"
+        ledger = json.JSONDecoder().raw_decode((dirs[i] / "ledger.json").read_text())[0]
+        asset = next(
+            a["asset_id"] for a in ledger["asset_definitions"] if a["code"] == "TEST"
+        )
+        if height == 9:
+            appoint(second, "second-root.json", key, "second")
+        elif height == 10:
+            submit(
+                dict(
+                    operation="trust_set",
+                    account=second,
+                    issuer=owner,
+                    asset_id=asset,
+                    limit=1000,
+                    reserve_paid=10,
+                ),
+                sender=second,
+                key=key,
+            )
+        elif height == 11:
+            submit(
+                dict(
+                    operation="issued_payment",
+                    issuer=owner,
+                    asset_id=asset,
+                    amount=100,
+                    **{"from": owner, "to": second},
+                )
+            )
+        elif height == 12:
+            submit(
+                dict(
+                    operation="asset_burn",
+                    issuer=owner,
+                    owner=second,
+                    asset_id=asset,
+                    amount=2,
+                ),
+                sender=second,
+                key=key,
+            )
+        elif height == 13:
+            submit(
+                dict(
+                    operation="asset_clawback",
+                    issuer=owner,
+                    owner=second,
+                    asset_id=asset,
+                    amount=3,
+                )
+            )
+        elif height == 14:
+            submit(
+                dict(
+                    operation="offer_create",
+                    owner=second,
+                    taker_gets_asset_id=asset,
+                    taker_gets_amount=10,
+                    taker_pays_asset_id="PFT",
+                    taker_pays_amount=10,
+                ),
+                "offer",
+                second,
+                key,
+            )
+        elif height == 15:
+            submit(
+                dict(
+                    operation="offer_cancel",
+                    owner=second,
+                    offer_id=ledger["offers"][0]["offer_id"],
+                ),
+                "offer",
+                second,
+                key,
+            )
+        elif height in (16, 18):
+            submit(
+                dict(
+                    operation="escrow_create",
+                    owner=owner,
+                    recipient=second,
+                    asset_id="PFT",
+                    amount=10,
+                    **({"finish_after": 17} if height == 16 else {"cancel_after": 19}),
+                ),
+                "escrow",
+            )
+        elif height == 17:
+            submit(
+                dict(
+                    operation="escrow_finish",
+                    owner=owner,
+                    recipient=second,
+                    escrow_id=ledger["escrows"][-1]["escrow_id"],
+                ),
+                "escrow",
+                second,
+                key,
+            )
+        elif height == 19:
+            escrow = next(e for e in ledger["escrows"] if e.get("cancel_after") == 19)
+            submit(
+                dict(
+                    operation="escrow_cancel",
+                    owner=owner,
+                    escrow_id=escrow["escrow_id"],
+                ),
+                "escrow",
+            )
+        elif height == 20:
+            submit(
+                dict(
+                    operation="nft_mint",
+                    issuer=owner,
+                    collection_id="ART",
+                    serial=1,
+                    owner=owner,
+                    metadata_hash="ab" * 32,
+                    flags=1,
+                ),
+                "nft",
+            )
+        elif height == 21:
+            submit(
+                dict(
+                    operation="nft_transfer",
+                    nft_id=ledger["nfts"][0]["nft_id"],
+                    **{"from": owner, "to": second},
+                ),
+                "nft",
+            )
+        elif height == 22:
+            submit(
+                dict(
+                    operation="nft_burn",
+                    nft_id=ledger["nfts"][0]["nft_id"],
+                    owner=second,
+                ),
+                "nft",
+                second,
+                key,
+            )
     else:
-        dest = "pf" + "ab" * 32
-        quote = rpc("transfer_fee_quote", **{"from": owner, "to": dest, "amount": 1000})
+        if args.extended_accounts:
+            dest = wallet("create", *domain, "second-root.json").strip().lower()
+            (run_dir / "second-address").write_text(dest)
+        else:
+            dest = "pf" + "ab" * 32
+        quote = rpc(
+            "transfer_fee_quote",
+            **{
+                "from": owner,
+                "to": dest,
+                "amount": 1000000 if args.extended_accounts else 1000,
+            },
+        )
         quote_file = run_dir / "quote.json"
         quote_file.write_text(json.dumps(quote))
         signed = run(
@@ -409,11 +606,22 @@ def account_batch(height, i):
 
 
 def check_finality_artifacts(height):
-    blocks = [json.loads(line)["record"] for line in (dirs[0] / "blocks.append.jsonl").read_text().splitlines()]
-    archived = [json.loads(line)["record"] for line in (dirs[0] / "batch_archive.append.jsonl").read_text().splitlines()]
+    blocks = [
+        json.loads(line)["record"]
+        for line in (dirs[0] / "blocks.append.jsonl").read_text().splitlines()
+    ]
+    archived = [
+        json.loads(line)["record"]
+        for line in (dirs[0] / "batch_archive.append.jsonl").read_text().splitlines()
+    ]
     block = blocks[height - 1]
     header = block["header"]
-    payload = next(row["payload_json"] for row in archived if row["batch_id"] == header["batch_id"] and row["batch_kind"] == header["batch_kind"])
+    payload = next(
+        row["payload_json"]
+        for row in archived
+        if row["batch_id"] == header["batch_id"]
+        and row["batch_kind"] == header["batch_kind"]
+    )
     batch_file = run_dir / "archive-check.batch.json"
     batch_file.write_text(payload)
     block_file = run_dir / "archive-check.block.json"
@@ -421,9 +629,27 @@ def check_finality_artifacts(height):
 
     def reconstruct(label, candidate, accepted):
         block_file.write_text(json.dumps(candidate))
-        result = subprocess.run([binary, "block-certificate-from-archive", "--data-dir", dirs[0], "--batch-file", batch_file, "--block-file", block_file, "--certificate-file", output], capture_output=True, text=True, timeout=120)
+        result = subprocess.run(
+            [
+                binary,
+                "block-certificate-from-archive",
+                "--data-dir",
+                dirs[0],
+                "--batch-file",
+                batch_file,
+                "--block-file",
+                block_file,
+                "--certificate-file",
+                output,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
         if (result.returncode == 0) != accepted:
-            raise RuntimeError(f"archive {label}: unexpected status {result.returncode}, {result.stderr[:300]}")
+            raise RuntimeError(
+                f"archive {label}: unexpected status {result.returncode}, {result.stderr[:300]}"
+            )
         print(f"archive height {height} {label} accepted={accepted}", flush=True)
 
     reconstruct("historical certificate", block, True)
@@ -433,12 +659,18 @@ def check_finality_artifacts(height):
     bad = copy.deepcopy(block)
     outer = bad["header"]["certificate"]
     del outer["precommit"]
-    record = bytearray(base64.b64decode(header["consensus_v2_commit"]["precommit_qc"]["vote_set"]))
+    record = bytearray(
+        base64.b64decode(header["consensus_v2_commit"]["precommit_qc"]["vote_set"])
+    )
     record[1] = 1
     record[2:50] = bytes.fromhex(outer["registry_root"])
     outer["vote_set"] = base64.b64encode(record).decode()
     reconstruct("legacy certificate kind", bad, False)
-    for role, field in [("proposal", "signature_set"), ("prepare_qc", "vote_set"), ("precommit_qc", "vote_set")]:
+    for role, field in [
+        ("proposal", "signature_set"),
+        ("prepare_qc", "vote_set"),
+        ("precommit_qc", "vote_set"),
+    ]:
         bad = copy.deepcopy(block)
         target = bad["header"]["consensus_v2_commit"][role]
         record = bytearray(base64.b64decode(target[field]))
@@ -520,7 +752,7 @@ try:
     for i in range(6):
         ready(i)
     print("Six validators ready", flush=True)
-    for h in range(1, 9 if args.rehearse else 4):
+    for h in range(1, 25 if args.extended_accounts else 9 if args.rehearse else 4):
         i = h % 6
         if h == 4:
             install(0, "new", "validator_keys.json")
@@ -530,6 +762,7 @@ try:
             ready(3)
         if h == 8:
             for j in range(6):
+                install(j, "active", "committee_keys.json")
                 install(j, "emergency", "validator_keys.json")
         if args.rehearse and h == 3:
             stop(5)
@@ -557,9 +790,7 @@ try:
                 else fixtures / f"change-{1 if h == 2 else 3}.json"
             )
             if kind == "governance"
-            else account_batch(h, i)
-            if args.root_wallet
-            else heartbeat(h)
+            else account_batch(h, i) if args.root_wallet else heartbeat(h)
         )
         now = time.monotonic()
         result = json.loads(
