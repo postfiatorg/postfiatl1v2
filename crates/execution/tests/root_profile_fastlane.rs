@@ -1,0 +1,148 @@
+#![cfg(feature = "new-devnet-accounts")]
+
+use postfiat_crypto_provider::{bytes_to_hex, signature};
+use postfiat_execution::fastswap_bridge::execute_fastlane_deposit_with_compatibility;
+use postfiat_types::root_accounts::{
+    deposit, everyday_key_fingerprint, ChainHash, EverydayEpoch, KeyAppointment, RootAddress,
+    SpendingMeter, EVERYDAY, ROOT,
+};
+use postfiat_types::*;
+
+#[test]
+fn guarded_fastlane_deposit_and_first_retired_block_use_the_root_sequence() {
+    let hash = ChainHash::Sha3_384;
+    let root = signature::root_key_from_seeds(&[31; 96]);
+    let day = signature::keygen_from_seed(EVERYDAY, &[12; 32]).unwrap();
+    let address =
+        RootAddress::derive(hash, root.public_key.as_slice().try_into().unwrap()).to_string();
+    let mut genesis = Genesis::new("fastlane-account-profile");
+    genesis.root_account_hash = Some(hash);
+    let compatibility =
+        postfiat_execution::AssetExecutionCompatibility::strict().with_account_profile(&genesis);
+    let mut ledger = LedgerState::new(vec![]);
+    let account = ledger.ensure_account(&address);
+    account.balance = 10_000;
+    account.public_key_hex = Some(bytes_to_hex(&day.public_key));
+    account.root_authority = Some(RootAuthority {
+        root_public_key_hex: bytes_to_hex(&root.public_key),
+        everyday_scheme: EVERYDAY.algorithm_id().into(),
+        epoch: 1,
+        root_sequence: None,
+        spending: SpendingMeter {
+            limit: Some(0),
+            ..Default::default()
+        },
+        free_edit: false,
+        protection_fees: 0,
+        epochs: vec![EverydayEpoch {
+            epoch: 1,
+            everyday_scheme: EVERYDAY.algorithm_id().into(),
+            public_key_hex: bytes_to_hex(&day.public_key),
+            guard: true,
+            active_from_height: 1,
+            superseded_at_height: None,
+        }],
+    });
+    ledger.everyday_key_owners = Some(
+        [(
+            everyday_key_fingerprint(&day.public_key),
+            KeyAppointment {
+                owner: address.clone(),
+                epoch: 1,
+            },
+        )]
+        .into_iter()
+        .collect(),
+    );
+    ledger.everyday_retirement_height = Some(10);
+    let native = FastAssetIdV1::native_pft();
+    let rule = FastAssetRuleV1 {
+        asset_id: native,
+        asset_definition_hash: FastAssetDefinitionHashV1::ZERO,
+        issuer_address: "native".into(),
+        issuer_control_pubkey: vec![1],
+        requires_authorization: false,
+        freeze_enabled: false,
+        clawback_enabled: false,
+        fast_lane_enabled: true,
+        valid_from_height: 1,
+        valid_through_height: 30,
+    };
+    let domain = FastSwapChainDomainV1 {
+        chain_id: genesis.chain_id.clone(),
+        genesis_hash: FastSwapOpaqueHashV1([9; 48]),
+        protocol_version: 1,
+    };
+    let signed = |sequence, dual| {
+        let body = FastLaneDepositV1 {
+            domain: domain.clone(),
+            source_address: address.clone(),
+            source_pubkey: if dual {
+                day.public_key.clone()
+            } else {
+                root.public_key.clone()
+            },
+            sequence,
+            fee_pft: 500,
+            destination_owner_pubkey: day.public_key.clone(),
+            destination_holder_permit_id: None,
+            asset_id: native,
+            asset_rule_hash: rule.rule_hash().unwrap(),
+            amount_atoms: 100,
+            nonce: [sequence as u8; 32],
+        };
+        let bytes = body.signing_bytes().unwrap();
+        let day_sig = dual.then(|| {
+            signature::sign(
+                EVERYDAY,
+                &day.private_key,
+                deposit::CONTEXT,
+                &deposit::signing_bytes(&bytes, 1, true, 0),
+            )
+            .unwrap()
+        });
+        let root_sig = signature::sign(
+            ROOT,
+            &root.private_key,
+            deposit::CONTEXT,
+            &deposit::signing_bytes(&bytes, 1, dual, u8::from(dual)),
+        )
+        .unwrap();
+        let signature = deposit::DepositWitness {
+            epoch: 1,
+            root_key: &root.public_key,
+            everyday: day_sig.as_deref(),
+            root: &root_sig,
+        }
+        .encode();
+        SignedFastLaneDepositV1 {
+            deposit: body,
+            algorithm_id: ROOT.algorithm_id().into(),
+            signature,
+        }
+    };
+    let apply = |ledger: &mut LedgerState, tx: &SignedFastLaneDepositV1, height| {
+        execute_fastlane_deposit_with_compatibility(
+            ledger,
+            tx,
+            &domain,
+            &rule,
+            height,
+            compatibility,
+        )
+    };
+    let both = signed(2, true);
+    let before = ledger.clone();
+    assert!(apply(&mut ledger, &signed(2, false), 9).is_err());
+    assert_eq!(ledger, before);
+    assert!(apply(&mut ledger, &both, 9).unwrap().accepted);
+    let before = ledger.clone();
+    assert!(apply(&mut ledger, &signed(3, true), 10).is_err());
+    assert_eq!(ledger, before);
+    assert!(apply(&mut ledger, &signed(3, false), 10).unwrap().accepted);
+    let source = ledger.account(&address).unwrap();
+    assert_eq!(source.balance, 8800);
+    assert_eq!(source.sequence, 0);
+    assert_eq!(source.root_authority.as_ref().unwrap().root_sequence(), 3);
+    assert_eq!(ledger.fast_lane_deposit_receipts.len(), 2);
+}
