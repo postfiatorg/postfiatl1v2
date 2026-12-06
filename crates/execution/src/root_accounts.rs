@@ -6,6 +6,37 @@ use postfiat_types::{
     SignedAssetTransaction,
 };
 
+pub(super) fn verify_control_signature(key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    use postfiat_crypto_provider::{hash_bytes, signature::verify, TX_SIGNATURE_CONTEXT};
+    use std::{collections::VecDeque, sync::Mutex};
+
+    if key.len() != ROOT.public_key_len() || signature.len() != ROOT.signature_len() {
+        return false;
+    }
+    static VERIFIED: Mutex<VecDeque<Vec<u8>>> = Mutex::new(VecDeque::new());
+    let digest = hash_bytes(
+        "postfiat.account.root.verified.v1",
+        &[key, signature, message].concat(),
+    );
+    let cache = || {
+        VERIFIED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    if cache().contains(&digest) {
+        return true;
+    }
+    if verify(ROOT, key, TX_SIGNATURE_CONTEXT, message, signature).is_err() {
+        return false;
+    }
+    let mut entries = cache();
+    if entries.len() >= 2 * postfiat_types::root_accounts::MAX_PENDING_ROOT_CONTROLS {
+        entries.pop_front();
+    }
+    entries.push_back(digest);
+    true
+}
+
 pub(super) fn apply_control(
     ledger: &mut LedgerState,
     tx: &SignedAssetTransaction,

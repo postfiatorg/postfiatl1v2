@@ -848,20 +848,16 @@ mod certified_epoch_tests {
                     ..ctx
                 };
                 if stop == 103 {
-                    apply_owned_unwrap_certificate_v3(
-                        &mut scheduled.clone(),
-                        &cert,
-                        cutoff,
-                        stop - 1,
-                    )
-                    .unwrap();
-                    assert!(apply_owned_unwrap_certificate_v3(
-                        &mut scheduled.clone(),
-                        &cert,
-                        cutoff,
-                        stop
-                    )
-                    .is_err());
+                    for (tip, allowed) in [(stop - 2, true), (stop - 1, false), (stop, false)] {
+                        let vote = validate_owned_unwrap_v3_admission(
+                            &revealed_before_rotation, &signed, &domain, 7, &new_policy, tip,
+                        );
+                        assert_eq!(vote.is_ok(), allowed, "settlement window boundary at {tip}");
+                        let applied = apply_owned_unwrap_certificate_v3(
+                            &mut scheduled.clone(), &cert, cutoff, tip,
+                        );
+                        assert_eq!(applied.is_ok(), allowed, "settlement window boundary at {tip}");
+                    }
                     assert!(check_fastpay_anchor_height(&scheduled, &wrapped, stop - 1).is_ok());
                     assert!(check_fastpay_anchor_height(&scheduled, &wrapped, stop).is_err());
                     assert!(record_fastpay_recovery_reveal_v2(

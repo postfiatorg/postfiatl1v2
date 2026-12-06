@@ -954,9 +954,63 @@ fn rolling_wal_chain_hash(prev: [u8; 32], frame_bytes: &[u8]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-fn encode_fastpay_wal_frame(effect: &FastPaySpeculativeEffectV1) -> io::Result<Vec<u8>> {
+fn fastpay_journal_limit(
+    data_dir: &Path,
+    size: u64,
+    legacy_limit: u64,
+    root_limit: u64,
+) -> io::Result<u64> {
+    if size > legacy_limit
+        && cfg!(feature = "new-devnet-accounts")
+        && NodeStore::new(data_dir)
+            .read_genesis()?
+            .root_account_hash
+            .is_some()
+    {
+        Ok(root_limit)
+    } else {
+        Ok(legacy_limit)
+    }
+}
+
+fn fastpay_wal_frame_fits(data_dir: &Path, bytes: usize) -> io::Result<bool> {
+    let bytes = bytes as u64;
+    Ok(bytes
+        <= fastpay_journal_limit(
+            data_dir,
+            bytes,
+            FASTPAY_SPECULATIVE_WAL_MAX_FRAME_BYTES as u64,
+            32 * 1024 * 1024,
+        )?)
+}
+
+fn read_fastpay_journal_text(path: &Path) -> io::Result<String> {
+    let limit = fastpay_journal_limit(
+        path.parent()
+            .ok_or_else(|| fastpay_invalid_data("missing journal directory"))?,
+        std::fs::metadata(path)?.len(),
+        MAX_LOCAL_JSON_FILE_BYTES,
+        postfiat_storage::MAX_STATE_FILE_BYTES,
+    )?;
+    use std::io::Read;
+    let mut raw = String::new();
+    std::fs::File::open(path)?
+        .take(limit + 1)
+        .read_to_string(&mut raw)?;
+    if raw.len() as u64 > limit {
+        return Err(fastpay_invalid_data(
+            "FastPay speculative-effect journal exceeds size limit",
+        ));
+    }
+    Ok(raw)
+}
+
+fn encode_fastpay_wal_frame(
+    data_dir: &Path,
+    effect: &FastPaySpeculativeEffectV1,
+) -> io::Result<Vec<u8>> {
     let payload = serde_cbor::to_vec(effect).map_err(invalid_data)?;
-    if payload.len() > FASTPAY_SPECULATIVE_WAL_MAX_FRAME_BYTES {
+    if !fastpay_wal_frame_fits(data_dir, payload.len())? {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
             "FastPay speculative WAL frame exceeds size limit",
@@ -1015,7 +1069,13 @@ fn decode_fastpay_wal_file(
             bytes[offset + 10],
             bytes[offset + 11],
         ]);
-        if payload_len == 0 || payload_len > FASTPAY_SPECULATIVE_WAL_MAX_FRAME_BYTES {
+        if payload_len == 0
+            || !fastpay_wal_frame_fits(
+                path.parent()
+                    .ok_or_else(|| fastpay_invalid_data("missing WAL directory"))?,
+                payload_len,
+            )?
+        {
             return Err(fastpay_invalid_data(
                 "FastPay speculative WAL frame length is out of bounds",
             ));
@@ -1126,7 +1186,7 @@ fn fastpay_speculative_journal_hash(data_dir: &std::path::Path) -> io::Result<[u
     let shadow = fastpay_wal_shadow_verify_enabled();
 
     if !shadow && v1_path.exists() {
-        let raw = read_bounded_json_text_file(&v1_path, "FastPay speculative-effect journal")?;
+        let raw = read_fastpay_journal_text(&v1_path)?;
         let v1_hash = sha256_bytes(raw.as_bytes());
         if v2_path.exists() {
             if let Some(head) = load_or_refresh_fastpay_wal_head(data_dir)? {
@@ -1139,7 +1199,7 @@ fn fastpay_speculative_journal_hash(data_dir: &std::path::Path) -> io::Result<[u
         return Ok(head.chain_hash);
     }
     if v1_path.exists() {
-        let raw = read_bounded_json_text_file(&v1_path, "FastPay speculative-effect journal")?;
+        let raw = read_fastpay_journal_text(&v1_path)?;
         return Ok(sha256_bytes(raw.as_bytes()));
     }
     Ok([0u8; 32])
@@ -1510,7 +1570,7 @@ fn fastpay_invalid_data(message: impl std::fmt::Display) -> io::Error {
 fn read_fastpay_speculative_journal_v1_file(
     path: &std::path::Path,
 ) -> io::Result<FastPaySpeculativeJournalV1> {
-    let raw = read_bounded_json_text_file(path, "FastPay speculative-effect journal")?;
+    let raw = read_fastpay_journal_text(path)?;
     let journal: FastPaySpeculativeJournalV1 = serde_json::from_str(&raw).map_err(invalid_data)?;
     if journal.schema != FASTPAY_SPECULATIVE_JOURNAL_SCHEMA_V1 {
         return Err(fastpay_invalid_data(
@@ -1572,7 +1632,15 @@ fn write_fastpay_speculative_journal(
         "{}\n",
         serde_json::to_string_pretty(journal).map_err(invalid_data)?
     );
-    if bytes.len() as u64 > MAX_LOCAL_JSON_FILE_BYTES {
+    let size = bytes.len() as u64;
+    if size
+        > fastpay_journal_limit(
+            data_dir,
+            size,
+            MAX_LOCAL_JSON_FILE_BYTES,
+            postfiat_storage::MAX_STATE_FILE_BYTES,
+        )?
+    {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
             "FastPay speculative-effect journal is full; settle existing recovery windows",
@@ -1590,7 +1658,7 @@ fn append_fastpay_wal_frame(
     prev_chain_hash: [u8; 32],
 ) -> io::Result<[u8; 32]> {
     use std::io::Write;
-    let frame = encode_fastpay_wal_frame(&effect)?;
+    let frame = encode_fastpay_wal_frame(data_dir, &effect)?;
     let wal_path = data_dir.join(FASTPAY_SPECULATIVE_WAL_FILE);
     let sync_start = std::time::Instant::now();
     let mut file = std::fs::OpenOptions::new()
@@ -1631,7 +1699,7 @@ fn rewrite_fastpay_wal_compacted(
     let mut buf = Vec::new();
     let mut chain_hash = [0u8; 32];
     for effect in &journal.effects {
-        let frame = encode_fastpay_wal_frame(effect)?;
+        let frame = encode_fastpay_wal_frame(data_dir, effect)?;
         chain_hash = rolling_wal_chain_hash(chain_hash, &frame);
         buf.extend_from_slice(&frame);
     }
@@ -1720,7 +1788,8 @@ fn retain_fastpay_speculative_effect(
         Some(_) => true,
         None => store.transactional_storage_active()?,
     };
-    let tip_height = if transactional_active {
+    let track_tip = transactional_active || ledger.everyday_key_owners.is_some();
+    let tip_height = if track_tip {
         let (height, block_hash, state_root) = match tip_hint {
             Some(key) => (key.height, key.block_hash.clone(), key.state_root.clone()),
             None => {
@@ -1738,22 +1807,38 @@ fn retain_fastpay_speculative_effect(
     } else {
         fastpay_height(store)?
     };
+    let replace_stale = |journal: &mut FastPaySpeculativeJournalV1| -> io::Result<bool> {
+        let Some(index) = journal
+            .effects
+            .iter()
+            .position(|r| r.fence.lock_id == effect.fence.lock_id)
+        else {
+            return Ok(false);
+        };
+        let prior = &journal.effects[index];
+        if prior == &effect {
+            return Ok(true);
+        }
+        if prior.fence == effect.fence
+            && prior
+                .retained_tip
+                .as_ref()
+                .map_or(prior.fence.decided_at_height, |tip| tip.height)
+                < tip_height
+        {
+            journal.effects.remove(index);
+            return Ok(false);
+        }
+        Err(fastpay_invalid_data(
+            "FastPay speculative journal contains a conflicting lock",
+        ))
+    };
 
     if !transactional_active {
         // Legacy non-transactional JSON storage retains v1 JSON journal.
         let mut journal = read_fastpay_speculative_journal(store.data_dir())?;
-        if let Some(existing) = journal
-            .effects
-            .iter()
-            .find(|existing| existing.fence.lock_id == effect.fence.lock_id)
-        {
-            return if existing == &effect {
-                fastpay_speculative_journal_hash(store.data_dir())
-            } else {
-                Err(fastpay_invalid_data(
-                    "FastPay speculative journal contains a conflicting lock",
-                ))
-            };
+        if replace_stale(&mut journal)? {
+            return fastpay_speculative_journal_hash(store.data_dir());
         }
         let anchored = store
             .read_blocks()?
@@ -1810,19 +1895,11 @@ fn retain_fastpay_speculative_effect(
             (FastPaySpeculativeJournalV1::default(), [0u8; 32])
         };
 
-    if let Some(existing) = journal
-        .effects
-        .iter()
-        .find(|existing| existing.fence.lock_id == effect.fence.lock_id)
-    {
-        return if existing == &effect {
-            fastpay_speculative_journal_hash(store.data_dir())
-        } else {
-            Err(fastpay_invalid_data(
-                "FastPay speculative journal contains a conflicting lock",
-            ))
-        };
+    let previous_len = journal.effects.len();
+    if replace_stale(&mut journal)? {
+        return fastpay_speculative_journal_hash(store.data_dir());
     }
+    let replaced = journal.effects.len() != previous_len;
 
     // Records appended at the current finalized tip height cannot be anchored in
     // finalized redb history yet; avoid opening redb and perform O(1) WAL append.
@@ -1840,7 +1917,7 @@ fn retain_fastpay_speculative_effect(
     });
 
     let new_chain_hash =
-        if !v1_needs_migration && !has_older_height_records && !has_ordered_terminal {
+        if !replaced && !v1_needs_migration && !has_older_height_records && !has_ordered_terminal {
             append_fastpay_wal_frame(store.data_dir(), effect, journal, prev_chain_hash)?
         } else {
             let anchored = if has_older_height_records {
@@ -2674,7 +2751,7 @@ fn check_pending_fastpay_window(
         .certificate
         .as_ref()
         .ok_or_else(|| fastpay_invalid_data("pending FastPay effect omitted its certificate"))?;
-    postfiat_execution::check_fastpay_direct_window(ledger, cert, height, height)
+    postfiat_execution::check_fastpay_direct_window(ledger, cert, height, height.saturating_add(1))
         .map_err(|e| fastpay_invalid_data(format!("ineligible pending FastPay certificate: {e:?}")))
 }
 
@@ -2988,11 +3065,26 @@ pub fn owned_apply_v3_fast_typed(
     Ok(outcome)
 }
 
+pub(super) struct LocalApply<R, E> {
+    pub response: R,
+    pub effect: Option<E>,
+    pub quorum: usize,
+    pub validator_count: usize,
+}
+
 pub fn owned_apply_v3_typed(
     options: NodeOptions,
     certificate: postfiat_types::OwnedTransferCertificateV3,
     validator_id: &str,
 ) -> io::Result<FastPayApplyOutcomeV3> {
+    Ok(owned_apply_v3_with_result(options, certificate, validator_id)?.response)
+}
+
+pub(super) fn owned_apply_v3_with_result(
+    options: NodeOptions,
+    certificate: postfiat_types::OwnedTransferCertificateV3,
+    validator_id: &str,
+) -> io::Result<LocalApply<FastPayApplyOutcomeV3, postfiat_execution::OwnedTransferOutcome>> {
     let certificate_digest = postfiat_execution::fastpay_transfer_certificate_digest_v3(
         &certificate,
     )
@@ -3021,7 +3113,7 @@ pub fn owned_apply_v3_typed(
     }
     let domain = fastpay_domain_for_committee_with_genesis(&state.genesis, &committee)?;
     let policy = fastpay_recovery_policy(&state.ledger)?;
-    let response = if let Some(existing) = matching_confirmed_fence(
+    let (response, effect) = if let Some(existing) = matching_confirmed_fence(
         &state.ledger,
         &certificate.order.recovery.lock_id,
         &certificate_digest,
@@ -3045,7 +3137,7 @@ pub fn owned_apply_v3_typed(
                 fee_v1_active: state.fee_v1_active,
             });
         }
-        response
+        (response, None)
     } else {
         ensure_fastpay_unanchored_count(state.pending_unanchored_count)?;
         let validator_pks = committee.validator_public_keys();
@@ -3059,7 +3151,7 @@ pub fn owned_apply_v3_typed(
         let mut next_ledger = std::sync::Arc::unwrap_or_clone(state.ledger);
         let prior_objects_opt =
             prior_objects_for_fastpay_inputs(&next_ledger, &certificate.order.inputs).ok();
-        postfiat_execution::apply_owned_transfer_certificate_v3_with_fee_v1(
+        let effect = postfiat_execution::apply_owned_transfer_certificate_v3_with_fee_v1(
             &mut next_ledger,
             &certificate,
             context,
@@ -3105,9 +3197,14 @@ pub fn owned_apply_v3_typed(
                 fee_v1_active: state.fee_v1_active,
             });
         }
-        response
+        (response, Some(effect))
     };
-    Ok(response)
+    Ok(LocalApply {
+        response,
+        effect,
+        quorum: committee.quorum,
+        validator_count: committee.validators.len(),
+    })
 }
 
 pub fn owned_unwrap_apply_v3(
@@ -3122,6 +3219,14 @@ pub fn owned_unwrap_apply_v3(
                 format!("FastPay v3 unwrap certificate parse failed: {error}"),
             )
         })?;
+    Ok(owned_unwrap_apply_v3_with_result(options, certificate, validator_id)?.response)
+}
+
+pub(super) fn owned_unwrap_apply_v3_with_result(
+    options: NodeOptions,
+    certificate: postfiat_types::OwnedUnwrapCertificateV3,
+    validator_id: &str,
+) -> io::Result<LocalApply<String, postfiat_execution::OwnedUnwrapOutcome>> {
     let certificate_digest = postfiat_execution::fastpay_unwrap_certificate_digest_v3(&certificate)
         .map_err(|error| {
             fastpay_invalid_data(format!("FastPay v3 certificate digest: {error:?}"))
@@ -3150,7 +3255,7 @@ pub fn owned_unwrap_apply_v3(
     }
     let domain = fastpay_domain_for_committee_with_genesis(&state.genesis, &committee)?;
     let policy = fastpay_recovery_policy(&state.ledger)?;
-    let response = if let Some(existing) = matching_confirmed_fence(
+    let (response, effect) = if let Some(existing) = matching_confirmed_fence(
         &state.ledger,
         &certificate.order.recovery.lock_id,
         &certificate_digest,
@@ -3174,7 +3279,7 @@ pub fn owned_unwrap_apply_v3(
                 fee_v1_active: state.fee_v1_active,
             });
         }
-        response
+        (response, None)
     } else {
         ensure_fastpay_unanchored_count(state.pending_unanchored_count)?;
         let validator_pks = committee.validator_public_keys();
@@ -3189,7 +3294,7 @@ pub fn owned_unwrap_apply_v3(
         let prior_objects_opt =
             prior_objects_for_fastpay_inputs(&next_ledger, &certificate.order.inputs).ok();
         let prior_unwrap_account = next_ledger.account(&certificate.order.to_address).cloned();
-        postfiat_execution::apply_owned_unwrap_certificate_v3_with_fee_v1(
+        let effect = postfiat_execution::apply_owned_unwrap_certificate_v3_with_fee_v1(
             &mut next_ledger,
             &certificate,
             context,
@@ -3235,9 +3340,14 @@ pub fn owned_unwrap_apply_v3(
                 fee_v1_active: state.fee_v1_active,
             });
         }
-        response
+        (response, Some(effect))
     };
-    Ok(response)
+    Ok(LocalApply {
+        response,
+        effect,
+        quorum: committee.quorum,
+        validator_count: committee.validators.len(),
+    })
 }
 
 pub fn owned_certificate_v3(options: NodeOptions, selector: &str) -> io::Result<String> {

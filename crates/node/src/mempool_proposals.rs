@@ -554,6 +554,33 @@ fn admit_signed_asset_transaction_to_mempool(
                 "account already has a pending root control",
             ));
         }
+        let mut updated = (*mempool.state).clone();
+        updated.pending_asset_transactions.retain(|e| {
+            !e.transaction.unsigned.uses_root_authority() || active.contains(&e.tx_id)
+        });
+        let limit = postfiat_types::root_accounts::MAX_PENDING_ROOT_CONTROLS;
+        if active.len() >= limit {
+            let Some(index) =
+                root_control_eviction(&updated, &signed.unsigned.source, block_height, |account| {
+                    mempool.count(account) > 0
+                })
+                .filter(|_| active.len() == limit)
+            else {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "root control queue full",
+                ));
+            };
+            updated.pending_asset_transactions.remove(index);
+            overlay = protective_control_view(
+                &genesis,
+                &ledger,
+                &updated,
+                block_height,
+                asset_execution_compatibility,
+            )
+            .0;
+        }
         precheck_asset_transaction(
             &overlay,
             &signed,
@@ -582,13 +609,9 @@ fn admit_signed_asset_transaction_to_mempool(
             compatibility: asset_execution_compatibility,
             orchard_balances,
         };
-        let mut updated = (*mempool.state).clone();
-        updated
-            .pending_asset_transactions
-            .retain(|e| !e.transaction.unsigned.uses_root_authority() || active.contains(&e.tx_id));
         updated.pending_asset_transactions.push(entry.clone());
-        retain_executable_ordinary_entries(&mut updated, &execution, &mut overlay);
-        mempool.append(&store, |state| *state = updated)?;
+        retain_executable_ordinary_entries(&mut updated, &execution, &mut overlay.clone());
+        mempool.append_control(&store, updated, &ledger, &execution, overlay)?;
         return Ok(entry);
     }
     mempool.enforce_limits(&signed.unsigned.source)?;
@@ -1390,6 +1413,36 @@ fn precheck_fee_from_source(
         ));
     }
     Ok(())
+}
+
+pub(super) fn root_control_eviction(
+    pending: &MempoolState,
+    incoming: &str,
+    height: u64,
+    has_dependents: impl Fn(&str) -> bool,
+) -> Option<usize> {
+    use postfiat_types::root_accounts::{
+        RootAddress, MAX_PENDING_ROOT_CONTROLS, MAX_ROOT_CONTROLS_PER_BATCH,
+    };
+    let distance = |address: &str| {
+        let bucket = usize::from(address.parse::<RootAddress>().ok()?.0[0]);
+        let turn = (height % MAX_PENDING_ROOT_CONTROLS as u64) as usize;
+        Some((bucket + MAX_PENDING_ROOT_CONTROLS - turn) % MAX_PENDING_ROOT_CONTROLS)
+    };
+    let arrival = distance(incoming)?;
+    pending
+        .pending_asset_transactions
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.transaction.unsigned.operation.is_root_control())
+        .skip(MAX_ROOT_CONTROLS_PER_BATCH)
+        .filter_map(|(index, entry)| {
+            let account = &entry.transaction.unsigned.source;
+            let rank = distance(account)?;
+            (rank > arrival && !has_dependents(account)).then_some((rank, index))
+        })
+        .max()
+        .map(|(_, index)| index)
 }
 
 /// Replays the pending root controls used for admission and quoting.
@@ -2873,6 +2926,13 @@ pub(super) fn admission_limit_refusal(
 }
 
 pub(super) fn enforce_mempool_state_limits(mempool: &MempoolState) -> io::Result<()> {
+    check_pending_limits(
+        mempool,
+        postfiat_types::root_accounts::MAX_PENDING_ROOT_CONTROLS,
+    )
+}
+
+fn check_pending_limits(mempool: &MempoolState, control_limit: usize) -> io::Result<()> {
     let mut control_senders = HashSet::new();
     for e in mempool
         .pending_asset_transactions
@@ -2885,6 +2945,12 @@ pub(super) fn enforce_mempool_state_limits(mempool: &MempoolState) -> io::Result
                 "multiple pending root controls for one account",
             ));
         }
+    }
+    if control_senders.len() > control_limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "root control queue full",
+        ));
     }
     if mempool.len() - control_senders.len() > MAX_MEMPOOL_PENDING_TRANSACTIONS {
         return Err(io::Error::new(
@@ -3808,7 +3874,7 @@ fn create_mempool_batch_with_max_bytes_inner(
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
     let mut mempool = store.read_mempool()?;
-    enforce_mempool_state_limits(&mempool)?;
+    check_pending_limits(&mempool, usize::MAX)?;
     if mempool.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -3877,6 +3943,7 @@ fn create_mempool_batch_with_max_bytes_inner(
                 compact,
             )
         {
+            deferred_senders.insert(entry.transaction.unsigned.source.clone());
             remaining_asset_transactions.push(entry);
             continue;
         }

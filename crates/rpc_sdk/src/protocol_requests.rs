@@ -236,6 +236,7 @@ pub const MAX_RPC_ASSET_OPERATION_JSON_BYTES: usize = 96 * 1024;
 /// Signed asset envelopes add ML-DSA material to the proof-bearing operation.
 pub const MAX_RPC_SIGNED_ASSET_TRANSACTION_JSON_BYTES: usize = 128 * 1024;
 pub const MAX_RPC_FASTPAY_JSON_BYTES: usize = 64 * 1024;
+pub const MAX_ROOT_FASTPAY_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_RPC_ORCHARD_ACTION_JSON_BYTES: usize = 48 * 1024;
 pub const MAX_RPC_ORCHARD_DEPOSIT_JSON_BYTES: usize = 48 * 1024;
 pub const MAX_RPC_SHIELDED_SWAP_JSON_BYTES: usize = 8 * 1024 * 1024;
@@ -381,6 +382,10 @@ impl RpcRequest {
     }
 
     pub fn validate_protocol(&self) -> Result<(), RpcProtocolError> {
+        self.validate_protocol_for_profile(false)
+    }
+
+    pub fn validate_protocol_for_profile(&self, root_accounts: bool) -> Result<(), RpcProtocolError> {
         validate_common_fields(&self.version, &self.id)?;
         if self.method.trim().is_empty() {
             return Err(RpcProtocolError::EmptyMethod);
@@ -400,7 +405,7 @@ impl RpcRequest {
                     max_bytes: MAX_RPC_PARAM_NAME_BYTES,
                 });
             }
-            validate_param_value(&self.method, key, value)?;
+            validate_param_value(&self.method, key, value, root_accounts)?;
         }
         Ok(())
     }
@@ -1963,9 +1968,13 @@ pub fn request_from_json(raw: &str) -> Result<RpcRequest, serde_json::Error> {
 }
 
 pub fn read_request_file(path: impl AsRef<Path>) -> io::Result<RpcRequest> {
+    read_request_file_for_profile(path, false)
+}
+
+pub fn read_request_file_for_profile(path: impl AsRef<Path>, root_accounts: bool) -> io::Result<RpcRequest> {
     let raw = read_bounded_text_file(path.as_ref(), "rpc request", MAX_RPC_REQUEST_BYTES)?;
     let request = request_from_json(&raw).map_err(invalid_json)?;
-    request.validate_protocol().map_err(invalid_protocol_data)?;
+    request.validate_protocol_for_profile(root_accounts).map_err(invalid_protocol_data)?;
     Ok(request)
 }
 
@@ -2812,10 +2821,14 @@ fn contains_key_material_marker(value: &str) -> bool {
     .any(|marker| value.contains(marker))
 }
 
-fn validate_param_value(method: &str, key: &str, value: &Value) -> Result<(), RpcProtocolError> {
+fn validate_param_value(method: &str, key: &str, value: &Value, root_accounts: bool) -> Result<(), RpcProtocolError> {
     match value {
         Value::String(value) => {
-            let max_bytes = max_rpc_param_string_bytes(method, key);
+            let max_bytes = if root_accounts && matches!(key, "order_json" | "cert_json" | "order_json_gzip_base64" | "fastlane_primary_json") {
+                MAX_ROOT_FASTPAY_REQUEST_BYTES
+            } else {
+                max_rpc_param_string_bytes(method, key)
+            };
             if value.len() > max_bytes {
                 return Err(RpcProtocolError::ParamStringTooLong {
                     key: key.to_string(),
@@ -2826,7 +2839,7 @@ fn validate_param_value(method: &str, key: &str, value: &Value) -> Result<(), Rp
         }
         Value::Array(values) => {
             for value in values {
-                validate_param_value(method, key, value)?;
+                validate_param_value(method, key, value, root_accounts)?;
             }
             Ok(())
         }

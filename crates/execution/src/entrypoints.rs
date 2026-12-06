@@ -289,14 +289,8 @@ fn verify_account_signature(
         {
             return Err(SenderMismatch);
         }
-        return verify_signature(
-            scheme,
-            public_key,
-            TX_SIGNATURE_CONTEXT,
-            signing_bytes,
-            signature,
-        )
-        .map_err(|_| BadSignature);
+        return crate::root_accounts::verify_control_signature(public_key, signing_bytes, signature)
+            .then_some(()).ok_or(BadSignature);
     }
     let _ = (genesis, ledger, height);
     if address_from_public_key(public_key) != sender {

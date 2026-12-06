@@ -1,7 +1,7 @@
 //! Compact Protobuf v3 FastPay RPC v2 (`postfiat-fastpay-rpc-v2`) over direct TLS 1.3 TCP.
 //!
 //! Framing: `[u8 version = 2][u32be frame_len][protobuf payload]`
-//! - Hard pre-allocation cap: `64 KiB` (`MAX_FASTPAY_V2_FRAME_BYTES`)
+//! - Profile-specific request size limits before allocation.
 //! - `owned_sign_v3` (~7.5 KB with `owner_is_change_recipient` flag) fits inside 14.6 KB initcwnd
 //! - `owned_apply_v3_fast` (~16.7 KB votes-only via 256-entry order LRU, transparent `OrderNotCached` fallback)
 //! - Direct TLS 1.3 (`rustls` + `ring`), optional mTLS client CA verification, `TCP_NODELAY = 1`,
@@ -30,6 +30,14 @@ use std::time::{Duration, Instant};
 
 pub const FASTPAY_RPC_V2_VERSION: u8 = 2;
 pub const MAX_FASTPAY_V2_FRAME_BYTES: usize = 65_536;
+
+fn frame_limit(scheme: postfiat_crypto_provider::SignatureScheme) -> usize {
+    if scheme == postfiat_types::root_accounts::EVERYDAY {
+        postfiat_rpc_sdk::MAX_ROOT_FASTPAY_REQUEST_BYTES
+    } else {
+        MAX_FASTPAY_V2_FRAME_BYTES
+    }
+}
 pub const MAX_FASTPAY_V2_CONCURRENT_CONNECTIONS: usize = 128;
 pub const FASTPAY_V2_IDLE_READ_TIMEOUT_SECS: u64 = 300;
 pub const DEFAULT_FASTPAY_V2_RATE_LIMIT_PER_SEC: f64 = 200.0;
@@ -624,6 +632,17 @@ fn encode_held_effect(
 }
 
 pub fn encode_fastpay_rpc_v2_request_frame(req: &FastPayRpcV2Request) -> Result<Vec<u8>, String> {
+    encode_fastpay_rpc_v2_request_frame_for_scheme(
+        req,
+        postfiat_crypto_provider::SignatureScheme::MlDsa65,
+    )
+}
+
+pub fn encode_fastpay_rpc_v2_request_frame_for_scheme(
+    req: &FastPayRpcV2Request,
+    scheme: postfiat_crypto_provider::SignatureScheme,
+) -> Result<Vec<u8>, String> {
+    let limit = frame_limit(scheme);
     let mut body = Vec::with_capacity(8192);
     pb_varint(1, req.request_id, &mut body);
     match &req.payload {
@@ -658,9 +677,9 @@ pub fn encode_fastpay_rpc_v2_request_frame(req: &FastPayRpcV2Request) -> Result<
             pb_bytes(6, &inner, &mut body);
         }
     }
-    if body.len() > MAX_FASTPAY_V2_FRAME_BYTES {
+    if body.len() > limit {
         return Err(format!(
-            "encoded request length {} exceeds cap {MAX_FASTPAY_V2_FRAME_BYTES}",
+            "encoded request length {} exceeds cap {limit}",
             body.len()
         ));
     }
@@ -676,6 +695,16 @@ pub fn encode_fastpay_rpc_v2_request_frame(req: &FastPayRpcV2Request) -> Result<
 pub fn decode_fastpay_rpc_v2_frame(
     frame: &[u8],
 ) -> Result<FastPayRpcV2Request, FastPayRpcV2DecodeError> {
+    decode_fastpay_rpc_v2_frame_for_scheme(
+        frame,
+        postfiat_crypto_provider::SignatureScheme::MlDsa65,
+    )
+}
+
+pub fn decode_fastpay_rpc_v2_frame_for_scheme(
+    frame: &[u8],
+    scheme: postfiat_crypto_provider::SignatureScheme,
+) -> Result<FastPayRpcV2Request, FastPayRpcV2DecodeError> {
     if frame.len() < 5 {
         return Err(FastPayRpcV2DecodeError::Malformed(
             "frame shorter than 5-byte header".to_string(),
@@ -686,7 +715,7 @@ pub fn decode_fastpay_rpc_v2_frame(
         return Err(FastPayRpcV2DecodeError::UnsupportedProtocolVersion(version));
     }
     let len = u32::from_be_bytes([frame[1], frame[2], frame[3], frame[4]]) as usize;
-    if len == 0 || len > MAX_FASTPAY_V2_FRAME_BYTES {
+    if len == 0 || len > frame_limit(scheme) {
         return Err(FastPayRpcV2DecodeError::FrameTooLarge(len));
     }
     if frame.len() != 5 + len {
@@ -695,7 +724,7 @@ pub fn decode_fastpay_rpc_v2_frame(
             frame.len() - 5
         )));
     }
-    decode_fastpay_rpc_v2_body(&frame[5..])
+    decode_fastpay_rpc_v2_body_for_scheme(&frame[5..], scheme)
 }
 
 pub fn decode_fastpay_rpc_v2_body(
@@ -708,7 +737,7 @@ fn decode_fastpay_rpc_v2_body_for_scheme(
     body: &[u8],
     scheme: postfiat_crypto_provider::SignatureScheme,
 ) -> Result<FastPayRpcV2Request, FastPayRpcV2DecodeError> {
-    if body.is_empty() || body.len() > MAX_FASTPAY_V2_FRAME_BYTES {
+    if body.is_empty() || body.len() > frame_limit(scheme) {
         return Err(FastPayRpcV2DecodeError::FrameTooLarge(body.len()));
     }
     let fields = decode_wire_fields(body).map_err(FastPayRpcV2DecodeError::Malformed)?;
@@ -762,6 +791,11 @@ fn decode_fastpay_rpc_v2_body_for_scheme(
         ));
     }
 
+    let max_votes = if scheme == postfiat_types::root_accounts::EVERYDAY {
+        postfiat_types::MAX_FASTPAY_RECOVERY_VALIDATORS
+    } else {
+        16
+    };
     let payload = match method {
         METHOD_OWNED_SIGN_V3 => {
             let raw = sign_bytes.ok_or_else(|| {
@@ -790,7 +824,7 @@ fn decode_fastpay_rpc_v2_body_for_scheme(
                         lock_id = bytes_to_lower_hex(b);
                     }
                     2 => {
-                        if votes.len() >= 16 {
+                        if votes.len() >= max_votes {
                             return Err(FastPayRpcV2DecodeError::Malformed(
                                 "too many votes in apply_fast_req".to_string(),
                             ));
@@ -832,7 +866,7 @@ fn decode_fastpay_rpc_v2_body_for_scheme(
                         );
                     }
                     2 => {
-                        if votes.len() >= 16 {
+                        if votes.len() >= max_votes {
                             return Err(FastPayRpcV2DecodeError::Malformed(
                                 "too many votes in apply_full_req".to_string(),
                             ));
@@ -1105,6 +1139,7 @@ fn handle_framed_stream<S: Read + Write>(
         return;
     };
     let scheme = genesis.account_signature_scheme(false);
+    let limit = frame_limit(scheme);
     let mut header = [0u8; 5];
     loop {
         match stream.read_exact(&mut header) {
@@ -1131,13 +1166,11 @@ fn handle_framed_stream<S: Read + Write>(
             }
             break;
         }
-        if frame_len == 0 || frame_len > MAX_FASTPAY_V2_FRAME_BYTES {
+        if frame_len == 0 || frame_len > limit {
             let err_resp = FastPayRpcV2Response {
                 request_id: 0,
                 status: STATUS_INVALID_INPUT,
-                error_message: format!(
-                    "frame length {frame_len} exceeds cap {MAX_FASTPAY_V2_FRAME_BYTES}"
-                ),
+                error_message: format!("frame length {frame_len} exceeds cap {limit}"),
                 vote: None,
                 apply_outcome: None,
             };
