@@ -139,6 +139,15 @@ pub fn verify_existing_generation(
 }
 
 impl NodeStore {
+    #[cfg(feature = "ledger-engine")]
+    pub fn published_transactional_meta(data_dir: &Path) -> io::Result<TransactionalStoreMetaV1> {
+        if let Some(held) = validated_handle(data_dir) {
+            return Ok(held.meta()?);
+        }
+        let reader = Self::try_new_read_only(data_dir)?;
+        Ok(reader.transactional_store()?.meta()?)
+    }
+
     pub fn open_transactional_store(&self) -> StorageResult<TransactionalStore> {
         let directory = self
             .transactional_database_directory()

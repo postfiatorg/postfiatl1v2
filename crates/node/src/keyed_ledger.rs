@@ -189,8 +189,7 @@ pub(crate) mod fixture_audit;
 /// Check request admission, including requests answered from a process-local cache.
 pub fn check_service_publication(data_dir: &std::path::Path) -> io::Result<()> {
     if data_dir.join("ledger-engine").try_exists()? {
-        let store = postfiat_storage::NodeStore::try_new(data_dir)?;
-        store.transactional_store()?.meta()?;
+        postfiat_storage::NodeStore::published_transactional_meta(data_dir)?;
     }
     Ok(())
 }

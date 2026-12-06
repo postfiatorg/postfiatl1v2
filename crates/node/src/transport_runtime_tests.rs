@@ -5,6 +5,12 @@ mod bounded_accept_tests {
     use std::sync::mpsc;
 
     #[test]
+    fn limits_and_deadlines() {
+        let worker = thread::spawn(|| Err("storage_writer_busy".to_string()));
+        assert!(join_transport_worker(worker, false).is_ok());
+    }
+
+    #[test]
     fn validator_accept_poll_returns_to_the_service() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
         listener

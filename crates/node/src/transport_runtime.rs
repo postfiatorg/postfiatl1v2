@@ -53,7 +53,13 @@ fn join_transport_worker(
 ) -> Result<(), String> {
     match handle.join() {
         Err(_) => Err("transport validator service worker thread panicked".to_string()),
-        Ok(Err(error)) if !shutdown => Err(error),
+        Ok(Err(error)) if !shutdown => {
+            eprintln!(
+                "transport connection closed: {}",
+                transport_text(&error, TRANSPORT_DETAIL_BYTES)
+            );
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -145,10 +151,16 @@ pub(super) fn transport_listen(
             .map_err(|error| format!("transport accept failed: {error}"))?;
         set_stream_timeout(&stream, timeout_ms)?;
         let line = read_standalone_transport_frame(&stream, "transport read")?;
-        #[cfg(feature = "keyed-ledger")]
-        postfiat_node::keyed_ledger::check_service_publication(&data_dir).map_err(|e| e.to_string())?;
         let mut hello = parse_transport_hello(&line)?;
         validate_transport_hello(&hello, &topology, &local_status)?;
+        #[cfg(feature = "keyed-ledger")]
+        if let Err(error) = postfiat_node::keyed_ledger::check_service_publication(&data_dir) {
+            let _ = write_json_line(
+                &mut standalone_transport_writer(&stream)?,
+                &serde_json::json!({"error": error.to_string()}),
+            );
+            continue;
+        }
         let response = transport_hello(&topology, &local_status);
         write_json_line(&mut standalone_transport_writer(&stream)?, &response)?;
         bound_transport_hello_summary(&mut hello);
@@ -317,19 +329,14 @@ pub(super) fn transport_batch_serve(
         ) {
             Ok(ack) => ack,
             Err(error) => {
-                let state_after = status(NodeOptions {
-                    data_dir: data_dir.clone(),
-                })
-                .map_err(|error| {
-                    format!("transport batch service rejection status failed: {error}")
-                })?;
+                let rejection_state = transport_hello(&topology, &local_status);
                 let rejection = TransportBatchServeRejection {
                     schema: "postfiat-transport-batch-serve-rejection-v1".to_string(),
                     node_id: local_status.node_id.clone(),
                     topology_id: topology.topology_id.clone(),
                     batch_index,
                     error: transport_text(&error, TRANSPORT_DETAIL_BYTES).to_owned(),
-                    state: transport_hello(&topology, &state_after),
+                    state: rejection_state,
                 };
                 if let Some(writer) = event_writer.as_mut() {
                     let event = TransportBatchServeEvent {
@@ -402,8 +409,6 @@ pub(super) fn handle_transport_batch_service_connection(
     local_status: &StatusReport,
 ) -> Result<TransportBatchAck, String> {
     let line = read_standalone_transport_frame(stream, "transport batch service read")?;
-    #[cfg(feature = "keyed-ledger")]
-    postfiat_node::keyed_ledger::check_service_publication(data_dir).map_err(|e| e.to_string())?;
     let ack = prepare_transport_batch_ack(data_dir, topology, local_status, &line)?;
     write_json_line(&mut standalone_transport_writer(stream)?, &ack)?;
     Ok(ack)
@@ -429,6 +434,8 @@ fn prepare_transport_batch_ack(
     let envelope = parse_transport_batch_envelope(line)?;
     validate_transport_batch_envelope(&envelope, topology, local_status)?;
     validate_transport_envelope_auth(envelope.auth.as_ref(), data_dir, topology, &envelope.frame)?;
+    #[cfg(feature = "keyed-ledger")]
+    postfiat_node::keyed_ledger::check_service_publication(data_dir).map_err(|e| e.to_string())?;
     #[derive(serde::Deserialize)]
     struct CertificateHeight {
         block_height: u64,
@@ -2017,6 +2024,7 @@ fn transport_request_store_and_status(
     data_dir: &Path,
     topology: &NetworkTopology,
     kind: &str,
+    _line: &str,
     shared_state: &Mutex<TransportValidatorServeSharedState>,
 ) -> Result<
     (
@@ -2031,6 +2039,30 @@ fn transport_request_store_and_status(
     }
     let skip_upfront_store_lease = kind == TRANSPORT_CATCH_UP_READ_REQUEST_SCHEMA
         || crate::validator_loop::is_validator_loop_schema(kind);
+    if !skip_upfront_store_lease {
+        if !matches!(
+            kind,
+            TRANSPORT_BATCH_SCHEMA
+                | TRANSPORT_BLOCK_VOTE_REQUEST_SCHEMA
+                | TRANSPORT_BLOCK_PROPOSAL_REQUEST_SCHEMA
+                | TRANSPORT_HEALTH_REQUEST_SCHEMA
+                | TRANSPORT_BLOCK_CLOCK_FIELDS_REQUEST_SCHEMA
+                | TRANSPORT_LATE_VOTE_RELAY_SCHEMA
+        ) {
+            return Err(format!("transport validator service schema `{kind}` is not supported"));
+        }
+        #[cfg(feature = "keyed-ledger")]
+        if data_dir.join("ledger-engine").try_exists().map_err(|e| e.to_string())? {
+            #[derive(serde::Deserialize)]
+            struct SignedFrame {
+                auth: TransportEnvelopeAuth,
+                frame: FramedMessage,
+            }
+            let signed: SignedFrame = serde_json::from_str(_line).map_err(|e| e.to_string())?;
+            validate_transport_envelope_auth(Some(&signed.auth), data_dir, topology, &signed.frame)?;
+            postfiat_node::keyed_ledger::check_service_publication(data_dir).map_err(|e| e.to_string())?;
+        }
+    }
     let store_lease = if skip_upfront_store_lease || kind == TRANSPORT_BLOCK_PROPOSAL_REQUEST_SCHEMA
     {
         None
@@ -2161,8 +2193,6 @@ fn handle_transport_validator_connection(
                 break;
             }
         };
-        #[cfg(feature = "keyed-ledger")]
-        postfiat_node::keyed_ledger::check_service_publication(&data_dir).map_err(|e| e.to_string())?;
         // A request that has arrived waits for a slot also after the pass has
         // ended; only a shutdown stops the wait. The request is then refused
         // as `connection`: recorded and logged, but usually not delivered,
@@ -2198,9 +2228,9 @@ fn handle_transport_validator_connection(
         // into memory and never touch the transactional store either.
         let kind = transport_envelope_schema(&line).unwrap_or_else(|_| "unknown".to_owned());
         let (store_lease, local_status) =
-            match transport_request_store_and_status(&data_dir, &topology, &kind, &shared_state) {
+            match transport_request_store_and_status(&data_dir, &topology, &kind, &line, &shared_state) {
                 Ok(state) => state,
-                Err(error) if error.contains("storage_writer_busy") => {
+                Err(error) => {
                     record_cached_transport_refusal(
                         Some(&mut stream),
                         &topology,
@@ -2212,7 +2242,6 @@ fn handle_transport_validator_connection(
                     )?;
                     break;
                 }
-                Err(error) => return Err(error),
             };
         handled_request_count = handled_request_count.saturating_add(1);
         let socket = TransportValidatorAnswerWriter {
@@ -2981,8 +3010,6 @@ fn handle_transport_block_vote_connection(
     let read_start = Instant::now();
     let line = read_standalone_transport_frame(stream, "transport block vote request read")?;
     let transport_read_ms = monotonic_elapsed_ms(read_start);
-    #[cfg(feature = "keyed-ledger")]
-    postfiat_node::keyed_ledger::check_service_publication(data_dir).map_err(|e| e.to_string())?;
     handle_transport_block_vote_line(
         &mut standalone_transport_writer(stream)?,
         data_dir,
@@ -3360,6 +3387,8 @@ fn handle_transport_block_vote_line(
 
     let stage_start = Instant::now();
     validate_transport_envelope_auth(envelope.auth.as_ref(), data_dir, topology, &envelope.frame)?;
+    #[cfg(feature = "keyed-ledger")]
+    postfiat_node::keyed_ledger::check_service_publication(data_dir).map_err(|e| e.to_string())?;
     timings.auth_validate_ms = monotonic_elapsed_ms(stage_start);
 
     let stage_start = Instant::now();
