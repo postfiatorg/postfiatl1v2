@@ -1731,7 +1731,7 @@ fn apply_asset_operation(
         AssetTransactionOperation::RootPayment(op) => {
             #[cfg(feature = "new-devnet-accounts")]
             if genesis.root_account_hash.is_some() {
-                require_destination_memo(ledger, &op.recipient, 0, compatibility, block_height)?;
+                require_destination_memo(ledger, &op.recipient, op.memos.len(), compatibility, block_height)?;
                 return root_accounts::apply_payment(ledger, transaction, op, block_height);
             }
             let _ = op;

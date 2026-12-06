@@ -221,17 +221,12 @@ pub(super) fn apply_fastpay_guard(
     Ok(())
 }
 
-/// The outer verifier has authenticated the address root and its next sequence.
-pub(super) fn apply_payment(
-    ledger: &mut LedgerState,
+fn verify_payment_mode(
+    sender: &postfiat_types::Account,
     tx: &SignedAssetTransaction,
     op: &postfiat_types::RootPayment,
-    height: u64,
+    retired: bool,
 ) -> Result<(), (&'static str, String)> {
-    let sender = ledger
-        .account(&op.account)
-        .ok_or(("missing_sender", "missing payment account".into()))?;
-    let retired = ledger.everyday_retired(height);
     match (&op.everyday_approval, retired) {
         (Some(approval), false) => {
             let auth = sender
@@ -272,6 +267,20 @@ pub(super) fn apply_payment(
             ))
         }
     }
+    Ok(())
+}
+
+/// The outer verifier has authenticated the address root and its next sequence.
+pub(super) fn apply_payment(
+    ledger: &mut LedgerState,
+    tx: &SignedAssetTransaction,
+    op: &postfiat_types::RootPayment,
+    height: u64,
+) -> Result<(), (&'static str, String)> {
+    let sender = ledger
+        .account(&op.account)
+        .ok_or(("missing_sender", "missing payment account".into()))?;
+    verify_payment_mode(sender, tx, op, ledger.everyday_retired(height))?;
     let after = sender.balance.checked_sub(op.amount).ok_or((
         "insufficient_funds",
         "payment amount exceeds balance".into(),
@@ -374,11 +383,11 @@ pub(super) fn claim_business_fee(
     compatibility: super::AssetExecutionCompatibility,
 ) -> Option<(u64, u64)> {
     let unsigned = &tx.unsigned;
-    let auth = unsigned.root_business.as_ref()?;
-    let current = ledger.account(&unsigned.source)?.root_authority.as_ref()?;
+    let payer = ledger.account(&unsigned.source)?;
+    let current = payer.root_authority.as_ref()?;
     if genesis.root_account_hash.is_none()
         || current.epoch == 0
-        || auth.epoch != current.epoch
+        || unsigned.root_epoch() != Some(current.epoch)
         || current.root_sequence().checked_add(1)? != unsigned.sequence
         || tx.algorithm_id != ROOT.algorithm_id()
         || unsigned.signature_algorithm_id != ROOT.algorithm_id()
@@ -415,7 +424,13 @@ pub(super) fn claim_business_fee(
         Some(height),
     )
     .ok()?;
-    verify_business(ledger, tx, auth, height).ok()?;
+    match (&unsigned.operation, &unsigned.root_business) {
+        (AssetTransactionOperation::RootPayment(payment), None) => {
+            verify_payment_mode(payer, tx, payment, ledger.everyday_retired(height)).ok()?;
+        }
+        (_, Some(auth)) => verify_business(ledger, tx, auth, height).ok()?,
+        _ => return None,
+    }
     let minimum = super::minimum_asset_transaction_fee_for_ledger_with_compatibility(
         ledger,
         tx,

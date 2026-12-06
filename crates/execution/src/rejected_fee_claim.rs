@@ -314,7 +314,8 @@ pub fn claim_rejected_asset_transaction_fee(
     compatibility: AssetExecutionCompatibility,
 ) -> Receipt {
     #[cfg(feature = "new-devnet-accounts")]
-    if transaction.unsigned.root_business.is_some() {
+    if transaction.unsigned.root_business.is_some()
+        || matches!(transaction.unsigned.operation, AssetTransactionOperation::RootPayment(_)) {
         if !fee_claim_requested(&receipt, block_height, compatibility) {
             return receipt;
         }

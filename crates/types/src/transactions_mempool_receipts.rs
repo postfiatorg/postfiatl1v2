@@ -127,6 +127,24 @@ impl PaymentMemo {
     }
 }
 
+fn validate_native_payment_memos(memos: &[PaymentMemo]) -> Result<(), String> {
+    if memos.len() > MAX_PAYMENT_MEMOS {
+        return Err(format!(
+            "payment memos must not exceed {MAX_PAYMENT_MEMOS} entries"
+        ));
+    }
+    for memo in memos {
+        memo.validate()?;
+    }
+    let memo_bytes = memos.iter().map(PaymentMemo::byte_len).sum::<usize>();
+    if memo_bytes > MAX_PAYMENT_MEMO_TOTAL_BYTES {
+        return Err(format!(
+            "payment memo bytes must not exceed {MAX_PAYMENT_MEMO_TOTAL_BYTES}"
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnsignedPaymentV2 {
     pub chain_id: String,
@@ -174,21 +192,7 @@ impl UnsignedPaymentV2 {
         if self.amount == 0 {
             return Err("payment amount must be nonzero".to_string());
         }
-        if self.memos.len() > MAX_PAYMENT_MEMOS {
-            return Err(format!(
-                "payment memos must not exceed {MAX_PAYMENT_MEMOS} entries"
-            ));
-        }
-        for memo in &self.memos {
-            memo.validate()?;
-        }
-        let memo_bytes = self.memo_bytes();
-        if memo_bytes > MAX_PAYMENT_MEMO_TOTAL_BYTES {
-            return Err(format!(
-                "payment memo bytes must not exceed {MAX_PAYMENT_MEMO_TOTAL_BYTES}"
-            ));
-        }
-        Ok(())
+        validate_native_payment_memos(&self.memos)
     }
 
     pub fn signing_bytes(&self) -> Vec<u8> {
@@ -3974,6 +3978,8 @@ pub struct RootPayment {
     pub epoch: u64,
     pub recipient: String,
     pub amount: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memos: Vec<PaymentMemo>,
     /// Absent for a direct root recovery after everyday scheme retirement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub everyday_approval: Option<String>,
@@ -3981,8 +3987,12 @@ pub struct RootPayment {
 
 impl RootPayment {
     pub fn approval_bytes(&self, chain: &str, digest: &str, version: u32, sequence: u64, fee: u64) -> Vec<u8> {
-        serde_json::to_vec(&(chain, digest, version, "root_native_payment", 2u8, &self.account,
-            self.epoch, sequence, fee, &self.recipient, self.amount)).expect("scalar payment fields")
+        let mut bytes = serde_json::to_vec(&(chain, digest, version, "root_native_payment", 2u8, &self.account,
+            self.epoch, sequence, fee, &self.recipient, self.amount)).expect("scalar payment fields");
+        if !self.memos.is_empty() {
+            bytes.extend(serde_json::to_vec(&self.memos).expect("payment memos"));
+        }
+        bytes
     }
 }
 
@@ -4492,6 +4502,7 @@ impl AssetTransactionOperation {
                     || !root_accounts::RootAddress::is_canonical(&op.recipient) || op.amount == 0 {
                     return Err("root payment requires canonical addresses and a positive amount".into());
                 }
+                validate_native_payment_memos(&op.memos)?;
                 if let Some(sig) = &op.everyday_approval {
                     validate_lower_hex_len("payment.everyday_approval", sig, root_accounts::EVERYDAY.signature_len() * 2)?;
                 }

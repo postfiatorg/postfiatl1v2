@@ -25,9 +25,9 @@ postfiat-root-account recover-deposit ROOT_BACKUP EPOCH UNSIGNED_DEPOSIT_JSON SI
 postfiat-root-account approve-business EVERYDAY_BACKUP EPOCH UNSIGNED_ASSET_JSON APPROVAL_FILE
 postfiat-root-account cosign-business ROOT_BACKUP APPROVAL_FILE SIGNED_FILE
 postfiat-root-account recover-business ROOT_BACKUP EPOCH UNSIGNED_ASSET_JSON SIGNED_FILE
-postfiat-root-account approve-payment CHAIN GENESIS_HEX VERSION EVERYDAY_BACKUP ACCOUNT KEY_EPOCH ROOT_SEQUENCE RECIPIENT AMOUNT FEE APPROVAL_FILE
+postfiat-root-account approve-payment CHAIN GENESIS_HEX VERSION EVERYDAY_BACKUP ACCOUNT KEY_EPOCH ROOT_SEQUENCE RECIPIENT AMOUNT FEE APPROVAL_FILE [MEMOS_JSON_FILE]
 postfiat-root-account cosign-payment CHAIN GENESIS_HEX VERSION ROOT_BACKUP APPROVAL_FILE TX_FILE
-postfiat-root-account recover-payment CHAIN GENESIS_HEX VERSION ROOT_BACKUP KEY_EPOCH ROOT_SEQUENCE RECIPIENT AMOUNT FEE TX_FILE
+postfiat-root-account recover-payment CHAIN GENESIS_HEX VERSION ROOT_BACKUP KEY_EPOCH ROOT_SEQUENCE RECIPIENT AMOUNT FEE TX_FILE [MEMOS_JSON_FILE]
 postfiat-root-account fastpay-cosign CHAIN GENESIS_HEX VERSION ROOT_BACKUP KEY_EPOCH TAGGED_SIGNED_ORDER OUTPUT_JSON
 postfiat-root-account export-root-public CHAIN GENESIS_HEX VERSION ROOT_BACKUP PUBLIC_ACCOUNT_FILE
 postfiat-root-account everyday EVERYDAY_BACKUP PUBLIC_KEY_FILE
@@ -94,6 +94,15 @@ fn domain(chain: &str, genesis: &str, version: &str) -> Result<Domain, String> {
     d.validate()?;
     Ok(d)
 }
+fn read_payment_memos(paths: &[&str]) -> Result<Vec<postfiat_types::PaymentMemo>, String> {
+    match paths {
+        [] => Ok(Vec::new()),
+        [path] => serde_json::from_slice(&bounded_read(path, 16_384)?)
+            .map_err(|_| "expected an array of payment memos".into()),
+        _ => Err("expected one optional memo file".into()),
+    }
+}
+
 fn bounded_read(path: &str, limit: usize) -> Result<Zeroizing<Vec<u8>>, String> {
     let mut out = Zeroizing::new(Vec::with_capacity(limit + 1));
     std::fs::File::open(path)
@@ -334,7 +343,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 &postfiat_rpc_sdk::root_accounts::sign_root_unsigned(&key, &d, tx)?,
             )
         }
-        ["approve-payment", chain, gen, ver, path, account, epoch, seq, recipient, amount, fee, output] =>
+        ["approve-payment", chain, gen, ver, path, account, epoch, seq, recipient, amount, fee, output, memo_file @ ..] =>
         {
             let d = domain(chain, gen, ver)?;
             let key: EverydayBackup = serde_json::from_slice(&bounded_read(path, 8192)?)
@@ -344,6 +353,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 recipient: checked_address(recipient)?,
                 epoch: number(epoch)?,
                 amount: number(amount)?,
+                memos: read_payment_memos(memo_file)?,
                 everyday_approval: None,
             };
             let sequence: u64 = number(seq)?;
@@ -367,7 +377,7 @@ fn run(args: &[String]) -> Result<(), String> {
             let root: RootBackup = serde_json::from_slice(&bounded_read(path, 4096)?)
                 .map_err(|_| "invalid root backup")?;
             let (payment, sequence, fee): (postfiat_types::RootPayment, u64, u64) =
-                serde_json::from_slice(&bounded_read(approval, 16384)?)
+                serde_json::from_slice(&bounded_read(approval, 32 * 1024)?)
                     .map_err(|_| "invalid payment approval")?;
             if payment.everyday_approval.is_none() {
                 return Err("expected everyday payment approval".into());
@@ -380,7 +390,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 )?,
             )
         }
-        ["recover-payment", chain, gen, ver, path, epoch, seq, recipient, amount, fee, output] => {
+        ["recover-payment", chain, gen, ver, path, epoch, seq, recipient, amount, fee, output, memo_file @ ..] => {
             let mut d = domain(chain, gen, ver)?;
             d.chain_hash = hash;
             let root: RootBackup = serde_json::from_slice(&bounded_read(path, 4096)?)
@@ -390,6 +400,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 recipient: checked_address(recipient)?,
                 epoch: number(epoch)?,
                 amount: number(amount)?,
+                memos: read_payment_memos(memo_file)?,
                 everyday_approval: None,
             };
             eprintln!("chain {chain} genesis {gen} version {ver} native recovery from {} to {recipient} amount {amount} fee {fee} epoch {epoch} root sequence {seq}", root.address.checksummed());
