@@ -590,6 +590,15 @@ fn admit_signed_asset_transaction_to_mempool(
         updated
             .pending_asset_transactions
             .retain(|e| !e.transaction.unsigned.uses_root_authority() || active.contains(&e.tx_id));
+        // Pin the first observed turn of edits in a pre-upgrade pending file.
+        for entry in &mut updated.pending_asset_transactions {
+            if entry.transaction.unsigned.operation.is_key_edit()
+                && entry.root_control_due_height.is_none()
+            {
+                entry.root_control_due_height =
+                    root_control_due_height(&entry.transaction.unsigned.source, block_height);
+            }
+        }
         let controls = updated
             .pending_asset_transactions
             .iter()
@@ -646,7 +655,9 @@ fn admit_signed_asset_transaction_to_mempool(
                 format!("{}: {}", receipt.code, receipt.message),
             ));
         }
-        let entry = MempoolAssetTransactionEntry::new(asset_transaction_tx_id(&signed), signed);
+        let due = root_control_due_height(&signed.unsigned.source, block_height);
+        let mut entry = MempoolAssetTransactionEntry::new(asset_transaction_tx_id(&signed), signed);
+        entry.root_control_due_height = due;
         let execution = PendingExecution {
             genesis: &genesis,
             block_height,
@@ -945,6 +956,7 @@ pub fn admit_fastlane_primary_to_mempool(
 ) -> io::Result<MempoolFastLanePrimaryEntry> {
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis()?;
+    isolated_guarded_recovery_batch(&mempool_batch_domain(&genesis), &transaction)?;
     // Computing the ID encodes the transaction under this chain's canonical byte limit.
     let tx_id = bytes_to_hex(
         &transaction
@@ -1488,20 +1500,34 @@ fn precheck_fee_from_source(
     Ok(())
 }
 
+fn root_control_due_height(address: &str, height: u64) -> Option<u64> {
+    use postfiat_types::root_accounts::{RootAddress, MAX_PENDING_ROOT_CONTROLS};
+    let buckets = MAX_PENDING_ROOT_CONTROLS as u64;
+    let bucket = u64::from(address.parse::<RootAddress>().ok()?.0[0]) % buckets;
+    Some(height.saturating_add((bucket + buckets - height % buckets) % buckets))
+}
+
+fn control_service_height(entry: &MempoolAssetTransactionEntry, height: u64) -> u64 {
+    entry
+        .root_control_due_height
+        .or_else(|| root_control_due_height(&entry.transaction.unsigned.source, height))
+        .unwrap_or(u64::MAX)
+}
+
+/// Service uses the first eligible bucket turn at or after admission. Keeping
+/// that height preserves the priority of ties carried over into the next block.
+/// A stable sort gives earlier arrivals precedence at the same service height.
+fn order_root_controls(controls: &mut [MempoolAssetTransactionEntry], height: u64) {
+    controls.sort_by_cached_key(|entry| control_service_height(entry, height));
+}
+
 pub(super) fn root_control_eviction(
     pending: &MempoolState,
     incoming: &str,
     height: u64,
 ) -> Option<usize> {
-    use postfiat_types::root_accounts::{
-        RootAddress, MAX_PENDING_ROOT_CONTROLS, MAX_ROOT_CONTROLS_PER_BATCH,
-    };
-    let distance = |address: &str| {
-        let bucket = usize::from(address.parse::<RootAddress>().ok()?.0[0]);
-        let turn = (height % MAX_PENDING_ROOT_CONTROLS as u64) as usize;
-        Some((bucket + MAX_PENDING_ROOT_CONTROLS - turn) % MAX_PENDING_ROOT_CONTROLS)
-    };
-    let arrival = distance(incoming)?;
+    use postfiat_types::root_accounts::MAX_ROOT_CONTROLS_PER_BATCH;
+    let arrival = root_control_due_height(incoming, height)?;
     pending
         .pending_asset_transactions
         .iter()
@@ -1509,8 +1535,7 @@ pub(super) fn root_control_eviction(
         .filter(|(_, e)| e.transaction.unsigned.operation.is_key_edit())
         .skip(MAX_ROOT_CONTROLS_PER_BATCH)
         .filter_map(|(index, entry)| {
-            let account = &entry.transaction.unsigned.source;
-            let rank = distance(account)?;
+            let rank = control_service_height(entry, height);
             (rank > arrival).then_some((rank, index))
         })
         .max()
@@ -3448,6 +3473,57 @@ fn candidate_batch_entry_bytes<T: serde::Serialize>(
     Ok((escaped_bytes, compact_bytes))
 }
 
+/// Prepare the exact bytes we will persist and send for a recovery that cannot
+/// safely share an ordinary batch. Admission and selection use the same check.
+fn isolated_guarded_recovery_batch(
+    domain: &MempoolBatchDomain,
+    tx: &postfiat_types::FastLanePrimaryTransactionV1,
+) -> io::Result<Option<(TransactionBatch, String)>> {
+    if tx.canonical_byte_limit(domain.root_accounts)
+        != postfiat_types::MAX_ROOT_FASTPAY_REQUEST_BYTES
+    {
+        return Ok(None);
+    }
+    let compact = compact_json_bytes(tx)?;
+    check_recovery_size(
+        compact,
+        postfiat_types::MAX_ROOT_FASTPAY_REQUEST_BYTES,
+        "compact transaction",
+    )?;
+    let tracker = CompactBatchPayloadTracker::new(domain)?;
+    if tracker.projected_bytes(BatchPayloadFamily::FastLanePrimary, compact)
+        <= postfiat_mempool_dag::MAX_BATCH_PAYLOAD_BYTES
+        && escaped_json_entry_bytes(tx)?.saturating_add(1024) <= MAX_VALIDATOR_LOOP_BLOCK_BYTES
+    {
+        return Ok(None);
+    }
+    let batch = attach_fastlane_primary_transactions(
+        domain,
+        TransactionBatch::new("", vec![]),
+        vec![tx.clone()],
+    )
+    .map_err(invalid_data)?
+    .batch;
+    let mut json = serde_json::to_string(&batch).map_err(invalid_data)?;
+    json.push('\n');
+    check_recovery_size(
+        compact_json_bytes(&json)?,
+        MAX_VALIDATOR_LOOP_BLOCK_BYTES,
+        "escaped batch",
+    )?;
+    Ok(Some((batch, json)))
+}
+
+fn check_recovery_size(bytes: usize, limit: usize, encoding: &str) -> io::Result<()> {
+    if bytes > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("guarded recovery {encoding} size {bytes} exceeds limit {limit}"),
+        ));
+    }
+    Ok(())
+}
+
 fn exceeds_batch_byte_caps(
     selected_count: usize,
     used_bytes: usize,
@@ -3866,6 +3942,11 @@ pub fn prune_unexecutable_mempool_entries(data_dir: &Path) -> io::Result<usize> 
         if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
             continue;
         }
+        if isolated_guarded_recovery_batch(&mempool_batch_domain(&genesis), &entry.transaction)
+            .is_err()
+        {
+            continue;
+        }
         let receipt = execute_fastlane_primary_for_chain_with_compatibility(
             &genesis,
             &mut dry_run_ledger,
@@ -4009,6 +4090,82 @@ fn create_mempool_batch_with_max_bytes_inner(
     let read_tx_ids = mempool_state_tx_ids(&mempool);
     sort_mempool_families_by_sender_sequence(&mut mempool);
     let batch_domain = mempool_batch_domain(&genesis);
+    // Recheck entries from older pending files. An isolated recovery that
+    // depends on pending work must wait for that work to enter a block.
+    let mut deferred_recoveries = Vec::new();
+    let has_guarded = batch_domain.root_accounts
+        && mempool.pending_fastlane_primary.iter().any(|entry| {
+            entry.transaction.canonical_byte_limit(true)
+                == postfiat_types::MAX_ROOT_FASTPAY_REQUEST_BYTES
+        });
+    if has_guarded {
+        let mut ordinary_fastlane = Vec::new();
+        let mut protected = None;
+        let mut isolated = None;
+        for entry in std::mem::take(&mut mempool.pending_fastlane_primary) {
+            let prepared = match isolated_guarded_recovery_batch(&batch_domain, &entry.transaction)
+            {
+                Ok(None) => {
+                    ordinary_fastlane.push(entry);
+                    continue;
+                }
+                Ok(Some(batch)) => batch,
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => continue,
+                Err(error) => return Err(error),
+            };
+            if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
+                continue;
+            }
+            if isolated.is_none() {
+                let executable = |base: &LedgerState| {
+                    execute_fastlane_primary_for_chain_with_compatibility(
+                        &genesis,
+                        &mut base.clone(),
+                        &entry.transaction,
+                        block_height,
+                        asset_execution_compatibility,
+                    )
+                    .accepted
+                };
+                if executable(&ledger)
+                    && (mempool.pending_asset_transactions.is_empty()
+                        || executable(protected.get_or_insert_with(|| {
+                            protective_control_view(
+                                &genesis,
+                                &ledger,
+                                &mempool.pending_asset_transactions,
+                                block_height,
+                                asset_execution_compatibility,
+                            )
+                            .0
+                        })))
+                {
+                    isolated = Some((entry, prepared));
+                    continue;
+                }
+            }
+            deferred_recoveries.push(entry);
+        }
+        mempool.pending_fastlane_primary = ordinary_fastlane;
+        if let Some((entry, (batch, json))) = isolated {
+            atomic_write(&options.batch_file, json)?;
+            mempool.pending_fastlane_primary.extend(deferred_recoveries);
+            if !remove_selected {
+                mempool.pending_fastlane_primary.push(entry);
+            }
+            remove_consumed_mempool_entries(&store, &read_tx_ids, &mempool, None)?;
+            return Ok(batch);
+        }
+    }
+    let max_batch_bytes = if has_guarded {
+        Some(
+            max_batch_bytes
+                .unwrap_or(MAX_VALIDATOR_LOOP_BLOCK_BYTES)
+                .min(MAX_VALIDATOR_LOOP_BLOCK_BYTES),
+        )
+    } else {
+        max_batch_bytes
+    };
     let mut compact_payload = CompactBatchPayloadTracker::new(&batch_domain)?;
     let external_work =
         if genesis.root_account_hash.is_some() && !ledger.fastpay_version_fences.is_empty() {
@@ -4031,7 +4188,7 @@ fn create_mempool_batch_with_max_bytes_inner(
     let mut remaining_payments_v2 = Vec::new();
     let mut remaining_asset_transactions = Vec::new();
     let mut remaining_atomic_swaps = Vec::new();
-    let mut remaining_fastlane_primary = Vec::new();
+    let mut remaining_fastlane_primary = deferred_recoveries;
     let mut remaining_escrow_transactions = Vec::new();
     let mut remaining_nft_transactions = Vec::new();
     let mut remaining_offer_transactions = Vec::new();
@@ -4046,6 +4203,7 @@ fn create_mempool_batch_with_max_bytes_inner(
         .into_iter()
         .partition::<Vec<_>, _>(|e| e.transaction.unsigned.uses_root_authority());
     mempool.pending_asset_transactions = ordinary;
+    order_root_controls(&mut controls, block_height);
     let mut reserved_edits = std::collections::HashSet::new();
     let mut included_ticket = false;
     controls.sort_by_key(|entry| {
@@ -5708,6 +5866,123 @@ mod mempool_batch_tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     const SINK_RECIPIENT: &str = "pf0000000000000000000000000000000000000099";
+
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn root_control_service_over_four_rotations() {
+        use postfiat_types::root_accounts::{
+            RootAddress, MAX_PENDING_ROOT_CONTROLS as CAPACITY,
+            MAX_ROOT_CONTROLS_PER_BATCH as SLOTS,
+        };
+        // Unsigned records exercise only local queue selection. The admission
+        // integration test commits signed appointments through the block executor.
+        fn record(bucket: usize, member: usize, height: u64) -> MempoolAssetTransactionEntry {
+            let mut bytes = [0; 32];
+            bytes[0] = bucket as u8;
+            bytes[1] = member as u8;
+            let source = RootAddress(bytes).to_string();
+            let due = root_control_due_height(&source, height);
+            let tx = SignedAssetTransaction {
+                unsigned: postfiat_types::UnsignedAssetTransaction {
+                    chain_id: String::new(),
+                    genesis_hash: String::new(),
+                    protocol_version: 1,
+                    address_namespace: String::new(),
+                    transaction_kind: String::new(),
+                    signature_algorithm_id: String::new(),
+                    source: source.clone(),
+                    fee: 0,
+                    sequence: 1,
+                    operation: AssetTransactionOperation::SetFastPayGuard(
+                        postfiat_types::FastPayGuardEdit {
+                            account: source.clone(),
+                            epoch: 1,
+                            enabled: true,
+                        },
+                    ),
+                },
+                algorithm_id: String::new(),
+                public_key_hex: String::new(),
+                signature_hex: String::new(),
+            };
+            let mut entry = MempoolAssetTransactionEntry::new(source, tx);
+            entry.root_control_due_height = due;
+            entry
+        }
+        let mut pool = MempoolState::empty();
+        let start = 128;
+        for bucket in 0..CAPACITY / SLOTS {
+            for member in 0..SLOTS {
+                pool.pending_asset_transactions
+                    .push(record(bucket, member, start));
+            }
+        }
+        let mut last_served = [start - 1; CAPACITY];
+        let mut max_gap = 0;
+        for height in start..start + 256 {
+            let turn = height as usize % CAPACITY;
+            // The fixed accounts refill first. One other account in every bucket
+            // requests service at every height, including the farthest distance.
+            let refills = (0..SLOTS).map(|m| ((turn + 14) % CAPACITY, m));
+            let arrivals = (0..CAPACITY).rev().map(|d| ((turn + d) % CAPACITY, SLOTS));
+            for (bucket, member) in refills.chain(arrivals) {
+                let entry = record(bucket, member, height);
+                if pool
+                    .pending_asset_transactions
+                    .iter()
+                    .any(|e| e.tx_id == entry.tx_id)
+                {
+                    continue;
+                }
+                if pool.pending_asset_transactions.len() == CAPACITY {
+                    let Some(index) = root_control_eviction(&pool, &entry.tx_id, height) else {
+                        continue;
+                    };
+                    assert!(index >= SLOTS);
+                    assert!(
+                        pool.pending_asset_transactions[index].root_control_due_height
+                            > entry.root_control_due_height
+                    );
+                    pool.pending_asset_transactions.remove(index);
+                }
+                pool.pending_asset_transactions.push(entry);
+            }
+            assert_eq!(pool.pending_asset_transactions.len(), CAPACITY);
+            let mut candidates = pool.pending_asset_transactions.clone();
+            order_root_controls(&mut candidates, height);
+            for winner in &candidates[..SLOTS] {
+                let addr = winner.tx_id.parse::<RootAddress>().unwrap();
+                if usize::from(addr.0[1]) == SLOTS {
+                    let last = &mut last_served[usize::from(addr.0[0])];
+                    max_gap = max_gap.max(height - *last);
+                    *last = height;
+                }
+                pool.pending_asset_transactions
+                    .retain(|e| e.tx_id != winner.tx_id);
+            }
+        }
+        // One full rotation plus at most one full queue of already-due ties.
+        let bound = (CAPACITY + CAPACITY.div_ceil(SLOTS)) as u64;
+        assert!(max_gap <= bound);
+        assert!(last_served.iter().all(|last| start + 255 - last <= bound));
+        eprintln!("256 full batches, all 64 challenger buckets served, longest gap {max_gap}");
+    }
+
+    #[test]
+    fn guarded_recovery_encoding_boundaries() {
+        for (encoding, limit) in [
+            (
+                "compact transaction",
+                postfiat_types::MAX_ROOT_FASTPAY_REQUEST_BYTES,
+            ),
+            ("escaped batch", MAX_VALIDATOR_LOOP_BLOCK_BYTES),
+        ] {
+            assert!(check_recovery_size(limit, limit, encoding).is_ok());
+            let error = check_recovery_size(limit + 1, limit, encoding).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains(encoding));
+        }
+    }
 
     fn fresh_mempool_test_dir(label: &str) -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);

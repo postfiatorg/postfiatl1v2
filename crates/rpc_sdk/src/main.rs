@@ -52,8 +52,8 @@ use postfiat_rpc_sdk::{
     tx_request_with_audit, validate_archive_window_response_at, validate_blocks_response_at,
     validate_ledger_response_at, validate_local_keys_request,
     validate_market_ops_status_response_for_request, validate_owned_certificate_response,
-    validate_owned_objects_response, validate_owned_recovery_status_response,
-    validate_response_file, validate_response_kind_with_context,
+    validate_owned_objects_response_for_profile, validate_owned_recovery_status_response,
+    validate_request_file_for_profile, validate_response_file, validate_response_kind_with_context,
     validate_shield_batch_swap_response_for_height, validators_request_at,
     vault_bridge_route_request, vault_bridge_status_request, verify_blocks_request,
     verify_bridge_request, verify_mempool_request, verify_shielded_request, verify_state_request,
@@ -72,9 +72,9 @@ use postfiat_rpc_sdk::{
     wallet_sign_owned_unwrap_order_with_fee_limit,
     wallet_sign_payment_v2_from_fields_with_fee_limit,
     wallet_sign_transfer_from_quote_with_fee_limit, wallet_verify_fastpay_apply_ack_v1,
-    BatchArchiveValidationContext, BridgeBatchDomainParams, BridgeBatchTransferParams,
-    FinalityCommitteeAtHeight, MarketOpsStatusParams, NavcoinBridgeClaimsParams,
-    NavcoinBridgePacketParams, NavcoinBridgePacketPreflightParams,
+    write_request_file_for_profile, BatchArchiveValidationContext, BridgeBatchDomainParams,
+    BridgeBatchTransferParams, FinalityCommitteeAtHeight, MarketOpsStatusParams,
+    NavcoinBridgeClaimsParams, NavcoinBridgePacketParams, NavcoinBridgePacketPreflightParams,
     NavcoinBridgeReceiptReplayParams, NavcoinBridgeSupplyStatusParams, OwnedCertificateSelector,
     OwnedObjectsParams, OwnedRecoveryStatusParams, RpcRequest, RpcRequestKind, RpcResponseKind,
     VaultBridgeStatusParams, WalletBackupFile, WalletSignPaymentV2Fields, METHOD_ACCOUNT,
@@ -163,7 +163,19 @@ fn run() -> Result<(), String> {
     }
 }
 
+#[cfg(test)]
+use postfiat_rpc_sdk::write_request_file;
+
+fn root_accounts_flag(flags: &[String]) -> Result<bool, String> {
+    let requested = has_flag(flags, "--root-accounts");
+    if requested && !cfg!(feature = "new-devnet-accounts") {
+        return Err("--root-accounts requires a build with new-devnet-accounts".into());
+    }
+    Ok(requested)
+}
+
 fn write_request(flags: &[String]) -> Result<(), String> {
+    let root_accounts = root_accounts_flag(flags)?;
     let id = flag_value(flags, "--id").unwrap_or("local-1");
     let method = flag_value(flags, "--method").ok_or("missing --method")?;
     let output = flag_value(flags, "--output").ok_or("missing --output")?;
@@ -1125,11 +1137,11 @@ fn write_request(flags: &[String]) -> Result<(), String> {
             &request,
             Some(id),
             Some(kind),
-            has_flag(flags, "--root-accounts"),
+            root_accounts,
         )
         .map_err(|error| format!("request validation failed for `{method}`: {error}"))?;
     }
-    write_request_output(output, &request, has_flag(flags, "--root-accounts"))
+    write_request_output(output, &request, root_accounts)
 }
 
 fn write_request_output(
@@ -1144,11 +1156,12 @@ fn write_request_output(
         println!("{json}");
         return Ok(());
     }
-    postfiat_rpc_sdk::write_request_file_for_profile(output, request, root_accounts)
+    write_request_file_for_profile(output, request, root_accounts)
         .map_err(|error| format!("request file write failed at {output}: {error}"))
 }
 
 fn validate_request(flags: &[String]) -> Result<(), String> {
+    let root_accounts = root_accounts_flag(flags)?;
     let input = flag_value(flags, "--input").ok_or("missing --input")?;
     let expected_id = flag_value(flags, "--expect-id");
     // Without --expect-kind the library checks only the protocol envelope, so
@@ -1157,23 +1170,16 @@ fn validate_request(flags: &[String]) -> Result<(), String> {
     let expected_kind = match request_kind(flags)? {
         Some(kind) => Some(kind),
         None => {
-            let request = postfiat_rpc_sdk::read_request_file_for_profile(
-                input,
-                has_flag(flags, "--root-accounts"),
-            )
-            .map_err(|error| format!("request validation failed at {input}: {error}"))?;
+            let request = postfiat_rpc_sdk::read_request_file_for_profile(input, root_accounts)
+                .map_err(|error| format!("request validation failed at {input}: {error}"))?;
             request_kind_for_method(&request.method, flags)
                 .ok()
                 .flatten()
         }
     };
-    let request = postfiat_rpc_sdk::validate_request_file_for_profile(
-        input,
-        expected_id,
-        expected_kind,
-        has_flag(flags, "--root-accounts"),
-    )
-    .map_err(|error| format!("request validation failed at {input}: {error}"))?;
+    let request =
+        validate_request_file_for_profile(input, expected_id, expected_kind, root_accounts)
+            .map_err(|error| format!("request validation failed at {input}: {error}"))?;
     if expected_kind.is_some() {
         println!("rpc_request=ok id={} method={}", request.id, request.method);
     } else {
@@ -1212,6 +1218,7 @@ fn single_committee<'a>(
 }
 
 fn validate_response(flags: &[String]) -> Result<(), String> {
+    let root_accounts = root_accounts_flag(flags)?;
     let input = flag_value(flags, "--input").ok_or("missing --input")?;
     let require_ok = has_flag(flags, "--require-ok");
     // A supplied --request-file binds every response kind to its request: the
@@ -1221,11 +1228,8 @@ fn validate_response(flags: &[String]) -> Result<(), String> {
     // binding on top of this.
     let bound_request = match flag_value(flags, "--request-file") {
         Some(request_file) => Some(
-            postfiat_rpc_sdk::read_request_file_for_profile(
-                request_file,
-                has_flag(flags, "--root-accounts"),
-            )
-            .map_err(|error| format!("request read failed at {request_file}: {error}"))?,
+            postfiat_rpc_sdk::read_request_file_for_profile(request_file, root_accounts)
+                .map_err(|error| format!("request read failed at {request_file}: {error}"))?,
         ),
         None => None,
     };
@@ -1372,7 +1376,7 @@ fn validate_response(flags: &[String]) -> Result<(), String> {
             let request = bound_request.as_ref().ok_or(
                 "owned_objects response validation requires --request-file for owner, asset, and limit binding",
             )?;
-            validate_owned_objects_response(&response, request)
+            validate_owned_objects_response_for_profile(&response, request, root_accounts)
                 .map_err(|error| format!("response validation failed at {input}: {error}"))?;
         } else if expected_kind == RpcResponseKind::OwnedRecoveryStatus {
             let request = bound_request.as_ref().ok_or(
@@ -3171,7 +3175,7 @@ fn kind_methods_list() -> String {
 fn print_usage() {
     eprintln!(
         r#"usage:
-  postfiat-rpc-sdk request --method METHOD --id ID --output PATH [method flags]
+  postfiat-rpc-sdk request --method METHOD --id ID --output PATH [--root-accounts] [method flags]
   postfiat-rpc-sdk request --method validators --id ID --output PATH [--height N]
   postfiat-rpc-sdk validate-request --input PATH [--root-accounts] [--expect-id ID] [--expect-kind KIND] [--validators N]
   postfiat-rpc-sdk validate-response --input PATH [--root-accounts] [--expect-id ID] [--require-ok] [--expect-kind KIND] [--request-file PATH] [--finality-committees PATH] [--validators N] [--chain-id ID --genesis-hash HEX --protocol-version N] [--block-height N [--sound-circuits-activation-height N]]

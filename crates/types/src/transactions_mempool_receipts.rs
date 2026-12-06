@@ -6567,6 +6567,10 @@ impl MempoolPaymentV2Entry {
 pub struct MempoolAssetTransactionEntry {
     pub tx_id: String,
     pub transaction: SignedAssetTransaction,
+    /// Local queue metadata. Peers derive their own slot on admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    pub root_control_due_height: Option<u64>,
 }
 
 impl MempoolAssetTransactionEntry {
@@ -6574,6 +6578,7 @@ impl MempoolAssetTransactionEntry {
         Self {
             tx_id: tx_id.into(),
             transaction,
+            root_control_due_height: None,
         }
     }
 }
