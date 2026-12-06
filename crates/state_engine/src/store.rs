@@ -1188,8 +1188,18 @@ impl Engine {
     pub fn take_index_retirement(&mut self) -> impl FnOnce() -> Result<()> + use<> {
         let workers = std::mem::take(&mut self.reclaim);
         move || {
+            if workers.is_empty() {
+                return Ok(());
+            }
             for worker in workers {
                 worker.join().map_err(|_| bad("index retirement failed"))?;
+            }
+            // glibc can retain free pages in worker arenas. Return them after the
+            // retired index is gone, outside the writer and publication barriers.
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            // SAFETY: malloc_trim takes a padding size and accepts concurrent allocations.
+            unsafe {
+                libc::malloc_trim(0);
             }
             Ok(())
         }

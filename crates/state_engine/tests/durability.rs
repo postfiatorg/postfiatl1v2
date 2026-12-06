@@ -211,6 +211,53 @@ fn two_compactions_with_live_writer_pinned_delete_recreate_and_old_current() {
     assert_eq!(view.get(b"row").unwrap(), Some(b"z".to_vec()));
     assert_eq!(view.height(), 3);
 }
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn background_checkpoint() {
+    const CHILD: &str = "POSTFIAT_TEST_CHECKPOINT_RESIDENT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "background_checkpoint", "--nocapture"])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    fn resident_kib() -> usize {
+        let status = fs::read_to_string("/proc/self/status").unwrap();
+        let row = status
+            .lines()
+            .find_map(|s| s.strip_prefix("VmRSS:"))
+            .unwrap();
+        row.split_whitespace().next().unwrap().parse().unwrap()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = make(&dir.path().join("store"), config());
+    db.apply(b"X").unwrap();
+    let built = db.begin_checkpoint(0).unwrap().build().unwrap();
+    db.finish_checkpoint(built).unwrap();
+    let before = resident_kib();
+    let mut freed = Vec::with_capacity(2048);
+    let mut retained = Vec::with_capacity(2048);
+    for _ in 0..2048 {
+        freed.push(vec![0x7e_u8; 32 * 1024]);
+        retained.push(vec![0x45_u8; 64]);
+    }
+    std::hint::black_box(&freed);
+    drop(freed);
+    db.take_index_retirement()().unwrap();
+    let after = resident_kib();
+    std::hint::black_box(retained);
+    eprintln!("background checkpoint: {before} -> {after} KiB");
+    assert!(
+        after <= before + 16 * 1024,
+        "background checkpoint: {before} -> {after} KiB"
+    );
+}
+
 fn write_ack(path: &Path, tip: Tip) -> Result<()> {
     let mut f = OpenOptions::new().create(true).append(true).open(path)?;
     f.write_all(&tip.0.to_be_bytes())?;
