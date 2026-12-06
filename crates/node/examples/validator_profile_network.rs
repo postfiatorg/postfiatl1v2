@@ -99,6 +99,7 @@ fn main() -> Result<()> {
             }
         } else {
             Change::Retire {
+                cancel_rotation_nonce: None,
                 readiness_digest: bytes_to_hex(&roster_digest(hash, EMERGENCY, &epoch.members)?),
             }
         };

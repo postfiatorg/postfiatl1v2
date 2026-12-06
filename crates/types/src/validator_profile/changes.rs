@@ -11,6 +11,8 @@ pub enum Change {
     },
     Retire {
         readiness_digest: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cancel_rotation_nonce: Option<u64>,
     },
 }
 
@@ -82,11 +84,35 @@ impl ValidatorGenesis {
             scheme: ACTIVE,
             members: self.validators.iter().map(|v| v.binding.clone()).collect(),
         };
-        for change in journal.iter().take_while(|c| c.first_effective <= height) {
+        for change in effective_schedule(journal)
+            .into_iter()
+            .filter(|c| c.first_effective <= height)
+        {
             epoch.apply(change)?;
         }
         Ok(epoch)
     }
+}
+
+/// Superseded pending rows stay in the authenticated history. Removing a
+/// pending row cannot change a committee that already signed a block.
+fn effective_schedule(journal: &[ValidatorChange]) -> Vec<&ValidatorChange> {
+    let mut rows: Vec<&ValidatorChange> = Vec::new();
+    for change in journal {
+        if let Change::Retire {
+            cancel_rotation_nonce,
+            ..
+        } = &change.change
+        {
+            rows.retain(|row| {
+                Some(row.nonce) != *cancel_rotation_nonce
+                    && !matches!(row.change, Change::Retire { .. })
+            });
+        }
+        rows.push(change);
+    }
+    rows.sort_by_key(|row| row.first_effective);
+    rows
 }
 
 fn proof_bytes(text: &str, size: usize) -> Result<Vec<u8>, String> {
@@ -118,8 +144,15 @@ impl ValidatorChange {
                 msg.push(compact_scheme_tag(ACTIVE));
                 put_bytes(&mut msg, &public_key(ACTIVE, new_vote_key)?)?;
             }
-            Change::Retire { readiness_digest } => {
+            Change::Retire {
+                readiness_digest,
+                cancel_rotation_nonce,
+            } => {
                 msg.push(19);
+                if let Some(nonce) = cancel_rotation_nonce {
+                    msg.extend_from_slice(b"cancel-pending-roster");
+                    msg.extend(nonce.to_be_bytes());
+                }
                 msg.push(compact_scheme_tag(ACTIVE));
                 msg.push(compact_scheme_tag(EMERGENCY));
                 msg.extend(proof_bytes(readiness_digest, 48)?);
@@ -182,13 +215,45 @@ impl ValidatorChange {
         {
             return Err("invalid validator change height or nonce".into());
         }
-        if journal
-            .last()
-            .is_some_and(|last| last.first_effective > included)
-        {
-            return Err("another validator change is pending".into());
-        }
+        let pending = effective_schedule(journal);
+        let pending = pending
+            .into_iter()
+            .filter(|c| c.first_effective > included)
+            .collect::<Vec<_>>();
         let mut epoch = profile.epoch_at(journal, included)?;
+        match &self.change {
+            Change::Rotate { .. } if !pending.is_empty() => {
+                return Err("validator change conflicts with pending schedule".into())
+            }
+            Change::Retire {
+                cancel_rotation_nonce,
+                ..
+            } => {
+                let rotation = pending
+                    .iter()
+                    .copied()
+                    .find(|c| matches!(c.change, Change::Rotate { .. }));
+                if let Some(nonce) = cancel_rotation_nonce {
+                    if rotation.map(|c| c.nonce) != Some(*nonce) {
+                        return Err(
+                            "vote switch cancellation does not name the pending rotation".into(),
+                        );
+                    }
+                } else if let Some(rotation) = rotation {
+                    if rotation.first_effective >= self.first_effective {
+                        return Err("vote switch conflicts with a pending rotation".into());
+                    }
+                    epoch.apply(rotation)?;
+                }
+                if pending.iter().any(|c| {
+                    matches!(c.change, Change::Retire { .. })
+                        && self.first_effective > c.first_effective
+                }) {
+                    return Err("vote switch cannot postpone the pending activation".into());
+                }
+            }
+            _ => {}
+        }
         if epoch.scheme != ACTIVE || self.previous_roster != bytes_to_hex(&epoch.digest(hash)?) {
             return Err("validator change does not match the active suite and roster".into());
         }
@@ -232,7 +297,9 @@ impl ValidatorChange {
                     .map_err(|_| "invalid validator change proof")?;
                 }
             }
-            Change::Retire { readiness_digest } => {
+            Change::Retire {
+                readiness_digest, ..
+            } => {
                 if self.replacement_proof.is_some() || self.fallback_approval.is_some() {
                     return Err("unexpected registration proof on suite retirement".into());
                 }

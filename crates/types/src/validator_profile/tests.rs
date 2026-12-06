@@ -119,6 +119,7 @@ fn registrations_rotation_and_retirement_follow_effective_heights() {
         first_effective: 6,
         previous_roster: bytes_to_hex(&replaced.digest(hash).unwrap()),
         change: Change::Retire {
+            cancel_rotation_nonce: None,
             readiness_digest: bytes_to_hex(
                 &roster_digest(hash, EMERGENCY, &replaced.members).unwrap(),
             ),
@@ -136,7 +137,38 @@ fn registrations_rotation_and_retirement_follow_effective_heights() {
         ),
     });
     retirement.check(&g, &domain, &journal, 4).unwrap();
-    assert!(retirement.check(&g, &domain, &journal, 3).is_err());
+    retirement.check(&g, &domain, &journal, 3).unwrap();
+    let mut early = retirement.clone();
+    early.first_effective = 4;
+    early.previous_roster = bytes_to_hex(&initial.digest(hash).unwrap());
+    let Change::Retire {
+        readiness_digest,
+        cancel_rotation_nonce,
+    } = &mut early.change
+    else {
+        unreachable!()
+    };
+    *readiness_digest = bytes_to_hex(&roster_digest(hash, EMERGENCY, &initial.members).unwrap());
+    *cancel_rotation_nonce = Some(rotation.nonce);
+    early.governance[0].signature = proof(
+        &gov,
+        GOVERNANCE_CONTEXT,
+        &early.approval_message(&domain, "council-0").unwrap(),
+    );
+    early.check(&g, &domain, &journal, 3).unwrap();
+    let accelerated = [rotation.clone(), early.clone()];
+    assert_eq!(profile.epoch_at(&accelerated, 3).unwrap().scheme, ACTIVE);
+    let switched = profile.epoch_at(&accelerated, 4).unwrap();
+    assert_eq!(switched.scheme, EMERGENCY);
+    assert_eq!(switched.members[0], binding);
+    if let Change::Retire {
+        cancel_rotation_nonce,
+        ..
+    } = &mut early.change
+    {
+        *cancel_rotation_nonce = Some(99);
+    }
+    assert!(early.check(&g, &domain, &journal, 3).is_err());
     journal.push(retirement);
     for (height, scheme, expected) in [
         (3, ACTIVE, &active),
