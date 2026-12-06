@@ -1720,7 +1720,8 @@ fn retain_fastpay_speculative_effect(
         Some(_) => true,
         None => store.transactional_storage_active()?,
     };
-    let tip_height = if transactional_active {
+    let track_tip = transactional_active || ledger.everyday_key_owners.is_some();
+    let tip_height = if track_tip {
         let (height, block_hash, state_root) = match tip_hint {
             Some(key) => (key.height, key.block_hash.clone(), key.state_root.clone()),
             None => {
@@ -1738,22 +1739,38 @@ fn retain_fastpay_speculative_effect(
     } else {
         fastpay_height(store)?
     };
+    let replace_stale = |journal: &mut FastPaySpeculativeJournalV1| -> io::Result<bool> {
+        let Some(index) = journal
+            .effects
+            .iter()
+            .position(|r| r.fence.lock_id == effect.fence.lock_id)
+        else {
+            return Ok(false);
+        };
+        let prior = &journal.effects[index];
+        if prior == &effect {
+            return Ok(true);
+        }
+        if prior.fence == effect.fence
+            && prior
+                .retained_tip
+                .as_ref()
+                .map_or(prior.fence.decided_at_height, |tip| tip.height)
+                < tip_height
+        {
+            journal.effects.remove(index);
+            return Ok(false);
+        }
+        Err(fastpay_invalid_data(
+            "FastPay speculative journal contains a conflicting lock",
+        ))
+    };
 
     if !transactional_active {
         // Legacy non-transactional JSON storage retains v1 JSON journal.
         let mut journal = read_fastpay_speculative_journal(store.data_dir())?;
-        if let Some(existing) = journal
-            .effects
-            .iter()
-            .find(|existing| existing.fence.lock_id == effect.fence.lock_id)
-        {
-            return if existing == &effect {
-                fastpay_speculative_journal_hash(store.data_dir())
-            } else {
-                Err(fastpay_invalid_data(
-                    "FastPay speculative journal contains a conflicting lock",
-                ))
-            };
+        if replace_stale(&mut journal)? {
+            return fastpay_speculative_journal_hash(store.data_dir());
         }
         let anchored = store
             .read_blocks()?
@@ -1810,19 +1827,11 @@ fn retain_fastpay_speculative_effect(
             (FastPaySpeculativeJournalV1::default(), [0u8; 32])
         };
 
-    if let Some(existing) = journal
-        .effects
-        .iter()
-        .find(|existing| existing.fence.lock_id == effect.fence.lock_id)
-    {
-        return if existing == &effect {
-            fastpay_speculative_journal_hash(store.data_dir())
-        } else {
-            Err(fastpay_invalid_data(
-                "FastPay speculative journal contains a conflicting lock",
-            ))
-        };
+    let previous_len = journal.effects.len();
+    if replace_stale(&mut journal)? {
+        return fastpay_speculative_journal_hash(store.data_dir());
     }
+    let replaced = journal.effects.len() != previous_len;
 
     // Records appended at the current finalized tip height cannot be anchored in
     // finalized redb history yet; avoid opening redb and perform O(1) WAL append.
@@ -1840,7 +1849,7 @@ fn retain_fastpay_speculative_effect(
     });
 
     let new_chain_hash =
-        if !v1_needs_migration && !has_older_height_records && !has_ordered_terminal {
+        if !replaced && !v1_needs_migration && !has_older_height_records && !has_ordered_terminal {
             append_fastpay_wal_frame(store.data_dir(), effect, journal, prev_chain_hash)?
         } else {
             let anchored = if has_older_height_records {
@@ -2674,7 +2683,7 @@ fn check_pending_fastpay_window(
         .certificate
         .as_ref()
         .ok_or_else(|| fastpay_invalid_data("pending FastPay effect omitted its certificate"))?;
-    postfiat_execution::check_fastpay_direct_window(ledger, cert, height, height)
+    postfiat_execution::check_fastpay_direct_window(ledger, cert, height, height.saturating_add(1))
         .map_err(|e| fastpay_invalid_data(format!("ineligible pending FastPay certificate: {e:?}")))
 }
 
@@ -2988,11 +2997,26 @@ pub fn owned_apply_v3_fast_typed(
     Ok(outcome)
 }
 
+pub(super) struct LocalApply<R, E> {
+    pub response: R,
+    pub effect: Option<E>,
+    pub quorum: usize,
+    pub validator_count: usize,
+}
+
 pub fn owned_apply_v3_typed(
     options: NodeOptions,
     certificate: postfiat_types::OwnedTransferCertificateV3,
     validator_id: &str,
 ) -> io::Result<FastPayApplyOutcomeV3> {
+    Ok(owned_apply_v3_with_result(options, certificate, validator_id)?.response)
+}
+
+pub(super) fn owned_apply_v3_with_result(
+    options: NodeOptions,
+    certificate: postfiat_types::OwnedTransferCertificateV3,
+    validator_id: &str,
+) -> io::Result<LocalApply<FastPayApplyOutcomeV3, postfiat_execution::OwnedTransferOutcome>> {
     let certificate_digest = postfiat_execution::fastpay_transfer_certificate_digest_v3(
         &certificate,
     )
@@ -3021,7 +3045,7 @@ pub fn owned_apply_v3_typed(
     }
     let domain = fastpay_domain_for_committee_with_genesis(&state.genesis, &committee)?;
     let policy = fastpay_recovery_policy(&state.ledger)?;
-    let response = if let Some(existing) = matching_confirmed_fence(
+    let (response, effect) = if let Some(existing) = matching_confirmed_fence(
         &state.ledger,
         &certificate.order.recovery.lock_id,
         &certificate_digest,
@@ -3045,7 +3069,7 @@ pub fn owned_apply_v3_typed(
                 fee_v1_active: state.fee_v1_active,
             });
         }
-        response
+        (response, None)
     } else {
         ensure_fastpay_unanchored_count(state.pending_unanchored_count)?;
         let validator_pks = committee.validator_public_keys();
@@ -3059,7 +3083,7 @@ pub fn owned_apply_v3_typed(
         let mut next_ledger = std::sync::Arc::unwrap_or_clone(state.ledger);
         let prior_objects_opt =
             prior_objects_for_fastpay_inputs(&next_ledger, &certificate.order.inputs).ok();
-        postfiat_execution::apply_owned_transfer_certificate_v3_with_fee_v1(
+        let effect = postfiat_execution::apply_owned_transfer_certificate_v3_with_fee_v1(
             &mut next_ledger,
             &certificate,
             context,
@@ -3105,9 +3129,14 @@ pub fn owned_apply_v3_typed(
                 fee_v1_active: state.fee_v1_active,
             });
         }
-        response
+        (response, Some(effect))
     };
-    Ok(response)
+    Ok(LocalApply {
+        response,
+        effect,
+        quorum: committee.quorum,
+        validator_count: committee.validators.len(),
+    })
 }
 
 pub fn owned_unwrap_apply_v3(
@@ -3122,6 +3151,14 @@ pub fn owned_unwrap_apply_v3(
                 format!("FastPay v3 unwrap certificate parse failed: {error}"),
             )
         })?;
+    Ok(owned_unwrap_apply_v3_with_result(options, certificate, validator_id)?.response)
+}
+
+pub(super) fn owned_unwrap_apply_v3_with_result(
+    options: NodeOptions,
+    certificate: postfiat_types::OwnedUnwrapCertificateV3,
+    validator_id: &str,
+) -> io::Result<LocalApply<String, postfiat_execution::OwnedUnwrapOutcome>> {
     let certificate_digest = postfiat_execution::fastpay_unwrap_certificate_digest_v3(&certificate)
         .map_err(|error| {
             fastpay_invalid_data(format!("FastPay v3 certificate digest: {error:?}"))
@@ -3150,7 +3187,7 @@ pub fn owned_unwrap_apply_v3(
     }
     let domain = fastpay_domain_for_committee_with_genesis(&state.genesis, &committee)?;
     let policy = fastpay_recovery_policy(&state.ledger)?;
-    let response = if let Some(existing) = matching_confirmed_fence(
+    let (response, effect) = if let Some(existing) = matching_confirmed_fence(
         &state.ledger,
         &certificate.order.recovery.lock_id,
         &certificate_digest,
@@ -3174,7 +3211,7 @@ pub fn owned_unwrap_apply_v3(
                 fee_v1_active: state.fee_v1_active,
             });
         }
-        response
+        (response, None)
     } else {
         ensure_fastpay_unanchored_count(state.pending_unanchored_count)?;
         let validator_pks = committee.validator_public_keys();
@@ -3189,7 +3226,7 @@ pub fn owned_unwrap_apply_v3(
         let prior_objects_opt =
             prior_objects_for_fastpay_inputs(&next_ledger, &certificate.order.inputs).ok();
         let prior_unwrap_account = next_ledger.account(&certificate.order.to_address).cloned();
-        postfiat_execution::apply_owned_unwrap_certificate_v3_with_fee_v1(
+        let effect = postfiat_execution::apply_owned_unwrap_certificate_v3_with_fee_v1(
             &mut next_ledger,
             &certificate,
             context,
@@ -3235,9 +3272,14 @@ pub fn owned_unwrap_apply_v3(
                 fee_v1_active: state.fee_v1_active,
             });
         }
-        response
+        (response, Some(effect))
     };
-    Ok(response)
+    Ok(LocalApply {
+        response,
+        effect,
+        quorum: committee.quorum,
+        validator_count: committee.validators.len(),
+    })
 }
 
 pub fn owned_certificate_v3(options: NodeOptions, selector: &str) -> io::Result<String> {

@@ -36,10 +36,25 @@ fn commit_control(dir: &Path, signed: &str) {
 
 #[test]
 fn six_member_fastpay_certificate_survives_root_key_replacement() {
+    exercise_epoch(false, false);
+}
+
+#[test]
+fn six_member_replay_and_restart_recovery() {
+    exercise_epoch(true, false);
+}
+
+#[test]
+fn owned_deposit_settlement_window_boundary() {
+    exercise_epoch(false, true);
+}
+
+fn exercise_epoch(transactional: bool, deposit_only: bool) {
     let root_dir = unique_test_dir("fastpay-account-epoch");
     fs::create_dir_all(&root_dir).unwrap();
     let first = root_dir.join("validator-0");
     let mut genesis = Genesis::new_with_validator_count("postfiat-epoch-test", 6);
+    genesis.ordered_history_v2_activation_height = transactional.then_some(1);
     genesis.root_account_hash = Some(ChainHash::Sha3_384);
     let domain = Domain {
         chain_hash: ChainHash::Sha3_384,
@@ -149,19 +164,37 @@ fn six_member_fastpay_certificate_survives_root_key_replacement() {
         &deposit.signing_bytes().unwrap(),
     )
     .unwrap();
-    let receipt = commit_fastlane_primary_for_test(
-        &first,
-        "deposit",
-        FastLanePrimaryTransactionV1 {
-            operation: FastLanePrimaryOperationV1::OwnedDeposit {
-                signed: SignedOwnedDepositV1 {
-                    deposit,
-                    signature,
-                    algorithm_id: EVERYDAY.algorithm_id().into(),
-                },
-            },
+    let deposit_tx = FastLanePrimaryTransactionV1 {
+        operation: FastLanePrimaryOperationV1::OwnedDeposit {
+            signed: SignedOwnedDepositV1 { deposit, signature, algorithm_id: EVERYDAY.algorithm_id().into() },
         },
-    );
+    };
+    if deposit_only {
+        let store = NodeStore::new(&first);
+        let base = store.read_ledger().unwrap();
+        let height = store.read_chain_tip().unwrap().height + 1;
+        for (stop, accepted) in [(height + 2, true), (height + 1, false), (height, false)] {
+            let mut ledger = base.clone();
+            ledger.fastpay_recovery_policy.as_mut().unwrap().retired_schemes.insert(
+                postfiat_crypto_provider::ML_DSA_65_ALGORITHM.into(), stop,
+            );
+            let before = ledger.clone();
+            let result = crate::execution_actions::execute_fastlane_primary_for_chain(&genesis, &mut ledger, &deposit_tx, height);
+            assert_eq!(result.accepted, accepted, "{result:?}");
+            if !accepted { assert_eq!(ledger, before); }
+        }
+        fs::remove_dir_all(root_dir).unwrap();
+        return;
+    }
+    let mut second_deposit = deposit_tx.clone();
+    let FastLanePrimaryOperationV1::OwnedDeposit { signed: extra } = &mut second_deposit.operation else { unreachable!() };
+    extra.deposit.sequence += 1;
+    extra.deposit.nonce = [43; 32];
+    extra.signature = signature::sign(EVERYDAY, &key.private_key,
+        &everyday_lane_context(OWNED_DEPOSIT_CONTEXT_V1, 1), &extra.deposit.signing_bytes().unwrap()).unwrap();
+    let receipt = commit_fastlane_primary_for_test(&first, "deposit", deposit_tx);
+    assert!(receipt.accepted, "{receipt:?}");
+    let receipt = commit_fastlane_primary_for_test(&first, "second-deposit", second_deposit);
     assert!(receipt.accepted, "{receipt:?}");
     let store = NodeStore::new(&first);
     let tip = store.read_chain_tip().unwrap().height;
@@ -249,20 +282,32 @@ fn six_member_fastpay_certificate_survives_root_key_replacement() {
     .unwrap();
     let minority = root_dir.join("minority-replay");
     copy_fastpay_node_dir(&options(4).data_dir, &minority);
+    let mut earlier = signed.clone();
+    let second = store.read_ledger().unwrap().owned_objects[1].clone();
+    earlier.order.inputs = vec![OwnedObjectRef { id: second.id, version: second.version }];
+    earlier.order.amount = 30;
+    earlier.order.nonce += 10;
+    earlier.order.recovery.expires_at_height = tip;
+    earlier.order.recovery.lock_id = fastpay_unwrap_lock_id_v1(&earlier.order);
+    earlier.owner_signature_hex = bytes_to_hex(&signature::sign(EVERYDAY, &key.private_key,
+        &everyday_lane_context(postfiat_execution::OWNED_UNWRAP_CONTEXT_V3, 1),
+        &postfiat_execution::owned_unwrap_v3_signing_bytes(&earlier.order)).unwrap());
+    let earlier_json = serde_json::to_string(&earlier).unwrap();
+    let votes = validators.iter().take(committee.quorum).enumerate().map(|(i, id)| {
+        serde_json::from_str(&owned_unwrap_sign_v3(options(i), &earlier_json, id).unwrap()).unwrap()
+    }).collect();
+    let earlier_cert = OwnedUnwrapCertificateV3 {
+        order: earlier.order, owner_pubkey_hex: earlier.owner_pubkey_hex,
+        owner_signature_hex: earlier.owner_signature_hex, votes,
+    };
+    owned_unwrap_apply_v3(NodeOptions { data_dir: minority.clone() },
+        &serde_json::to_string(&earlier_cert).unwrap(), &validators[4]).unwrap();
     owned_unwrap_apply_v3(NodeOptions { data_dir: minority.clone() }, &cert_json, &validators[4]).unwrap();
+    let minority_options = || NodeOptions { data_dir: minority.clone() };
     let minority_store = NodeStore::new(&minority);
-    let mut rolled = read_fastpay_ledger(&minority_store).unwrap();
-    assert_eq!(rolled.account(&recipient).unwrap().balance, 98);
-    reconcile_certified_fastpay_pre_state_effects(&minority_store, &mut rolled, &minority_store.read_shielded().unwrap(), &[]).unwrap();
-    assert!(rolled.account(&recipient).is_none_or(|a| a.balance == 0));
-    assert!(postfiat_execution::execute_asset_transaction(&genesis, &mut rolled, &serde_json::from_str(&rotate).unwrap(), tip + 1).accepted);
-    postfiat_execution::apply_owned_unwrap_certificate_v3(
-        &mut rolled, &cert, postfiat_execution::FastPayRecoveryVerificationContext {
-            validator_public_keys: &committee.validator_public_keys(), expected_domain: &committee.certificate_domain(),
-            committee_epoch: 1, policy: &payload.policy, quorum: committee.quorum,
-        }, tip + 1,
-    ).unwrap();
-    assert_eq!(rolled.account(&recipient).unwrap().balance, 98);
+    assert_eq!(minority_store.transactional_storage_active().unwrap(), transactional);
+    let mut local_suffix = read_fastpay_ledger(&minority_store).unwrap();
+    assert_eq!(local_suffix.account(&recipient).unwrap().balance, 128);
 
     // Member zero anchors its applied certificate in the actual replacement block.
     owned_unwrap_apply_v3(options(0), &cert_json, &validators[0]).unwrap();
@@ -270,6 +315,31 @@ fn six_member_fastpay_certificate_survives_root_key_replacement() {
         commit_control(&options(i).data_dir, if i == 2 { &guard } else { &rotate });
         assert!(owned_unwrap_sign_v3(options(i), &signed_json, id).is_err());
     }
+    let canonical = NodeStore::new(&options(1).data_dir).read_blocks().unwrap().blocks.pop().unwrap();
+    assert!(canonical.fastpay_pre_state_effects.is_empty());
+    let block_file = root_dir.join("canonical-block.json");
+    atomic_write(&block_file, serde_json::to_vec(&canonical).unwrap()).unwrap();
+    let batch_file = options(1).data_dir.join("control.batch.json");
+    let certificate_file = root_dir.join("canonical-certificate.json");
+    reconstruct_block_certificate_from_archive(BlockCertificateFromArchiveOptions {
+        data_dir: minority.clone(), block_file: block_file.clone(), batch_file: batch_file.clone(),
+        certificate_file: certificate_file.clone(),
+    }).unwrap();
+    apply_batch_with_replay(ApplyBatchOptions {
+        data_dir: minority.clone(), batch_file, certificate_file: Some(certificate_file),
+    }, Some(block_file)).unwrap();
+    assert!(read_fastpay_ledger(&minority_store).unwrap().account(&recipient).is_none_or(|a| a.balance == 0));
+    reconcile_certified_fastpay_pre_state_effects(&minority_store, &mut local_suffix,
+        &minority_store.read_shielded().unwrap(), &[]).unwrap();
+    assert!(local_suffix.account(&recipient).is_none_or(|a| a.balance == 0));
+    owned_unwrap_apply_v3(minority_options(), &cert_json, &validators[4]).unwrap();
+    let restarted = root_dir.join("restarted");
+    copy_fastpay_node_dir(&minority, &restarted);
+    let recovered = read_fastpay_ledger(&NodeStore::new(&restarted)).unwrap();
+    assert_eq!(recovered.account(&recipient).unwrap().balance, 98);
+    assert_eq!(recovered.fastpay_version_fences.iter().filter(|f| f.lock_id == signed.order.recovery.lock_id).count(), 1);
+    let retry = owned_unwrap_apply_report(NodeOptions {data_dir: restarted}, &cert_json).unwrap();
+    assert_eq!(retry.quorum, 5);
     let signed_at = |backup: &EverydayBackup, epoch, start| {
         let mut body = signed.order.clone();
         body.nonce += 1;

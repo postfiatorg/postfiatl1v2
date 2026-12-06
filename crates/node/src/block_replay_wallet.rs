@@ -3093,8 +3093,11 @@ pub(super) fn fastpay_block_effects(
     let mut next = ledger.clone();
     rollback_unanchored_fastpay_effects_for_certified_block(store, &mut next, &local)?;
     let activation = store.read_governance()?.fastpay_fee_v1_activation_height();
-    let mut eligible: Vec<_> = local
+    let local_locks: BTreeSet<_> = local.iter().map(|f| &f.lock_id).collect();
+    let mut eligible: Vec<_> = ledger
+        .fastpay_version_fences
         .iter()
+        .filter(|f| local_locks.contains(&f.lock_id))
         .filter(|f| validate_fastpay_anchor_height(&next, std::slice::from_ref(*f), height).is_ok())
         .collect();
     let mut kept = Vec::new();
@@ -3161,7 +3164,7 @@ pub(super) fn reconcile_certified_fastpay_pre_state_effects(
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "height overflow"))?;
         validate_fastpay_anchor_height(ledger, supplied, height)?;
     }
-    let local = fastpay_block_effects(store, ledger, shielded)?;
+    let local = fastpay_pre_state_effects_for_next_block(store, ledger)?;
     if local
         .iter()
         .any(|expected| !supplied.iter().any(|effect| effect == expected))

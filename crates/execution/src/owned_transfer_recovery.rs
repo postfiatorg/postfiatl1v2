@@ -163,7 +163,11 @@ fn eligible_fastpay_owner<'a>(
 ) -> Result<OwnedAccountAuthority<'a>, OwnedTransferError> {
     let authority = fastpay_owner_profile(ledger, key, recovery, usage)?;
     if ledger.everyday_key_owners.is_some() {
-        check_fastpay_suites(policy, height, authority.guarded())?;
+        let suite_height = match usage {
+            FastPayAuthorityUse::Vote => height.saturating_add(1),
+            _ => height,
+        };
+        check_fastpay_suites(policy, suite_height, authority.guarded())?;
     }
     Ok(authority)
 }
@@ -816,6 +820,9 @@ fn settlement_suite_height(
         {
             return reveal.revealed_at_height;
         }
+    }
+    if origin == postfiat_types::FastPayFenceOriginV1::Consensusless {
+        return verification_height.saturating_add(1);
     }
     verification_height.max(decision_height)
 }

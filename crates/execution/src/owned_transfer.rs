@@ -1209,7 +1209,15 @@ fn apply_owned_deposit_for_profile(
     }
     let owner_key = bytes_to_hex(&deposit.destination_owner_pubkey);
     let owner_address = if root_accounts_active {
-        Some(appointed_object_owner(ledger, &owner_key).ok_or(OwnedTransferError::NotOwner)?)
+        let owner = appointed_object_owner(ledger, &owner_key).ok_or(OwnedTransferError::NotOwner)?;
+        if let Some(policy) = &ledger.fastpay_recovery_policy {
+            let guarded = ledger.account(&owner)
+                .and_then(|account| account.root_authority.as_ref())
+                .and_then(|authority| authority.epochs.last())
+                .is_some_and(|row| row.guard);
+            check_fastpay_suites(policy, finalized_height.saturating_add(1), guarded)?;
+        }
+        Some(owner)
     } else {
         None
     };
