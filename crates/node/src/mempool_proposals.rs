@@ -561,10 +561,8 @@ fn admit_signed_asset_transaction_to_mempool(
         let limit = postfiat_types::root_accounts::MAX_PENDING_ROOT_CONTROLS;
         if active.len() >= limit {
             let Some(index) =
-                root_control_eviction(&updated, &signed.unsigned.source, block_height, |account| {
-                    mempool.count(account) > 0
-                })
-                .filter(|_| active.len() == limit)
+                root_control_eviction(&updated, &signed.unsigned.source, block_height)
+                    .filter(|_| active.len() == limit)
             else {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
@@ -1408,7 +1406,6 @@ pub(super) fn root_control_eviction(
     pending: &MempoolState,
     incoming: &str,
     height: u64,
-    has_dependents: impl Fn(&str) -> bool,
 ) -> Option<usize> {
     use postfiat_types::root_accounts::{
         RootAddress, MAX_PENDING_ROOT_CONTROLS, MAX_ROOT_CONTROLS_PER_BATCH,
@@ -1428,7 +1425,7 @@ pub(super) fn root_control_eviction(
         .filter_map(|(index, entry)| {
             let account = &entry.transaction.unsigned.source;
             let rank = distance(account)?;
-            (rank > arrival && !has_dependents(account)).then_some((rank, index))
+            (rank > arrival).then_some((rank, index))
         })
         .max()
         .map(|(_, index)| index)
