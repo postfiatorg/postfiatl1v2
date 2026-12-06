@@ -236,6 +236,14 @@ pub const MAX_RPC_ASSET_OPERATION_JSON_BYTES: usize = 96 * 1024;
 /// Signed asset envelopes add ML-DSA material to the proof-bearing operation.
 pub const MAX_RPC_SIGNED_ASSET_TRANSACTION_JSON_BYTES: usize = 128 * 1024;
 pub const MAX_RPC_FASTPAY_JSON_BYTES: usize = 64 * 1024;
+/// A profile catch-up request carries two committee certificates and the signed intent.
+pub const MAX_PROFILE_COMMITTEE_PARAM_BYTES: usize = 1024 * 1024;
+pub const MAX_PROFILE_COMMITTEE_FRAME_BYTES: usize = 4 * MAX_PROFILE_COMMITTEE_PARAM_BYTES;
+
+pub fn is_committee_rpc_method(method: &str) -> bool {
+    method.starts_with("fastswap_") || method.starts_with("fastlane_asset_control_")
+        || method == "fastlane_exit" || method.starts_with("owned_")
+}
 pub const MAX_RPC_ORCHARD_ACTION_JSON_BYTES: usize = 48 * 1024;
 pub const MAX_RPC_ORCHARD_DEPOSIT_JSON_BYTES: usize = 48 * 1024;
 pub const MAX_RPC_SHIELDED_SWAP_JSON_BYTES: usize = 8 * 1024 * 1024;
@@ -381,6 +389,10 @@ impl RpcRequest {
     }
 
     pub fn validate_protocol(&self) -> Result<(), RpcProtocolError> {
+        self.validate_with_validator_profile(false)
+    }
+
+    pub fn validate_with_validator_profile(&self, selected: bool) -> Result<(), RpcProtocolError> {
         validate_common_fields(&self.version, &self.id)?;
         if self.method.trim().is_empty() {
             return Err(RpcProtocolError::EmptyMethod);
@@ -400,7 +412,13 @@ impl RpcRequest {
                     max_bytes: MAX_RPC_PARAM_NAME_BYTES,
                 });
             }
-            validate_param_value(&self.method, key, value)?;
+            let committee_payload = selected && is_committee_rpc_method(&self.method)
+                && matches!(key.as_str(), "signed_intent_json" | "lock_qc_json" | "decision_qc_json"
+                    | "precommit_qc_json" | "proposal_json" | "signed_command_json" | "signed_exit_json"
+                    | "order_json" | "cert_json" | "order_json_gzip_base64");
+            let max_bytes = if committee_payload { MAX_PROFILE_COMMITTEE_PARAM_BYTES }
+                else { max_rpc_param_string_bytes(&self.method, key) };
+            validate_param_value(max_bytes, key, value)?;
         }
         Ok(())
     }
@@ -2810,10 +2828,9 @@ fn contains_key_material_marker(value: &str) -> bool {
     .any(|marker| value.contains(marker))
 }
 
-fn validate_param_value(method: &str, key: &str, value: &Value) -> Result<(), RpcProtocolError> {
+fn validate_param_value(max_bytes: usize, key: &str, value: &Value) -> Result<(), RpcProtocolError> {
     match value {
         Value::String(value) => {
-            let max_bytes = max_rpc_param_string_bytes(method, key);
             if value.len() > max_bytes {
                 return Err(RpcProtocolError::ParamStringTooLong {
                     key: key.to_string(),
@@ -2824,7 +2841,7 @@ fn validate_param_value(method: &str, key: &str, value: &Value) -> Result<(), Rp
         }
         Value::Array(values) => {
             for value in values {
-                validate_param_value(method, key, value)?;
+                validate_param_value(max_bytes, key, value)?;
             }
             Ok(())
         }

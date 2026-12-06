@@ -40,7 +40,12 @@ pub fn execute_fastswap_governance_bootstrap(
     bootstrap: &FastSwapGovernanceBootstrapV1,
     finalized_height: u64,
 ) -> Result<(), FastSwapControlError> {
-    if !bootstrap.payload.committee.domain.matches_validator_profile(ledger.everyday_key_owners.is_some()) {
+    if !bootstrap
+        .payload
+        .committee
+        .domain
+        .matches_validator_profile(ledger.everyday_key_owners.is_some())
+    {
         return Err(FastSwapControlError::InvalidBootstrap);
     }
     bootstrap
@@ -404,7 +409,10 @@ pub fn register_fastswap_committee(
     committee: FastSwapCommitteeV1,
     final_checkpoint: Option<&FastLaneCheckpointCertificateV1>,
 ) -> Result<(), FastSwapControlError> {
-    if !committee.domain.matches_validator_profile(ledger.everyday_key_owners.is_some()) {
+    if !committee
+        .domain
+        .matches_validator_profile(ledger.everyday_key_owners.is_some())
+    {
         return Err(FastSwapControlError::InvalidCommittee);
     }
     committee

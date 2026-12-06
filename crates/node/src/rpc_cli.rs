@@ -131,6 +131,7 @@ struct RpcServeOptions {
 }
 
 struct RpcServeConnectionContext {
+    validator_profile: bool,
     max_request_bytes: usize,
     data_dir: PathBuf,
     spool_dir: PathBuf,
@@ -1007,7 +1008,11 @@ fn handle_rpc_serve_connection(
     let mut health_cache_hit = false;
     let mut in_process_read_used = false;
     let mut in_process_read_cache_hit = false;
-    let mut response = if let Err(error) = request.validate_protocol() {
+    let selected = context.validator_profile;
+    let mut response = if selected && !postfiat_rpc_sdk::is_committee_rpc_method(&method)
+        && line.len() > postfiat_types::root_accounts::MAX_ROOT_RPC_BYTES {
+        rpc_serve_error_response(&id, "rpc_request_too_large", "profile request exceeds the account frame limit")
+    } else if let Err(error) = request.validate_with_validator_profile(selected) {
         rpc_serve_error_response(&id, "rpc_protocol_error", &error.to_string())
     } else if rpc_value_contains_key_material(&request.params) {
         rpc_serve_error_response(
@@ -6305,6 +6310,7 @@ mod child_dispatch_limit_tests {
         max_child_dispatch_per_peer: u64,
     ) -> RpcServeConnectionContext {
         RpcServeConnectionContext {
+            validator_profile: false,
             max_request_bytes: MAX_RPC_REQUEST_BYTES,
             data_dir: PathBuf::from("child-dispatch-test"),
             spool_dir: PathBuf::from("child-dispatch-test"),
