@@ -1908,3 +1908,113 @@ fn guarded_asset_fixture_admission() {
     }
     assert!(failures.is_empty(), "unqualified admission fixtures: {failures:?}");
 }
+
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+fn debug_note_relay_preserves_an_appointed_accounts_balance_and_counters() {
+    use postfiat_types::root_accounts::{
+        ChainHash, EverydayEpoch, KeyAppointment, SpendingMeter, EVERYDAY,
+    };
+    use postfiat_types::{RootAuthority, ShieldMigrateAction, ShieldMintAction, ShieldSpendAction};
+    let mut genesis = Genesis::new("postfiat-local");
+    genesis.root_account_hash = Some(ChainHash::Sha3_384);
+    let governor = postfiat_rpc_sdk::root_accounts::GovernanceBackup::generate().unwrap();
+    genesis.account_governance = Some(postfiat_types::root_accounts::GovernanceRoster {
+        threshold: 1,
+        members: vec![governor.member("relay-test".into())],
+    });
+    genesis.validate().unwrap();
+    let root = postfiat_crypto_provider::signature::root_key_from_seeds(&[37; 96]);
+    let recipient = postfiat_types::root_accounts::RootAddress::derive(
+        ChainHash::Sha3_384,
+        root.public_key.as_slice().try_into().unwrap(),
+    )
+    .to_string();
+    let mut ledger = LedgerState::new(vec![postfiat_types::Account::new(&recipient, 500, None)]);
+    let day = postfiat_crypto_provider::signature::keygen_from_seed(EVERYDAY, &[9; 32]).unwrap();
+    let account = ledger.account_mut(&recipient).unwrap();
+    account.public_key_hex = Some(bytes_to_hex(&day.public_key));
+    account.root_authority = Some(RootAuthority {
+        root_public_key_hex: bytes_to_hex(&root.public_key),
+        everyday_scheme: EVERYDAY.algorithm_id().into(),
+        epoch: 1,
+        root_sequence: None,
+        spending: SpendingMeter {
+            limit: Some(0),
+            ..Default::default()
+        },
+        free_edit: false,
+        protection_fees: 0,
+        epochs: vec![EverydayEpoch {
+            epoch: 1,
+            everyday_scheme: EVERYDAY.algorithm_id().into(),
+            public_key_hex: bytes_to_hex(&day.public_key),
+            guard: true,
+            active_from_height: 1,
+            superseded_at_height: None,
+        }],
+    });
+    ledger.everyday_key_owners = Some(
+        [(
+            postfiat_types::root_accounts::everyday_key_fingerprint(&day.public_key),
+            KeyAppointment {
+                owner: recipient.clone(),
+                epoch: 1,
+            },
+        )]
+        .into_iter()
+        .collect(),
+    );
+    let initial = ledger.clone();
+    let mut pool = ShieldedState::empty();
+    let mut apply = |pool: &mut ShieldedState, action, archive, allowed: bool| {
+        let batch = build_shielded_action_batch(&genesis, vec![action]).unwrap();
+        verify_shielded_action_batch_id(&genesis, &batch).unwrap();
+        let before = pool.clone();
+        let receipts = execute_shielded_batch(
+            &genesis,
+            &mut ledger,
+            pool,
+            &batch,
+            2,
+            AssetExecutionCompatibility::strict().with_account_profile(&genesis),
+            false,
+            None,
+            &GovernanceState::new(1),
+            archive,
+        );
+        let receipt = &receipts[0];
+        assert_eq!(receipt.accepted, allowed, "{}", receipt.message);
+        assert_eq!(receipt.fee_charged, 0);
+        assert_eq!(ledger, initial);
+        if !allowed {
+            assert_eq!(*pool, before);
+        }
+        receipt.tx_id.clone()
+    };
+    let mint = ShieldedAction::Mint(ShieldMintAction {
+        owner: recipient.clone(),
+        asset_id: "PFT".into(),
+        amount: 20,
+        memo: "initial".into(),
+    });
+    apply(&mut pool, mint.clone(), false, false);
+    let id = apply(&mut pool, mint, true, true);
+    let spend = ShieldedAction::Spend(ShieldSpendAction {
+        note_id: id.clone(),
+        to: recipient,
+        amount: 10,
+        memo: "payment".into(),
+    });
+    apply(&mut pool, spend.clone(), false, false);
+    let mut spent = pool.clone();
+    apply(&mut spent, spend.clone(), true, true);
+    apply(&mut spent, spend, true, false);
+    let migrate = ShieldedAction::Migrate(ShieldMigrateAction {
+        note_id: id,
+        target_pool: "orchard".into(),
+        memo: "move".into(),
+    });
+    apply(&mut pool, migrate.clone(), false, true);
+    apply(&mut pool, migrate, false, false);
+}
