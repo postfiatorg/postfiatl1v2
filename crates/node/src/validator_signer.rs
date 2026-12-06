@@ -1604,6 +1604,30 @@ impl Drop for SocketSignerRegistration {
     }
 }
 
+fn next_signer_registry(data_dir: &Path) -> io::Result<ValidatorRegistry> {
+    let registry = read_validator_registry_file(&data_dir.join(VALIDATOR_REGISTRY_FILE))?;
+    #[cfg(feature = "new-devnet-accounts")]
+    if data_dir.join(postfiat_storage::GENESIS_FILE).try_exists()? {
+        let store = NodeStore::try_new_read_only(data_dir)?;
+        let genesis = store.read_genesis()?;
+        if genesis.validator_profile.is_some() {
+            let next_height =
+                read_chain_tip_or_reconstruct_for_genesis_read_only(&store, &genesis)?
+                    .height
+                    .checked_add(1)
+                    .ok_or_else(|| invalid_data("block height overflow"))?;
+            let (_, next) = consensus_artifacts::vote_registry_at(
+                &genesis,
+                &store.read_governance()?,
+                &registry,
+                next_height,
+            )?;
+            return Ok(next);
+        }
+    }
+    Ok(registry)
+}
+
 /// Whether a signer that described itself as `description` holds, for both
 /// roles, the key the validator registry in `data_dir` records for
 /// `node_id`. rpc-serve checks it at startup and on every readiness read.
@@ -1612,7 +1636,7 @@ pub fn validator_signer_holds_registered_key(
     data_dir: &Path,
     node_id: &str,
 ) -> io::Result<()> {
-    let registry = read_validator_registry_file(&data_dir.join(VALIDATOR_REGISTRY_FILE))?;
+    let registry = next_signer_registry(data_dir)?;
     description_holds_key(
         description,
         validator_registry_record(&registry, node_id)?,
@@ -1629,7 +1653,7 @@ pub fn validator_signer_key_matches_registry(
     data_dir: &Path,
     node_id: &str,
 ) -> io::Result<bool> {
-    let registry = read_validator_registry_file(&data_dir.join(VALIDATOR_REGISTRY_FILE))?;
+    let registry = next_signer_registry(data_dir)?;
     let registered = validator_registry_record(&registry, node_id)?;
     Ok(description_holds_key(description, registered, node_id).is_ok())
 }

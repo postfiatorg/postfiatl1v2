@@ -457,3 +457,99 @@ fn six_member_fastpay_certificate_survives_root_key_replacement() {
     assert!(error.to_string().contains("Expired"), "{error}");
     fs::remove_dir_all(root_dir).unwrap();
 }
+
+#[test]
+fn signer_readiness_uses_the_next_profile_epoch() {
+    use crate::validator_signer::{
+        validator_signer_holds_registered_key, validator_signer_key_matches_registry,
+        ValidatorPublicKey, ValidatorSignerDescription,
+    };
+    use validator_profile::{Change, ValidatorChange, ACTIVE};
+    let dir = unique_test_dir("signer-next-profile-epoch");
+    fs::create_dir_all(&dir).unwrap();
+    let store = NodeStore::new(&dir);
+    let mut genesis = Genesis::new_with_validator_count("socket-effective-height", 4);
+    genesis.root_account_hash = Some(ChainHash::Sha3_384);
+    let (_, keys) = registrations::register(&mut genesis).unwrap();
+    store.write_genesis(&genesis).unwrap();
+    let id = "validator-0";
+    let old = &keys[0].0;
+    let new = signature::keygen(ACTIVE).unwrap();
+    let describe = |key: &signature::SignatureKeyPair| {
+        let public = ValidatorPublicKey {
+            node_id: id.into(),
+            algorithm_id: key.scheme.algorithm_id().into(),
+            public_key_hex: bytes_to_hex(&key.public_key),
+        };
+        ValidatorSignerDescription {
+            uid: 0,
+            pid: 1,
+            durable_double_sign_protection: true,
+            fastpay_entries: 0,
+            highest_signed_height: None,
+            link_keys: vec![],
+            committee_keys: vec![],
+            vote_keys: vec![public.clone()],
+            proposal_keys: vec![public],
+        }
+    };
+    let mut history = genesis.initial_governance();
+    let registry = crate::consensus_artifacts::vote_registry_at(
+        &genesis,
+        &history,
+        &ValidatorRegistry { validators: vec![] },
+        1,
+    )
+    .unwrap()
+    .1;
+    fs::write(
+        dir.join(VALIDATOR_REGISTRY_FILE),
+        serde_json::to_vec(&registry).unwrap(),
+    )
+    .unwrap();
+    store
+        .write_chain_tip(&ChainTipState {
+            schema: CHAIN_TIP_SCHEMA.into(),
+            chain_id: genesis.chain_id.clone(),
+            genesis_hash: genesis_hash(&genesis),
+            protocol_version: genesis.protocol_version,
+            height: 1,
+            block_hash: "1".repeat(96),
+            state_root: "2".repeat(96),
+            ordered_batch_count: 1,
+            receipt_count: 0,
+            history_base_height: 0,
+        })
+        .unwrap();
+    for (change, current) in [
+        (
+            Change::Rotate {
+                validator_id: id.into(),
+                new_vote_key: bytes_to_hex(&new.public_key),
+            },
+            &new,
+        ),
+        (
+            Change::Retire {
+                readiness_digest: String::new(),
+                cancel_rotation_nonce: None,
+            },
+            &keys[0].1,
+        ),
+    ] {
+        history.validator_changes = vec![ValidatorChange {
+            nonce: 1,
+            first_effective: 2,
+            previous_roster: String::new(),
+            change,
+            replacement_proof: None,
+            fallback_approval: None,
+            governance: vec![],
+        }];
+        store.write_governance(&history).unwrap();
+        validator_signer_holds_registered_key(&describe(current), &dir, id).unwrap();
+        assert!(validator_signer_key_matches_registry(&describe(current), &dir, id).unwrap());
+        assert!(!validator_signer_key_matches_registry(&describe(old), &dir, id).unwrap());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
