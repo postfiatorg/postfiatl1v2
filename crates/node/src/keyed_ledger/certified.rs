@@ -69,6 +69,14 @@ pub(super) struct Execution {
     pub changes: Changes,
 }
 
+// The held account balances cancel between the two sides of a block. Check the
+// rest of the custody lanes with the existing exhaustive supply implementation.
+fn non_account_supply(ledger: &LedgerState, shielded: &ShieldedState) -> io::Result<u128> {
+    let mut custody = ledger.clone();
+    custody.accounts = Default::default();
+    native_pft_live_total(&custody, shielded)
+}
+
 pub(super) fn execute(
     verifier: &Verifier,
     view: &View,
@@ -148,7 +156,8 @@ pub(super) fn execute(
         &block.fastpay_pre_state_effects,
         post.governance.fastpay_fee_v1_activation_height(),
     )?;
-    let supply = native_pft_live_total(&ledger, &post.shielded)?;
+    let before_changes = mirror.pending_attached(&ledger)?;
+    let supply = non_account_supply(&ledger, &post.shielded)?;
     let receipts = replay::replay_archived_payload(
         genesis,
         block,
@@ -163,10 +172,18 @@ pub(super) fn execute(
             validator_registry: &post.registry,
         },
     )?;
+    // pending_attached checks uniqueness against both new and untouched rows.
+    let changes = mirror.pending_attached(&ledger)?;
+    let (before_accounts, after_accounts) =
+        mirror.changed_account_totals(&before_changes, &changes)?;
     verify_native_pft_transition(
         height,
-        supply,
-        native_pft_live_total(&ledger, &post.shielded)?,
+        supply
+            .checked_add(before_accounts)
+            .ok_or_else(|| invalid("native supply overflow"))?,
+        non_account_supply(&ledger, &post.shielded)?
+            .checked_add(after_accounts)
+            .ok_or_else(|| invalid("native supply overflow"))?,
         &receipts,
     )?;
     if !receipts.iter().map(|r| &r.tx_id).eq(&block.receipt_ids)
@@ -193,7 +210,6 @@ pub(super) fn execute(
         return Err(invalid("engine PFTL receipt root differs"));
     }
     post.history = post.history.append(&block.header.batch_id)?;
-    let changes = mirror.pending_attached(&ledger)?;
     Ok(Execution {
         ledger,
         domains: post,

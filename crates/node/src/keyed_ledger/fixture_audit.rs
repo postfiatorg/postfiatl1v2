@@ -103,3 +103,44 @@ pub(crate) fn record_kinds(batch: &impl serde::Serialize) {
         }
     }
 }
+
+#[test]
+fn archived_pq_hop_matches_after_authenticated_ledger_reload() {
+    let mut genesis = Genesis::new_with_validator_count(crate::pq_payment_fixture::CHAIN_ID, 6);
+    genesis.consensus_v2_activation_height = Some(1000);
+    assert_eq!(
+        genesis_hash(&genesis),
+        crate::pq_payment_fixture::GENESIS_HASH
+    );
+    let batch = ShieldedActionBatch::new(
+        "engine-fixture",
+        vec![ShieldedAction::PqFixtureHop {
+            payment_hex: bytes_to_hex(include_bytes!(
+                "../../../../tools/pft-binius-shielded-pq/payments/tx_hop1.bin"
+            )),
+        }],
+    );
+    let mut ledger = LedgerState::new(Vec::new());
+    let mut restored = reload(&ledger);
+    let mut shielded = crate::pq_payment_fixture::genesis_shielded_state(&genesis).unwrap();
+    let mut other_shielded = shielded.clone();
+    let run = |ledger: &mut LedgerState, shielded: &mut ShieldedState| {
+        execute_shielded_batch(
+            &genesis,
+            ledger,
+            shielded,
+            &batch,
+            10,
+            AssetExecutionCompatibility::strict(),
+            false,
+            None,
+            &GovernanceState::new(6),
+            false,
+        )
+    };
+    let receipts = run(&mut ledger, &mut shielded);
+    assert_eq!(receipts, run(&mut restored, &mut other_shielded));
+    assert!(receipts[0].accepted, "{receipts:?}");
+    assert_eq!(shielded, other_shielded);
+    equal(&ledger, &restored);
+}

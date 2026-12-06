@@ -138,6 +138,14 @@ fn synthetic_execution_collection_growth() {
             let write = start.elapsed();
             drop(candidate);
             let start = Instant::now();
+            let supply = crate::native_pft_live_total(
+                black_box(&ledger),
+                &postfiat_types::ShieldedState::empty(),
+            )
+            .unwrap();
+            assert_eq!(supply, u128::from(count));
+            println!("SUPPLY {count} {trial} {}", start.elapsed().as_nanos());
+            let start = Instant::now();
             let prepared = PreparedLedger::new(&ledger);
             let prepare = start.elapsed();
             let status = prepared

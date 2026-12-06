@@ -1165,13 +1165,28 @@ fn store_cached_fastpay_state(state: CachedFastPayState) {
 
 fn load_fastpay_state(store: &NodeStore, take_ownership: bool) -> io::Result<LoadedFastPayState> {
     #[cfg(feature = "keyed-ledger")]
-    if store.read_genesis()?.ledger_engine_activation_height.is_some() {
+    if store
+        .read_genesis()?
+        .ledger_engine_activation_height
+        .is_some()
+    {
         let genesis = store.read_genesis()?;
         let ledger = read_shared_fastpay_ledger(store)?;
         let height = fastpay_height(store)?;
-        let pending_unanchored_count = fastpay_pre_state_effects_for_next_block(store, &ledger)?.len();
-        let fee_v1_active = store.read_governance()?.fastpay_fee_v1_activation_height().is_some_and(|h| h > 0 && height >= h);
-        return Ok(LoadedFastPayState { genesis, ledger, height, pending_unanchored_count, fee_v1_active, cache_key: None });
+        let pending_unanchored_count =
+            fastpay_pre_state_effects_for_next_block(store, &ledger)?.len();
+        let fee_v1_active = store
+            .read_governance()?
+            .fastpay_fee_v1_activation_height()
+            .is_some_and(|h| h > 0 && height >= h);
+        return Ok(LoadedFastPayState {
+            genesis,
+            ledger,
+            height,
+            pending_unanchored_count,
+            fee_v1_active,
+            cache_key: None,
+        });
     }
     if store.storage_backend_mode()?.is_transactional() {
         // Hot path: check the <256 B tip-generation sidecar + stat(db_path) +

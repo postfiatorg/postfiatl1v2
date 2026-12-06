@@ -2771,29 +2771,36 @@ pub(super) fn apply_transactional_ordered_commit_delta(
         )
     })?;
     #[cfg(all(test, feature = "keyed-ledger"))]
-    if genesis.ledger_engine_activation_height.is_some() { crate::keyed_ledger::runtime::crash_boundary(); }
+    if genesis.ledger_engine_activation_height.is_some() {
+        crate::keyed_ledger::runtime::crash_boundary();
+    }
     let (outcome, encoded_ledger) = crate::block_state_work::with_prepared_ledger(|prepared| {
         let commit = postfiat_storage::CommitFinalizedBlock {
-                expected_tip: &expected_tip,
-                new_tip: &new_tip,
-                block: &journal.block,
-                receipts: &journal.receipt_delta,
-                archive_entry: &journal.archive_entry,
-                batch_id: &journal.ordered_batch_id,
-                ordered_history: &ordered_history,
-                current_state: postfiat_storage::CurrentStateUpdate {
-                    ledger: journal.ledger.as_ref().filter(|_| genesis.ledger_engine_activation_height.is_none()),
-                    governance: journal.governance.as_ref(),
-                    shielded: journal.shielded.as_ref(),
-                    bridge: journal.bridge.as_ref(),
-                    node_state: None,
-                    additional: &additional,
-                },
-                scheduled_activation_height,
-                allow_legacy_receipt_id_mismatch: false,
-            };
+            expected_tip: &expected_tip,
+            new_tip: &new_tip,
+            block: &journal.block,
+            receipts: &journal.receipt_delta,
+            archive_entry: &journal.archive_entry,
+            batch_id: &journal.ordered_batch_id,
+            ordered_history: &ordered_history,
+            current_state: postfiat_storage::CurrentStateUpdate {
+                ledger: journal
+                    .ledger
+                    .as_ref()
+                    .filter(|_| genesis.ledger_engine_activation_height.is_none()),
+                governance: journal.governance.as_ref(),
+                shielded: journal.shielded.as_ref(),
+                bridge: journal.bridge.as_ref(),
+                node_state: None,
+                additional: &additional,
+            },
+            scheduled_activation_height,
+            allow_legacy_receipt_id_mismatch: false,
+        };
         if genesis.ledger_engine_activation_height.is_some() {
-            transactional.commit_engine_domains(commit).map(|outcome| (outcome, None))
+            transactional
+                .commit_engine_domains(commit)
+                .map(|outcome| (outcome, None))
         } else {
             transactional.commit_with_encoded_ledger(commit, prepared)
         }
@@ -2808,7 +2815,11 @@ pub(super) fn apply_transactional_ordered_commit_delta(
         crate::keyed_ledger::runtime::crash_boundary();
         let meta = transactional.meta()?;
         crate::fastpay_recovery_node::prune_fastpay_speculative_wal_after_block_commit(
-            store.data_dir(), &transactional, meta.finalized_height, &ledger)?;
+            store.data_dir(),
+            &transactional,
+            meta.finalized_height,
+            &ledger,
+        )?;
         crate::fastpay_recovery_node::invalidate_fastpay_ledger_cache(store.data_dir());
         return Ok(outcome);
     }

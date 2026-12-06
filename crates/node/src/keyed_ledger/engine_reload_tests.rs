@@ -49,6 +49,26 @@ fn config() -> io::Result<Config> {
 }
 
 #[test]
+fn another_writer_invalidates_parked_handles() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("engine");
+    let mut first = Engine::create(&dir, config()?, std::iter::empty(), transition, None)?;
+    first.park_writer()?;
+    assert!(first.view().is_err());
+    assert!(first.resume_writer()?);
+    first.park_writer()?;
+    let mut second = Engine::open_wait(&dir, config()?, transition, None)?;
+    second.submit(1, [1; 48], &[1])?;
+    second.park_writer()?;
+    assert!(!first.resume_writer()?);
+    assert!(first.view().is_err());
+    drop(first);
+    assert!(second.resume_writer()?);
+    assert_eq!(second.verify_durable_tip()?.0, 1);
+    Ok(())
+}
+
+#[test]
 fn restore_tip_after_uncertain_append_and_checkpoint() -> io::Result<()> {
     let tmp = tempfile::tempdir()?;
     let dir = tmp.path().join("engine");

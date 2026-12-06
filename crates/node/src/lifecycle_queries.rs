@@ -864,15 +864,29 @@ fn finish_init_with_genesis(
         let bridge = store.read_bridge()?;
         let tip = if genesis.ledger_engine_activation_height.is_some() {
             let tip = ChainTipState {
-                schema: CHAIN_TIP_SCHEMA.to_owned(), chain_id: genesis.chain_id.clone(),
-                genesis_hash: genesis_hash(&genesis), protocol_version: genesis.protocol_version,
-                height: 0, block_hash: "genesis".into(),
-                state_root: replicated_state_root(&genesis, &governance, &genesis_ledger, &[], &shielded, &bridge)?,
-                ordered_batch_count: 0, receipt_count: 0, history_base_height: 0,
+                schema: CHAIN_TIP_SCHEMA.to_owned(),
+                chain_id: genesis.chain_id.clone(),
+                genesis_hash: genesis_hash(&genesis),
+                protocol_version: genesis.protocol_version,
+                height: 0,
+                block_hash: "genesis".into(),
+                state_root: replicated_state_root(
+                    &genesis,
+                    &governance,
+                    &genesis_ledger,
+                    &[],
+                    &shielded,
+                    &bridge,
+                )?,
+                ordered_batch_count: 0,
+                receipt_count: 0,
+                history_base_height: 0,
             };
             store.write_chain_tip(&tip)?;
             tip
-        } else { read_chain_tip_or_reconstruct_for_genesis(&store, &genesis)? };
+        } else {
+            read_chain_tip_or_reconstruct_for_genesis(&store, &genesis)?
+        };
         let node_state = store.read_node_state()?;
         let registry =
             read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
@@ -886,7 +900,10 @@ fn finish_init_with_genesis(
             &tip,
             &commitment,
             postfiat_storage::CurrentStateUpdate {
-                ledger: genesis.ledger_engine_activation_height.is_none().then_some(&genesis_ledger),
+                ledger: genesis
+                    .ledger_engine_activation_height
+                    .is_none()
+                    .then_some(&genesis_ledger),
                 governance: Some(&governance),
                 shielded: Some(&shielded),
                 bridge: Some(&bridge),
@@ -906,7 +923,11 @@ fn finish_init_with_genesis(
 
 #[cfg(feature = "keyed-ledger")]
 pub(super) fn init_engine_checkpoint_receiver(
-    data_dir: &Path, node_id: &str, genesis_file: &Path, faucet_file: &Path, registry_file: &Path,
+    data_dir: &Path,
+    node_id: &str,
+    genesis_file: &Path,
+    faucet_file: &Path,
+    registry_file: &Path,
 ) -> io::Result<Genesis> {
     let genesis = read_genesis_file_for_init(genesis_file)?;
     if genesis.ledger_engine_activation_height != Some(1) {
@@ -915,8 +936,14 @@ pub(super) fn init_engine_checkpoint_receiver(
     let balance = validate_genesis_for_init(&genesis)?;
     let faucet = read_public_faucet_account_file(faucet_file, balance)?;
     let registry = read_validator_registry_file(registry_file)?;
-    finish_init_with_genesis(data_dir.into(), node_id.into(), genesis.clone(), faucet,
-        FaucetKeyWrite::None, Some(&registry))?;
+    finish_init_with_genesis(
+        data_dir.into(),
+        node_id.into(),
+        genesis.clone(),
+        faucet,
+        FaucetKeyWrite::None,
+        Some(&registry),
+    )?;
     Ok(genesis)
 }
 
@@ -1005,7 +1032,9 @@ pub fn genesis_ledger_state(genesis: &Genesis, faucet_account: Account) -> io::R
             _ => 1,
         };
         for i in 1..count {
-            ledger.accounts.push(Account::new(format!("pf{i:040x}"), 0, None));
+            ledger
+                .accounts
+                .push(Account::new(format!("pf{i:040x}"), 0, None));
         }
     }
     ledger.external_lanes = postfiat_types::ledger_vec(genesis.genesis_external_lane_states());
@@ -1445,7 +1474,8 @@ pub(super) fn status_with_pending_count(
     let active_nav_profiles = active_nav_profile_statuses(&ledger)?;
     let scheduled_activation_height =
         effective_storage_commitment_activation_height(&genesis, &governance);
-    let commitment_version = storage_commitment_version(&genesis, scheduled_activation_height, block_height);
+    let commitment_version =
+        storage_commitment_version(&genesis, scheduled_activation_height, block_height);
     let backend_mode = store.storage_backend_mode()?;
     let storage = if backend_mode.is_transactional() && store.transactional_storage_configured()? {
         let transactional = store.transactional_store()?;
@@ -1583,7 +1613,10 @@ pub(super) fn storage_commitment_version(
     scheduled_activation_height: Option<u64>,
     block_height: u64,
 ) -> &'static str {
-    if genesis.ledger_engine_activation_height.is_some_and(|height| block_height >= height) {
+    if genesis
+        .ledger_engine_activation_height
+        .is_some_and(|height| block_height >= height)
+    {
         return crate::state_commitment::LEDGER_ENGINE_STATE_DOMAIN;
     }
     if scheduled_activation_height

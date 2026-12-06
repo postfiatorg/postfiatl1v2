@@ -191,7 +191,11 @@ pub fn anchor_fastlane_checkpoint(
     ledger: &mut LedgerState,
     certificate: &FastLaneCheckpointCertificateV1,
 ) -> Result<FastLaneCheckpointV1, FastLaneCheckpointError> {
-    audit_ledger_fixture!(ledger, "anchor_fastlane_checkpoint", anchor_fastlane_checkpoint(ledger, certificate));
+    audit_ledger_fixture!(
+        ledger,
+        "anchor_fastlane_checkpoint",
+        anchor_fastlane_checkpoint(ledger, certificate)
+    );
     let certificate_domain = &certificate
         .votes
         .first()

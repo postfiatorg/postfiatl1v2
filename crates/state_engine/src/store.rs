@@ -231,6 +231,9 @@ fn sorted_origin(
 pub struct Engine {
     dir: PathBuf,
     _lock: File,
+    parked: bool,
+    // A held inode prevents reuse while a parked process can still reference it.
+    writer_generation: Option<File>,
     session: Arc<()>,
     view: View,
     genesis: Sum,
@@ -408,8 +411,38 @@ impl Engine {
         verify: impl Fn(&View, &[u8]) -> Result<Block> + Send + Sync + 'static,
         witness: Option<Arc<dyn Witness>>,
     ) -> Result<Self> {
+        Self::open_locked(dir, c, verify, witness, false)
+    }
+
+    /// Wait for a cooperating node process to finish its engine operation.
+    pub fn open_wait(
+        dir: &Path,
+        c: Config,
+        verify: impl Fn(&View, &[u8]) -> Result<Block> + Send + Sync + 'static,
+        witness: Option<Arc<dyn Witness>>,
+    ) -> Result<Self> {
+        Self::open_locked(dir, c, verify, witness, true)
+    }
+
+    fn open_locked(
+        dir: &Path,
+        c: Config,
+        verify: impl Fn(&View, &[u8]) -> Result<Block> + Send + Sync + 'static,
+        witness: Option<Arc<dyn Witness>>,
+        wait: bool,
+    ) -> Result<Self> {
         let lock = File::open(dir)?;
-        lock.try_lock()?;
+        if wait {
+            lock.lock()?;
+        } else {
+            lock.try_lock()?;
+        }
+        // Invalidate any other process's parked writer before opening WAL files.
+        match fs::remove_file(dir.join("PARKED")) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
         for name in ["gen", "wal", "archive"] {
             if !fs::symlink_metadata(dir.join(name))?.is_dir() {
                 return Err(bad("invalid store directory"));
@@ -485,6 +518,8 @@ impl Engine {
         let mut db = Self {
             dir: dir.into(),
             _lock: lock,
+            parked: false,
+            writer_generation: None,
             session: Arc::new(()),
             base: view.snapshot(),
             commitment: pack.commitment,
@@ -751,7 +786,54 @@ impl Engine {
         }
         Ok(())
     }
+    /// Retain the verified in-memory state, but yield the writer lock between
+    /// node operations so the RPC and validator processes can share a store.
+    pub fn park_writer(&mut self) -> Result<()> {
+        self.ready()?;
+        if self.compacting.upgrade().is_some() {
+            return Err(bad("cannot park a writer with an outstanding checkpoint"));
+        }
+        for worker in self.reclaim.drain(..) {
+            worker.join().map_err(|_| bad("index retirement failed"))?;
+        }
+        if self.writer_generation.is_none() {
+            self.writer_generation = Some(File::create_new(self.dir.join("PARKED"))?);
+        }
+        self._lock.unlock()?;
+        self.parked = true;
+        Ok(())
+    }
+
+    /// Return false if another process opened the store during this pause.
+    /// In that case the caller must discard this instance and reopen from disk.
+    pub fn resume_writer(&mut self) -> Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        if !self.parked {
+            return Err(bad("writer was not parked"));
+        }
+        self._lock.lock()?;
+        self.parked = false;
+        let held = self
+            .writer_generation
+            .as_ref()
+            .ok_or_else(|| bad("missing writer generation"))?
+            .metadata()?;
+        let current = match fs::symlink_metadata(self.dir.join("PARKED")) {
+            Ok(m) => Some(m),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        if current.is_some_and(|m| m.is_file() && (m.dev(), m.ino()) == (held.dev(), held.ino())) {
+            return Ok(true);
+        }
+        self.stopped = true;
+        Ok(false)
+    }
+
     fn ready(&self) -> Result<()> {
+        if self.parked {
+            return Err(bad("writer is parked"));
+        }
         if self.stopped {
             return Err(bad("writer stopped; reopen and reconcile"));
         }

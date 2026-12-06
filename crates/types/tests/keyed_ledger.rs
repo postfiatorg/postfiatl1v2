@@ -472,3 +472,34 @@ fn a_speculative_copy_only_detaches_the_collection_it_writes() {
     assert!(mirror.pending_attached(&parent).unwrap().is_empty());
     assert_eq!(mirror.pending_attached(&child).unwrap().len(), 2);
 }
+
+#[test]
+fn changed_account_totals_preserve_the_full_supply_difference() {
+    let mut base = LedgerState::new(vec![
+        Account::new("z", 100, None),
+        Account::new("a", 71, None),
+        Account::new("unchanged", 900, None),
+    ]);
+    let mirror = Mirror::new(&mut base).unwrap();
+    let mut before = base.clone();
+    before.accounts[0].balance = 80;
+    before.accounts.push(Account::new("temporary", 20, None));
+    let mut after = base.clone();
+    after.accounts.remove(1);
+    after.accounts.push(Account::new("new", 71, None));
+    let changes = |ledger: &LedgerState| mirror.pending_attached(ledger).unwrap();
+    // z reverted, a disappeared, one temporary row disappeared and one was created.
+    assert_eq!(
+        mirror
+            .changed_account_totals(&changes(&before), &changes(&after))
+            .unwrap(),
+        (171, 171)
+    );
+    after.accounts[0].balance -= 6;
+    assert_eq!(
+        mirror
+            .changed_account_totals(&changes(&before), &changes(&after))
+            .unwrap(),
+        (171, 165)
+    );
+}

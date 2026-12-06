@@ -79,7 +79,7 @@ impl Runtime {
             Engine::create(&dir, config, rows.into_iter(), verify, None)?
         } else {
             drop(rows);
-            Engine::open(&dir, config, verify, None)?
+            Engine::open_wait(&dir, config, verify, None)?
         };
         let (ledger, mirror) = restore_ledger(&db.view()?)?;
         let (domains, signed_tip) = match db.tip_evidence() {
@@ -208,7 +208,8 @@ impl Runtime {
 }
 
 pub(crate) fn initialize(store: &NodeStore, genesis: &Genesis) -> io::Result<()> {
-    let runtime = Runtime::open(store, genesis, true)?;
+    let mut runtime = Runtime::open(store, genesis, true)?;
+    runtime.db.park_writer()?;
     STORES
         .lock()
         .unwrap()
@@ -216,23 +217,56 @@ pub(crate) fn initialize(store: &NodeStore, genesis: &Genesis) -> io::Result<()>
     Ok(())
 }
 
-pub fn parent(store: &NodeStore, genesis: &Genesis) -> io::Result<Arc<LedgerState>> {
+fn with_runtime<T>(
+    store: &NodeStore,
+    genesis: &Genesis,
+    run: impl FnOnce(&mut Runtime) -> io::Result<T>,
+) -> io::Result<T> {
+    // All callers acquire redb before the engine. The lease lasts through
+    // catch-up, which also uses redb to authenticate the receipt occurrences.
+    let _redb = store.transactional_store()?;
     let path = std::fs::canonicalize(store.data_dir())?;
     let mut stores = STORES.lock().unwrap();
-    let runtime = match stores.entry(path.clone()) {
-        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-        std::collections::btree_map::Entry::Vacant(entry) => {
-            entry.insert(Runtime::open(store, genesis, false)?)
+    let mut runtime = match stores.remove(&path) {
+        Some(mut cached) => {
+            if cached.db.resume_writer()? {
+                cached
+            } else {
+                let Runtime {
+                    db,
+                    ledger,
+                    mirror,
+                    signed_tip,
+                    genesis_state_root,
+                    ..
+                } = cached;
+                drop(db);
+                let mut reopened = Runtime::open(store, genesis, false)?;
+                // An RPC reader can take the writer lease without advancing the block.
+                // Preserve candidate journals only when both authenticated bases match.
+                if signed_tip == reopened.signed_tip
+                    && genesis_state_root == reopened.genesis_state_root
+                {
+                    reopened.ledger = ledger;
+                    reopened.mirror = mirror;
+                }
+                reopened
+            }
         }
+        None => Runtime::open(store, genesis, false)?,
     };
     if runtime.verifier.genesis != *genesis {
         return Err(invalid("engine cache bound to different genesis"));
     }
-    if let Err(error) = runtime.catch_up(store) {
-        stores.remove(&path);
-        return Err(error);
-    }
-    Ok(runtime.ledger.clone())
+    runtime.catch_up(store)?;
+    let result = run(&mut runtime)?;
+    runtime.db.park_writer()?;
+    stores.insert(path, runtime);
+    Ok(result)
+}
+
+pub fn parent(store: &NodeStore, genesis: &Genesis) -> io::Result<Arc<LedgerState>> {
+    with_runtime(store, genesis, |runtime| Ok(runtime.ledger.clone()))
 }
 
 pub(crate) fn preview(
@@ -241,30 +275,37 @@ pub(crate) fn preview(
     parent: &str,
     ledger: &LedgerState,
 ) -> io::Result<Hash> {
-    for runtime in STORES.lock().unwrap().values() {
-        if runtime.verifier.genesis != *genesis || !runtime.mirror.is_attached(ledger) {
-            continue;
+    let path = STORES
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(_, runtime)| {
+            runtime.verifier.genesis == *genesis && runtime.mirror.is_attached(ledger)
+        })
+        .map(|(path, _)| path.clone())
+        .ok_or_else(|| invalid("candidate ledger has no authenticated engine parent"))?;
+    with_runtime(&NodeStore::try_new(&path)?, genesis, |runtime| {
+        if !runtime.mirror.is_attached(ledger) {
+            return Err(invalid("candidate parent advanced during execution"));
         }
-        let view = runtime.db.view()?;
-        if view.height().checked_add(1) != Some(height)
+
+        let (durable_height, durable_id, _) = runtime.db.verify_durable_tip()?;
+        if durable_height.checked_add(1) != Some(height)
             || (if height == 1 {
                 parent != "genesis"
             } else {
-                digest(parent)? != view.id()
+                digest(parent)? != durable_id
             })
         {
             return Err(invalid(
                 "candidate ledger is attached to another engine parent",
             ));
         }
-        return runtime.db.preview_wrapped_root(
+        runtime.db.preview_wrapped_root(
             genesis.protocol_version,
             engine_changes(runtime.mirror.pending_attached(ledger)?),
-        );
-    }
-    Err(invalid(
-        "candidate ledger has no authenticated engine parent",
-    ))
+        )
+    })
 }
 
 #[cfg(test)]
@@ -273,7 +314,10 @@ pub(crate) fn crash_boundary() {
     static EVENTS: AtomicUsize = AtomicUsize::new(0);
     if let Ok(target) = std::env::var("POSTFIAT_TEST_ENGINE_COMMIT_CUT") {
         if EVENTS.fetch_add(1, Ordering::SeqCst) + 1 == target.parse::<usize>().unwrap() {
-            std::process::exit(88);
+            assert!(std::env::var_os("POSTFIAT_TEST_ENGINE_CHILD_DIR").is_some());
+            // Only the disposable subprocess that armed this boundary can reach it.
+            unsafe { libc::raise(libc::SIGKILL) };
+            unreachable!("SIGKILL must terminate the test child");
         }
     }
 }
@@ -288,20 +332,17 @@ pub(super) fn checkpoint(
     genesis: &Genesis,
     output: Option<PathBuf>,
 ) -> io::Result<()> {
-    parent(store, genesis)?;
-    let mut stores = STORES.lock().unwrap();
-    let runtime = stores
-        .get_mut(&std::fs::canonicalize(store.data_dir())?)
-        .ok_or_else(|| invalid("engine closed before checkpoint"))?;
-    if runtime.db.view()?.height() > runtime.db.installed_height() {
-        let built = runtime.db.begin_checkpoint(0)?.build()?;
-        runtime.db.finish_checkpoint(built)?;
-    }
-    runtime.db.visit_checkpoint_evidence(move |height, bytes| {
-        if let Some(dir) = &output {
-            atomic_write(dir.join(format!("{height:016x}.json")), bytes)?;
+    with_runtime(store, genesis, |runtime| {
+        if runtime.db.view()?.height() > runtime.db.installed_height() {
+            let built = runtime.db.begin_checkpoint(0)?.build()?;
+            runtime.db.finish_checkpoint(built)?;
         }
-        Ok(())
+        runtime.db.visit_checkpoint_evidence(move |height, bytes| {
+            if let Some(dir) = &output {
+                atomic_write(dir.join(format!("{height:016x}.json")), bytes)?;
+            }
+            Ok(())
+        })
     })
 }
 
@@ -310,43 +351,40 @@ pub(super) fn verified_journal(
     genesis: &Genesis,
     bytes: &[u8],
 ) -> io::Result<OrderedCommitDeltaJournal> {
-    parent(store, genesis)?;
-    let stores = STORES.lock().unwrap();
-    let runtime = stores
-        .get(&std::fs::canonicalize(store.data_dir())?)
-        .ok_or_else(|| invalid("engine closed before checkpoint verification"))?;
-    let view = runtime.db.view()?;
-    let evidence: Evidence = serde_json::from_slice(bytes)?;
-    if evidence.parent != runtime.domains {
-        return Err(invalid("checkpoint parent domains mismatch"));
-    }
-    let execution = execute(
-        &runtime.verifier,
-        &view,
-        &runtime.domains,
-        (*runtime.ledger).clone(),
-        &runtime.mirror,
-        &evidence.block,
-        &evidence.archive,
-    )?;
-    let checked = evidence.checked_block(genesis, &view, &execution)?;
-    let wrapped = runtime
-        .db
-        .preview_wrapped_root(genesis.protocol_version, checked.changes)?;
-    if checked.signed_root != Some(wrapped) {
-        return Err(invalid("checkpoint wrapped root mismatch"));
-    }
-    Ok(OrderedCommitDeltaJournal {
-        schema: "postfiat-ordered-commit-delta-journal-v1".into(),
-        height: checked.height,
-        ledger: None,
-        governance: Some(execution.domains.governance),
-        shielded: Some(execution.domains.shielded),
-        bridge: Some(execution.domains.bridge),
-        receipt_delta: execution.receipts,
-        ordered_batch_id: evidence.block.header.batch_id.clone(),
-        archive_entry: evidence.archive,
-        block: evidence.block,
-        validator_registry: Some(execution.domains.registry),
+    with_runtime(store, genesis, |runtime| {
+        let view = runtime.db.view()?;
+        let evidence: Evidence = serde_json::from_slice(bytes)?;
+        if evidence.parent != runtime.domains {
+            return Err(invalid("checkpoint parent domains mismatch"));
+        }
+        let execution = execute(
+            &runtime.verifier,
+            &view,
+            &runtime.domains,
+            (*runtime.ledger).clone(),
+            &runtime.mirror,
+            &evidence.block,
+            &evidence.archive,
+        )?;
+        let checked = evidence.checked_block(genesis, &view, &execution)?;
+        let wrapped = runtime
+            .db
+            .preview_wrapped_root(genesis.protocol_version, checked.changes)?;
+        if checked.signed_root != Some(wrapped) {
+            return Err(invalid("checkpoint wrapped root mismatch"));
+        }
+        Ok(OrderedCommitDeltaJournal {
+            schema: "postfiat-ordered-commit-delta-journal-v1".into(),
+            height: checked.height,
+            ledger: None,
+            governance: Some(execution.domains.governance),
+            shielded: Some(execution.domains.shielded),
+            bridge: Some(execution.domains.bridge),
+            receipt_delta: execution.receipts,
+            ordered_batch_id: evidence.block.header.batch_id.clone(),
+            archive_entry: evidence.archive,
+            block: evidence.block,
+            validator_registry: Some(execution.domains.registry),
+        })
     })
 }

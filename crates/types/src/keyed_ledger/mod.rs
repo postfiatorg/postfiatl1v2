@@ -228,6 +228,41 @@ impl Mirror {
             out.insert(k, v);
         }
     }
+    /// Sum the balances on the union of account identities changed by either
+    /// child. Every other balance is identical on both sides of conservation.
+    pub fn changed_account_totals(
+        &self,
+        before: &Changes,
+        after: &Changes,
+    ) -> io::Result<(u128, u128)> {
+        let keys: std::collections::BTreeSet<_> = before
+            .keys()
+            .chain(after.keys())
+            .filter(|key| key.first() == Some(&1))
+            .collect();
+        let balance = |changes: &Changes, key: &Vec<u8>| -> io::Result<u128> {
+            let row = match changes.get(key) {
+                Some(value) => value.as_ref(),
+                None => self.rows.get(key),
+            };
+            row.map_or(Ok(0), |bytes| {
+                Ok(u128::from(read::<crate::Account>(bytes)?.balance))
+            })
+        };
+        let mut totals = (0_u128, 0_u128);
+        for key in keys {
+            totals.0 = totals
+                .0
+                .checked_add(balance(before, key)?)
+                .ok_or_else(|| bad("account supply overflow"))?;
+            totals.1 = totals
+                .1
+                .checked_add(balance(after, key)?)
+                .ok_or_else(|| bad("account supply overflow"))?;
+        }
+        Ok(totals)
+    }
+
     /// Project a speculative child without advancing the published parent.
     pub fn pending(&self, ledger: &LedgerState) -> io::Result<Changes> {
         changes(ledger, self)

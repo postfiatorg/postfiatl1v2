@@ -701,7 +701,11 @@ fn apply_batch_with_timings_inner(
             &shielded,
             &certificate.fastpay_pre_state_effects,
         )?,
-        None => crate::block_replay_wallet::select_local_fastpay_effects(&store, &mut ledger, &shielded)?,
+        None => crate::block_replay_wallet::select_local_fastpay_effects(
+            &store,
+            &mut ledger,
+            &shielded,
+        )?,
     };
 
     let stage_start = std::time::Instant::now();
@@ -1116,7 +1120,11 @@ pub fn apply_bridge_batch_with_replay(
             &shielded,
             &certificate.fastpay_pre_state_effects,
         )?,
-        None => crate::block_replay_wallet::select_local_fastpay_effects(&store, &mut ledger, &shielded)?,
+        None => crate::block_replay_wallet::select_local_fastpay_effects(
+            &store,
+            &mut ledger,
+            &shielded,
+        )?,
     };
 
     let receipts = execute_bridge_batch(
@@ -1801,8 +1809,15 @@ fn export_snapshot_with_basis(
     basis: SnapshotVerificationBasis,
 ) -> io::Result<SnapshotManifest> {
     let dest = &options.snapshot_dir;
-    if NodeStore::try_new(&options.data_dir)?.read_genesis()?.ledger_engine_activation_height.is_some() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "use engine-checkpoint-export for this genesis"));
+    if NodeStore::try_new(&options.data_dir)?
+        .read_genesis()?
+        .ledger_engine_activation_height
+        .is_some()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "use engine-checkpoint-export for this genesis",
+        ));
     }
     if dest.join(".integrity.key").try_exists()?
         || (dest.join(GENESIS_FILE).try_exists()?
@@ -3980,7 +3995,11 @@ fn import_snapshot_into_staging(
                 format!("snapshot file `{}` byte length mismatch", file.name),
             ));
         }
-        if file.name == GENESIS_FILE && serde_json::from_slice::<Genesis>(&bytes)?.ledger_engine_activation_height.is_some() {
+        if file.name == GENESIS_FILE
+            && serde_json::from_slice::<Genesis>(&bytes)?
+                .ledger_engine_activation_height
+                .is_some()
+        {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "use engine-checkpoint-import with independently pinned genesis, committee and root"));
         }
         if file.name == BATCH_ARCHIVE_FILE {

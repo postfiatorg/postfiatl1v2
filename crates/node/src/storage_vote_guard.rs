@@ -111,7 +111,11 @@ pub(crate) fn require_unambiguous_storage_for_vote(
     #[cfg(feature = "keyed-ledger")]
     if genesis.ledger_engine_activation_height.is_some() {
         crate::keyed_ledger::runtime::parent(&store, &genesis).map_err(vote_blocked)?;
-        if transactional.current_state_raw("validator_registry").map_err(vote_blocked)?.is_none() {
+        if transactional
+            .current_state_raw("validator_registry")
+            .map_err(vote_blocked)?
+            .is_none()
+        {
             return Err(vote_blocked("engine vote parent has no validator registry"));
         }
         return Ok(());

@@ -345,7 +345,12 @@ pub(super) fn verify_blocks_from_store(
             ));
         }
         verify_replayed_block_identity(
-            &genesis, block, &payload_hash, &certificate_governance, signing_registry, certificate_validators,
+            &genesis,
+            block,
+            &payload_hash,
+            &certificate_governance,
+            signing_registry,
+            certificate_validators,
         )?;
         if block.header.batch_kind == "shielded" {
             let batch: ShieldedActionBatch = parse_archived_payload(block, archive_entry)?;
@@ -449,110 +454,108 @@ pub(super) fn verify_replayed_block_identity(
     signing_registry: &ValidatorRegistry,
     certificate_validators: &[String],
 ) -> io::Result<()> {
-        let block_evidence = BlockEvidence::from_block(block);
-        let expected_hash = if consensus_v2_active_at(genesis, block.header.height) {
-            let commit = block.header.consensus_v2_commit.as_ref().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "block {} is missing activated consensus v2 commit",
-                        block.header.height
-                    ),
-                )
-            })?;
-            let validators = certificate_validators
-                .iter()
-                .map(|validator_id| {
-                    let record = validator_registry_record(signing_registry, validator_id)?;
-                    Ok(postfiat_ordering_fast::ConsensusV2Validator {
-                        validator_id: validator_id.clone(),
-                        public_key_hex: record.public_key_hex.clone(),
-                    })
-                })
-                .collect::<io::Result<Vec<_>>>()?;
-            let mut validators =
-                postfiat_ordering_fast::ConsensusV2ValidatorSet::try_new(validators)
-                    .map_err(invalid_data)?;
-            validators.compact_vote_activation_height = genesis.compact_vote_activation_height;
-            let committee_epoch = 1u64
-                .checked_add(
-                    certificate_governance
-                        .validator_registry_updates
-                        .iter()
-                        // A registry update recorded for height H is committed by
-                        // the committee that was active at the start of H.  The
-                        // replacement committee signs from H + 1 onward.  This
-                        // must match `activate_validator_registry_updates_for_height`,
-                        // which deliberately applies only updates strictly older
-                        // than the block being replayed.
-                        .filter(|update| update.activation_height < block.header.height)
-                        .count() as u64,
-                )
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "consensus v2 replay committee epoch overflow",
-                    )
-                })?;
-            let domain = postfiat_ordering_fast::consensus_v2_domain(
-                genesis.chain_id.clone(),
-                genesis_hash(genesis),
-                genesis.protocol_version,
-                committee_epoch,
-                &validators,
-            );
-            let committed = postfiat_ordering_fast::verify_consensus_v2_commit(
-                &domain,
-                &validators,
-                commit,
-                &postfiat_ordering_fast::ConsensusV2QcGraph::default(),
-                postfiat_types::consensus_v2_timeout_qc_merge_activation_height(
-                    genesis,
-                    &certificate_governance,
+    let block_evidence = BlockEvidence::from_block(block);
+    let expected_hash = if consensus_v2_active_at(genesis, block.header.height) {
+        let commit = block.header.consensus_v2_commit.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "block {} is missing activated consensus v2 commit",
+                    block.header.height
                 ),
             )
+        })?;
+        let validators = certificate_validators
+            .iter()
+            .map(|validator_id| {
+                let record = validator_registry_record(signing_registry, validator_id)?;
+                Ok(postfiat_ordering_fast::ConsensusV2Validator {
+                    validator_id: validator_id.clone(),
+                    public_key_hex: record.public_key_hex.clone(),
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let mut validators = postfiat_ordering_fast::ConsensusV2ValidatorSet::try_new(validators)
             .map_err(invalid_data)?;
-            let expected_parent =
-                if block.header.height == 1 && block.header.parent_hash == "genesis" {
-                    consensus_v2_genesis_parent_id(&domain).map_err(invalid_data)?
-                } else {
-                    block.header.parent_hash.clone()
-                };
-            if committed.height != block.header.height
-                || committed.parent_block_id != expected_parent
-                || committed.payload_hash != payload_hash
-                || committed.state_root != block.header.state_root
-                || committed.time_and_late_votes_root != block_evidence.time_and_late_votes_root
-                || commit.proposal.proposer != block.header.proposer
-                || commit.proposal.round.view != block.header.view
-            {
-                return Err(io::Error::new(
+        validators.compact_vote_activation_height = genesis.compact_vote_activation_height;
+        let committee_epoch = 1u64
+            .checked_add(
+                certificate_governance
+                    .validator_registry_updates
+                    .iter()
+                    // A registry update recorded for height H is committed by
+                    // the committee that was active at the start of H.  The
+                    // replacement committee signs from H + 1 onward.  This
+                    // must match `activate_validator_registry_updates_for_height`,
+                    // which deliberately applies only updates strictly older
+                    // than the block being replayed.
+                    .filter(|update| update.activation_height < block.header.height)
+                    .count() as u64,
+            )
+            .ok_or_else(|| {
+                io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!(
-                        "block {} consensus v2 commit does not match replayed block",
-                        block.header.height
-                    ),
-                ));
-            }
-            committed.block_id
+                    "consensus v2 replay committee epoch overflow",
+                )
+            })?;
+        let domain = postfiat_ordering_fast::consensus_v2_domain(
+            genesis.chain_id.clone(),
+            genesis_hash(genesis),
+            genesis.protocol_version,
+            committee_epoch,
+            &validators,
+        );
+        let committed = postfiat_ordering_fast::verify_consensus_v2_commit(
+            &domain,
+            &validators,
+            commit,
+            &postfiat_ordering_fast::ConsensusV2QcGraph::default(),
+            postfiat_types::consensus_v2_timeout_qc_merge_activation_height(
+                genesis,
+                &certificate_governance,
+            ),
+        )
+        .map_err(invalid_data)?;
+        let expected_parent = if block.header.height == 1 && block.header.parent_hash == "genesis" {
+            consensus_v2_genesis_parent_id(&domain).map_err(invalid_data)?
         } else {
-            if block.header.consensus_v2_commit.is_some() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "block {} carries consensus v2 commit before activation",
-                        block.header.height
-                    ),
-                ));
-            }
-            block_hash(genesis, &block_evidence, &block.header.certificate_id)?
+            block.header.parent_hash.clone()
         };
-        if block.header.block_hash != expected_hash {
+        if committed.height != block.header.height
+            || committed.parent_block_id != expected_parent
+            || committed.payload_hash != payload_hash
+            || committed.state_root != block.header.state_root
+            || committed.time_and_late_votes_root != block_evidence.time_and_late_votes_root
+            || commit.proposal.proposer != block.header.proposer
+            || commit.proposal.round.view != block.header.view
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("block {} hash mismatch", block.header.height),
+                format!(
+                    "block {} consensus v2 commit does not match replayed block",
+                    block.header.height
+                ),
             ));
         }
+        committed.block_id
+    } else {
+        if block.header.consensus_v2_commit.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "block {} carries consensus v2 commit before activation",
+                    block.header.height
+                ),
+            ));
+        }
+        block_hash(genesis, &block_evidence, &block.header.certificate_id)?
+    };
+    if block.header.block_hash != expected_hash {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("block {} hash mismatch", block.header.height),
+        ));
+    }
     Ok(())
 }
 
@@ -2320,7 +2323,10 @@ pub(super) fn verify_replayed_blocks_with_exports(
             }
         }
         #[cfg(all(test, feature = "keyed-ledger"))]
-        if let Some(probe) = keyed_probe.as_mut().filter(|_| crate::keyed_ledger_replay::reversed()) {
+        if let Some(probe) = keyed_probe
+            .as_mut()
+            .filter(|_| crate::keyed_ledger_replay::reversed())
+        {
             ledger = probe.reload_parent()?;
         }
         #[cfg(all(test, feature = "keyed-ledger"))]
@@ -2828,7 +2834,16 @@ pub(super) fn verify_replayed_blocks_with_exports(
 
     if genesis.ledger_engine_activation_height.is_some() && !blocks.blocks.is_empty() {
         // Speculative effects never enter the certified tip.
-        return replicated_state_root_v2(genesis, &governance, &ledger, ordered_history.as_ref().ok_or_else(|| io::Error::other("engine replay missing history"))?, &shielded, &bridge);
+        return replicated_state_root_v2(
+            genesis,
+            &governance,
+            &ledger,
+            ordered_history
+                .as_ref()
+                .ok_or_else(|| io::Error::other("engine replay missing history"))?,
+            &shielded,
+            &bridge,
+        );
     }
     validate_fastpay_pre_state_effects(&tip_fastpay_effects)?;
     for effect in &tip_fastpay_effects {
@@ -3162,11 +3177,17 @@ pub(super) fn fastpay_pre_state_effects_for_next_block(
 }
 
 pub(super) fn select_local_fastpay_effects(
-    store: &NodeStore, ledger: &mut LedgerState, shielded: &ShieldedState,
+    store: &NodeStore,
+    ledger: &mut LedgerState,
+    shielded: &ShieldedState,
 ) -> io::Result<Vec<postfiat_types::FastPayVersionFenceV1>> {
     let effects = fastpay_pre_state_effects_for_next_block(store, ledger)?;
     #[cfg(feature = "keyed-ledger")]
-    if store.read_genesis()?.ledger_engine_activation_height.is_some() {
+    if store
+        .read_genesis()?
+        .ledger_engine_activation_height
+        .is_some()
+    {
         return execute_engine_pre_state_effects(store, ledger, shielded, &effects);
     }
     let _ = shielded;
@@ -3174,14 +3195,29 @@ pub(super) fn select_local_fastpay_effects(
 }
 
 #[cfg(feature = "keyed-ledger")]
-fn execute_engine_pre_state_effects(store: &NodeStore, ledger: &mut LedgerState,
-    shielded: &ShieldedState, supplied: &[postfiat_types::FastPayVersionFenceV1],
+fn execute_engine_pre_state_effects(
+    store: &NodeStore,
+    ledger: &mut LedgerState,
+    shielded: &ShieldedState,
+    supplied: &[postfiat_types::FastPayVersionFenceV1],
 ) -> io::Result<Vec<postfiat_types::FastPayVersionFenceV1>> {
     let mut parent = store.read_ledger()?;
-    if supplied.iter().any(|effect| parent.fastpay_version_fences.iter().any(|f| f.lock_id == effect.lock_id)) {
-        return Err(io::Error::other("block includes an already anchored FastPay effect"));
+    if supplied.iter().any(|effect| {
+        parent
+            .fastpay_version_fences
+            .iter()
+            .any(|f| f.lock_id == effect.lock_id)
+    }) {
+        return Err(io::Error::other(
+            "block includes an already anchored FastPay effect",
+        ));
     }
-    replay_confirmed_fastpay_fences_dependency_ordered(&mut parent, shielded, supplied, store.read_governance()?.fastpay_fee_v1_activation_height())?;
+    replay_confirmed_fastpay_fences_dependency_ordered(
+        &mut parent,
+        shielded,
+        supplied,
+        store.read_governance()?.fastpay_fee_v1_activation_height(),
+    )?;
     *ledger = parent;
     Ok(supplied.to_vec())
 }
@@ -3204,7 +3240,11 @@ pub(super) fn reconcile_fastpay_pre_state_effects(
         }
     }
     #[cfg(feature = "keyed-ledger")]
-    if store.read_genesis()?.ledger_engine_activation_height.is_some() {
+    if store
+        .read_genesis()?
+        .ledger_engine_activation_height
+        .is_some()
+    {
         return execute_engine_pre_state_effects(store, ledger, shielded, supplied);
     }
     let fastpay_fee_v1_activation = store.read_governance()?.fastpay_fee_v1_activation_height();
@@ -3232,7 +3272,11 @@ pub(super) fn reconcile_certified_fastpay_pre_state_effects(
 ) -> io::Result<Vec<postfiat_types::FastPayVersionFenceV1>> {
     validate_fastpay_pre_state_effects(supplied)?;
     #[cfg(feature = "keyed-ledger")]
-    if store.read_genesis()?.ledger_engine_activation_height.is_some() {
+    if store
+        .read_genesis()?
+        .ledger_engine_activation_height
+        .is_some()
+    {
         return execute_engine_pre_state_effects(store, ledger, shielded, supplied);
     }
     let local = fastpay_pre_state_effects_for_next_block(store, ledger)?;

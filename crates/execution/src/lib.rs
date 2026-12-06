@@ -14,7 +14,8 @@ mod engine_fixture_audit;
 macro_rules! audit_ledger_fixture {
     ($ledger:ident, $kind:expr, $call:expr) => {
         #[cfg(all(test, feature = "engine-fixture-audit"))]
-        if let Some(result) = crate::engine_fixture_audit::compare($ledger, $kind, |$ledger| $call) {
+        if let Some(result) = crate::engine_fixture_audit::compare($ledger, $kind, |$ledger| $call)
+        {
             return result;
         }
     };

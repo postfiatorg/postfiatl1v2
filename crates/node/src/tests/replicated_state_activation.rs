@@ -2951,7 +2951,15 @@ fn engine_commit_recovers_each_process_exit() -> io::Result<()> {
             .env("POSTFIAT_TEST_ENGINE_CHILD_DIR", dir.path())
             .env("POSTFIAT_TEST_ENGINE_TARGET", cut.to_string())
             .output()?;
-        assert!(status.status.success() || status.status.code() == Some(88), "child {cut}: {}", String::from_utf8_lossy(&status.stderr));
+        assert!(status.status.success() || std::os::unix::process::ExitStatusExt::signal(&status.status) == Some(libc::SIGKILL), "child {cut}: {}", String::from_utf8_lossy(&status.stderr));
+        if status.status.success() {
+            // Simulate a torn final sector with the entire signed evidence body present.
+            // The interpreter can validate the evidence before the WAL publishes the view.
+            let wal = dir.path().join("ledger-engine/wal/0000000000000001");
+            let file = std::fs::OpenOptions::new().write(true).open(wal)?;
+            file.set_len(file.metadata()?.len() - 1)?;
+            file.sync_all()?;
+        }
         let journal: OrderedCommitDeltaJournal = serde_json::from_reader(std::fs::File::open(dir.path().join("test-expectation.json"))?)?;
         let store = NodeStore::new(dir.path());
         let tip = store.read_chain_tip()?;
@@ -2965,7 +2973,7 @@ fn engine_commit_recovers_each_process_exit() -> io::Result<()> {
         assert_eq!(current_replicated_state_root(&store, &genesis)?, journal.block.header.state_root);
         if status.status.success() {
             assert!(cut > 3);
-            println!("Verified {} cross-store process-exit boundaries", cut-1);
+            println!("Verified {} cross-store process-exit boundaries and a torn signed WAL record", cut-1);
             return Ok(());
         }
     }

@@ -136,7 +136,17 @@ pub(super) fn execute_transparent_batch_with_orchard(
     if let Some(_guard) = crate::keyed_ledger::fixture_audit::begin() {
         use crate::keyed_ledger::fixture_audit as audit;
         let mut other = audit::reload(ledger);
-        let run = |ledger: &mut LedgerState| execute_transparent_batch_with_orchard(genesis, governance, ledger, batch, block_height, asset_execution_compatibility, orchard_balances);
+        let run = |ledger: &mut LedgerState| {
+            execute_transparent_batch_with_orchard(
+                genesis,
+                governance,
+                ledger,
+                batch,
+                block_height,
+                asset_execution_compatibility,
+                orchard_balances,
+            )
+        };
         let receipts = run(ledger);
         assert_eq!(receipts, run(&mut other));
         audit::equal(ledger, &other);
@@ -1359,11 +1369,24 @@ pub(super) fn execute_governance_batch_with_replay(
         use crate::keyed_ledger::fixture_audit as audit;
         let mut other = ledger.as_deref().map(audit::reload);
         let mut other_governance = governance.clone();
-        let run = |g: &mut GovernanceState, l: Option<&mut LedgerState>| execute_governance_batch_with_replay(g, l, genesis, batch, block_height, historical_replay, orchard_balances, registry);
+        let run = |g: &mut GovernanceState, l: Option<&mut LedgerState>| {
+            execute_governance_batch_with_replay(
+                g,
+                l,
+                genesis,
+                batch,
+                block_height,
+                historical_replay,
+                orchard_balances,
+                registry,
+            )
+        };
         let receipts = run(governance, ledger.as_deref_mut());
         assert_eq!(receipts, run(&mut other_governance, other.as_mut()));
         assert_eq!(*governance, other_governance);
-        if let (Some(a), Some(b)) = (ledger.as_deref(), other.as_ref()) { audit::equal(a, b); }
+        if let (Some(a), Some(b)) = (ledger.as_deref(), other.as_ref()) {
+            audit::equal(a, b);
+        }
         crate::keyed_ledger::fixture_audit::record_kinds(batch);
         return receipts;
     }
@@ -4155,7 +4178,20 @@ pub(super) fn execute_shielded_batch(
         use crate::keyed_ledger::fixture_audit as audit;
         let mut other = audit::reload(ledger);
         let mut other_shielded = shielded.clone();
-        let run = |l: &mut LedgerState, s: &mut ShieldedState| execute_shielded_batch(genesis, l, s, batch, block_height, asset_execution_compatibility, orchard_pool_paused, shielded_atomic_batch_activation_height, governance, archive_replay);
+        let run = |l: &mut LedgerState, s: &mut ShieldedState| {
+            execute_shielded_batch(
+                genesis,
+                l,
+                s,
+                batch,
+                block_height,
+                asset_execution_compatibility,
+                orchard_pool_paused,
+                shielded_atomic_batch_activation_height,
+                governance,
+                archive_replay,
+            )
+        };
         let receipts = run(ledger, shielded);
         assert_eq!(receipts, run(&mut other, &mut other_shielded));
         audit::equal(ledger, &other);
@@ -5885,7 +5921,15 @@ pub(super) fn execute_bridge_batch(
     #[cfg(all(test, feature = "keyed-ledger"))]
     if let Some(_guard) = crate::keyed_ledger::fixture_audit::begin() {
         let mut other = bridge.clone();
-        let run = |b: &mut BridgeState| execute_bridge_batch(genesis, b, batch, governed_witness_epoch, validator_registry);
+        let run = |b: &mut BridgeState| {
+            execute_bridge_batch(
+                genesis,
+                b,
+                batch,
+                governed_witness_epoch,
+                validator_registry,
+            )
+        };
         let receipts = run(bridge);
         assert_eq!(receipts, run(&mut other));
         assert_eq!(*bridge, other);
