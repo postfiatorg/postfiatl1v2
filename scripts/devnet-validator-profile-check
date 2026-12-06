@@ -536,7 +536,17 @@ def account_batch(height, i):
         asset = next(
             a["asset_id"] for a in ledger["asset_definitions"] if a["code"] == "TEST"
         )
-        if args.external_lane and height > prune_height:
+        if args.external_lane and args.extended_accounts and height > prune_height + 32:
+            submit_vault_operation(
+                82 + height - prune_height - 33,
+                ledger,
+                run_dir,
+                args.fixture_tool,
+                owner,
+                second,
+                submit,
+            )
+        elif args.external_lane and height > prune_height:
             from fixtures.validator_profile_route_workload import route_operation
 
             route_operation(
@@ -1080,7 +1090,7 @@ try:
     if args.extended_accounts:
         last = (
             (
-                (81 if args.fixture_tool else 58)
+                (87 if args.fixture_tool else 58)
                 if json.loads(genesis.read_text()).get("atomic_swap_activation_height")
                 else 48
             )
@@ -1096,7 +1106,7 @@ try:
     if short_lane:
         del governance_files[25]
     if args.external_lane:
-        last = prune_height + 32
+        last = prune_height + (38 if args.extended_accounts else 32)
         governance_files[checkpoint_height + 3] = "assets-governance.json"
         governance_files[checkpoint_height] = "checkpoint-bootstrap.json"
     for h in range(1, last + 1):

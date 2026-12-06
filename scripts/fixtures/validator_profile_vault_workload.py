@@ -13,15 +13,16 @@ def submit_vault_operation(height, ledger, work, tool, owner, holder, submit):
     def holder_tx(operation):
         submit(operation, sender=holder, key="second-daily.json")
 
-    deposit = facts("deposit", holder, "88" if height in (78, 79) else "77")
+    nonce = "99" if height >= 82 else ("88" if height in (78, 79) else "77")
+    deposit = facts("deposit", holder, nonce)
     policy = "42" * 48
     packet = "d5" * 48
-    if height == 59:
+    if height in (59, 82):
         submit(
             dict(
                 operation="asset_create",
                 issuer=owner,
-                code="VAULT",
+                code="CLAIM" if height == 82 else "VAULT",
                 version=1,
                 precision=8,
                 max_supply=100000000,
@@ -30,7 +31,9 @@ def submit_vault_operation(height, ledger, work, tool, owner, holder, submit):
         )
         return
     asset = next(
-        a["asset_id"] for a in ledger["asset_definitions"] if a["code"] == "VAULT"
+        a["asset_id"]
+        for a in ledger["asset_definitions"]
+        if a["code"] == ("CLAIM" if height >= 82 else "VAULT")
     )
     base = dict(asset_id=asset)
     issued = dict(**base, issuer=owner)
@@ -75,7 +78,7 @@ def submit_vault_operation(height, ledger, work, tool, owner, holder, submit):
                 amount=5000000,
             )
         )
-    elif height == 63:
+    elif height in (63, 83):
         submit(
             dict(
                 operation="nav_asset_register",
@@ -104,7 +107,7 @@ def submit_vault_operation(height, ledger, work, tool, owner, holder, submit):
                 bridge_deposit_evidence=deposit["evidence"],
             )
         )
-    elif height in (65, 78):
+    elif height in (65, 78, 84):
         holder_tx(
             dict(
                 operation="vault_bridge_deposit_propose",
@@ -116,7 +119,7 @@ def submit_vault_operation(height, ledger, work, tool, owner, holder, submit):
                 expires_at_height=1000,
             )
         )
-    elif height == 66:
+    elif height in (66, 85):
         holder_tx(
             dict(
                 operation="vault_bridge_deposit_attest",
@@ -128,13 +131,25 @@ def submit_vault_operation(height, ledger, work, tool, owner, holder, submit):
                 **{"pass": True},
             )
         )
-    elif height == 67:
+    elif height in (67, 86):
         holder_tx(
             dict(
                 operation="vault_bridge_deposit_finalize",
                 **base,
                 finalizer=holder,
                 evidence_root=deposit["root"],
+            )
+        )
+    elif height == 87:
+        holder_tx(
+            dict(
+                operation="vault_bridge_deposit_claim",
+                **base,
+                claimer=holder,
+                recipient=holder,
+                policy_hash=policy,
+                evidence_root=deposit["root"],
+                amount_atoms=deposit["evidence"]["amount_atoms"],
             )
         )
     elif height == 79:
