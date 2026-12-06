@@ -1,5 +1,6 @@
 //! A write journal travels with each speculative copy. Shared borrows expose the
 //! original collection. Every mutable borrow goes through a recording operation.
+use super::LedgerRecord;
 use imbl::OrdSet;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -22,6 +23,8 @@ struct Journal<K: Ord + Clone> {
     epoch: Arc<()>,
     field: u8,
     keys: OrdSet<K>,
+    old_keys: OrdSet<Vec<u8>>,
+    invalid: bool,
 }
 
 impl<C, K: Ord + Clone> Tracked<C, K> {
@@ -30,6 +33,8 @@ impl<C, K: Ord + Clone> Tracked<C, K> {
             epoch: epoch.clone(),
             field,
             keys: OrdSet::new(),
+            old_keys: OrdSet::new(),
+            invalid: false,
         });
     }
     pub(super) fn touched(&self, epoch: &Arc<()>, field: u8) -> Option<&OrdSet<K>> {
@@ -111,87 +116,170 @@ impl<T, I: std::slice::SliceIndex<[T]>> Index<I> for LedgerVec<T> {
         &self.inner[index]
     }
 }
-impl<T> IndexMut<usize> for LedgerVec<T> {
+impl<T: LedgerRecord> IndexMut<usize> for LedgerVec<T> {
     fn index_mut(&mut self, index: usize) -> &mut T {
-        self.mark(index);
+        self.touch(index);
         &mut self.inner[index]
     }
 }
-impl<T> LedgerVec<T> {
+impl Journal<usize> {
+    fn touch<T: LedgerRecord>(&mut self, i: usize, row: &T) {
+        if !self.keys.contains(&i) {
+            match row.keys(self.field) {
+                Ok(keys) => self.old_keys.extend(keys),
+                Err(_) => self.invalid = true,
+            }
+            self.keys.insert(i);
+        }
+    }
+}
+
+impl<T: LedgerRecord> LedgerVec<T> {
+    pub(super) fn edits(
+        &self,
+        epoch: &Arc<()>,
+        tag: u8,
+    ) -> Option<(&OrdSet<usize>, &OrdSet<Vec<u8>>)> {
+        let slots = self.touched(epoch, tag)?;
+        let journal = self.journal.as_ref()?;
+        (!journal.invalid).then_some((slots, &journal.old_keys))
+    }
+    fn touch(&mut self, i: usize) {
+        if let (Some(j), Some(row)) = (&mut self.journal, self.inner.get(i)) {
+            j.touch(i, row);
+        }
+    }
     pub fn push(&mut self, value: T) {
         self.mark(self.len());
         self.inner.push(value);
     }
     pub fn pop(&mut self) -> Option<T> {
         let i = self.len().checked_sub(1)?;
-        self.mark(i);
+        self.touch(i);
+        if let Some(j) = &mut self.journal {
+            j.keys.remove(&i);
+        }
         self.inner.pop()
     }
     pub fn get_mut(&mut self, i: usize) -> Option<&mut T> {
-        self.mark(i);
+        self.touch(i);
         self.inner.get_mut(i)
     }
     pub fn first_mut(&mut self) -> Option<&mut T> {
         self.get_mut(0)
     }
-    pub fn reverse(&mut self) {
-        for i in 0..self.len() {
-            self.mark(i);
-        }
-        self.inner.reverse();
-    }
     pub fn last_mut(&mut self) -> Option<&mut T> {
         self.get_mut(self.len().checked_sub(1)?)
     }
+    pub fn reverse(&mut self) {
+        let len = self.len();
+        if let Some(j) = &mut self.journal {
+            if super::order::is_order_tag(128 + j.field) {
+                for (i, row) in self.inner.iter().enumerate() {
+                    j.touch(i, row);
+                }
+            }
+            j.keys = j.keys.iter().map(|i| len - 1 - i).collect();
+        }
+        self.inner.reverse();
+    }
     pub fn swap_remove(&mut self, i: usize) -> T {
-        self.mark(i);
-        self.mark(self.len() - 1);
+        let last = self.len() - 1;
+        if self
+            .journal
+            .as_ref()
+            .is_some_and(|j| super::order::is_order_tag(128 + j.field))
+        {
+            self.touch(last);
+            self.touch(i + 1);
+        }
+        self.touch(i);
+        if let Some(j) = &mut self.journal {
+            j.keys.remove(&i);
+            if j.keys.remove(&last).is_some() && last != i {
+                j.keys.insert(i);
+            }
+        }
         self.inner.swap_remove(i)
     }
     pub fn remove(&mut self, i: usize) -> T {
-        for index in i..self.len() {
-            self.mark(index);
+        if self
+            .journal
+            .as_ref()
+            .is_some_and(|j| super::order::is_order_tag(128 + j.field))
+        {
+            self.touch(i + 1);
+        }
+        self.touch(i);
+        if let Some(j) = &mut self.journal {
+            j.keys.remove(&i);
+            j.keys = j
+                .keys
+                .iter()
+                .map(|&k| if k > i { k - 1 } else { k })
+                .collect();
         }
         self.inner.remove(i)
     }
     pub fn truncate(&mut self, len: usize) {
-        for i in len..self.len() {
-            self.mark(i);
+        while self.len() > len {
+            self.pop();
         }
-        self.inner.truncate(len)
     }
     pub fn clear(&mut self) {
         self.truncate(0);
     }
     pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
-        let mut first = None;
-        let mut i = 0;
-        let len = self.len();
-        self.inner.retain(|value| {
-            let kept = keep(value);
-            if !kept && first.is_none() {
-                first = Some(i);
-            }
-            i += 1;
-            kept
-        });
-        for i in first.unwrap_or(len)..len {
-            self.mark(i);
-        }
-    }
-    pub fn sort_by_key<B: Ord>(&mut self, mut key: impl FnMut(&T) -> B) {
         if self.journal.is_none() {
-            self.inner.sort_by_key(key);
+            self.inner.retain(keep);
             return;
         }
-        let mut order: Vec<_> = (0..self.len()).collect();
+        // Finish caller code before touching the vector or its journal.
+        let retained = self.iter().map(&mut keep).collect::<Vec<_>>();
+        let mut dirty = OrdSet::new();
+        let mut new = 0;
+        let journal = self.journal.as_mut().unwrap();
+        for (old, &kept) in retained.iter().enumerate() {
+            if kept {
+                if old > 0 && !retained[old - 1] && super::order::is_order_tag(128 + journal.field)
+                {
+                    journal.touch(old, &self.inner[old]);
+                }
+                if journal.keys.contains(&old) {
+                    dirty.insert(new);
+                }
+                new += 1;
+            } else {
+                journal.touch(old, &self.inner[old]);
+            }
+        }
+        journal.keys = dirty;
+        let mut mask = retained.into_iter();
+        self.inner.retain(|_| mask.next().unwrap());
+    }
+    pub fn sort_by_key<B: Ord>(&mut self, mut key: impl FnMut(&T) -> B) {
+        let Some(j) = &mut self.journal else {
+            self.inner.sort_by_key(key);
+            return;
+        };
+        let mut order: Vec<_> = (0..self.inner.len()).collect();
         order.sort_by_key(|&i| key(&self.inner[i]));
-        // order[new] = old. Rotate each nontrivial cycle using swaps.
+        if super::order::is_order_tag(128 + j.field) {
+            for (new, &old) in order.iter().enumerate() {
+                if new.checked_sub(1).map(|i| order[i]) != old.checked_sub(1) {
+                    j.touch(old, &self.inner[old]);
+                }
+            }
+        }
+        j.keys = order
+            .iter()
+            .enumerate()
+            .filter_map(|(new, old)| j.keys.contains(old).then_some(new))
+            .collect();
         for start in 0..order.len() {
             let mut i = start;
             while order[i] != i {
                 let next = std::mem::replace(&mut order[i], i);
-                self.mark(i);
                 if next == start {
                     break;
                 }
@@ -202,13 +290,9 @@ impl<T> LedgerVec<T> {
     }
     pub fn sort(&mut self)
     where
-        T: Ord,
+        T: Ord + Clone,
     {
-        // The sort touches the collection as a whole.
-        for i in 0..self.len() {
-            self.mark(i);
-        }
-        self.inner.sort();
+        self.sort_by_key(|v| v.clone());
     }
     pub fn iter_mut(&mut self) -> MutRows<'_, T> {
         MutRows {
@@ -217,7 +301,7 @@ impl<T> LedgerVec<T> {
         }
     }
 }
-impl<T> Extend<T> for LedgerVec<T> {
+impl<T: LedgerRecord> Extend<T> for LedgerVec<T> {
     fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
         for value in iter {
             self.push(value);
@@ -233,7 +317,7 @@ pub struct MutRows<'a, T> {
     rows: std::iter::Enumerate<std::slice::IterMut<'a, T>>,
     journal: Option<&'a mut Journal<usize>>,
 }
-impl<'a, T> MutRows<'a, T> {
+impl<'a, T: LedgerRecord> MutRows<'a, T> {
     /// The predicate gets a shared borrow. Journal only rows yielded mutably.
     pub fn filter<P>(self, mut predicate: P) -> impl Iterator<Item = &'a mut T>
     where
@@ -245,18 +329,18 @@ impl<'a, T> MutRows<'a, T> {
                 return None;
             }
             if let Some(j) = &mut journal {
-                j.keys.insert(i);
+                j.touch(i, row);
             }
             Some(row)
         })
     }
 }
-impl<'a, T> Iterator for MutRows<'a, T> {
+impl<'a, T: LedgerRecord> Iterator for MutRows<'a, T> {
     type Item = &'a mut T;
     fn next(&mut self) -> Option<Self::Item> {
         let (i, row) = self.rows.next()?;
         if let Some(j) = &mut self.journal {
-            j.keys.insert(i);
+            j.touch(i, row);
         }
         Some(row)
     }
@@ -267,12 +351,12 @@ impl<'a, T> Iterator for MutRows<'a, T> {
         // find's predicate only has a shared borrow. Only its result can change.
         let (i, row) = self.rows.find(|(_, row)| predicate(row))?;
         if let Some(j) = &mut self.journal {
-            j.keys.insert(i);
+            j.touch(i, row);
         }
         Some(row)
     }
 }
-impl<'a, T> IntoIterator for &'a mut LedgerVec<T> {
+impl<'a, T: LedgerRecord> IntoIterator for &'a mut LedgerVec<T> {
     type Item = &'a mut T;
     type IntoIter = MutRows<'a, T>;
     fn into_iter(self) -> Self::IntoIter {
@@ -333,6 +417,11 @@ impl<T: PartialEq> PartialEq<LedgerVec<T>> for Vec<T> {
 mod tests {
     use super::*;
 
+    impl LedgerRecord for usize {
+        fn identity(&self) -> std::io::Result<Vec<u8>> {
+            Ok(self.to_be_bytes().to_vec())
+        }
+    }
     #[test]
     fn scanning_for_a_mutable_row_only_marks_the_result() {
         let mut rows = LedgerVec::from((0..10_000).collect::<Vec<_>>());

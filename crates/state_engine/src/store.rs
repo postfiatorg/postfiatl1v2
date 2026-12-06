@@ -296,6 +296,11 @@ enum Retired {
 }
 impl Drop for Engine {
     fn drop(&mut self) {
+        // A reopened writer can collect old segments immediately. Finish releasing
+        // our own background cut leases before handing the writer lock to it.
+        for worker in self.reclaim.drain(..) {
+            let _ = worker.join();
+        }
         // Release explicitly even when a concurrent fork briefly inherits our FD.
         let _ = self._lock.unlock();
     }

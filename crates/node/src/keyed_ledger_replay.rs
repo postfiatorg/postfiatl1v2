@@ -9,7 +9,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-thread_local! { static ENABLED: Cell<bool> = const { Cell::new(false) }; }
+thread_local! {
+    static ENABLED: Cell<bool> = const { Cell::new(false) };
+    static REVERSE: Cell<bool> = const { Cell::new(false) };
+    static ROOTS: std::cell::RefCell<Vec<Hash>> = const {std::cell::RefCell::new(Vec::new())};
+}
+pub(super) fn reversed() -> bool {
+    REVERSE.get()
+}
 
 const EVENTS: [&str; 7] = [
     "interpreter finished",
@@ -75,9 +82,11 @@ impl Probe {
             return Ok(None);
         }
         let directory = tempfile::tempdir()?;
-        let capture = std::env::var_os("POSTFIAT_LEDGER_HEIGHT_2000_CAPTURE").map(PathBuf::from);
+        let capture = std::env::var_os("POSTFIAT_LEDGER_HEIGHT_2000_CAPTURE")
+            .map(PathBuf::from)
+            .filter(|_| !reversed());
         // A phase run omits the independent redb benchmark and its disk traffic.
-        let baseline = if capture.is_none() {
+        let baseline = if capture.is_none() && !reversed() {
             Some(LedgerWorkFixture::create(
                 &directory.path().join("whole"),
                 ledger,
@@ -138,13 +147,14 @@ impl Probe {
             },
             None,
         )?;
-        let (restored, mirror) = crate::keyed_ledger::restore_ledger(&engine.view()?)?;
-        if restored != *ledger {
+        let (restored, _) = crate::keyed_ledger::restore_ledger(&engine.view()?)?;
+        if entries(&restored)? != entries(ledger)? {
             return Err(io::Error::other(
                 "restored genesis differs from replay origin",
             ));
         }
-        *ledger = restored;
+        // Retain the historical execution layout for byte-exact legacy replay.
+        let mirror = Mirror::new(ledger)?;
         Ok(Some(Self {
             mirror,
             engine,
@@ -154,6 +164,56 @@ impl Probe {
             phases,
             _directory: directory,
         }))
+    }
+
+    pub(super) fn restored_effects(
+        &self,
+        effects: &[postfiat_types::FastPayVersionFenceV1],
+        fee_activation: Option<u64>,
+    ) -> io::Result<LedgerState> {
+        let (child, parent) = crate::keyed_ledger::restore_fastpay_candidate(
+            &self.engine.view()?,
+            effects,
+            fee_activation,
+        )?;
+        let delta = parent.pending_attached(&child)?;
+        let mut applied = parent.rows().clone();
+        for (key, change) in delta {
+            match change {
+                Some(v) => {
+                    applied.insert(key, v);
+                }
+                None => {
+                    applied.remove(&key);
+                }
+            }
+        }
+        assert!(
+            applied == entries(&child)?,
+            "recovered epoch omitted FastPay writes"
+        );
+        Ok(child)
+    }
+
+    pub(super) fn check_archive_tip(&self, live: &LedgerState) -> io::Result<()> {
+        let rows = entries(live)?;
+        let view = self.engine.view()?;
+        assert!(
+            &rows == self.mirror.rows(),
+            "archive producer rows differ from replay tip"
+        );
+        assert_eq!(
+            bare_root(rows)?,
+            view.root(),
+            "archive producer root differs from replay tip"
+        );
+        println!(
+            "LEDGER_ARCHIVE_TIP {} {} {}",
+            view.height(),
+            view.rows(),
+            postfiat_crypto_provider::bytes_to_hex(&view.root())
+        );
+        Ok(())
     }
 
     pub(super) fn block(
@@ -235,11 +295,29 @@ impl Probe {
         }
         let whole = started.elapsed();
 
-        if self.capture.is_some() && ![100, 1000, 1999, 2000, 2259].contains(&height) {
+        let view = self.engine.view()?;
+        let actual = view.root();
+        if reversed() {
+            ROOTS.with_borrow(|roots| {
+                assert_eq!(
+                    roots[height as usize - 1],
+                    actual,
+                    "different arrival-order post-block root at {height}"
+                )
+            });
+            println!(
+                "LEDGER_REVERSE {height},{}",
+                postfiat_crypto_provider::bytes_to_hex(&actual)
+            );
             return Ok(());
         }
+        ROOTS.with_borrow_mut(|roots| roots.push(actual));
+        println!(
+            "LEDGER_ROOT {height},{},{}",
+            block.fastpay_pre_state_effects.len(),
+            postfiat_crypto_provider::bytes_to_hex(&actual)
+        );
         let full = entries(ledger)?;
-        let view = self.engine.view()?;
         assert_eq!(view.rows(), full.len() as u64, "row count at {height}");
         view.visit(|k, v| {
             if full.get(k).map(Vec::as_slice) != Some(v) {
@@ -260,9 +338,8 @@ impl Probe {
                 view.root(),
                 "full root at {height}"
             );
-            assert_eq!(
-                postfiat_types::keyed_ledger::decode(&full)?,
-                *ledger,
+            assert!(
+                entries(&postfiat_types::keyed_ledger::decode(&full)?)? == full,
                 "round trip at {height}"
             );
         }
@@ -274,7 +351,7 @@ impl Probe {
             .map(|tag| {
                 postfiat_types::keyed_ledger::FIELDS
                     .iter()
-                    .find(|f| f.0 == tag)
+                    .find(|f| f.0 == (tag & 127))
                     .unwrap()
                     .1
             })
@@ -296,11 +373,16 @@ fn archived_ledger_rows() {
     let path = std::env::var_os("POSTFIAT_LEDGER_ARCHIVE").expect("imported archive path");
     let store = NodeStore::try_new_read_only(PathBuf::from(path)).unwrap();
     ENABLED.set(true);
-    let result = crate::block_replay_wallet::verify_blocks_read_only(&store);
+    ROOTS.with_borrow_mut(Vec::clear);
+    for reverse in [false, true] {
+        REVERSE.set(reverse);
+        let report = crate::block_replay_wallet::verify_blocks_read_only(&store).unwrap();
+        assert!(report.verified);
+        assert_eq!(report.block_count, 2259);
+    }
+    assert_eq!(ROOTS.with_borrow(Vec::len), 2259);
+    REVERSE.set(false);
     ENABLED.set(false);
-    let report = result.unwrap();
-    assert!(report.verified);
-    assert_eq!(report.block_count, 2259);
 }
 
 #[test]

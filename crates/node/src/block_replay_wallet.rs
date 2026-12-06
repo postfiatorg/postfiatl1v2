@@ -2305,10 +2305,30 @@ pub(super) fn verify_replayed_blocks_with_exports(
                 ));
             }
         }
+        #[cfg(all(test, feature = "keyed-ledger"))]
+        let alternate = if let Some(probe) =
+            keyed_probe.as_ref().filter(|_| block.header.height == 254)
+        {
+            let mut reverse = block.fastpay_pre_state_effects.clone();
+            reverse.reverse();
+            Some(probe.restored_effects(&reverse, governance.fastpay_fee_v1_activation_height())?)
+        } else {
+            None
+        };
+        let effects = &block.fastpay_pre_state_effects;
+        #[cfg(all(test, feature = "keyed-ledger"))]
+        let reverse;
+        #[cfg(all(test, feature = "keyed-ledger"))]
+        let effects = if crate::keyed_ledger_replay::reversed() && effects.len() > 1 {
+            reverse = effects.iter().rev().cloned().collect::<Vec<_>>();
+            &reverse
+        } else {
+            effects
+        };
         replay_confirmed_fastpay_fences_dependency_ordered(
             &mut ledger,
             &shielded,
-            &block.fastpay_pre_state_effects,
+            effects,
             governance.fastpay_fee_v1_activation_height(),
         )
         .map_err(|error| {
@@ -2320,6 +2340,27 @@ pub(super) fn verify_replayed_blocks_with_exports(
                 ),
             )
         })?;
+        #[cfg(all(test, feature = "keyed-ledger"))]
+        if let Some(other) = alternate {
+            let left = postfiat_types::keyed_ledger::entries(&other)?;
+            let right = postfiat_types::keyed_ledger::entries(&ledger)?;
+            assert!(
+                left == right,
+                "FastPay arrival-order entries at {}",
+                block.header.height
+            );
+            assert_eq!(
+                postfiat_state_engine::bare_root(left)?,
+                postfiat_state_engine::bare_root(right)?,
+                "FastPay arrival-order root at {}",
+                block.header.height
+            );
+            println!(
+                "LEDGER_REORDER {} {}",
+                block.header.height,
+                block.fastpay_pre_state_effects.len()
+            );
+        }
         let native_supply_before = native_pft_live_total(&ledger, &shielded)?;
         if ordered_batches.contains(&block.header.batch_id) {
             return Err(io::Error::new(
@@ -2733,6 +2774,11 @@ pub(super) fn verify_replayed_blocks_with_exports(
                 ),
             ));
         }
+    }
+
+    #[cfg(all(test, feature = "keyed-ledger"))]
+    if let Some(probe) = &keyed_probe {
+        probe.check_archive_tip(&live_ledger)?;
     }
 
     validate_fastpay_pre_state_effects(&tip_fastpay_effects)?;

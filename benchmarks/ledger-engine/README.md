@@ -2,17 +2,48 @@
 
 The opt-in Cargo feature `postfiat-node/keyed-ledger` exposes a lossless projection and change journal for the current `LedgerState`. The default node keeps its existing Rust collections, execution, root and commit. This slice has no genesis or activation.
 
-## Row contract
+## Experimental row projection
 
-The exhaustive inventory is in [keyed_ledger/mod.rs](../../crates/types/src/keyed_ledger/mod.rs). A key starts with a fixed one-byte field tag. A vector appends its unsigned eight-byte big-endian position. A map appends its exact UTF-8 key, including an empty key. A present option has no suffix. An absent option and an empty collection contribute no rows. Each value is compact JSON from the typed Rust serializer using the pinned dependencies. The decoder rejects noncanonical encodings, unknown tags, gaps, malformed suffixes and orphan certificates.
+The archive experiment maps valid, uniquely identified records from the carried-over node. Each key begins with its one-byte namespace. Text IDs use their exact UTF-8 bytes, digest wrappers use their raw bytes and standalone epochs use big-endian u64. Composite identities use the typed tuples in [identity.rs](../../crates/types/src/keyed_ledger/identity.rs). Duplicate identities are errors on both initialization and incremental writes. Reload preserves all fields and reconstructs unordered collections in raw-key order.
 
-Tags 30 and 31 store recovery reveal and fence metadata as ordered tuples. Tags 54 and 55 store the embedded certificate at the same position. A reveal requires a certificate. A fence can have none. [certificates.rs](../../crates/types/src/keyed_ledger/certificates.rs) specifies the tuple order. Existing checkpoint certificates each occupy a row of tag 40.
+| LedgerState collection | Identity | Treatment of order in finalized state |
+|---|---|---|
+| accounts | address | Unordered. Transfers address the account. |
+| asset_definitions | asset_id | Unordered. Execution resolves the issued asset by ID. |
+| trustlines | trustline_id | Unordered. Pruning a line deletes its own entry. |
+| escrows, nfts, offers | escrow_id, nft_id, offer_id | Unordered. The order book breaks price and time ties with the offer ID. |
+| nav_assets, nav_reserve_packets, nav_redemptions | asset_id, packet_id, redemption_id | Unordered. Finalization identifies the packet and pays all eligible challenge bonds. |
+| nav_proof_profiles, nav_attestors | profile_id, address | Unordered. The pinned-policy resolver rejects an ambiguous result without a unique active profile. |
+| yolo_target_registrations, yolo_target_receipts | registration_id within each namespace | Unordered. |
+| market_ops_policies | program, policy, parameter, venue, pool, hook, activation epoch | Unordered. Envelope execution tests for existence of a matching policy. |
+| market_ops_envelopes | asset_id and epoch | Unordered. The ledger prohibits two envelopes for the pair. |
+| fx_fix_states, fx_fix_reservations | packet hash, reservation_id | Unordered. |
+| vault_bridge_receipts | receipt_id | Predecessor link. Redemption top-up takes the first eligible receipts until funded. |
+| vault_bridge_bucket_states | bucket_id | Predecessor link. Solana exit selects the first bucket matching its payout predicate. |
+| vault_bridge_allocations, vault_bridge_redemptions | allocation_id, redemption_id | Unordered. Supply allocation release sorts by creation height and allocation ID. |
+| vault_bridge_deposits | asset_id and evidence_root | Predecessor link. The lifecycle selection may match more than one deposit under a policy. |
+| pftl_uniswap_routes, pftl_uniswap_source_custody, pftl_uniswap_receipts | route_id, (route_id, asset_id), receipt_hash | Unordered for execution. |
+| owned_objects | object ID | Unordered. A swap removal moves another object in local memory. |
+| fastpay_recovery_committees, fastswap_committees | committee epoch in each namespace | Predecessor links. Committee activation and signing consult the last committee. |
+| fastpay_recovery_reveals, fastpay_version_fences | certificate_digest, lock_id | Unordered. Decision selection sorts eligible reveals. Local speculative rollback has a separate application sequence. |
+| reveal and fence certificate bodies | certificate_digest in each body namespace | Unordered. Owner metadata carries an optional reference. |
+| fast_lane_reserves, fast_lane_deposit_receipts, redeemed_fast_lane_exit_claims | asset ID, deposit ID, exit claim ID | Unordered. Checkpoint construction sorts contributing IDs. |
+| fast_lane_asset_rules, fast_lane_holder_permits, fastswap_policy_snapshots | rule_hash(), permit_id, policy_hash | Unordered. Execution selects the registered digest or permit. |
+| fast_lane_prepare_fences | committee epoch and policy epoch | Unordered. Registration requires a unique pair. |
+| fast_lane_checkpoint_anchors | checkpoint_id() from the signed checkpoint | Predecessor link. New anchors extend the last checkpoint. |
+| ethereum_arbitrum_finality_states, arc_finality_states, fast_ingress_campaigns | route_profile_hash and route_epoch | Predecessor links. Carried-over execution also selects the first matching policy hash without specifying an epoch. |
+| beacon_finality_states | route_profile_hash and route_epoch | Unordered. The beacon update selects both fields. |
+| external_lanes | lane_id | Unordered. Releases and exports name a lane. |
+| collected_private_fees, additional_solana_routes, nfts_by_id, used_nft_serials, nft_collection_policies, asset_bridge_holds, revoked_fast_lane_holder_permits | existing map key | Unordered. |
+| fastpay_recovery_policy, fastswap_activation_height, solana_route | singleton namespace | An absent value has no entry. |
 
-Position keys preserve every vector order, duplicate identity and swap-removal result. A middle `Vec::remove` changes the positions of the surviving suffix. Its write count can grow with the length of that suffix. An account lookup by address still uses the existing execution lookup. This format commits vector order even where the historical root sorted a collection.
+Each predecessor is a separate small row under namespace 128 + the data tag and the same record identity. A missing predecessor denotes the first element. Decode requires exactly one chain containing all records. The storage format keeps nested fields and signed arrays in their original order. The table covers top-level ledger collections. [Order links](../../crates/types/src/keyed_ledger/order.rs) · [Vault execution](../../crates/execution/src/nav_vault_asset_execution.rs) · [Order book](../../crates/execution/src/fees_offer_planning.rs) · [Checkpoint execution](../../crates/execution/src/fastswap_checkpoint.rs)
+
+Values use the slice's compact typed JSON. Certified metadata prefixes its tuple with a zero or one byte and, when a body exists, a u32 length and its digest text. The all-fields fixture pins the framed key/value stream to a golden digest. A field or serializer change that alters that fixture requires a codec decision. The port still needs its versioned, normative row registry before activating a signed root.
 
 ## Change detection
 
-`Mirror::new` folds the initial state and arms the collections. `Mirror::advance` compares final bytes at journaled positions or map keys, emits sorted net inserts, updates and deletions, then marks the next parent. The journal travels with a speculative clone. A failed branch can be dropped. An assigned or deserialized replacement has a different epoch and only its field namespace needs a full comparison. The Solana client option participates in the journal. The fixed-shape recovery policy and activation height are checked each block. The in-memory mirror holds one encoded copy of the ledger.
+The mirror retains one encoded copy of the parent. Each speculative clone records the old identities it touches and the slots where it can have new values. Sorting and removal relocate dirty slots. Projection checks final bytes, removes obsolete identities and rejects duplicates. The storage callback must succeed before a new epoch publishes. A durable commit rejects a detached candidate. Recovery rebuilds the authenticated parent and replays pending certificates on its armed collections. The test measures this recovery separately from the steady-state projection.
 
 The [generated transaction inventory](transaction-fields.csv) follows the existing Rust dispatch arms and ledger-taking helpers. It lists candidate writes over branches, including fees. The runtime journal uses the actual mutable access. Bridge actions change the separate bridge domain. Shielded, governance and ordered-history state also have independent commitments.
 
@@ -47,9 +78,9 @@ Set `POSTFIAT_MAIN_LEDGER_SCRATCH` to a new directory path with an existing pare
 
 Regenerate the source inventory with `python3 benchmarks/ledger-engine/transaction-fields.py > benchmarks/ledger-engine/transaction-fields.csv` in a Python environment with `tree-sitter` and `tree-sitter-rust`. The generator checks dispatch coverage against the Rust enums.
 
-## Archived chain result
+## Original position-key benchmark
 
-Both replays verified all 2,259 blocks. Every authenticated engine entry and count matched the full mapping after every block. The final archived ledger contains 3,981 rows. Its bare SBK1 digest is `e8177fe238fdc89bb54d0aefd7a0205186a3e8f84151b0ceb8878800cbc66430c103373cfc0523ba372fed1a79a3dc62`.
+Both replays verified all 2,259 blocks. Every authenticated engine entry and count matched the full mapping after every block. The archive producer’s ledger.json contained 3,981 position-keyed rows. The digest below was computed from that file. The original run did not record the replayed engine tip digest. The producer digest was `e8177fe238fdc89bb54d0aefd7a0205186a3e8f84151b0ceb8878800cbc66430c103373cfc0523ba372fed1a79a3dc62`.
 
 | Height | Changed rows | Diff + engine commit (ms) | Main ledger storage (ms) | Main primary state root (ms) | Main sum (ms) |
 |---:|---:|---:|---:|---:|---:|
@@ -62,7 +93,7 @@ Both replays verified all 2,259 blocks. Every authenticated engine entry and cou
 
 ## Isolating height 2,000
 
-Set `POSTFIAT_LEDGER_HEIGHT_2000_CAPTURE` to a fresh directory and run the ignored archive test above. This mode checks all historical blocks and retains the parent rows and the two executed writes at height 2,000. It skips the redb timing pass, compares every row at heights 100, 1,000, 1,999, 2,000 and 2,259, and samples the full SBK1 fold at four of those heights. Leave the variable unset for the original every-height full-row comparison.
+Set `POSTFIAT_LEDGER_HEIGHT_2000_CAPTURE` to a fresh directory and run the ignored archive test above. This mode checks all historical blocks and retains the parent rows and the two executed writes at height 2,000. It skips the redb timing pass, compares every row at every height, and samples the full SBK1 fold at four heights. A second replay reverses the pending FastPay list before dependency selection and checks every post-block root against the first replay.
 
 `LEDGER_PHASE_US` gives height, changed keys, projection, interpreter setup, authenticated path lookup, parent value checks, record encoding, tree staging, append, sync, and total microseconds. Capture-file writes are excluded. Phase durations include scheduling and work between the named engine events.
 

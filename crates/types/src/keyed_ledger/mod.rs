@@ -1,10 +1,10 @@
-//! Lossless row projection of the existing LedgerState. Field tags are fixed
-//! by the schema below. Vector suffixes are u64 big-endian positions, map
-//! suffixes are the exact UTF-8 key, and option keys have no suffix. None has
-//! no row. Values are compact serde_json encodings of the individual typed row.
+//! Identity-keyed projection of the existing LedgerState.
 mod certificates;
+mod identity;
+mod order;
 mod tracked;
 use super::LedgerState;
+pub use identity::LedgerRecord;
 use serde::{de::DeserializeOwned, Serialize};
 use std::{collections::BTreeMap, io, sync::Arc};
 pub use tracked::{LedgerMap, LedgerOption, LedgerVec};
@@ -31,10 +31,6 @@ fn key(tag: u8, suffix: &[u8]) -> Vec<u8> {
     k.extend_from_slice(suffix);
     k
 }
-fn pos(i: usize) -> [u8; 8] {
-    (i as u64).to_be_bytes()
-}
-
 trait Field {
     fn all(&self, tag: u8, out: &mut Rows) -> io::Result<()>;
     fn restore(&mut self, suffix: &[u8], value: &[u8]) -> io::Result<()>;
@@ -52,29 +48,51 @@ fn replaced(field: &impl Field, tag: u8, mirror: &Mirror, out: &mut Changes) -> 
     }
     Ok(())
 }
-impl<T: Serialize + DeserializeOwned> Field for LedgerVec<T> {
+impl<T: LedgerRecord> Field for LedgerVec<T> {
     fn all(&self, tag: u8, out: &mut Rows) -> io::Result<()> {
-        for (i, v) in self.iter().enumerate() {
-            out.insert(key(tag, &pos(i)), encode(v)?);
+        for value in self {
+            value.write_rows(tag, out)?;
         }
         Ok(())
     }
     fn restore(&mut self, suffix: &[u8], value: &[u8]) -> io::Result<()> {
-        if suffix != pos(self.len()) {
-            return Err(bad("missing or invalid ledger vector position"));
+        let record: T = read(value)?;
+        if record.identity()? != suffix {
+            return Err(bad("wrong record identity"));
         }
-        self.push(read(value)?);
+        self.push(record);
         Ok(())
     }
     fn arm_field(&mut self, epoch: &Arc<()>, tag: u8) {
         self.arm(epoch, tag);
     }
     fn changes(&self, tag: u8, mirror: &Mirror, out: &mut Changes) -> io::Result<()> {
-        let Some(slots) = self.touched(&mirror.epoch, tag) else {
-            return replaced(self, tag, mirror, out);
+        let Some((slots, old)) = self.edits(&mirror.epoch, tag) else {
+            let mut current = Rows::new();
+            self.all(tag, &mut current)?;
+            mirror.compare_namespace(tag, &current, out);
+            if matches!(tag, 30 | 31) {
+                mirror.compare_namespace(tag + 24, &current, out);
+            }
+            for (k, v) in current {
+                mirror.compare(k, Some(v), out);
+            }
+            return Ok(());
         };
-        for &i in slots {
-            mirror.compare(key(tag, &pos(i)), self.get(i).map(encode).transpose()?, out);
+        let mut current = Rows::new();
+        for &slot in slots {
+            self[slot].write_rows(tag, &mut current)?;
+        }
+        for k in old {
+            if !current.contains_key(k) {
+                mirror.compare(k.clone(), None, out);
+            }
+        }
+        for (k, v) in current {
+            if mirror.rows.contains_key(&k) && !old.contains(&k) {
+                return Err(bad("duplicate ledger record identity"));
+            }
+            mirror.compare(k, Some(v), out);
         }
         Ok(())
     }
@@ -200,9 +218,18 @@ impl Mirror {
     pub fn pending(&self, ledger: &LedgerState) -> io::Result<Changes> {
         changes(ledger, self)
     }
+    /// Use this on a durable block path. A cache miss must recover the authenticated
+    /// parent and replay pending FastPay certificates, never arm the post-effect state.
+    pub fn pending_attached(&self, ledger: &LedgerState) -> io::Result<Changes> {
+        if !attached(ledger, &self.epoch) {
+            return Err(bad("detached ledger epoch"));
+        }
+        self.pending(ledger)
+    }
     /// Advance an in-memory projection with no external durability requirement.
     pub fn advance(&mut self, ledger: &mut LedgerState) -> io::Result<Changes> {
-        self.advance_after(ledger, |_| Ok(()))
+        let delta = self.pending(ledger)?;
+        Ok(self.publish(ledger, delta))
     }
     /// Publish the new projection only after the caller's durable commit succeeds.
     pub fn advance_after(
@@ -210,8 +237,11 @@ impl Mirror {
         ledger: &mut LedgerState,
         submit: impl FnOnce(&Changes) -> io::Result<()>,
     ) -> io::Result<Changes> {
-        let delta = self.pending(ledger)?;
+        let delta = self.pending_attached(ledger)?;
         submit(&delta)?;
+        Ok(self.publish(ledger, delta))
+    }
+    fn publish(&mut self, ledger: &mut LedgerState, delta: Changes) -> Changes {
         for (k, v) in &delta {
             match v {
                 Some(bytes) => {
@@ -224,7 +254,7 @@ impl Mirror {
         }
         self.epoch = Arc::new(());
         arm(ledger, &self.epoch);
-        Ok(delta)
+        delta
     }
 }
 
@@ -246,7 +276,8 @@ macro_rules! schema {
             let LedgerState { $($owner,)* $($($field,)*)* } = ledger;
             let mut rows = Rows::new();
             $($($field.all($tag, &mut rows)?;)*)*
-            $(certificates::all($owner, $meta, $cert, &mut rows)?;)*
+            $($owner.all($meta, &mut rows)?;)*
+            order::all(ledger,&mut rows)?;
             Ok(rows)
         }
 
@@ -255,29 +286,34 @@ macro_rules! schema {
             for (k, v) in rows {
                 let (tag, suffix) = k.split_first().ok_or_else(|| bad("empty ledger key"))?;
                 #[deny(unreachable_patterns)]
-                match tag {
+                match *tag {
                     $(
                         $meta => certificates::restore(&mut ledger.$owner, suffix, v, $cert, rows)?,
-                        $cert => {
-                            if !rows.contains_key(&key($meta, suffix)) {
-                                return Err(bad("orphan ledger certificate"));
-                            }
-                        }
+                        $cert => {}
                     )*
                     $($($tag => ledger.$field.restore(suffix, v)?,)*)*
+                    tag if order::is_order_tag(tag) => {}
                     _ => return Err(bad("unknown ledger field")),
                 }
             }
+            order::restore(&mut ledger,rows)?;
+            if entries(&ledger)? != *rows { return Err(bad("noncanonical or orphan ledger row")); }
             Ok(ledger)
         }
 
         fn changes(ledger: &LedgerState, mirror: &Mirror) -> io::Result<Changes> {
             let mut delta = Changes::new();
             $($(ledger.$field.changes($tag, mirror, &mut delta)?;)*)*
-            $(certificates::changes(&ledger.$owner, $meta, $cert, mirror, &mut delta)?;)*
+            $(ledger.$owner.changes($meta, mirror, &mut delta)?;)*
+            order::changes(ledger,mirror,&mut delta)?;
             Ok(delta)
         }
 
+        fn attached(ledger:&LedgerState, epoch:&Arc<()>) -> bool {
+            // These collections are unrelated. Replacing one namespace in an
+            // otherwise attached candidate still permits a field-local diff.
+            $(ledger.$owner.touched(epoch,$meta).is_some() ||)* ledger.accounts.touched(epoch,1).is_some()
+        }
         fn arm(ledger: &mut LedgerState, epoch: &Arc<()>) {
             $(ledger.$owner.arm(epoch, $meta);)*
             $($(ledger.$field.arm_field(epoch, $tag);)*)*

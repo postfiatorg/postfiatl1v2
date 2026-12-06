@@ -8,8 +8,7 @@ use postfiat_types::{
 use std::io;
 
 /// Reconstruct the typed ledger from one pinned, authenticated engine view.
-/// Hash-path iteration is unordered with respect to vector slots. The decoder
-/// uses raw-key order and checks the canonical slot and certificate encodings.
+/// Raw identities and explicit order links reconstruct the execution collections.
 pub fn restore_ledger(view: &View) -> io::Result<(LedgerState, Mirror)> {
     let mut rows = Rows::new();
     view.visit(|k, v| {
@@ -17,6 +16,24 @@ pub fn restore_ledger(view: &View) -> io::Result<(LedgerState, Mirror)> {
         Ok(())
     })?;
     Mirror::from_rows(rows)
+}
+
+/// Rebuild pending FastPay state from a pinned block parent after a cache miss.
+/// The caller supplies the verified pending fences selected for this parent and
+/// its fee activation. The original armed epoch travels through certificate replay.
+pub fn restore_fastpay_candidate(
+    view: &View,
+    effects: &[postfiat_types::FastPayVersionFenceV1],
+    fee_activation: Option<u64>,
+) -> io::Result<(LedgerState, Mirror)> {
+    let (mut ledger, mirror) = restore_ledger(view)?;
+    crate::block_replay_wallet::replay_confirmed_fastpay_fences_dependency_ordered(
+        &mut ledger,
+        &crate::ShieldedState::empty(),
+        effects,
+        fee_activation,
+    )?;
+    Ok((ledger, mirror))
 }
 
 /// Independent full SBK1 fold for genesis and verification.
