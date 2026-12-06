@@ -64,7 +64,7 @@ impl Chain {
                 public_key_hex: String::new(),
                 signature_hex: "00".to_string(),
             })
-            .collect();
+            .collect::<Vec<_>>();
         self.blocks.push(BlockRecord {
             header: BlockHeader {
                 height,
@@ -85,7 +85,7 @@ impl Chain {
                     validators: (0..4).map(|index| format!("validator-{index}")).collect(),
                     quorum: 3,
                     registry_root: String::new(),
-                    votes,
+                    votes: votes.into(),
                 },
                 consensus_v2_commit: None,
                 block_hash: format!("{:096x}", 0xb10c_u64 * 1_000 + height),
@@ -397,6 +397,8 @@ fn the_same_block_committed_at_different_views_gives_the_same_answer() {
     block
         .certificate
         .votes
+        .legacy_mut()
+        .unwrap()
         .retain(|vote| vote.validator != "validator-1");
     block.certificate_id = "another certificate".to_string();
     let slow = at_view_zero.slow(3);

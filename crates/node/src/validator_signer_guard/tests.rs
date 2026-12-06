@@ -302,7 +302,7 @@ fn decoder_uses_outer_round_with_nested_qc_and_both_optional_roots() {
         valid_qc: Some(qc.clone()),
         timeout_certificate_id: Some("b".repeat(96)),
         proposer: v.validator.clone(),
-        signature: v.signature.clone(),
+        signature: v.signature.clone().into(),
     };
     let slot = decode_slot(
         &public(),

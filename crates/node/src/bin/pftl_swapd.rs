@@ -4,8 +4,8 @@ use postfiat_node::{
     capture_pftl_swap_state_identity, create_asset_orchard_ingress,
     create_asset_orchard_ingress_batch, create_asset_orchard_private_egress_batch,
     create_shielded_atomic_batch, find_pftl_swap_intent_replay_at, find_pftl_swap_quote,
-    live_consensus_v2_context, live_consensus_v2_timeout_qc_merge_activation_height,
-    load_pftl_swap_journal, load_pftl_swap_quote_store, read_consensus_v2_qc_graph_for_proposal,
+    live_consensus_v2_timeout_qc_merge_activation_height, load_pftl_swap_journal,
+    load_pftl_swap_quote_store, read_consensus_v2_qc_graph_for_proposal,
     record_pftl_swap_stage_timings, recover_pftl_swap_journal,
     revalidate_pftl_swap_quote_for_execution, simulate_shielded_batch, store_pftl_swap_quote,
     transition_pftl_swap_journal_entry, AssetOrchardIngressBatchOptions,
@@ -985,7 +985,8 @@ fn verify_processed_swap_finality(
         .consensus_v2_commit
         .as_ref()
         .ok_or_else(|| invalid_data("processed swap certificate omitted consensus-v2 finality"))?;
-    let (domain, validators) = live_consensus_v2_context(&config.data_dir)?;
+    let (domain, validators) =
+        postfiat_node::consensus_v2_context_for_height(&config.data_dir, certificate.block_height)?;
     if certificate.schema != BLOCK_CERTIFICATE_SCHEMA_V1
         || certificate.chain_id != domain.chain_id
         || certificate.genesis_hash != domain.genesis_hash
@@ -3021,8 +3022,8 @@ mod tests {
         let payload = serde_json::to_string(&batch).unwrap();
         let payload_hash = batch_archive_payload_hash(&genesis, "shielded", &batch_hash, &payload)
             .expect("hash finality test batch");
-        let (domain, validators) =
-            live_consensus_v2_context(&config.data_dir).expect("load finality test context");
+        let (domain, validators) = postfiat_node::live_consensus_v2_context(&config.data_dir)
+            .expect("load finality test context");
         let proposer = leader_for_view(&validators.validator_ids(), 1, 0)
             .expect("select finality test proposer");
         let proposer_index = validators
@@ -3127,7 +3128,7 @@ mod tests {
                 validators: commit.precommit_qc.validators.clone(),
                 quorum: commit.precommit_qc.quorum,
                 registry_root: String::new(),
-                votes: Vec::new(),
+                votes: Vec::new().into(),
             },
             fastpay_pre_state_effects: Vec::new(),
             consensus_v2_commit: Some(commit),
@@ -3339,6 +3340,8 @@ mod tests {
                 .expect("fixture commit")
                 .proposal
                 .signature
+                .legacy_mut()
+                .unwrap()
                 .signature_hex,
         );
         assert_processed_finality_rejected(
@@ -3354,7 +3357,9 @@ mod tests {
                 .as_mut()
                 .expect("fixture commit")
                 .prepare_qc
-                .votes[0]
+                .votes
+                .legacy_mut()
+                .unwrap()[0]
                 .signature
                 .signature_hex,
         );
@@ -3371,6 +3376,8 @@ mod tests {
             .expect("fixture commit")
             .precommit_qc
             .votes
+            .legacy_mut()
+            .unwrap()
             .pop();
         assert_processed_finality_rejected(
             &fixture,
@@ -3385,7 +3392,9 @@ mod tests {
                 .as_mut()
                 .expect("fixture commit")
                 .precommit_qc
-                .votes[0]
+                .votes
+                .legacy_mut()
+                .unwrap()[0]
                 .signature
                 .signature_hex,
         );

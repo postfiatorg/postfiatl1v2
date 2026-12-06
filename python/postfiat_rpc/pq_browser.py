@@ -16,6 +16,7 @@ import sqlite3
 import threading
 from urllib.parse import urlsplit
 
+from .compact_votes import accepting_voters
 from .client import Endpoint, PostFiatRpcClient, PQ_POOL_ID, private_action_hash, private_action_intent_id
 from .pq_wallet import issued_fee, local, snapshot, sync
 
@@ -240,7 +241,7 @@ class BrowserWallet:
         [block] = self.validator.blocks(from_height=h, limit=1)
         b = block["header"]
         cert = b["certificate"]
-        votes = {v["validator"] for v in cert["votes"] if v["accept"]}
+        votes = accepting_voters(self.validator, h, cert)
         check(r["accepted"] is True and b["height"] == h and b["batch_id"] == r["batch_id"]
               and r["transaction_id"] in block["receipt_ids"] and b["state_root"] == r["state_root"]
               and b["block_hash"] == r["block_hash"] and json.loads(r["finality"]["certificate_json"]) == cert

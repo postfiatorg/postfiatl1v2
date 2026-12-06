@@ -797,7 +797,11 @@ fn execute_in_process_standard_read(
             )
         }
         "validators" => {
-            let report = rpc_dispatch::rpc_validators_alias(dir)?;
+            let report = match rpc_param_opt_u64(params, "height")? {
+                Some(height) => postfiat_node::compact_vote_registry_at(&dir, height)
+                    .map_err(|e| e.to_string())?,
+                None => rpc_dispatch::rpc_validators_alias(dir)?,
+            };
             let target = report
                 .get("validator_count")
                 .and_then(serde_json::Value::as_u64)

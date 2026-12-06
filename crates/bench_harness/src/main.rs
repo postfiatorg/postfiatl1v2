@@ -203,7 +203,7 @@ fn modeled_certificate_json_bytes(
         validators,
         quorum,
         registry_root,
-        votes,
+        votes: votes.into(),
     };
     Ok(serde_json::to_vec(&certificate)?.len())
 }

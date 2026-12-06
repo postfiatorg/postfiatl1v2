@@ -2359,6 +2359,14 @@ pub(super) fn prepare_ordered_commit_timed<T: Serialize>(
                     "external block certificate requires validator registry",
                 )
             })?;
+            let compact_committee;
+            let (validators, registry) = if plan.genesis.compact_votes_at(height) {
+                compact_committee =
+                    consensus_artifacts::vote_registry_at(plan.governance, registry, height)?;
+                (compact_committee.0.as_slice(), &compact_committee.1)
+            } else {
+                (plan.certificate_validators, registry)
+            };
             if plan.external_certificate_preverified {
                 verify_preverified_external_block_certificate_timed(
                     plan.genesis,
@@ -2366,7 +2374,7 @@ pub(super) fn prepare_ordered_commit_timed<T: Serialize>(
                     external_certificate,
                     Some(&expected_proposal_hash),
                     registry,
-                    plan.certificate_validators,
+                    validators,
                     Some(&mut timings),
                 )?
             } else {
@@ -2376,7 +2384,7 @@ pub(super) fn prepare_ordered_commit_timed<T: Serialize>(
                     external_certificate,
                     Some(&expected_proposal_hash),
                     registry,
-                    plan.certificate_validators,
+                    validators,
                     Some(&mut timings),
                 )?
             }

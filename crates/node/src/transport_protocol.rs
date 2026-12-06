@@ -2272,6 +2272,9 @@ pub(super) fn write_transport_batch_payload(
     data_dir: &std::path::Path,
     envelope: &TransportBatchEnvelope,
 ) -> Result<TransportBatchInboxFiles, String> {
+    if let Some(json) = envelope.certificate_json.as_deref() {
+        postfiat_node::check_transport_certificate(data_dir, json).map_err(|e| e.to_string())?;
+    }
     let inbox_dir = data_dir.join("transport_inbox");
     std::fs::create_dir_all(&inbox_dir)
         .map_err(|error| format!("transport inbox create failed: {error}"))?;
@@ -2451,6 +2454,7 @@ mod transport_cli_tests {
             block_height: 10,
             block_tip_hash: "33".repeat(48),
             block_tip_time_ms: None,
+            compact_vote_activation_height: None,
             clock_warning: None,
             late_vote_window_ms: None,
             mempool_pending: 0,

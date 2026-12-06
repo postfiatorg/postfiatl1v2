@@ -461,6 +461,13 @@ pub fn decode_atomic_swap_mempool_submit_entry(
 }
 
 fn validate_atomic_swap_finality_result(result: &Value) -> Result<(), RpcResponseValidationError> {
+    validate_atomic_swap_finality_at(result, None)
+}
+
+fn validate_atomic_swap_finality_at(
+    result: &Value,
+    ctx: Option<&FinalityCommitteeAtHeight<'_>>,
+) -> Result<(), RpcResponseValidationError> {
     expect_string_eq(result, "schema", ATOMIC_SWAP_FINALITY_SCHEMA)?;
     lower_hex_field(result, "tx_id", 96)?;
     let tx_id = string_field(result, "tx_id")?;
@@ -492,7 +499,7 @@ fn validate_atomic_swap_finality_result(result: &Value) -> Result<(), RpcRespons
         ));
     }
     let finality = field(result, "finality")?;
-    validate_tx_finality_result(finality)?;
+    validate_tx_finality_with_committee(finality, "postfiat-tx-finality-v1", ctx)?;
     if string_field(finality, "tx_id")? != tx_id {
         return Err(invalid_result(
             "finality.tx_id",
@@ -680,12 +687,18 @@ pub fn decode_atomic_swap_finality_summary(
     response: &RpcResponse,
     request: &RpcRequest,
 ) -> Result<AtomicSwapFinalitySummary, RpcResponseValidationError> {
+    decode_atomic_swap_finality_summary_at(response, request, None)
+}
+
+pub fn decode_atomic_swap_finality_summary_at(
+    response: &RpcResponse,
+    request: &RpcRequest,
+    ctx: Option<&FinalityCommitteeAtHeight<'_>>,
+) -> Result<AtomicSwapFinalitySummary, RpcResponseValidationError> {
     validate_response(response, Some(&request.id), true)?;
     let binding = atomic_swap_binding_from_finality_request(request)?;
-    let result = validated_summary_result(
-        response,
-        RpcResponseKind::MempoolSubmitSignedAtomicSwapTransactionFinality,
-    )?;
+    let result = public_response_result(response)?;
+    validate_atomic_swap_finality_at(result, ctx)?;
     validate_atomic_swap_finality_for_transaction(result, &binding)?;
-    decode_tx_finality_summary_result(field(result, "finality")?)
+    decode_tx_finality_summary_result(field(result, "finality")?, ctx)
 }

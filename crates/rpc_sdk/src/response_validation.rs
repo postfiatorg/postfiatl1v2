@@ -206,7 +206,17 @@ fn validate_metrics_result(result: &Value) -> Result<(), RpcResponseValidationEr
     Ok(())
 }
 
-fn validate_ledger_result(result: &Value) -> Result<(), RpcResponseValidationError> {
+pub fn validate_ledger_response_at(
+    response: &RpcResponse,
+    committees: &[FinalityCommitteeAtHeight<'_>],
+) -> Result<(), RpcResponseValidationError> {
+    validate_ledger_result(public_response_result(response)?, Some(committees))
+}
+
+fn validate_ledger_result(
+    result: &Value,
+    committees: Option<&[FinalityCommitteeAtHeight<'_>]>,
+) -> Result<(), RpcResponseValidationError> {
     expect_string_eq(result, "schema", LEDGER_SCHEMA)?;
     clean_string_field(result, "chain_id")?;
     lower_hex_field(result, "genesis_hash", 96)?;
@@ -229,7 +239,8 @@ fn validate_ledger_result(result: &Value) -> Result<(), RpcResponseValidationErr
             "expected returned_block_count to match blocks length",
         ));
     }
-    validate_blocks_result(field(result, "blocks")?)?;
+    validate_range_genesis(result, committees)?;
+    validate_block_range(blocks, committees)?;
     Ok(())
 }
 
@@ -2770,6 +2781,24 @@ fn validate_tx_finality_result_with_schema(
     result: &Value,
     schema: &str,
 ) -> Result<(), RpcResponseValidationError> {
+    validate_tx_finality_with_committee(result, schema, None)
+}
+
+fn validate_tx_finality_with_committee(
+    result: &Value,
+    schema: &str,
+    committee: Option<&FinalityCommitteeAtHeight<'_>>,
+) -> Result<(), RpcResponseValidationError> {
+    if let Some(ctx) = committee {
+        if string_field(result, "genesis_hash")? != ctx.genesis_hash
+            || ctx.activation_height == Some(0)
+        {
+            return Err(invalid_result(
+                "genesis_hash",
+                "unexpected genesis or invalid activation height",
+            ));
+        }
+    }
     expect_string_eq(result, "schema", schema)?;
     lower_hex_field(result, "proof_id", 96)?;
     clean_string_field(result, "chain_id")?;
@@ -2812,7 +2841,10 @@ fn validate_tx_finality_result_with_schema(
     let receipt_index = u64_field(result, "receipt_index")?;
     let receipt_count = nonzero_u64_field(result, "receipt_count")?;
     let block = field(result, "block")?;
-    validate_blocks_result(&Value::Array(vec![block.clone()]))?;
+    validate_block_range(
+        std::slice::from_ref(block),
+        committee.map(std::slice::from_ref),
+    )?;
     let block_height = nonzero_u64_field(block, "header.height")?;
     if block_height > block_count {
         return Err(invalid_result(
@@ -2859,11 +2891,45 @@ fn validate_tx_finality_result_with_schema(
     Ok(())
 }
 
+/// Validate a height range served by a trusted node using one independently
+/// supplied registry per returned block, in the same order.
+pub fn validate_blocks_response_at(
+    response: &RpcResponse,
+    committees: &[FinalityCommitteeAtHeight<'_>],
+) -> Result<(), RpcResponseValidationError> {
+    let result = public_response_result(response)?;
+    validate_block_range(result_array(result, "result")?, Some(committees))
+}
+
 fn validate_blocks_result(result: &Value) -> Result<(), RpcResponseValidationError> {
-    let blocks = result_array(result, "result")?;
+    validate_block_range(result_array(result, "result")?, None)
+}
+
+fn validate_range_genesis(
+    result: &Value,
+    committees: Option<&[FinalityCommitteeAtHeight<'_>]>,
+) -> Result<(), RpcResponseValidationError> {
+    let genesis_hash = string_field(result, "genesis_hash")?;
+    if committees.is_some_and(|range| range.iter().any(|ctx| ctx.genesis_hash != genesis_hash)) {
+        return Err(invalid_result("genesis_hash", "expected trusted genesis"));
+    }
+    Ok(())
+}
+
+fn validate_block_range(
+    blocks: &[Value],
+    committees: Option<&[FinalityCommitteeAtHeight<'_>]>,
+) -> Result<(), RpcResponseValidationError> {
+    if committees.is_some_and(|range| range.len() != blocks.len()) {
+        return Err(invalid_result(
+            "result",
+            "expected a committee for each block",
+        ));
+    }
     let mut previous_height = None;
     let mut previous_block_hash = None;
-    for block in blocks {
+    for (index, block) in blocks.iter().enumerate() {
+        let committee = committees.map(|range| &range[index]);
         let height = nonzero_u64_field(block, "header.height")?;
         validate_block_parent_hash(block, height, previous_height, previous_block_hash)?;
         let batch_kind = nonempty_string_field(block, "header.batch_kind")?;
@@ -2893,7 +2959,22 @@ fn validate_blocks_result(result: &Value) -> Result<(), RpcResponseValidationErr
             clean_string_entry(receipt_id, "receipt_ids")?;
         }
         lower_hex_field(block, "header.certificate_id", 96)?;
-        validate_block_certificate_fields(field(block, "header.certificate")?)?;
+        let cert = field(block, "header.certificate")?;
+        if let Some(ctx) = committee {
+            if height != ctx.height || ctx.activation_height == Some(0) {
+                return Err(invalid_result(
+                    "header.height",
+                    "expected trusted committee height",
+                ));
+            }
+            if ctx.activation_height.is_some_and(|start| height >= start) {
+                checked_compact_block_vote_count(cert, ctx)?;
+            } else {
+                validate_block_certificate_fields(cert)?;
+            }
+        } else {
+            validate_block_certificate_fields(cert)?;
+        }
         previous_height = Some(height);
         previous_block_hash = Some(string_field(block, "header.block_hash")?);
     }
@@ -2953,6 +3034,12 @@ fn validate_block_parent_hash(
 fn validate_block_certificate_fields(
     certificate: &Value,
 ) -> Result<(), RpcResponseValidationError> {
+    if certificate.get("vote_set").is_some() {
+        return Err(invalid_result(
+            "vote_set",
+            "compact block requires a trusted committee and activation height",
+        ));
+    }
     let quorum = nonzero_u64_field(certificate, "quorum")?;
     lower_hex_field(certificate, "registry_root", 96)?;
     let registry_root = string_field(certificate, "registry_root")?;
@@ -3069,7 +3156,17 @@ fn validate_batch_archive_result(
     Ok(())
 }
 
-fn validate_archive_window_result(result: &Value) -> Result<(), RpcResponseValidationError> {
+pub fn validate_archive_window_response_at(
+    response: &RpcResponse,
+    committees: &[FinalityCommitteeAtHeight<'_>],
+) -> Result<(), RpcResponseValidationError> {
+    validate_archive_window_result(public_response_result(response)?, Some(committees))
+}
+
+fn validate_archive_window_result(
+    result: &Value,
+    committees: Option<&[FinalityCommitteeAtHeight<'_>]>,
+) -> Result<(), RpcResponseValidationError> {
     expect_string_eq(result, "schema", HISTORY_ARCHIVE_WINDOW_SCHEMA)?;
     lower_hex_field(result, "bundle_hash", 96)?;
     let proof = field(result, "proof")?;
@@ -3109,7 +3206,8 @@ fn validate_archive_window_result(result: &Value) -> Result<(), RpcResponseValid
         ));
     }
 
-    validate_blocks_result(&Value::Array(blocks.clone()))?;
+    validate_range_genesis(proof, committees)?;
+    validate_block_range(blocks, committees)?;
     validate_batch_archive_result(&Value::Array(batches.clone()), None)?;
     validate_receipts_result(&Value::Array(receipts.clone()))?;
     if let Some(first_block) = blocks.first() {

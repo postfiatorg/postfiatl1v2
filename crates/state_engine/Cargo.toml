@@ -1,0 +1,29 @@
+[package]
+name = "postfiat-state-engine"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+libc.workspace = true
+sha3 = "0.10"
+sha2.workspace = true
+hmac = "0.12"
+hex = "0.4"
+tempfile = "3"
+rustix = { version = "1", features = ["fs"] }
+rayon = "1"
+tokio-uring = "0.5.0"
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+proptest = "1"
+
+[features]
+work-counts = []
+
+[[example]]
+name = "growth"
+path = "examples/growth/main.rs"
+required-features = ["work-counts"]

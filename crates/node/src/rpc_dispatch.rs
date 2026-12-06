@@ -1852,7 +1852,11 @@ pub(super) fn run_rpc(flags: &[String]) -> Result<(), String> {
             )
         }
         "validators" => {
-            let report = rpc_validators_alias(data_dir)?;
+            let report = match parse_optional_u64_flag(flags, "--height")? {
+                Some(height) => postfiat_node::compact_vote_registry_at(&data_dir, height)
+                    .map_err(|e| e.to_string())?,
+                None => rpc_validators_alias(data_dir)?,
+            };
             let target = report
                 .get("validator_count")
                 .and_then(serde_json::Value::as_u64)
@@ -3941,6 +3945,7 @@ mod rpc_cli_tests {
             block_height: 1,
             block_tip_hash: "c".repeat(96),
             block_tip_time_ms: None,
+            compact_vote_activation_height: None,
             clock_warning: None,
             late_vote_window_ms: None,
             mempool_pending: 0,

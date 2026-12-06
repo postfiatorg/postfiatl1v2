@@ -18,6 +18,9 @@ from typing import Any
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "python"))
+from postfiat_rpc.compact_votes import compact_positions
+
 SECRET_FIELD_RE = re.compile(
     r'"(?:private_key_hex|privatekey|spending_key_hex|full_viewing_key_hex|'
     r'master_seed_hex|seed_phrase|mnemonic|rseed|secret|password|token)"\s*:\s*"[^"]*"',
@@ -411,6 +414,11 @@ def latest_block(data_dir: Path) -> dict[str, Any]:
     )
     certificate = certificate or header_certificate
     signatures = certificate.get("signatures") or certificate.get("votes") or []
+    if "vote_set" in certificate:
+        try:
+            signatures = compact_positions(certificate, 1, certificate["validators"], certificate["registry_root"])
+        except (KeyError, TypeError, ValueError) as error:
+            return {"available": False, "reason": f"invalid compact certificate: {error}"}
     return {
         "available": True,
         "height": header.get("height", block.get("height")),

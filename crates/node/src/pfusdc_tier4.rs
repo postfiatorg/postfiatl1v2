@@ -633,6 +633,13 @@ fn pfusdc_committee_at_height(
     postfiat_ordering_fast::ConsensusV2ValidatorSet,
     Vec<ValidatorRegistryEntry>,
 )> {
+    if genesis.compact_votes_at(height) {
+        let (names, registry) =
+            consensus_artifacts::committee_for_vote_height(store, genesis, height)?;
+        let (mut set, entries) = pfusdc_consensus_committee(&registry, &names)?;
+        set.compact_vote_activation_height = genesis.compact_vote_activation_height;
+        return Ok((set, entries));
+    }
     let mut registry = read_validator_registry_replay_base(store)?;
     let mut validator_ids = local_validator_ids(genesis.validator_count)?;
     let mut updates = governance
