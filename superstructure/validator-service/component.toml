@@ -4,15 +4,23 @@ kind = "service"
 core = true
 visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
-summary = "Validator CLI (`upgrade`, `top`), 2-of-3 Release Manifest, and Read-Replica RPC Profiles Specification (`v1`)"
+summary = "The validator block loop, the isolated signer and its double-sign record, validator keys and rotation, transport limits, restart and recovery, and the release and upgrade path"
 depends_on = []       # other component ids; code-level dependencies are derived from the crate graph
 
+# Stated as for the other core boxes: the spec must be fact-checked, and consensus code must be code-reviewed.
+[assurance]
+required = ["spec-fact-check", "code-review"]
+
 [spec]
-path = "docs/specs/validator-rpc-profiles-v1.md"
+path = "docs/specs/validator-service-and-signer-v1.md"
 
 [code]
 paths = ["crates/node", "systemd"]
 keywords = ["validator"]   # source files that name one of these belong to this component
+
+# The older contract: 2-of-3 release manifest, `upgrade`, `top` and the read-replica RPC profiles.
+[[docs]]
+path = "docs/specs/validator-rpc-profiles-v1.md"
 
 [[docs]]
 path = "docs/specs/fast-validator-reads-20261124.md"
@@ -85,7 +93,7 @@ detail = "The operator commands that import marks or lower them are left out of 
 [[proofs.not_covered]]
 says = "The rule that ties different vote types together."
 checked_by = "tests"
-detail = "The Rust also refuses a vote below a round that another vote type already signed. The written rules leave this out, so they allow more than the Rust does. One proved statement, that repeating the same message is always allowed, does not carry over to the Rust for this reason."
+detail = "The Rust also refuses a vote below a round that another vote type already signed. The written rules leave this out, so they allow more than the Rust does. One proved statement, that repeating the same message at the family's current mark is allowed under an undamaged guard, matching domain and valid floor, does not carry over to the Rust for this reason."
 
 [[proofs.not_covered]]
 says = "The FastPay and FastSwap signing records, the service units and release signing."
