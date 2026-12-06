@@ -324,7 +324,7 @@ pub fn verify_owned_certificate_with_owner_profile(
         ) else {
             continue;
         };
-        if postfiat_crypto_provider::ml_dsa_65_verify_with_context(&pk, &bytes, &sig, OWNED_TRANSFER_CONTEXT) {
+        if postfiat_crypto_provider::signature::verify(authority.committee_scheme(), &pk, OWNED_TRANSFER_CONTEXT, &bytes, &sig).is_ok() {
             valid += 1;
         }
     }
@@ -371,7 +371,7 @@ pub fn verify_owned_unwrap_certificate_with_owner_profile(
         ) else {
             continue;
         };
-        if postfiat_crypto_provider::ml_dsa_65_verify_with_context(&pk, &bytes, &sig, OWNED_UNWRAP_CONTEXT) {
+        if postfiat_crypto_provider::signature::verify(authority.committee_scheme(), &pk, OWNED_UNWRAP_CONTEXT, &bytes, &sig).is_ok() {
             valid += 1;
         }
     }
@@ -431,6 +431,10 @@ pub enum OwnedAccountAuthority<'a> {
 }
 
 impl OwnedAccountAuthority<'_> {
+    pub(crate) fn committee_scheme(self) -> postfiat_crypto_provider::SignatureScheme {
+        if matches!(self, Self::Legacy) { postfiat_crypto_provider::SignatureScheme::MlDsa65 } else { postfiat_types::validator_profile::ACTIVE }
+    }
+
     fn guarded(self) -> bool {
         #[cfg(feature = "new-devnet-accounts")]
         if let Self::Epoch(row, _) = self {
@@ -1919,7 +1923,9 @@ mod owned_transfer_tests {
     #[test]
     fn foreign_domain_certificate_is_rejected_without_state_mutation() {
         let owner = postfiat_crypto_provider::ml_dsa_65_keygen().expect("owner keygen");
-        let validator = postfiat_crypto_provider::ml_dsa_65_keygen().expect("validator keygen");
+        let suite = if crate::tests::root_fixture_enabled() { postfiat_types::validator_profile::ACTIVE }
+            else { postfiat_crypto_provider::signature::SignatureScheme::MlDsa65 };
+        let validator = postfiat_crypto_provider::signature::keygen(suite).expect("validator keygen");
         let owner_pubkey_hex = crate::tests::fixture_public(&owner);
         let order = postfiat_types::OwnedTransferOrder {
             domain: domain(),
@@ -1938,10 +1944,8 @@ mod owned_transfer_tests {
         };
         let signing_bytes = owned_transfer_signing_bytes(&order);
         let owner_signature = crate::tests::fixture_context_sign(&owner, OWNED_TRANSFER_CONTEXT, &signing_bytes, true);
-        let vote_signature = postfiat_crypto_provider::ml_dsa_65_sign_with_context(
-            &validator.private_key,
-            &signing_bytes,
-            OWNED_TRANSFER_CONTEXT,
+        let vote_signature = postfiat_crypto_provider::signature::sign(
+            suite, &validator.private_key, OWNED_TRANSFER_CONTEXT, &signing_bytes
         )
         .expect("validator sign");
         let cert = postfiat_types::OwnedTransferCertificate {
@@ -1979,7 +1983,7 @@ mod owned_transfer_tests {
         assert_eq!(result.created[0].owner_pubkey_hex, owner_pubkey_hex);
         if crate::tests::root_fixture_enabled() {
             assert_eq!(result.created[0].owner_address.as_deref(), Some(address.as_str()));
-            eprintln!("PROFILE_RECEIPT\towned_transfer\ttrue\taccepted\tverified owner and unchanged validator vote");
+            eprintln!("PROFILE_RECEIPT\towned_transfer\ttrue\taccepted\tverified owner and registered validator vote");
         }
     }
 

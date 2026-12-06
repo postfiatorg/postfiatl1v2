@@ -85,7 +85,7 @@ rand = "0.8.6"
 pft-binius-shielded = { path = "../../tools/pft-binius-shielded-pq/rust-prover", features = ["prover"] }
 
 [features]
-new-devnet-accounts = ["postfiat-rpc-sdk/new-devnet-accounts"]
+new-devnet-accounts = ["postfiat-rpc-sdk/new-devnet-accounts", "postfiat-ordering-fast/new-devnet-accounts"]
 pq-wallet = ["dep:postfiat-privacy-binius-wallet"]
 pq-wallet-browser-test = ["pq-wallet"]
 
@@ -97,3 +97,7 @@ optional = true
 name = "pftl-pq-walletd"
 path = "src/bin/pftl_pq_walletd.rs"
 required-features = ["pq-wallet"]
+
+[[example]]
+name = "validator_profile_network"
+required-features = ["new-devnet-accounts"]

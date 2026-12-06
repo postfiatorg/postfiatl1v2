@@ -14,6 +14,16 @@ struct BridgePolicyFixture {
     policy: EthereumRouteVerificationPolicyV1,
 }
 
+fn bridge_policy_member_key(seed: u8) -> postfiat_crypto_provider::signature::SignatureKeyPair {
+    use postfiat_crypto_provider::signature::{self, SignatureScheme};
+    let scheme = if root_fixture_enabled() {
+        postfiat_types::validator_profile::ACTIVE
+    } else {
+        SignatureScheme::MlDsa65
+    };
+    signature::keygen_from_seed(scheme, &[seed; 32]).expect("committee member")
+}
+
 fn bridge_policy_committee(genesis: &Genesis, epoch: u64, seeds: &[u8]) -> FastSwapCommitteeV1 {
     let mut committee = FastSwapCommitteeV1 {
         domain: FastSwapCommitteeDomainV1 {
@@ -27,7 +37,11 @@ fn bridge_policy_committee(genesis: &Genesis, epoch: u64, seeds: &[u8]) -> FastS
                 ),
                 protocol_version: genesis.protocol_version,
             },
-            fastswap_schema_version: postfiat_types::FASTSWAP_SCHEMA_VERSION_V1,
+            fastswap_schema_version: if root_fixture_enabled() {
+                2
+            } else {
+                postfiat_types::FASTSWAP_SCHEMA_VERSION_V1
+            },
             committee_epoch: epoch,
             committee_root: FastSwapCommitteeRootV1::ZERO,
             validator_count: u16::try_from(seeds.len()).expect("committee size"),
@@ -38,7 +52,7 @@ fn bridge_policy_committee(genesis: &Genesis, epoch: u64, seeds: &[u8]) -> FastS
             .enumerate()
             .map(|(index, seed)| FastSwapValidatorV1 {
                 validator_id: format!("validator-{index}"),
-                public_key: ml_dsa_65_keygen_from_seed(&[*seed; 32]).public_key,
+                public_key: bridge_policy_member_key(*seed).public_key,
             })
             .collect(),
     };

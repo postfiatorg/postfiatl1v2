@@ -443,18 +443,23 @@ fn resolve_validator_id(
     if let Some(id) = &options.validator_id {
         return Ok(id.clone());
     }
+    let scheme = next
+        .domain
+        .signature_scheme()
+        .map_err(|e| format!("committee scheme: {e:?}"))?;
     let matches = next
         .validators
         .iter()
         .filter(|validator| {
             load_validator_secret_key(&options.data_dir, &validator.validator_id).is_ok_and(|key| {
-                ml_dsa_65_sign_with_context(
+                postfiat_crypto_provider::signature::sign(
+                    scheme,
                     &key,
-                    b"fastswap-key-self-check-v1",
                     FASTSWAP_VOTE_CONTEXT_V1,
+                    b"fastswap-key-self-check-v1",
                 )
                 .is_ok_and(|signature| {
-                    postfiat_crypto_provider::ml_dsa_65_verify_with_context(
+                    next.verify_member_signature(
                         &validator.public_key,
                         b"fastswap-key-self-check-v1",
                         &signature,

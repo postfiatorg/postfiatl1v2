@@ -54,7 +54,6 @@ pub const STATUS_ORDER_NOT_CACHED: u32 = 3;
 pub const STATUS_RATE_LIMITED: u32 = 4;
 pub const STATUS_INTERNAL_ERROR: u32 = 5;
 
-const ML_DSA_65_SIG_BYTES: usize = 3309;
 const HASH_48_BYTES: usize = 48;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -573,7 +572,7 @@ fn encode_vote(vote: &OwnedTransferVote) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn decode_vote(buf: &[u8]) -> Result<OwnedTransferVote, String> {
+fn decode_vote(buf: &[u8], signature_bytes: usize) -> Result<OwnedTransferVote, String> {
     let mut validator_id = String::new();
     let mut sig_raw: Option<Vec<u8>> = None;
     for (num, val) in decode_wire_fields(buf)? {
@@ -581,9 +580,9 @@ fn decode_vote(buf: &[u8]) -> Result<OwnedTransferVote, String> {
             1 => validator_id = wire_str(&val, "vote.validator_id")?.to_string(),
             2 => {
                 let raw = wire_bytes(&val, "vote.signature")?;
-                if raw.len() != ML_DSA_65_SIG_BYTES {
+                if raw.len() != signature_bytes {
                     return Err(format!(
-                        "vote.signature must be {ML_DSA_65_SIG_BYTES} bytes, got {}",
+                        "vote.signature must be {signature_bytes} bytes, got {}",
                         raw.len()
                     ));
                 }
@@ -833,6 +832,7 @@ fn decode_fastpay_rpc_v2_body_for_scheme(
                             decode_vote(
                                 wire_bytes(&v, "apply_fast.vote")
                                     .map_err(FastPayRpcV2DecodeError::Malformed)?,
+                                scheme.signature_len(),
                             )
                             .map_err(FastPayRpcV2DecodeError::Malformed)?,
                         );
@@ -875,6 +875,7 @@ fn decode_fastpay_rpc_v2_body_for_scheme(
                             decode_vote(
                                 wire_bytes(&v, "apply_full.vote")
                                     .map_err(FastPayRpcV2DecodeError::Malformed)?,
+                                scheme.signature_len(),
                             )
                             .map_err(FastPayRpcV2DecodeError::Malformed)?,
                         );

@@ -1,5 +1,5 @@
 use super::*;
-use postfiat_crypto_provider::{bytes_to_hex, signature::SignatureScheme};
+use postfiat_crypto_provider::bytes_to_hex;
 use postfiat_types::{
     compact_vote::{CompactVote, CompactVoteSet, CompactVoteSetKind as Kind},
     ConsensusV2Signature,
@@ -42,12 +42,7 @@ impl ConsensusV2ValidatorSet {
     ) -> Result<(), OrderingError> {
         set.check_slot(kind, &self.committee_root, &self.validator_ids())
             .map_err(OrderingError::new)?;
-        // The v2 committee contains only validated ML-DSA-65 records (B4/C6).
-        if set
-            .votes
-            .iter()
-            .any(|v| v.scheme != SignatureScheme::MlDsa65)
-        {
+        if set.votes.iter().any(|v| v.scheme != self.vote_scheme()) {
             return Err(OrderingError::new(
                 "compact signature scheme differs from committee",
             ));
@@ -57,7 +52,7 @@ impl ConsensusV2ValidatorSet {
     pub(super) fn resolve_signature(&self, v: &CompactVote) -> ConsensusV2Signature {
         let record = &self.validators[usize::from(v.signer_position)];
         ConsensusV2Signature {
-            algorithm_id: ML_DSA_65_ALGORITHM.into(),
+            algorithm_id: self.vote_scheme().algorithm_id().into(),
             signer: record.validator_id.clone(),
             public_key_hex: record.public_key_hex.clone(),
             signature_hex: bytes_to_hex(&v.signature),

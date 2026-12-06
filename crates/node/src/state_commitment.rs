@@ -1130,6 +1130,19 @@ pub(super) struct LegacyJsonShieldedState<'a> {
 }
 
 pub(super) fn append_governance_state(bytes: &mut Vec<u8>, governance: &GovernanceState) {
+    if governance.profile_governance_nonce != 0 {
+        append_canonical_bytes_commitment(
+            bytes,
+            "profile_governance_nonce.v2",
+            &governance.profile_governance_nonce.to_be_bytes(),
+        );
+    }
+    if !governance.validator_changes.is_empty() {
+        let history =
+            serde_json::to_vec(&governance.validator_changes).expect("validator changes serialize");
+        append_canonical_bytes_commitment(bytes, "validator_changes.v2", &history);
+    }
+
     assert_governance_state_commitment_inventory_complete(governance);
     append_canonical_u32(
         bytes,
@@ -2044,6 +2057,7 @@ fn assert_ledger_state_commitment_inventory_complete(ledger: &LedgerState) {
 fn assert_genesis_commitment_inventory_complete(genesis: &Genesis) {
     let Genesis {
         root_account_hash: _, // Committed by genesis_hash.
+        validator_profile: _, // Keys and registration witnesses are committed by genesis_hash.
         chain_id: _,
         protocol_version: _,
         validator_count: _,
@@ -2086,6 +2100,8 @@ fn assert_governance_state_commitment_inventory_complete(governance: &Governance
         orchard_pool_paused: _,
         atomic_swap_paused: _,
         validator_registry_updates: _,
+        validator_changes: _,
+        profile_governance_nonce: _,
         cobalt_authority_transitions: _,
         amendment_activation_records: _,
         amendment_supersession_records: _,

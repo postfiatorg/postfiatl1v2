@@ -6,10 +6,25 @@ use super::{
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrecommitReference {
+    pub certificate_id: String,
+    pub signer_positions: Vec<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum CertificateVotes<V> {
-    Legacy { votes: Vec<V> },
-    Compact { vote_set: CompactVoteSet },
+    Legacy {
+        votes: Vec<V>,
+    },
+    Compact {
+        vote_set: CompactVoteSet,
+    },
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    Precommit {
+        precommit: PrecommitReference,
+    },
 }
 
 impl<V> From<Vec<V>> for CertificateVotes<V> {
@@ -22,6 +37,7 @@ impl<V> CertificateVotes<V> {
         match self {
             Self::Legacy { votes } => votes.len(),
             Self::Compact { vote_set } => vote_set.votes.len(),
+            Self::Precommit { precommit } => precommit.signer_positions.len(),
         }
     }
     pub fn is_empty(&self) -> bool {
@@ -63,6 +79,11 @@ impl<V: CertificateVoter> CertificateVotes<V> {
     ) -> Box<dyn Iterator<Item = &'a str> + 'a> {
         match self {
             Self::Legacy { votes } => Box::new(votes.iter().map(CertificateVoter::validator)),
+            Self::Precommit { precommit } => {
+                Box::new(precommit.signer_positions.iter().filter_map(|position| {
+                    validators.get(usize::from(*position)).map(String::as_str)
+                }))
+            }
             Self::Compact { vote_set } => Box::new(vote_set.votes.iter().filter_map(|v| {
                 validators
                     .get(usize::from(v.signer_position))
@@ -147,6 +168,15 @@ impl<V: Serialize> CertificateVotes<V> {
     ) -> Result<(), M::Error> {
         match self {
             Self::Legacy { votes } => map.serialize_entry("votes", votes),
+            Self::Precommit { precommit }
+                if kind == CompactVoteSetKind::BlockCertificate
+                    && cfg!(feature = "new-devnet-accounts") =>
+            {
+                map.serialize_entry("precommit", precommit)
+            }
+            Self::Precommit { .. } => Err(serde::ser::Error::custom(
+                "precommit reference outside the profile block certificate",
+            )),
             Self::Compact { vote_set } => {
                 check_certificate::<M::Error>(vote_set, kind, root, validators, quorum)?;
                 map.serialize_entry("vote_set", vote_set)

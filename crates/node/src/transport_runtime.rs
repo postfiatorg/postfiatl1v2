@@ -3041,7 +3041,7 @@ fn is_verified_high_qc_reproposal(
         return false;
     }
     if let Some(request) = consensus_v2 {
-        if verify_consensus_v2_proposal_matches_block(block_proposal, &request.proposal).is_err() {
+        if verify_consensus_v2_proposal_matches_block(data_dir, block_proposal, &request.proposal).is_err() {
             return false;
         }
         if request.proposal.valid_qc != v2_tc.high_qc {
@@ -3076,7 +3076,7 @@ fn is_verified_precommit_request(
     {
         return false;
     }
-    if verify_consensus_v2_proposal_matches_block(block_proposal, &request.proposal).is_err() {
+    if verify_consensus_v2_proposal_matches_block(data_dir, block_proposal, &request.proposal).is_err() {
         return false;
     }
     if prepare_qc.block.as_ref() != Some(&request.proposal.block) {
@@ -3482,7 +3482,7 @@ fn handle_transport_block_vote_line(
                 serde_json::from_str(&envelope.proposal_json).map_err(|error| {
                     format!("transport consensus v2 block proposal parse failed: {error}")
                 })?;
-            verify_consensus_v2_proposal_matches_block(&block_proposal, &request.proposal).map_err(
+            verify_consensus_v2_proposal_matches_block(data_dir, &block_proposal, &request.proposal).map_err(
                 |error| format!("transport consensus v2 proposal binding failed: {error}"),
             )?;
             Ok::<_, String>(block_proposal)
@@ -4060,7 +4060,7 @@ pub(super) fn transport_block_proposal_request(
             )
         }
         (true, Some(proposal)) => {
-            verify_consensus_v2_proposal_matches_block(&response.proposal, proposal)
+            verify_consensus_v2_proposal_matches_block(data_dir, &response.proposal, proposal)
                 .map_err(|error| {
                     format!("transport proposal response v2 block binding failed: {error}")
                 })?;
@@ -6211,7 +6211,7 @@ pub(super) fn transport_peer_certified_batch_round(
 
     let certificate_start = Instant::now();
     let legacy_certificate_start = Instant::now();
-    let mut verified_certificate = aggregate_prevalidated_verified_block_certificate(
+    let mut verified_certificate = if genesis.validator_profile.is_some() { None } else { Some(aggregate_prevalidated_verified_block_certificate(
         BlockCertificateOptions {
             data_dir: options.data_dir.clone(),
             verify_block_log: false,
@@ -6225,7 +6225,7 @@ pub(super) fn transport_peer_certified_batch_round(
         &proposal,
         &prevalidated_unsigned_proposal,
     )
-    .map_err(|error| format!("peer certified batch round certificate failed: {error}"))?;
+    .map_err(|error| format!("peer certified batch round certificate failed: {error}"))?) };
     let legacy_certificate_ms = monotonic_elapsed_ms(legacy_certificate_start);
     let mut consensus_v2_prepare_qc_ms = 0.0;
     let mut consensus_v2_precommit_votes_ms = 0.0;
@@ -6279,16 +6279,16 @@ pub(super) fn transport_peer_certified_batch_round(
         .map_err(|error| format!("consensus v2 commit assembly failed: {error}"))?;
         consensus_v2_commit_assembly_ms = monotonic_elapsed_ms(stage_start);
         let stage_start = Instant::now();
-        verified_certificate = verified_certificate
-            .attach_consensus_v2_commit(&options.data_dir, &proposal, commit)
-            .map_err(|error| format!("consensus v2 certificate attachment failed: {error}"))?;
-        write_consensus_v2_block_certificate_file(
-            &certificate_file,
-            verified_certificate.as_block_certificate_file(),
-        )
+        let finalized = match verified_certificate {
+            Some(certificate) => certificate.attach_consensus_v2_commit(&options.data_dir, &proposal, commit),
+            None => VerifiedBlockCertificateFile::from_profile_commit(&options.data_dir, &proposal, commit),
+        }.map_err(|error| format!("consensus v2 certificate attachment failed: {error}"))?;
+        write_consensus_v2_block_certificate_file(&certificate_file, finalized.as_block_certificate_file())
         .map_err(|error| format!("consensus v2 certificate write failed: {error}"))?;
+        verified_certificate = Some(finalized);
         consensus_v2_commit_attach_write_ms = monotonic_elapsed_ms(stage_start);
     }
+    let verified_certificate = verified_certificate.ok_or("profile round requires finality commit")?;
     let certificate = verified_certificate.as_block_certificate_file().clone();
     if certificate.certificate.votes.len() < certificate.certificate.quorum {
         return Err("peer certified batch round certificate below quorum".to_string());

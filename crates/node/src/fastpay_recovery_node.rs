@@ -2141,7 +2141,7 @@ pub(crate) fn local_fastpay_signer_public_key(
         .into_iter()
         .find(|(id, _)| id == validator_id)
         .ok_or_else(|| fastpay_invalid_data("local signer is not in the FastPay committee"))?;
-    if !load_active_validator_pubkeys(data_dir)?.contains(&expected) {
+    if !load_lane_registry_keys(data_dir)?.contains(&expected) {
         return Err(fastpay_invalid_data(
             "local signer key does not match the replicated FastPay committee",
         ));
@@ -2158,7 +2158,7 @@ pub(crate) fn fastpay_local_signer_eligible(
     committee: &postfiat_types::FastPayRecoveryCommitteeV1,
     validator_id: &str,
 ) -> io::Result<bool> {
-    let registered = load_active_validator_pubkeys(data_dir)?;
+    let registered = load_lane_registry_keys(data_dir)?;
     if !registered.iter().any(|(id, _)| id == validator_id) {
         return Err(fastpay_invalid_data(
             "validator is not in the local validator registry",
@@ -2231,10 +2231,24 @@ fn sign_for_fastpay_committee(
             .ok_or_else(|| fastpay_invalid_data("local signer is not in the FastPay committee"))?;
         let described =
             crate::ValidatorSigner::validator_key(&*signer, context, Some(validator_id))?;
-        let registry =
-            read_validator_registry_file(&data_dir.join(crate::VALIDATOR_REGISTRY_FILE))?;
-        let registered = validator_registry_record(&registry, validator_id)?;
-        if described.public_key_hex != committee_key || registered.public_key_hex != committee_key {
+        let registered_key = if NodeStore::new(data_dir)
+            .read_genesis()?
+            .validator_profile
+            .is_some()
+        {
+            bytes_to_hex(&local_fastpay_signer_public_key(
+                data_dir,
+                committee,
+                validator_id,
+            )?)
+        } else {
+            let registry =
+                read_validator_registry_file(&data_dir.join(crate::VALIDATOR_REGISTRY_FILE))?;
+            validator_registry_record(&registry, validator_id)?
+                .public_key_hex
+                .clone()
+        };
+        if described.public_key_hex != committee_key || registered_key != committee_key {
             return Err(fastpay_invalid_data(
                 "the validator signer's key does not match the replicated FastPay committee and the current registry",
             ));
@@ -2242,12 +2256,26 @@ fn sign_for_fastpay_committee(
         return signer.sign_with_payload(validator_id, context, message, Some(payload_json));
     }
     let public_key = local_fastpay_signer_public_key(data_dir, committee, validator_id)?;
-    let secret_key = load_owned_validator_secret_key(data_dir, validator_id)?;
-    let signature = ml_dsa_65_sign_with_context(&secret_key, message, context)
-        .map_err(|error| io::Error::other(format!("FastPay committee sign failed: {error}")))?;
+    let scheme = committee.scheme().map_err(fastpay_invalid_data)?;
+    let signature = if scheme == postfiat_types::validator_profile::ACTIVE {
+        let signer = validator_signer_for(&local_lane_key_path(data_dir))?;
+        signer.sign(validator_id, context, message)?
+    } else {
+        let secret_key = load_owned_validator_secret_key(data_dir, validator_id)?;
+        postfiat_crypto_provider::signature::sign(scheme, &secret_key, context, message)
+            .map_err(|error| io::Error::other(format!("FastPay committee sign failed: {error}")))?
+    };
     // Public metadata in validator_keys.json does not prove the private key's
     // identity. Verify the actual signature before reserving locks or applying.
-    if !ml_dsa_65_verify_with_context(&public_key, message, &signature, context) {
+    if postfiat_crypto_provider::signature::verify(
+        scheme,
+        &public_key,
+        context,
+        message,
+        &signature,
+    )
+    .is_err()
+    {
         return Err(fastpay_invalid_data(
             "local signing key cannot sign for the replicated FastPay committee",
         ));
@@ -2337,7 +2365,13 @@ fn fastpay_domain_for_committee_with_genesis(
     committee: &postfiat_types::FastPayRecoveryCommitteeV1,
 ) -> io::Result<postfiat_types::OwnedCertificateDomain> {
     let domain = committee.certificate_domain();
-    if domain.chain_id != genesis.chain_id
+    if committee.scheme().map_err(fastpay_invalid_data)?
+        != if genesis.validator_profile.is_some() {
+            postfiat_types::validator_profile::ACTIVE
+        } else {
+            postfiat_crypto_provider::SignatureScheme::MlDsa65
+        }
+        || domain.chain_id != genesis.chain_id
         || domain.genesis_hash != postfiat_execution::genesis_hash(genesis)
         || domain.protocol_version != genesis.protocol_version
     {

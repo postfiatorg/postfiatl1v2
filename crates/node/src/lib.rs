@@ -18,7 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
 use postfiat_bridge::{
-    apply_simulated_transfer, bridge_witness_attestation_id, bridge_witness_attestation_message,
+    bridge_witness_attestation_id, bridge_witness_attestation_message,
     pftl_uniswap_apply_primary_subscription_with_receipt, pftl_uniswap_bridge_claims_status,
     pftl_uniswap_bridge_ledger_from_config, pftl_uniswap_bridge_ledger_hash,
     pftl_uniswap_bridge_packet_status, pftl_uniswap_bridge_routes_status,
@@ -650,8 +650,7 @@ use consensus_artifacts::{
     block_certificate_vote_message, block_hash, block_proposal_signature_message,
     block_proposal_signature_seed, block_timeout_certificate_id, block_timeout_signature_seed,
     block_timeout_vote_id, block_timeout_vote_message, bridge_action_rejection_id, bridge_error,
-    build_bridge_action_batch, build_governance_action_batch,
-    build_governance_action_batch_with_agent_dry_runs,
+    build_bridge_action_batch, build_governance_action_batch_with_agent_dry_runs,
     build_governance_action_batch_with_fastpay_recovery_bootstrap,
     build_governance_action_batch_with_fastswap_bootstraps,
     build_governance_action_batch_with_vault_bridge_route_profile_activation,

@@ -19,9 +19,7 @@ use postfiat_bridge::{
     decode_locked_event, ethereum_keccak256, locked_event_topic,
     verify_ethereum_checkpoint_certificate, verify_ethereum_receipt_log, EthereumLogV1,
 };
-use postfiat_crypto_provider::{
-    hex_to_bytes, ml_dsa_65_sign_with_context, ml_dsa_65_verify_with_context, ML_DSA_65_ALGORITHM,
-};
+use postfiat_crypto_provider::hex_to_bytes;
 use postfiat_storage::NodeStore;
 use postfiat_types::{
     AssetTransactionOperation, EthereumCheckpointCertificateV1, EthereumCheckpointVoteV1,
@@ -233,7 +231,11 @@ fn active_lane(data_dir: &Path, lane_id: &str) -> io::Result<ActiveLane> {
     let committee = ledger
         .fastswap_committees
         .iter()
-        .find(|committee| committee.domain.chain == chain && selector.matches(lane, committee))
+        .find(|committee| {
+            committee.domain.chain == chain
+                && committee.domain.matches_validator_profile(genesis.validator_profile.is_some())
+                && selector.matches(lane, committee)
+        })
         .ok_or_else(|| {
             refuse(
                 ExternalLaneCheckpointRefusal::CommitteeMissing,
@@ -482,7 +484,13 @@ pub fn sign_external_lane_checkpoint_vote(
         read_validator_key_file(&options.validator_key_file).map_err(unusable_key_file)?;
     let key_record =
         validator_key_record(&key_file, &options.validator).map_err(unusable_key_file)?;
-    if key_record.algorithm_id != ML_DSA_65_ALGORITHM
+    if key_record.algorithm_id
+        != lane
+            .committee
+            .domain
+            .signature_scheme()
+            .map_err(invalid_data)?
+            .algorithm_id()
         || hex_to_bytes(&key_record.public_key_hex).map_err(invalid_data)? != member.public_key
     {
         return Err(refuse(
@@ -581,13 +589,21 @@ pub(crate) fn verified_vote_signature(
     public_key: &[u8],
     signing_bytes: &[u8],
 ) -> io::Result<Vec<u8>> {
-    let signature = ml_dsa_65_sign_with_context(
+    let scheme =
+        postfiat_types::validator_profile::committee_key_scheme(public_key).ok_or_else(|| {
+            refuse(
+                ExternalLaneCheckpointRefusal::SigningKeyMismatch,
+                "committee key width",
+            )
+        })?;
+    let signature = postfiat_crypto_provider::signature::sign(
+        scheme,
         private_key,
-        signing_bytes,
         ETHEREUM_CHECKPOINT_VOTE_CONTEXT_V1,
+        signing_bytes,
     )
     .map_err(invalid_data)?;
-    if !ml_dsa_65_verify_with_context(
+    if !postfiat_types::validator_profile::verify_committee_key(
         public_key,
         signing_bytes,
         &signature,
@@ -639,7 +655,7 @@ pub fn assemble_external_lane_checkpoint_certificate(
                 )
             })?;
         let signs_checkpoint = vote.signing_bytes(&checkpoint).is_ok_and(|bytes| {
-            ml_dsa_65_verify_with_context(
+            lane.committee.verify_member_signature(
                 &member.public_key,
                 &bytes,
                 &vote.signature,

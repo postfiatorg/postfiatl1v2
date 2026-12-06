@@ -249,6 +249,31 @@ pub(super) fn validate_validator_key_file(key_file: &ValidatorKeyFile) -> io::Re
                 format!("duplicate validator key `{}`", record.node_id),
             ));
         }
+        #[cfg(feature = "new-devnet-accounts")]
+        if record.algorithm_id != ML_DSA_65_ALGORITHM {
+            let scheme = postfiat_types::validator_profile::signer_scheme(&record.algorithm_id)
+                .map_err(invalid_data)?;
+            let public = hex_to_bytes(&record.public_key_hex).map_err(invalid_data)?;
+            let private =
+                Zeroizing::new(hex_to_bytes(&record.private_key_hex).map_err(invalid_data)?);
+            let message = validator_key_self_check_message(record)?;
+            let sig = postfiat_crypto_provider::signature::sign(
+                scheme,
+                &private,
+                VALIDATOR_KEY_SELF_CHECK_CONTEXT,
+                &message,
+            )
+            .map_err(invalid_data)?;
+            postfiat_crypto_provider::signature::verify(
+                scheme,
+                &public,
+                VALIDATOR_KEY_SELF_CHECK_CONTEXT,
+                &message,
+                &sig,
+            )
+            .map_err(invalid_data)?;
+            continue;
+        }
         if record.algorithm_id != ML_DSA_65_ALGORITHM {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -448,6 +473,15 @@ pub(super) fn validate_validator_registry(registry: &ValidatorRegistry) -> io::R
                 io::ErrorKind::InvalidData,
                 format!("duplicate validator registry key `{}`", record.node_id),
             ));
+        }
+        #[cfg(feature = "new-devnet-accounts")]
+        if record.algorithm_id != ML_DSA_65_ALGORITHM {
+            let scheme = postfiat_types::validator_profile::signer_scheme(&record.algorithm_id)
+                .map_err(invalid_data)?;
+            let public = hex_to_bytes(&record.public_key_hex).map_err(invalid_data)?;
+            postfiat_crypto_provider::signature::validate_public_key(scheme, &public)
+                .map_err(invalid_data)?;
+            continue;
         }
         if record.algorithm_id != ML_DSA_65_ALGORITHM {
             return Err(io::Error::new(
@@ -2362,8 +2396,12 @@ pub(super) fn prepare_ordered_commit_timed<T: Serialize>(
             })?;
             let compact_committee;
             let (validators, registry) = if plan.genesis.compact_votes_at(height) {
-                compact_committee =
-                    consensus_artifacts::vote_registry_at(plan.governance, registry, height)?;
+                compact_committee = consensus_artifacts::vote_registry_at(
+                    plan.genesis,
+                    plan.governance,
+                    registry,
+                    height,
+                )?;
                 (compact_committee.0.as_slice(), &compact_committee.1)
             } else {
                 (plan.certificate_validators, registry)
@@ -2428,7 +2466,13 @@ pub(super) fn prepare_ordered_commit_timed<T: Serialize>(
             || commit.proposal.round.view != view
             || commit.proposal.proposer != proposer
             || commit.proposal.block.parent_block_id != expected_parent
-            || commit.proposal.block.payload_hash != payload_hash
+            || commit.proposal.block.payload_hash
+                != crate::consensus_v2_finality::finality_payload_commitment(
+                    plan.genesis,
+                    &payload_hash,
+                    block_evidence.receipt_ids,
+                    block_evidence.fastpay_pre_state_effects,
+                )?
             || commit.proposal.block.state_root != evidence_state_root
             || commit.proposal.block.bridge_exit_root != evidence_bridge_exit_root
             || commit.proposal.block.pftl_uniswap_receipt_root != evidence_pftl_uniswap_receipt_root

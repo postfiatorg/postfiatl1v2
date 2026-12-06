@@ -9,10 +9,9 @@ use std::time::Duration;
 use std::os::unix::fs::OpenOptionsExt;
 
 use postfiat_bridge::{verify_ethereum_checkpoint_certificate, ROUTE_TRUST_CLASS_BFT_CHECKPOINT};
-use postfiat_crypto_provider::{
-    bytes_to_hex, hex_to_bytes, ml_dsa_65_sign_with_context, ml_dsa_65_verify_with_context,
-    ML_DSA_65_ALGORITHM,
-};
+#[cfg(test)]
+use postfiat_crypto_provider::ML_DSA_65_ALGORITHM;
+use postfiat_crypto_provider::{bytes_to_hex, hex_to_bytes};
 use postfiat_storage::{atomic_write, NodeStore};
 use postfiat_types::{
     EthereumCheckpointCertificateV1, EthereumCheckpointVoteV1, EthereumFinalizedCheckpointV1,
@@ -70,6 +69,7 @@ pub fn observe_ethereum_checkpoint(
 ) -> io::Result<EthereumFinalizedCheckpointV1> {
     let store = NodeStore::new(&options.data_dir);
     let ledger = store.read_ledger()?;
+    let genesis = store.read_genesis()?;
     let route = ledger
         .pftl_uniswap_route(&options.route_id)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "checkpoint route is not live"))?;
@@ -93,6 +93,9 @@ pub fn observe_ethereum_checkpoint(
         .find(|committee| {
             committee.domain.committee_epoch == policy.authority_epoch
                 && committee.domain.committee_root == policy.committee_root
+                && committee
+                    .domain
+                    .matches_validator_profile(genesis.validator_profile.is_some())
         })
         .ok_or_else(|| {
             io::Error::new(
@@ -222,7 +225,12 @@ pub fn sign_ethereum_checkpoint_vote(
 
     let key_file = read_validator_key_file(&options.validator_key_file)?;
     let key_record = validator_key_record(&key_file, &options.validator)?;
-    if key_record.algorithm_id != ML_DSA_65_ALGORITHM
+    if key_record.algorithm_id
+        != committee
+            .domain
+            .signature_scheme()
+            .map_err(invalid_data)?
+            .algorithm_id()
         || hex_to_bytes(&key_record.public_key_hex).map_err(invalid_data)? != validator.public_key
     {
         return Err(io::Error::new(
@@ -263,10 +271,11 @@ pub fn sign_ethereum_checkpoint_vote(
     let signing_bytes = vote.signing_bytes(&checkpoint).map_err(invalid_data)?;
     let private_key =
         Zeroizing::new(hex_to_bytes(&key_record.private_key_hex).map_err(invalid_data)?);
-    vote.signature = ml_dsa_65_sign_with_context(
+    vote.signature = postfiat_crypto_provider::signature::sign(
+        committee.domain.signature_scheme().map_err(invalid_data)?,
         &private_key,
-        &signing_bytes,
         ETHEREUM_CHECKPOINT_VOTE_CONTEXT_V1,
+        &signing_bytes,
     )
     .map_err(invalid_data)?;
 
@@ -468,7 +477,7 @@ pub(crate) fn validate_checkpoint_signing_state(
     }
     if let Some(vote) = &state.vote {
         if vote.validator_id != validator_id
-            || !ml_dsa_65_verify_with_context(
+            || !postfiat_types::validator_profile::verify_committee_key(
                 validator_public_key,
                 &vote.signing_bytes(checkpoint).map_err(invalid_data)?,
                 &vote.signature,
@@ -520,6 +529,9 @@ fn governed_committee_for_checkpoint(
         .find(|committee| {
             committee.domain.committee_epoch == policy.authority_epoch
                 && committee.domain.committee_root == policy.committee_root
+                && committee
+                    .domain
+                    .matches_validator_profile(genesis.validator_profile.is_some())
         })
         .ok_or_else(|| {
             io::Error::new(
