@@ -2574,13 +2574,30 @@ pub fn transfer_fee_quote(options: TransferFeeQuoteOptions) -> io::Result<Transf
     })
 }
 
-pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuoteReport> {
-    if options.operation_json.len() > MAX_SIGNED_TRANSFER_JSON_BYTES {
+pub(super) fn check_asset_json_size(data_dir: &Path, len: usize, label: &str) -> io::Result<()> {
+    if len <= MAX_SIGNED_TRANSFER_JSON_BYTES {
+        return Ok(());
+    }
+    let limit = if cfg!(feature = "new-devnet-accounts")
+        && NodeStore::try_new_read_only(data_dir)
+            .and_then(|store| store.read_genesis())
+            .is_ok_and(|genesis| genesis.validator_profile.is_some())
+    {
+        postfiat_rpc_sdk::MAX_PROFILE_COMMITTEE_FRAME_BYTES
+    } else {
+        MAX_SIGNED_TRANSFER_JSON_BYTES
+    };
+    if len > limit {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("asset operation JSON exceeds {MAX_SIGNED_TRANSFER_JSON_BYTES} bytes"),
+            format!("{label} JSON exceeds {limit} bytes"),
         ));
     }
+    Ok(())
+}
+
+pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuoteReport> {
+    check_asset_json_size(&options.data_dir, options.operation_json.len(), "asset operation")?;
     let operation: AssetTransactionOperation =
         serde_json::from_str(&options.operation_json).map_err(invalid_data)?;
     let store = NodeStore::new(&options.data_dir);

@@ -127,12 +127,11 @@ pub fn submit_signed_payment_v2_json_to_mempool(
 pub fn submit_signed_asset_transaction_json_to_mempool(
     options: SignedAssetTransactionJsonSubmitOptions,
 ) -> io::Result<MempoolAssetTransactionEntry> {
-    if options.signed_asset_transaction_json.len() > MAX_SIGNED_TRANSFER_JSON_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("signed asset transaction JSON exceeds {MAX_SIGNED_TRANSFER_JSON_BYTES} bytes"),
-        ));
-    }
+    check_asset_json_size(
+        &options.data_dir,
+        options.signed_asset_transaction_json.len(),
+        "signed asset transaction",
+    )?;
     let signed: SignedAssetTransaction =
         serde_json::from_str(&options.signed_asset_transaction_json).map_err(invalid_data)?;
     admit_signed_asset_transaction_to_mempool(&options.data_dir, signed)

@@ -1328,7 +1328,34 @@ pub(super) mod release_path {
         nonce: u64,
         amount: u64,
     ) -> EthereumExternalEventProofV1 {
-        let lane = &chain.genesis.external_lanes()[0];
+        let mut proof = unsigned_lock_proof(&chain.genesis, &chain.recipient, committee, nonce, amount);
+        let checkpoint = &proof.checkpoint_certificate.checkpoint;
+        proof.checkpoint_certificate.votes = keys
+            .iter()
+            .enumerate()
+            .take(usize::from(committee.domain.quorum))
+            .map(|(index, key)| {
+                let mut vote = EthereumCheckpointVoteV1 {
+                    validator_id: format!("validator-{index}"),
+                    signature: Vec::new(),
+                };
+                vote.signature = ml_dsa_65_sign_with_context_seed(
+                    &key.private_key,
+                    &vote.signing_bytes(checkpoint).expect("vote bytes"),
+                    ETHEREUM_CHECKPOINT_VOTE_CONTEXT_V1,
+                    &[0xc0 + index as u8; 32],
+                )
+                .expect("vote");
+                vote
+            })
+            .collect();
+        proof
+    }
+
+    fn unsigned_lock_proof(
+        genesis: &Genesis, recipient: &str, committee: &FastSwapCommitteeV1, nonce: u64, amount: u64,
+    ) -> EthereumExternalEventProofV1 {
+        let lane = &genesis.external_lanes()[0];
         let lock_contract = lane_bytes(&lane.policy.lock_contract_address);
         let mut holder = [0_u8; 32];
         holder[12..].copy_from_slice(&[0x11; 20]);
@@ -1336,12 +1363,12 @@ pub(super) mod release_path {
             keccak(b"Locked(uint64,address,bytes32,bytes,uint64)"),
             word(nonce),
             holder,
-            keccak(chain.recipient.as_bytes()),
+            keccak(recipient.as_bytes()),
         ];
         let mut data = word(0x40).to_vec();
         data.extend_from_slice(&word(amount));
-        data.extend_from_slice(&word(chain.recipient.len() as u64));
-        data.extend_from_slice(chain.recipient.as_bytes());
+        data.extend_from_slice(&word(recipient.len() as u64));
+        data.extend_from_slice(recipient.as_bytes());
         data.resize(data.len().div_ceil(32) * 32, 0);
         let topic_items: Vec<u8> = topics.iter().flat_map(|topic| rlp(0x80, topic)).collect();
         let log = rlp(
@@ -1371,27 +1398,8 @@ pub(super) mod release_path {
             handoff_controller_code_hash: lane_bytes(&lane.policy.lock_runtime_code_hash),
             wrapped_navcoin_code_hash: lane_bytes(&lane.policy.token_runtime_code_hash),
         };
-        let votes = keys
-            .iter()
-            .enumerate()
-            .take(usize::from(committee.domain.quorum))
-            .map(|(index, key)| {
-                let mut vote = EthereumCheckpointVoteV1 {
-                    validator_id: format!("validator-{index}"),
-                    signature: Vec::new(),
-                };
-                vote.signature = ml_dsa_65_sign_with_context_seed(
-                    &key.private_key,
-                    &vote.signing_bytes(&checkpoint).expect("vote bytes"),
-                    ETHEREUM_CHECKPOINT_VOTE_CONTEXT_V1,
-                    &[0xc0 + index as u8; 32],
-                )
-                .expect("vote");
-                vote
-            })
-            .collect();
         EthereumExternalEventProofV1 {
-            checkpoint_certificate: EthereumCheckpointCertificateV1 { checkpoint, votes },
+            checkpoint_certificate: EthereumCheckpointCertificateV1 { checkpoint, votes: vec![] },
             receipt_proof: EthereumReceiptProofV1 {
                 transaction_index: 0,
                 receipt_rlp: receipt,
@@ -1399,6 +1407,11 @@ pub(super) mod release_path {
             },
             log_index: 0,
         }
+    }
+
+    #[cfg(feature = "new-devnet-accounts")]
+    mod profile_submissions {
+        include!("profile_submissions.rs");
     }
 
     fn release_tx(

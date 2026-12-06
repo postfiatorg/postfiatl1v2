@@ -244,10 +244,10 @@ pub fn is_committee_rpc_method(method: &str) -> bool {
     method.starts_with("fastswap_") || method.starts_with("fastlane_asset_control_")
         || method == "fastlane_exit" || method.starts_with("owned_")
 }
-/// These submission paths can carry committee signatures or a shielded proof.
+/// Fee quotes and submissions may carry a checkpoint certificate or a shielded proof.
 pub fn is_large_profile_submission(method: &str) -> bool {
-    matches!(method, "mempool_submit_signed_asset_transaction"
-        | "mempool_submit_signed_asset_transaction_finality" | "shield_batch_finality")
+    matches!(method, METHOD_ASSET_FEE_QUOTE | METHOD_MEMPOOL_SUBMIT_SIGNED_ASSET_TRANSACTION
+        | "mempool_submit_signed_asset_transaction_finality" | METHOD_SHIELD_BATCH_SWAP | "shield_batch_finality")
 }
 pub const MAX_RPC_ORCHARD_ACTION_JSON_BYTES: usize = 48 * 1024;
 pub const MAX_RPC_ORCHARD_DEPOSIT_JSON_BYTES: usize = 48 * 1024;
@@ -423,7 +423,9 @@ impl RpcRequest {
                     | "precommit_qc_json" | "proposal_json" | "signed_command_json" | "signed_exit_json"
                     | "order_json" | "cert_json" | "order_json_gzip_base64");
             let max_bytes = if cfg!(feature = "new-devnet-accounts") && selected
-                && is_large_profile_submission(&self.method) && key == "signed_asset_transaction_json" {
+                && matches!((self.method.as_str(), key.as_str()),
+                    (METHOD_ASSET_FEE_QUOTE, "operation_json") |
+                    (METHOD_MEMPOOL_SUBMIT_SIGNED_ASSET_TRANSACTION | "mempool_submit_signed_asset_transaction_finality", "signed_asset_transaction_json")) {
                 MAX_PROFILE_COMMITTEE_FRAME_BYTES
             } else if committee_payload { MAX_PROFILE_COMMITTEE_PARAM_BYTES }
                 else { max_rpc_param_string_bytes(&self.method, key) };
@@ -1990,9 +1992,23 @@ pub fn request_from_json(raw: &str) -> Result<RpcRequest, serde_json::Error> {
 }
 
 pub fn read_request_file(path: impl AsRef<Path>) -> io::Result<RpcRequest> {
+    read_request_file_for_profile(path, |_| false)
+}
+
+/// Select larger request fields from the receiving store's genesis. A file may
+/// specify its store in params, so resolve the profile after decoding the frame.
+pub fn read_request_file_for_profile(
+    path: impl AsRef<Path>,
+    selected: impl FnOnce(&RpcRequest) -> bool,
+) -> io::Result<RpcRequest> {
     let raw = read_bounded_text_file(path.as_ref(), "rpc request", MAX_RPC_REQUEST_BYTES)?;
     let request = request_from_json(&raw).map_err(invalid_json)?;
-    request.validate_protocol().map_err(invalid_protocol_data)?;
+    if let Err(error) = request.validate_protocol() {
+        if !cfg!(feature = "new-devnet-accounts") || !selected(&request) {
+            return Err(invalid_protocol_data(error));
+        }
+        request.validate_with_validator_profile(true).map_err(invalid_protocol_data)?;
+    }
     Ok(request)
 }
 
