@@ -1434,7 +1434,7 @@ pub(super) fn root_control_eviction(
         .pending_asset_transactions
         .iter()
         .enumerate()
-        .filter(|(_, e)| e.transaction.unsigned.operation.is_root_control())
+        .filter(|(_, e)| e.transaction.unsigned.uses_root_authority())
         .skip(MAX_ROOT_CONTROLS_PER_BATCH)
         .filter_map(|(index, entry)| {
             let account = &entry.transaction.unsigned.source;

@@ -57,7 +57,7 @@ fn ordinary_pending(state: &MempoolState) -> MempoolState {
     let mut ordinary = state.clone();
     ordinary
         .pending_asset_transactions
-        .retain(|e| !e.transaction.unsigned.operation.is_root_control());
+        .retain(|e| !e.transaction.unsigned.uses_root_authority());
     ordinary
 }
 
@@ -332,7 +332,7 @@ impl AdmissionSnapshot {
                     for control in self
                         .pending_asset_transactions
                         .iter()
-                        .filter(|e| e.transaction.unsigned.operation.is_root_control())
+                        .filter(|e| e.transaction.unsigned.uses_root_authority())
                     {
                         crate::mempool_pending_view::run_entries(
                             std::slice::from_ref(control),
