@@ -132,7 +132,7 @@ cargo test --locked -p postfiat-node --lib --features keyed-ledger \
 
 This second test alternates the captured delta with its inverse on a scratch engine. It times 60 forward commits, checks every wrapped root, and reports the seven engine phases and total microseconds. The first forward sample reads from a fresh pack. Subsequent samples update the same keys on a warm engine. It uses a local fixture identity and excludes transaction execution, signatures and transport.
 
-## Six-validator carried-over profile
+## Six-validator profile before indexed collections
 
 | Starting accounts | Local commit | Peer redb durability | Peer ML-DSA vote | Local execution | Network phases | Whole block |
 |---:|---:|---:|---:|---:|---:|---:|
@@ -140,9 +140,23 @@ This second test alternates the captured delta with its inverse on a scratch eng
 | 1,000,000 | 269.89 | 13.12 | 1.23 | 78.86 | 1,019.01 | 1,672.12 |
 | 5,000,000 | 871.58 | 11.09 | 2.39 | 407.88 | 4,668.91 | 6,666.32 |
 
-One warm certified transfer per size, milliseconds, six independent processes on loopback. Height-zero initialization took 0.44 s, 22.10 s and 116.62 s respectively. The proposer local commit includes redb persistence, certified re-execution and engine submit. Peer durability and ML-DSA signing are medians over five peers. Network phases sum vote requests, precommit collection and certified sends, including remote work. Columns overlap. Before the changed-account conservation check, the same harness measured 942.57, 2,834.84 and 10,626.38 ms respectively. A full account supply scan took a median 215.63 ms at 1M and 1,210.13 ms at 5M. The certified executor now compares the changed accounts on either side of the transaction and still verifies all other custody domains. The transparent block no longer does those two full account scans. FastPay fence replay and offline historical verification still use the full supply check. Other host jobs were active. The growth harness cold-opens each replica before timing and records five peer ACKs plus the proposer root.
+At `b96ac2388`, this experiment timed one warm transfer per size on six independent loopback validators. The proposer local commit included redb persistence, certified re-execution and engine submit. Peer durability and ML-DSA signing were medians over five peers. Network phases included remote work. The columns overlap. Height-zero initialization took 0.44 s, 22.10 s and 116.62 s. Account lookup and the first mutable account-vector access grew with the collection.
 
-Block time increases with the number of accounts. The ledger journal bounds the changed engine rows. Transfer lookup and the first mutable account-vector access still scale with the collection. In the row-v1 archive replay the final keyed projection has 4,297 rows and bare root `02d8f845af31b8eb119308e976e6dccf5f7aca56a2ca7eda6becd415ab37598c9cfcd39ade941be16353c79e2b3e5f49`. Both application schedules reproduced every historical certified state root and full receipt.
+Before the changed-account conservation check, the same harness measured 942.57, 2,834.84 and 10,626.38 ms respectively. A full account supply scan took a median 215.63 ms at 1M and 1,210.13 ms at 5M. The historical archive replay with route-order links ended at 4,297 rows and bare root `02d8f845af31b8eb119308e976e6dccf5f7aca56a2ca7eda6becd415ab37598c9cfcd39ade941be16353c79e2b3e5f49`. The two schedules agreed on every full receipt.
+
+## Indexed collections and repeated transfers
+
+With the keyed-ledger feature, candidates share persistent row vectors, identity indexes and ordered maps with their parent. A native transfer copies the changed tree paths and journals the affected identities. Each native custody collection carries its parent total and adjusts it for changed rows. The offline `engine-audit-native-supply` command compares the result with a full scan. Legacy iteration order and persisted predecessor links still govern order-sensitive operations.
+
+The growth harness certifies 20 consecutive transfers, restarts the next proposer, and certifies a 21st. It checks all six state roots and block hashes and records them in the individual round reports. It also records per-validator RSS, restart-to-ready time, and time to the restarted proposer's first vote file. Each validator keeps its own store and signer. The round timer includes proposal, voting and commit. Initialization, restart and client batch construction are timed separately or excluded. The account-count sweep uses native transfers; issued-custody validation and shielded-state hashing have separate component tests. Restart rebuilds in-memory indexes and authenticates the pack.
+
+| Starting accounts | Median block (ms) | Worst block (ms) | Restart to first vote (s) | Peak sampled RSS per validator (MiB) |
+|---:|---:|---:|---:|---:|
+| 1 | 782.07 | 942.17 | 1.47 | 126–143 |
+| 1,000,000 | 800.36 | 998.20 | 9.49 | 937–943 |
+| 5,000,000 | 804.56 | 992.97 | 42.77 | 3,973–3,991 |
+
+All 63 transfers certified in view zero. RSS is sampled after each block. Restart uses existing files on the same host after height 20. The first-vote timer includes listener readiness, client batch construction, proposal and the local vote.
 
 ```sh
 cargo build --locked -p postfiat-node --features keyed-ledger --bin postfiat-node --example engine-network-fixture

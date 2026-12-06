@@ -3413,7 +3413,7 @@ pub fn audit_engine_native_supply(
     Ok(scan)
 }
 
-fn scan_native_pft_supply(
+pub(crate) fn scan_native_pft_supply(
     ledger: &LedgerState,
     shielded: &ShieldedState,
 ) -> io::Result<NativePftSupplyBreakdown> {

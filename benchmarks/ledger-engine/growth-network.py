@@ -106,15 +106,25 @@ def measure(binary, parent, out, count, blocks):
 
             startup = [start_validator(i) for i in range(6)]
             restart = None
+            restart_to_vote = None
             samples = []
             for height in range(1, blocks + 2):
                 proposer = height % 6
                 if height == blocks + 1:
                     procs[proposer].stdin.close()
                     procs[proposer].wait(timeout=30)
+                    restart_start = time.monotonic()
                     restart = start_validator(proposer)
                 procs[proposer].stdin.write(f"{height}\n")
                 procs[proposer].stdin.flush()
+                if height > blocks:
+                    directory = dirs[proposer]
+                    vote = directory/f"round-{height}"/"votes"/f"{directory.name}.block_vote.json"
+                    while not vote.exists():
+                        if procs[proposer].poll() is not None or time.monotonic() - restart_start > 2400:
+                            raise RuntimeError(f"restarted validator failed to vote at height {height}")
+                        time.sleep(0.01)
+                    restart_to_vote = time.monotonic() - restart_start
                 raw = responses[proposer].get(timeout=600)
                 if raw is None:
                     raise RuntimeError(f"proposer {proposer} exited at height {height}")
@@ -122,6 +132,8 @@ def measure(binary, parent, out, count, blocks):
                 _, offset = decoder.raw_decode(raw)
                 result = json.loads(raw[offset:].strip())
                 assert result["round_ok"] and result["local_accepted_count"] == 1 and result["all_sends_verified"]
+                if height > blocks:
+                    assert vote == Path(result["local_vote_file"])
                 states = [result["local_state"]] + [r["ack"]["certified_state"] for r in result["sends"]]
                 assert len(states) == len({r["node_id"] for r in states}) == 6
                 assert {r["block_height"] for r in states} == {height}
@@ -138,7 +150,8 @@ def measure(binary, parent, out, count, blocks):
                     network_ms=sum(timings[k] for k in ("vote_requests_ms", "consensus_v2_precommit_votes_ms", "certified_sends_ms")),
                     rss_kib=[resident_kib(procs[i].pid) for i in range(6)], after_restart=height > blocks))
                 (out/"samples.json").write_text(json.dumps(dict(accounts=count, initialization_seconds=initialization,
-                    startup_seconds=startup, restart_seconds=restart, blocks=samples), indent=2) + "\n")
+                    startup_seconds=startup, restart_seconds=restart, restart_to_vote_seconds=restart_to_vote,
+                    blocks=samples), indent=2) + "\n")
                 print(f"{count} accounts, height {height}, six matching hashes, {timings['total_ms']:.2f} ms", flush=True)
         finally:
             for proc in procs.values():

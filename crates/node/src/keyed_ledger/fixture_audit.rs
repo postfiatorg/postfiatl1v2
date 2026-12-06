@@ -54,6 +54,13 @@ pub(crate) fn reload(ledger: &LedgerState) -> LedgerState {
     super::restore_ledger(&db.view().unwrap()).unwrap().0
 }
 pub(crate) fn equal(original: &LedgerState, restored: &LedgerState) {
+    let empty = ShieldedState::empty();
+    let scan = crate::block_replay_wallet::scan_native_pft_supply(original, &empty);
+    let indexed = native_pft_supply_breakdown(restored, &empty);
+    assert_eq!(
+        scan.map_err(|e| e.to_string()),
+        indexed.map_err(|e| e.to_string())
+    );
     assert_eq!(
         super::full_root(original).unwrap(),
         super::full_root(restored).unwrap()

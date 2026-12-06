@@ -551,8 +551,12 @@ impl<T: LedgerRecord> LedgerVec<T> {
             index.labels.pop_back();
         }
         let rows = Arc::make_mut(&mut self.inner);
-        rows.swap(i, last);
-        rows.pop_back().unwrap()
+        let end = rows.pop_back().expect("bounds checked");
+        if i == last {
+            end
+        } else {
+            rows.set(i, end)
+        }
     }
     pub fn remove(&mut self, i: usize) -> T {
         assert!(i < self.len());
@@ -589,7 +593,7 @@ impl<T: LedgerRecord> LedgerVec<T> {
     pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
         self.invalidate_slice();
         if self.journal.is_none() {
-            Arc::make_mut(&mut self.inner).retain(keep);
+            self.inner = Arc::new(self.iter().filter(|row| keep(row)).cloned().collect());
             return;
         }
         // Finish caller code before touching the vector or its journal.
@@ -614,11 +618,20 @@ impl<T: LedgerRecord> LedgerVec<T> {
         journal.keys = dirty;
         if let Some(index) = &mut self.index {
             let index = Arc::make_mut(index);
-            let mut mask = retained.iter();
-            index.labels.retain(|_| *mask.next().unwrap());
+            index.labels = index
+                .labels
+                .iter()
+                .zip(&retained)
+                .filter_map(|(label, kept)| kept.then_some(*label))
+                .collect();
         }
-        let mut mask = retained.into_iter();
-        Arc::make_mut(&mut self.inner).retain(|_| mask.next().unwrap());
+        self.inner = Arc::new(
+            self.iter()
+                .zip(retained)
+                .filter(|(_, kept)| *kept)
+                .map(|(row, _)| row.clone())
+                .collect(),
+        );
     }
     pub fn sort_by_key<B: Ord>(&mut self, mut key: impl FnMut(&T) -> B) {
         self.invalidate_slice();
@@ -643,17 +656,7 @@ impl<T: LedgerRecord> LedgerVec<T> {
             .enumerate()
             .filter_map(|(new, old)| j.keys.contains(old).then_some(new))
             .collect();
-        for start in 0..order.len() {
-            let mut i = start;
-            while order[i] != i {
-                let next = std::mem::replace(&mut order[i], i);
-                if next == start {
-                    break;
-                }
-                Arc::make_mut(&mut self.inner).swap(i, next);
-                i = next;
-            }
-        }
+        self.inner = Arc::new(order.into_iter().map(|i| self.inner[i].clone()).collect());
     }
     pub fn sort(&mut self)
     where
