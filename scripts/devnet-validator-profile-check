@@ -525,6 +525,24 @@ def account_batch(height, i):
         submit(
             dict(operation="fund_protection", funder=owner, recipient=owner, amount=400)
         )
+    elif args.external_lane and args.fixture_tool and height > handoff_base:
+        from fixtures.validator_profile_committee_handoff import handoff_step
+
+        ledger = json.JSONDecoder().raw_decode((dirs[i] / "ledger.json").read_text())[0]
+        handoff_step(
+            height - handoff_base,
+            ledger,
+            owner,
+            submit,
+            rpc,
+            committee_rpc,
+            install,
+            run,
+            run_dir,
+            dirs,
+            fixtures,
+            args.fixture_tool,
+        )
     elif full_workload and height == 128:
         operation = json.loads((fixtures / "solana-handoff.json").read_text())
         submit(dict(operation="solana_bridge_proof_v1", submitter=owner, **operation))
@@ -1133,6 +1151,9 @@ try:
         governance_files.update(
             {126: "solana-gates.json", 127: "solana-activation.json"}
         )
+    handoff_base = last
+    if args.external_lane and args.fixture_tool:
+        last += 3
     for h in range(1, last + 1):
         i = h % 6
         if h == 4:

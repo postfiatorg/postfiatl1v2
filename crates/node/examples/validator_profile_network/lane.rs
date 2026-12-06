@@ -108,3 +108,38 @@ pub(super) fn bootstrap(
         )?,
     )
 }
+
+/// Root over the public ML slots at the next height of this rehearsal.
+pub(super) fn next_committee_root(data_dir: &Path) -> Result<String> {
+    let store = postfiat_storage::NodeStore::new(data_dir);
+    let mut committee = store
+        .read_ledger()?
+        .fastswap_committees
+        .pop()
+        .ok_or("no installed committee")?;
+    let profile = store
+        .read_genesis()?
+        .validator_profile
+        .ok_or("expected profile")?;
+    let epoch = profile.epoch_at(
+        &store.read_governance()?.validator_changes,
+        store
+            .read_chain_tip()?
+            .height
+            .checked_add(1)
+            .ok_or("tip overflow")?,
+    )?;
+    committee.validators = epoch
+        .members
+        .into_iter()
+        .map(|member| {
+            Ok(FastSwapValidatorV1 {
+                validator_id: member.validator_id,
+                public_key: hex_to_bytes(&member.vote_key)?,
+            })
+        })
+        .collect::<Result<_>>()?;
+    Ok(bytes_to_hex(
+        &committee.computed_root().map_err(|e| format!("{e:?}"))?.0,
+    ))
+}

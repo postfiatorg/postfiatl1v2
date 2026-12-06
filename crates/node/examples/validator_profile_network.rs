@@ -62,6 +62,13 @@ fn signer_file(dir: &Path, name: &str, validator_id: &str, key: &SignatureKeyPai
 }
 
 fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("next-committee-root") {
+        let data_dir = std::env::args_os()
+            .nth(2)
+            .ok_or("supply the local node directory")?;
+        println!("{}", lane::next_committee_root(Path::new(&data_dir))?);
+        return Ok(());
+    }
     if std::env::args().nth(1).as_deref() == Some("vault-facts") {
         let arguments = std::env::args().skip(2).collect::<Vec<_>>();
         println!("{}", vault::facts(&arguments)?);

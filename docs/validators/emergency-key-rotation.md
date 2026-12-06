@@ -71,3 +71,5 @@ python3 scripts/devnet-validator-profile-check --binary "$target/release/postfia
 The sixth validator joins from genesis at height 4, when the replacement key takes effect. Another validator restarts at height 5. The emergency voting suite takes effect at height 8. The rehearsal checks each peer’s block hash and state root across the completed history. Its output directory contains disposable signing keys along with the public evidence.
 
 Use the fixture option `--external-lane-extended-ml` to keep ML-DSA-87 voting active through the extended workload. This fixture binds the governed Solana handoff to the test asset and retires ML-DSA-87 voting at height 129.
+
+The checkpoint rehearsal obtains the six FastSwap services’ final checkpoint votes and anchors five matching votes. The prior committee then certifies its successor. Once outstanding route claims settle, the issuer can move the route to the new committee root.
