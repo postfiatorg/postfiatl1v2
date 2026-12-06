@@ -178,9 +178,14 @@ pub fn execute_fastlane_control_with_compatibility(
         }
         FastLaneControlActionV1::RegisterHolderPermit { permit } => {
             if let Some(owner) = &permit.recovery_address {
-                let current = next.account(owner).and_then(|account| account.root_authority.as_ref())
-                    .and_then(|auth| postfiat_types::root_accounts::everyday_scheme(&auth.everyday_scheme));
-                if !current.is_some_and(|scheme| next.allows_appointment(scheme, finalized_height)) {
+                let current = next
+                    .account(owner)
+                    .and_then(|account| account.root_authority.as_ref())
+                    .and_then(|auth| {
+                        postfiat_types::root_accounts::everyday_scheme(&auth.everyday_scheme)
+                    });
+                if !current.is_some_and(|scheme| next.allows_appointment(scheme, finalized_height))
+                {
                     return Err(FastSwapControlError::InvalidHolderPermit);
                 }
             }
@@ -642,11 +647,23 @@ mod tests {
             let other = format!("pf{}", "12".repeat(32));
             let mut selected = ledger.clone();
             let actual = postfiat_crypto_provider::signature::keygen_from_seed(
-                postfiat_types::root_accounts::EVERYDAY, &[70; 32],
-            ).unwrap();
-            selected.ensure_account(&owner).public_key_hex = Some(postfiat_crypto_provider::bytes_to_hex(&actual.public_key));
-            selected.everyday_key_owners = Some([(everyday_key_fingerprint(&actual.public_key),
-                KeyAppointment {owner: owner.clone(), epoch: 1})].into_iter().collect());
+                postfiat_types::root_accounts::EVERYDAY,
+                &[70; 32],
+            )
+            .unwrap();
+            selected.ensure_account(&owner).public_key_hex =
+                Some(postfiat_crypto_provider::bytes_to_hex(&actual.public_key));
+            selected.everyday_key_owners = Some(
+                [(
+                    everyday_key_fingerprint(&actual.public_key),
+                    KeyAppointment {
+                        owner: owner.clone(),
+                        epoch: 1,
+                    },
+                )]
+                .into_iter()
+                .collect(),
+            );
             let mut named = permit.clone();
             named.owner_pubkey = actual.public_key;
             named.recovery_address = Some(owner.clone());
@@ -662,9 +679,24 @@ mod tests {
             assert!(register_fastlane_holder_permit(&mut ledger.clone(), named.clone()).is_err());
             register_fastlane_holder_permit(&mut selected, named.clone()).unwrap();
             selected.ensure_account(&owner).public_key_hex = Some("42".repeat(64));
-            assert!(crate::fastswap::permit_owner_matches(Some(&selected), &named, &[0; 64], &owner));
-            assert!(!crate::fastswap::permit_owner_matches(Some(&selected), &named, &[0; 64], &other));
-            assert!(!crate::fastswap::permit_owner_matches(None, &named, &named.owner_pubkey, &owner));
+            assert!(crate::fastswap::permit_owner_matches(
+                Some(&selected),
+                &named,
+                &[0; 64],
+                &owner
+            ));
+            assert!(!crate::fastswap::permit_owner_matches(
+                Some(&selected),
+                &named,
+                &[0; 64],
+                &other
+            ));
+            assert!(!crate::fastswap::permit_owner_matches(
+                None,
+                &named,
+                &named.owner_pubkey,
+                &owner
+            ));
         }
         let permit_action = FastLaneControlActionV1::RegisterHolderPermit {
             permit: permit.clone(),
