@@ -1903,7 +1903,7 @@ fn apply_asset_operation(
             }
             let gate_active = compatibility.asset_gate_v1_active(block_height);
             let has_owned = !operation.owned_inputs.is_empty();
-            if has_owned && (!cfg!(feature = "new-devnet-accounts") || !compatibility.root_accounts_active) {
+            if has_owned && (!cfg!(feature = "new-devnet-accounts") || genesis.root_account_hash.is_none()) {
                 return Err(("clawback_target_mismatch", "owned inputs require the account profile".into()));
             }
             let has_extended_targets = has_owned || !operation.offer_ids.is_empty()
