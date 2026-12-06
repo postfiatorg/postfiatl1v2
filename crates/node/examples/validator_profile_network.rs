@@ -15,6 +15,8 @@ use std::{
     path::Path,
 };
 use zeroize::Zeroizing;
+#[path = "validator_profile_network/lane.rs"]
+mod lane;
 #[path = "../../types/test_support/validator_registrations.rs"]
 mod validator_registrations;
 #[path = "validator_profile_network/vault.rs"]
@@ -74,6 +76,11 @@ fn main() -> Result<()> {
     g.compact_vote_activation_height = Some(1);
     g.heartbeat_block_activation_height = Some(1);
     g.atomic_swap_activation_height = Some(1);
+    let lane_committee = match std::env::args().nth(2).as_deref() {
+        None => None,
+        Some("--external-lane") => Some(lane::configure(dir, &mut g)?),
+        Some(_) => return Err("expected --external-lane after the output directory".into()),
+    };
     let (gov, keys) = validator_registrations::register(&mut g)?;
     let profile = g.validator_profile.as_ref().ok_or("missing profile")?;
     for (m, (active, emergency, link)) in profile.validators.iter().zip(&keys) {
@@ -204,6 +211,11 @@ fn main() -> Result<()> {
         batch.profile_approval = Some(approval);
         Ok(())
     };
+    if let Some(committee) = lane_committee {
+        let mut bootstrap = lane::bootstrap(&g, &chain, committee)?;
+        approve(&mut bootstrap, 4, 9)?;
+        write(dir, "checkpoint-bootstrap.json", &bootstrap)?;
+    }
     approve(&mut batch, 2, 3)?;
     write(dir, "fastpay-bootstrap.json", &batch)?;
     let domain = postfiat_consensus_cobalt::CobaltDomain {

@@ -2425,7 +2425,7 @@ pub fn build_governance_action_batch_with_cobalt_authority_transition(
     ))
 }
 
-pub(super) fn build_governance_action_batch_with_fastswap_bootstraps(
+pub fn build_governance_action_batch_with_fastswap_bootstraps(
     genesis: &Genesis,
     fastswap_bootstraps: Vec<postfiat_types::FastSwapGovernanceBootstrapV1>,
 ) -> io::Result<GovernanceActionBatch> {

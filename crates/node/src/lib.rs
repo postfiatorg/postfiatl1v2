@@ -652,7 +652,6 @@ use consensus_artifacts::{
     block_timeout_vote_id, block_timeout_vote_message, bridge_action_rejection_id, bridge_error,
     build_bridge_action_batch, build_governance_action_batch_with_agent_dry_runs,
     build_governance_action_batch_with_fastpay_recovery_bootstrap,
-    build_governance_action_batch_with_fastswap_bootstraps,
     build_governance_action_batch_with_vault_bridge_route_profile_activation,
     build_shielded_action_batch, canonical_governance_replay_batch_payload_json,
     certificate_registry_root_or_legacy, chain_bound_action_batch_id,

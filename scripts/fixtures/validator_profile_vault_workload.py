@@ -69,17 +69,10 @@ def submit_vault_operation(height, ledger, work, tool, owner, holder, submit):
     elif height == 62:
         submit(
             dict(
-                operation="issued_payment_v2",
+                operation="issued_payment",
                 **issued,
                 **{"from": owner, "to": holder},
                 amount=5000000,
-                memos=[
-                    dict(
-                        memo_type="74657874",
-                        memo_format="74657874",
-                        memo_data="7661756c74",
-                    )
-                ],
             )
         )
     elif height == 63:

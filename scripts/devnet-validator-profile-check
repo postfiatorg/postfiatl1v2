@@ -32,6 +32,10 @@ parser.add_argument("--work-dir", type=Path, required=True)
 parser.add_argument("--fixture-dir", type=Path)
 parser.add_argument("--rehearse", action="store_true")
 parser.add_argument(
+    "--external-lane", action="store_true",
+    help="exercise a loopback Base receipt and export with a generated --external-lane fixture",
+)
+parser.add_argument(
     "--root-wallet",
     type=Path,
     help="exercise appointed account transactions in the rehearsal",
@@ -51,6 +55,8 @@ if args.extended_accounts and not args.root_wallet:
     parser.error("--extended-accounts requires --root-wallet")
 if args.root_wallet and not args.rehearse:
     parser.error("--root-wallet requires --rehearse")
+if args.external_lane and (not args.root_wallet or args.extended_accounts):
+    parser.error("--external-lane requires --root-wallet and its dedicated rehearsal")
 binary = args.binary.resolve(strict=True)
 fixtures = args.fixture_dir
 if args.rehearse and fixtures is None:
@@ -481,6 +487,19 @@ def account_batch(height, i):
         )
         submit(
             dict(operation="fund_protection", funder=owner, recipient=owner, amount=400)
+        )
+    elif args.external_lane and height == 10:
+        from fixtures.validator_profile_external_lane import release_operation
+        submit(release_operation(run, dirs, fixtures, run_dir, owner))
+    elif args.external_lane and height == 11:
+        submit(
+            dict(
+                operation="external_lane_export_v1",
+                sender=owner,
+                lane_id="base-erc20",
+                amount_atoms=10000,
+                base_recipient="0x" + "55" * 20,
+            )
         )
     elif height > 8:
         second = (run_dir / "second-address").read_text()
@@ -994,6 +1013,8 @@ try:
             if (fixtures / "target-proof.json").is_file()
             else (28 if (fixtures / "memo-governance.json").is_file() else 24)
         )
+    if args.external_lane:
+        last = 11
     for h in range(1, last + 1):
         i = h % 6
         if h == 4:
@@ -1027,10 +1048,13 @@ try:
                 f"Sixth validator joined from genesis and matched all {len(records)} preceding roots",
                 flush=True,
             )
-        kind = "governance" if args.rehearse and h in (2, 3, 6, 25) else "transparent"
+        checkpoint_bootstrap = args.external_lane and h == 9
+        governance = args.rehearse and (h in (2, 3, 6, 25) or checkpoint_bootstrap)
+        kind = "governance" if governance else "transparent"
         batch = (
             (
-                fixtures / "memo-governance.json"
+                fixtures / "checkpoint-bootstrap.json" if checkpoint_bootstrap
+                else fixtures / "memo-governance.json"
                 if h == 25
                 else (
                     fixtures / "fastpay-bootstrap.json"
