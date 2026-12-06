@@ -43,6 +43,9 @@ def run(node, directory, archive):
     subprocess.run([node, "init", "--data-dir", chain, "--genesis-file", genesis,
                     "--faucet-key-output", directory / "fixture-root"], check=True,
                    stdout=subprocess.DEVNULL)
+    topology = directory / "topology.json"
+    subprocess.run([node, "topology", "--genesis-file", genesis, "--output", topology],
+                   check=True, stdout=subprocess.DEVNULL)
     with socket.socket() as reserved:
         reserved.bind(("127.0.0.1", 0))
         port = reserved.getsockname()[1]
@@ -52,12 +55,14 @@ def run(node, directory, archive):
     fixture = Path(__file__).resolve().parents[1] / "crates/node/tests/fixtures/fastswap-committee-migration/7.2-activate-committee.fastlane-primary.json"
     activate = encode(json.loads(fixture.read_text())).decode()
     cases = [
-        ("mempool_submit_fastlane_primary", "fastlane_primary_json", 256 * kib, activate),
-        ("mempool_submit_signed_asset_transaction", "signed_asset_transaction_json", 128 * kib, asset),
-        ("shield_batch_finality", "batch_json", 8 * 1024 * kib, shielded),
+        ("mempool_submit_fastlane_primary", "fastlane_primary_json", 2 * 1024 * kib, activate, "InvalidControlCertificate"),
+        ("mempool_submit_signed_asset_transaction", "signed_asset_transaction_json", 128 * kib, asset, "chain domain does not match local node"),
+        ("shield_batch_finality", "batch_json", 8 * 1024 * kib, shielded, "shielded batch id mismatch"),
     ]
     with subprocess.Popen([node, "rpc-serve", "--unsafe-devnet-json-storage", "--data-dir", chain,
                            "--spool-dir", directory / "spool", "--ready-file", ready,
+                           "--allow-mempool-submit", "--allow-mempool-submit-finality",
+                           "--finality-topology", topology,
                            "--port", str(port), "--max-requests", str(len(cases)),
                            "--bind-host", "127.0.0.1", "--timeout-ms", "15000"],
                           stdout=subprocess.DEVNULL) as server:
@@ -68,7 +73,7 @@ def run(node, directory, archive):
                     raise RuntimeError("loopback RPC did not start")
                 time.sleep(0.05)
             failed = []
-            for method, field, limit, value in cases:
+            for method, field, limit, value, expected in cases:
                 params = {field: ""}
                 request = {"version": "postfiat-local-rpc-v1", "id": "size",
                            "method": method, "params": params}
@@ -82,9 +87,10 @@ def run(node, directory, archive):
                         client.sendall(body)
                         response = json.loads(client.makefile("rb").readline())
                     code = (response.get("error") or {}).get("code")
-                    if response["id"] != "size" or code != "rpc_method_not_allowed":
+                    message = (response.get("error") or {}).get("message", "")
+                    print(method, len(value), len(body) - 1, code, message[:320], flush=True)
+                    if response["id"] != "size" or expected not in message:
                         failed.append(method)
-                    print(method, len(body), code, flush=True)
                 except (ConnectionError, ValueError, OSError) as error:
                     failed.append(method)
                     print(method, len(body), type(error).__name__, flush=True)

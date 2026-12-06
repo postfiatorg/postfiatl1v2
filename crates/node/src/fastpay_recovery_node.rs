@@ -954,9 +954,63 @@ fn rolling_wal_chain_hash(prev: [u8; 32], frame_bytes: &[u8]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-fn encode_fastpay_wal_frame(effect: &FastPaySpeculativeEffectV1) -> io::Result<Vec<u8>> {
+fn fastpay_journal_limit(
+    data_dir: &Path,
+    size: u64,
+    legacy_limit: u64,
+    root_limit: u64,
+) -> io::Result<u64> {
+    if size > legacy_limit
+        && cfg!(feature = "new-devnet-accounts")
+        && NodeStore::new(data_dir)
+            .read_genesis()?
+            .root_account_hash
+            .is_some()
+    {
+        Ok(root_limit)
+    } else {
+        Ok(legacy_limit)
+    }
+}
+
+fn fastpay_wal_frame_fits(data_dir: &Path, bytes: usize) -> io::Result<bool> {
+    let bytes = bytes as u64;
+    Ok(bytes
+        <= fastpay_journal_limit(
+            data_dir,
+            bytes,
+            FASTPAY_SPECULATIVE_WAL_MAX_FRAME_BYTES as u64,
+            32 * 1024 * 1024,
+        )?)
+}
+
+fn read_fastpay_journal_text(path: &Path) -> io::Result<String> {
+    let limit = fastpay_journal_limit(
+        path.parent()
+            .ok_or_else(|| fastpay_invalid_data("missing journal directory"))?,
+        std::fs::metadata(path)?.len(),
+        MAX_LOCAL_JSON_FILE_BYTES,
+        postfiat_storage::MAX_STATE_FILE_BYTES,
+    )?;
+    use std::io::Read;
+    let mut raw = String::new();
+    std::fs::File::open(path)?
+        .take(limit + 1)
+        .read_to_string(&mut raw)?;
+    if raw.len() as u64 > limit {
+        return Err(fastpay_invalid_data(
+            "FastPay speculative-effect journal exceeds size limit",
+        ));
+    }
+    Ok(raw)
+}
+
+fn encode_fastpay_wal_frame(
+    data_dir: &Path,
+    effect: &FastPaySpeculativeEffectV1,
+) -> io::Result<Vec<u8>> {
     let payload = serde_cbor::to_vec(effect).map_err(invalid_data)?;
-    if payload.len() > FASTPAY_SPECULATIVE_WAL_MAX_FRAME_BYTES {
+    if !fastpay_wal_frame_fits(data_dir, payload.len())? {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
             "FastPay speculative WAL frame exceeds size limit",
@@ -1015,7 +1069,13 @@ fn decode_fastpay_wal_file(
             bytes[offset + 10],
             bytes[offset + 11],
         ]);
-        if payload_len == 0 || payload_len > FASTPAY_SPECULATIVE_WAL_MAX_FRAME_BYTES {
+        if payload_len == 0
+            || !fastpay_wal_frame_fits(
+                path.parent()
+                    .ok_or_else(|| fastpay_invalid_data("missing WAL directory"))?,
+                payload_len,
+            )?
+        {
             return Err(fastpay_invalid_data(
                 "FastPay speculative WAL frame length is out of bounds",
             ));
@@ -1126,7 +1186,7 @@ fn fastpay_speculative_journal_hash(data_dir: &std::path::Path) -> io::Result<[u
     let shadow = fastpay_wal_shadow_verify_enabled();
 
     if !shadow && v1_path.exists() {
-        let raw = read_bounded_json_text_file(&v1_path, "FastPay speculative-effect journal")?;
+        let raw = read_fastpay_journal_text(&v1_path)?;
         let v1_hash = sha256_bytes(raw.as_bytes());
         if v2_path.exists() {
             if let Some(head) = load_or_refresh_fastpay_wal_head(data_dir)? {
@@ -1139,7 +1199,7 @@ fn fastpay_speculative_journal_hash(data_dir: &std::path::Path) -> io::Result<[u
         return Ok(head.chain_hash);
     }
     if v1_path.exists() {
-        let raw = read_bounded_json_text_file(&v1_path, "FastPay speculative-effect journal")?;
+        let raw = read_fastpay_journal_text(&v1_path)?;
         return Ok(sha256_bytes(raw.as_bytes()));
     }
     Ok([0u8; 32])
@@ -1510,7 +1570,7 @@ fn fastpay_invalid_data(message: impl std::fmt::Display) -> io::Error {
 fn read_fastpay_speculative_journal_v1_file(
     path: &std::path::Path,
 ) -> io::Result<FastPaySpeculativeJournalV1> {
-    let raw = read_bounded_json_text_file(path, "FastPay speculative-effect journal")?;
+    let raw = read_fastpay_journal_text(path)?;
     let journal: FastPaySpeculativeJournalV1 = serde_json::from_str(&raw).map_err(invalid_data)?;
     if journal.schema != FASTPAY_SPECULATIVE_JOURNAL_SCHEMA_V1 {
         return Err(fastpay_invalid_data(
@@ -1572,7 +1632,15 @@ fn write_fastpay_speculative_journal(
         "{}\n",
         serde_json::to_string_pretty(journal).map_err(invalid_data)?
     );
-    if bytes.len() as u64 > MAX_LOCAL_JSON_FILE_BYTES {
+    let size = bytes.len() as u64;
+    if size
+        > fastpay_journal_limit(
+            data_dir,
+            size,
+            MAX_LOCAL_JSON_FILE_BYTES,
+            postfiat_storage::MAX_STATE_FILE_BYTES,
+        )?
+    {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
             "FastPay speculative-effect journal is full; settle existing recovery windows",
@@ -1590,7 +1658,7 @@ fn append_fastpay_wal_frame(
     prev_chain_hash: [u8; 32],
 ) -> io::Result<[u8; 32]> {
     use std::io::Write;
-    let frame = encode_fastpay_wal_frame(&effect)?;
+    let frame = encode_fastpay_wal_frame(data_dir, &effect)?;
     let wal_path = data_dir.join(FASTPAY_SPECULATIVE_WAL_FILE);
     let sync_start = std::time::Instant::now();
     let mut file = std::fs::OpenOptions::new()
@@ -1631,7 +1699,7 @@ fn rewrite_fastpay_wal_compacted(
     let mut buf = Vec::new();
     let mut chain_hash = [0u8; 32];
     for effect in &journal.effects {
-        let frame = encode_fastpay_wal_frame(effect)?;
+        let frame = encode_fastpay_wal_frame(data_dir, effect)?;
         chain_hash = rolling_wal_chain_hash(chain_hash, &frame);
         buf.extend_from_slice(&frame);
     }

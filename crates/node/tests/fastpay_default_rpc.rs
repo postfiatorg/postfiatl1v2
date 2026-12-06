@@ -57,6 +57,18 @@ fn spawn_rpc_serving(
     disabled: bool,
     max_requests: usize,
 ) -> Child {
+    rpc_serve_command(data_dir, ready_file, port, disabled, max_requests)
+        .spawn()
+        .expect("spawn RPC server")
+}
+
+fn rpc_serve_command(
+    data_dir: &Path,
+    ready_file: &Path,
+    port: u16,
+    disabled: bool,
+    max_requests: usize,
+) -> Command {
     let mut command = Command::new(node_bin());
     let spool_dir = data_dir.join("rpc-spool");
     let port = port.to_string();
@@ -84,11 +96,8 @@ fn spawn_rpc_serving(
     if disabled {
         command.arg("--disable-owned-lane");
     }
+    command.stdout(Stdio::null()).stderr(Stdio::piped());
     command
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn RPC server")
 }
 
 fn rpc_call(port: u16, request: &RpcRequest) -> RpcResponse {
@@ -835,6 +844,14 @@ fn guarded_request_size_limits() {
         *,
     };
 
+    struct Server(Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     let root_dir = unique_root();
     fs::create_dir_all(&root_dir).unwrap();
     let data_dir = root_dir.join("chain");
@@ -856,7 +873,7 @@ fn guarded_request_size_limits() {
         InitFromGenesisFileOptions {
             data_dir: data_dir.clone(),
             node_id: "validator-0".into(),
-            genesis_file,
+            genesis_file: genesis_file.clone(),
         },
         GenesisFaucetKeyTarget::WriteOutsideDataDir(backup_file.clone()),
     )
@@ -898,12 +915,24 @@ fn guarded_request_size_limits() {
         "validator-0".into(),
         registry.validators[0].public_key_hex.clone(),
     ));
-    let committee = FastPayRecoveryCommitteeV1::from_public_keys(
+    let reveal_committee = FastPayRecoveryCommitteeV1::from_public_keys(
         genesis.chain_id.clone(),
         genesis_hash(&genesis),
         genesis.protocol_version,
         1,
         1,
+        3,
+        public_keys[..7].to_vec(),
+    )
+    .unwrap();
+    let reveal_domain = reveal_committee.certificate_domain();
+
+    let committee = FastPayRecoveryCommitteeV1::from_public_keys(
+        genesis.chain_id.clone(),
+        genesis_hash(&genesis),
+        genesis.protocol_version,
+        2,
+        4,
         20,
         public_keys,
     )
@@ -926,13 +955,9 @@ fn guarded_request_size_limits() {
             .collect::<Vec<_>>()
     };
     let n = MAX_OWNED_INPUTS_PER_TRANSFER;
-    for input in inputs(0, 2 * n + 1) {
+    for input in inputs(0, 3 * n) {
         ledger.owned_objects.push(OwnedObject {
-            value: if input.id == format!("{:096x}", 2 * n) {
-                2
-            } else {
-                1
-            },
+            value: 1,
             id: input.id,
             version: input.version,
             asset: "PFT".into(),
@@ -946,13 +971,21 @@ fn guarded_request_size_limits() {
     store.write_chain_tip(&tip).unwrap();
     let recovery = FastPayOrderRecoveryV1 {
         schema: FASTPAY_ORDER_RECOVERY_SCHEMA_V1.into(),
-        committee_epoch: 1,
+        committee_epoch: 2,
         owner_key_epoch: Some(2),
         lock_id: String::new(),
-        valid_from_height: 3,
+        valid_from_height: 4,
         expires_at_height: 8,
         recovery_closes_at_height: 14,
     };
+    let memos = vec![
+        PaymentMemo {
+            memo_type: String::new(),
+            memo_format: String::new(),
+            memo_data: "ab".repeat(MAX_PAYMENT_MEMO_TOTAL_BYTES / MAX_PAYMENT_MEMOS),
+        };
+        MAX_PAYMENT_MEMOS
+    ];
     let mut transfer = OwnedTransferOrderV3 {
         domain: cert_domain.clone(),
         recovery: recovery.clone(),
@@ -966,7 +999,7 @@ fn guarded_request_size_limits() {
             .collect(),
         nonce: 1,
         fee: (n - MAX_OWNED_OUTPUTS_PER_TRANSFER) as u64,
-        memos: vec![],
+        memos: memos.clone(),
     };
     transfer.recovery.lock_id = fastpay_transfer_lock_id_v1(&transfer);
     let mut unwrap = OwnedUnwrapOrderV3 {
@@ -978,7 +1011,7 @@ fn guarded_request_size_limits() {
         asset: "PFT".into(),
         fee: 1,
         nonce: 2,
-        memos: vec![],
+        memos,
     };
     unwrap.recovery.lock_id = fastpay_unwrap_lock_id_v1(&unwrap);
     let sign = |family: &str, order: Vec<u8>| {
@@ -992,11 +1025,28 @@ fn guarded_request_size_limits() {
         signed
     };
     let mut cancel = unwrap.clone();
-    cancel.inputs = inputs(2 * n, 1);
-    cancel.amount = 1;
+    cancel.inputs = inputs(2 * n, n);
     cancel.fee = 1;
     cancel.recovery.expires_at_height = 4;
     cancel.recovery.lock_id = fastpay_unwrap_lock_id_v1(&cancel);
+    let mut reveal_order = cancel.clone();
+    reveal_order.inputs = inputs(0, 78);
+    reveal_order.amount = reveal_order.inputs.len() as u64 - 1;
+    reveal_order
+        .memos
+        .last_mut()
+        .unwrap()
+        .memo_data
+        .truncate(182);
+    reveal_order.domain = reveal_domain;
+    reveal_order.recovery.committee_epoch = 1;
+    reveal_order.recovery.valid_from_height = 3;
+    reveal_order.recovery.lock_id = fastpay_unwrap_lock_id_v1(&reveal_order);
+    let FastPaySignedOrderV1::Unwrap(reveal_signed) =
+        sign("fastpay-unwrap", serde_json::to_vec(&reveal_order).unwrap())
+    else {
+        unreachable!()
+    };
     let cancel = sign(
         "fastpay-cancel-unwrap",
         serde_json::to_vec(&cancel).unwrap(),
@@ -1014,10 +1064,11 @@ fn guarded_request_size_limits() {
 
     let port = free_port();
     let ready = root_dir.join("ready.json");
-    let mut server = spawn_rpc_serving(&data_dir, &ready, port, false, 6);
+    let mut server = Server(spawn_rpc_serving(&data_dir, &ready, port, false, 5));
     wait_for_file(&ready);
     let call = |method: &str, name: &str, mut body: String| {
         let limit = postfiat_rpc_sdk::MAX_ROOT_FASTPAY_REQUEST_BYTES;
+        eprintln!("{method} payload={} limit={limit}", body.len());
         assert!(body.len() <= limit);
         body.extend(std::iter::repeat_n(' ', limit - body.len()));
         let request = RpcRequest::empty("size", method)
@@ -1123,20 +1174,81 @@ fn guarded_request_size_limits() {
     )
     .unwrap();
     assert_eq!((retry.consumed_count, retry.credited), (0, 0));
+    assert!(server.0.wait().unwrap().success());
+    let reveal_dir = root_dir.join("reveal-chain");
+    let public_account = root_dir.join("public-account.json");
+    fs::write(&public_account, serde_json::to_vec(&serde_json::json!({
+        "address": root.address.to_string(), "public_key_hex": bytes_to_hex(&root.public_key(&domain).unwrap())
+    })).unwrap()).unwrap();
+    init_chain_from_genesis_file(
+        InitFromGenesisFileOptions {
+            data_dir: reveal_dir.clone(),
+            node_id: "validator-0".into(),
+            genesis_file,
+        },
+        GenesisFaucetKeyTarget::PublicAccountFile(public_account),
+    )
+    .unwrap();
+    let reveal_store = postfiat_storage::NodeStore::new(&reveal_dir);
+    ledger.fastpay_recovery_committees = vec![reveal_committee];
+    reveal_store.write_ledger(&ledger).unwrap();
+    reveal_store.write_chain_tip(&tip).unwrap();
+    let port = free_port();
+    let ready = root_dir.join("reveal-ready.json");
+    let mut server = Server(
+        rpc_serve_command(&reveal_dir, &ready, port, false, 1)
+            .arg("--allow-mempool-submit")
+            .spawn()
+            .unwrap(),
+    );
+    wait_for_file(&ready);
+    let message = owned_unwrap_v3_signing_bytes(&reveal_order);
+    let reveal_cert = OwnedUnwrapCertificateV3 {
+        order: reveal_order,
+        owner_pubkey_hex: reveal_signed.owner_pubkey_hex,
+        owner_signature_hex: reveal_signed.owner_signature_hex,
+        votes: keys[..7]
+            .iter()
+            .map(|(id, k)| OwnedUnwrapVote {
+                validator_id: id.clone(),
+                signature_hex: bytes_to_hex(
+                    &ml_dsa_65_sign_with_context(&k.private_key, &message, OWNED_UNWRAP_CONTEXT_V3)
+                        .unwrap(),
+                ),
+            })
+            .collect(),
+    };
     let reveal = FastLanePrimaryTransactionV1 {
         operation: FastLanePrimaryOperationV1::FastPayRecoveryReveal {
-            certificate: FastPayCertificateV1::Unwrap(cert),
+            certificate: FastPayCertificateV1::Unwrap(reveal_cert),
         },
     };
+    assert_eq!(
+        reveal.canonical_bytes().unwrap().len(),
+        FASTSWAP_MAX_INTENT_BYTES
+    );
     let mut json = serde_json::to_string(&reveal).unwrap();
     let limit = postfiat_rpc_sdk::MAX_ROOT_FASTPAY_REQUEST_BYTES;
+    eprintln!(
+        "reveal canonical={} payload={} limit={limit}",
+        reveal.canonical_bytes().unwrap().len(),
+        json.len()
+    );
     assert!(json.len() <= limit);
     json.extend(std::iter::repeat_n(' ', limit - json.len()));
     let request = RpcRequest::empty("reveal", "mempool_submit_fastlane_primary")
         .with_param("fastlane_primary_json", json)
         .unwrap();
     let response = rpc_call(port, &request);
-    assert_eq!(response.error.unwrap().code, "rpc_method_not_allowed");
-    assert!(server.wait().unwrap().success());
+    assert!(response.ok, "reveal: {:?}", response.error);
+    assert_eq!(
+        reveal_store
+            .read_mempool()
+            .unwrap()
+            .pending_fastlane_primary
+            .len(),
+        1
+    );
+    assert!(server.0.wait().unwrap().success());
     fs::remove_dir_all(root_dir).unwrap();
 }
