@@ -584,7 +584,7 @@ pub fn execute_fastlane_deposit_with_compatibility(
                 || permit.asset_id != deposit.asset_id
                 || !crate::fastswap::permit_owner_matches(
                     Some(ledger),
-                    &permit.owner_pubkey,
+                    permit,
                     &deposit.destination_owner_pubkey,
                     owner_address.as_deref().unwrap_or(""),
                 )
@@ -1074,6 +1074,7 @@ mod tests {
             vec![line],
         );
         let mut permit = FastHolderPermitV1 {
+            recovery_address: None,
             permit_id: FastHolderPermitIdV1::ZERO,
             asset_id,
             owner_pubkey: owner.public_key.clone(),

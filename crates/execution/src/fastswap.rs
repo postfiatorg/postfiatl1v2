@@ -369,7 +369,7 @@ fn validate_asset_rules(
                 if permit.asset_id != recipient.receives_asset_id
                     || !permit_owner_matches(
                         ledger,
-                        &permit.owner_pubkey,
+                        permit,
                         &recipient.owner_pubkey,
                         &recipient.owner_address,
                     )
@@ -431,17 +431,23 @@ fn validate_fastswap_ledger_asset_gate(
 
 pub(super) fn permit_owner_matches(
     ledger: Option<&postfiat_types::LedgerState>,
-    permit_key: &[u8],
+    permit: &postfiat_types::FastHolderPermitV1,
     key: &[u8],
     owner: &str,
 ) -> bool {
     match ledger.and_then(|l| l.everyday_key_owners.as_ref()) {
-        Some(index) => index
-            .get(&postfiat_types::root_accounts::everyday_key_fingerprint(
-                permit_key,
-            ))
-            .is_some_and(|binding| binding.owner == owner),
-        None => permit_key == key,
+        Some(index) => {
+            permit
+                .recovery_address
+                .as_deref()
+                .is_none_or(|address| address == owner)
+                && index
+                    .get(&postfiat_types::root_accounts::everyday_key_fingerprint(
+                        &permit.owner_pubkey,
+                    ))
+                    .is_some_and(|binding| binding.owner == owner)
+        }
+        None => permit.recovery_address.is_none() && permit.owner_pubkey == key,
     }
 }
 
@@ -1560,6 +1566,7 @@ mod tests {
         );
 
         let mut permit = FastHolderPermitV1 {
+            recovery_address: None,
             permit_id: FastHolderPermitIdV1::ZERO,
             asset_id: fixture.signed.intent.party_0.receives_asset_id,
             owner_pubkey: fixture.signed.intent.party_0.owner_pubkey.clone(),

@@ -979,6 +979,7 @@
         let rule_hash_0 = FastAssetRuleHashV1([12; 48]);
         let rule_hash_1 = FastAssetRuleHashV1([13; 48]);
         let mut permit = FastHolderPermitV1 {
+            recovery_address: None,
             permit_id: FastHolderPermitIdV1::ZERO,
             asset_id: asset_0,
             owner_pubkey: vec![14; 32],

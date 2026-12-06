@@ -23,6 +23,7 @@ postfiat-root-account governance-sign CHAIN GENESIS_HEX VERSION BACKUP MEMBER_ID
 postfiat-root-account approve-deposit EVERYDAY_BACKUP EPOCH UNSIGNED_DEPOSIT_JSON APPROVAL_FILE
 postfiat-root-account cosign-deposit ROOT_BACKUP APPROVAL_FILE SIGNED_FILE
 postfiat-root-account recover-deposit ROOT_BACKUP EPOCH UNSIGNED_DEPOSIT_JSON SIGNED_FILE
+postfiat-root-account bind-holder-permit EXPECTED_OWNER_ADDRESS OWNER_PUBLIC_KEY_FILE PERMIT_JSON OUTPUT_JSON
 postfiat-root-account assemble-fastswap UNSIGNED_FILE AUTHORIZATION_0 AUTHORIZATION_1 TX_FILE
 postfiat-root-account assemble-swap UNSIGNED_FILE AUTHORIZATION_0 AUTHORIZATION_1 TX_FILE
 postfiat-root-account recover-owned CHAIN GENESIS_HEX VERSION ROOT_BACKUP EPOCH ROOT_SEQUENCE FEE OBJECT_ID OBJECT_VERSION AMOUNT SIGNED_FILE
@@ -193,6 +194,30 @@ fn run(args: &[String]) -> Result<(), String> {
                 })
             );
             Ok(())
+        }
+        ["bind-holder-permit", owner, public, input, output] => {
+            let owner: postfiat_types::root_accounts::RootAddress =
+                owner.parse().map_err(|_| "invalid recovery owner")?;
+            let mut permit: postfiat_types::FastHolderPermitV1 =
+                serde_json::from_slice(&bounded_read(input, 128 * 1024)?)
+                    .map_err(|_| "invalid holder permit")?;
+            let key = bounded_read(public, 8192)?;
+            if key.as_slice() != permit.owner_pubkey
+                || permit
+                    .recovery_address
+                    .as_deref()
+                    .is_some_and(|prior| prior != owner.to_string())
+            {
+                return Err("permit does not match the expected owner".into());
+            }
+            permit.recovery_address = Some(owner.to_string());
+            permit.permit_id = permit
+                .computed_id()
+                .map_err(|_| "invalid holder permit terms")?;
+            create_file(
+                output,
+                &serde_json::to_vec(&permit).map_err(|e| e.to_string())?,
+            )
         }
         ["genesis-digest", file] => {
             let bytes = bounded_read(file, 1024 * 1024)?;

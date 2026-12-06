@@ -545,6 +545,7 @@ fn fuzz_fastswap_auxiliary_codecs(iterations: usize) -> Result<FuzzTargetReport,
         signature: vec![43; 64],
     };
     let mut holder_permit = FastHolderPermitV1 {
+        recovery_address: None,
         permit_id: FastHolderPermitIdV1::ZERO,
         asset_id: signed.intent.party_0.offered_asset_id,
         owner_pubkey: signed.intent.party_1.owner_pubkey.clone(),

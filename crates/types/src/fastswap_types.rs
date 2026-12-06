@@ -335,12 +335,26 @@ pub struct FastHolderPermitV1 {
     pub permit_id: FastHolderPermitIdV1,
     pub asset_id: FastAssetIdV1,
     pub owner_pubkey: Vec<u8>,
+    /// Immutable recovery owner for a permit issued on the account profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_address: Option<String>,
     pub valid_from_height: u64,
     pub valid_through_height: u64,
     pub consensus_receipt_digest: FastSwapOpaqueHashV1,
 }
 
 impl FastHolderPermitV1 {
+    fn encode_recovery_owner(&self, encoder: &mut Encoder) -> Result<(), FastSwapCodecError> {
+        if let Some(address) = &self.recovery_address {
+            if !cfg!(feature = "new-devnet-accounts") || !crate::root_accounts::RootAddress::is_canonical(address) {
+                return Err(FastSwapCodecError::NonCanonical("holder permit recovery address"));
+            }
+            encoder.fixed(b"PFPERMITOWNER2")?;
+            encoder.string(address)?;
+        }
+        Ok(())
+    }
+
     pub fn computed_id(&self) -> Result<FastHolderPermitIdV1, FastSwapCodecError> {
         if self.owner_pubkey.is_empty()
             || self.owner_pubkey.len() > FASTSWAP_MAX_INTENT_BYTES
@@ -355,6 +369,7 @@ impl FastHolderPermitV1 {
         encoder.u64(self.valid_from_height);
         encoder.u64(self.valid_through_height);
         encoder.fixed(&self.consensus_receipt_digest.0)?;
+        self.encode_recovery_owner(&mut encoder)?;
         Ok(FastHolderPermitIdV1(hash48(
             b"postfiat.fastlane.holder_permit.v1",
             &encoder.finish(),
@@ -373,6 +388,7 @@ impl FastHolderPermitV1 {
         encoder.u64(self.valid_from_height);
         encoder.u64(self.valid_through_height);
         encoder.fixed(&self.consensus_receipt_digest.0)?;
+        self.encode_recovery_owner(&mut encoder)?;
         Ok(encoder.finish())
     }
 }

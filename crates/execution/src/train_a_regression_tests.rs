@@ -1292,6 +1292,7 @@ fn fastlane_permit_fixture(revoked_at_height: u64) -> FastLanePermitFixture {
     register_fastlane_asset_rule(&mut ledger, rule.clone()).unwrap();
 
     let mut permit = FastHolderPermitV1 {
+        recovery_address: None,
         permit_id: postfiat_types::FastHolderPermitIdV1([0; 48]),
         asset_id: fast_asset_id,
         owner_pubkey: postfiat_crypto_provider::hex_to_bytes(&holder.public_key_hex).unwrap(),
