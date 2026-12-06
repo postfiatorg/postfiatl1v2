@@ -694,16 +694,19 @@ fn apply_batch_with_timings_inner(
     let bridge = store.read_bridge()?;
     let read_aux_state_ms = apply_batch_elapsed_ms(stage_start);
 
-    let fastpay_pre_state_effects = match certificate_material.external_certificate.as_ref() {
-        Some(certificate) => reconcile_certified_fastpay_pre_state_effects(
-            &store,
-            &mut ledger,
-            &shielded,
-            &certificate.fastpay_pre_state_effects,
-        )?,
-        None => fastpay_block_effects(&store, &mut ledger, &shielded)?,
-    };
-    crate::account_block_budget::check_batch(&genesis, &batch, &fastpay_pre_state_effects)?;
+    let supplied_effects = certificate_material
+        .external_certificate
+        .as_ref()
+        .map(|certificate| certificate.fastpay_pre_state_effects.as_slice());
+    let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
+        &store,
+        &genesis,
+        &mut ledger,
+        &shielded,
+        &batch,
+        supplied_effects,
+        true,
+    )?;
 
     let stage_start = std::time::Instant::now();
     let compatibility =
@@ -1111,16 +1114,19 @@ pub fn apply_bridge_batch_with_replay(
         replay_block_file.as_deref(),
         &options.batch_file,
     )?;
-    let fastpay_pre_state_effects = match certificate_material.external_certificate.as_ref() {
-        Some(certificate) => reconcile_certified_fastpay_pre_state_effects(
-            &store,
-            &mut ledger,
-            &shielded,
-            &certificate.fastpay_pre_state_effects,
-        )?,
-        None => fastpay_block_effects(&store, &mut ledger, &shielded)?,
-    };
-    crate::account_block_budget::check_batch(&genesis, &batch, &fastpay_pre_state_effects)?;
+    let supplied_effects = certificate_material
+        .external_certificate
+        .as_ref()
+        .map(|certificate| certificate.fastpay_pre_state_effects.as_slice());
+    let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
+        &store,
+        &genesis,
+        &mut ledger,
+        &shielded,
+        &batch,
+        supplied_effects,
+        true,
+    )?;
 
     let receipts = execute_bridge_batch(
         &genesis,

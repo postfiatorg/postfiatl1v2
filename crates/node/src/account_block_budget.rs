@@ -121,3 +121,27 @@ pub(super) fn check_batch(
     }
     batch.checks_with_effects(genesis, anchored_work(effects)?)
 }
+
+/// Bound supplied work before replaying owner or committee signatures.
+pub(super) fn block_effects(
+    store: &crate::NodeStore,
+    genesis: &Genesis,
+    ledger: &mut crate::LedgerState,
+    shielded: &crate::ShieldedState,
+    batch: &impl BatchAccountWork,
+    supplied: Option<&[FastPayVersionFenceV1]>,
+    certified: bool,
+) -> io::Result<Vec<FastPayVersionFenceV1>> {
+    if let Some(effects) = supplied {
+        check_batch(genesis, batch, effects)?;
+        if certified {
+            crate::reconcile_certified_fastpay_pre_state_effects(store, ledger, shielded, effects)
+        } else {
+            crate::reconcile_fastpay_pre_state_effects(store, ledger, shielded, effects)
+        }
+    } else {
+        let effects = crate::fastpay_block_effects(store, ledger, shielded)?;
+        check_batch(genesis, batch, &effects)?;
+        Ok(effects)
+    }
+}

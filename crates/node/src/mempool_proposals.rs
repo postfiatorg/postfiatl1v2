@@ -5116,13 +5116,15 @@ fn build_transparent_batch_proposal(
 
     let shielded = store.read_shielded()?;
     let bridge = store.read_bridge()?;
-    let fastpay_pre_state_effects = match supplied_fastpay_effects {
-        Some(effects) => {
-            reconcile_fastpay_pre_state_effects(store, &mut ledger, &shielded, effects)?
-        }
-        None => fastpay_block_effects(store, &mut ledger, &shielded)?,
-    };
-    crate::account_block_budget::check_batch(&genesis, &batch, &fastpay_pre_state_effects)?;
+    let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
+        store,
+        &genesis,
+        &mut ledger,
+        &shielded,
+        &batch,
+        supplied_fastpay_effects,
+        false,
+    )?;
     let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, &genesis)?;
     let block_height = chain_tip
         .height
@@ -5190,13 +5192,15 @@ fn build_governance_batch_proposal(
 
     let shielded = store.read_shielded()?;
     let bridge = store.read_bridge()?;
-    let fastpay_pre_state_effects = match supplied_fastpay_effects {
-        Some(effects) => {
-            reconcile_fastpay_pre_state_effects(store, &mut ledger, &shielded, effects)?
-        }
-        None => fastpay_block_effects(store, &mut ledger, &shielded)?,
-    };
-    crate::account_block_budget::check_batch(&genesis, &batch, &fastpay_pre_state_effects)?;
+    let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
+        store,
+        &genesis,
+        &mut ledger,
+        &shielded,
+        &batch,
+        supplied_fastpay_effects,
+        false,
+    )?;
     let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, &genesis)?;
     let block_height = chain_tip
         .height
@@ -5312,13 +5316,15 @@ fn build_shielded_batch_proposal_with_timings(
     let bridge = store.read_bridge()?;
     timings.read_bridge_ms = node_timing_elapsed_ms(stage_start);
 
-    let fastpay_pre_state_effects = match supplied_fastpay_effects {
-        Some(effects) => {
-            reconcile_fastpay_pre_state_effects(store, &mut ledger, &shielded, effects)?
-        }
-        None => fastpay_block_effects(store, &mut ledger, &shielded)?,
-    };
-    crate::account_block_budget::check_batch(&genesis, &batch, &fastpay_pre_state_effects)?;
+    let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
+        store,
+        &genesis,
+        &mut ledger,
+        &shielded,
+        &batch,
+        supplied_fastpay_effects,
+        false,
+    )?;
 
     let stage_start = std::time::Instant::now();
     let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, &genesis)?;
@@ -5418,17 +5424,19 @@ fn build_bridge_batch_proposal(
     let mut governance = store.read_governance()?;
     let shielded = store.read_shielded()?;
     let mut bridge = store.read_bridge()?;
-    let fastpay_pre_state_effects = match supplied_fastpay_effects {
-        Some(effects) => {
-            reconcile_fastpay_pre_state_effects(store, &mut ledger, &shielded, effects)?
-        }
-        None => fastpay_block_effects(store, &mut ledger, &shielded)?,
-    };
-    let validator_registry =
-        read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
     let batch = read_bridge_action_batch_file(batch_file)?;
     verify_bridge_action_batch_id(&genesis, &batch)?;
-    crate::account_block_budget::check_batch(&genesis, &batch, &fastpay_pre_state_effects)?;
+    let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
+        store,
+        &genesis,
+        &mut ledger,
+        &shielded,
+        &batch,
+        supplied_fastpay_effects,
+        false,
+    )?;
+    let validator_registry =
+        read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
 
     let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, &genesis)?;
     let block_height = chain_tip

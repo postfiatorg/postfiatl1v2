@@ -350,6 +350,16 @@ fn exercise_epoch(transactional: bool, deposit_only: bool) {
     crate::account_block_budget::check_batch(&capacity, &transparent, &effects[..1]).unwrap();
     assert!(crate::account_block_budget::check_batch(&capacity, &transparent, &effects).is_err());
 
+    // Check the external budget before either proposal or certified reconciliation can mutate the overlay.
+    let before = local_suffix.clone();
+    let shielded = minority_store.read_shielded().unwrap();
+    for certified in [false, true] {
+        let refused = crate::account_block_budget::block_effects(&minority_store, &capacity,
+            &mut local_suffix, &shielded, &transparent, Some(&effects), certified).unwrap_err();
+        assert!(refused.to_string().contains("budget"), "{refused}");
+        assert_eq!(local_suffix, before);
+    }
+
     // Member zero anchors its applied certificate in the actual replacement block.
     owned_unwrap_apply_v3(options(0), &cert_json, &validators[0]).unwrap();
     for (i, id) in validators.iter().enumerate() {

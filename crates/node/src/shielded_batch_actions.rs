@@ -1629,16 +1629,11 @@ pub fn apply_shielded_batch_with_replay(
         replay_block_file.as_deref(),
         &options.batch_file,
     )?;
-    let fastpay_pre_state_effects = match certificate_material.external_certificate.as_ref() {
-        Some(certificate) => reconcile_certified_fastpay_pre_state_effects(
-            &store,
-            &mut ledger,
-            &shielded,
-            &certificate.fastpay_pre_state_effects,
-        )?,
-        None => fastpay_block_effects(&store, &mut ledger, &shielded)?,
-    };
-    crate::account_block_budget::check_batch(&genesis, &batch, &fastpay_pre_state_effects)?;
+    let supplied_effects = certificate_material.external_certificate.as_ref()
+        .map(|certificate| certificate.fastpay_pre_state_effects.as_slice());
+    let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
+        &store, &genesis, &mut ledger, &shielded, &batch, supplied_effects, true,
+    )?;
     let receipts = execute_shielded_batch(
         &genesis,
         &mut ledger,
