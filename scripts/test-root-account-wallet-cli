@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise three release binaries built with --features new-devnet-accounts."""
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -37,7 +38,7 @@ def round_trip(binaries, directory):
         response = node("rpc", "--request-file", "request")
         write("response", response)
         run("postfiat-rpc-sdk", "validate-response", "--input", "response",
-            "--require-ok", "--request-file", "request")
+            "--require-ok", "--request-file", "request", "--root-accounts")
         return response["result"]
 
     def commit(label):
@@ -250,6 +251,33 @@ def round_trip(binaries, directory):
     replay = node("verify-blocks")
     assert replay["verified"] and replay["block_count"] == 17
     print("Both note exit modes verified. A private proof spent the note once without a native fee or account signature.")
+
+    for height, family, fields in (
+        (18, "escrow", {"recipient": owner, "asset_id": "PFT", "amount": 50, "condition": "unlock",
+                        "finish_after": 20, "cancel_after": 50}),
+        (19, "offer", {"taker_gets_asset_id": asset, "taker_gets_amount": 5,
+                       "taker_pays_asset_id": "PFT", "taker_pays_amount": 50, "expiration_height": 50}),
+    ):
+        operation = {"operation": family + "_create", "owner": holder, **fields}
+        quote = rpc(family + "_fee_quote", {"source": holder, "operation_json": json.dumps(operation)})
+        authority = rpc("account", {"address": holder})["root_authority"]
+        sequence = authority.get("root_sequence", authority["epoch"]) + 1
+        write(family + ".unsigned", {"chain_id": domain[0], "genesis_hash": domain[1],
+              "protocol_version": int(domain[2]), "address_namespace": "postfiat.address.v1",
+              "transaction_kind": operation["operation"], "signature_algorithm_id": "ML-DSA-87",
+              "source": holder, "sequence": sequence, "fee": max(2000, quote["minimum_fee"]), **operation})
+        wallet("approve-object", family, "holder-day", 1, family + ".unsigned", family + ".approval")
+        wallet("cosign-object", family, "holder-root", family + ".approval", family + ".signed")
+        rpc("mempool_submit_signed_" + family + "_transaction",
+            {"signed_" + family + "_transaction_json": (directory / (family + ".signed")).read_text()})
+        commit(operation["operation"])
+        node("account-tx-index-build")
+        row, = node("account-tx", "--address", holder, "--from-height", height, "--to-height", height)["rows"]
+        object_id = hashlib.sha3_384(b"\x0e" + f"postfiat.{family}.v2".encode() + bytes.fromhex(row["tx_id"])).hexdigest()
+        assert row[family + "_id"] == object_id
+        assert node(family + "-info", "--" + family + "-id", object_id)["found"]
+    assert node("verify-blocks")["block_count"] == 19
+    print("Account history returned both created object IDs. Each resolved to the committed object.")
 
 
 if __name__ == "__main__":
