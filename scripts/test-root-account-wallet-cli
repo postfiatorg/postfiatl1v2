@@ -80,7 +80,11 @@ def round_trip(binaries, directory):
     run("postfiat-node", "mempool-submit-signed-transfer", "--data-dir", "chain",
         "--transfer-file", "retired-transfer", rejected=True)
     wallet("sign", "transfer", "fixture-everyday-1", 2, "unsigned", "current-transfer")
-    rpc("mempool_submit_signed_transfer", {"signed_transfer_json": (directory / "current-transfer").read_text()})
+    write("transfer-quote", quote)
+    node_transfer = json.loads(run("postfiat-node", "wallet-sign-transfer", "--key-file", "fixture-everyday-1",
+                                   "--account", owner, "--key-epoch", 2, "--quote-file", "transfer-quote"))
+    assert node_transfer["unsigned"] == read("current-transfer")["unsigned"]
+    rpc("mempool_submit_signed_transfer", {"signed_transfer_json": json.dumps(node_transfer)})
     commit("transfer")
     wallet("everyday", "fixture-everyday-2", "public-2")
     wallet("consent", *domain, owner, 2, "fixture-everyday-2", "paid-consent")
@@ -95,7 +99,11 @@ def round_trip(binaries, directory):
                                "transaction_kind": "fund_protection", "signature_algorithm_id": "ML-DSA-87",
                                "source": owner, "fee": quote["minimum_fee"], "sequence": quote["sequence"], **funding})
     wallet("sign", "asset", "fixture-everyday-1", 2, "unsigned-funding", "signed-funding")
-    rpc("mempool_submit_signed_asset_transaction", {"signed_asset_transaction_json": (directory / "signed-funding").read_text()})
+    write("funding-quote", quote)
+    node_funding = json.loads(run("postfiat-node", "wallet-sign-asset-transaction", "--key-file", "fixture-everyday-1",
+                                  "--account", owner, "--key-epoch", 2, "--quote-file", "funding-quote"))
+    assert node_funding["unsigned"] == read("signed-funding")["unsigned"]
+    rpc("mempool_submit_signed_asset_transaction", {"signed_asset_transaction_json": json.dumps(node_funding)})
     commit("fund_protection")
     rpc("mempool_submit_signed_asset_transaction", {"signed_asset_transaction_json": paid})
     commit("paid replacement")
