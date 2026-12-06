@@ -547,33 +547,18 @@ fn admit_signed_asset_transaction_to_mempool(
                 "root_profile_inactive",
             ));
         }
-        let controls = mempool
-            .pending_asset_transactions
-            .iter()
-            .filter(|e| e.transaction.unsigned.operation.is_root_control());
-        if controls.clone().count() >= postfiat_types::root_accounts::MAX_PENDING_ROOT_CONTROLS {
+        let (mut overlay, active) = protective_control_view(
+            &genesis,
+            &ledger,
+            &mempool,
+            block_height,
+            asset_execution_compatibility,
+        );
+        if active.len() >= postfiat_types::root_accounts::MAX_PENDING_ROOT_CONTROLS {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "pending protective control limit reached",
             ));
-        }
-        // Pending spenders cannot modify this view or consume its dedicated slots.
-        let mut overlay = ledger.clone();
-        for entry in controls {
-            let receipt = execute_asset_transaction_with_compatibility_and_orchard(
-                &genesis,
-                &mut overlay,
-                &entry.transaction,
-                block_height,
-                asset_execution_compatibility,
-                &[],
-            );
-            if !receipt.accepted {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "stale protective control",
-                ));
-            }
         }
         precheck_asset_transaction(
             &overlay,
@@ -598,6 +583,9 @@ fn admit_signed_asset_transaction_to_mempool(
         }
         let entry = MempoolAssetTransactionEntry::new(asset_transaction_tx_id(&signed), signed);
         mempool.append(&store, |state| {
+            state.pending_asset_transactions.retain(|e| {
+                !e.transaction.unsigned.operation.is_root_control() || active.contains(&e.tx_id)
+            });
             state.pending_asset_transactions.push(entry.clone())
         })?;
         return Ok(entry);
@@ -1385,6 +1373,37 @@ fn precheck_fee_from_source(
         ));
     }
     Ok(())
+}
+
+/// Replays only protective controls for both admission and quoting. An obsolete
+/// entry cannot deny another account recovery. Rejected controls never claim fees.
+pub(super) fn protective_control_view(
+    genesis: &Genesis,
+    base: &LedgerState,
+    mempool: &MempoolState,
+    block_height: u64,
+    compatibility: AssetExecutionCompatibility,
+) -> (LedgerState, std::collections::BTreeSet<String>) {
+    let mut ledger = base.clone();
+    let mut active = std::collections::BTreeSet::new();
+    for entry in mempool
+        .pending_asset_transactions
+        .iter()
+        .filter(|e| e.transaction.unsigned.operation.is_root_control())
+    {
+        let receipt = execute_asset_transaction_with_compatibility_and_orchard(
+            genesis,
+            &mut ledger,
+            &entry.transaction,
+            block_height,
+            compatibility,
+            &[],
+        );
+        if receipt.accepted {
+            active.insert(entry.tx_id.clone());
+        }
+    }
+    (ledger, active)
 }
 
 fn precheck_asset_transaction(

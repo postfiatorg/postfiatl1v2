@@ -332,6 +332,58 @@ impl SignedPftlSwapIntentV1 {
     }
 }
 
+/// Sign with a wallet backup only after the local genesis, owner and epoch agree.
+#[cfg(feature = "new-devnet-accounts")]
+pub fn sign_pftl_swap_intent_with_appointment(
+    data_dir: &Path,
+    backup: &postfiat_rpc_sdk::root_accounts::EverydayBackup,
+    intent: PftlSwapIntentV1,
+) -> io::Result<SignedPftlSwapIntentV1> {
+    use postfiat_types::root_accounts::{everyday_lane_context, EVERYDAY};
+    let store = NodeStore::new(data_dir);
+    let genesis = store.read_genesis()?;
+    let key = backup
+        .restore()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let public_key_hex = bytes_to_hex(&key.public_key);
+    let ledger = store.read_ledger()?;
+    let account = ledger
+        .account(&intent.principal)
+        .filter(|a| a.public_key_hex.as_ref() == Some(&public_key_hex))
+        .and_then(|a| a.root_authority.as_ref())
+        .filter(|a| a.epoch > 0 && a.everyday_scheme == EVERYDAY.algorithm_id())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "wallet key is not the appointed PFTL principal",
+            )
+        })?;
+    if genesis.root_account_hash.is_none()
+        || intent.chain_id != genesis.chain_id
+        || intent.genesis_hash != genesis_hash(&genesis)
+        || intent.protocol_version != genesis.protocol_version
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "PFTL intent domain differs from local genesis",
+        ));
+    }
+    let signature = postfiat_crypto_provider::signature::sign(
+        EVERYDAY,
+        &key.private_key,
+        &everyday_lane_context(PFTL_SWAP_INTENT_SIGNATURE_CONTEXT_V1, account.epoch),
+        &intent.signing_bytes()?,
+    )
+    .map_err(invalid_data)?;
+    Ok(SignedPftlSwapIntentV1 {
+        schema: PFTL_SWAP_SIGNED_INTENT_SCHEMA_V1.into(),
+        intent,
+        algorithm_id: EVERYDAY.algorithm_id().into(),
+        public_key_hex,
+        signature_hex: bytes_to_hex(&signature),
+    })
+}
+
 pub fn sign_pftl_swap_intent_with_key_file(
     key_file_path: &Path,
     intent: PftlSwapIntentV1,

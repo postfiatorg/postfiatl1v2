@@ -1157,7 +1157,11 @@ fn validate_asset_fee_quote_result(result: &Value) -> Result<(), RpcResponseVali
     u64_field(result, "mempool_pending_for_sender")?;
     nonzero_u64_field(result, "base_asset_fee")?;
     u64_field(result, "state_expansion_fee")?;
-    nonzero_u64_field(result, "minimum_fee")?;
+    if transaction_kind == "replace_everyday_key" {
+        u64_field(result, "minimum_fee")?;
+    } else {
+        nonzero_u64_field(result, "minimum_fee")?;
+    }
     nonzero_u64_field(result, "account_reserve")?;
     nonzero_u64_field(result, "transfer_fee_byte_quantum")?;
     nonzero_u64_field(result, "transfer_fee_per_quantum")?;
@@ -3863,7 +3867,11 @@ fn validate_unsigned_asset_transaction_fields(
     }
     validate_account_algorithm(unsigned)?;
     clean_string_field(unsigned, "source")?;
-    nonzero_u64_field(unsigned, "fee")?;
+    if transaction_kind == "replace_everyday_key" {
+        u64_field(unsigned, "fee")?;
+    } else {
+        nonzero_u64_field(unsigned, "fee")?;
+    }
     u64_field(unsigned, "sequence")?;
     validate_asset_operation_fields(unsigned, transaction_kind, string_field(unsigned, "signature_algorithm_id")?)?;
     Ok(())
@@ -3992,6 +4000,11 @@ fn validate_asset_operation_fields(
         "appoint_everyday_key" | "replace_everyday_key" if cfg!(feature = "new-devnet-accounts") => {
             if algorithm != postfiat_types::root_accounts::ROOT.algorithm_id() {
                 return Err(invalid_result("algorithm_id", "expected root control signature"));
+            }
+        }
+        "fund_protection" if cfg!(feature = "new-devnet-accounts") => {
+            if algorithm != postfiat_types::root_accounts::EVERYDAY.algorithm_id() {
+                return Err(invalid_result("algorithm_id", "expected everyday signature"));
             }
         }
         ASSET_CREATE_TRANSACTION_KIND => {
@@ -4388,7 +4401,7 @@ fn validate_offer_operation_fields(
 }
 
 fn is_supported_asset_transaction_kind(kind: &str) -> bool {
-    if cfg!(feature = "new-devnet-accounts") && matches!(kind, "appoint_everyday_key" | "replace_everyday_key") {
+    if cfg!(feature = "new-devnet-accounts") && matches!(kind, "appoint_everyday_key" | "replace_everyday_key" | "fund_protection") {
         return true;
     }
     matches!(

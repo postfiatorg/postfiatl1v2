@@ -1495,10 +1495,23 @@ fn root_controls_use_the_existing_mempool_and_block_executor() {
         (Operation::Appoint(key_a.consent(&domain, root.address, 0).unwrap()), 1),
         (Operation::Replace(everyday.consent(&domain, root.address, 1).unwrap()), 2),
     ] {
+        let asset_operation = match &operation {
+            Operation::Appoint(op) => AssetTransactionOperation::AppointEverydayKey(op.clone()),
+            Operation::Replace(op) => AssetTransactionOperation::ReplaceEverydayKey(op.clone()),
+        };
+        let quote = asset_fee_quote(AssetFeeQuoteOptions {
+            data_dir: data_dir.clone(),
+            source: root.address.to_string(),
+            operation_json: serde_json::to_string(&asset_operation).unwrap(),
+            sequence: None,
+        }).unwrap();
+        let response = postfiat_rpc_sdk::success_response("quote", &quote, vec![]).unwrap();
+        postfiat_rpc_sdk::validate_response_kind(&response, postfiat_rpc_sdk::RpcResponseKind::AssetFeeQuote).unwrap();
+        assert_eq!(quote.sequence, sequence);
+        assert_eq!(quote.minimum_fee == 0, sequence == 2);
         let json = String::from_utf8(
-            sign_control(&root, &domain, operation, sequence, sequence - 1, 400).unwrap(),
-        )
-        .unwrap();
+            sign_control(&root, &domain, operation, quote.sequence, sequence - 1, quote.minimum_fee).unwrap(),
+        ).unwrap();
         let request = serde_json::json!({"id": "control", "method":"mempool_submit_signed_asset_transaction_finality","params":{"signed_asset_transaction_json": &json}});
         assert!(
             serde_json::to_vec(&request).unwrap().len()
@@ -1529,6 +1542,20 @@ fn root_controls_use_the_existing_mempool_and_block_executor() {
     };
     include_pending("controls", 2);
     let sender = root.address.to_string();
+    let intent = crate::PftlSwapIntentV1 {
+        schema: crate::PFTL_SWAP_INTENT_SCHEMA_V1.into(), chain_id: genesis.chain_id.clone(),
+        genesis_hash: genesis_hash(&genesis), protocol_version: genesis.protocol_version,
+        principal: sender.clone(), controlled_wallet_id: "fixture-wallet".into(),
+        route_id: "fixture-route".into(), direction: crate::PftlSwapDirection::Issue,
+        output_mode: crate::PftlSwapOutputMode::Private, input_reference: "account:sequence:1".into(),
+        input_amount_atoms: 1000, minimum_output_amount_atoms: 900, maximum_fee_atoms: 100,
+        quote_id: "01".repeat(48), pricing_nav_epoch: 1, policy_hash: "02".repeat(48),
+        expiry_height: 99, idempotency_key: "fixture".into(),
+    };
+    assert!(crate::sign_pftl_swap_intent_with_appointment(&data_dir, &key_a, intent.clone()).is_err());
+    let signed_intent = crate::sign_pftl_swap_intent_with_appointment(&data_dir, &everyday, intent).unwrap();
+    signed_intent.verify_at(&data_dir).unwrap();
+    assert!(signed_intent.verify().is_err());
     drop(root);
     let recipient = postfiat_types::root_accounts::RootAddress([7; 32]).to_string();
     let quote = transfer_fee_quote(TransferFeeQuoteOptions {

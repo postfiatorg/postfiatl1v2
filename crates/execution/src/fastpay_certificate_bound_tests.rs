@@ -315,3 +315,153 @@ fn v2_installation_rejects_historical_overbound_certificates_atomically() {
         assert_eq!(v1, after, "historical V1 bytes are never rewritten");
     }
 }
+
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+fn fresh_fastpay_orders_and_recovery_requests_follow_the_address_after_rotation() {
+    use postfiat_crypto_provider::{bytes_to_hex, signature};
+    use postfiat_types::{root_accounts::*, *};
+
+    let old = signature::keygen_from_seed(EVERYDAY, &[101; 32]).unwrap();
+    let replacement = signature::keygen_from_seed(EVERYDAY, &[102; 32]).unwrap();
+    let owner = RootAddress([44; 32]).to_string();
+    let old_hex = bytes_to_hex(&old.public_key);
+    let mut account = Account::new(&owner, 100, Some(old_hex.clone()));
+    account.root_authority = Some(RootAuthority {
+        free_edit: true,
+        protection_fees: 0,
+        root_public_key_hex: "aa".repeat(64),
+        everyday_scheme: EVERYDAY.algorithm_id().into(),
+        epoch: 1,
+    });
+    let mut ledger = LedgerState::new(vec![account]);
+    crate::tests::initialize_appointment_index(&mut ledger);
+    ledger.owned_objects.push(OwnedObject {
+        id: "rotation-input".into(),
+        version: 1,
+        owner_address: Some(owner.clone()),
+        owner_pubkey_hex: old_hex,
+        value: 100,
+        asset: "PFT".into(),
+    });
+    let mut rotated = ledger.clone();
+    let account = rotated.account_mut(&owner).unwrap();
+    account.public_key_hex = Some(bytes_to_hex(&replacement.public_key));
+    account.root_authority.as_mut().unwrap().epoch = 2;
+    rotated.everyday_key_owners.as_mut().unwrap().insert(
+        everyday_key_fingerprint(&replacement.public_key),
+        KeyAppointment {
+            owner: owner.clone(),
+            epoch: 2,
+        },
+    );
+    let (template, _) = signed_certificate("rotation-input");
+    let domain = &template.order.domain;
+    let policy = policy();
+    let context = FastPayRecoveryVerificationContext {
+        validator_public_keys: &[],
+        expected_domain: domain,
+        committee_epoch: 7,
+        policy: &policy,
+        quorum: 3,
+    };
+    for (key, epoch) in [(&old, 1), (&replacement, 2)] {
+        let public = bytes_to_hex(&key.public_key);
+        let sign = |domain: &[u8], bytes: &[u8]| {
+            bytes_to_hex(
+                &signature::sign(
+                    EVERYDAY,
+                    &key.private_key,
+                    &everyday_lane_context(domain, epoch),
+                    bytes,
+                )
+                .unwrap(),
+            )
+        };
+        let mut transfer = template.order.clone();
+        transfer.outputs = vec![OwnedOutputSpec {
+            owner_pubkey_hex: public.clone(),
+            value: 99,
+            asset: "PFT".into(),
+        }];
+        transfer.recovery.lock_id = fastpay_transfer_lock_id_v1(&transfer);
+        let mut unwrap = OwnedUnwrapOrderV3 {
+            domain: domain.clone(),
+            recovery: transfer.recovery.clone(),
+            inputs: transfer.inputs.clone(),
+            to_address: owner.clone(),
+            amount: 99,
+            asset: "PFT".into(),
+            fee: 1,
+            nonce: transfer.nonce,
+            memos: vec![],
+        };
+        unwrap.recovery.lock_id = fastpay_unwrap_lock_id_v1(&unwrap);
+        for signed in [
+            FastPaySignedOrderV1::Transfer(SignedOwnedTransferOrderV3 {
+                owner_signature_hex: sign(
+                    OWNED_TRANSFER_CONTEXT_V3,
+                    &owned_transfer_v3_signing_bytes(&transfer),
+                ),
+                owner_pubkey_hex: public.clone(),
+                order: transfer,
+            }),
+            FastPaySignedOrderV1::Unwrap(SignedOwnedUnwrapOrderV3 {
+                owner_signature_hex: sign(
+                    OWNED_UNWRAP_CONTEXT_V3,
+                    &owned_unwrap_v3_signing_bytes(&unwrap),
+                ),
+                owner_pubkey_hex: public.clone(),
+                order: unwrap,
+            }),
+        ] {
+            let at = signed.recovery().valid_from_height;
+            let expired = signed.recovery().expires_at_height + 1;
+            let closes = signed.recovery().recovery_closes_at_height;
+            let request = FastPayRecoveryDecisionRequestV1 {
+                schema: FASTPAY_RECOVERY_DECISION_REQUEST_SCHEMA_V1.into(),
+                submitted_at_height: closes,
+                signed_order: signed.clone(),
+                cancel_attestations: vec![],
+            };
+            for (state, active) in [(&ledger, epoch == 1), (&rotated, epoch == 2)] {
+                let admission = match &signed {
+                    FastPaySignedOrderV1::Transfer(v) => {
+                        validate_owned_transfer_v3_admission(state, v, domain, 7, &policy, at)
+                    }
+                    FastPaySignedOrderV1::Unwrap(v) => {
+                        validate_owned_unwrap_v3_admission(state, v, domain, 7, &policy, at)
+                    }
+                };
+                let cancel = validate_fastpay_cancel_attestation_request_v1(
+                    state, &signed, domain, 7, &policy, expired,
+                );
+                if active {
+                    admission.unwrap();
+                    cancel.unwrap();
+                    execute_fastpay_recovery_decision_v1(
+                        &mut state.clone(),
+                        &request,
+                        context,
+                        closes,
+                    )
+                    .unwrap();
+                } else {
+                    assert_eq!(admission, Err(OwnedTransferError::OwnerAuthFailed));
+                    assert_eq!(cancel, Err(OwnedTransferError::OwnerAuthFailed));
+                    for decide in [
+                        execute_fastpay_recovery_decision_v1,
+                        execute_fastpay_recovery_decision_v2,
+                    ] {
+                        let mut copy = state.clone();
+                        assert_eq!(
+                            decide(&mut copy, &request, context, closes),
+                            Err(OwnedTransferError::OwnerAuthFailed)
+                        );
+                        assert_eq!(&copy, state);
+                    }
+                }
+            }
+        }
+    }
+}

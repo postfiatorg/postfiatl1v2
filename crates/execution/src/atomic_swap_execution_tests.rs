@@ -199,6 +199,10 @@ fn atomic_execution_fixture() -> AtomicExecutionFixture {
             })),
         ),
     ]);
+    #[cfg(feature = "new-devnet-accounts")]
+    if genesis.root_account_hash.is_some() {
+        initialize_appointment_index(&mut ledger);
+    }
     ledger.asset_definitions = vec![asset_0.clone(), asset_1.clone()];
     ledger.trustlines = vec![
         atomic_test_line(&owner_0, &asset_0, 20_000),

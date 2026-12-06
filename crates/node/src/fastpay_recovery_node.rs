@@ -2688,6 +2688,14 @@ fn rollback_fastpay_speculative_effect(
     }
 
     let mut scratch = LedgerState::empty();
+    if ledger.everyday_key_owners.is_some() {
+        // Invert the journal using the same account authority as the forward
+        // execution. The legacy scratch ledger intentionally has no accounts.
+        scratch
+            .everyday_key_owners
+            .clone_from(&ledger.everyday_key_owners);
+        scratch.accounts.clone_from(&ledger.accounts);
+    }
     scratch.owned_objects = record
         .prior_objects
         .iter()
@@ -2729,6 +2737,9 @@ fn rollback_fastpay_speculative_effect(
                 .truncate(ledger.owned_objects.len() - outcome.created.len());
         }
         postfiat_types::FastPayCertificateV1::Unwrap(certificate) => {
+            scratch
+                .accounts
+                .retain(|a| a.address != certificate.order.to_address);
             if let Some(account) = &record.prior_unwrap_account {
                 scratch.accounts.push(account.clone());
             }

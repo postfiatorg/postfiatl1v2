@@ -2607,37 +2607,56 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
     // keeps the ledger after the executable mempool.
     let admission_view =
         is_export || asset_execution_compatibility.asset_gate_v1_active(block_height);
-    let orchard_balances = if admission_view {
-        store
-            .read_shielded()?
-            .orchard
-            .map_or_else(Vec::new, |pool| pool.asset_orchard_balances)
-    } else {
-        crate::mempool_proposals::pending_asset_orchard_balances(&store, &mempool)?
-    };
-    let stage = if admission_view {
-        PendingStage::Assets
-    } else {
-        PendingStage::Offers
-    };
-    let quote_ledger = mempool
-        .checkpoint(
-            &ledger,
-            &PendingExecution {
-                genesis: &genesis,
+    let quote_ledger = if operation.is_root_control() {
+        if genesis.root_account_hash.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "root_profile_inactive",
+            ));
+        }
+        std::sync::Arc::new(
+            crate::mempool_proposals::protective_control_view(
+                &genesis,
+                &ledger,
+                &mempool,
                 block_height,
-                compatibility: asset_execution_compatibility,
-                orchard_balances: &orchard_balances,
-            },
-            stage,
+                asset_execution_compatibility,
+            )
+            .0,
         )
-        .map_err(|stale| {
-            if admission_view {
-                stale.into_error("asset fee quote")
-            } else {
-                stale.into_error_with_code("mempool dry-run")
-            }
-        })?;
+    } else {
+        let orchard_balances = if admission_view {
+            store
+                .read_shielded()?
+                .orchard
+                .map_or_else(Vec::new, |pool| pool.asset_orchard_balances)
+        } else {
+            crate::mempool_proposals::pending_asset_orchard_balances(&store, &mempool)?
+        };
+        let stage = if admission_view {
+            PendingStage::Assets
+        } else {
+            PendingStage::Offers
+        };
+        mempool
+            .checkpoint(
+                &ledger,
+                &PendingExecution {
+                    genesis: &genesis,
+                    block_height,
+                    compatibility: asset_execution_compatibility,
+                    orchard_balances: &orchard_balances,
+                },
+                stage,
+            )
+            .map_err(|stale| {
+                if admission_view {
+                    stale.into_error("asset fee quote")
+                } else {
+                    stale.into_error_with_code("mempool dry-run")
+                }
+            })?
+    };
     let sender = match quote_ledger.account(&options.source) {
         Some(sender) => sender,
         None if is_export => return Err(source_not_found()),
@@ -2700,10 +2719,28 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
         fee = minimum_fee;
     };
 
-    let sender_balance_after_fee = sender.balance.checked_sub(minimum_fee);
-    let sender_meets_reserve_after_fee = sender_balance_after_fee.is_some_and(|balance| {
-        balance >= postfiat_execution::required_account_reserve(&options.source)
-    });
+    let root_control = operation.is_root_control();
+    let prepaid = matches!(operation, AssetTransactionOperation::ReplaceEverydayKey(_))
+        && sender
+            .root_authority
+            .as_ref()
+            .is_some_and(|authority| authority.free_edit);
+    let minimum_fee = if prepaid { 0 } else { minimum_fee };
+    let spendable_fee = if root_control {
+        minimum_fee.saturating_sub(
+            sender
+                .root_authority
+                .as_ref()
+                .map_or(0, |a| a.protection_fees),
+        )
+    } else {
+        minimum_fee
+    };
+    let sender_balance_after_fee = sender.balance.checked_sub(spendable_fee);
+    let sender_meets_reserve_after_fee = (root_control && spendable_fee == 0)
+        || sender_balance_after_fee.is_some_and(|balance| {
+            balance >= postfiat_execution::required_account_reserve(&options.source)
+        });
     let sequence_source = if options.sequence.is_some() {
         "explicit".to_string()
     } else {
