@@ -1111,7 +1111,7 @@ fn validate_payment_v2_domain(
 fn validate_control_budget(assets: &[SignedAssetTransaction]) -> Result<(), AvailabilityError> {
     if assets
         .iter()
-        .filter(|tx| tx.unsigned.operation.is_root_control())
+        .filter(|tx| tx.unsigned.uses_root_authority())
         .count()
         > postfiat_types::root_accounts::MAX_ROOT_CONTROLS_PER_BATCH
     {
@@ -1133,7 +1133,7 @@ fn validate_asset_transaction_domain(
     transaction
         .validate_for_account_schemes(
             false,
-            &domain.account_schemes(transaction.unsigned.operation.is_root_control())?,
+            &domain.account_schemes(transaction.unsigned.uses_root_authority())?,
         )
         .map_err(|error| {
             AvailabilityError::new(format!("batch asset transaction {index}: {error}"))
@@ -1377,6 +1377,7 @@ mod tests {
     fn signed_asset(sequence: u64) -> SignedAssetTransaction {
         SignedAssetTransaction {
             unsigned: UnsignedAssetTransaction {
+                root_business: None,
                 chain_id: "postfiat-local".to_string(),
                 genesis_hash: TEST_GENESIS_HASH.to_string(),
                 protocol_version: 1,

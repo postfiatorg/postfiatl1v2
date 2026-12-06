@@ -100,6 +100,7 @@ fn sign_asset_tx(
     operation: AssetTransactionOperation,
 ) -> SignedAssetTransaction {
     let unsigned = UnsignedAssetTransaction {
+        root_business: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,

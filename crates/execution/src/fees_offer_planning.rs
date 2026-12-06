@@ -73,7 +73,9 @@ pub fn minimum_asset_transaction_fee(transaction: &SignedAssetTransaction) -> u6
     let byte_fee = u64::try_from(quanta)
         .unwrap_or(u64::MAX)
         .saturating_mul(TRANSFER_FEE_PER_QUANTUM);
-    let verify_charge = match transaction.unsigned.operation {
+    let verify_charge = if let Some(auth) = &transaction.unsigned.root_business {
+        postfiat_types::root_accounts::ROOT_VERIFY_FEE + u64::from(auth.everyday_approval.is_some())
+    } else { match transaction.unsigned.operation {
         // First appointment also prepays a future protective edit.
         AssetTransactionOperation::AppointEverydayKey(_) => {
             2 * postfiat_types::root_accounts::ROOT_VERIFY_FEE
@@ -84,7 +86,7 @@ pub fn minimum_asset_transaction_fee(transaction: &SignedAssetTransaction) -> u6
             postfiat_types::root_accounts::ROOT_VERIFY_FEE
         }
         _ => 0,
-    };
+    }};
     MIN_TRANSFER_FEE.max(byte_fee).saturating_add(verify_charge)
 }
 

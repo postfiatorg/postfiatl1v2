@@ -528,6 +528,7 @@ pub fn wallet_sign_asset_transaction_from_fields_with_fee_limit<'a>(
     }
     let public_key_hex = crypto_bytes_to_hex(&key_pair.public_key);
     let unsigned = UnsignedAssetTransaction {
+        root_business: None,
         chain_id: fields.chain_id,
         genesis_hash: fields.genesis_hash,
         protocol_version: fields.protocol_version,

@@ -19,6 +19,9 @@ postfiat-root-account genesis-digest GENESIS_FILE
 postfiat-root-account governance-key MEMBER_ID BACKUP PUBLIC_MEMBER_FILE
 postfiat-root-account governance-policy CHAIN GENESIS_HEX VERSION NONCE INCLUSION_HEIGHT RETIRE_HEIGHT_OR_DASH NEXT_ROSTER_OR_DASH BATCH_FILE
 postfiat-root-account governance-sign CHAIN GENESIS_HEX VERSION BACKUP MEMBER_ID ROSTER_POSITION PROPOSED_BATCH SIGNED_BATCH
+postfiat-root-account approve-business EVERYDAY_BACKUP EPOCH UNSIGNED_ASSET_JSON APPROVAL_FILE
+postfiat-root-account cosign-business ROOT_BACKUP APPROVAL_FILE SIGNED_FILE
+postfiat-root-account recover-business ROOT_BACKUP EPOCH UNSIGNED_ASSET_JSON SIGNED_FILE
 postfiat-root-account approve-payment CHAIN GENESIS_HEX VERSION EVERYDAY_BACKUP ACCOUNT KEY_EPOCH ROOT_SEQUENCE RECIPIENT AMOUNT FEE APPROVAL_FILE
 postfiat-root-account cosign-payment CHAIN GENESIS_HEX VERSION ROOT_BACKUP APPROVAL_FILE TX_FILE
 postfiat-root-account recover-payment CHAIN GENESIS_HEX VERSION ROOT_BACKUP KEY_EPOCH ROOT_SEQUENCE RECIPIENT AMOUNT FEE TX_FILE
@@ -238,6 +241,64 @@ fn run(args: &[String]) -> Result<(), String> {
             create_file(
                 output,
                 &serde_json::to_vec(&account).map_err(|_| "cannot encode public account")?,
+            )
+        }
+        ["approve-business", path, epoch, input, output] => {
+            let key: EverydayBackup = serde_json::from_slice(&bounded_read(path, 8192)?)
+                .map_err(|_| "invalid everyday backup")?;
+            let mut tx = serde_json::from_slice(&bounded_read(input, 1024 * 1024)?)
+                .map_err(|_| "invalid business operation")?;
+            postfiat_rpc_sdk::root_accounts::approve_business(&key, &mut tx, number(epoch)?)?;
+            create_file(
+                output,
+                &serde_json::to_vec(&tx).map_err(|_| "cannot encode approval")?,
+            )
+        }
+        ["cosign-business", path, input, output] | ["recover-business", path, _, input, output] => {
+            let key: RootBackup = serde_json::from_slice(&bounded_read(path, 4096)?)
+                .map_err(|_| "invalid root backup")?;
+            let mut tx: postfiat_types::UnsignedAssetTransaction =
+                serde_json::from_slice(&bounded_read(input, 1024 * 1024)?)
+                    .map_err(|_| "invalid business operation")?;
+            if tx.operation.is_root_control() {
+                return Err("expected a business operation".into());
+            }
+            if args[0] == "recover-business" {
+                if tx.root_business.is_some() {
+                    return Err("expected unsigned recovery operation".into());
+                }
+                tx.signature_algorithm_id =
+                    postfiat_types::root_accounts::ROOT.algorithm_id().into();
+                tx.root_business = Some(postfiat_types::RootBusinessAuthorization {
+                    epoch: number(args[2])?,
+                    everyday_approval: None,
+                });
+            } else if tx
+                .root_business
+                .as_ref()
+                .and_then(|a| a.everyday_approval.as_ref())
+                .is_none()
+            {
+                return Err("expected everyday business approval".into());
+            }
+            let mut d = domain(
+                &tx.chain_id,
+                &tx.genesis_hash,
+                &tx.protocol_version.to_string(),
+            )?;
+            d.chain_hash = hash;
+            eprintln!(
+                "chain {} genesis {} source {} root sequence {} fee {} operation {}",
+                d.chain_id,
+                tx.genesis_hash,
+                key.address.checksummed(),
+                tx.sequence,
+                tx.fee,
+                serde_json::to_string(&tx.operation).map_err(|_| "invalid operation")?
+            );
+            create_file(
+                output,
+                &postfiat_rpc_sdk::root_accounts::sign_root_unsigned(&key, &d, tx)?,
             )
         }
         ["approve-payment", chain, gen, ver, path, account, epoch, seq, recipient, amount, fee, output] =>

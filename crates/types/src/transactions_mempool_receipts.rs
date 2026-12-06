@@ -4825,7 +4825,18 @@ impl AssetTransactionOperation {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RootBusinessAuthorization {
+    pub epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub everyday_approval: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnsignedAssetTransaction {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    pub root_business: Option<RootBusinessAuthorization>,
     pub chain_id: String,
     pub genesis_hash: String,
     pub protocol_version: u32,
@@ -4840,6 +4851,20 @@ pub struct UnsignedAssetTransaction {
 }
 
 impl UnsignedAssetTransaction {
+    pub fn root_epoch(&self) -> Option<u64> {
+        self.root_business.as_ref().map(|auth| auth.epoch).or_else(|| self.operation.root_control_epoch())
+    }
+
+    pub fn uses_root_authority(&self) -> bool { self.root_epoch().is_some() }
+
+    pub fn business_approval_bytes(&self, epoch: u64) -> Vec<u8> {
+        let mut bytes = self.business_signing_bytes();
+        bytes.extend_from_slice(b"postfiat.account.business.approval.v1\0");
+        bytes.push(2);
+        bytes.extend_from_slice(&epoch.to_be_bytes());
+        bytes
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         self.validate_with_legacy_vault_bridge_consume_supply_operator(false)
     }
@@ -4852,6 +4877,16 @@ impl UnsignedAssetTransaction {
     }
 
     fn validate_for_signer(&self, allow_legacy_vault_bridge_consume_supply_operator: bool, algorithm: &str) -> Result<(), String> {
+        if let Some(auth) = &self.root_business {
+            if !cfg!(feature = "new-devnet-accounts") || self.operation.is_root_control()
+                || self.signature_algorithm_id != root_accounts::ROOT.algorithm_id()
+                || !root_accounts::RootAddress::is_canonical(&self.source) {
+                return Err("business authorization requires a root account business operation".into());
+            }
+            if let Some(sig) = &auth.everyday_approval {
+                validate_lower_hex_len("asset.everyday_approval", sig, 2 * root_accounts::EVERYDAY.signature_len())?;
+            }
+        }
         validate_text_field("asset_tx.chain_id", &self.chain_id)?;
         validate_lower_hex_len("asset_tx.genesis_hash", &self.genesis_hash, 96)?;
         if self.protocol_version == 0 {
@@ -4870,7 +4905,8 @@ impl UnsignedAssetTransaction {
             &self.signature_algorithm_id,
         )?;
         validate_text_field("asset_tx.source", &self.source)?;
-        self.operation.validate_for_signer(algorithm)?;
+        let role_algorithm = if self.root_business.is_some() { root_accounts::EVERYDAY.algorithm_id() } else { algorithm };
+        self.operation.validate_for_signer(role_algorithm)?;
         let source_matches = if allow_legacy_vault_bridge_consume_supply_operator {
             self.operation
                 .source_matches_with_legacy_vault_bridge_consume_supply_operator(&self.source, true)
@@ -4884,6 +4920,17 @@ impl UnsignedAssetTransaction {
     }
 
     pub fn signing_bytes(&self) -> Vec<u8> {
+        let mut out = self.business_signing_bytes();
+        if let Some(auth) = &self.root_business {
+            out.extend_from_slice(b"postfiat.account.business.root.v1\0");
+            out.push(if auth.everyday_approval.is_some() { 2 } else { 3 });
+            out.extend_from_slice(&auth.epoch.to_be_bytes());
+            if let Some(sig) = &auth.everyday_approval { out.extend_from_slice(sig.as_bytes()); }
+        }
+        out
+    }
+
+    fn business_signing_bytes(&self) -> Vec<u8> {
         let mut out = format!(
             "postfiat.asset_transaction.v1\nchain_id={}\ngenesis_hash={}\nprotocol_version={}\naddress_namespace={}\ntransaction_kind={}\nsignature_algorithm_id={}\nsource={}\nfee={}\nsequence={}\n",
             self.chain_id,
@@ -4919,7 +4966,7 @@ impl SignedAssetTransaction {
         &self,
         allow_legacy_vault_bridge_consume_supply_operator: bool,
     ) -> Result<(), String> {
-        self.validate_for_account_schemes(allow_legacy_vault_bridge_consume_supply_operator, &account_operation_schemes(&self.algorithm_id, self.unsigned.operation.is_root_control()))
+        self.validate_for_account_schemes(allow_legacy_vault_bridge_consume_supply_operator, &account_operation_schemes(&self.algorithm_id, self.unsigned.uses_root_authority()))
     }
 
     pub fn validate_for_account_schemes(&self, allow_legacy_vault_bridge_consume_supply_operator: bool, allowed: &postfiat_crypto_provider::AllowedSchemes) -> Result<(), String> {
@@ -6365,7 +6412,7 @@ impl MempoolState {
     }
 
     pub fn ordinary_count(&self) -> usize {
-        self.len() - self.pending_asset_transactions.iter().filter(|entry| entry.transaction.unsigned.operation.is_root_control()).count()
+        self.len() - self.pending_asset_transactions.iter().filter(|entry| entry.transaction.unsigned.uses_root_authority()).count()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -6385,7 +6432,7 @@ impl MempoolState {
         }) || self.pending_payment_v2.iter().any(|entry| {
             entry.payment.unsigned.from == from && entry.payment.unsigned.sequence == sequence
         }) || self.pending_asset_transactions.iter().any(|entry| {
-            !entry.transaction.unsigned.operation.is_root_control() && entry.transaction.unsigned.source == from
+            !entry.transaction.unsigned.uses_root_authority() && entry.transaction.unsigned.source == from
                 && entry.transaction.unsigned.sequence == sequence
         }) || self.pending_atomic_swaps.iter().any(|entry| {
             (entry.transaction.unsigned.leg_0.owner == from

@@ -900,6 +900,7 @@ mod tests {
         };
         let transaction = SignedAssetTransaction {
             unsigned: postfiat_types::UnsignedAssetTransaction {
+                root_business: None,
                 chain_id: genesis.chain_id.clone(),
                 genesis_hash: genesis_hash(genesis),
                 protocol_version: genesis.protocol_version,

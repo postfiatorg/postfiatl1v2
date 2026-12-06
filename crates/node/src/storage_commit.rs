@@ -1034,6 +1034,7 @@ pub(super) fn quote_signed_asset_transaction(
     let scheme = genesis.account_signature_scheme(operation.is_root_control());
     let transaction_kind = operation.transaction_kind().to_string();
     let unsigned = UnsignedAssetTransaction {
+        root_business: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
@@ -1190,7 +1191,7 @@ pub(super) fn next_pending_sender_sequence(
                 .pending_asset_transactions
                 .iter()
                 .filter_map(|entry| {
-                    (!entry.transaction.unsigned.operation.is_root_control()
+                    (!entry.transaction.unsigned.uses_root_authority()
                         && entry.transaction.unsigned.source == sender)
                         .then_some(entry.transaction.unsigned.sequence)
                 }),

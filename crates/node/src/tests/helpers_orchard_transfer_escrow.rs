@@ -229,6 +229,7 @@
         let mut fee = MIN_TRANSFER_FEE;
         for _ in 0..8 {
             let unsigned = UnsignedAssetTransaction {
+                root_business: None,
                 chain_id: genesis.chain_id.clone(),
                 genesis_hash: genesis_hash(genesis),
                 protocol_version: genesis.protocol_version,

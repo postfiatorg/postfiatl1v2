@@ -4115,6 +4115,7 @@ pub fn wallet_sign_asset_transaction(
     let private_key =
         Zeroizing::new(hex_to_bytes(&key_file.private_key_hex).map_err(invalid_data)?);
     let unsigned = UnsignedAssetTransaction {
+        root_business: None,
         chain_id: options.chain_id,
         genesis_hash: options.genesis_hash,
         protocol_version: options.protocol_version,

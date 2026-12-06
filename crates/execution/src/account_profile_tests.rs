@@ -537,6 +537,7 @@ mod appointment_invariants {
             };
             let tx = SignedAssetTransaction {
                 unsigned: UnsignedAssetTransaction {
+                    root_business: None,
                     chain_id: "test".into(), genesis_hash: "00".repeat(48), protocol_version: 1,
                     address_namespace: ADDRESS_NAMESPACE.into(), transaction_kind: operation.transaction_kind().into(),
                     signature_algorithm_id: ROOT.algorithm_id().into(), source: address.clone(),

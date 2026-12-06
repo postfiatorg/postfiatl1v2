@@ -87,9 +87,18 @@ def exercise(binaries, directory):
     assert bound["sequence"] == 0 and bound["root_authority"]["epoch"] == 1
     assert bound["balance"] == 13500 and bound["public_key_hex"] is None
     submit("asset-transaction", "first-binding", success=False)
+    write("fund-protection", {"chain_id": domain[0], "genesis_hash": domain[1], "protocol_version": 1,
+                              "address_namespace": "postfiat.address.v1", "signature_algorithm_id": "ML-DSA-87",
+                              "transaction_kind": "fund_protection", "source": owner.lower(), "sequence": 3,
+                              "fee": 1000, "operation": "fund_protection", "funder": owner.lower(),
+                              "recipient": fresh.lower(), "amount": 120})
+    wallet("recover-business", "faucet", 1, "fund-protection", "recovered-funding")
+    commit("asset-transaction", "recovered-funding")
+    submit("asset-transaction", "recovered-funding", success=False)
+    assert account(fresh)["root_authority"]["protection_fees"] == 120
     verified = node("verify-blocks")
-    assert verified["verified"] and verified["block_count"] == 5
-    print("Verified five blocks across the first-effective retirement height.")
+    assert verified["verified"] and verified["block_count"] == 6
+    print("Verified six blocks across the first-effective retirement height.")
 
 
 if __name__ == "__main__":

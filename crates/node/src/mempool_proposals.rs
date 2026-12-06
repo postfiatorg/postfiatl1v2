@@ -532,7 +532,7 @@ fn admit_signed_asset_transaction_to_mempool(
         .as_ref()
         .map_or(&[][..], |pool| pool.asset_orchard_balances.as_slice());
     let mempool = admission_snapshot(&store)?;
-    if signed.unsigned.operation.is_root_control() {
+    if signed.unsigned.uses_root_authority() {
         if genesis.root_account_hash.is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -583,9 +583,9 @@ fn admit_signed_asset_transaction_to_mempool(
             orchard_balances,
         };
         let mut updated = (*mempool.state).clone();
-        updated.pending_asset_transactions.retain(|e| {
-            !e.transaction.unsigned.operation.is_root_control() || active.contains(&e.tx_id)
-        });
+        updated
+            .pending_asset_transactions
+            .retain(|e| !e.transaction.unsigned.uses_root_authority() || active.contains(&e.tx_id));
         updated.pending_asset_transactions.push(entry.clone());
         retain_executable_ordinary_entries(&mut updated, &execution, &mut overlay);
         mempool.append(&store, |state| *state = updated)?;
@@ -1275,7 +1275,7 @@ fn run_ordinary_assets_after_candidate(
     for entry in mempool
         .pending_asset_transactions
         .iter()
-        .filter(|e| !e.transaction.unsigned.operation.is_root_control())
+        .filter(|e| !e.transaction.unsigned.uses_root_authority())
     {
         run_entries(std::slice::from_ref(entry), execution, ledger)
             .map_err(|stale| stale.into_error("mempool admission"))?;
@@ -1406,7 +1406,7 @@ pub(super) fn protective_control_view(
     for entry in mempool
         .pending_asset_transactions
         .iter()
-        .filter(|e| e.transaction.unsigned.operation.is_root_control())
+        .filter(|e| e.transaction.unsigned.uses_root_authority())
     {
         if owners.contains(&entry.transaction.unsigned.source) {
             continue;
@@ -1445,9 +1445,9 @@ fn retain_executable_ordinary_entries(
     pending
         .pending_payment_v2
         .retain(|e| keep(e, execution, ledger));
-    pending.pending_asset_transactions.retain(|e| {
-        e.transaction.unsigned.operation.is_root_control() || keep(e, execution, ledger)
-    });
+    pending
+        .pending_asset_transactions
+        .retain(|e| e.transaction.unsigned.uses_root_authority() || keep(e, execution, ledger));
     pending
         .pending_atomic_swaps
         .retain(|e| keep(e, execution, ledger));
@@ -1476,7 +1476,7 @@ fn precheck_asset_transaction(
         &signed.unsigned.source,
         &signed.public_key_hex,
         signed.unsigned.sequence,
-        if signed.unsigned.operation.is_root_control() {
+        if signed.unsigned.uses_root_authority() {
             SignerRole::Root
         } else {
             SignerRole::Source
@@ -1489,7 +1489,7 @@ fn precheck_asset_transaction(
             block_height,
             compatibility,
         );
-    if let Some(epoch) = signed.unsigned.operation.root_control_epoch() {
+    if let Some(epoch) = signed.unsigned.root_epoch() {
         let auth = source.root_authority.as_ref();
         if epoch != auth.map_or(0, |a| a.epoch) {
             return Err(("bad_key_epoch", "root appointment mismatch".into()));
@@ -1782,7 +1782,7 @@ pub(super) fn mempool_pending_count_for_sender(mempool: &MempoolState, sender: &
             .pending_asset_transactions
             .iter()
             .filter(|entry| {
-                !entry.transaction.unsigned.operation.is_root_control()
+                !entry.transaction.unsigned.uses_root_authority()
                     && entry.transaction.unsigned.source == sender
             })
             .count()
@@ -2193,7 +2193,7 @@ fn verify_mempool_with_prefix(
         for control in mempool
             .pending_asset_transactions
             .iter()
-            .filter(|e| e.transaction.unsigned.operation.is_root_control())
+            .filter(|e| e.transaction.unsigned.uses_root_authority())
         {
             let receipt = execute_asset_transaction_with_compatibility_and_orchard(
                 genesis,
@@ -2367,7 +2367,7 @@ fn verify_mempool_with_prefix(
             entry.transaction.unsigned.source.clone(),
             entry.transaction.unsigned.sequence,
         );
-        let ordinary = !entry.transaction.unsigned.operation.is_root_control();
+        let ordinary = !entry.transaction.unsigned.uses_root_authority();
         if ordinary && !sender_sequences.insert(sender_sequence.clone()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -2858,7 +2858,7 @@ pub(super) fn enforce_mempool_state_limits(mempool: &MempoolState) -> io::Result
     for e in mempool
         .pending_asset_transactions
         .iter()
-        .filter(|e| e.transaction.unsigned.operation.is_root_control())
+        .filter(|e| e.transaction.unsigned.uses_root_authority())
     {
         if !control_senders.insert(&e.transaction.unsigned.source) {
             return Err(io::Error::new(
@@ -2909,7 +2909,7 @@ pub(super) fn enforce_mempool_state_limits(mempool: &MempoolState) -> io::Result
         }
     }
     for entry in &mempool.pending_asset_transactions {
-        if entry.transaction.unsigned.operation.is_root_control() {
+        if entry.transaction.unsigned.uses_root_authority() {
             continue;
         }
         let count = by_sender
@@ -3560,7 +3560,7 @@ pub fn prune_unexecutable_mempool_entries(data_dir: &Path) -> io::Result<usize> 
 
     let (controls, ordinary) = std::mem::take(&mut mempool.pending_asset_transactions)
         .into_iter()
-        .partition::<Vec<_>, _>(|e| e.transaction.unsigned.operation.is_root_control());
+        .partition::<Vec<_>, _>(|e| e.transaction.unsigned.uses_root_authority());
     mempool.pending_asset_transactions = ordinary;
     let mut kept_controls = Vec::new();
     let mut owners = std::collections::BTreeSet::new();
@@ -3837,7 +3837,7 @@ fn create_mempool_batch_with_max_bytes_inner(
 
     let (controls, ordinary) = std::mem::take(&mut mempool.pending_asset_transactions)
         .into_iter()
-        .partition::<Vec<_>, _>(|e| e.transaction.unsigned.operation.is_root_control());
+        .partition::<Vec<_>, _>(|e| e.transaction.unsigned.uses_root_authority());
     mempool.pending_asset_transactions = ordinary;
     for entry in controls {
         if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
@@ -5261,6 +5261,7 @@ mod burn5_tests {
         };
         let asset_transaction = |kind: &str, operation| SignedAssetTransaction {
             unsigned: postfiat_types::UnsignedAssetTransaction {
+                root_business: None,
                 chain_id: "amount-test".to_string(),
                 genesis_hash: String::new(),
                 protocol_version: 1,

@@ -1177,14 +1177,14 @@ fn execute_asset_transaction_with_checked_preimage(
     orchard_balances: &[AssetOrchardAssetBalance],
     paired_orchard_credit: u64,
 ) -> Receipt {
-    if transaction.unsigned.operation.requires_root_profile() && genesis.root_account_hash.is_none() {
+    if (transaction.unsigned.root_business.is_some() || transaction.unsigned.operation.requires_root_profile()) && genesis.root_account_hash.is_none() {
         return Receipt::rejected(tx_id, "root_profile_inactive", "root profile is inactive");
     }
     let allow_legacy_vault_bridge_consume_supply_operator =
         !compatibility.bridge_verification_rules_active(block_height);
     if let Err(error) = transaction
         .validate_for_account_schemes(
-            allow_legacy_vault_bridge_consume_supply_operator, &account_schemes(genesis, transaction.unsigned.operation.is_root_control()),
+            allow_legacy_vault_bridge_consume_supply_operator, &account_schemes(genesis, transaction.unsigned.uses_root_authority()),
         )
     {
         let code = match &transaction.unsigned.operation {
@@ -1256,7 +1256,7 @@ fn execute_asset_transaction_with_checked_preimage(
         );
     }
 
-    let scheme = match account_schemes(genesis, transaction.unsigned.operation.is_root_control()).parse(&transaction.unsigned.signature_algorithm_id) {
+    let scheme = match account_schemes(genesis, transaction.unsigned.uses_root_authority()).parse(&transaction.unsigned.signature_algorithm_id) {
         Ok(scheme) => scheme,
         Err(error) => return Receipt::rejected(tx_id, error.code(), error.to_string()),
     };
@@ -1282,7 +1282,7 @@ fn execute_asset_transaction_with_checked_preimage(
         && matches!(transaction.unsigned.operation, AssetTransactionOperation::AppointEverydayKey(_) | AssetTransactionOperation::ReplaceEverydayKey(_)) {
         return Receipt::rejected(tx_id, "everyday_scheme_retired", "appointment requires an active scheme");
     }
-    let control = transaction.unsigned.operation.root_control_epoch();
+    let control = transaction.unsigned.root_epoch();
     if let Some(expected_epoch) = control {
         let auth = ledger.account(&transaction.unsigned.source).and_then(|a| a.root_authority.as_ref());
         if auth.map_or(0, |a| a.epoch) != expected_epoch || auth.map_or(0, |a| a.root_sequence()).checked_add(1) != Some(transaction.unsigned.sequence) {
@@ -1298,8 +1298,15 @@ fn execute_asset_transaction_with_checked_preimage(
         return Receipt::rejected(tx_id, "missing_sender", "source account does not exist");
     };
 
+    #[cfg(feature = "new-devnet-accounts")]
+    if let Some(auth) = &transaction.unsigned.root_business {
+        if let Err(code) = root_accounts::verify_business(ledger, transaction, auth, block_height) {
+            return Receipt::rejected(tx_id, code, "account business authorization refused");
+        }
+    }
+
     if let Some(source_public_key_hex) = source.public_key_hex.as_deref() {
-        if !transaction.unsigned.operation.is_root_control() && source_public_key_hex != transaction.public_key_hex.as_str() {
+        if !transaction.unsigned.uses_root_authority() && source_public_key_hex != transaction.public_key_hex.as_str() {
             return Receipt::rejected(
                 tx_id,
                 "sender_key_mismatch",
@@ -1362,7 +1369,7 @@ fn execute_asset_transaction_with_checked_preimage(
         );
     }
     let source_after_fee = source.balance - spendable_charge;
-    if let Some(message) = account_reserve_violation(&transaction.unsigned.source, source_after_fee).filter(|_| control.is_none() || spendable_charge != 0)
+    if let Some(message) = account_reserve_violation(&transaction.unsigned.source, source_after_fee).filter(|_| transaction.unsigned.root_business.is_some() || control.is_none() || spendable_charge != 0)
     {
         return Receipt::rejected(tx_id, "below_account_reserve", message)
             .with_fee_policy_and_state_expansion(
@@ -1444,6 +1451,11 @@ fn execute_asset_transaction_with_checked_preimage(
         );
     }
     if control.is_some() {
+        #[cfg(feature = "new-devnet-accounts")]
+        if transaction.unsigned.root_business.is_some() {
+            let payer = next_ledger.account_mut(&transaction.unsigned.source).expect("existing payer");
+            root_accounts::bind_recovered_account(payer, &transaction.public_key_hex, block_height);
+        }
         let auth = next_ledger.account_mut(&transaction.unsigned.source)
             .and_then(|a| a.root_authority.as_mut()).expect("successful root operation binds authority");
         auth.root_sequence = (expected_sequence != auth.epoch).then_some(expected_sequence);

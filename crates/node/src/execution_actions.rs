@@ -127,6 +127,8 @@ pub(super) fn execute_transparent_batch(
 // against parent state before any ordinary account transaction.
 fn protective_receipts(
     genesis: &Genesis,
+    governance: &GovernanceState,
+    orchard_balances: &[postfiat_types::AssetOrchardAssetBalance],
     ledger: &mut LedgerState,
     batch: &TransactionBatch,
     height: u64,
@@ -135,7 +137,7 @@ fn protective_receipts(
     let roots: Vec<_> = batch
         .asset_transactions
         .iter()
-        .filter(|tx| tx.unsigned.operation.is_root_control())
+        .filter(|tx| tx.unsigned.uses_root_authority())
         .collect();
     let (protective, other): (Vec<_>, Vec<_>) = roots.iter().enumerate().partition(|(_, tx)| {
         let op = &tx.unsigned.operation;
@@ -147,13 +149,24 @@ fn protective_receipts(
     });
     let mut receipts = vec![None; roots.len()];
     for (index, tx) in protective.into_iter().chain(other) {
-        receipts[index] = Some(execute_asset_transaction_with_compatibility_and_orchard(
+        let receipt = governed_vault_bridge_route_rejection(tx, governance, ledger, height)
+            .unwrap_or_else(|| {
+                execute_asset_transaction_with_compatibility_and_orchard(
+                    genesis,
+                    ledger,
+                    tx,
+                    height,
+                    compatibility,
+                    orchard_balances,
+                )
+            });
+        receipts[index] = Some(claim_rejected_asset_transaction_fee(
             genesis,
             ledger,
             tx,
+            receipt,
             height,
             compatibility,
-            &[],
         ));
     }
     receipts.into_iter().flatten().collect()
@@ -171,7 +184,15 @@ pub(super) fn execute_transparent_batch_with_orchard(
     let compatibility =
         transparent_block_fee_claim_compatibility(asset_execution_compatibility, governance);
     migrate_nfts_to_keyed_state_if_needed(ledger, block_height, compatibility);
-    let mut protective = protective_receipts(genesis, ledger, batch, block_height, compatibility);
+    let mut protective = protective_receipts(
+        genesis,
+        governance,
+        orchard_balances,
+        ledger,
+        batch,
+        block_height,
+        compatibility,
+    );
     let mut receipts = Vec::with_capacity(batch.transaction_count());
     for transfer in &batch.transactions {
         let receipt = execute_transfer_with_compatibility(
@@ -208,7 +229,7 @@ pub(super) fn execute_transparent_batch_with_orchard(
         ));
     }
     for transaction in &batch.asset_transactions {
-        if transaction.unsigned.operation.is_root_control() {
+        if transaction.unsigned.uses_root_authority() {
             receipts.push(
                 protective
                     .pop_front()
@@ -746,7 +767,15 @@ pub(super) fn execute_transparent_batch_for_archive_replay(
     let block_height = block.header.height;
     migrate_nfts_to_keyed_state_if_needed(ledger, block_height, compatibility);
 
-    let mut protective = protective_receipts(genesis, ledger, batch, block_height, compatibility);
+    let mut protective = protective_receipts(
+        genesis,
+        governance,
+        orchard_balances,
+        ledger,
+        batch,
+        block_height,
+        compatibility,
+    );
     let mut receipts = Vec::with_capacity(batch.transaction_count());
     for transfer in &batch.transactions {
         let receipt = execute_transfer_with_compatibility(
@@ -783,7 +812,7 @@ pub(super) fn execute_transparent_batch_for_archive_replay(
         ));
     }
     for transaction in &batch.asset_transactions {
-        if transaction.unsigned.operation.is_root_control() {
+        if transaction.unsigned.uses_root_authority() {
             receipts.push(
                 protective
                     .pop_front()

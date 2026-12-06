@@ -1094,6 +1094,7 @@ fn payment_v2_with_memos(memos: Vec<PaymentMemo>) -> UnsignedPaymentV2 {
 
 fn asset_create_unsigned() -> UnsignedAssetTransaction {
     UnsignedAssetTransaction {
+        root_business: None,
         chain_id: "postfiat-local".to_string(),
         genesis_hash: "a".repeat(96),
         protocol_version: 1,
@@ -1359,6 +1360,7 @@ fn asset_transaction_validation_covers_all_asset_operations() {
     let asset_id = issued_asset_id("postfiat-local", issuer, "USD", 1).expect("asset id");
 
     let trust_set = UnsignedAssetTransaction {
+        root_business: None,
         chain_id: "postfiat-local".to_string(),
         genesis_hash: "a".repeat(96),
         protocol_version: 1,
@@ -1907,6 +1909,7 @@ fn nav_reserve_profile_identity_and_signing_bind_every_successor_field() {
         "public tooling and consensus must derive one exact successor profile",
     );
     let unsigned = UnsignedAssetTransaction {
+        root_business: None,
         chain_id: "postfiat-local".to_string(),
         genesis_hash: "77".repeat(48),
         protocol_version: 1,

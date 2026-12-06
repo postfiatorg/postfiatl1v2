@@ -97,7 +97,7 @@ impl AdmissionSnapshot {
         }
         for e in &state.pending_asset_transactions {
             ids.insert(e.tx_id.clone());
-            if !e.transaction.unsigned.operation.is_root_control() {
+            if !e.transaction.unsigned.uses_root_authority() {
                 add(
                     &e.transaction.unsigned.source,
                     e.transaction.unsigned.sequence,

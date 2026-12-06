@@ -311,8 +311,9 @@ fn sign_root_operation(
     sequence: u64,
     fee: u64,
 ) -> Result<Vec<u8>> {
-    use postfiat_types::{SignedAssetTransaction, UnsignedAssetTransaction, ADDRESS_NAMESPACE};
+    use postfiat_types::{UnsignedAssetTransaction, ADDRESS_NAMESPACE};
     let unsigned = UnsignedAssetTransaction {
+        root_business: None,
         chain_id: domain.chain_id.clone(),
         genesis_hash: bytes_to_hex(&domain.genesis),
         protocol_version: domain.protocol_version,
@@ -324,6 +325,24 @@ fn sign_root_operation(
         sequence,
         operation,
     };
+    sign_root_unsigned(backup, domain, unsigned)
+}
+
+pub fn sign_root_unsigned(
+    backup: &RootBackup,
+    domain: &Domain,
+    unsigned: postfiat_types::UnsignedAssetTransaction,
+) -> Result<Vec<u8>> {
+    use postfiat_types::SignedAssetTransaction;
+    if unsigned.source != backup.address.to_string()
+        || unsigned.chain_id != domain.chain_id
+        || unsigned.genesis_hash != bytes_to_hex(&domain.genesis)
+        || unsigned.protocol_version != domain.protocol_version
+        || !unsigned.uses_root_authority()
+        || unsigned.signature_algorithm_id != ROOT.algorithm_id()
+    {
+        return Err("root business authorization domain or source mismatch");
+    }
     unsigned.validate().map_err(|_| "invalid root control")?;
     let root = backup.restore(domain)?;
     let sig = sign_hash_witness(
@@ -593,6 +612,30 @@ pub fn approve_payment(
     .map_err(|_| "cannot approve payment")?;
     payment.everyday_approval = Some(bytes_to_hex(&sig));
     Ok(())
+}
+
+pub fn approve_business(
+    backup: &EverydayBackup,
+    tx: &mut postfiat_types::UnsignedAssetTransaction,
+    epoch: u64,
+) -> Result<()> {
+    if epoch == 0 || tx.root_business.is_some() || tx.operation.is_root_control() {
+        return Err("expected a business operation for an appointed account");
+    }
+    tx.signature_algorithm_id = ROOT.algorithm_id().into();
+    let approval = signature::sign(
+        EVERYDAY,
+        &backup.restore()?.private_key,
+        b"postfiat.account.business.approval.v1",
+        &tx.business_approval_bytes(epoch),
+    )
+    .map_err(|_| "cannot sign business approval")?;
+    tx.root_business = Some(postfiat_types::RootBusinessAuthorization {
+        epoch,
+        everyday_approval: Some(bytes_to_hex(&approval)),
+    });
+    tx.validate()
+        .map_err(|_| "invalid approved business operation")
 }
 
 pub fn sign_root_payment(

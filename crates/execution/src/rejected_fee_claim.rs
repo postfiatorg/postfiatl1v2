@@ -313,12 +313,22 @@ pub fn claim_rejected_asset_transaction_fee(
     block_height: u64,
     compatibility: AssetExecutionCompatibility,
 ) -> Receipt {
+    #[cfg(feature = "new-devnet-accounts")]
+    if transaction.unsigned.root_business.is_some() {
+        if !fee_claim_requested(&receipt, block_height, compatibility) {
+            return receipt;
+        }
+        return match root_accounts::claim_business_fee(genesis, ledger, transaction, block_height, compatibility) {
+            Some((minimum, expansion)) => fee_claimed_receipt(receipt, transaction.unsigned.fee, minimum, expansion),
+            None => receipt,
+        };
+    }
     if genesis.root_account_hash.is_some()
         && ledger.account(&transaction.unsigned.source).is_some_and(|a| a.spending_guard_enabled())
         && everyday_asset_needs_root(ledger, &transaction.unsigned.operation, block_height) {
         return receipt;
     }
-    if transaction.unsigned.operation.is_root_control() || !fee_claim_requested(&receipt, block_height, compatibility)
+    if transaction.unsigned.uses_root_authority() || !fee_claim_requested(&receipt, block_height, compatibility)
         || transaction
             .validate_for_account_schemes(
                 !compatibility.bridge_verification_rules_active(block_height), &account_schemes(genesis, false),

@@ -262,6 +262,17 @@ pub(super) fn apply_payment(
         ));
     }
     let sender = ledger.account_mut(&op.account).expect("checked sender");
+    bind_recovered_account(sender, &tx.public_key_hex, height);
+    sender.balance = after;
+    ledger.ensure_account(&op.recipient).balance = credit;
+    Ok(())
+}
+
+pub(super) fn bind_recovered_account(
+    sender: &mut postfiat_types::Account,
+    public_key_hex: &str,
+    height: u64,
+) {
     if sender.root_authority.as_ref().is_none_or(|a| a.epoch == 0) {
         sender.root_authority = Some(RootAuthority {
             root_sequence: None,
@@ -276,12 +287,125 @@ pub(super) fn apply_payment(
             }],
             free_edit: false,
             protection_fees: 0,
-            root_public_key_hex: tx.public_key_hex.clone(),
+            root_public_key_hex: public_key_hex.to_owned(),
             everyday_scheme: String::new(),
             epoch: 1,
         });
     }
-    sender.balance = after;
-    ledger.ensure_account(&op.recipient).balance = credit;
-    Ok(())
+}
+
+pub(super) fn verify_business(
+    ledger: &LedgerState,
+    tx: &SignedAssetTransaction,
+    auth: &postfiat_types::RootBusinessAuthorization,
+    height: u64,
+) -> Result<(), &'static str> {
+    match (&auth.everyday_approval, ledger.everyday_retired(height)) {
+        (Some(approval), false) => {
+            let payer = ledger
+                .account(&tx.unsigned.source)
+                .ok_or("missing_sender")?;
+            let current = payer
+                .root_authority
+                .as_ref()
+                .ok_or("missing_account_authority")?;
+            if current.epoch != auth.epoch || current.everyday_scheme != EVERYDAY.algorithm_id() {
+                return Err("bad_key_epoch");
+            }
+            let pk = postfiat_crypto_provider::hex_to_bytes(
+                payer
+                    .public_key_hex
+                    .as_deref()
+                    .ok_or("missing_everyday_key")?,
+            )
+            .map_err(|_| "bad_everyday_key")?;
+            let sig =
+                postfiat_crypto_provider::hex_to_bytes(approval).map_err(|_| "bad_signature")?;
+            postfiat_crypto_provider::signature::verify(
+                EVERYDAY,
+                &pk,
+                b"postfiat.account.business.approval.v1",
+                &tx.unsigned.business_approval_bytes(auth.epoch),
+                &sig,
+            )
+            .map_err(|_| "bad_signature")
+        }
+        (None, true) => Ok(()),
+        _ => Err("bad_payment_mode"),
+    }
+}
+
+pub(super) fn claim_business_fee(
+    genesis: &postfiat_types::Genesis,
+    ledger: &mut LedgerState,
+    tx: &SignedAssetTransaction,
+    height: u64,
+    compatibility: super::AssetExecutionCompatibility,
+) -> Option<(u64, u64)> {
+    let unsigned = &tx.unsigned;
+    let auth = unsigned.root_business.as_ref()?;
+    let current = ledger.account(&unsigned.source)?.root_authority.as_ref()?;
+    if genesis.root_account_hash.is_none()
+        || current.epoch == 0
+        || auth.epoch != current.epoch
+        || current.root_sequence().checked_add(1)? != unsigned.sequence
+        || tx.algorithm_id != ROOT.algorithm_id()
+        || unsigned.signature_algorithm_id != ROOT.algorithm_id()
+        || unsigned.chain_id != genesis.chain_id
+        || unsigned.genesis_hash != super::genesis_hash(genesis)
+        || unsigned.protocol_version != genesis.protocol_version
+        || unsigned.address_namespace != postfiat_types::ADDRESS_NAMESPACE
+    {
+        return None;
+    }
+    tx.validate_for_account_schemes(
+        !compatibility.bridge_verification_rules_active(height),
+        &super::account_schemes(genesis, true),
+    )
+    .ok()?;
+    if super::destination_address_rejection_for_genesis(
+        genesis,
+        &super::asset_transaction_destination_addresses(tx),
+    )
+    .is_some()
+    {
+        return None;
+    }
+    let key = postfiat_crypto_provider::hex_to_bytes(&tx.public_key_hex).ok()?;
+    let signature = postfiat_crypto_provider::hex_to_bytes(&tx.signature_hex).ok()?;
+    super::verify_account_signature(
+        genesis,
+        ledger,
+        &unsigned.source,
+        ROOT,
+        &key,
+        &unsigned.signing_bytes(),
+        &signature,
+        Some(height),
+    )
+    .ok()?;
+    verify_business(ledger, tx, auth, height).ok()?;
+    let minimum = super::minimum_asset_transaction_fee_for_ledger_with_compatibility(
+        ledger,
+        tx,
+        height,
+        compatibility,
+    );
+    let expansion = super::asset_transaction_state_expansion_fee_with_compatibility(
+        ledger,
+        tx,
+        height,
+        compatibility,
+    );
+    let payer = ledger.account_mut(&unsigned.source)?;
+    let balance = payer.balance.checked_sub(unsigned.fee)?;
+    if unsigned.fee < minimum
+        || super::account_reserve_violation(&unsigned.source, balance).is_some()
+    {
+        return None;
+    }
+    let binding = payer.root_authority.as_mut()?;
+    payer.balance = balance;
+    binding.root_sequence = (unsigned.sequence != binding.epoch).then_some(unsigned.sequence);
+    Some((minimum, expansion))
 }

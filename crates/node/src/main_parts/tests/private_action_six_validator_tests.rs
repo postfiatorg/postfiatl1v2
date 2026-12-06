@@ -87,6 +87,7 @@ mod private_action_six_validator_tests {
         let mut fee = 1;
         for _ in 0..8 {
             let unsigned = UnsignedAssetTransaction {
+                root_business: None,
                 chain_id: genesis.chain_id.clone(),
                 genesis_hash: postfiat_execution::genesis_hash(genesis),
                 protocol_version: genesis.protocol_version,
