@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+rustc --version
+(
+  cd formal/lean/fastpay-v3
+  version=$(cat lean-toolchain)
+  lean --version | grep -F "version ${version##*:v},"
+  lake build --wfail FastPayV3
+)
+log=$(mktemp)
+trap 'rm -f "$log"' EXIT
+cargo test --locked -p postfiat-execution --lib lean_rust_recovery_fence_parity -- --ignored --nocapture | tee "$log"
+# Cargo's name filter also succeeds when a renamed test matches nothing.
+grep -q '^test result: ok. 1 passed;' "$log"

@@ -1,0 +1,45 @@
+name: FastPay recovery fence parity
+on:
+  push:
+    paths: &paths
+      - 'formal/lean/fastpay-v3/**'
+      - 'crates/execution/src/fastpay*fence*'
+      - 'crates/execution/src/fastpay_recovery_v2_tests.rs'
+      - 'crates/execution/src/owned_transfer_recovery.rs'
+      - 'crates/execution/src/fastlane_primary.rs'
+      - 'crates/execution/tests/fixtures/fastpay-fences/**'
+      - 'crates/types/src/fastpay_recovery_types.rs'
+      - 'formal/lean/lean-release.sha256'
+      - 'scripts/check-fastpay-fence-parity'
+      - '.github/workflows/fastpay-fence-parity.yml'
+  pull_request:
+    paths: *paths
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Install repository-pinned Lean
+        run: |
+          pin=$(cat formal/lean/fastpay-v3/lean-toolchain)
+          version=${pin##*:v}
+          cd "$RUNNER_TEMP"
+          tarball="lean-$version-linux.tar.zst"
+          curl -fsSL --retry 3 -o "$tarball" "https://github.com/leanprover/lean4/releases/download/v$version/$tarball"
+          sha256sum -c "$GITHUB_WORKSPACE/formal/lean/lean-release.sha256"
+          tar --zstd -xf "$tarball"
+          echo "$RUNNER_TEMP/lean-$version-linux/bin" >> "$GITHUB_PATH"
+      - name: Compare ordered traces and reordered fixture
+        run: |
+          set -o pipefail
+          scripts/check-fastpay-fence-parity 2>&1 | tee "$RUNNER_TEMP/fence-parity.log"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: fastpay-fence-parity-log
+          path: ${{ runner.temp }}/fence-parity.log
