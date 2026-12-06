@@ -5153,6 +5153,10 @@ pub struct UnsignedAtomicSwapTransaction {
 }
 
 impl UnsignedAtomicSwapTransaction {
+    pub fn wholly_root_authorized(&self) -> bool {
+        self.leg_0.root_authority.is_some() && self.leg_1.root_authority.is_some()
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         self.validate_for_signer(&self.signature_algorithm_id)
     }

@@ -1185,6 +1185,7 @@ fn swap_owners_choose_independent_spending_authorities() {
                 None => auth.signature_hex = bytes_to_hex(&fixture_sign(keys[i],&body).unwrap()),
             }
         }
+        assert_eq!(tx.unsigned.wholly_root_authorized(), modes.iter().all(Option::is_some));
         let id = atomic_swap_transaction_tx_id(&tx);
         let mut changed_witness = tx.clone();
         changed_witness.authorization_0.signature_hex.replace_range(..2,
