@@ -3123,13 +3123,26 @@ pub(super) fn fastpay_pre_state_effects_for_next_block(
     Ok(effects)
 }
 
-fn validate_fastpay_anchor_height(
+pub(super) fn validate_fastpay_anchor_height(
     ledger: &LedgerState,
     effects: &[postfiat_types::FastPayVersionFenceV1],
     height: u64,
 ) -> io::Result<()> {
     if ledger.everyday_key_owners.is_none() {
         return Ok(());
+    }
+    if effects.len() > 1 {
+        let created = crate::account_block_budget::provisional_object_ids(ledger, effects)?;
+        if effects
+            .iter()
+            .flat_map(|effect| &effect.inputs)
+            .any(|input| created.contains(&input.id))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "FastPay input must already exist in the certified parent",
+            ));
+        }
     }
     for fence in effects {
         let certificate = fence.certificate.as_ref().ok_or_else(|| {
@@ -3177,6 +3190,19 @@ pub(super) fn fastpay_block_effects(
         .filter(|f| local_locks.contains(&f.lock_id))
         .filter(|f| validate_fastpay_anchor_height(&next, std::slice::from_ref(*f), height).is_ok())
         .collect();
+    // A retained journal may include later operations on provisional outputs.
+    // Only the original parent's versions can enter this block.
+    let parent_versions: BTreeSet<_> = next
+        .owned_objects
+        .iter()
+        .map(|o| (&o.id, o.version))
+        .collect();
+    eligible.retain(|effect| {
+        effect
+            .inputs
+            .iter()
+            .all(|i| parent_versions.contains(&(&i.id, i.version)))
+    });
     let mut kept = Vec::new();
     while let Some(index) = next_replayable_fastpay_effect_index(&next, &eligible) {
         let effect = eligible.remove(index);

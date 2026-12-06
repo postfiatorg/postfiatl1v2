@@ -564,6 +564,7 @@ fn validate_transfer_admission_for(
         fee_v1_active,
         matches!(usage, FastPayAuthorityUse::Cancel),
         Some(usage.business_height(current_height)),
+        Some(&signed.order.recovery.lock_id),
     )
     .map(|_| ())
 }
@@ -650,7 +651,7 @@ fn validate_unwrap_admission_for(
     let height = Some(usage.business_height(current_height));
     let (_, input_value) = prepare_fastpay_unwrap(ledger, &semantic, &signed.owner_pubkey_hex, false, height)?;
     if semantic.asset != OWNED_NATIVE_ASSET {
-        settle_fastpay_unwrap(&mut ledger.clone(), &semantic, &signed.owner_pubkey_hex, fee_v1_active, false, height)?;
+        settle_fastpay_unwrap(&mut ledger.clone(), &semantic, &signed.owner_pubkey_hex, fee_v1_active, false, height, Some(&signed.order.recovery.lock_id))?;
     }
     if fee_v1_active {
         validate_fastpay_unwrap_v3_fee_v1(&signed.order, signing_bytes.len(), input_value)?;
@@ -915,9 +916,9 @@ fn apply_owned_transfer_certificate_v3_at_decision(
     ensure_fastpay_inputs_unfenced(ledger, &certificate.order.inputs)?;
     let fence = transfer_confirmed_fence(certificate, decision_height, origin)?;
     ensure_fastpay_obligation_capacity(ledger, &fence.lock_id, std::iter::empty())?;
-    let outcome = apply_fastpay_transfer_outputs_at_height(
+    let outcome = apply_fastpay_transfer_v3_outputs(
         ledger,
-        &transfer_v3_semantic_order(&certificate.order),
+        &certificate.order,
         &certificate.owner_pubkey_hex,
         fee_v1_active,
         true,
@@ -1003,9 +1004,9 @@ fn apply_owned_unwrap_certificate_v3_at_decision(
     ensure_fastpay_inputs_unfenced(ledger, &certificate.order.inputs)?;
     let fence = unwrap_confirmed_fence(certificate, decision_height, origin)?;
     ensure_fastpay_obligation_capacity(ledger, &fence.lock_id, std::iter::empty())?;
-    let outcome = apply_fastpay_unwrap_outputs_at_height(
+    let outcome = apply_fastpay_unwrap_v3_outputs(
         ledger,
-        &unwrap_v3_semantic_order(&certificate.order),
+        &certificate.order,
         &certificate.owner_pubkey_hex,
         fee_v1_active,
         true,

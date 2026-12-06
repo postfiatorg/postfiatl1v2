@@ -55,6 +55,30 @@ pub(super) fn check_direct_capacity(
     Ok(())
 }
 
+pub(super) fn provisional_object_ids(
+    ledger: &crate::LedgerState,
+    effects: &[FastPayVersionFenceV1],
+) -> io::Result<std::collections::BTreeSet<String>> {
+    let mut created = std::collections::BTreeSet::new();
+    for effect in effects {
+        let certificate = effect.certificate.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "direct effect lacks its certificate",
+            )
+        })?;
+        let objects = postfiat_execution::account_fastpay_certificate_outputs(ledger, certificate)
+            .map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid FastPay output origin: {e:?}"),
+                )
+            })?;
+        created.extend(objects);
+    }
+    Ok(created)
+}
+
 pub(super) trait BatchAccountWork {
     fn checks_with_effects(&self, genesis: &Genesis, units: u64) -> io::Result<()>;
 }

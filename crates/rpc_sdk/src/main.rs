@@ -2170,9 +2170,9 @@ fn write_verified_fastpay_apply_v3(flags: &[String]) -> Result<(), String> {
             let certificate: postfiat_types::OwnedTransferCertificateV3 =
                 serde_json::from_slice(&certificate_raw).map_err(|error| error.to_string())?;
             serde_json::json!({
-                "created_objects": postfiat_execution::owned_transfer_output_objects(
-                    &certificate.owner_pubkey_hex, certificate.order.nonce, &certificate.order.outputs,
-                ),
+                "created_objects": postfiat_execution::owned_transfer_outputs_for_account(
+                    owner_account.as_ref(), &certificate.owner_pubkey_hex, &postfiat_execution::transfer_v3_semantic_order(&certificate.order), Some(&certificate.order.recovery.lock_id),
+                ).map_err(|error| format!("FastPay output derivation failed: {error:?}"))?,
             })
         }
         "unwrap" => {

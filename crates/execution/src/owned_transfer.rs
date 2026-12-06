@@ -645,8 +645,39 @@ pub fn apply_fastpay_transfer_outputs_at_height(
     certified: bool,
     height: Option<u64>,
 ) -> Result<OwnedTransferOutcome, OwnedTransferError> {
-    let mut consume_indices =
-        prepare_fastpay_transfer(ledger, order, owner_pubkey_hex, cap_v2, certified, height)?;
+    settle_transfer_with_origin(ledger, order, owner_pubkey_hex, cap_v2, certified, height, None)
+}
+
+pub fn apply_fastpay_transfer_v3_outputs(
+    ledger: &mut LedgerState,
+    order: &postfiat_types::OwnedTransferOrderV3,
+    owner: &str,
+    cap_v2: bool,
+    certified: bool,
+    height: Option<u64>,
+) -> Result<OwnedTransferOutcome, OwnedTransferError> {
+    settle_transfer_with_origin(
+        ledger,
+        &transfer_v3_semantic_order(order),
+        owner,
+        cap_v2,
+        certified,
+        height,
+        Some(&order.recovery.lock_id),
+    )
+}
+
+fn settle_transfer_with_origin(
+    ledger: &mut LedgerState,
+    order: &postfiat_types::OwnedTransferOrder,
+    owner_pubkey_hex: &str,
+    cap_v2: bool,
+    certified: bool,
+    height: Option<u64>,
+    lock_id: Option<&str>,
+) -> Result<OwnedTransferOutcome, OwnedTransferError> {
+    let (mut consume_indices, mut created) =
+        prepare_fastpay_transfer(ledger, order, owner_pubkey_hex, cap_v2, certified, height, lock_id)?;
 
     let input_owner = common_input_owner(ledger, &consume_indices);
     // Retire consumed inputs (descending so swap_remove keeps earlier indices valid).
@@ -655,7 +686,6 @@ pub fn apply_fastpay_transfer_outputs_at_height(
         ledger.owned_objects.swap_remove(idx);
     }
     // Mint outputs at fresh content-addressed ids.
-    let mut created = owned_transfer_output_objects(owner_pubkey_hex, order.nonce, &order.outputs);
     for output in &mut created {
         output.owner_address = if output.owner_pubkey_hex == owner_pubkey_hex {
             input_owner.clone()
@@ -844,7 +874,7 @@ fn prepare_owned_transfer_with_cap_v2(
     owner_pubkey_hex: &str,
     cap_v2: bool,
 ) -> Result<Vec<usize>, OwnedTransferError> {
-    prepare_fastpay_transfer(ledger, order, owner_pubkey_hex, cap_v2, false, None)
+    prepare_fastpay_transfer(ledger, order, owner_pubkey_hex, cap_v2, false, None, None).map(|(inputs, _)| inputs)
 }
 
 fn prepare_fastpay_transfer(
@@ -854,7 +884,8 @@ fn prepare_fastpay_transfer(
     cap_v2: bool,
     certified: bool,
     height: Option<u64>,
-) -> Result<Vec<usize>, OwnedTransferError> {
+    lock_id: Option<&str>,
+) -> Result<(Vec<usize>, Vec<postfiat_types::OwnedObject>), OwnedTransferError> {
     if order.inputs.is_empty() {
         return Err(OwnedTransferError::EmptyInputs);
     }
@@ -930,8 +961,10 @@ fn prepare_fastpay_transfer(
         consume_indices.push(index);
     }
     let asset = issued.or(asset).ok_or(OwnedTransferError::EmptyInputs)?;
+    let account = fastpay_creation_account(ledger, owner_pubkey_hex, certified)?;
+    let created = owned_transfer_outputs_for_account(account, owner_pubkey_hex, order, lock_id)?;
     let mut output_ids = std::collections::BTreeSet::new();
-    for (index, output) in order.outputs.iter().enumerate() {
+    for (output, object) in order.outputs.iter().zip(&created) {
         if ledger.everyday_key_owners.is_some()
             && fastpay_output_address(ledger, &output.owner_pubkey_hex, certified).is_none()
         {
@@ -950,12 +983,11 @@ fn prepare_fastpay_transfer(
         if output.value == 0 {
             return Err(OwnedTransferError::NotConserved);
         }
-        let output_id = owned_output_id(owner_pubkey_hex, order.nonce, index, output);
-        if !output_ids.insert(output_id.clone())
+        if !output_ids.insert(&object.id)
             || ledger
                 .owned_objects
                 .iter()
-                .any(|object| object.id == output_id)
+                .any(|existing| existing.id == object.id)
         {
             return Err(OwnedTransferError::DuplicateOutput);
         }
@@ -966,7 +998,7 @@ fn prepare_fastpay_transfer(
         output_value.checked_add(order.fee) == Some(input_value)
     };
     if !conserved { return Err(OwnedTransferError::NotConserved); }
-    Ok(consume_indices)
+    Ok((consume_indices, created))
 }
 
 /// Apply a certified owned-unwrap to the ledger. Consumes one or more owned
@@ -1008,16 +1040,47 @@ pub fn apply_fastpay_unwrap_outputs_at_height(
     certified: bool,
     height: Option<u64>,
 ) -> Result<OwnedUnwrapOutcome, OwnedTransferError> {
+    settle_unwrap_with_origin(ledger, order, owner_pubkey_hex, cap_v2, certified, height, None)
+}
+
+pub fn apply_fastpay_unwrap_v3_outputs(
+    ledger: &mut LedgerState,
+    order: &postfiat_types::OwnedUnwrapOrderV3,
+    owner: &str,
+    cap_v2: bool,
+    certified: bool,
+    height: Option<u64>,
+) -> Result<OwnedUnwrapOutcome, OwnedTransferError> {
+    settle_unwrap_with_origin(
+        ledger,
+        &unwrap_v3_semantic_order(order),
+        owner,
+        cap_v2,
+        certified,
+        height,
+        Some(&order.recovery.lock_id),
+    )
+}
+
+fn settle_unwrap_with_origin(
+    ledger: &mut LedgerState,
+    order: &postfiat_types::OwnedUnwrapOrder,
+    owner_pubkey_hex: &str,
+    cap_v2: bool,
+    certified: bool,
+    height: Option<u64>,
+    lock_id: Option<&str>,
+) -> Result<OwnedUnwrapOutcome, OwnedTransferError> {
     if order.asset != OWNED_NATIVE_ASSET {
         if !cfg!(feature = "new-devnet-accounts") || ledger.everyday_key_owners.is_none() || height.is_none() {
             return Err(OwnedTransferError::UnsupportedAsset);
         }
         let mut staged = ledger.clone();
-        let outcome = settle_fastpay_unwrap(&mut staged, order, owner_pubkey_hex, cap_v2, certified, height)?;
+        let outcome = settle_fastpay_unwrap(&mut staged, order, owner_pubkey_hex, cap_v2, certified, height, lock_id)?;
         *ledger = staged;
         return Ok(outcome);
     }
-    settle_fastpay_unwrap(ledger, order, owner_pubkey_hex, cap_v2, certified, height)
+    settle_fastpay_unwrap(ledger, order, owner_pubkey_hex, cap_v2, certified, height, lock_id)
 }
 
 fn unwrap_principal(amount: u64, asset: &str, fee: u64) -> Result<u64, OwnedTransferError> {
@@ -1027,6 +1090,7 @@ fn unwrap_principal(amount: u64, asset: &str, fee: u64) -> Result<u64, OwnedTran
 fn settle_fastpay_unwrap(
     ledger: &mut LedgerState, order: &postfiat_types::OwnedUnwrapOrder, owner_pubkey_hex: &str,
     cap_v2: bool, certified: bool, height: Option<u64>,
+    lock_id: Option<&str>,
 ) -> Result<OwnedUnwrapOutcome, OwnedTransferError> {
     let (mut consume_indices, input_value) =
         prepare_fastpay_unwrap(ledger, order, owner_pubkey_hex, certified, height)?;
@@ -1063,7 +1127,9 @@ fn settle_fastpay_unwrap(
             value: change,
             asset: order.asset.clone(),
         };
-        let id = owned_output_id(owner_pubkey_hex, order.nonce, 0, &spec);
+        let account = fastpay_creation_account(ledger, owner_pubkey_hex, certified)?;
+        let intent = fastpay_creation_intent(account, owner_pubkey_hex, lock_id, || owned_unwrap_signing_bytes(order))?;
+        let id = fastpay_created_id(intent.as_ref(), owner_pubkey_hex, order.nonce, 0, &spec);
         if ledger.owned_objects.iter().any(|object| object.id == id) {
             return Err(OwnedTransferError::DuplicateOutput);
         }
@@ -1200,6 +1266,116 @@ fn validate_owned_memos(
         return Err(OwnedTransferError::ResourceLimitExceeded);
     }
     Ok(())
+}
+
+fn fastpay_creation_account<'a>(
+    ledger: &'a LedgerState,
+    owner: &str,
+    certified: bool,
+) -> Result<Option<&'a postfiat_types::Account>, OwnedTransferError> {
+    if ledger.everyday_key_owners.is_none() {
+        return Ok(None);
+    }
+    fastpay_output_address(ledger, owner, certified)
+        .and_then(|address| ledger.account(address))
+        .map(Some)
+        .ok_or(OwnedTransferError::NotOwner)
+}
+
+fn fastpay_creation_intent(
+    account: Option<&postfiat_types::Account>,
+    owner: &str,
+    lock_id: Option<&str>,
+    order_bytes: impl FnOnce() -> Vec<u8>,
+) -> Result<Option<postfiat_types::root_accounts::AccountIntent>, OwnedTransferError> {
+    let Some(account) = account else {
+        return Ok(None);
+    };
+    let authority = account
+        .root_authority
+        .as_ref()
+        .ok_or(OwnedTransferError::NotOwner)?;
+    postfiat_types::root_accounts::AccountIntent::from_root(
+        &account.address,
+        &authority.root_public_key_hex,
+        || {
+            let mut body = b"postfiat.fastpay.creation.v2\0".to_vec();
+            body.extend_from_slice(&(owner.len() as u64).to_be_bytes());
+            body.extend_from_slice(owner.as_bytes());
+            match lock_id {
+                Some(lock) => {
+                    body.push(1);
+                    body.extend_from_slice(lock.as_bytes());
+                }
+                None => {
+                    body.push(0);
+                    body.extend(order_bytes());
+                }
+            }
+            body
+        },
+    )
+    .map(Some)
+    .ok_or(OwnedTransferError::NotOwner)
+}
+
+fn fastpay_created_id(
+    intent: Option<&postfiat_types::root_accounts::AccountIntent>,
+    owner: &str,
+    nonce: u64,
+    index: usize,
+    spec: &postfiat_types::OwnedOutputSpec,
+) -> String {
+    if let Some(intent) = intent {
+        return account_fastpay_output_id(intent, index);
+    }
+    owned_output_id(owner, nonce, index, spec)
+}
+
+fn account_fastpay_output_id(intent: &postfiat_types::root_accounts::AccountIntent, index: usize) -> String {
+    let id = intent.chain_hash.digest(&[b"postfiat.fastpay.output.v2\0", intent.id.as_bytes(), &(index as u64).to_be_bytes()]);
+    bytes_to_hex(&id[..32])
+}
+
+/// Object IDs reserved by this unanchored certificate. An unwrap may produce change at index zero.
+pub fn account_fastpay_certificate_outputs(
+    ledger: &LedgerState, certificate: &postfiat_types::FastPayCertificateV1,
+) -> Result<Vec<String>, OwnedTransferError> {
+    use postfiat_types::FastPayCertificateV1;
+    let (owner, outputs) = match certificate {
+        FastPayCertificateV1::Transfer(c) => (c.owner_pubkey_hex.as_str(), c.order.outputs.len()),
+        FastPayCertificateV1::Unwrap(c) => (c.owner_pubkey_hex.as_str(), 1),
+    };
+    if outputs > postfiat_types::MAX_OWNED_OUTPUTS_PER_TRANSFER { return Err(OwnedTransferError::ResourceLimitExceeded); }
+    let account = fastpay_creation_account(ledger, owner, true)?;
+    let intent = fastpay_creation_intent(account, owner, Some(&certificate.recovery().lock_id), Vec::new)?
+        .ok_or(OwnedTransferError::NotOwner)?;
+    Ok((0..outputs).map(|index| account_fastpay_output_id(&intent, index)).collect())
+}
+
+/// Derive the output IDs for a verified order from its unsigned terms and authenticated owner.
+pub fn owned_transfer_outputs_for_account(
+    account: Option<&postfiat_types::Account>,
+    owner: &str,
+    order: &postfiat_types::OwnedTransferOrder,
+    lock_id: Option<&str>,
+) -> Result<Vec<postfiat_types::OwnedObject>, OwnedTransferError> {
+    let intent = fastpay_creation_intent(account, owner, lock_id, || {
+        owned_transfer_signing_bytes(order)
+    })?;
+    Ok(order
+        .outputs
+        .iter()
+        .enumerate()
+        .map(|(index, spec)| postfiat_types::OwnedObject {
+            owner_address: None,
+            id: fastpay_created_id(intent.as_ref(), owner, order.nonce, index, spec),
+            version: 1,
+            owner_pubkey_hex: spec.owner_pubkey_hex.clone(),
+            value: spec.value,
+            asset: spec.asset.clone(),
+        })
+        .collect())
 }
 
 /// Construct the exact content-addressed outputs of an authenticated transfer.

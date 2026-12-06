@@ -282,6 +282,22 @@ fn exercise_epoch(transactional: bool, deposit_only: bool) {
         owner_signature_hex,
         order,
     };
+    let change_id = |order: &OwnedUnwrapOrderV3| {
+        let mut scratch = (*NodeStore::new(&first).read_block_ledger().unwrap()).clone();
+        postfiat_execution::apply_fastpay_unwrap_v3_outputs(
+            &mut scratch, order, &signed.owner_pubkey_hex, false, true, Some(tip + 1),
+        ).unwrap().change_object.unwrap().id
+    };
+    let canonical = change_id(&signed.order);
+    let mut later = signed.order.clone();
+    later.recovery.recovery_closes_at_height += 1;
+    later.recovery.lock_id = fastpay_unwrap_lock_id_v1(&later);
+    assert_ne!(canonical, change_id(&later));
+    let mut another_recipient = signed.order.clone();
+    another_recipient.to_address = root.address.to_string();
+    another_recipient.recovery.lock_id = fastpay_unwrap_lock_id_v1(&another_recipient);
+    assert_ne!(canonical, change_id(&another_recipient));
+    assert_eq!(canonical, change_id(&signed.order));
     let signed_json = serde_json::to_string(&signed).unwrap();
     let options = |i: usize| NodeOptions {
         data_dir: root_dir.join(&validators[i]),
@@ -357,6 +373,27 @@ fn exercise_epoch(transactional: bool, deposit_only: bool) {
     // Both certificates are genuinely signed and pending first anchoring on this peer.
     let effects = fastpay_pre_state_effects_for_next_block(&minority_store, &local_suffix).unwrap();
     assert_eq!(effects.len(), 2);
+    let parent_cert = FastPayCertificateV1::Unwrap(earlier_cert.clone());
+    let change_id = postfiat_execution::account_fastpay_certificate_outputs(&local_suffix, &parent_cert).unwrap().remove(0);
+    let change = local_suffix.owned_objects.iter().find(|object|object.id == change_id).unwrap();
+    assert!(change.value > 2);
+    let mut child = signed.clone();
+    child.order.inputs = vec![OwnedObjectRef { id: change.id.clone(), version: change.version }];
+    child.order.amount = 1;
+    child.order.nonce += 20;
+    child.order.recovery.lock_id = fastpay_unwrap_lock_id_v1(&child.order);
+    child.owner_signature_hex = bytes_to_hex(&signature::sign(EVERYDAY, &key.private_key,
+        &everyday_lane_context(postfiat_execution::OWNED_UNWRAP_CONTEXT_V3, 1),
+        &postfiat_execution::owned_unwrap_v3_signing_bytes(&child.order)).unwrap());
+    let child_error = owned_unwrap_sign_v3(minority_options(), &serde_json::to_string(&child).unwrap(), &validators[4]).unwrap_err();
+    assert!(child_error.to_string().contains("waiting for its first certified block"), "{child_error}");
+    let mut child_fence = effects[0].clone();
+    child_fence.inputs = child.order.inputs;
+    let mut candidate = effects.clone();
+    candidate.push(child_fence);
+    let candidate_error = crate::block_replay_wallet::validate_fastpay_anchor_height(&local_suffix, &candidate, tip + 1).unwrap_err();
+    assert!(candidate_error.to_string().contains("certified parent"));
+    assert_eq!(read_fastpay_ledger(&minority_store).unwrap(), local_suffix);
     let work = crate::account_block_budget::owner_and_votes(cert.owner_signature_hex.len(), cert.votes.len());
     let mut capacity = genesis.clone();
     capacity.account_verification_units = std::num::NonZeroU32::new(

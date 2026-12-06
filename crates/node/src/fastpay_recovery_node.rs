@@ -2398,11 +2398,18 @@ fn check_direct_account_capacity(
     state: &LoadedFastPayState,
     signature_hex_len: usize,
     votes: usize,
+    inputs: &[postfiat_types::OwnedObjectRef],
 ) -> io::Result<()> {
     if state.genesis.root_account_hash.is_some() {
         let pending = fastpay_pre_state_effects_for_next_block(store, &state.ledger)?;
         let units = crate::account_block_budget::owner_and_votes(signature_hex_len, votes);
         crate::account_block_budget::check_direct_capacity(&state.genesis, &pending, units)?;
+        let created = crate::account_block_budget::provisional_object_ids(&state.ledger, &pending)?;
+        if inputs.iter().any(|input| created.contains(&input.id)) {
+            return Err(fastpay_invalid_data(
+                "FastPay input is waiting for its first certified block",
+            ));
+        }
     }
     Ok(())
 }
@@ -2454,6 +2461,7 @@ pub fn owned_sign_v3_typed(
         &state,
         signed.owner_signature_hex.len(),
         committee.quorum,
+        &signed.order.inputs,
     )?;
     if height < committee.valid_from_height
         || height > committee.new_orders_through_height
@@ -2545,6 +2553,7 @@ pub fn owned_unwrap_sign_v3(
         &state,
         signed.owner_signature_hex.len(),
         committee.quorum,
+        &signed.order.inputs,
     )?;
     if height < committee.valid_from_height
         || height > committee.new_orders_through_height
@@ -2904,20 +2913,13 @@ fn rollback_fastpay_speculative_effect(
                     "FastPay transfer rollback unexpectedly contains account state",
                 ));
             }
-            let order = postfiat_types::OwnedTransferOrder {
-                domain: certificate.order.domain.clone(),
-                inputs: certificate.order.inputs.clone(),
-                outputs: certificate.order.outputs.clone(),
-                fee: certificate.order.fee,
-                nonce: certificate.order.nonce,
-                memos: certificate.order.memos.clone(),
-            };
-            let outcome = postfiat_execution::apply_fastpay_transfer_outputs(
+            let outcome = postfiat_execution::apply_fastpay_transfer_v3_outputs(
                 &mut scratch,
-                &order,
+                &certificate.order,
                 &certificate.owner_pubkey_hex,
                 false,
                 true,
+                None,
             )
             .map_err(|error| {
                 fastpay_invalid_data(format!("FastPay transfer rollback model: {error:?}"))
@@ -2941,22 +2943,13 @@ fn rollback_fastpay_speculative_effect(
             if let Some(account) = &record.prior_unwrap_account {
                 scratch.accounts.push(account.clone());
             }
-            let order = postfiat_types::OwnedUnwrapOrder {
-                domain: certificate.order.domain.clone(),
-                inputs: certificate.order.inputs.clone(),
-                to_address: certificate.order.to_address.clone(),
-                amount: certificate.order.amount,
-                asset: certificate.order.asset.clone(),
-                fee: certificate.order.fee,
-                nonce: certificate.order.nonce,
-                memos: certificate.order.memos.clone(),
-            };
-            let outcome = postfiat_execution::apply_fastpay_unwrap_outputs(
+            let outcome = postfiat_execution::apply_fastpay_unwrap_v3_outputs(
                 &mut scratch,
-                &order,
+                &certificate.order,
                 &certificate.owner_pubkey_hex,
                 false,
                 true,
+                None,
             )
             .map_err(|error| {
                 fastpay_invalid_data(format!("FastPay unwrap rollback model: {error:?}"))
@@ -3065,46 +3058,24 @@ fn rollback_issued_fastpay_effect(
             .saturating_add(1),
     );
     let result = match certificate {
-        FastPayCertificateV1::Transfer(c) => {
-            let order = postfiat_types::OwnedTransferOrder {
-                domain: c.order.domain.clone(),
-                inputs: c.order.inputs.clone(),
-                outputs: c.order.outputs.clone(),
-                fee: c.order.fee,
-                nonce: c.order.nonce,
-                memos: c.order.memos.clone(),
-            };
-            postfiat_execution::apply_fastpay_transfer_outputs_at_height(
-                &mut replay,
-                &order,
-                &c.owner_pubkey_hex,
-                false,
-                true,
-                height,
-            )
-            .map(|_| ())
-        }
-        FastPayCertificateV1::Unwrap(c) => {
-            let order = postfiat_types::OwnedUnwrapOrder {
-                domain: c.order.domain.clone(),
-                inputs: c.order.inputs.clone(),
-                to_address: c.order.to_address.clone(),
-                asset: c.order.asset.clone(),
-                amount: c.order.amount,
-                fee: c.order.fee,
-                nonce: c.order.nonce,
-                memos: c.order.memos.clone(),
-            };
-            postfiat_execution::apply_fastpay_unwrap_outputs_at_height(
-                &mut replay,
-                &order,
-                &c.owner_pubkey_hex,
-                false,
-                true,
-                height,
-            )
-            .map(|_| ())
-        }
+        FastPayCertificateV1::Transfer(c) => postfiat_execution::apply_fastpay_transfer_v3_outputs(
+            &mut replay,
+            &c.order,
+            &c.owner_pubkey_hex,
+            false,
+            true,
+            height,
+        )
+        .map(|_| ()),
+        FastPayCertificateV1::Unwrap(c) => postfiat_execution::apply_fastpay_unwrap_v3_outputs(
+            &mut replay,
+            &c.order,
+            &c.owner_pubkey_hex,
+            false,
+            true,
+            height,
+        )
+        .map(|_| ()),
     };
     result.map_err(|error| {
         fastpay_invalid_data(format!("FastPay issued rollback replay: {error:?}"))
@@ -3311,6 +3282,7 @@ pub(super) fn owned_apply_v3_with_result(
             &state,
             certificate.owner_signature_hex.len(),
             certificate.votes.len(),
+            &certificate.order.inputs,
         )?;
         let validator_pks = committee.validator_public_keys();
         let context = postfiat_execution::FastPayRecoveryVerificationContext {
@@ -3460,6 +3432,7 @@ pub(super) fn owned_unwrap_apply_v3_with_result(
             &state,
             certificate.owner_signature_hex.len(),
             certificate.votes.len(),
+            &certificate.order.inputs,
         )?;
         let validator_pks = committee.validator_public_keys();
         let context = postfiat_execution::FastPayRecoveryVerificationContext {
