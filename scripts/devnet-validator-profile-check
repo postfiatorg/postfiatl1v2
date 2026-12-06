@@ -5,6 +5,8 @@ Build the validator_profile_network example with new-devnet-accounts to
 generate an isolated profile fixture. Each run creates a private directory.
 """
 
+from fixtures.validator_profile_market_workload import submit_market_operation
+
 import argparse
 import base64
 import copy
@@ -566,6 +568,8 @@ def account_batch(height, i):
                 second,
                 key,
             )
+        elif height >= 29:
+            submit_market_operation(height, ledger, owner, second, key, asset, submit)
         elif height == 26:
             submit(
                 dict(operation="account_set", account=second, set_flags=1),
@@ -828,7 +832,7 @@ try:
     print(f"{len(processes)} validators ready", flush=True)
     last = 8 if args.rehearse else 3
     if args.extended_accounts:
-        last = 28 if (fixtures / "memo-governance.json").is_file() else 24
+        last = 43 if (fixtures / "memo-governance.json").is_file() else 24
     for h in range(1, last + 1):
         i = h % 6
         if h == 4:
