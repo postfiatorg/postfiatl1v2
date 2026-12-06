@@ -32,6 +32,10 @@ if fixture_directory:
     for _, env, _ in checks:
         env["PFT_TEST_AUTHORITY_FIXTURES"] = fixture_directory.name
     checks.append(("postfiat-node", {}, ["account_wallets_settle_mixed_mode_fastswap_and_both_fees"]))
+    issuer_fixtures = tempfile.TemporaryDirectory(prefix="pft-issuer-controls-")
+    issuer_env = {"PFT_TEST_FASTLANE_FIXTURES": issuer_fixtures.name}
+    checks.append(("postfiat-execution", issuer_env, ["guarded_fastlane_deposit_and_first_retired_block_use_the_root_sequence"]))
+    checks.append(("postfiat-node", issuer_env, ["guarded_fastlane_issuer_admission"]))
     wallet_src = "\n".join(p.read_text() for p in (ROOT / "crates/wallet_wasm/src").rglob("*.rs"))
     wallet_kinds = set(re.findall(r'pub const \w*TRANSACTION_KIND\w*:\s*&str\s*=\s*"([^"]+)"', wallet_src))
     unassigned = sorted(wallet_kinds - (kinds | assets))
@@ -48,9 +52,11 @@ for package, extra, filters in checks:
     env.update(extra)
     # Rust's test output writes test names and diagnostics on separate streams.
     target = ["--bin", "postfiat-node"] if filters == ["account_wallets_settle_mixed_mode_fastswap_and_both_fees"] else ["--lib"]
+    if filters == ["guarded_fastlane_deposit_and_first_retired_block_use_the_root_sequence"]:
+        target = ["--test", "root_profile_fastlane"]
     cmd = ["cargo", "test", "--locked", "--release", "-p", package, "--features",
            "new-devnet-accounts", *target, *filters, "--", "--nocapture"]
-    if filters == ["guarded_asset_fixture_admission"]:
+    if filters in (["guarded_asset_fixture_admission"], ["guarded_fastlane_issuer_admission"]):
         cmd.append("--ignored")
     result = subprocess.run(cmd, cwd=ROOT, env=env, text=True, capture_output=True)
     if filters and not re.search(r"test result: ok\. [1-9][0-9]* passed", result.stdout):
@@ -60,7 +66,7 @@ for package, extra, filters in checks:
         failed = True
         print(result.stdout + result.stderr, file=sys.stderr)
     for line in result.stderr.splitlines():
-        if line.startswith(("PROFILE_ADMISSION\t", "PROFILE_FUNDED_GUARD\t", "PROFILE_FEE_PAIR\t", "PROFILE_UNASSIGNED\t")):
+        if line.startswith(("PROFILE_ADMISSION\t", "PROFILE_FUNDED_GUARD\t", "PROFILE_FEE_PAIR\t", "PROFILE_UNASSIGNED\t", "PROFILE_FASTLANE_ISSUER\t")):
             print(line)
         pair = re.search(r"PROFILE_ROLE_PAIR\t([^\t]+)\t([^\t]+)\t([^\t]+)\t(true|false)", line)
         if pair:
@@ -96,4 +102,5 @@ if os.environ.get("PFT_TEST_GUARDED_ASSET_ROLES"):
 print(f"{len(kinds)} kind constants, {len(assets)} ordinary asset variants")
 if fixture_directory:
     fixture_directory.cleanup()
+    issuer_fixtures.cleanup()
 sys.exit(int(failed))

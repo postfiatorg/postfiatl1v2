@@ -17,6 +17,14 @@ fn guarded_fastlane_deposit_and_first_retired_block_use_the_root_sequence() {
         RootAddress::derive(hash, root.public_key.as_slice().try_into().unwrap()).to_string();
     let mut genesis = Genesis::new("fastlane-account-profile");
     genesis.root_account_hash = Some(hash);
+    let governor = signature::root_key_from_seeds(&[57; 96]);
+    genesis.account_governance = Some(root_accounts::GovernanceRoster {
+        members: vec![root_accounts::GovernanceMember {
+            id: "governor".into(),
+            public_key_hex: bytes_to_hex(&governor.public_key),
+        }],
+        threshold: 1,
+    });
     let compatibility =
         postfiat_execution::AssetExecutionCompatibility::strict().with_account_profile(&genesis);
     let mut ledger = LedgerState::new(vec![]);
@@ -70,7 +78,12 @@ fn guarded_fastlane_deposit_and_first_retired_block_use_the_root_sequence() {
     };
     let domain = FastSwapChainDomainV1 {
         chain_id: genesis.chain_id.clone(),
-        genesis_hash: FastSwapOpaqueHashV1([9; 48]),
+        genesis_hash: FastSwapOpaqueHashV1(
+            postfiat_crypto_provider::hex_to_bytes(&postfiat_execution::genesis_hash(&genesis))
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        ),
         protocol_version: 1,
     };
     let committee = FastSwapCommitteeDomainV1 {
@@ -137,45 +150,86 @@ fn guarded_fastlane_deposit_and_first_retired_block_use_the_root_sequence() {
         }
         .encode_object()
     };
-    exercise_issuer_controls(&ledger, &domain, &address, &day, &root);
+    exercise_issuer_controls(&genesis, &ledger, &domain, &address, &day, &root);
     for dual in [true, false] {
         let primary = if dual {
             day.public_key.clone()
         } else {
             root.public_key.clone()
         };
-        let command = FastAssetControlCommandV1 {
-            domain: committee.clone(),
-            action: FastAssetControlActionV1::Freeze,
-            input,
-            issuer_address: address.clone(),
-            issuer_control_pubkey: primary.clone(),
-            expires_at_height: 25,
-            nonce: [1; 32],
-        };
-        let bytes = command.canonical_bytes().unwrap();
-        let mut freeze = SignedFastAssetControlCommandV1 {
-            command,
-            algorithm_id: ROOT.algorithm_id().into(),
-            signature: proof(FASTLANE_ASSET_CONTROL_CONTEXT_V1, &bytes, dual),
-        };
-        let check = |tx: &SignedFastAssetControlCommandV1, h, certified| {
-            postfiat_execution::fastswap_asset_control::validate_fast_asset_control_with_accounts(
-                &lane,
-                Some(&ledger),
-                tx,
-                h,
-                certified,
-            )
-        };
-        assert_eq!(check(&freeze, 8, false).is_ok(), dual);
-        assert_eq!(check(&freeze, 9, false).is_ok(), !dual);
-        if dual {
-            assert!(check(&freeze, 8, true).is_ok());
-            assert!(check(&freeze, 10, true).is_err());
+        for action in [
+            FastAssetControlActionV1::Freeze,
+            FastAssetControlActionV1::Unfreeze,
+            FastAssetControlActionV1::Clawback,
+        ] {
+            let mut control_lane = lane.clone();
+            let held = control_lane.objects.get_mut(&input).unwrap();
+            let holder = RootAddress([42; 32]).to_string();
+            held.owner_address = Some(holder.clone());
+            if action == FastAssetControlActionV1::Unfreeze {
+                held.control_state = FastAssetControlStateV1::Frozen {
+                    control_certificate_id: FastSwapControlCertificateIdV1([7; 48]),
+                };
+            }
+            let command = FastAssetControlCommandV1 {
+                domain: committee.clone(),
+                action,
+                input,
+                issuer_address: address.clone(),
+                issuer_control_pubkey: primary.clone(),
+                expires_at_height: 25,
+                nonce: [1; 32],
+            };
+            let bytes = command.canonical_bytes().unwrap();
+            let mut signed = SignedFastAssetControlCommandV1 {
+                command,
+                algorithm_id: ROOT.algorithm_id().into(),
+                signature: proof(FASTLANE_ASSET_CONTROL_CONTEXT_V1, &bytes, dual),
+            };
+            let check = |tx: &SignedFastAssetControlCommandV1, h, certified| {
+                postfiat_execution::fastswap_asset_control::validate_fast_asset_control_with_accounts(
+                    &control_lane,
+                    Some(&ledger),
+                    tx,
+                    h,
+                    certified,
+                )
+            };
+            let prepared = check(&signed, if dual { 8 } else { 9 }, false).unwrap();
+            assert_eq!(prepared.effects.consumed, vec![input]);
+            assert!(prepared.effects.fee_burns.is_empty());
+            let outputs = &prepared.effects.created;
+            assert_eq!(outputs.len(), 1);
+            let output = &outputs[0];
+            assert_eq!(
+                (
+                    output.key.object_id,
+                    output.key.version,
+                    output.amount_atoms
+                ),
+                (input.object_id, input.version + 1, 10)
+            );
+            assert_eq!(
+                output.owner_address.as_deref(),
+                Some(if action == FastAssetControlActionV1::Clawback {
+                    address.as_str()
+                } else {
+                    holder.as_str()
+                })
+            );
+            assert_eq!(
+                matches!(output.control_state, FastAssetControlStateV1::Frozen { .. }),
+                action == FastAssetControlActionV1::Freeze
+            );
+            assert_eq!(check(&signed, 8, false).is_ok(), dual);
+            assert_eq!(check(&signed, 9, false).is_ok(), !dual);
+            if dual {
+                assert!(check(&signed, 8, true).is_ok());
+                assert!(check(&signed, 10, true).is_err());
+            }
+            signed.command.nonce[0] ^= 1;
+            assert!(check(&signed, 8, false).is_err());
         }
-        freeze.command.nonce[0] ^= 1;
-        assert!(check(&freeze, 8, false).is_err());
         let intent = FastLaneExitIntentV1 {
             committee: committee.clone(),
             owner_address: address.clone(),
@@ -319,6 +373,7 @@ fn guarded_fastlane_deposit_and_first_retired_block_use_the_root_sequence() {
 }
 
 fn exercise_issuer_controls(
+    genesis: &Genesis,
     base: &LedgerState,
     chain: &FastSwapChainDomainV1,
     issuer: &str,
@@ -570,6 +625,12 @@ fn exercise_issuer_controls(
                 approval: altered,
             },
         };
+        if let Some(dir) = std::env::var_os("PFT_TEST_FASTLANE_FIXTURES") {
+            let file = std::path::PathBuf::from(dir).join(format!("issuer-{height}.json"));
+            let output = std::fs::File::create(file).unwrap();
+            serde_json::to_writer(output, &(genesis, &previous, height, &tx, &daily, &bare))
+                .unwrap();
+        }
         assert!(!apply(&mut ledger, &daily, height, rules).accepted);
         assert_eq!(ledger, previous);
         if dual {

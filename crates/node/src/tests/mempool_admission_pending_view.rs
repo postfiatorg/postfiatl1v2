@@ -2236,3 +2236,78 @@ fn debug_note_relay_preserves_an_appointed_accounts_balance_and_counters() {
     apply(&mut pool, migrate.clone(), false, true);
     apply(&mut pool, migrate, false, false);
 }
+
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+#[ignore = "requires signed issuer controls from the guarded account inventory"]
+fn guarded_fastlane_issuer_admission() {
+    use postfiat_types::FastLanePrimaryTransactionV1 as Primary;
+    let fixtures = PathBuf::from(std::env::var_os("PFT_TEST_FASTLANE_FIXTURES").unwrap());
+    for height in [4, 5, 10] {
+        let input = fs::File::open(fixtures.join(format!("issuer-{height}.json"))).unwrap();
+        let (genesis, ledger, signed_height, approved, everyday, bare): (
+            Genesis,
+            LedgerState,
+            u64,
+            Primary,
+            Primary,
+            Primary,
+        ) = serde_json::from_reader(input).unwrap();
+        assert_eq!(height, signed_height);
+        let dir = unique_test_dir("guarded-issuer-admission");
+        let store = NodeStore::new(&dir);
+        store
+            .init(&genesis, &NodeState::initialized("fixture"))
+            .unwrap();
+        let mut governance = store.read_governance().unwrap();
+        let mut gate = super::vault_bridge_governed_route::amendment(
+            postfiat_types::GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT,
+            1,
+            0,
+        );
+        gate.chain_id.clone_from(&genesis.chain_id);
+        gate.genesis_hash = genesis_hash(&genesis);
+        gate.protocol_version = genesis.protocol_version;
+        governance.apply(gate);
+        store.write_governance(&governance).unwrap();
+        store.write_ledger(&ledger).unwrap();
+        let mut tip = reconstruct_chain_tip_for_genesis(&store, &genesis).unwrap();
+        tip.height = height - 1;
+        store.write_chain_tip(&tip).unwrap();
+        let rules = asset_execution_compatibility_from_store(&store).unwrap();
+        for (candidate, expected) in [(bare, false), (everyday, false), (approved, true)] {
+            let mut overlay = ledger.clone();
+            let receipt =
+                crate::execution_actions::execute_fastlane_primary_for_chain_with_compatibility(
+                    &genesis,
+                    &mut overlay,
+                    &candidate,
+                    height,
+                    rules,
+                );
+            assert_eq!(
+                receipt.accepted, expected,
+                "issuer at {height}: {receipt:?}"
+            );
+            assert_eq!((receipt.fee_charged, receipt.fee_burned), (0, 0));
+            if expected {
+                assert_eq!(overlay.accounts, ledger.accounts);
+            } else {
+                assert_eq!(overlay, ledger);
+            }
+            let admitted = admit_fastlane_primary_to_mempool(&dir, candidate);
+            assert_eq!(
+                admitted.is_ok(),
+                expected,
+                "issuer at {height}: {admitted:?}"
+            );
+            assert_eq!(
+                store.read_mempool().unwrap().pending_fastlane_primary.len(),
+                usize::from(expected)
+            );
+            assert_eq!(store.read_ledger().unwrap(), ledger);
+        }
+        eprintln!("PROFILE_FASTLANE_ISSUER\theight={height}\taccepted=1\trefused=2\tfee=0");
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
