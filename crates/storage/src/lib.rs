@@ -422,7 +422,7 @@ impl NodeStore {
         }
         self.write_genesis(genesis)?;
         self.write_node_state(node_state)?;
-        self.write_governance(&GovernanceState::new(genesis.validator_count))?;
+        self.write_governance(&genesis.initial_governance())?;
         self.write_ledger(&LedgerState::empty())?;
         self.write_receipts(&[])?;
         self.write_blocks(&BlockLog::empty())?;

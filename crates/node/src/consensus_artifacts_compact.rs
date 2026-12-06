@@ -58,7 +58,7 @@ pub(super) fn resolve_block_votes<'a>(
                 .map(|vote| {
                     let name = &validators[usize::from(vote.signer_position)];
                     let record = validator_registry_record(registry, name)?;
-                    if record.algorithm_id != ML_DSA_65_ALGORITHM
+                    if genesis.validator_scheme(&record.algorithm_id).is_err()
                         || vote.scheme.algorithm_id() != record.algorithm_id
                     {
                         return Err(io::Error::new(
@@ -133,7 +133,7 @@ pub(crate) fn committee_for_vote_height(
     genesis: &Genesis,
     height: u64,
 ) -> io::Result<(Vec<String>, ValidatorRegistry)> {
-    let (names, registry, _) = historical_vote_committee(store, genesis, height)?;
+    let (names, registry, _, _) = historical_vote_committee(store, genesis, height)?;
     Ok((names, registry))
 }
 
@@ -141,7 +141,7 @@ fn historical_vote_committee(
     store: &NodeStore,
     genesis: &Genesis,
     height: u64,
-) -> io::Result<(Vec<String>, ValidatorRegistry, u64)> {
+) -> io::Result<(Vec<String>, ValidatorRegistry, u64, GovernanceState)> {
     let governance = store.read_governance()?;
     crate::solana_exit_governance::verify_checker_activation(
         genesis,
@@ -155,15 +155,32 @@ fn historical_vote_committee(
         .iter()
         .filter(|update| update.activation_height < height)
         .count() as u64;
-    let (names, registry) = vote_registry_at(&governance, &registry, height)?;
-    Ok((names, registry, epoch))
+    let (names, registry) = vote_registry_at(genesis, &governance, &registry, height)?;
+    Ok((names, registry, epoch, governance))
 }
 
 pub(crate) fn vote_registry_at(
+    genesis: &Genesis,
     governance: &GovernanceState,
     registry: &ValidatorRegistry,
     height: u64,
 ) -> io::Result<(Vec<String>, ValidatorRegistry)> {
+    if let Some(profile) = &genesis.validator_profile {
+        let epoch = profile
+            .epoch_at(&governance.validator_changes, height)
+            .map_err(invalid_data)?;
+        let validators = epoch
+            .members
+            .iter()
+            .map(|member| ValidatorRegistryRecord {
+                node_id: member.validator_id.clone(),
+                algorithm_id: epoch.scheme.algorithm_id().into(),
+                public_key_hex: member.key(epoch.scheme).clone(),
+            })
+            .collect::<Vec<_>>();
+        let names = validators.iter().map(|v| v.node_id.clone()).collect();
+        return Ok((names, ValidatorRegistry { validators }));
+    }
     let committee = crate::block_clock::committee_at(governance, registry, height)?;
     let records = committee
         .validators
@@ -201,29 +218,27 @@ pub(crate) fn vote_context_at(
         return live_consensus_v2_context(data_dir);
     }
     let store = NodeStore::new(data_dir);
-    let (_, registry, epoch) = historical_vote_committee(&store, genesis, height)?;
-    consensus_context(genesis, &registry, epoch)
+    let (_, registry, epoch, governance) = historical_vote_committee(&store, genesis, height)?;
+    consensus_context(genesis, &registry, epoch, &governance, height)
 }
 
 fn consensus_context(
     genesis: &Genesis,
     registry: &ValidatorRegistry,
-    epoch: u64,
+    legacy_epoch: u64,
+    governance: &GovernanceState,
+    height: u64,
 ) -> io::Result<(
     postfiat_types::ConsensusV2Domain,
     postfiat_ordering_fast::ConsensusV2ValidatorSet,
 )> {
-    let records = registry
+    let names = registry
         .validators
         .iter()
-        .map(|record| postfiat_ordering_fast::ConsensusV2Validator {
-            validator_id: record.node_id.clone(),
-            public_key_hex: record.public_key_hex.clone(),
-        })
-        .collect();
-    let mut set =
-        postfiat_ordering_fast::ConsensusV2ValidatorSet::try_new(records).map_err(invalid_data)?;
-    set.compact_vote_activation_height = genesis.compact_vote_activation_height;
+        .map(|r| r.node_id.clone())
+        .collect::<Vec<_>>();
+    let (set, epoch) =
+        validator_set_for_height(genesis, governance, registry, &names, height, legacy_epoch)?;
     let domain = postfiat_ordering_fast::consensus_v2_domain(
         genesis.chain_id.clone(),
         genesis_hash(genesis),
@@ -232,6 +247,63 @@ fn consensus_context(
         &set,
     );
     Ok((domain, set))
+}
+
+pub(crate) fn validator_set_for_height(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    registry: &ValidatorRegistry,
+    names: &[String],
+    height: u64,
+    legacy_epoch: u64,
+) -> io::Result<(postfiat_ordering_fast::ConsensusV2ValidatorSet, u64)> {
+    let records = names
+        .iter()
+        .map(|name| {
+            let r = validator_registry_record(registry, name)?;
+            Ok(postfiat_ordering_fast::ConsensusV2Validator {
+                validator_id: name.clone(),
+                public_key_hex: r.public_key_hex.clone(),
+            })
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    #[cfg(feature = "new-devnet-accounts")]
+    if let Some(hash) = genesis.root_account_hash {
+        let profile = genesis
+            .validator_profile
+            .as_ref()
+            .ok_or_else(|| invalid_data("missing validator registrations"))?;
+        let epoch = profile
+            .epoch_at(&governance.validator_changes, height)
+            .map_err(invalid_data)?;
+        if records.len() != epoch.members.len() {
+            return Err(invalid_data("profile validator count mismatch"));
+        }
+        for m in &epoch.members {
+            let r = validator_registry_record(registry, &m.validator_id)?;
+            if r.algorithm_id != epoch.scheme.algorithm_id()
+                || r.public_key_hex != *m.key(epoch.scheme)
+            {
+                return Err(invalid_data(
+                    "validator registry differs from effective suite or key",
+                ));
+            }
+        }
+        return Ok((
+            postfiat_ordering_fast::ConsensusV2ValidatorSet::for_profile(
+                records,
+                epoch.scheme,
+                epoch.digest(hash).map_err(invalid_data)?,
+            )
+            .map_err(invalid_data)?,
+            epoch.number,
+        ));
+    }
+    let _ = (governance, height);
+    let mut set =
+        postfiat_ordering_fast::ConsensusV2ValidatorSet::try_new(records).map_err(invalid_data)?;
+    set.compact_vote_activation_height = genesis.compact_vote_activation_height;
+    Ok((set, legacy_epoch))
 }
 
 /// Validate the certificate slots before relaying a peer-supplied file or staging
@@ -275,7 +347,8 @@ pub(crate) fn check_transport_certificate_file(
         }
         return Ok(());
     }
-    let (names, registry, epoch) = historical_vote_committee(&store, genesis, file.block_height)?;
+    let (names, registry, epoch, governance) =
+        historical_vote_committee(&store, genesis, file.block_height)?;
     let root = validator_registry_root(&registry, &names)?;
     let CertificateVotes::Compact { vote_set } = &file.certificate.votes else {
         return Err(invalid("missing compact block certificate"));
@@ -283,10 +356,12 @@ pub(crate) fn check_transport_certificate_file(
     if file.certificate.validators != names
         || file.certificate.registry_root != root
         || file.certificate.quorum != names.len() * 2 / 3 + 1
-        || vote_set
-            .votes
-            .iter()
-            .any(|v| v.scheme.algorithm_id() != ML_DSA_65_ALGORITHM)
+        || vote_set.votes.iter().any(|v| {
+            names
+                .get(usize::from(v.signer_position))
+                .and_then(|id| registry.validators.iter().find(|r| &r.node_id == id))
+                .is_none_or(|r| genesis.validator_scheme(&r.algorithm_id).ok() != Some(v.scheme))
+        })
     {
         return Err(invalid("compact block certificate committee mismatch"));
     }
@@ -297,7 +372,8 @@ pub(crate) fn check_transport_certificate_file(
         .consensus_v2_commit
         .as_ref()
         .ok_or_else(|| invalid("missing compact consensus commit"))?;
-    let (domain, set) = consensus_context(genesis, &registry, epoch)?;
+    let (domain, set) =
+        consensus_context(genesis, &registry, epoch, &governance, file.block_height)?;
     if commit.proposal.round.height != file.block_height
         || commit.proposal.round.view != file.view
         || commit.proposal.proposer != file.proposer
@@ -328,15 +404,23 @@ pub fn compact_vote_registry_at(data_dir: &Path, height: u64) -> io::Result<serd
             "expected a committed compact-vote height",
         ));
     }
-    let (names, registry, epoch) = historical_vote_committee(&store, &genesis, height)?;
+    let (names, registry, epoch, governance) = historical_vote_committee(&store, &genesis, height)?;
     let root = validator_registry_root(&registry, &names)?;
-    let (domain, _) = consensus_context(&genesis, &registry, epoch)?;
-    Ok(
-        serde_json::json!({"schema":"postfiat-validators-v1","height":height,"chain_id":domain.chain_id,
+    let (domain, _) = consensus_context(&genesis, &registry, epoch, &governance, height)?;
+    let mut response = serde_json::json!({"schema":"postfiat-validators-v1","height":height,"chain_id":domain.chain_id,
         "genesis_hash":domain.genesis_hash,"protocol_version":domain.protocol_version,
         "validator_count":names.len(),"registry_root":root,"committee_root":domain.committee_root,
-        "source_file":VALIDATOR_REGISTRY_FILE,"validators":registry.validators}),
-    )
+        "source_file":VALIDATOR_REGISTRY_FILE,"validators":registry.validators});
+    if let Some(profile) = &genesis.validator_profile {
+        let epoch = profile
+            .epoch_at(&governance.validator_changes, height)
+            .map_err(invalid_data)?;
+        response["schema"] = "postfiat-validators-v2".into();
+        response["bindings"] = serde_json::to_value(epoch.members).map_err(invalid_data)?;
+        response["epoch"] = epoch.number.into();
+        response["vote_scheme"] = epoch.scheme.algorithm_id().into();
+    }
+    Ok(response)
 }
 
 #[cfg(test)]

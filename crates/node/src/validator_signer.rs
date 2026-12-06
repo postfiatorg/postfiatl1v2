@@ -200,6 +200,15 @@ impl ValidatorSigner for KeyFileSigner {
 
     fn sign(&self, validator_id: &str, context: &[u8], message: &[u8]) -> io::Result<Vec<u8>> {
         let record = select_validator_key_record(&self.keys, Some(validator_id))?;
+        #[cfg(feature = "new-devnet-accounts")]
+        if record.algorithm_id != ML_DSA_65_ALGORITHM {
+            let scheme = postfiat_types::validator_profile::signer_scheme(&record.algorithm_id)
+                .map_err(invalid_data)?;
+            let secret =
+                Zeroizing::new(hex_to_bytes(&record.private_key_hex).map_err(invalid_data)?);
+            return postfiat_crypto_provider::signature::sign(scheme, &secret, context, message)
+                .map_err(invalid_data);
+        }
         sign_for_context(&record.private_key_hex, context, message)
     }
 }
@@ -1348,7 +1357,17 @@ impl SocketSigner {
             .map_err(invalid_data)?
             .unwrap_or_default();
         let public_key = hex_to_bytes(&expected.public_key_hex).map_err(invalid_data)?;
-        if !ml_dsa_65_verify_with_context(&public_key, message, &signature, context) {
+        let scheme = postfiat_types::validator_profile::signer_scheme(&expected.algorithm_id)
+            .map_err(invalid_data)?;
+        if postfiat_crypto_provider::signature::verify(
+            scheme,
+            &public_key,
+            context,
+            message,
+            &signature,
+        )
+        .is_err()
+        {
             return Err(signer_error(
                 io::ErrorKind::InvalidData,
                 "validator_signer_bad_signature",

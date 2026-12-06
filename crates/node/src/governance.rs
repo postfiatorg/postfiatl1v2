@@ -1598,7 +1598,7 @@ pub fn verify_governance_replay_package(
                 let mut history = GovernanceState::new(genesis.validator_count);
                 set_active_validator_ids(&mut history, expected.clone())?;
                 history.validator_registry_updates.push(update.clone());
-                projected = consensus_artifacts::vote_registry_at(&history, &registry, evidence.height)?;
+                projected = consensus_artifacts::vote_registry_at(&genesis, &history, &registry, evidence.height)?;
                 (&projected.0, &projected.1)
             } else {
                 (&expected, &registry)

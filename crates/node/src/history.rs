@@ -1719,7 +1719,7 @@ fn build_history_checkpoint_state_from_sources(
         base_height = 0;
         native_fee_burn_total = 0;
         validator_registry = read_validator_registry_replay_base(store)?;
-        governance = GovernanceState::new(genesis.validator_count);
+        governance = genesis.initial_governance();
         ledger = genesis_ledger_state(&genesis, faucet_account)?;
         ordered_batches = Vec::new();
         shielded = pq_payment_fixture::genesis_shielded_state(&genesis)?;

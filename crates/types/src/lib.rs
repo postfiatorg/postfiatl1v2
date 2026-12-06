@@ -6,6 +6,7 @@ pub mod compact_vote;
 pub mod pq_address;
 pub mod pq_payment;
 pub mod root_accounts;
+pub mod validator_profile;
 
 include!("core_chain.rs");
 include!("block_clock_types.rs");

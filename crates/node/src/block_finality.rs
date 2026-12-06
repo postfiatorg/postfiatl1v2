@@ -237,7 +237,7 @@ pub fn verify_payment_finality_with_pins(
             "payment verification requires complete history from genesis",
         ));
     }
-    let validators = active_validator_ids(&GovernanceState::new(genesis.validator_count))?;
+    let validators = active_validator_ids(&genesis.initial_governance())?;
     let registry = read_validator_registry_replay_base(&store)?;
     if registry.validators.len() != validators.len()
         || validator_registry_root(&registry, &validators)? != genesis_registry_root
@@ -5636,12 +5636,8 @@ fn verify_block_proposal_signature_if_present(
     let message = block_proposal_signature_message(proposal)?;
     let public_key = hex_to_bytes(&signature.public_key_hex).map_err(invalid_data)?;
     let signature_bytes = hex_to_bytes(&signature.signature_hex).map_err(invalid_data)?;
-    if !ml_dsa_65_verify_with_context(
-        &public_key,
-        &message,
-        &signature_bytes,
-        BLOCK_PROPOSAL_SIGNATURE_CONTEXT,
-    ) {
+    let scheme = genesis.validator_scheme(&registry_record.algorithm_id).map_err(invalid_data)?;
+    if postfiat_crypto_provider::signature::verify(scheme, &public_key, BLOCK_PROPOSAL_SIGNATURE_CONTEXT, &message, &signature_bytes).is_err() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "block proposal signature mismatch",

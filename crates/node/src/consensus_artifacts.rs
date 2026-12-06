@@ -3,7 +3,8 @@ use super::*;
 mod compact;
 pub(crate) use compact::check_transport_certificate_file;
 pub(super) use compact::{
-    block_votes_for_height, committee_for_vote_height, vote_context_at, vote_registry_at,
+    block_votes_for_height, committee_for_vote_height, validator_set_for_height, vote_context_at,
+    vote_registry_at,
 };
 pub use compact::{check_transport_certificate, compact_vote_registry_at};
 use compact::{compact_block_certificate_id, resolve_block_votes};
@@ -392,14 +393,28 @@ pub(super) fn block_certificate(
                 block_certificate_vote_message(genesis, evidence, validator, true, &registry_root)?;
             let private_key =
                 Zeroizing::new(hex_to_bytes(&key_record.private_key_hex).map_err(invalid_data)?);
-            let signature_seed = block_certificate_signature_seed(&message)?;
-            let signature = ml_dsa_65_sign_with_context_seed(
-                &private_key,
-                &message,
-                BLOCK_CERTIFICATE_SIGNATURE_CONTEXT,
-                &signature_seed,
-            )
-            .map_err(invalid_data)?;
+            let scheme = genesis
+                .validator_scheme(&key_record.algorithm_id)
+                .map_err(invalid_data)?;
+            let signature = if genesis.validator_profile.is_some() {
+                postfiat_crypto_provider::signature::sign(
+                    scheme,
+                    &private_key,
+                    BLOCK_CERTIFICATE_SIGNATURE_CONTEXT,
+                    &message,
+                )
+                .map_err(invalid_data)?
+            } else {
+                let signature_seed = block_certificate_signature_seed(&message)?;
+                ml_dsa_65_sign_with_context_seed(
+                    &private_key,
+                    &message,
+                    BLOCK_CERTIFICATE_SIGNATURE_CONTEXT,
+                    &signature_seed,
+                )
+                .map_err(invalid_data)?
+                .to_vec()
+            };
             Ok(BlockCertificateVote {
                 vote_id: block_certificate_vote_id(&message),
                 validator: validator.clone(),
@@ -906,12 +921,10 @@ pub(super) fn verify_block_certificate_vote_for_evidence(
     let public_key = hex_to_bytes(&registry_record.public_key_hex).map_err(invalid_data)?;
     let signature = hex_to_bytes(&vote.signature_hex).map_err(invalid_data)?;
     let verified = if genesis.compact_votes_at(evidence.height) {
-        use postfiat_crypto_provider::signature::{verify, SignatureScheme};
-        let scheme = SignatureScheme::from_algorithm_id(&registry_record.algorithm_id)
-            .filter(|scheme| *scheme == SignatureScheme::MlDsa65)
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "unsupported committee scheme")
-            })?;
+        use postfiat_crypto_provider::signature::verify;
+        let scheme = genesis
+            .validator_scheme(&registry_record.algorithm_id)
+            .map_err(invalid_data)?;
         verify(
             scheme,
             &public_key,
@@ -997,12 +1010,18 @@ pub(super) fn verify_block_timeout_vote_for_target(
     }
     let public_key = hex_to_bytes(&registry_record.public_key_hex).map_err(invalid_data)?;
     let signature = hex_to_bytes(&vote.signature_hex).map_err(invalid_data)?;
-    if !ml_dsa_65_verify_with_context(
+    let scheme = genesis
+        .validator_scheme(&registry_record.algorithm_id)
+        .map_err(invalid_data)?;
+    if postfiat_crypto_provider::signature::verify(
+        scheme,
         &public_key,
+        BLOCK_TIMEOUT_SIGNATURE_CONTEXT,
         &message,
         &signature,
-        BLOCK_TIMEOUT_SIGNATURE_CONTEXT,
-    ) {
+    )
+    .is_err()
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("block timeout vote `{expected_validator}` signature mismatch"),
@@ -2395,6 +2414,7 @@ pub(super) fn build_governance_action_batch_with_fastswap_bootstraps(
         ),
     )?;
     Ok(GovernanceActionBatch {
+        validator_change: None,
         batch_id,
         amendments,
         validator_registry_updates: registry_updates,
@@ -2653,10 +2673,44 @@ pub fn build_storage_commitment_cancellation_batch(
     Ok(batch)
 }
 
+pub fn validator_change_batch_id(
+    genesis: &Genesis,
+    batch: &GovernanceActionBatch,
+) -> io::Result<String> {
+    let change = batch
+        .validator_change
+        .as_ref()
+        .ok_or_else(|| invalid_data("expected validator change"))?;
+    if genesis.root_account_hash.is_none()
+        || crate::cobalt_handoff::governance_batch_action_count(batch) != 1
+    {
+        return Err(invalid_data(
+            "expected a single validator change on the root-key profile",
+        ));
+    }
+    chain_bound_action_batch_id_for_genesis_hash(
+        genesis,
+        &genesis_hash(genesis),
+        "postfiat.validator.change.batch.v2",
+        "governance",
+        change,
+    )
+}
+
+fn verify_validator_change_id(genesis: &Genesis, batch: &GovernanceActionBatch) -> io::Result<()> {
+    if validator_change_batch_id(genesis, batch)? != batch.batch_id {
+        return Err(invalid_data("validator change batch id mismatch"));
+    }
+    Ok(())
+}
+
 pub(super) fn verify_governance_action_batch_id(
     genesis: &Genesis,
     batch: &GovernanceActionBatch,
 ) -> io::Result<()> {
+    if batch.validator_change.is_some() {
+        return verify_validator_change_id(genesis, batch);
+    }
     if !batch.cobalt_authority_transitions.is_empty()
         && (batch.cobalt_authority_transitions.len() != 1
             || !batch.amendments.is_empty()
@@ -2927,6 +2981,9 @@ pub(super) fn verify_archived_governance_action_batch_id(
     genesis: &Genesis,
     batch: &GovernanceActionBatch,
 ) -> io::Result<()> {
+    if batch.validator_change.is_some() {
+        return verify_validator_change_id(genesis, batch);
+    }
     if !batch.cobalt_authority_transitions.is_empty()
         && (batch.cobalt_authority_transitions.len() != 1
             || !batch.amendments.is_empty()
@@ -3683,7 +3740,7 @@ pub(super) fn verify_fastpay_committee_rules_v1_with_min_window(
     for member in &committee.validators {
         let record = validator_registry_record(registry, &member.validator_id)?;
         if record.public_key_hex != member.public_key_hex
-            || record.algorithm_id != ML_DSA_65_ALGORITHM
+            || record.algorithm_id != member.algorithm_id
         {
             return refuse(format!(
                 "fastpay_committee_rules_v1: {} committee key is not its registered validator key",
@@ -3743,6 +3800,17 @@ pub(super) fn verify_signed_governance_batch(
     batch: &GovernanceActionBatch,
     proposal_slot: u64,
 ) -> io::Result<()> {
+    if let Some(change) = &batch.validator_change {
+        verify_validator_change_id(genesis, batch)?;
+        return change
+            .check(
+                genesis,
+                &genesis_hash(genesis),
+                &governance.validator_changes,
+                proposal_slot,
+            )
+            .map_err(invalid_data);
+    }
     for amendment in &batch.amendments {
         if let Some((_, message)) =
             crate::execution_actions::pq_governance_domain_rejection(amendment, Some(genesis))
@@ -5065,7 +5133,9 @@ pub(super) fn validate_private_file_permissions(_path: &Path, _label: &str) -> i
     Ok(())
 }
 
-pub(super) fn invalid_data(error: impl std::error::Error + Send + Sync + 'static) -> io::Error {
+pub(super) fn invalid_data(
+    error: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
 }
 
@@ -5529,9 +5599,16 @@ pub(super) fn sign_owned_lane_message(
     if let Some(signer) = crate::registered_validator_signer_for_data_dir(data_dir) {
         return signer.sign_with_payload(validator_id, context, message, Some(payload_json));
     }
-    let secret_key = load_owned_validator_secret_key(data_dir, validator_id)?;
-    postfiat_crypto_provider::ml_dsa_65_sign_with_context(&secret_key, message, context)
-        .map_err(|error| io::Error::other(format!("owned-lane sign failed: {error}")))
+    let signer = validator_signer_for(&data_dir.join(VALIDATOR_KEYS_FILE))?;
+    let key = signer.validator_key(context, Some(validator_id))?;
+    if !load_active_validator_pubkeys(data_dir)?
+        .contains(&(validator_id.to_owned(), key.public_key_hex))
+    {
+        return Err(invalid_data(
+            "owned-lane signer differs from the current validator registry",
+        ));
+    }
+    signer.sign(validator_id, context, message)
 }
 
 pub(super) fn load_owned_validator_secret_key(

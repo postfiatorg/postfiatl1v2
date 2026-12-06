@@ -1625,6 +1625,7 @@ pub fn verify_finalized_checkpoint(
     let (validator_ids, validator_registry) = if genesis.compact_votes_at(checkpoint.header.height)
     {
         consensus_artifacts::vote_registry_at(
+            &genesis,
             &governance,
             &live_validator_registry,
             checkpoint.header.height,
@@ -1641,19 +1642,6 @@ pub fn verify_finalized_checkpoint(
     };
     validate_validator_registry_for_validators(&validator_registry, &validator_ids)?;
     verify_block_certificate_evidence(&genesis, checkpoint, &validator_registry, &validator_ids)?;
-    let validators = validator_ids
-        .iter()
-        .map(|validator_id| {
-            let record = validator_registry_record(&validator_registry, validator_id)?;
-            Ok(postfiat_ordering_fast::ConsensusV2Validator {
-                validator_id: validator_id.clone(),
-                public_key_hex: record.public_key_hex.clone(),
-            })
-        })
-        .collect::<io::Result<Vec<_>>>()?;
-    let mut validators = postfiat_ordering_fast::ConsensusV2ValidatorSet::try_new(validators)
-        .map_err(invalid_data)?;
-    validators.compact_vote_activation_height = genesis.compact_vote_activation_height;
     let committee_epoch = 1u64
         .checked_add(
             governance
@@ -1668,6 +1656,14 @@ pub fn verify_finalized_checkpoint(
                 "finalized checkpoint committee epoch overflow",
             )
         })?;
+    let (validators, committee_epoch) = consensus_artifacts::validator_set_for_height(
+        &genesis,
+        &governance,
+        &validator_registry,
+        &validator_ids,
+        checkpoint.header.height,
+        committee_epoch,
+    )?;
     let domain = postfiat_ordering_fast::consensus_v2_domain(
         genesis.chain_id.clone(),
         genesis_hash(&genesis),

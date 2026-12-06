@@ -1386,6 +1386,33 @@ pub(super) fn execute_governance_batch_with_replay(
     orchard_balances: &[postfiat_types::AssetOrchardAssetBalance],
     registry: Option<&ValidatorRegistry>,
 ) -> Vec<Receipt> {
+    if let Some(change) = &batch.validator_change {
+        let result = genesis
+            .ok_or_else(|| invalid_data("missing validator change genesis"))
+            .and_then(|genesis| {
+                verify_governance_action_batch_id(genesis, batch)?;
+                change
+                    .check(
+                        genesis,
+                        &genesis_hash(genesis),
+                        &governance.validator_changes,
+                        block_height,
+                    )
+                    .map_err(invalid_data)
+            });
+        let receipt = match result {
+            Ok(()) => {
+                governance.validator_changes.push(change.clone());
+                Receipt::accepted(batch.batch_id.clone(), "validator change scheduled")
+            }
+            Err(error) => Receipt::rejected(
+                batch.batch_id.clone(),
+                "validator_change_refused",
+                error.to_string(),
+            ),
+        };
+        return vec![receipt];
+    }
     let genesis_lanes = genesis.map(Genesis::external_lanes);
     // Fixed before any action executes, as the batch verification sees it.
     let one_pending_registry_update = genesis.is_some_and(|genesis| {
@@ -3723,7 +3750,7 @@ pub(super) fn verify_governance_amendment_activation_records(
 
     let mut seen_record_ids = HashSet::new();
     let mut seen_amendment_ids = HashSet::new();
-    let mut replay = GovernanceState::new(genesis.validator_count);
+    let mut replay = genesis.initial_governance();
     for (index, amendment) in governance.amendments.iter().enumerate() {
         let record = &governance.amendment_activation_records[index];
         if record.amendment_id != amendment.amendment_id {

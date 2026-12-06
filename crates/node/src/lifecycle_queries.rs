@@ -887,7 +887,24 @@ fn finish_init_with_genesis(
             write_key_file(key_path, faucet_key)?;
         }
     }
-    ensure_validator_keys(&store, genesis.validator_count)?;
+    if let Some(profile) = genesis.validator_profile.as_ref() {
+        let registry = ValidatorRegistry {
+            validators: profile
+                .validators
+                .iter()
+                .map(|v| ValidatorRegistryRecord {
+                    node_id: v.binding.validator_id.clone(),
+                    algorithm_id: postfiat_types::validator_profile::ACTIVE
+                        .algorithm_id()
+                        .into(),
+                    public_key_hex: v.binding.vote_key.clone(),
+                })
+                .collect(),
+        };
+        write_validator_registry_file(&data_dir.join(VALIDATOR_REGISTRY_FILE), &registry)?;
+    } else {
+        ensure_validator_keys(&store, genesis.validator_count)?;
+    }
     ensure_validator_registry_genesis(&store)?;
     if genesis.ordered_history_v2_activation_height.is_some() {
         let tip = read_chain_tip_or_reconstruct_for_genesis(&store, &genesis)?;

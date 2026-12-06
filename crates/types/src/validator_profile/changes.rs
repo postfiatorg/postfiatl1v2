@@ -1,0 +1,256 @@
+use super::*;
+
+pub const GOVERNANCE_CONTEXT: &[u8] = b"postfiat-l1-v2/validator-governance/v2";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Change {
+    Rotate {
+        validator_id: String,
+        new_vote_key: String,
+    },
+    Retire {
+        readiness_digest: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Approval {
+    pub position: u16,
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValidatorChange {
+    pub nonce: u64,
+    pub first_effective: u64,
+    pub previous_roster: String,
+    pub change: Change,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement_proof: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_approval: Option<String>,
+    pub governance: Vec<Approval>,
+}
+
+pub struct ValidatorEpoch {
+    pub number: u64,
+    pub scheme: SignatureScheme,
+    pub members: Vec<ValidatorBinding>,
+}
+
+impl ValidatorEpoch {
+    pub fn digest(&self, hash: ChainHash) -> Result<[u8; 48], String> {
+        roster_digest(hash, self.scheme, &self.members)
+    }
+
+    fn apply(&mut self, change: &ValidatorChange) -> Result<(), String> {
+        match &change.change {
+            Change::Rotate {
+                validator_id,
+                new_vote_key,
+            } => {
+                let member = self
+                    .members
+                    .iter_mut()
+                    .find(|v| v.validator_id == *validator_id)
+                    .ok_or("unregistered validator")?;
+                member.vote_key.clone_from(new_vote_key);
+            }
+            Change::Retire { .. } => self.scheme = EMERGENCY,
+        }
+        self.number = self
+            .number
+            .checked_add(1)
+            .ok_or("validator epoch overflow")?;
+        Ok(())
+    }
+}
+
+impl ValidatorGenesis {
+    /// Caller supplies the committed journal. A change in block H can first
+    /// affect signatures in H+1. A past query never consults the current key file.
+    pub fn epoch_at(
+        &self,
+        journal: &[ValidatorChange],
+        height: u64,
+    ) -> Result<ValidatorEpoch, String> {
+        let mut epoch = ValidatorEpoch {
+            number: 1,
+            scheme: ACTIVE,
+            members: self.validators.iter().map(|v| v.binding.clone()).collect(),
+        };
+        for change in journal.iter().take_while(|c| c.first_effective <= height) {
+            epoch.apply(change)?;
+        }
+        Ok(epoch)
+    }
+}
+
+fn proof_bytes(text: &str, size: usize) -> Result<Vec<u8>, String> {
+    if text.len() != size * 2 {
+        return Err("wrong proof or digest length".into());
+    }
+    let raw = hex_to_bytes(text).map_err(|e| e.to_string())?;
+    if bytes_to_hex(&raw) != text {
+        return Err("noncanonical hexadecimal encoding".into());
+    }
+    Ok(raw)
+}
+
+impl ValidatorChange {
+    /// The genesis hash is computed by the verifier from its authenticated genesis.
+    pub fn signing_body(&self, genesis_hash: &str) -> Result<Vec<u8>, String> {
+        let mut msg = b"postfiat.validator.change.v2".to_vec();
+        msg.extend(proof_bytes(genesis_hash, 48)?);
+        msg.extend(self.nonce.to_be_bytes());
+        msg.extend(self.first_effective.to_be_bytes());
+        msg.extend(proof_bytes(&self.previous_roster, 48)?);
+        match &self.change {
+            Change::Rotate {
+                validator_id,
+                new_vote_key,
+            } => {
+                msg.push(18);
+                put_bytes(&mut msg, validator_id.as_bytes())?;
+                msg.push(compact_scheme_tag(ACTIVE));
+                put_bytes(&mut msg, &public_key(ACTIVE, new_vote_key)?)?;
+            }
+            Change::Retire { readiness_digest } => {
+                msg.push(19);
+                msg.push(compact_scheme_tag(ACTIVE));
+                msg.push(compact_scheme_tag(EMERGENCY));
+                msg.extend(proof_bytes(readiness_digest, 48)?);
+            }
+        }
+        Ok(msg)
+    }
+
+    pub fn approval_message(&self, genesis_hash: &str, id: &str) -> Result<Vec<u8>, String> {
+        let mut msg = self.signing_body(genesis_hash)?;
+        for (scheme, proof) in [
+            (ACTIVE, &self.replacement_proof),
+            (EMERGENCY, &self.fallback_approval),
+        ] {
+            msg.push(u8::from(proof.is_some()));
+            if let Some(p) = proof {
+                put_bytes(&mut msg, &proof_bytes(p, scheme.signature_len())?)?;
+            }
+        }
+        put_bytes(&mut msg, id.as_bytes())?;
+        msg.push(compact_scheme_tag(EMERGENCY));
+        Ok(msg)
+    }
+
+    pub fn check(
+        &self,
+        genesis: &Genesis,
+        genesis_hash: &str,
+        journal: &[Self],
+        included: u64,
+    ) -> Result<(), String> {
+        let profile = genesis
+            .validator_profile
+            .as_ref()
+            .ok_or("missing validator profile")?;
+        let hash = genesis.root_account_hash.ok_or("missing chain hash")?;
+        if self.first_effective <= included
+            || included == 0
+            || self.nonce
+                != (journal.len() as u64)
+                    .checked_add(1)
+                    .ok_or("validator nonce overflow")?
+        {
+            return Err("invalid validator change height or nonce".into());
+        }
+        if journal
+            .last()
+            .is_some_and(|last| last.first_effective > included)
+        {
+            return Err("another validator change is pending".into());
+        }
+        let mut epoch = profile.epoch_at(journal, included)?;
+        if epoch.scheme != ACTIVE || self.previous_roster != bytes_to_hex(&epoch.digest(hash)?) {
+            return Err("validator change does not match the active suite and roster".into());
+        }
+        let body = self.signing_body(genesis_hash)?;
+        match &self.change {
+            Change::Rotate {
+                validator_id,
+                new_vote_key,
+            } => {
+                if profile.validators.iter().any(|v| v.binding.vote_key == *new_vote_key)
+                    || journal.iter().any(|c| matches!(&c.change, Change::Rotate { new_vote_key: prior, .. } if prior == new_vote_key)) {
+                    return Err("validator key already used".into());
+                }
+                let member = epoch
+                    .members
+                    .iter()
+                    .find(|m| m.validator_id == *validator_id)
+                    .ok_or("unknown validator")?;
+                for (slot, scheme, key, proof) in [
+                    (0, ACTIVE, new_vote_key, self.replacement_proof.as_ref()),
+                    (
+                        2,
+                        EMERGENCY,
+                        &member.emergency_key,
+                        self.fallback_approval.as_ref(),
+                    ),
+                ] {
+                    let mut msg = body.clone();
+                    msg.push(slot);
+                    let sig = proof_bytes(
+                        proof.ok_or("missing validator change proof")?,
+                        scheme.signature_len(),
+                    )?;
+                    signature::verify(
+                        scheme,
+                        &public_key(scheme, key)?,
+                        REGISTRATION_CONTEXT,
+                        &msg,
+                        &sig,
+                    )
+                    .map_err(|_| "invalid validator change proof")?;
+                }
+            }
+            Change::Retire { readiness_digest } => {
+                if self.replacement_proof.is_some() || self.fallback_approval.is_some() {
+                    return Err("unexpected registration proof on suite retirement".into());
+                }
+                let target = roster_digest(hash, EMERGENCY, &epoch.members)?;
+                if *readiness_digest != bytes_to_hex(&target) {
+                    return Err("emergency roster readiness commitment mismatch".into());
+                }
+            }
+        }
+        epoch.apply(self)?;
+        epoch.digest(hash)?;
+        if self.governance.len() < usize::from(profile.governance_threshold)
+            || self.governance.len() > profile.governance.len()
+            || self
+                .governance
+                .windows(2)
+                .any(|w| w[0].position >= w[1].position)
+        {
+            return Err("invalid governance quorum".into());
+        }
+        for approval in &self.governance {
+            let member = profile
+                .governance
+                .get(usize::from(approval.position))
+                .ok_or("unknown governance signer")?;
+            let msg = self.approval_message(genesis_hash, &member.member_id)?;
+            signature::verify(
+                EMERGENCY,
+                &public_key(EMERGENCY, &member.public_key)?,
+                GOVERNANCE_CONTEXT,
+                &msg,
+                &proof_bytes(&approval.signature, EMERGENCY.signature_len())?,
+            )
+            .map_err(|_| "invalid governance approval")?;
+        }
+        Ok(())
+    }
+}

@@ -352,6 +352,9 @@ pub struct Genesis {
     #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_account_hash: Option<crate::root_accounts::ChainHash>,
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validator_profile: Option<crate::validator_profile::ValidatorGenesis>,
     pub chain_id: String,
     pub protocol_version: u32,
     pub validator_count: u32,
@@ -475,6 +478,14 @@ pub fn orchard_ingress_binding_v1_activation_height(
 }
 
 impl Genesis {
+    pub fn initial_governance(&self) -> GovernanceState {
+        let mut state = GovernanceState::new(self.validator_count);
+        if let Some(profile) = &self.validator_profile {
+            state.active_validators = profile.validators.iter().map(|r| r.binding.validator_id.clone()).collect();
+        }
+        state
+    }
+
     pub fn compact_votes_at(&self, height: u64) -> bool {
         self.compact_vote_activation_height
             .is_some_and(|activation| height >= activation)
@@ -503,6 +514,7 @@ impl Genesis {
             heartbeat_block_activation_height: None,
             block_clock_activation_height: None,
             root_account_hash: None,
+            validator_profile: None,
             late_vote_window_ms: None,
         }
     }
@@ -530,6 +542,7 @@ impl Genesis {
             heartbeat_block_activation_height: None,
             block_clock_activation_height: None,
             root_account_hash: None,
+            validator_profile: None,
             late_vote_window_ms: None,
         }
     }
@@ -566,8 +579,14 @@ impl Genesis {
 
     pub fn validate(&self) -> Result<(), String> {
         #[cfg(not(feature = "new-devnet-accounts"))]
-        if self.root_account_hash.is_some() {
+        if self.root_account_hash.is_some() || self.validator_profile.is_some() {
             return Err("root accounts require the new-devnet-accounts feature".into());
+        }
+        #[cfg(feature = "new-devnet-accounts")]
+        match (&self.root_account_hash, &self.validator_profile) {
+            (Some(_), Some(profile)) => profile.validate(self)?,
+            (None, None) => {}
+            _ => return Err("root-key genesis requires a validator profile".into()),
         }
         validate_chain_id(&self.chain_id)?;
         if self.protocol_version == 0 {
