@@ -54,22 +54,94 @@ pub(super) fn read_transport_json_file<T: DeserializeOwned>(
 }
 
 #[cfg(feature = "new-devnet-accounts")]
-fn profile_link_key(data_dir: &Path, topology: &NetworkTopology, signer: &str) -> Result<Option<String>, String> {
-    if !data_dir.join("genesis.json").try_exists().map_err(|e| e.to_string())? { return Ok(None); }
-    let store = postfiat_storage::NodeStore::new(data_dir);
+enum ProfileLinkKey {
+    Legacy,
+    Registered(String),
+    LocalHistoryReader,
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+enum LinkLookup<'a> {
+    Current,
+    OutboundHistoryRead,
+    InboundHistoryRead {
+        presented: &'a str,
+        admission: Option<&'a postfiat_types::validator_profile::ValidatorChange>,
+    },
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+fn profile_link_key(
+    data_dir: &Path,
+    topology: &NetworkTopology,
+    signer: &str,
+    lookup: LinkLookup<'_>,
+) -> Result<ProfileLinkKey, String> {
+    if !data_dir
+        .join("genesis.json")
+        .try_exists()
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(ProfileLinkKey::Legacy);
+    }
+    let store =
+        postfiat_storage::NodeStore::try_new_read_only(data_dir).map_err(|e| e.to_string())?;
     let genesis = store.read_genesis().map_err(|e| e.to_string())?;
-    let Some(profile) = &genesis.validator_profile else { return Ok(None) };
+    let Some(profile) = &genesis.validator_profile else {
+        return Ok(ProfileLinkKey::Legacy);
+    };
     if topology.genesis_hash != postfiat_execution::genesis_hash(&genesis) {
         return Err("transport domain differs from registered link domain".into());
     }
+    if let LinkLookup::OutboundHistoryRead = lookup {
+        // The serving peer authenticates this key. A fresh client can request
+        // its certified history before its own journal contains its admission.
+        return Ok(ProfileLinkKey::LocalHistoryReader);
+    }
     let history = store.read_governance().map_err(|e| e.to_string())?;
+    if let LinkLookup::InboundHistoryRead {
+        presented,
+        admission,
+    } = lookup
+    {
+        use postfiat_types::validator_profile::Change;
+        let registered = profile
+            .validators
+            .iter()
+            .map(|r| &r.binding)
+            .chain(
+                history
+                    .validator_changes
+                    .iter()
+                    .filter_map(|row| match &row.change {
+                        Change::Admit { binding, .. } => Some(binding.as_ref()),
+                        _ => None,
+                    }),
+            )
+            .any(|r| r.validator_id == signer && r.link_key == presented);
+        if !registered {
+            let proof = admission
+                .ok_or("history reader has no known link registration or council admission")?;
+            profile.verify_catch_up_admission(&topology.genesis_hash, proof, signer, presented)?;
+        }
+        return Ok(ProfileLinkKey::Registered(presented.into()));
+    }
     let height = if history.validator_changes.is_empty() {
         1
     } else {
-        store.read_chain_tip().map_err(|e| e.to_string())?.height.checked_add(1).ok_or("link identity height overflow")?
+        store
+            .read_chain_tip()
+            .map_err(|e| e.to_string())?
+            .height
+            .checked_add(1)
+            .ok_or("link identity height overflow")?
     };
-    let epoch = profile.epoch_at(&history.validator_changes, height)?;
-    epoch.members.into_iter().find(|m| m.validator_id == signer).map(|m| Some(m.link_key))
+    profile
+        .epoch_at(&history.validator_changes, height)?
+        .members
+        .into_iter()
+        .find(|m| m.validator_id == signer)
+        .map(|m| ProfileLinkKey::Registered(m.link_key))
         .ok_or_else(|| "transport signer is not a registered link identity".into())
 }
 
@@ -86,31 +158,75 @@ pub(super) fn sign_transport_envelope_auth(
         ));
     }
     #[cfg(feature = "new-devnet-accounts")]
-    if let Some(expected) = profile_link_key(data_dir, topology, signer)? {
+    if let requirement @ (ProfileLinkKey::Registered(_) | ProfileLinkKey::LocalHistoryReader) =
+        profile_link_key(
+            data_dir,
+            topology,
+            signer,
+            if frame.topic == super::validator_catch_up::TRANSPORT_CATCH_UP_READ_TOPIC {
+                LinkLookup::OutboundHistoryRead
+            } else {
+                LinkLookup::Current
+            },
+        )?
+    {
+        let accepts = |key: &str| match &requirement {
+            ProfileLinkKey::Registered(expected) => expected == key,
+            ProfileLinkKey::LocalHistoryReader => true,
+            ProfileLinkKey::Legacy => false,
+        };
         let context = postfiat_types::validator_profile::LINK_ENVELOPE_CONTEXT;
         let message = transport_auth_message(topology, frame)?;
         let socket = postfiat_node::registered_validator_signer_for_data_dir(data_dir);
-        let signature = if let Some(socket) = socket {
+        let (public_key_hex, signature) = if let Some(socket) = socket {
             use postfiat_node::ValidatorSigner;
-            let key = socket.validator_key(context, Some(signer)).map_err(|e| e.to_string())?;
-            if key.public_key_hex != expected || key.algorithm_id != postfiat_types::validator_profile::EMERGENCY.algorithm_id() {
+            let key = socket
+                .validator_key(context, Some(signer))
+                .map_err(|e| e.to_string())?;
+            if !accepts(&key.public_key_hex)
+                || key.algorithm_id != postfiat_types::validator_profile::EMERGENCY.algorithm_id()
+            {
                 return Err("the transport signer does not hold the registered link key".into());
             }
-            socket.sign(signer, context, &message).map_err(|e| e.to_string())?
+            (
+                key.public_key_hex,
+                socket
+                    .sign(signer, context, &message)
+                    .map_err(|e| e.to_string())?,
+            )
         } else {
             let path = data_dir.join("validator_link_keys.json");
             postfiat_node::refuse_key_file_in_socket_mode(&path).map_err(|e| e.to_string())?;
             validate_transport_private_file_permissions(&path, "link key")?;
             let keys: ValidatorKeyFile = read_transport_json_file(&path, "link key")?;
             let key = transport_validator_key_record(&keys, signer)?;
-            if key.public_key_hex != expected || key.algorithm_id != postfiat_types::validator_profile::EMERGENCY.algorithm_id() {
+            if !accepts(&key.public_key_hex)
+                || key.algorithm_id != postfiat_types::validator_profile::EMERGENCY.algorithm_id()
+            {
                 return Err("link key differs from genesis registration".into());
             }
-            let secret = Zeroizing::new(hex_to_bytes(&key.private_key_hex).map_err(|e| e.to_string())?);
-            postfiat_crypto_provider::signature::sign(postfiat_types::validator_profile::EMERGENCY, &secret, context, &message).map_err(|e| e.to_string())?
+            let secret =
+                Zeroizing::new(hex_to_bytes(&key.private_key_hex).map_err(|e| e.to_string())?);
+            (
+                key.public_key_hex.clone(),
+                postfiat_crypto_provider::signature::sign(
+                    postfiat_types::validator_profile::EMERGENCY,
+                    &secret,
+                    context,
+                    &message,
+                )
+                .map_err(|e| e.to_string())?,
+            )
         };
-        return Ok(TransportEnvelopeAuth {schema: TRANSPORT_AUTH_SCHEMA.into(), signer: signer.into(),
-            algorithm_id: postfiat_types::validator_profile::EMERGENCY.algorithm_id().into(), public_key_hex: expected, signature_hex: bytes_to_hex(&signature)});
+        return Ok(TransportEnvelopeAuth {
+            schema: TRANSPORT_AUTH_SCHEMA.into(),
+            signer: signer.into(),
+            algorithm_id: postfiat_types::validator_profile::EMERGENCY
+                .algorithm_id()
+                .into(),
+            public_key_hex,
+            signature_hex: bytes_to_hex(&signature),
+        });
     }
     // `rpc-serve --finality-signer-socket` signs its envelopes through the
     // signer process too; it never reads the data directory's key file.
@@ -193,6 +309,19 @@ pub(super) fn validate_transport_envelope_auth(
     topology: &NetworkTopology,
     frame: &FramedMessage,
 ) -> Result<(), String> {
+    validate_transport_auth_for_reader(auth, data_dir, topology, frame, false, None)
+}
+
+pub(super) fn validate_transport_auth_for_reader(
+    auth: Option<&TransportEnvelopeAuth>,
+    data_dir: &Path,
+    topology: &NetworkTopology,
+    frame: &FramedMessage,
+    history_read: bool,
+    admission: Option<&postfiat_types::validator_profile::ValidatorChange>,
+) -> Result<(), String> {
+    #[cfg(not(feature = "new-devnet-accounts"))]
+    let _ = (admission, history_read);
     let auth = auth.ok_or_else(|| "transport envelope is missing authentication".to_string())?;
     if auth.schema != TRANSPORT_AUTH_SCHEMA {
         return Err(format!(
@@ -208,7 +337,19 @@ pub(super) fn validate_transport_envelope_auth(
         ));
     }
     #[cfg(feature = "new-devnet-accounts")]
-    if let Some(expected) = profile_link_key(data_dir, topology, &auth.signer)? {
+    if let ProfileLinkKey::Registered(expected) = profile_link_key(
+        data_dir,
+        topology,
+        &auth.signer,
+        if history_read && frame.topic == super::validator_catch_up::TRANSPORT_CATCH_UP_READ_TOPIC {
+            LinkLookup::InboundHistoryRead {
+                presented: &auth.public_key_hex,
+                admission,
+            }
+        } else {
+            LinkLookup::Current
+        },
+    )? {
         let scheme = postfiat_types::validator_profile::EMERGENCY;
         if auth.algorithm_id != scheme.algorithm_id() || auth.public_key_hex != expected { return Err("transport link identity mismatch".into()); }
         let public = decode_transport_hex("link identity", &expected, Some(scheme.public_key_len()))?;

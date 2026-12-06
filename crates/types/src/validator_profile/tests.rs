@@ -235,6 +235,26 @@ fn registrations_rotation_and_retirement_follow_effective_heights() {
         }];
     };
     authorize(&mut admission);
+    let link_key = bytes_to_hex(&successor_link.public_key);
+    profile
+        .verify_catch_up_admission(&domain, &admission, "validator-2", &link_key)
+        .unwrap();
+    assert!(profile
+        .verify_catch_up_admission(&domain, &admission, "validator-0", &link_key)
+        .is_err());
+    assert!(profile
+        .verify_catch_up_admission(
+            &domain,
+            &admission,
+            "validator-2",
+            &bytes_to_hex(&successor_emergency.public_key)
+        )
+        .is_err());
+    let mut unsigned = admission.clone();
+    unsigned.governance.clear();
+    assert!(profile
+        .verify_catch_up_admission(&domain, &unsigned, "validator-2", &link_key)
+        .is_err());
     admission.check(&g, &domain, &journal, 8).unwrap();
     let mut wrong = admission.clone();
     if let Change::Admit {

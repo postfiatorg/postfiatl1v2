@@ -420,6 +420,26 @@ impl ValidatorChange {
 }
 
 impl ValidatorGenesis {
+    /// A council-approved admission identifies the holder of a link key for
+    /// certified-history reads even before the reader replays the admission.
+    pub fn verify_catch_up_admission(
+        &self,
+        genesis_hash: &str,
+        change: &ValidatorChange,
+        signer: &str,
+        key: &str,
+    ) -> Result<(), String> {
+        let Change::Admit { binding, .. } = &change.change else {
+            return Err("catch-up identity requires a council admission".into());
+        };
+        if binding.validator_id != signer || binding.link_key != key {
+            return Err("catch-up admission differs from the sender's link identity".into());
+        }
+        self.verify_approvals(&change.governance, |member| {
+            change.approval_message(genesis_hash, member)
+        })
+    }
+
     fn key_was_registered(&self, journal: &[ValidatorChange], key: &str) -> bool {
         let contains = |binding: &ValidatorBinding| {
             [&binding.vote_key, &binding.emergency_key, &binding.link_key]

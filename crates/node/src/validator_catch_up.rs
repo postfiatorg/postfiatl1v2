@@ -33,7 +33,7 @@ pub(super) const TRANSPORT_CATCH_UP_READ_REQUEST_SCHEMA: &str =
     "postfiat-transport-catch-up-read-request-v1";
 const TRANSPORT_CATCH_UP_READ_RESPONSE_SCHEMA: &str =
     "postfiat-transport-catch-up-read-response-v1";
-const TRANSPORT_CATCH_UP_READ_TOPIC: &str = "catch_up_read_request";
+pub(super) const TRANSPORT_CATCH_UP_READ_TOPIC: &str = "catch_up_read_request";
 /// Each read (the tip, a window of blocks, one archived batch) is bounded by this.
 const VALIDATOR_CATCH_UP_TIMEOUT_MAX_MS: u64 = 60_000;
 /// Passes over the peers per trigger while blocks are still being applied.
@@ -71,6 +71,8 @@ struct TransportCatchUpReadRequest {
     topology_id: String,
     frame: FramedMessage,
     auth: TransportEnvelopeAuth,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    admission: Option<postfiat_types::validator_profile::ValidatorChange>,
     method: String,
     params_json: String,
     nonce: String,
@@ -242,6 +244,21 @@ impl TransportCatchUpSession {
             topology_id: topology.topology_id.clone(),
             frame,
             auth,
+            admission: {
+                #[cfg(feature = "new-devnet-accounts")]
+                {
+                    let path = data_dir.join("validator_link_admission.json");
+                    if path.try_exists().map_err(|e| e.to_string())? {
+                        Some(read_transport_json_file(&path, "public link admission")?)
+                    } else {
+                        None
+                    }
+                }
+                #[cfg(not(feature = "new-devnet-accounts"))]
+                {
+                    None
+                }
+            },
             method: method.to_string(),
             params_json,
             nonce,
@@ -633,7 +650,14 @@ pub(super) fn transport_catch_up_read_answer(
     ) {
         return Err("transport catch-up read request payload binding mismatch".to_string());
     }
-    validate_transport_envelope_auth(Some(&request.auth), data_dir, topology, &request.frame)?;
+    super::transport_protocol::validate_transport_auth_for_reader(
+        Some(&request.auth),
+        data_dir,
+        topology,
+        &request.frame,
+        true,
+        request.admission.as_ref(),
+    )?;
 
     let outcome = admit_catch_up_request(data_dir, &request)
         .and_then(|()| begin_catch_up_serving(data_dir))
@@ -1409,6 +1433,7 @@ mod admission_tests {
                 payload_hash: "h".to_string(),
                 payload_len: 0,
             },
+            admission: None,
             auth: TransportEnvelopeAuth {
                 schema: String::new(),
                 signer: from.to_string(),
