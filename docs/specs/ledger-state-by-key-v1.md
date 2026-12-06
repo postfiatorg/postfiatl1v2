@@ -4,6 +4,14 @@ A block should pay for the entries it touches. The writer reads those entries, u
 
 This is the proposed SBK1 storage contract for a new chain. A standalone engine can implement it with a test interpreter. A validator needs the signed-input interpreter in [Part R](ledger-rows-and-execution-v1.md) and [Part B](block-and-vote-format-v1.md). The published measurements at the end are from an earlier prototype.
 
+## Carried-over profile
+
+Genesis selects this devnet with `ledger_engine_activation_height = 1` and records `ledger_engine_row_version = 1`. An absent activation field keeps the present chain's genesis encoding, storage and roots. A later codec change requires an activation height. Version 1 uses the row encoding frozen by the all-field digest fixture in `crates/types/tests/keyed_ledger.rs`.
+
+At each activated block use `replicated_state_root_v2` in `crates/node/src/state_commitment.rs` with the same field order, governance, ordered history, shielded and bridge encodings. Retain `verify_global_issued_asset_supply_caps_with_non_nav_spread`, `ordered_history.validate_domain`, the activation check and `pq_payment_fixture::check_state_domain`. In the position of `append_ledger_state`, append ASCII `ledger_engine_root=48:`, the 48 raw bytes of the S4 wrapped ledger root, then one LF. Hash the result under `postfiat.replicated_state.v3`.
+
+The signed ledger rows cover exactly the fields selected by `append_ledger_state` with flags `(true, true, false, false, true, false, false)`. Preserve its exclusions, including data derived from this block's own ID. The node verifies the composite block root and the engine verifies its ledger component. Speculative execution may preview that component. Only the anchoring block publishes the engine tip. Before anchoring, FastPay effects use the current node's memory and validator sidecars.
+
 ## 1. From evidence to a published tip
 
 **S1. Origin and authority.** Pin chain ID bytes (1–64 octets), a 48-byte genesis digest, u32 initial protocol version, 48-byte genesis parent ID, uniquely keyed canonical genesis rows and their expected wrapped root. Check the entire genesis fold. Height zero has no block evidence. A *due* block is one whose verified schedule requires a signed state root. Genesis serves as the first checkpoint for either schedule. Both proposed launch schedules start with every block due.
