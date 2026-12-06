@@ -1628,6 +1628,34 @@ pub struct FastSwapProposalV1 {
     pub justification: Option<FastSwapCertificateV1>,
 }
 
+// Internally tagged controls buffer their JSON fields before selecting the action.
+#[cfg(feature = "new-devnet-accounts")]
+fn read_fastswap_price<'de, D: serde::Deserializer<'de>>(input: D) -> Result<u128, D::Error> {
+    serde_json::Number::deserialize(input)?
+        .as_u128()
+        .ok_or_else(|| serde::de::Error::custom("FastSwap price must be an unsigned 128-bit integer"))
+}
+
+#[cfg(all(test, feature = "new-devnet-accounts"))]
+#[test]
+fn tagged_policy_prices_retain_the_complete_unsigned_range() {
+    #[derive(Debug, Deserialize, PartialEq, Serialize)]
+    #[serde(tag = "kind")]
+    enum Control {
+        Register { #[serde(deserialize_with = "read_fastswap_price")] price: u128 },
+    }
+    for price in [0, u64::MAX.into(), u128::from(u64::MAX) + 1, u128::MAX] {
+        let control = Control::Register { price };
+        let encoded = serde_json::to_string(&control).unwrap();
+        assert_eq!(serde_json::from_str::<Control>(&encoded).unwrap(), control);
+        assert_eq!(encoded, format!(r#"{{"kind":"Register","price":{price}}}"#));
+    }
+    for price in ["-1", "1.5", "1e2", "340282366920938463463374607431768211456"] {
+        let encoded = format!(r#"{{"kind":"Register","price":{price}}}"#);
+        assert!(serde_json::from_str::<Control>(&encoded).is_err());
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FastSwapPolicySnapshotV1 {
     pub domain: FastSwapChainDomainV1,
@@ -1637,7 +1665,9 @@ pub struct FastSwapPolicySnapshotV1 {
     pub pair_asset_1: FastAssetIdV1,
     pub asset_rule_hash_0: FastAssetRuleHashV1,
     pub asset_rule_hash_1: FastAssetRuleHashV1,
+    #[cfg_attr(feature = "new-devnet-accounts", serde(deserialize_with = "read_fastswap_price"))]
     pub price_numerator: u128,
+    #[cfg_attr(feature = "new-devnet-accounts", serde(deserialize_with = "read_fastswap_price"))]
     pub price_denominator: u128,
     pub rounding: FastSwapQuoteRoundingV1,
     pub nav_epoch: u64,

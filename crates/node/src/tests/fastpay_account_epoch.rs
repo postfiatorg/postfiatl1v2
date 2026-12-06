@@ -1325,6 +1325,53 @@ fn hash_governance_schedules_and_cancels_exact_lane_controls() {
             .collect();
         FastLaneControlCertificateV1 { action, votes }
     };
+    let temp = unique_test_dir("scheduled-lane-admission");
+    let template = temp.join("genesis");
+    fs::create_dir_all(&temp).unwrap();
+    init_with_genesis_and_faucet(
+        template.clone(),
+        "validator-0".into(),
+        genesis.clone(),
+        GenesisFaucetKeyTarget::WriteOutsideDataDir(temp.join("faucet.json")),
+    )
+    .unwrap();
+    let cases = std::cell::Cell::new(0);
+    let check_admission = |state: &LedgerState, certificate: &FastLaneControlCertificateV1,
+                           height: u64, expected: bool| {
+        let case = cases.get() + 1;
+        cases.set(case);
+        let dir = temp.join(format!("case-{case}"));
+        copy_fastpay_node_dir(&template, &dir);
+        let store = NodeStore::new(&dir);
+        store.write_ledger(state).unwrap();
+        let mut tip = store.read_chain_tip().unwrap();
+        tip.height = height - 1;
+        store.write_chain_tip(&tip).unwrap();
+        let transaction = FastLanePrimaryTransactionV1 {
+            operation: FastLanePrimaryOperationV1::Control { certificate: certificate.clone() },
+        };
+        let result = admit_fastlane_primary_to_mempool(&dir, transaction.clone());
+        assert_eq!(result.is_ok(), expected, "control admission at {height}: {result:?}");
+        let mempool = store.read_mempool().unwrap();
+        assert_eq!(mempool.pending_fastlane_primary.len(), usize::from(expected));
+        if expected {
+            assert_eq!(mempool.pending_fastlane_primary[0].transaction, transaction);
+        }
+        assert_eq!(&store.read_ledger().unwrap(), state);
+        let mut applied = state.clone();
+        let receipt = crate::execution_actions::execute_fastlane_primary_for_chain_with_compatibility(
+            &genesis, &mut applied, &transaction, height,
+            postfiat_execution::AssetExecutionCompatibility::strict(),
+        );
+        assert_eq!(receipt.accepted, expected, "{receipt:?}");
+        assert_eq!((receipt.fee_charged, receipt.fee_burned), (0, 0));
+        if expected {
+            assert!(applied.scheduled_lane_control.is_none());
+            assert_eq!(applied.accounts, state.accounts);
+        } else {
+            assert_eq!(&applied, state);
+        }
+    };
     let certificate = cert(action);
     let batch = signed_batch(1, 2, reservation.clone());
     let initial = (governance.clone(), ledger.clone());
@@ -1332,6 +1379,7 @@ fn hash_governance_schedules_and_cancels_exact_lane_controls() {
     one.root_approval.as_mut().unwrap().witnesses.pop();
     assert!(!apply(&mut governance, &mut ledger, &one, 2)[0].accepted);
     assert_eq!((&governance, &ledger), (&initial.0, &initial.1));
+    check_admission(&ledger, &certificate, 8, false);
     assert!(execute_fastlane_control(&mut ledger, &certificate, 8).is_err());
     assert_eq!(ledger, initial.1);
     assert!(apply(&mut governance, &mut ledger, &batch, 2)[0].accepted);
@@ -1389,6 +1437,8 @@ fn hash_governance_schedules_and_cancels_exact_lane_controls() {
     let pending = ledger.clone();
     assert!(execute_fastlane_control(&mut ledger, &short, 8).is_err());
     assert_eq!(ledger, pending);
+    check_admission(&ledger, &short, 8, false);
+    check_admission(&ledger, &certificate, 8, true);
     execute_fastlane_control(&mut ledger, &certificate, 8).unwrap();
     assert_eq!(ledger.fastswap_activation_height, Some(12));
     assert!(ledger.scheduled_lane_control.is_none());
@@ -1410,6 +1460,7 @@ fn hash_governance_schedules_and_cancels_exact_lane_controls() {
         };
         let certificate = cert(action);
         let before = ledger.clone();
+        check_admission(ledger, &certificate, height, false);
         assert!(execute_fastlane_control(ledger, &certificate, height).is_err());
         assert_eq!(*ledger, before);
         let batch = signed_batch(nonce, inclusion, reservation);
@@ -1420,6 +1471,8 @@ fn hash_governance_schedules_and_cancels_exact_lane_controls() {
         let pending = ledger.clone();
         assert!(execute_fastlane_control(ledger, &short, height).is_err());
         assert_eq!(*ledger, pending);
+        check_admission(ledger, &short, height, false);
+        check_admission(ledger, &certificate, height, true);
         execute_fastlane_control(ledger, &certificate, height).unwrap();
         assert!(ledger.scheduled_lane_control.is_none());
     };
@@ -1463,8 +1516,8 @@ fn hash_governance_schedules_and_cancels_exact_lane_controls() {
         pair_asset_1: rules[1].asset_id,
         asset_rule_hash_0: rules[0].rule_hash().unwrap(),
         asset_rule_hash_1: rules[1].rule_hash().unwrap(),
-        price_numerator: 1,
-        price_denominator: 1,
+        price_numerator: u128::from(u64::MAX) + 1,
+        price_denominator: u128::MAX,
         rounding: FastSwapQuoteRoundingV1::Exact,
         nav_epoch: 1,
         market_envelope_hash: FastSwapMarketEnvelopeHashV1([21; 48]),
@@ -1547,4 +1600,6 @@ fn hash_governance_schedules_and_cancels_exact_lane_controls() {
         15,
     );
     assert_eq!(ledger.fastswap_committees.last(), Some(&successor));
+    assert_eq!(cases.get(), 12);
+    fs::remove_dir_all(temp).unwrap();
 }
