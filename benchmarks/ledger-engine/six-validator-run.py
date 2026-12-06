@@ -21,11 +21,13 @@ def main():
     parser.add_argument("--blocks", default=4, type=int)
     parser.add_argument("--chain", default="ledger-engine-local-v1")
     parser.add_argument("--bootstrap-with-init", action="store_true")
-    scenario.add_argument("--late-start", action="store_true",
-                        help="run transfers with five original validators and start validator 5 from the height-2 checkpoint")
+    parser.add_argument("--late-start", action="store_true",
+                        help="start validator 5 from the height-2 checkpoint after the original five certify it")
     scenario.add_argument("--cobalt-transition", action="store_true",
                         help="certify the validator-set, crypto-policy and bridge-witness amendments from devnet-cobalt-transition")
     args = parser.parse_args()
+    if args.cobalt_transition and args.late_start:
+        parser.error("--late-start requires a transfer or mixed sequence")
     if args.cobalt_transition and args.blocks != 3:
         parser.error("--cobalt-transition requires --blocks 3")
     if args.late_start and (args.bootstrap_with_init or args.blocks < 3):
@@ -133,7 +135,8 @@ def main():
 
         def sign_amendment(amendment, signed, d, height):
             authorizations=[]
-            for n in initial_signers:
+            participants = [n for n, peer in enumerate(dirs) if peer.is_dir()]
+            for n in participants:
                 signer = dirs[n]
                 stop(n)
                 auth=root/f"auth-{n}.json"
@@ -143,7 +146,7 @@ def main():
                 authorizations.append(str(auth))
             node("governance-amendment-assemble","--data-dir",d,"--amendment-file",amendment,
                  "--authorization-files",",".join(authorizations),"--proposal-slot",height,"--output",signed)
-            peers = [index for index in initial_signers if dirs[index] != d]
+            peers = [index for index in participants if dirs[index] != d]
             for index in peers:
                 start(index)
             for index in peers:
@@ -215,7 +218,7 @@ def main():
                     amendment = root/"fastpay-amendment.json"
                     signed = root/"fastpay-signed.json"
                     node("fastpay-recovery-governance-bootstrap", "--data-dir", d, "--validators",
-                         ",".join(p.name for p in dirs), "--payload-file", payload,
+                         ",".join(p.name for p in dirs), "--support", ",".join(dirs[n].name for n in initial_signers), "--payload-file", payload,
                          "--amendment-file", amendment, "--batch-file", batch)
                     sign_amendment(amendment, signed, d, height)
                     node("fastpay-recovery-governance-bootstrap-assemble","--data-dir",d,"--payload-file",payload,
@@ -412,6 +415,23 @@ def main():
                     wait(5)
                 start(i)
                 wait(i)
+                if args.blocks >= 256 and (height == 1 or height % 256 == 0):
+                    selected = {}
+                    deadline = time.monotonic() + 600
+                    while time.monotonic() < deadline:
+                        for n in list(procs):
+                            engine = dirs[n] / "ledger-engine"
+                            pointer = (engine / "CURRENT").read_bytes().hex()
+                            with (engine / "gen" / pointer / "manifest").open("rb") as manifest:
+                                manifest.seek(54)
+                                cut_height = int.from_bytes(manifest.read(8), "big")
+                            if cut_height == height:
+                                selected[dirs[n].name] = pointer
+                        if len(selected) == len(procs):
+                            break
+                        time.sleep(0.05)
+                    assert len(selected) == len(procs), (height, sorted(selected))
+                    save(f"checkpoint-{height}.json", selected)
             for i in list(procs):
                 stop(i)
             histories = []

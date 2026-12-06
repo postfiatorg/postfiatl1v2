@@ -58,8 +58,20 @@ def checkpoint_usage(directory, height):
     anchors = list((directory / "ledger-engine-anchors").glob("engine-anchor-*"))
     if len(packs) != 2 or len(segments) != 1 or len(anchors) != 1:
         return None
+    origin = engine / "gen" / (engine / "GENESIS").read_bytes().hex()
+    groups = {
+        "origin": list(origin.iterdir()),
+        "pack": list(generation.iterdir()),
+        "wal": segments,
+        "anchors": list(anchors[0].parent.iterdir()),
+        "archive": list((engine / "archive").iterdir()),
+    }
     return {
         "height": installed,
+        "allocated_bytes": {
+            label: sum(path.stat().st_blocks * 512 for path in paths)
+            for label, paths in groups.items()
+        },
         "pack_bytes": sum(f.stat().st_size for f in generation.iterdir()),
         "wal_bytes": segments[0].stat().st_size,
         "anchor_bytes": sum(f.stat().st_size for f in anchors[0].parent.iterdir()),
@@ -147,7 +159,7 @@ def measure(binary, parent, out, count, blocks):
                     process=subprocess.Popen([binary,"engine-benchmark-session","--faucet-key-file",p/"faucet.json","--unsafe-devnet-file-signer",
                         "--data-dir",d,"--topology",topology,"--key-file",d/"validator_keys.json",
                         "--vote-dir",d/"votes","--bind-host","127.0.0.1","--timeout-ms","180000",
-                        "--max-connections","1000"],stderr=log,stdout=subprocess.PIPE,stdin=subprocess.PIPE,text=True,
+                        "--max-connections",str(max(1000, (blocks + 1) * 12))],stderr=log,stdout=subprocess.PIPE,stdin=subprocess.PIPE,text=True,
                         env={**os.environ,"POSTFIAT_PREWARM_SHIELDED_VERIFIER":"1",
                              "POSTFIAT_TRANSPORT_VALIDATOR_READY_FILE":str(ready)})
                 procs[i] = process
