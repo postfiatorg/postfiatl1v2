@@ -206,7 +206,7 @@ fn main() -> Result<()> {
     let amendment = postfiat_consensus_cobalt::ratify_governance_amendment(
         &domain,
         &postfiat_consensus_cobalt::EssentialSubsetConfig::all_of(names.clone()),
-        postfiat_types::GOVERNANCE_KIND_REQUIRE_MEMO_ACTIVATION_HEIGHT,
+        postfiat_types::GOVERNANCE_KIND_REQUIRE_MEMO_V2_ACTIVATION_HEIGHT,
         26,
         names,
     )?;

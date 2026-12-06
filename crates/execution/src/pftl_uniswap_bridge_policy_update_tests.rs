@@ -78,6 +78,9 @@ fn bridge_policy_fixture() -> BridgePolicyFixture {
             Some(bytes_to_hex(&reserve_key.public_key)),
         ),
     ]);
+    if genesis.root_account_hash.is_some() {
+        initialize_appointment_index(&mut ledger);
+    }
     let receipt = bridge_policy_execute(
         &genesis,
         &mut ledger,
