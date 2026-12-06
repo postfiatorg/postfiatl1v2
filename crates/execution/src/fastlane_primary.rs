@@ -102,7 +102,10 @@ pub fn execute_fastlane_primary_transaction_with_compatibility(
 ) -> Receipt {
     audit_ledger_fixture!(
         ledger,
-        "execute_fastlane_primary_transaction_with_compatibility",
+        &crate::engine_fixture_audit::operation_label(
+            "fastlane",
+            serde_json::to_value(&transaction.operation).unwrap()
+        ),
         execute_fastlane_primary_transaction_with_compatibility(
             ledger,
             transaction,

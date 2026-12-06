@@ -165,7 +165,10 @@ pub fn execute_fastlane_control_with_compatibility(
 ) -> Result<(), FastSwapControlError> {
     audit_ledger_fixture!(
         ledger,
-        "execute_fastlane_control_with_compatibility",
+        &crate::engine_fixture_audit::operation_label(
+            "fastlane.control",
+            serde_json::to_value(&certificate.action).unwrap()
+        ),
         execute_fastlane_control_with_compatibility(
             ledger,
             certificate,
@@ -694,36 +697,77 @@ mod tests {
         let activation = FastLaneControlActionV1::ActivateProtocol {
             activation_height: 20,
         };
-        let activation_digest = activation.digest().expect("activation digest");
-        let activation_votes = keys
-            .iter()
-            .enumerate()
-            .take(5)
-            .map(|(index, key)| {
-                let mut vote = FastLaneControlVoteV1 {
-                    committee: ledger.fastswap_committees[0].domain.clone(),
-                    action_digest: activation_digest,
-                    validator_id: format!("validator-{index}"),
-                    signature: Vec::new(),
-                };
-                vote.signature = ml_dsa_65_sign_with_context(
-                    &key.private_key,
-                    &vote.signing_bytes().expect("activation vote bytes"),
-                    FASTLANE_CONTROL_CONTEXT_V1,
-                )
-                .expect("activation vote");
-                vote
-            })
-            .collect();
-        execute_fastlane_control(
-            &mut ledger,
-            &FastLaneControlCertificateV1 {
-                action: activation,
-                votes: activation_votes,
+        let [first, second] = ledger.fast_lane_asset_rules.as_slice() else {
+            panic!("fixture must register two asset rules");
+        };
+        let mut rules = [first, second];
+        rules.sort_by_key(|rule| rule.asset_id);
+        let [first, second] = rules;
+        let mut policy = FastSwapPolicySnapshotV1 {
+            domain: ledger.fastswap_committees[0].domain.chain.clone(),
+            policy_epoch: 1,
+            policy_hash: postfiat_types::FastSwapPolicyHashV1::ZERO,
+            pair_asset_0: first.asset_id,
+            pair_asset_1: second.asset_id,
+            asset_rule_hash_0: first.rule_hash().unwrap(),
+            asset_rule_hash_1: second.rule_hash().unwrap(),
+            price_numerator: 1,
+            price_denominator: 1,
+            rounding: postfiat_types::FastSwapQuoteRoundingV1::Exact,
+            nav_epoch: 1,
+            market_envelope_hash: postfiat_types::FastSwapMarketEnvelopeHashV1([2; 48]),
+            valid_from_height: 1,
+            valid_through_height: 100,
+            fee_schedule_hash: FastSwapOpaqueHashV1([3; 48]),
+            max_inputs_per_party: 2,
+            max_outputs: 2,
+            paused: false,
+        };
+        policy.policy_hash = policy.computed_hash().expect("policy digest");
+        let fence = FastLanePrepareFenceV1 {
+            committee_epoch: 1,
+            policy_epoch: policy.policy_epoch,
+            finalized_primary_height: 10,
+        };
+        for action in [
+            activation,
+            FastLaneControlActionV1::RegisterPolicy {
+                policy: policy.clone(),
             },
-            10,
-        )
-        .expect("future activation");
+            FastLaneControlActionV1::StopPrepare {
+                fence: fence.clone(),
+            },
+        ] {
+            let action_digest = action.digest().expect("control digest");
+            let votes = keys
+                .iter()
+                .enumerate()
+                .take(5)
+                .map(|(index, key)| {
+                    let mut vote = FastLaneControlVoteV1 {
+                        committee: ledger.fastswap_committees[0].domain.clone(),
+                        action_digest,
+                        validator_id: format!("validator-{index}"),
+                        signature: Vec::new(),
+                    };
+                    vote.signature = ml_dsa_65_sign_with_context(
+                        &key.private_key,
+                        &vote.signing_bytes().expect("control vote bytes"),
+                        FASTLANE_CONTROL_CONTEXT_V1,
+                    )
+                    .expect("control vote");
+                    vote
+                })
+                .collect();
+            execute_fastlane_control(
+                &mut ledger,
+                &FastLaneControlCertificateV1 { action, votes },
+                10,
+            )
+            .expect("signed control transition");
+        }
+        assert!(ledger.fastswap_policy_snapshots.contains(&policy));
+        assert!(ledger.fast_lane_prepare_fences.contains(&fence));
         assert_eq!(ledger.fastswap_activation_height, Some(20));
     }
 

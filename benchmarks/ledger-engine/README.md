@@ -1,6 +1,6 @@
 # Existing execution on keyed ledger rows
 
-The opt-in Cargo feature `postfiat-node/keyed-ledger` exposes a lossless projection and change journal for the current `LedgerState`. The default node keeps its existing Rust collections, execution, root and commit. This slice has no genesis or activation.
+The opt-in Cargo feature `postfiat-node/keyed-ledger` exposes a lossless projection and change journal for the current `LedgerState`. The default node keeps its existing Rust collections, execution, root and commit. A genesis with ledger_engine_activation_height and ledger_engine_row_version both set to 1 uses the certified engine profile from height 1.
 
 ## Experimental row projection
 
@@ -40,7 +40,7 @@ The archive experiment maps valid, uniquely identified records from the carried-
 
 Each predecessor is a separate small row under namespace 128 + the data tag and the same record identity. A missing predecessor denotes the first element. Decode requires exactly one chain containing all records. The storage format keeps nested fields and signed arrays in their original order. The table covers top-level ledger collections. [Order links](../../crates/types/src/keyed_ledger/order.rs) · [Vault execution](../../crates/execution/src/nav_vault_asset_execution.rs) · [Order book](../../crates/execution/src/fees_offer_planning.rs) · [Checkpoint execution](../../crates/execution/src/fastswap_checkpoint.rs)
 
-Values use the slice's compact typed JSON. Certified metadata prefixes its tuple with a zero or one byte and, when a body exists, a u32 length and its digest text. The all-fields fixture pins the framed key/value stream to a golden digest. A field or serializer change that alters that fixture requires a codec decision. The port still needs its versioned, normative row registry before activating a signed root.
+Values use the slice's compact typed JSON. Certified metadata prefixes its tuple with a zero or one byte and, when a body exists, a u32 length and its digest text. The all-fields fixture pins the framed key/value stream to a golden digest. A field or serializer change that alters that fixture requires a codec decision. The fixed fixture defines row encoding v1 together with the namespace and order registries.
 
 ## Change detection
 
@@ -80,13 +80,13 @@ Set `POSTFIAT_MAIN_LEDGER_SCRATCH` to a new directory path with an existing pare
 
 Regenerate the source inventory with `python3 benchmarks/ledger-engine/transaction-fields.py > benchmarks/ledger-engine/transaction-fields.csv` in a Python environment with `tree-sitter` and `tree-sitter-rust`. The generator checks dispatch coverage against the Rust enums.
 
-The execution fixture audit compares complete receipts and post-execution roots on fresh engine reloads. Run `cargo test --locked -p postfiat-execution --features engine-fixture-audit --lib`. The second archive pass also reconstructs its parent from authenticated engine rows at every height.
+The execution fixture audit compares complete results and post-execution roots across the original parent, a reopened engine parent, and a parent with each of the 33 unordered collections in reverse key order. The list of collections is checked against the row schema. Run `cargo test --locked -p postfiat-execution --features engine-fixture-audit --lib`. Run the node batch fixtures with `POSTFIAT_TEST_LEDGER_DIFFERENTIAL=1 cargo test --locked -p postfiat-node --features keyed-ledger --lib`. The second archive pass also reconstructs its parent from authenticated engine rows at every height.
 
 ## Identity-keyed archive timings before route-order links
 
 Both histories re-executed all 2,259 archived blocks and verified their historical commitments. The journal and full typed projection agreed at every height in the forward pass. All 2,259 experimental post-block roots also agreed between the two histories. The test reversed the candidate list for each multi-effect block and recorded the successful application sequence. Of 777 effects, 88 blocks contained multiple effects. The sequences differed at heights 269, 271, 273, 2,032, 2,033, 2,034 and 2,035. At height 254 both schedules had to apply lock `6ddcaec0` before `56434acf`. The [per-block table](identity-blocks.csv) gives the two roots, order-change flag and storage phases for every height.
 
-Both replay tips matched the archive producer's 4,292 rows and its bare SBK1 root `235e9099e476d551926f1a109f7345c39de44a62995b030e02987428abe934b7aafd44e0ce19f034e63f959cb559d25b`. An independent Python SHA3-384 fold over the producer's projected rows gave the same root.
+Before the route-order fix both replay tips matched 4,292 rows and the bare SBK1 root `235e9099e476d551926f1a109f7345c39de44a62995b030e02987428abe934b7aafd44e0ce19f034e63f959cb559d25b`. An independent Python SHA3-384 fold over the producer's projected rows gave the same root.
 
 The forward pass at `3c94a0389` measured projection through durable submit on ext4 with the paired redb baseline disabled. Across 2,259 blocks the median was 2.230 ms and the nearest-rank p95 was 6.375 ms. Height 1,786 was the maximum at 26.139 ms, including 25.774 ms in sync for two changed entries.
 
@@ -131,3 +131,22 @@ cargo test --locked -p postfiat-node --lib --features keyed-ledger \
 ```
 
 This second test alternates the captured delta with its inverse on a scratch engine. It times 60 forward commits, checks every wrapped root, and reports the seven engine phases and total microseconds. The first forward sample reads from a fresh pack. Subsequent samples update the same keys on a warm engine. It uses a local fixture identity and excludes transaction execution, signatures and transport.
+
+## Six-validator carried-over profile
+
+| Starting accounts | Local commit | Peer redb durability | Peer ML-DSA vote | Local execution | Network phases | Whole block |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 74.77 | 14.46 | 2.19 | 1.03 | 549.74 | 919.12 |
+| 1,000,000 | 269.89 | 13.12 | 1.23 | 78.86 | 1,019.01 | 1,672.12 |
+| 5,000,000 | 871.58 | 11.09 | 2.39 | 407.88 | 4,668.91 | 6,666.32 |
+
+One warm certified transfer per size, milliseconds, six independent processes on loopback. Height-zero initialization took 0.44 s, 22.10 s and 116.62 s respectively. The proposer local commit includes redb persistence, certified re-execution and engine submit. Peer durability and ML-DSA signing are medians over five peers. Network phases sum vote requests, precommit collection and certified sends, including remote work. Columns overlap. Before the changed-account conservation check, the same harness measured 942.57, 2,834.84 and 10,626.38 ms respectively. A full account supply scan took a median 215.63 ms at 1M and 1,210.13 ms at 5M. The certified executor now compares the changed accounts on either side of the transaction and still verifies all other custody domains. The transparent block no longer does those two full account scans. FastPay fence replay and offline historical verification still use the full supply check. Other host jobs were active. The growth harness cold-opens each replica before timing and records five peer ACKs plus the proposer root.
+
+Block time increases with the number of accounts. The ledger journal bounds the changed engine rows. Transfer lookup and the first mutable account-vector access still scale with the collection. In the row-v1 archive replay the final keyed projection has 4,297 rows and bare root `02d8f845af31b8eb119308e976e6dccf5f7aca56a2ca7eda6becd415ab37598c9cfcd39ade941be16353c79e2b3e5f49`. Both application schedules reproduced every historical certified state root and full receipt.
+
+```sh
+cargo build --locked -p postfiat-node --features keyed-ledger --bin postfiat-node --example engine-network-fixture
+python3 benchmarks/ledger-engine/six-validator-run.py --binary "$CARGO_TARGET_DIR/debug/postfiat-node" --fastpay-fixture "$CARGO_TARGET_DIR/debug/examples/engine-network-fixture" --blocks 26 --work-parent "$SCRATCH" --results "$RESULTS/network"
+cargo build --locked -p postfiat-node --features engine-growth-fixture --bin postfiat-node
+python3 benchmarks/ledger-engine/growth-network.py --binary "$CARGO_TARGET_DIR/debug/postfiat-node" --work-parent "$SCRATCH" --results "$RESULTS/growth"
+```

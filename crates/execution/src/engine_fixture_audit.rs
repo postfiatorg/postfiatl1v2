@@ -55,6 +55,59 @@ pub(super) fn reloaded_parent(ledger: &LedgerState) -> LedgerState {
     parent
 }
 
+// Exercise the opposite of canonical key order even when fixture insertion was sorted.
+// Checking this list against the schema makes a new namespace a deliberate audit decision.
+fn reverse_unordered(ledger: &mut LedgerState) {
+    use postfiat_types::keyed_ledger::{FIELDS, ORDER_FIELDS};
+    use std::collections::BTreeSet;
+    macro_rules! reverse {
+        ($($field:ident),+ $(,)?) => {{
+            let expected: BTreeSet<_> = FIELDS.iter()
+                .filter(|(_, name, kind)| matches!(*kind, "vector" | "certified vector")
+                    && !ORDER_FIELDS.iter().any(|(_, ordered)| ordered == name))
+                .map(|(_, name, _)| *name)
+                .collect();
+            assert_eq!(expected, BTreeSet::from([$(stringify!($field)),+]));
+            $(ledger.$field.reverse();)+
+        }};
+    }
+    reverse!(
+        accounts,
+        asset_definitions,
+        beacon_finality_states,
+        escrows,
+        external_lanes,
+        fast_lane_asset_rules,
+        fast_lane_deposit_receipts,
+        fast_lane_holder_permits,
+        fast_lane_prepare_fences,
+        fast_lane_reserves,
+        fastpay_recovery_reveals,
+        fastpay_version_fences,
+        fastswap_policy_snapshots,
+        fx_fix_reservations,
+        fx_fix_states,
+        market_ops_envelopes,
+        market_ops_policies,
+        nav_assets,
+        nav_attestors,
+        nav_proof_profiles,
+        nav_redemptions,
+        nav_reserve_packets,
+        nfts,
+        offers,
+        owned_objects,
+        pftl_uniswap_receipts,
+        pftl_uniswap_source_custody,
+        redeemed_fast_lane_exit_claims,
+        trustlines,
+        vault_bridge_allocations,
+        vault_bridge_redemptions,
+        yolo_target_receipts,
+        yolo_target_registrations,
+    );
+}
+
 pub(super) fn compare<T: Eq + std::fmt::Debug>(
     ledger: &mut LedgerState,
     kind: &str,
@@ -73,12 +126,53 @@ pub(super) fn compare<T: Eq + std::fmt::Debug>(
     }
     let _reset = Reset;
     let mut restored = reloaded_parent(ledger);
+    let mut reversed = restored.clone();
+    reverse_unordered(&mut reversed);
     let original = run(ledger);
     assert_eq!(original, run(&mut restored), "outcome for {kind}");
+    assert_eq!(
+        original,
+        run(&mut reversed),
+        "opposite key order for {kind}"
+    );
     let root = |l: &LedgerState| {
         postfiat_state_engine::bare_root(postfiat_types::keyed_ledger::entries(l).unwrap()).unwrap()
     };
     assert_eq!(root(ledger), root(&restored), "post-state for {kind}");
+    assert_eq!(
+        root(ledger),
+        root(&reversed),
+        "opposite order post-state for {kind}"
+    );
     eprintln!("ENGINE_FIXTURE_KIND {kind}");
     Some(original)
+}
+
+pub(super) fn operation_label(prefix: &str, value: serde_json::Value) -> String {
+    format!("{prefix}.{}", value["kind"].as_str().unwrap())
+}
+
+#[test]
+fn migrate_existing_collection_after_authenticated_reload() {
+    let mut ledger = LedgerState::empty();
+    for serial in [17, 4] {
+        let token = postfiat_types::NftDefinition::new(
+            "fixture",
+            "issuer",
+            "collection",
+            serial,
+            "owner",
+            "42",
+        )
+        .unwrap();
+        ledger.nfts.push(token);
+    }
+    crate::migrate_nfts_to_keyed_state_if_needed(
+        &mut ledger,
+        2,
+        crate::AssetExecutionCompatibility::strict().with_nft_scaling_v1_activation_height(Some(2)),
+    );
+    assert!(ledger.nfts.is_empty());
+    assert_eq!(ledger.nfts_by_id.len(), 2);
+    assert_eq!(ledger.nft_collection_policies.len(), 1);
 }
