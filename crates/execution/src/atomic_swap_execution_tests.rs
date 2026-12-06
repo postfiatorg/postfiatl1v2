@@ -1185,6 +1185,17 @@ fn swap_owners_choose_independent_spending_authorities() {
                 None => auth.signature_hex = bytes_to_hex(&fixture_sign(keys[i],&body).unwrap()),
             }
         }
+        let id = atomic_swap_transaction_tx_id(&tx);
+        let mut changed_witness = tx.clone();
+        changed_witness.authorization_0.signature_hex.replace_range(..2,
+            if tx.authorization_0.signature_hex.starts_with("00") { "01" } else { "00" });
+        assert_eq!(atomic_swap_transaction_tx_id(&changed_witness), id);
+        let original_state = ledger.clone();
+        assert!(!execute_active_atomic_swap(&fixture.genesis, &mut ledger, &changed_witness, 10).accepted);
+        assert_eq!(ledger, original_state);
+        let mut changed_terms = tx.clone();
+        changed_terms.unsigned.leg_0.fee += 1;
+        assert_ne!(atomic_swap_transaction_tx_id(&changed_terms), id);
         let before = ledger.clone();
         let rules = AssetExecutionCompatibility::strict().with_rejected_tx_fee_activation_height(Some(1));
         let failure = || Receipt::rejected(atomic_swap_transaction_tx_id(&tx), "insufficient_funds", "cannot settle");

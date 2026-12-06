@@ -95,3 +95,68 @@ impl FromStr for RootAddress {
         Ok(id)
     }
 }
+
+/// The source intent of a public object created by a root-authorized account operation.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct AccountIntent {
+    pub chain_hash: ChainHash,
+    pub id: String,
+}
+impl AccountIntent {
+    pub fn from_root(
+        source: &str,
+        public_hex: &str,
+        body: impl FnOnce() -> Vec<u8>,
+    ) -> Option<Self> {
+        if !cfg!(feature = "new-devnet-accounts") || !RootAddress::is_canonical(source) {
+            return None;
+        }
+        if public_hex.len() != ROOT.public_key_len() * 2 {
+            return None;
+        }
+        let key: [u8; 64] = hex_to_bytes(public_hex).ok()?.try_into().ok()?;
+        let chain_hash = [ChainHash::Sha3_384, ChainHash::Sha384]
+            .into_iter()
+            .find(|hash| RootAddress::derive(*hash, &key).to_string() == source)?;
+        let bytes = body();
+        let len = u32::try_from(bytes.len()).ok()?.to_be_bytes();
+        let id = bytes_to_hex(&chain_hash.digest(&[b"\x09postfiat.tx-intent.v2", &len, &bytes]));
+        Some(Self { chain_hash, id })
+    }
+
+    pub fn object_id(&self, domain: &[u8]) -> std::result::Result<String, String> {
+        if self.id.len() != 96
+            || !self
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err("invalid object creation intent digest".into());
+        }
+        let digest = hex_to_bytes(&self.id).map_err(|e| e.to_string())?;
+        Ok(bytes_to_hex(
+            &self.chain_hash.digest(&[b"\x0e", domain, &digest]),
+        ))
+    }
+}
+
+#[cfg(all(test, feature = "new-devnet-accounts"))]
+#[test]
+fn account_intents_bind_the_network_hash_and_object_domain() {
+    let key = [17; 64];
+    for hash in [ChainHash::Sha3_384, ChainHash::Sha384] {
+        let owner = RootAddress::derive(hash, &key).to_string();
+        let intent =
+            AccountIntent::from_root(&owner, &bytes_to_hex(&key), || b"body".to_vec()).unwrap();
+        assert_eq!(intent.chain_hash, hash);
+        assert_eq!(
+            intent.id,
+            bytes_to_hex(&hash.digest(&[b"\x09postfiat.tx-intent.v2", &[0, 0, 0, 4], b"body"]))
+        );
+        assert_ne!(
+            intent.object_id(b"postfiat.offer.v2"),
+            intent.object_id(b"postfiat.escrow.v2")
+        );
+        assert!(AccountIntent::from_root(&owner, &bytes_to_hex(&[18; 64]), Vec::new).is_none());
+    }
+}

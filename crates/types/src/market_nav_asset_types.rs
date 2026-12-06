@@ -1911,6 +1911,9 @@ pub fn nft_id(
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Escrow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    pub creation_intent: Option<root_accounts::AccountIntent>,
     pub escrow_id: String,
     pub owner: String,
     pub owner_sequence: u64,
@@ -1946,6 +1949,7 @@ impl Escrow {
         let recipient = recipient.into();
         let escrow_id = escrow_id(chain_id, &owner, owner_sequence)?;
         let escrow = Self {
+            creation_intent: None,
             escrow_id,
             owner,
             owner_sequence,
@@ -1997,7 +2001,10 @@ impl Escrow {
 
     pub fn validate_for_chain(&self, chain_id: &str) -> Result<(), String> {
         self.validate()?;
-        let expected_escrow_id = escrow_id(chain_id, &self.owner, self.owner_sequence)?;
+        let expected_escrow_id = match &self.creation_intent {
+            Some(intent) => intent.object_id(b"postfiat.escrow.v2")?,
+            None => escrow_id(chain_id, &self.owner, self.owner_sequence)?,
+        };
         if self.escrow_id != expected_escrow_id {
             return Err("escrow.escrow_id does not match chain, owner, and sequence".to_string());
         }
@@ -2025,6 +2032,9 @@ pub fn escrow_condition_hash(condition: &str) -> Result<String, String> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Offer {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    pub creation_intent: Option<root_accounts::AccountIntent>,
     pub offer_id: String,
     pub owner: String,
     pub owner_sequence: u64,
@@ -2058,6 +2068,7 @@ impl Offer {
         let owner = owner.into();
         let offer_id = offer_id(chain_id, &owner, owner_sequence)?;
         let offer = Self {
+            creation_intent: None,
             offer_id,
             owner,
             owner_sequence,
@@ -2132,7 +2143,10 @@ impl Offer {
 
     pub fn validate_for_chain(&self, chain_id: &str) -> Result<(), String> {
         self.validate()?;
-        let expected_offer_id = offer_id(chain_id, &self.owner, self.owner_sequence)?;
+        let expected_offer_id = match &self.creation_intent {
+            Some(intent) => intent.object_id(b"postfiat.offer.v2")?,
+            None => offer_id(chain_id, &self.owner, self.owner_sequence)?,
+        };
         if self.offer_id != expected_offer_id {
             return Err("offer.offer_id does not match chain, owner, and sequence".to_string());
         }

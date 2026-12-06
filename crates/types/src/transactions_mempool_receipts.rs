@@ -4858,10 +4858,14 @@ impl RootBusinessAuthorization {
         body
     }
 
-    fn append_witness(&self, body: &mut Vec<u8>) {
+    fn append_mode(&self, body: &mut Vec<u8>) {
         body.extend_from_slice(b"postfiat.account.business.root.v1\0");
         body.push(if self.everyday_approval.is_some() { 2 } else { 3 });
         body.extend_from_slice(&self.epoch.to_be_bytes());
+    }
+
+    fn append_witness(&self, body: &mut Vec<u8>) {
+        self.append_mode(body);
         if let Some(signature) = &self.everyday_approval {
             body.extend_from_slice(signature.as_bytes());
         }
@@ -4994,6 +4998,31 @@ pub struct SignedAssetTransaction {
 }
 
 impl SignedAssetTransaction {
+    pub fn account_intent(&self) -> Option<root_accounts::AccountIntent> {
+        if !self.unsigned.uses_root_authority() {
+            return None;
+        }
+        root_accounts::AccountIntent::from_root(&self.unsigned.source, &self.public_key_hex, || {
+            if let Some(mode) = &self.unsigned.root_business {
+                let mut body = self.unsigned.business_signing_bytes();
+                mode.append_mode(&mut body);
+                return body;
+            }
+            let mut unsigned = self.unsigned.clone();
+            match &mut unsigned.operation {
+                AssetTransactionOperation::AppointEverydayKey(key)
+                | AssetTransactionOperation::ReplaceEverydayKey(key) => key.consent_signature_base64.clear(),
+                AssetTransactionOperation::RootPayment(pay) => {
+                    if let Some(witness) = &mut pay.everyday_approval {
+                        witness.clear();
+                    }
+                }
+                _ => {}
+            }
+            unsigned.business_signing_bytes()
+        })
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         self.validate_with_legacy_vault_bridge_consume_supply_operator(false)
     }
@@ -5242,6 +5271,14 @@ pub struct SignedAtomicSwapTransaction {
 }
 
 impl SignedAtomicSwapTransaction {
+    pub fn account_intent(&self) -> Option<root_accounts::AccountIntent> {
+        [(&self.unsigned.leg_0,&self.authorization_0),(&self.unsigned.leg_1,&self.authorization_1)]
+            .into_iter().find_map(|(leg, auth)| {
+                leg.root_authority?;
+                root_accounts::AccountIntent::from_root(&leg.owner,&auth.public_key_hex,|| self.unsigned.signing_bytes())
+            })
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         self.validate_with_allowed_schemes(&account_envelope_schemes(&self.unsigned.signature_algorithm_id))
     }
@@ -5538,6 +5575,15 @@ pub struct SignedEscrowTransaction {
 }
 
 impl SignedEscrowTransaction {
+    pub fn account_intent(&self) -> Option<root_accounts::AccountIntent> {
+        let mode = self.unsigned.root_business.as_ref()?;
+        root_accounts::AccountIntent::from_root(&self.unsigned.source, &self.public_key_hex, || {
+            let mut body = self.unsigned.business_signing_bytes();
+            mode.append_mode(&mut body);
+            body
+        })
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         self.validate_with_allowed_schemes(&account_operation_schemes(&self.algorithm_id, self.unsigned.root_business.is_some()))
     }
@@ -5854,6 +5900,15 @@ pub struct SignedNftTransaction {
 }
 
 impl SignedNftTransaction {
+    pub fn account_intent(&self) -> Option<root_accounts::AccountIntent> {
+        let mode = self.unsigned.root_business.as_ref()?;
+        root_accounts::AccountIntent::from_root(&self.unsigned.source, &self.public_key_hex, || {
+            let mut body = self.unsigned.business_signing_bytes();
+            mode.append_mode(&mut body);
+            body
+        })
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         self.validate_with_allowed_schemes(&account_operation_schemes(&self.algorithm_id, self.unsigned.root_business.is_some()))
     }
@@ -6127,6 +6182,15 @@ pub struct SignedOfferTransaction {
 }
 
 impl SignedOfferTransaction {
+    pub fn account_intent(&self) -> Option<root_accounts::AccountIntent> {
+        let mode = self.unsigned.root_business.as_ref()?;
+        root_accounts::AccountIntent::from_root(&self.unsigned.source, &self.public_key_hex, || {
+            let mut body = self.unsigned.business_signing_bytes();
+            mode.append_mode(&mut body);
+            body
+        })
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         self.validate_with_allowed_schemes(&account_operation_schemes(&self.algorithm_id, self.unsigned.root_business.is_some()))
     }

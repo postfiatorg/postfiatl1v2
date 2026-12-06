@@ -355,11 +355,11 @@ fn apply_escrow_operation(
                     "escrow_create transaction kind mismatch".to_string(),
                 ));
             }
-            let escrow_id = escrow_id(
-                &genesis.chain_id,
-                &operation.owner,
-                transaction.unsigned.sequence,
-            )
+            let intent = transaction.account_intent();
+            let escrow_id = match &intent {
+                Some(intent) => intent.object_id(b"postfiat.escrow.v2"),
+                None => escrow_id(&genesis.chain_id, &operation.owner, transaction.unsigned.sequence),
+            }
             .map_err(|error| ("bad_escrow_id", error))?;
             if ledger.escrow(&escrow_id).is_some() {
                 return Err((
@@ -389,7 +389,7 @@ fn apply_escrow_operation(
             } else {
                 lock_issued_asset_for_escrow(ledger, operation, block_height, gate_active)?;
             }
-            let escrow = Escrow::new(
+            let mut escrow = Escrow::new(
                 &genesis.chain_id,
                 operation.owner.clone(),
                 transaction.unsigned.sequence,
@@ -403,6 +403,8 @@ fn apply_escrow_operation(
                 block_height,
             )
             .map_err(|error| ("bad_escrow", error))?;
+            escrow.creation_intent = intent;
+            escrow.escrow_id = escrow_id;
             ledger.escrows.push(escrow);
             if gate_active && operation.asset_id != NATIVE_PFT_ESCROW_ASSET_ID {
                 auto_prune_empty_implicit_trustline(ledger, &operation.owner, &operation.asset_id)?;

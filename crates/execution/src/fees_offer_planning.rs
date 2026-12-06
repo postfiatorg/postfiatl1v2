@@ -299,14 +299,11 @@ pub fn escrow_transaction_state_expansion_fee(
 ) -> u64 {
     match &transaction.unsigned.operation {
         EscrowTransactionOperation::EscrowCreate(operation) => {
-            let escrow_id = match escrow_id(
-                &transaction.unsigned.chain_id,
-                &operation.owner,
-                transaction.unsigned.sequence,
-            ) {
-                Ok(escrow_id) => escrow_id,
-                Err(_) => return 0,
+            let object = match transaction.account_intent() {
+                Some(intent) => intent.object_id(b"postfiat.escrow.v2"),
+                None => escrow_id(&transaction.unsigned.chain_id, &operation.owner, transaction.unsigned.sequence),
             };
+            let Ok(escrow_id) = object else { return 0; };
             if ledger.escrow(&escrow_id).is_none() {
                 ESCROW_STATE_EXPANSION_FEE
             } else {
@@ -622,11 +619,11 @@ fn apply_offer_operation(
                     "offer expiration_height must be greater than current block height".to_string(),
                 ));
             }
-            let offer_id = offer_id(
-                &genesis.chain_id,
-                &operation.owner,
-                transaction.unsigned.sequence,
-            )
+            let intent = transaction.account_intent();
+            let offer_id = match &intent {
+                Some(intent) => intent.object_id(b"postfiat.offer.v2"),
+                None => offer_id(&genesis.chain_id, &operation.owner, transaction.unsigned.sequence),
+            }
             .map_err(|error| ("bad_offer_id", error))?;
             if ledger.offer(&offer_id).is_some() {
                 return Err((
@@ -758,6 +755,8 @@ fn apply_offer_operation(
                     operation.expiration_height,
                 )
                 .map_err(|error| ("bad_offer", error))?;
+                offer.creation_intent = intent;
+                offer.offer_id.clone_from(&offer_id);
                 offer.original_taker_gets_amount = operation.taker_gets_amount;
                 offer.original_taker_pays_amount = operation.taker_pays_amount;
                 offer.reserve_paid = OFFER_OBJECT_RESERVE;
