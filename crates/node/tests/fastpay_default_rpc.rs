@@ -1252,3 +1252,102 @@ fn guarded_request_size_limits() {
     assert!(server.0.wait().unwrap().success());
     fs::remove_dir_all(root_dir).unwrap();
 }
+
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+fn everyday_public_key_read_requests() {
+    use postfiat_node::{
+        init_chain_from_genesis_file, GenesisFaucetKeyTarget, InitFromGenesisFileOptions,
+    };
+    use postfiat_types::{
+        root_accounts::{ChainHash, EVERYDAY},
+        Genesis,
+    };
+
+    let root = unique_root();
+    fs::create_dir_all(&root).unwrap();
+    let everyday = postfiat_rpc_sdk::root_accounts::EverydayBackup::generate().unwrap();
+    let key = postfiat_crypto_provider::bytes_to_hex(&everyday.restore().unwrap().public_key);
+    assert_eq!(key.len(), EVERYDAY.public_key_len() * 2);
+    let requests = [
+        ("owned_objects", "owner_public_key_hex"),
+        ("fastswap_objects", "owner_pubkey"),
+        ("fastpay_fee_quote", "owner_pubkey_hex"),
+    ];
+    for enabled in [false, true] {
+        let data_dir = root.join(format!("chain-{enabled}"));
+        let genesis_file = root.join("genesis.json");
+        let mut genesis = Genesis::new_with_validator_count("owner-read-test", 4);
+        genesis.root_account_hash = enabled.then_some(ChainHash::Sha3_384);
+        fs::write(&genesis_file, serde_json::to_vec(&genesis).unwrap()).unwrap();
+        init_chain_from_genesis_file(
+            InitFromGenesisFileOptions {
+                data_dir: data_dir.clone(),
+                node_id: "validator-0".into(),
+                genesis_file,
+            },
+            GenesisFaucetKeyTarget::WriteOutsideDataDir(
+                root.join(format!("test-account-{enabled}")),
+            ),
+        )
+        .unwrap();
+        let registry: postfiat_node::ValidatorRegistry =
+            serde_json::from_slice(&fs::read(data_dir.join("validator_registry.json")).unwrap())
+                .unwrap();
+        use postfiat_crypto_provider::hex_to_bytes;
+        use postfiat_types::{
+            FastSwapChainDomainV1, FastSwapCommitteeDomainV1, FastSwapCommitteeRootV1,
+            FastSwapCommitteeV1, FastSwapOpaqueHashV1, FastSwapValidatorV1,
+        };
+        let mut committee = FastSwapCommitteeV1 {
+            domain: FastSwapCommitteeDomainV1 {
+                chain: FastSwapChainDomainV1 {
+                    chain_id: genesis.chain_id.clone(),
+                    genesis_hash: FastSwapOpaqueHashV1(
+                        hex_to_bytes(&postfiat_execution::genesis_hash(&genesis))
+                            .unwrap()
+                            .try_into()
+                            .unwrap(),
+                    ),
+                    protocol_version: genesis.protocol_version,
+                },
+                fastswap_schema_version: 1,
+                committee_epoch: 1,
+                committee_root: FastSwapCommitteeRootV1([0; 48]),
+                validator_count: 4,
+                quorum: 3,
+            },
+            validators: registry
+                .validators
+                .into_iter()
+                .map(|v| FastSwapValidatorV1 {
+                    validator_id: v.node_id,
+                    public_key: hex_to_bytes(&v.public_key_hex).unwrap(),
+                })
+                .collect(),
+        };
+        committee.domain.committee_root = committee.computed_root().unwrap();
+        let store = postfiat_storage::NodeStore::new(&data_dir);
+        let mut ledger = store.read_ledger().unwrap();
+        ledger.fastswap_committees.push(committee);
+        ledger.fastswap_activation_height = Some(1);
+        store.write_ledger(&ledger).unwrap();
+        let port = free_port();
+        let ready = root.join(format!("ready-{enabled}"));
+        let mut server = spawn_rpc_serving(&data_dir, &ready, port, false, requests.len());
+        wait_for_file(&ready);
+        let responses = requests.map(|(method, field)| {
+            let request = RpcRequest::empty("read", method)
+                .with_param(field, &key)
+                .unwrap();
+            (method, rpc_call(port, &request))
+        });
+        assert!(server.wait().unwrap().success());
+        let outcomes = responses.map(|(method, r)| (method, r.ok, r.error));
+        assert!(
+            outcomes.iter().all(|(_, ok, _)| *ok == enabled),
+            "{outcomes:?}"
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+}
