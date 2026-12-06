@@ -112,8 +112,10 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         ["genesis-digest", file] => {
             let bytes = bounded_read(file, 1024 * 1024)?;
-            let genesis = postfiat_types::Genesis::from_json(std::str::from_utf8(&bytes)
-                .map_err(|_| "invalid genesis text")?).map_err(|error| error.to_string())?;
+            let genesis = postfiat_types::Genesis::from_json(
+                std::str::from_utf8(&bytes).map_err(|_| "invalid genesis text")?,
+            )
+            .map_err(|error| error.to_string())?;
             println!("{}", postfiat_execution::genesis_hash(&genesis));
             Ok(())
         }

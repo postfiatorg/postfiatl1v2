@@ -29,6 +29,18 @@ pub(crate) fn fixture_genesis(chain: impl Into<String>) -> Genesis {
 pub(crate) fn fixture_profile(mut genesis: Genesis) -> Genesis {
     if root_fixture_enabled() {
         genesis.root_account_hash = Some(postfiat_types::root_accounts::ChainHash::Sha3_384);
+        #[cfg(feature = "new-devnet-accounts")]
+        {
+            use postfiat_types::root_accounts::{GovernanceMember, GovernanceRoster};
+            static ROSTER: std::sync::OnceLock<GovernanceRoster> = std::sync::OnceLock::new();
+            genesis.account_governance = Some(ROSTER.get_or_init(|| {
+                let key = postfiat_crypto_provider::signature::root_key_from_seeds(&[193; 96]);
+                GovernanceRoster {
+                    members: vec![GovernanceMember { id: "fixture-governor".into(), public_key_hex: bytes_to_hex(&key.public_key) }],
+                    threshold: 1,
+                }
+            }).clone());
+        }
     }
     genesis
 }
@@ -476,6 +488,30 @@ mod appointment_invariants {
             epoch: 1,
         });
         account
+    }
+
+    #[test]
+    fn discretionary_authority_and_fee_headroom_are_checked_separately() {
+        let mut genesis = Genesis::new("account-window");
+        genesis.root_account_hash = Some(ChainHash::Sha3_384);
+        genesis.account_window_blocks = std::num::NonZeroU64::new(10);
+        let mut payer = bound(&RootAddress([21; 32]).to_string(), "12".repeat(2592));
+        let auth = payer.root_authority.as_mut().unwrap();
+        auth.epochs.push(postfiat_types::root_accounts::EverydayEpoch {
+            epoch: 1, everyday_scheme: EVERYDAY.algorithm_id().into(), public_key_hex: payer.public_key_hex.clone().unwrap(),
+            guard: false, active_from_height: 1, superseded_at_height: None,
+        });
+        crate::check_guarded_debit(&genesis, &mut payer, 1, 60, true).unwrap();
+        let auth = payer.root_authority.as_mut().unwrap();
+        auth.epochs[0].guard = true;
+        auth.spending.limit = Some(100);
+        let before = payer.clone();
+        assert_eq!(crate::check_guarded_debit(&genesis, &mut payer, 10, 1, true), Err("guard_requires_root"));
+        assert_eq!(crate::check_guarded_debit(&genesis, &mut payer, 10, 41, false), Err("guard_limit_exceeded"));
+        assert_eq!(payer, before);
+        crate::check_guarded_debit(&genesis, &mut payer, 10, 40, false).unwrap();
+        crate::check_guarded_debit(&genesis, &mut payer, 11, 100, false).unwrap();
+        assert_eq!(payer.root_authority.unwrap().spending.used, 100);
     }
 
     #[test]

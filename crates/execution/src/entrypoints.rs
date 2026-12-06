@@ -2399,7 +2399,7 @@ fn execute_nft_transaction_inner(
     source.balance = source_after_fee;
     source.sequence = expected_sequence;
 
-    let native = u128::from(transaction.unsigned.fee) + 0;
+    let native = u128::from(transaction.unsigned.fee);
     if let Err(code) = check_guarded_debit(genesis, source, block_height, native, true) {
         return Receipt::rejected(tx_id, code, "account spending policy");
     }
