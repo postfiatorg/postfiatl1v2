@@ -14,20 +14,20 @@ use postfiat_rpc_sdk::{
     atomic_swap_transaction_tx_id, batch_archive_request, blocks_request_from_height,
     book_offers_request, bridge_batch_domain_request, bridge_batch_pause_request,
     bridge_batch_resume_request, bridge_batch_transfer_request, bridge_status_request,
-    decode_atomic_swap_fee_quote_summary, decode_atomic_swap_finality_summary,
+    decode_atomic_swap_fee_quote_summary, decode_atomic_swap_finality_summary_at,
     decode_atomic_swap_mempool_submit_entry, decode_transfer_fee_quote_summary,
-    escrow_fee_quote_request, escrow_info_request, fastlane_asset_control_apply_request,
-    fastlane_asset_control_catch_up_request, fastlane_asset_control_prepare_request,
-    fastlane_asset_control_preview_request, fastlane_exit_request, fastswap_apply_request,
-    fastswap_cancel_apply_request, fastswap_capabilities_request, fastswap_catch_up_request,
-    fastswap_checkpoint_status_request, fastswap_commit_request, fastswap_commit_round_request,
-    fastswap_effects_request, fastswap_new_round_vote_request, fastswap_objects_request,
-    fastswap_policy_by_hash_request, fastswap_policy_by_pair_request, fastswap_precommit_request,
-    fastswap_prepare_request, fastswap_preview_request, fastswap_propose_round_request,
-    fastswap_status_request, fastswap_votes_request, fee_request, issuer_nfts_request,
-    ledger_request, manifests_request, market_ops_status_request, mempool_batch_request,
-    mempool_status_request, mempool_submit_fastlane_primary_finality_request,
-    mempool_submit_fastlane_primary_request,
+    decode_tx_finality_summary_at, escrow_fee_quote_request, escrow_info_request,
+    fastlane_asset_control_apply_request, fastlane_asset_control_catch_up_request,
+    fastlane_asset_control_prepare_request, fastlane_asset_control_preview_request,
+    fastlane_exit_request, fastswap_apply_request, fastswap_cancel_apply_request,
+    fastswap_capabilities_request, fastswap_catch_up_request, fastswap_checkpoint_status_request,
+    fastswap_commit_request, fastswap_commit_round_request, fastswap_effects_request,
+    fastswap_new_round_vote_request, fastswap_objects_request, fastswap_policy_by_hash_request,
+    fastswap_policy_by_pair_request, fastswap_precommit_request, fastswap_prepare_request,
+    fastswap_preview_request, fastswap_propose_round_request, fastswap_status_request,
+    fastswap_votes_request, fee_request, issuer_nfts_request, ledger_request, manifests_request,
+    market_ops_status_request, mempool_batch_request, mempool_status_request,
+    mempool_submit_fastlane_primary_finality_request, mempool_submit_fastlane_primary_request,
     mempool_submit_signed_atomic_swap_transaction_finality_request,
     mempool_submit_signed_atomic_swap_transaction_json_request,
     mempool_submit_signed_escrow_transaction_json_request,
@@ -47,13 +47,14 @@ use postfiat_rpc_sdk::{
     shield_batch_spend_request, shield_batch_swap_json_request,
     shield_batch_swap_json_request_for_height, shield_batch_swap_request, shield_disclose_request,
     shield_scan_request, shield_turnstile_request, status_request, transfer_fee_quote_request,
-    tx_request_with_audit, validate_local_keys_request,
+    tx_request_with_audit, validate_archive_window_response_at, validate_blocks_response_at,
+    validate_ledger_response_at, validate_local_keys_request,
     validate_market_ops_status_response_for_request, validate_owned_certificate_response,
     validate_owned_objects_response, validate_owned_recovery_status_response,
     validate_request_file, validate_response_file, validate_response_kind_with_context,
-    validate_shield_batch_swap_response_for_height, validators_request, vault_bridge_route_request,
-    vault_bridge_status_request, verify_blocks_request, verify_bridge_request,
-    verify_mempool_request, verify_shielded_request, verify_state_request,
+    validate_shield_batch_swap_response_for_height, validators_request_at,
+    vault_bridge_route_request, vault_bridge_status_request, verify_blocks_request,
+    verify_bridge_request, verify_mempool_request, verify_shielded_request, verify_state_request,
     wallet_backup_from_master_seed, wallet_dual_sign_fastswap_intent_with_fee_limit,
     wallet_fastpay_transfer_certificate_digest_v3, wallet_fastpay_transfer_lock_id_v1,
     wallet_fastpay_unwrap_certificate_digest_v3, wallet_fastpay_unwrap_lock_id_v1,
@@ -70,8 +71,8 @@ use postfiat_rpc_sdk::{
     wallet_sign_payment_v2_from_fields_with_fee_limit,
     wallet_sign_transfer_from_quote_with_fee_limit, wallet_verify_fastpay_apply_ack_v1,
     write_request_file, BatchArchiveValidationContext, BridgeBatchDomainParams,
-    BridgeBatchTransferParams, MarketOpsStatusParams, NavcoinBridgeClaimsParams,
-    NavcoinBridgePacketParams, NavcoinBridgePacketPreflightParams,
+    BridgeBatchTransferParams, FinalityCommitteeAtHeight, MarketOpsStatusParams,
+    NavcoinBridgeClaimsParams, NavcoinBridgePacketParams, NavcoinBridgePacketPreflightParams,
     NavcoinBridgeReceiptReplayParams, NavcoinBridgeSupplyStatusParams, OwnedCertificateSelector,
     OwnedObjectsParams, OwnedRecoveryStatusParams, RpcRequest, RpcRequestKind, RpcResponseKind,
     VaultBridgeStatusParams, WalletBackupFile, WalletSignPaymentV2Fields, METHOD_ACCOUNT,
@@ -359,7 +360,7 @@ fn write_request(flags: &[String]) -> Result<(), String> {
             optional_u64_flag(flags, "--from-height")?,
             optional_usize_flag(flags, "--limit")?,
         ),
-        METHOD_VALIDATORS => validators_request(id),
+        METHOD_VALIDATORS => validators_request_at(id, optional_u64_flag(flags, "--height")?),
         METHOD_MANIFESTS => manifests_request(id),
         METHOD_BATCH_ARCHIVE => batch_archive_request(
             id,
@@ -1133,6 +1134,32 @@ fn validate_request(flags: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrustedFinalityRange {
+    genesis_hash: String,
+    activation_height: u64,
+    committees: Vec<TrustedHeight>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrustedHeight {
+    height: u64,
+    validators: Vec<String>,
+    registry_root: String,
+}
+
+fn single_committee<'a>(
+    range: Option<&'a [FinalityCommitteeAtHeight<'a>]>,
+) -> Result<Option<&'a FinalityCommitteeAtHeight<'a>>, String> {
+    match range {
+        None => Ok(None),
+        Some([ctx]) => Ok(Some(ctx)),
+        _ => Err("expected one committee for a finality response".into()),
+    }
+}
+
 fn validate_response(flags: &[String]) -> Result<(), String> {
     let input = flag_value(flags, "--input").ok_or("missing --input")?;
     let require_ok = has_flag(flags, "--require-ok");
@@ -1182,6 +1209,42 @@ fn validate_response(flags: &[String]) -> Result<(), String> {
     let archive_context = batch_archive_context(expected_kind, domain_context.as_ref())?;
     let response = validate_response_file(input, expected_id, require_ok)
         .map_err(|error| format!("response validation failed at {input}: {error}"))?;
+    let trusted: Option<TrustedFinalityRange> = flag_value(flags, "--finality-committees")
+        .map(|path| {
+            let bytes = fs::read(path).map_err(|e| e.to_string())?;
+            serde_json::from_slice(&bytes)
+                .map_err(|e| format!("invalid trusted finality committees: {e}"))
+        })
+        .transpose()?;
+    let committees = trusted.as_ref().map(|range| {
+        range
+            .committees
+            .iter()
+            .map(|row| FinalityCommitteeAtHeight {
+                genesis_hash: &range.genesis_hash,
+                activation_height: Some(range.activation_height),
+                height: row.height,
+                validators: &row.validators,
+                registry_root: &row.registry_root,
+            })
+            .collect::<Vec<_>>()
+    });
+    if committees.is_some()
+        && !matches!(
+            expected_kind,
+            Some(
+                RpcResponseKind::Blocks
+                    | RpcResponseKind::Ledger
+                    | RpcResponseKind::ArchiveWindow
+                    | RpcResponseKind::Tx
+                    | RpcResponseKind::MempoolSubmitSignedAtomicSwapTransactionFinality
+            )
+        )
+    {
+        return Err(
+            "--finality-committees requires a block range or finality response kind".into(),
+        );
+    }
     if let Some(expected_kind) = expected_kind {
         if expected_kind == RpcResponseKind::AtomicSwapFeeQuote {
             let request = bound_request.as_ref().ok_or(
@@ -1212,14 +1275,39 @@ fn validate_response(flags: &[String]) -> Result<(), String> {
             let request = bound_request.as_ref().ok_or(
                 "atomic swap finality response validation requires --request-file for exact request binding",
             )?;
-            let finality = decode_atomic_swap_finality_summary(&response, request)
-                .map_err(|error| format!("response validation failed at {input}: {error}"))?;
+            let finality = decode_atomic_swap_finality_summary_at(
+                &response,
+                request,
+                single_committee(committees.as_deref())?,
+            )
+            .map_err(|error| format!("response validation failed at {input}: {error}"))?;
             validate_response_domain(
                 domain_context.as_ref(),
                 &finality.chain_id,
                 &finality.genesis_hash,
                 finality.protocol_version,
             )?;
+        } else if let Some(range) = committees.as_deref() {
+            match expected_kind {
+                RpcResponseKind::Ledger => validate_ledger_response_at(&response, range),
+                RpcResponseKind::ArchiveWindow => {
+                    validate_archive_window_response_at(&response, range)
+                }
+                RpcResponseKind::Blocks => validate_blocks_response_at(&response, range),
+                RpcResponseKind::Tx => {
+                    let [ctx] = range else {
+                        return Err("expected one tx finality committee".into());
+                    };
+                    decode_tx_finality_summary_at(&response, ctx).map(|_| ())
+                }
+                _ => {
+                    return Err(
+                        "--finality-committees requires a block range or finality response kind"
+                            .into(),
+                    )
+                }
+            }
+            .map_err(|e| format!("response validation failed at {input}: {e}"))?;
         } else if expected_kind == RpcResponseKind::MarketOpsStatus {
             let request = bound_request.as_ref().ok_or(
                 "market_ops_status response validation requires --request-file for asset and epoch binding",
@@ -2965,8 +3053,9 @@ fn print_usage() {
     eprintln!(
         r#"usage:
   postfiat-rpc-sdk request --method METHOD --id ID --output PATH [method flags]
+  postfiat-rpc-sdk request --method validators --id ID --output PATH [--height N]
   postfiat-rpc-sdk validate-request --input PATH [--expect-id ID] [--expect-kind KIND] [--validators N]
-  postfiat-rpc-sdk validate-response --input PATH [--expect-id ID] [--require-ok] [--expect-kind KIND] [--request-file PATH] [--validators N] [--chain-id ID --genesis-hash HEX --protocol-version N] [--block-height N [--sound-circuits-activation-height N]]
+  postfiat-rpc-sdk validate-response --input PATH [--expect-id ID] [--require-ok] [--expect-kind KIND] [--request-file PATH] [--finality-committees PATH] [--validators N] [--chain-id ID --genesis-hash HEX --protocol-version N] [--block-height N [--sound-circuits-activation-height N]]
   postfiat-rpc-sdk wallet-backup --chain-id ID (--master-seed-hex HEX | --master-seed-hex-file PATH) [--account-index N] --output PATH
   postfiat-rpc-sdk wallet-identity --backup-file PATH --output PATH
   Fee-bearing wallet-sign commands accept [--max-signed-fee-atoms N] (default 100000).
@@ -3000,6 +3089,7 @@ Atomic_settlement_template request supports --left-owner, --left-recipient, --le
 Atomic_swap_fee_quote supports --rfq-hash, --market-envelope-hash, --nav-epoch, --expires-at-height, --swap-nonce, and --leg-N-owner/recipient/issuer/asset-id/amount for N=0,1.
 Atomic swap submit supports exactly one of --signed-atomic-swap-transaction-json or --signed-atomic-swap-transaction-json-file. Finality submit additionally requires --proxy-required-current-height, --proxy-required-state-root, and --proxy-required-parent-hash, with optional --proxy-readiness-timeout-ms.
 Validating atomic swap quote, raw-submit, or finality responses requires --request-file so the response is bound to the exact request and signed body; --chain-id, --genesis-hash, and --protocol-version may be supplied together to assert its chain domain.
+The validators request accepts --height N. For blocks, ledger, archive_window, tx and atomic swap finality, validate-response accepts --finality-committees PATH. Supply an independently trusted JSON object with genesis_hash, activation_height, and committees in block order. Each entry has height, validators (ordered names), and registry_root.
 Any validate-response call given --request-file is bound to that request: the response id must equal the request id, --expect-id must agree with it if also given, and --expect-kind defaults to (and is checked against) the request method.
 Offer_info request supports --offer-id. Account_offers request supports --account, --state, and --limit. Book_offers request supports --taker-gets-asset-id, --taker-pays-asset-id, and --limit.
 Escrow_info request supports --escrow-id. Account_escrows request supports --account, --role, --state, and --limit.

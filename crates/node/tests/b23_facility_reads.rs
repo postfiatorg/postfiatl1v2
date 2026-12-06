@@ -258,7 +258,7 @@ impl Fixture {
                     validators: vec![],
                     quorum: 0,
                     registry_root: String::new(),
-                    votes: vec![],
+                    votes: vec![].into(),
                 },
                 consensus_v2_commit: None,
                 block_hash: "22".repeat(48),

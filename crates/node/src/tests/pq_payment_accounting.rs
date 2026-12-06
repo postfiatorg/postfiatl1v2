@@ -756,6 +756,8 @@ fn two_wallets_settle_both_assets_and_reconcile_every_certified_block() {
                     .header
                     .certificate
                     .votes
+                    .legacy()
+                    .unwrap()
                     .iter()
                     .filter(|v| v.accept)
                     .count()

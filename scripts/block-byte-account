@@ -36,6 +36,9 @@ import json
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
+from postfiat_rpc.compact_votes import commit_vote_slots, compact_positions, compact_records
+
 FRAME_CAP = 4_194_304
 # BLOCK_CERTIFICATE_FILE_SCHEMA, crates/node/src/lifecycle_queries.rs.
 CERTIFICATE_FILE_SCHEMA = "postfiat.block_certificate.v1"
@@ -125,6 +128,15 @@ def certificate_file_frame_bytes(block: dict) -> int:
     return len(json.dumps(text, ensure_ascii=False).encode()) - 2
 
 
+def vote_member(certificate, kind):
+    if "vote_set" in certificate:
+        root = certificate["registry_root"] if kind == 1 else certificate["domain"]["committee_root"]
+        positions = compact_positions(certificate, kind, certificate["validators"], root)
+        return member("vote_set", certificate["vote_set"]), len(positions)
+    votes = certificate.get("votes", [])
+    return member("votes", votes), len(votes)
+
+
 def account(block: dict, batch: dict | None) -> dict:
     header = block["header"]
     total = size(block)
@@ -133,15 +145,16 @@ def account(block: dict, batch: dict | None) -> dict:
     # Record level: header members, then the record's own members.
     for key, value in header.items():
         if key == "certificate":
-            votes = value.get("votes", [])
-            parts.append(("block certificate: votes", member("votes", votes), len(votes)))
-            parts.append(("block certificate: other fields", member(key, value) - member("votes", votes), None))
+            vote_bytes, count = vote_member(value, 1)
+            parts.append(("block certificate: votes", vote_bytes, count))
+            parts.append(("block certificate: other fields", member(key, value) - vote_bytes, None))
         elif key == "consensus_v2_commit" and value:
             rest = member(key, value)
             for name in ("prepare_qc", "precommit_qc"):
                 qc = value[name]
-                parts.append((f"{name}: votes", member("votes", qc["votes"]), len(qc["votes"])))
-                parts.append((f"{name}: other fields", member(name, qc) - member("votes", qc["votes"]), None))
+                vote_bytes, count = vote_member(qc, 2 if name == "prepare_qc" else 3)
+                parts.append((f"{name}: votes", vote_bytes, count))
+                parts.append((f"{name}: other fields", member(name, qc) - vote_bytes, None))
                 rest -= member(name, qc)
             for name in ("proposal", "prior_qcs", "timeout_certificate"):
                 if name in value:
@@ -163,17 +176,33 @@ def account(block: dict, batch: dict | None) -> dict:
     order = ("block certificate", "prepare_qc", "precommit_qc", "commit", "late votes", "header", "record")
     parts.sort(key=lambda part: next(i for i, prefix in enumerate(order) if part[0].startswith(prefix)))
 
-    votes = {}
-    cert_votes = header["certificate"].get("votes", [])
-    if cert_votes:
-        votes["block certificate vote (BlockCertificateVote)"] = cert_votes[0]
-    for name in ("prepare_qc", "precommit_qc"):
-        if commit.get(name, {}).get("votes"):
-            votes[f"{name} vote (ConsensusV2Vote)"] = commit[name]["votes"][0]
-    if (commit.get("timeout_certificate") or {}).get("votes"):
-        votes["timeout vote (ConsensusV2TimeoutVote)"] = commit["timeout_certificate"]["votes"][0]
     vote_tables = {}
-    for name, vote in votes.items():
+    certificate = header["certificate"]
+    vote_slots = [("block certificate", certificate, 1), *commit_vote_slots(commit)]
+    for label, cert, kind in vote_slots:
+        if "vote_set" in cert or "signature_set" in cert:
+            root = cert["registry_root"] if kind == 1 else cert["domain"]["committee_root"]
+            names = commit["prepare_qc"]["validators"] if kind == 5 else cert["validators"]
+            _, _, signature_length = compact_records(cert, kind, names, root)[0]
+            fields = [("signer_position", 2), ("scheme_tag", 1), ("signature_length", 2),
+                      ("signature", signature_length)]
+            vote_tables[f"{label} vote (compact binary record)"] = {
+                "bytes": sum(n for _, n in fields),
+                "signature_decoded_bytes": signature_length,
+                "public_key_decoded_bytes": 0,
+                "fields": fields,
+            }
+            continue
+        if kind == 5:
+            vote_type = "ConsensusV2Signature"
+            vote = cert["signature"]
+        else:
+            if not cert.get("votes"):
+                continue
+            vote_type = {1: "BlockCertificateVote", 2: "ConsensusV2Vote", 3: "ConsensusV2Vote",
+                         4: "ConsensusV2TimeoutVote"}[kind]
+            vote = cert["votes"][0]
+        name = f"{label} vote ({vote_type})"
         rows = flatten(vote)
         if sum(n for _, n in rows) != size(vote):
             raise SystemExit(f"internal: {name} rows do not add up")

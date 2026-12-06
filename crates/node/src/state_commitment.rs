@@ -2044,6 +2044,7 @@ fn assert_genesis_commitment_inventory_complete(genesis: &Genesis) {
         pfusdc_source_series_activation_height: _,
         atomic_swap_activation_height: _,
         consensus_v2_activation_height: _,
+        compact_vote_activation_height: _,
         // Committed through the genesis hash; the live records are ledger state.
         external_lanes: _,
         external_lane_export_root_activation_height: _,

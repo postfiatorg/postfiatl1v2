@@ -317,7 +317,7 @@ fn certificate_replay_refuses_a_release_cap_amendment_for_an_unconfigured_lane()
                 validators: Vec::new(),
                 quorum: 0,
                 registry_root: String::new(),
-                votes: Vec::new(),
+                votes: Vec::new().into(),
             },
             consensus_v2_commit: None,
             block_hash: String::new(),

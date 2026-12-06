@@ -288,16 +288,28 @@ pub(super) fn verify_blocks_from_store(
                 &format!("block {} certificate replay", block.header.height),
             )?;
         }
+        let compact_committee;
+        let (certificate_validators, signing_registry) =
+            if genesis.compact_votes_at(block.header.height) {
+                compact_committee = consensus_artifacts::vote_registry_at(
+                    &certificate_governance,
+                    &certificate_validator_registry,
+                    block.header.height,
+                )?;
+                (&compact_committee.0, &compact_committee.1)
+            } else {
+                (&certificate_validators, &certificate_validator_registry)
+            };
         verify_block_certificate_evidence(
             &genesis,
             block,
-            &certificate_validator_registry,
-            &certificate_validators,
+            signing_registry,
+            certificate_validators,
         )?;
         attendance_committees.record(
             block.header.height,
-            &certificate_validators,
-            &certificate_validator_registry,
+            certificate_validators,
+            signing_registry,
         );
         crate::block_clock::validate_replayed_block_clock(
             &genesis,
@@ -346,16 +358,17 @@ pub(super) fn verify_blocks_from_store(
             let validators = certificate_validators
                 .iter()
                 .map(|validator_id| {
-                    let record =
-                        validator_registry_record(&certificate_validator_registry, validator_id)?;
+                    let record = validator_registry_record(signing_registry, validator_id)?;
                     Ok(postfiat_ordering_fast::ConsensusV2Validator {
                         validator_id: validator_id.clone(),
                         public_key_hex: record.public_key_hex.clone(),
                     })
                 })
                 .collect::<io::Result<Vec<_>>>()?;
-            let validators = postfiat_ordering_fast::ConsensusV2ValidatorSet::try_new(validators)
-                .map_err(invalid_data)?;
+            let mut validators =
+                postfiat_ordering_fast::ConsensusV2ValidatorSet::try_new(validators)
+                    .map_err(invalid_data)?;
+            validators.compact_vote_activation_height = genesis.compact_vote_activation_height;
             let committee_epoch = 1u64
                 .checked_add(
                     certificate_governance
@@ -1718,6 +1731,10 @@ pub(super) fn governance_with_due_validator_registry_activations(
     genesis: &Genesis,
     block_height: u64,
 ) -> io::Result<GovernanceState> {
+    if genesis.compact_votes_at(block_height) {
+        return validator_set_state_for_block(store, genesis, block_height)
+            .map(|(governance, _)| governance);
+    }
     let mut governance = store.read_governance()?;
     let _ = activate_due_validator_registry_updates_for_commit(
         store,
@@ -1752,6 +1769,27 @@ pub(super) fn validator_set_state_for_block_from(
     committed_registry: Option<&ValidatorRegistry>,
 ) -> io::Result<(GovernanceState, ValidatorRegistry)> {
     let mut governance = store.read_governance()?;
+    if genesis.compact_votes_at(block_height) {
+        crate::solana_exit_governance::verify_checker_activation(
+            genesis,
+            &governance,
+            || store.read_ledger(),
+            block_height,
+        )?;
+        let persisted;
+        let registry = match committed_registry {
+            Some(registry) => registry,
+            None => {
+                persisted =
+                    read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
+                &persisted
+            }
+        };
+        let (members, registry) =
+            consensus_artifacts::vote_registry_at(&governance, registry, block_height)?;
+        set_active_validator_ids(&mut governance, members)?;
+        return Ok((governance, registry));
+    }
     let due = activate_due_validator_registry_updates_from(
         store,
         genesis,
