@@ -1799,8 +1799,12 @@ fn guarded_asset_fixture_admission() {
     assert!(!paths.is_empty());
     let mut failures = Vec::new();
     for path in paths {
+        let mut frame: Vec<serde_json::Value> = serde_json::from_reader(fs::File::open(&path).unwrap()).unwrap();
+        let route_governance: Option<GovernanceState> = if frame.len() == 6 {
+            Some(serde_json::from_value(frame.pop().unwrap()).unwrap())
+        } else { None };
         let (genesis, mut ledger, height, day, dual): Pair =
-            serde_json::from_reader(fs::File::open(&path).unwrap()).unwrap();
+            serde_json::from_value(serde_json::Value::Array(frame)).unwrap();
         let label = path.file_stem().unwrap().to_str().unwrap();
         let kind = label.strip_suffix(".expired").unwrap_or(label);
         // Execution examples start partway through the route. Supply in those
@@ -1818,7 +1822,7 @@ fn guarded_asset_fixture_admission() {
         let data_dir = unique_test_dir("account-admission-pair");
         let store = NodeStore::new(&data_dir);
         store.init(&genesis, &NodeState::initialized("fixture")).unwrap();
-        let mut governance = store.read_governance().unwrap();
+        let mut governance = route_governance.unwrap_or_else(|| store.read_governance().unwrap());
         let features: &[&str] = match kind {
             "account_set" | "issued_payment_v2" => &[postfiat_types::GOVERNANCE_KIND_REQUIRE_MEMO_V2_ACTIVATION_HEIGHT],
             "bridge_hold_claim" | "bridge_hold_return" | "offer_prune_ineligible" => &[postfiat_types::GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT],
@@ -1876,7 +1880,7 @@ fn guarded_asset_fixture_admission() {
                 }).map(|_| ()),
             }
         };
-        if label.ends_with(".relay") || label.ends_with(".expired") || matches!(kind, "external_lane_release_v1" | "bridge_hold_claim" | "escrow_finish" | "offer_prune_ineligible" | "pftl_uniswap_destination_consume" | "pftl_uniswap_refund_source" | "pftl_uniswap_return_import") {
+        if kind == "solana_bridge_proof_v1" || label.ends_with(".relay") || label.ends_with(".expired") || matches!(kind, "external_lane_release_v1" | "bridge_hold_claim" | "escrow_finish" | "offer_prune_ineligible" | "pftl_uniswap_destination_consume" | "pftl_uniswap_refund_source" | "pftl_uniswap_return_import") {
             let sender = day["unsigned"]["source"].as_str().unwrap();
             let initial_queue = store.read_mempool().unwrap();
             let mut scratch = ledger.clone();

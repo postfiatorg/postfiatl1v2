@@ -303,7 +303,7 @@ fn verify_account_signature(
 fn everyday_asset_needs_root(ledger: &LedgerState, op: &AssetTransactionOperation, height: u64) -> bool {
     use AssetTransactionOperation::*;
     match op {
-        FundProtection(_) | ExternalLaneReleaseV1(_) | BridgeHoldClaim(_)
+        FundProtection(_) | ExternalLaneReleaseV1(_) | BridgeHoldClaim(_) | SolanaBridgeProof(_)
         | PftlUniswapDestinationConsume(_) | PftlUniswapRefundSource(_) | PftlUniswapReturnImport(_) => false,
         VaultBridgeDepositClaim(claim) => ledger
             .vault_bridge_deposit(&claim.asset_id, &claim.evidence_root)
