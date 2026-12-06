@@ -2767,7 +2767,7 @@ fn verify_validator_change_id(genesis: &Genesis, batch: &GovernanceActionBatch) 
     Ok(())
 }
 
-pub(super) fn verify_governance_action_batch_id(
+pub fn verify_governance_action_batch_id(
     genesis: &Genesis,
     batch: &GovernanceActionBatch,
 ) -> io::Result<()> {

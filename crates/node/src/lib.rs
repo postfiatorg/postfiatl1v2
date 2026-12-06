@@ -683,7 +683,7 @@ use consensus_artifacts::{
     verify_block_certificate_vote, verify_block_certificate_vote_for_evidence,
     verify_block_timeout_certificate_material, verify_block_timeout_vote_for_target,
     verify_bridge_action_batch_id, verify_external_block_certificate,
-    verify_external_block_certificate_timed, verify_governance_action_batch_id,
+    verify_external_block_certificate_timed,
     verify_governance_amendment_evidence, verify_hotstuff_timeout_certificate,
     verify_operator_manifest_record, verify_preverified_external_block_certificate_timed,
     write_amendment_file, write_batch_file, write_bridge_action_batch_file,

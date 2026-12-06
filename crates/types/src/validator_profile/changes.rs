@@ -97,6 +97,57 @@ impl ValidatorEpoch {
 }
 
 impl ValidatorGenesis {
+    /// Roster that must authorize a proposed change, including earlier pending activations.
+    pub fn epoch_before_change(
+        &self,
+        journal: &[ValidatorChange],
+        included: u64,
+        first_effective: u64,
+        change: &Change,
+    ) -> Result<ValidatorEpoch, String> {
+        let pending = effective_schedule(journal);
+        let pending = pending
+            .into_iter()
+            .filter(|c| c.first_effective > included)
+            .collect::<Vec<_>>();
+        let mut epoch = self.epoch_at(journal, included)?;
+        match change {
+            Change::Admit { .. } | Change::Remove { .. } | Change::Rotate { .. }
+                if !pending.is_empty() =>
+            {
+                return Err("validator change conflicts with pending schedule".into())
+            }
+            Change::Retire {
+                cancel_rotation_nonce,
+                ..
+            } => {
+                let rotation = pending
+                    .iter()
+                    .copied()
+                    .find(|c| !matches!(c.change, Change::Retire { .. }));
+                if let Some(nonce) = cancel_rotation_nonce {
+                    if rotation.map(|c| c.nonce) != Some(*nonce) {
+                        return Err(
+                            "vote switch cancellation does not name the pending rotation".into(),
+                        );
+                    }
+                } else if let Some(rotation) = rotation {
+                    if rotation.first_effective >= first_effective {
+                        return Err("vote switch conflicts with a pending rotation".into());
+                    }
+                    epoch.apply(rotation)?;
+                }
+                if pending.iter().any(|c| {
+                    matches!(c.change, Change::Retire { .. }) && first_effective > c.first_effective
+                }) {
+                    return Err("vote switch cannot postpone the pending activation".into());
+                }
+            }
+            _ => {}
+        }
+        Ok(epoch)
+    }
+
     /// Caller supplies the committed journal. A change in block H can first
     /// affect signatures in H+1. A past query never consults the current key file.
     pub fn epoch_at(
@@ -267,47 +318,8 @@ impl ValidatorChange {
         {
             return Err("invalid validator change height or nonce".into());
         }
-        let pending = effective_schedule(journal);
-        let pending = pending
-            .into_iter()
-            .filter(|c| c.first_effective > included)
-            .collect::<Vec<_>>();
-        let mut epoch = profile.epoch_at(journal, included)?;
-        match &self.change {
-            Change::Admit { .. } | Change::Remove { .. } | Change::Rotate { .. }
-                if !pending.is_empty() =>
-            {
-                return Err("validator change conflicts with pending schedule".into())
-            }
-            Change::Retire {
-                cancel_rotation_nonce,
-                ..
-            } => {
-                let rotation = pending
-                    .iter()
-                    .copied()
-                    .find(|c| !matches!(c.change, Change::Retire { .. }));
-                if let Some(nonce) = cancel_rotation_nonce {
-                    if rotation.map(|c| c.nonce) != Some(*nonce) {
-                        return Err(
-                            "vote switch cancellation does not name the pending rotation".into(),
-                        );
-                    }
-                } else if let Some(rotation) = rotation {
-                    if rotation.first_effective >= self.first_effective {
-                        return Err("vote switch conflicts with a pending rotation".into());
-                    }
-                    epoch.apply(rotation)?;
-                }
-                if pending.iter().any(|c| {
-                    matches!(c.change, Change::Retire { .. })
-                        && self.first_effective > c.first_effective
-                }) {
-                    return Err("vote switch cannot postpone the pending activation".into());
-                }
-            }
-            _ => {}
-        }
+        let mut epoch =
+            profile.epoch_before_change(journal, included, self.first_effective, &self.change)?;
         if (epoch.scheme != ACTIVE
             && matches!(self.change, Change::Retire { .. } | Change::Rotate { .. }))
             || self.previous_roster != bytes_to_hex(&epoch.digest(hash)?)
