@@ -1169,7 +1169,7 @@ fn validate_asset_fee_quote_result(result: &Value) -> Result<(), RpcResponseVali
     optional_u64_result_field(result, "sender_balance_after_fee")?;
     bool_field(result, "sender_meets_reserve_after_fee")?;
     validate_asset_operation_fields(field(result, "operation")?, transaction_kind,
-        response_account_algorithm(string_field(result, "source")?, transaction_kind, false))?;
+        response_account_algorithm(string_field(result, "source")?, transaction_kind))?;
     Ok(())
 }
 
@@ -3731,11 +3731,10 @@ fn validate_mempool_batch_result(result: &Value) -> Result<(), RpcResponseValida
     Ok(())
 }
 
-fn response_account_algorithm(owner: &str, kind: &str, paired_business: bool) -> &'static str {
+fn response_account_algorithm(owner: &str, kind: &str) -> &'static str {
     use postfiat_types::root_accounts::{RootAddress, EVERYDAY, ROOT};
     if cfg!(feature = "new-devnet-accounts") && RootAddress::is_canonical(owner) {
-        if matches!(kind, "appoint_everyday_key" | "replace_everyday_key" | "set_fastpay_guard" | "root_native_payment")
-            || (paired_business && is_supported_asset_transaction_kind(kind)) {
+        if matches!(kind, "appoint_everyday_key" | "replace_everyday_key" | "set_fastpay_guard" | "root_native_payment") {
             ROOT.algorithm_id()
         } else {
             EVERYDAY.algorithm_id()
@@ -3751,7 +3750,11 @@ fn validate_account_algorithm(unsigned: &Value) -> Result<(), RpcResponseValidat
         TRANSPARENT_TRANSFER_KIND | PAYMENT_V2_TRANSACTION_KIND => "from",
         _ => "source",
     };
-    let expected = response_account_algorithm(string_field(unsigned, owner_field)?, kind, unsigned.get("root_business").is_some_and(Value::is_object));
+    let owner = string_field(unsigned, owner_field)?;
+    let expected = if cfg!(feature = "new-devnet-accounts") && postfiat_types::root_accounts::RootAddress::is_canonical(owner)
+        && is_supported_asset_transaction_kind(kind) && unsigned.get("root_business").is_some_and(Value::is_object) {
+        postfiat_types::root_accounts::ROOT.algorithm_id()
+    } else { response_account_algorithm(owner, kind) };
     expect_string_eq(unsigned, "signature_algorithm_id", expected)
 }
 
