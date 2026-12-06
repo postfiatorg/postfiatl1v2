@@ -614,7 +614,8 @@ fn drive_local_six(
         .map(|(index, port)| (format!("validator-{index}"), format!("127.0.0.1:{port}")))
         .collect::<BTreeMap<_, _>>();
     let transport = TcpFastSwapTransportV1::new(endpoints, Duration::from_secs(20))
-        .expect("FastSwap TCP transport");
+        .expect("FastSwap TCP transport")
+        .for_committee(&committee);
 
     let preview_started = Instant::now();
     let expected = preview_fastswap(&signed, &committee, &transport).expect("quorum preview");
