@@ -153,7 +153,7 @@ impl AdmissionSnapshot {
                 &e.transaction.unsigned.source,
                 e.transaction.unsigned.sequence,
                 false,
-                u64::from(!root),
+                u64::from(!e.transaction.unsigned.operation.is_key_edit()),
                 root,
             );
         }

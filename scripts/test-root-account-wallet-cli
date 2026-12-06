@@ -123,8 +123,6 @@ def round_trip(binaries, directory):
     assert meter() == {"limit": 10_000, "window": 0, "used": gross}
     wallet("payment-limit", *domain, "fixture-root", 3, 0, 1000, "guard", 4)
     rpc("mempool_submit_signed_asset_transaction", {"signed_asset_transaction_json": (directory / "guard").read_text()})
-    commit("tighten guard")
-    assert meter() == {"limit": 0, "window": 0, "used": gross}
     tx = {"chain_id": domain[0], "genesis_hash": domain[1], "protocol_version": int(domain[2]),
           "address_namespace": "postfiat.address.v1", "transaction_kind": "asset_create",
           "operation": "asset_create", "issuer": owner, "code": "TEST", "version": 1, "precision": 6,
@@ -138,6 +136,8 @@ def round_trip(binaries, directory):
     wallet("approve-business", "fixture-everyday-2", 4, "root-create", "create-approval")
     wallet("cosign-business", "fixture-root", "create-approval", "dual-create")
     rpc("mempool_submit_signed_asset_transaction", {"signed_asset_transaction_json": (directory / "dual-create").read_text()})
+    commit("tighten guard")
+    assert meter() == {"limit": 0, "window": 0, "used": gross}
     commit("dual asset creation")
     assert meter() == {"limit": 0, "window": 0, "used": gross}
     replay = node("verify-blocks")

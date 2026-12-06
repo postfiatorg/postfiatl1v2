@@ -2617,16 +2617,31 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
                 "root_profile_inactive",
             ));
         }
+        let edits;
+        let pending: &MempoolState = if operation.is_key_edit() {
+            edits = {
+                let mut snapshot = (*mempool.state).clone();
+                snapshot
+                    .pending_asset_transactions
+                    .retain(|e| e.transaction.unsigned.operation.is_key_edit());
+                snapshot
+            };
+            &edits
+        } else {
+            &mempool
+        };
         let (overlay, active) = crate::mempool_proposals::protective_control_view(
             &genesis,
             &ledger,
-            &mempool,
+            pending,
             block_height,
             asset_execution_compatibility,
         );
-        if mempool.pending_asset_transactions.iter().any(|entry| {
-            entry.transaction.unsigned.source == options.source && active.contains(&entry.tx_id)
-        }) {
+        if operation.is_key_edit()
+            && pending.pending_asset_transactions.iter().any(|entry| {
+                entry.transaction.unsigned.source == options.source && active.contains(&entry.tx_id)
+            })
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "account already has a pending root control",

@@ -4398,6 +4398,10 @@ impl AssetTransactionOperation {
         }
     }
 
+    pub fn is_key_edit(&self) -> bool {
+        matches!(self, Self::AppointEverydayKey(_) | Self::ReplaceEverydayKey(_) | Self::SetFastPayGuard(_))
+    }
+
     pub fn is_root_control(&self) -> bool {
         self.root_control_epoch().is_some()
     }
@@ -5128,7 +5132,7 @@ pub struct AtomicSwapLeg {
 
 impl AtomicSwapLeg {
     fn validate(&self, field: &str, algorithm: &str) -> Result<(), String> {
-        if self.root_authority.is_some() && (!cfg!(feature = "new-devnet-accounts") || algorithm != root_accounts::EVERYDAY.algorithm_id()) {
+        if self.root_authority.is_some() && (!cfg!(feature = "new-devnet-accounts") || root_accounts::everyday_scheme(algorithm).is_none()) {
             return Err(format!("{field} root authority requires an appointed-account swap"));
         }
         validate_signer_address(algorithm, &format!("{field}.owner"), &self.owner)?;
@@ -6636,7 +6640,7 @@ impl MempoolState {
     }
 
     pub fn ordinary_count(&self) -> usize {
-        self.len() - self.pending_asset_transactions.iter().filter(|entry| entry.transaction.unsigned.uses_root_authority()).count()
+        self.len() - self.pending_asset_transactions.iter().filter(|entry| entry.transaction.unsigned.operation.is_key_edit()).count()
     }
 
     pub fn is_empty(&self) -> bool {

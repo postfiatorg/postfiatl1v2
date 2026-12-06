@@ -565,32 +565,51 @@ fn admit_signed_asset_transaction_to_mempool(
                 "root_profile_inactive",
             ));
         }
+        let edit = signed.unsigned.operation.is_key_edit();
+        let mut updated = (*mempool.state).clone();
+        let mut deferred_business = Vec::new();
+        if edit {
+            // Verify edits against the other edits first. Replay later business on the new epoch.
+            (deferred_business, updated.pending_asset_transactions) =
+                std::mem::take(&mut updated.pending_asset_transactions)
+                    .into_iter()
+                    .partition(|e| {
+                        e.transaction.unsigned.uses_root_authority()
+                            && !e.transaction.unsigned.operation.is_key_edit()
+                    });
+        } else {
+            mempool.enforce_limits(&signed.unsigned.source)?;
+        }
         let (mut overlay, active) = protective_control_view(
             &genesis,
             &ledger,
-            &mempool,
+            &updated,
             block_height,
             asset_execution_compatibility,
         );
-        if mempool.pending_asset_transactions.iter().any(|e| {
-            e.transaction.unsigned.source == signed.unsigned.source && active.contains(&e.tx_id)
-        }) {
+        updated
+            .pending_asset_transactions
+            .retain(|e| !e.transaction.unsigned.uses_root_authority() || active.contains(&e.tx_id));
+        let controls = updated
+            .pending_asset_transactions
+            .iter()
+            .filter(|e| e.transaction.unsigned.operation.is_key_edit());
+        if edit
+            && controls
+                .clone()
+                .any(|e| e.transaction.unsigned.source == signed.unsigned.source)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "account already has a pending root control",
             ));
         }
-        let mut updated = (*mempool.state).clone();
-        updated
-            .pending_asset_transactions
-            .retain(|e| !e.transaction.unsigned.uses_root_authority() || active.contains(&e.tx_id));
         let limit = postfiat_types::root_accounts::MAX_PENDING_ROOT_CONTROLS;
-        if active.len() >= limit {
+        if edit && controls.count() >= limit {
             let Some(index) =
                 root_control_eviction(&updated, &signed.unsigned.source, block_height, |account| {
                     mempool.count(account) > 0
                 })
-                .filter(|_| active.len() == limit)
             else {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
@@ -636,6 +655,21 @@ fn admit_signed_asset_transaction_to_mempool(
             orchard_balances,
         };
         updated.pending_asset_transactions.push(entry.clone());
+        for pending in deferred_business {
+            if execute_asset_transaction_with_compatibility_and_orchard(
+                &genesis,
+                &mut overlay,
+                &pending.transaction,
+                block_height,
+                asset_execution_compatibility,
+                orchard_balances,
+            )
+            .accepted
+            {
+                updated.pending_asset_transactions.push(pending);
+            }
+        }
+        enforce_mempool_state_limits(&updated)?;
         retain_executable_ordinary_entries(&mut updated, &execution, &mut overlay.clone());
         mempool.append_control(&store, updated, &ledger, &execution, overlay)?;
         return Ok(entry);
@@ -1485,7 +1519,7 @@ pub(super) fn root_control_eviction(
         .pending_asset_transactions
         .iter()
         .enumerate()
-        .filter(|(_, e)| e.transaction.unsigned.uses_root_authority())
+        .filter(|(_, e)| e.transaction.unsigned.operation.is_key_edit())
         .skip(MAX_ROOT_CONTROLS_PER_BATCH)
         .filter_map(|(index, entry)| {
             let account = &entry.transaction.unsigned.source;
@@ -1512,7 +1546,8 @@ pub(super) fn protective_control_view(
         .iter()
         .filter(|e| e.transaction.unsigned.uses_root_authority())
     {
-        if owners.contains(&entry.transaction.unsigned.source) {
+        let edit = entry.transaction.unsigned.operation.is_key_edit();
+        if edit && owners.contains(&entry.transaction.unsigned.source) {
             continue;
         }
         let receipt = execute_asset_transaction_with_compatibility_and_orchard(
@@ -1524,7 +1559,9 @@ pub(super) fn protective_control_view(
             &[],
         );
         if receipt.accepted {
-            owners.insert(&entry.transaction.unsigned.source);
+            if edit {
+                owners.insert(&entry.transaction.unsigned.source);
+            }
             active.insert(entry.tx_id.clone());
         }
     }
@@ -3013,11 +3050,25 @@ pub(super) fn enforce_mempool_state_limits(mempool: &MempoolState) -> io::Result
 }
 
 fn check_pending_limits(mempool: &MempoolState, control_limit: usize) -> io::Result<()> {
+    let business = mempool
+        .pending_asset_transactions
+        .iter()
+        .filter(|e| {
+            e.transaction.unsigned.uses_root_authority()
+                && !e.transaction.unsigned.operation.is_key_edit()
+        })
+        .count();
+    if business > postfiat_types::root_accounts::MAX_PENDING_ROOT_CONTROLS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "pending root business queue full",
+        ));
+    }
     let mut control_senders = HashSet::new();
     for e in mempool
         .pending_asset_transactions
         .iter()
-        .filter(|e| e.transaction.unsigned.uses_root_authority())
+        .filter(|e| e.transaction.unsigned.operation.is_key_edit())
     {
         if !control_senders.insert(&e.transaction.unsigned.source) {
             return Err(io::Error::new(
@@ -3074,7 +3125,7 @@ fn check_pending_limits(mempool: &MempoolState, control_limit: usize) -> io::Res
         }
     }
     for entry in &mempool.pending_asset_transactions {
-        if entry.transaction.unsigned.uses_root_authority() {
+        if entry.transaction.unsigned.operation.is_key_edit() {
             continue;
         }
         let count = by_sender
@@ -3730,7 +3781,8 @@ pub fn prune_unexecutable_mempool_entries(data_dir: &Path) -> io::Result<usize> 
     let mut kept_controls = Vec::new();
     let mut owners = std::collections::BTreeSet::new();
     for entry in controls {
-        if owners.contains(&entry.transaction.unsigned.source) {
+        let edit = entry.transaction.unsigned.operation.is_key_edit();
+        if edit && owners.contains(&entry.transaction.unsigned.source) {
             continue;
         }
         if !is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)?
@@ -3744,7 +3796,9 @@ pub fn prune_unexecutable_mempool_entries(data_dir: &Path) -> io::Result<usize> 
             )
             .accepted
         {
-            owners.insert(entry.transaction.unsigned.source.clone());
+            if edit {
+                owners.insert(entry.transaction.unsigned.source.clone());
+            }
             kept_controls.push(entry);
         }
     }
