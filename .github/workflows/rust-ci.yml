@@ -43,7 +43,7 @@ jobs:
         run: cargo check --workspace --all-targets --locked
       - name: Check keyed ledger projection and journal
         run: |
-          cargo test --locked -p postfiat-types --features keyed-ledger --test keyed_ledger
+          cargo test --locked -p postfiat-types --features keyed-ledger,test-second-release --test keyed_ledger
           cargo check --locked -p postfiat-node --features keyed-ledger --all-targets
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets --features postfiat-state-engine/work-counts --locked -- -D warnings
