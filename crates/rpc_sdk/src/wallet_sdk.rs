@@ -105,18 +105,17 @@ impl WalletAccount<'_> {
         message: &[u8],
         error: &str,
     ) -> Result<Vec<u8>, WalletSdkError> {
-        #[cfg(feature = "new-devnet-accounts")]
-        let context = match self {
+        let context: std::borrow::Cow<'_, [u8]> = match self {
             Self::Legacy(_) => std::borrow::Cow::Borrowed(lane),
+            #[cfg(feature = "new-devnet-accounts")]
             Self::Appointed { epoch, .. } if lane == TX_SIGNATURE_CONTEXT => {
                 std::borrow::Cow::Owned(postfiat_types::root_accounts::everyday_context(epoch))
             }
+            #[cfg(feature = "new-devnet-accounts")]
             Self::Appointed { epoch, .. } => std::borrow::Cow::Owned(
                 postfiat_types::root_accounts::everyday_lane_context(lane, epoch),
             ),
         };
-        #[cfg(not(feature = "new-devnet-accounts"))]
-        let context = lane;
         let sig = signature::sign(key.scheme, &key.private_key, context.as_ref(), message)
             .map_err(|e| WalletSdkError::new(e.to_string()))?;
         signature::verify(key.scheme, &key.public_key, context.as_ref(), message, &sig)
