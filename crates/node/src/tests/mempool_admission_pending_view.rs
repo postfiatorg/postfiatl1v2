@@ -1438,6 +1438,24 @@ fn admission_version_backoff_has_a_fixed_attempt_budget() {
 #[cfg(feature = "new-devnet-accounts")]
 #[test]
 fn root_controls_use_the_existing_mempool_and_block_executor() {
+    exercise_root_admission(0);
+}
+
+#[test]
+#[cfg(feature = "new-devnet-accounts")]
+fn admission_cost_and_ordering_improvement() {
+    exercise_root_admission(5);
+}
+
+#[test]
+#[cfg(feature = "new-devnet-accounts")]
+#[ignore = "multi-account timing run"]
+fn admission_cost_and_ordering_improvement_timing() {
+    exercise_root_admission(45);
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+fn exercise_root_admission(member_count: usize) {
     use postfiat_rpc_sdk::root_accounts::{
         sign_control, Domain, EverydayBackup, Operation, RootBackup,
     };
@@ -1532,6 +1550,59 @@ fn root_controls_use_the_existing_mempool_and_block_executor() {
         (Operation::Appoint(key_a.consent(&domain, root.address, 0).unwrap()), 1),
         (Operation::Replace(everyday.consent(&domain, root.address, 1).unwrap()), 2),
     ] {
+        if sequence == 2 && member_count > 0 {
+            let members: Vec<_> = (0..member_count).map(|_| (
+                RootBackup::generate(&domain).unwrap(), EverydayBackup::generate().unwrap()
+            )).collect();
+            for (member, _) in &members {
+                submit_payment(&root, member, &key_a, 10_000);
+            }
+            include_pending("fund-members", member_count);
+            let measure = || {
+                view_test::set_shadow_check(false);
+                let quote = || transfer_fee_quote(TransferFeeQuoteOptions {
+                    data_dir: data_dir.clone(), from: root.address.to_string(), to: peer.address.to_string(),
+                    amount: 1, sequence: None, memo_type: None, memo_format: None, memo_data: None,
+                }).unwrap();
+                quote();
+                view_test::take_executor_runs();
+                let start = std::time::Instant::now();
+                for _ in 0..10 { quote(); }
+                let count = view_test::take_executor_runs();
+                view_test::set_shadow_check(true);
+                (count, start.elapsed())
+            };
+            let (base_runs, base_elapsed) = measure();
+            for (member, key) in &members {
+                let signed = sign_control(member, &domain,
+                    Operation::Appoint(key.consent(&domain, member.address, 0).unwrap()), 1, 0, 1500,
+                ).unwrap();
+                submit_signed_asset_transaction_json_to_mempool(SignedAssetTransactionJsonSubmitOptions {
+                    data_dir: data_dir.clone(), signed_asset_transaction_json: String::from_utf8(signed).unwrap(),
+                }).unwrap();
+            }
+            let (pending_runs, pending_elapsed) = measure();
+            eprintln!("ten quotes: empty={base_elapsed:?}, pending={pending_elapsed:?}, runs={pending_runs}");
+            let (last, key) = members.last().unwrap();
+            submit_payment(last, &peer, key, 100);
+            assert_eq!(verify_mempool(NodeOptions {data_dir: data_dir.clone()}).unwrap().pending_count, member_count + 1);
+            let mut count = member_count;
+            while count > 4 {
+                let batch_file = parent.join("round.json");
+                create_mempool_batch(MempoolBatchOptions {data_dir: data_dir.clone(), batch_file: batch_file.clone(),
+                    max_transactions: member_count + 1}).unwrap();
+                let receipts = apply_batch(ApplyBatchOptions {data_dir: data_dir.clone(), batch_file, certificate_file: None}).unwrap();
+                assert_eq!(receipts.len(), 4);
+                assert!(receipts.iter().all(|r| r.accepted));
+                count -= 4;
+                assert_eq!(store.read_mempool().unwrap().len(), count + 1);
+            }
+            include_pending("finish", count + 1);
+            assert_eq!(store.read_ledger().unwrap().account(&peer.address.to_string()).unwrap().balance, 100);
+            assert_eq!(pending_runs, base_runs);
+            fs::remove_dir_all(parent).unwrap();
+            return;
+        }
         if sequence == 2 {
             submit_payment(&root, &peer, &key_a, 10_000);
             include_pending("fund-peer", 1);
@@ -1571,15 +1642,23 @@ fn root_controls_use_the_existing_mempool_and_block_executor() {
         let limit = postfiat_types::root_accounts::MAX_ROOT_CONTROLS_PER_BATCH;
         let error = build(&domain, vec![tx.clone(); limit + 1]).unwrap_err();
         assert!(error.to_string().contains("control verification budget exceeded"));
-        if sequence == 1 {
+        if sequence == 1 && member_count == 0 {
             assert!(quote.base_asset_fee >= 2 * postfiat_types::root_accounts::ROOT_VERIFY_FEE);
             let mut pool = MempoolState::empty();
-            for index in 1..=33 {
+            for index in 1..=65 {
                 let mut member = tx.clone();
                 member.unsigned.source = postfiat_types::root_accounts::RootAddress([index; 32]).to_string();
                 pool.pending_asset_transactions.push(MempoolAssetTransactionEntry::new(index.to_string(), member));
             }
+            assert!(crate::mempool_proposals::enforce_mempool_state_limits(&pool).is_err());
+            pool.pending_asset_transactions.pop();
             crate::mempool_proposals::enforce_mempool_state_limits(&pool).unwrap();
+            let incoming = postfiat_types::root_accounts::RootAddress([65; 32]).to_string();
+            let victim = crate::mempool_proposals::root_control_eviction(&pool, &incoming, 1, |_| false).unwrap();
+            assert!(victim >= limit);
+            let protected = &pool.pending_asset_transactions[victim].transaction.unsigned.source;
+            assert_ne!(crate::mempool_proposals::root_control_eviction(&pool, &incoming, 1, |a| a == protected), Some(victim));
+            assert!(crate::mempool_proposals::root_control_eviction(&pool, &incoming, 2, |_| false).is_none());
             assert_eq!(pool.ordinary_count(), 0);
             let mut inactive = domain.clone();
             inactive.root_accounts = false;
