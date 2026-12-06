@@ -5,7 +5,7 @@ use postfiat_types::{
     FastSwapCommitteeDomainV1, FastSwapCommitteeRootV1, FastSwapCommitteeV1,
     FastSwapGovernanceBootstrapPayloadV1, FastSwapMarketEnvelopeHashV1, FastSwapOpaqueHashV1,
     FastSwapPolicyHashV1, FastSwapPolicySnapshotV1, FastSwapQuoteRoundingV1, FastSwapValidatorV1,
-    LedgerState, FASTSWAP_SCHEMA_VERSION_V1,
+    LedgerState, FASTSWAP_SCHEMA_VERSION_ML_DSA_87, FASTSWAP_SCHEMA_VERSION_V1,
 };
 use serde::Deserialize;
 use std::env;
@@ -203,6 +203,7 @@ fn main() -> Result<(), String> {
 /// members, for an activation still ahead of the tip.
 fn registry_committee(
     registry_path: &Path,
+    profile_selected: bool,
     options: &Options,
 ) -> Result<(FastSwapCommitteeV1, FastSwapChainDomainV1, u64), String> {
     let mut registry: ValidatorRegistry = read_json(registry_path)?;
@@ -216,17 +217,31 @@ fn registry_committee(
     registry
         .validators
         .sort_by(|left, right| left.node_id.cmp(&right.node_id));
+    let (scheme, schema) = if profile_selected {
+        (
+            postfiat_types::validator_profile::ACTIVE,
+            FASTSWAP_SCHEMA_VERSION_ML_DSA_87,
+        )
+    } else {
+        (
+            postfiat_crypto_provider::SignatureScheme::MlDsa65,
+            FASTSWAP_SCHEMA_VERSION_V1,
+        )
+    };
     if registry.validators.len() != 6
         || registry
             .validators
             .iter()
-            .any(|record| record.algorithm_id != "ML-DSA-65")
+            .any(|record| record.algorithm_id != scheme.algorithm_id())
         || !registry
             .validators
             .windows(2)
             .all(|pair| pair[0].node_id < pair[1].node_id)
     {
-        return Err("canonical six-member ML-DSA-65 validator registry required".into());
+        return Err(format!(
+            "canonical six-member {} validator registry required",
+            scheme.algorithm_id()
+        ));
     }
     let chain = tip_chain(&tip)?;
     let validators = registry
@@ -243,7 +258,7 @@ fn registry_committee(
     let mut committee = FastSwapCommitteeV1 {
         domain: FastSwapCommitteeDomainV1 {
             chain: chain.clone(),
-            fastswap_schema_version: FASTSWAP_SCHEMA_VERSION_V1,
+            fastswap_schema_version: schema,
             committee_epoch: 1,
             committee_root: FastSwapCommitteeRootV1::ZERO,
             validator_count: 6,
@@ -314,11 +329,16 @@ fn validate_activation_payload(
 
 fn build_payload(options: &Options) -> Result<BuiltPayload, String> {
     let ledger: LedgerState = read_json(&options.ledger)?;
+    let profile_selected = ledger.everyday_key_owners.is_some();
     let (committee, chain, tip_height) = match (&options.registry, &options.committee_file) {
-        (Some(registry), None) => registry_committee(registry, options)?,
+        (Some(registry), None) => registry_committee(registry, profile_selected, options)?,
         (None, Some(committee_file)) => recorded_committee(committee_file, &ledger, options)?,
         _ => return Err("exactly one of --registry or --committee-file is required".into()),
     };
+
+    if !committee.domain.matches_validator_profile(profile_selected) {
+        return Err("committee suite differs from the ledger profile".into());
+    }
 
     let mut rules =
         [options.asset_0_id.as_str(), options.asset_1_id.as_str()]
@@ -495,6 +515,25 @@ mod tests {
         let built = build_payload(&options(1_125, false)).expect("epoch-1 payload");
         assert_eq!(built.payload.committee.domain.committee_epoch, 1);
         assert_eq!(sha256_hex(&built.encoded), EPOCH_1_PAYLOAD_SHA256);
+    }
+
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn bootstrap_registry_uses_the_scheme_selected_by_the_ledger() {
+        use postfiat_crypto_provider::{bytes_to_hex, signature::keygen};
+        let options = options(1_125, false);
+        let suite = postfiat_types::validator_profile::ACTIVE;
+        let members = (0..6).map(|i| {
+            let key = keygen(suite).unwrap();
+            serde_json::json!({"node_id": format!("validator-{i}"), "algorithm_id": suite.algorithm_id(),
+                                "public_key_hex": bytes_to_hex(&key.public_key)})
+        }).collect::<Vec<_>>();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        serde_json::to_writer(&file, &serde_json::json!({"validators": members})).unwrap();
+        let (committee, _, _) = registry_committee(file.path(), true, &options).unwrap();
+        assert_eq!(committee.domain.signature_scheme(), Ok(suite));
+        assert!(registry_committee(file.path(), false, &options).is_err());
+        assert!(registry_committee(options.registry.as_deref().unwrap(), true, &options).is_err());
     }
 
     #[test]

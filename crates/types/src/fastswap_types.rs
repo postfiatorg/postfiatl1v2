@@ -1,4 +1,5 @@
 pub const FASTSWAP_SCHEMA_VERSION_V1: u32 = 1;
+pub const FASTSWAP_SCHEMA_VERSION_ML_DSA_87: u32 = 2;
 pub const FASTSWAP_INTENT_CONTEXT_V1: &[u8] = b"postfiat-l1-v2/fastswap/intent/v1";
 pub const FASTSWAP_VOTE_CONTEXT_V1: &[u8] = b"postfiat-l1-v2/fastswap/vote/v1";
 pub const FASTLANE_DEPOSIT_CONTEXT_V1: &[u8] = b"postfiat-l1-v2/fastlane/deposit/v1";
@@ -232,7 +233,7 @@ impl FastSwapCommitteeDomainV1 {
         match self.fastswap_schema_version {
             FASTSWAP_SCHEMA_VERSION_V1 => Ok(postfiat_crypto_provider::SignatureScheme::MlDsa65),
             #[cfg(feature = "new-devnet-accounts")]
-            2 => Ok(crate::validator_profile::ACTIVE),
+            FASTSWAP_SCHEMA_VERSION_ML_DSA_87 => Ok(crate::validator_profile::ACTIVE),
             n => Err(FastSwapCodecError::InvalidSchema(n)),
         }
     }
