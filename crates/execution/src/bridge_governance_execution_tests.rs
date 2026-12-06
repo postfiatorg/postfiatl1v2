@@ -1207,6 +1207,10 @@
         );
         let challenge_fee = challenge.unsigned.fee;
         assert!(execute_asset_transaction(&genesis, &mut ledger, &challenge, 3).accepted);
+        if root_fixture_enabled() {
+            let auth = ledger.account(&challenger).unwrap().root_authority.as_ref().unwrap();
+            assert_eq!(auth.spending.used, u128::from(challenge_fee) + 60);
+        }
         assert_eq!(
             ledger.account(&challenger).expect("challenger").balance,
             challenger_balance_before - 60 - challenge_fee

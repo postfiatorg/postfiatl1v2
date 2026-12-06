@@ -2025,6 +2025,10 @@
         );
         let transfer_receipt = execute_nft_transaction(&genesis, &mut ledger, &transfer);
         assert!(transfer_receipt.accepted, "{transfer_receipt:?}");
+        if root_fixture_enabled() {
+            let owner = ledger.account(&owner).unwrap().root_authority.as_ref().unwrap();
+            assert_eq!(owner.spending.used, u128::from(transfer.unsigned.fee) + 7);
+        }
         assert_eq!(transfer_receipt.nft_issuer_transfer_fee, 7);
         assert_eq!(
             transfer_receipt

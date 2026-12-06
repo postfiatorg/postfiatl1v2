@@ -1391,6 +1391,9 @@ fn execute_asset_transaction_with_checked_preimage(
         let op = &transaction.unsigned.operation;
         let native = u128::from(transaction.unsigned.fee) + match op {
             AssetTransactionOperation::FundProtection(funding) => u128::from(funding.amount),
+            AssetTransactionOperation::NavReserveChallenge(op) => u128::from(op.bond),
+            AssetTransactionOperation::NavAttestorRegister(op) => u128::from(op.bond),
+            AssetTransactionOperation::VaultBridgeDepositChallenge(op) => u128::from(op.bond),
             _ => 0,
         };
         if let Err(code) = check_guarded_debit(genesis, source, block_height, native,
@@ -2405,7 +2408,11 @@ fn execute_nft_transaction_inner(
     source.balance = source_after_fee;
     source.sequence = expected_sequence;
 
-    let native = u128::from(transaction.unsigned.fee);
+    let issuer_fee = match &transaction.unsigned.operation {
+        NftTransactionOperation::NftTransfer(op) => op.issuer_transfer_fee,
+        _ => 0,
+    };
+    let native = u128::from(transaction.unsigned.fee) + u128::from(issuer_fee);
     if let Err(code) = check_guarded_debit(genesis, source, block_height, native, true) {
         return Receipt::rejected(tx_id, code, "account spending policy");
     }
@@ -2655,7 +2662,6 @@ pub fn execute_offer_transaction_with_compatibility(
     let native = u128::from(transaction.unsigned.fee) + match &transaction.unsigned.operation {
         OfferTransactionOperation::OfferCreate(create) => {
             u128::from(if create.taker_gets_asset_id == NATIVE_PFT_ESCROW_ASSET_ID {create.taker_gets_amount} else {0})
-                + u128::from(if state_expansion_fee != 0 { OFFER_OBJECT_RESERVE } else { 0 })
         },
         _ => 0
     };
@@ -2681,6 +2687,15 @@ pub fn execute_offer_transaction_with_compatibility(
                     );
             }
         };
+    if genesis.root_account_hash.is_some()
+        && matches!(transaction.unsigned.operation, OfferTransactionOperation::OfferCreate(_))
+        && offer_outcome.offer_id.is_some()
+    {
+        let owner = next_ledger.account_mut(&transaction.unsigned.source).expect("authenticated owner");
+        if let Err(code) = meter_native_debit(genesis, owner, Some(block_height), OFFER_OBJECT_RESERVE.into()) {
+            return Receipt::rejected(tx_id, code, "account spending policy");
+        }
+    }
     if let Err(error) = next_ledger.validate_offer_state(&genesis.chain_id) {
         return Receipt::rejected(tx_id, "invalid_offer_state", error)
             .with_fee_policy_and_state_expansion(
