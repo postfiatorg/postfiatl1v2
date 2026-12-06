@@ -2985,7 +2985,10 @@ pub(super) fn rpc_manifests_alias(data_dir: PathBuf) -> Result<serde_json::Value
 }
 
 fn run_rpc_request_file(flags: &[String], request_file: &str) -> Result<(), String> {
-    let request = read_request_file(request_file)
+    let root_accounts = flag_value(flags, "--data-dir")
+        .and_then(|path| NodeStore::new(Path::new(path)).read_genesis().ok())
+        .is_some_and(|genesis| genesis.root_account_hash.is_some());
+    let request = postfiat_rpc_sdk::read_request_file_for_profile(request_file, root_accounts)
         .map_err(|error| format!("rpc request read failed: {error}"))?;
 
     let params = request

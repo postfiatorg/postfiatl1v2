@@ -199,11 +199,10 @@ fn rpc_serve_drain(
     let read_cache = Arc::new(Mutex::new(RpcServeReadCache::default()));
     let runtime_metrics = Arc::new(RpcServeRuntimeMetrics::default());
     let (event_sender, event_receiver) = mpsc::channel::<(Option<RpcServeEventRecord>, bool)>();
-    let max_request_bytes = if NodeStore::new(&options.data_dir).read_genesis().map_err(|e| e.to_string())?.root_account_hash.is_some() {
-        postfiat_types::root_accounts::MAX_ROOT_RPC_BYTES
-    } else { MAX_RPC_REQUEST_BYTES };
+    let root_accounts = NodeStore::new(&options.data_dir).read_genesis().map_err(|e| e.to_string())?.root_account_hash.is_some();
     let build_context = |peer_addr: String| RpcServeConnectionContext {
-        max_request_bytes,
+        root_accounts,
+        max_request_bytes: MAX_RPC_REQUEST_BYTES,
         data_dir: options.data_dir.clone(),
         spool_dir: options.spool_dir.clone(),
         node_id: local_status.node_id.clone(),
