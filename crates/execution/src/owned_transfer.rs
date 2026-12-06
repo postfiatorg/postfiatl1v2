@@ -510,7 +510,7 @@ pub(crate) fn verify_owned_owner_authorization(
                     .is_some_and(|r| r.guard)
             })
             .is_some_and(|account| {
-                verify_appointed_key(account, &owner_pk, context, signing_bytes, &owner_sig).is_ok()
+                verify_appointed_key(postfiat_types::root_accounts::EVERYDAY, account, &owner_pk, context, signing_bytes, &owner_sig).is_ok()
             });
         #[cfg(not(feature = "new-devnet-accounts"))]
         {

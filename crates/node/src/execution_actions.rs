@@ -1604,6 +1604,7 @@ pub(super) fn verify_account_governance(
             return Err("FastPay policy must use the account retirement height".into());
         }
     }
+    approval.validate_parameters(state.account_parameters.as_ref(), cutoff, height)?;
     approval.validate_schedule(state.scheduled_account_roster.as_ref(), height)?;
     let roster = state
         .scheduled_account_roster
@@ -1671,6 +1672,26 @@ pub(super) fn execute_governance_batch_with_replay(
                 "account_governance_refused",
                 rejected.message.clone(),
             )];
+        }
+        if approval.cancel_parameter_nonce.is_some() {
+            shadow.account_parameters = None;
+            if let Some(state) = shadow_ledger.as_mut() {
+                state.account_parameters = None;
+            }
+        }
+        if let Some(next) = &approval.successor {
+            let row = postfiat_types::root_accounts::ScheduledAccountParameters {
+                nonce: approval.nonce,
+                successor: next.clone(),
+            };
+            shadow.account_parameters = Some(row.clone());
+            if let Some(state) = shadow_ledger.as_mut() {
+                state.account_parameters = Some(row);
+            }
+            receipts.push(Receipt::accepted(
+                batch.batch_id.clone(),
+                "everyday successor scheduled",
+            ));
         }
         if let Some(stop) = approval.retire_everyday_at {
             shadow.everyday_retirement_height = Some(stop);

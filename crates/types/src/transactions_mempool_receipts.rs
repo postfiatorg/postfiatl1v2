@@ -3920,6 +3920,8 @@ fn append_external_event_proof_commitment(
 #[serde(deny_unknown_fields)]
 pub struct EverydayKeyAppointment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub everyday_scheme: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_limit: Option<u64>,
     pub account: String,
     pub epoch: u64,
@@ -3928,24 +3930,32 @@ pub struct EverydayKeyAppointment {
     pub everyday_public_key_base64: String,
 }
 impl EverydayKeyAppointment {
+    pub fn scheme(&self) -> Result<postfiat_crypto_provider::signature::SignatureScheme, String> {
+        match self.everyday_scheme.as_deref() {
+            None => Ok(root_accounts::EVERYDAY),
+            Some(id) if id == root_accounts::SUCCESSOR.algorithm_id() && root_accounts::SUCCESSOR.is_built() => Ok(root_accounts::SUCCESSOR),
+            _ => Err("unknown everyday appointment scheme".into()),
+        }
+    }
+
     pub fn consent_bytes(&self, chain: &str, genesis: &str, protocol: u32) -> Vec<u8> {
         // Separate fields even if a caller supplies arbitrary domain strings.
         serde_json::to_vec(&(chain, genesis, protocol, &self.account, self.epoch,
-            root_accounts::EVERYDAY.algorithm_id(), &self.everyday_public_key_base64)).expect("tuple of scalars")
+            self.everyday_scheme.as_deref().unwrap_or(root_accounts::EVERYDAY.algorithm_id()), &self.everyday_public_key_base64)).expect("tuple of scalars")
     }
 
     pub fn verify_consent(&self, chain: &str, genesis: &str, protocol: u32) -> Result<(), String> {
         use base64::{engine::general_purpose::STANDARD, Engine};
-        let len = root_accounts::EVERYDAY.signature_len();
+        let len = self.scheme()?.signature_len();
         if self.consent_signature_base64.len() != len.div_ceil(3) * 4 { return Err("invalid appointment consent width".into()); }
         let signature = STANDARD.decode(&self.consent_signature_base64).map_err(|_| "invalid consent encoding")?;
-        postfiat_crypto_provider::signature::verify(root_accounts::EVERYDAY, &self.everyday_key()?, root_accounts::CONSENT_CONTEXT,
+        postfiat_crypto_provider::signature::verify(self.scheme()?, &self.everyday_key()?, root_accounts::CONSENT_CONTEXT,
             &self.consent_bytes(chain, genesis, protocol), &signature).map_err(|_| "invalid appointment consent".into())
     }
 
     pub fn everyday_key(&self) -> Result<Vec<u8>, String> {
         use base64::{engine::general_purpose::STANDARD, Engine};
-        let len = root_accounts::EVERYDAY.public_key_len();
+        let len = self.scheme()?.public_key_len();
         if self.everyday_public_key_base64.len() != len.div_ceil(3) * 4 {
             return Err("invalid everyday key length".into());
         }
@@ -3959,7 +3969,7 @@ impl EverydayKeyAppointment {
             return Err("only first appointment can select a spending limit".into());
         }
         validate_text_field("appointment.account", &self.account)?;
-        if self.consent_signature_base64.len() != root_accounts::EVERYDAY.signature_len().div_ceil(3) * 4 {
+        if self.consent_signature_base64.len() != self.scheme()?.signature_len().div_ceil(3) * 4 {
             return Err("invalid appointment consent width".into());
         }
         self.everyday_key().map(|_| ())
@@ -3967,6 +3977,10 @@ impl EverydayKeyAppointment {
     fn signing_bytes(&self) -> Vec<u8> {
         let mut bytes = format!("account={}\nepoch={}\neveryday_public_key_base64={}\nconsent_signature_base64={}\n", self.account, self.epoch, self.everyday_public_key_base64, self.consent_signature_base64).into_bytes();
         if let Some(limit) = self.initial_limit { bytes.extend_from_slice(&limit.to_be_bytes()); }
+        if let Some(scheme) = &self.everyday_scheme {
+            bytes.extend_from_slice(&(scheme.len() as u32).to_be_bytes());
+            bytes.extend_from_slice(scheme.as_bytes());
+        }
         bytes
     }
 }
@@ -4504,7 +4518,7 @@ impl AssetTransactionOperation {
                 }
                 validate_native_payment_memos(&op.memos)?;
                 if let Some(sig) = &op.everyday_approval {
-                    validate_lower_hex_len("payment.everyday_approval", sig, root_accounts::EVERYDAY.signature_len() * 2)?;
+                    validate_everyday_approval("payment.everyday_approval", sig)?;
                 }
                 Ok(())
             }
@@ -4877,7 +4891,7 @@ impl RootBusinessAuthorization {
             return Err("business authorization requires a root account business operation".into());
         }
         if let Some(sig) = &self.everyday_approval {
-            validate_lower_hex_len("asset.everyday_approval", sig, 2 * root_accounts::EVERYDAY.signature_len())?;
+            validate_everyday_approval("asset.everyday_approval", sig)?;
         }
         Ok(())
     }

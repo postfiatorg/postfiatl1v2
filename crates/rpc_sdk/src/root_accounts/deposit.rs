@@ -44,7 +44,7 @@ pub fn approve(key: &EverydayBackup, epoch: u64, input: Input) -> Result<Approva
         return Err("deposit source must match the everyday key");
     }
     let signature = signature::sign(
-        EVERYDAY,
+        pair.scheme,
         &pair.private_key,
         codec::CONTEXT,
         &codec::signing_bytes(&input.bytes()?, epoch, true, 0),
@@ -78,7 +78,11 @@ pub fn sign(
     let bytes = input.bytes()?;
     if let Some(day) = approval {
         signature::verify(
-            EVERYDAY,
+            if day.len() == EVERYDAY.signature_len() {
+                EVERYDAY
+            } else {
+                postfiat_types::root_accounts::SUCCESSOR
+            },
             primary,
             codec::CONTEXT,
             &codec::signing_bytes(&bytes, epoch, true, 0),

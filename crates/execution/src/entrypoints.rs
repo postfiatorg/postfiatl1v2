@@ -175,6 +175,10 @@ struct OfferFillPlan {
 }
 
 fn account_schemes(genesis: &Genesis, root_control: bool) -> AllowedSchemes {
+    #[cfg(feature = "new-devnet-accounts")]
+    if genesis.root_account_hash.is_some() && !root_control {
+        return AllowedSchemes::new(postfiat_types::root_accounts::EVERYDAY, &[postfiat_types::root_accounts::SUCCESSOR]).expect("account schemes are built");
+    }
     AllowedSchemes::new(genesis.account_signature_scheme(root_control), &[])
         .expect("genesis selects a supported account scheme")
 }
@@ -200,24 +204,25 @@ impl AccountAuthError {
 
 #[cfg(feature = "new-devnet-accounts")]
 fn verify_appointed_key(
+    scheme: SignatureScheme,
     account: &postfiat_types::Account,
     public_key: &[u8],
     domain: &[u8],
     message: &[u8],
     signature: &[u8],
 ) -> Result<(), AccountAuthError> {
-    use postfiat_types::root_accounts::EVERYDAY;
     let appointment = account
         .root_authority
         .as_ref()
         .ok_or(AccountAuthError::SenderMismatch)?;
     if appointment.epoch == 0
-        || appointment.everyday_scheme != EVERYDAY.algorithm_id()
+        || appointment.everyday_scheme != scheme.algorithm_id()
         || account.public_key_hex.as_deref() != Some(bytes_to_hex(public_key).as_str())
     {
         return Err(AccountAuthError::SenderMismatch);
     }
-    verify_at_epoch(public_key, domain, message, signature, appointment.epoch)
+    verify_signature(scheme, public_key, &postfiat_types::root_accounts::everyday_lane_context(domain, appointment.epoch), message, signature)
+        .map_err(|_| AccountAuthError::BadSignature)
 }
 
 #[cfg(feature = "new-devnet-accounts")]
@@ -245,7 +250,7 @@ pub fn verify_lane_account(
     #[cfg(feature = "new-devnet-accounts")]
     return algorithm == postfiat_types::root_accounts::EVERYDAY.algorithm_id()
         && ledger.account(sender).is_some_and(|a| {
-            verify_appointed_key(a, public_key, domain, message, signature).is_ok()
+            verify_appointed_key(postfiat_types::root_accounts::EVERYDAY, a, public_key, domain, message, signature).is_ok()
         });
     #[cfg(not(feature = "new-devnet-accounts"))]
     {
@@ -273,11 +278,12 @@ fn verify_account_signature(
     if let Some(hash) = genesis.root_account_hash {
         use postfiat_types::root_accounts::{RootAddress, EVERYDAY, ROOT};
         let account = ledger.account(sender).ok_or(SenderMismatch)?;
-        if scheme == EVERYDAY {
-            if ledger.everyday_cutoff().is_some_and(|stop| height.is_none_or(|h| h >= stop)) {
+        if scheme == EVERYDAY || scheme == postfiat_types::root_accounts::SUCCESSOR {
+            let active = height.map_or_else(|| scheme == EVERYDAY && ledger.everyday_cutoff().is_none(), |h| ledger.allows_appointment(scheme, h));
+            if !active {
                 return Err(AccountAuthError::Retired);
             }
-            return verify_appointed_key(account, public_key, &[], signing_bytes, signature);
+            return verify_appointed_key(scheme, account, public_key, &[], signing_bytes, signature);
         }
         let root = public_key.try_into().map_err(|_| SenderMismatch)?;
         if scheme != ROOT
@@ -1273,7 +1279,7 @@ fn execute_asset_transaction_with_checked_preimage(
     };
 
     if genesis.root_account_hash.is_some() && ledger.everyday_retired(block_height)
-        && matches!(transaction.unsigned.operation, AssetTransactionOperation::AppointEverydayKey(_) | AssetTransactionOperation::ReplaceEverydayKey(_)) {
+        && matches!(&transaction.unsigned.operation, AssetTransactionOperation::AppointEverydayKey(op) | AssetTransactionOperation::ReplaceEverydayKey(op) if op.everyday_scheme.is_none()) {
         return Receipt::rejected(tx_id, "everyday_scheme_retired", "appointment requires an active scheme");
     }
     let control = transaction.unsigned.root_epoch();

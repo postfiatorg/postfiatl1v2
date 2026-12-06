@@ -1,7 +1,7 @@
 //! Root account authority for an ordered account-to-object deposit.
 use postfiat_crypto_provider::{bytes_to_hex, signature};
 use postfiat_types::{
-    root_accounts::{deposit, ChainHash, RootAddress, EVERYDAY, ROOT},
+    root_accounts::{deposit, ChainHash, RootAddress, ROOT},
     Account, LedgerState,
 };
 
@@ -33,7 +33,7 @@ impl VerifiedDeposit {
             || authority.is_some_and(|a| a.epoch > 0 && a.root_public_key_hex != root)
             || authority.map_or(0, |a| a.epoch) != witness.epoch
             || authority.map_or(0, |a| a.root_sequence()).checked_add(1)? != sequence
-            || dual == ledger.everyday_retired(height)
+            || dual == ledger.requires_account_recovery(account, height)
         {
             return None;
         }
@@ -41,18 +41,29 @@ impl VerifiedDeposit {
         let minimum = u64::try_from(signed_size.div_ceil(crate::TRANSFER_FEE_BYTE_QUANTUM))
             .ok()?
             .checked_mul(crate::TRANSFER_FEE_PER_QUANTUM)?
-            .checked_add(postfiat_types::root_accounts::ROOT_VERIFY_FEE + u64::from(dual))?;
+            .checked_add(
+                postfiat_types::root_accounts::ROOT_VERIFY_FEE
+                    + witness.everyday.map_or(0, |s| {
+                        if s.len() == ROOT.signature_len() {
+                            postfiat_types::root_accounts::ROOT_VERIFY_FEE
+                        } else {
+                            1
+                        }
+                    }),
+            )?;
         if fee < minimum {
             return None;
         }
         if let Some(day) = witness.everyday {
-            if authority?.everyday_scheme != EVERYDAY.algorithm_id()
+            let scheme =
+                postfiat_types::root_accounts::everyday_scheme(&authority?.everyday_scheme)?;
+            if !ledger.allows_appointment(scheme, height)
                 || account.public_key_hex.as_deref() != Some(bytes_to_hex(key).as_str())
             {
                 return None;
             }
             signature::verify(
-                EVERYDAY,
+                scheme,
                 key,
                 deposit::CONTEXT,
                 &deposit::signing_bytes(body, witness.epoch, true, 0),

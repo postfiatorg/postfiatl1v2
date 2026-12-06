@@ -754,6 +754,7 @@ mod appointment_invariants {
             ]);
             initialize_appointment_index(&mut ledger);
             let op = EverydayKeyAppointment {
+            everyday_scheme: None,
             initial_limit: None,
                 account: address.clone(), epoch, consent_signature_base64: String::new(),
                 everyday_public_key_base64: "A".repeat(EVERYDAY.public_key_len() / 3 * 4),

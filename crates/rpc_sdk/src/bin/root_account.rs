@@ -17,7 +17,7 @@ postfiat-root-account sign FAMILY EVERYDAY_BACKUP KEY_EPOCH UNSIGNED_JSON OUTPUT
 Families: transfer, payment, owned-deposit, asset, escrow, nft, offer, swap-leg-0, swap-leg-1, fastpay-transfer, fastpay-unwrap, fastpay-cancel-transfer and fastpay-cancel-unwrap.
 postfiat-root-account genesis-digest GENESIS_FILE
 postfiat-root-account governance-key MEMBER_ID BACKUP PUBLIC_MEMBER_FILE
-postfiat-root-account governance-policy CHAIN GENESIS_HEX VERSION NONCE INCLUSION_HEIGHT RETIRE_HEIGHT_OR_DASH NEXT_ROSTER_OR_DASH BATCH_FILE [ROSTER_HEIGHT_OR_DASH CANCEL_ROSTER_NONCE_OR_DASH]
+postfiat-root-account governance-policy CHAIN GENESIS_HEX VERSION NONCE INCLUSION_HEIGHT RETIRE_HEIGHT_OR_DASH NEXT_ROSTER_OR_DASH BATCH_FILE [ROSTER_HEIGHT_OR_DASH CANCEL_ROSTER_NONCE_OR_DASH [SUCCESSOR_HEIGHT_OR_DASH CANCEL_PARAMETER_NONCE_OR_DASH]]
 postfiat-root-account governance-sign CHAIN GENESIS_HEX VERSION BACKUP MEMBER_ID ROSTER_POSITION PROPOSED_BATCH SIGNED_BATCH
 postfiat-root-account approve-deposit EVERYDAY_BACKUP EPOCH UNSIGNED_DEPOSIT_JSON APPROVAL_FILE
 postfiat-root-account cosign-deposit ROOT_BACKUP APPROVAL_FILE SIGNED_FILE
@@ -34,7 +34,7 @@ postfiat-root-account cosign-payment CHAIN GENESIS_HEX VERSION ROOT_BACKUP APPRO
 postfiat-root-account recover-payment CHAIN GENESIS_HEX VERSION ROOT_BACKUP KEY_EPOCH ROOT_SEQUENCE RECIPIENT AMOUNT FEE TX_FILE [MEMOS_JSON_FILE]
 postfiat-root-account fastpay-cosign CHAIN GENESIS_HEX VERSION ROOT_BACKUP KEY_EPOCH TAGGED_SIGNED_ORDER OUTPUT_JSON
 postfiat-root-account export-root-public CHAIN GENESIS_HEX VERSION ROOT_BACKUP PUBLIC_ACCOUNT_FILE
-postfiat-root-account everyday EVERYDAY_BACKUP PUBLIC_KEY_FILE
+postfiat-root-account everyday EVERYDAY_BACKUP PUBLIC_KEY_FILE [ML-DSA-87|SLH-DSA-SHAKE-256s]
 postfiat-root-account export-public EVERYDAY_BACKUP PUBLIC_KEY_FILE
 postfiat-root-account consent CHAIN GENESIS_HEX VERSION ROOT_ADDRESS KEY_EPOCH EVERYDAY_BACKUP CONSENT_FILE
 postfiat-root-account appoint CHAIN GENESIS_HEX VERSION ROOT_BACKUP CONSENT_FILE FEE TX_FILE [INITIAL_LIMIT]
@@ -160,12 +160,37 @@ fn run(args: &[String]) -> Result<(), String> {
                     number(text).map(Some)
                 }
             };
-            let (roster_effective_height, cancel_roster_nonce) = match *schedule {
-                [] => (None, None),
-                [effective, cancel] => (optional_number(effective)?, optional_number(cancel)?),
+            let (
+                roster_effective_height,
+                cancel_roster_nonce,
+                successor_height,
+                cancel_parameter_nonce,
+            ) = match *schedule {
+                [] => (None, None, None, None),
+                [effective, cancel] => (
+                    optional_number(effective)?,
+                    optional_number(cancel)?,
+                    None,
+                    None,
+                ),
+                [effective, cancel, suite_height, cancel_params] => (
+                    optional_number(effective)?,
+                    optional_number(cancel)?,
+                    optional_number(suite_height)?,
+                    optional_number(cancel_params)?,
+                ),
                 _ => return Err(HELP.into()),
             };
             let approval = GovernanceApproval {
+                successor: successor_height.map(|effective_height| {
+                    postfiat_types::root_accounts::EverydaySuccessor {
+                        scheme: postfiat_types::root_accounts::SUCCESSOR
+                            .algorithm_id()
+                            .into(),
+                        effective_height,
+                    }
+                }),
+                cancel_parameter_nonce,
                 roster_effective_height,
                 cancel_roster_nonce,
                 nonce: number(nonce)?,
@@ -218,11 +243,11 @@ fn run(args: &[String]) -> Result<(), String> {
             println!("{}", root.address.checksummed());
             Ok(())
         }
-        ["everyday", path, public] => {
+        ["everyday", path, public, chosen @ ..] if chosen.len() <= 1 => {
             if Path::new(public).exists() || path == public {
                 return Err("public output already exists or aliases backup".into());
             }
-            let b = EverydayBackup::generate()?;
+            let b = EverydayBackup::generate_for(chosen.first().copied().unwrap_or("ML-DSA-87"))?;
             let key = b.restore()?;
             backup(path, &b)?;
             create_file(public, &key.public_key)
@@ -435,7 +460,7 @@ fn run(args: &[String]) -> Result<(), String> {
             let root: RootBackup = serde_json::from_slice(&bounded_read(path, 4096)?)
                 .map_err(|_| "invalid root backup")?;
             let (payment, sequence, fee): (postfiat_types::RootPayment, u64, u64) =
-                serde_json::from_slice(&bounded_read(approval, 32 * 1024)?)
+                serde_json::from_slice(&bounded_read(approval, 72 * 1024)?)
                     .map_err(|_| "invalid payment approval")?;
             if payment.everyday_approval.is_none() {
                 return Err("expected everyday payment approval".into());
@@ -532,7 +557,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 .map_err(|_| "invalid root backup")?;
             d.chain_hash = hash;
             let mut consent: postfiat_types::EverydayKeyAppointment =
-                serde_json::from_slice(&bounded_read(public, 12 * 1024)?)
+                serde_json::from_slice(&bounded_read(public, 48 * 1024)?)
                     .map_err(|_| "invalid public appointment consent")?;
             let pk = consent.everyday_key()?;
             let (seq, epoch, fee, output, op) = match (*cmd, tail) {

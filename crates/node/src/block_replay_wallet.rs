@@ -3264,6 +3264,7 @@ pub fn native_pft_supply_breakdown(
     // Deliberately exhaustive. A new ledger or shielded-state field fails the
     // build until it is classified as native custody or explicitly non-native.
     let LedgerState {
+        account_parameters: _,
         everyday_retirement_height: _,
         everyday_key_owners: _,
         accounts,

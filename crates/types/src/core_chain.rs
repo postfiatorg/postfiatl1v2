@@ -594,7 +594,7 @@ impl Genesis {
             roster.validate()?;
         }
         if let Some(limit) = self.account_verification_units {
-            if self.root_account_hash.is_none() || u64::from(limit.get()) < 4 * (root_accounts::ROOT_VERIFY_FEE + 1) {
+            if self.root_account_hash.is_none() || u64::from(limit.get()) < 8 * root_accounts::ROOT_VERIFY_FEE {
                 return Err("account verification budget must fit both a ticket-funded and a paid account edit".into());
             }
         }
@@ -1299,7 +1299,7 @@ fn account_envelope_schemes(_algorithm: &str) -> postfiat_crypto_provider::Allow
 }
 
 fn account_operation_schemes(algorithm: &str, root_control: bool) -> postfiat_crypto_provider::AllowedSchemes {
-    let scheme = if root_control { root_accounts::ROOT } else { root_accounts::EVERYDAY };
+    let scheme = if root_control { root_accounts::ROOT } else { root_accounts::everyday_scheme(algorithm).unwrap_or(root_accounts::EVERYDAY) };
     if cfg!(feature = "new-devnet-accounts") && scheme.is_built() && algorithm == scheme.algorithm_id() {
         return postfiat_crypto_provider::AllowedSchemes::new(scheme, &[]).expect("scheme is built");
     }

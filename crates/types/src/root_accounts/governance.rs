@@ -69,6 +69,10 @@ pub struct GovernanceWitness {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GovernanceApproval {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub successor: Option<EverydaySuccessor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_parameter_nonce: Option<u64>,
     pub nonce: u64,
     pub inclusion_height: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -89,6 +93,20 @@ pub struct ScheduledGovernanceRoster {
     pub nonce: u64,
     pub height: u64,
     pub roster: GovernanceRoster,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EverydaySuccessor {
+    pub scheme: String,
+    pub effective_height: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduledAccountParameters {
+    pub nonce: u64,
+    pub successor: EverydaySuccessor,
 }
 
 /// The typed batch includes every scheduled effective height and all inner registration proofs.
@@ -125,7 +143,10 @@ pub fn account_policy_batch_id(
     genesis_digest: &[u8; 48],
     approval: &GovernanceApproval,
 ) -> Result<String, String> {
-    if approval.next_roster.is_none() && approval.retire_everyday_at.is_none() {
+    if approval.next_roster.is_none()
+        && approval.retire_everyday_at.is_none()
+        && approval.successor.is_none()
+    {
         return Err("empty account policy change".into());
     }
     let mut fields = serde_json::to_vec(&(
@@ -153,6 +174,13 @@ pub fn governance_member_message(body: &[u8; 48], id: &str) -> Vec<u8> {
 
 impl GovernanceApproval {
     fn append_schedule(&self, bytes: &mut Vec<u8>) {
+        if self.successor.is_some() || self.cancel_parameter_nonce.is_some() {
+            bytes.extend_from_slice(b"\0postfiat.account.parameters.v1\0");
+            bytes.extend(
+                serde_json::to_vec(&(&self.successor, self.cancel_parameter_nonce))
+                    .expect("scalar parameters"),
+            );
+        }
         if self.roster_effective_height.is_some() || self.cancel_roster_nonce.is_some() {
             bytes.extend_from_slice(b"\0postfiat.governance.schedule.v1\0");
             for value in [self.roster_effective_height, self.cancel_roster_nonce] {
@@ -167,6 +195,36 @@ impl GovernanceApproval {
     pub fn roster_height(&self) -> Option<u64> {
         self.roster_effective_height
             .or_else(|| self.inclusion_height.checked_add(1))
+    }
+
+    pub fn validate_parameters(
+        &self,
+        current: Option<&ScheduledAccountParameters>,
+        cutoff: Option<u64>,
+        height: u64,
+    ) -> Result<(), String> {
+        if let Some(cancel) = self.cancel_parameter_nonce {
+            if self.retire_everyday_at.is_none()
+                || self.successor.is_some()
+                || !current.is_some_and(|row| {
+                    row.nonce == cancel && height < row.successor.effective_height
+                })
+            {
+                return Err("retirement cancellation must name the pending parameter nonce".into());
+            }
+        }
+        if let Some(next) = &self.successor {
+            if current.is_some()
+                || next.scheme != super::SUCCESSOR.algorithm_id()
+                || next.effective_height <= height
+                || cutoff.is_none_or(|h| next.effective_height < h)
+            {
+                return Err(
+                    "invalid successor suite, activation height or occupied parameter slot".into(),
+                );
+            }
+        }
+        Ok(())
     }
 
     pub fn validate_schedule(
@@ -262,6 +320,8 @@ mod tests {
         };
         let mut batch = GovernanceActionBatch::new("account-policy", vec![]);
         batch.root_approval = Some(GovernanceApproval {
+            successor: None,
+            cancel_parameter_nonce: None,
             nonce: 1,
             inclusion_height: 8,
             next_roster: None,

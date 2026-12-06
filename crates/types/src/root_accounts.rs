@@ -8,6 +8,14 @@ use postfiat_crypto_provider::signature::SignatureScheme;
 
 pub const ROOT: SignatureScheme = SignatureScheme::SlhDsaSha2_256s;
 pub const EVERYDAY: SignatureScheme = SignatureScheme::MlDsa87;
+pub const SUCCESSOR: SignatureScheme = SignatureScheme::SlhDsaShake256s;
+
+pub fn everyday_scheme(id: &str) -> Option<SignatureScheme> {
+    [EVERYDAY, SUCCESSOR]
+        .into_iter()
+        .find(|scheme| scheme.algorithm_id() == id && scheme.is_built())
+}
+
 pub type Result<T> = std::result::Result<T, &'static str>;
 
 /// The epoch is signed in the FIPS context. Existing transaction preimages stay unchanged.
@@ -45,7 +53,25 @@ pub const MAX_PENDING_ROOT_CONTROLS: usize = 64;
 pub const MAX_ROOT_CONTROLS_PER_BATCH: usize = 4;
 
 pub const CONSENT_CONTEXT: &[u8] = b"postfiat.account.appointment.consent.v1";
-pub const MAX_ROOT_RPC_BYTES: usize = 80 * 1024;
+pub const MAX_ROOT_RPC_BYTES: usize = 128 * 1024;
+
+pub fn everyday_work(algorithm: &str) -> u64 {
+    if algorithm == SUCCESSOR.algorithm_id() {
+        ROOT_VERIFY_FEE
+    } else {
+        1
+    }
+}
+
+pub fn approval_work(signature_hex: Option<&str>) -> u64 {
+    signature_hex.map_or(0, |s| {
+        if s.len() == 2 * SUCCESSOR.signature_len() {
+            ROOT_VERIFY_FEE
+        } else {
+            1
+        }
+    })
+}
 
 /// The position in the account's append-only sequence is epoch minus one.
 /// A close only writes the exclusive end of the preceding open interval.

@@ -42,7 +42,13 @@ impl MempoolBatchDomain {
         } else {
             postfiat_types::root_accounts::EVERYDAY
         };
-        postfiat_crypto_provider::AllowedSchemes::new(scheme, &[])
+        let successors: &[_] =
+            if !root_control && postfiat_types::root_accounts::SUCCESSOR.is_built() {
+                &[postfiat_types::root_accounts::SUCCESSOR]
+            } else {
+                &[]
+            };
+        postfiat_crypto_provider::AllowedSchemes::new(scheme, successors)
             .map_err(|error| AvailabilityError::new(error.to_string()))
     }
 }
@@ -332,70 +338,95 @@ fn reference_for_heartbeat(
 /// Charge the worst case for business execution and a separate rejected-fee check.
 /// FastLane certificates keep their own committee validation and size bounds.
 fn account_verification_units(batch: &TransactionBatch) -> u64 {
-    use postfiat_types::root_accounts::{ROOT, ROOT_VERIFY_FEE};
+    use postfiat_types::root_accounts::{approval_work, everyday_work, ROOT, ROOT_VERIFY_FEE};
     use postfiat_types::{AssetTransactionOperation as Asset, FastLanePrimaryOperationV1 as Lane};
-    let role_cost = |root: bool, dual: bool| {
-        if root {
-            ROOT_VERIFY_FEE + u64::from(dual)
+    let role_cost = |algorithm: &str, approval: Option<&str>| {
+        if algorithm == ROOT.algorithm_id() {
+            ROOT_VERIFY_FEE + approval_work(approval)
         } else {
-            1
+            everyday_work(algorithm)
         }
     };
-    let family_cost = |auth: Option<&postfiat_types::RootBusinessAuthorization>| {
-        role_cost(
-            auth.is_some(),
-            auth.is_some_and(|a| a.everyday_approval.is_some()),
+    let mut units: u64 = batch
+        .transactions
+        .iter()
+        .map(|t| everyday_work(&t.algorithm_id))
+        .chain(
+            batch
+                .payments_v2
+                .iter()
+                .map(|t| everyday_work(&t.algorithm_id)),
         )
-    };
-    let mut units = (batch.transactions.len() + batch.payments_v2.len()) as u64;
+        .sum();
     for tx in &batch.asset_transactions {
-        let extra = match &tx.unsigned.operation {
-            Asset::RootPayment(op) => op.everyday_approval.is_some(),
-            Asset::AppointEverydayKey(_) | Asset::ReplaceEverydayKey(_) => true,
-            _ => tx
-                .unsigned
-                .root_business
-                .as_ref()
-                .is_some_and(|a| a.everyday_approval.is_some()),
+        units += match &tx.unsigned.operation {
+            Asset::RootPayment(op) => {
+                ROOT_VERIFY_FEE + approval_work(op.everyday_approval.as_deref())
+            }
+            Asset::AppointEverydayKey(op) | Asset::ReplaceEverydayKey(op) => {
+                ROOT_VERIFY_FEE + op.everyday_scheme.as_deref().map_or(1, everyday_work)
+            }
+            _ if tx.unsigned.uses_root_authority() => {
+                ROOT_VERIFY_FEE
+                    + approval_work(
+                        tx.unsigned
+                            .root_business
+                            .as_ref()
+                            .and_then(|a| a.everyday_approval.as_deref()),
+                    )
+            }
+            _ => everyday_work(&tx.algorithm_id),
         };
-        units += role_cost(tx.unsigned.uses_root_authority(), extra);
     }
-    for auth in batch
+    for (algorithm, auth) in batch
         .escrow_transactions
         .iter()
-        .map(|t| &t.unsigned.root_business)
+        .map(|t| (&t.algorithm_id, &t.unsigned.root_business))
         .chain(
             batch
                 .nft_transactions
                 .iter()
-                .map(|t| &t.unsigned.root_business),
+                .map(|t| (&t.algorithm_id, &t.unsigned.root_business)),
         )
         .chain(
             batch
                 .offer_transactions
                 .iter()
-                .map(|t| &t.unsigned.root_business),
+                .map(|t| (&t.algorithm_id, &t.unsigned.root_business)),
         )
     {
-        units += family_cost(auth.as_ref());
+        units += role_cost(
+            algorithm,
+            auth.as_ref().and_then(|a| a.everyday_approval.as_deref()),
+        );
     }
     for tx in &batch.atomic_swap_transactions {
-        for leg in [&tx.unsigned.leg_0, &tx.unsigned.leg_1] {
-            units += role_cost(
-                leg.root_authority.is_some(),
-                matches!(
-                    leg.root_authority,
-                    Some(postfiat_types::SwapRootAuthority::Dual { .. })
-                ),
-            );
+        for auth in [&tx.authorization_0, &tx.authorization_1] {
+            units += role_cost(&auth.algorithm_id, auth.everyday_approval.as_deref());
         }
     }
+    let deposit_work =
+        |id: &str, witness: &[u8]| {
+            if id == ROOT.algorithm_id() {
+                ROOT_VERIFY_FEE
+                    + postfiat_types::root_accounts::deposit::DepositWitness::decode(witness)
+                        .map_or(ROOT_VERIFY_FEE, |w| {
+                            w.everyday.map_or(0, |sig| {
+                                if sig.len() == ROOT.signature_len() {
+                                    ROOT_VERIFY_FEE
+                                } else {
+                                    1
+                                }
+                            })
+                        })
+            } else {
+                everyday_work(id)
+            }
+        };
     for tx in &batch.fastlane_primary_transactions {
         units += match &tx.operation {
-            Lane::OwnedDeposit { signed } => {
-                role_cost(signed.algorithm_id == ROOT.algorithm_id(), true)
-            }
-            Lane::Deposit { signed } => role_cost(signed.algorithm_id == ROOT.algorithm_id(), true),
+            Lane::OwnedDeposit { signed } => deposit_work(&signed.algorithm_id, &signed.signature),
+            Lane::Deposit { signed } => deposit_work(&signed.algorithm_id, &signed.signature),
             Lane::Redeem { .. }
             | Lane::FastPayRecoveryReveal { .. }
             | Lane::FastPayRecoveryDecision { .. } => ROOT_VERIFY_FEE + 1,
@@ -431,7 +462,7 @@ pub fn check_account_budget_with_edits(
             .account_verification_units
             .map_or(4096, |value| value.get()),
     );
-    let edit_units = 2 * (ROOT_VERIFY_FEE + 1);
+    let edit_units = 4 * ROOT_VERIFY_FEE;
     let total = account_verification_units(batch);
     if total > limit {
         return Err(AvailabilityError::new(
@@ -1577,7 +1608,7 @@ mod tests {
             .to_string()
             .contains("verification budget"));
         domain.account_verification_units = std::num::NonZeroU32::new(
-            (cost + 4 * (postfiat_types::root_accounts::ROOT_VERIFY_FEE + 1)) as u32,
+            (cost + 8 * postfiat_types::root_accounts::ROOT_VERIFY_FEE) as u32,
         );
         assert!(!reference_for_batch(&domain, &batch)
             .unwrap_err()

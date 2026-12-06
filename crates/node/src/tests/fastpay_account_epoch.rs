@@ -139,6 +139,8 @@ fn exercise_epoch(transactional: bool, deposit_only: bool) {
     .unwrap();
     let mut batch: postfiat_types::GovernanceActionBatch = serde_json::from_slice(&fs::read(&batch_file).unwrap()).unwrap();
     batch.root_approval = Some(postfiat_types::root_accounts::GovernanceApproval {
+        successor: None,
+        cancel_parameter_nonce: None,
         nonce: 1, inclusion_height: 1, next_roster: None, roster_effective_height: None, cancel_roster_nonce: None, retire_everyday_at: None, witnesses: vec![],
     });
     governor.approve(&domain, &mut batch, "account-governor", 0).unwrap();

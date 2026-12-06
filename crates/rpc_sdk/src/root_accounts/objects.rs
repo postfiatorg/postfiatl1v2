@@ -32,9 +32,10 @@ pub fn sign(
                         tx.business_signing_bytes(),
                         epoch,
                     );
+                    let key = day.restore()?;
                     let witness = signature::sign(
-                        EVERYDAY,
-                        &day.restore()?.private_key,
+                        key.scheme,
+                        &key.private_key,
                         b"postfiat.account.business.approval.v1",
                         &body,
                     )
@@ -136,9 +137,10 @@ fn sign_swap_leg(
             if expected == epoch && epoch > 0 =>
         {
             let approval = RootBusinessAuthorization::approval_bytes(bytes, epoch);
+            let key = day.restore()?;
             let witness = signature::sign(
-                EVERYDAY,
-                &day.restore()?.private_key,
+                key.scheme,
+                &key.private_key,
                 b"postfiat.account.business.approval.v1",
                 &approval,
             )

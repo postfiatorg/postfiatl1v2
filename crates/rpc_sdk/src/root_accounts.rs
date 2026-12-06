@@ -156,16 +156,35 @@ impl Drop for EverydayBackup {
 }
 impl EverydayBackup {
     pub fn generate() -> Result<Self> {
+        Self::generate_for(EVERYDAY.algorithm_id())
+    }
+
+    pub fn generate_for(id: &str) -> Result<Self> {
+        let scheme =
+            postfiat_types::root_accounts::everyday_scheme(id).ok_or("unknown everyday scheme")?;
         let seed = random_entropy()?;
-        let key = signature::keygen_from_seed(EVERYDAY, &seed)
-            .map_err(|_| "everyday key generation failed")?;
+        let key = Self::derive(scheme, &seed)?;
         Ok(Self {
-            profile: 1,
-            scheme: EVERYDAY.algorithm_id().into(),
+            profile: if scheme == EVERYDAY { 1 } else { 2 },
+            scheme: scheme.algorithm_id().into(),
             seed: *seed,
             public_hex: bytes_to_hex(&key.public_key),
         })
     }
+    fn derive(scheme: signature::SignatureScheme, seed: &[u8; 32]) -> Result<SignatureKeyPair> {
+        if scheme == EVERYDAY {
+            return signature::keygen_from_seed(scheme, seed)
+                .map_err(|_| "everyday restore failed");
+        }
+        let mut seeds = Zeroizing::new([0; 96]);
+        let (mut prk, hkdf) =
+            Hkdf::<Sha384>::extract(Some(b"postfiat.everyday.successor.v1"), seed);
+        prk.as_mut_slice().zeroize();
+        hkdf.expand(scheme.algorithm_id().as_bytes(), seeds.as_mut())
+            .map_err(|_| "everyday restore failed")?;
+        Ok(signature::successor_key_from_seeds(&seeds))
+    }
+
     pub fn consent(
         &self,
         domain: &Domain,
@@ -176,6 +195,7 @@ impl EverydayBackup {
         domain.validate()?;
         let key = self.restore()?;
         let mut appointment = postfiat_types::EverydayKeyAppointment {
+            everyday_scheme: (key.scheme != EVERYDAY).then(|| key.scheme.algorithm_id().into()),
             initial_limit: None,
             account: owner.to_string(),
             epoch,
@@ -188,7 +208,7 @@ impl EverydayBackup {
             domain.protocol_version,
         );
         let signature = signature::sign(
-            EVERYDAY,
+            key.scheme,
             &key.private_key,
             postfiat_types::root_accounts::CONSENT_CONTEXT,
             &message,
@@ -199,11 +219,12 @@ impl EverydayBackup {
     }
 
     pub fn restore(&self) -> Result<SignatureKeyPair> {
-        if self.profile != 1 || self.scheme != EVERYDAY.algorithm_id() {
+        let scheme = postfiat_types::root_accounts::everyday_scheme(&self.scheme)
+            .ok_or("invalid everyday backup")?;
+        if self.profile != if scheme == EVERYDAY { 1 } else { 2 } {
             return Err("invalid everyday backup");
         }
-        let key = signature::keygen_from_seed(EVERYDAY, &self.seed)
-            .map_err(|_| "everyday restore failed")?;
+        let key = Self::derive(scheme, &self.seed)?;
         if bytes_to_hex(&key.public_key) != self.public_hex {
             return Err("everyday backup key mismatch");
         }
@@ -369,7 +390,7 @@ impl EverydayBackup {
         }
         let key = self.restore()?;
         let context = postfiat_types::root_accounts::everyday_context(epoch);
-        signature::sign(EVERYDAY, &key.private_key, &context, preimage)
+        signature::sign(key.scheme, &key.private_key, &context, preimage)
             .map_err(|_| "cannot sign transaction")
     }
 }
@@ -385,11 +406,11 @@ pub fn sign_everyday_transaction(
     use postfiat_types::*;
     let key = backup.restore()?;
     let sign = |scheme: &str, source: &str, bytes: &[u8]| -> std::result::Result<String, String> {
-        if epoch == 0 || scheme != EVERYDAY.algorithm_id() || !RootAddress::is_canonical(source) {
+        if epoch == 0 || scheme != key.scheme.algorithm_id() || !RootAddress::is_canonical(source) {
             return Err("expected an appointed root-profile account".into());
         }
         signature::sign(
-            EVERYDAY,
+            key.scheme,
             &key.private_key,
             &postfiat_types::root_accounts::everyday_context(epoch),
             bytes,
@@ -409,7 +430,7 @@ pub fn sign_everyday_transaction(
             let signed = $signed {
                 unsigned,
                 signature_hex,
-                algorithm_id: EVERYDAY.algorithm_id().into(),
+                algorithm_id: key.scheme.algorithm_id().into(),
                 public_key_hex: bytes_to_hex(&key.public_key),
             };
             if $destinations(&signed)
@@ -436,8 +457,9 @@ pub fn sign_everyday_transaction(
                 return Err("FastPay owner epoch or lock does not match the order".into());
             }
             let context = postfiat_types::root_accounts::everyday_lane_context($context, epoch);
-            let signature = signature::sign(EVERYDAY, &key.private_key, &context, &$bytes(&order))
-                .map_err(|e| e.to_string())?;
+            let signature =
+                signature::sign(key.scheme, &key.private_key, &context, &$bytes(&order))
+                    .map_err(|e| e.to_string())?;
             serde_json::to_vec(&$signed {
                 order,
                 owner_pubkey_hex: bytes_to_hex(&key.public_key),
@@ -541,7 +563,7 @@ pub fn sign_everyday_transaction(
             let auth = AtomicSwapAuthorization {
                 everyday_approval: None,
                 owner: owner.clone(),
-                algorithm_id: EVERYDAY.algorithm_id().into(),
+                algorithm_id: key.scheme.algorithm_id().into(),
                 public_key_hex: bytes_to_hex(&key.public_key),
                 signature_hex: sign(
                     &unsigned.signature_algorithm_id,
@@ -610,9 +632,10 @@ pub fn approve_payment(
         sequence,
         fee,
     );
+    let key = key.restore()?;
     let sig = signature::sign(
-        EVERYDAY,
-        &key.restore()?.private_key,
+        key.scheme,
+        &key.private_key,
         b"postfiat.account.payment.approval.v1",
         &message,
     )
@@ -630,9 +653,10 @@ pub fn approve_business(
         return Err("expected a business operation for an appointed account");
     }
     tx.signature_algorithm_id = ROOT.algorithm_id().into();
+    let key = backup.restore()?;
     let approval = signature::sign(
-        EVERYDAY,
-        &backup.restore()?.private_key,
+        key.scheme,
+        &key.private_key,
         b"postfiat.account.business.approval.v1",
         &tx.business_approval_bytes(epoch),
     )

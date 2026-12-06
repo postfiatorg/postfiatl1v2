@@ -74,7 +74,20 @@ pub(super) fn apply_control(
     let key = op
         .everyday_key()
         .map_err(|e| ("bad_everyday_key", e.to_string()))?;
-    validate_public_key(EVERYDAY, &key).map_err(|e| ("bad_everyday_key", e.to_string()))?;
+    let scheme = op.scheme().map_err(|e| ("bad_everyday_key", e))?;
+    if !ledger.allows_appointment(scheme, block_height) || (first && scheme != EVERYDAY) {
+        return Err((
+            "everyday_scheme_retired",
+            "appointment requires an active scheme and current epoch".into(),
+        ));
+    }
+    if bytes_to_hex(&key) == tx.public_key_hex {
+        return Err((
+            "bad_everyday_key",
+            "choose an independent everyday key".into(),
+        ));
+    }
+    validate_public_key(scheme, &key).map_err(|e| ("bad_everyday_key", e.to_string()))?;
     let key_hex = bytes_to_hex(&key);
     let fingerprint = postfiat_types::root_accounts::everyday_key_fingerprint(&key);
     let owners = ledger.everyday_key_owners.as_mut().ok_or((
@@ -100,7 +113,14 @@ pub(super) fn apply_control(
             .and_then(|a| a.epochs.last())
             .is_some_and(|e| e.guard);
     let account = ledger.account_mut(&op.account).expect("checked account");
-    let epochs = advance_epoch(account, epoch, &key_hex, guard, block_height)?;
+    let epochs = advance_epoch(
+        account,
+        epoch,
+        &key_hex,
+        scheme.algorithm_id(),
+        guard,
+        block_height,
+    )?;
     ledger
         .everyday_key_owners
         .as_mut()
@@ -123,7 +143,7 @@ pub(super) fn apply_control(
         free_edit,
         protection_fees,
         root_public_key_hex: tx.public_key_hex.clone(),
-        everyday_scheme: EVERYDAY.algorithm_id().into(),
+        everyday_scheme: scheme.algorithm_id().into(),
         epoch,
     });
     Ok(())
@@ -133,6 +153,7 @@ fn advance_epoch(
     account: &mut postfiat_types::Account,
     epoch: u64,
     public_key_hex: &str,
+    scheme: &str,
     guard: bool,
     height: u64,
 ) -> Result<Vec<postfiat_types::root_accounts::EverydayEpoch>, (&'static str, String)> {
@@ -154,7 +175,7 @@ fn advance_epoch(
     epochs.push(postfiat_types::root_accounts::EverydayEpoch {
         epoch,
         public_key_hex: public_key_hex.into(),
-        everyday_scheme: EVERYDAY.algorithm_id().into(),
+        everyday_scheme: scheme.into(),
         guard,
         active_from_height: height,
         superseded_at_height: None,
@@ -188,6 +209,7 @@ pub(super) fn apply_fastpay_guard(
             "guard edit requires the current epoch and a changed policy".into(),
         ))?;
     let key = row.public_key_hex.clone();
+    let scheme = row.everyday_scheme.clone();
     let fingerprint = postfiat_types::root_accounts::everyday_key_fingerprint(
         &postfiat_crypto_provider::hex_to_bytes(&key)
             .map_err(|_| ("bad_everyday_key", "invalid key".into()))?,
@@ -205,7 +227,7 @@ pub(super) fn apply_fastpay_guard(
         return Err(("bad_key_epoch", "appointment index mismatch".into()));
     }
     let account = ledger.account_mut(&edit.account).expect("checked account");
-    let epochs = advance_epoch(account, epoch, &key, edit.enabled, height)?;
+    let epochs = advance_epoch(account, epoch, &key, &scheme, edit.enabled, height)?;
     let auth = account.root_authority.as_mut().expect("checked authority");
     auth.spending.limit = edit.spending_limit();
     auth.epochs = epochs;
@@ -242,7 +264,8 @@ fn verify_payment_mode(
                 .map_err(|_| ("bad_signature", "invalid approval".into()))?;
             let unsigned = &tx.unsigned;
             postfiat_crypto_provider::signature::verify(
-                EVERYDAY,
+                postfiat_types::root_accounts::everyday_scheme(&auth.everyday_scheme)
+                    .ok_or(("bad_key_epoch", "unrecognized appointment".into()))?,
                 &key,
                 b"postfiat.account.payment.approval.v1",
                 &op.approval_bytes(
@@ -280,7 +303,12 @@ pub(super) fn apply_payment(
     let sender = ledger
         .account(&op.account)
         .ok_or(("missing_sender", "missing payment account".into()))?;
-    verify_payment_mode(sender, tx, op, ledger.everyday_retired(height))?;
+    verify_payment_mode(
+        sender,
+        tx,
+        op,
+        ledger.requires_account_recovery(sender, height),
+    )?;
     let after = sender.balance.checked_sub(op.amount).ok_or((
         "insufficient_funds",
         "payment amount exceeds balance".into(),
@@ -356,15 +384,17 @@ pub(super) fn verify_business_approval(
     if auth.epoch != payer.root_authority.as_ref().map_or(0, |a| a.epoch) {
         return Err("bad_key_epoch");
     }
-    match (&auth.everyday_approval, ledger.everyday_retired(height)) {
+    match (
+        &auth.everyday_approval,
+        ledger.requires_account_recovery(payer, height),
+    ) {
         (Some(approval), false) => {
             let current = payer
                 .root_authority
                 .as_ref()
                 .ok_or("missing_account_authority")?;
-            if current.everyday_scheme != EVERYDAY.algorithm_id() {
-                return Err("bad_key_epoch");
-            }
+            let scheme = postfiat_types::root_accounts::everyday_scheme(&current.everyday_scheme)
+                .ok_or("bad_key_epoch")?;
             let pk = postfiat_crypto_provider::hex_to_bytes(
                 payer
                     .public_key_hex
@@ -375,7 +405,7 @@ pub(super) fn verify_business_approval(
             let sig =
                 postfiat_crypto_provider::hex_to_bytes(approval).map_err(|_| "bad_signature")?;
             postfiat_crypto_provider::signature::verify(
-                EVERYDAY,
+                scheme,
                 &pk,
                 b"postfiat.account.business.approval.v1",
                 &message(),
@@ -439,7 +469,13 @@ pub(super) fn claim_business_fee(
     .ok()?;
     match (&unsigned.operation, &unsigned.root_business) {
         (AssetTransactionOperation::RootPayment(payment), None) => {
-            verify_payment_mode(payer, tx, payment, ledger.everyday_retired(height)).ok()?;
+            verify_payment_mode(
+                payer,
+                tx,
+                payment,
+                ledger.requires_account_recovery(payer, height),
+            )
+            .ok()?;
         }
         (_, Some(auth)) => verify_business(ledger, tx, auth, height).ok()?,
         _ => return None,

@@ -774,6 +774,7 @@ fn validate_issued_supply_custody_inventory(
     // live issued custody or explicit non-custody before this code compiles.
     let LedgerState {
         everyday_retirement_height: _,
+        account_parameters: _,
         everyday_key_owners: _,
         accounts: _,
         asset_definitions,
@@ -1131,6 +1132,15 @@ pub(super) struct LegacyJsonShieldedState<'a> {
 }
 
 pub(super) fn append_governance_state(bytes: &mut Vec<u8>, governance: &GovernanceState) {
+    if let Some(p) = &governance.account_parameters {
+        append_canonical_u64(bytes, "governance.successor.nonce", p.nonce);
+        append_canonical_u64(
+            bytes,
+            "governance.successor.effective_height",
+            p.successor.effective_height,
+        );
+        append_canonical_str(bytes, "governance.successor.scheme", &p.successor.scheme);
+    }
     if let Some(height) = governance.everyday_retirement_height {
         append_canonical_u64(bytes, "governance.everyday.retirement", height);
     }
@@ -1348,6 +1358,15 @@ pub(super) fn append_ledger_state(
     pre_age_release_campaign_commitments: bool,
 ) -> io::Result<()> {
     assert_ledger_state_commitment_inventory_complete(ledger);
+    if let Some(p) = &ledger.account_parameters {
+        append_canonical_u64(bytes, "ledger.successor.nonce", p.nonce);
+        append_canonical_u64(
+            bytes,
+            "ledger.successor.effective_height",
+            p.successor.effective_height,
+        );
+        append_canonical_str(bytes, "ledger.successor.scheme", &p.successor.scheme);
+    }
     if let Some(height) = ledger.everyday_retirement_height {
         append_canonical_u64(bytes, "ledger.everyday.retirement", height);
     }
@@ -2030,6 +2049,7 @@ pub(super) fn append_ledger_state(
 fn assert_ledger_state_commitment_inventory_complete(ledger: &LedgerState) {
     let LedgerState {
         everyday_retirement_height: _,
+        account_parameters: _,
         everyday_key_owners: _,
         accounts: _,
         asset_definitions: _,
@@ -2131,6 +2151,7 @@ fn assert_genesis_commitment_inventory_complete(genesis: &Genesis) {
 fn assert_governance_state_commitment_inventory_complete(governance: &GovernanceState) {
     let GovernanceState {
         everyday_retirement_height: _,
+        account_parameters: _,
         account_governance_nonce: _,
         account_governance_roster: _,
         scheduled_account_roster: _,

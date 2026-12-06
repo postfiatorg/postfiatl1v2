@@ -22,8 +22,15 @@ impl<'a> DepositWitness<'a> {
             .ok_or("short root key")?;
         let (everyday, root) = match header[4] {
             2 => {
+                let len = rest
+                    .len()
+                    .checked_sub(ROOT.signature_len())
+                    .ok_or("short signature")?;
+                if len != EVERYDAY.signature_len() && len != super::SUCCESSOR.signature_len() {
+                    return Err("invalid everyday signature width");
+                }
                 let (day, root) = rest
-                    .split_at_checked(EVERYDAY.signature_len())
+                    .split_at_checked(len)
                     .ok_or("short everyday signature")?;
                 (Some(day), root)
             }
@@ -51,7 +58,8 @@ impl<'a> DepositWitness<'a> {
 
     pub fn intent_id(&self, source: &str, body: &[u8]) -> Option<[u8; 48]> {
         let key = self.root_key.try_into().ok()?;
-        [super::ChainHash::Sha384, super::ChainHash::Sha3_384].into_iter()
+        [super::ChainHash::Sha384, super::ChainHash::Sha3_384]
+            .into_iter()
             .find(|hash| super::RootAddress::derive(*hash, key).to_string() == source)?
             .intent_digest(&self.intent_body(body))
     }
@@ -116,7 +124,7 @@ pub mod wire_signature {
                 let max = 13
                     + super::ROOT.public_key_len()
                     + super::ROOT.signature_len()
-                    + super::EVERYDAY.signature_len();
+                    + crate::root_accounts::SUCCESSOR.signature_len();
                 if encoded.len() > max.div_ceil(3) * 4 {
                     return Err(D::Error::custom("deposit witness exceeds its bound"));
                 }

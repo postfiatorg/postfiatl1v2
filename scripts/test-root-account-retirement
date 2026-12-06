@@ -109,9 +109,32 @@ def exercise(binaries, directory):
     node("apply-governance-batch", "--batch-file", "prior-member", success=False)
     wallet("governance-sign", *domain, "governor2", "successor", 0, "restore-roster", "current-member")
     assert node("apply-governance-batch", "--batch-file", "current-member")[0]["accepted"]
+    suite = "SLH-DSA-SHAKE-256s"
+    wallet("everyday", "next-day", "next-day-public", suite)
+    wallet("consent", *domain, owner, 1, "next-day", "next-consent")
+    wallet("replace", *domain, "faucet", "next-consent", 4, 1, 1500, "install-successor")
+    submit("asset-transaction", "install-successor", success=False)
+    wallet("governance-policy", *domain, 4, 9, "-", "-", "list-suite", "-", "-", 11, "-")
+    wallet("governance-sign", *domain, "governor0", "member-0", 0, "list-suite", "list-one")
+    wallet("governance-sign", *domain, "governor1", "member-1", 1, "list-one", "list-two")
+    assert node("apply-governance-batch", "--batch-file", "list-two")[0]["accepted"]
+    submit("asset-transaction", "install-successor", success=False)
+    wallet("recover-payment", *domain, "recipient-root", 1, 2, owner, 1, 1000, "still-root")
+    commit("asset-transaction", "still-root")
+    commit("asset-transaction", "install-successor")
+    installed = account(owner)
+    assert installed["root_authority"]["everyday_scheme"] == suite
+    assert installed["root_authority"]["epochs"][0]["superseded_at_height"] == 11
+    intent.update(signature_algorithm_id=suite, fee=1500)
+    write("next-transfer", intent)
+    wallet("sign", "transfer", "next-day", 2, "next-transfer", "signed-next")
+    submit("transfer", "retired", success=False)
+    wallet("recover-payment", *domain, "faucet", 2, 5, fresh, 1, 1000, "bound-root-only")
+    submit("asset-transaction", "bound-root-only", success=False)
+    commit("transfer", "signed-next")
     verified = node("verify-blocks")
-    assert verified["verified"] and verified["block_count"] == 8
-    print("Verified eight blocks across retirement, governance roster replacement and restoration.")
+    assert verified["verified"] and verified["block_count"] == 12
+    print("Replayed twelve blocks across retirement, roster handover, successor listing, appointment and spend.")
 
     # A second genesis starts with the same public roster and no prior schedules.
     def policy_node(action, *args, success=True):
@@ -131,11 +154,11 @@ def exercise(binaries, directory):
         if success:
             assert result and all(r["accepted"] for r in result), batch
 
-    wallet("governance-policy", *domain, 1, 1, "-", "successor-roster", "later", 6, "-")
+    wallet("governance-policy", *domain, 1, 1, 8, "successor-roster", "later", 6, "-", 10, "-")
     apply(quorum("later"))
-    wallet("governance-policy", *domain, 2, 2, 5, "-", "wrong-selector", "-", 9)
+    wallet("governance-policy", *domain, 2, 2, 5, "-", "wrong-selector", "-", 1, "-", 9)
     apply(quorum("wrong-selector"), success=False)
-    wallet("governance-policy", *domain, 2, 2, 5, "-", "emergency", "-", 1)
+    wallet("governance-policy", *domain, 2, 2, 5, "-", "emergency", "-", 1, "-", 1)
     wallet("governance-sign", *domain, "governor2", "successor", 0, "emergency", "premature")
     apply("premature", success=False)
     signed = quorum("emergency")
