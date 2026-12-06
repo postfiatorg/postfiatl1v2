@@ -1512,6 +1512,20 @@ fn root_controls_use_the_existing_mempool_and_block_executor() {
         let json = String::from_utf8(
             sign_control(&root, &domain, operation, quote.sequence, sequence - 1, quote.minimum_fee).unwrap(),
         ).unwrap();
+        let tx: SignedAssetTransaction = serde_json::from_str(&json).unwrap();
+        let domain = mempool_batch_domain(&genesis);
+        let build = |domain, assets| postfiat_mempool_dag::build_mixed_transaction_batch_with_assets(
+            domain, vec![], vec![], assets,
+        );
+        let limit = postfiat_types::root_accounts::MAX_ROOT_CONTROLS_PER_BATCH;
+        let error = build(&domain, vec![tx.clone(); limit + 1]).unwrap_err();
+        assert!(error.to_string().contains("control verification budget exceeded"));
+        if sequence == 1 {
+            assert!(quote.base_asset_fee >= 2 * postfiat_types::root_accounts::ROOT_VERIFY_FEE);
+            let mut inactive = domain.clone();
+            inactive.root_accounts = false;
+            assert!(build(&inactive, vec![tx]).unwrap_err().to_string().contains("requires root genesis"));
+        }
         let request = serde_json::json!({"id": "control", "method":"mempool_submit_signed_asset_transaction_finality","params":{"signed_asset_transaction_json": &json}});
         assert!(
             serde_json::to_vec(&request).unwrap().len()

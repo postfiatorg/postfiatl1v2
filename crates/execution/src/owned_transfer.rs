@@ -137,8 +137,23 @@ fn ensure_owned_object_capacity_v2(
     if existing_by_owner.is_empty() {
         return Ok(());
     }
+    // Resolve each growing output owner once. Scanning the inventory must
+    // not repeat an account lookup for every object on the chain.
+    let mut by_address = std::collections::BTreeMap::new();
+    if ledger.everyday_key_owners.is_some() {
+        for &key in existing_by_owner.keys() {
+            if let Some(address) = current_appointed_owner(ledger, key) {
+                by_address.insert(address, key);
+            }
+        }
+    }
     for object in &ledger.owned_objects {
-        if let Some(count) = current_owned_key(ledger, object).and_then(|key| existing_by_owner.get_mut(key)) {
+        let key = match &object.owner_address {
+            Some(address) => by_address.get(address.as_str()).copied(),
+            None if ledger.everyday_key_owners.is_none() => Some(object.owner_pubkey_hex.as_str()),
+            None => None,
+        };
+        if let Some(count) = key.and_then(|key| existing_by_owner.get_mut(key)) {
             *count += 1;
         }
     }
@@ -405,7 +420,7 @@ fn object_owner_profile<'a>(ledger: &'a LedgerState, owner: &str) -> OwnedAccoun
     if ledger.everyday_key_owners.is_none() {
         return OwnedAccountAuthority::Legacy;
     }
-    let account = appointed_object_owner(ledger, owner).and_then(|address| ledger.account(&address));
+    let account = account_for_appointed_key(ledger, owner);
     OwnedAccountAuthority::Appointed(account)
 }
 
@@ -547,11 +562,38 @@ pub(crate) fn apply_owned_transfer_with_cap_v2(
 
 /// Only an active appointment can receive a new key-addressed output.
 fn appointed_object_owner(ledger: &LedgerState, key: &str) -> Option<String> {
+    current_appointed_owner(ledger, key).map(str::to_owned)
+}
+
+fn account_for_appointed_key<'a>(ledger: &'a LedgerState, key: &str) -> Option<&'a postfiat_types::Account> {
     let owners = ledger.everyday_key_owners.as_ref()?;
     let bytes = postfiat_crypto_provider::hex_to_bytes(key).ok()?;
-    let address = &owners.get(&postfiat_types::root_accounts::everyday_key_fingerprint(&bytes))?.owner;
-    let account = ledger.account(address)?;
-    (account.public_key_hex.as_deref() == Some(key)).then(|| address.clone())
+    let binding = owners.get(&postfiat_types::root_accounts::everyday_key_fingerprint(&bytes))?;
+    let account = ledger.account(&binding.owner)?;
+    let authority = account.root_authority.as_ref()?;
+    (account.public_key_hex.as_deref() == Some(key) && authority.epoch > 0
+        && authority.epoch == binding.epoch
+        && authority.everyday_scheme == postfiat_types::root_accounts::EVERYDAY.algorithm_id())
+        .then_some(account)
+}
+
+fn current_appointed_owner<'a>(ledger: &'a LedgerState, key: &str) -> Option<&'a str> {
+    account_for_appointed_key(ledger, key).map(|a| a.address.as_str())
+}
+
+/// Resolve the owner once per inventory request, including fee-quote counts.
+pub fn owned_object_filter<'a>(
+    ledger: &'a LedgerState, key: &'a str,
+) -> impl Fn(&postfiat_types::OwnedObject) -> bool + 'a {
+    let address = current_appointed_owner(ledger, key);
+    let root = ledger.everyday_key_owners.is_some();
+    move |object| {
+        if root {
+            address.is_some() && object.owner_address.as_deref() == address
+        } else {
+            object.owner_address.is_none() && object.owner_pubkey_hex == key
+        }
+    }
 }
 
 pub fn current_owned_key<'a>(

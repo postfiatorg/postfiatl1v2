@@ -4447,6 +4447,15 @@ pub fn owned_objects(options: OwnedObjectsOptions) -> io::Result<OwnedObjectsRep
     // ledger and the tip read below belong to one commit.
     recover_ordered_commit_journal_locked(&store, &commit_lock)?;
     let genesis = store.read_genesis()?;
+    if genesis.root_account_hash.is_some()
+        && owner_public_key.len() != postfiat_types::root_accounts::EVERYDAY.public_key_len()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected the root account's everyday public key",
+        ));
+    }
+
     let ledger = read_fastpay_ledger(&store)?;
     let tip = read_chain_tip_or_reconstruct_for_genesis_read_only(&store, &genesis)?;
     // Only on request: a gateway that groups answers by everything but
@@ -4468,25 +4477,28 @@ pub fn owned_objects(options: OwnedObjectsOptions) -> io::Result<OwnedObjectsRep
         (None, None)
     };
     drop(commit_lock);
-    let mut objects = ledger
-        .owned_objects
-        .iter()
-        .filter(|object| {
-            postfiat_execution::current_owned_key(&ledger, object)
-                == Some(options.owner_public_key_hex.as_str())
-                && options
-                    .asset
-                    .as_ref()
-                    .is_none_or(|asset| object.asset == *asset)
-        })
-        .cloned()
-        .map(|mut object| {
-            object
-                .owner_pubkey_hex
-                .clone_from(&options.owner_public_key_hex);
-            object
-        })
-        .collect::<Vec<_>>();
+    let mut objects = {
+        let matches_owner =
+            postfiat_execution::owned_object_filter(&ledger, &options.owner_public_key_hex);
+        ledger
+            .owned_objects
+            .iter()
+            .filter(|object| {
+                matches_owner(object)
+                    && options
+                        .asset
+                        .as_ref()
+                        .is_none_or(|asset| object.asset == *asset)
+            })
+            .cloned()
+            .map(|mut object| {
+                object
+                    .owner_pubkey_hex
+                    .clone_from(&options.owner_public_key_hex);
+                object
+            })
+            .collect::<Vec<_>>()
+    };
     objects.sort_by(|left, right| {
         left.asset
             .cmp(&right.asset)
@@ -4891,13 +4903,14 @@ pub fn fastpay_fee_quote(options: FastPayFeeQuoteOptions) -> io::Result<FastPayF
         (0, 0, 0, 0, 0)
     };
     let owner_current_object_count = match options.owner_pubkey_hex.as_deref() {
-        Some(pubkey_hex) => ledger
-            .owned_objects
-            .iter()
-            .filter(|object| {
-                postfiat_execution::current_owned_key(&ledger, object) == Some(pubkey_hex)
-            })
-            .count() as u64,
+        Some(pubkey_hex) => {
+            let matches_owner = postfiat_execution::owned_object_filter(&ledger, pubkey_hex);
+            ledger
+                .owned_objects
+                .iter()
+                .filter(|object| matches_owner(object))
+                .count() as u64
+        }
         None => 0,
     };
     let global_current_object_count = ledger.owned_objects.len() as u64;
