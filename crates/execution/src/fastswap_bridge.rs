@@ -691,7 +691,7 @@ fn initial_deposit_object_key(
 }
 
 fn add_reserve(
-    reserves: &mut Vec<FastLaneReserveBalanceV1>,
+    reserves: &mut postfiat_types::LedgerVec<FastLaneReserveBalanceV1>,
     asset_id: FastAssetIdV1,
     amount: u64,
 ) -> Result<(), FastLaneBridgeError> {
@@ -711,7 +711,7 @@ fn add_reserve(
 }
 
 fn debit_reserve(
-    reserves: &mut [FastLaneReserveBalanceV1],
+    reserves: &mut postfiat_types::LedgerVec<FastLaneReserveBalanceV1>,
     asset_id: FastAssetIdV1,
     amount: u64,
 ) -> Result<(), FastLaneBridgeError> {

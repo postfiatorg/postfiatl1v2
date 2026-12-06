@@ -2264,7 +2264,7 @@ pub(super) fn execute_governance_batch_with_replay(
                         epoch_history,
                     };
                     if ledger.solana_route.is_none() {
-                        ledger.solana_route = Some(route);
+                        ledger.solana_route = postfiat_types::ledger_option(Some(route));
                     } else {
                         ledger
                             .additional_solana_routes

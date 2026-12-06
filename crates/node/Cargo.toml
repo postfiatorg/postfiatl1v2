@@ -43,6 +43,7 @@ name = "postfiat-cobalt-liveness-simulation"
 path = "src/bin/postfiat_cobalt_liveness_simulation.rs"
 
 [dependencies]
+postfiat-state-engine = { path = "../state_engine", optional = true }
 base64 = { workspace = true }
 bs58 = "0.5.1"
 ed25519-dalek = "2.2"
@@ -77,6 +78,7 @@ zeroize = { workspace = true }
 socket2 = "0.6"
 
 [dev-dependencies]
+tempfile = "3"
 postfiat-storage = { path = "../storage", features = ["admission-work-counts", "block-work-counts", "test-ledger-faults"] }
 postfiat-crypto-provider = { path = "../crypto_provider", features = ["admission-work-counts"] }
 postfiat-types = { path = "../types", features = ["test-second-release"] }
@@ -85,6 +87,7 @@ rand = "0.8.6"
 pft-binius-shielded = { path = "../../tools/pft-binius-shielded-pq/rust-prover", features = ["prover"] }
 
 [features]
+keyed-ledger = ["postfiat-types/keyed-ledger", "dep:postfiat-state-engine"]
 pq-wallet = ["dep:postfiat-privacy-binius-wallet"]
 pq-wallet-browser-test = ["pq-wallet"]
 

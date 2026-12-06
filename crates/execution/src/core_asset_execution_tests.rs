@@ -1116,7 +1116,7 @@
         };
 
         let mut missing_historical = ledger.clone();
-        missing_historical.nav_proof_profiles = vec![current_profile];
+        missing_historical.nav_proof_profiles = postfiat_types::ledger_vec(vec![current_profile]);
         let before = missing_historical.clone();
         let error = apply_vault_bridge_redeem_settle(&mut missing_historical, &operation, 12)
             .expect_err("missing pinned redemption profile must fail closed");

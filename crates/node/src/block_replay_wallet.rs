@@ -2291,6 +2291,8 @@ pub(super) fn verify_replayed_blocks_with_exports(
             ),
         ));
     }
+    #[cfg(all(test, feature = "keyed-ledger"))]
+    let mut keyed_probe = crate::keyed_ledger_replay::Probe::start(genesis, &mut ledger)?;
     let mut replay_state_root;
 
     for block in &blocks.blocks {
@@ -2505,6 +2507,8 @@ pub(super) fn verify_replayed_blocks_with_exports(
         let ordered_history_v2_active =
             effective_storage_commitment_activation_height(genesis, &governance)
                 .is_some_and(|activation_height| block.header.height >= activation_height);
+        #[cfg(all(test, feature = "keyed-ledger"))]
+        let root_started = std::time::Instant::now();
         replay_state_root = if ordered_history_v2_active {
             replicated_state_root_v2(
                 genesis,
@@ -2539,6 +2543,10 @@ pub(super) fn verify_replayed_blocks_with_exports(
                 ),
             )
         })?;
+        #[cfg(all(test, feature = "keyed-ledger"))]
+        if let Some(probe) = &mut keyed_probe {
+            probe.block(block, &mut ledger, root_started.elapsed())?;
+        }
         #[cfg(test)]
         if std::env::var_os("POSTFIAT_BLOCK_PROFILE_TRACE").is_some() {
             println!(

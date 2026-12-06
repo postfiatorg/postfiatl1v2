@@ -1,0 +1,328 @@
+//! Lossless row projection of the existing LedgerState. Field tags are fixed
+//! by the schema below. Vector suffixes are u64 big-endian positions, map
+//! suffixes are the exact UTF-8 key, and option keys have no suffix. None has
+//! no row. Values are compact serde_json encodings of the individual typed row.
+mod certificates;
+mod tracked;
+use super::LedgerState;
+use serde::{de::DeserializeOwned, Serialize};
+use std::{collections::BTreeMap, io, sync::Arc};
+pub use tracked::{LedgerMap, LedgerOption, LedgerVec};
+
+pub type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
+pub type Changes = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
+
+fn bad(reason: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, reason)
+}
+fn encode<T: Serialize>(value: &T) -> io::Result<Vec<u8>> {
+    Ok(serde_json::to_vec(value)?)
+}
+fn read<T: DeserializeOwned + Serialize>(raw: &[u8]) -> io::Result<T> {
+    let value: T = serde_json::from_slice(raw)?;
+    if encode(&value)? != raw {
+        return Err(bad("noncanonical ledger row value"));
+    }
+    Ok(value)
+}
+fn key(tag: u8, suffix: &[u8]) -> Vec<u8> {
+    let mut k = Vec::with_capacity(1 + suffix.len());
+    k.push(tag);
+    k.extend_from_slice(suffix);
+    k
+}
+fn pos(i: usize) -> [u8; 8] {
+    (i as u64).to_be_bytes()
+}
+
+trait Field {
+    fn all(&self, tag: u8, out: &mut Rows) -> io::Result<()>;
+    fn restore(&mut self, suffix: &[u8], value: &[u8]) -> io::Result<()>;
+    fn arm_field(&mut self, epoch: &Arc<()>, tag: u8);
+    fn changes(&self, tag: u8, mirror: &Mirror, out: &mut Changes) -> io::Result<()>;
+}
+fn replaced(field: &impl Field, tag: u8, mirror: &Mirror, out: &mut Changes) -> io::Result<()> {
+    // An entire collection can arrive by assignment or deserialization. Only
+    // that namespace needs comparing. This also detects swapping two fields.
+    let mut current = Rows::new();
+    field.all(tag, &mut current)?;
+    mirror.compare_namespace(tag, &current, out);
+    for (k, v) in current {
+        mirror.compare(k, Some(v), out);
+    }
+    Ok(())
+}
+impl<T: Serialize + DeserializeOwned> Field for LedgerVec<T> {
+    fn all(&self, tag: u8, out: &mut Rows) -> io::Result<()> {
+        for (i, v) in self.iter().enumerate() {
+            out.insert(key(tag, &pos(i)), encode(v)?);
+        }
+        Ok(())
+    }
+    fn restore(&mut self, suffix: &[u8], value: &[u8]) -> io::Result<()> {
+        if suffix != pos(self.len()) {
+            return Err(bad("missing or invalid ledger vector position"));
+        }
+        self.push(read(value)?);
+        Ok(())
+    }
+    fn arm_field(&mut self, epoch: &Arc<()>, tag: u8) {
+        self.arm(epoch, tag);
+    }
+    fn changes(&self, tag: u8, mirror: &Mirror, out: &mut Changes) -> io::Result<()> {
+        let Some(slots) = self.touched(&mirror.epoch, tag) else {
+            return replaced(self, tag, mirror, out);
+        };
+        for &i in slots {
+            mirror.compare(key(tag, &pos(i)), self.get(i).map(encode).transpose()?, out);
+        }
+        Ok(())
+    }
+}
+impl<T: Serialize + DeserializeOwned> Field for LedgerMap<T> {
+    fn all(&self, tag: u8, out: &mut Rows) -> io::Result<()> {
+        for (k, v) in self.iter() {
+            out.insert(key(tag, k.as_bytes()), encode(v)?);
+        }
+        Ok(())
+    }
+    fn restore(&mut self, suffix: &[u8], value: &[u8]) -> io::Result<()> {
+        let k = std::str::from_utf8(suffix).map_err(|_| bad("invalid ledger map key"))?;
+        self.insert(k.to_owned(), read(value)?);
+        Ok(())
+    }
+    fn arm_field(&mut self, epoch: &Arc<()>, tag: u8) {
+        self.arm(epoch, tag);
+    }
+    fn changes(&self, tag: u8, mirror: &Mirror, out: &mut Changes) -> io::Result<()> {
+        let Some(keys) = self.touched(&mirror.epoch, tag) else {
+            return replaced(self, tag, mirror, out);
+        };
+        for k in keys {
+            mirror.compare(
+                key(tag, k.as_bytes()),
+                self.get(k).map(encode).transpose()?,
+                out,
+            );
+        }
+        Ok(())
+    }
+}
+impl<T: Serialize + DeserializeOwned> Field for Option<T> {
+    fn all(&self, tag: u8, out: &mut Rows) -> io::Result<()> {
+        if let Some(v) = self {
+            out.insert(vec![tag], encode(v)?);
+        }
+        Ok(())
+    }
+    fn restore(&mut self, suffix: &[u8], value: &[u8]) -> io::Result<()> {
+        if !suffix.is_empty() {
+            return Err(bad("invalid ledger option key"));
+        }
+        *self = Some(read(value)?);
+        Ok(())
+    }
+    fn arm_field(&mut self, _: &Arc<()>, _: u8) {}
+    fn changes(&self, tag: u8, mirror: &Mirror, out: &mut Changes) -> io::Result<()> {
+        mirror.compare(vec![tag], self.as_ref().map(encode).transpose()?, out);
+        Ok(())
+    }
+}
+impl<T: Serialize + DeserializeOwned> Field for LedgerOption<T> {
+    fn all(&self, tag: u8, out: &mut Rows) -> io::Result<()> {
+        (**self).all(tag, out)
+    }
+    fn restore(&mut self, suffix: &[u8], value: &[u8]) -> io::Result<()> {
+        let mut option = None;
+        option.restore(suffix, value)?;
+        *self = option.into();
+        Ok(())
+    }
+    fn arm_field(&mut self, epoch: &Arc<()>, tag: u8) {
+        self.arm(epoch, tag);
+    }
+    fn changes(&self, tag: u8, mirror: &Mirror, out: &mut Changes) -> io::Result<()> {
+        if self
+            .touched(&mirror.epoch, tag)
+            .is_some_and(|keys| keys.is_empty())
+        {
+            return Ok(());
+        }
+        (**self).changes(tag, mirror, out)
+    }
+}
+
+/// Byte image of the last projected ledger. The epoch binds per-field journals
+/// to that exact parent. A branch from any older epoch is still diffed safely.
+pub struct Mirror {
+    epoch: Arc<()>,
+    rows: Rows,
+}
+impl Mirror {
+    pub fn new(ledger: &mut LedgerState) -> io::Result<Self> {
+        let mirror = Self {
+            epoch: Arc::new(()),
+            rows: entries(ledger)?,
+        };
+        arm(ledger, &mirror.epoch);
+        Ok(mirror)
+    }
+    pub fn rows(&self) -> &Rows {
+        &self.rows
+    }
+    fn compare_namespace(&self, tag: u8, current: &Rows, out: &mut Changes) {
+        for (k, _) in self
+            .rows
+            .range(vec![tag]..)
+            .take_while(|(k, _)| k[0] == tag)
+        {
+            if !current.contains_key(k) {
+                out.insert(k.clone(), None);
+            }
+        }
+    }
+    fn compare(&self, k: Vec<u8>, v: Option<Vec<u8>>, out: &mut Changes) {
+        if self.rows.get(&k) != v.as_ref() {
+            out.insert(k, v);
+        }
+    }
+    /// Finish a block. Keep the returned delta until its durable commit succeeds.
+    pub fn advance(&mut self, ledger: &mut LedgerState) -> io::Result<Changes> {
+        let delta = changes(ledger, self)?;
+        for (k, v) in &delta {
+            match v {
+                Some(bytes) => {
+                    self.rows.insert(k.clone(), bytes.clone());
+                }
+                None => {
+                    self.rows.remove(k);
+                }
+            }
+        }
+        self.epoch = Arc::new(());
+        arm(ledger, &self.epoch);
+        Ok(delta)
+    }
+}
+
+macro_rules! schema {
+    (
+        certificates { $($meta:literal + $cert:literal => $owner:ident,)* }
+        $($kind:ident { $($tag:literal => $field:ident,)* })*
+    ) => {
+        pub const FIELDS: &[(u8, &str, &str)] = &[
+            $(
+                ($meta, stringify!($owner), "certified vector"),
+                ($cert, concat!(stringify!($owner), ".certificate"), "certificate"),
+            )*
+            $($(($tag, stringify!($field), stringify!($kind)),)*)*
+        ];
+
+        pub fn entries(ledger: &LedgerState) -> io::Result<Rows> {
+            // No rest pattern: a new LedgerState field breaks this build.
+            let LedgerState { $($owner,)* $($($field,)*)* } = ledger;
+            let mut rows = Rows::new();
+            $($($field.all($tag, &mut rows)?;)*)*
+            $(certificates::all($owner, $meta, $cert, &mut rows)?;)*
+            Ok(rows)
+        }
+
+        pub fn decode(rows: &Rows) -> io::Result<LedgerState> {
+            let mut ledger = LedgerState::empty();
+            for (k, v) in rows {
+                let (tag, suffix) = k.split_first().ok_or_else(|| bad("empty ledger key"))?;
+                #[deny(unreachable_patterns)]
+                match tag {
+                    $(
+                        $meta => certificates::restore(&mut ledger.$owner, suffix, v, $cert, rows)?,
+                        $cert => {
+                            if !rows.contains_key(&key($meta, suffix)) {
+                                return Err(bad("orphan ledger certificate"));
+                            }
+                        }
+                    )*
+                    $($($tag => ledger.$field.restore(suffix, v)?,)*)*
+                    _ => return Err(bad("unknown ledger field")),
+                }
+            }
+            Ok(ledger)
+        }
+
+        fn changes(ledger: &LedgerState, mirror: &Mirror) -> io::Result<Changes> {
+            let mut delta = Changes::new();
+            $($(ledger.$field.changes($tag, mirror, &mut delta)?;)*)*
+            $(certificates::changes(&ledger.$owner, $meta, $cert, mirror, &mut delta)?;)*
+            Ok(delta)
+        }
+
+        fn arm(ledger: &mut LedgerState, epoch: &Arc<()>) {
+            $(ledger.$owner.arm(epoch, $meta);)*
+            $($(ledger.$field.arm_field(epoch, $tag);)*)*
+        }
+    };
+}
+schema! {
+    certificates {
+        30 + 54 => fastpay_recovery_reveals,
+        31 + 55 => fastpay_version_fences,
+    }
+    vector {
+        1 => accounts,
+        2 => asset_definitions,
+        3 => trustlines,
+        4 => escrows,
+        5 => nfts,
+        6 => offers,
+        7 => nav_assets,
+        8 => nav_reserve_packets,
+        9 => nav_redemptions,
+        10 => nav_proof_profiles,
+        11 => yolo_target_registrations,
+        12 => yolo_target_receipts,
+        13 => nav_attestors,
+        14 => market_ops_policies,
+        15 => market_ops_envelopes,
+        16 => fx_fix_states,
+        17 => fx_fix_reservations,
+        18 => vault_bridge_receipts,
+        19 => vault_bridge_bucket_states,
+        20 => vault_bridge_allocations,
+        21 => vault_bridge_redemptions,
+        22 => vault_bridge_deposits,
+        23 => pftl_uniswap_routes,
+        24 => pftl_uniswap_source_custody,
+        26 => pftl_uniswap_receipts,
+        27 => owned_objects,
+        29 => fastpay_recovery_committees,
+        32 => fast_lane_reserves,
+        33 => fast_lane_deposit_receipts,
+        34 => redeemed_fast_lane_exit_claims,
+        35 => fast_lane_asset_rules,
+        36 => fast_lane_holder_permits,
+        37 => fastswap_policy_snapshots,
+        38 => fastswap_committees,
+        39 => fast_lane_prepare_fences,
+        40 => fast_lane_checkpoint_anchors,
+        42 => ethereum_arbitrum_finality_states,
+        43 => arc_finality_states,
+        44 => beacon_finality_states,
+        47 => fast_ingress_campaigns,
+        48 => external_lanes,
+    }
+    map {
+        25 => collected_private_fees,
+        46 => additional_solana_routes,
+        49 => nfts_by_id,
+        50 => used_nft_serials,
+        51 => nft_collection_policies,
+        52 => asset_bridge_holds,
+        53 => revoked_fast_lane_holder_permits,
+    }
+    tracked_option {
+        45 => solana_route,
+    }
+    scalar {
+        28 => fastpay_recovery_policy,
+        41 => fastswap_activation_height,
+    }
+}

@@ -19,7 +19,7 @@ mod release_height_fastlane_cases {
         let mut committee = fx.epoch1.clone();
         committee.domain.chain = chain_domain(&genesis).unwrap();
         committee.domain.committee_root = committee.computed_root().unwrap();
-        ledger.fastswap_committees = vec![committee.clone()];
+        ledger.fastswap_committees = postfiat_types::ledger_vec(vec![committee.clone()]);
         ledger
             .fast_lane_reserves
             .push(postfiat_types::FastLaneReserveBalanceV1 {

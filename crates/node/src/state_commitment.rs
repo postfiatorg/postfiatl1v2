@@ -1681,7 +1681,7 @@ pub(super) fn append_ledger_state(
         )?;
     }
 
-    if let Some(route) = &ledger.solana_route {
+    if let Some(route) = ledger.solana_route.as_ref() {
         append_canonical_bytes_commitment(
             bytes,
             "ledger.solana_route.v1",

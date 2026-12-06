@@ -6557,7 +6557,7 @@ mod tests {
         assert_eq!(reopened.meta().unwrap(), meta);
         let after = reopened.shared_ledger().unwrap().unwrap();
         assert_eq!(
-            after.fastpay_version_fences,
+            after.fastpay_version_fences.as_slice(),
             [confirmed_consensusless_fastpay_effect()]
         );
         assert_eq!(*after, reopened.ledger().unwrap().unwrap());
