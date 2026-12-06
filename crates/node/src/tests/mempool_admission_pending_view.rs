@@ -1868,7 +1868,7 @@ fn exercise_root_admission(member_count: usize) {
     let response = postfiat_rpc_sdk::success_response("quote", &quote, vec![]).unwrap();
     postfiat_rpc_sdk::validate_response_kind(&response, postfiat_rpc_sdk::RpcResponseKind::TransferFeeQuote).unwrap();
     let unsigned = UnsignedTransfer {
-        everyday_intent: None,
+        everyday_intent: Some(postfiat_types::root_accounts::EverydayIntent { chain_hash: domain.chain_hash, epoch: 2 }),
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(&genesis),
         protocol_version: genesis.protocol_version,
@@ -1881,12 +1881,24 @@ fn exercise_root_admission(member_count: usize) {
         fee: quote.minimum_fee,
         sequence: quote.sequence,
     };
-    let tx = SignedTransfer {
+    let sign_payment = |unsigned: UnsignedTransfer| SignedTransfer {
         signature_hex: bytes_to_hex(&everyday.sign(2, &unsigned.signing_bytes()).unwrap()),
         unsigned,
         algorithm_id: EVERYDAY.algorithm_id().into(),
         public_key_hex: bytes_to_hex(&key_b.public_key),
     };
+    let mut obsolete = unsigned.clone();
+    obsolete.everyday_intent = None;
+    let parent_ledger = store.read_ledger().unwrap();
+    let parent_queue = store.read_mempool().unwrap();
+    let error = submit_signed_transfer_json_to_mempool(SignedTransferJsonSubmitOptions {
+        data_dir: data_dir.clone(),
+        signed_transfer_json: serde_json::to_string(&sign_payment(obsolete)).unwrap(),
+    }).unwrap_err();
+    assert!(error.to_string().contains("account intent differs from the current appointment"));
+    assert_eq!(store.read_ledger().unwrap(), parent_ledger);
+    assert_eq!(store.read_mempool().unwrap(), parent_queue);
+    let tx = sign_payment(unsigned);
     submit_signed_transfer_json_to_mempool(SignedTransferJsonSubmitOptions {
         data_dir: data_dir.clone(),
         signed_transfer_json: serde_json::to_string(&tx).unwrap(),

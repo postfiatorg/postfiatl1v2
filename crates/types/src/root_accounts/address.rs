@@ -185,6 +185,15 @@ impl Default for EverydayIntent {
     }
 }
 
+impl From<u64> for EverydayIntent {
+    fn from(epoch: u64) -> Self {
+        Self {
+            epoch,
+            ..Self::default()
+        }
+    }
+}
+
 impl EverydayIntent {
     pub fn append_signed(self, bytes: &mut Vec<u8>) {
         if self != Self::default() {

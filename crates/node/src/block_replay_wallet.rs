@@ -4014,14 +4014,15 @@ pub(super) fn read_everyday_backup(
 pub fn wallet_sign_transfer_appointed(
     options: WalletSignTransferOptions,
     owner: postfiat_types::root_accounts::RootAddress,
-    epoch: u64,
+    intent: impl Into<postfiat_types::root_accounts::EverydayIntent>,
 ) -> io::Result<SignedTransfer> {
+    let intent = intent.into();
     let backup = read_everyday_backup(&options.key_file)?;
     let wallet = postfiat_rpc_sdk::WalletAccount::Appointed {
-        chain_hash: postfiat_types::root_accounts::ChainHash::Sha3_384,
+        chain_hash: intent.chain_hash,
         backup: &backup,
         owner,
-        epoch,
+        epoch: intent.epoch,
         chain_id: &options.chain_id,
         genesis_hash: &options.genesis_hash,
         protocol_version: options.protocol_version,
@@ -4045,14 +4046,15 @@ pub fn wallet_sign_transfer_appointed(
 pub fn wallet_sign_asset_transaction_appointed(
     options: WalletSignAssetTransactionOptions,
     owner: postfiat_types::root_accounts::RootAddress,
-    epoch: u64,
+    intent: impl Into<postfiat_types::root_accounts::EverydayIntent>,
 ) -> io::Result<SignedAssetTransaction> {
+    let intent = intent.into();
     let backup = read_everyday_backup(&options.key_file)?;
     let wallet = postfiat_rpc_sdk::WalletAccount::Appointed {
-        chain_hash: postfiat_types::root_accounts::ChainHash::Sha3_384,
+        chain_hash: intent.chain_hash,
         backup: &backup,
         owner,
-        epoch,
+        epoch: intent.epoch,
         chain_id: &options.chain_id,
         genesis_hash: &options.genesis_hash,
         protocol_version: options.protocol_version,
@@ -4076,14 +4078,15 @@ pub fn wallet_sign_asset_transaction_appointed(
 pub fn wallet_sign_escrow_transaction_appointed(
     options: WalletSignEscrowTransactionOptions,
     owner: postfiat_types::root_accounts::RootAddress,
-    epoch: u64,
+    intent: impl Into<postfiat_types::root_accounts::EverydayIntent>,
 ) -> io::Result<SignedEscrowTransaction> {
+    let intent = intent.into();
     let backup = read_everyday_backup(&options.key_file)?;
     let wallet = postfiat_rpc_sdk::WalletAccount::Appointed {
-        chain_hash: postfiat_types::root_accounts::ChainHash::Sha3_384,
+        chain_hash: intent.chain_hash,
         backup: &backup,
         owner,
-        epoch,
+        epoch: intent.epoch,
         chain_id: &options.chain_id,
         genesis_hash: &options.genesis_hash,
         protocol_version: options.protocol_version,
@@ -4107,14 +4110,15 @@ pub fn wallet_sign_escrow_transaction_appointed(
 pub fn wallet_sign_offer_transaction_appointed(
     options: WalletSignOfferTransactionOptions,
     owner: postfiat_types::root_accounts::RootAddress,
-    epoch: u64,
+    intent: impl Into<postfiat_types::root_accounts::EverydayIntent>,
 ) -> io::Result<SignedOfferTransaction> {
+    let intent = intent.into();
     let backup = read_everyday_backup(&options.key_file)?;
     let wallet = postfiat_rpc_sdk::WalletAccount::Appointed {
-        chain_hash: postfiat_types::root_accounts::ChainHash::Sha3_384,
+        chain_hash: intent.chain_hash,
         backup: &backup,
         owner,
-        epoch,
+        epoch: intent.epoch,
         chain_id: &options.chain_id,
         genesis_hash: &options.genesis_hash,
         protocol_version: options.protocol_version,

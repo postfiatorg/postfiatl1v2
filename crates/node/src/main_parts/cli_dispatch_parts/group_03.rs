@@ -12,15 +12,43 @@ fn rpc_owned_lane_enabled(flags: &[String]) -> Result<bool, String> {
     }
 }
 
-fn signing_appointment(flags: &[String]) -> Result<Option<(postfiat_types::root_accounts::RootAddress, u64)>, String> {
-    match (flag_value(flags, "--account"), flag_value(flags, "--key-epoch")) {
-        (None, None) => Ok(None),
+fn signing_appointment(
+    flags: &[String],
+) -> Result<
+    Option<(
+        postfiat_types::root_accounts::RootAddress,
+        postfiat_types::root_accounts::EverydayIntent,
+    )>,
+    String,
+> {
+    let hash = flag_value(flags, "--chain-hash");
+    match (
+        flag_value(flags, "--account"),
+        flag_value(flags, "--key-epoch"),
+    ) {
+        (None, None) if hash.is_none() => Ok(None),
         #[cfg(feature = "new-devnet-accounts")]
-        (Some(account), Some(epoch)) => Ok(Some((
-            account.parse().map_err(|_| "invalid root account address")?,
-            epoch.parse().map_err(|_| "invalid everyday key epoch")?,
-        ))),
-        _ => Err("appointed signing requires the root-profile build, --account and --key-epoch".into()),
+        (Some(account), Some(epoch)) => {
+            use postfiat_types::root_accounts::{ChainHash, EverydayIntent};
+            let chain_hash = match hash.unwrap_or("SHA3-384") {
+                "SHA3-384" => ChainHash::Sha3_384,
+                "SHA-384" => ChainHash::Sha384,
+                _ => return Err("chain hash must be SHA3-384 or SHA-384".into()),
+            };
+            let intent = EverydayIntent {
+                chain_hash,
+                epoch: epoch.parse().map_err(|_| "invalid everyday key epoch")?,
+            };
+            Ok(Some((
+                account
+                    .parse()
+                    .map_err(|_| "invalid root account address")?,
+                intent,
+            )))
+        }
+        _ => Err(
+            "appointed signing requires the root-profile build, --account and --key-epoch".into(),
+        ),
     }
 }
 
@@ -1317,7 +1345,7 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
             };
             let signed = match signing_appointment(flags)? {
                 #[cfg(feature = "new-devnet-accounts")]
-                Some((owner, epoch)) => postfiat_node::wallet_sign_transfer_appointed(sign_options, owner, epoch),
+                Some((owner, intent)) => postfiat_node::wallet_sign_transfer_appointed(sign_options, owner, intent),
                 _ => wallet_sign_transfer(sign_options),
             }
                 .map_err(|error| format!("wallet-sign-transfer failed: {error}"))?;
@@ -1389,7 +1417,7 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
             };
             let signed = match signing_appointment(flags)? {
                 #[cfg(feature = "new-devnet-accounts")]
-                Some((owner, epoch)) => postfiat_node::wallet_sign_asset_transaction_appointed(sign_options, owner, epoch),
+                Some((owner, intent)) => postfiat_node::wallet_sign_asset_transaction_appointed(sign_options, owner, intent),
                 _ => wallet_sign_asset_transaction(sign_options),
             }
                 .map_err(|error| format!("wallet-sign-asset-transaction failed: {error}"))?;
@@ -1462,7 +1490,7 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
             };
             let signed = match signing_appointment(flags)? {
                 #[cfg(feature = "new-devnet-accounts")]
-                Some((owner, epoch)) => postfiat_node::wallet_sign_escrow_transaction_appointed(sign_options, owner, epoch),
+                Some((owner, intent)) => postfiat_node::wallet_sign_escrow_transaction_appointed(sign_options, owner, intent),
                 _ => wallet_sign_escrow_transaction(sign_options),
             }
                 .map_err(|error| format!("wallet-sign-escrow-transaction failed: {error}"))?;
@@ -1535,7 +1563,7 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
             };
             let signed = match signing_appointment(flags)? {
                 #[cfg(feature = "new-devnet-accounts")]
-                Some((owner, epoch)) => postfiat_node::wallet_sign_offer_transaction_appointed(sign_options, owner, epoch),
+                Some((owner, intent)) => postfiat_node::wallet_sign_offer_transaction_appointed(sign_options, owner, intent),
                 _ => wallet_sign_offer_transaction(sign_options),
             }
                 .map_err(|error| format!("wallet-sign-offer-transaction failed: {error}"))?;
