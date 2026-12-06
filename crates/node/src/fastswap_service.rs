@@ -1114,11 +1114,12 @@ impl FastSwapValidatorServiceV1 {
         }
         let historical_height = signed.command.expires_at_height;
         let prepared =
-            postfiat_execution::fastswap_asset_control::validate_fast_asset_control_with_accounts(
+            postfiat_execution::fastswap_asset_control::validate_fast_asset_control_at_height(
                 &self.state,
                 self.account_ledger.as_deref(),
                 signed,
                 historical_height,
+                self.finalized_primary_height.saturating_add(1),
                 true,
             )
             .map_err(|error| {
@@ -1573,15 +1574,19 @@ impl FastSwapValidatorServiceV1 {
             }
             existing
         } else {
-            let effects =
-                postfiat_execution::fastswap_bridge::validate_fastlane_exit_with_accounts(
-                    &self.state,
-                    self.account_ledger.as_deref(),
-                    signed,
-                )
-                .map_err(|error| {
-                    invalid_input(&format!("FastLane exit admission failed: {error:?}"))
-                })?;
+            let effects = postfiat_execution::fastswap_bridge::validate_fastlane_exit_at_height(
+                &self.state,
+                self.account_ledger.as_deref(),
+                signed,
+                Some(
+                    self.finalized_primary_height
+                        .checked_add(1)
+                        .ok_or_else(|| invalid_data("primary height exhausted"))?,
+                ),
+            )
+            .map_err(|error| {
+                invalid_input(&format!("FastLane exit admission failed: {error:?}"))
+            })?;
             self.store
                 .apply_exit(&mut self.state, effects.clone())
                 .map_err(store_error)?;

@@ -64,7 +64,16 @@ pub fn validate_fastlane_exit_with_accounts(
     accounts: Option<&LedgerState>,
     signed: &SignedFastLaneExitIntentV1,
 ) -> Result<FastLaneExitEffectsV1, FastLaneBridgeError> {
-    validate_fastlane_exit_authorization(state, accounts, signed)?;
+    validate_fastlane_exit_at_height(state, accounts, signed, None)
+}
+
+pub fn validate_fastlane_exit_at_height(
+    state: &FastLaneStateV1,
+    accounts: Option<&LedgerState>,
+    signed: &SignedFastLaneExitIntentV1,
+    first_effective_height: Option<u64>,
+) -> Result<FastLaneExitEffectsV1, FastLaneBridgeError> {
+    check_exit_authorization(state, accounts, signed, None, first_effective_height)?;
     let intent = &signed.intent;
     let mut total = 0_u64;
     for key in &intent.inputs {
@@ -145,7 +154,7 @@ pub fn validate_fastlane_exit_authorization(
     accounts: Option<&LedgerState>,
     signed: &SignedFastLaneExitIntentV1,
 ) -> Result<(), FastLaneBridgeError> {
-    check_exit_authorization(state, accounts, signed, None)
+    check_exit_authorization(state, accounts, signed, None, None)
 }
 
 /// Reissue a vote for the exact exit already recorded in the validator store.
@@ -163,7 +172,7 @@ pub fn validate_applied_fastlane_exit(
     {
         return Err(FastLaneBridgeError::ExitClaimMismatch);
     }
-    check_exit_authorization(state, accounts, signed, Some(effects))
+    check_exit_authorization(state, accounts, signed, Some(effects), None)
 }
 
 fn check_exit_authorization(
@@ -171,6 +180,7 @@ fn check_exit_authorization(
     accounts: Option<&LedgerState>,
     signed: &SignedFastLaneExitIntentV1,
     applied: Option<&FastLaneExitEffectsV1>,
+    height: Option<u64>,
 ) -> Result<(), FastLaneBridgeError> {
     let intent = &signed.intent;
     if intent.committee != state.committee
@@ -192,7 +202,7 @@ fn check_exit_authorization(
                 }
                 None => inputs_name_owner(state, intent.inputs.iter(), &intent.owner_address),
             }
-            || !crate::fastswap::verify_lane_authority(
+            || !crate::fastswap::verify_object_authority(
                 ledger,
                 &intent.owner_address,
                 &signed.algorithm_id,
@@ -200,6 +210,7 @@ fn check_exit_authorization(
                 FASTLANE_EXIT_CONTEXT_V1,
                 &canonical,
                 &signed.signature,
+                height,
                 applied.is_some(),
             )
         {

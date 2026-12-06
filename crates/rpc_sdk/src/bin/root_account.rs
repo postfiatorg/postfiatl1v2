@@ -26,9 +26,9 @@ postfiat-root-account assemble-swap UNSIGNED_FILE AUTHORIZATION_0 AUTHORIZATION_
 postfiat-root-account approve-observation CHAIN GENESIS_HEX VERSION EVERYDAY_BACKUP ATTESTOR EPOCH EXPIRY SETTLEMENT_JSON OUTPUT
 postfiat-root-account cosign-observation CHAIN GENESIS_HEX VERSION ROOT_BACKUP ATTESTOR EXPIRY APPROVED_JSON OUTPUT
 postfiat-root-account recover-observation CHAIN GENESIS_HEX VERSION ROOT_BACKUP ATTESTOR EPOCH EXPIRY SETTLEMENT_JSON OUTPUT
-postfiat-root-account approve-object escrow|offer|nft|swap-leg-0|swap-leg-1 EVERYDAY_BACKUP KEY_EPOCH UNSIGNED_FILE APPROVAL_FILE
-postfiat-root-account cosign-object escrow|offer|nft|swap-leg-0|swap-leg-1 ROOT_BACKUP APPROVAL_FILE TX_FILE
-postfiat-root-account recover-object escrow|offer|nft|swap-leg-0|swap-leg-1 ROOT_BACKUP KEY_EPOCH UNSIGNED_FILE TX_FILE
+postfiat-root-account approve-object escrow|offer|nft|swap-leg-0|swap-leg-1|fast-asset-control|fastlane-exit EVERYDAY_BACKUP KEY_EPOCH UNSIGNED_FILE APPROVAL_FILE
+postfiat-root-account cosign-object escrow|offer|nft|swap-leg-0|swap-leg-1|fast-asset-control|fastlane-exit ROOT_BACKUP APPROVAL_FILE TX_FILE
+postfiat-root-account recover-object escrow|offer|nft|swap-leg-0|swap-leg-1|fast-asset-control|fastlane-exit ROOT_BACKUP KEY_EPOCH UNSIGNED_FILE TX_FILE
 postfiat-root-account approve-business EVERYDAY_BACKUP EPOCH UNSIGNED_ASSET_JSON APPROVAL_FILE
 postfiat-root-account cosign-business ROOT_BACKUP APPROVAL_FILE SIGNED_FILE
 postfiat-root-account recover-business ROOT_BACKUP EPOCH UNSIGNED_ASSET_JSON SIGNED_FILE

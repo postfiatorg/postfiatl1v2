@@ -73,6 +73,154 @@ fn guarded_fastlane_deposit_and_first_retired_block_use_the_root_sequence() {
         genesis_hash: FastSwapOpaqueHashV1([9; 48]),
         protocol_version: 1,
     };
+    let committee = FastSwapCommitteeDomainV1 {
+        chain: domain.clone(),
+        fastswap_schema_version: FASTSWAP_SCHEMA_VERSION_V1,
+        committee_epoch: 1,
+        committee_root: FastSwapCommitteeRootV1([11; 48]),
+        validator_count: 6,
+        quorum: 5,
+    };
+    let mut lane = FastLaneStateV1::empty(committee.clone());
+    let control_rule = FastAssetRuleV1 {
+        asset_id: FastAssetIdV1([13; 48]),
+        issuer_address: address.clone(),
+        issuer_control_pubkey: day.public_key.clone(),
+        freeze_enabled: true,
+        clawback_enabled: true,
+        ..rule.clone()
+    };
+    let rule_hash = control_rule.rule_hash().unwrap();
+    let asset = control_rule.asset_id;
+    lane.asset_rules.insert(rule_hash, control_rule);
+    let input = FastObjectKeyV1 {
+        object_id: FastObjectIdV1([8; 32]),
+        version: 1,
+    };
+    lane.objects.insert(
+        input,
+        FastAssetObjectV1 {
+            key: input,
+            owner_address: Some(address.clone()),
+            owner_pubkey: day.public_key.clone(),
+            asset_id: asset,
+            asset_rule_hash: rule_hash,
+            amount_atoms: 10,
+            control_state: FastAssetControlStateV1::Spendable,
+            origin: FastObjectOriginV1::Deposit {
+                deposit_id: FastSwapDepositIdV1([7; 48]),
+            },
+        },
+    );
+    let proof = |context: &[u8], body: &[u8], dual: bool| {
+        let approval = dual.then(|| {
+            signature::sign(
+                EVERYDAY,
+                &day.private_key,
+                context,
+                &deposit::signing_bytes(body, 1, true, 0),
+            )
+            .unwrap()
+        });
+        let sig = signature::sign(
+            ROOT,
+            &root.private_key,
+            context,
+            &deposit::signing_bytes(body, 1, dual, u8::from(dual)),
+        )
+        .unwrap();
+        deposit::DepositWitness {
+            epoch: 1,
+            root_key: &root.public_key,
+            everyday: approval.as_deref(),
+            root: &sig,
+        }
+        .encode_object()
+    };
+    for dual in [true, false] {
+        let primary = if dual {
+            day.public_key.clone()
+        } else {
+            root.public_key.clone()
+        };
+        let command = FastAssetControlCommandV1 {
+            domain: committee.clone(),
+            action: FastAssetControlActionV1::Freeze,
+            input,
+            issuer_address: address.clone(),
+            issuer_control_pubkey: primary.clone(),
+            expires_at_height: 25,
+            nonce: [1; 32],
+        };
+        let bytes = command.canonical_bytes().unwrap();
+        let mut freeze = SignedFastAssetControlCommandV1 {
+            command,
+            algorithm_id: ROOT.algorithm_id().into(),
+            signature: proof(FASTLANE_ASSET_CONTROL_CONTEXT_V1, &bytes, dual),
+        };
+        let check = |tx: &SignedFastAssetControlCommandV1, h, certified| {
+            postfiat_execution::fastswap_asset_control::validate_fast_asset_control_with_accounts(
+                &lane,
+                Some(&ledger),
+                tx,
+                h,
+                certified,
+            )
+        };
+        assert_eq!(check(&freeze, 8, false).is_ok(), dual);
+        assert_eq!(check(&freeze, 9, false).is_ok(), !dual);
+        if dual {
+            assert!(check(&freeze, 8, true).is_ok());
+            assert!(check(&freeze, 10, true).is_err());
+        }
+        freeze.command.nonce[0] ^= 1;
+        assert!(check(&freeze, 8, false).is_err());
+        let intent = FastLaneExitIntentV1 {
+            committee: committee.clone(),
+            owner_address: address.clone(),
+            owner_pubkey: primary,
+            inputs: vec![input],
+            asset_id: asset,
+            asset_rule_hash: rule_hash,
+            amount_atoms: 10,
+            destination_address: address.clone(),
+            nonce: [2; 32],
+        };
+        let body = intent.canonical_bytes().unwrap();
+        let mut exit = SignedFastLaneExitIntentV1 {
+            intent,
+            algorithm_id: ROOT.algorithm_id().into(),
+            signature: proof(FASTLANE_EXIT_CONTEXT_V1, &body, dual),
+        };
+        let check = |tx: &SignedFastLaneExitIntentV1, h| {
+            postfiat_execution::fastswap_bridge::validate_fastlane_exit_at_height(
+                &lane,
+                Some(&ledger),
+                tx,
+                Some(h),
+            )
+        };
+        assert_eq!(check(&exit, 9).is_ok(), dual);
+        assert_eq!(check(&exit, 10).is_ok(), !dual);
+        if dual {
+            let effects = check(&exit, 9).unwrap();
+            let mut settled = lane.clone();
+            postfiat_execution::fastswap_bridge::apply_fastlane_exit(&mut settled, &effects)
+                .unwrap();
+            assert!(settled.objects.is_empty());
+            assert!(
+                postfiat_execution::fastswap_bridge::validate_applied_fastlane_exit(
+                    &settled,
+                    Some(&ledger),
+                    &exit,
+                    &effects
+                )
+                .is_ok()
+            );
+        }
+        exit.intent.amount_atoms -= 1;
+        assert!(check(&exit, 10).is_err());
+    }
     let signed = |sequence, dual| {
         let body = FastLaneDepositV1 {
             domain: domain.clone(),

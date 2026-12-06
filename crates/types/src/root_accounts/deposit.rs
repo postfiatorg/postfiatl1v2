@@ -12,8 +12,16 @@ pub struct DepositWitness<'a> {
 
 impl<'a> DepositWitness<'a> {
     pub fn decode(bytes: &'a [u8]) -> Result<Self> {
+        Self::decode_tag(bytes, b"PFD2")
+    }
+
+    pub fn decode_object(bytes: &'a [u8]) -> Result<Self> {
+        Self::decode_tag(bytes, b"PFO2")
+    }
+
+    fn decode_tag(bytes: &'a [u8], tag: &[u8; 4]) -> Result<Self> {
         let (header, rest) = bytes.split_at_checked(13).ok_or("short deposit witness")?;
-        if &header[..4] != b"PFD2" {
+        if &header[..4] != tag {
             return Err("invalid deposit witness version");
         }
         let epoch = u64::from_be_bytes(header[5..].try_into().map_err(|_| "invalid epoch")?);
@@ -65,7 +73,15 @@ impl<'a> DepositWitness<'a> {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = b"PFD2".to_vec();
+        self.encode_tag(b"PFD2")
+    }
+
+    pub fn encode_object(&self) -> Vec<u8> {
+        self.encode_tag(b"PFO2")
+    }
+
+    fn encode_tag(&self, tag: &[u8; 4]) -> Vec<u8> {
+        let mut out = tag.to_vec();
         out.push(if self.everyday.is_some() { 2 } else { 3 });
         out.extend(self.epoch.to_be_bytes());
         out.extend(self.root_key);
@@ -98,6 +114,11 @@ pub mod wire_signature {
     ) -> std::result::Result<S::Ok, S::Error> {
         if serializer.is_human_readable() && DepositWitness::decode(value).is_ok() {
             serializer.serialize_str(&format!("PFD2:{}", STANDARD.encode(value)))
+        } else if cfg!(feature = "new-devnet-accounts")
+            && serializer.is_human_readable()
+            && DepositWitness::decode_object(value).is_ok()
+        {
+            serializer.serialize_str(&format!("PFO2:{}", STANDARD.encode(value)))
         } else {
             value.serialize(serializer)
         }
@@ -118,9 +139,12 @@ pub mod wire_signature {
         match Wire::deserialize(deserializer)? {
             Wire::Bytes(bytes) => Ok(bytes),
             Wire::Framed(value) => {
-                let encoded = value
-                    .strip_prefix("PFD2:")
-                    .ok_or_else(|| D::Error::custom("unknown deposit witness encoding"))?;
+                let (tag, encoded) = value
+                    .split_once(':')
+                    .ok_or_else(|| D::Error::custom("unknown account witness encoding"))?;
+                if tag != "PFD2" && !(cfg!(feature = "new-devnet-accounts") && tag == "PFO2") {
+                    return Err(D::Error::custom("unknown account witness encoding"));
+                }
                 let max = 13
                     + super::ROOT.public_key_len()
                     + super::ROOT.signature_len()
@@ -129,7 +153,12 @@ pub mod wire_signature {
                     return Err(D::Error::custom("deposit witness exceeds its bound"));
                 }
                 let bytes = STANDARD.decode(encoded).map_err(D::Error::custom)?;
-                DepositWitness::decode(&bytes).map_err(D::Error::custom)?;
+                if tag == "PFD2" {
+                    DepositWitness::decode(&bytes)
+                } else {
+                    DepositWitness::decode_object(&bytes)
+                }
+                .map_err(D::Error::custom)?;
                 Ok(bytes)
             }
         }

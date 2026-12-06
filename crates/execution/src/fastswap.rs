@@ -427,40 +427,140 @@ pub(super) fn verify_lane_authority(
 ) -> bool {
     #[cfg(feature = "new-devnet-accounts")]
     if certified {
-        return algorithm == postfiat_types::root_accounts::EVERYDAY.algorithm_id()
-            && ledger
-                .everyday_key_owners
-                .as_ref()
-                .and_then(|index| {
-                    index.get(&postfiat_types::root_accounts::everyday_key_fingerprint(
-                        key,
-                    ))
-                })
-                .is_some_and(|binding| {
-                    if binding.owner != address {
-                        return false;
-                    }
-                    let verifies = |epoch| {
-                        crate::verify_at_epoch(key, domain, message, signature, epoch).is_ok()
-                    };
-                    if verifies(binding.epoch) {
-                        return true;
-                    }
-                    let public = postfiat_crypto_provider::bytes_to_hex(key);
-                    ledger
-                        .account(address)
-                        .and_then(|a| a.root_authority.as_ref())
-                        .is_some_and(|auth| {
-                            auth.epochs.iter().rev().any(|row| {
-                                row.epoch != binding.epoch
-                                    && row.public_key_hex == public
-                                    && verifies(row.epoch)
-                            })
-                        })
-                });
+        let Some(scheme) = postfiat_types::root_accounts::everyday_scheme(algorithm) else {
+            return false;
+        };
+        let Some(authority) = ledger
+            .account(address)
+            .and_then(|account| account.root_authority.as_ref())
+        else {
+            return false;
+        };
+        let public = postfiat_crypto_provider::bytes_to_hex(key);
+        return authority.epochs.iter().rev().any(|row| {
+            !row.guard
+                && row.everyday_scheme == algorithm
+                && row.public_key_hex == public
+                && postfiat_crypto_provider::signature::verify(
+                    scheme,
+                    key,
+                    &postfiat_types::root_accounts::everyday_lane_context(domain, row.epoch),
+                    message,
+                    signature,
+                )
+                .is_ok()
+        });
     }
     let _ = certified;
     crate::verify_lane_account(ledger, address, algorithm, key, domain, message, signature)
+}
+
+/// Authenticate an instruction on an already-versioned lane object. Certified effects
+/// retain their original signer epoch when an account subsequently changes policy.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn verify_object_authority(
+    ledger: &postfiat_types::LedgerState,
+    owner: &str,
+    algorithm: &str,
+    key: &[u8],
+    domain: &[u8],
+    message: &[u8],
+    signature: &[u8],
+    height: Option<u64>,
+    certified: bool,
+) -> bool {
+    use postfiat_types::root_accounts::{deposit, everyday_scheme, ROOT};
+    let Some(account) = ledger.account(owner) else {
+        return false;
+    };
+    let Some(authority) = &account.root_authority else {
+        return false;
+    };
+    if algorithm != ROOT.algorithm_id() {
+        if certified {
+            if height.is_some_and(|h| {
+                everyday_scheme(algorithm)
+                    .is_none_or(|scheme| !ledger.allows_appointment(scheme, h))
+            }) {
+                return false;
+            }
+            return verify_lane_authority(
+                ledger, owner, algorithm, key, domain, message, signature, true,
+            );
+        }
+        let Some(scheme) = everyday_scheme(algorithm) else {
+            return false;
+        };
+        return !account.spending_guard_enabled()
+            && height.map_or_else(
+                || {
+                    ledger.everyday_cutoff().is_none()
+                        && scheme == postfiat_types::root_accounts::EVERYDAY
+                },
+                |h| ledger.allows_appointment(scheme, h),
+            )
+            && super::verify_lane_account(
+                ledger, owner, algorithm, key, domain, message, signature,
+            );
+    }
+    let Ok(w) = deposit::DepositWitness::decode_object(signature) else {
+        return false;
+    };
+    if !cfg!(feature = "new-devnet-accounts")
+        || w.epoch == 0
+        || postfiat_crypto_provider::bytes_to_hex(w.root_key) != authority.root_public_key_hex
+    {
+        return false;
+    }
+    let dual = w.everyday.is_some();
+    if !certified
+        && (authority.epoch != w.epoch
+            || height.is_none_or(|h| dual == ledger.requires_account_recovery(account, h)))
+    {
+        return false;
+    }
+    let Some(row) = w
+        .epoch
+        .checked_sub(1)
+        .and_then(|i| usize::try_from(i).ok())
+        .and_then(|i| authority.epochs.get(i))
+    else {
+        return false;
+    };
+    if row.epoch != w.epoch || height.is_some_and(|h| h < row.active_from_height) {
+        return false;
+    }
+    if !dual && height.is_some_and(|h| !ledger.everyday_retired(h)) {
+        return false;
+    }
+    if let Some(day) = w.everyday {
+        let Some(scheme) = everyday_scheme(&row.everyday_scheme) else {
+            return false;
+        };
+        if height.is_some_and(|h| !ledger.allows_appointment(scheme, h))
+            || row.public_key_hex != postfiat_crypto_provider::bytes_to_hex(key)
+            || postfiat_crypto_provider::signature::verify(
+                scheme,
+                key,
+                domain,
+                &deposit::signing_bytes(message, w.epoch, true, 0),
+                day,
+            )
+            .is_err()
+        {
+            return false;
+        }
+    } else if key != w.root_key {
+        return false;
+    }
+    postfiat_crypto_provider::signature::verify(
+        ROOT,
+        w.root_key,
+        domain,
+        &deposit::signing_bytes(message, w.epoch, dual, u8::from(dual)),
+        w.root,
+    )
+    .is_ok()
 }
 
 fn validate_authorization(

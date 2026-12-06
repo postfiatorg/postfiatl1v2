@@ -248,10 +248,10 @@ pub fn verify_lane_account(
     signature: &[u8],
 ) -> bool {
     #[cfg(feature = "new-devnet-accounts")]
-    return algorithm == postfiat_types::root_accounts::EVERYDAY.algorithm_id()
-        && ledger.account(sender).is_some_and(|a| {
-            verify_appointed_key(postfiat_types::root_accounts::EVERYDAY, a, public_key, domain, message, signature).is_ok()
-        });
+    return postfiat_types::root_accounts::everyday_scheme(algorithm).is_some_and(|scheme|
+        ledger.account(sender).is_some_and(|a| {
+            verify_appointed_key(scheme, a, public_key, domain, message, signature).is_ok()
+        }));
     #[cfg(not(feature = "new-devnet-accounts"))]
     {
         let _ = (

@@ -443,6 +443,7 @@ impl FastAssetControlCommandV1 {
 pub struct SignedFastAssetControlCommandV1 {
     pub command: FastAssetControlCommandV1,
     pub algorithm_id: String,
+    #[cfg_attr(feature = "new-devnet-accounts", serde(with = "crate::root_accounts::deposit::wire_signature"))]
     pub signature: Vec<u8>,
 }
 
@@ -720,6 +721,7 @@ impl FastLaneExitIntentV1 {
 pub struct SignedFastLaneExitIntentV1 {
     pub intent: FastLaneExitIntentV1,
     pub algorithm_id: String,
+    #[cfg_attr(feature = "new-devnet-accounts", serde(with = "crate::root_accounts::deposit::wire_signature"))]
     pub signature: Vec<u8>,
 }
 
