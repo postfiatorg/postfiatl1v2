@@ -181,7 +181,7 @@ impl GovernanceApproval {
         if let Some(nonce) = self.cancel_roster_nonce {
             if self.retire_everyday_at.is_none()
                 || self.next_roster.is_some()
-                || !pending.is_some_and(|row| row.nonce == nonce)
+                || pending.is_none_or(|row| row.nonce != nonce)
             {
                 return Err("retirement cancellation must name the pending roster nonce".into());
             }
