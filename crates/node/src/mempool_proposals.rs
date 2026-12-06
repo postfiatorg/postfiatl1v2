@@ -127,14 +127,40 @@ pub fn submit_signed_payment_v2_json_to_mempool(
 pub fn submit_signed_asset_transaction_json_to_mempool(
     options: SignedAssetTransactionJsonSubmitOptions,
 ) -> io::Result<MempoolAssetTransactionEntry> {
-    if options.signed_asset_transaction_json.len() > MAX_SIGNED_TRANSFER_JSON_BYTES {
-        return Err(io::Error::new(
+    let length = options.signed_asset_transaction_json.len();
+    let oversized = || {
+        io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("signed asset transaction JSON exceeds {MAX_SIGNED_TRANSFER_JSON_BYTES} bytes"),
-        ));
-    }
+        )
+    };
+    let extra = if length > MAX_SIGNED_TRANSFER_JSON_BYTES {
+        if !cfg!(feature = "new-devnet-accounts")
+            || length
+                > MAX_SIGNED_TRANSFER_JSON_BYTES + postfiat_types::root_accounts::MAX_ROOT_RPC_BYTES
+            || NodeStore::new(&options.data_dir)
+                .read_genesis()?
+                .root_account_hash
+                .is_none()
+        {
+            return Err(oversized());
+        }
+        length - MAX_SIGNED_TRANSFER_JSON_BYTES
+    } else {
+        0
+    };
     let signed: SignedAssetTransaction =
         serde_json::from_str(&options.signed_asset_transaction_json).map_err(invalid_data)?;
+    if extra != 0 {
+        let root = postfiat_types::root_accounts::ROOT;
+        if signed.unsigned.root_business.is_none()
+            || signed.algorithm_id != root.algorithm_id()
+            || signed.signature_hex.len() != 2 * root.signature_len()
+            || extra > 2 * root.signature_len()
+        {
+            return Err(oversized());
+        }
+    }
     admit_signed_asset_transaction_to_mempool(&options.data_dir, signed)
 }
 
@@ -532,34 +558,54 @@ fn admit_signed_asset_transaction_to_mempool(
         .as_ref()
         .map_or(&[][..], |pool| pool.asset_orchard_balances.as_slice());
     let mempool = admission_snapshot(&store)?;
-    if signed.unsigned.operation.is_root_control() {
+    if signed.unsigned.uses_root_authority() {
         if genesis.root_account_hash.is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "root_profile_inactive",
             ));
         }
+        let edit = signed.unsigned.operation.is_key_edit();
+        let mut updated = (*mempool.state).clone();
+        let mut deferred_business = Vec::new();
+        if edit {
+            // Verify edits against the other edits first. Replay later business on the new epoch.
+            (deferred_business, updated.pending_asset_transactions) =
+                std::mem::take(&mut updated.pending_asset_transactions)
+                    .into_iter()
+                    .partition(|e| {
+                        e.transaction.unsigned.uses_root_authority()
+                            && !e.transaction.unsigned.operation.is_key_edit()
+                    });
+        } else {
+            mempool.enforce_limits(&signed.unsigned.source)?;
+        }
         let (mut overlay, active) = protective_control_view(
             &genesis,
             &ledger,
-            &mempool.pending_asset_transactions,
+            &updated.pending_asset_transactions,
             block_height,
             asset_execution_compatibility,
         );
-        if mempool.pending_asset_transactions.iter().any(|e| {
-            e.transaction.unsigned.source == signed.unsigned.source && active.contains(&e.tx_id)
-        }) {
+        updated
+            .pending_asset_transactions
+            .retain(|e| !e.transaction.unsigned.uses_root_authority() || active.contains(&e.tx_id));
+        let controls = updated
+            .pending_asset_transactions
+            .iter()
+            .filter(|e| e.transaction.unsigned.operation.is_key_edit());
+        if edit
+            && controls
+                .clone()
+                .any(|e| e.transaction.unsigned.source == signed.unsigned.source)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "account already has a pending root control",
             ));
         }
-        let mut updated = (*mempool.state).clone();
-        updated.pending_asset_transactions.retain(|e| {
-            !e.transaction.unsigned.operation.is_root_control() || active.contains(&e.tx_id)
-        });
         let limit = postfiat_types::root_accounts::MAX_PENDING_ROOT_CONTROLS;
-        if active.len() >= limit {
+        if edit && controls.count() >= limit {
             let Some(index) =
                 root_control_eviction(&updated, &signed.unsigned.source, block_height)
                     .filter(|_| active.len() == limit)
@@ -608,6 +654,21 @@ fn admit_signed_asset_transaction_to_mempool(
             orchard_balances,
         };
         updated.pending_asset_transactions.push(entry.clone());
+        for pending in deferred_business {
+            if execute_asset_transaction_with_compatibility_and_orchard(
+                &genesis,
+                &mut overlay,
+                &pending.transaction,
+                block_height,
+                asset_execution_compatibility,
+                orchard_balances,
+            )
+            .accepted
+            {
+                updated.pending_asset_transactions.push(pending);
+            }
+        }
+        enforce_mempool_state_limits(&updated)?;
         retain_executable_ordinary_entries(&mut updated, &execution, &mut overlay.clone());
         mempool.append_control(&store, updated, &ledger, &execution, overlay)?;
         return Ok(entry);
@@ -714,6 +775,15 @@ fn admit_signed_asset_transaction_to_mempool(
     Ok(entry)
 }
 
+pub(super) fn swap_json_byte_limit(tx: &SignedAtomicSwapTransaction) -> usize {
+    let root_legs = [&tx.unsigned.leg_0, &tx.unsigned.leg_1]
+        .iter()
+        .filter(|leg| leg.root_authority.is_some())
+        .count();
+    MAX_SIGNED_TRANSFER_JSON_BYTES
+        + root_legs * 2 * postfiat_types::root_accounts::ROOT.signature_len()
+}
+
 #[allow(dead_code)] // P4 exposes the already-consensus-gated parsed admission path.
 pub(super) fn admit_signed_atomic_swap_to_mempool(
     data_dir: &Path,
@@ -723,7 +793,7 @@ pub(super) fn admit_signed_atomic_swap_to_mempool(
         .validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let encoded = serde_json::to_vec(&signed).map_err(invalid_data)?;
-    if encoded.len() > MAX_SIGNED_TRANSFER_JSON_BYTES {
+    if encoded.len() > swap_json_byte_limit(&signed) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("signed atomic swap JSON exceeds {MAX_SIGNED_TRANSFER_JSON_BYTES} bytes"),
@@ -780,7 +850,7 @@ pub(super) fn admit_signed_atomic_swap_to_mempool(
         }
     }
     for leg in [&signed.unsigned.leg_0, &signed.unsigned.leg_1] {
-        if mempool.has_sender_sequence(&leg.owner, leg.sequence) {
+        if mempool.has_account_sequence(&leg.owner, leg.sequence, leg.root_authority.is_some()) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 format!(
@@ -903,17 +973,21 @@ pub fn admit_fastlane_primary_to_mempool(
         ));
     }
     let account_debit = match &transaction.operation {
-        postfiat_types::FastLanePrimaryOperationV1::Deposit { signed } => {
-            Some((&signed.deposit.source_address, signed.deposit.sequence))
-        }
-        postfiat_types::FastLanePrimaryOperationV1::OwnedDeposit { signed } => {
-            Some((&signed.deposit.source_address, signed.deposit.sequence))
-        }
+        postfiat_types::FastLanePrimaryOperationV1::Deposit { signed } => Some((
+            &signed.deposit.source_address,
+            signed.deposit.sequence,
+            signed.algorithm_id == postfiat_types::root_accounts::ROOT.algorithm_id(),
+        )),
+        postfiat_types::FastLanePrimaryOperationV1::OwnedDeposit { signed } => Some((
+            &signed.deposit.source_address,
+            signed.deposit.sequence,
+            signed.algorithm_id == postfiat_types::root_accounts::ROOT.algorithm_id(),
+        )),
         _ => None,
     };
-    if let Some((source_address, sequence)) = account_debit {
+    if let Some((source_address, sequence, root)) = account_debit {
         mempool.enforce_limits(source_address)?;
-        if mempool.has_sender_sequence(source_address, sequence) {
+        if mempool.has_account_sequence(source_address, sequence, root) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "FastLane primary sender sequence is already pending",
@@ -1009,7 +1083,11 @@ fn admit_signed_escrow_transaction_to_mempool(
             format!("transaction `{tx_id}` is already pending"),
         ));
     }
-    if mempool.has_sender_sequence(&signed.unsigned.source, signed.unsigned.sequence) {
+    if mempool.has_account_sequence(
+        &signed.unsigned.source,
+        signed.unsigned.sequence,
+        signed.unsigned.root_business.is_some(),
+    ) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!(
@@ -1139,7 +1217,11 @@ fn admit_signed_nft_transaction_to_mempool(
             format!("transaction `{tx_id}` is already pending"),
         ));
     }
-    if mempool.has_sender_sequence(&signed.unsigned.source, signed.unsigned.sequence) {
+    if mempool.has_account_sequence(
+        &signed.unsigned.source,
+        signed.unsigned.sequence,
+        signed.unsigned.root_business.is_some(),
+    ) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!(
@@ -1223,7 +1305,11 @@ fn admit_signed_offer_transaction_to_mempool(
             format!("transaction `{tx_id}` is already pending"),
         ));
     }
-    if mempool.has_sender_sequence(&signed.unsigned.source, signed.unsigned.sequence) {
+    if mempool.has_account_sequence(
+        &signed.unsigned.source,
+        signed.unsigned.sequence,
+        signed.unsigned.root_business.is_some(),
+    ) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!(
@@ -1285,7 +1371,7 @@ fn run_ordinary_assets_after_candidate(
     for entry in mempool
         .pending_asset_transactions
         .iter()
-        .filter(|e| !e.transaction.unsigned.operation.is_root_control())
+        .filter(|e| !e.transaction.unsigned.uses_root_authority())
     {
         run_entries(std::slice::from_ref(entry), execution, ledger)
             .map_err(|stale| stale.into_error("mempool admission"))?;
@@ -1420,7 +1506,7 @@ pub(super) fn root_control_eviction(
         .pending_asset_transactions
         .iter()
         .enumerate()
-        .filter(|(_, e)| e.transaction.unsigned.operation.is_root_control())
+        .filter(|(_, e)| e.transaction.unsigned.operation.is_key_edit())
         .skip(MAX_ROOT_CONTROLS_PER_BATCH)
         .filter_map(|(index, entry)| {
             let account = &entry.transaction.unsigned.source;
@@ -1444,9 +1530,10 @@ pub(super) fn protective_control_view(
     let mut owners = std::collections::BTreeSet::new();
     for entry in asset_entries
         .iter()
-        .filter(|e| e.transaction.unsigned.operation.is_root_control())
+        .filter(|e| e.transaction.unsigned.uses_root_authority())
     {
-        if owners.contains(&entry.transaction.unsigned.source) {
+        let edit = entry.transaction.unsigned.operation.is_key_edit();
+        if edit && owners.contains(&entry.transaction.unsigned.source) {
             continue;
         }
         let receipt = execute_asset_transaction_with_compatibility_and_orchard(
@@ -1458,7 +1545,9 @@ pub(super) fn protective_control_view(
             &[],
         );
         if receipt.accepted {
-            owners.insert(&entry.transaction.unsigned.source);
+            if edit {
+                owners.insert(&entry.transaction.unsigned.source);
+            }
             active.insert(entry.tx_id.clone());
         }
     }
@@ -1483,9 +1572,9 @@ fn retain_executable_ordinary_entries(
     pending
         .pending_payment_v2
         .retain(|e| keep(e, execution, ledger));
-    pending.pending_asset_transactions.retain(|e| {
-        e.transaction.unsigned.operation.is_root_control() || keep(e, execution, ledger)
-    });
+    pending
+        .pending_asset_transactions
+        .retain(|e| e.transaction.unsigned.uses_root_authority() || keep(e, execution, ledger));
     pending
         .pending_atomic_swaps
         .retain(|e| keep(e, execution, ledger));
@@ -1514,7 +1603,7 @@ fn precheck_asset_transaction(
         &signed.unsigned.source,
         &signed.public_key_hex,
         signed.unsigned.sequence,
-        if signed.unsigned.operation.is_root_control() {
+        if signed.unsigned.uses_root_authority() {
             SignerRole::Root
         } else {
             SignerRole::Source
@@ -1527,12 +1616,12 @@ fn precheck_asset_transaction(
             block_height,
             compatibility,
         );
-    if let Some(epoch) = signed.unsigned.operation.root_control_epoch() {
+    if let Some(epoch) = signed.unsigned.root_epoch() {
         let auth = source.root_authority.as_ref();
         if epoch != auth.map_or(0, |a| a.epoch) {
             return Err(("bad_key_epoch", "root appointment mismatch".into()));
         }
-        if signed.unsigned.operation.can_use_prepaid_edit()
+        if signed.unsigned.operation.can_use_prepaid_edit(source)
             && auth.is_some_and(|a| a.free_edit)
             && signed.unsigned.fee == 0
         {
@@ -1542,13 +1631,7 @@ fn precheck_asset_transaction(
             let spendable = signed
                 .unsigned
                 .operation
-                .spendable_fee(source, signed.unsigned.fee)
-                .map_err(|code| {
-                    (
-                        code,
-                        "replacement requires a prepaid edit or protected fees".into(),
-                    )
-                })?;
+                .spendable_fee(source, signed.unsigned.fee);
             if spendable == 0 {
                 return Ok(());
             }
@@ -1567,7 +1650,11 @@ fn precheck_escrow_transaction(
         &signed.unsigned.source,
         &signed.public_key_hex,
         signed.unsigned.sequence,
-        SignerRole::Source,
+        if signed.unsigned.root_business.is_some() {
+            SignerRole::Root
+        } else {
+            SignerRole::Source
+        },
     )?;
     let minimum_fee = postfiat_execution::minimum_escrow_transaction_fee_for_ledger(ledger, signed);
     precheck_fee_from_source(source, signed.unsigned.fee, minimum_fee, "escrow")
@@ -1582,7 +1669,11 @@ fn precheck_nft_transaction(
         &signed.unsigned.source,
         &signed.public_key_hex,
         signed.unsigned.sequence,
-        SignerRole::Source,
+        if signed.unsigned.root_business.is_some() {
+            SignerRole::Root
+        } else {
+            SignerRole::Source
+        },
     )?;
     let minimum_fee = postfiat_execution::minimum_nft_transaction_fee_for_ledger(ledger, signed);
     precheck_fee_from_source(source, signed.unsigned.fee, minimum_fee, "nft")
@@ -1604,7 +1695,16 @@ fn precheck_atomic_swap_owners(
                 format!("atomic swap owner account `{}` does not exist", leg.owner),
             ));
         };
-        if let Some(stored_public_key) = account.public_key_hex.as_deref() {
+        let root = leg.root_authority.is_some();
+        let bound = if root {
+            account
+                .root_authority
+                .as_ref()
+                .map(|a| a.root_public_key_hex.as_str())
+        } else {
+            account.public_key_hex.as_deref()
+        };
+        if let Some(stored_public_key) = bound {
             if stored_public_key != authorization.public_key_hex {
                 return Err((
                     "sender_key_mismatch",
@@ -1615,7 +1715,15 @@ fn precheck_atomic_swap_owners(
                 ));
             }
         }
-        let Some(expected_sequence) = account.sequence.checked_add(1) else {
+        let previous = if root {
+            account
+                .root_authority
+                .as_ref()
+                .map_or(0, |a| a.root_sequence())
+        } else {
+            account.sequence
+        };
+        let Some(expected_sequence) = previous.checked_add(1) else {
             return Err((
                 "sequence_overflow",
                 format!("atomic swap owner `{}` sequence cannot advance", leg.owner),
@@ -1738,16 +1846,35 @@ fn precheck_fastlane_deposit(
     let account = ledger
         .account(source)
         .ok_or_else(|| refused("AccountMissing", "UnknownInput"))?;
-    if account.sequence.checked_add(1) != Some(sequence) {
+    let root_debit = genesis.root_account_hash.is_some()
+        && match &transaction.operation {
+            Deposit { signed } => {
+                signed.algorithm_id == postfiat_types::root_accounts::ROOT.algorithm_id()
+            }
+            OwnedDeposit { signed } => {
+                signed.algorithm_id == postfiat_types::root_accounts::ROOT.algorithm_id()
+            }
+            _ => false,
+        };
+    let previous = if root_debit {
+        account
+            .root_authority
+            .as_ref()
+            .map_or(0, |a| a.root_sequence())
+    } else {
+        account.sequence
+    };
+    if previous.checked_add(1) != Some(sequence) {
         return Err(refused("InvalidSequence", "InvalidSequence"));
     }
     if genesis.root_account_hash.is_none() && address_from_public_key(public_key) != *source {
         return Err(refused("SourceKeyMismatch", "OwnerAuthFailed"));
     }
-    if account
-        .public_key_hex
-        .as_ref()
-        .is_some_and(|key| *key != bytes_to_hex(public_key))
+    if !root_debit
+        && account
+            .public_key_hex
+            .as_ref()
+            .is_some_and(|key| *key != bytes_to_hex(public_key))
     {
         return Err(refused("SourceKeyMismatch", "NotOwner"));
     }
@@ -1770,7 +1897,11 @@ fn precheck_offer_transaction(
         &signed.unsigned.source,
         &signed.public_key_hex,
         signed.unsigned.sequence,
-        SignerRole::Source,
+        if signed.unsigned.root_business.is_some() {
+            SignerRole::Root
+        } else {
+            SignerRole::Source
+        },
     )?;
     let minimum_fee =
         postfiat_execution::minimum_offer_transaction_fee_for_ledger(ledger, signed, block_height);
@@ -1826,7 +1957,7 @@ pub(super) fn mempool_pending_count_for_sender(mempool: &MempoolState, sender: &
             .pending_asset_transactions
             .iter()
             .filter(|entry| {
-                !entry.transaction.unsigned.operation.is_root_control()
+                !entry.transaction.unsigned.uses_root_authority()
                     && entry.transaction.unsigned.source == sender
             })
             .count()
@@ -2237,7 +2368,7 @@ fn verify_mempool_with_prefix(
         for control in mempool
             .pending_asset_transactions
             .iter()
-            .filter(|e| e.transaction.unsigned.operation.is_root_control())
+            .filter(|e| e.transaction.unsigned.uses_root_authority())
         {
             let receipt = execute_asset_transaction_with_compatibility_and_orchard(
                 genesis,
@@ -2411,7 +2542,7 @@ fn verify_mempool_with_prefix(
             entry.transaction.unsigned.source.clone(),
             entry.transaction.unsigned.sequence,
         );
-        let ordinary = !entry.transaction.unsigned.operation.is_root_control();
+        let ordinary = !entry.transaction.unsigned.uses_root_authority();
         if ordinary && !sender_sequences.insert(sender_sequence.clone()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -2606,7 +2737,8 @@ fn verify_mempool_with_prefix(
                     })?;
             }
             postfiat_types::FastLanePrimaryOperationV1::AnchorCheckpoint { .. } => {}
-            postfiat_types::FastLanePrimaryOperationV1::Control { .. } => {}
+            postfiat_types::FastLanePrimaryOperationV1::Control { .. }
+            | postfiat_types::FastLanePrimaryOperationV1::IssuerControl { .. } => {}
             postfiat_types::FastLanePrimaryOperationV1::FastPayRecoveryReveal { .. }
             | postfiat_types::FastLanePrimaryOperationV1::FastPayRecoveryDecision { .. } => {}
         }
@@ -2899,11 +3031,25 @@ pub(super) fn enforce_mempool_state_limits(mempool: &MempoolState) -> io::Result
 }
 
 fn check_pending_limits(mempool: &MempoolState, control_limit: usize) -> io::Result<()> {
+    let business = mempool
+        .pending_asset_transactions
+        .iter()
+        .filter(|e| {
+            e.transaction.unsigned.uses_root_authority()
+                && !e.transaction.unsigned.operation.is_key_edit()
+        })
+        .count();
+    if business > postfiat_types::root_accounts::MAX_PENDING_ROOT_CONTROLS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "pending root business queue full",
+        ));
+    }
     let mut control_senders = HashSet::new();
     for e in mempool
         .pending_asset_transactions
         .iter()
-        .filter(|e| e.transaction.unsigned.operation.is_root_control())
+        .filter(|e| e.transaction.unsigned.operation.is_key_edit())
     {
         if !control_senders.insert(&e.transaction.unsigned.source) {
             return Err(io::Error::new(
@@ -2960,7 +3106,7 @@ fn check_pending_limits(mempool: &MempoolState, control_limit: usize) -> io::Res
         }
     }
     for entry in &mempool.pending_asset_transactions {
-        if entry.transaction.unsigned.operation.is_root_control() {
+        if entry.transaction.unsigned.operation.is_key_edit() {
             continue;
         }
         let count = by_sender
@@ -3611,12 +3757,13 @@ pub fn prune_unexecutable_mempool_entries(data_dir: &Path) -> io::Result<usize> 
 
     let (controls, ordinary) = std::mem::take(&mut mempool.pending_asset_transactions)
         .into_iter()
-        .partition::<Vec<_>, _>(|e| e.transaction.unsigned.operation.is_root_control());
+        .partition::<Vec<_>, _>(|e| e.transaction.unsigned.uses_root_authority());
     mempool.pending_asset_transactions = ordinary;
     let mut kept_controls = Vec::new();
     let mut owners = std::collections::BTreeSet::new();
     for entry in controls {
-        if owners.contains(&entry.transaction.unsigned.source) {
+        let edit = entry.transaction.unsigned.operation.is_key_edit();
+        if edit && owners.contains(&entry.transaction.unsigned.source) {
             continue;
         }
         if !is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)?
@@ -3630,7 +3777,9 @@ pub fn prune_unexecutable_mempool_entries(data_dir: &Path) -> io::Result<usize> 
             )
             .accepted
         {
-            owners.insert(entry.transaction.unsigned.source.clone());
+            if edit {
+                owners.insert(entry.transaction.unsigned.source.clone());
+            }
             kept_controls.push(entry);
         }
     }
@@ -3861,6 +4010,13 @@ fn create_mempool_batch_with_max_bytes_inner(
     sort_mempool_families_by_sender_sequence(&mut mempool);
     let batch_domain = mempool_batch_domain(&genesis);
     let mut compact_payload = CompactBatchPayloadTracker::new(&batch_domain)?;
+    let external_work =
+        if genesis.root_account_hash.is_some() && !ledger.fastpay_version_fences.is_empty() {
+            let effects = fastpay_pre_state_effects_for_next_block(&store, &ledger)?;
+            crate::account_block_budget::anchored_work(&effects)?
+        } else {
+            0
+        };
     let mut dry_run_ledger = ledger;
     let mut transactions = Vec::new();
     let mut payments_v2 = Vec::new();
@@ -3886,15 +4042,32 @@ fn create_mempool_batch_with_max_bytes_inner(
     let mut byte_limit_reached = false;
     let mut deferred_senders = HashSet::<String>::new();
 
-    let (controls, ordinary) = std::mem::take(&mut mempool.pending_asset_transactions)
+    let (mut controls, ordinary) = std::mem::take(&mut mempool.pending_asset_transactions)
         .into_iter()
-        .partition::<Vec<_>, _>(|e| e.transaction.unsigned.operation.is_root_control());
+        .partition::<Vec<_>, _>(|e| e.transaction.unsigned.uses_root_authority());
     mempool.pending_asset_transactions = ordinary;
+    let mut reserved_edits = std::collections::HashSet::new();
+    let mut included_ticket = false;
+    controls.sort_by_key(|entry| {
+        let tx = &entry.transaction.unsigned;
+        !dry_run_ledger
+            .account(&tx.source)
+            .is_some_and(|account| tx.operation.can_use_prepaid_edit(account))
+    });
     for entry in controls {
         if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
             continue;
         }
         let (size, compact) = candidate_batch_entry_bytes(&entry.transaction, max_batch_bytes)?;
+        let tx = &entry.transaction.unsigned;
+        let qualifies = dry_run_ledger
+            .account(&tx.source)
+            .is_some_and(|account| tx.operation.can_use_prepaid_edit(account));
+        let ticket = qualifies && tx.fee == 0;
+        if ticket && included_ticket {
+            remaining_asset_transactions.push(entry);
+            continue;
+        }
         if selected_count
             >= options
                 .max_transactions
@@ -3922,6 +4095,13 @@ fn create_mempool_batch_with_max_bytes_inner(
             &[],
         );
         if receipt.accepted {
+            if qualifies {
+                reserved_edits.insert((
+                    entry.transaction.unsigned.source.clone(),
+                    entry.transaction.unsigned.sequence,
+                ));
+            }
+            included_ticket |= ticket;
             selected_tx_ids.insert(entry.tx_id);
             asset_transactions.push(entry.transaction);
             selected_count += 1;
@@ -4345,22 +4525,57 @@ fn create_mempool_batch_with_max_bytes_inner(
         ));
     }
 
-    let base_batch = build_mixed_transaction_batch_with_atomic_swaps(
-        &batch_domain,
+    let candidate = TransactionBatch {
+        batch_id: "0".repeat(96),
         transactions,
         payments_v2,
         asset_transactions,
         atomic_swap_transactions,
+        fastlane_primary_transactions,
         escrow_transactions,
         nft_transactions,
         offer_transactions,
+        heartbeat_height: None,
+    };
+    if let Err(error) = postfiat_mempool_dag::check_account_budget_with_external_work(
+        &batch_domain,
+        &candidate,
+        |index| {
+            let tx = &candidate.asset_transactions[index].unsigned;
+            reserved_edits.contains(&(tx.source.clone(), tx.sequence))
+        },
+        external_work,
+    ) {
+        if selected_count < 2 {
+            return Err(invalid_data(error));
+        }
+        // Nothing has been removed from the queue. Reconsider a smaller prefix so
+        // an otherwise valid combination exceeding the budget remains available.
+        return create_mempool_batch_with_max_bytes_inner(
+            MempoolBatchOptions {
+                max_transactions: selected_count / 2,
+                ..options
+            },
+            max_batch_bytes,
+            remove_selected,
+        );
+    }
+    let base_batch = build_mixed_transaction_batch_with_atomic_swaps(
+        &batch_domain,
+        candidate.transactions,
+        candidate.payments_v2,
+        candidate.asset_transactions,
+        candidate.atomic_swap_transactions,
+        candidate.escrow_transactions,
+        candidate.nft_transactions,
+        candidate.offer_transactions,
     )
     .map_err(invalid_data)?
     .batch;
     let batch = attach_fastlane_primary_transactions(
         &batch_domain,
         base_batch,
-        fastlane_primary_transactions,
+        candidate.fastlane_primary_transactions,
     )
     .map_err(invalid_data)?
     .batch;
@@ -4902,12 +5117,15 @@ fn build_transparent_batch_proposal(
 
     let shielded = store.read_shielded()?;
     let bridge = store.read_bridge()?;
-    let fastpay_pre_state_effects = match supplied_fastpay_effects {
-        Some(effects) => {
-            reconcile_fastpay_pre_state_effects(store, &mut ledger, &shielded, effects)?
-        }
-        None => fastpay_block_effects(store, &mut ledger, &shielded)?,
-    };
+    let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
+        store,
+        &genesis,
+        &mut ledger,
+        &shielded,
+        &batch,
+        supplied_fastpay_effects,
+        false,
+    )?;
     let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, &genesis)?;
     let block_height = chain_tip
         .height
@@ -4929,7 +5147,7 @@ fn build_transparent_batch_proposal(
         .orchard
         .as_ref()
         .map_or(&[][..], |pool| pool.asset_orchard_balances.as_slice());
-    let receipts = execute_transparent_batch_with_orchard(
+    let receipts = crate::execution_actions::execute_transparent_batch_with_limits(
         &genesis,
         &governance,
         &mut ledger,
@@ -4937,7 +5155,8 @@ fn build_transparent_batch_proposal(
         block_height,
         compatibility,
         orchard_balances,
-    );
+        &fastpay_pre_state_effects,
+    )?;
     let batch_id = ordered_reference.batch_id;
     let (proposed_ordered_batches, ordered_history) =
         proposed_ordered_state(store, &genesis, &batch_id, block_height)?;
@@ -4974,12 +5193,15 @@ fn build_governance_batch_proposal(
 
     let shielded = store.read_shielded()?;
     let bridge = store.read_bridge()?;
-    let fastpay_pre_state_effects = match supplied_fastpay_effects {
-        Some(effects) => {
-            reconcile_fastpay_pre_state_effects(store, &mut ledger, &shielded, effects)?
-        }
-        None => fastpay_block_effects(store, &mut ledger, &shielded)?,
-    };
+    let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
+        store,
+        &genesis,
+        &mut ledger,
+        &shielded,
+        &batch,
+        supplied_fastpay_effects,
+        false,
+    )?;
     let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, &genesis)?;
     let block_height = chain_tip
         .height
@@ -4998,6 +5220,8 @@ fn build_governance_batch_proposal(
         .unwrap_or(read_validator_registry_file(
             &store.data_dir().join(VALIDATOR_REGISTRY_FILE),
         )?);
+    crate::execution_actions::governance_relay_account(&genesis, &ledger, &batch, block_height)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     crate::solana_exit_governance::verify_rotation_interlock(
         &genesis,
         &governance,
@@ -5093,12 +5317,15 @@ fn build_shielded_batch_proposal_with_timings(
     let bridge = store.read_bridge()?;
     timings.read_bridge_ms = node_timing_elapsed_ms(stage_start);
 
-    let fastpay_pre_state_effects = match supplied_fastpay_effects {
-        Some(effects) => {
-            reconcile_fastpay_pre_state_effects(store, &mut ledger, &shielded, effects)?
-        }
-        None => fastpay_block_effects(store, &mut ledger, &shielded)?,
-    };
+    let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
+        store,
+        &genesis,
+        &mut ledger,
+        &shielded,
+        &batch,
+        supplied_fastpay_effects,
+        false,
+    )?;
 
     let stage_start = std::time::Instant::now();
     let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, &genesis)?;
@@ -5198,16 +5425,19 @@ fn build_bridge_batch_proposal(
     let mut governance = store.read_governance()?;
     let shielded = store.read_shielded()?;
     let mut bridge = store.read_bridge()?;
-    let fastpay_pre_state_effects = match supplied_fastpay_effects {
-        Some(effects) => {
-            reconcile_fastpay_pre_state_effects(store, &mut ledger, &shielded, effects)?
-        }
-        None => fastpay_block_effects(store, &mut ledger, &shielded)?,
-    };
-    let validator_registry =
-        read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
     let batch = read_bridge_action_batch_file(batch_file)?;
     verify_bridge_action_batch_id(&genesis, &batch)?;
+    let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
+        store,
+        &genesis,
+        &mut ledger,
+        &shielded,
+        &batch,
+        supplied_fastpay_effects,
+        false,
+    )?;
+    let validator_registry =
+        read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
 
     let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, &genesis)?;
     let block_height = chain_tip
@@ -5265,6 +5495,7 @@ mod burn5_tests {
             genesis_hash: "ab".repeat(48),
             protocol_version: 1,
             root_accounts: false,
+            account_verification_units: None,
         };
         let heartbeat = postfiat_mempool_dag::build_heartbeat_batch(&domain, 5)
             .expect("heartbeat")
@@ -5348,6 +5579,7 @@ mod burn5_tests {
         };
         let asset_transaction = |kind: &str, operation| SignedAssetTransaction {
             unsigned: postfiat_types::UnsignedAssetTransaction {
+                root_business: None,
                 chain_id: "amount-test".to_string(),
                 genesis_hash: String::new(),
                 protocol_version: 1,
@@ -5387,6 +5619,7 @@ mod burn5_tests {
     fn offer_entry(sender: &str, sequence: u64) -> MempoolOfferTransactionEntry {
         let transaction = SignedOfferTransaction {
             unsigned: postfiat_types::UnsignedOfferTransaction {
+                root_business: None,
                 chain_id: "quota-test".to_string(),
                 genesis_hash: String::new(),
                 protocol_version: 1,
@@ -5594,6 +5827,7 @@ mod mempool_batch_tests {
             genesis_hash: "ab".repeat(48),
             protocol_version: 1,
             root_accounts: false,
+            account_verification_units: None,
         };
         let mut tracker = CompactBatchPayloadTracker::new(&domain).expect("tracker");
 
@@ -6501,6 +6735,7 @@ mod mempool_batch_tests {
 
             if transactional {
                 let payload = postfiat_types::FastSwapGovernanceBootstrapPayloadV1 {
+                    issuer_approvals: Vec::new(),
                     committee: committee.clone(),
                     asset_rules: Vec::new(),
                     policies: Vec::new(),

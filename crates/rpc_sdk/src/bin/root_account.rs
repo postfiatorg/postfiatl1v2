@@ -12,15 +12,47 @@ use std::{
 use zeroize::Zeroizing;
 
 const HELP: &str = "postfiat-root-account create CHAIN GENESIS_HEX VERSION ROOT_BACKUP [SHA3-384|SHA-384]
+postfiat-root-account verify-backup CHAIN GENESIS_HEX VERSION ROOT_BACKUP EXPECTED_ADDRESS
 postfiat-root-account sign-transfer EVERYDAY_BACKUP KEY_EPOCH UNSIGNED_JSON SIGNED_JSON
 postfiat-root-account sign FAMILY EVERYDAY_BACKUP KEY_EPOCH UNSIGNED_JSON OUTPUT_JSON
-Families: transfer, payment, asset, escrow, nft, offer, swap-leg-0, swap-leg-1, fastpay-transfer, fastpay-unwrap, fastpay-cancel-transfer and fastpay-cancel-unwrap.
+Families: transfer, payment, owned-deposit, asset, escrow, nft, offer, swap-leg-0, swap-leg-1, fastpay-transfer, fastpay-unwrap, fastpay-cancel-transfer and fastpay-cancel-unwrap.
+postfiat-root-account genesis-digest GENESIS_FILE
+postfiat-root-account governance-key MEMBER_ID BACKUP PUBLIC_MEMBER_FILE
+postfiat-root-account governance-policy CHAIN GENESIS_HEX VERSION NONCE INCLUSION_HEIGHT RETIRE_HEIGHT_OR_DASH NEXT_ROSTER_OR_DASH BATCH_FILE [ROSTER_HEIGHT_OR_DASH CANCEL_ROSTER_NONCE_OR_DASH [SUCCESSOR_HEIGHT_OR_DASH CANCEL_PARAMETER_NONCE_OR_DASH]]
+postfiat-root-account governance-relay-fee CHAIN GENESIS_HEX VERSION EVERYDAY_BACKUP PAYER EPOCH SEQUENCE FEE PROPOSED_BATCH FEE_SIGNED_BATCH
+postfiat-root-account governance-recover-fee CHAIN GENESIS_HEX VERSION ROOT_BACKUP PAYER EPOCH ROOT_SEQUENCE FEE PROPOSED_BATCH FEE_SIGNED_BATCH
+postfiat-root-account governance-sign CHAIN GENESIS_HEX VERSION BACKUP MEMBER_ID ROSTER_POSITION PROPOSED_BATCH SIGNED_BATCH
+postfiat-root-account approve-deposit EVERYDAY_BACKUP EPOCH UNSIGNED_DEPOSIT_JSON APPROVAL_FILE
+postfiat-root-account cosign-deposit ROOT_BACKUP APPROVAL_FILE SIGNED_FILE
+postfiat-root-account recover-deposit ROOT_BACKUP EPOCH UNSIGNED_DEPOSIT_JSON SIGNED_FILE
+postfiat-root-account object-receive RECOVERY_ADDRESS OBJECT_BACKUP DESCRIPTOR_FILE
+postfiat-root-account sign-object-order FAMILY OBJECT_BACKUP EPOCH DESCRIPTOR_FILE UNSIGNED_FILE SIGNED_FILE
+postfiat-root-account attach-issuer-control CONTROL_CERTIFICATE SIGNED_ISSUER_INSTRUCTION OUTPUT_FILE
+postfiat-root-account bind-holder-permit EXPECTED_OWNER_ADDRESS OWNER_PUBLIC_KEY_FILE PERMIT_JSON OUTPUT_JSON
+postfiat-root-account assemble-fastswap UNSIGNED_FILE AUTHORIZATION_0 AUTHORIZATION_1 TX_FILE
+postfiat-root-account assemble-swap UNSIGNED_FILE AUTHORIZATION_0 AUTHORIZATION_1 TX_FILE
+postfiat-root-account recover-owned CHAIN GENESIS_HEX VERSION ROOT_BACKUP EPOCH ROOT_SEQUENCE FEE OBJECT_ID OBJECT_VERSION AMOUNT SIGNED_FILE [REPLACEMENT_DESCRIPTOR_FILE]
+postfiat-root-account approve-observation CHAIN GENESIS_HEX VERSION EVERYDAY_BACKUP ATTESTOR EPOCH EXPIRY SETTLEMENT_JSON OUTPUT
+postfiat-root-account cosign-observation CHAIN GENESIS_HEX VERSION ROOT_BACKUP ATTESTOR EXPIRY APPROVED_JSON OUTPUT
+postfiat-root-account recover-observation CHAIN GENESIS_HEX VERSION ROOT_BACKUP ATTESTOR EPOCH EXPIRY SETTLEMENT_JSON OUTPUT
+postfiat-root-account approve-object escrow|offer|nft|swap-leg-0|swap-leg-1|fast-asset-control|fastlane-issuer-control|fastlane-exit|fastswap-leg-0|fastswap-leg-1 EVERYDAY_BACKUP KEY_EPOCH UNSIGNED_FILE APPROVAL_FILE
+postfiat-root-account cosign-object escrow|offer|nft|swap-leg-0|swap-leg-1|fast-asset-control|fastlane-issuer-control|fastlane-exit|fastswap-leg-0|fastswap-leg-1 ROOT_BACKUP APPROVAL_FILE TX_FILE
+postfiat-root-account recover-object escrow|offer|nft|swap-leg-0|swap-leg-1|fast-asset-control|fastlane-issuer-control|fastlane-exit|fastswap-leg-0|fastswap-leg-1 ROOT_BACKUP KEY_EPOCH UNSIGNED_FILE TX_FILE
+postfiat-root-account orchard-burn-intent INGRESS_FILE ROOT_SEQUENCE FEE UNSIGNED_BURN
+postfiat-root-account assemble-orchard-ingress INGRESS_FILE SIGNED_BURN OUTPUT_FILE
+postfiat-root-account approve-business EVERYDAY_BACKUP EPOCH UNSIGNED_ASSET_JSON APPROVAL_FILE
+postfiat-root-account cosign-business ROOT_BACKUP APPROVAL_FILE SIGNED_FILE
+postfiat-root-account recover-business ROOT_BACKUP EPOCH UNSIGNED_ASSET_JSON SIGNED_FILE
+postfiat-root-account approve-payment CHAIN GENESIS_HEX VERSION EVERYDAY_BACKUP ACCOUNT KEY_EPOCH ROOT_SEQUENCE RECIPIENT AMOUNT FEE APPROVAL_FILE [MEMOS_JSON_FILE]
+postfiat-root-account cosign-payment CHAIN GENESIS_HEX VERSION ROOT_BACKUP APPROVAL_FILE TX_FILE
+postfiat-root-account recover-payment CHAIN GENESIS_HEX VERSION ROOT_BACKUP KEY_EPOCH ROOT_SEQUENCE RECIPIENT AMOUNT FEE TX_FILE [MEMOS_JSON_FILE]
 postfiat-root-account fastpay-cosign CHAIN GENESIS_HEX VERSION ROOT_BACKUP KEY_EPOCH TAGGED_SIGNED_ORDER OUTPUT_JSON
 postfiat-root-account export-root-public CHAIN GENESIS_HEX VERSION ROOT_BACKUP PUBLIC_ACCOUNT_FILE
-postfiat-root-account everyday EVERYDAY_BACKUP PUBLIC_KEY_FILE
+postfiat-root-account everyday EVERYDAY_BACKUP PUBLIC_KEY_FILE [ML-DSA-87|SLH-DSA-SHAKE-256s]
 postfiat-root-account export-public EVERYDAY_BACKUP PUBLIC_KEY_FILE
 postfiat-root-account consent CHAIN GENESIS_HEX VERSION ROOT_ADDRESS KEY_EPOCH EVERYDAY_BACKUP CONSENT_FILE
-postfiat-root-account appoint CHAIN GENESIS_HEX VERSION ROOT_BACKUP CONSENT_FILE FEE TX_FILE
+postfiat-root-account appoint CHAIN GENESIS_HEX VERSION ROOT_BACKUP CONSENT_FILE FEE TX_FILE [INITIAL_LIMIT]
+postfiat-root-account payment-limit CHAIN GENESIS_HEX VERSION ROOT_BACKUP KEY_EPOCH ATOMS|off FEE TX_FILE [ROOT_SEQUENCE]
 postfiat-root-account fastpay-guard CHAIN GENESIS_HEX VERSION ROOT_BACKUP KEY_EPOCH on|off FEE TX_FILE
 postfiat-root-account replace CHAIN GENESIS_HEX VERSION ROOT_BACKUP CONSENT_FILE ROOT_SEQUENCE KEY_EPOCH FEE TX_FILE
 
@@ -54,6 +86,13 @@ fn backup(path: &str, b: &impl Serialize) -> Result<(), String> {
     let len = cursor.position() as usize;
     create_file(path, &bytes[..len])
 }
+fn checked_address(text: &str) -> Result<String, String> {
+    let addr: postfiat_types::root_accounts::RootAddress = text.parse()?;
+    if addr.checksummed() != text {
+        return Err("expected a checksummed root address".into());
+    }
+    Ok(addr.to_string())
+}
 fn number<T: std::str::FromStr>(s: &str) -> Result<T, String> {
     s.parse().map_err(|_| "invalid unsigned integer".into())
 }
@@ -73,6 +112,15 @@ fn domain(chain: &str, genesis: &str, version: &str) -> Result<Domain, String> {
     d.validate()?;
     Ok(d)
 }
+fn read_payment_memos(paths: &[&str]) -> Result<Vec<postfiat_types::PaymentMemo>, String> {
+    match paths {
+        [] => Ok(Vec::new()),
+        [path] => serde_json::from_slice(&bounded_read(path, 16_384)?)
+            .map_err(|_| "expected an array of payment memos".into()),
+        _ => Err("expected one optional memo file".into()),
+    }
+}
+
 fn bounded_read(path: &str, limit: usize) -> Result<Zeroizing<Vec<u8>>, String> {
     let mut out = Zeroizing::new(Vec::with_capacity(limit + 1));
     std::fs::File::open(path)
@@ -83,6 +131,42 @@ fn bounded_read(path: &str, limit: usize) -> Result<Zeroizing<Vec<u8>>, String> 
     }
     Ok(out)
 }
+#[derive(serde::Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct OrchardIngressFile {
+    schema: String,
+    payload: postfiat_types::AssetOrchardIngressV2ActionPayload,
+}
+
+fn read_orchard_delivery(path: &str, hash: ChainHash) -> Result<OrchardIngressFile, String> {
+    let file: OrchardIngressFile = serde_json::from_slice(&bounded_read(path, 1024 * 1024)?)
+        .map_err(|e| format!("invalid Orchard ingress: {e}"))?;
+    let p = &file.payload;
+    let postfiat_types::AssetTransactionOperation::AssetBurn(burn) =
+        &p.burn_transaction.unsigned.operation
+    else {
+        return Err("expected an asset burn".into());
+    };
+    let digest = postfiat_types::asset_orchard_account_delivery(
+        hash,
+        &p.pool_id,
+        &p.asset_id,
+        p.amount,
+        &p.output_commitment,
+        &p.encrypted_output,
+        p.commitment_opening.as_ref(),
+    );
+    if file.schema != "postfiat-asset-orchard-ingress-file-v2"
+        || burn.orchard_delivery.as_ref() != Some(&digest)
+        || p.amount != burn.amount
+        || p.asset_id != burn.asset_id
+        || burn.owner != p.burn_transaction.unsigned.source
+    {
+        return Err("Orchard delivery differs from the burn intent".into());
+    }
+    Ok(file)
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let (hash, args) = match args.as_slice() {
@@ -94,6 +178,231 @@ fn run(args: &[String]) -> Result<(), String> {
         ["--help"] | ["-h"] => {
             println!("{HELP}");
             Ok(())
+        }
+        ["verify-backup", chain, gen, ver, path, expected] => {
+            let root: RootBackup = serde_json::from_slice(&bounded_read(path, 4096)?)
+                .map_err(|_| "invalid root backup")?;
+            let expected: postfiat_types::root_accounts::RootAddress =
+                expected.parse().map_err(|_| "invalid expected address")?;
+            if expected != root.address {
+                return Err("backup does not match the expected address".into());
+            }
+            let mut domain = domain(chain, gen, ver)?;
+            domain.chain_hash = root.chain_hash();
+            let public = root.public_key(&domain)?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "address": expected.checksummed(),
+                    "general_hash": domain.chain_hash,
+                    "public_key_hex": postfiat_crypto_provider::bytes_to_hex(&public),
+                })
+            );
+            Ok(())
+        }
+        ["bind-holder-permit", owner, public, input, output] => {
+            let owner: postfiat_types::root_accounts::RootAddress =
+                owner.parse().map_err(|_| "invalid recovery owner")?;
+            let mut permit: postfiat_types::FastHolderPermitV1 =
+                serde_json::from_slice(&bounded_read(input, 128 * 1024)?)
+                    .map_err(|_| "invalid holder permit")?;
+            let key = bounded_read(public, 8192)?;
+            if key.as_slice() != permit.owner_pubkey
+                || permit
+                    .recovery_address
+                    .as_deref()
+                    .is_some_and(|prior| prior != owner.to_string())
+            {
+                return Err("permit does not match the expected owner".into());
+            }
+            permit.recovery_address = Some(owner.to_string());
+            permit.permit_id = permit
+                .computed_id()
+                .map_err(|_| "invalid holder permit terms")?;
+            create_file(
+                output,
+                &serde_json::to_vec(&permit).map_err(|e| e.to_string())?,
+            )
+        }
+        ["genesis-digest", file] => {
+            let bytes = bounded_read(file, 1024 * 1024)?;
+            let genesis = postfiat_types::Genesis::from_json(
+                std::str::from_utf8(&bytes).map_err(|_| "invalid genesis text")?,
+            )
+            .map_err(|error| error.to_string())?;
+            println!("{}", postfiat_execution::genesis_hash(&genesis));
+            Ok(())
+        }
+        ["governance-key", id, path, public] => {
+            let key = postfiat_rpc_sdk::root_accounts::GovernanceBackup::generate()?;
+            if Path::new(public).exists() || path == public {
+                return Err("public output exists or aliases backup".into());
+            }
+            let member = key.member(id.to_string());
+            backup(path, &key)?;
+            create_file(
+                public,
+                &serde_json::to_vec(&member).map_err(|_| "cannot encode governance member")?,
+            )
+        }
+        ["governance-policy", chain, gen, ver, nonce, height, stop, roster, path, schedule @ ..] => {
+            use postfiat_types::root_accounts::{account_policy_batch_id, GovernanceApproval};
+            let domain = domain(chain, gen, ver)?;
+            let optional_number = |text: &str| {
+                if text == "-" {
+                    Ok(None)
+                } else {
+                    number(text).map(Some)
+                }
+            };
+            let (
+                roster_effective_height,
+                cancel_roster_nonce,
+                successor_height,
+                cancel_parameter_nonce,
+            ) = match *schedule {
+                [] => (None, None, None, None),
+                [effective, cancel] => (
+                    optional_number(effective)?,
+                    optional_number(cancel)?,
+                    None,
+                    None,
+                ),
+                [effective, cancel, suite_height, cancel_params] => (
+                    optional_number(effective)?,
+                    optional_number(cancel)?,
+                    optional_number(suite_height)?,
+                    optional_number(cancel_params)?,
+                ),
+                _ => return Err(HELP.into()),
+            };
+            let approval = GovernanceApproval {
+                relay_fee: None,
+                successor: successor_height.map(|effective_height| {
+                    postfiat_types::root_accounts::EverydaySuccessor {
+                        scheme: postfiat_types::root_accounts::SUCCESSOR
+                            .algorithm_id()
+                            .into(),
+                        effective_height,
+                    }
+                }),
+                cancel_parameter_nonce,
+                roster_effective_height,
+                cancel_roster_nonce,
+                nonce: number(nonce)?,
+                inclusion_height: number(height)?,
+                retire_everyday_at: match *stop {
+                    "-" => None,
+                    _ => Some(number(stop)?),
+                },
+                next_roster: match *roster {
+                    "-" => None,
+                    _ => Some(
+                        serde_json::from_slice(&bounded_read(roster, 1024 * 1024)?)
+                            .map_err(|_| "invalid governance roster")?,
+                    ),
+                },
+                witnesses: Vec::new(),
+            };
+            let id = account_policy_batch_id(hash, &domain.genesis, &approval)?;
+            let mut batch = postfiat_types::GovernanceActionBatch::new(id, vec![]);
+            batch.root_approval = Some(approval);
+            create_file(
+                path,
+                &serde_json::to_vec(&batch).map_err(|_| "cannot encode account policy")?,
+            )
+        }
+        [mode @ ("governance-relay-fee" | "governance-recover-fee"), chain, gen, ver, path, payer, epoch, sequence, fee, input, output] =>
+        {
+            use postfiat_types::root_accounts::{
+                account_policy_batch_id, governance_body, GovernanceRelayFee, RootAddress,
+            };
+            let mut d = domain(chain, gen, ver)?;
+            d.chain_hash = hash;
+            enum Payer {
+                Everyday(EverydayBackup),
+                Recovery(RootBackup),
+            }
+            let backup = bounded_read(path, 8192)?;
+            let (wallet, scheme, public_key) = if *mode == "governance-recover-fee" {
+                let wallet: RootBackup =
+                    serde_json::from_slice(&backup).map_err(|_| "invalid root backup")?;
+                let key = wallet.public_key(&d)?;
+                if wallet.address != payer.parse::<RootAddress>().map_err(|_| "invalid payer")? {
+                    return Err("relay payer differs from the restored root".into());
+                }
+                (
+                    Payer::Recovery(wallet),
+                    postfiat_types::root_accounts::ROOT,
+                    key,
+                )
+            } else {
+                let wallet: EverydayBackup =
+                    serde_json::from_slice(&backup).map_err(|_| "invalid everyday backup")?;
+                let key = wallet.restore()?;
+                (Payer::Everyday(wallet), key.scheme, key.public_key)
+            };
+            let mut batch: postfiat_types::GovernanceActionBatch =
+                serde_json::from_slice(&bounded_read(input, 16 * 1024 * 1024)?)
+                    .map_err(|_| "invalid proposed batch")?;
+            let auth = batch
+                .root_approval
+                .as_mut()
+                .ok_or("missing governance proposal")?;
+            if auth.relay_fee.is_some() || !auth.witnesses.is_empty() {
+                return Err("attach one fee before collecting quorum signatures".into());
+            }
+            // Legacy action IDs use their own codecs. Policy-only IDs include the fee terms.
+            let policy_only = account_policy_batch_id(hash, &d.genesis, auth)
+                .ok()
+                .as_ref()
+                == Some(&batch.batch_id);
+            let epoch = number(epoch)?;
+            auth.relay_fee = Some(GovernanceRelayFee {
+                payer: payer
+                    .parse::<RootAddress>()
+                    .map_err(|_| "invalid payer")?
+                    .to_string(),
+                epoch,
+                sequence: number(sequence)?,
+                fee: number(fee)?,
+                scheme: scheme.algorithm_id().into(),
+                public_key_hex: bytes_to_hex(&public_key),
+                signature_hex: String::new(),
+            });
+            if policy_only {
+                batch.batch_id = account_policy_batch_id(hash, &d.genesis, auth)?;
+            }
+            let body = governance_body(hash, &d.genesis, &batch)?;
+            let relay = batch
+                .root_approval
+                .as_mut()
+                .and_then(|a| a.relay_fee.as_mut())
+                .ok_or("missing relay fee")?;
+            let signature = match wallet {
+                Payer::Everyday(w) => w.sign(epoch, &GovernanceRelayFee::signed_message(&body))?,
+                Payer::Recovery(w) => w.sign_governance_relay(&d, epoch, &body)?,
+            };
+            relay.signature_hex = bytes_to_hex(&signature);
+            relay.verify(&body)?;
+            create_file(
+                output,
+                &serde_json::to_vec(&batch).map_err(|_| "cannot encode fee")?,
+            )
+        }
+        ["governance-sign", chain, gen, ver, path, id, pos, input, output] => {
+            let mut d = domain(chain, gen, ver)?;
+            d.chain_hash = hash;
+            let key: postfiat_rpc_sdk::root_accounts::GovernanceBackup =
+                serde_json::from_slice(&bounded_read(path, 4096)?)
+                    .map_err(|_| "invalid governance backup")?;
+            let mut batch = serde_json::from_slice(&bounded_read(input, 16 * 1024 * 1024)?)
+                .map_err(|_| "invalid proposed batch")?;
+            key.approve(&d, &mut batch, id, number(pos)?)?;
+            create_file(
+                output,
+                &serde_json::to_vec(&batch).map_err(|_| "cannot encode signed batch")?,
+            )
         }
         ["create", chain, gen, ver, path, hash_option @ ..] => {
             let mut domain = domain(chain, gen, ver)?;
@@ -108,11 +417,11 @@ fn run(args: &[String]) -> Result<(), String> {
             println!("{}", root.address.checksummed());
             Ok(())
         }
-        ["everyday", path, public] => {
+        ["everyday", path, public, chosen @ ..] if chosen.len() <= 1 => {
             if Path::new(public).exists() || path == public {
                 return Err("public output already exists or aliases backup".into());
             }
-            let b = EverydayBackup::generate()?;
+            let b = EverydayBackup::generate_for(chosen.first().copied().unwrap_or("ML-DSA-87"))?;
             let key = b.restore()?;
             backup(path, &b)?;
             create_file(public, &key.public_key)
@@ -129,6 +438,53 @@ fn run(args: &[String]) -> Result<(), String> {
                 output,
                 &serde_json::to_vec(&consent).map_err(|_| "cannot encode consent")?,
             )
+        }
+        ["attach-issuer-control", cert, approval, output] => {
+            use postfiat_types::{FastLanePrimaryOperationV1, FastLanePrimaryTransactionV1};
+            let certificate = serde_json::from_slice(&bounded_read(cert, 1024 * 1024)?)
+                .map_err(|e| e.to_string())?;
+            let approval = serde_json::from_slice(&bounded_read(approval, 512 * 1024)?)
+                .map_err(|e| e.to_string())?;
+            let transaction = FastLanePrimaryTransactionV1 {
+                operation: FastLanePrimaryOperationV1::IssuerControl {
+                    certificate,
+                    approval,
+                },
+            };
+            transaction
+                .canonical_bytes()
+                .map_err(|e| format!("invalid issuer control: {e:?}"))?;
+            create_file(
+                output,
+                &serde_json::to_vec(&transaction).map_err(|e| e.to_string())?,
+            )
+        }
+        ["object-receive", owner, path, output] => {
+            use postfiat_types::root_accounts::{object_key::ObjectKey, RootAddress};
+            let backup: EverydayBackup = serde_json::from_slice(&bounded_read(path, 8192)?)
+                .map_err(|_| "invalid object backup")?;
+            let owner = owner
+                .parse::<RootAddress>()
+                .map_err(|_| "invalid recovery address")?;
+            let key = backup.restore()?;
+            create_file(
+                output,
+                &ObjectKey::encode(owner, key.scheme, &key.public_key)?,
+            )?;
+            println!("{}", owner.checksummed());
+            Ok(())
+        }
+        ["sign-object-order", family, path, epoch, descriptor, input, output] => {
+            let backup: EverydayBackup = serde_json::from_slice(&bounded_read(path, 8192)?)
+                .map_err(|_| "invalid object backup")?;
+            let signed = postfiat_rpc_sdk::root_accounts::sign_transaction_with_object_key(
+                &backup,
+                number(epoch)?,
+                family,
+                &bounded_read(input, 256 * 1024)?,
+                Some(&bounded_read(descriptor, 8192)?),
+            )?;
+            create_file(output, &signed)
         }
         ["sign-transfer", backup_path, epoch, input, output]
         | ["sign", _, backup_path, epoch, input, output] => {
@@ -147,6 +503,73 @@ fn run(args: &[String]) -> Result<(), String> {
             )?;
             create_file(output, &signed)
         }
+        ["recover-owned", chain, gen, ver, path, epoch, seq, fee, id, version, amount, output, descriptor @ ..]
+            if descriptor.len() <= 1 =>
+        {
+            let root: RootBackup = serde_json::from_slice(&bounded_read(path, 4096)?)
+                .map_err(|_| "invalid root backup")?;
+            let mut d = domain(chain, gen, ver)?;
+            d.chain_hash = root.chain_hash();
+            let rebind_descriptor = descriptor
+                .first()
+                .map(|file| bounded_read(file, 8192).map(|bytes| bytes_to_hex(&bytes)))
+                .transpose()?;
+            let object = postfiat_types::RecoverOwnedObject {
+                rebind_descriptor,
+                account: root.address.to_string(),
+                epoch: number(epoch)?,
+                asset: "PFT".into(),
+                amount: number(amount)?,
+                input: postfiat_types::OwnedObjectRef {
+                    id: (*id).into(),
+                    version: number(version)?,
+                },
+            };
+            create_file(
+                output,
+                &postfiat_rpc_sdk::root_accounts::sign_owned_recovery(
+                    &root,
+                    &d,
+                    object,
+                    number(seq)?,
+                    number(fee)?,
+                )?,
+            )
+        }
+        ["approve-observation", chain, gen, ver, path, who, epoch, expiry, input, output] => {
+            use postfiat_rpc_sdk::root_accounts::objects::{sign_observation, Signer};
+            let day: EverydayBackup = serde_json::from_slice(&bounded_read(path, 8192)?)
+                .map_err(|_| "invalid everyday backup")?;
+            let bytes = sign_observation(
+                &domain(chain, gen, ver)?,
+                &bounded_read(input, 1024 * 1024)?,
+                who,
+                number(expiry)?,
+                Signer::Approve(&day, number(epoch)?),
+            )?;
+            create_file(output, &bytes)
+        }
+        ["cosign-observation", chain, gen, ver, path, who, expiry, input, output]
+        | ["recover-observation", chain, gen, ver, path, who, _, expiry, input, output] => {
+            use postfiat_rpc_sdk::root_accounts::objects::{sign_observation, Signer};
+            let root: RootBackup = serde_json::from_slice(&bounded_read(path, 4096)?)
+                .map_err(|_| "invalid root backup")?;
+            let mut d = domain(chain, gen, ver)?;
+            d.chain_hash = root.chain_hash();
+            let signer = if args[0] == "cosign-observation" {
+                Signer::Cosign(&root)
+            } else {
+                Signer::Recover(&root, number(args[6])?)
+            };
+            let bytes = sign_observation(
+                &d,
+                &bounded_read(input, 1024 * 1024)?,
+                who,
+                number(expiry)?,
+                signer,
+            )?;
+            create_file(output, &bytes)
+        }
         ["export-public", path, public] => {
             let b: EverydayBackup = serde_json::from_slice(&bounded_read(path, 8192)?)
                 .map_err(|_| "invalid everyday backup")?;
@@ -161,6 +584,271 @@ fn run(args: &[String]) -> Result<(), String> {
             create_file(
                 output,
                 &serde_json::to_vec(&account).map_err(|_| "cannot encode public account")?,
+            )
+        }
+        ["approve-deposit", day, epoch, source, output] => {
+            use postfiat_rpc_sdk::root_accounts::deposit;
+            let key = serde_json::from_slice(&bounded_read(day, 8192)?)
+                .map_err(|_| "invalid everyday backup")?;
+            let input = serde_json::from_slice(&bounded_read(source, 1024 * 1024)?)
+                .map_err(|_| "invalid unsigned deposit")?;
+            create_file(
+                output,
+                &serde_json::to_vec(&deposit::approve(&key, number(epoch)?, input)?)
+                    .map_err(|_| "cannot encode deposit approval")?,
+            )
+        }
+        ["cosign-deposit", root, source, output] | ["recover-deposit", root, _, source, output] => {
+            use postfiat_rpc_sdk::root_accounts::deposit;
+            let key = serde_json::from_slice(&bounded_read(root, 4096)?)
+                .map_err(|_| "invalid root backup")?;
+            let raw = bounded_read(source, 1024 * 1024)?;
+            let signed = if args[0] == "cosign-deposit" {
+                let a: deposit::Approval =
+                    serde_json::from_slice(&raw).map_err(|_| "invalid deposit approval")?;
+                deposit::sign(&key, hash, a.epoch, a.input, Some(&a.signature))?
+            } else {
+                let input = serde_json::from_slice(&raw).map_err(|_| "invalid deposit input")?;
+                deposit::sign(&key, hash, number(args[2])?, input, None)?
+            };
+            create_file(
+                output,
+                &serde_json::to_vec(&signed).map_err(|_| "cannot encode signed deposit")?,
+            )
+        }
+        ["assemble-fastswap", intent, first, second, path] => {
+            use postfiat_types::{
+                FastSwapAuthorizationV1, FastSwapIntentV1, SignedFastSwapIntentV1,
+            };
+            let intent: FastSwapIntentV1 =
+                serde_json::from_slice(&bounded_read(intent, 1024 * 1024)?)
+                    .map_err(|e| e.to_string())?;
+            intent
+                .validate_canonical_shape()
+                .map_err(|e| format!("invalid intent: {e:?}"))?;
+            let read = |file, role, key: &[u8]| -> Result<FastSwapAuthorizationV1, String> {
+                let auth: FastSwapAuthorizationV1 =
+                    serde_json::from_slice(&bounded_read(file, 128 * 1024)?)
+                        .map_err(|e| e.to_string())?;
+                if auth.role != role || auth.public_key != key {
+                    return Err("unexpected owner authorization".into());
+                }
+                Ok(auth)
+            };
+            let authorization_0 = read(first, 0, &intent.party_0.owner_pubkey)?;
+            let authorization_1 = read(second, 1, &intent.party_1.owner_pubkey)?;
+            create_file(
+                path,
+                &serde_json::to_vec(&SignedFastSwapIntentV1 {
+                    intent,
+                    authorization_0,
+                    authorization_1,
+                })
+                .map_err(|e| e.to_string())?,
+            )
+        }
+        ["assemble-swap", intent, first, second, path] => {
+            let tx = postfiat_types::SignedAtomicSwapTransaction {
+                unsigned: serde_json::from_slice(&bounded_read(intent, 128 * 1024)?)
+                    .map_err(|e| e.to_string())?,
+                authorization_0: serde_json::from_slice(&bounded_read(first, 128 * 1024)?)
+                    .map_err(|e| e.to_string())?,
+                authorization_1: serde_json::from_slice(&bounded_read(second, 128 * 1024)?)
+                    .map_err(|e| e.to_string())?,
+            };
+            tx.validate()?;
+            create_file(path, &serde_json::to_vec(&tx).map_err(|e| e.to_string())?)
+        }
+        ["approve-object", family, path, epoch, input, output] => {
+            use postfiat_rpc_sdk::root_accounts::objects::{sign, Signer};
+            let key = serde_json::from_slice(&bounded_read(path, 8192)?)
+                .map_err(|_| "invalid everyday backup")?;
+            create_file(
+                output,
+                &sign(
+                    family,
+                    &bounded_read(input, 128 * 1024)?,
+                    Signer::Approve(&key, number(epoch)?),
+                )?,
+            )
+        }
+        ["cosign-object", family, path, input, output]
+        | ["recover-object", family, path, _, input, output] => {
+            use postfiat_rpc_sdk::root_accounts::objects::{sign, Signer};
+            let key = serde_json::from_slice(&bounded_read(path, 4096)?)
+                .map_err(|_| "invalid root backup")?;
+            let signer = if args[0] == "cosign-object" {
+                Signer::Cosign(&key)
+            } else {
+                Signer::Recover(&key, number(args[3])?)
+            };
+            create_file(
+                output,
+                &sign(family, &bounded_read(input, 128 * 1024)?, signer)?,
+            )
+        }
+        ["orchard-burn-intent", input, sequence, fee, output] => {
+            let file = read_orchard_delivery(input, hash)?;
+            let mut unsigned = file.payload.burn_transaction.unsigned;
+            unsigned.root_business = None;
+            unsigned.sequence = number(sequence)?;
+            unsigned.fee = number(fee)?;
+            create_file(
+                output,
+                &serde_json::to_vec(&unsigned).map_err(|_| "cannot encode burn")?,
+            )
+        }
+        ["assemble-orchard-ingress", input, signed, output] => {
+            let mut file = read_orchard_delivery(input, hash)?;
+            let burn: postfiat_types::SignedAssetTransaction =
+                serde_json::from_slice(&bounded_read(signed, 256 * 1024)?)
+                    .map_err(|_| "invalid signed burn")?;
+            burn.validate()?;
+            let original = &file.payload.burn_transaction.unsigned;
+            let proposed = &burn.unsigned;
+            if proposed.operation != original.operation
+                || proposed.source != original.source
+                || proposed.chain_id != original.chain_id
+                || proposed.genesis_hash != original.genesis_hash
+                || proposed.protocol_version != original.protocol_version
+            {
+                return Err("signed burn differs from the original delivery or chain".into());
+            }
+            file.payload.burn_transaction = burn;
+            create_file(
+                output,
+                &serde_json::to_vec(&file).map_err(|_| "cannot encode ingress")?,
+            )
+        }
+        ["approve-business", path, epoch, input, output] => {
+            let key: EverydayBackup = serde_json::from_slice(&bounded_read(path, 8192)?)
+                .map_err(|_| "invalid everyday backup")?;
+            let mut tx = serde_json::from_slice(&bounded_read(input, 1024 * 1024)?)
+                .map_err(|_| "invalid business operation")?;
+            postfiat_rpc_sdk::root_accounts::approve_business(&key, &mut tx, number(epoch)?)?;
+            create_file(
+                output,
+                &serde_json::to_vec(&tx).map_err(|_| "cannot encode approval")?,
+            )
+        }
+        ["cosign-business", path, input, output] | ["recover-business", path, _, input, output] => {
+            let key: RootBackup = serde_json::from_slice(&bounded_read(path, 4096)?)
+                .map_err(|_| "invalid root backup")?;
+            let mut tx: postfiat_types::UnsignedAssetTransaction =
+                serde_json::from_slice(&bounded_read(input, 1024 * 1024)?)
+                    .map_err(|_| "invalid business operation")?;
+            if tx.operation.is_root_control() {
+                return Err("expected a business operation".into());
+            }
+            if args[0] == "recover-business" {
+                if tx.root_business.is_some() {
+                    return Err("expected unsigned recovery operation".into());
+                }
+                tx.signature_algorithm_id =
+                    postfiat_types::root_accounts::ROOT.algorithm_id().into();
+                tx.root_business = Some(postfiat_types::RootBusinessAuthorization {
+                    epoch: number(args[2])?,
+                    everyday_approval: None,
+                });
+            } else if tx
+                .root_business
+                .as_ref()
+                .and_then(|a| a.everyday_approval.as_ref())
+                .is_none()
+            {
+                return Err("expected everyday business approval".into());
+            }
+            let mut d = domain(
+                &tx.chain_id,
+                &tx.genesis_hash,
+                &tx.protocol_version.to_string(),
+            )?;
+            d.chain_hash = hash;
+            eprintln!(
+                "chain {} genesis {} source {} root sequence {} fee {} operation {}",
+                d.chain_id,
+                tx.genesis_hash,
+                key.address.checksummed(),
+                tx.sequence,
+                tx.fee,
+                serde_json::to_string(&tx.operation).map_err(|_| "invalid operation")?
+            );
+            create_file(
+                output,
+                &postfiat_rpc_sdk::root_accounts::sign_root_unsigned(&key, &d, tx)?,
+            )
+        }
+        ["approve-payment", chain, gen, ver, path, account, epoch, seq, recipient, amount, fee, output, memo_file @ ..] =>
+        {
+            let d = domain(chain, gen, ver)?;
+            let key: EverydayBackup = serde_json::from_slice(&bounded_read(path, 8192)?)
+                .map_err(|_| "invalid everyday backup")?;
+            let mut payment = postfiat_types::RootPayment {
+                account: checked_address(account)?,
+                recipient: checked_address(recipient)?,
+                epoch: number(epoch)?,
+                amount: number(amount)?,
+                memos: read_payment_memos(memo_file)?,
+                everyday_approval: None,
+            };
+            let sequence: u64 = number(seq)?;
+            let fee: u64 = number(fee)?;
+            postfiat_rpc_sdk::root_accounts::approve_payment(
+                &key,
+                &d,
+                &mut payment,
+                sequence,
+                fee,
+            )?;
+            create_file(
+                output,
+                &serde_json::to_vec(&(payment, sequence, fee))
+                    .map_err(|_| "cannot encode approval")?,
+            )
+        }
+        ["cosign-payment", chain, gen, ver, path, approval, output] => {
+            let mut d = domain(chain, gen, ver)?;
+            d.chain_hash = hash;
+            let root: RootBackup = serde_json::from_slice(&bounded_read(path, 4096)?)
+                .map_err(|_| "invalid root backup")?;
+            let (payment, sequence, fee): (postfiat_types::RootPayment, u64, u64) =
+                serde_json::from_slice(&bounded_read(approval, 72 * 1024)?)
+                    .map_err(|_| "invalid payment approval")?;
+            if payment.everyday_approval.is_none() {
+                return Err("expected everyday payment approval".into());
+            }
+            eprintln!("chain {chain} genesis {gen} version {ver} co-signed native payment from {} to {} amount {} fee {fee} epoch {} root sequence {sequence}", root.address.checksummed(), payment.recipient, payment.amount, payment.epoch);
+            create_file(
+                output,
+                &postfiat_rpc_sdk::root_accounts::sign_root_payment(
+                    &root, &d, payment, sequence, fee,
+                )?,
+            )
+        }
+        ["recover-payment", chain, gen, ver, path, epoch, seq, recipient, amount, fee, output, memo_file @ ..] =>
+        {
+            let mut d = domain(chain, gen, ver)?;
+            d.chain_hash = hash;
+            let root: RootBackup = serde_json::from_slice(&bounded_read(path, 4096)?)
+                .map_err(|_| "invalid root backup")?;
+            let payment = postfiat_types::RootPayment {
+                account: root.address.to_string(),
+                recipient: checked_address(recipient)?,
+                epoch: number(epoch)?,
+                amount: number(amount)?,
+                memos: read_payment_memos(memo_file)?,
+                everyday_approval: None,
+            };
+            eprintln!("chain {chain} genesis {gen} version {ver} native recovery from {} to {recipient} amount {amount} fee {fee} epoch {epoch} root sequence {seq}", root.address.checksummed());
+            create_file(
+                output,
+                &postfiat_rpc_sdk::root_accounts::sign_root_payment(
+                    &root,
+                    &d,
+                    payment,
+                    number(seq)?,
+                    number(fee)?,
+                )?,
             )
         }
         ["fastpay-cosign", chain, gen, ver, path, epoch, input, output] => {
@@ -181,21 +869,36 @@ fn run(args: &[String]) -> Result<(), String> {
                 &serde_json::to_vec(&order).map_err(|_| "cannot encode FastPay approval")?,
             )
         }
-        ["fastpay-guard", chain, gen, ver, path, epoch, setting, fee, output] => {
+        [command @ ("fastpay-guard" | "payment-limit"), chain, gen, ver, path, epoch, setting, fee, output, rest @ ..] =>
+        {
             let mut d = domain(chain, gen, ver)?;
             d.chain_hash = hash;
             let root: RootBackup = serde_json::from_slice(&bounded_read(path, 4096)?)
                 .map_err(|_| "invalid root backup")?;
+            let limit = if *command == "payment-limit" && *setting != "off" {
+                Some(number(setting)?)
+            } else {
+                None
+            };
             let enabled = match *setting {
-                "on" => true,
+                "on" if *command == "fastpay-guard" => true,
                 "off" => false,
+                _ if limit.is_some() => true,
                 _ => return Err("guard setting must be on or off".into()),
             };
-            let tx = postfiat_rpc_sdk::root_accounts::sign_fastpay_guard(
+            let epoch: u64 = number(epoch)?;
+            let sequence = match *rest {
+                [] => epoch.checked_add(1).ok_or("key epoch exhausted")?,
+                [seq] => number(seq)?,
+                _ => return Err(HELP.into()),
+            };
+            let tx = postfiat_rpc_sdk::root_accounts::sign_spending_guard(
                 &root,
                 &d,
-                number(epoch)?,
+                epoch,
+                sequence,
                 enabled,
+                limit,
                 number(fee)?,
             )?;
             create_file(output, &tx)
@@ -205,11 +908,15 @@ fn run(args: &[String]) -> Result<(), String> {
             let root: RootBackup = serde_json::from_slice(&bounded_read(path, 4096)?)
                 .map_err(|_| "invalid root backup")?;
             d.chain_hash = hash;
-            let consent: postfiat_types::EverydayKeyAppointment =
-                serde_json::from_slice(&bounded_read(public, 12 * 1024)?)
+            let mut consent: postfiat_types::EverydayKeyAppointment =
+                serde_json::from_slice(&bounded_read(public, 48 * 1024)?)
                     .map_err(|_| "invalid public appointment consent")?;
             let pk = consent.everyday_key()?;
             let (seq, epoch, fee, output, op) = match (*cmd, tail) {
+                ("appoint", [fee, out, limit]) => {
+                    consent.initial_limit = Some(number(limit)?);
+                    (1, 0, number(fee)?, out, Operation::Appoint(consent))
+                }
                 ("appoint", [fee, out]) => (1, 0, number(fee)?, out, Operation::Appoint(consent)),
                 ("replace", [seq, epoch, fee, out]) => (
                     number(seq)?,

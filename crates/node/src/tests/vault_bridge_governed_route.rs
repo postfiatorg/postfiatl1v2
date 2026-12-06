@@ -150,6 +150,7 @@ fn deposit_transaction(
     evidence.deposit_id = vault_bridge_deposit_id(&evidence).expect("deposit id");
     SignedAssetTransaction {
         unsigned: UnsignedAssetTransaction {
+            root_business: None,
             chain_id: genesis.chain_id.clone(),
             genesis_hash: genesis_hash(genesis),
             protocol_version: genesis.protocol_version,
@@ -2105,6 +2106,7 @@ fn sign_governed_bridge_asset(
     operation: AssetTransactionOperation,
 ) -> SignedAssetTransaction {
     let unsigned = UnsignedAssetTransaction {
+        root_business: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
@@ -2890,6 +2892,8 @@ fn governed_route_real_anvil_deposit_withdrawal_roundtrip() {
             settlement_receipt_hash: observation_root.clone(),
             settled_atoms: amount,
             withdrawal_observations: vec![VaultBridgeWithdrawalExecutionAttestation {
+                observer_scheme: None,
+                account_grant: None,
                 attestor: holder,
                 observation_root,
                 signature_hex: bytes_to_hex(&observation_signature),

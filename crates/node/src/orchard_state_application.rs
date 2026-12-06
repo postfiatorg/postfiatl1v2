@@ -1365,6 +1365,7 @@ fn sort_asset_orchard_balances(pool: &mut OrchardPoolState) {
 }
 
 struct AssetOrchardIngressStatePayload<'a> {
+    account_delivery: Option<String>,
     burn_transaction: &'a SignedAssetTransaction,
     pool_id: &'a str,
     asset_id: &'a str,
@@ -1375,6 +1376,7 @@ struct AssetOrchardIngressStatePayload<'a> {
 }
 
 fn asset_orchard_ingress_v1_state_payload(
+    hash: Option<postfiat_types::root_accounts::ChainHash>,
     payload: &AssetOrchardIngressActionPayload,
 ) -> AssetOrchardIngressStatePayload<'_> {
     AssetOrchardIngressStatePayload {
@@ -1384,11 +1386,15 @@ fn asset_orchard_ingress_v1_state_payload(
         amount: payload.amount,
         output_commitment: &payload.output_commitment,
         encrypted_output: &payload.encrypted_output,
+        account_delivery: hash.map(|hash| postfiat_types::historical_asset_orchard_delivery(
+            hash, &payload.pool_id, &payload.asset_id, payload.amount, &payload.output_commitment,
+            &payload.encrypted_output, &payload.note)),
         receipt_domain: "postfiat.privacy.asset_orchard_ingress_receipt.v1",
     }
 }
 
 fn asset_orchard_ingress_v2_state_payload(
+    hash: Option<postfiat_types::root_accounts::ChainHash>,
     payload: &AssetOrchardIngressV2ActionPayload,
 ) -> AssetOrchardIngressStatePayload<'_> {
     AssetOrchardIngressStatePayload {
@@ -1398,6 +1404,9 @@ fn asset_orchard_ingress_v2_state_payload(
         amount: payload.amount,
         output_commitment: &payload.output_commitment,
         encrypted_output: &payload.encrypted_output,
+        account_delivery: hash.map(|hash| postfiat_types::asset_orchard_account_delivery(
+            hash, &payload.pool_id, &payload.asset_id, payload.amount, &payload.output_commitment,
+            &payload.encrypted_output, payload.commitment_opening.as_ref())),
         receipt_domain: "postfiat.privacy.asset_orchard_ingress_receipt.v2",
     }
 }
@@ -1476,12 +1485,13 @@ fn apply_asset_orchard_ingress_action_to_state(
 
     let mut trial_ledger = ledger.clone();
     log_ingress_timing!("clone_ledger");
-    let burn_receipt = postfiat_execution::execute_asset_orchard_ingress_burn(
+    let burn_receipt = postfiat_execution::execute_asset_orchard_ingress_burn_with_delivery(
         genesis,
         &mut trial_ledger,
         &payload.burn_transaction,
         block_height,
         asset_execution_compatibility,
+        payload.account_delivery.as_deref(),
     );
     log_ingress_timing!("execute_burn");
     if !burn_receipt.accepted {

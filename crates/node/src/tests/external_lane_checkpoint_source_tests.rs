@@ -444,6 +444,7 @@ fn signed_release(chain: &Chain, operation_file: &Path) -> SignedAssetTransactio
     let operation: AssetTransactionOperation =
         serde_json::from_slice(&fs::read(operation_file).expect("operation")).expect("operation json");
     let unsigned = UnsignedAssetTransaction {
+        root_business: None,
         chain_id: chain.genesis.chain_id.clone(),
         genesis_hash: genesis_hash(&chain.genesis),
         protocol_version: chain.genesis.protocol_version,

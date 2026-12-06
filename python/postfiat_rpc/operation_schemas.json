@@ -54,6 +54,7 @@
   "pftl_uniswap_route_init_v2": "PftlUniswapRouteInitV2Operation",
   "pftl_uniswap_route_pause": "PftlUniswapRoutePauseOperation",
   "replace_everyday_key": "EverydayKeyAppointment",
+  "root_native_payment": "RootPayment",
   "set_fastpay_guard": "FastPayGuardEdit",
   "solana_bridge_proof_v1": "SolanaProofOperation",
   "trust_set": "TrustSetOperation",
@@ -194,6 +195,7 @@
    "wrapped_navcoin_code_hash": "required"
   },
   "EverydayKeyAppointment": {
+   "initial_limit": "option",
    "account": "required",
    "epoch": "required",
    "consent_signature_base64": "required",
@@ -219,6 +221,7 @@
    ]
   },
   "FastPayGuardEdit": {
+   "limit": "option",
    "account": "required",
    "epoch": "required",
    "enabled": "required"
@@ -779,6 +782,13 @@
    "operator": "required",
    "route_id": "required",
    "paused": "required"
+  },
+  "RootPayment": {
+   "account": "required",
+   "epoch": "required",
+   "recipient": "required",
+   "amount": "required",
+   "everyday_approval": "option"
   },
   "SolanaProofOperation": {
    "submitter": "required",

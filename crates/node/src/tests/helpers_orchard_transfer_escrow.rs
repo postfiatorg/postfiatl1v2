@@ -229,6 +229,7 @@
         let mut fee = MIN_TRANSFER_FEE;
         for _ in 0..8 {
             let unsigned = UnsignedAssetTransaction {
+                root_business: None,
                 chain_id: genesis.chain_id.clone(),
                 genesis_hash: genesis_hash(genesis),
                 protocol_version: genesis.protocol_version,
@@ -272,6 +273,7 @@
         let mut fee = MIN_TRANSFER_FEE;
         for _ in 0..8 {
             let unsigned = UnsignedEscrowTransaction {
+                root_business: None,
                 chain_id: genesis.chain_id.clone(),
                 genesis_hash: genesis_hash(genesis),
                 protocol_version: genesis.protocol_version,
@@ -315,6 +317,7 @@
         let mut fee = MIN_TRANSFER_FEE;
         for _ in 0..8 {
             let unsigned = UnsignedNftTransaction {
+                root_business: None,
                 chain_id: genesis.chain_id.clone(),
                 genesis_hash: genesis_hash(genesis),
                 protocol_version: genesis.protocol_version,
@@ -383,6 +386,7 @@
         let mut fee = MIN_TRANSFER_FEE;
         for _ in 0..8 {
             let unsigned = UnsignedOfferTransaction {
+                root_business: None,
                 chain_id: genesis.chain_id.clone(),
                 genesis_hash: genesis_hash(genesis),
                 protocol_version: genesis.protocol_version,
@@ -975,6 +979,7 @@
         let rule_hash_0 = FastAssetRuleHashV1([12; 48]);
         let rule_hash_1 = FastAssetRuleHashV1([13; 48]);
         let mut permit = FastHolderPermitV1 {
+            recovery_address: None,
             permit_id: FastHolderPermitIdV1::ZERO,
             asset_id: asset_0,
             owner_pubkey: vec![14; 32],

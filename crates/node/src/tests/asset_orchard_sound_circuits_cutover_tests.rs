@@ -1683,7 +1683,80 @@ fn status_read_only_fields_and_verifier_prewarm_follow_sound_circuits_cutover() 
 /// four Asset-Orchard action kinds: swap, private egress, private primary issue, private primary redeem.
 #[test]
 fn builders_batch_wrappers_and_real_proof_differential_switch_at_cutover_height() {
-    let fixture = pricing_read_fixture(700, |ledger, _| {
+    let holder = Account::new("rCutoverHolder0000000000000000001", 100_000_000, None);
+    exercise_real_orchard_cutover(holder, init_pricing_read_fixture);
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+#[ignore = "builds the Orchard issue, redeem, exit and swap proofs under both circuit schedules"]
+fn private_primary_and_swap_proofs_with_a_guarded_root_account() {
+    use postfiat_crypto_provider::signature;
+    use postfiat_types::root_accounts::{
+        ChainHash, EverydayEpoch, GovernanceRoster, RootAddress, SpendingMeter, EVERYDAY,
+    };
+    let hash = ChainHash::Sha3_384;
+    let root = signature::root_key_from_seeds(&[19; 96]);
+    let day = signature::keygen_from_seed(EVERYDAY, &[51; 32]).unwrap();
+    let owner =
+        RootAddress::derive(hash, root.public_key.as_slice().try_into().unwrap()).to_string();
+    let key_hex = bytes_to_hex(&day.public_key);
+    let mut holder = Account::new(owner, 100_000_000, Some(key_hex.clone()));
+    holder.root_authority = Some(postfiat_types::RootAuthority {
+        root_public_key_hex: bytes_to_hex(&root.public_key),
+        everyday_scheme: EVERYDAY.algorithm_id().into(),
+        epoch: 1,
+        root_sequence: None,
+        free_edit: true,
+        protection_fees: 0,
+        spending: SpendingMeter {
+            limit: Some(0),
+            ..Default::default()
+        },
+        epochs: vec![EverydayEpoch {
+            epoch: 1,
+            everyday_scheme: EVERYDAY.algorithm_id().into(),
+            public_key_hex: key_hex,
+            guard: true,
+            active_from_height: 1,
+            superseded_at_height: None,
+        }],
+    });
+    exercise_real_orchard_cutover(holder, |data| {
+        let mut genesis =
+            Genesis::new_with_validator_count("postfiat-asset-orchard-pricing-read", 1);
+        genesis.root_account_hash = Some(hash);
+        let governor = postfiat_rpc_sdk::root_accounts::GovernanceBackup::generate().unwrap();
+        genesis.account_governance = Some(GovernanceRoster {
+            threshold: 1,
+            members: vec![governor.member("test-governor".into())],
+        });
+        let public = signature::root_key_from_seeds(&[27; 96]).public_key;
+        let issuer = RootAddress::derive(hash, public.as_slice().try_into().unwrap()).to_string();
+        fs::create_dir_all(data).unwrap();
+        let path = data.join("public-faucet.json");
+        atomic_write(
+            &path,
+            serde_json::to_vec(
+                &serde_json::json!({"address":issuer,"public_key_hex":bytes_to_hex(&public)}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        crate::lifecycle_queries::init_with_genesis_and_faucet(
+            data.to_owned(),
+            "validator-0".into(),
+            genesis,
+            GenesisFaucetKeyTarget::PublicAccountFile(path),
+        )
+        .unwrap();
+        issuer
+    });
+}
+
+fn exercise_real_orchard_cutover(holder_record: Account, initialize: impl FnOnce(&Path) -> String) {
+    let holder = holder_record.address.clone();
+    let fixture = pricing_read_fixture_with(700, initialize, |ledger, _| {
         let base = ledger.nav_assets[0].asset_id.clone();
         let quote = ledger
             .asset_definitions
@@ -1693,15 +1766,12 @@ fn builders_batch_wrappers_and_real_proof_differential_switch_at_cutover_height(
             .asset_id
             .clone();
         let issuer = ledger.asset_definitions[0].issuer.clone();
-        let holder = "rCutoverHolder0000000000000000001".to_string();
-        ledger.accounts.push(Account {
-            root_authority: None,
-            address: holder.clone(),
-            balance: 100_000_000,
-            sequence: 0,
-            public_key_hex: None,
-            flags: 0,
-        });
+        if let Some(index) = ledger.everyday_key_owners.as_mut() {
+            let key = hex_to_bytes(holder_record.public_key_hex.as_ref().unwrap()).unwrap();
+            let fingerprint = postfiat_types::root_accounts::everyday_key_fingerprint(&key);
+            index.insert(fingerprint, postfiat_types::root_accounts::KeyAppointment { owner: holder.clone(), epoch: 1 });
+        }
+        ledger.accounts.push(holder_record);
         // Set 1:1 atom NAV per unit (precision = 8 => 10^8 == NAV_USD_E8_UNIT) finalized at
         // height 700 so 10 atoms of quote <-> 10 atoms of NAVCoin matches both swap NAV-band
         // pricing and PFTL-Uniswap primary pricing at both 701 and H=710.
@@ -1783,8 +1853,6 @@ fn builders_batch_wrappers_and_real_proof_differential_switch_at_cutover_height(
             ledger.trustlines.push(line);
         }
     });
-    let holder = "rCutoverHolder0000000000000000001".to_string();
-
     let data_dir = &fixture.data_dir;
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis().expect("genesis");
@@ -2370,8 +2438,8 @@ fn builders_batch_wrappers_and_real_proof_differential_switch_at_cutover_height(
         &bridge,
     )
     .expect("baseline root");
-    let unset = AssetExecutionCompatibility::strict();
-    let governed = AssetExecutionCompatibility::strict()
+    let unset = AssetExecutionCompatibility::strict().with_account_profile(&genesis);
+    let governed = AssetExecutionCompatibility::strict().with_account_profile(&genesis)
         .with_asset_orchard_sound_circuits_v1_activation_height(Some(H));
     let domain = orchard_authorizing_domain(&genesis, ASSET_ORCHARD_POOL_ID_V1).expect("domain");
     let verified_v4_swap =
@@ -2475,6 +2543,10 @@ fn builders_batch_wrappers_and_real_proof_differential_switch_at_cutover_height(
             &live_receipts[0], expected_receipt,
             "UNSET REAL VALID OLD RECEIPT MISMATCH [{label}]"
         );
+        if genesis.root_account_hash.is_some() {
+            assert_eq!(live_ledger.account(&holder), ledger.account(&holder), "{label}");
+            assert_eq!(live_receipts[0].fee_charged, 0, "{label}");
+        }
         assert_eq!(live_receipts, replay_receipts, "live != replay [{label}]");
         assert_eq!(live_root, replay_root, "live root != replay root [{label}]");
         assert_ne!(live_root, baseline_root, "accepted action must advance state_root [{label}]");
@@ -2600,6 +2672,10 @@ fn builders_batch_wrappers_and_real_proof_differential_switch_at_cutover_height(
         )
         .expect("replay root");
         assert!(live_receipts[0].accepted, "{label}: {live_receipts:?}");
+        if genesis.root_account_hash.is_some() {
+            assert_eq!(live_ledger.account(&holder), ledger.account(&holder), "{label}");
+            assert_eq!(live_receipts[0].fee_charged, 0, "{label}");
+        }
         assert_eq!(live_receipts, replay_receipts, "{label} live != replay");
         assert_eq!(live_root, replay_root, "{label} live root != replay root");
         assert_ne!(live_root, baseline_root, "{label} must advance state_root");
@@ -2657,6 +2733,10 @@ fn builders_batch_wrappers_and_real_proof_differential_switch_at_cutover_height(
         )
         .expect("replay root");
         assert!(!live_receipts[0].accepted, "{label} must be refused at H");
+        if genesis.root_account_hash.is_some() {
+            assert_eq!(live_ledger.account(&holder), ledger.account(&holder), "{label}");
+            assert_eq!(live_receipts[0].fee_charged, 0, "{label}");
+        }
         assert_eq!(live_receipts, replay_receipts, "{label} live != replay");
         assert_eq!(live_root, baseline_root, "{label} must not mutate live state_root");
         assert_eq!(replay_root, baseline_root, "{label} must not mutate replay state_root");

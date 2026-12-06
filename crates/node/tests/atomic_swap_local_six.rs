@@ -771,6 +771,7 @@ fn bootstrap_fastswap_committee(harness: &Harness, data_dirs: &[PathBuf]) -> Fas
         .as_u64()
         .expect("committee bootstrap height");
     let payload = FastSwapGovernanceBootstrapPayloadV1 {
+        issuer_approvals: Vec::new(),
         committee: committee.clone(),
         asset_rules: Vec::new(),
         policies: Vec::new(),
@@ -1966,6 +1967,7 @@ fn reject_dev_key_asset_finality(
     let quote =
         decode_asset_fee_quote_summary(&quote_response).expect("decode rejected asset quote");
     let unsigned = UnsignedAssetTransaction {
+        root_business: None,
         chain_id: quote.chain_id,
         genesis_hash: quote.genesis_hash,
         protocol_version: quote.protocol_version,
@@ -2117,6 +2119,7 @@ fn submit_dev_key_asset_finality_observed(
     let quote =
         decode_asset_fee_quote_summary(&quote_response).expect("decode dev-key asset quote");
     let unsigned = UnsignedAssetTransaction {
+        root_business: None,
         chain_id: quote.chain_id,
         genesis_hash: quote.genesis_hash,
         protocol_version: quote.protocol_version,

@@ -162,6 +162,7 @@ fn sign_atomic_swap(
     SignedAtomicSwapTransaction {
         unsigned,
         authorization_0: AtomicSwapAuthorization {
+            everyday_approval: None,
             owner: owner_0,
             algorithm_id: fixture_algorithm().into(),
             public_key_hex: fixture_public(owner_0_key),
@@ -171,6 +172,7 @@ fn sign_atomic_swap(
             ),
         },
         authorization_1: AtomicSwapAuthorization {
+            everyday_approval: None,
             owner: owner_1,
             algorithm_id: fixture_algorithm().into(),
             public_key_hex: fixture_public(owner_1_key),
@@ -339,6 +341,7 @@ fn atomic_execution_fixture() -> AtomicExecutionFixture {
             expires_at_height: 100,
             swap_nonce: "33".repeat(48),
             leg_0: AtomicSwapLeg {
+                root_authority: None,
                 owner: owner_0.clone(),
                 recipient: owner_1.clone(),
                 issuer: asset_0.issuer.clone(),
@@ -348,6 +351,7 @@ fn atomic_execution_fixture() -> AtomicExecutionFixture {
                 fee: fee_0,
             },
             leg_1: AtomicSwapLeg {
+                root_authority: None,
                 owner: owner_1.clone(),
                 recipient: owner_0.clone(),
                 issuer: asset_1.issuer.clone(),

@@ -1019,6 +1019,60 @@ fn legacy_fee_claim_refuses_authenticated_ml_dsa_87_payment() {
         fee: u.fee,
         minimum_fee,
     };
-    assert!(single_signer_fee_claim_debit(&fixture.genesis, &ledger, claim).is_none());
+    assert!(single_signer_fee_claim_debit(&fixture.genesis, &ledger, claim, 1).is_none());
     assert_eq!(ledger, original);
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+fn native_guard_bounds_amount_and_fee_for_both_payment_carriers() {
+    if !root_fixture_enabled() { return; }
+    let mut fixture = fee_claim_fixture(100_000);
+    initialize_appointment_index(&mut fixture.ledger);
+    let sender = fixture.ledger.account_mut(&fixture.sender).unwrap();
+    let auth = sender.root_authority.as_mut().unwrap();
+    auth.epochs.last_mut().unwrap().guard = true;
+    let transfer = signed_transfer_with_minimum_fee(&fixture.genesis, &fixture.sender_key,
+        fixture.recipient.clone(), 39, 1);
+    let payment = signed_payment_v2_with_minimum_fee(&fixture.genesis, &fixture.sender_key,
+        fixture.recipient.clone(), 39, 1, vec![sample_memo()]);
+    let rules = fee_claim_rules(Some(1));
+    macro_rules! exercise {
+        ($tx:expr, $execute:ident, $claim:ident, $id:ident) => {{
+            let tx = &$tx;
+            let total = tx.unsigned.amount + tx.unsigned.fee;
+            let meter = |state: &LedgerState| state.account(&fixture.sender).unwrap().root_authority.as_ref().unwrap().spending;
+            let with_limit = |limit| {
+                let mut state = fixture.ledger.clone();
+                state.account_mut(&fixture.sender).unwrap().root_authority.as_mut().unwrap().spending.limit = Some(limit);
+                state
+            };
+            let mut allowed = with_limit(total);
+            let receipt = crate::$execute(&fixture.genesis, &mut allowed, tx, 1, rules);
+            assert!(receipt.accepted, "{}", receipt.message);
+            assert_eq!(meter(&allowed).used, u128::from(total));
+            let before = with_limit(total - 1);
+            let mut refused = before.clone();
+            let receipt = crate::$execute(&fixture.genesis, &mut refused, tx, 1, rules);
+            assert_eq!(receipt.code, "guard_limit_exceeded");
+            let result = crate::$claim(&fixture.genesis, &mut refused, tx, receipt, 1, rules);
+            assert_eq!(result.fee_charged, 0);
+            assert_eq!(refused, before);
+            let mut fees = with_limit(tx.unsigned.fee);
+            let rejection = Receipt::rejected(crate::$id(tx), "insufficient_funds", "insufficient asset balance");
+            let result = crate::$claim(&fixture.genesis, &mut fees, tx, rejection.clone(), 1, rules);
+            assert_eq!(result.fee_charged, tx.unsigned.fee);
+            assert_eq!(meter(&fees).used, u128::from(tx.unsigned.fee));
+            let mut fees = with_limit(tx.unsigned.fee - 1);
+            let prior = fees.clone();
+            assert_eq!(crate::$claim(&fixture.genesis, &mut fees, tx, rejection, 1, rules).fee_charged, 0);
+            assert_eq!(fees, prior);
+            if let Some(directory) = std::env::var_os("PFT_TEST_AUTHORITY_FIXTURES") {
+                let path = std::path::Path::new(&directory).join(format!("{}.json", tx.unsigned.transaction_kind));
+                serde_json::to_writer(std::fs::File::create(path).unwrap(), &(&fixture.genesis, &before, 1, tx, tx)).unwrap();
+            }
+        }};
+    }
+    exercise!(transfer, execute_transfer_with_compatibility, claim_rejected_transfer_fee, transfer_tx_id);
+    exercise!(payment, execute_payment_v2_with_compatibility, claim_rejected_payment_v2_fee, payment_v2_tx_id);
 }

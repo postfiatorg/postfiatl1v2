@@ -292,6 +292,7 @@ pub mod operator_attestations;
 pub use operator_attestations::*;
 mod yolo_target_queries;
 pub use yolo_target_queries::*;
+mod account_block_budget;
 mod lifecycle_queries;
 pub use lifecycle_queries::*;
 mod rpc_read_summary;
@@ -559,7 +560,7 @@ use execution_actions::{
     execute_asset_transaction_for_archive_replay, execute_bridge_batch, execute_governance_batch,
     execute_orchard_deposit_shielded_action, execute_orchard_shielded_action,
     execute_orchard_withdraw_shielded_action, execute_shielded_batch, execute_shielded_swap_action,
-    execute_transparent_batch_for_archive_replay, execute_transparent_batch_with_orchard,
+    execute_transparent_batch_for_archive_replay,
     expected_governance_amendment_rollbacks_with_previous,
     expected_governance_amendment_supersessions_with_previous,
     external_lane_committee_amendment_rejection, governance_agent_dry_run_amendment_id,

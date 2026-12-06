@@ -1911,6 +1911,9 @@ pub fn nft_id(
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Escrow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    pub creation_intent: Option<root_accounts::AccountIntent>,
     pub escrow_id: String,
     pub owner: String,
     pub owner_sequence: u64,
@@ -1946,6 +1949,7 @@ impl Escrow {
         let recipient = recipient.into();
         let escrow_id = escrow_id(chain_id, &owner, owner_sequence)?;
         let escrow = Self {
+            creation_intent: None,
             escrow_id,
             owner,
             owner_sequence,
@@ -1997,7 +2001,10 @@ impl Escrow {
 
     pub fn validate_for_chain(&self, chain_id: &str) -> Result<(), String> {
         self.validate()?;
-        let expected_escrow_id = escrow_id(chain_id, &self.owner, self.owner_sequence)?;
+        let expected_escrow_id = match &self.creation_intent {
+            Some(intent) => intent.object_id(b"postfiat.escrow.v2")?,
+            None => escrow_id(chain_id, &self.owner, self.owner_sequence)?,
+        };
         if self.escrow_id != expected_escrow_id {
             return Err("escrow.escrow_id does not match chain, owner, and sequence".to_string());
         }
@@ -2025,6 +2032,9 @@ pub fn escrow_condition_hash(condition: &str) -> Result<String, String> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Offer {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    pub creation_intent: Option<root_accounts::AccountIntent>,
     pub offer_id: String,
     pub owner: String,
     pub owner_sequence: u64,
@@ -2058,6 +2068,7 @@ impl Offer {
         let owner = owner.into();
         let offer_id = offer_id(chain_id, &owner, owner_sequence)?;
         let offer = Self {
+            creation_intent: None,
             offer_id,
             owner,
             owner_sequence,
@@ -2132,7 +2143,10 @@ impl Offer {
 
     pub fn validate_for_chain(&self, chain_id: &str) -> Result<(), String> {
         self.validate()?;
-        let expected_offer_id = offer_id(chain_id, &self.owner, self.owner_sequence)?;
+        let expected_offer_id = match &self.creation_intent {
+            Some(intent) => intent.object_id(b"postfiat.offer.v2")?,
+            None => offer_id(chain_id, &self.owner, self.owner_sequence)?,
+        };
         if self.offer_id != expected_offer_id {
             return Err("offer.offer_id does not match chain, owner, and sequence".to_string());
         }
@@ -3764,6 +3778,12 @@ fn pftl_uniswap_receipt_merkle_node(left: &[u8; 48], right: &[u8; 48]) -> [u8; 4
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LedgerState {
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub everyday_retirement_height: Option<u64>,
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_parameters: Option<root_accounts::ScheduledAccountParameters>,
     /// Present from root-profile genesis. Retired key fingerprints stay bound so
     /// an outstanding key-only output can never be redirected to another address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3892,6 +3912,30 @@ pub struct LedgerState {
 }
 
 impl LedgerState {
+    pub fn everyday_cutoff(&self) -> Option<u64> {
+        self.everyday_key_owners.as_ref()?;
+        let lane = self.fastpay_recovery_policy.as_ref()
+            .and_then(|p| p.retired_schemes.get(root_accounts::EVERYDAY.algorithm_id()).copied());
+        self.everyday_retirement_height.into_iter().chain(lane).min()
+    }
+
+    pub fn everyday_retired(&self, height: u64) -> bool {
+        self.everyday_cutoff().is_some_and(|h| height >= h)
+    }
+
+    pub fn allows_appointment(&self, scheme: postfiat_crypto_provider::signature::SignatureScheme, height: u64) -> bool {
+        if scheme == root_accounts::EVERYDAY { return !self.everyday_retired(height); }
+        self.everyday_retired(height) && scheme == root_accounts::SUCCESSOR
+            && self.account_parameters.as_ref().is_some_and(|p|
+                p.successor.effective_height <= height && p.successor.scheme == scheme.algorithm_id())
+    }
+
+    pub fn requires_account_recovery(&self, account: &Account, height: u64) -> bool {
+        self.everyday_retired(height) && !account.root_authority.as_ref().is_some_and(|a|
+            a.everyday_scheme == root_accounts::SUCCESSOR.algorithm_id()
+            && self.allows_appointment(root_accounts::SUCCESSOR, height))
+    }
+
     pub fn solana_clients(&self) -> impl Iterator<Item = &SolanaRouteState> {
         self.solana_route.iter().chain(self.additional_solana_routes.values())
     }
@@ -4013,6 +4057,8 @@ impl LedgerState {
 
     pub fn new(accounts: Vec<Account>) -> Self {
         Self {
+            everyday_retirement_height: None,
+            account_parameters: None,
             everyday_key_owners: None,
             accounts,
             asset_definitions: Vec::new(),
@@ -4076,6 +4122,8 @@ impl LedgerState {
         trustlines: Vec<TrustLine>,
     ) -> Self {
         Self {
+            everyday_retirement_height: None,
+            account_parameters: None,
             everyday_key_owners: None,
             accounts,
             asset_definitions,
@@ -4140,6 +4188,8 @@ impl LedgerState {
         escrows: Vec<Escrow>,
     ) -> Self {
         Self {
+            everyday_retirement_height: None,
+            account_parameters: None,
             everyday_key_owners: None,
             accounts,
             asset_definitions,
@@ -4199,6 +4249,8 @@ impl LedgerState {
 
     pub fn new_with_nfts(accounts: Vec<Account>, nfts: Vec<NftDefinition>) -> Self {
         Self {
+            everyday_retirement_height: None,
+            account_parameters: None,
             everyday_key_owners: None,
             accounts,
             asset_definitions: Vec::new(),
@@ -4263,6 +4315,8 @@ impl LedgerState {
         offers: Vec<Offer>,
     ) -> Self {
         Self {
+            everyday_retirement_height: None,
+            account_parameters: None,
             everyday_key_owners: None,
             accounts,
             asset_definitions,
@@ -4322,6 +4376,8 @@ impl LedgerState {
 
     pub fn empty() -> Self {
         Self {
+            everyday_retirement_height: None,
+            account_parameters: None,
             everyday_key_owners: None,
             accounts: Vec::new(),
             asset_definitions: Vec::new(),

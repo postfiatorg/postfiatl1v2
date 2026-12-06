@@ -1,3 +1,5 @@
+#[cfg(test)]
+use postfiat_rpc_sdk::write_request_file;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
@@ -51,7 +53,7 @@ use postfiat_rpc_sdk::{
     validate_ledger_response_at, validate_local_keys_request,
     validate_market_ops_status_response_for_request, validate_owned_certificate_response,
     validate_owned_objects_response, validate_owned_recovery_status_response,
-    validate_request_file, validate_response_file, validate_response_kind_with_context,
+    validate_response_file, validate_response_kind_with_context,
     validate_shield_batch_swap_response_for_height, validators_request_at,
     vault_bridge_route_request, vault_bridge_status_request, verify_blocks_request,
     verify_bridge_request, verify_mempool_request, verify_shielded_request, verify_state_request,
@@ -70,9 +72,9 @@ use postfiat_rpc_sdk::{
     wallet_sign_owned_unwrap_order_with_fee_limit,
     wallet_sign_payment_v2_from_fields_with_fee_limit,
     wallet_sign_transfer_from_quote_with_fee_limit, wallet_verify_fastpay_apply_ack_v1,
-    write_request_file, BatchArchiveValidationContext, BridgeBatchDomainParams,
-    BridgeBatchTransferParams, FinalityCommitteeAtHeight, MarketOpsStatusParams,
-    NavcoinBridgeClaimsParams, NavcoinBridgePacketParams, NavcoinBridgePacketPreflightParams,
+    BatchArchiveValidationContext, BridgeBatchDomainParams, BridgeBatchTransferParams,
+    FinalityCommitteeAtHeight, MarketOpsStatusParams, NavcoinBridgeClaimsParams,
+    NavcoinBridgePacketParams, NavcoinBridgePacketPreflightParams,
     NavcoinBridgeReceiptReplayParams, NavcoinBridgeSupplyStatusParams, OwnedCertificateSelector,
     OwnedObjectsParams, OwnedRecoveryStatusParams, RpcRequest, RpcRequestKind, RpcResponseKind,
     VaultBridgeStatusParams, WalletBackupFile, WalletSignPaymentV2Fields, METHOD_ACCOUNT,
@@ -1119,13 +1121,22 @@ fn write_request(flags: &[String]) -> Result<(), String> {
     // `validate-request --expect-kind` or at the node. A method whose kind the
     // binary cannot derive is written unvalidated, as before.
     if let Ok(Some(kind)) = request_kind_for_method(method, flags) {
-        postfiat_rpc_sdk::validate_request(&request, Some(id), Some(kind))
-            .map_err(|error| format!("request validation failed for `{method}`: {error}"))?;
+        postfiat_rpc_sdk::validate_request_for_profile(
+            &request,
+            Some(id),
+            Some(kind),
+            has_flag(flags, "--root-accounts"),
+        )
+        .map_err(|error| format!("request validation failed for `{method}`: {error}"))?;
     }
-    write_request_output(output, &request)
+    write_request_output(output, &request, has_flag(flags, "--root-accounts"))
 }
 
-fn write_request_output(output: &str, request: &RpcRequest) -> Result<(), String> {
+fn write_request_output(
+    output: &str,
+    request: &RpcRequest,
+    root_accounts: bool,
+) -> Result<(), String> {
     if output == "-" {
         let json = request
             .to_pretty_json()
@@ -1133,7 +1144,7 @@ fn write_request_output(output: &str, request: &RpcRequest) -> Result<(), String
         println!("{json}");
         return Ok(());
     }
-    write_request_file(output, request)
+    postfiat_rpc_sdk::write_request_file_for_profile(output, request, root_accounts)
         .map_err(|error| format!("request file write failed at {output}: {error}"))
 }
 
@@ -1146,15 +1157,23 @@ fn validate_request(flags: &[String]) -> Result<(), String> {
     let expected_kind = match request_kind(flags)? {
         Some(kind) => Some(kind),
         None => {
-            let request = read_request_file(input)
-                .map_err(|error| format!("request validation failed at {input}: {error}"))?;
+            let request = postfiat_rpc_sdk::read_request_file_for_profile(
+                input,
+                has_flag(flags, "--root-accounts"),
+            )
+            .map_err(|error| format!("request validation failed at {input}: {error}"))?;
             request_kind_for_method(&request.method, flags)
                 .ok()
                 .flatten()
         }
     };
-    let request = validate_request_file(input, expected_id, expected_kind)
-        .map_err(|error| format!("request validation failed at {input}: {error}"))?;
+    let request = postfiat_rpc_sdk::validate_request_file_for_profile(
+        input,
+        expected_id,
+        expected_kind,
+        has_flag(flags, "--root-accounts"),
+    )
+    .map_err(|error| format!("request validation failed at {input}: {error}"))?;
     if expected_kind.is_some() {
         println!("rpc_request=ok id={} method={}", request.id, request.method);
     } else {
@@ -1202,8 +1221,11 @@ fn validate_response(flags: &[String]) -> Result<(), String> {
     // binding on top of this.
     let bound_request = match flag_value(flags, "--request-file") {
         Some(request_file) => Some(
-            read_request_file(request_file)
-                .map_err(|error| format!("request read failed at {request_file}: {error}"))?,
+            postfiat_rpc_sdk::read_request_file_for_profile(
+                request_file,
+                has_flag(flags, "--root-accounts"),
+            )
+            .map_err(|error| format!("request read failed at {request_file}: {error}"))?,
         ),
         None => None,
     };
@@ -3151,8 +3173,8 @@ fn print_usage() {
         r#"usage:
   postfiat-rpc-sdk request --method METHOD --id ID --output PATH [method flags]
   postfiat-rpc-sdk request --method validators --id ID --output PATH [--height N]
-  postfiat-rpc-sdk validate-request --input PATH [--expect-id ID] [--expect-kind KIND] [--validators N]
-  postfiat-rpc-sdk validate-response --input PATH [--expect-id ID] [--require-ok] [--expect-kind KIND] [--request-file PATH] [--finality-committees PATH] [--validators N] [--chain-id ID --genesis-hash HEX --protocol-version N] [--block-height N [--sound-circuits-activation-height N]]
+  postfiat-rpc-sdk validate-request --input PATH [--root-accounts] [--expect-id ID] [--expect-kind KIND] [--validators N]
+  postfiat-rpc-sdk validate-response --input PATH [--root-accounts] [--expect-id ID] [--require-ok] [--expect-kind KIND] [--request-file PATH] [--finality-committees PATH] [--validators N] [--chain-id ID --genesis-hash HEX --protocol-version N] [--block-height N [--sound-circuits-activation-height N]]
   postfiat-rpc-sdk wallet-backup --chain-id ID (--master-seed-hex HEX | --master-seed-hex-file PATH) [--account-index N] --output PATH
   postfiat-rpc-sdk wallet-identity --backup-file PATH --output PATH
   Fee-bearing wallet-sign commands accept [--max-signed-fee-atoms N] (default 100000).
@@ -3174,6 +3196,7 @@ fn print_usage() {
   postfiat-rpc-sdk wallet-sign-owned-unwrap-v3 --backup-file PATH --order-file PATH --capabilities-file PATH --output PATH
   postfiat-rpc-sdk wallet-verify-fastpay-apply-v3 --operation transfer|unwrap --certificate-file PATH --apply-response-file PATH --capabilities-file PATH [--committee-file PATH] [--validators-file PATH] [--genesis-file PATH --owner-account-file FINALIZED_ACCOUNT_JSON] --output PATH
 
+Use --root-accounts when creating or validating requests for a genesis that selects root accounts.
 Supported request methods: {core_request_methods}.
 FastSwap methods: {fastswap_request_methods}.
 Supported request kinds: {kind_methods}.
@@ -3260,6 +3283,7 @@ mod atomic_swap_cli_tests {
                 expires_at_height: 99,
                 swap_nonce: "dd".repeat(48),
                 leg_0: postfiat_types::AtomicSwapLeg {
+                    root_authority: None,
                     owner: owner_0.clone(),
                     recipient: owner_1.clone(),
                     issuer: format!("pf{}", "03".repeat(20)),
@@ -3269,6 +3293,7 @@ mod atomic_swap_cli_tests {
                     fee: 22,
                 },
                 leg_1: postfiat_types::AtomicSwapLeg {
+                    root_authority: None,
                     owner: owner_1.clone(),
                     recipient: owner_0.clone(),
                     issuer: format!("pf{}", "04".repeat(20)),
@@ -3279,12 +3304,14 @@ mod atomic_swap_cli_tests {
                 },
             },
             authorization_0: postfiat_types::AtomicSwapAuthorization {
+                everyday_approval: None,
                 owner: owner_0,
                 algorithm_id: postfiat_crypto_provider::ML_DSA_65_ALGORITHM.to_string(),
                 public_key_hex: "aa".to_string(),
                 signature_hex: "bb".to_string(),
             },
             authorization_1: postfiat_types::AtomicSwapAuthorization {
+                everyday_approval: None,
                 owner: owner_1,
                 algorithm_id: postfiat_crypto_provider::ML_DSA_65_ALGORITHM.to_string(),
                 public_key_hex: "cc".to_string(),
@@ -3441,6 +3468,7 @@ mod atomic_swap_cli_tests {
             expires_at_height: 99,
             swap_nonce: "dd".repeat(48),
             leg_0: postfiat_types::AtomicSwapLeg {
+                root_authority: None,
                 owner: owner_0.address.clone(),
                 recipient: owner_1.address.clone(),
                 issuer: format!("pf{}", "33".repeat(20)),
@@ -3450,6 +3478,7 @@ mod atomic_swap_cli_tests {
                 fee: 22,
             },
             leg_1: postfiat_types::AtomicSwapLeg {
+                root_authority: None,
                 owner: owner_1.address.clone(),
                 recipient: owner_0.address.clone(),
                 issuer: format!("pf{}", "44".repeat(20)),

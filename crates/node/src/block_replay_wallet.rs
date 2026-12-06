@@ -561,11 +561,21 @@ pub(super) fn verify_archived_payload(
     match block.header.batch_kind.as_str() {
         "transparent" => {
             let batch: TransactionBatch = parse_archived_payload(block, archive_entry)?;
+            crate::account_block_budget::check_batch(
+                genesis,
+                &batch,
+                &block.fastpay_pre_state_effects,
+            )?;
             verify_archived_transparent_batch_id(genesis, block, &batch)?;
             verify_archived_payload_receipt_count(block, batch.transaction_count() as u64)
         }
         "governance" => {
             let batch: GovernanceActionBatch = parse_archived_payload(block, archive_entry)?;
+            crate::account_block_budget::check_batch(
+                genesis,
+                &batch,
+                &block.fastpay_pre_state_effects,
+            )?;
             verify_archived_governance_action_batch_id(genesis, &batch)?;
             verify_archived_payload_id(block, &batch.batch_id)?;
             verify_archived_payload_receipt_count(
@@ -576,17 +586,28 @@ pub(super) fn verify_archived_payload(
                     + batch.governance_agent_dry_runs.len()
                     + batch.fastswap_bootstraps.len()
                     + batch.fastpay_recovery_bootstraps.len()
-                    + batch.vault_bridge_route_profile_activations.len()) as u64,
+                    + batch.vault_bridge_route_profile_activations.len()
+                    + batch.account_policy_action_count()) as u64,
             )
         }
         "shielded" => {
             let batch: ShieldedActionBatch = parse_archived_payload(block, archive_entry)?;
+            crate::account_block_budget::check_batch(
+                genesis,
+                &batch,
+                &block.fastpay_pre_state_effects,
+            )?;
             verify_shielded_action_batch_id(genesis, &batch)?;
             verify_archived_payload_id(block, &batch.batch_id)?;
             verify_archived_payload_receipt_count(block, batch.actions.len() as u64)
         }
         "bridge" => {
             let batch: BridgeActionBatch = parse_archived_payload(block, archive_entry)?;
+            crate::account_block_budget::check_batch(
+                genesis,
+                &batch,
+                &block.fastpay_pre_state_effects,
+            )?;
             verify_bridge_action_batch_id(genesis, &batch)?;
             verify_archived_payload_id(block, &batch.batch_id)?;
             verify_archived_payload_receipt_count(block, batch.actions.len() as u64)
@@ -3263,6 +3284,8 @@ pub fn native_pft_supply_breakdown(
     // Deliberately exhaustive. A new ledger or shielded-state field fails the
     // build until it is classified as native custody or explicitly non-native.
     let LedgerState {
+        account_parameters: _,
+        everyday_retirement_height: _,
         everyday_key_owners: _,
         accounts,
         asset_definitions: _,
@@ -3698,6 +3721,13 @@ pub(super) fn replay_archived_payload(
                     block.header.height,
                 )?;
             }
+            crate::execution_actions::governance_relay_account(
+                genesis,
+                state.ledger,
+                &batch,
+                block.header.height,
+            )
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             Ok(
                 crate::execution_actions::execute_governance_batch_with_replay(
                     state.governance,
@@ -4116,6 +4146,7 @@ pub fn wallet_sign_asset_transaction(
     let private_key =
         Zeroizing::new(hex_to_bytes(&key_file.private_key_hex).map_err(invalid_data)?);
     let unsigned = UnsignedAssetTransaction {
+        root_business: None,
         chain_id: options.chain_id,
         genesis_hash: options.genesis_hash,
         protocol_version: options.protocol_version,
@@ -4187,6 +4218,7 @@ pub fn wallet_sign_escrow_transaction(
     let private_key =
         Zeroizing::new(hex_to_bytes(&key_file.private_key_hex).map_err(invalid_data)?);
     let unsigned = UnsignedEscrowTransaction {
+        root_business: None,
         chain_id: options.chain_id,
         genesis_hash: options.genesis_hash,
         protocol_version: options.protocol_version,
@@ -4258,6 +4290,7 @@ pub fn wallet_sign_offer_transaction(
     let private_key =
         Zeroizing::new(hex_to_bytes(&key_file.private_key_hex).map_err(invalid_data)?);
     let unsigned = UnsignedOfferTransaction {
+        root_business: None,
         chain_id: options.chain_id,
         genesis_hash: options.genesis_hash,
         protocol_version: options.protocol_version,

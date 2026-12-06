@@ -1,0 +1,157 @@
+//! Charge account verification in both the ordered payload and its first-anchored FastPay effects.
+use crate::{
+    BridgeActionBatch, Genesis, GovernanceActionBatch, ShieldedActionBatch, TransactionBatch,
+};
+use postfiat_types::{root_accounts, FastPayCertificateV1, FastPayVersionFenceV1};
+use std::io;
+
+fn limit(genesis: &Genesis) -> u64 {
+    u64::from(
+        genesis
+            .account_verification_units
+            .map_or(root_accounts::DEFAULT_VERIFICATION_UNITS, |value| {
+                value.get()
+            }),
+    )
+}
+
+pub(super) fn owner_and_votes(signature_hex_len: usize, votes: usize) -> u64 {
+    postfiat_mempool_dag::direct_owner_work(signature_hex_len).saturating_add(votes as u64)
+}
+
+pub(super) fn anchored_work(effects: &[FastPayVersionFenceV1]) -> io::Result<u64> {
+    effects.iter().try_fold(0u64, |total, effect| {
+        let (owner, votes) = match effect.certificate.as_ref() {
+            Some(FastPayCertificateV1::Transfer(c)) => (&c.owner_signature_hex, c.votes.len()),
+            Some(FastPayCertificateV1::Unwrap(c)) => (&c.owner_signature_hex, c.votes.len()),
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "anchored effect has no certificate",
+                ))
+            }
+        };
+        Ok(total.saturating_add(owner_and_votes(owner.len(), votes)))
+    })
+}
+
+pub(super) fn check_direct_capacity(
+    genesis: &Genesis,
+    pending: &[FastPayVersionFenceV1],
+    candidate: u64,
+) -> io::Result<()> {
+    // Keep room to include both protective edits when a transparent block anchors these effects.
+    let reserved = 8 * root_accounts::ROOT_VERIFY_FEE;
+    if anchored_work(pending)?
+        .saturating_add(candidate)
+        .saturating_add(reserved)
+        > limit(genesis)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "pending FastPay effects exceed the regular account verification budget",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) trait BatchAccountWork {
+    fn checks_with_effects(&self, genesis: &Genesis, units: u64) -> io::Result<()>;
+}
+
+impl BatchAccountWork for TransactionBatch {
+    fn checks_with_effects(&self, genesis: &Genesis, units: u64) -> io::Result<()> {
+        postfiat_mempool_dag::check_account_budget_with_external_work(
+            &crate::mempool_batch_domain(genesis),
+            self,
+            |_| true,
+            units,
+        )
+        .map_err(crate::invalid_data)
+    }
+}
+
+pub(super) fn governance_work(batch: &GovernanceActionBatch) -> u64 {
+    let Some(approval) = &batch.root_approval else {
+        return 0;
+    };
+    let quorum = approval.witnesses.len() as u64 * root_accounts::ROOT_VERIFY_FEE;
+    let relay = approval
+        .relay_fee
+        .as_ref()
+        .map_or(0, |fee| fee.verification_work());
+    batch
+        .fastswap_bootstraps
+        .iter()
+        .flat_map(|bootstrap| &bootstrap.payload.issuer_approvals)
+        .fold(quorum.saturating_add(relay), |work, issuer| {
+            work.saturating_add(issuer.verification_work())
+        })
+}
+
+impl BatchAccountWork for GovernanceActionBatch {
+    fn checks_with_effects(&self, genesis: &Genesis, units: u64) -> io::Result<()> {
+        check_total(genesis, units, governance_work(self))
+    }
+}
+
+impl BatchAccountWork for ShieldedActionBatch {
+    fn checks_with_effects(&self, genesis: &Genesis, units: u64) -> io::Result<()> {
+        check_total(
+            genesis,
+            units,
+            crate::consensus_artifacts::shielded_account_work(self),
+        )
+    }
+}
+
+impl BatchAccountWork for BridgeActionBatch {
+    fn checks_with_effects(&self, genesis: &Genesis, units: u64) -> io::Result<()> {
+        check_total(genesis, units, 0)
+    }
+}
+
+pub(super) fn check_total(genesis: &Genesis, effects: u64, payload: u64) -> io::Result<()> {
+    if effects.saturating_add(payload) > limit(genesis) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "block exceeds the account verification budget",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn check_batch(
+    genesis: &Genesis,
+    batch: &impl BatchAccountWork,
+    effects: &[FastPayVersionFenceV1],
+) -> io::Result<()> {
+    if genesis.root_account_hash.is_none() || effects.is_empty() {
+        return Ok(());
+    }
+    batch.checks_with_effects(genesis, anchored_work(effects)?)
+}
+
+/// Bound supplied work before replaying owner or committee signatures.
+pub(super) fn block_effects(
+    store: &crate::NodeStore,
+    genesis: &Genesis,
+    ledger: &mut crate::LedgerState,
+    shielded: &crate::ShieldedState,
+    batch: &impl BatchAccountWork,
+    supplied: Option<&[FastPayVersionFenceV1]>,
+    certified: bool,
+) -> io::Result<Vec<FastPayVersionFenceV1>> {
+    if let Some(effects) = supplied {
+        check_batch(genesis, batch, effects)?;
+        if certified {
+            crate::reconcile_certified_fastpay_pre_state_effects(store, ledger, shielded, effects)
+        } else {
+            crate::reconcile_fastpay_pre_state_effects(store, ledger, shielded, effects)
+        }
+    } else {
+        let effects = crate::fastpay_block_effects(store, ledger, shielded)?;
+        check_batch(genesis, batch, &effects)?;
+        Ok(effects)
+    }
+}

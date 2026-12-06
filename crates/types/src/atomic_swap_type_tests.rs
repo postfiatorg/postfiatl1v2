@@ -14,6 +14,7 @@ fn atomic_swap_fixture() -> SignedAtomicSwapTransaction {
             expires_at_height: 99,
             swap_nonce: "dd".repeat(48),
             leg_0: AtomicSwapLeg {
+                root_authority: None,
                 owner: owner_0.clone(),
                 recipient: owner_1.clone(),
                 issuer: format!("pf{}", "03".repeat(20)),
@@ -23,6 +24,7 @@ fn atomic_swap_fixture() -> SignedAtomicSwapTransaction {
                 fee: 22,
             },
             leg_1: AtomicSwapLeg {
+                root_authority: None,
                 owner: owner_1.clone(),
                 recipient: owner_0.clone(),
                 issuer: format!("pf{}", "04".repeat(20)),
@@ -33,12 +35,14 @@ fn atomic_swap_fixture() -> SignedAtomicSwapTransaction {
             },
         },
         authorization_0: AtomicSwapAuthorization {
+            everyday_approval: None,
             owner: owner_0,
             algorithm_id: "ML-DSA-65".to_string(),
             public_key_hex: "aa".to_string(),
             signature_hex: "bb".to_string(),
         },
         authorization_1: AtomicSwapAuthorization {
+            everyday_approval: None,
             owner: owner_1,
             algorithm_id: "ML-DSA-65".to_string(),
             public_key_hex: "cc".to_string(),

@@ -464,11 +464,12 @@ impl FastSwapValidatorServiceV1 {
         signed: &SignedFastSwapIntentV1,
         height: u64,
     ) -> Result<PreparedFastSwapV1, FastSwapAdmissionError> {
-        postfiat_execution::fastswap::validate_fastswap_admission_inner(
+        postfiat_execution::fastswap::validate_fastswap_at_height(
             &self.state,
             self.account_ledger.as_deref(),
             signed,
             height,
+            self.finalized_primary_height.saturating_add(1),
             false,
             true,
         )
@@ -1114,11 +1115,12 @@ impl FastSwapValidatorServiceV1 {
         }
         let historical_height = signed.command.expires_at_height;
         let prepared =
-            postfiat_execution::fastswap_asset_control::validate_fast_asset_control_with_accounts(
+            postfiat_execution::fastswap_asset_control::validate_fast_asset_control_at_height(
                 &self.state,
                 self.account_ledger.as_deref(),
                 signed,
                 historical_height,
+                self.finalized_primary_height.saturating_add(1),
                 true,
             )
             .map_err(|error| {
@@ -1573,15 +1575,19 @@ impl FastSwapValidatorServiceV1 {
             }
             existing
         } else {
-            let effects =
-                postfiat_execution::fastswap_bridge::validate_fastlane_exit_with_accounts(
-                    &self.state,
-                    self.account_ledger.as_deref(),
-                    signed,
-                )
-                .map_err(|error| {
-                    invalid_input(&format!("FastLane exit admission failed: {error:?}"))
-                })?;
+            let effects = postfiat_execution::fastswap_bridge::validate_fastlane_exit_at_height(
+                &self.state,
+                self.account_ledger.as_deref(),
+                signed,
+                Some(
+                    self.finalized_primary_height
+                        .checked_add(1)
+                        .ok_or_else(|| invalid_data("primary height exhausted"))?,
+                ),
+            )
+            .map_err(|error| {
+                invalid_input(&format!("FastLane exit admission failed: {error:?}"))
+            })?;
             self.store
                 .apply_exit(&mut self.state, effects.clone())
                 .map_err(store_error)?;
@@ -2701,6 +2707,7 @@ mod tests {
         let policy_hash = policy.computed_hash().expect("policy hash");
         policy.policy_hash = policy_hash;
         let intent = FastSwapIntentV1 {
+            owner_authorities: None,
             domain: committee.domain.clone(),
             policy_hash,
             rfq_hash: FastSwapRfqHashV1([7; 48]),
@@ -4344,6 +4351,8 @@ mod tests {
         let old_hex = bytes_to_hex(&old.public_key);
         let mut owner = postfiat_types::Account::new(&root, 1000, Some(old_hex));
         owner.root_authority = Some(postfiat_types::RootAuthority {
+            root_sequence: None,
+            spending: Default::default(),
             epochs: vec![],
             epoch: 1,
             everyday_scheme: EVERYDAY.algorithm_id().into(),

@@ -318,7 +318,7 @@ pub fn assemble_signed_governance_amendment(
     authorizations.sort_by(|left, right| left.validator.cmp(&right.validator));
     amendment.signed_authorizations = authorizations;
     let batch = GovernanceActionBatch::new("authorization-check", vec![amendment.clone()]);
-    verify_live_signed_governance_batch(
+    crate::consensus_artifacts::verify_governance_action_authorizations(
         &genesis,
         &governance,
         &registry,
@@ -623,7 +623,7 @@ pub fn assemble_signed_fastswap_governance_bootstrap(
     let bootstrap = postfiat_types::FastSwapGovernanceBootstrapV1 { amendment, payload };
     let batch = build_governance_action_batch_with_fastswap_bootstraps(&genesis, vec![bootstrap])?;
     verify_governance_action_batch_id(&genesis, &batch)?;
-    verify_live_signed_governance_batch(
+    crate::consensus_artifacts::verify_governance_action_authorizations(
         &genesis,
         &governance,
         &registry,
@@ -739,7 +739,7 @@ pub fn assemble_signed_fastpay_recovery_governance_bootstrap(
     let batch =
         build_governance_action_batch_with_fastpay_recovery_bootstrap(&genesis, bootstrap)?;
     verify_governance_action_batch_id(&genesis, &batch)?;
-    verify_live_signed_governance_batch(
+    crate::consensus_artifacts::verify_governance_action_authorizations(
         &genesis,
         &governance,
         &registry,
@@ -924,7 +924,7 @@ pub fn assemble_signed_vault_bridge_route_profile_governance(
         crate::solana_exit_governance::require_operator_release(
             &genesis.chain_id, &genesis_hash(&genesis), options.proposal_slot)?;
     }
-    verify_live_signed_governance_batch(
+    crate::consensus_artifacts::verify_governance_action_authorizations(
         &genesis,
         &governance,
         &registry,
@@ -1111,7 +1111,7 @@ pub fn assemble_signed_validator_registry_update(
         Vec::new(),
         vec![update.clone()],
     );
-    verify_live_signed_governance_batch(
+    crate::consensus_artifacts::verify_governance_action_authorizations(
         &genesis,
         &governance,
         &registry,
@@ -2851,15 +2851,12 @@ fn apply_governance_batch_internal(
         replay_block_file.as_deref(),
         &options.batch_file,
     )?;
-    let fastpay_pre_state_effects = match certificate_material.external_certificate.as_ref() {
-        Some(certificate) => reconcile_certified_fastpay_pre_state_effects(
-            &store,
-            &mut ledger,
-            &shielded,
-            &certificate.fastpay_pre_state_effects,
-        )?,
-        None => fastpay_block_effects(&store, &mut ledger, &shielded)?,
-    };
+    let supplied_effects = certificate_material.external_certificate.as_ref()
+        .map(|certificate| certificate.fastpay_pre_state_effects.as_slice());
+    let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
+        &store, &genesis, &mut ledger, &shielded, &batch, supplied_effects, true,
+    )?;
+    crate::execution_actions::governance_relay_account(&genesis, &ledger, &batch, block_height).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     crate::solana_exit_governance::verify_rotation_interlock(
         &genesis, &governance, &ledger, parent_numbered_count, &batch, block_height,
     )?;

@@ -2391,6 +2391,20 @@ fn reserve_fastpay_vote_capacity(
         .map_err(|e| fastpay_invalid_data(format!("FastPay settlement capacity: {e:?}")))
 }
 
+fn check_direct_account_capacity(
+    store: &NodeStore,
+    state: &LoadedFastPayState,
+    signature_hex_len: usize,
+    votes: usize,
+) -> io::Result<()> {
+    if state.genesis.root_account_hash.is_some() {
+        let pending = fastpay_pre_state_effects_for_next_block(store, &state.ledger)?;
+        let units = crate::account_block_budget::owner_and_votes(signature_hex_len, votes);
+        crate::account_block_budget::check_direct_capacity(&state.genesis, &pending, units)?;
+    }
+    Ok(())
+}
+
 fn ensure_fastpay_unanchored_count(pending: usize) -> io::Result<()> {
     if pending >= postfiat_types::MAX_FASTPAY_PRE_STATE_EFFECTS_PER_BLOCK {
         return Err(io::Error::new(
@@ -2432,6 +2446,12 @@ pub fn owned_sign_v3_typed(
         &state.ledger,
         signed.order.recovery.committee_epoch,
         &signed.order.domain.registry_id,
+    )?;
+    check_direct_account_capacity(
+        &store,
+        &state,
+        signed.owner_signature_hex.len(),
+        committee.quorum,
     )?;
     if height < committee.valid_from_height
         || height > committee.new_orders_through_height
@@ -2517,6 +2537,12 @@ pub fn owned_unwrap_sign_v3(
         &state.ledger,
         signed.order.recovery.committee_epoch,
         &signed.order.domain.registry_id,
+    )?;
+    check_direct_account_capacity(
+        &store,
+        &state,
+        signed.owner_signature_hex.len(),
+        committee.quorum,
     )?;
     if height < committee.valid_from_height
         || height > committee.new_orders_through_height
@@ -3140,6 +3166,12 @@ pub(super) fn owned_apply_v3_with_result(
         (response, None)
     } else {
         ensure_fastpay_unanchored_count(state.pending_unanchored_count)?;
+        check_direct_account_capacity(
+            &store,
+            &state,
+            certificate.owner_signature_hex.len(),
+            certificate.votes.len(),
+        )?;
         let validator_pks = committee.validator_public_keys();
         let context = postfiat_execution::FastPayRecoveryVerificationContext {
             validator_public_keys: &validator_pks,
@@ -3282,6 +3314,12 @@ pub(super) fn owned_unwrap_apply_v3_with_result(
         (response, None)
     } else {
         ensure_fastpay_unanchored_count(state.pending_unanchored_count)?;
+        check_direct_account_capacity(
+            &store,
+            &state,
+            certificate.owner_signature_hex.len(),
+            certificate.votes.len(),
+        )?;
         let validator_pks = committee.validator_public_keys();
         let context = postfiat_execution::FastPayRecoveryVerificationContext {
             validator_public_keys: &validator_pks,

@@ -284,16 +284,44 @@ fn solana_proofs_from_an_appointed_everyday_key() {
 
     let original = postfiat_crypto_provider::ml_dsa_65_keygen_from_seed(&[81; 32]);
     let (mut genesis, mut governance, mut ledger) = initial(&original);
-    let root = root_key_from_seeds(&[41; 96]).public_key;
+    let root_pair = root_key_from_seeds(&[41; 96]);
+    let root = &root_pair.public_key;
     let public = RootAddress::derive(ChainHash::Sha3_384, root.as_slice().try_into().unwrap());
     let key = keygen_from_seed(EVERYDAY, &[61; 32]).unwrap();
     genesis.root_account_hash = Some(ChainHash::Sha3_384);
+    let governor = postfiat_rpc_sdk::root_accounts::GovernanceBackup::generate().unwrap();
+    genesis.account_governance = Some(postfiat_types::root_accounts::GovernanceRoster {
+        members: vec![governor.member("proof-relay".into())],
+        threshold: 1,
+    });
+    genesis.validate().unwrap();
+    ledger.everyday_key_owners = Some(
+        [(
+            postfiat_types::root_accounts::everyday_key_fingerprint(&key.public_key),
+            postfiat_types::root_accounts::KeyAppointment {
+                owner: public.to_string(),
+                epoch: 1,
+            },
+        )]
+        .into_iter()
+        .collect(),
+    );
     ledger.accounts[0].address = public.to_string();
     ledger.accounts[0].public_key_hex = Some(bytes_to_hex(&key.public_key));
     ledger.accounts[0].root_authority = Some(postfiat_types::RootAuthority {
-            epochs: Vec::new(),
-            free_edit: false, protection_fees: 0,
-        root_public_key_hex: bytes_to_hex(&root),
+        root_sequence: None,
+        spending: Default::default(),
+        epochs: vec![postfiat_types::root_accounts::EverydayEpoch {
+            epoch: 1,
+            everyday_scheme: EVERYDAY.algorithm_id().into(),
+            public_key_hex: bytes_to_hex(&key.public_key),
+            guard: false,
+            active_from_height: 1,
+            superseded_at_height: None,
+        }],
+        free_edit: false,
+        protection_fees: 0,
+        root_public_key_hex: bytes_to_hex(root),
         everyday_scheme: EVERYDAY.algorithm_id().into(),
         epoch: 1,
     });
@@ -326,6 +354,127 @@ fn solana_proofs_from_an_appointed_everyday_key() {
             )
             .unwrap(),
         );
+        if kind == SOLANA_HANDOFF_PROOF {
+            use postfiat_types::root_accounts::ROOT;
+            let mut guarded = ledger.clone();
+            let a = guarded.accounts[0].root_authority.as_mut().unwrap();
+            a.epochs[0].guard = true;
+            a.spending.limit = Some(0);
+            let mut trial = guarded.clone();
+            let denied = execute_route_candidate(&genesis, &governance, &mut trial, tx.clone(), 10);
+            assert_eq!(denied.code, "guard_limit_exceeded");
+            assert_eq!(trial, guarded);
+            let mut funded = guarded.clone();
+            funded.accounts[0]
+                .root_authority
+                .as_mut()
+                .unwrap()
+                .spending
+                .limit = Some(tx.unsigned.fee);
+            let fee_rules =
+                asset_execution_compatibility_for_genesis_and_governance(&genesis, &governance)
+                    .with_rejected_tx_fee_activation_height(Some(1));
+            let failure = |t: &SignedAssetTransaction| {
+                Receipt::rejected(
+                    asset_transaction_tx_id(t),
+                    "insufficient_funds",
+                    "relay fee",
+                )
+            };
+            let claim = postfiat_execution::claim_rejected_asset_transaction_fee(
+                &genesis,
+                &mut trial,
+                &tx,
+                failure(&tx),
+                10,
+                fee_rules,
+            );
+            assert_eq!(claim.fee_charged, 0);
+            assert_eq!(trial, guarded);
+            let mut fees = funded.clone();
+            let claim = postfiat_execution::claim_rejected_asset_transaction_fee(
+                &genesis,
+                &mut fees,
+                &tx,
+                failure(&tx),
+                10,
+                fee_rules,
+            );
+            assert_eq!(claim.fee_charged, tx.unsigned.fee);
+            assert!(
+                execute_route_candidate(&genesis, &governance, &mut funded, tx.clone(), 10)
+                    .accepted
+            );
+            assert_eq!(
+                funded.accounts[0]
+                    .root_authority
+                    .as_ref()
+                    .unwrap()
+                    .spending
+                    .used,
+                u128::from(tx.unsigned.fee)
+            );
+            let mut dual = tx.clone();
+            dual.unsigned.sequence = guarded.accounts[0]
+                .root_authority
+                .as_ref()
+                .unwrap()
+                .root_sequence()
+                + 1;
+            dual.algorithm_id = ROOT.algorithm_id().into();
+            dual.unsigned.signature_algorithm_id = dual.algorithm_id.clone();
+            dual.public_key_hex = bytes_to_hex(root);
+            dual.signature_hex = "00".repeat(ROOT.signature_len());
+            dual.unsigned.root_business = Some(postfiat_types::RootBusinessAuthorization {
+                epoch: 1,
+                everyday_approval: Some("00".repeat(EVERYDAY.signature_len())),
+            });
+            for _ in 0..3 {
+                dual.unsigned.fee = minimum_asset_transaction_fee_for_ledger(&guarded, &dual);
+            }
+            let approval = sign(
+                EVERYDAY,
+                &key.private_key,
+                b"postfiat.account.business.approval.v1",
+                &dual.unsigned.business_approval_bytes(1),
+            )
+            .unwrap();
+            dual.unsigned
+                .root_business
+                .as_mut()
+                .unwrap()
+                .everyday_approval = Some(bytes_to_hex(&approval));
+            dual.signature_hex = bytes_to_hex(
+                &sign(
+                    ROOT,
+                    &root_pair.private_key,
+                    TX_SIGNATURE_CONTEXT,
+                    &dual.unsigned.signing_bytes(),
+                )
+                .unwrap(),
+            );
+            if let Some(dir) = std::env::var_os("PFT_TEST_AUTHORITY_FIXTURES") {
+                let file =
+                    fs::File::create(Path::new(&dir).join("solana_bridge_proof_v1.json")).unwrap();
+                serde_json::to_writer(file, &(&genesis, &guarded, 10u64, &tx, &dual, &governance))
+                    .unwrap();
+            }
+            let claim = postfiat_execution::claim_rejected_asset_transaction_fee(
+                &genesis,
+                &mut trial,
+                &dual,
+                failure(&dual),
+                10,
+                fee_rules,
+            );
+            assert_eq!(claim.fee_charged, dual.unsigned.fee);
+            let receipt = execute_route_candidate(&genesis, &governance, &mut guarded, dual, 10);
+            assert!(receipt.accepted, "{}", receipt.message);
+            eprintln!(
+                "PROFILE_ROLE_PAIR\tsolana_bridge_proof_v1\t{}\t{}\t{}",
+                denied.code, receipt.code, receipt.accepted
+            );
+        }
         let receipt = execute_route_candidate(&genesis, &governance, &mut ledger, tx, 10);
         assert_eq!(receipt.code, expected, "{receipt:?}");
         eprintln!(

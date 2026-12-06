@@ -137,7 +137,10 @@ fn validated_atomic_swap_request_params<'a>(
     kind: RpcRequestKind,
     method: &str,
 ) -> Result<&'a Map<String, Value>, RpcResponseValidationError> {
-    validate_request(request, None, Some(kind))
+    let hash_witness = request.params.get("signed_atomic_swap_transaction_json").and_then(Value::as_str)
+        .and_then(|raw| signed_account_param_limit("signed_atomic_swap_transaction_json", raw))
+        .is_some_and(|limit| limit > MAX_RPC_SIGNED_TRANSFER_JSON_BYTES);
+    validate_request_for_profile(request, None, Some(kind), hash_witness)
         .map_err(|error| invalid_result("request", error.to_string()))?;
     if request.method != method {
         return Err(invalid_result(
@@ -541,17 +544,27 @@ fn validate_signed_atomic_swap_transaction_fields(
     signed
         .validate()
         .map_err(|error| invalid_result("transaction", error))?;
-    for authorization in [
-        field(transaction, "authorization_0")?,
-        field(transaction, "authorization_1")?,
-    ] {
+    for (leg, slot) in [(&signed.unsigned.leg_0, "authorization_0"), (&signed.unsigned.leg_1, "authorization_1")] {
+        let authorization = field(transaction, slot)?;
         let owner = string_field(authorization, "owner")?;
-        let algorithm = response_account_algorithm(owner, "atomic_swap");
-        expect_string_eq(authorization, "algorithm_id", algorithm)?;
-        let everyday = postfiat_types::root_accounts::EVERYDAY;
-        if algorithm == everyday.algorithm_id() {
-            lower_hex_field(authorization, "public_key_hex", everyday.public_key_len() * 2)?;
-            lower_hex_field(authorization, "signature_hex", everyday.signature_len() * 2)?;
+        let root = postfiat_types::root_accounts::ROOT;
+        let expected = if cfg!(feature = "new-devnet-accounts") && leg.root_authority.is_some()
+            && postfiat_types::root_accounts::RootAddress::is_canonical(owner) {
+            root.algorithm_id()
+        } else {
+            response_account_algorithm(owner, "atomic_swap")
+        };
+        let successor = postfiat_types::root_accounts::SUCCESSOR;
+        let expected = if expected == postfiat_types::root_accounts::EVERYDAY.algorithm_id()
+            && authorization.get("algorithm_id").and_then(Value::as_str) == Some(successor.algorithm_id()) {
+            successor.algorithm_id()
+        } else { expected };
+        expect_string_eq(authorization, "algorithm_id", expected)?;
+        for scheme in [postfiat_types::root_accounts::EVERYDAY, root, successor] {
+            if expected == scheme.algorithm_id() {
+                lower_hex_field(authorization, "public_key_hex", scheme.public_key_len() * 2)?;
+                lower_hex_field(authorization, "signature_hex", scheme.signature_len() * 2)?;
+            }
         }
         lower_hex_string_field(authorization, "public_key_hex")?;
         lower_hex_string_field(authorization, "signature_hex")?;

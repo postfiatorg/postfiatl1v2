@@ -70,6 +70,10 @@ fn exercise_epoch(transactional: bool, deposit_only: bool) {
     let mut genesis = Genesis::new_with_validator_count("postfiat-epoch-test", 6);
     genesis.ordered_history_v2_activation_height = transactional.then_some(1);
     genesis.root_account_hash = Some(ChainHash::Sha3_384);
+    let governor = postfiat_rpc_sdk::root_accounts::GovernanceBackup::generate().unwrap();
+    genesis.account_governance = Some(postfiat_types::root_accounts::GovernanceRoster {
+        threshold: 1, members: vec![governor.member("account-governor".into())],
+    });
     let domain = Domain {
         chain_hash: ChainHash::Sha3_384,
         chain_id: genesis.chain_id.clone(),
@@ -133,6 +137,15 @@ fn exercise_epoch(transactional: bool, deposit_only: bool) {
         batch_file: batch_file.clone(),
     })
     .unwrap();
+    let mut batch: postfiat_types::GovernanceActionBatch = serde_json::from_slice(&fs::read(&batch_file).unwrap()).unwrap();
+    batch.root_approval = Some(postfiat_types::root_accounts::GovernanceApproval {
+        relay_fee: None,
+        successor: None,
+        cancel_parameter_nonce: None,
+        nonce: 1, inclusion_height: 1, next_roster: None, roster_effective_height: None, cancel_roster_nonce: None, retire_everyday_at: None, witnesses: vec![],
+    });
+    governor.approve(&domain, &mut batch, "account-governor", 0).unwrap();
+    atomic_write(&batch_file, serde_json::to_vec(&batch).unwrap()).unwrap();
     assert!(
         apply_unsigned_governance_fixture_for_test(ApplyBatchOptions {
             data_dir: first.clone(),
@@ -197,6 +210,7 @@ fn exercise_epoch(transactional: bool, deposit_only: bool) {
             assert_eq!(result.accepted, accepted, "{result:?}");
             if !accepted { assert_eq!(ledger, before); }
         }
+        exercise_independent_object(&genesis, &domain, &root, &old, &base, &deposit_tx, &committee, height);
         fs::remove_dir_all(root_dir).unwrap();
         return;
     }
@@ -323,6 +337,30 @@ fn exercise_epoch(transactional: bool, deposit_only: bool) {
     let mut local_suffix = read_fastpay_ledger(&minority_store).unwrap();
     assert_eq!(local_suffix.account(&recipient).unwrap().balance, 128);
 
+    // Both certificates are genuinely signed and pending first anchoring on this peer.
+    let effects = fastpay_pre_state_effects_for_next_block(&minority_store, &local_suffix).unwrap();
+    assert_eq!(effects.len(), 2);
+    let work = crate::account_block_budget::owner_and_votes(cert.owner_signature_hex.len(), cert.votes.len());
+    let mut capacity = genesis.clone();
+    capacity.account_verification_units = std::num::NonZeroU32::new(
+        (8 * postfiat_types::root_accounts::ROOT_VERIFY_FEE + work) as u32,
+    );
+    crate::account_block_budget::check_direct_capacity(&capacity, &[], work).unwrap();
+    assert!(crate::account_block_budget::check_direct_capacity(&capacity, &effects[..1], work).is_err());
+    let transparent = postfiat_mempool_dag::build_transaction_batch(&mempool_batch_domain(&genesis), vec![]).unwrap().batch;
+    crate::account_block_budget::check_batch(&capacity, &transparent, &effects[..1]).unwrap();
+    assert!(crate::account_block_budget::check_batch(&capacity, &transparent, &effects).is_err());
+
+    // Check the external budget before either proposal or certified reconciliation can mutate the overlay.
+    let before = local_suffix.clone();
+    let shielded = minority_store.read_shielded().unwrap();
+    for certified in [false, true] {
+        let refused = crate::account_block_budget::block_effects(&minority_store, &capacity,
+            &mut local_suffix, &shielded, &transparent, Some(&effects), certified).unwrap_err();
+        assert!(refused.to_string().contains("budget"), "{refused}");
+        assert_eq!(local_suffix, before);
+    }
+
     // Member zero anchors its applied certificate in the actual replacement block.
     owned_unwrap_apply_v3(options(0), &cert_json, &validators[0]).unwrap();
     for (i, id) in validators.iter().enumerate() {
@@ -401,6 +439,49 @@ fn exercise_epoch(transactional: bool, deposit_only: bool) {
         unreachable!()
     };
     checked(&approved).unwrap();
+    // The committee retains its own suite. Only the account's appointed owner changes.
+    {
+        use postfiat_types::root_accounts::{EverydayEpoch, EverydaySuccessor, KeyAppointment, ScheduledAccountParameters, SUCCESSOR, everyday_key_fingerprint};
+        let mut next = guard_ledger.clone();
+        let scheme = SUCCESSOR.algorithm_id();
+        let backup = EverydayBackup::generate_for(scheme).unwrap();
+        let owner_key = backup.restore().unwrap().public_key;
+        let owner_hex = bytes_to_hex(&owner_key);
+        next.everyday_retirement_height = Some(tip + 1);
+        next.account_parameters = Some(ScheduledAccountParameters {nonce:1, successor:EverydaySuccessor {scheme:scheme.into(),effective_height:tip + 1}});
+        let payer = next.account_mut(&root.address.to_string()).unwrap();
+        payer.public_key_hex = Some(owner_hex.clone());
+        let auth = payer.root_authority.as_mut().unwrap();
+        auth.epochs.last_mut().unwrap().superseded_at_height = Some(tip + 1);
+        auth.epoch += 1;
+        auth.everyday_scheme = scheme.into();
+        let epoch = auth.epoch;
+        auth.epochs.push(EverydayEpoch {epoch,everyday_scheme:scheme.into(),public_key_hex:owner_hex,
+            guard:true,active_from_height:tip + 1,superseded_at_height:None});
+        next.everyday_key_owners.as_mut().unwrap().insert(everyday_key_fingerprint(&owner_key),KeyAppointment{owner:root.address.to_string(),epoch});
+        let mut policy=payload.policy.clone();
+        policy.retired_schemes.insert(EVERYDAY.algorithm_id().into(),tip+1);
+        let authorize=|order:&SignedOwnedUnwrapOrderV3|postfiat_execution::validate_owned_unwrap_v3_admission(
+            &next,order,&committee.certificate_domain(),1,&policy,tip+1);
+        let successor=signed_at(&backup,epoch,tip+1);
+        assert!(authorize(&successor).is_err());
+        assert!(authorize(&approved).is_err());
+        let mut dual=FastPaySignedOrderV1::Unwrap(successor);
+        postfiat_rpc_sdk::root_accounts::cosign_fastpay_order(&root,&domain,epoch,&mut dual).unwrap();
+        let FastPaySignedOrderV1::Unwrap(successor)=dual else {unreachable!()};
+        authorize(&successor).unwrap();
+        let object=&next.owned_objects.iter().find(|o|o.id==signed.order.inputs[0].id).unwrap();
+        let terms=RecoverOwnedObject {rebind_descriptor:None,account:root.address.to_string(),epoch,input:signed.order.inputs[0].clone(),asset:object.asset.clone(),amount:object.value};
+        let sequence=next.account(&terms.account).unwrap().root_authority.as_ref().unwrap().root_sequence()+1;
+        let cold:SignedAssetTransaction=serde_json::from_slice(&postfiat_rpc_sdk::root_accounts::sign_owned_recovery(&root,&domain,terms,sequence,1000).unwrap()).unwrap();
+        let rules=postfiat_execution::AssetExecutionCompatibility::strict().with_account_profile(&genesis).with_rejected_tx_fee_activation_height(Some(1));
+        let before=next.clone();
+        assert!(!postfiat_execution::execute_asset_transaction_with_compatibility(&genesis,&mut next,&cold,tip+1,rules).accepted);
+        let rejection=Receipt::rejected(postfiat_execution::asset_transaction_tx_id(&cold),"insufficient_funds","fee fixture");
+        let fee=postfiat_execution::claim_rejected_asset_transaction_fee(&genesis,&mut next,&cold,rejection,tip+1,rules);
+        assert_eq!(fee.fee_charged,0);
+        assert_eq!(next,before);
+    }
     owned_unwrap_apply_v3(options(2), &cert_json, &validators[2]).unwrap();
     let blocks = store.read_blocks().unwrap();
     assert_eq!(
@@ -492,6 +573,53 @@ fn exercise_epoch(transactional: bool, deposit_only: bool) {
     };
     let receipt = commit_fastlane_primary_for_test(recovery, "reveal", reveal);
     assert!(receipt.accepted, "{receipt:?}");
+    // A finalized reveal remains payable at its recorded terms after suite retirement.
+    let mut expired = NodeStore::new(recovery).read_ledger().unwrap();
+    let cutoff = tip + 3;
+    expired.everyday_retirement_height = Some(cutoff);
+    let terms = |input: &OwnedObject| RecoverOwnedObject {
+        account: root.address.to_string(),
+        epoch: 2,
+        input: OwnedObjectRef { id: input.id.clone(), version: input.version },
+        asset: input.asset.clone(),
+        amount: input.value,
+        rebind_descriptor: None,
+    };
+    let redeem = |state: &mut LedgerState, op, h| {
+        let wire = postfiat_rpc_sdk::root_accounts::sign_owned_recovery(&root, &domain, op, 3, 2000).unwrap();
+        let signed = serde_json::from_slice(&wire).unwrap();
+        let rules = postfiat_execution::AssetExecutionCompatibility::strict().with_account_profile(&genesis);
+        postfiat_execution::execute_asset_transaction_with_compatibility(&genesis, state, &signed, h, rules)
+    };
+    let original = expired.owned_objects.iter().find(|o| o.id == signed.order.inputs[0].id).unwrap().clone();
+    let before = expired.clone();
+    assert!(!redeem(&mut expired, terms(&original), cutoff).accepted);
+    assert_eq!(expired, before);
+    let late = cutoff + 10;
+    let fixed = FastLanePrimaryTransactionV1 {
+        operation: FastLanePrimaryOperationV1::FastPayRecoveryDecision {
+            request: FastPayRecoveryDecisionRequestV1 {
+                schema: FASTPAY_RECOVERY_DECISION_REQUEST_SCHEMA_V1.into(),
+                submitted_at_height: late,
+                signed_order: FastPaySignedOrderV1::Unwrap(signed.clone()),
+                cancel_attestations: Vec::new(),
+            },
+        },
+    };
+    let receipt = crate::execution_actions::execute_fastlane_primary_for_chain(&genesis, &mut expired, &fixed, late);
+    assert_eq!(receipt.code, postfiat_execution::fastlane_primary::FASTPAY_RECOVERY_CONFIRMED, "{receipt:?}");
+    assert_eq!(expired.account(&recipient).unwrap().balance, 98);
+    let change = expired.owned_objects.iter().find(|o| o.value == 1).unwrap().clone();
+    assert_eq!(change.owner_address, original.owner_address);
+    assert!(!expired.owned_objects.iter().any(|o| o.id == original.id));
+    let balance = expired.account(&root.address.to_string()).unwrap().balance;
+    let receipt = redeem(&mut expired, terms(&change), late + 1);
+    assert!(receipt.accepted, "{receipt:?}");
+    assert_eq!(expired.account(&root.address.to_string()).unwrap().balance, balance + 1 - 2000);
+    let after = expired.clone();
+    assert!(!redeem(&mut expired, terms(&change), late + 1).accepted);
+    assert_eq!(expired, after);
+
     let signed_order = FastPaySignedOrderV1::Unwrap(signed);
     let error =
         owned_cancel_attest_v3_typed(options(1), signed_order.clone(), &validators[1]).unwrap_err();
@@ -537,4 +665,209 @@ fn exercise_epoch(transactional: bool, deposit_only: bool) {
     .unwrap_err();
     assert!(error.to_string().contains("Expired"), "{error}");
     fs::remove_dir_all(root_dir).unwrap();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exercise_independent_object(
+    genesis: &Genesis,
+    domain: &Domain,
+    root: &RootBackup,
+    old: &EverydayBackup,
+    base: &LedgerState,
+    template: &FastLanePrimaryTransactionV1,
+    committee: &FastPayRecoveryCommitteeV1,
+    height: u64,
+) {
+    use postfiat_rpc_sdk::root_accounts::{
+        sign_owned_recovery, sign_spending_guard, sign_transaction_with_object_key,
+    };
+    use postfiat_types::root_accounts::{
+        object_key::ObjectKey, EverydaySuccessor, ScheduledAccountParameters, SUCCESSOR,
+    };
+    let mut ledger = base.clone();
+    let dedicated = EverydayBackup::generate().unwrap();
+    let descriptor = ObjectKey::encode(
+        root.address,
+        EVERYDAY,
+        &dedicated.restore().unwrap().public_key,
+    )
+    .unwrap();
+    let mut deposit = template.clone();
+    let FastLanePrimaryOperationV1::OwnedDeposit { signed } = &mut deposit.operation else {
+        unreachable!()
+    };
+    signed.deposit.destination_owner_pubkey = descriptor.clone();
+    let source = old.restore().unwrap();
+    signed.signature = signature::sign(
+        EVERYDAY,
+        &source.private_key,
+        &everyday_lane_context(OWNED_DEPOSIT_CONTEXT_V1, 1),
+        &signed.deposit.signing_bytes().unwrap(),
+    )
+    .unwrap();
+    let receipt = crate::execution_actions::execute_fastlane_primary_for_chain(
+        genesis,
+        &mut ledger,
+        &deposit,
+        height,
+    );
+    assert!(receipt.accepted, "{receipt:?}");
+    let object = ledger.owned_objects.last().unwrap().clone();
+    assert_eq!(
+        object.owner_address.as_deref(),
+        Some(root.address.to_string().as_str())
+    );
+    assert_eq!(object.owner_pubkey_hex, bytes_to_hex(&descriptor));
+    let account = root.address.to_string();
+    let rules =
+        postfiat_execution::AssetExecutionCompatibility::strict().with_account_profile(genesis);
+    let control = |state: &mut LedgerState, wire: Vec<u8>, h| {
+        let signed = serde_json::from_slice(&wire).unwrap();
+        postfiat_execution::execute_asset_transaction_with_compatibility(
+            genesis, state, &signed, h, rules,
+        )
+    };
+    let sign_order = |key: &EverydayBackup, descriptor: &[u8], object: &OwnedObject, epoch, h| {
+        let order = OwnedUnwrapOrderV3 {
+            domain: committee.certificate_domain(),
+            recovery: FastPayOrderRecoveryV1 {
+                owner_key_epoch: Some(epoch),
+                schema: FASTPAY_ORDER_RECOVERY_SCHEMA_V1.into(),
+                committee_epoch: 1,
+                lock_id: String::new(),
+                valid_from_height: h,
+                expires_at_height: h + 1,
+                recovery_closes_at_height: h + 3,
+            },
+            inputs: vec![OwnedObjectRef {
+                id: object.id.clone(),
+                version: object.version,
+            }],
+            to_address: account.clone(),
+            asset: "PFT".into(),
+            amount: 98,
+            fee: 1,
+            nonce: 5,
+            memos: vec![],
+        };
+        let wire = sign_transaction_with_object_key(
+            key,
+            epoch,
+            "fastpay-unwrap",
+            &serde_json::to_vec(&order).unwrap(),
+            Some(descriptor),
+        )
+        .unwrap();
+        serde_json::from_slice::<SignedOwnedUnwrapOrderV3>(&wire).unwrap()
+    };
+    let admit = |state: &LedgerState, order: &SignedOwnedUnwrapOrderV3, h| {
+        postfiat_execution::validate_owned_unwrap_v3_admission(
+            state,
+            order,
+            &committee.certificate_domain(),
+            1,
+            state.fastpay_recovery_policy.as_ref().unwrap(),
+            h,
+        )
+    };
+    let day_order = sign_order(&dedicated, &descriptor, &object, 1, height);
+    admit(&ledger, &day_order, height).unwrap();
+    let mut wrong = day_order.clone();
+    wrong.owner_pubkey_hex = bytes_to_hex(&source.public_key);
+    assert!(admit(&ledger, &wrong, height).is_err());
+
+    let next = EverydayBackup::generate().unwrap();
+    let wire = sign_control(
+        root,
+        domain,
+        Operation::Replace(next.consent(domain, root.address, 1).unwrap()),
+        2,
+        1,
+        2000,
+    )
+    .unwrap();
+    assert!(control(&mut ledger, wire, height + 1).accepted);
+    assert!(admit(&ledger, &day_order, height + 1).is_err());
+    admit(
+        &ledger,
+        &sign_order(&dedicated, &descriptor, &object, 2, height + 1),
+        height + 1,
+    )
+    .unwrap();
+    let wire = sign_spending_guard(root, domain, 2, 3, true, Some(0), 2000).unwrap();
+    assert!(control(&mut ledger, wire, height + 2).accepted);
+    let unsigned = sign_order(&dedicated, &descriptor, &object, 3, height + 2);
+    assert!(admit(&ledger, &unsigned, height + 2).is_err());
+    let mut order = FastPaySignedOrderV1::Unwrap(unsigned);
+    postfiat_rpc_sdk::root_accounts::cosign_fastpay_order(root, domain, 3, &mut order).unwrap();
+    let FastPaySignedOrderV1::Unwrap(both) = order else {
+        unreachable!()
+    };
+    admit(&ledger, &both, height + 2).unwrap();
+
+    let cutoff = height + 4;
+    ledger.everyday_retirement_height = Some(cutoff);
+    ledger.account_parameters = Some(ScheduledAccountParameters {
+        nonce: 1,
+        successor: EverydaySuccessor {
+            scheme: SUCCESSOR.algorithm_id().into(),
+            effective_height: cutoff,
+        },
+    });
+    let successor = EverydayBackup::generate_for(SUCCESSOR.algorithm_id()).unwrap();
+    let wire = sign_control(
+        root,
+        domain,
+        Operation::Replace(successor.consent(domain, root.address, 3).unwrap()),
+        4,
+        3,
+        2000,
+    )
+    .unwrap();
+    assert!(control(&mut ledger, wire, cutoff).accepted);
+    assert!(admit(&ledger, &both, cutoff).is_err());
+    let new_key = EverydayBackup::generate_for(SUCCESSOR.algorithm_id()).unwrap();
+    let fresh = ObjectKey::encode(
+        root.address,
+        SUCCESSOR,
+        &new_key.restore().unwrap().public_key,
+    )
+    .unwrap();
+    let mut terms = RecoverOwnedObject {
+        account: account.clone(),
+        epoch: 4,
+        input: OwnedObjectRef {
+            id: object.id.clone(),
+            version: object.version,
+        },
+        asset: object.asset.clone(),
+        amount: object.value,
+        rebind_descriptor: Some(bytes_to_hex(&descriptor)),
+    };
+    let before = ledger.clone();
+    let wire = sign_owned_recovery(root, domain, terms.clone(), 5, 2000).unwrap();
+    assert!(!control(&mut ledger, wire, cutoff + 1).accepted);
+    assert_eq!(ledger, before);
+    terms.rebind_descriptor = Some(bytes_to_hex(&fresh));
+    let wire = sign_owned_recovery(root, domain, terms, 5, 2000).unwrap();
+    let receipt = control(&mut ledger, wire.clone(), cutoff + 1);
+    assert!(receipt.accepted, "{receipt:?}");
+    let rebound = ledger.owned_objects.last().unwrap();
+    assert_ne!(rebound.id, object.id);
+    assert_eq!(rebound.value, object.value);
+    assert_eq!(rebound.owner_address, object.owner_address);
+    assert_eq!(
+        ledger.account(&account).unwrap().balance,
+        before.account(&account).unwrap().balance - 2000
+    );
+    let mut order =
+        FastPaySignedOrderV1::Unwrap(sign_order(&new_key, &fresh, rebound, 4, cutoff + 1));
+    postfiat_rpc_sdk::root_accounts::cosign_fastpay_order(root, domain, 4, &mut order).unwrap();
+    let FastPaySignedOrderV1::Unwrap(both) = order else {
+        unreachable!()
+    };
+    admit(&ledger, &both, cutoff + 1).unwrap();
+    let committed = ledger.clone();
+    assert!(!control(&mut ledger, wire, cutoff + 2).accepted);
+    assert_eq!(ledger, committed);
 }

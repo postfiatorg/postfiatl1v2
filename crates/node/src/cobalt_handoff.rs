@@ -973,7 +973,8 @@ fn verify_registry_signature(
 }
 
 pub(super) fn governance_batch_action_count(batch: &GovernanceActionBatch) -> usize {
-    batch.amendments.len()
+    batch.account_policy_action_count()
+        + batch.amendments.len()
         + batch.validator_registry_updates.len()
         + batch.cobalt_authority_transitions.len()
         + batch.governance_agent_dry_runs.len()

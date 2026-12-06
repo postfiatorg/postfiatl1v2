@@ -595,6 +595,31 @@ pub struct AssetOrchardIngressV2ActionPayload {
     pub commitment_opening: Option<AssetOrchardIngressCommitmentOpening>,
 }
 
+/// Archive-only V1 includes the public note opening in its delivery commitment.
+pub fn historical_asset_orchard_delivery(
+    hash: root_accounts::ChainHash, pool: &str, asset: &str, amount: u64, commitment: &str,
+    ciphertext: &str, note: &AssetOrchardIngressNote,
+) -> String {
+    let fields = serde_json::to_vec(&(pool, asset, amount, commitment, ciphertext, note))
+        .expect("serializable historical Orchard fields");
+    postfiat_crypto_provider::bytes_to_hex(&hash.digest(&[b"postfiat.account.orchard.historical-delivery.v1\0", &fields]))
+}
+
+/// The signed burn commits to every note-delivery field independently of its witnesses.
+pub fn asset_orchard_account_delivery(
+    hash: root_accounts::ChainHash,
+    pool: &str,
+    asset: &str,
+    amount: u64,
+    commitment: &str,
+    ciphertext: &str,
+    opening: Option<&AssetOrchardIngressCommitmentOpening>,
+) -> String {
+    let fields = serde_json::to_vec(&(pool, asset, amount, commitment, ciphertext, opening))
+        .expect("serializable Orchard delivery fields");
+    postfiat_crypto_provider::bytes_to_hex(&hash.digest(&[b"postfiat.account.orchard.delivery.v1\0", &fields]))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssetOrchardEgressActionPayload {
     pub pool_id: String,
@@ -1542,6 +1567,21 @@ impl StorageCommitmentCancellationRecordV1 {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GovernanceState {
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub everyday_retirement_height: Option<u64>,
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_parameters: Option<root_accounts::ScheduledAccountParameters>,
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_governance_roster: Option<root_accounts::GovernanceRoster>,
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_account_roster: Option<root_accounts::ScheduledGovernanceRoster>,
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub account_governance_nonce: u64,
     pub active_validator_count: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_validators: Vec<String>,
@@ -1579,6 +1619,11 @@ pub struct GovernanceState {
 impl GovernanceState {
     pub fn new(active_validator_count: u32) -> Self {
         Self {
+            everyday_retirement_height: None,
+            account_parameters: None,
+            account_governance_roster: None,
+            scheduled_account_roster: None,
+            account_governance_nonce: 0,
             active_validator_count,
             active_validators: Vec::new(),
             crypto_policy_version: default_crypto_policy_version(),
@@ -2635,6 +2680,9 @@ pub struct ValidatorRegistryUpdateRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GovernanceActionBatch {
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_approval: Option<root_accounts::GovernanceApproval>,
     pub batch_id: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub amendments: Vec<GovernanceAmendment>,
@@ -2657,8 +2705,15 @@ pub struct GovernanceActionBatch {
 }
 
 impl GovernanceActionBatch {
+    pub fn account_policy_action_count(&self) -> usize {
+        self.root_approval.as_ref().map_or(0, |approval| {
+            usize::from(approval.next_roster.is_some()) + usize::from(approval.retire_everyday_at.is_some()) + usize::from(approval.successor.is_some())
+        })
+    }
+
     pub fn new(batch_id: impl Into<String>, amendments: Vec<GovernanceAmendment>) -> Self {
         Self {
+            root_approval: None,
             batch_id: batch_id.into(),
             amendments,
             validator_registry_updates: Vec::new(),
@@ -2678,6 +2733,7 @@ impl GovernanceActionBatch {
         validator_registry_updates: Vec<ValidatorRegistryUpdateRecord>,
     ) -> Self {
         Self {
+            root_approval: None,
             batch_id: batch_id.into(),
             amendments,
             validator_registry_updates,
@@ -2698,6 +2754,7 @@ impl GovernanceActionBatch {
         governance_agent_dry_runs: Vec<GovernanceAgentDryRunAmendment>,
     ) -> Self {
         Self {
+            root_approval: None,
             batch_id: batch_id.into(),
             amendments,
             validator_registry_updates,
@@ -2716,6 +2773,7 @@ impl GovernanceActionBatch {
         bootstrap: FastSwapGovernanceBootstrapV1,
     ) -> Self {
         Self {
+            root_approval: None,
             batch_id: batch_id.into(),
             amendments: Vec::new(),
             validator_registry_updates: Vec::new(),
@@ -2734,6 +2792,7 @@ impl GovernanceActionBatch {
         activation: VaultBridgeRouteProfileActivationV1,
     ) -> Self {
         Self {
+            root_approval: None,
             batch_id: batch_id.into(),
             amendments: Vec::new(),
             validator_registry_updates: Vec::new(),
@@ -2752,6 +2811,7 @@ impl GovernanceActionBatch {
         bootstrap: FastPayRecoveryGovernanceBootstrapV1,
     ) -> Self {
         Self {
+            root_approval: None,
             batch_id: batch_id.into(),
             amendments: Vec::new(),
             validator_registry_updates: Vec::new(),
@@ -2770,6 +2830,7 @@ impl GovernanceActionBatch {
         transition: CobaltGovernanceAuthorityTransitionV1,
     ) -> Self {
         Self {
+            root_approval: None,
             batch_id: batch_id.into(),
             amendments: Vec::new(),
             validator_registry_updates: Vec::new(),
@@ -2789,6 +2850,7 @@ impl GovernanceActionBatch {
         activation: StorageCommitmentActivationRecordV1,
     ) -> Self {
         Self {
+            root_approval: None,
             batch_id: batch_id.into(),
             amendments: vec![authorization],
             validator_registry_updates: Vec::new(),
@@ -2808,6 +2870,7 @@ impl GovernanceActionBatch {
         cancellation: StorageCommitmentCancellationRecordV1,
     ) -> Self {
         Self {
+            root_approval: None,
             batch_id: batch_id.into(),
             amendments: vec![authorization],
             validator_registry_updates: Vec::new(),

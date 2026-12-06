@@ -1827,6 +1827,8 @@ fn ensure_vault_bridge_withdrawal_observation_matches(
 fn verify_vault_bridge_withdrawal_attestation_signature(
     genesis: &Genesis,
     ledger: &LedgerState,
+    height: u64,
+    operation: &VaultBridgeRedeemSettleOperation,
     attestation: &VaultBridgeWithdrawalExecutionAttestation,
 ) -> Result<(), (&'static str, String)> {
     if ledger.nav_attestor(&attestation.attestor).is_none() {
@@ -1841,6 +1843,28 @@ fn verify_vault_bridge_withdrawal_attestation_signature(
             "vault bridge withdrawal observer account is missing".to_string(),
         )
     })?;
+    if let Some(grant) = &attestation.account_grant {
+        #[cfg(feature = "new-devnet-accounts")]
+        {
+            use postfiat_types::root_accounts::ROOT;
+            let hash = genesis.root_account_hash.ok_or(("root_profile_inactive", "observer grant requires root accounts".into()))?;
+            let current = account.root_authority.as_ref().ok_or(("bad_key_epoch", "observer needs a bound root".into()))?;
+            let key = hex_to_bytes(&current.root_public_key_hex).map_err(|_| ("bad_root_key", "invalid observer root".into()))?;
+            let root = key.as_slice().try_into().map_err(|_| ("bad_root_key", "invalid observer root width".into()))?;
+            if grant.expires_at_height < height || postfiat_types::root_accounts::RootAddress::derive(hash, root).to_string() != attestation.attestor {
+                return Err(("invalid_observer_grant", "observer grant expired or root mismatch".into()));
+            }
+            let body = attestation.grant_bytes(&genesis.chain_id, &genesis_hash(genesis), genesis.protocol_version, operation).expect("present grant");
+            root_accounts::verify_business_approval(ledger, &attestation.attestor, &grant.authority, height, ||
+                postfiat_types::RootBusinessAuthorization::approval_bytes(body.clone(), grant.authority.epoch))
+                .map_err(|code| (code, "observer approval refused".into()))?;
+            let sig = hex_to_bytes(&attestation.signature_hex).map_err(|_| ("bad_signature", "invalid root witness".into()))?;
+            return verify_signature(ROOT, &key, b"postfiat.vault.withdrawal.observer.v1", &body, &sig)
+                .map_err(|_| ("bad_signature", "invalid observer root signature".into()));
+        }
+        #[cfg(not(feature = "new-devnet-accounts"))]
+        { let _ = (grant, operation); return Err(("root_profile_inactive", "observer grant requires root accounts".into())); }
+    }
     let public_key_hex = account.public_key_hex.as_ref().ok_or_else(|| {
         (
             "vault_bridge_withdrawal_attestor_key_missing",
@@ -1857,8 +1881,8 @@ fn verify_vault_bridge_withdrawal_attestation_signature(
         .map_err(|error| ("bad_vault_bridge_withdrawal_signature", error.to_string()))?;
     let message = attestation.observation.signing_bytes();
     let verified = if genesis.root_account_hash.is_some() {
-        verify_lane_account(ledger, &attestation.attestor, postfiat_types::root_accounts::EVERYDAY.algorithm_id(),
-            &public_key, &[], &message, &signature)
+        let scheme = if attestation.observer_scheme.is_some() { postfiat_types::root_accounts::SUCCESSOR } else { postfiat_types::root_accounts::EVERYDAY };
+        !account.spending_guard_enabled() && verify_account_signature(genesis, ledger, &attestation.attestor, scheme, &public_key, &message, &signature, Some(height)).is_ok()
     } else {
         ml_dsa_65_verify(&public_key, &message, &signature)
     };
@@ -1871,6 +1895,19 @@ fn verify_vault_bridge_withdrawal_attestation_signature(
     Ok(())
 }
 
+fn verify_settlement_fee_observers(genesis: &Genesis, ledger: &LedgerState, tx: &SignedAssetTransaction, height: u64, compatibility: AssetExecutionCompatibility) -> Result<(), (&'static str, String)> {
+    let AssetTransactionOperation::VaultBridgeRedeemSettle(op) = &tx.unsigned.operation else { return Ok(()); };
+    if genesis.root_account_hash.is_none() { return Ok(()); }
+    tx.validate_for_account_schemes(false, &account_schemes(genesis, tx.unsigned.uses_root_authority())).map_err(|s| ("invalid_transaction",s))?;
+    let redemption = ledger.vault_bridge_redemptions.iter().find(|r| r.redemption_id == op.redemption_id && r.asset_id == op.asset_id && r.state == VAULT_BRIDGE_REDEMPTION_STATE_PENDING)
+        .ok_or(("missing_vault_bridge_redemption", "observer grant requires a pending redemption".into()))?;
+    let asset = ledger.nav_asset(&op.asset_id).ok_or(("missing_nav_asset", "missing settlement asset".into()))?;
+    let bucket = ledger.vault_bridge_bucket_states.iter().find(|b| b.bucket_id == redemption.bucket_id && b.asset_id == op.asset_id)
+        .ok_or(("missing_vault_bridge_bucket", "missing settlement bucket".into()))?;
+    let profile = vault_bridge_profile_for_pinned_policy(ledger, asset, &bucket.source_domain, &bucket.policy_hash)?;
+    ensure_vault_bridge_withdrawal_observation_quorum(genesis, ledger, profile, redemption, op, height, compatibility)
+}
+
 fn ensure_vault_bridge_withdrawal_observation_quorum(
     genesis: &Genesis,
     ledger: &LedgerState,
@@ -1880,13 +1917,12 @@ fn ensure_vault_bridge_withdrawal_observation_quorum(
     block_height: u64,
     compatibility: AssetExecutionCompatibility,
 ) -> Result<(), (&'static str, String)> {
-    if profile.bridge_observer_min_confirmations == 0
-        || !compatibility.bridge_verification_rules_active(block_height)
-    {
+    let required = profile.bridge_observer_min_confirmations > 0 && compatibility.bridge_verification_rules_active(block_height);
+    if !required && genesis.root_account_hash.is_none() {
         return Ok(());
     }
     let observation_count = operation.withdrawal_observations.len() as u64;
-    if observation_count < profile.min_attestations {
+    if required && observation_count < profile.min_attestations {
         return Err((
             "vault_bridge_withdrawal_observation_quorum_not_met",
             format!(
@@ -1896,13 +1932,16 @@ fn ensure_vault_bridge_withdrawal_observation_quorum(
         ));
     }
     for attestation in &operation.withdrawal_observations {
+        if attestation.account_grant.is_some() && (redemption.settled_atoms != 0 || operation.settled_atoms != redemption.amount_atoms) {
+            return Err(("invalid_observer_grant", "observer grant settles its complete reservation once".into()));
+        }
         ensure_vault_bridge_withdrawal_observation_matches(
             redemption,
             &operation.settlement_receipt_hash,
             attestation,
-            profile.bridge_observer_min_confirmations,
+            if required { profile.bridge_observer_min_confirmations } else { 0 },
         )?;
-        verify_vault_bridge_withdrawal_attestation_signature(genesis, ledger, attestation)?;
+        verify_vault_bridge_withdrawal_attestation_signature(genesis, ledger, block_height, operation, attestation)?;
     }
     Ok(())
 }
@@ -7957,6 +7996,9 @@ fn apply_vault_bridge_burn_to_redeem(
         block_height,
     )
     .map_err(|error| ("bad_vault_bridge_redemption", error))?;
+    if let Some(intent) = transaction.account_intent() {
+        redemption.bind_creation_intent(intent).map_err(|error| ("bad_vault_bridge_redemption", error))?;
+    }
     // The owner and minimum rules are second-release rules.
     if solana_exit && second && !solana_destination_owner_is_wallet(&operation.destination_ref) {
         return Err((

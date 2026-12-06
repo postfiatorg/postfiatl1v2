@@ -1652,6 +1652,10 @@ fn account_tx_rows_for_transparent_batch(
                 None,
                 None,
             ),
+            AssetTransactionOperation::RecoverOwnedObject(op) => (op.account.clone(), op.account.clone(), op.amount, None, None, None, None),
+            AssetTransactionOperation::RootPayment(op) => (
+                op.account.clone(), op.recipient.clone(), op.amount, None, None, None, None,
+            ),
             AssetTransactionOperation::SetFastPayGuard(op) => (
                 unsigned.source.clone(),
                 op.account.clone(),
@@ -2311,11 +2315,12 @@ fn account_tx_rows_for_transparent_batch(
         let (from_address, to_address, amount, asset_id, escrow_id, condition_hash) =
             match &unsigned.operation {
                 EscrowTransactionOperation::EscrowCreate(operation) => {
-                    let escrow_id = postfiat_types::escrow_id(
-                        &unsigned.chain_id,
-                        &operation.owner,
-                        unsigned.sequence,
-                    )
+                    let escrow_id = match transaction.account_intent() {
+                        Some(intent) => intent.object_id(b"postfiat.escrow.v2"),
+                        None => postfiat_types::escrow_id(
+                            &unsigned.chain_id, &operation.owner, unsigned.sequence,
+                        ),
+                    }
                     .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
                     let condition_hash = if operation.condition.is_empty() {
                         None
@@ -2544,9 +2549,13 @@ fn account_tx_rows_for_transparent_batch(
         }
         let (from_address, to_address, amount, asset_id, offer_id, tx_role) = match &unsigned.operation {
             OfferTransactionOperation::OfferCreate(operation) => {
-                let offer_id =
-                    postfiat_types::offer_id(&unsigned.chain_id, &operation.owner, unsigned.sequence)
-                        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                let offer_id = match transaction.account_intent() {
+                    Some(intent) => intent.object_id(b"postfiat.offer.v2"),
+                    None => postfiat_types::offer_id(
+                        &unsigned.chain_id, &operation.owner, unsigned.sequence,
+                    ),
+                }
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
                 let asset_id =
                     if operation.taker_gets_asset_id != postfiat_execution::NATIVE_PFT_ESCROW_ASSET_ID
                     {

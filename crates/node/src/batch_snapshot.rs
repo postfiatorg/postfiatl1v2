@@ -694,15 +694,19 @@ fn apply_batch_with_timings_inner(
     let bridge = store.read_bridge()?;
     let read_aux_state_ms = apply_batch_elapsed_ms(stage_start);
 
-    let fastpay_pre_state_effects = match certificate_material.external_certificate.as_ref() {
-        Some(certificate) => reconcile_certified_fastpay_pre_state_effects(
-            &store,
-            &mut ledger,
-            &shielded,
-            &certificate.fastpay_pre_state_effects,
-        )?,
-        None => fastpay_block_effects(&store, &mut ledger, &shielded)?,
-    };
+    let supplied_effects = certificate_material
+        .external_certificate
+        .as_ref()
+        .map(|certificate| certificate.fastpay_pre_state_effects.as_slice());
+    let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
+        &store,
+        &genesis,
+        &mut ledger,
+        &shielded,
+        &batch,
+        supplied_effects,
+        true,
+    )?;
 
     let stage_start = std::time::Instant::now();
     let compatibility =
@@ -712,7 +716,7 @@ fn apply_batch_with_timings_inner(
         .orchard
         .as_ref()
         .map_or(&[][..], |pool| pool.asset_orchard_balances.as_slice());
-    let receipts = execute_transparent_batch_with_orchard(
+    let receipts = crate::execution_actions::execute_transparent_batch_with_limits(
         &genesis,
         &governance,
         &mut ledger,
@@ -720,7 +724,8 @@ fn apply_batch_with_timings_inner(
         block_height,
         compatibility,
         orchard_balances,
-    );
+        &fastpay_pre_state_effects,
+    )?;
     let execute_batch_ms = apply_batch_elapsed_ms(stage_start);
 
     let batch_id = ordered_reference.batch_id;
@@ -1109,15 +1114,19 @@ pub fn apply_bridge_batch_with_replay(
         replay_block_file.as_deref(),
         &options.batch_file,
     )?;
-    let fastpay_pre_state_effects = match certificate_material.external_certificate.as_ref() {
-        Some(certificate) => reconcile_certified_fastpay_pre_state_effects(
-            &store,
-            &mut ledger,
-            &shielded,
-            &certificate.fastpay_pre_state_effects,
-        )?,
-        None => fastpay_block_effects(&store, &mut ledger, &shielded)?,
-    };
+    let supplied_effects = certificate_material
+        .external_certificate
+        .as_ref()
+        .map(|certificate| certificate.fastpay_pre_state_effects.as_slice());
+    let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
+        &store,
+        &genesis,
+        &mut ledger,
+        &shielded,
+        &batch,
+        supplied_effects,
+        true,
+    )?;
 
     let receipts = execute_bridge_batch(
         &genesis,

@@ -355,11 +355,11 @@ fn apply_escrow_operation(
                     "escrow_create transaction kind mismatch".to_string(),
                 ));
             }
-            let escrow_id = escrow_id(
-                &genesis.chain_id,
-                &operation.owner,
-                transaction.unsigned.sequence,
-            )
+            let intent = transaction.account_intent();
+            let escrow_id = match &intent {
+                Some(intent) => intent.object_id(b"postfiat.escrow.v2"),
+                None => escrow_id(&genesis.chain_id, &operation.owner, transaction.unsigned.sequence),
+            }
             .map_err(|error| ("bad_escrow_id", error))?;
             if ledger.escrow(&escrow_id).is_some() {
                 return Err((
@@ -389,7 +389,7 @@ fn apply_escrow_operation(
             } else {
                 lock_issued_asset_for_escrow(ledger, operation, block_height, gate_active)?;
             }
-            let escrow = Escrow::new(
+            let mut escrow = Escrow::new(
                 &genesis.chain_id,
                 operation.owner.clone(),
                 transaction.unsigned.sequence,
@@ -403,6 +403,8 @@ fn apply_escrow_operation(
                 block_height,
             )
             .map_err(|error| ("bad_escrow", error))?;
+            escrow.creation_intent = intent;
+            escrow.escrow_id = escrow_id;
             ledger.escrows.push(escrow);
             if gate_active && operation.asset_id != NATIVE_PFT_ESCROW_ASSET_ID {
                 auto_prune_empty_implicit_trustline(ledger, &operation.owner, &operation.asset_id)?;
@@ -829,6 +831,8 @@ fn refund_issued_asset_escrow_to_owner(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AssetExecutionCompatibility {
     root_accounts_active: bool,
+    deposit_account_hash: Option<postfiat_types::root_accounts::ChainHash>,
+    account_window_blocks: u64,
     pub allow_legacy_nav_subscription_source_root: bool,
     pub allow_legacy_cash_omitted_sp1_verified_net_assets: bool,
     pub emit_legacy_domainless_withdrawal_packet: bool,
@@ -922,6 +926,8 @@ impl ExternalLaneGovernedInputs {
 impl AssetExecutionCompatibility {
     pub fn with_account_profile(mut self, genesis: &Genesis) -> Self {
         self.root_accounts_active = genesis.root_account_hash.is_some();
+        self.deposit_account_hash = genesis.root_account_hash;
+        self.account_window_blocks = genesis.account_window_blocks.map_or(100, |w| w.get());
         self
     }
 
@@ -951,6 +957,8 @@ impl AssetExecutionCompatibility {
     pub const fn strict() -> Self {
         Self {
             root_accounts_active: false,
+            deposit_account_hash: None,
+            account_window_blocks: 100,
             allow_legacy_nav_subscription_source_root: false,
             allow_legacy_cash_omitted_sp1_verified_net_assets: false,
             emit_legacy_domainless_withdrawal_packet: false,
@@ -992,6 +1000,8 @@ impl AssetExecutionCompatibility {
     pub const fn wan_devnet_legacy_replay() -> Self {
         Self {
             root_accounts_active: false,
+            deposit_account_hash: None,
+            account_window_blocks: 100,
             allow_legacy_nav_subscription_source_root: true,
             allow_legacy_cash_omitted_sp1_verified_net_assets: true,
             emit_legacy_domainless_withdrawal_packet: true,
@@ -1033,6 +1043,8 @@ impl AssetExecutionCompatibility {
     pub const fn wan_devnet_legacy_nav_replay() -> Self {
         Self {
             root_accounts_active: false,
+            deposit_account_hash: None,
+            account_window_blocks: 100,
             allow_legacy_nav_subscription_source_root: true,
             allow_legacy_cash_omitted_sp1_verified_net_assets: true,
             emit_legacy_domainless_withdrawal_packet: false,
@@ -1074,6 +1086,8 @@ impl AssetExecutionCompatibility {
     pub const fn wan_devnet_legacy_cash_omitted_sp1_replay() -> Self {
         Self {
             root_accounts_active: false,
+            deposit_account_hash: None,
+            account_window_blocks: 100,
             allow_legacy_nav_subscription_source_root: true,
             allow_legacy_cash_omitted_sp1_verified_net_assets: true,
             emit_legacy_domainless_withdrawal_packet: false,
@@ -1115,6 +1129,8 @@ impl AssetExecutionCompatibility {
     pub const fn wan_devnet_legacy_strict_domain_validation() -> Self {
         Self {
             root_accounts_active: false,
+            deposit_account_hash: None,
+            account_window_blocks: 100,
             allow_legacy_nav_subscription_source_root: false,
             allow_legacy_cash_omitted_sp1_verified_net_assets: false,
             emit_legacy_domainless_withdrawal_packet: false,
@@ -1713,6 +1729,40 @@ fn apply_asset_operation(
                 .ok_or(("unbound_recipient", "funding requires a bound root account".into()))?;
             authority.protection_fees = authority.protection_fees.checked_add(op.amount).ok_or(("amount_overflow", "fee reserve overflow".into()))?;
             Ok(())
+        }
+        AssetTransactionOperation::RecoverOwnedObject(op) => {
+            #[cfg(feature = "new-devnet-accounts")]
+            if genesis.root_account_hash.is_some() {
+                let idx = root_accounts::recoverable_object(ledger,op,block_height).ok_or(("ineligible_owned_recovery","object version, owner, retirement or reservation does not permit recovery".into()))?;
+                if let Some(descriptor) = &op.rebind_descriptor {
+                    let id = transaction.account_intent().and_then(|intent| intent.object_id(b"postfiat.fastpay.rebound-object.v1").ok())
+                        .ok_or(("invalid_object_intent", "missing object recovery intent".into()))?;
+                    let id = id[..64].to_owned();
+                    if ledger.owned_objects.iter().any(|object| object.id == id) {
+                        return Err(("duplicate_output", "object recovery output already exists".into()));
+                    }
+                    let object = &mut ledger.owned_objects[idx];
+                    object.id = id;
+                    object.version = 1;
+                    object.owner_pubkey_hex.clone_from(descriptor);
+                    return Ok(());
+                }
+                let holder = ledger.account_mut(&op.account).ok_or(("missing_sender","missing object owner".into()))?;
+                holder.balance = holder.balance.checked_add(op.amount).ok_or(("amount_overflow","object recovery amount overflow".into()))?;
+                ledger.owned_objects.remove(idx);
+                return Ok(());
+            }
+            let _ = op;
+            Err(("root_profile_inactive","object recovery requires a root account".into()))
+        }
+        AssetTransactionOperation::RootPayment(op) => {
+            #[cfg(feature = "new-devnet-accounts")]
+            if genesis.root_account_hash.is_some() {
+                require_destination_memo(ledger, &op.recipient, op.memos.len(), compatibility, block_height)?;
+                return root_accounts::apply_payment(ledger, transaction, op, block_height);
+            }
+            let _ = op;
+            Err(("root_profile_inactive", "root account profile is inactive".into()))
         }
         AssetTransactionOperation::SetFastPayGuard(op) => {
             #[cfg(feature = "new-devnet-accounts")]
@@ -3368,12 +3418,11 @@ fn apply_asset_operation(
                     "nav redeem amount exceeds owner balance".to_string(),
                 ));
             }
-            let redemption_id = nav_redemption_id(
-                &genesis.chain_id,
-                &operation.owner,
-                &operation.asset_id,
-                transaction.unsigned.sequence,
-            )
+            let intent = transaction.account_intent();
+            let redemption_id = match &intent {
+                Some(origin) => origin.object_id(b"postfiat.nav-redemption.v2"),
+                None => nav_redemption_id(&genesis.chain_id, &operation.owner, &operation.asset_id, transaction.unsigned.sequence),
+            }
             .map_err(|error| ("bad_nav_redemption", error))?;
             if ledger
                 .nav_redemptions
@@ -3399,6 +3448,8 @@ fn apply_asset_operation(
                 operation.reserve_packet_hash.clone(),
             )
             .map_err(|error| ("bad_nav_redemption", error))?;
+            redemption.redemption_id = redemption_id;
+            redemption.creation_intent = intent;
             if nav_profile_for_asset(ledger, &nav_asset).is_some() {
                 redemption.created_at_height = block_height;
             }

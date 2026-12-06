@@ -368,6 +368,7 @@ fn atomic_node_fixture() -> AtomicNodeFixture {
         expires_at_height: 100,
         swap_nonce: "22".repeat(48),
         leg_0: AtomicSwapLeg {
+            root_authority: None,
             owner: owner_0.clone(),
             recipient: owner_1.clone(),
             issuer: asset_0.issuer.clone(),
@@ -377,6 +378,7 @@ fn atomic_node_fixture() -> AtomicNodeFixture {
             fee: 1_000,
         },
         leg_1: AtomicSwapLeg {
+            root_authority: None,
             owner: owner_1.clone(),
             recipient: owner_0.clone(),
             issuer: asset_1.issuer.clone(),
@@ -388,12 +390,14 @@ fn atomic_node_fixture() -> AtomicNodeFixture {
     };
     let mut transaction = SignedAtomicSwapTransaction {
         authorization_0: AtomicSwapAuthorization {
+            everyday_approval: None,
             owner: owner_0,
             algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
             public_key_hex: bytes_to_hex(&owner_0_key.public_key),
             signature_hex: String::new(),
         },
         authorization_1: AtomicSwapAuthorization {
+            everyday_approval: None,
             owner: owner_1,
             algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
             public_key_hex: bytes_to_hex(&owner_1_key.public_key),
@@ -1822,6 +1826,7 @@ fn atomic_swap_delta_journal_recovery_never_exposes_a_half_swap() {
         expires_at_height: 100,
         swap_nonce: "22".repeat(48),
         leg_0: AtomicSwapLeg {
+            root_authority: None,
             owner: owner_0_file.address.clone(),
             recipient: owner_1_file.address.clone(),
             issuer: asset_0.issuer.clone(),
@@ -1831,6 +1836,7 @@ fn atomic_swap_delta_journal_recovery_never_exposes_a_half_swap() {
             fee: 10_000,
         },
         leg_1: AtomicSwapLeg {
+            root_authority: None,
             owner: owner_1_file.address.clone(),
             recipient: owner_0_file.address.clone(),
             issuer: asset_1.issuer.clone(),
@@ -1843,6 +1849,7 @@ fn atomic_swap_delta_journal_recovery_never_exposes_a_half_swap() {
     let signing_bytes = unsigned.signing_bytes();
     let transaction = SignedAtomicSwapTransaction {
         authorization_0: AtomicSwapAuthorization {
+            everyday_approval: None,
             owner: owner_0_file.address.clone(),
             algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
             public_key_hex: owner_0_file.public_key_hex.clone(),
@@ -1852,6 +1859,7 @@ fn atomic_swap_delta_journal_recovery_never_exposes_a_half_swap() {
             ),
         },
         authorization_1: AtomicSwapAuthorization {
+            everyday_approval: None,
             owner: owner_1_file.address.clone(),
             algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
             public_key_hex: owner_1_file.public_key_hex.clone(),

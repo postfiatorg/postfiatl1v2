@@ -779,6 +779,23 @@ pub fn root_key_from_seeds(seeds: &[u8; 96]) -> SignatureKeyPair {
         private_key: Zeroizing::new(secret.to_vec()),
     }
 }
+/// Restore a SHAKE-256s account key from the three FIPS 205 inputs in order.
+#[cfg(feature = "experimental-slh")]
+#[inline(never)]
+pub fn successor_key_from_seeds(seeds: &[u8; 96]) -> SignatureKeyPair {
+    use fips205::traits::{KeyGen, SerDes};
+    let (pk, sk) = shake_256s::KG::keygen_from_seed::<32>(
+        seeds[..32].try_into().expect("SK.seed"),
+        seeds[32..64].try_into().expect("SK.prf"),
+        seeds[64..].try_into().expect("PK.seed"),
+    );
+    let secret = Zeroizing::new(sk.into_bytes());
+    SignatureKeyPair {
+        scheme: SignatureScheme::SlhDsaShake256s,
+        public_key: pk.into_bytes().to_vec(),
+        private_key: Zeroizing::new(secret.to_vec()),
+    }
+}
 
 #[cfg(test)]
 mod tests;

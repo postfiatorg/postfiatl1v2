@@ -1094,6 +1094,7 @@ fn payment_v2_with_memos(memos: Vec<PaymentMemo>) -> UnsignedPaymentV2 {
 
 fn asset_create_unsigned() -> UnsignedAssetTransaction {
     UnsignedAssetTransaction {
+        root_business: None,
         chain_id: "postfiat-local".to_string(),
         genesis_hash: "a".repeat(96),
         protocol_version: 1,
@@ -1119,6 +1120,7 @@ fn asset_create_unsigned() -> UnsignedAssetTransaction {
 
 fn escrow_create_unsigned() -> UnsignedEscrowTransaction {
     UnsignedEscrowTransaction {
+        root_business: None,
         chain_id: "postfiat-local".to_string(),
         genesis_hash: "a".repeat(96),
         protocol_version: 1,
@@ -1142,6 +1144,7 @@ fn escrow_create_unsigned() -> UnsignedEscrowTransaction {
 
 fn nft_mint_unsigned() -> UnsignedNftTransaction {
     UnsignedNftTransaction {
+        root_business: None,
         chain_id: "postfiat-local".to_string(),
         genesis_hash: "a".repeat(96),
         protocol_version: 1,
@@ -1167,6 +1170,7 @@ fn nft_mint_unsigned() -> UnsignedNftTransaction {
 
 fn offer_create_unsigned() -> UnsignedOfferTransaction {
     UnsignedOfferTransaction {
+        root_business: None,
         chain_id: "postfiat-local".to_string(),
         genesis_hash: "a".repeat(96),
         protocol_version: 1,
@@ -1359,6 +1363,7 @@ fn asset_transaction_validation_covers_all_asset_operations() {
     let asset_id = issued_asset_id("postfiat-local", issuer, "USD", 1).expect("asset id");
 
     let trust_set = UnsignedAssetTransaction {
+        root_business: None,
         chain_id: "postfiat-local".to_string(),
         genesis_hash: "a".repeat(96),
         protocol_version: 1,
@@ -1398,6 +1403,7 @@ fn asset_transaction_validation_covers_all_asset_operations() {
         transaction_kind: ASSET_BURN_TRANSACTION_KIND.to_string(),
         source: holder.to_string(),
         operation: AssetTransactionOperation::AssetBurn(AssetBurnOperation {
+            orchard_delivery: None,
             owner: holder.to_string(),
             issuer: issuer.to_string(),
             asset_id: asset_id.clone(),
@@ -1907,6 +1913,7 @@ fn nav_reserve_profile_identity_and_signing_bind_every_successor_field() {
         "public tooling and consensus must derive one exact successor profile",
     );
     let unsigned = UnsignedAssetTransaction {
+        root_business: None,
         chain_id: "postfiat-local".to_string(),
         genesis_hash: "77".repeat(48),
         protocol_version: 1,
@@ -4052,6 +4059,22 @@ fn ethereum_redemption_packet_bytes_are_unchanged_by_the_solana_exit() {
     .unwrap();
     assert_eq!(redemption.withdrawal_packet_hash, "aa7de55e456d47da523aaa10f43e27399afae9728a7d591c94dc5c32cb283ceca815517951b7aa6f6df3b93c5c8a7fe6");
     assert_eq!(redemption.withdrawal_packet_evm_digest, "368a1a48396a4c03c1c0f6b4bc0f1b4b250cd07835ab98d4e87f56849ad34543");
+    #[cfg(feature = "new-devnet-accounts")]
+    {
+        let mut updated = redemption.clone();
+        let intent = root_accounts::AccountIntent { chain_hash: root_accounts::ChainHash::Sha3_384,
+            id: redemption.withdrawal_packet.burn_tx_id.clone() };
+        let mut other = intent.clone();
+        other.id = "31".repeat(48);
+        assert!(updated.bind_creation_intent(other).is_err());
+        assert_eq!(updated, redemption);
+        updated.bind_creation_intent(intent).unwrap();
+        assert_ne!(updated.redemption_id, redemption.redemption_id);
+        assert_eq!(updated.redemption_id, updated.withdrawal_packet.withdrawal_id);
+        assert_ne!(updated.withdrawal_packet_evm_digest, redemption.withdrawal_packet_evm_digest);
+        updated.validate_for_chain("postfiat-wan-devnet-2").unwrap();
+    }
+
 }
 
 #[test]

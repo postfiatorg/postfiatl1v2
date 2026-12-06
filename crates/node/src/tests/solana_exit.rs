@@ -1984,6 +1984,7 @@ fn exit_review5_standalone_asset_burn_cannot_orphan_backing() {
     let (g, gov, mut ledger) = archived_parent();
     let (owner, public, private) = funded_holder(&mut ledger, SERIES);
     let op = postfiat_types::AssetBurnOperation {
+        orchard_delivery: None,
         owner: owner.clone(),
         issuer: ledger.asset_definition(SERIES).unwrap().issuer.clone(),
         asset_id: SERIES.into(),
@@ -2091,6 +2092,7 @@ fn exit_review6_registration_reconciles_public_and_orchard_claims() {
     let registration = committee.registration(&g, &gov, H);
     let (owner, public, private) = funded_holder(&mut ledger, SERIES);
     let burn = postfiat_types::AssetBurnOperation {
+        orchard_delivery: None,
         owner: owner.clone(),
         issuer: ledger.asset_definition(SERIES).unwrap().issuer.clone(),
         asset_id: SERIES.into(),

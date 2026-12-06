@@ -1471,6 +1471,10 @@ fn exercise_root_admission(member_count: usize) {
     let data_dir = parent.join("node");
     let mut genesis = Genesis::new("postfiat-local");
     genesis.root_account_hash = Some(ChainHash::Sha3_384);
+    let governor = postfiat_rpc_sdk::root_accounts::GovernanceBackup::generate().unwrap();
+    genesis.account_governance = Some(postfiat_types::root_accounts::GovernanceRoster {
+        members: vec![governor.member("local-governor".into())], threshold: 1,
+    });
     let genesis_file = parent.join("genesis.json");
     fs::write(&genesis_file, serde_json::to_vec(&genesis).unwrap()).unwrap();
     let domain = Domain {
@@ -1551,6 +1555,19 @@ fn exercise_root_admission(member_count: usize) {
         submit_signed_transfer_json_to_mempool(SignedTransferJsonSubmitOptions {
             data_dir: data_dir.clone(), signed_transfer_json: serde_json::to_string(&signed).unwrap(),
         }).unwrap();
+    };
+    let check_control_fee = |tx: &SignedAssetTransaction| {
+        let original = store.read_ledger().unwrap();
+        let mut ledger = original.clone();
+        let rules = postfiat_execution::AssetExecutionCompatibility::strict().with_rejected_tx_fee_activation_height(Some(1));
+        for valid in [true, false] {
+            let mut signed = tx.clone();
+            if !valid { signed.signature_hex.replace_range(..2, if signed.signature_hex.starts_with("00") { "01" } else { "00" }); }
+            let rejected = Receipt::rejected(postfiat_execution::asset_transaction_tx_id(&signed), "insufficient_funds", "control fee fixture");
+            let receipt = postfiat_execution::claim_rejected_asset_transaction_fee(&genesis, &mut ledger, &signed, rejected.clone(), 10, rules);
+            assert_eq!(receipt, rejected);
+            assert_eq!(ledger, original);
+        }
     };
     for (operation, sequence) in [
         (Operation::Appoint(key_a.consent(&domain, root.address, 0).unwrap()), 1),
@@ -1730,6 +1747,7 @@ fn exercise_root_admission(member_count: usize) {
             sign_control(&root, &domain, operation, quote.sequence, sequence - 1, quote.minimum_fee).unwrap(),
         ).unwrap();
         let tx: SignedAssetTransaction = serde_json::from_str(&json).unwrap();
+        check_control_fee(&tx);
         let domain = mempool_batch_domain(&genesis);
         let build = |domain, assets| postfiat_mempool_dag::build_mixed_transaction_batch_with_assets(
             domain, vec![], vec![], assets,
@@ -1787,6 +1805,8 @@ fn exercise_root_admission(member_count: usize) {
             include_pending("control", 1);
         }
     }
+    let guard = postfiat_rpc_sdk::root_accounts::sign_spending_guard(&root, &domain, 2, 3, true, Some(100), 1000).unwrap();
+    check_control_fee(&serde_json::from_slice(&guard).unwrap());
     let sender = root.address.to_string();
     let intent = crate::PftlSwapIntentV1 {
         schema: crate::PFTL_SWAP_INTENT_SCHEMA_V1.into(), chain_id: genesis.chain_id.clone(),
@@ -1858,4 +1878,243 @@ fn exercise_root_admission(member_count: usize) {
     assert_eq!(inventory.object_count, 0);
     assert!(verify_blocks(NodeOptions { data_dir }).unwrap().verified);
     fs::remove_dir_all(parent).unwrap();
+}
+
+/// Runs the signed pairs from the execution inventory through the node's JSON entry point.
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+#[ignore = "requires signed fixtures from scripts/test-appointed-account-kinds"]
+fn guarded_asset_fixture_admission() {
+    type Pair = (Genesis, LedgerState, u64, serde_json::Value, serde_json::Value);
+    let directory = std::env::var_os("PFT_TEST_AUTHORITY_FIXTURES").unwrap();
+    let mut paths: Vec<_> = fs::read_dir(directory).unwrap()
+        .map(|entry| entry.unwrap().path()).collect();
+    paths.sort();
+    assert!(!paths.is_empty());
+    let mut failures = Vec::new();
+    for path in paths {
+        let mut frame: Vec<serde_json::Value> = serde_json::from_reader(fs::File::open(&path).unwrap()).unwrap();
+        let route_governance: Option<GovernanceState> = if frame.len() == 6 {
+            Some(serde_json::from_value(frame.pop().unwrap()).unwrap())
+        } else { None };
+        let (genesis, mut ledger, height, day, dual): Pair =
+            serde_json::from_value(serde_json::Value::Array(frame)).unwrap();
+        let label = path.file_stem().unwrap().to_str().unwrap();
+        let kind = label.strip_suffix(".expired").unwrap_or(label);
+        // Execution examples start partway through the route. Supply in those
+        // snapshots includes tokens already in circulation at the finalized epoch.
+        if matches!(kind, "atomic_swap" | "pftl_uniswap_destination_consume" | "pftl_uniswap_order_release"
+            | "pftl_uniswap_return_import" | "vault_bridge_bucket_impair" | "vault_bridge_redeem_settle") {
+            for i in 0..ledger.nav_assets.len() {
+                let nav = &ledger.nav_assets[i];
+                if nav.finalized_epoch > 0 && nav.circulating_supply == 0 {
+                    let supply = crate::global_issued_asset_supply(&ledger, &ShieldedState::empty(), &nav.asset_id).unwrap();
+                    ledger.nav_assets[i].circulating_supply = supply;
+                }
+            }
+        }
+        let data_dir = unique_test_dir("account-admission-pair");
+        let store = NodeStore::new(&data_dir);
+        store.init(&genesis, &NodeState::initialized("fixture")).unwrap();
+        let mut governance = route_governance.unwrap_or_else(|| store.read_governance().unwrap());
+        let features: &[&str] = match kind {
+            "account_set" | "issued_payment_v2" => &[postfiat_types::GOVERNANCE_KIND_REQUIRE_MEMO_V2_ACTIVATION_HEIGHT],
+            "bridge_hold_claim" | "bridge_hold_return" | "offer_prune_ineligible" => &[postfiat_types::GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT],
+            "external_lane_export_v1" => &[postfiat_types::GOVERNANCE_KIND_EXTERNAL_LANE_EXPORT_ROOT_ACTIVATION_HEIGHT],
+            "yolo_target_register_v1" | "yolo_target_submit_v1" => &[postfiat_types::GOVERNANCE_KIND_YOLO_TARGET_ACTIVATION_HEIGHT],
+            "atomic_swap" => &[postfiat_types::GOVERNANCE_KIND_ATOMIC_SWAP_ACTIVATION_HEIGHT],
+            _ => &[],
+        };
+        for feature in features {
+            let mut row = super::vault_bridge_governed_route::amendment(feature, 1, 0);
+            row.chain_id.clone_from(&genesis.chain_id);
+            row.genesis_hash = genesis_hash(&genesis);
+            row.protocol_version = genesis.protocol_version;
+            governance.apply(row);
+        }
+        store.write_governance(&governance).unwrap();
+        let tip = store.write_ledger(&ledger).and_then(|()| reconstruct_chain_tip_for_genesis(&store, &genesis));
+        let mut tip = match tip {
+            Ok(tip) => tip,
+            Err(error) => {
+                eprintln!("PROFILE_ADMISSION\t{label}\tfalse\tfixture state\t{error}");
+                failures.push(kind.to_owned());
+                fs::remove_dir_all(data_dir).unwrap();
+                continue;
+            }
+        };
+        tip.height = height - 1;
+        store.write_chain_tip(&tip).unwrap();
+        let submit = |tx: &serde_json::Value| {
+            let json = serde_json::to_string(tx).unwrap();
+            match kind {
+                "transparent_transfer" => submit_signed_transfer_json_to_mempool(SignedTransferJsonSubmitOptions {
+                    data_dir: data_dir.clone(), signed_transfer_json: json,
+                }).map(|_| ()),
+                "payment_v2" => submit_signed_payment_v2_json_to_mempool(SignedPaymentV2JsonSubmitOptions {
+                    data_dir: data_dir.clone(), signed_payment_v2_json: json,
+                }).map(|_| ()),
+                "atomic_swap" => submit_signed_atomic_swap_transaction_json_to_mempool(SignedAtomicSwapTransactionJsonSubmitOptions {
+                    data_dir: data_dir.clone(), signed_atomic_swap_transaction_json: json,
+                }).map(|_| ()),
+                "escrow_create" | "escrow_cancel" | "escrow_finish" =>
+                    submit_signed_escrow_transaction_json_to_mempool(SignedEscrowTransactionJsonSubmitOptions {
+                        data_dir: data_dir.clone(), signed_escrow_transaction_json: json,
+                    }).map(|_| ()),
+                "offer_create" | "offer_cancel" | "offer_prune_ineligible" =>
+                    submit_signed_offer_transaction_json_to_mempool(SignedOfferTransactionJsonSubmitOptions {
+                        data_dir: data_dir.clone(), signed_offer_transaction_json: json,
+                    }).map(|_| ()),
+                "nft_mint" | "nft_transfer" | "nft_burn" =>
+                    submit_signed_nft_transaction_json_to_mempool(SignedNftTransactionJsonSubmitOptions {
+                        data_dir: data_dir.clone(), signed_nft_transaction_json: json,
+                    }).map(|_| ()),
+                _ => submit_signed_asset_transaction_json_to_mempool(SignedAssetTransactionJsonSubmitOptions {
+                    data_dir: data_dir.clone(), signed_asset_transaction_json: json,
+                }).map(|_| ()),
+            }
+        };
+        if kind == "solana_bridge_proof_v1" || label.ends_with(".relay") || label.ends_with(".expired") || matches!(kind, "external_lane_release_v1" | "bridge_hold_claim" | "escrow_finish" | "offer_prune_ineligible" | "pftl_uniswap_destination_consume" | "pftl_uniswap_refund_source" | "pftl_uniswap_return_import") {
+            let sender = day["unsigned"]["source"].as_str().unwrap();
+            let initial_queue = store.read_mempool().unwrap();
+            let mut scratch = ledger.clone();
+            scratch.account_mut(sender).unwrap().root_authority.as_mut().unwrap().spending.limit = Some(u64::MAX);
+            store.write_ledger(&scratch).unwrap();
+            let admitted = submit(&day);
+            if let Err(reason) = admitted {
+                eprintln!("PROFILE_FUNDED_GUARD\t{label}\tfalse\t{reason}");
+                failures.push(kind.to_owned());
+            } else {
+                eprintln!("PROFILE_FUNDED_GUARD\t{label}\ttrue");
+            }
+            store.write_mempool(&initial_queue).unwrap();
+            store.write_ledger(&ledger).unwrap();
+        }
+        let day_error = submit(&day).err().map(|error| error.to_string()).unwrap_or_default();
+        if matches!(kind, "transparent_transfer" | "payment_v2") {
+            let sender = day["unsigned"]["from"].as_str().unwrap();
+            let spending = &mut ledger.account_mut(sender).unwrap().root_authority.as_mut().unwrap().spending;
+            spending.limit = Some(spending.limit.unwrap().checked_add(1).unwrap());
+            store.write_ledger(&ledger).unwrap();
+        }
+        let dual_error = submit(&dual).err().map(|error| error.to_string());
+        let ok = (day_error.contains("guard_requires_root") || day_error.contains("guard_limit_exceeded"))
+            && dual_error.is_none();
+        eprintln!("PROFILE_ADMISSION\t{label}\t{ok}\t{day_error}\t{}", dual_error.as_deref().unwrap_or("accepted"));
+        if !ok { failures.push(kind.to_owned()); }
+        fs::remove_dir_all(data_dir).unwrap();
+    }
+    assert!(failures.is_empty(), "unqualified admission fixtures: {failures:?}");
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+fn debug_note_relay_preserves_an_appointed_accounts_balance_and_counters() {
+    use postfiat_types::root_accounts::{
+        ChainHash, EverydayEpoch, KeyAppointment, SpendingMeter, EVERYDAY,
+    };
+    use postfiat_types::{RootAuthority, ShieldMigrateAction, ShieldMintAction, ShieldSpendAction};
+    let mut genesis = Genesis::new("postfiat-local");
+    genesis.root_account_hash = Some(ChainHash::Sha3_384);
+    let governor = postfiat_rpc_sdk::root_accounts::GovernanceBackup::generate().unwrap();
+    genesis.account_governance = Some(postfiat_types::root_accounts::GovernanceRoster {
+        threshold: 1,
+        members: vec![governor.member("relay-test".into())],
+    });
+    genesis.validate().unwrap();
+    let root = postfiat_crypto_provider::signature::root_key_from_seeds(&[37; 96]);
+    let recipient = postfiat_types::root_accounts::RootAddress::derive(
+        ChainHash::Sha3_384,
+        root.public_key.as_slice().try_into().unwrap(),
+    )
+    .to_string();
+    let mut ledger = LedgerState::new(vec![postfiat_types::Account::new(&recipient, 500, None)]);
+    let day = postfiat_crypto_provider::signature::keygen_from_seed(EVERYDAY, &[9; 32]).unwrap();
+    let account = ledger.account_mut(&recipient).unwrap();
+    account.public_key_hex = Some(bytes_to_hex(&day.public_key));
+    account.root_authority = Some(RootAuthority {
+        root_public_key_hex: bytes_to_hex(&root.public_key),
+        everyday_scheme: EVERYDAY.algorithm_id().into(),
+        epoch: 1,
+        root_sequence: None,
+        spending: SpendingMeter {
+            limit: Some(0),
+            ..Default::default()
+        },
+        free_edit: false,
+        protection_fees: 0,
+        epochs: vec![EverydayEpoch {
+            epoch: 1,
+            everyday_scheme: EVERYDAY.algorithm_id().into(),
+            public_key_hex: bytes_to_hex(&day.public_key),
+            guard: true,
+            active_from_height: 1,
+            superseded_at_height: None,
+        }],
+    });
+    ledger.everyday_key_owners = Some(
+        [(
+            postfiat_types::root_accounts::everyday_key_fingerprint(&day.public_key),
+            KeyAppointment {
+                owner: recipient.clone(),
+                epoch: 1,
+            },
+        )]
+        .into_iter()
+        .collect(),
+    );
+    let initial = ledger.clone();
+    let mut pool = ShieldedState::empty();
+    let mut apply = |pool: &mut ShieldedState, action, archive, allowed: bool| {
+        let batch = build_shielded_action_batch(&genesis, vec![action]).unwrap();
+        verify_shielded_action_batch_id(&genesis, &batch).unwrap();
+        let live = crate::consensus_artifacts::reject_live_legacy_cleartext_shielded_actions(&batch);
+        assert_eq!(live.is_ok(), matches!(batch.actions[0], ShieldedAction::Migrate(_)));
+        let before = pool.clone();
+        let receipts = execute_shielded_batch(
+            &genesis,
+            &mut ledger,
+            pool,
+            &batch,
+            2,
+            AssetExecutionCompatibility::strict().with_account_profile(&genesis),
+            false,
+            None,
+            &GovernanceState::new(1),
+            archive,
+        );
+        let receipt = &receipts[0];
+        assert_eq!(receipt.accepted, allowed, "{}", receipt.message);
+        assert_eq!(receipt.fee_charged, 0);
+        assert_eq!(ledger, initial);
+        if !allowed {
+            assert_eq!(*pool, before);
+        }
+        receipt.tx_id.clone()
+    };
+    let mint = ShieldedAction::Mint(ShieldMintAction {
+        owner: recipient.clone(),
+        asset_id: "PFT".into(),
+        amount: 20,
+        memo: "initial".into(),
+    });
+    apply(&mut pool, mint.clone(), false, false);
+    let id = apply(&mut pool, mint, true, true);
+    let spend = ShieldedAction::Spend(ShieldSpendAction {
+        note_id: id.clone(),
+        to: recipient,
+        amount: 10,
+        memo: "payment".into(),
+    });
+    apply(&mut pool, spend.clone(), false, false);
+    let mut spent = pool.clone();
+    apply(&mut spent, spend.clone(), true, true);
+    apply(&mut spent, spend, true, false);
+    let migrate = ShieldedAction::Migrate(ShieldMigrateAction {
+        note_id: id,
+        target_pool: "orchard".into(),
+        memo: "move".into(),
+    });
+    apply(&mut pool, migrate.clone(), false, true);
+    apply(&mut pool, migrate, false, false);
 }

@@ -28,7 +28,8 @@ pub fn fastlane_primary_accepted_receipt_codes(
         FastLanePrimaryOperationV1::OwnedDeposit { .. } => &[OWNED_DEPOSIT_APPLIED],
         FastLanePrimaryOperationV1::Redeem { .. } => &[FASTLANE_EXIT_REDEEMED],
         FastLanePrimaryOperationV1::AnchorCheckpoint { .. } => &[FASTLANE_CHECKPOINT_ANCHORED],
-        FastLanePrimaryOperationV1::Control { .. } => &[FASTLANE_CONTROL_APPLIED],
+        FastLanePrimaryOperationV1::Control { .. }
+        | FastLanePrimaryOperationV1::IssuerControl { .. } => &[FASTLANE_CONTROL_APPLIED],
         FastLanePrimaryOperationV1::FastPayRecoveryReveal { .. } => {
             &[FASTPAY_RECOVERY_CERTIFICATE_REVEALED]
         }
@@ -178,12 +179,7 @@ pub fn execute_fastlane_primary_transaction_with_compatibility(
                      orders now or later, so the funds could not leave the owned lane",
                 );
             }
-            match apply_owned_deposit_for_profile(
-                ledger,
-                signed,
-                finalized_height,
-                compatibility.root_accounts_active,
-            ) {
+            match apply_owned_deposit_for_profile(ledger, signed, finalized_height, compatibility) {
                 Ok(_) => Receipt::accepted(tx_id, "signed account-to-FastPay deposit applied")
                     .with_code(OWNED_DEPOSIT_APPLIED)
                     .with_fee_policy(signed.deposit.fee_pft, signed.deposit.fee_pft, 1, 0),
@@ -280,12 +276,18 @@ pub fn execute_fastlane_primary_transaction_with_compatibility(
                 ),
             }
         }
-        FastLanePrimaryOperationV1::Control { certificate } => {
-            match crate::fastswap_control::execute_fastlane_control_with_compatibility(
+        FastLanePrimaryOperationV1::Control { certificate }
+        | FastLanePrimaryOperationV1::IssuerControl { certificate, .. } => {
+            let approval = match &transaction.operation {
+                FastLanePrimaryOperationV1::IssuerControl { approval, .. } => Some(approval),
+                _ => None,
+            };
+            match crate::fastswap_control::execute_control_with_issuer(
                 ledger,
                 certificate,
                 finalized_height,
                 compatibility,
+                approval,
             ) {
                 Ok(()) => Receipt::accepted(tx_id, "FastLane control applied")
                     .with_code(FASTLANE_CONTROL_APPLIED),

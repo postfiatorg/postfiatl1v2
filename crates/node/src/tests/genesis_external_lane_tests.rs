@@ -1240,6 +1240,7 @@ pub(super) mod release_path {
         let validator_keys =
             read_validator_key_file(&data_dir.join(VALIDATOR_KEYS_FILE)).expect("validator keys");
         let payload = postfiat_types::FastSwapGovernanceBootstrapPayloadV1 {
+            issuer_approvals: Vec::new(),
             committee: committee.clone(),
             asset_rules: Vec::new(),
             policies: Vec::new(),
@@ -1421,6 +1422,7 @@ pub(super) mod release_path {
     ) -> SignedAssetTransaction {
         let faucet = read_transfer_key_file(&chain.data_dir, None).expect("faucet key");
         let unsigned = UnsignedAssetTransaction {
+            root_business: None,
             chain_id: chain.genesis.chain_id.clone(),
             genesis_hash: genesis_hash(&chain.genesis),
             protocol_version: chain.genesis.protocol_version,

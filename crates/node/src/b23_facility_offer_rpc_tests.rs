@@ -59,6 +59,7 @@ fn rpc_serve_offer_preview_reuses_live_redb_handle() {
         offer_id: "42".repeat(48),
     });
     let unsigned = UnsignedOfferTransaction {
+        root_business: None,
         chain_id: genesis.chain_id,
         genesis_hash: postfiat_execution::genesis_hash(&store.read_genesis().unwrap()),
         protocol_version: genesis.protocol_version,

@@ -1379,6 +1379,18 @@ fn vault_bridge_deposit_claim_mints_swappable_erc20_bridge_to_recipient() {
             amount_atoms: deposit_amount,
         }),
     );
+    if genesis.root_account_hash.is_some() {
+        let AssetTransactionOperation::VaultBridgeDepositClaim(mut fields) = claim.unsigned.operation.clone() else { unreachable!() };
+        fields.claimer = buyer.clone();
+        let relay = signed_asset_transaction_with_minimum_fee(
+            &genesis, &ledger, &buyer_key, VAULT_BRIDGE_DEPOSIT_CLAIM_TRANSACTION_KIND,
+            ledger.account(&buyer).unwrap().sequence + 1, AssetTransactionOperation::VaultBridgeDepositClaim(fields.clone()));
+        assert!(!crate::everyday_asset_needs_root(&ledger, &relay.unsigned.operation, 10));
+        let receipt = execute_asset_transaction(&genesis, &mut ledger.clone(), &relay, 10);
+        assert!(receipt.accepted, "{}", receipt.message);
+        fields.recipient = buyer.clone();
+        assert!(crate::everyday_asset_needs_root(&ledger, &AssetTransactionOperation::VaultBridgeDepositClaim(fields), 10));
+    }
     let claim_receipt = execute_asset_transaction(&genesis, &mut ledger, &claim, 10);
     assert!(claim_receipt.accepted, "{claim_receipt:?}");
     assert_eq!(
@@ -4546,99 +4558,118 @@ fn pftl_uniswap_consensus_subscribe_export_and_refund_moves_real_balances() {
         PFTL_UNISWAP_EXPORT_STATUS_DESTINATION_CONSUMED
     );
 
-    let return_sender = [0x61; 20];
-    let return_nonce = [0x62; 32];
-    let return_amount = 17;
-    let return_burn_height = 120;
-    let return_finalized_height = 132;
-    let return_sender_text = format!("0x{}", bytes_to_hex(&return_sender));
-    let return_nonce_text = bytes_to_hex(&return_nonce);
-    let return_burn_id = pftl_uniswap_return_burn_id_from_fields(
-        1,
-        "0x1111111111111111111111111111111111111111",
-        "0x3333333333333333333333333333333333333333",
-        &native_nav_asset_id,
-        &return_sender_text,
-        &subscriber,
-        return_amount,
-        &return_nonce_text,
-        return_burn_height,
-    )
-    .expect("canonical return burn id");
-    let return_burn_id_bytes: [u8; 32] = hex_to_bytes(&return_burn_id)
-        .expect("return burn id hex")
-        .try_into()
-        .expect("return burn id bytes");
-    let native_asset_bytes = hex_to_bytes(&native_nav_asset_id).expect("native asset hex");
-    let recipient_tail = p0_ethereum_abi_dynamic(subscriber.as_bytes());
-    let native_asset_tail = p0_ethereum_abi_dynamic(&native_asset_bytes);
-    let mut return_data = p0_ethereum_abi_u64(7 * 32).to_vec();
-    return_data.extend_from_slice(&p0_ethereum_abi_u64(
-        u64::try_from(7 * 32 + recipient_tail.len()).expect("native asset ABI offset"),
-    ));
-    return_data.extend_from_slice(&p0_ethereum_abi_u64(return_amount));
-    return_data.extend_from_slice(&p0_ethereum_abi_u64(1));
-    return_data.extend_from_slice(&p0_ethereum_abi_address(controller));
-    return_data.extend_from_slice(&p0_ethereum_abi_address([0x33; 20]));
-    return_data.extend_from_slice(&p0_ethereum_abi_u64(return_burn_height));
-    return_data.extend_from_slice(&recipient_tail);
-    return_data.extend_from_slice(&native_asset_tail);
-    let return_signature = postfiat_bridge::ethereum_keccak256(
-            b"ReturnBurned(bytes32,address,bytes32,string,bytes,uint256,uint256,address,address,uint256)",
+    let return_for = |recipient: &str| {
+        let return_sender = [0x61; 20];
+        let return_nonce = [0x62; 32];
+        let return_amount = 17;
+        let return_burn_height = 120;
+        let return_finalized_height = 132;
+        let return_sender_text = format!("0x{}", bytes_to_hex(&return_sender));
+        let return_nonce_text = bytes_to_hex(&return_nonce);
+        let return_burn_id = pftl_uniswap_return_burn_id_from_fields(
+            1,
+            "0x1111111111111111111111111111111111111111",
+            "0x3333333333333333333333333333333333333333",
+            &native_nav_asset_id,
+            &return_sender_text,
+            recipient,
+            return_amount,
+            &return_nonce_text,
+            return_burn_height,
+        )
+        .expect("canonical return burn id");
+        let return_burn_id_bytes: [u8; 32] = hex_to_bytes(&return_burn_id)
+            .expect("return burn id hex")
+            .try_into()
+            .expect("return burn id bytes");
+        let native_asset_bytes = hex_to_bytes(&native_nav_asset_id).expect("native asset hex");
+        let recipient_tail = p0_ethereum_abi_dynamic(recipient.as_bytes());
+        let native_asset_tail = p0_ethereum_abi_dynamic(&native_asset_bytes);
+        let mut return_data = p0_ethereum_abi_u64(7 * 32).to_vec();
+        return_data.extend_from_slice(&p0_ethereum_abi_u64(
+            u64::try_from(7 * 32 + recipient_tail.len()).expect("native asset ABI offset"),
+        ));
+        return_data.extend_from_slice(&p0_ethereum_abi_u64(return_amount));
+        return_data.extend_from_slice(&p0_ethereum_abi_u64(1));
+        return_data.extend_from_slice(&p0_ethereum_abi_address(controller));
+        return_data.extend_from_slice(&p0_ethereum_abi_address([0x33; 20]));
+        return_data.extend_from_slice(&p0_ethereum_abi_u64(return_burn_height));
+        return_data.extend_from_slice(&recipient_tail);
+        return_data.extend_from_slice(&native_asset_tail);
+        let return_signature = postfiat_bridge::ethereum_keccak256(
+                b"ReturnBurned(bytes32,address,bytes32,string,bytes,uint256,uint256,address,address,uint256)",
+            );
+        let (return_receipts_root, return_receipt_proof) = p0_ethereum_receipt_proof(
+            controller,
+            &[
+                return_signature,
+                return_burn_id_bytes,
+                p0_ethereum_abi_address(return_sender),
+                return_nonce,
+            ],
+            &return_data,
         );
-    let (return_receipts_root, return_receipt_proof) = p0_ethereum_receipt_proof(
-        controller,
-        &[
-            return_signature,
-            return_burn_id_bytes,
-            p0_ethereum_abi_address(return_sender),
-            return_nonce,
-        ],
-        &return_data,
-    );
-    let mut return_checkpoint = match &consume.unsigned.operation {
-        AssetTransactionOperation::PftlUniswapDestinationConsume(operation) => operation
-            .external_event_proof
-            .as_ref()
-            .expect("consume proof for return checkpoint")
-            .checkpoint_certificate
-            .checkpoint
-            .clone(),
-        _ => unreachable!("test consume operation"),
-    };
-    return_checkpoint.block_number = return_burn_height;
-    return_checkpoint.observed_head_number = return_finalized_height;
-    return_checkpoint.block_hash = [0x63; 32];
-    return_checkpoint.receipts_root = return_receipts_root;
-    let return_certificate =
-        p0_ethereum_checkpoint_certificate(&authority, &authority_keys, return_checkpoint);
-    let return_import = signed_asset_transaction_with_minimum_fee(
-        &genesis,
-        &verified_route_ledger,
-        &operator_key,
-        PFTL_UNISWAP_RETURN_IMPORT_TRANSACTION_KIND,
-        4,
-        AssetTransactionOperation::PftlUniswapReturnImport(PftlUniswapReturnImportOperation {
-            operator: operator.clone(),
-            route_id: "verified-independent-qnav".to_string(),
-            burn_event_hash: return_burn_id.clone(),
-            ethereum_chain_id: 1,
-            bridge_controller: "0x1111111111111111111111111111111111111111".to_string(),
-            wrapped_navcoin_token: "0x3333333333333333333333333333333333333333".to_string(),
-            native_nav_asset_id: native_nav_asset_id.clone(),
-            ethereum_sender: return_sender_text,
-            pftl_recipient: subscriber.clone(),
-            amount_atoms: return_amount,
-            return_nonce: return_nonce_text,
-            burn_height: return_burn_height,
-            finalized_height: return_finalized_height,
-            external_event_proof: Some(EthereumExternalEventProofV1 {
-                checkpoint_certificate: return_certificate,
-                receipt_proof: return_receipt_proof,
-                log_index: 0,
+        let mut return_checkpoint = match &consume.unsigned.operation {
+            AssetTransactionOperation::PftlUniswapDestinationConsume(operation) => operation
+                .external_event_proof
+                .as_ref()
+                .expect("consume proof for return checkpoint")
+                .checkpoint_certificate
+                .checkpoint
+                .clone(),
+            _ => unreachable!("test consume operation"),
+        };
+        return_checkpoint.block_number = return_burn_height;
+        return_checkpoint.observed_head_number = return_finalized_height;
+        return_checkpoint.block_hash = [0x63; 32];
+        return_checkpoint.receipts_root = return_receipts_root;
+        let return_certificate =
+            p0_ethereum_checkpoint_certificate(&authority, &authority_keys, return_checkpoint);
+        let return_import = signed_asset_transaction_with_minimum_fee(
+            &genesis,
+            &verified_route_ledger,
+            &operator_key,
+            PFTL_UNISWAP_RETURN_IMPORT_TRANSACTION_KIND,
+            4,
+            AssetTransactionOperation::PftlUniswapReturnImport(PftlUniswapReturnImportOperation {
+                operator: operator.clone(),
+                route_id: "verified-independent-qnav".to_string(),
+                burn_event_hash: return_burn_id.clone(),
+                ethereum_chain_id: 1,
+                bridge_controller: "0x1111111111111111111111111111111111111111".to_string(),
+                wrapped_navcoin_token: "0x3333333333333333333333333333333333333333".to_string(),
+                native_nav_asset_id: native_nav_asset_id.clone(),
+                ethereum_sender: return_sender_text,
+                pftl_recipient: recipient.to_owned(),
+                amount_atoms: return_amount,
+                return_nonce: return_nonce_text,
+                burn_height: return_burn_height,
+                finalized_height: return_finalized_height,
+                external_event_proof: Some(EthereumExternalEventProofV1 {
+                    checkpoint_certificate: return_certificate,
+                    receipt_proof: return_receipt_proof,
+                    log_index: 0,
+                }),
             }),
-        }),
-    );
+        );
+        (return_import, return_burn_id)
+    };
+    #[cfg(feature = "new-devnet-accounts")]
+    if std::env::var_os("PFT_TEST_REPLAY_ACCOUNT_FIXTURES").is_some() {
+        let recipient = appointed_fixture::actor(&subscriber_key.public_key).address.clone();
+        let (signed, _) = return_for(&recipient);
+        let mut before = verified_route_ledger.clone();
+        before.account_mut(&subscriber).unwrap().address.clone_from(&recipient);
+        for line in &mut before.trustlines {
+            if line.account == subscriber {
+                line.account.clone_from(&recipient);
+                line.trustline_id = postfiat_types::trustline_id(&recipient, &line.issuer, &line.asset_id).unwrap();
+            }
+        }
+        probe_asset_fixture(&genesis, &before, &signed, 10, AssetExecutionCompatibility::strict(),
+            |g, l, tx| crate::execute_asset_transaction(g, l, tx, 10));
+    }
+    let (return_import, return_burn_id) = return_for(&subscriber);
     let mut returned_ledger = verified_route_ledger.clone();
     let return_receipt =
         execute_asset_transaction(&genesis, &mut returned_ledger, &return_import, 10);
@@ -7323,17 +7354,18 @@ fn primary_redeem_source_fixture(source_mode: bool) {
     let mut source_id = None;
     if source_mode {
         let family = ledger.asset_definition(&settlement_asset_id).unwrap().clone();
+        let available = family.max_supply.unwrap() - issued_asset_family_supply(&ledger, &settlement_asset_id).unwrap();
         let domain = "erc20_bridge_vault:1:0x1111111111111111111111111111111111111111:0x2222222222222222222222222222222222222222";
         let mut bucket = VaultBridgeBucketState::new(settlement_asset_id.clone(), domain, "11".repeat(48), 24).unwrap();
-        bucket.gross_receipt_atoms = 100_000_000;
-        bucket.counted_value_atoms = 100_000_000;
-        bucket.outstanding_vault_bridge_atoms = 100_000_000;
+        bucket.gross_receipt_atoms = available;
+        bucket.counted_value_atoms = available;
+        bucket.outstanding_vault_bridge_atoms = available;
         let id = postfiat_types::pfusdc_source_series_id(&genesis.chain_id, &settlement_asset_id, 1,
             "0x1111111111111111111111111111111111111111", "0x2222222222222222222222222222222222222222", 6, &bucket.policy_hash).unwrap();
         let asset = AssetDefinition::new_source_series(&family, &id, &bucket.bucket_id, "Ethereum pfUSDC").unwrap();
         ledger.asset_definitions.push(asset);
         let mut source_line = TrustLine::new(subscriber.clone(), family.issuer.clone(), id.clone(),100_000_000,0).unwrap();
-        source_line.balance=100_000_000;
+        source_line.balance = available;
         ledger.trustlines.push(source_line);
         ledger.vault_bridge_bucket_states.push(bucket);
         policy.policy_epoch = 2;
@@ -8015,6 +8047,8 @@ fn ar05_active_export_entitlement_blocks_route_epoch_advance_until_closed() {
         let nav = ledger
             .nav_asset_mut(&native_asset_id)
             .expect("AR-05 NAV state");
+        // The finalized NAV includes the forty atoms in flight in the route below.
+        nav.circulating_supply = 40;
         nav.finalized_epoch = 7;
         nav.nav_per_unit = 7_000_000;
         nav.finalized_reserve_packet_hash = reserve_packet_hash.clone();
