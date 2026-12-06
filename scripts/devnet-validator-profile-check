@@ -628,6 +628,42 @@ def account_batch(height, i):
                 second,
                 key,
             )
+        elif height in (80, 81):
+            route = "validator-rehearsal-nav"
+            if height == 80:
+                nav_id = next(
+                    a["asset_id"] for a in ledger["asset_definitions"] if a["code"] == "NAV"
+                )
+                nav = next(a for a in ledger["nav_assets"] if a["asset_id"] == nav_id)
+                submit(
+                    dict(
+                        operation="pftl_uniswap_route_init",
+                        operator=owner,
+                        route_id=route,
+                        route_config_digest="13" * 48,
+                        route_trust_class="CONTROLLED",
+                        native_nav_asset_id=nav["asset_id"],
+                        settlement_asset_id=asset,
+                        handoff_controller="0x" + "11" * 20,
+                        settlement_adapter="0x" + "22" * 20,
+                        wrapped_navcoin_token="0x" + "33" * 20,
+                        ethereum_chain_id=1,
+                        route_supply_cap_atoms=1000000,
+                        packet_notional_cap_atoms=500000,
+                        latest_finalized_nav_epoch=nav["finalized_epoch"],
+                        return_finality_blocks=12,
+                        live_value_enabled=False,
+                    )
+                )
+            else:
+                submit(
+                    dict(
+                        operation="pftl_uniswap_route_pause",
+                        operator=owner,
+                        route_id=route,
+                        paused=True,
+                    )
+                )
         elif height >= 59:
             submit_vault_operation(
                 height, ledger, run_dir, args.fixture_tool, owner, second, submit
@@ -951,7 +987,7 @@ try:
     if args.extended_accounts:
         last = (
             (
-                (79 if args.fixture_tool else 58)
+                (81 if args.fixture_tool else 58)
                 if json.loads(genesis.read_text()).get("atomic_swap_activation_height")
                 else 48
             )
