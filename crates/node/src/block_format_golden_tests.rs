@@ -327,7 +327,8 @@ fn golden_digest() -> (String, Vec<String>) {
                 signer: validators[0].clone(),
                 public_key_hex: registry.validators[0].public_key_hex.clone(),
                 signature_hex: "00".to_string(),
-            },
+            }
+            .into(),
         };
         parts.push(postfiat_crypto_provider::bytes_to_hex(
             &postfiat_ordering_fast::consensus_v2_proposal_signing_bytes(&consensus_proposal)

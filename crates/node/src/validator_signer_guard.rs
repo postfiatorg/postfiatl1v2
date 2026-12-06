@@ -1245,7 +1245,7 @@ fn decode_slot(public: &ValidatorPublicKey, context: &[u8], message: &[u8]) -> i
                 valid_qc,
                 timeout_certificate_id,
                 proposer: proposer.clone(),
-                signature,
+                signature: signature.into(),
             };
             (
                 consensus_v2_proposal_signing_bytes(&value).map_err(malformed)?,

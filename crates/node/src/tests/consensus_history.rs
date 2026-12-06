@@ -24,7 +24,7 @@ pub(super) fn dummy_block_record(height: u64) -> BlockRecord {
                 validators: vec!["validator-0".to_string()],
                 quorum: 1,
                 registry_root: String::new(),
-                votes: Vec::new(),
+                votes: Vec::new().into(),
             },
             consensus_v2_commit: None,
             block_hash: format!("block-{height}"),
@@ -105,7 +105,13 @@ fn payment_finality_requires_pinned_history_and_replayed_receipt() {
     store.write_receipts(&receipts).unwrap();
     let original_blocks = store.read_blocks().unwrap();
     let mut blocks = original_blocks.clone();
-    blocks.blocks[0].header.certificate.votes.clear();
+    blocks.blocks[0]
+        .header
+        .certificate
+        .votes
+        .legacy_mut()
+        .unwrap()
+        .clear();
     store.write_blocks(&blocks).unwrap();
     assert!(verify(id).is_err(), "missing quorum evidence");
     store.write_blocks(&original_blocks).unwrap();
@@ -1372,25 +1378,30 @@ fn split_block_votes_reconstruct_certificate() {
         proposal_certificate.certificate.registry_root,
         expected_registry_root
     );
-    assert!(proposal_certificate.certificate.votes.iter().all(|vote| {
-        vote.registry_root == expected_registry_root && vote.public_key_hex.is_empty()
-    }));
-    let prevalidated_certificate =
-        aggregate_prevalidated_verified_block_certificate(
-            BlockCertificateOptions {
-                data_dir: data_dir.clone(),
-                verify_block_log: true,
-                batch_file: Some(batch_file.clone()),
-                proposal_file: Some(proposal_file.clone()),
-                timeout_certificate_file: None,
-                block_height: Some(proposal.block_height),
-                vote_files: vote_paths.clone(),
-                certificate_file: data_dir.join("prevalidated-proposal-certificate.json"),
-            },
-            &proposal,
-            &proposal,
-        )
-        .expect("aggregate certificate from locally prevalidated proposal");
+    assert!(proposal_certificate
+        .certificate
+        .votes
+        .legacy()
+        .unwrap()
+        .iter()
+        .all(|vote| {
+            vote.registry_root == expected_registry_root && vote.public_key_hex.is_empty()
+        }));
+    let prevalidated_certificate = aggregate_prevalidated_verified_block_certificate(
+        BlockCertificateOptions {
+            data_dir: data_dir.clone(),
+            verify_block_log: true,
+            batch_file: Some(batch_file.clone()),
+            proposal_file: Some(proposal_file.clone()),
+            timeout_certificate_file: None,
+            block_height: Some(proposal.block_height),
+            vote_files: vote_paths.clone(),
+            certificate_file: data_dir.join("prevalidated-proposal-certificate.json"),
+        },
+        &proposal,
+        &proposal,
+    )
+    .expect("aggregate certificate from locally prevalidated proposal");
     assert_eq!(
         prevalidated_certificate
             .as_block_certificate_file()
@@ -2425,7 +2436,12 @@ fn proposal_certificate_accepts_three_of_four_bft_quorum() {
     assert_eq!(certificate.certificate.votes.len(), 3);
 
     let mut noncanonical_certificate = certificate.clone();
-    noncanonical_certificate.certificate.votes.swap(0, 1);
+    noncanonical_certificate
+        .certificate
+        .votes
+        .legacy_mut()
+        .unwrap()
+        .swap(0, 1);
     let noncanonical_certificate_file = data_dir.join("noncanonical.block_certificate.json");
     write_block_certificate_file(&noncanonical_certificate_file, &noncanonical_certificate)
         .expect("write noncanonical block certificate");
@@ -4829,7 +4845,7 @@ fn status_recovers_pending_ordered_commit_delta_journal() {
                 validators: Vec::new(),
                 quorum: 0,
                 registry_root: String::new(),
-                votes: Vec::new(),
+                votes: Vec::new().into(),
             },
             consensus_v2_commit: None,
             block_hash: "delta-block-hash".to_string(),

@@ -64,6 +64,8 @@ import tempfile
 from typing import Any
 import urllib.request
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
+from postfiat_rpc.compact_votes import compact_at, compact_voters
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import validator_uptime_contract as contract  # noqa: E402
 
@@ -230,9 +232,14 @@ def block_committee(header: dict[str, Any]) -> list[str] | None:
     return None
 
 
-def all_certificate_voters(header: dict[str, Any]) -> set[str]:
+def all_certificate_voters(header: dict[str, Any], registry=None) -> set[str]:
     """Metric v2: the consensus v2 certificates and the block certificate."""
-    voters = certificate_voters(header)
+    voters = certificate_voters(header, registry)
+    cert = header.get("certificate") or {}
+    if registry is not None:
+        return voters | set(compact_voters(cert, 1, registry, header["height"]))
+    if "vote_set" in cert:
+        raise ObserverError("unexpected compact block certificate")
     for vote in (header.get("certificate") or {}).get("votes", []):
         if isinstance(vote, dict) and isinstance(vote.get("validator"), str):
             voters.add(vote["validator"])
@@ -276,11 +283,17 @@ def apply_metric_v2(state: dict[str, Any], headers: list[dict[str, Any]], window
             block["settled"] = True
 
 
-def certificate_voters(header: dict[str, Any]) -> set[str]:
+def certificate_voters(header: dict[str, Any], registry=None) -> set[str]:
     commit = header.get("consensus_v2_commit") or {}
     voters: set[str] = set()
     for certificate in ("precommit_qc", "prepare_qc"):
-        for vote in (commit.get(certificate) or {}).get("votes", []):
+        qc = commit.get(certificate) or {}
+        if registry is not None:
+            voters.update(compact_voters(qc, 3 if certificate == "precommit_qc" else 2, registry, header["height"]))
+            continue
+        if "vote_set" in qc:
+            raise ObserverError("unexpected compact QC")
+        for vote in qc.get("votes", []):
             if isinstance(vote, dict) and isinstance(vote.get("validator"), str):
                 voters.add(vote["validator"])
     return voters
@@ -395,9 +408,15 @@ def poll(state: dict[str, Any] | None, sources: list[Source], network: str, now:
                     # A block is scored against the validators of its own
                     # certificate. Several blocks of one read may fall on
                     # either side of a registry change.
+                    historical = None
                     members = block_committee(header) or sorted(registry)
+                    if compact_at(status, header["height"]):
+                        historical = source.call("validators", {"height": header["height"]})
+                        if any(historical[key] != status[key] for key in ("chain_id","genesis_hash")):
+                            raise ObserverError("historical registry chain mismatch")
+                        members = [row["node_id"] for row in historical["validators"]]
                     if state.get("metric_version") == METRIC_V2:
-                        on_time = sorted(all_certificate_voters(header) & set(members))
+                        on_time = sorted(all_certificate_voters(header, historical) & set(members))
                         day["blocks"][str(header["height"])] = {
                             "hash": header["block_hash"],
                             "proposer": header["proposer"],
@@ -412,7 +431,7 @@ def poll(state: dict[str, Any] | None, sources: list[Source], network: str, now:
                         "hash": header["block_hash"],
                         "proposer": header["proposer"],
                         "registry": members,
-                        "credited": sorted(certificate_voters(header) & set(members)),
+                        "credited": sorted(certificate_voters(header, historical) & set(members)),
                         "record": False,
                     }
             if state.get("metric_version") == METRIC_V2:

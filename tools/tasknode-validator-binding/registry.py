@@ -10,6 +10,10 @@ from pathlib import Path
 import re
 import socket
 import tempfile
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "python"))
+from postfiat_rpc.compact_votes import compact_at, compact_voters
 
 UTC = dt.timezone.utc
 VERSION = 'postfiat-local-rpc-v1'
@@ -64,7 +68,7 @@ def registry_rows(value):
     return sorted(rows, key=lambda x: x['validator_id'])
 
 
-def block_summary(block, chain_id, genesis_hash):
+def block_summary(block, chain_id, genesis_hash, registry=None):
     header = block['header']
     height, block_hash = header['height'], header['block_hash']
     if type(height) is not int or height < 1 or not re.fullmatch('[0-9a-f]{96}', block_hash):
@@ -77,8 +81,12 @@ def block_summary(block, chain_id, genesis_hash):
     domain = qc['domain']
     if domain['chain_id'] != chain_id or domain['genesis_hash'] != genesis_hash:
         raise ValueError('precommit certificate chain mismatch')
-    signers = []
-    for vote in qc['votes']:
+    if registry is not None and (registry["genesis_hash"] != genesis_hash or registry["chain_id"] != chain_id):
+        raise ValueError("historical registry chain mismatch")
+    if registry is None and "vote_set" in qc:
+        raise ValueError("unexpected compact precommit certificate")
+    signers = compact_voters(qc, 3, registry, height) if registry is not None else []
+    for vote in ([] if registry is not None else qc['votes']):
         signer = vote['validator']
         if signer in signers or signer not in qc['validators'] or vote['signature']['signer'] != signer:
             raise ValueError('invalid precommit signer')
@@ -194,7 +202,9 @@ def snapshot(ports, state, now, read=rpc, clock=lambda: dt.datetime.now(UTC)):
         if len(batch) != count:
             raise ValueError('missing committed blocks')
         for offset, block in enumerate(batch):
-            summary = block_summary(block, chain, genesis)
+            h = begin + offset
+            registry = read(ports[0], 'validators', {'height': h}) if compact_at(status,h) else None
+            summary = block_summary(block, chain, genesis, registry)
             if summary['height'] != begin + offset:
                 raise ValueError('block sequence gap')
             parent = blocks[-1]['block_hash'] if blocks else previous['block_hash'] if previous else None

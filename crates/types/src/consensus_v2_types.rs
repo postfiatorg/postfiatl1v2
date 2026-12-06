@@ -74,7 +74,7 @@ pub struct ConsensusV2Signature {
     pub signature_hex: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ConsensusV2Proposal {
     pub schema: String,
     pub domain: ConsensusV2Domain,
@@ -88,7 +88,8 @@ pub struct ConsensusV2Proposal {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_certificate_id: Option<String>,
     pub proposer: String,
-    pub signature: ConsensusV2Signature,
+    #[serde(flatten)]
+    pub signature: ProposalSignature,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,7 +106,7 @@ pub struct ConsensusV2Vote {
     pub signature: ConsensusV2Signature,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ConsensusV2QuorumCertificate {
     pub schema: String,
     pub domain: ConsensusV2Domain,
@@ -115,7 +116,8 @@ pub struct ConsensusV2QuorumCertificate {
     pub block: Option<ConsensusV2BlockRef>,
     pub validators: Vec<String>,
     pub quorum: usize,
-    pub votes: Vec<ConsensusV2Vote>,
+    #[serde(flatten)]
+    pub votes: CertificateVotes<ConsensusV2Vote>,
     pub certificate_id: String,
 }
 
@@ -133,7 +135,7 @@ pub struct ConsensusV2TimeoutVote {
     pub signature: ConsensusV2Signature,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ConsensusV2TimeoutCertificate {
     pub schema: String,
     pub domain: ConsensusV2Domain,
@@ -143,7 +145,8 @@ pub struct ConsensusV2TimeoutCertificate {
     pub high_qc: Option<ConsensusV2QcRef>,
     pub validators: Vec<String>,
     pub quorum: usize,
-    pub votes: Vec<ConsensusV2TimeoutVote>,
+    #[serde(flatten)]
+    pub votes: TimeoutVotes,
     pub certificate_id: String,
 }
 

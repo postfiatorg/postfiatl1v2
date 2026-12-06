@@ -496,6 +496,8 @@ mod pq_payment_local_chain_tests {
                 .header
                 .certificate
                 .votes
+                .legacy()
+                .unwrap()
                 .iter()
                 .filter(|v| v.accept)
                 .count()
@@ -667,6 +669,8 @@ mod pq_payment_local_chain_tests {
                 .header
                 .certificate
                 .votes
+                .legacy()
+                .unwrap()
                 .iter()
                 .filter(|v| v.accept)
                 .count()
@@ -869,7 +873,15 @@ mod pq_payment_local_chain_tests {
         let cert = &block.header.certificate;
         assert_eq!(cert.validators.len(), 6);
         assert_eq!(cert.quorum, 5);
-        assert!(cert.votes.iter().filter(|v| v.accept).count() >= cert.quorum);
+        assert!(
+            cert.votes
+                .legacy()
+                .unwrap()
+                .iter()
+                .filter(|v| v.accept)
+                .count()
+                >= cert.quorum
+        );
         let receipt = store.read_receipts().unwrap().pop().unwrap();
         assert!(receipt.accepted);
         assert_eq!(block.receipt_ids, std::slice::from_ref(&receipt.tx_id));

@@ -1591,13 +1591,25 @@ pub fn verify_governance_replay_package(
             } else {
                 None
             };
+            // This offline package supplies a verified update and its two registries.
+            let expected = validator_registry_update_new_validators(&update);
+            let projected;
+            let (names, signing_registry) = if genesis.compact_votes_at(evidence.height) {
+                let mut history = GovernanceState::new(genesis.validator_count);
+                set_active_validator_ids(&mut history, expected.clone())?;
+                history.validator_registry_updates.push(update.clone());
+                projected = consensus_artifacts::vote_registry_at(&history, &registry, evidence.height)?;
+                (&projected.0, &projected.1)
+            } else {
+                (&expected, &registry)
+            };
             verify_external_block_certificate(
                 &genesis,
                 &evidence,
                 &certificate,
                 expected_proposal_hash.as_deref(),
-                &registry,
-                &validator_registry_update_new_validators(&update),
+                signing_registry,
+                names,
             )?;
             if certificate.certificate.registry_root != update.new_registry_root {
                 return Err(io::Error::new(

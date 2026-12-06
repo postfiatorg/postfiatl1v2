@@ -133,6 +133,7 @@ fn recover_both_assets_and_spend_across_rollover_from_python() {
         let text = |k: &str| p[k].as_str().unwrap().to_owned();
         let method = req["method"].as_str().unwrap();
         let allowed: &[&str] = match method {
+            "status" => &[],
             "private_pool_snapshot" => &["pool_id"],
             "private_pool_page" => &["snapshot_token", "section", "limit", "cursor"],
             "blocks" => &["from_height", "limit"],
@@ -155,6 +156,13 @@ fn recover_both_assets_and_spend_across_rollover_from_python() {
             .keys()
             .all(|k| allowed.contains(&k.as_str())));
         let out = match method {
+            "status" => serde_json::to_value(
+                status(NodeOptions {
+                    data_dir: f.dir.clone(),
+                })
+                .unwrap(),
+            )
+            .unwrap(),
             "private_pool_snapshot" => serde_json::to_value(
                 private_pool_snapshot_from(
                     PrivatePoolSnapshotOptions {

@@ -70,10 +70,10 @@ fn signed_proposal(
         valid_qc: None,
         timeout_certificate_id: None,
         proposer,
-        signature: empty_signature(&validators.validators[index]),
+        signature: empty_signature(&validators.validators[index]).into(),
     };
     let message = consensus_v2_proposal_signing_bytes(&proposal).expect("proposal bytes");
-    proposal.signature.signature_hex = bytes_to_hex(
+    proposal.signature.legacy_mut().unwrap().signature_hex = bytes_to_hex(
         &ml_dsa_65_sign_with_context(
             &keys[index].private_key,
             &message,
@@ -197,7 +197,7 @@ fn signed_block_record(
                 validators: Vec::new(),
                 quorum: 0,
                 registry_root: String::new(),
-                votes: Vec::new(),
+                votes: Vec::new().into(),
             },
             consensus_v2_commit: Some(ConsensusV2Commit {
                 schema: CONSENSUS_V2_COMMIT_SCHEMA.to_string(),
@@ -377,7 +377,7 @@ fn fixture() -> PfUsdcEgressProofWitnessV1 {
                 validators: Vec::new(),
                 quorum: 0,
                 registry_root: String::new(),
-                votes: Vec::new(),
+                votes: Vec::new().into(),
             },
             consensus_v2_commit: Some(commit),
             block_hash: block_ref.block_id.clone(),
@@ -530,6 +530,8 @@ fn exact_finalized_egress_witness_accepts_and_binds_every_boundary() {
         .expect("commit")
         .precommit_qc
         .votes
+        .legacy_mut()
+        .unwrap()
         .pop();
     assert!(verify_egress_witness_v1(&under_quorum).is_err());
 }
@@ -578,6 +580,8 @@ fn checkpoint_only_proof_advances_without_a_withdrawal() {
         .expect("commit")
         .precommit_qc
         .votes
+        .legacy_mut()
+        .unwrap()
         .pop();
     assert!(verify_checkpoint_witness_v1(&under_quorum).is_err());
 }
@@ -653,6 +657,8 @@ fn bounded_finality_ancestry_advances_over_unrelated_blocks() {
         .expect("ancestry commit")
         .precommit_qc
         .votes
+        .legacy_mut()
+        .unwrap()
         .pop();
     assert!(verify_egress_witness_v1(&under_quorum_ancestry).is_err());
 
@@ -664,7 +670,7 @@ fn bounded_finality_ancestry_advances_over_unrelated_blocks() {
         .as_mut()
         .expect("ancestry commit")
         .precommit_qc;
-    ancestry_qc.votes[1] = ancestry_qc.votes[0].clone();
+    ancestry_qc.votes.legacy_mut().unwrap()[1] = ancestry_qc.votes.legacy().unwrap()[0].clone();
     assert!(verify_egress_witness_v1(&duplicate_ancestry_vote).is_err());
 
     let mut wrong_ancestry_committee = valid.clone();
@@ -681,6 +687,8 @@ fn bounded_finality_ancestry_advances_over_unrelated_blocks() {
         .expect("target commit")
         .precommit_qc
         .votes
+        .legacy_mut()
+        .unwrap()
         .clear();
     assert!(verify_egress_witness_v1(&target_prepare_only).is_err());
 
@@ -691,8 +699,13 @@ fn bounded_finality_ancestry_advances_over_unrelated_blocks() {
         .consensus_v2_commit
         .as_mut()
         .expect("target commit");
-    target_commit.prepare_qc.votes.clear();
-    target_commit.precommit_qc.votes.clear();
+    target_commit.prepare_qc.votes.legacy_mut().unwrap().clear();
+    target_commit
+        .precommit_qc
+        .votes
+        .legacy_mut()
+        .unwrap()
+        .clear();
     assert!(verify_egress_witness_v1(&target_proposal_only).is_err());
 }
 

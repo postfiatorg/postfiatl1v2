@@ -343,7 +343,7 @@
                 header.block_time_ms,
                 header
                     .certificate
-                    .votes
+                    .votes.legacy().unwrap()
                     .iter()
                     .map(|vote| vote.validator.as_str())
                     .collect::<Vec<_>>(),

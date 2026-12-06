@@ -4209,6 +4209,30 @@
         validate_response_kind(&archive_window, RpcResponseKind::ArchiveWindow)
             .expect("valid archive window");
 
+        let names = vec!["validator-0".to_owned()];
+        let ctx = FinalityCommitteeAtHeight {
+            height: 1, genesis_hash: hex96, activation_height: Some(1),
+            validators: &names, registry_root: hex96,
+        };
+        let signature = "ab".repeat(3309);
+        let set = postfiat_types::compact_vote::CompactVoteSet::from_signatures(
+            postfiat_types::compact_vote::CompactVoteSetKind::BlockCertificate, hex96, &names,
+            [("validator-0", ML_DSA_65_ALGORITHM, signature.as_str())].into_iter(),
+        ).unwrap();
+        let check_range = |mut response: RpcResponse, validate: fn(&RpcResponse, &[FinalityCommitteeAtHeight]) -> Result<(), RpcResponseValidationError>| {
+            let cert = response.result.as_mut().unwrap()["blocks"][0]["header"]["certificate"].as_object_mut().unwrap();
+            cert.remove("votes");
+            cert.insert("vote_set".into(), json!(set.to_base64().unwrap()));
+            validate(&response, std::slice::from_ref(&ctx)).expect("compact block range");
+            assert!(validate(&response, &[]).is_err());
+            let wrong_height = FinalityCommitteeAtHeight { height: 2, ..ctx };
+            assert!(validate(&response, &[wrong_height]).is_err());
+            let wrong_genesis = FinalityCommitteeAtHeight { genesis_hash: "unknown", ..ctx };
+            assert!(validate(&response, &[wrong_genesis]).is_err());
+        };
+        check_range(ledger.clone(), validate_ledger_response_at);
+        check_range(archive_window.clone(), validate_archive_window_response_at);
+
         let archive_context = BatchArchiveValidationContext {
             chain_id: "postfiat-local".to_string(),
             genesis_hash: hex96.to_string(),
