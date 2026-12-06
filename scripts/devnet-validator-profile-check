@@ -64,7 +64,12 @@ short_lane = args.external_lane and not args.extended_accounts
 checkpoint_height = 9 if short_lane else 82
 prune_height = 17 if short_lane else 87
 binary = args.binary.resolve(strict=True)
-fixtures = args.fixture_dir
+args.work_dir = args.work_dir.resolve(strict=True)
+if args.root_wallet:
+    args.root_wallet = args.root_wallet.resolve(strict=True)
+if args.fixture_tool:
+    args.fixture_tool = args.fixture_tool.resolve(strict=True)
+fixtures = args.fixture_dir.resolve(strict=True) if args.fixture_dir else None
 if args.rehearse and fixtures is None:
     parser.error("--rehearse requires --fixture-dir")
 if args.external_lane:

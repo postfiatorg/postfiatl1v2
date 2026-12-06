@@ -92,7 +92,7 @@ def route_operation(step, ledger, owner, holder, settlement, submit):
             )
         )
     elif step == 6:
-        if any(a["address"] == holder for a in ledger["nav_attestors"]):
+        if any(a["address"] == holder for a in ledger.get("nav_attestors", [])):
             submit(
                 dict(
                     operation="fund_protection",
