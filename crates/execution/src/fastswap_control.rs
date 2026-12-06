@@ -41,6 +41,7 @@ pub fn execute_fastswap_governance_bootstrap(
     bootstrap: &FastSwapGovernanceBootstrapV1,
     finalized_height: u64,
 ) -> Result<(), FastSwapControlError> {
+    audit_ledger_fixture!(ledger, "execute_fastswap_governance_bootstrap", execute_fastswap_governance_bootstrap(ledger, bootstrap, finalized_height));
     bootstrap
         .validate_payload()
         .map_err(|_| FastSwapControlError::InvalidBootstrap)?;
@@ -158,6 +159,7 @@ pub fn execute_fastlane_control_with_compatibility(
     finalized_height: u64,
     compatibility: crate::AssetExecutionCompatibility,
 ) -> Result<(), FastSwapControlError> {
+    audit_ledger_fixture!(ledger, "execute_fastlane_control_with_compatibility", execute_fastlane_control_with_compatibility(ledger, certificate, finalized_height, compatibility));
     if matches!(
         certificate.action,
         FastLaneControlActionV1::RevokeHolderPermit { .. }
@@ -231,6 +233,7 @@ pub fn register_fastlane_asset_rule(
     ledger: &mut LedgerState,
     rule: FastAssetRuleV1,
 ) -> Result<(), FastSwapControlError> {
+    audit_ledger_fixture!(ledger, "register_fastlane_asset_rule", register_fastlane_asset_rule(ledger, rule.clone()));
     let hash = rule
         .rule_hash()
         .map_err(|_| FastSwapControlError::InvalidRule)?;
@@ -285,6 +288,7 @@ pub fn register_fastlane_holder_permit(
     ledger: &mut LedgerState,
     permit: FastHolderPermitV1,
 ) -> Result<(), FastSwapControlError> {
+    audit_ledger_fixture!(ledger, "register_fastlane_holder_permit", register_fastlane_holder_permit(ledger, permit.clone()));
     let permit_id = permit
         .computed_id()
         .map_err(|_| FastSwapControlError::InvalidHolderPermit)?;
@@ -319,6 +323,7 @@ pub fn register_fastswap_policy(
     ledger: &mut LedgerState,
     policy: FastSwapPolicySnapshotV1,
 ) -> Result<(), FastSwapControlError> {
+    audit_ledger_fixture!(ledger, "register_fastswap_policy", register_fastswap_policy(ledger, policy.clone()));
     policy
         .validate()
         .map_err(|_| FastSwapControlError::InvalidPolicy)?;
@@ -368,6 +373,7 @@ pub fn apply_fastlane_prepare_fence(
     ledger: &mut LedgerState,
     fence: FastLanePrepareFenceV1,
 ) -> Result<(), FastSwapControlError> {
+    audit_ledger_fixture!(ledger, "apply_fastlane_prepare_fence", apply_fastlane_prepare_fence(ledger, fence.clone()));
     if fence.finalized_primary_height == 0
         || !ledger
             .fastswap_committees
@@ -402,6 +408,7 @@ pub fn register_fastswap_committee(
     committee: FastSwapCommitteeV1,
     final_checkpoint: Option<&FastLaneCheckpointCertificateV1>,
 ) -> Result<(), FastSwapControlError> {
+    audit_ledger_fixture!(ledger, "register_fastswap_committee", register_fastswap_committee(ledger, committee.clone(), final_checkpoint));
     committee
         .validate()
         .map_err(|_| FastSwapControlError::InvalidCommittee)?;

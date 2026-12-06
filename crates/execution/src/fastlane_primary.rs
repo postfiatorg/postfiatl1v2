@@ -100,6 +100,7 @@ pub fn execute_fastlane_primary_transaction_with_compatibility(
     finalized_height: u64,
     compatibility: crate::AssetExecutionCompatibility,
 ) -> Receipt {
+    audit_ledger_fixture!(ledger, "execute_fastlane_primary_transaction_with_compatibility", execute_fastlane_primary_transaction_with_compatibility(ledger, transaction, finalized_height, compatibility));
     let tx_id = match transaction.tx_id() {
         Ok(id) => bytes_to_hex(&id.0),
         Err(error) => {
@@ -710,16 +711,15 @@ mod tests {
             public_key_hex: None,
             flags: 0,
         }]);
-        ledger.owned_objects = postfiat_types::ledger_vec(vec![
-            OwnedObject {
-                id: "occupied-object".to_string(),
+        ledger.owned_objects = postfiat_types::ledger_vec((0..postfiat_types::MAX_OWNED_OBJECTS)
+            .map(|index| OwnedObject {
+                id: format!("occupied-object-{index}"),
                 version: 1,
                 owner_pubkey_hex: "occupied-owner".to_string(),
                 value: 1,
                 asset: "PFT".to_string(),
-            };
-            postfiat_types::MAX_OWNED_OBJECTS
-        ]);
+            })
+            .collect());
         let account_before = ledger.accounts[0].clone();
         let deposit = OwnedDepositV1 {
             domain: FastSwapChainDomainV1 {

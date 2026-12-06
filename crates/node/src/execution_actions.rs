@@ -140,6 +140,7 @@ pub(super) fn execute_transparent_batch_with_orchard(
         let receipts = run(ledger);
         assert_eq!(receipts, run(&mut other));
         audit::equal(ledger, &other);
+        crate::keyed_ledger::fixture_audit::record_kinds(batch);
         return receipts;
     }
 
@@ -1363,6 +1364,7 @@ pub(super) fn execute_governance_batch_with_replay(
         assert_eq!(receipts, run(&mut other_governance, other.as_mut()));
         assert_eq!(*governance, other_governance);
         if let (Some(a), Some(b)) = (ledger.as_deref(), other.as_ref()) { audit::equal(a, b); }
+        crate::keyed_ledger::fixture_audit::record_kinds(batch);
         return receipts;
     }
 
@@ -4158,6 +4160,7 @@ pub(super) fn execute_shielded_batch(
         assert_eq!(receipts, run(&mut other, &mut other_shielded));
         audit::equal(ledger, &other);
         assert_eq!(*shielded, other_shielded);
+        crate::keyed_ledger::fixture_audit::record_kinds(batch);
         return receipts;
     }
 
@@ -5886,6 +5889,7 @@ pub(super) fn execute_bridge_batch(
         let receipts = run(bridge);
         assert_eq!(receipts, run(&mut other));
         assert_eq!(*bridge, other);
+        crate::keyed_ledger::fixture_audit::record_kinds(batch);
         return receipts;
     }
 

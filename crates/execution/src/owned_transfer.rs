@@ -417,6 +417,7 @@ pub fn apply_owned_certificate(
     expected_domain: &postfiat_types::OwnedCertificateDomain,
     quorum: usize,
 ) -> Result<OwnedTransferOutcome, OwnedTransferError> {
+    audit_ledger_fixture!(ledger, "apply_owned_certificate", apply_owned_certificate(ledger, cert, validator_pks, expected_domain, quorum));
     if &cert.order.domain != expected_domain || !valid_owned_certificate_domain(expected_domain) {
         return Err(OwnedTransferError::InvalidDomain);
     }
@@ -440,6 +441,7 @@ pub fn apply_owned_unwrap_certificate(
     expected_domain: &postfiat_types::OwnedCertificateDomain,
     quorum: usize,
 ) -> Result<OwnedUnwrapOutcome, OwnedTransferError> {
+    audit_ledger_fixture!(ledger, "apply_owned_unwrap_certificate", apply_owned_unwrap_certificate(ledger, cert, validator_pks, expected_domain, quorum));
     if &cert.order.domain != expected_domain || !valid_owned_certificate_domain(expected_domain) {
         return Err(OwnedTransferError::InvalidDomain);
     }
@@ -486,6 +488,7 @@ pub(crate) fn apply_owned_transfer_with_cap_v2(
     owner_pubkey_hex: &str,
     cap_v2: bool,
 ) -> Result<OwnedTransferOutcome, OwnedTransferError> {
+    audit_ledger_fixture!(ledger, "apply_owned_transfer_with_cap_v2", apply_owned_transfer_with_cap_v2(ledger, order, owner_pubkey_hex, cap_v2));
     let mut consume_indices =
         prepare_owned_transfer_with_cap_v2(ledger, order, owner_pubkey_hex, cap_v2)?;
 
@@ -625,6 +628,7 @@ pub(crate) fn apply_owned_unwrap_with_cap_v2(
     owner_pubkey_hex: &str,
     cap_v2: bool,
 ) -> Result<OwnedUnwrapOutcome, OwnedTransferError> {
+    audit_ledger_fixture!(ledger, "apply_owned_unwrap_with_cap_v2", apply_owned_unwrap_with_cap_v2(ledger, order, owner_pubkey_hex, cap_v2));
     let (mut consume_indices, input_value) =
         prepare_owned_unwrap(ledger, order, owner_pubkey_hex)?;
     let required = order
@@ -884,6 +888,7 @@ pub fn apply_owned_deposit(
     signed: &postfiat_types::SignedOwnedDepositV1,
     finalized_height: u64,
 ) -> Result<postfiat_types::OwnedObject, OwnedTransferError> {
+    audit_ledger_fixture!(ledger, "apply_owned_deposit", apply_owned_deposit(ledger, signed, finalized_height));
     let deposit = &signed.deposit;
     if deposit.asset != OWNED_NATIVE_ASSET {
         return Err(OwnedTransferError::UnsupportedAsset);

@@ -36,7 +36,8 @@ pub(crate) fn reload(ledger: &LedgerState) -> LedgerState {
         Limits {
             record: 128 << 20,
             stage: 256 << 20,
-            resident: 512 << 20,
+            // This cap includes the entire test process, including proof parameters.
+            resident: 16usize << 30,
             leases: 2,
             disk_reserve: 0,
         },
@@ -57,4 +58,48 @@ pub(crate) fn equal(original: &LedgerState, restored: &LedgerState) {
         super::full_root(original).unwrap(),
         super::full_root(restored).unwrap()
     );
+}
+
+/// Record only operation labels, once per process, after the two executions agree.
+pub(crate) fn record_kinds(batch: &impl serde::Serialize) {
+    use std::{
+        collections::BTreeSet,
+        io::Write,
+        sync::{LazyLock, Mutex},
+    };
+    let Some(path) = std::env::var_os("POSTFIAT_TEST_LEDGER_KIND_LOG") else {
+        return;
+    };
+    static SEEN: LazyLock<Mutex<BTreeSet<String>>> = LazyLock::new(Default::default);
+    let value = serde_json::to_value(batch).unwrap();
+    let mut seen = SEEN.lock().unwrap();
+    for (field, rows) in value.as_object().unwrap() {
+        let Some(rows) = rows.as_array() else {
+            continue;
+        };
+        for row in rows {
+            let kind = row
+                .get("kind")
+                .and_then(|s| s.as_str())
+                .or_else(|| {
+                    row.pointer("/unsigned/operation/operation")
+                        .and_then(|s| s.as_str())
+                })
+                .or_else(|| row.pointer("/unsigned/operation").and_then(|s| s.as_str()))
+                .or_else(|| row.pointer("/operation/kind").and_then(|s| s.as_str()))
+                .unwrap_or(field);
+            let label = format!("{field}/{kind}");
+            if seen.insert(label.clone()) {
+                writeln!(
+                    std::fs::OpenOptions::new()
+                        .append(true)
+                        .create(true)
+                        .open(&path)
+                        .unwrap(),
+                    "{label}"
+                )
+                .unwrap();
+            }
+        }
+    }
 }

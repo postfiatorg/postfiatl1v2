@@ -258,6 +258,7 @@ pub fn execute_fastlane_redeem(
     committee: &FastSwapCommitteeV1,
     committee_redemption_authorized: bool,
 ) -> Result<FastLaneRedeemReceiptV1, FastLaneBridgeError> {
+    audit_ledger_fixture!(ledger, "execute_fastlane_redeem", execute_fastlane_redeem(ledger, signed, committee, committee_redemption_authorized));
     if signed.claim.committee != committee.domain
         || signed.exit_effects_qc.effects.claim != signed.claim
     {
@@ -386,6 +387,7 @@ pub fn execute_fastlane_deposit_with_compatibility(
     finalized_height: u64,
     compatibility: crate::AssetExecutionCompatibility,
 ) -> Result<FastLaneDepositReceiptV1, FastLaneBridgeError> {
+    audit_ledger_fixture!(ledger, "execute_fastlane_deposit_with_compatibility", execute_fastlane_deposit_with_compatibility(ledger, signed, expected_domain, rule, finalized_height, compatibility));
     let deposit = &signed.deposit;
     if &deposit.domain != expected_domain {
         return Err(FastLaneBridgeError::DomainMismatch);
