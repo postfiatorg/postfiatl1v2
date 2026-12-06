@@ -548,6 +548,8 @@ def account_batch(height, i):
                 submit,
                 run,
                 run_dir,
+                dirs,
+                fixtures,
             )
         elif args.external_lane and height == prune_height:
             offer = next(
@@ -1094,7 +1096,7 @@ try:
     if short_lane:
         del governance_files[25]
     if args.external_lane:
-        last = prune_height + 24
+        last = prune_height + 32
         governance_files[checkpoint_height + 3] = "assets-governance.json"
         governance_files[checkpoint_height] = "checkpoint-bootstrap.json"
     for h in range(1, last + 1):

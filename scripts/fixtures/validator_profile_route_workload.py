@@ -28,7 +28,9 @@ def primary_policy(epoch, packet, spread_recipient=None):
     return policy
 
 
-def route_operation(step, ledger, owner, holder, settlement, submit, run, work):
+def route_operation(
+    step, ledger, owner, holder, settlement, submit, run, work, dirs, fixtures
+):
     def holder_tx(operation):
         submit(operation, sender=holder, key="second-daily.json")
 
@@ -41,6 +43,7 @@ def route_operation(step, ledger, owner, holder, settlement, submit, run, work):
                 operation="asset_create",
                 issuer=owner,
                 code="ROUTE",
+                freeze_enabled=True,
                 version=1,
                 precision=6,
             )
@@ -176,6 +179,42 @@ def route_operation(step, ledger, owner, holder, settlement, submit, run, work):
             )
         else:
             submit(dict(operation="nav_epoch_finalize", **issued, **epoch))
+    elif step in (26, 27, 29):
+        from .validator_profile_route_checkpoint import checkpoint_operation
+
+        active = next(
+            r
+            for r in ledger["pftl_uniswap_routes"]
+            if r["route_id"] == route["route_id"]
+        )
+        submit(
+            checkpoint_operation(
+                run, dirs, fixtures, work, ledger, active, owner, holder, step
+            )
+        )
+    elif step in (28, 30):
+        line = next(
+            line
+            for line in ledger["trustlines"]
+            if line["account"] == holder and line["asset_id"] == nav
+        )
+        submit(
+            dict(
+                operation="trust_set",
+                **issued,
+                account=holder,
+                limit=line["limit"],
+                reserve_paid=line["reserve_paid"],
+                authorized=line["authorized"],
+                frozen=step == 28,
+            )
+        )
+    elif step in (31, 32):
+        op = dict(asset_id=nav, recipient=holder, amount=1)
+        if step == 31:
+            holder_tx(dict(operation="bridge_hold_return", **op, burn=True))
+        else:
+            holder_tx(dict(operation="bridge_hold_claim", **op))
     elif step == 23:
         v2 = next(
             r
@@ -223,6 +262,12 @@ def route_operation(step, ledger, owner, holder, settlement, submit, run, work):
             )
         )
     elif step == 11:
+        from .validator_profile_route_checkpoint import (
+            CONTROLLER_CODE,
+            WRAPPED_CODE,
+            keccak,
+        )
+
         committee = ledger["fastswap_committees"][0]["domain"]
         submit(
             dict(
@@ -250,8 +295,8 @@ def route_operation(step, ledger, owner, holder, settlement, submit, run, work):
                     authority_epoch=committee["committee_epoch"],
                     committee_root=committee["committee_root"],
                     minimum_confirmations=64,
-                    handoff_controller_code_hash=[0x4D] * 32,
-                    wrapped_navcoin_code_hash=[0x3C] * 32,
+                    handoff_controller_code_hash=list(keccak(CONTROLLER_CODE)),
+                    wrapped_navcoin_code_hash=list(keccak(WRAPPED_CODE)),
                 ),
                 primary_market_policy=primary_policy(1, packet),
             )
@@ -285,8 +330,8 @@ def route_operation(step, ledger, owner, holder, settlement, submit, run, work):
                     **policy,
                     reservation_id=reservation,
                     ethereum_recipient="0x" + "55" * 20,
-                    mint_amount_atoms=2,
-                    max_settlement_value_atoms=2,
+                    mint_amount_atoms=4,
+                    max_settlement_value_atoms=4,
                     expires_at_height=400,
                 )
             )
@@ -308,7 +353,7 @@ def route_operation(step, ledger, owner, holder, settlement, submit, run, work):
                     reservation_id=reservation,
                     subscription_nonce="41" * 32,
                     settlement_asset_id=settlement,
-                    settlement_value_atoms=2,
+                    settlement_value_atoms=4,
                     pricing_nav_epoch=1,
                     pricing_reserve_packet_hash=packet,
                 )
@@ -341,7 +386,7 @@ def route_operation(step, ledger, owner, holder, settlement, submit, run, work):
                     expires_at_height=400,
                 )
             )
-        elif step == 19:
+        elif step in (19, 25):
             from eth_hash.auto import keccak
 
             active = next(
@@ -351,7 +396,7 @@ def route_operation(step, ledger, owner, holder, settlement, submit, run, work):
             )
             mint = dict(
                 route_config_digest=active["route_config_digest"],
-                source_packet_hash="46" * 48,
+                source_packet_hash=("46" if step == 19 else "48") * 48,
                 reservation_id=reservation,
                 source_receipt_hash="01" * 48,
                 source_receipt_root="02" * 48,
@@ -364,7 +409,7 @@ def route_operation(step, ledger, owner, holder, settlement, submit, run, work):
                 route_epoch=2,
                 pricing_nav_epoch=1,
                 deadline_seconds=2000000000,
-                nonce="47" * 32,
+                nonce=("47" if step == 19 else "48") * 32,
                 destination_chain_id=active["ethereum_chain_id"],
                 destination_controller=active["handoff_controller"],
                 wrapped_token=active["wrapped_navcoin_token"],

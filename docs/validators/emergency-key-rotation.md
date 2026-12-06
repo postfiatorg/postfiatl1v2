@@ -53,7 +53,7 @@ To schedule committee-wide voting retirement, use `retire FIRST_EFFECTIVE` in pl
 
 ### Reproduce the six-validator rehearsal
 
-Use a fresh local directory on a machine with Rust and Python. The checkpoint fixture uses the Python packages `rlp` and `eth-hash` with a Keccak backend. The commands start disposable loopback peers and generate their keys locally.
+Use a fresh local directory on a machine with Rust and Python. The checkpoint fixture uses the Python packages `rlp`, `eth-abi` and `eth-hash` with a Keccak backend. The commands start disposable loopback peers and generate their keys locally.
 
 ```bash
 work=$(mktemp -d)
