@@ -590,6 +590,11 @@ pub(super) fn verify_archived_payload(
             ),
         ));
     }
+    let direct = if genesis.root_account_hash.is_some() {
+        block.fastpay_pre_state_effects.len()
+    } else {
+        0
+    };
     match block.header.batch_kind.as_str() {
         "transparent" => {
             let batch: TransactionBatch = parse_archived_payload(block, archive_entry)?;
@@ -599,11 +604,6 @@ pub(super) fn verify_archived_payload(
                 &block.fastpay_pre_state_effects,
             )?;
             verify_archived_transparent_batch_id(genesis, block, &batch)?;
-            let direct = if genesis.root_account_hash.is_some() {
-                block.fastpay_pre_state_effects.len()
-            } else {
-                0
-            };
             verify_archived_payload_receipt_count(
                 block,
                 (batch.transaction_count() + direct) as u64,
@@ -627,7 +627,8 @@ pub(super) fn verify_archived_payload(
                     + batch.fastswap_bootstraps.len()
                     + batch.fastpay_recovery_bootstraps.len()
                     + batch.vault_bridge_route_profile_activations.len()
-                    + batch.account_policy_action_count()) as u64,
+                    + batch.account_policy_action_count()
+                    + direct) as u64,
             )
         }
         "shielded" => {
@@ -650,7 +651,7 @@ pub(super) fn verify_archived_payload(
             )?;
             verify_bridge_action_batch_id(genesis, &batch)?;
             verify_archived_payload_id(block, &batch.batch_id)?;
-            verify_archived_payload_receipt_count(block, batch.actions.len() as u64)
+            verify_archived_payload_receipt_count(block, (batch.actions.len() + direct) as u64)
         }
         other => Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -2393,7 +2394,12 @@ fn verify_replayed_blocks_observing(
                 ));
             }
         }
-        if genesis.root_account_hash.is_none() || block.header.batch_kind != "transparent" {
+        if genesis.root_account_hash.is_none()
+            || !matches!(
+                block.header.batch_kind.as_str(),
+                "transparent" | "governance" | "bridge"
+            )
+        {
             replay_confirmed_fastpay_fences_dependency_ordered(
                 &mut ledger,
                 &shielded,
@@ -3808,24 +3814,16 @@ pub(super) fn replay_archived_payload(
                     block.header.height,
                 )?;
             }
-            crate::execution_actions::governance_relay_account(
+            crate::account_direct::governance(
                 genesis,
                 state.ledger,
+                state.shielded,
+                state.governance,
                 &batch,
+                Some(state.validator_registry),
+                &block.fastpay_pre_state_effects,
                 block.header.height,
-            )
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            Ok(
-                crate::execution_actions::execute_governance_batch_with_replay(
-                    state.governance,
-                    Some(state.ledger),
-                    Some(genesis),
-                    &batch,
-                    block.header.height,
-                    true,
-                    state.shielded.asset_orchard_balances(),
-                    Some(state.validator_registry),
-                ),
+                true,
             )
         }
         "shielded" => {
@@ -3874,13 +3872,17 @@ pub(super) fn replay_archived_payload(
         }
         "bridge" => {
             let batch: BridgeActionBatch = parse_archived_payload(block, archive_entry)?;
-            Ok(execute_bridge_batch(
+            crate::account_direct::bridge(
                 genesis,
+                state.ledger,
+                state.shielded,
                 state.bridge,
+                state.governance,
                 &batch,
-                state.governance.bridge_witness_epoch,
                 state.validator_registry,
-            ))
+                &block.fastpay_pre_state_effects,
+                block.header.height,
+            )
         }
         other => Err(io::Error::new(
             io::ErrorKind::InvalidData,

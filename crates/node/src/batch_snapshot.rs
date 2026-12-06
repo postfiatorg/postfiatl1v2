@@ -1124,13 +1124,17 @@ pub fn apply_bridge_batch_with_replay(
         true,
     )?;
 
-    let receipts = execute_bridge_batch(
+    let receipts = crate::account_direct::bridge(
         &genesis,
+        &mut ledger,
+        &shielded,
         &mut bridge,
+        &governance,
         &batch,
-        governance.bridge_witness_epoch,
         &validator_registry,
-    );
+        &fastpay_pre_state_effects,
+        block_height,
+    )?;
     let consensus_proposal = build_block_proposal_from_state(BlockProposalPlan {
         genesis: &genesis,
         governance: &governance,

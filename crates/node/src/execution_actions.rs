@@ -292,50 +292,15 @@ pub(super) fn execute_transparent_batch_with_limits(
     let offset = batch.transactions.len() + batch.payments_v2.len();
     let mut accepted = vec![false; edits.len()];
     let mut receipts = Vec::with_capacity(batch.transaction_count() + effects.len());
-    let mut direct = [Vec::new(), Vec::new(), Vec::new()];
-    for effect in effects {
-        let cert = effect.certificate.as_ref().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "missing direct certificate")
-        })?;
-        let guarded = postfiat_execution::fastpay_certificate_root_authorized(&staged, cert)
-            .map_err(|error| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("direct owner phase: {error:?}"),
-                )
-            })?;
-        direct[if guarded { 1 } else { 2 }].push((effect, cert));
-    }
+    let direct = crate::account_direct::phases(&staged, effects)?;
     for (phase, confirmations) in direct.into_iter().enumerate() {
-        for (effect, cert) in confirmations {
-            crate::block_replay_wallet::validate_fastpay_anchor_height(
-                &staged,
-                std::slice::from_ref(effect),
-                block_height,
-            )?;
-            crate::replay_confirmed_fastpay_fence(
-                &mut staged,
-                shielded,
-                effect,
-                governance.fastpay_fee_v1_activation_height(),
-            )?;
-            let fee = match cert {
-                postfiat_types::FastPayCertificateV1::Transfer(tx) => tx.order.fee,
-                postfiat_types::FastPayCertificateV1::Unwrap(tx) => tx.order.fee,
-            };
-            let postfiat_types::FastPayRecoveryDecisionV1::Confirmed { order_digest, .. } =
-                &effect.decision
-            else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid direct decision",
-                ));
-            };
-            let mut receipt = Receipt::accepted(order_digest, "confirmed direct account order");
-            receipt.fee_charged = fee;
-            receipt.fee_burned = fee;
-            receipts.push(receipt);
-        }
+        receipts.extend(crate::account_direct::settle(
+            &mut staged,
+            shielded,
+            &confirmations,
+            governance.fastpay_fee_v1_activation_height(),
+            block_height,
+        )?);
         while inputs
             .peek()
             .is_some_and(|(p, _, _)| usize::from(*p) == phase)

@@ -5216,8 +5216,6 @@ fn build_governance_batch_proposal(
         .unwrap_or(read_validator_registry_file(
             &store.data_dir().join(VALIDATOR_REGISTRY_FILE),
         )?);
-    crate::execution_actions::governance_relay_account(&genesis, &ledger, &batch, block_height)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     crate::solana_exit_governance::verify_rotation_interlock(
         &genesis,
         &governance,
@@ -5232,16 +5230,17 @@ fn build_governance_batch_proposal(
     ensure_governance_batch_lifecycle_ready(&genesis, &batch, block_height)?;
     ensure_orchard_ingress_binding_v1_activation_earlier(&genesis, &governance, &batch)?;
     ensure_asset_orchard_sound_circuits_v1_activation_earlier(&governance, &batch)?;
-    let receipts = crate::execution_actions::execute_governance_batch_with_replay(
+    let receipts = crate::account_direct::governance(
+        &genesis,
+        &mut ledger,
+        &shielded,
         &mut governance,
-        Some(&mut ledger),
-        Some(&genesis),
         &batch,
+        Some(&registry),
+        &fastpay_pre_state_effects,
         block_height,
         false,
-        shielded.asset_orchard_balances(),
-        Some(&registry),
-    );
+    )?;
     let (proposed_ordered_batches, ordered_history) =
         proposed_ordered_state(store, &genesis, &batch.batch_id, block_height)?;
     build_block_proposal_from_state(BlockProposalPlan {
@@ -5452,13 +5451,17 @@ fn build_bridge_batch_proposal(
         .as_ref()
         .unwrap_or(&validator_registry);
 
-    let receipts = execute_bridge_batch(
+    let receipts = crate::account_direct::bridge(
         &genesis,
+        &mut ledger,
+        &shielded,
         &mut bridge,
+        &governance,
         &batch,
-        governance.bridge_witness_epoch,
         execution_validator_registry,
-    );
+        &fastpay_pre_state_effects,
+        block_height,
+    )?;
     let (proposed_ordered_batches, ordered_history) =
         proposed_ordered_state(store, &genesis, &batch.batch_id, block_height)?;
     build_block_proposal_from_state(BlockProposalPlan {

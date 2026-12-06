@@ -30,8 +30,9 @@ fn commit_control(dir: &Path, signed: &str) {
         certificate_file: None,
     })
     .unwrap();
-    assert_eq!(receipts.len(), 1);
-    assert!(receipts[0].accepted, "{receipts:?}");
+    let tx: SignedAssetTransaction = serde_json::from_str(signed).unwrap();
+    assert!(receipts.iter().any(|r| r.tx_id == asset_transaction_tx_id(&tx)));
+    assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
 }
 
 #[test]
@@ -415,6 +416,41 @@ fn exercise_epoch(transactional: bool, deposit_only: bool) {
         assert_eq!(local_suffix, before);
     }
 
+    if !transactional {
+        // Each independent chain anchors the same quorum certificate beside a
+        // different payload and must reproduce its receipt and supply on replay.
+        for kind in ["bridge", "governance"] {
+            let dir = root_dir.join(format!("ordered-{kind}"));
+            copy_fastpay_node_dir(&first, &dir);
+            let options = NodeOptions { data_dir: dir.clone() };
+            owned_unwrap_apply_v3(options.clone(), &cert_json, &validators[0]).unwrap();
+            let batch_file = dir.join("section.batch.json");
+            let apply = ApplyBatchOptions {data_dir:dir.clone(),batch_file:batch_file.clone(),certificate_file:None};
+            let receipts = if kind == "bridge" {
+                create_bridge_domain_batch(BridgeDomainBatchOptions {
+                    data_dir:dir.clone(),domain_id:"account-bridge".into(),name:"Local bridge".into(),
+                    source_chain:String::new(),target_chain:String::new(),bridge_id:String::new(),door_account:String::new(),
+                    inbound_cap:100, outbound_cap:100, batch_file,
+                }).unwrap();
+                apply_bridge_batch(apply).unwrap()
+            } else {
+                let approval: postfiat_types::root_accounts::GovernanceApproval = serde_json::from_value(
+                    serde_json::json!({"nonce":2, "inclusion_height":tip+1, "retire_everyday_at":tip+12})
+                ).unwrap();
+                let id = postfiat_types::root_accounts::account_policy_batch_id(domain.chain_hash, &domain.genesis, &approval).unwrap();
+                let mut policy = GovernanceActionBatch::new(id, Vec::new());
+                policy.root_approval = Some(approval);
+                governor.approve(&domain, &mut policy, "account-governor", 0).unwrap();
+                atomic_write(&batch_file,serde_json::to_vec(&policy).unwrap()).unwrap();
+                apply_governance_batch(apply).unwrap()
+            };
+            assert_eq!(receipts.len(),2,"{kind}: {receipts:?}");
+            assert!(receipts.iter().all(|r|r.accepted),"{kind}: {receipts:?}");
+            assert_eq!(receipts[0].tx_id,postfiat_execution::fastpay_unwrap_order_digest_v3(&cert.order));
+            assert_eq!(receipts[0].fee_burned,1);
+            assert_eq!(verify_blocks(options).unwrap().block_count,(tip+1) as usize);
+        }
+    }
     // Member zero anchors its applied certificate in the actual replacement block.
     owned_unwrap_apply_v3(options(0), &cert_json, &validators[0]).unwrap();
     for (i, id) in validators.iter().enumerate() {

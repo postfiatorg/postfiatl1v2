@@ -2856,7 +2856,6 @@ fn apply_governance_batch_internal(
     let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
         &store, &genesis, &mut ledger, &shielded, &batch, supplied_effects, true,
     )?;
-    crate::execution_actions::governance_relay_account(&genesis, &ledger, &batch, block_height).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     crate::solana_exit_governance::verify_rotation_interlock(
         &genesis, &governance, &ledger, parent_numbered_count, &batch, block_height,
     )?;
@@ -2894,16 +2893,7 @@ fn apply_governance_batch_internal(
     ensure_governance_batch_lifecycle_ready(&genesis, &batch, block_height)?;
     ensure_orchard_ingress_binding_v1_activation_earlier(&genesis, &governance, &batch)?;
     ensure_asset_orchard_sound_circuits_v1_activation_earlier(&governance, &batch)?;
-    let receipts = crate::execution_actions::execute_governance_batch_with_replay(
-        &mut governance,
-        Some(&mut ledger),
-        Some(&genesis),
-        &batch,
-        block_height,
-        false,
-        shielded.asset_orchard_balances(),
-        verified_registry.as_ref(),
-    );
+    let receipts = crate::account_direct::governance(&genesis, &mut ledger, &shielded, &mut governance, &batch, verified_registry.as_ref(), &fastpay_pre_state_effects, block_height, false)?;
     let consensus_proposal = build_block_proposal_from_state(BlockProposalPlan {
         genesis: &genesis,
         governance: &governance,

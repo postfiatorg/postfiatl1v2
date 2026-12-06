@@ -118,6 +118,7 @@ pub(super) fn governance_work(batch: &GovernanceActionBatch) -> u64 {
 }
 
 impl BatchAccountWork for GovernanceActionBatch {
+    const ORDER_DIRECT_WITH_PAYLOAD: bool = true;
     fn checks_with_effects(&self, genesis: &Genesis, units: u64) -> io::Result<()> {
         check_total(genesis, units, governance_work(self))
     }
@@ -134,6 +135,7 @@ impl BatchAccountWork for ShieldedActionBatch {
 }
 
 impl BatchAccountWork for BridgeActionBatch {
+    const ORDER_DIRECT_WITH_PAYLOAD: bool = true;
     fn checks_with_effects(&self, genesis: &Genesis, units: u64) -> io::Result<()> {
         check_total(genesis, units, 0)
     }
