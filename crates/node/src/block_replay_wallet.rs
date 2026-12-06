@@ -1526,6 +1526,15 @@ pub(super) fn activate_validator_registry_updates_for_height(
             ));
         }
     }
+    if genesis.validator_profile.is_some() {
+        let (members, effective) =
+            consensus_artifacts::vote_registry_at(genesis, governance, registry, block_height)?;
+        if active_validator_ids(governance)? != members {
+            set_active_validator_ids(governance, members)?;
+        }
+        *registry = effective;
+        return Ok(());
+    }
     let due_updates = governance
         .validator_registry_updates
         .iter()

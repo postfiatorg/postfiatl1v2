@@ -15,6 +15,7 @@ pub const REGISTRATION_CONTEXT: &[u8] = b"postfiat-l1-v2/registry-control/v2";
 #[serde(deny_unknown_fields)]
 pub struct ValidatorBinding {
     pub validator_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub vote_key: String,
     pub emergency_key: String,
     pub link_key: String,
@@ -53,8 +54,12 @@ impl ValidatorBinding {
         }
         let mut out = vec![];
         put_bytes(&mut out, self.validator_id.as_bytes())?;
-        out.extend([1, compact_scheme_tag(ACTIVE)]);
-        put_bytes(&mut out, &public_key(ACTIVE, &self.vote_key)?)?;
+        if self.vote_key.is_empty() {
+            out.push(0);
+        } else {
+            out.extend([1, compact_scheme_tag(ACTIVE)]);
+            put_bytes(&mut out, &public_key(ACTIVE, &self.vote_key)?)?;
+        }
         out.extend([0, compact_scheme_tag(EMERGENCY)]);
         put_bytes(&mut out, &public_key(EMERGENCY, &self.emergency_key)?)?;
         out.push(compact_scheme_tag(EMERGENCY));
@@ -112,9 +117,13 @@ pub fn roster_digest<'a>(
     for m in members {
         if [&m.vote_key, &m.emergency_key, &m.link_key]
             .into_iter()
+            .filter(|k| !k.is_empty())
             .any(|k| !seen.insert(k))
         {
             return Err("validator public keys must be distinct across members and roles".into());
+        }
+        if scheme == ACTIVE && m.vote_key.is_empty() {
+            return Err("active roster needs an ML vote key".into());
         }
         out.extend(m.memberspec()?);
     }

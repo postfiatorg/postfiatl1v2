@@ -5,6 +5,16 @@ pub const GOVERNANCE_CONTEXT: &[u8] = b"postfiat-l1-v2/validator-governance/v2";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Change {
+    Admit {
+        binding: Box<ValidatorBinding>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vote_proof: Option<String>,
+        emergency_proof: String,
+        link_proof: String,
+    },
+    Remove {
+        validator_id: String,
+    },
     Rotate {
         validator_id: String,
         new_vote_key: String,
@@ -50,6 +60,21 @@ impl ValidatorEpoch {
 
     fn apply(&mut self, change: &ValidatorChange) -> Result<(), String> {
         match &change.change {
+            Change::Admit { binding, .. } => {
+                let index = self
+                    .members
+                    .binary_search_by(|m| m.validator_id.cmp(&binding.validator_id))
+                    .err()
+                    .ok_or("validator already admitted")?;
+                self.members.insert(index, (**binding).clone());
+            }
+            Change::Remove { validator_id } => {
+                let index = self
+                    .members
+                    .binary_search_by(|m| m.validator_id.cmp(validator_id))
+                    .map_err(|_| "validator is not on the roster")?;
+                self.members.remove(index);
+            }
             Change::Rotate {
                 validator_id,
                 new_vote_key,
@@ -135,6 +160,15 @@ impl ValidatorChange {
         msg.extend(self.first_effective.to_be_bytes());
         msg.extend(proof_bytes(&self.previous_roster, 48)?);
         match &self.change {
+            Change::Admit { binding, .. } => {
+                msg.extend([18, 0]);
+                put_bytes(&mut msg, &binding.memberspec()?)?;
+            }
+            Change::Remove { validator_id } => {
+                msg.extend([18, 2]);
+                put_bytes(&mut msg, validator_id.as_bytes())?;
+            }
+
             Change::Rotate {
                 validator_id,
                 new_vote_key,
@@ -170,6 +204,24 @@ impl ValidatorChange {
             msg.push(u8::from(proof.is_some()));
             if let Some(p) = proof {
                 put_bytes(&mut msg, &proof_bytes(p, scheme.signature_len())?)?;
+            }
+        }
+        if let Change::Admit {
+            vote_proof,
+            emergency_proof,
+            link_proof,
+            ..
+        } = &self.change
+        {
+            for (scheme, proof) in [
+                (ACTIVE, vote_proof.as_ref()),
+                (EMERGENCY, Some(emergency_proof)),
+                (EMERGENCY, Some(link_proof)),
+            ] {
+                msg.push(u8::from(proof.is_some()));
+                if let Some(proof) = proof {
+                    put_bytes(&mut msg, &proof_bytes(proof, scheme.signature_len())?)?;
+                }
             }
         }
         put_bytes(&mut msg, id.as_bytes())?;
@@ -222,7 +274,9 @@ impl ValidatorChange {
             .collect::<Vec<_>>();
         let mut epoch = profile.epoch_at(journal, included)?;
         match &self.change {
-            Change::Rotate { .. } if !pending.is_empty() => {
+            Change::Admit { .. } | Change::Remove { .. } | Change::Rotate { .. }
+                if !pending.is_empty() =>
+            {
                 return Err("validator change conflicts with pending schedule".into())
             }
             Change::Retire {
@@ -232,7 +286,7 @@ impl ValidatorChange {
                 let rotation = pending
                     .iter()
                     .copied()
-                    .find(|c| matches!(c.change, Change::Rotate { .. }));
+                    .find(|c| !matches!(c.change, Change::Retire { .. }));
                 if let Some(nonce) = cancel_rotation_nonce {
                     if rotation.map(|c| c.nonce) != Some(*nonce) {
                         return Err(
@@ -254,17 +308,65 @@ impl ValidatorChange {
             }
             _ => {}
         }
-        if epoch.scheme != ACTIVE || self.previous_roster != bytes_to_hex(&epoch.digest(hash)?) {
+        if (epoch.scheme != ACTIVE
+            && matches!(self.change, Change::Retire { .. } | Change::Rotate { .. }))
+            || self.previous_roster != bytes_to_hex(&epoch.digest(hash)?)
+        {
             return Err("validator change does not match the active suite and roster".into());
         }
         let body = self.signing_body(genesis_hash)?;
         match &self.change {
+            Change::Admit {
+                binding,
+                vote_proof,
+                emergency_proof,
+                link_proof,
+            } => {
+                if self.fallback_approval.is_some()
+                    || self.replacement_proof.is_some()
+                    || vote_proof.is_some() != (epoch.scheme == ACTIVE)
+                    || binding.vote_key.is_empty() == (epoch.scheme == ACTIVE)
+                {
+                    return Err("admission slots differ from the effective voting suite".into());
+                }
+                let claimed = [&binding.vote_key, &binding.emergency_key, &binding.link_key];
+                if claimed
+                    .into_iter()
+                    .filter(|k| !k.is_empty())
+                    .any(|k| profile.key_was_registered(journal, k))
+                {
+                    return Err("admission key already registered".into());
+                }
+                for (slot, scheme, key, proof) in [
+                    (0, ACTIVE, &binding.vote_key, vote_proof.as_ref()),
+                    (2, EMERGENCY, &binding.emergency_key, Some(emergency_proof)),
+                    (3, EMERGENCY, &binding.link_key, Some(link_proof)),
+                ] {
+                    if let Some(proof) = proof {
+                        let mut message = body.clone();
+                        message.push(slot);
+                        signature::verify(
+                            scheme,
+                            &public_key(scheme, key)?,
+                            REGISTRATION_CONTEXT,
+                            &message,
+                            &proof_bytes(proof, scheme.signature_len())?,
+                        )
+                        .map_err(|_| "invalid admission proof")?;
+                    }
+                }
+            }
+            Change::Remove { .. } => {
+                if self.fallback_approval.is_some() || self.replacement_proof.is_some() {
+                    return Err("unexpected key proof on removal".into());
+                }
+            }
+
             Change::Rotate {
                 validator_id,
                 new_vote_key,
             } => {
-                if profile.validators.iter().any(|v| v.binding.vote_key == *new_vote_key)
-                    || journal.iter().any(|c| matches!(&c.change, Change::Rotate { new_vote_key: prior, .. } if prior == new_vote_key)) {
+                if profile.key_was_registered(journal, new_vote_key) {
                     return Err("validator key already used".into());
                 }
                 let member = epoch
@@ -318,6 +420,26 @@ impl ValidatorChange {
 }
 
 impl ValidatorGenesis {
+    fn key_was_registered(&self, journal: &[ValidatorChange], key: &str) -> bool {
+        let contains = |binding: &ValidatorBinding| {
+            [&binding.vote_key, &binding.emergency_key, &binding.link_key]
+                .into_iter()
+                .any(|registered| registered == key)
+        };
+        self.governance
+            .iter()
+            .any(|member| member.public_key == key)
+            || self
+                .validators
+                .iter()
+                .any(|member| contains(&member.binding))
+            || journal.iter().any(|c| match &c.change {
+                Change::Rotate { new_vote_key, .. } => new_vote_key == key,
+                Change::Admit { binding, .. } => contains(binding),
+                _ => false,
+            })
+    }
+
     fn verify_approvals(
         &self,
         approvals: &[Approval],

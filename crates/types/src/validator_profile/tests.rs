@@ -184,4 +184,91 @@ fn registrations_rotation_and_retirement_follow_effective_heights() {
             &bytes_to_hex(&expected.public_key)
         );
     }
+    let successor_emergency = keygen(EMERGENCY).unwrap();
+    let successor_link = keygen(EMERGENCY).unwrap();
+    let retired = profile.epoch_at(&journal, 7).unwrap();
+    let mut admission = ValidatorChange {
+        nonce: 3,
+        first_effective: 9,
+        previous_roster: bytes_to_hex(&retired.digest(hash).unwrap()),
+        change: Change::Admit {
+            binding: Box::new(ValidatorBinding {
+                validator_id: "validator-2".into(),
+                vote_key: String::new(),
+                emergency_key: bytes_to_hex(&successor_emergency.public_key),
+                link_key: bytes_to_hex(&successor_link.public_key),
+            }),
+            vote_proof: None,
+            emergency_proof: String::new(),
+            link_proof: String::new(),
+        },
+        replacement_proof: None,
+        fallback_approval: None,
+        governance: vec![],
+    };
+    let body = admission.signing_body(&domain).unwrap();
+    if let Change::Admit {
+        emergency_proof,
+        link_proof,
+        ..
+    } = &mut admission.change
+    {
+        *emergency_proof = proof(
+            &successor_emergency,
+            REGISTRATION_CONTEXT,
+            &[body.as_slice(), &[2]].concat(),
+        );
+        *link_proof = proof(
+            &successor_link,
+            REGISTRATION_CONTEXT,
+            &[body.as_slice(), &[3]].concat(),
+        );
+    }
+    let authorize = |action: &mut ValidatorChange| {
+        action.governance = vec![Approval {
+            position: 0,
+            signature: proof(
+                &gov,
+                GOVERNANCE_CONTEXT,
+                &action.approval_message(&domain, "council-0").unwrap(),
+            ),
+        }];
+    };
+    authorize(&mut admission);
+    admission.check(&g, &domain, &journal, 8).unwrap();
+    let mut wrong = admission.clone();
+    if let Change::Admit {
+        emergency_proof,
+        link_proof,
+        ..
+    } = &mut wrong.change
+    {
+        std::mem::swap(emergency_proof, link_proof);
+    }
+    authorize(&mut wrong);
+    assert!(wrong.check(&g, &domain, &journal, 8).is_err());
+    journal.push(admission.clone());
+    assert_eq!(profile.epoch_at(&journal, 8).unwrap().members.len(), 1);
+    let expanded = profile.epoch_at(&journal, 9).unwrap();
+    assert_eq!(expanded.members.len(), 2);
+    let mut removal = ValidatorChange {
+        nonce: 4,
+        first_effective: 11,
+        previous_roster: bytes_to_hex(&expanded.digest(hash).unwrap()),
+        change: Change::Remove {
+            validator_id: "validator-2".into(),
+        },
+        replacement_proof: None,
+        fallback_approval: None,
+        governance: vec![],
+    };
+    authorize(&mut removal);
+    removal.check(&g, &domain, &journal, 10).unwrap();
+    journal.push(removal);
+    assert_eq!(profile.epoch_at(&journal, 10).unwrap().members.len(), 2);
+    assert_eq!(profile.epoch_at(&journal, 11).unwrap().members.len(), 1);
+    admission.nonce = 5;
+    admission.first_effective = 13;
+    authorize(&mut admission);
+    assert!(admission.check(&g, &domain, &journal, 12).is_err());
 }

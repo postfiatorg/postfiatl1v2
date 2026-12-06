@@ -1398,6 +1398,13 @@ fn validate_history_checkpoint_state(
         &checkpoint.governance,
         "history checkpoint",
     )?;
+    if genesis.validator_profile.is_some() {
+        let (names, registry) = consensus_artifacts::vote_registry_at(&genesis, &checkpoint.governance, &checkpoint.validator_registry, checkpoint.pruned_up_to_height)?;
+        if registry != checkpoint.validator_registry || names != active_validator_ids(&checkpoint.governance)? {
+            return Err(invalid_data("checkpoint registry differs from its effective profile roster"));
+        }
+        return validate_validator_registry_for_validators(&registry, &names);
+    }
     let checkpoint_registry = validator_registry_for_committed_block(
         &checkpoint.validator_registry,
         &checkpoint.governance,

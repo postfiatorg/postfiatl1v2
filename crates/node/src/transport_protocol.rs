@@ -56,12 +56,20 @@ pub(super) fn read_transport_json_file<T: DeserializeOwned>(
 #[cfg(feature = "new-devnet-accounts")]
 fn profile_link_key(data_dir: &Path, topology: &NetworkTopology, signer: &str) -> Result<Option<String>, String> {
     if !data_dir.join("genesis.json").try_exists().map_err(|e| e.to_string())? { return Ok(None); }
-    let genesis = postfiat_storage::NodeStore::new(data_dir).read_genesis().map_err(|e| e.to_string())?;
+    let store = postfiat_storage::NodeStore::new(data_dir);
+    let genesis = store.read_genesis().map_err(|e| e.to_string())?;
     let Some(profile) = &genesis.validator_profile else { return Ok(None) };
     if topology.genesis_hash != postfiat_execution::genesis_hash(&genesis) {
         return Err("transport domain differs from registered link domain".into());
     }
-    profile.validators.iter().find(|m| m.binding.validator_id == signer).map(|m| Some(m.binding.link_key.clone()))
+    let history = store.read_governance().map_err(|e| e.to_string())?;
+    let height = if history.validator_changes.is_empty() {
+        1
+    } else {
+        store.read_chain_tip().map_err(|e| e.to_string())?.height.checked_add(1).ok_or("link identity height overflow")?
+    };
+    let epoch = profile.epoch_at(&history.validator_changes, height)?;
+    epoch.members.into_iter().find(|m| m.validator_id == signer).map(|m| Some(m.link_key))
         .ok_or_else(|| "transport signer is not a registered link identity".into())
 }
 
