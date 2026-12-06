@@ -23,6 +23,7 @@ checks = [
     ("postfiat-execution", {"PFT_TEST_ROOT_ACCOUNTS": "1"}, []),
     ("postfiat-execution", {"PFT_TEST_REPLAY_ACCOUNT_FIXTURES": "1"}, []),
     ("postfiat-node", {}, ["solana_proofs_from_an_appointed_everyday_key"]),
+    ("postfiat-node", {}, ["six_member_fastpay_certificate_survives_root_key_replacement"]),
 ]
 failed = False
 for package, extra, filters in checks:
