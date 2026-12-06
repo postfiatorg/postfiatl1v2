@@ -2615,16 +2615,22 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
                 "root_profile_inactive",
             ));
         }
-        std::sync::Arc::new(
-            crate::mempool_proposals::protective_control_view(
-                &genesis,
-                &ledger,
-                &mempool,
-                block_height,
-                asset_execution_compatibility,
-            )
-            .0,
-        )
+        let (overlay, active) = crate::mempool_proposals::protective_control_view(
+            &genesis,
+            &ledger,
+            &mempool,
+            block_height,
+            asset_execution_compatibility,
+        );
+        if mempool.pending_asset_transactions.iter().any(|entry| {
+            entry.transaction.unsigned.source == options.source && active.contains(&entry.tx_id)
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "account already has a pending root control",
+            ));
+        }
+        std::sync::Arc::new(overlay)
     } else {
         let orchard_balances = if admission_view {
             store

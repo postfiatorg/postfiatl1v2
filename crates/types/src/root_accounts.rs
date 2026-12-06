@@ -39,7 +39,6 @@ pub struct KeyAppointment {
 
 pub const ROOT_VERIFY_FEE: u64 = 128;
 pub const MAX_ROOT_CONTROLS_PER_BATCH: usize = 4;
-pub const MAX_PENDING_ROOT_CONTROLS: usize = 32;
 
 pub const CONSENT_CONTEXT: &[u8] = b"postfiat.account.appointment.consent.v1";
 pub const MAX_ROOT_RPC_BYTES: usize = 80 * 1024;

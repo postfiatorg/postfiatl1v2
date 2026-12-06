@@ -1491,10 +1491,61 @@ fn root_controls_use_the_existing_mempool_and_block_executor() {
     let key_a = EverydayBackup::generate().unwrap();
     let everyday = EverydayBackup::generate().unwrap();
     let key_b = everyday.restore().unwrap();
+    let include_pending = |name: &str, count| {
+        let batch_file = parent.join(format!("{name}.json"));
+        create_mempool_batch(MempoolBatchOptions {
+            data_dir: data_dir.clone(),
+            batch_file: batch_file.clone(),
+            max_transactions: count,
+        })
+        .unwrap();
+        let receipts = apply_batch(ApplyBatchOptions {
+            data_dir: data_dir.clone(),
+            batch_file,
+            certificate_file: None,
+        })
+        .unwrap();
+        assert_eq!(receipts.len(), count);
+        assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
+    };
+    let peer = RootBackup::generate(&domain).unwrap();
+    let peer_key = EverydayBackup::generate().unwrap();
+    let submit_payment = |from: &RootBackup, to: &RootBackup, key: &EverydayBackup, amount| {
+        let quote = transfer_fee_quote(TransferFeeQuoteOptions {
+            data_dir: data_dir.clone(), from: from.address.to_string(), to: to.address.to_string(), amount,
+            sequence: None, memo_type: None, memo_format: None, memo_data: None,
+        }).unwrap();
+        let key_file = parent.join(format!("{}-fixture.json", from.address));
+        if !key_file.exists() {
+            atomic_write_private_key_bytes(&key_file, &zeroize::Zeroizing::new(serde_json::to_vec(key).unwrap())).unwrap();
+        }
+        let signed = wallet_sign_transfer_appointed(WalletSignTransferOptions {
+            key_file, chain_id: genesis.chain_id.clone(), genesis_hash: genesis_hash(&genesis),
+            protocol_version: genesis.protocol_version, to: to.address.to_string(), amount,
+            fee: quote.minimum_fee, sequence: quote.sequence,
+        }, from.address, 1).unwrap();
+        submit_signed_transfer_json_to_mempool(SignedTransferJsonSubmitOptions {
+            data_dir: data_dir.clone(), signed_transfer_json: serde_json::to_string(&signed).unwrap(),
+        }).unwrap();
+    };
     for (operation, sequence) in [
         (Operation::Appoint(key_a.consent(&domain, root.address, 0).unwrap()), 1),
         (Operation::Replace(everyday.consent(&domain, root.address, 1).unwrap()), 2),
     ] {
+        if sequence == 2 {
+            submit_payment(&root, &peer, &key_a, 10_000);
+            include_pending("fund-peer", 1);
+            submit_payment(&root, &peer, &key_a, 100);
+            let appointment = peer_key.consent(&domain, peer.address, 0).unwrap();
+            let quote = asset_fee_quote(AssetFeeQuoteOptions {
+                data_dir: data_dir.clone(), source: peer.address.to_string(), sequence: None,
+                operation_json: serde_json::to_string(&AssetTransactionOperation::AppointEverydayKey(appointment.clone())).unwrap(),
+            }).unwrap();
+            let signed = sign_control(&peer, &domain, Operation::Appoint(appointment), 1, 0, quote.minimum_fee).unwrap();
+            submit_signed_asset_transaction_json_to_mempool(SignedAssetTransactionJsonSubmitOptions {
+                data_dir: data_dir.clone(), signed_asset_transaction_json: String::from_utf8(signed).unwrap(),
+            }).unwrap();
+        }
         let asset_operation = match &operation {
             Operation::Appoint(op) => AssetTransactionOperation::AppointEverydayKey(op.clone()),
             Operation::Replace(op) => AssetTransactionOperation::ReplaceEverydayKey(op.clone()),
@@ -1522,6 +1573,14 @@ fn root_controls_use_the_existing_mempool_and_block_executor() {
         assert!(error.to_string().contains("control verification budget exceeded"));
         if sequence == 1 {
             assert!(quote.base_asset_fee >= 2 * postfiat_types::root_accounts::ROOT_VERIFY_FEE);
+            let mut pool = MempoolState::empty();
+            for index in 1..=33 {
+                let mut member = tx.clone();
+                member.unsigned.source = postfiat_types::root_accounts::RootAddress([index; 32]).to_string();
+                pool.pending_asset_transactions.push(MempoolAssetTransactionEntry::new(index.to_string(), member));
+            }
+            crate::mempool_proposals::enforce_mempool_state_limits(&pool).unwrap();
+            assert_eq!(pool.ordinary_count(), 0);
             let mut inactive = domain.clone();
             inactive.root_accounts = false;
             assert!(build(&inactive, vec![tx]).unwrap_err().to_string().contains("requires root genesis"));
@@ -1533,28 +1592,28 @@ fn root_controls_use_the_existing_mempool_and_block_executor() {
         );
         submit_signed_asset_transaction_json_to_mempool(SignedAssetTransactionJsonSubmitOptions {
             data_dir: data_dir.clone(),
-            signed_asset_transaction_json: json,
+            signed_asset_transaction_json: json.clone(),
         })
         .unwrap();
+        assert!(verify_mempool(NodeOptions {data_dir: data_dir.clone()}).unwrap().verified);
+        if sequence == 2 {
+            let again = submit_signed_asset_transaction_json_to_mempool(SignedAssetTransactionJsonSubmitOptions {
+                data_dir: data_dir.clone(), signed_asset_transaction_json: json,
+            }).unwrap_err();
+            assert!(again.to_string().contains("pending root control"));
+            let second_quote = asset_fee_quote(AssetFeeQuoteOptions {
+                data_dir: data_dir.clone(), source: root.address.to_string(), sequence: None,
+                operation_json: serde_json::to_string(&asset_operation).unwrap(),
+            });
+            assert!(second_quote.unwrap_err().to_string().contains("pending root control"));
+            assert!(store.read_mempool().unwrap().pending.is_empty());
+            submit_payment(&peer, &root, &peer_key, 100);
+            assert_eq!(verify_mempool(NodeOptions {data_dir: data_dir.clone()}).unwrap().pending_count, 3);
+            include_pending("controls-and-transfer", 3);
+        } else {
+            include_pending("control", 1);
+        }
     }
-    let include_pending = |name: &str, count| {
-        let batch_file = parent.join(format!("{name}.json"));
-        create_mempool_batch(MempoolBatchOptions {
-            data_dir: data_dir.clone(),
-            batch_file: batch_file.clone(),
-            max_transactions: count,
-        })
-        .unwrap();
-        let receipts = apply_batch(ApplyBatchOptions {
-            data_dir: data_dir.clone(),
-            batch_file,
-            certificate_file: None,
-        })
-        .unwrap();
-        assert_eq!(receipts.len(), count);
-        assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
-    };
-    include_pending("controls", 2);
     let sender = root.address.to_string();
     let intent = crate::PftlSwapIntentV1 {
         schema: crate::PFTL_SWAP_INTENT_SCHEMA_V1.into(), chain_id: genesis.chain_id.clone(),
@@ -1610,7 +1669,7 @@ fn root_controls_use_the_existing_mempool_and_block_executor() {
         Some(bytes_to_hex(&key_b.public_key).as_str())
     );
     assert_eq!(account.root_authority.as_ref().unwrap().epoch, 2);
-    assert_eq!(account.sequence, 1);
+    assert_eq!(account.sequence, 2);
     assert_eq!(state.account(&recipient).unwrap().balance, FUNDING);
     let inventory = owned_objects(OwnedObjectsOptions {
         data_dir: data_dir.clone(),

@@ -6313,6 +6313,10 @@ impl MempoolState {
             .saturating_add(self.pending_offer_transactions.len())
     }
 
+    pub fn ordinary_count(&self) -> usize {
+        self.len() - self.pending_asset_transactions.iter().filter(|entry| entry.transaction.unsigned.operation.is_root_control()).count()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.pending.is_empty()
             && self.pending_payment_v2.is_empty()

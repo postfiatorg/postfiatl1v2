@@ -322,11 +322,7 @@ fn admit_signed_transfer_to_mempool(
             &later,
             &mut dry_run_ledger,
         )?;
-        run_pending_after_candidate::<MempoolAssetTransactionEntry>(
-            &mempool,
-            &later,
-            &mut dry_run_ledger,
-        )?;
+        run_ordinary_assets_after_candidate(&mempool, &later, &mut dry_run_ledger)?;
         apply_pending_atomic_and_fastlane(
             &genesis,
             &ledger,
@@ -443,11 +439,7 @@ fn admit_signed_payment_v2_to_mempool(
             orchard_balances: &orchard_balances,
             ..execution
         };
-        run_pending_after_candidate::<MempoolAssetTransactionEntry>(
-            &mempool,
-            &later,
-            &mut dry_run_ledger,
-        )?;
+        run_ordinary_assets_after_candidate(&mempool, &later, &mut dry_run_ledger)?;
         apply_pending_atomic_and_fastlane(
             &genesis,
             &ledger,
@@ -554,10 +546,12 @@ fn admit_signed_asset_transaction_to_mempool(
             block_height,
             asset_execution_compatibility,
         );
-        if active.len() >= postfiat_types::root_accounts::MAX_PENDING_ROOT_CONTROLS {
+        if mempool.pending_asset_transactions.iter().any(|e| {
+            e.transaction.unsigned.source == signed.unsigned.source && active.contains(&e.tx_id)
+        }) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "pending protective control limit reached",
+                "account already has a pending root control",
             ));
         }
         precheck_asset_transaction(
@@ -582,12 +576,19 @@ fn admit_signed_asset_transaction_to_mempool(
             ));
         }
         let entry = MempoolAssetTransactionEntry::new(asset_transaction_tx_id(&signed), signed);
-        mempool.append(&store, |state| {
-            state.pending_asset_transactions.retain(|e| {
-                !e.transaction.unsigned.operation.is_root_control() || active.contains(&e.tx_id)
-            });
-            state.pending_asset_transactions.push(entry.clone())
-        })?;
+        let execution = PendingExecution {
+            genesis: &genesis,
+            block_height,
+            compatibility: asset_execution_compatibility,
+            orchard_balances,
+        };
+        let mut updated = (*mempool.state).clone();
+        updated.pending_asset_transactions.retain(|e| {
+            !e.transaction.unsigned.operation.is_root_control() || active.contains(&e.tx_id)
+        });
+        updated.pending_asset_transactions.push(entry.clone());
+        retain_executable_ordinary_entries(&mut updated, &execution, &mut overlay);
+        mempool.append(&store, |state| *state = updated)?;
         return Ok(entry);
     }
     mempool.enforce_limits(&signed.unsigned.source)?;
@@ -868,7 +869,7 @@ pub fn admit_fastlane_primary_to_mempool(
     let ledger = admission_base_ledger(&store)?;
     let shielded = store.read_shielded()?;
     let mempool = admission_snapshot(&store)?;
-    if mempool.len() >= MAX_MEMPOOL_PENDING_TRANSACTIONS {
+    if mempool.ordinary_count() >= MAX_MEMPOOL_PENDING_TRANSACTIONS {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "mempool pending limit reached",
@@ -1266,6 +1267,22 @@ fn admit_signed_offer_transaction_to_mempool(
     Ok(entry)
 }
 
+fn run_ordinary_assets_after_candidate(
+    mempool: &MempoolState,
+    execution: &PendingExecution<'_>,
+    ledger: &mut LedgerState,
+) -> io::Result<()> {
+    for entry in mempool
+        .pending_asset_transactions
+        .iter()
+        .filter(|e| !e.transaction.unsigned.operation.is_root_control())
+    {
+        run_entries(std::slice::from_ref(entry), execution, ledger)
+            .map_err(|stale| stale.into_error("mempool admission"))?;
+    }
+    Ok(())
+}
+
 /// Runs the pending entries of family `E` on the ledger that already holds
 /// the new transaction. They execute after it in a block, so one that no
 /// longer executes refuses the admission.
@@ -1375,8 +1392,7 @@ fn precheck_fee_from_source(
     Ok(())
 }
 
-/// Replays only protective controls for both admission and quoting. An obsolete
-/// entry cannot deny another account recovery. Rejected controls never claim fees.
+/// Replays the pending root controls used for admission and quoting.
 pub(super) fn protective_control_view(
     genesis: &Genesis,
     base: &LedgerState,
@@ -1386,11 +1402,15 @@ pub(super) fn protective_control_view(
 ) -> (LedgerState, std::collections::BTreeSet<String>) {
     let mut ledger = base.clone();
     let mut active = std::collections::BTreeSet::new();
+    let mut owners = std::collections::BTreeSet::new();
     for entry in mempool
         .pending_asset_transactions
         .iter()
         .filter(|e| e.transaction.unsigned.operation.is_root_control())
     {
+        if owners.contains(&entry.transaction.unsigned.source) {
+            continue;
+        }
         let receipt = execute_asset_transaction_with_compatibility_and_orchard(
             genesis,
             &mut ledger,
@@ -1400,10 +1420,49 @@ pub(super) fn protective_control_view(
             &[],
         );
         if receipt.accepted {
+            owners.insert(&entry.transaction.unsigned.source);
             active.insert(entry.tx_id.clone());
         }
     }
     (ledger, active)
+}
+
+fn retain_executable_ordinary_entries(
+    pending: &mut MempoolState,
+    execution: &PendingExecution<'_>,
+    ledger: &mut LedgerState,
+) {
+    fn keep<E: PendingFamily>(
+        entry: &E,
+        execution: &PendingExecution<'_>,
+        ledger: &mut LedgerState,
+    ) -> bool {
+        entry
+            .run(execution, ledger)
+            .is_none_or(|receipt| receipt.accepted)
+    }
+    pending.pending.retain(|e| keep(e, execution, ledger));
+    pending
+        .pending_payment_v2
+        .retain(|e| keep(e, execution, ledger));
+    pending.pending_asset_transactions.retain(|e| {
+        e.transaction.unsigned.operation.is_root_control() || keep(e, execution, ledger)
+    });
+    pending
+        .pending_atomic_swaps
+        .retain(|e| keep(e, execution, ledger));
+    pending
+        .pending_fastlane_primary
+        .retain(|e| keep(e, execution, ledger));
+    pending
+        .pending_escrow_transactions
+        .retain(|e| keep(e, execution, ledger));
+    pending
+        .pending_nft_transactions
+        .retain(|e| keep(e, execution, ledger));
+    pending
+        .pending_offer_transactions
+        .retain(|e| keep(e, execution, ledger));
 }
 
 fn precheck_asset_transaction(
@@ -1728,7 +1787,10 @@ pub(super) fn mempool_pending_count_for_sender(mempool: &MempoolState, sender: &
         + mempool
             .pending_asset_transactions
             .iter()
-            .filter(|entry| entry.transaction.unsigned.source == sender)
+            .filter(|entry| {
+                !entry.transaction.unsigned.operation.is_root_control()
+                    && entry.transaction.unsigned.source == sender
+            })
             .count()
         + mempool
             .pending_atomic_swaps
@@ -2133,6 +2195,31 @@ fn verify_mempool_with_prefix(
     let mut total_amount = 0u64;
     let mut total_fee = 0u64;
 
+    if prefix == VerifiedPrefix::None {
+        for control in mempool
+            .pending_asset_transactions
+            .iter()
+            .filter(|e| e.transaction.unsigned.operation.is_root_control())
+        {
+            let receipt = execute_asset_transaction_with_compatibility_and_orchard(
+                genesis,
+                &mut dry_run_ledger,
+                &control.transaction,
+                block_height,
+                asset_execution_compatibility,
+                &[],
+            );
+            if !receipt.accepted {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "mempool root control {}: {}",
+                        control.tx_id, receipt.message
+                    ),
+                ));
+            }
+        }
+    }
     for (index, entry) in mempool.pending.iter().enumerate() {
         if entry.tx_id.trim().is_empty() {
             return Err(io::Error::new(
@@ -2286,7 +2373,8 @@ fn verify_mempool_with_prefix(
             entry.transaction.unsigned.source.clone(),
             entry.transaction.unsigned.sequence,
         );
-        if !sender_sequences.insert(sender_sequence.clone()) {
+        let ordinary = !entry.transaction.unsigned.operation.is_root_control();
+        if ordinary && !sender_sequences.insert(sender_sequence.clone()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -2295,7 +2383,7 @@ fn verify_mempool_with_prefix(
                 ),
             ));
         }
-        if prefix == VerifiedPrefix::None {
+        if ordinary && prefix == VerifiedPrefix::None {
             let receipt = execute_asset_transaction_with_compatibility_and_orchard(
                 genesis,
                 &mut dry_run_ledger,
@@ -2729,7 +2817,7 @@ pub(super) fn mempool_admission_limit_refusal(
     sender: &str,
 ) -> Option<(io::ErrorKind, &'static str, String)> {
     admission_limit_refusal(
-        mempool.len(),
+        mempool.ordinary_count(),
         sender,
         mempool_pending_count_for_sender(mempool, sender),
         mempool.pending_atomic_swaps.iter().any(|entry| {
@@ -2772,14 +2860,20 @@ pub(super) fn admission_limit_refusal(
 }
 
 pub(super) fn enforce_mempool_state_limits(mempool: &MempoolState) -> io::Result<()> {
-    let roots = mempool
+    let mut control_senders = HashSet::new();
+    for e in mempool
         .pending_asset_transactions
         .iter()
         .filter(|e| e.transaction.unsigned.operation.is_root_control())
-        .count();
-    if roots > postfiat_types::root_accounts::MAX_PENDING_ROOT_CONTROLS
-        || mempool.len().saturating_sub(roots) > MAX_MEMPOOL_PENDING_TRANSACTIONS
     {
+        if !control_senders.insert(&e.transaction.unsigned.source) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "multiple pending root controls for one account",
+            ));
+        }
+    }
+    if mempool.len() - control_senders.len() > MAX_MEMPOOL_PENDING_TRANSACTIONS {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
@@ -3475,7 +3569,11 @@ pub fn prune_unexecutable_mempool_entries(data_dir: &Path) -> io::Result<usize> 
         .partition::<Vec<_>, _>(|e| e.transaction.unsigned.operation.is_root_control());
     mempool.pending_asset_transactions = ordinary;
     let mut kept_controls = Vec::new();
+    let mut owners = std::collections::BTreeSet::new();
     for entry in controls {
+        if owners.contains(&entry.transaction.unsigned.source) {
+            continue;
+        }
         if !is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)?
             && execute_asset_transaction_with_compatibility_and_orchard(
                 &genesis,
@@ -3487,6 +3585,7 @@ pub fn prune_unexecutable_mempool_entries(data_dir: &Path) -> io::Result<usize> 
             )
             .accepted
         {
+            owners.insert(entry.transaction.unsigned.source.clone());
             kept_controls.push(entry);
         }
     }

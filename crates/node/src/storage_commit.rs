@@ -1190,7 +1190,8 @@ pub(super) fn next_pending_sender_sequence(
                 .pending_asset_transactions
                 .iter()
                 .filter_map(|entry| {
-                    (entry.transaction.unsigned.source == sender)
+                    (!entry.transaction.unsigned.operation.is_root_control()
+                        && entry.transaction.unsigned.source == sender)
                         .then_some(entry.transaction.unsigned.sequence)
                 }),
         )

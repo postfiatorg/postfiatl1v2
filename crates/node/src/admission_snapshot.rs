@@ -14,6 +14,7 @@ pub(super) struct AdmissionSnapshot {
     pub(super) sorted: std::sync::OnceLock<bool>,
     pub(super) checked_receipts: Mutex<Option<ReceiptVersion>>,
     tolerant_escrow: Mutex<Option<EscrowPrefix>>,
+    ordinary_count: usize,
     senders: HashMap<String, SenderPending>,
 }
 
@@ -134,6 +135,7 @@ impl AdmissionSnapshot {
             }
         }
         Self {
+            ordinary_count: state.ordinary_count(),
             file,
             state,
             path: path.to_owned(),
@@ -204,7 +206,7 @@ impl AdmissionSnapshot {
     }
     pub fn limit_refusal(&self, sender: &str) -> Option<(io::ErrorKind, &'static str, String)> {
         crate::mempool_proposals::admission_limit_refusal(
-            self.len(),
+            self.ordinary_count,
             sender,
             self.count(sender),
             self.senders.get(sender).is_some_and(|s| s.swap),
