@@ -31,6 +31,7 @@ fixture_directory = tempfile.TemporaryDirectory(prefix="pft-signed-pairs-") if g
 if fixture_directory:
     for _, env, _ in checks:
         env["PFT_TEST_AUTHORITY_FIXTURES"] = fixture_directory.name
+    checks.append(("postfiat-node", {}, ["account_wallets_settle_mixed_mode_fastswap_and_both_fees"]))
     checks.append(("postfiat-node", {"PFT_TEST_AUTHORITY_FIXTURES": fixture_directory.name},
                    ["guarded_asset_fixture_admission"]))
 role_pairs = {}
@@ -41,11 +42,15 @@ for package, extra, filters in checks:
         env.pop(variable, None)
     env.update(extra)
     # Rust's test output writes test names and diagnostics on separate streams.
+    target = ["--bin", "postfiat-node"] if filters == ["account_wallets_settle_mixed_mode_fastswap_and_both_fees"] else ["--lib"]
     cmd = ["cargo", "test", "--locked", "--release", "-p", package, "--features",
-           "new-devnet-accounts", "--lib", *filters, "--", "--nocapture"]
+           "new-devnet-accounts", *target, *filters, "--", "--nocapture"]
     if filters == ["guarded_asset_fixture_admission"]:
         cmd.append("--ignored")
     result = subprocess.run(cmd, cwd=ROOT, env=env, text=True, capture_output=True)
+    if filters and not re.search(r"test result: ok\. [1-9][0-9]* passed", result.stdout):
+        failed = True
+        print(f"No passing test for {package} {filters}", file=sys.stderr)
     if result.returncode:
         failed = True
         print(result.stdout + result.stderr, file=sys.stderr)

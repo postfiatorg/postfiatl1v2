@@ -3981,12 +3981,14 @@ mod tests {
     #[test]
     fn expired_prepare_recovers_to_quorum_cancel_without_unlock_race() {
         let fixture = fixture();
-        let expected = validate_fastswap_admission(&fixture.base, &fixture.signed, 110)
-            .expect("expected")
-            .effects;
+        verify_expired_cancel(&fixture, None);
+        fs::remove_dir_all(&fixture.root).expect("cleanup");
+    }
+
+    fn verify_expired_cancel(fixture: &Fixture, canonical: Option<&Path>) {
         let mut validators = (0..6)
             .map(|index| {
-                FastSwapValidatorServiceV1::from_parts(
+                let mut validator = FastSwapValidatorServiceV1::from_parts(
                     &fixture.root.join(format!("cancel-validator-{index}")),
                     fixture.base.clone(),
                     fixture.committee.clone(),
@@ -3994,9 +3996,14 @@ mod tests {
                     fixture.validator_keys[index].clone(),
                     110,
                 )
-                .expect("validator")
+                .expect("validator");
+                if let Some(path) = canonical {
+                    validator.refresh_canonical(path).expect("owner snapshot");
+                }
+                validator
             })
             .collect::<Vec<_>>();
+        let expected = validators[0].preview(&fixture.signed).unwrap().effects;
         let prepare_votes = validators
             .iter_mut()
             .map(|validator| validator.prepare(&fixture.signed).expect("prepare"))
@@ -4065,7 +4072,8 @@ mod tests {
         .expect("CancelApplyQC");
         for validator in &validators {
             assert!(validator.state.reservations.is_empty());
-            assert_eq!(validator.state.objects.len(), fixture.base.objects.len());
+            assert_eq!(validator.state.objects, fixture.base.objects);
+            assert!(validator.state.pending_fee_burns.is_empty());
             assert_eq!(
                 validator.status(expected.swap_id).record.unwrap().status,
                 FastSwapLocalStatusV1::Cancelled
@@ -4104,7 +4112,6 @@ mod tests {
             assert!(restarted.commit(&delayed_round_zero_lock_qc).is_err());
             assert!(restarted.state.reservations.is_empty());
         }
-        fs::remove_dir_all(&fixture.root).expect("cleanup");
     }
 
     #[test]
@@ -4761,15 +4768,14 @@ mod tests {
         fs::remove_dir_all(&fixture.root).expect("cleanup");
     }
 
-    fn run_persistent_wallet_driver_once() -> FastSwapStageTimingsV1 {
-        let fixture = fixture();
-        let expected = validate_fastswap_admission(&fixture.base, &fixture.signed, 110)
-            .expect("expected effects")
-            .effects;
+    fn run_persistent_wallet_driver(
+        fixture: Fixture,
+        canonical: Option<&Path>,
+    ) -> FastSwapStageTimingsV1 {
         let validators = (0..6)
             .map(|index| {
                 let id = format!("validator-{index}");
-                let validator = FastSwapValidatorServiceV1::from_parts(
+                let mut validator = FastSwapValidatorServiceV1::from_parts(
                     &fixture.root.join(format!("driver-{id}")),
                     fixture.base.clone(),
                     fixture.committee.clone(),
@@ -4778,6 +4784,23 @@ mod tests {
                     110,
                 )
                 .expect("validator");
+                if let Some(path) = canonical {
+                    validator
+                        .refresh_canonical(path)
+                        .expect("canonical owner snapshot");
+                    for role in 0..2 {
+                        let mut changed = fixture.signed.clone();
+                        let proof = if role == 0 {
+                            &mut changed.authorization_0
+                        } else {
+                            &mut changed.authorization_1
+                        };
+                        proof.signature[0] ^= 1;
+                        assert!(validator.preview(&changed).is_err());
+                        assert!(validator.prepare(&changed).is_err());
+                    }
+                    assert!(validator.state.pending_fee_burns.is_empty());
+                }
                 (id, validator)
             })
             .collect::<BTreeMap<_, _>>();
@@ -4789,9 +4812,23 @@ mod tests {
                     .collect(),
             ),
         };
-        let preview = preview_fastswap(&fixture.signed, &fixture.committee, &transport)
+        let expected = preview_fastswap(&fixture.signed, &fixture.committee, &transport)
             .expect("quorum preview");
-        assert_eq!(preview, expected);
+        assert_eq!(expected.consumed.len(), 4);
+        assert_eq!(expected.fee_burns.len(), 1);
+        assert_eq!(expected.fee_burns[0].asset_id, FastAssetIdV1::native_pft());
+        assert_eq!(
+            expected.fee_burns[0].amount_atoms,
+            fixture.signed.intent.party_0.fee_burn_pft + fixture.signed.intent.party_1.fee_burn_pft
+        );
+        if canonical.is_none() {
+            assert_eq!(
+                expected,
+                validate_fastswap_admission(&fixture.base, &fixture.signed, 110)
+                    .expect("expected effects")
+                    .effects
+            );
+        }
         assert!(transport.validators.values().all(|validator| {
             let validator = validator.lock().expect("validator");
             validator.state.objects == fixture.base.objects
@@ -4853,21 +4890,150 @@ mod tests {
                 .record
                 .is_some_and(|record| record.status == FastSwapLocalStatusV1::Applied)
         }));
+        for validator in transport.validators.values() {
+            let validator = validator.lock().expect("validator");
+            assert_eq!(
+                validator
+                    .state
+                    .pending_fee_burns
+                    .get(&FastAssetIdV1::native_pft()),
+                Some(&2)
+            );
+            assert!(expected
+                .consumed
+                .iter()
+                .all(|key| !validator.state.objects.contains_key(key)));
+        }
         drop(transport);
         fs::remove_dir_all(&fixture.root).expect("cleanup");
         timings
     }
 
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn account_wallets_settle_mixed_mode_fastswap_and_both_fees() {
+        use postfiat_rpc_sdk::root_accounts::{
+            objects::{sign, Signer},
+            Domain, EverydayBackup, RootBackup,
+        };
+        use postfiat_types::{
+            root_accounts::{
+                everyday_key_fingerprint, ChainHash, EverydayEpoch, KeyAppointment, EVERYDAY,
+            },
+            FastSwapOwnerAuthority as Mode, RootAuthority,
+        };
+        let mut fixture = fixture();
+        let chain = &fixture.committee.domain.chain;
+        let domain = Domain {
+            chain_id: chain.chain_id.clone(),
+            protocol_version: chain.protocol_version,
+            genesis: chain.genesis_hash.0,
+            chain_hash: ChainHash::Sha3_384,
+        };
+        let roots = [
+            RootBackup::generate(&domain).unwrap(),
+            RootBackup::generate(&domain).unwrap(),
+        ];
+        let days = [
+            EverydayBackup::generate().unwrap(),
+            EverydayBackup::generate().unwrap(),
+        ];
+        let intent = &mut fixture.signed.intent;
+        intent.owner_authorities = Some([Mode::Everyday { epoch: 1 }, Mode::Dual { epoch: 1 }]);
+        let mut ledger = LedgerState::empty();
+        ledger.fastswap_activation_height = Some(1);
+        ledger.fastswap_committees.push(fixture.committee.clone());
+        ledger.fast_lane_asset_rules = fixture.base.asset_rules.values().cloned().collect();
+        ledger.fastswap_policy_snapshots =
+            fixture.base.policy_snapshots.values().cloned().collect();
+        for (i, party) in [&mut intent.party_0, &mut intent.party_1]
+            .into_iter()
+            .enumerate()
+        {
+            let public = days[i].restore().unwrap().public_key.clone();
+            let owner = roots[i].address.to_string();
+            let account = ledger.ensure_account(&owner);
+            account.public_key_hex = Some(bytes_to_hex(&public));
+            account.root_authority = Some(RootAuthority {
+                root_public_key_hex: bytes_to_hex(&roots[i].public_key(&domain).unwrap()),
+                everyday_scheme: EVERYDAY.algorithm_id().into(),
+                epoch: 1,
+                root_sequence: None,
+                free_edit: true,
+                protection_fees: 0,
+                spending: Default::default(),
+                epochs: vec![EverydayEpoch {
+                    epoch: 1,
+                    everyday_scheme: EVERYDAY.algorithm_id().into(),
+                    public_key_hex: bytes_to_hex(&public),
+                    guard: i == 1,
+                    active_from_height: 1,
+                    superseded_at_height: None,
+                }],
+            });
+            ledger
+                .everyday_key_owners
+                .get_or_insert_with(Default::default)
+                .insert(
+                    everyday_key_fingerprint(&public),
+                    KeyAppointment {
+                        owner: owner.clone(),
+                        epoch: 1,
+                    },
+                );
+            party.owner_address = owner.clone();
+            party.owner_pubkey.clone_from(&public);
+            for key in party.asset_inputs.iter().chain(&party.fee_inputs) {
+                let object = fixture.base.objects.get_mut(key).unwrap();
+                object.owner_address = Some(owner.clone());
+                object.owner_pubkey.clone_from(&public);
+            }
+        }
+        let terms = serde_json::to_vec(intent).unwrap();
+        let everyday = sign("fastswap-leg-0", &terms, Signer::Approve(&days[0], 1)).unwrap();
+        let approval = sign("fastswap-leg-1", &terms, Signer::Approve(&days[1], 1)).unwrap();
+        let dual = sign("fastswap-leg-1", &approval, Signer::Cosign(&roots[1])).unwrap();
+        fixture.signed.authorization_0 = serde_json::from_slice(&everyday).unwrap();
+        fixture.signed.authorization_1 = serde_json::from_slice(&dual).unwrap();
+
+        let canonical = fixture.root.join("canonical");
+        let lane = canonical.join(FASTSWAP_DIRECTORY);
+        fs::create_dir_all(&lane).unwrap();
+        fs::write(
+            lane.join(FASTSWAP_COMMITTEE),
+            serde_json::to_vec(&fixture.committee).unwrap(),
+        )
+        .unwrap();
+        let store = NodeStore::new(&canonical);
+        store.write_ledger(&ledger).unwrap();
+        store
+            .write_chain_tip(&ChainTipState {
+                schema: "postfiat-chain-tip-v1".into(),
+                chain_id: domain.chain_id,
+                genesis_hash: bytes_to_hex(&domain.genesis),
+                protocol_version: domain.protocol_version,
+                height: 110,
+                block_hash: "block-110".into(),
+                state_root: "root-110".into(),
+                ordered_batch_count: 0,
+                receipt_count: 0,
+                history_base_height: 0,
+            })
+            .unwrap();
+        verify_expired_cancel(&fixture, Some(&canonical));
+        run_persistent_wallet_driver(fixture, Some(&canonical));
+    }
+
     #[test]
     fn persistent_wallet_driver_executes_real_three_wave_rpc_contract() {
-        let timings = run_persistent_wallet_driver_once();
+        let timings = run_persistent_wallet_driver(fixture(), None);
         eprintln!("FastSwap in-process warm timings: {timings:?}");
     }
 
     #[test]
     #[ignore = "isolated in-process warm-latency gate; CI executes it after workspace tests"]
     fn persistent_wallet_driver_meets_isolated_warm_latency_gate() {
-        let timings = run_persistent_wallet_driver_once();
+        let timings = run_persistent_wallet_driver(fixture(), None);
         assert!(
             timings.total_ms <= 5_000,
             "isolated FastSwap in-process warm latency exceeded 5s: {timings:?}"
@@ -5132,7 +5298,7 @@ mod tests {
     #[ignore = "explicit 100-operation performance gate"]
     fn hundred_warm_wallet_operations_meet_local_latency_gate() {
         let mut totals = (0..100)
-            .map(|_| run_persistent_wallet_driver_once().total_ms)
+            .map(|_| run_persistent_wallet_driver(fixture(), None).total_ms)
             .collect::<Vec<_>>();
         totals.sort_unstable();
         let p50 = totals[49];
