@@ -3,7 +3,7 @@
 ## In ten lines
 
 1. **What it is for:** This part holds Post Fiat's hand-written Lean 4 models (checked step by step by Lean's core program), the checker script and CI job, and the plain-words claims answering what "proved in Lean" establishes.
-2. **What it guarantees:** For each checked package (18 packages and 670 theorems on `superstructure/manifests`), a green run confirms kernel-rechecked proofs from their stated hypotheses with no unfinished proof and only the three standard axioms, plus matching digests for every pinned statement and reachable package-local definition (see L9).
+2. **What it guarantees:** A green run rechecks every theorem in each checked package under its stated hypotheses, rejects unfinished proofs, permits only the three standard axioms, and verifies a digest for every source-positioned, non-projection user theorem statement and every package-local definition it reaches (18 packages and 670 theorems on the manifests test merge, R9 and L9).
 3. **What it does not guarantee:** Because every model is written by hand and CI never checks a model against running code, a green run says nothing about the code that executes (see L1, L6).
 4. **What the models record:** Ten modeled fault cases carry pinned theorems: seven are fixed behind three activation heights, one without a height, one by a newer contract, and one is kept (Section 7).
 5. **What is live:** A proof is a document and never runs on a chain; dated repository observations identified a release predating the checker, the 18 checked packages and the three gated fixes (see L4).
@@ -11,7 +11,7 @@
 7. **What CI checks and skips:** GitHub normally triggers `lean-models` using path filters and checks a selected PR's test merge, while the checker skips Mathlib-based PFSH02 by name and no CI job builds it (see L2, L3).
 8. **What is not built:** Nothing requires a check before a merge, no passed `model-proof` review record checks these models against the implementation, and no review procedure is mandatory (see L1, L5, Section 2.4).
 9. **The published posts:** Two posts of 2026-11-30 describe this work: the protocol post identifies the four checked packages on `main` but differs from the repository on checkpoint-height uniqueness, cancellation evidence and differential testing, and the tutorial repeats the four-oracle claim (see L6, Section 10).
-10. **The new chain:** The checker, workflow and unchanged transaction-rule models carry over to the new devnet, whereas no package proves that the new state engine implements modeled operations, no package covers compact votes, no package models root-key accounts, and no launch schedule is set for the three fixes (Section 14, C1).
+10. **The new chain:** The checker and workflow carry over, and the models still apply to unchanged modeled rules subject to code-to-model agreement, but no package proves the new state engine implements those operations, covers compact votes or models root-key accounts, and the supplied founder record gives no launch schedule for the three fixes (Section 14, C1).
 
 ## Limits that apply throughout
 
@@ -25,7 +25,7 @@ These limits apply across the whole specification and are referenced by label (L
 - **L6. Differential testing differs by branch and does not run in CI (F1).** `public/main` at `3e0eeaffd` has four checked packages and none of the four advertised oracle suites. The manifests revision adds one ignored Rust–Lean test of NAVCoin arithmetic (Section 8). Neither revision runs that comparison in CI.
 - **L7. Manifest green does not mean assured (F6).** The checker reports gaps for missing reviews and some missing component information. A component is **assured** when it explicitly requires at least one assurance method, every required method currently passes the checker's review and freshness rules, and no open non-required review has a blocking finding. Manifest CI requires the default checker to pass. Its CLI test also runs `--strict` and expects exit 1 with a reported gap.
 - **L8. Plain-words claims are checked for names only (F8, R18).** A sentence about what a package rules out, or a `found` entry witnessing a fault (whether a new discovery or a fault known before the model was written), must name a pinned theorem. Whether the sentence says what the theorem says is decided by a reader.
-- **L9. Fingerprints check digests at the same commit, not theorem strength (Section 3.4).** A pass does not say a theorem is worth having. The checker confirms that each statement is proved and that its digest equals the one recorded in `lean-check.toml` in the same commit and with no earlier commit. It does not judge whether a statement is strong, whether its hypotheses can be met, or whether a hypothesis already contains the property a reader wants proved. A statement and its digest can change in one pull request and still pass. An executable-only definition can change with every fingerprint intact. Each package README lists what its model leaves out. Those lists are written and read by people.
+- **L9. Fingerprints check digests at the same commit, not theorem strength (Section 3.4).** A pass does not say a theorem is worth having. The checker verifies the proofs and compares each R9 digest only with the record in `lean-check.toml` at the same commit. It does not judge whether a statement is strong, whether its hypotheses can be met, or whether a hypothesis already contains the property a reader wants proved. A statement and its digest can change in one pull request and still pass. An executable-only definition can change with every fingerprint intact. Each package README lists what its model leaves out. Those lists are written and read by people.
 - **L10. Local runs are weaker than CI, and Lean's own library is trusted (Section 4.2, F9, F12).** A local run does not check the digests of its own tools. The kernel replay re-checks each package module's own declarations. It does not replay `Init`, which comes from the pinned Lean release.
 
 ## Choices for the founder
@@ -239,13 +239,13 @@ Package READMEs record base commits (`cade001b` or `cade001b2` in four packages,
 
 ## 6. What each package rules out, found and leaves out
 
-The sentences condense the `[[proofs]]` entries of the manifests, which the checker ties to pinned theorem names (R18). For this revision, each theorem named below was opened and its statement read against the sentence that cites it (see L1). Every package has an entry saying that nothing checks that the running code matches the rules, so that one is not repeated. In the theorem names the package prefix is left out.
+The sentences condense the `[[proofs]]` entries of the manifests, which the checker ties to pinned theorem names (R18). For this revision, each named theorem was read against the sentence citing it, while agreement between the model and the implementation was outside that check (L1). Every package has an entry saying that nothing checks that the running code matches the rules, so that one is not repeated. In the theorem names the package prefix is left out.
 
 ### 6.1 The four packages on `main`
 
 **`bridge-finality`**: three models, written at `cade001b`, of the Ethereum receipt verifiers V1 and V2, of the export and refund lifecycle, and of the Solana deposit bridge. Headline theorem `v2_inductive_committee_ancestry_soundness` (`formal/lean/bridge-finality/BridgeFinality/VerifierV2.lean:855`).
-- **Rules out.** Unanchored V2 checkpoints, receipt or nullifier replay, tip-height drop, positive checkpoint-height overwrite, export-refund conflict, BFT-route supply inflation, and duplicate or over-cap Solana credits (in the modeled contracts and routes).
-- **Holds only if:**
+- **Rules out.** Under the conditions below, the models establish canonical checkpoint ancestry, replay protection, tip monotonicity, preservation of positive checkpoint heights assuming `CheckpointHeightUnique`, export/refund exclusion, the BFT-route supply bound, Solana deposit-ID uniqueness and a bound on issued supply by the **post-credit** cap, which may rise with the claimed batch amount.
+- **Each bullet states a separate result under its own hypotheses.**
   - In the model of the `cade001b` V2 contract, assuming `cfg.valid`, `ProofSound` and `V2Reachable`, every canonical checkpoint has an `AncestryChain` from the anchor and every accepted receipt uses the anchor and satisfies `ValidAncestrySegment` (`v2_inductive_committee_ancestry_soundness`); it does not check the SP1 guest or tie a committee to a checkpoint height.
   - Once `v2VerifyAndAccept` accepts a receipt, across any subsequent `V2Trace`, no later `v2VerifyAndAccept` accepts the same `receiptIdentifier` or `proofNullifier` (`v2_no_receipt_replay`, `v2_no_nullifier_replay`).
   - The verifier's pinned tip height never decreases along a modeled trace (`v2_tip_height_monotone`).
@@ -261,7 +261,7 @@ The sentences condense the `[[proofs]]` entries of the manifests, which the chec
 
 **`consensus-v2`**: one model, written at `cade001b2` plus PR #367, of the prepare, precommit and timeout rules in `crates/ordering_fast/src/consensus_v2.rs`. Headline theorem `bft_commit_agreement` (`formal/lean/consensus-v2/ConsensusV2/Safety.lean:539`).
 - **Rules out.** Conflicting block commits at one height, honest double-signing, safety-invariant breakage, disjoint BFT quorums, and order-dependent merged timeout selection (in the model).
-- **Holds only if:**
+- **Each bullet states a separate result under its own hypotheses.**
   - Two authentic precommit certificates for one height that pass `commitFromPrecommitQC` cannot commit different blocks (`bft_commit_agreement`). For commit agreement, the two precommit QCs must be authentic in the same `SystemExecution` at its positive height (with every honest validator following the modeled rules with ordered steps, `2q > n + f`, and at most `f` faulty validators). Honest votes supporting authentic prepare or precommit QCs are tied to earlier trace actions. The execution requires an earlier authentic QC for an honest precommit and for a resolved `validQc` in an honest prepare. This does not prove liveness or signature unforgeability.
   - Along any `ValidValidatorTrace`, an honest validator signs at most one prepare, one precommit and one timeout per round (`honest_prepare_unique`, `honest_precommit_unique`, `honest_timeout_unique`).
   - From a state satisfying `SafetyInvariant`, any `HonestStep` preserves `SafetyInvariant` and `StateMonotone` (`HonestStep.preserves`).
@@ -275,7 +275,7 @@ The sentences condense the `[[proofs]]` entries of the manifests, which the chec
 
 **`fastpay-v3`**: one model, written at `cade001b2` plus PR #366, of the two versions of the FastPay recovery rules in `crates/execution/src/owned_transfer_recovery.rs`. Headline theorem `certified_payment_cannot_be_cancelled` (`formal/lean/fastpay-v3/FastPayV3/Attestation.lean:177`).
 - **Rules out.** Rival-lock cancellation of certified payments, conflicting certificates or fences on overlapping inputs, fenced-certificate execution, stale cancelled versions, value non-conservation, and failure of a modeled confirm batch under the stated conditions.
-- **Holds only if:**
+- **Each bullet states a separate result under its own hypotheses.**
   - Assuming `2q > n + f`, at most `f` faulty validators, the honest vote-and-attestation lock, a verified certificate and a new cancelled fence from `executeRecoveryDecisionFixed` overlapping that certificate's inputs, the cancelled fence must cancel that certificate's own lock, not a rival lock (`certified_payment_cannot_be_cancelled`); an unrevealed order's own lock can still be cancelled after its reveal window closes.
   - Assuming at most `f` faulty validators, `n ≥ 3f + 1`, the Rust quorum formula (`expectedQuorum n`) and the honest single-lock rule, two verified certificates with overlapping inputs must certify the same order and digest (`cross_lane_exclusivity_bft`).
   - Given a verified transfer or unwrap certificate with an input already fenced in `s`, applying the certificate returns `.error .versionFenced` (`fenced_blocks_transfer_cert`, `fenced_blocks_unwrap_cert`).
@@ -289,7 +289,7 @@ The sentences condense the `[[proofs]]` entries of the manifests, which the chec
 
 **`navcoin-vault`**: On `main`, `navcoin-vault` models market arithmetic and route transitions using the original Rust baseline plus #368. The manifests branch also has a separate per-source reserve model, introduced in `2b235c137` and merged into manifests by #478. Headline theorem `computeBackingCapacityCeil_preserves_invariant` (`formal/lean/navcoin-vault/NavcoinVault/MarketPolicy.lean:433`).
 - **Rules out, on `main` and here.** Split-redemption rounding profit, invariant-breaking floors or ceiling-room mints, valid routes becoming invalid, bridge transitions changing authorized supply, and paused or non-live B23 credits (in the model).
-- **Holds only if:**
+- **Each bullet states a separate result under its own hypotheses.**
   - At a single `navPerUnit`, assuming `denom > 0`, `redeemMultiplierBps ≤ 10000 ≤ issueMultiplierBps`, redeeming any list of parts debits no more reserve, and pays out no more, than one subscription of their sum (`primary_split_redemption_fixed_with_floor_base_value`); this covers base-value arithmetic under the corrected rounding rule only, not policy, nonce, freshness or overflow.
   - Whenever `computeNavFloorWithUnitScale` succeeds, the floor is at most NAV per unit and satisfies the backing invariant (`computeNavFloor_satisfies_backing_invariant`).
   - Assuming `computeBackingCapacityCeilWithUnitScale` succeeds, the starting state satisfies the backing invariant, and the mint does not exceed the published room, the post-mint state remains backed (`computeBackingCapacityCeil_preserves_invariant`); it does not prove that any mint checks the capacity or invariant.
@@ -297,7 +297,7 @@ The sentences condense the `[[proofs]]` entries of the manifests, which the chec
   - Any accepted modeled bridge transition leaves `authorizedValidSupply` unchanged (`bridge_transitions_conserve_authorized_supply`).
   - Whenever `s.paused = true` or `s.liveValueEnabled = false`, the gated B23 facility credit returns `"pftl_uniswap_route_paused"` and never succeeds (`b23_credit_v1_refuses_unless_live`, `not_live_b23_credit_v1_blocks_supply_mint`).
 - **Rules out, on `superstructure/manifests` and other public branches containing it (not `main`).** Live-requiring transitions while paused, pause-dependent exits, and cross-source reserve draws (in the model).
-- **Holds only if:**
+- **Each bullet states a separate result under its own hypotheses.**
   - Whenever `s.paused = true` and `act.requiresLiveRoute = true`, the transition returns `"pftl_uniswap_route_paused"` (`paused_route_refuses_live_transitions`).
   - For the four pause-independent exit actions (public and private redemption, source refund and return import), changing `paused` and `liveValueEnabled` yields the same error or post-state with those flags (`exit_step_independent_of_liveness`); its redemption transitions check modeled balances and reserves using a supplied base value.
   - In the separate reserve model, assuming `l.Valid` and an accepted `redeemSource`, the draw is bounded by and debited only from the named source's principal while other sources and `pooled` stay unchanged (`source_redeem_draws_only_on_named_source`); it is not composed with the route model.
@@ -311,7 +311,7 @@ None of these has a `found` entry. Each is attached to one part. An empty `found
 
 **`crypto-provider`**: The ML-DSA-65 signature check with a cache of 64 ready keys, and the `pf` address check, in `crates/crypto_provider`. Headline theorem `preparedVerify_eq_reference` (`formal/lean/crypto-provider/CryptoProvider/PreparedCache.lean:222`).
 - **Rules out.** Cache-versus-reference mismatch, broken cache bounds, colliding modeled signing labels, and acceptance of non-canonical addresses by the modeled parser (in the model).
-- **Holds only if:**
+- **Each bullet states a separate result under its own hypotheses.**
   - On an already sound cache (size ≤ 64, unique keys, entries matching `oracle.parseKey`), the cached check returns the same boolean as `referenceVerify` and preserves soundness (`preparedVerify_eq_reference`).
   - Preparing a key preserves the size and uniqueness bounds of an already sound cache (`prepareKey_preserves_sound`).
   - The four modeled signing labels are pairwise distinct (`signature_contexts_pairwise_distinct`).
@@ -319,23 +319,23 @@ None of these has a `found` entry. Each is attached to one part. An empty `found
 - **Leaves out.** That the signature scheme is secure. That all signed transactions pass through the modeled canonical-address parser. The other signing labels: the README says roughly 25 more, the manifest says 55 of 59. ML-DSA-87 and SLH-DSA, which the crate has and the model does not. Whether the checksum catches a mistyped address.
 
 **`debug-shielded-pool`**: The debug shielded pool in `crates/privacy`. Its gate in `crates/proofs/src/lib.rs` accepts five literal development chain IDs, `postfiat-wan-devnet` among them, and a 96-character lowercase hexadecimal genesis hash. The recorded chain, `postfiat-wan-devnet-2`, is not on the list, so the gate rejects it. Headline theorem `spendNote_rejects_reuse_reachable` (`formal/lean/debug-shielded-pool/DebugShieldedPool/Notes.lean:471`).
-- **Rules out.** Note reuse, shrinking nullifier sets, and unrecorded balance or nullifier updates on migration (in the modeled debug pool).
-- **Holds only if:**
+- **Rules out.** A successful spend from a well-formed pool prevents later reuse, recorded nullifiers only grow along reachable traces, and an accepted migration from a well-formed pool containing the note nullifies it and reduces global unspent balance by its value.
+- **Each bullet states a separate result under its own hypotheses.**
   - From a well-formed pool, once `spendNote` succeeds, no later reachable state can spend or migrate that note again (`spendNote_rejects_reuse_reachable`).
   - Recorded nullifiers only grow along reachable traces (`reachable_nullifiers_mono`).
   - From a well-formed pool containing the note, an accepted `migrateNote` preserves well-formedness, nullifies the note, and lowers the model's global unspent balance by the note's value (`migrateNote_preserves_wf_and_drops_value`).
 - **Leaves out.** Orchard itself: its pool accounting, spent-note list, value balance and circuit have no model. Per-asset balance separation (`unspentBalance` sums across all assets). A mint that fails halfway.
 
 **`dex-orderbook`**: Price comparison, the fill limit and cancellation in `crates/execution/src/fees_offer_planning.rs`. Headline theorem `fillOffer_preserves_wf_and_price` (`formal/lean/dex-orderbook/DexOrderbook/OrderBook.lean:251`).
-- **Rules out.** Over-filled offers, fills breaking the remaining price ratio, and cancellations that lose maker funds or allow immediate reuse (in the model).
-- **Holds only if:**
+- **Rules out.** An accepted fill on a well-formed offer respects the pre-fill remaining limit price and original quantity bound, and an accepted cancellation conserves modeled maker funds and blocks an immediate fill or cancellation.
+- **Each bullet states a separate result under its own hypotheses.**
   - For an accepted fill on a well-formed offer, the theorem preserves `WellFormed`, bounds total units filled by the original offered amount, checks that the fill respects the price ratio of the amounts remaining before that fill, and preserves model-only maker balance accounting (`fillOffer_preserves_wf_and_price`).
   - For an accepted cancellation on a well-formed offer, the theorem preserves `WellFormed`, conserves model-only `spendable + locked`, and rejects an immediate subsequent fill or cancel on the post-state (`cancelOffer_conserves_funds_and_blocks_reuse`).
 - **Leaves out.** Comparing each fill's price with the original order ratio (only the remaining ratio before that fill is checked). The exact size of a fill. Matching against many orders and who goes first. Reserves, fees, expiry. The locked balance is a device of the proof; the Rust has no such record.
 
 **`execution-ledger`**: Plain PFT transfers and the fee for a rejected transaction, in `crates/execution`. Headline theorem `transfer_conserves_supply` (`formal/lean/execution-ledger/ExecutionLedger/Transfer.lean:311`).
 - **Rules out.** Supply drift, under-funded transfers, reserve breaches, immediate replay, and double-claimed `tec_` fees (in the model).
-- **Holds only if:**
+- **Each bullet states a separate result under its own hypotheses.**
   - From a well-formed ledger, an accepted transfer conserves account balances plus model-only burned fees (`transfer_conserves_supply`).
   - A transfer is refused when the sender exists with balance below `amount + fee` (`transfer_rejects_insufficient_funds`).
   - An accepted transfer leaves ordinary sender and recipient accounts at or above their 10-atom reserve, with the historical fee-collector address `pffee000000000000000000000000000000000000` at zero reserve (`transfer_updates_sender`, `transfer_preserves_recipient_reserve`).
@@ -344,14 +344,14 @@ None of these has a `found` entry. Each is attached to one part. An empty `found
 - **Leaves out.** Replay across intervening operations (the two replay theorems take the immediate post-state only). That burned fees are really gone: the burned total exists only in the model. Money held outside plain accounts. Signatures and parsing. Two-signer fee claims. Storage and the state root.
 
 **`fastswap-model`**: The FastSwap safety model in `crates/fastswap_model`, not the swap code that runs on the chain. Headline theorem `fastswap_no_conflicting_effects_qcs` (`formal/lean/fastswap-model/FastSwapModel/Safety.lean:1556`).
-- **Rules out.** Conflicting effects certificates, conflicting confirm and cancel decisions, and unconfirmed effects (in the single-committee model).
-- **Holds only if:**
+- **Rules out.** Under the committee and reachability assumptions below, competing swaps cannot both obtain effects certificates, a swap cannot hold both decision certificates, and an effects certificate requires a confirm decision certificate for that swap.
+- **Each bullet states a separate result under its own hypotheses.**
   - In a reachable state of the single-committee model, with a duplicate-free committee of at least four validators and at most `faultTolerance n` Byzantine validators, two swaps that compete for the modeled input cannot both obtain effects certificates (`fastswap_no_conflicting_effects_qcs`), a swap cannot hold both confirm and cancel decision certificates (`fastswap_reachable_no_conflicting_decision_qcs`), and an effects certificate requires a confirmed decision certificate (`fastswap_effects_requires_confirm`).
 - **Leaves out.** Committee rotation, persistence and the execution of real swaps in `crates/execution`. Crashes and expiry. That a swap ever completes.
 
 **`identity-flags`**: The flag rule of `docs/specs/identity-flag-pipeline-spec-20261023.md`. The proofs restate the specification; no pipeline code is modelled. Headline theorem `flag_requires_admissible_model_and_strict_profile_failure` (`formal/lean/identity-flags/IdentityFlags/Policy.lean:71`).
 - **Rules out.** Unqualified flags and seat holds in shadow mode or for incumbents (in the modeled policy).
-- **Holds only if:**
+- **Each bullet states a separate result under its own hypotheses.**
   - Producing `.flag` requires a present packet, non-voided round, identical non-empty primary and secondary owner bytes, model class `.flag`, and `strictProfileNotMet = true` (`flag_requires_admissible_model_and_strict_profile_failure`).
   - Unequal owner bytes (`divergent_replay_never_flags`), missing owner bytes (`missing_owner_bytes_never_flags`), empty primary bytes (`empty_owner_bytes_never_flags`), or `strictProfileNotMet = false` (`strict_profile_met_never_flags`) each yield `.clear`.
   - Shadow mode (`shadow_only_never_holds`) and incumbent status (`incumbent_never_held`) each yield no seat hold.
@@ -359,15 +359,15 @@ None of these has a `found` entry. Each is attached to one part. An empty `found
 
 **`message-protocol`**: Pointer flags, the bytes to sign and recipient entries, in `docs/specs/message-protocol-v1.md` and the wallet proxy. Headline theorem `signingPreimage_injective` (`formal/lean/message-protocol/MessageProtocol/Envelope.lean:105`).
 - **Rules out.** Ambiguous visibility flags, colliding bounded signing preimages, and non-empty recipient-account fields on valid sealed wraps (in the model).
-- **Holds only if:**
+- **Each bullet states a separate result under its own hypotheses.**
   - Whenever `validPointerFlags flags = true`, exactly one of the private, public or sealed visibility bits is set (`validPointerFlags_mutually_exclusive_visibility`).
   - When the version and all three byte-string lengths are below 2^32, equal signing preimages imply equal version and byte strings (`signingPreimage_injective`).
   - Whenever `validRecipientWrap .sealedMsg w = true`, the recipient-account field is empty (`sealed_wrap_hides_recipient_account`).
 - **Leaves out.** That the result about signed bytes covers every kind of message, or recipient anonymity elsewhere in an envelope. That the JavaScript checks the sizes inside a recipient entry. That it refuses a message with no visibility set. Encryption and signatures. The wire encoding. The badge rule is in the specification only: no code implements it.
 
 **`navcoin-reserve-proofs`**: The arithmetic of the reserve overlay in `crates/nav_reserve_protocol`, the witness size bounds and the fee spread in `crates/pftl_uniswap_proofs`, and the quorum threshold of `crates/ordering_fast`. Headline theorem `quorumThresholdNat_gt_two_thirds` (`formal/lean/navcoin-reserve-proofs/NavcoinReserveProofs/Quorum.lean:72`).
-- **Rules out.** Invalid overlay totals, excess overlay deductions, sub-quorum counts, oversized witnesses, and out-of-range spreads (in the model).
-- **Holds only if:**
+- **Rules out.** The model checks aggregate overlay totals, rejects excess overlay deductions and counts below quorum, bounds committee size and ancestry length, checks each ancestry step, and enforces the stated issue and redemption spread ranges.
+- **Each bullet states a separate result under its own hypotheses.**
   - `overlayTotal` returns `some total` if and only if the overlay value is nonzero, the sum fits in 64 bits and `total` equals the sum (`overlayTotal_eq_some_iff`).
   - When `packetNetAssets < overlayValue`, `packetProofNetAssets` returns `none` (`packetProofNetAssets_refuses_excess`).
   - For a given committee size `n`, any vote count below `floor(2n/3)+1` returns `false` (`qcVoteCountAccepted_below_quorum_refused`).
@@ -376,8 +376,8 @@ None of these has a `found` entry. Each is attached to one part. An empty `found
 - **Leaves out.** That the committee which signed is the real validator set. A count of signers does not verify a final block. Hashes. Signatures. The SP1 proving programs and Ethereum verification contracts. About 30 field equalities in the receipt statement. The checkpoint bounds check: the model has the receipt form of the hash check. The overlay theorem tests the aggregate overlay total, not every constituent entry; the documented builder can emit a present overlay whose total is zero, which prevents submission (H7 of the reserve spec).
 
 **`network-framing`**: Port assignment, message framing and the fault-injection tool in `crates/network`. Headline theorem `verify_binds_domain_and_payload` (`formal/lean/network-framing/NetworkFraming/Framing.lean:133`).
-- **Rules out.** Unbound verified frames under assumed hash injectivity, duplicate peer ports, and fabricated fault-plan messages (in the model).
-- **Holds only if:**
+- **Rules out.** Under the stated hash assumption a verified frame binds its domain and payload, successful peer construction assigns distinct `(host, port)` pairs, and every message delivered by a successful fault plan came from its input.
+- **Each bullet states a separate result under its own hypotheses.**
   - The framing theorem assumes that equal hashes for equal-length payloads imply both equal network domains and equal payload bytes (`EqualLenPayloadHashInjective`); under that assumption a verified frame binds both (`verify_binds_domain_and_payload`).
   - Whenever `buildPeers` succeeds, assigned `(host, port)` bindings have no duplicates (`buildPeers_nodup_host_ports`).
   - Whenever `applyFaultPlan` succeeds, every delivered message belongs to the input list (`applyFaultPlan_no_fabrication`).
@@ -385,22 +385,22 @@ None of these has a `found` entry. Each is attached to one part. An empty `found
 
 **`pft-lock`**: The lock contract `PFTLockV1.sol`. Headline theorem `releaseTokens_preserves_valid_and_marks_consumed` (`formal/lean/pft-lock/PftLock/Lock.lean:199`).
 - **Rules out.** Breaking lock validity on accepted token releases and commitment replay (in the model).
-- **Holds only if:**
+- **Each bullet states a separate result under its own hypotheses.**
   - From a valid lock state (`LockState.Valid`), an accepted `releaseTokens` (which requires `proofOk = true`) preserves `Valid` (including `totalReleased ≤ totalLocked` and `tokenBalance ≥ totalLocked - totalReleased`) and marks both withdrawal and burn commitments consumed (`releaseTokens_preserves_valid_and_marks_consumed`).
   - From a valid state, once `releaseTokens` accepts a withdrawal and burn commitment, every reachable state rejects replaying either commitment (`releaseTokens_rejects_replay_reachable`).
 - **Leaves out.** That a release matches a real burn (`proofOk : Bool` is abstracted). That what is locked stays within the token's fixed supply. That the PFT token is well behaved (no external balance shrinkage), which the proofs assume. The permit path and re-entry.
 
 **`pfusdc-vault`**: The vault contract `ERC20BridgeVaultV2.sol`. Headline theorem `depositV2_rejects_replay_reachable` (`formal/lean/pfusdc-vault/PfUsdcVault/Vault.lean:299`).
 - **Rules out.** Deposit replay, paused deposits, and non-owner pause changes (in the modeled vault).
-- **Holds only if:**
+- **Each bullet states a separate result under its own hypotheses.**
   - From a valid vault state (`VaultState.Valid`, non-zero owner and model-only ghost-ledger identity), once `depositV2` accepts a `depId`, every reachable state rejects replaying that `depId` (`depositV2_rejects_replay_reachable`).
   - When `st.paused = true`, `depositV2` returns `none` (`paused_blocks_deposit`).
   - Whenever `caller ≠ st.owner`, `setPaused` returns `none` (`setPaused_rejects_non_owner`).
 - **Leaves out.** That pfUSDC in circulation is backed by the vault: the model has no pfUSDC supply. The proof check (`proofOk : Bool`). The other bridge contracts. Re-entry and overflow. The withdrawal amount is a free input behind an assumed proof result, so no theorem ties a burn to an amount.
 
 **`validator-signer-guard`**: The consensus signing guard in `crates/node/src/validator_signer_guard.rs`. Headline theorem `guard_no_double_sign_reachable` (`formal/lean/validator-signer-guard/ValidatorSignerGuard/Guard.lean:617`).
-- **Rules out.** Double-signing, below-floor or regressive rounds, wrong-domain or poisoned signing, and unbounded advances or table growth (in the modeled guard).
-- **Holds only if:**
+- **Rules out.** From a valid state the guard prevents conflicting digests for the same family, height and view and bounds each allowed request's advance cost and the family-table size, while its request checks reject below-floor heights, same-family regressions, wrong domains and signing while poisoned.
+- **Each bullet states a separate result under its own hypotheses.**
   - From a valid guard state, once `checkConsensus` allows a request, across every `GuardReachable` state no request for the same family, height and view with a different digest is allowed (`guard_no_double_sign_reachable`).
   - When unpoisoned and on the matching domain, `guard_rejects_below_min_height` handles the configured floor, and `guard_rejects_regression` handles an older round for the same family.
   - It rejects a mismatched domain when unpoisoned (`guard_rejects_wrong_domain`) and every request when poisoned (`guard_rejects_when_poisoned`).
@@ -408,8 +408,8 @@ None of these has a `found` entry. Each is attached to one part. An empty `found
 - **Leaves out.** Signatures that skip the guard: transport login, Task Node binding and block attendance. Separate families may sign different messages in one round, including different vote phases. The cross-phase check that the Rust runs. Restarts and crashes. The FastPay and FastSwap signing records.
 
 **`wallet-proxy-safety`**: Access rules and admission in `wallet-proxy/server.js`, and the certificate outbox. Headline theorem `post_unclassified_requires_auth` (`formal/lean/wallet-proxy-safety/WalletProxySafety/AuthPolicy.lean:238`).
-- **Rules out.** Unauthenticated unclassified POST or non-public JSON-RPC calls, non-loopback exposure without tokens and origins, invalid local sessions, invalid admission states, and conflicting pending certificates (in the model).
-- **Holds only if:**
+- **Rules out.** The model classifies unlisted POST paths and RPC methods as requiring authentication, checks exposure and local-session conditions, preserves valid admission state on accepted acquisitions, and rejects a pending ID reused with a different method or operation digest.
+- **Each bullet states a separate result under its own hypotheses.**
   - Any POST path outside `publicReadOnlyPostPaths` (`post_unclassified_requires_auth`) and any JSON-RPC method outside `publicReadRpcMethods` (`rpc_nonpublic_requires_auth`) require authentication. GET requests have their own list of sensitive paths.
   - For a non-loopback listen host, `validExposureConfig` requires `tokenCount > 0` and nonempty `allowedOrigins` (`nonloopback_requires_tokens_and_origins`).
   - `localSessionRequestAllowed` requires a loopback listen host, loopback remote address and `secFetchSite = "same-origin"` (`local_session_forbidden_nonloopback_host`, `local_session_forbidden_nonloopback_remote`, `local_session_requires_same_origin`).
@@ -419,7 +419,7 @@ None of these has a `found` entry. Each is attached to one part. An empty `found
 
 **`weth-vault`**: The WETH vault contract `WETHBridgeVaultL1.sol`. Headline theorem `depositAtoms_preserves_valid_and_marks_seen` (`formal/lean/weth-vault/WethVault/Vault.lean:181`).
 - **Rules out.** Breaking vault validity on accepted WETH deposits or direct transfers, paused deposits or withdrawals, and non-owner pause changes (in the model).
-- **Holds only if:**
+- **Each bullet states a separate result under its own hypotheses.**
   - From a valid vault state (`WethVaultState.Valid`: nonzero owner, `totalObligations ≤ u64::MAX`, and `wethBalance ≥ totalObligations * 10^9` wei), an accepted `depositAtoms` preserves `Valid` and marks `depositId` seen (`depositAtoms_preserves_valid_and_marks_seen`), and a direct WETH transfer preserves `Valid` without creating an obligation (`plainTransferIn_preserves_valid`).
   - When `st.paused = true`, `depositAtoms` and `withdrawAtoms` return `none` (`paused_blocks_weth_deposit`, `paused_blocks_weth_withdrawal`).
   - Whenever `caller ≠ st.owner`, `setPaused` returns `none` (`setPaused_rejects_non_owner`).
@@ -559,7 +559,7 @@ Severity: **high** means a reader can be misled about what is guaranteed, or a p
 | F2 / O3 | **Nothing requires a check before a merge (see L5).** A direct push to `superstructure/manifests` does not start `lean-models` (R14). See L2. Git records a direct change to a proof path on that branch: the merge `3f241f392` of `ss/navcoin-vault-spec` changed `formal/lean/navcoin-vault/README.md`, and no merged pull request delivered that commit. | High | C3 |
 | F3 / O2 | **PFSH02 has no CI build or automated check (see L3).** PFSH02 is attached to `pq-privacy`, a core part, with four `not_covered` entries. | High | C2 |
 | F4 | **No passed `model-proof` review checks the models against current code, and the code has moved (see L1).** On `main` at `3e0eeaffd`, nine packages' modelled sources changed after the commit their model was written from (table below). No Lean source changed on `main` after 2026-12-01, and the checker still passes. For #530 the difference is known (Section 6.1). Whether the other models still match their code was not checked line by line for this spec. | High | — |
-| F5 / O5 | **Fourteen of the eighteen checked packages, the manifests and their checker are not on `main`.** They are on `superstructure/manifests` and on branches made from it. The map shows them as proofs of their parts. PR #429 would bring them to `main`. | Medium | PR #429. Merging is not part of this spec |
+| F5 / O5 | **Fourteen of the eighteen checked packages, the manifests and their checker are not on `main`.** They are on `superstructure/manifests` and on branches made from it. The map shows the fourteen packages as proofs of their respective parts. PR #429 would bring them to `main`. | Medium | PR #429. Merging is not part of this spec |
 | F6 | **The manifest check is green in CI while no part is assured (see L7).** At this head default mode reported zero errors, 49 gaps and zero of 27 components assured. For this part: `spec-fact-check` never reviewed. No part requires the `model-proof` assurance method and no such record exists. | Medium | — |
 | F8 / O9 | **Manifest proof-claim rules lack negative tests and semantic checks.** The manifest-checker tests (`scripts/test-check-superstructure.py`) run the checker against real attachments and assert successful results. They have no dedicated negative cases for the R17 attachment errors or the R18 claim errors, and no automated test checks the meaning of a claim. | Medium | Add negative cases for R17 and R18 to `scripts/test-check-superstructure.py` |
 | O6 | **No review procedure for a changed proof is required, and none is written down as a procedure.** | Medium | Write the four checks of Section 12 into the repository (see C3) |
