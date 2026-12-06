@@ -246,7 +246,7 @@ fn summary_with_pending_count(
     let state_root = meta.finalized_state_root.clone();
     let storage = transactional_storage_status_report(
         meta,
-        storage_commitment_version(storage_commitment_activation_height, block_height),
+        storage_commitment_version(&genesis, storage_commitment_activation_height, block_height),
         postfiat_storage::transactional::TransactionalWorkCounters::default(),
     );
     let report = status_report_from_parts(StatusReportParts {

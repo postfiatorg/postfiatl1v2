@@ -70,7 +70,7 @@ pub(super) struct Execution {
 }
 
 pub(super) fn execute(
-    genesis: &Genesis,
+    verifier: &Verifier,
     view: &View,
     parent: &Domains,
     mut ledger: LedgerState,
@@ -79,6 +79,7 @@ pub(super) fn execute(
     archive: &BatchArchiveEntry,
 ) -> io::Result<Execution> {
     use crate::block_replay_wallet as replay;
+    let genesis = &verifier.genesis;
     let height = block.header.height;
     if Some(height) != view.height().checked_add(1)
         || parent.history.count != view.height()
@@ -129,6 +130,7 @@ pub(super) fn execute(
         &registry,
         &committee,
     )?;
+    verifier.check_clock(block, &post, &committee, &registry)?;
     replay::verify_archived_payload(genesis, block, archive)?;
     replay::validate_fastpay_pre_state_effects(&block.fastpay_pre_state_effects)?;
     for fence in &block.fastpay_pre_state_effects {
@@ -265,8 +267,7 @@ impl Evidence {
 pub(super) struct Verifier {
     pub genesis: Genesis,
     parents: Mutex<BTreeMap<Hash, Hash>>,
-    pub latest: Mutex<Domains>,
-    pub tip: Mutex<Option<(Hash, Hash, String)>>,
+    clock: Mutex<Vec<BlockRecord>>,
     prepared: Mutex<Option<(Hash, Hash, Block)>>,
 }
 impl Verifier {
@@ -274,11 +275,64 @@ impl Verifier {
         Ok(Self {
             genesis,
             parents: Mutex::new(BTreeMap::from([(id, initial.digest()?)])),
-            latest: Mutex::new(initial),
-            tip: Mutex::new(None),
+            clock: Mutex::new(Vec::new()),
             prepared: Mutex::new(None),
         })
     }
+    fn check_clock(
+        &self,
+        block: &BlockRecord,
+        parent: &Domains,
+        committee: &[String],
+        registry: &ValidatorRegistry,
+    ) -> io::Result<()> {
+        let height = block.header.height;
+        crate::block_clock::validate_block_clock_presence(
+            &self.genesis,
+            height,
+            block.header.block_time_ms,
+            &block.header.late_votes,
+        )?;
+        if self.genesis.block_clock_activation_height.is_none() {
+            return Ok(());
+        }
+        // Compaction can revisit an earlier, already authenticated block. Its
+        // ID binds the clock fields and the parent. Certificates may vary.
+        if self
+            .parents
+            .lock()
+            .unwrap()
+            .contains_key(&digest(&block.header.block_hash)?)
+        {
+            return Ok(());
+        }
+        let mut recent = self.clock.lock().unwrap();
+        if height > 1
+            && !recent.iter().any(|r| {
+                r.header.height == height - 1 && r.header.block_hash == block.header.parent_hash
+            })
+        {
+            return Err(invalid("missing authenticated block clock parent"));
+        }
+        recent.retain(|r| {
+            r.header.height < height
+                && r.header.height
+                    >= height.saturating_sub(postfiat_types::LATE_VOTE_MAX_SPAN_BLOCKS)
+        });
+        let mut committees =
+            crate::block_clock::Committees::new(&parent.governance, &parent.registry);
+        committees.record(height, committee, registry);
+        crate::block_clock::validate_replayed_block_clock(
+            &self.genesis,
+            &mut committees,
+            block,
+            &recent,
+            0,
+        )?;
+        recent.push(block.clone());
+        Ok(())
+    }
+
     pub fn prepare(&self, view: &View, bytes: &[u8], checked: Block) -> io::Result<()> {
         *self.prepared.lock().unwrap() = Some((
             view.id(),
@@ -303,7 +357,7 @@ impl Verifier {
         } else {
             let (ledger, mirror) = super::restore_ledger(view)?;
             let execution = execute(
-                &self.genesis,
+                self,
                 view,
                 &evidence.parent,
                 ledger,
@@ -317,14 +371,6 @@ impl Verifier {
             .lock()
             .unwrap()
             .insert(block.id, evidence.post.digest()?);
-        *self.tip.lock().unwrap() = Some((
-            block.id,
-            block
-                .signed_root
-                .ok_or_else(|| invalid("missing authenticated root"))?,
-            evidence.block.header.state_root,
-        ));
-        *self.latest.lock().unwrap() = evidence.post;
         Ok(block)
     }
 }

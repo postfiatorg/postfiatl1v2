@@ -550,11 +550,17 @@ impl Engine {
         db.collect()?;
         Ok(db)
     }
-    /// Fully replay the installed archive, including when open used a trusted anchor.
+    /// Height of the installed checkpoint generation.
     pub fn installed_height(&self) -> u64 {
         self.installed_height
     }
 
+    /// Evidence of the published view. A checked but torn WAL suffix never advances this value.
+    pub fn tip_evidence(&self) -> Option<&[u8]> {
+        self.tip_evidence.as_deref()
+    }
+
+    /// Fully replay the installed archive, including when open used a trusted anchor.
     pub fn scrub_archive(&self) -> Result<()> {
         self.visit_checkpoint_evidence(|_, _| Ok(()))
     }

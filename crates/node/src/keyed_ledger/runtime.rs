@@ -12,6 +12,7 @@ struct Runtime {
     mirror: Mirror,
     domains: Domains,
     genesis_state_root: String,
+    signed_tip: Option<(Hash, Hash, String)>,
 }
 
 static STORES: LazyLock<Mutex<BTreeMap<PathBuf, Runtime>>> = LazyLock::new(Default::default);
@@ -65,7 +66,11 @@ impl Runtime {
             &domains.bridge,
         )?;
         drop(ledger);
-        let verifier = Arc::new(Verifier::new(genesis.clone(), genesis_digest, domains)?);
+        let verifier = Arc::new(Verifier::new(
+            genesis.clone(),
+            genesis_digest,
+            domains.clone(),
+        )?);
         let shared = verifier.clone();
         let verify =
             move |view: &postfiat_state_engine::View, bytes: &[u8]| shared.verify(view, bytes);
@@ -77,7 +82,18 @@ impl Runtime {
             Engine::open(&dir, config, verify, None)?
         };
         let (ledger, mirror) = restore_ledger(&db.view()?)?;
-        let domains = verifier.latest.lock().unwrap().clone();
+        let (domains, signed_tip) = match db.tip_evidence() {
+            Some(bytes) => {
+                let evidence: Evidence = serde_json::from_slice(bytes)?;
+                let view = db.view()?;
+                (
+                    evidence.post,
+                    Some((view.id(), view.wrapped(), evidence.block.header.state_root)),
+                )
+            }
+            None if db.view()?.height() == 0 => (domains, None),
+            None => return Err(invalid("missing published tip evidence")),
+        };
         Ok(Self {
             db,
             verifier,
@@ -85,6 +101,7 @@ impl Runtime {
             mirror,
             domains,
             genesis_state_root,
+            signed_tip,
         })
     }
 
@@ -123,7 +140,7 @@ impl Runtime {
                 .ok_or_else(|| invalid("missing replay payload in redb suffix"))?;
             let view = self.db.view()?;
             let mut execution = execute(
-                genesis,
+                &self.verifier,
                 &view,
                 &self.domains,
                 (*self.ledger).clone(),
@@ -156,6 +173,7 @@ impl Runtime {
                 self.db.submit(height, id, &bytes)?;
                 Ok(())
             })?;
+            self.signed_tip = Some((id, wrapped, evidence.block.header.state_root));
             self.domains = execution.domains;
             self.ledger = Arc::new(execution.ledger);
         }
@@ -179,7 +197,7 @@ impl Runtime {
         if meta.finalized_height > 0 {
             let view = self.db.view()?;
             if bytes_to_hex(&view.id()) != meta.finalized_block_hash
-                || self.verifier.tip.lock().unwrap().as_ref()
+                || self.signed_tip.as_ref()
                     != Some(&(view.id(), view.wrapped(), meta.finalized_state_root.clone()))
             {
                 return Err(invalid("certified engine tip differs from redb metadata"));
@@ -303,7 +321,7 @@ pub(super) fn verified_journal(
         return Err(invalid("checkpoint parent domains mismatch"));
     }
     let execution = execute(
-        genesis,
+        &runtime.verifier,
         &view,
         &runtime.domains,
         (*runtime.ledger).clone(),

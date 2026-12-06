@@ -39,7 +39,7 @@ def main():
         genesis.write_text(json.dumps(dict(chain_id=args.chain, protocol_version=1, validator_count=6,
             native_supply_atoms=1000000000, replicated_state_v2_activation_height=1,
             ordered_history_v2_activation_height=1, ledger_engine_activation_height=1, ledger_engine_row_version=1,
-            consensus_v2_activation_height=1, heartbeat_block_activation_height=1)))
+            consensus_v2_activation_height=1, heartbeat_block_activation_height=1, block_clock_activation_height=1)))
         dirs = [root / f"validator-{i}" for i in range(6)]
         key = root / "faucet.json"
         init = node("init", "--genesis-file", genesis, "--data-dir", dirs[0], "--node-id", dirs[0].name,

@@ -1,3 +1,5 @@
+pub(super) const LEDGER_ENGINE_STATE_DOMAIN: &str = "postfiat.replicated_state.v3";
+
 pub(super) use super::state_commitment_governance::*;
 use super::*;
 
@@ -154,7 +156,7 @@ pub(crate) fn ordered_history_state_root(
         (Some(1), Some(1), Some(root)) if commit_fastlane_state && ordered_history.count >= 1 => {
             validate_engine_ledger_commitments(ledger)?;
             append_canonical_bytes_commitment(&mut state_bytes, "ledger_engine_root", root);
-            "postfiat.replicated_state.v3"
+            LEDGER_ENGINE_STATE_DOMAIN
         }
         _ => {
             return Err(io::Error::new(

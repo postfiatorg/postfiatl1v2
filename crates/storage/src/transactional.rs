@@ -1485,7 +1485,7 @@ impl TransactionalStore {
     where
         F: FnOnce() -> StorageResult<()>,
     {
-        self.commit_and_encode(commit, None, precommit_hook)
+        self.commit_and_encode(commit, None, false, precommit_hook)
             .map(|(outcome, _)| outcome)
     }
 
@@ -1496,13 +1496,24 @@ impl TransactionalStore {
         commit: CommitFinalizedBlock<'_>,
         prepared: Option<&crate::PreparedLedger>,
     ) -> StorageResult<(CommitOutcome, Option<Arc<serde_json::value::RawValue>>)> {
-        self.commit_and_encode(commit, prepared, || Ok(()))
+        self.commit_and_encode(commit, prepared, false, || Ok(()))
+    }
+
+    /// The keyed-ledger profile keeps the original bridge receipts. Domain
+    /// edits use the domain ID for every successful operation on that domain.
+    pub fn commit_engine_domains(
+        &self,
+        commit: CommitFinalizedBlock<'_>,
+    ) -> StorageResult<CommitOutcome> {
+        self.commit_and_encode(commit, None, true, || Ok(()))
+            .map(|(outcome, _)| outcome)
     }
 
     fn commit_and_encode<F>(
         &self,
         commit: CommitFinalizedBlock<'_>,
         prepared: Option<&crate::PreparedLedger>,
+        engine_domains: bool,
         precommit_hook: F,
     ) -> StorageResult<(CommitOutcome, Option<Arc<serde_json::value::RawValue>>)>
     where
@@ -1599,9 +1610,45 @@ impl TransactionalStore {
             let mut receipts_table = transaction
                 .open_table(RECEIPTS_BY_ID)
                 .map_err(database_error)?;
-            for (canonical_receipt_id, receipt) in
-                commit.block.receipt_ids.iter().zip(commit.receipts)
+            let bridge_actions = if engine_domains && commit.archive_entry.batch_kind == "bridge" {
+                Some(
+                    decode_json::<postfiat_types::BridgeActionBatch>(
+                        commit.archive_entry.payload_json.as_bytes(),
+                    )?
+                    .actions,
+                )
+            } else {
+                None
+            };
+            for (index, (canonical_receipt_id, receipt)) in commit
+                .block
+                .receipt_ids
+                .iter()
+                .zip(commit.receipts)
+                .enumerate()
             {
+                let domain_edit = bridge_actions
+                    .as_ref()
+                    .and_then(|actions| actions.get(index))
+                    .is_some_and(|action| {
+                        use postfiat_types::BridgeAction;
+                        let (id, message) = match action {
+                            BridgeAction::Domain(a) => {
+                                (&a.domain_id, "bridge domain action applied")
+                            }
+                            BridgeAction::Pause(a) => (
+                                &a.domain_id,
+                                if a.paused {
+                                    "bridge pause action applied"
+                                } else {
+                                    "bridge resume action applied"
+                                },
+                            ),
+                            BridgeAction::Transfer(_) => return false,
+                        };
+                        id == canonical_receipt_id
+                            && *receipt == Receipt::accepted(id.clone(), message)
+                    });
                 let existing = read_authenticated(
                     &receipts_table,
                     RECEIPTS_BY_ID_TABLE,
@@ -1614,7 +1661,7 @@ impl TransactionalStore {
                     Some(bytes) => {
                         let history: StoredReceiptHistoryV1 = decode_json(&bytes)?;
                         validate_receipt_history(canonical_receipt_id, &history)?;
-                        validate_receipt_transition(&history, receipt)?;
+                        validate_receipt_transition(&history, receipt, domain_edit)?;
                         history
                     }
                     None => StoredReceiptHistoryV1 {
@@ -1629,6 +1676,7 @@ impl TransactionalStore {
                     ));
                 }
                 history.occurrences.push(StoredReceiptOccurrenceV1 {
+                    domain_edit,
                     finalized_height: commit.new_tip.height,
                     receipt: receipt.clone(),
                 });
@@ -3294,6 +3342,8 @@ struct StoredReceiptHistoryV1 {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct StoredReceiptOccurrenceV1 {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    domain_edit: bool,
     finalized_height: u64,
     receipt: Receipt,
 }
@@ -4642,7 +4692,8 @@ fn validate_receipt_history(
         if let Some(previous) = previous {
             if occurrence.finalized_height <= previous.finalized_height
                 || (occurrence.receipt != previous.receipt
-                    && (previous.receipt.accepted || !occurrence.receipt.accepted))
+                    && (previous.receipt.accepted || !occurrence.receipt.accepted)
+                    && !(previous.domain_edit && occurrence.domain_edit))
             {
                 return Err(StorageError::new(
                     StorageErrorCode::CorruptRecord,
@@ -4658,6 +4709,7 @@ fn validate_receipt_history(
 fn validate_receipt_transition(
     history: &StoredReceiptHistoryV1,
     receipt: &Receipt,
+    domain_edit: bool,
 ) -> StorageResult<()> {
     let previous = history.occurrences.last().ok_or_else(|| {
         StorageError::new(
@@ -4665,7 +4717,10 @@ fn validate_receipt_transition(
             "receipt occurrence history is empty",
         )
     })?;
-    if previous.receipt == *receipt || (!previous.receipt.accepted && receipt.accepted) {
+    if previous.receipt == *receipt
+        || (!previous.receipt.accepted && receipt.accepted)
+        || (previous.domain_edit && domain_edit)
+    {
         return Ok(());
     }
     Err(StorageError::new(
@@ -6787,6 +6842,7 @@ mod tests {
                     let history = StoredReceiptHistoryV1 {
                         schema: STORED_RECEIPT_HISTORY_SCHEMA.to_owned(),
                         occurrences: vec![StoredReceiptOccurrenceV1 {
+                            domain_edit: false,
                             finalized_height: 1,
                             receipt: receipt("tx-1", true),
                         }],

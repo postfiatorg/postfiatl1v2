@@ -1445,7 +1445,7 @@ pub(super) fn status_with_pending_count(
     let active_nav_profiles = active_nav_profile_statuses(&ledger)?;
     let scheduled_activation_height =
         effective_storage_commitment_activation_height(&genesis, &governance);
-    let commitment_version = storage_commitment_version(scheduled_activation_height, block_height);
+    let commitment_version = storage_commitment_version(&genesis, scheduled_activation_height, block_height);
     let backend_mode = store.storage_backend_mode()?;
     let storage = if backend_mode.is_transactional() && store.transactional_storage_configured()? {
         let transactional = store.transactional_store()?;
@@ -1579,9 +1579,13 @@ pub(super) fn deployment_runtime_identity_for_node(
 }
 
 pub(super) fn storage_commitment_version(
+    genesis: &Genesis,
     scheduled_activation_height: Option<u64>,
     block_height: u64,
 ) -> &'static str {
+    if genesis.ledger_engine_activation_height.is_some_and(|height| block_height >= height) {
+        return crate::state_commitment::LEDGER_ENGINE_STATE_DOMAIN;
+    }
     if scheduled_activation_height
         .is_some_and(|activation_height| block_height >= activation_height)
     {

@@ -1801,6 +1801,9 @@ fn export_snapshot_with_basis(
     basis: SnapshotVerificationBasis,
 ) -> io::Result<SnapshotManifest> {
     let dest = &options.snapshot_dir;
+    if NodeStore::try_new(&options.data_dir)?.read_genesis()?.ledger_engine_activation_height.is_some() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "use engine-checkpoint-export for this genesis"));
+    }
     if dest.join(".integrity.key").try_exists()?
         || (dest.join(GENESIS_FILE).try_exists()?
             && !dest.join(SNAPSHOT_MANIFEST_FILE).try_exists()?)
@@ -3976,6 +3979,9 @@ fn import_snapshot_into_staging(
                 io::ErrorKind::InvalidData,
                 format!("snapshot file `{}` byte length mismatch", file.name),
             ));
+        }
+        if file.name == GENESIS_FILE && serde_json::from_slice::<Genesis>(&bytes)?.ledger_engine_activation_height.is_some() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "use engine-checkpoint-import with independently pinned genesis, committee and root"));
         }
         if file.name == BATCH_ARCHIVE_FILE {
             let portable: postfiat_storage::pq_archive::SnapshotBatchArchive =

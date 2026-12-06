@@ -2773,8 +2773,7 @@ pub(super) fn apply_transactional_ordered_commit_delta(
     #[cfg(all(test, feature = "keyed-ledger"))]
     if genesis.ledger_engine_activation_height.is_some() { crate::keyed_ledger::runtime::crash_boundary(); }
     let (outcome, encoded_ledger) = crate::block_state_work::with_prepared_ledger(|prepared| {
-        transactional.commit_with_encoded_ledger(
-            postfiat_storage::CommitFinalizedBlock {
+        let commit = postfiat_storage::CommitFinalizedBlock {
                 expected_tip: &expected_tip,
                 new_tip: &new_tip,
                 block: &journal.block,
@@ -2792,9 +2791,12 @@ pub(super) fn apply_transactional_ordered_commit_delta(
                 },
                 scheduled_activation_height,
                 allow_legacy_receipt_id_mismatch: false,
-            },
-            prepared.filter(|_| genesis.ledger_engine_activation_height.is_none()),
-        )
+            };
+        if genesis.ledger_engine_activation_height.is_some() {
+            transactional.commit_engine_domains(commit).map(|outcome| (outcome, None))
+        } else {
+            transactional.commit_with_encoded_ledger(commit, prepared)
+        }
     })
     .map_err(io::Error::from)?;
     #[cfg(feature = "keyed-ledger")]
