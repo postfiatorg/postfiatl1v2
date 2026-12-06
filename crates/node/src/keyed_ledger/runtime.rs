@@ -17,6 +17,7 @@ struct OriginRoots {
 struct RestartAnchor {
     height: u64,
     block_hash: String,
+    #[serde(serialize_with = "Domains::serialize_v1")]
     domains: Domains,
     clock: Vec<BlockRecord>,
     #[serde(default)]
@@ -982,6 +983,22 @@ mod tests {
             }],
         };
         let mut domains = Domains::genesis(&genesis, registry)?;
+        let mut legacy = serde_json::to_string(&domains)?;
+        assert!(!legacy.contains("\"applied_updates\""));
+        assert_eq!(legacy.pop(), Some('}'));
+        legacy.push_str(r#","applied_updates":[]}"#);
+        assert_eq!(
+            domains.digest()?,
+            digest(&hash_hex(
+                "postfiat.ledger_engine.replay_inputs.v1",
+                legacy.as_bytes()
+            ))?
+        );
+        assert!(serde_json::from_str::<Domains>(
+            &legacy.replace(r#""applied_updates":[]"#, r#""applied_updates":["x"]"#)
+        )
+        .is_err());
+
         // Exhaustive patterns make additions to the checkpoint domains visible here.
         let ShieldedState {
             next_note_position: _,

@@ -19,16 +19,62 @@ pub(super) fn digest(s: &str) -> io::Result<Hash> {
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(from = "StoredInputsV1")]
 pub(super) struct Domains {
     pub governance: GovernanceState,
     pub shielded: ShieldedState,
     pub bridge: BridgeState,
     pub history: OrderedHistoryCommitment,
     pub registry: ValidatorRegistry,
-    applied_updates: BTreeSet<String>,
+}
+
+/// The v1 encoding ends with a reserved empty array. Registry activation is
+/// derived from governance and the registry on the certified parent.
+#[derive(Serialize)]
+struct EncodedInputsV1<'a> {
+    #[serde(flatten)]
+    state: &'a Domains,
+    applied_updates: [(); 0],
+}
+
+#[derive(Deserialize)]
+struct StoredInputsV1 {
+    governance: GovernanceState,
+    shielded: ShieldedState,
+    bridge: BridgeState,
+    history: OrderedHistoryCommitment,
+    registry: ValidatorRegistry,
+    #[serde(default, rename = "applied_updates")]
+    _reserved: [(); 0],
+}
+
+impl From<StoredInputsV1> for Domains {
+    fn from(inputs: StoredInputsV1) -> Self {
+        Self {
+            governance: inputs.governance,
+            shielded: inputs.shielded,
+            bridge: inputs.bridge,
+            history: inputs.history,
+            registry: inputs.registry,
+        }
+    }
 }
 
 impl Domains {
+    fn encoding_v1(&self) -> EncodedInputsV1<'_> {
+        EncodedInputsV1 {
+            state: self,
+            applied_updates: [],
+        }
+    }
+
+    pub(super) fn serialize_v1<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        self.encoding_v1().serialize(serializer)
+    }
+
     pub fn genesis(genesis: &Genesis, registry: ValidatorRegistry) -> io::Result<Self> {
         validate_validator_registry_for_count(&registry, genesis.validator_count)?;
         Ok(Self {
@@ -41,23 +87,49 @@ impl Domains {
                 genesis.protocol_version,
             )?,
             registry,
-            applied_updates: BTreeSet::new(),
         })
     }
 
-    fn digest(&self) -> io::Result<Hash> {
+    pub(super) fn digest(&self) -> io::Result<Hash> {
         digest(&hash_hex(
             "postfiat.ledger_engine.replay_inputs.v1",
-            &serde_json::to_vec(self)?,
+            &serde_json::to_vec(&self.encoding_v1())?,
         ))
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 #[serde(untagged)]
 enum DomainBinding {
     Digest(String),
     Legacy(Box<Domains>),
+}
+
+impl<'de> Deserialize<'de> for DomainBinding {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Binding;
+        impl<'de> serde::de::Visitor<'de> for Binding {
+            type Value = DomainBinding;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a domain digest or stored execution inputs")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(DomainBinding::Digest(value.to_owned()))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let domains =
+                    Domains::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(DomainBinding::Legacy(Box::new(domains)))
+            }
+        }
+        deserializer.deserialize_any(Binding)
+    }
 }
 
 impl DomainBinding {
