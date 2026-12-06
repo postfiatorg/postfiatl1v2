@@ -5536,3 +5536,24 @@
         });
         assert!(validate_shielded_archive_payload(&bogus_archive_payload).is_err());
     }
+
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn everyday_public_key_request_files() {
+        let width = postfiat_types::root_accounts::EVERYDAY.public_key_len() * 2;
+        let path = std::env::temp_dir().join(format!("postfiat-owner-request-{}.json", std::process::id()));
+        for (method, field, kind) in [
+            (METHOD_OWNED_OBJECTS, "owner_public_key_hex", Some(RpcRequestKind::OwnedObjects)),
+            (METHOD_FASTSWAP_OBJECTS, "owner_pubkey", Some(RpcRequestKind::FastSwapObjects)),
+            ("fastpay_fee_quote", "owner_pubkey_hex", None),
+        ] {
+            let request = RpcRequest::empty("read", method).with_param(field, "a".repeat(width)).unwrap();
+            let request = if method == METHOD_FASTSWAP_OBJECTS { request.with_param("limit", 1).unwrap() } else { request };
+            assert!(write_request_file(&path, &request).is_err());
+            write_request_file_for_profile(&path, &request, true).unwrap();
+            assert_eq!(validate_request_file_for_profile(&path, Some("read"), kind, true).unwrap(), request);
+            assert!(validate_request_file(&path, Some("read"), kind).is_err());
+            assert!(request.with_param(field, "a".repeat(width + 1)).unwrap().validate_protocol_for_profile(true).is_err());
+        }
+        fs::remove_file(path).unwrap();
+    }

@@ -1979,8 +1979,16 @@ pub fn read_request_file_for_profile(path: impl AsRef<Path>, root_accounts: bool
 }
 
 pub fn write_request_file(path: impl AsRef<Path>, request: &RpcRequest) -> io::Result<()> {
+    write_request_file_for_profile(path, request, false)
+}
+
+pub fn write_request_file_for_profile(
+    path: impl AsRef<Path>,
+    request: &RpcRequest,
+    root_accounts: bool,
+) -> io::Result<()> {
     request
-        .validate_protocol()
+        .validate_protocol_for_profile(root_accounts)
         .map_err(invalid_protocol_input)?;
     let json = request.to_pretty_json().map_err(invalid_json)?;
     if json.len() > MAX_RPC_REQUEST_BYTES {
@@ -1997,8 +2005,17 @@ pub fn validate_request(
     expected_id: Option<&str>,
     expected_kind: Option<RpcRequestKind>,
 ) -> Result<(), RpcRequestValidationError> {
+    validate_request_for_profile(request, expected_id, expected_kind, false)
+}
+
+pub fn validate_request_for_profile(
+    request: &RpcRequest,
+    expected_id: Option<&str>,
+    expected_kind: Option<RpcRequestKind>,
+    root_accounts: bool,
+) -> Result<(), RpcRequestValidationError> {
     request
-        .validate_protocol()
+        .validate_protocol_for_profile(root_accounts)
         .map_err(RpcRequestValidationError::Protocol)?;
     if let Some(expected) = expected_id {
         if request.id != expected {
@@ -2032,8 +2049,18 @@ pub fn validate_request_file(
     expected_id: Option<&str>,
     expected_kind: Option<RpcRequestKind>,
 ) -> io::Result<RpcRequest> {
-    let request = read_request_file(path)?;
-    validate_request(&request, expected_id, expected_kind).map_err(invalid_request_validation)?;
+    validate_request_file_for_profile(path, expected_id, expected_kind, false)
+}
+
+pub fn validate_request_file_for_profile(
+    path: impl AsRef<Path>,
+    expected_id: Option<&str>,
+    expected_kind: Option<RpcRequestKind>,
+    root_accounts: bool,
+) -> io::Result<RpcRequest> {
+    let request = read_request_file_for_profile(path, root_accounts)?;
+    validate_request_for_profile(&request, expected_id, expected_kind, root_accounts)
+        .map_err(invalid_request_validation)?;
     Ok(request)
 }
 
@@ -2826,6 +2853,13 @@ fn validate_param_value(method: &str, key: &str, value: &Value, root_accounts: b
         Value::String(value) => {
             let max_bytes = if root_accounts && matches!(key, "order_json" | "cert_json" | "order_json_gzip_base64" | "fastlane_primary_json") {
                 MAX_ROOT_FASTPAY_REQUEST_BYTES
+            } else if cfg!(feature = "new-devnet-accounts") && root_accounts && matches!(
+                (method, key),
+                (METHOD_OWNED_OBJECTS, "owner_public_key_hex")
+                    | (METHOD_FASTSWAP_OBJECTS, "owner_pubkey")
+                    | ("fastpay_fee_quote", "owner_pubkey_hex")
+            ) {
+                postfiat_types::root_accounts::EVERYDAY.public_key_len() * 2
             } else {
                 max_rpc_param_string_bytes(method, key)
             };
@@ -3232,7 +3266,7 @@ fn validate_request_params(
         RpcRequestKind::FastSwapObjects => {
             let params = request_params(&request.params)?;
             require_only_params(params, &["owner_pubkey", "asset_id", "cursor_object_id", "cursor_version", "limit"])?;
-            string_param(params, "owner_pubkey")?;
+            nonempty_string_param(params, "owner_pubkey")?;
             if params.contains_key("asset_id") {
                 string_param(params, "asset_id")?;
             }
@@ -4896,7 +4930,7 @@ fn optional_string_param(
     Ok(())
 }
 
-fn string_param<'a>(
+fn nonempty_string_param<'a>(
     params: &'a Map<String, Value>,
     key: &str,
 ) -> Result<&'a str, RpcRequestValidationError> {
@@ -4910,6 +4944,14 @@ fn string_param<'a>(
             "expected nonempty string value",
         ));
     }
+    Ok(value)
+}
+
+fn string_param<'a>(
+    params: &'a Map<String, Value>,
+    key: &str,
+) -> Result<&'a str, RpcRequestValidationError> {
+    let value = nonempty_string_param(params, key)?;
     let max_bytes = max_rpc_param_string_bytes("", key);
     if value.len() > max_bytes {
         return Err(invalid_request_params(
