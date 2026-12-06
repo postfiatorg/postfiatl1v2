@@ -2018,7 +2018,7 @@ fn transport_connection_idle_or_closed(error: &str) -> bool {
 }
 
 #[cfg(test)]
-static BUSY_REQUEST_DIRS: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+static REQUEST_ERRORS: Mutex<BTreeMap<PathBuf, &'static str>> = Mutex::new(BTreeMap::new());
 
 fn transport_request_store_and_status(
     data_dir: &Path,
@@ -2034,8 +2034,8 @@ fn transport_request_store_and_status(
     String,
 > {
     #[cfg(test)]
-    if BUSY_REQUEST_DIRS.lock().unwrap().remove(data_dir) {
-        return Err("storage_writer_busy".into());
+    if let Some(error) = REQUEST_ERRORS.lock().unwrap().remove(data_dir) {
+        return Err(error.into());
     }
     let skip_upfront_store_lease = kind == TRANSPORT_CATCH_UP_READ_REQUEST_SCHEMA
         || crate::validator_loop::is_validator_loop_schema(kind);
