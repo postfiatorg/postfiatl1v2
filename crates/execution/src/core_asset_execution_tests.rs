@@ -1082,6 +1082,25 @@
         sign(&mut op, &body);
         assert!(check(&ledger,&op,12).is_ok());
         assert!(check(&ledger,&op,13).is_err());
+        let envelope = |settlement: &VaultBridgeRedeemSettleOperation| {
+            signed_asset_transaction(&genesis, &payer, "vault_bridge_redeem_settle", 5000, 1,
+                AssetTransactionOperation::VaultBridgeRedeemSettle(settlement.clone()))
+        };
+        let accepted = envelope(&op);
+        let mut expired = op.clone();
+        expired.withdrawal_observations[0].account_grant.as_mut().unwrap().expires_at_height = 11;
+        let refused = envelope(&expired);
+        let mut settled = ledger.clone();
+        let result = crate::execute_asset_transaction(&genesis, &mut settled, &refused, 12);
+        assert!(!result.accepted, "{result:?}");
+        assert_eq!(settled, ledger);
+        let result = crate::execute_asset_transaction(&genesis, &mut settled, &accepted, 12);
+        assert!(result.accepted, "{result:?}");
+        if let Some(directory) = std::env::var_os("PFT_TEST_AUTHORITY_FIXTURES") {
+            let path = std::path::Path::new(&directory).join("vault_bridge_redeem_settle.nested.json");
+            serde_json::to_writer(std::fs::File::create(path).unwrap(), &(&genesis, &ledger, 12, &refused, &accepted)).unwrap();
+        }
+
         let fee_rules = AssetExecutionCompatibility::strict().with_rejected_tx_fee_activation_height(Some(1));
         let claim = |state: &mut LedgerState, operation: &VaultBridgeRedeemSettleOperation, height| {
             let signed = signed_asset_transaction(&genesis, &payer, "vault_bridge_redeem_settle", 5000, 1, AssetTransactionOperation::VaultBridgeRedeemSettle(operation.clone()));

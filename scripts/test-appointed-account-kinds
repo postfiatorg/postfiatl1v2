@@ -32,8 +32,13 @@ if fixture_directory:
     for _, env, _ in checks:
         env["PFT_TEST_AUTHORITY_FIXTURES"] = fixture_directory.name
     checks.append(("postfiat-node", {}, ["account_wallets_settle_mixed_mode_fastswap_and_both_fees"]))
-    checks.append(("postfiat-node", {"PFT_TEST_AUTHORITY_FIXTURES": fixture_directory.name},
-                   ["guarded_asset_fixture_admission"]))
+    wallet_src = "\n".join(p.read_text() for p in (ROOT / "crates/wallet_wasm/src").rglob("*.rs"))
+    wallet_kinds = set(re.findall(r'pub const \w*TRANSACTION_KIND\w*:\s*&str\s*=\s*"([^"]+)"', wallet_src))
+    unassigned = sorted(wallet_kinds - (kinds | assets))
+    checks.append(("postfiat-node", {
+        "PFT_TEST_AUTHORITY_FIXTURES": fixture_directory.name,
+        "PFT_TEST_UNASSIGNED_BUILDERS": ",".join(unassigned),
+    }, ["guarded_asset_fixture_admission"]))
 role_pairs = {}
 failed = False
 for package, extra, filters in checks:
@@ -55,7 +60,7 @@ for package, extra, filters in checks:
         failed = True
         print(result.stdout + result.stderr, file=sys.stderr)
     for line in result.stderr.splitlines():
-        if line.startswith(("PROFILE_ADMISSION\t", "PROFILE_FUNDED_GUARD\t", "PROFILE_FEE_PAIR\t")):
+        if line.startswith(("PROFILE_ADMISSION\t", "PROFILE_FUNDED_GUARD\t", "PROFILE_FEE_PAIR\t", "PROFILE_UNASSIGNED\t")):
             print(line)
         pair = re.search(r"PROFILE_ROLE_PAIR\t([^\t]+)\t([^\t]+)\t([^\t]+)\t(true|false)", line)
         if pair:

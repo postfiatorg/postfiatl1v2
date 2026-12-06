@@ -1934,7 +1934,7 @@ fn guarded_asset_fixture_admission() {
         let (genesis, mut ledger, height, day, dual): Pair =
             serde_json::from_value(serde_json::Value::Array(frame)).unwrap();
         let label = path.file_stem().unwrap().to_str().unwrap();
-        let kind = label.strip_suffix(".expired").unwrap_or(label);
+        let kind = label.split_once('.').map_or(label, |(kind, _)| kind);
         // Execution examples start partway through the route. Supply in those
         // snapshots includes tokens already in circulation at the finalized epoch.
         if matches!(kind, "atomic_swap" | "pftl_uniswap_destination_consume" | "pftl_uniswap_order_release"
@@ -2024,6 +2024,26 @@ fn guarded_asset_fixture_admission() {
             store.write_mempool(&initial_queue).unwrap();
             store.write_ledger(&ledger).unwrap();
         }
+        if kind == "asset_create" {
+            if let Ok(builders) = std::env::var("PFT_TEST_UNASSIGNED_BUILDERS") {
+                let pending = store.read_mempool().unwrap();
+                for name in builders.split(',').filter(|s| !s.is_empty()).chain(["unassigned_account_fee_debit"]) {
+                    for signed in [&day, &dual] {
+                        let mut request = signed.clone();
+                        request["unsigned"]["transaction_kind"] = name.into();
+                        request["unsigned"]["operation"] = name.into();
+                        let reason = format!("unknown asset operation `{name}`");
+                        assert!(submit(&request).unwrap_err().to_string().contains(&reason));
+                        let mut batch = serde_json::to_value(TransactionBatch::new("unknown", vec![])).unwrap();
+                        batch["asset_transactions"] = serde_json::json!([request]);
+                        assert!(serde_json::from_value::<TransactionBatch>(batch).unwrap_err().to_string().contains(&reason));
+                    }
+                    eprintln!("PROFILE_UNASSIGNED\t{name}\tboth account modes refused by admission and the block decoder");
+                }
+                assert_eq!(pending, store.read_mempool().unwrap());
+                assert_eq!(ledger, store.read_ledger().unwrap());
+            }
+        }
         let day_error = submit(&day).err().map(|error| error.to_string()).unwrap_or_default();
         if matches!(kind, "transparent_transfer" | "payment_v2") {
             let sender = day["unsigned"]["from"].as_str().unwrap();
@@ -2032,8 +2052,13 @@ fn guarded_asset_fixture_admission() {
             store.write_ledger(&ledger).unwrap();
         }
         let dual_error = submit(&dual).err().map(|error| error.to_string());
-        let ok = (day_error.contains("guard_requires_root") || day_error.contains("guard_limit_exceeded"))
-            && dual_error.is_none();
+        let nested = label.ends_with(".nested");
+        let refused = if nested {
+            day_error.contains("invalid_observer_grant")
+        } else {
+            day_error.contains("guard_requires_root") || day_error.contains("guard_limit_exceeded")
+        };
+        let ok = refused && dual_error.is_none();
         eprintln!("PROFILE_ADMISSION\t{label}\t{ok}\t{day_error}\t{}", dual_error.as_deref().unwrap_or("accepted"));
         let rules = crate::execution_actions::asset_execution_compatibility_for_genesis_and_governance(&genesis, &governance)
             .with_rejected_tx_fee_activation_height(Some(1));
@@ -2045,7 +2070,8 @@ fn guarded_asset_fixture_admission() {
         bytes[0] = if bytes[0] == b'0' { b'1' } else { b'0' };
         *signature = serde_json::Value::String(String::from_utf8(bytes).unwrap());
         let invalid = fixture_fee_claim(kind, &genesis, &mut unchanged, &damaged, height, rules, "business_failure");
-        let guard = fixture_fee_claim(kind, &genesis, &mut unchanged, &day, height, rules, "guard_requires_root");
+        let refusal = if nested { "business_failure" } else { "guard_requires_root" };
+        let guard = fixture_fee_claim(kind, &genesis, &mut unchanged, &day, height, rules, refusal);
         let mut charged = ledger.clone();
         let positive = fixture_fee_claim(kind, &genesis, &mut charged, &dual, height, rules, "business_failure");
         let terms = &dual["unsigned"];
