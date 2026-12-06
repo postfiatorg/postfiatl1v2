@@ -1634,20 +1634,11 @@ pub fn apply_shielded_batch_with_replay(
     let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
         &store, &genesis, &mut ledger, &shielded, &batch, supplied_effects, true,
     )?;
-    let receipts = execute_shielded_batch(
-        &genesis,
-        &mut ledger,
-        &mut shielded,
-        &batch,
-        block_height,
+    let receipts = crate::execution_actions::execute_ordered_shielded_block(
+        &genesis, &mut ledger, &mut shielded, &batch, block_height,
         asset_execution_compatibility_for_genesis_and_governance(&genesis, &governance),
-        governance.orchard_pool_paused,
-        governance.shielded_atomic_batch_activation_height(),
-        &governance,
-        historical_replay.is_some(),
-    );
-    pq_payment_fixture::ensure_valid(&batch, &receipts)?;
-    ensure_atomic_shielded_batch_accepted(&batch, &receipts)?;
+        &governance, historical_replay.is_some(), true, &fastpay_pre_state_effects,
+    )?;
     let consensus_proposal = build_block_proposal_from_state(BlockProposalPlan {
         genesis: &genesis,
         governance: &governance,

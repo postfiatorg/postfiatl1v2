@@ -959,7 +959,7 @@ fn account_tx_rows_for_archived_block(
             receipt_by_tx,
         )?,
         BATCH_KIND_SHIELDED => {
-            account_tx_rows_for_shielded_batch(block, archive_entry, receipt_by_tx)?
+            account_tx_rows_for_shielded_batch(account_profile, block, archive_entry, receipt_by_tx)?
         }
         _ => Vec::new(),
     };
@@ -1277,11 +1277,16 @@ struct ShieldedWithdrawalCredit {
 /// `asset_orchard_private_egress_v1`. `transaction_index` is the action index,
 /// which is also the action's receipt index in the block.
 fn account_tx_rows_for_shielded_batch(
+    account_profile: bool,
     block: &BlockRecord,
     archive_entry: &BatchArchiveEntry,
     receipt_by_tx: &HashMap<&str, &Receipt>,
 ) -> io::Result<Vec<AccountTxRow>> {
     let batch: ShieldedBatchActionsView = parse_archived_payload(block, archive_entry)?;
+    let direct: BTreeSet<&str> = block.fastpay_pre_state_effects.iter().filter_map(|effect| match &effect.decision {
+        postfiat_types::FastPayRecoveryDecisionV1::Confirmed {order_digest,..} if account_profile => Some(order_digest.as_str()), _=>None
+    }).collect();
+    let positions = block.receipt_ids.iter().enumerate().filter(|(_,id)|!direct.contains(id.as_str())).collect::<Vec<_>>();
     let mut rows = Vec::new();
     for (action_index, action) in batch.actions.iter().enumerate() {
         let pq = action.get("kind").and_then(|k| k.as_str()) == Some("pq_payment_v1");
@@ -1289,7 +1294,7 @@ fn account_tx_rows_for_shielded_batch(
         if withdrawal.is_none() && !pq {
             continue;
         }
-        let tx_id = block.receipt_ids.get(action_index).ok_or_else(|| {
+        let (receipt_index, tx_id) = positions.get(action_index).copied().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -1305,7 +1310,7 @@ fn account_tx_rows_for_shielded_batch(
                 block_height: block.header.height,
                 batch_kind: block.header.batch_kind.clone(),
                 batch_id: block.header.batch_id.clone(),
-                transaction_index: action_index as u64,
+                transaction_index: receipt_index as u64,
                 transaction_kind: kind.to_owned(),
                 from_address: from,
                 to_address: to,

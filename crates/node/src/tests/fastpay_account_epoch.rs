@@ -419,7 +419,7 @@ fn exercise_epoch(transactional: bool, deposit_only: bool) {
     if !transactional {
         // Each independent chain anchors the same quorum certificate beside a
         // different payload and must reproduce its receipt and supply on replay.
-        for kind in ["bridge", "governance"] {
+        for kind in ["bridge", "shielded", "governance"] {
             let dir = root_dir.join(format!("ordered-{kind}"));
             copy_fastpay_node_dir(&first, &dir);
             let options = NodeOptions { data_dir: dir.clone() };
@@ -433,6 +433,9 @@ fn exercise_epoch(transactional: bool, deposit_only: bool) {
                     inbound_cap:100, outbound_cap:100, batch_file,
                 }).unwrap();
                 apply_bridge_batch(apply).unwrap()
+            } else if kind == "shielded" {
+                create_shielded_migrate_batch(ShieldMigrateBatchOptions {data_dir:dir.clone(),note_id:"unfunded-note".into(),target_pool:"orchard".into(),memo:"phase fixture".into(),batch_file}).unwrap();
+                apply_shielded_batch(apply).unwrap()
             } else {
                 let approval: postfiat_types::root_accounts::GovernanceApproval = serde_json::from_value(
                     serde_json::json!({"nonce":2, "inclusion_height":tip+1, "retire_everyday_at":tip+12})
@@ -445,7 +448,8 @@ fn exercise_epoch(transactional: bool, deposit_only: bool) {
                 apply_governance_batch(apply).unwrap()
             };
             assert_eq!(receipts.len(),2,"{kind}: {receipts:?}");
-            assert!(receipts.iter().all(|r|r.accepted),"{kind}: {receipts:?}");
+            assert!(receipts[0].accepted,"{kind}: {receipts:?}");
+            assert_eq!(receipts[1].accepted,kind != "shielded","{kind}: {receipts:?}");
             assert_eq!(receipts[0].tx_id,postfiat_execution::fastpay_unwrap_order_digest_v3(&cert.order));
             assert_eq!(receipts[0].fee_burned,1);
             assert_eq!(verify_blocks(options).unwrap().block_count,(tip+1) as usize);

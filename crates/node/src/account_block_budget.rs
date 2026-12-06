@@ -80,14 +80,10 @@ pub(super) fn provisional_object_ids(
 }
 
 pub(super) trait BatchAccountWork {
-    const ORDER_DIRECT_WITH_PAYLOAD: bool = false;
-
     fn checks_with_effects(&self, genesis: &Genesis, units: u64) -> io::Result<()>;
 }
 
 impl BatchAccountWork for TransactionBatch {
-    const ORDER_DIRECT_WITH_PAYLOAD: bool = true;
-
     fn checks_with_effects(&self, genesis: &Genesis, units: u64) -> io::Result<()> {
         postfiat_mempool_dag::check_account_budget_with_external_work(
             &crate::mempool_batch_domain(genesis),
@@ -118,7 +114,6 @@ pub(super) fn governance_work(batch: &GovernanceActionBatch) -> u64 {
 }
 
 impl BatchAccountWork for GovernanceActionBatch {
-    const ORDER_DIRECT_WITH_PAYLOAD: bool = true;
     fn checks_with_effects(&self, genesis: &Genesis, units: u64) -> io::Result<()> {
         check_total(genesis, units, governance_work(self))
     }
@@ -135,7 +130,6 @@ impl BatchAccountWork for ShieldedActionBatch {
 }
 
 impl BatchAccountWork for BridgeActionBatch {
-    const ORDER_DIRECT_WITH_PAYLOAD: bool = true;
     fn checks_with_effects(&self, genesis: &Genesis, units: u64) -> io::Result<()> {
         check_total(genesis, units, 0)
     }
@@ -163,16 +157,16 @@ pub(super) fn check_batch(
 }
 
 /// Bound supplied work before replaying owner or committee signatures.
-pub(super) fn block_effects<B: BatchAccountWork>(
+pub(super) fn block_effects(
     store: &crate::NodeStore,
     genesis: &Genesis,
     ledger: &mut crate::LedgerState,
     shielded: &crate::ShieldedState,
-    batch: &B,
+    batch: &impl BatchAccountWork,
     supplied: Option<&[FastPayVersionFenceV1]>,
     certified: bool,
 ) -> io::Result<Vec<FastPayVersionFenceV1>> {
-    if B::ORDER_DIRECT_WITH_PAYLOAD && genesis.root_account_hash.is_some() {
+    if genesis.root_account_hash.is_some() {
         return ordered_account_effects(store, genesis, ledger, batch, supplied, certified);
     }
     if let Some(effects) = supplied {

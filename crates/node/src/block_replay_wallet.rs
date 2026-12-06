@@ -640,7 +640,7 @@ pub(super) fn verify_archived_payload(
             )?;
             verify_shielded_action_batch_id(genesis, &batch)?;
             verify_archived_payload_id(block, &batch.batch_id)?;
-            verify_archived_payload_receipt_count(block, batch.actions.len() as u64)
+            verify_archived_payload_receipt_count(block, (batch.actions.len() + direct) as u64)
         }
         "bridge" => {
             let batch: BridgeActionBatch = parse_archived_payload(block, archive_entry)?;
@@ -2394,12 +2394,7 @@ fn verify_replayed_blocks_observing(
                 ));
             }
         }
-        if genesis.root_account_hash.is_none()
-            || !matches!(
-                block.header.batch_kind.as_str(),
-                "transparent" | "governance" | "bridge"
-            )
-        {
+        if genesis.root_account_hash.is_none() {
             replay_confirmed_fastpay_fences_dependency_ordered(
                 &mut ledger,
                 &shielded,
@@ -3848,27 +3843,23 @@ pub(super) fn replay_archived_payload(
                 genesis,
                 state.governance,
             );
-            let receipts = execute_shielded_batch(
+            let check_atomic =
+                postfiat_types::pq_rehearsal_domain(&genesis.chain_id, &genesis_hash(genesis))
+                    && state
+                        .governance
+                        .pq_fee_schedule_in_force(block.header.height);
+            crate::execution_actions::execute_ordered_shielded_block(
                 genesis,
                 state.ledger,
                 state.shielded,
                 &batch,
                 block.header.height,
                 compatibility,
-                state.governance.orchard_pool_paused,
-                state.governance.shielded_atomic_batch_activation_height(),
-                &state.governance,
+                state.governance,
                 true,
-            );
-            if postfiat_types::pq_rehearsal_domain(&genesis.chain_id, &genesis_hash(genesis))
-                && state
-                    .governance
-                    .pq_fee_schedule_in_force(block.header.height)
-            {
-                ensure_atomic_shielded_batch_accepted(&batch, &receipts)?;
-            }
-            pq_payment_fixture::ensure_valid(&batch, &receipts)?;
-            Ok(receipts)
+                check_atomic,
+                &block.fastpay_pre_state_effects,
+            )
         }
         "bridge" => {
             let batch: BridgeActionBatch = parse_archived_payload(block, archive_entry)?;

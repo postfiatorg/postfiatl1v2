@@ -4864,6 +4864,7 @@ pub(super) fn execute_shielded_batch(
             orchard_pool_paused,
             governance,
             archive_replay,
+            0..batch.actions.len(),
         );
     }
 
@@ -4900,6 +4901,7 @@ pub(super) fn execute_shielded_batch(
         orchard_pool_paused,
         governance,
         archive_replay,
+        0..batch.actions.len(),
     );
     if receipts.iter().all(|receipt| receipt.accepted) {
         *ledger = trial_ledger;
@@ -4922,6 +4924,111 @@ pub(super) fn execute_shielded_batch(
             }
         })
         .collect()
+}
+
+pub(super) fn execute_ordered_shielded_block(
+    genesis: &Genesis,
+    ledger: &mut LedgerState,
+    shielded: &mut ShieldedState,
+    batch: &ShieldedActionBatch,
+    height: u64,
+    compatibility: AssetExecutionCompatibility,
+    governance: &GovernanceState,
+    archive: bool,
+    check_atomic: bool,
+    effects: &[postfiat_types::FastPayVersionFenceV1],
+) -> io::Result<Vec<Receipt>> {
+    let validate = |receipts: &[Receipt]| {
+        pq_payment_fixture::ensure_valid(batch, receipts)?;
+        if check_atomic {
+            ensure_atomic_shielded_batch_accepted(batch, receipts)?;
+        }
+        Ok::<(), io::Error>(())
+    };
+    let root_action = |action: &ShieldedAction| match action {
+        ShieldedAction::AssetOrchardIngressV1(p) => {
+            p.burn_transaction.unsigned.uses_root_authority()
+        }
+        ShieldedAction::AssetOrchardIngressV2(p) => {
+            p.burn_transaction.unsigned.uses_root_authority()
+        }
+        _ => false,
+    };
+    let root_count = if genesis.root_account_hash.is_some() {
+        let boundary = batch.actions.iter().take_while(|a| root_action(a)).count();
+        if batch.actions[boundary..].iter().any(root_action) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "shielded inputs are not in account authority order",
+            ));
+        }
+        boundary
+    } else {
+        0
+    };
+    let atomic_height = governance.shielded_atomic_batch_activation_height();
+    if genesis.root_account_hash.is_none() || effects.is_empty() {
+        let receipts = execute_shielded_batch(
+            genesis,
+            ledger,
+            shielded,
+            batch,
+            height,
+            compatibility,
+            governance.orchard_pool_paused,
+            atomic_height,
+            governance,
+            archive,
+        );
+        validate(&receipts)?;
+        return Ok(receipts);
+    }
+    if batch.atomic && atomic_height.is_none_or(|h| height < h) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "shielded_atomic_batch_not_active",
+        ));
+    }
+    let [_, roots, daily] = crate::account_direct::phases(ledger, effects)?;
+    let mut staged_ledger = ledger.clone();
+    let mut staged_pool = shielded.clone();
+    let mut receipts = Vec::with_capacity(batch.actions.len() + effects.len());
+    let mut payload = Vec::with_capacity(batch.actions.len());
+    for (group, range) in [
+        (roots, 0..root_count),
+        (daily, root_count..batch.actions.len()),
+    ] {
+        receipts.extend(crate::account_direct::settle(
+            &mut staged_ledger,
+            &staged_pool,
+            &group,
+            governance.fastpay_fee_v1_activation_height(),
+            height,
+        )?);
+        if !range.is_empty() {
+            let rows = execute_shielded_batch_actions(
+                genesis,
+                &mut staged_ledger,
+                &mut staged_pool,
+                batch,
+                height,
+                compatibility,
+                governance.orchard_pool_paused,
+                governance,
+                archive,
+                range,
+            );
+            payload.extend(rows.iter().cloned());
+            receipts.extend(rows);
+        }
+    }
+    validate(&payload)?;
+    if batch.atomic {
+        ensure_atomic_shielded_batch_accepted(batch, &payload)?;
+    }
+    *ledger = staged_ledger;
+    *shielded = staged_pool;
+    Ok(receipts)
 }
 
 pub(super) fn ensure_atomic_shielded_batch_accepted(
@@ -4966,6 +5073,7 @@ fn execute_shielded_batch_actions(
     orchard_pool_paused: bool,
     governance: &GovernanceState,
     archive_replay: bool,
+    range: std::ops::Range<usize>,
 ) -> Vec<Receipt> {
     let isolated_pq_batch = batch.atomic
         && batch
@@ -4977,6 +5085,8 @@ fn execute_shielded_batch_actions(
             .actions
             .iter()
             .enumerate()
+            .skip(range.start)
+            .take(range.len())
             .map(|(index, _)| {
                 Receipt::rejected(
                     shielded_action_rejection_id(&batch.batch_id, index, "orchard_pool_paused"),
@@ -4986,12 +5096,13 @@ fn execute_shielded_batch_actions(
             })
             .collect();
     }
-    let mut receipts = Vec::with_capacity(batch.actions.len());
+    let mut receipts = Vec::with_capacity(range.len());
     let genesis_hash_hex = genesis_hash(genesis);
     let debug_pool_enabled =
         debug_shielded_pool_enabled_for_chain(&genesis.chain_id, &genesis_hash_hex);
     let egress_policies = governance.asset_orchard_egress_policy_registry();
-    for (index, action) in batch.actions.iter().enumerate() {
+    for index in range {
+        let action = &batch.actions[index];
         let receipt = match action {
             ShieldedAction::PqPaymentV1(payment) if batch.atomic => pq_payment_actions::apply(
                 genesis,
