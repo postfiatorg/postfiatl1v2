@@ -1,3 +1,4 @@
+mod checkpoint_copy;
 use super::*;
 use pack::{Output, Pack, Sum};
 use rayon::prelude::*;
@@ -5,13 +6,26 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
-    io::{self, BufReader, Seek},
+    io::{self, BufReader, Read, Seek},
     os::unix::fs::{FileExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
 };
 use tree::{Row, Tree};
 pub(crate) type Verify = dyn Fn(&View, &[u8]) -> Result<Block> + Send + Sync;
+// A descriptor inherited across fork may outlive its owning checkpoint.
+struct ArchiveLock(File);
+impl ArchiveLock {
+    fn try_new(file: File) -> std::result::Result<Self, fs::TryLockError> {
+        file.try_lock()?;
+        Ok(Self(file))
+    }
+}
+impl Drop for ArchiveLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
 #[derive(Clone)]
 struct Segment {
     start: u64,
@@ -226,6 +240,8 @@ pub struct Engine {
     segments: Vec<Segment>,
     offset: u64,
     reserved_end: u64,
+    // The expected checksum comes from independently verified or locally staged bytes.
+    tip_record: Option<TipRecord>,
     installed: Sum,
     installed_height: u64,
     base: View,
@@ -235,6 +251,44 @@ pub struct Engine {
     overlay: Overlay,
     reclaim: Vec<std::thread::JoinHandle<()>>,
     retired: Vec<Retired>,
+}
+struct TipRecord {
+    segment: u64,
+    offset: u64,
+    length: u64,
+    checksum: Sum,
+}
+impl TipRecord {
+    fn new(segment: u64, offset: u64, record: &[u8]) -> Self {
+        Self {
+            segment,
+            offset,
+            length: record.len() as u64,
+            checksum: record[record.len() - 32..]
+                .try_into()
+                .expect("verified WAL checksum"),
+        }
+    }
+    fn verify(&self, dir: &Path) -> Result<()> {
+        let mut f = File::open(segment_path(dir, self.segment))?;
+        if f.metadata()?.len() != self.offset + self.length {
+            return Err(bad("durable tip segment length"));
+        }
+        f.seek(io::SeekFrom::Start(self.offset))?;
+        let mut digest = Sha256::new();
+        let len = self.length - 32;
+        if io::copy(&mut (&mut f).take(len), &mut digest)? != len
+            || digest.finalize().as_slice() != self.checksum
+        {
+            return Err(bad("durable tip record checksum"));
+        }
+        let mut trailer = [0; 32];
+        f.read_exact(&mut trailer)?;
+        if trailer != self.checksum {
+            return Err(bad("durable tip checksum trailer"));
+        }
+        pack::eof(&mut f)
+    }
 }
 enum Retired {
     Segment(Weak<File>, PathBuf),
@@ -363,12 +417,12 @@ impl Engine {
         // CURRENT can only name a digest. Neither type of temp is selectable.
         remove_temps(dir, false, &c)?;
         let guard = File::open(dir.join("archive"))?;
-        let owns_staging = match guard.try_lock() {
-            Ok(()) => true,
-            Err(fs::TryLockError::WouldBlock) => false, // a previous writer's build is still alive
+        let staging_lock = match ArchiveLock::try_new(guard) {
+            Ok(lock) => Some(lock),
+            Err(fs::TryLockError::WouldBlock) => None, // a previous writer's build is still alive
             Err(fs::TryLockError::Error(error)) => return Err(error),
         };
-        if owns_staging {
+        if staging_lock.is_some() {
             remove_temps(&dir.join("gen"), true, &c)?;
         }
         let verify = Arc::new(verify);
@@ -437,6 +491,7 @@ impl Engine {
             segments: vec![],
             offset: 0,
             reserved_end: 0,
+            tip_record: None,
             installed: current,
             installed_height,
             tip_evidence: pack.tip_evidence,
@@ -470,7 +525,7 @@ impl Engine {
         ancestry.reconcile(db.witness.as_deref(), db.view.height)?;
         // Only the authenticated pointers select a generation. Inspect other
         // hash-named directories solely for lease-aware garbage collection.
-        if owns_staging {
+        if staging_lock.is_some() {
             for entry in fs::read_dir(dir.join("gen"))? {
                 let entry = entry?;
                 if let Some(name) = entry.file_name().to_str() {
@@ -554,6 +609,7 @@ impl Engine {
             };
             match verify() {
                 Ok(Some((view, e))) => {
+                    self.tip_record = Some(TipRecord::new(first, pos, &record));
                     self.view = view;
                     self.tip_evidence = Some(e);
                     ancestry.observe(self.view.height, self.view.id)?;
@@ -677,6 +733,81 @@ impl Engine {
         view.lease = Some(view.config.lease(&self.dir, self.witness.clone())?);
         Ok(view)
     }
+    /// Freshly authenticate the installed manifest and the published tip record
+    /// against the verified writer state. Return height, block ID and wrapped
+    /// root. An open view alone does not re-read either durable artifact.
+    /// Historical records and packed row contents are verified at open and
+    /// individually authenticated when read. This is not an archive scrub.
+    pub fn verify_durable_tip(&self) -> Result<(u64, Hash, Hash)> {
+        self.ready()?;
+        if pack::pointer(&self.dir, "GENESIS")? != self.genesis
+            || pack::pointer(&self.dir, "CURRENT")? != self.installed
+        {
+            return Err(bad("durable generation pointer changed"));
+        }
+        let path = self.dir.join("gen").join(hex::encode(self.installed));
+        let manifest = File::open(path.join("manifest"))?;
+        let limit = pack::FIXED
+            .saturating_add(4)
+            .saturating_add(self.view.config.record_budget) as u64;
+        let mut digest = Sha256::new();
+        let bytes = io::copy(&mut manifest.take(limit.saturating_add(1)), &mut digest)?;
+        if bytes > limit || digest.finalize().as_slice() != self.installed {
+            return Err(bad("durable generation manifest changed"));
+        }
+        if fs::metadata(path.join("rows"))?.len() != self.base.packed_bytes {
+            return Err(bad("durable generation rows length"));
+        }
+        let segment = self.segments.last().expect("open WAL");
+        if fs::metadata(segment_path(&self.dir, segment.start))?.len() != self.offset {
+            return Err(bad("durable active WAL length"));
+        }
+        if self.view.height > self.installed_height {
+            self.tip_record
+                .as_ref()
+                .ok_or_else(|| bad("missing durable tip location"))?
+                .verify(&self.dir)?;
+        }
+        Ok((self.view.height, self.view.id, self.view.wrapped()))
+    }
+    /// Compute an unsigned candidate's wrapped root by staging only its changed
+    /// paths. No WAL, witness, published view or retry evidence is modified.
+    /// Only submit can publish, after independently verifying block evidence.
+    pub fn preview_wrapped_root(&self, version: u32, changes: Vec<Change>) -> Result<Hash> {
+        self.ready()?;
+        let height = self
+            .view
+            .height
+            .checked_add(1)
+            .ok_or_else(|| bad("height overflow"))?;
+        // No block ID exists yet. This private stage is dropped before return,
+        // so its temporary locations and unsigned envelope never reach disk.
+        let candidate = |parent: &View, _: &[u8]| {
+            Ok(Block {
+                height,
+                parent: parent.id(),
+                id: [0; 48],
+                version,
+                prior: parent.checkpoint(),
+                due: false,
+                signed_root: None,
+                receipts: vec![],
+                changes,
+            })
+        };
+        let wal = self.segments.last().expect("open WAL");
+        Ok(codec::stage(
+            &self.view,
+            &[],
+            candidate,
+            None,
+            wal.file.clone(),
+            self.offset,
+        )?
+        .view
+        .wrapped())
+    }
+
     /// Verify, stage and durably publish the next evidence item.
     pub fn submit(&mut self, h: u64, id: Hash, e: &[u8]) -> Result<Tip> {
         if self.stopped {
@@ -755,6 +886,11 @@ impl Engine {
         } else {
             self.overlay.lock().unwrap().clear();
         }
+        self.tip_record = Some(TipRecord::new(
+            self.segments.last().unwrap().start,
+            self.offset,
+            &record,
+        ));
         self.tip_evidence = Some(retained);
         self.view = next;
         self.offset = end;
@@ -770,8 +906,7 @@ impl Engine {
         {
             return Err(bad("checkpoint requires certified cut"));
         }
-        let guard = File::open(self.dir.join("archive"))?;
-        guard.try_lock()?;
+        let guard = ArchiveLock::try_new(File::open(self.dir.join("archive"))?)?;
         let h = self
             .view
             .height
@@ -927,7 +1062,7 @@ pub struct Checkpoint {
     cut: View,
     base: View,
     commitment: Sum,
-    guard: File,
+    guard: ArchiveLock,
     closed: Vec<Segment>,
     tip_evidence: Vec<u8>,
     job: Arc<()>,
@@ -939,7 +1074,7 @@ pub struct BuiltCheckpoint {
     rebased: Tree,
     session: Arc<()>,
     _job: Arc<()>,
-    _guard: File,
+    _guard: ArchiveLock,
     commitment: Sum,
     view: View,
     cut: View,
@@ -1358,5 +1493,25 @@ impl Checkpoint {
             origin: self.origin,
             sum,
         })
+    }
+}
+
+#[cfg(test)]
+mod archive_lock_tests {
+    use super::*;
+
+    #[test]
+    fn checkpoint_lock_ends_with_its_owner_when_a_descriptor_is_duplicated() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = File::open(dir.path())?;
+        let inherited = file.try_clone()?;
+        let owner = ArchiveLock::try_new(file)?;
+        assert!(File::open(dir.path())?.try_lock().is_err());
+        drop(owner);
+        let next = ArchiveLock::try_new(File::open(dir.path())?)?;
+        drop(inherited);
+        assert!(File::open(dir.path())?.try_lock().is_err());
+        drop(next);
+        Ok(())
     }
 }

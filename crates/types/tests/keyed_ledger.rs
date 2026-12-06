@@ -156,3 +156,24 @@ fn certificate_changes_do_not_rewrite_metadata_and_orphans_fail() {
     rows.insert(cert_key, serde_json::to_vec(&certificate).unwrap());
     assert!(decode(&rows).is_err());
 }
+
+#[test]
+fn failed_commit_keeps_parent_projection_and_candidate_journal_for_retry() {
+    let mut ledger = LedgerState::empty();
+    let mut mirror = Mirror::new(&mut ledger).unwrap();
+    let mut child = ledger.clone();
+    child.accounts.push(Account::new("recipient", 3, None));
+    let preview = mirror.pending(&child).unwrap();
+    let failure = mirror.advance_after(&mut child, |_| Err(std::io::Error::other("sync failed")));
+    assert!(failure.is_err());
+    assert_eq!(mirror.rows(), &entries(&ledger).unwrap());
+    assert_eq!(preview, mirror.pending(&child).unwrap());
+    mirror
+        .advance_after(&mut child, |delta| {
+            assert_eq!(delta, &preview);
+            Ok(())
+        })
+        .unwrap();
+    assert!(mirror.pending(&child).unwrap().is_empty());
+    assert_eq!(mirror.rows(), &entries(&child).unwrap());
+}

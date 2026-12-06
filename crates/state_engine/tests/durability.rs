@@ -890,3 +890,90 @@ fn migration_interruptions_preserve_the_source_and_only_publish_a_verified_desti
         Engine::rebuild_pfchk2(&old, &t.path().join("after"), config(), tape, None).unwrap();
     assert_eq!(rebuilt.view().unwrap().root(), root);
 }
+
+#[test]
+fn durable_tip_reads_the_published_record_after_reopen_and_at_a_cut() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("store");
+    let mut db = make(&dir, config());
+    db.apply(b"X")?;
+    drop(db);
+    let mut db = Engine::open(&dir, config(), tape, None)?;
+    let check = |db: &Engine| -> Result<()> {
+        let (height, id, wrapped) = db.verify_durable_tip()?;
+        assert_eq!((height, id, wrapped), (1, [17; 48], db.view()?.wrapped()));
+        Ok(())
+    };
+    check(&db)?;
+    let bytes = fs::read(wal(&dir))?;
+    let mut wrong = bytes.clone();
+    wrong[12] ^= 1;
+    fs::write(wal(&dir), &wrong)?;
+    assert!(db.verify_durable_tip().is_err());
+    fs::write(wal(&dir), bytes)?;
+    let job = db.begin_checkpoint(0)?;
+    check(&db)?;
+    db.finish_checkpoint(job.build()?)?;
+    db.collect()?;
+    check(&db)?;
+    let pointer = fs::read(dir.join("CURRENT"))?;
+    fs::write(dir.join("CURRENT"), fs::read(dir.join("GENESIS"))?)?;
+    assert!(db.verify_durable_tip().is_err());
+    fs::write(dir.join("CURRENT"), &pointer)?;
+    let manifest = dir.join("gen").join(hex::encode(pointer)).join("manifest");
+    let mut bytes = fs::read(&manifest)?;
+    bytes[6] ^= 1;
+    fs::write(manifest, bytes)?;
+    assert!(db.verify_durable_tip().is_err());
+    Ok(())
+}
+
+#[test]
+fn exported_installed_cut_restores_with_independent_identity_and_skips_suffix() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let src = tmp.path().join("source");
+    let backup = tmp.path().join("backup");
+    let dest = tmp.path().join("restored");
+    let mut db = make(&src, config());
+    let tip = db.apply(b"X")?;
+    let cut = db.begin_checkpoint(0)?.build()?;
+    db.finish_checkpoint(cut)?;
+    db.apply(b"by")?;
+    db.collect()?;
+    let identity = db.export_checkpoint(&backup)?;
+    assert_eq!((identity.height, identity.tip_id), tip);
+    assert!(db.export_checkpoint(&backup).is_err());
+    let mut wrong = identity.clone();
+    wrong.tip_id[0] ^= 1;
+    assert!(Engine::import_checkpoint(&backup, &dest, &wrong, config(), tape, None).is_err());
+    assert!(!dest.exists());
+    let mut restored = Engine::import_checkpoint(&backup, &dest, &identity, config(), tape, None)?;
+    assert_eq!(restored.view()?.get(b"a")?, Some(vec![]));
+    restored.apply(b"by")?;
+    assert_eq!(restored.verify_durable_tip()?, db.verify_durable_tip()?);
+    let damaged = tmp.path().join("damaged");
+    fs::write(backup.join("archive/0000000000000001"), b"")?;
+    assert!(Engine::import_checkpoint(&backup, &damaged, &identity, config(), tape, None).is_err());
+    assert!(!damaged.exists());
+    Ok(())
+}
+
+#[test]
+fn unsigned_root_preview_uses_the_pinned_parent_without_publishing() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("s");
+    let mut db = make(&dir, config());
+    let origin = db.verify_durable_tip()?;
+    let root = db.preview_wrapped_root(1, vec![Change::Put(b"a".to_vec(), vec![])])?;
+    assert_eq!(fs::metadata(wal(&dir))?.len(), 0);
+    assert_eq!(db.verify_durable_tip()?, origin);
+    db.apply(b"X")?;
+    let head = db.verify_durable_tip()?;
+    assert_eq!(head.2, root);
+    assert_eq!(
+        db.preview_wrapped_root(1, vec![Change::Delete(b"a".to_vec())])?,
+        origin.2
+    );
+    assert_eq!(db.verify_durable_tip()?, head);
+    Ok(())
+}

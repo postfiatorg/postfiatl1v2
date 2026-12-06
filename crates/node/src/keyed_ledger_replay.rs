@@ -11,11 +11,54 @@ use std::{
 
 thread_local! { static ENABLED: Cell<bool> = const { Cell::new(false) }; }
 
+const EVENTS: [&str; 7] = [
+    "interpreter finished",
+    "parent paths checked",
+    "parent values checked",
+    "record encoded",
+    "tree staged",
+    "journal append",
+    "journal sync",
+];
+
+#[derive(Default)]
+struct PhaseTimes(Arc<Mutex<Vec<(&'static str, Instant)>>>);
+
+impl PhaseTimes {
+    fn observe(&self, config: Config) -> Config {
+        let log = self.0.clone();
+        config.with_io_hook(move |event| {
+            if EVENTS.contains(&event) {
+                log.lock().unwrap().push((event, Instant::now()));
+            }
+            Ok(())
+        })
+    }
+    fn clear(&self) {
+        self.0.lock().unwrap().clear();
+    }
+    fn microseconds_since(&self, mut previous: Instant) -> String {
+        let mut times = self.0.lock().unwrap();
+        assert!(times.iter().map(|(name, _)| *name).eq(EVENTS));
+        times
+            .drain(..)
+            .map(|(_, t)| {
+                let us = (t - previous).as_micros();
+                previous = t;
+                us.to_string()
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
 pub(super) struct Probe {
     mirror: Mirror,
     engine: Engine,
     pending: Arc<Mutex<Option<Block>>>,
-    baseline: LedgerWorkFixture,
+    baseline: Option<LedgerWorkFixture>,
+    capture: Option<PathBuf>,
+    phases: PhaseTimes,
     _directory: tempfile::TempDir,
 }
 
@@ -32,10 +75,19 @@ impl Probe {
             return Ok(None);
         }
         let directory = tempfile::tempdir()?;
-        let baseline = LedgerWorkFixture::create(&directory.path().join("whole"), ledger)?;
-        let mirror = Mirror::new(ledger)?;
+        let capture = std::env::var_os("POSTFIAT_LEDGER_HEIGHT_2000_CAPTURE").map(PathBuf::from);
+        // A phase run omits the independent redb benchmark and its disk traffic.
+        let baseline = if capture.is_none() {
+            Some(LedgerWorkFixture::create(
+                &directory.path().join("whole"),
+                ledger,
+            )?)
+        } else {
+            None
+        };
+        let rows = entries(ledger)?;
         let digest = hash(&genesis_hash(genesis))?;
-        let root = bare_root(mirror.rows())?;
+        let root = bare_root(&rows)?;
         let config = Config::new(
             Origin {
                 chain_id: genesis.chain_id.as_bytes().to_vec(),
@@ -59,6 +111,12 @@ impl Probe {
             },
             &[0; 32],
         )?;
+        let phases = PhaseTimes::default();
+        let config = if capture.is_some() {
+            phases.observe(config)
+        } else {
+            config
+        };
         let pending: Arc<Mutex<Option<Block>>> = Arc::default();
         let slot = pending.clone();
         // The replay verifier supplies execution. Historical certificates sign
@@ -66,7 +124,7 @@ impl Probe {
         let engine = Engine::create(
             &directory.path().join("rows"),
             config,
-            mirror.rows().clone().into_iter(),
+            rows.into_iter(),
             move |_, e| {
                 let block = slot
                     .lock()
@@ -80,11 +138,20 @@ impl Probe {
             },
             None,
         )?;
+        let (restored, mirror) = crate::keyed_ledger::restore_ledger(&engine.view()?)?;
+        if restored != *ledger {
+            return Err(io::Error::other(
+                "restored genesis differs from replay origin",
+            ));
+        }
+        *ledger = restored;
         Ok(Some(Self {
             mirror,
             engine,
             pending,
             baseline,
+            capture,
+            phases,
             _directory: directory,
         }))
     }
@@ -103,29 +170,74 @@ impl Probe {
         } else {
             hash(&block.header.parent_hash)?
         };
+        // Save the actual parent and executed delta for repeated warm commits.
+        // Capture I/O is outside the timed interval.
+        if let Some(path) = self.capture.as_ref().filter(|_| height == 2000) {
+            let mut file = io::BufWriter::new(std::fs::File::create_new(path.join("parent.cbor"))?);
+            serde_cbor::to_writer(&mut file, self.mirror.rows()).map_err(invalid_data)?;
+            io::Write::flush(&mut file)?;
+        }
+        let sample_root = [100, 1000, 2000, 2259].contains(&height);
+        let predicted =
+            if sample_root {
+                let delta = self.mirror.pending(ledger)?;
+                Some(self.engine.preview_wrapped_root(
+                    view.version(),
+                    crate::keyed_ledger::engine_changes(delta),
+                )?)
+            } else {
+                None
+            };
+        // Preview is an independent proposal calculation outside the submit timer.
+        self.phases.clear();
         let started = Instant::now();
-        let delta = self.mirror.advance(ledger)?;
+        let mut projected = started;
+        let mut captured = Duration::ZERO;
+        let delta = self.mirror.advance_after(ledger, |delta| {
+            projected = Instant::now();
+            if let Some(path) = self.capture.as_ref().filter(|_| height == 2000) {
+                let mut file =
+                    io::BufWriter::new(std::fs::File::create_new(path.join("changes.cbor"))?);
+                serde_cbor::to_writer(&mut file, delta).map_err(invalid_data)?;
+                io::Write::flush(&mut file)?;
+                captured = projected.elapsed();
+            }
+            *self.pending.lock().unwrap() = Some(Block {
+                height,
+                parent,
+                id,
+                version: view.version(),
+                prior: view.checkpoint(),
+                due: false,
+                signed_root: None,
+                receipts: vec![],
+                changes: crate::keyed_ledger::engine_changes(delta.clone()),
+            });
+            drop(view);
+            self.engine.submit(height, id, &id)?;
+            Ok(())
+        })?;
         let count = delta.len();
         let fields: std::collections::BTreeSet<u8> = delta.keys().map(|k| k[0]).collect();
-        let changes = crate::keyed_ledger::engine_changes(delta);
-        *self.pending.lock().unwrap() = Some(Block {
-            height,
-            parent,
-            id,
-            version: view.version(),
-            prior: view.checkpoint(),
-            due: false,
-            signed_root: None,
-            receipts: vec![],
-            changes,
-        });
-        drop(view);
-        self.engine.submit(height, id, &id)?;
-        let keyed = started.elapsed();
+        let keyed = started.elapsed() - captured;
+        if self.capture.is_some() {
+            let times = self.phases.microseconds_since(projected + captured);
+            println!(
+                "LEDGER_PHASE_US {height},{count},{},{},{}",
+                (projected - started).as_micros(),
+                times,
+                keyed.as_micros()
+            );
+        }
         let started = Instant::now();
-        self.baseline.step(ledger)?;
+        if let Some(baseline) = &self.baseline {
+            baseline.step(ledger)?;
+        }
         let whole = started.elapsed();
 
+        if self.capture.is_some() && ![100, 1000, 1999, 2000, 2259].contains(&height) {
+            return Ok(());
+        }
         let full = entries(ledger)?;
         let view = self.engine.view()?;
         assert_eq!(view.rows(), full.len() as u64, "row count at {height}");
@@ -137,7 +249,12 @@ impl Probe {
             }
             Ok(())
         })?;
-        if [100, 1000, 2000, 2259].contains(&height) {
+        if let Some(predicted) = predicted {
+            assert_eq!(
+                predicted,
+                view.wrapped(),
+                "unsigned proposal root at {height}"
+            );
             assert_eq!(
                 crate::keyed_ledger::full_root(ledger)?,
                 view.root(),
@@ -148,6 +265,9 @@ impl Probe {
                 *ledger,
                 "round trip at {height}"
             );
+        }
+        if self.baseline.is_none() {
+            return Ok(());
         }
         let fields = fields
             .into_iter()
@@ -181,4 +301,92 @@ fn archived_ledger_rows() {
     let report = result.unwrap();
     assert!(report.verified);
     assert_eq!(report.block_count, 2259);
+}
+
+#[test]
+#[ignore = "requires real parent.cbor and changes.cbor saved by the archive test"]
+fn repeated_height_2000_storage() -> io::Result<()> {
+    use postfiat_types::keyed_ledger::{Changes, Rows};
+    let capture = PathBuf::from(
+        std::env::var_os("POSTFIAT_LEDGER_HEIGHT_2000_CAPTURE").expect("capture directory"),
+    );
+    let read = |file| std::fs::File::open(capture.join(file)).map(io::BufReader::new);
+    let parent: Rows = serde_cbor::from_reader(read("parent.cbor")?).map_err(invalid_data)?;
+    let forward: Changes = serde_cbor::from_reader(read("changes.cbor")?).map_err(invalid_data)?;
+    assert_eq!(forward.len(), 2);
+    assert_eq!(forward.keys().map(|k| k[0]).collect::<Vec<_>>(), [1, 27]);
+    let undo: Changes = forward
+        .keys()
+        .map(|k| (k.clone(), parent.get(k).cloned()))
+        .collect();
+    let genesis = [0; 48];
+    let chain = b"height-2000-storage-fixture";
+    let initial = wrap(chain, &genesis, 1, &bare_root(&parent)?)?;
+    let mut next = parent.clone();
+    for (key, value) in &forward {
+        if let Some(v) = value {
+            next.insert(key.clone(), v.clone());
+        } else {
+            next.remove(key);
+        }
+    }
+    let updated = wrap(chain, &genesis, 1, &bare_root(next)?)?;
+    let phases = PhaseTimes::default();
+    let config = Config::new(
+        Origin {
+            chain_id: chain.to_vec(),
+            genesis_digest: genesis,
+            version: 1,
+            parent_id: genesis,
+            wrapped_root: initial,
+        },
+        Limits {
+            record: 1 << 20,
+            stage: 8 << 20,
+            resident: 2usize << 30,
+            leases: 8,
+            disk_reserve: 0,
+        },
+        &[0; 32],
+    )?;
+    let config = phases.observe(config);
+    let dir = tempfile::tempdir()?;
+    let mut db = Engine::create(
+        &dir.path().join("rows"),
+        config,
+        parent.into_iter(),
+        move |view, evidence| {
+            let h = view.height() + 1;
+            if evidence != h.to_be_bytes() {
+                return Err(io::Error::other("unexpected fixture height"));
+            }
+            let (delta, root) = if h % 2 == 1 {
+                (&forward, updated)
+            } else {
+                (&undo, initial)
+            };
+            Ok(Block {
+                height: h,
+                parent: view.id(),
+                id: [h as u8; 48],
+                version: 1,
+                prior: view.checkpoint(),
+                due: true,
+                receipts: vec![],
+                signed_root: Some(root),
+                changes: crate::keyed_ledger::engine_changes(delta.clone()),
+            })
+        },
+        None,
+    )?;
+    for h in 1..=120u64 {
+        let start = Instant::now();
+        db.submit(h, [h as u8; 48], &h.to_be_bytes())?;
+        let total = start.elapsed();
+        let durations = phases.microseconds_since(start);
+        if h % 2 == 1 {
+            println!("STORAGE_REPEAT_US {h},{},{}", durations, total.as_micros());
+        }
+    }
+    Ok(())
 }

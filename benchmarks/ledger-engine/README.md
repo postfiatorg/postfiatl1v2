@@ -59,3 +59,18 @@ Both replays verified all 2,259 blocks. Every authenticated engine entry and cou
 | 2,259 | 2 | 9.065 | 1,393.439 | 497.290 | 1,890.729 |
 
 [All block measurements](blocks.csv) include the paired storage and root observations from the keyed binary. The [single-transaction measurements](isolated-transactions.csv) cover 2,090 blocks without pre-state effects. The largest isolated observation was 39 rows for `vault_bridge_bucket_impair` at height 792. Block 1,941 had the largest net block delta at 99 rows. The main sum adds ledger storage and primary multi-domain root time.
+
+## Isolating height 2,000
+
+Set `POSTFIAT_LEDGER_HEIGHT_2000_CAPTURE` to a fresh directory and run the ignored archive test above. This mode checks all historical blocks and retains the parent rows and the two executed writes at height 2,000. It skips the redb timing pass, compares every row at heights 100, 1,000, 1,999, 2,000 and 2,259, and samples the full SBK1 fold at four of those heights. Leave the variable unset for the original every-height full-row comparison.
+
+`LEDGER_PHASE_US` gives height, changed keys, projection, interpreter setup, authenticated path lookup, parent value checks, record encoding, tree staging, append, sync, and total microseconds. Capture-file writes are excluded. Phase durations include scheduling and work between the named engine events.
+
+Keep the same capture directory and run:
+
+```sh
+cargo test --locked -p postfiat-node --lib --features keyed-ledger \
+  keyed_ledger_replay::repeated_height_2000_storage -- --ignored --exact --nocapture
+```
+
+This second test alternates the captured delta with its inverse on a scratch engine. It times 60 forward commits, checks every wrapped root, and reports the seven engine phases and total microseconds. The first forward sample reads from a fresh pack. Subsequent samples update the same keys on a warm engine. It uses a local fixture identity and excludes transaction execution, signatures and transport.

@@ -167,6 +167,16 @@ impl Mirror {
         arm(ledger, &mirror.epoch);
         Ok(mirror)
     }
+    /// Decode and arm a ledger directly against already authenticated row bytes.
+    pub fn from_rows(rows: Rows) -> io::Result<(LedgerState, Self)> {
+        let mut ledger = decode(&rows)?;
+        let mirror = Self {
+            epoch: Arc::new(()),
+            rows,
+        };
+        arm(&mut ledger, &mirror.epoch);
+        Ok((ledger, mirror))
+    }
     pub fn rows(&self) -> &Rows {
         &self.rows
     }
@@ -186,9 +196,22 @@ impl Mirror {
             out.insert(k, v);
         }
     }
-    /// Finish a block. Keep the returned delta until its durable commit succeeds.
+    /// Project a speculative child without advancing the published parent.
+    pub fn pending(&self, ledger: &LedgerState) -> io::Result<Changes> {
+        changes(ledger, self)
+    }
+    /// Advance an in-memory projection with no external durability requirement.
     pub fn advance(&mut self, ledger: &mut LedgerState) -> io::Result<Changes> {
-        let delta = changes(ledger, self)?;
+        self.advance_after(ledger, |_| Ok(()))
+    }
+    /// Publish the new projection only after the caller's durable commit succeeds.
+    pub fn advance_after(
+        &mut self,
+        ledger: &mut LedgerState,
+        submit: impl FnOnce(&Changes) -> io::Result<()>,
+    ) -> io::Result<Changes> {
+        let delta = self.pending(ledger)?;
+        submit(&delta)?;
         for (k, v) in &delta {
             match v {
                 Some(bytes) => {

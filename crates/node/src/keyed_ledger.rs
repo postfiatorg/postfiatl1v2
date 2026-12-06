@@ -1,11 +1,23 @@
 //! Projection helpers for a new-chain ledger. The live node still uses its
 //! configured historical commitment and transactional storage.
-use postfiat_state_engine::{bare_root, Change, Hash};
+use postfiat_state_engine::{bare_root, Change, Hash, View};
 use postfiat_types::{
-    keyed_ledger::{entries, Changes},
+    keyed_ledger::{entries, Changes, Mirror, Rows},
     LedgerState,
 };
 use std::io;
+
+/// Reconstruct the typed ledger from one pinned, authenticated engine view.
+/// Hash-path iteration is unordered with respect to vector slots. The decoder
+/// uses raw-key order and checks the canonical slot and certificate encodings.
+pub fn restore_ledger(view: &View) -> io::Result<(LedgerState, Mirror)> {
+    let mut rows = Rows::new();
+    view.visit(|k, v| {
+        rows.insert(k.to_vec(), v.to_vec());
+        Ok(())
+    })?;
+    Mirror::from_rows(rows)
+}
 
 /// Independent full SBK1 fold for genesis and verification.
 pub fn full_root(ledger: &LedgerState) -> io::Result<Hash> {
@@ -45,3 +57,6 @@ mod tests {
         assert_eq!(full_root(&ledger).unwrap().as_slice(), expected);
     }
 }
+
+#[cfg(test)]
+mod engine_reload_tests;
