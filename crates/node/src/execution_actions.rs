@@ -1728,7 +1728,12 @@ pub(super) fn verify_account_governance(
             return Err("FastPay policy must use the account retirement height".into());
         }
     }
-    approval.validate_parameters(state.account_parameters.as_ref(), cutoff, height)?;
+    approval.validate_parameters(
+        state.account_parameters.as_ref(),
+        state.scheduled_lane_control.as_ref(),
+        cutoff,
+        height,
+    )?;
     approval.validate_schedule(state.scheduled_account_roster.as_ref(), height)?;
     let roster = state
         .scheduled_account_roster
@@ -1771,6 +1776,13 @@ pub(super) fn execute_governance_batch_with_replay(
         )];
     }
     if let Some(approval) = &batch.root_approval {
+        if ledger.is_none() && (approval.relay_fee.is_some() || approval.lane_control.is_some()) {
+            return vec![Receipt::rejected(
+                batch.batch_id.clone(),
+                "account_governance_refused",
+                "governance relay or lane action requires the account ledger",
+            )];
+        }
         let mut shadow = governance.clone();
         if shadow
             .scheduled_account_roster
@@ -1833,10 +1845,40 @@ pub(super) fn execute_governance_batch_with_replay(
                 ]))
             }
         };
-        if approval.cancel_parameter_nonce.is_some() {
-            shadow.account_parameters = None;
-            if let Some(state) = shadow_ledger.as_mut() {
-                state.account_parameters = None;
+        if let Some(change) = &approval.lane_control {
+            let state = shadow_ledger
+                .as_mut()
+                .expect("lane schedule has an account ledger");
+            if let Err(reason) = change.apply(state, approval.nonce, block_height) {
+                return vec![Receipt::rejected(
+                    batch.batch_id.clone(),
+                    "account_governance_refused",
+                    reason,
+                )];
+            }
+            shadow
+                .scheduled_lane_control
+                .clone_from(&state.scheduled_lane_control);
+            receipts.push(Receipt::accepted(
+                policy_receipt_id(b"lane-control"),
+                "lane control schedule updated",
+            ));
+        }
+        if let Some(cancel) = approval.cancel_parameter_nonce {
+            if shadow
+                .scheduled_lane_control
+                .as_ref()
+                .is_some_and(|row| row.governance_nonce == cancel)
+            {
+                shadow.scheduled_lane_control = None;
+                if let Some(state) = shadow_ledger.as_mut() {
+                    state.scheduled_lane_control = None;
+                }
+            } else {
+                shadow.account_parameters = None;
+                if let Some(state) = shadow_ledger.as_mut() {
+                    state.account_parameters = None;
+                }
             }
         }
         if let Some(next) = &approval.successor {

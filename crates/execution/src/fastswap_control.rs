@@ -20,6 +20,7 @@ pub enum FastSwapControlError {
     NotDrained,
     InvalidRule,
     InvalidIssuerInstruction,
+    InvalidGovernanceSchedule,
     RuleConflict,
     InvalidHolderPermit,
     HolderPermitConflict,
@@ -303,8 +304,26 @@ pub(crate) fn execute_control_with_issuer(
         approval,
         finalized_height,
     )?;
+    let scheduled =
+        ledger.everyday_key_owners.is_some() && certificate.action.requires_governance_schedule();
+    if scheduled {
+        let digest = certificate
+            .action
+            .digest()
+            .map_err(|_| FastSwapControlError::InvalidControlCertificate)?;
+        if ledger.scheduled_lane_control.as_ref().is_none_or(|row| {
+            row.effective_height != finalized_height
+                || row.committee != active.domain
+                || row.action_digest != digest
+        }) {
+            return Err(FastSwapControlError::InvalidGovernanceSchedule);
+        }
+    }
     verify_fastlane_control_certificate(&active, certificate)?;
     let mut next = ledger.clone();
+    if scheduled {
+        next.scheduled_lane_control = None;
+    }
     match &certificate.action {
         FastLaneControlActionV1::RegisterAssetRule { rule } => {
             register_fastlane_asset_rule(&mut next, rule.clone())?;

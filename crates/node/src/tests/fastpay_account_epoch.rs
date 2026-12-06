@@ -139,6 +139,7 @@ fn exercise_epoch(transactional: bool, deposit_only: bool) {
     .unwrap();
     let mut batch: postfiat_types::GovernanceActionBatch = serde_json::from_slice(&fs::read(&batch_file).unwrap()).unwrap();
     batch.root_approval = Some(postfiat_types::root_accounts::GovernanceApproval {
+        lane_control: None,
         relay_fee: None,
         successor: None,
         cancel_parameter_nonce: None,
@@ -1081,5 +1082,197 @@ fn exercise_issued_owned_custody(
         )
         .accepted
     );
+    assert_eq!(ledger, settled);
+}
+
+#[test]
+fn hash_governance_schedules_and_cancels_exact_lane_controls() {
+    use postfiat_execution::fastswap_control::execute_fastlane_control;
+    use postfiat_rpc_sdk::root_accounts::GovernanceBackup;
+    use postfiat_types::root_accounts::{
+        account_policy_batch_id, GovernanceApproval, GovernanceRoster, LaneControlChange,
+    };
+    let governors = [
+        GovernanceBackup::generate().unwrap(),
+        GovernanceBackup::generate().unwrap(),
+    ];
+    let mut genesis = Genesis::new_with_validator_count("lane-account-control", 6);
+    genesis.root_account_hash = Some(ChainHash::Sha3_384);
+    genesis.account_governance = Some(GovernanceRoster {
+        members: governors
+            .iter()
+            .enumerate()
+            .map(|(i, key)| key.member(format!("governor-{i}")))
+            .collect(),
+        threshold: 2,
+    });
+    let domain = Domain {
+        chain_hash: ChainHash::Sha3_384,
+        chain_id: genesis.chain_id.clone(),
+        genesis: hex_to_bytes(&genesis_hash(&genesis))
+            .unwrap()
+            .try_into()
+            .unwrap(),
+        protocol_version: genesis.protocol_version,
+    };
+    let keys: Vec<_> = (0..6)
+        .map(|i| postfiat_crypto_provider::ml_dsa_65_keygen_from_seed(&[57 + i; 32]))
+        .collect();
+    let mut committee = FastSwapCommitteeV1 {
+        domain: FastSwapCommitteeDomainV1 {
+            chain: FastSwapChainDomainV1 {
+                chain_id: domain.chain_id.clone(),
+                genesis_hash: FastSwapOpaqueHashV1(domain.genesis),
+                protocol_version: domain.protocol_version,
+            },
+            fastswap_schema_version: FASTSWAP_SCHEMA_VERSION_V1,
+            committee_epoch: 1,
+            committee_root: FastSwapCommitteeRootV1::ZERO,
+            validator_count: 6,
+            quorum: 5,
+        },
+        validators: keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| FastSwapValidatorV1 {
+                validator_id: format!("validator-{i}"),
+                public_key: k.public_key.clone(),
+            })
+            .collect(),
+    };
+    committee.domain.committee_root = committee.computed_root().unwrap();
+    let mut ledger = LedgerState::empty();
+    ledger.everyday_key_owners = Some(Default::default());
+    ledger.fastswap_committees.push(committee.clone());
+    let mut governance = GovernanceState::new(6);
+    let action = FastLaneControlActionV1::ActivateProtocol {
+        activation_height: 12,
+    };
+    let reservation = LaneControlChange::Schedule {
+        committee: committee.domain.clone(),
+        action_digest: action.digest().unwrap(),
+        effective_height: 8,
+    };
+    let signed_batch = |nonce, height, change: LaneControlChange| {
+        let approval: GovernanceApproval = serde_json::from_value(serde_json::json!({
+            "nonce":nonce,"inclusion_height":height,"lane_control":change
+        }))
+        .unwrap();
+        let id = account_policy_batch_id(domain.chain_hash, &domain.genesis, &approval).unwrap();
+        let mut batch = GovernanceActionBatch::new(id, vec![]);
+        batch.root_approval = Some(approval);
+        for (i, signer) in governors.iter().enumerate() {
+            signer
+                .approve(&domain, &mut batch, &format!("governor-{i}"), i as u16)
+                .unwrap();
+        }
+        batch
+    };
+    let apply =
+        |gov: &mut GovernanceState, state: &mut LedgerState, batch: &GovernanceActionBatch, h| {
+            crate::execution_actions::execute_governance_batch_with_replay(
+                gov,
+                Some(state),
+                Some(&genesis),
+                batch,
+                h,
+                false,
+                &[],
+                None,
+            )
+        };
+    let cert = |action: FastLaneControlActionV1| {
+        let digest = action.digest().unwrap();
+        let votes = keys
+            .iter()
+            .take(5)
+            .enumerate()
+            .map(|(i, key)| {
+                let mut vote = FastLaneControlVoteV1 {
+                    committee: committee.domain.clone(),
+                    action_digest: digest,
+                    validator_id: format!("validator-{i}"),
+                    signature: vec![],
+                };
+                vote.signature = postfiat_crypto_provider::ml_dsa_65_sign_with_context(
+                    &key.private_key,
+                    &vote.signing_bytes().unwrap(),
+                    FASTLANE_CONTROL_CONTEXT_V1,
+                )
+                .unwrap();
+                vote
+            })
+            .collect();
+        FastLaneControlCertificateV1 { action, votes }
+    };
+    let certificate = cert(action);
+    let batch = signed_batch(1, 2, reservation.clone());
+    let initial = (governance.clone(), ledger.clone());
+    let mut one = batch.clone();
+    one.root_approval.as_mut().unwrap().witnesses.pop();
+    assert!(!apply(&mut governance, &mut ledger, &one, 2)[0].accepted);
+    assert_eq!((&governance, &ledger), (&initial.0, &initial.1));
+    assert!(execute_fastlane_control(&mut ledger, &certificate, 8).is_err());
+    assert_eq!(ledger, initial.1);
+    assert!(apply(&mut governance, &mut ledger, &batch, 2)[0].accepted);
+    let pending = (governance.clone(), ledger.clone());
+    assert!(execute_fastlane_control(&mut ledger, &certificate, 7).is_err());
+    assert!(execute_fastlane_control(
+        &mut ledger,
+        &cert(FastLaneControlActionV1::ActivateProtocol {
+            activation_height: 13
+        }),
+        8
+    )
+    .is_err());
+    assert!(!apply(&mut governance, &mut ledger, &batch, 2)[0].accepted);
+    assert!(
+        !apply(
+            &mut governance,
+            &mut ledger,
+            &signed_batch(2, 3, reservation.clone()),
+            3
+        )[0]
+        .accepted
+    );
+    assert!(
+        !apply(
+            &mut governance,
+            &mut ledger,
+            &signed_batch(2, 3, LaneControlChange::Cancel { scheduled_nonce: 2 }),
+            3
+        )[0]
+        .accepted
+    );
+    assert_eq!((&governance, &ledger), (&pending.0, &pending.1));
+    assert!(
+        apply(
+            &mut governance,
+            &mut ledger,
+            &signed_batch(2, 3, LaneControlChange::Cancel { scheduled_nonce: 1 }),
+            3
+        )[0]
+        .accepted
+    );
+    assert!(execute_fastlane_control(&mut ledger, &certificate, 8).is_err());
+    assert!(
+        apply(
+            &mut governance,
+            &mut ledger,
+            &signed_batch(3, 4, reservation),
+            4
+        )[0]
+        .accepted
+    );
+    let mut short = certificate.clone();
+    short.votes.pop();
+    let pending = ledger.clone();
+    assert!(execute_fastlane_control(&mut ledger, &short, 8).is_err());
+    assert_eq!(ledger, pending);
+    execute_fastlane_control(&mut ledger, &certificate, 8).unwrap();
+    assert_eq!(ledger.fastswap_activation_height, Some(12));
+    assert!(ledger.scheduled_lane_control.is_none());
+    let settled = ledger.clone();
+    assert!(execute_fastlane_control(&mut ledger, &certificate, 8).is_err());
     assert_eq!(ledger, settled);
 }

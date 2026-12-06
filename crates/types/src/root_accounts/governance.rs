@@ -133,6 +133,8 @@ impl GovernanceRelayFee {
 #[serde(deny_unknown_fields)]
 pub struct GovernanceApproval {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane_control: Option<LaneControlChange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_fee: Option<GovernanceRelayFee>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub successor: Option<EverydaySuccessor>,
@@ -174,6 +176,75 @@ pub struct ScheduledAccountParameters {
     pub successor: EverydaySuccessor,
 }
 
+/// A hash-governed, single-use committee action at its exact execution height.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduledLaneControl {
+    pub governance_nonce: u64,
+    pub effective_height: u64,
+    pub committee: crate::FastSwapCommitteeDomainV1,
+    pub action_digest: crate::FastSwapOpaqueHashV1,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LaneControlChange {
+    Schedule {
+        committee: crate::FastSwapCommitteeDomainV1,
+        action_digest: crate::FastSwapOpaqueHashV1,
+        effective_height: u64,
+    },
+    Cancel {
+        scheduled_nonce: u64,
+    },
+}
+
+impl LaneControlChange {
+    pub fn apply(
+        &self,
+        ledger: &mut crate::LedgerState,
+        nonce: u64,
+        height: u64,
+    ) -> Result<(), String> {
+        if !cfg!(feature = "new-devnet-accounts") || ledger.everyday_key_owners.is_none() {
+            return Err("lane control schedule requires the account profile".into());
+        }
+        let pending = ledger.scheduled_lane_control.as_ref();
+        match self {
+            Self::Schedule {
+                committee,
+                action_digest,
+                effective_height,
+            } => {
+                if *effective_height <= height
+                    || pending.is_some_and(|row| row.effective_height >= height)
+                    || ledger
+                        .fastswap_committees
+                        .last()
+                        .is_none_or(|current| &current.domain != committee)
+                {
+                    return Err("lane control requires the current committee, a free schedule and a future height".into());
+                }
+                ledger.scheduled_lane_control = Some(ScheduledLaneControl {
+                    governance_nonce: nonce,
+                    effective_height: *effective_height,
+                    committee: committee.clone(),
+                    action_digest: *action_digest,
+                });
+            }
+            Self::Cancel { scheduled_nonce } => {
+                if pending.is_none_or(|row| {
+                    row.governance_nonce != *scheduled_nonce || height >= row.effective_height
+                }) {
+                    return Err("lane cancellation must name a pending governance nonce before its effective height".into());
+                }
+                ledger.scheduled_lane_control = None;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The typed batch includes every scheduled effective height and all inner registration proofs.
 pub fn governance_body(
     hash: ChainHash,
@@ -211,6 +282,7 @@ pub fn account_policy_batch_id(
     if approval.next_roster.is_none()
         && approval.retire_everyday_at.is_none()
         && approval.successor.is_none()
+        && approval.lane_control.is_none()
     {
         return Err("empty account policy change".into());
     }
@@ -239,6 +311,10 @@ pub fn governance_member_message(body: &[u8; 48], id: &str) -> Vec<u8> {
 
 impl GovernanceApproval {
     fn append_schedule(&self, bytes: &mut Vec<u8>) {
+        if let Some(change) = &self.lane_control {
+            bytes.extend_from_slice(b"\0postfiat.governance.lane-control.v1\0");
+            bytes.extend(serde_json::to_vec(change).expect("typed lane control schedule"));
+        }
         if let Some(fee) = &self.relay_fee {
             bytes.extend_from_slice(b"\0postfiat.governance.fee-terms.v1\0");
             bytes.extend(
@@ -279,15 +355,48 @@ impl GovernanceApproval {
     pub fn validate_parameters(
         &self,
         current: Option<&ScheduledAccountParameters>,
+        lane: Option<&ScheduledLaneControl>,
         cutoff: Option<u64>,
         height: u64,
     ) -> Result<(), String> {
+        let pending_lane = lane.filter(|row| height < row.effective_height);
+        if self.successor.is_some() && (pending_lane.is_some() || self.lane_control.is_some()) {
+            return Err("an ordinary parameter bundle is already pending".into());
+        }
+        if let Some(change) = &self.lane_control {
+            if self.cancel_parameter_nonce.is_some() || self.retire_everyday_at.is_some() {
+                return Err(
+                    "lane changes and emergency retirement must be separate actions".into(),
+                );
+            }
+            match change {
+                LaneControlChange::Schedule {
+                    effective_height, ..
+                } => {
+                    if *effective_height <= height
+                        || lane.is_some_and(|row| row.effective_height >= height)
+                        || current.is_some_and(|row| row.successor.effective_height > height)
+                    {
+                        return Err(
+                            "lane control requires an unoccupied ordinary parameter slot".into(),
+                        );
+                    }
+                }
+                LaneControlChange::Cancel { scheduled_nonce } => {
+                    if pending_lane.is_none_or(|row| row.governance_nonce != *scheduled_nonce) {
+                        return Err(
+                            "lane cancellation must name the pending parameter nonce".into()
+                        );
+                    }
+                }
+            }
+        }
         if let Some(cancel) = self.cancel_parameter_nonce {
             if self.retire_everyday_at.is_none()
                 || self.successor.is_some()
-                || !current.is_some_and(|row| {
+                || !(current.is_some_and(|row| {
                     row.nonce == cancel && height < row.successor.effective_height
-                })
+                }) || pending_lane.is_some_and(|row| row.governance_nonce == cancel))
             {
                 return Err("retirement cancellation must name the pending parameter nonce".into());
             }
@@ -402,6 +511,7 @@ mod tests {
         };
         let mut batch = GovernanceActionBatch::new("account-policy", vec![]);
         batch.root_approval = Some(GovernanceApproval {
+            lane_control: None,
             relay_fee: None,
             successor: None,
             cancel_parameter_nonce: None,

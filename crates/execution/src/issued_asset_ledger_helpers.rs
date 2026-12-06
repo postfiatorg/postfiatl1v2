@@ -1703,6 +1703,7 @@ fn assert_issued_supply_ledger_inventory_complete(ledger: &LedgerState) {
         account_parameters: _,
         everyday_retirement_height: _,
         everyday_key_owners: _,
+        scheduled_lane_control: _,
         accounts: _,
         asset_definitions: _,
         trustlines: _,

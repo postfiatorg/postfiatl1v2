@@ -776,6 +776,7 @@ fn validate_issued_supply_custody_inventory(
         everyday_retirement_height: _,
         account_parameters: _,
         everyday_key_owners: _,
+        scheduled_lane_control: _,
         accounts: _,
         asset_definitions,
         trustlines,
@@ -1142,6 +1143,13 @@ pub(super) struct LegacyJsonShieldedState<'a> {
 }
 
 pub(super) fn append_governance_state(bytes: &mut Vec<u8>, governance: &GovernanceState) {
+    if let Some(schedule) = &governance.scheduled_lane_control {
+        append_canonical_str(
+            bytes,
+            "governance.fastlane_control_schedule",
+            &serde_json::to_string(schedule).expect("typed lane schedule"),
+        );
+    }
     if let Some(p) = &governance.account_parameters {
         append_canonical_u64(bytes, "governance.successor.nonce", p.nonce);
         append_canonical_u64(
@@ -1368,6 +1376,13 @@ pub(super) fn append_ledger_state(
     pre_age_release_campaign_commitments: bool,
 ) -> io::Result<()> {
     assert_ledger_state_commitment_inventory_complete(ledger);
+    if let Some(schedule) = &ledger.scheduled_lane_control {
+        append_canonical_str(
+            bytes,
+            "ledger.fastlane_control_schedule",
+            &serde_json::to_string(schedule).map_err(invalid_data)?,
+        );
+    }
     if let Some(p) = &ledger.account_parameters {
         append_canonical_u64(bytes, "ledger.successor.nonce", p.nonce);
         append_canonical_u64(
@@ -2061,6 +2076,7 @@ fn assert_ledger_state_commitment_inventory_complete(ledger: &LedgerState) {
         everyday_retirement_height: _,
         account_parameters: _,
         everyday_key_owners: _,
+        scheduled_lane_control: _,
         accounts: _,
         asset_definitions: _,
         trustlines: _,
@@ -2162,6 +2178,7 @@ fn assert_governance_state_commitment_inventory_complete(governance: &Governance
     let GovernanceState {
         everyday_retirement_height: _,
         account_parameters: _,
+        scheduled_lane_control: _,
         account_governance_nonce: _,
         account_governance_roster: _,
         scheduled_account_roster: _,

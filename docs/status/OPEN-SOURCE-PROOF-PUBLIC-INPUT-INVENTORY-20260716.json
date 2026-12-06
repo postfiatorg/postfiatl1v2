@@ -116,10 +116,10 @@
     "crates/types/src/b23_ingress_anchor.rs": "d4a5c7626fb04f8bcdd39941753b9d4279e311277eb8739eb24d27599899aac4",
     "crates/types/src/b23_ingress_legacy.rs": "e81b9b41cd905b55f19de6b19bd241925ddb75553ba2d889104bfc05dc06aec3",
     "crates/types/src/account_owned_asset_types.rs": "6a1aa795cf010733982da570b5a23bcb160e4549309d52ef6db95488482d274d",
-    "crates/types/src/market_nav_asset_types.rs": "e3b755598bc1932e5bd64f2449a7e6983443e3553d72433b3244d6d44a3465d5",
+    "crates/types/src/market_nav_asset_types.rs": "1efb6e44a1fa294a6cd7c86e86a1fc9c7ec65faffd16581d1336070b90d23b51",
     "crates/ethereum-contracts/src/ERC20BridgeVaultL1.sol": "0ccced8deed6a10d1ec631c7b78cfa14dcf5b5490cf50a9ca4bfcd1cdc6aa08a",
     "crates/execution/src/vault_bridge_profile_resolution.rs": "8ffdb016183c6afce588c08625b00071bab0c231506d1065787a963c9962ae16",
-    "crates/node/src/execution_actions.rs": "dcf000844107e3ab56c070f72b10908c7316717835dcac8d8f29bf6bc7f0b245"
+    "crates/node/src/execution_actions.rs": "ad8d1ff4b2f9b38e6f2dfaf95affca81d64b05c23d8ceb52e3f0aeace42856c3"
   },
   "systems": [
     {

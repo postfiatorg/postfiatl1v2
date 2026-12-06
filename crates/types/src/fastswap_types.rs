@@ -921,6 +921,15 @@ pub enum FastLaneControlActionV1 {
 }
 
 impl FastLaneControlActionV1 {
+    pub fn requires_governance_schedule(&self) -> bool {
+        match self {
+            Self::RegisterAssetRule { rule } => rule.asset_id == FastAssetIdV1::native_pft(),
+            Self::RegisterHolderPermit { .. } | Self::RevokeHolderPermit { .. } => false,
+            Self::RegisterPolicy { .. } | Self::StopPrepare { .. }
+            | Self::ActivateCommittee { .. } | Self::ActivateProtocol { .. } => true,
+        }
+    }
+
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, FastSwapCodecError> {
         let mut encoder = Encoder::new();
         encoder.fixed(b"PFFASTLANECONTROL")?;

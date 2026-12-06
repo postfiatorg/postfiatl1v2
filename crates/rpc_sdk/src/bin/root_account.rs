@@ -19,6 +19,8 @@ Families: transfer, payment, owned-deposit, asset, escrow, nft, offer, swap-leg-
 postfiat-root-account genesis-digest GENESIS_FILE
 postfiat-root-account governance-key MEMBER_ID BACKUP PUBLIC_MEMBER_FILE
 postfiat-root-account governance-policy CHAIN GENESIS_HEX VERSION NONCE INCLUSION_HEIGHT RETIRE_HEIGHT_OR_DASH NEXT_ROSTER_OR_DASH BATCH_FILE [ROSTER_HEIGHT_OR_DASH CANCEL_ROSTER_NONCE_OR_DASH [SUCCESSOR_HEIGHT_OR_DASH CANCEL_PARAMETER_NONCE_OR_DASH]]
+postfiat-root-account governance-lane CHAIN GENESIS_HEX VERSION NONCE INCLUSION_HEIGHT BATCH_FILE schedule EFFECTIVE_HEIGHT COMMITTEE_DOMAIN ACTION_FILE
+postfiat-root-account governance-lane CHAIN GENESIS_HEX VERSION NONCE INCLUSION_HEIGHT BATCH_FILE cancel SCHEDULED_NONCE
 postfiat-root-account governance-relay-fee CHAIN GENESIS_HEX VERSION EVERYDAY_BACKUP PAYER EPOCH SEQUENCE FEE PROPOSED_BATCH FEE_SIGNED_BATCH
 postfiat-root-account governance-recover-fee CHAIN GENESIS_HEX VERSION ROOT_BACKUP PAYER EPOCH ROOT_SEQUENCE FEE PROPOSED_BATCH FEE_SIGNED_BATCH
 postfiat-root-account governance-sign CHAIN GENESIS_HEX VERSION BACKUP MEMBER_ID ROSTER_POSITION PROPOSED_BATCH SIGNED_BATCH
@@ -277,6 +279,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 _ => return Err(HELP.into()),
             };
             let approval = GovernanceApproval {
+                lane_control: None,
                 relay_fee: None,
                 successor: successor_height.map(|effective_height| {
                     postfiat_types::root_accounts::EverydaySuccessor {
@@ -310,6 +313,66 @@ fn run(args: &[String]) -> Result<(), String> {
             create_file(
                 path,
                 &serde_json::to_vec(&batch).map_err(|_| "cannot encode account policy")?,
+            )
+        }
+        ["governance-lane", chain, gen, ver, nonce, inclusion, path, command @ ..] => {
+            use postfiat_types::root_accounts::{
+                account_policy_batch_id, GovernanceApproval, LaneControlChange,
+            };
+            let domain = domain(chain, gen, ver)?;
+            let height = number(inclusion)?;
+            let change = match *command {
+                ["schedule", effective, committee, action] => {
+                    let committee: postfiat_types::FastSwapCommitteeDomainV1 =
+                        serde_json::from_slice(&bounded_read(committee, 64 * 1024)?)
+                            .map_err(|_| "invalid committee domain")?;
+                    let action: postfiat_types::FastLaneControlActionV1 =
+                        serde_json::from_slice(&bounded_read(action, 16 * 1024 * 1024)?)
+                            .map_err(|_| "invalid lane control action")?;
+                    let effective_height = number(effective)?;
+                    if committee.chain.chain_id != domain.chain_id
+                        || committee.chain.genesis_hash.0 != domain.genesis
+                        || committee.chain.protocol_version != domain.protocol_version
+                        || effective_height <= height
+                        || !action.requires_governance_schedule()
+                    {
+                        return Err(
+                            "lane action, domain or future execution height does not match".into(),
+                        );
+                    }
+                    LaneControlChange::Schedule {
+                        committee,
+                        action_digest: action
+                            .digest()
+                            .map_err(|_| "invalid lane control encoding")?,
+                        effective_height,
+                    }
+                }
+                ["cancel", scheduled_nonce] => LaneControlChange::Cancel {
+                    scheduled_nonce: number(scheduled_nonce)?,
+                },
+                _ => return Err(HELP.into()),
+            };
+            let approval = GovernanceApproval {
+                lane_control: Some(change),
+                relay_fee: None,
+                successor: None,
+                cancel_parameter_nonce: None,
+                next_roster: None,
+                roster_effective_height: None,
+                cancel_roster_nonce: None,
+                retire_everyday_at: None,
+                nonce: number(nonce)?,
+                inclusion_height: height,
+                witnesses: Vec::new(),
+            };
+            let id = account_policy_batch_id(hash, &domain.genesis, &approval)?;
+            let mut batch = postfiat_types::GovernanceActionBatch::new(id, vec![]);
+            batch.root_approval = Some(approval);
+            create_file(
+                path,
+                &serde_json::to_vec(&batch)
+                    .map_err(|_| "cannot encode lane governance proposal")?,
             )
         }
         [mode @ ("governance-relay-fee" | "governance-recover-fee"), chain, gen, ver, path, payer, epoch, sequence, fee, input, output] =>

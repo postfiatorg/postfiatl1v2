@@ -1575,6 +1575,9 @@ pub struct GovernanceState {
     pub account_parameters: Option<root_accounts::ScheduledAccountParameters>,
     #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_lane_control: Option<root_accounts::ScheduledLaneControl>,
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_governance_roster: Option<root_accounts::GovernanceRoster>,
     #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1621,6 +1624,7 @@ impl GovernanceState {
         Self {
             everyday_retirement_height: None,
             account_parameters: None,
+            scheduled_lane_control: None,
             account_governance_roster: None,
             scheduled_account_roster: None,
             account_governance_nonce: 0,
@@ -2707,7 +2711,7 @@ pub struct GovernanceActionBatch {
 impl GovernanceActionBatch {
     pub fn account_policy_action_count(&self) -> usize {
         self.root_approval.as_ref().map_or(0, |approval| {
-            usize::from(approval.next_roster.is_some()) + usize::from(approval.retire_everyday_at.is_some()) + usize::from(approval.successor.is_some())
+            usize::from(approval.lane_control.is_some()) + usize::from(approval.next_roster.is_some()) + usize::from(approval.retire_everyday_at.is_some()) + usize::from(approval.successor.is_some())
         })
     }
 

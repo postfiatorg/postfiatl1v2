@@ -3784,6 +3784,9 @@ pub struct LedgerState {
     #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_parameters: Option<root_accounts::ScheduledAccountParameters>,
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_lane_control: Option<root_accounts::ScheduledLaneControl>,
     /// Present from root-profile genesis. Retired key fingerprints stay bound so
     /// an outstanding key-only output can never be redirected to another address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4059,6 +4062,7 @@ impl LedgerState {
         Self {
             everyday_retirement_height: None,
             account_parameters: None,
+            scheduled_lane_control: None,
             everyday_key_owners: None,
             accounts,
             asset_definitions: Vec::new(),
@@ -4124,6 +4128,7 @@ impl LedgerState {
         Self {
             everyday_retirement_height: None,
             account_parameters: None,
+            scheduled_lane_control: None,
             everyday_key_owners: None,
             accounts,
             asset_definitions,
@@ -4190,6 +4195,7 @@ impl LedgerState {
         Self {
             everyday_retirement_height: None,
             account_parameters: None,
+            scheduled_lane_control: None,
             everyday_key_owners: None,
             accounts,
             asset_definitions,
@@ -4251,6 +4257,7 @@ impl LedgerState {
         Self {
             everyday_retirement_height: None,
             account_parameters: None,
+            scheduled_lane_control: None,
             everyday_key_owners: None,
             accounts,
             asset_definitions: Vec::new(),
@@ -4317,6 +4324,7 @@ impl LedgerState {
         Self {
             everyday_retirement_height: None,
             account_parameters: None,
+            scheduled_lane_control: None,
             everyday_key_owners: None,
             accounts,
             asset_definitions,
@@ -4378,6 +4386,7 @@ impl LedgerState {
         Self {
             everyday_retirement_height: None,
             account_parameters: None,
+            scheduled_lane_control: None,
             everyday_key_owners: None,
             accounts: Vec::new(),
             asset_definitions: Vec::new(),
