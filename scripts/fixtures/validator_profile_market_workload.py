@@ -361,9 +361,13 @@ def atomic_swap(work, ledger, issuer, maker, taker, nav, asset, rpc, wallet):
         expires_at_height=100,
         swap_nonce="bc" * 48,
     )
-    for i, (start, end, sell) in enumerate(
-        [(maker, taker, nav), (taker, maker, asset)]
-    ):
+    legs = sorted(
+        [
+            (nav, maker, taker, "second-daily.json"),
+            (asset, taker, maker, "third-daily.json"),
+        ]
+    )
+    for i, (sell, start, end, _) in enumerate(legs):
         for field, value in dict(
             owner=start, recipient=end, issuer=issuer, asset_id=sell, amount=1
         ).items():
@@ -371,7 +375,7 @@ def atomic_swap(work, ledger, issuer, maker, taker, nav, asset, rpc, wallet):
     unsigned = rpc("atomic_swap_fee_quote", **terms)["unsigned_transaction"]
     (work / "atomic.json").write_text(json.dumps(unsigned))
     signed = dict(unsigned=unsigned)
-    for i, key in enumerate(["second-daily.json", "third-daily.json"]):
+    for i, (_, _, _, key) in enumerate(legs):
         out = f"swap-leg-{i}.json"
         wallet("sign", f"swap-leg-{i}", key, 1, "atomic.json", out)
         signed[f"authorization_{i}"] = json.loads((work / out).read_text())
