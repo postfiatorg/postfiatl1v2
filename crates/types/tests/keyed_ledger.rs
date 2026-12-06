@@ -585,3 +585,35 @@ fn owner_index_tracks_candidate_changes_across_removals_and_commits() {
     check(&ledger);
     check(&parent);
 }
+
+#[test]
+fn collection_dependency() {
+    let mut ledger = LedgerState::new(
+        (0..192)
+            .map(|n| Account::new(n.to_string(), n, None))
+            .collect(),
+    );
+    let mut mirror = Mirror::new(&mut ledger).unwrap();
+    let original = ledger.clone();
+    ledger.accounts.remove(0);
+    ledger.accounts.retain(|row| row.balance % 3 == 1);
+    ledger
+        .accounts
+        .sort_by_key(|row| std::cmp::Reverse(row.balance));
+    let expected: Vec<_> = (0..192).rev().filter(|n| n % 3 == 1).collect();
+    assert_eq!(
+        ledger
+            .accounts
+            .iter()
+            .map(|row| row.balance)
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(original.accounts[0].balance, 0);
+    assert_eq!(original.accounts.len(), 192);
+    mirror.advance(&mut ledger).unwrap();
+    assert_eq!(
+        entries(&decode(mirror.rows()).unwrap()).unwrap(),
+        entries(&ledger).unwrap()
+    );
+}
