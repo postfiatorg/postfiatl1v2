@@ -4062,11 +4062,15 @@ fn validate_v2_state(
     private: &CobaltShadowPrivateState,
     state: &CobaltShadowStateV2,
 ) -> io::Result<()> {
+    if private.algorithm_id != ML_DSA_65_ALGORITHM || state.signer_algorithm != ML_DSA_65_ALGORITHM
+    {
+        return Err(invalid(
+            "v2 migration requires ML-DSA-65 legacy state and key",
+        ));
+    }
     if state.schema != COBALT_SHADOW_STATE_V2_SCHEMA
         || private.schema != COBALT_SHADOW_PRIVATE_SCHEMA
         || private.node_id != state.identity.node_id
-        || private.algorithm_id != ML_DSA_65_ALGORITHM
-        || state.signer_algorithm != ML_DSA_65_ALGORITHM
         || private.public_key_hex != state.public_key_hex
         || state.authority_mode != COBALT_SHADOW_AUTHORITY_MODE
         || state.live_authority

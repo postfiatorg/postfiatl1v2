@@ -487,21 +487,18 @@ impl CobaltSignatureCommittee {
         self.insert(validator, &public_key)
     }
 
-    /// Build a committee from active validator registry entries. Entries with an
-    /// algorithm other than ML-DSA-65 are rejected.
-    pub fn from_registry_entries(
-        entries: &[ValidatorRegistryEntry],
-    ) -> Result<Self, String> {
-        let mut committee = Self::default();
-        for entry in entries {
-            if !entry.active {
-                continue;
-            }
-            if entry.algorithm_id != ML_DSA_65_ALGORITHM {
-                return Err(format!(
-                    "Cobalt committee validator `{}` uses unsupported algorithm `{}`",
-                    entry.node_id, entry.algorithm_id
-                ));
+    /// Build a single-suite committee from active registry entries.
+    pub fn from_registry_entries(entries: &[ValidatorRegistryEntry]) -> Result<Self, String> {
+        let active = entries.iter().filter(|entry| entry.active);
+        let algorithm = active
+            .clone()
+            .next()
+            .map_or(ML_DSA_65_ALGORITHM, |entry| entry.algorithm_id.as_str());
+        let mut committee = Self::for_algorithm(algorithm)
+            .map_err(|_| format!("unsupported algorithm for Cobalt committee: {algorithm}"))?;
+        for entry in active {
+            if entry.algorithm_id != algorithm {
+                return Err("Cobalt committee mixes signature algorithms".into());
             }
             committee.insert_hex(entry.node_id.clone(), &entry.public_key_hex)?;
         }

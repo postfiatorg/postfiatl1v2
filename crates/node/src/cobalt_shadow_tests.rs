@@ -1053,6 +1053,17 @@ fn v2_state_migrates_without_relabeling_legacy_decisions() {
     limits.remove("max_history_range_entries");
     let mut legacy: CobaltShadowStateV2 =
         serde_json::from_value(value).expect("deserialize v2 state");
+    let mut profile_state = legacy.clone();
+    for scheme in [
+        postfiat_types::validator_profile::ACTIVE,
+        postfiat_types::validator_profile::EMERGENCY,
+    ] {
+        profile_state.signer_algorithm = scheme.algorithm_id().into();
+        assert!(validate_v2_state(&service.private, &profile_state)
+            .unwrap_err()
+            .to_string()
+            .contains("v2 migration requires ML-DSA-65"));
+    }
     let legacy_decision = CobaltShadowProtocolDecisionV1 {
         round: 40,
         transcript_hash: "10".repeat(48),

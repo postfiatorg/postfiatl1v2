@@ -1350,24 +1350,28 @@ pub fn tasknode_binding_proof_from_key_file(
     let (Some(record), None) = (records.next(), records.next()) else {
         return Err(refuse("the validator id must match exactly one key record"));
     };
-    if record.algorithm_id != ML_DSA_65_ALGORITHM {
-        return Err(refuse("the key algorithm must be ML-DSA-65"));
-    }
-    let private =
-        hex_to_bytes(&record.private_key_hex).map_err(|_| refuse("invalid private key"))?;
+    let scheme = postfiat_types::validator_profile::signer_scheme(&record.algorithm_id)
+        .map_err(|_| refuse("unsupported validator binding scheme"))?;
+    let private = zeroize::Zeroizing::new(
+        hex_to_bytes(&record.private_key_hex).map_err(|_| refuse("invalid private key"))?,
+    );
     let public = hex_to_bytes(&record.public_key_hex).map_err(|_| refuse("invalid public key"))?;
-    let signature = postfiat_crypto_provider::ml_dsa_65_sign_with_context(
+    let signature = postfiat_crypto_provider::signature::sign(
+        scheme,
         &private,
-        challenge.as_bytes(),
         TASKNODE_VALIDATOR_BINDING_CONTEXT,
+        challenge.as_bytes(),
     )
-    .map_err(|_| refuse("ML-DSA signing failed"))?;
-    if !postfiat_crypto_provider::ml_dsa_65_verify_with_context(
+    .map_err(|_| refuse("validator binding signing failed"))?;
+    if postfiat_crypto_provider::signature::verify(
+        scheme,
         &public,
+        TASKNODE_VALIDATOR_BINDING_CONTEXT,
         challenge.as_bytes(),
         &signature,
-        TASKNODE_VALIDATOR_BINDING_CONTEXT,
-    ) {
+    )
+    .is_err()
+    {
         return Err(refuse(
             "the public and private key of the record do not match",
         ));
@@ -1885,6 +1889,44 @@ mod validator_signer_tests {
         )
         .expect("write key file");
         (path, record)
+    }
+
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn file_binding_challenge_uses_registered_voting_scheme() {
+        use postfiat_crypto_provider::signature::{self, SignatureScheme};
+        use postfiat_types::validator_profile::{ACTIVE, EMERGENCY};
+        let root = temp_root("binding-schemes");
+        let challenge = format!("pf-tasknode:{}:offline-fixture:1200", "a".repeat(32));
+        for scheme in [SignatureScheme::MlDsa65, ACTIVE, EMERGENCY] {
+            let key = signature::keygen(scheme).unwrap();
+            let path = root.join("vote.json");
+            let record = ValidatorKeyRecord {
+                node_id: "validator-0".into(),
+                algorithm_id: scheme.algorithm_id().into(),
+                public_key_hex: bytes_to_hex(&key.public_key),
+                private_key_hex: bytes_to_hex(&key.private_key),
+            };
+            write_validator_key_file(
+                &path,
+                &ValidatorKeyFile {
+                    validators: vec![record],
+                },
+            )
+            .unwrap();
+            let proof =
+                tasknode_binding_proof_from_key_file(&path, "validator-0", &challenge, 1000)
+                    .unwrap();
+            signature::verify(
+                scheme,
+                &key.public_key,
+                TASKNODE_VALIDATOR_BINDING_CONTEXT,
+                challenge.as_bytes(),
+                &hex_to_bytes(&proof.signature).unwrap(),
+            )
+            .unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn serve(root: &Path, allowed: Vec<u32>, deadline_ms: u64) -> (PathBuf, ValidatorKeyRecord) {
