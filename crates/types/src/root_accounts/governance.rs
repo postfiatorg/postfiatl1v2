@@ -1,0 +1,246 @@
+//! Independent governance authorization for the root-account genesis profile.
+use super::{ChainHash, ROOT};
+use crate::GovernanceActionBatch;
+use postfiat_crypto_provider::{hex_to_bytes, signature};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+pub const GOVERNANCE_CONTEXT: &[u8] = b"postfiat-l1-v2/governance/v2";
+const MAX_MEMBERS: usize = 128;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GovernanceMember {
+    pub id: String,
+    pub public_key_hex: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GovernanceRoster {
+    pub members: Vec<GovernanceMember>,
+    pub threshold: u16,
+}
+
+impl GovernanceRoster {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.threshold == 0
+            || usize::from(self.threshold) > self.members.len()
+            || self.members.len() > MAX_MEMBERS
+        {
+            return Err("invalid governance threshold or roster size".into());
+        }
+        let mut keys = BTreeSet::new();
+        let mut ids = BTreeSet::new();
+        for member in &self.members {
+            if member.id.is_empty()
+                || member.id.len() > 64
+                || !member.id.bytes().all(|b| b.is_ascii_graphic())
+                || !ids.insert(&member.id)
+                || !keys.insert(&member.public_key_hex)
+            {
+                return Err("governance members must have distinct identities and keys".into());
+            }
+            let key = canonical_hex(&member.public_key_hex, ROOT.public_key_len())?;
+            signature::validate_public_key(ROOT, &key).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+fn canonical_hex(input: &str, len: usize) -> Result<Vec<u8>, String> {
+    if input.len() != 2 * len
+        || !input
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err("invalid governance credential encoding".into());
+    }
+    hex_to_bytes(input).map_err(|e| e.to_string())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GovernanceWitness {
+    pub position: u16,
+    pub signature_hex: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GovernanceApproval {
+    pub nonce: u64,
+    pub inclusion_height: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_roster: Option<GovernanceRoster>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retire_everyday_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub witnesses: Vec<GovernanceWitness>,
+}
+
+/// The typed batch includes every scheduled effective height and all inner registration proofs.
+pub fn governance_body(
+    hash: ChainHash,
+    genesis_digest: &[u8; 48],
+    batch: &GovernanceActionBatch,
+) -> Result<[u8; 48], String> {
+    let auth = batch
+        .root_approval
+        .as_ref()
+        .ok_or("missing governance authorization")?;
+    let mut unsigned = batch.clone();
+    unsigned.root_approval = None;
+    let bytes = serde_json::to_vec(&(
+        auth.nonce,
+        auth.inclusion_height,
+        &auth.next_roster,
+        (super::EVERYDAY.algorithm_id(), auth.retire_everyday_at),
+        unsigned,
+    ))
+    .map_err(|e| e.to_string())?;
+    Ok(hash.digest(&[
+        b"postfiat.account-governance.batch.v1\0",
+        genesis_digest,
+        &bytes,
+    ]))
+}
+
+/// A roster or retirement change may be submitted without a legacy business action.
+pub fn account_policy_batch_id(
+    hash: ChainHash,
+    genesis_digest: &[u8; 48],
+    approval: &GovernanceApproval,
+) -> Result<String, String> {
+    if approval.next_roster.is_none() && approval.retire_everyday_at.is_none() {
+        return Err("empty account policy change".into());
+    }
+    let fields = serde_json::to_vec(&(
+        approval.nonce,
+        approval.inclusion_height,
+        &approval.next_roster,
+        (super::EVERYDAY.algorithm_id(), approval.retire_everyday_at),
+    ))
+    .map_err(|e| e.to_string())?;
+    Ok(postfiat_crypto_provider::bytes_to_hex(&hash.digest(&[
+        b"postfiat.account-governance.policy-id.v1\0",
+        genesis_digest,
+        &fields,
+    ])))
+}
+
+pub fn governance_member_message(body: &[u8; 48], id: &str) -> Vec<u8> {
+    let mut message = body.to_vec();
+    message.extend((id.len() as u32).to_be_bytes());
+    message.extend(id.as_bytes());
+    message.push(3);
+    message
+}
+
+impl GovernanceApproval {
+    pub fn verify(
+        &self,
+        roster: &GovernanceRoster,
+        previous: u64,
+        height: u64,
+        body: &[u8; 48],
+    ) -> Result<(), String> {
+        if height == 0
+            || self.inclusion_height != height
+            || previous.checked_add(1) != Some(self.nonce)
+        {
+            return Err("incorrect governance nonce or inclusion height".into());
+        }
+        roster.validate()?;
+        if self.witnesses.len() < usize::from(roster.threshold)
+            || self.witnesses.len() > roster.members.len()
+        {
+            return Err("governance threshold not met".into());
+        }
+        if let Some(next) = &self.next_roster {
+            next.validate()?;
+        }
+        let mut previous = None;
+        for witness in &self.witnesses {
+            if previous.is_some_and(|position| position >= witness.position) {
+                return Err("governance witness positions must increase".into());
+            }
+            previous = Some(witness.position);
+            let member = roster
+                .members
+                .get(usize::from(witness.position))
+                .ok_or("unknown governance member")?;
+            let key = canonical_hex(&member.public_key_hex, ROOT.public_key_len())?;
+            let sig = canonical_hex(&witness.signature_hex, ROOT.signature_len())?;
+            signature::verify(
+                ROOT,
+                &key,
+                GOVERNANCE_CONTEXT,
+                &governance_member_message(body, &member.id),
+                &sig,
+            )
+            .map_err(|_| "invalid governance signature")?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "new-devnet-accounts"))]
+mod tests {
+    use super::*;
+    use postfiat_crypto_provider::bytes_to_hex;
+
+    #[test]
+    fn ordered_governance_members_sign_the_same_batch_at_the_next_nonce() {
+        let keys = [1, 2, 3].map(|seed| signature::root_key_from_seeds(&[seed; 96]));
+        let roster = GovernanceRoster {
+            members: keys
+                .iter()
+                .enumerate()
+                .map(|(i, key)| GovernanceMember {
+                    id: format!("member-{i}"),
+                    public_key_hex: bytes_to_hex(&key.public_key),
+                })
+                .collect(),
+            threshold: 2,
+        };
+        let mut batch = GovernanceActionBatch::new("account-policy", vec![]);
+        batch.root_approval = Some(GovernanceApproval {
+            nonce: 1,
+            inclusion_height: 8,
+            next_roster: None,
+            retire_everyday_at: Some(10),
+            witnesses: vec![],
+        });
+        let body = governance_body(ChainHash::Sha3_384, &[9; 48], &batch).unwrap();
+        let approval = batch.root_approval.as_mut().unwrap();
+        for pos in [0usize, 2] {
+            let message = governance_member_message(&body, &roster.members[pos].id);
+            let signature =
+                signature::sign(ROOT, &keys[pos].private_key, GOVERNANCE_CONTEXT, &message)
+                    .unwrap();
+            approval.witnesses.push(GovernanceWitness {
+                position: pos as u16,
+                signature_hex: bytes_to_hex(&signature),
+            });
+        }
+        assert!(approval.verify(&roster, 0, 8, &body).is_ok());
+        assert!(approval.verify(&roster, 1, 8, &body).is_err());
+        assert!(approval.verify(&roster, 0, 9, &body).is_err());
+        let mut duplicate = approval.clone();
+        duplicate.witnesses[1] = duplicate.witnesses[0].clone();
+        assert!(duplicate.verify(&roster, 0, 8, &body).is_err());
+        duplicate.witnesses.pop();
+        assert!(duplicate.verify(&roster, 0, 8, &body).is_err());
+        let mut revised = roster.clone();
+        revised.members[1].public_key_hex = revised.members[0].public_key_hex.clone();
+        assert!(revised.validate().is_err());
+        batch.root_approval.as_mut().unwrap().retire_everyday_at = Some(11);
+        let changed = governance_body(ChainHash::Sha3_384, &[9; 48], &batch).unwrap();
+        assert!(batch
+            .root_approval
+            .unwrap()
+            .verify(&roster, 0, 8, &changed)
+            .is_err());
+    }
+}

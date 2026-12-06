@@ -1,6 +1,8 @@
 //! Root authority for the opt-in account profile.
 mod address;
+mod governance;
 pub use address::*;
+pub use governance::*;
 use postfiat_crypto_provider::signature::SignatureScheme;
 
 pub const ROOT: SignatureScheme = SignatureScheme::SlhDsaSha2_256s;
@@ -59,5 +61,70 @@ impl EverydayEpoch {
     pub fn contains(&self, height: u64) -> bool {
         height >= self.active_from_height
             && self.superseded_at_height.is_none_or(|end| height < end)
+    }
+}
+
+/// Gross native debits authorized by the everyday key during one block window.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpendingMeter {
+    pub limit: Option<u64>,
+    pub window: u64,
+    pub used: u128,
+}
+
+impl SpendingMeter {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn after_debit(&self, height: u64, width: u64, debit: u128) -> Result<Self> {
+        let window = height
+            .checked_sub(1)
+            .and_then(|h| h.checked_div(width))
+            .ok_or("bad_guard_height")?;
+        if window < self.window {
+            return Err("bad_guard_height");
+        }
+        let prior = if self.window == window { self.used } else { 0 };
+        let used = prior.checked_add(debit).ok_or("guard_meter_overflow")?;
+        if self.limit.is_some_and(|limit| used > u128::from(limit)) && debit != 0 {
+            return Err("guard_limit_exceeded");
+        }
+        Ok(Self {
+            window,
+            used,
+            ..*self
+        })
+    }
+}
+
+#[cfg(test)]
+mod spending_tests {
+    use super::SpendingMeter;
+
+    #[test]
+    fn gross_native_budget_spans_edits_and_resets_at_the_first_block_of_a_window() {
+        let mut meter = SpendingMeter::default().after_debit(1, 10, 60).unwrap();
+        meter.limit = Some(100);
+        assert_eq!(meter.after_debit(10, 10, 40).unwrap().used, 100);
+        assert_eq!(meter.after_debit(10, 10, 41), Err("guard_limit_exceeded"));
+        let renewed = meter.after_debit(11, 10, 100).unwrap();
+        assert_eq!((renewed.window, renewed.used), (1, 100));
+        assert_eq!(renewed.after_debit(10, 10, 1), Err("bad_guard_height"));
+    }
+
+    #[test]
+    fn zero_limit_allows_credits_and_arithmetic_is_checked() {
+        let meter = SpendingMeter {
+            limit: Some(0),
+            window: 0,
+            used: u128::MAX,
+        };
+        assert_eq!(meter.after_debit(1, 1, 0), Ok(meter));
+        assert_eq!(meter.after_debit(1, 1, 1), Err("guard_meter_overflow"));
+        assert_eq!(meter.after_debit(2, 1, 1), Err("guard_limit_exceeded"));
+        assert_eq!(meter.after_debit(0, 1, 1), Err("bad_guard_height"));
+        assert_eq!(meter.after_debit(1, 0, 1), Err("bad_guard_height"));
     }
 }

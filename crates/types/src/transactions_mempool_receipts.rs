@@ -3961,7 +3961,28 @@ impl EverydayKeyAppointment {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RootPayment {
+    pub account: String,
+    pub epoch: u64,
+    pub recipient: String,
+    pub amount: u64,
+    /// Absent for a direct root recovery after everyday scheme retirement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub everyday_approval: Option<String>,
+}
+
+impl RootPayment {
+    pub fn approval_bytes(&self, chain: &str, digest: &str, version: u32, sequence: u64, fee: u64) -> Vec<u8> {
+        serde_json::to_vec(&(chain, digest, version, "root_native_payment", 2u8, &self.account,
+            self.epoch, sequence, fee, &self.recipient, self.amount)).expect("scalar payment fields")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FastPayGuardEdit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
     pub account: String,
     pub epoch: u64,
     pub enabled: bool,
@@ -3977,6 +3998,8 @@ pub struct FundProtection {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "operation")]
 pub enum AssetTransactionOperation {
+    #[serde(rename = "root_native_payment")]
+    RootPayment(RootPayment),
     #[serde(rename = "fund_protection")]
     FundProtection(FundProtection),
     #[serde(rename = "appoint_everyday_key")]
@@ -4137,6 +4160,8 @@ impl<'de> Deserialize<'de> for AssetTransactionOperation {
             #[cfg(feature = "new-devnet-accounts")]
             "appoint_everyday_key" => decode_operation!(EverydayKeyAppointment, AppointEverydayKey),
             #[cfg(feature = "new-devnet-accounts")]
+            #[cfg(feature = "new-devnet-accounts")]
+            "root_native_payment" => decode_operation!(RootPayment, RootPayment),
             "set_fastpay_guard" => decode_operation!(FastPayGuardEdit, SetFastPayGuard),
             #[cfg(feature = "new-devnet-accounts")]
             "replace_everyday_key" => decode_operation!(EverydayKeyAppointment, ReplaceEverydayKey),
@@ -4315,6 +4340,7 @@ impl AssetTransactionOperation {
     pub fn root_control_epoch(&self) -> Option<u64> {
         match self {
             Self::AppointEverydayKey(op) | Self::ReplaceEverydayKey(op) => Some(op.epoch),
+            Self::RootPayment(op) => Some(op.epoch),
             Self::SetFastPayGuard(op) => Some(op.epoch),
             _ => None,
         }
@@ -4324,28 +4350,25 @@ impl AssetTransactionOperation {
         self.root_control_epoch().is_some()
     }
 
-    pub fn can_use_prepaid_edit(&self) -> bool {
-        matches!(
-            self,
-            Self::ReplaceEverydayKey(_)
-                | Self::SetFastPayGuard(FastPayGuardEdit { enabled: true, .. })
-        )
+    pub fn can_use_prepaid_edit(&self, source: &Account) -> bool {
+        let Some(auth) = &source.root_authority else { return false; };
+        match self {
+            Self::ReplaceEverydayKey(_) => true,
+            Self::SetFastPayGuard(edit) if edit.enabled => {
+                !auth.epochs.last().is_some_and(|row| row.guard)
+                    || edit.limit.is_some_and(|limit| auth.spending.limit.is_none_or(|old| limit < old))
+            }
+            _ => false,
+        }
     }
 
-    /// After appointment, a root edit can only consume funds the everyday signer cannot spend.
-    pub fn spendable_fee(&self, source: &Account, fee: u64) -> Result<u64, &'static str> {
+    /// A protective edit uses its ear-marked fees before the spendable balance.
+    pub fn spendable_fee(&self, source: &Account, fee: u64) -> u64 {
         if matches!(self, Self::ReplaceEverydayKey(_) | Self::SetFastPayGuard(_)) {
-            if fee
-                > source
-                    .root_authority
-                    .as_ref()
-                    .map_or(0, |auth| auth.protection_fees)
-            {
-                return Err("insufficient_protection_fees");
-            }
-            return Ok(0);
+            fee.saturating_sub(source.root_authority.as_ref().map_or(0, |auth| auth.protection_fees))
+        } else {
+            fee
         }
-        Ok(fee)
     }
 
     pub fn transaction_kind(&self) -> &'static str {
@@ -4359,6 +4382,7 @@ impl AssetTransactionOperation {
             Self::FundProtection(_) => "fund_protection",
             Self::AppointEverydayKey(_) => "appoint_everyday_key",
             Self::ReplaceEverydayKey(_) => "replace_everyday_key",
+            Self::RootPayment(_) => "root_native_payment",
             Self::SetFastPayGuard(_) => "set_fastpay_guard",
             Self::AccountSet(_) => ACCOUNT_SET_TRANSACTION_KIND,
             Self::AssetBurn(_) => ASSET_BURN_TRANSACTION_KIND,
@@ -4449,7 +4473,22 @@ impl AssetTransactionOperation {
             Self::IssuedPayment(operation) => operation.validate(),
             Self::IssuedPaymentV2(operation) => operation.validate(),
             Self::AppointEverydayKey(op) | Self::ReplaceEverydayKey(op) => op.validate(),
-            Self::SetFastPayGuard(op) => validate_text_field("guard.account", &op.account),
+            Self::RootPayment(op) => {
+                if !root_accounts::RootAddress::is_canonical(&op.account)
+                    || !root_accounts::RootAddress::is_canonical(&op.recipient) || op.amount == 0 {
+                    return Err("root payment requires canonical addresses and a positive amount".into());
+                }
+                if let Some(sig) = &op.everyday_approval {
+                    validate_lower_hex_len("payment.everyday_approval", sig, root_accounts::EVERYDAY.signature_len() * 2)?;
+                }
+                Ok(())
+            }
+            Self::SetFastPayGuard(op) => {
+                if !op.enabled && op.limit.is_some() {
+                    return Err("a disabled guard cannot specify a limit".into());
+                }
+                validate_text_field("guard.account", &op.account)
+            }
             Self::FundProtection(op) => {
                 if !root_accounts::RootAddress::is_canonical(&op.funder) || !root_accounts::RootAddress::is_canonical(&op.recipient) || op.amount == 0 {
                     return Err("fund_protection requires a root recipient and a positive amount".into());
@@ -4529,6 +4568,7 @@ impl AssetTransactionOperation {
             Self::IssuedPayment(operation) => operation.from == source,
             Self::IssuedPaymentV2(operation) => operation.from == source,
             Self::AppointEverydayKey(op) | Self::ReplaceEverydayKey(op) => op.account == source,
+            Self::RootPayment(op) => op.account == source,
             Self::SetFastPayGuard(op) => op.account == source,
             Self::FundProtection(op) => op.funder == source,
             Self::AccountSet(operation) => operation.account == source,
@@ -4615,9 +4655,13 @@ impl AssetTransactionOperation {
             Self::AppointEverydayKey(op) | Self::ReplaceEverydayKey(op) => {
                 bytes.extend(op.signing_bytes())
             }
-            Self::SetFastPayGuard(op) => bytes.extend(
-                serde_json::to_vec(&(&op.account, op.epoch, op.enabled)).expect("scalar tuple"),
-            ),
+            Self::RootPayment(op) => bytes.extend(serde_json::to_vec(op).expect("scalar payment fields")),
+            Self::SetFastPayGuard(op) => {
+                bytes.extend(serde_json::to_vec(&(&op.account, op.epoch, op.enabled)).expect("scalar tuple"));
+                if let Some(limit) = op.limit {
+                    bytes.extend(limit.to_be_bytes());
+                }
+            }
             Self::FundProtection(op) => bytes.extend(
                 format!(
                     "funder={}\nrecipient={}\namount={}\n",

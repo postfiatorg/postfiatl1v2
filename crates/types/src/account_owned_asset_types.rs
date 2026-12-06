@@ -23,6 +23,10 @@ pub struct Account {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RootAuthority {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_sequence: Option<u64>,
+    #[serde(default, skip_serializing_if = "root_accounts::SpendingMeter::is_empty")]
+    pub spending: root_accounts::SpendingMeter,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub epochs: Vec<root_accounts::EverydayEpoch>,
     #[serde(default)]
@@ -35,6 +39,10 @@ pub struct RootAuthority {
 }
 
 impl RootAuthority {
+    pub fn root_sequence(&self) -> u64 {
+        self.root_sequence.unwrap_or(self.epoch)
+    }
+
     pub fn epoch_at_start(&self, epoch: u64, start: u64) -> Option<&root_accounts::EverydayEpoch> {
         let index = usize::try_from(epoch.checked_sub(1)?).ok()?;
         self.epochs.get(index).filter(|row| row.epoch == epoch && row.contains(start))

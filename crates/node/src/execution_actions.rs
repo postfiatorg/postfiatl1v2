@@ -1376,7 +1376,154 @@ pub(super) fn execute_ledgerless_archived_governance_batch(
     )
 }
 
+pub(super) fn verify_account_governance(
+    genesis: &Genesis,
+    state: &GovernanceState,
+    batch: &GovernanceActionBatch,
+    height: u64,
+) -> Result<(), String> {
+    let Some(initial) = &genesis.account_governance else {
+        if genesis.root_account_hash.is_some() || batch.root_approval.is_some() {
+            return Err("root account governance requires a genesis roster".into());
+        }
+        return Ok(());
+    };
+    let hash = genesis
+        .root_account_hash
+        .ok_or("root account profile required")?;
+    let approval = batch
+        .root_approval
+        .as_ref()
+        .ok_or("missing hash-based governance approval")?;
+    let digest = hex_to_bytes(&genesis_hash(genesis))
+        .map_err(|e| e.to_string())?
+        .try_into()
+        .map_err(|_| "invalid genesis digest length")?;
+    if let Some(stop) = approval.retire_everyday_at {
+        if stop <= height
+            || state
+                .everyday_retirement_height
+                .is_some_and(|old| old <= height || stop > old)
+        {
+            return Err("account retirement must be future and cannot be postponed".into());
+        }
+    }
+    let cutoff = approval
+        .retire_everyday_at
+        .or(state.everyday_retirement_height);
+    for bootstrap in &batch.fastpay_recovery_bootstraps {
+        let lane = bootstrap
+            .payload
+            .policy
+            .retired_schemes
+            .get(postfiat_types::root_accounts::EVERYDAY.algorithm_id())
+            .copied();
+        if lane != cutoff {
+            return Err("FastPay policy must use the account retirement height".into());
+        }
+    }
+    let roster = state.account_governance_roster.as_ref().unwrap_or(initial);
+    let body = postfiat_types::root_accounts::governance_body(hash, &digest, batch)?;
+    approval.verify(roster, state.account_governance_nonce, height, &body)
+}
+
 pub(super) fn execute_governance_batch_with_replay(
+    governance: &mut GovernanceState,
+    ledger: Option<&mut LedgerState>,
+    genesis: Option<&Genesis>,
+    batch: &GovernanceActionBatch,
+    block_height: u64,
+    historical_replay: bool,
+    orchard_balances: &[postfiat_types::AssetOrchardAssetBalance],
+    registry: Option<&ValidatorRegistry>,
+) -> Vec<Receipt> {
+    if let Some(domain) = genesis {
+        if let Err(error) = verify_account_governance(domain, governance, batch, block_height) {
+            return vec![Receipt::rejected(
+                batch.batch_id.clone(),
+                "account_governance_refused",
+                error,
+            )];
+        }
+    } else if batch.root_approval.is_some() || governance.account_governance_nonce != 0 {
+        return vec![Receipt::rejected(
+            batch.batch_id.clone(),
+            "account_governance_refused",
+            "missing genesis",
+        )];
+    }
+    if let Some(approval) = &batch.root_approval {
+        let mut shadow = governance.clone();
+        let mut shadow_ledger = ledger.as_deref().cloned();
+        let mut receipts = execute_governance_actions(
+            &mut shadow,
+            shadow_ledger.as_mut(),
+            genesis,
+            batch,
+            block_height,
+            historical_replay,
+            orchard_balances,
+            registry,
+        );
+        if let Some(rejected) = receipts.iter().find(|r| !r.accepted) {
+            return vec![Receipt::rejected(
+                batch.batch_id.clone(),
+                "account_governance_refused",
+                rejected.message.clone(),
+            )];
+        }
+        if let Some(stop) = approval.retire_everyday_at {
+            shadow.everyday_retirement_height = Some(stop);
+            if let Some(state) = shadow_ledger.as_mut() {
+                state.everyday_retirement_height = Some(stop);
+                if let Some(policy) = &mut state.fastpay_recovery_policy {
+                    policy.retired_schemes.insert(
+                        postfiat_types::root_accounts::EVERYDAY
+                            .algorithm_id()
+                            .into(),
+                        stop,
+                    );
+                }
+            }
+            receipts.push(Receipt::accepted(
+                batch.batch_id.clone(),
+                "everyday scheme retirement scheduled",
+            ));
+        }
+        if let Some(next) = &approval.next_roster {
+            shadow.account_governance_roster = Some(next.clone());
+            receipts.push(Receipt::accepted(
+                batch.batch_id.clone(),
+                "governance roster updated",
+            ));
+        }
+        if receipts.is_empty() {
+            return vec![Receipt::rejected(
+                batch.batch_id.clone(),
+                "empty_governance_batch",
+                "no governance action",
+            )];
+        }
+        shadow.account_governance_nonce = approval.nonce;
+        *governance = shadow;
+        if let (Some(state), Some(after)) = (ledger, shadow_ledger) {
+            *state = after;
+        }
+        return receipts;
+    }
+    execute_governance_actions(
+        governance,
+        ledger,
+        genesis,
+        batch,
+        block_height,
+        historical_replay,
+        orchard_balances,
+        registry,
+    )
+}
+
+fn execute_governance_actions(
     governance: &mut GovernanceState,
     mut ledger: Option<&mut LedgerState>,
     genesis: Option<&Genesis>,

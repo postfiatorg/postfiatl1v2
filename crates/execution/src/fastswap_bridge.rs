@@ -1214,6 +1214,8 @@ mod tests {
                 let a = root_ledger.account_mut(&root).unwrap();
                 a.public_key_hex = Some(bytes_to_hex(&signer.public_key));
                 a.root_authority = Some(postfiat_types::RootAuthority {
+                    root_sequence: None,
+                    spending: Default::default(),
                     epochs: Vec::new(),
                     free_edit: false,
                     protection_fees: 0,
@@ -1363,6 +1365,8 @@ mod tests {
         );
         let mut account = Account::new(&owner, 100, Some(bytes_to_hex(&current.public_key)));
         account.root_authority = Some(postfiat_types::RootAuthority {
+            root_sequence: None,
+            spending: Default::default(),
             epochs: Vec::new(),
             free_edit: false,
             protection_fees: 0,

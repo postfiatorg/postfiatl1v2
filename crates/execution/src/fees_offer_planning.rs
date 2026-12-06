@@ -78,6 +78,7 @@ pub fn minimum_asset_transaction_fee(transaction: &SignedAssetTransaction) -> u6
         AssetTransactionOperation::AppointEverydayKey(_) => {
             2 * postfiat_types::root_accounts::ROOT_VERIFY_FEE
         }
+        AssetTransactionOperation::RootPayment(ref op) => postfiat_types::root_accounts::ROOT_VERIFY_FEE + u64::from(op.everyday_approval.is_some()),
         AssetTransactionOperation::ReplaceEverydayKey(_)
         | AssetTransactionOperation::SetFastPayGuard(_) => {
             postfiat_types::root_accounts::ROOT_VERIFY_FEE
@@ -92,6 +93,7 @@ pub fn asset_transaction_state_expansion_fee(
     transaction: &SignedAssetTransaction,
 ) -> u64 {
     match &transaction.unsigned.operation {
+        AssetTransactionOperation::RootPayment(op) if ledger.account(&op.recipient).is_none() => TRANSFER_ACCOUNT_CREATION_FEE,
         AssetTransactionOperation::AssetCreate(operation) => {
             let asset_id = match postfiat_types::issued_asset_id(
                 &transaction.unsigned.chain_id,

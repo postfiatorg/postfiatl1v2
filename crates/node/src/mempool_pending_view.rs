@@ -867,7 +867,10 @@ pub(super) fn precheck_signer_account<'a>(
         }
     }
     let counter = if role == SignerRole::Root {
-        account.root_authority.as_ref().map_or(0, |a| a.epoch)
+        account
+            .root_authority
+            .as_ref()
+            .map_or(0, |a| a.root_sequence())
     } else {
         account.sequence
     };

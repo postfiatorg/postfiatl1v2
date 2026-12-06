@@ -329,6 +329,8 @@ fn fresh_fastpay_orders_and_recovery_requests_follow_the_address_after_rotation(
     let old_hex = bytes_to_hex(&old.public_key);
     let mut account = Account::new(&owner, 100, Some(old_hex.clone()));
     account.root_authority = Some(RootAuthority {
+        root_sequence: None,
+        spending: Default::default(),
         epochs: Vec::new(),
         free_edit: true,
         protection_fees: 0,
@@ -502,6 +504,8 @@ mod certified_epoch_tests {
         let account = |epoch, hex: &str, epochs| {
             let mut a = Account::new(&owner, 100, Some(hex.into()));
             a.root_authority = Some(RootAuthority {
+                root_sequence: None,
+                spending: Default::default(),
                 root_public_key_hex: "12".repeat(64),
                 everyday_scheme: EVERYDAY.algorithm_id().into(),
                 epoch,

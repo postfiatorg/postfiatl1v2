@@ -29,6 +29,10 @@
 /// `tefMAX_LEDGER` / `temDISABLED`).
 pub const FEE_CLAIM_EXCLUDED_REJECTION_CODES: &[&str] = &[
     "root_profile_inactive",
+    "everyday_scheme_retired",
+    "guard_limit_exceeded",
+    "guard_meter_overflow",
+    "bad_guard_height",
     "swap_expired",
     "atomic_swap_paused",
     "atomic_swap_not_active",
@@ -108,6 +112,7 @@ fn single_signer_fee_claim_debit(
     genesis: &Genesis,
     ledger: &LedgerState,
     claim: SingleSignerFeeClaim<'_>,
+    block_height: u64,
 ) -> Option<FeeClaimDebit> {
     if claim.chain_id != genesis.chain_id
         || claim.genesis_hash != genesis_hash(genesis)
@@ -123,7 +128,7 @@ fn single_signer_fee_claim_debit(
         .ok()?;
     let public_key = hex_to_bytes(claim.public_key_hex).ok()?;
     let signature = hex_to_bytes(claim.signature_hex).ok()?;
-    verify_account_signature(genesis, ledger, claim.payer, scheme, &public_key, claim.signing_bytes, &signature).ok()?;
+    verify_account_signature(genesis, ledger, claim.payer, scheme, &public_key, claim.signing_bytes, &signature, Some(block_height)).ok()?;
     let account = ledger.account(claim.payer)?;
     if account
         .public_key_hex
@@ -194,12 +199,19 @@ fn claim_single_signer_fee(
     receipt: Receipt,
     claim: SingleSignerFeeClaim<'_>,
     state_expansion_fee: u64,
+    block_height: u64,
 ) -> Receipt {
     let fee = claim.fee;
     let minimum_fee = claim.minimum_fee;
-    let Some(debit) = single_signer_fee_claim_debit(genesis, ledger, claim) else {
+    let Some(debit) = single_signer_fee_claim_debit(genesis, ledger, claim, block_height) else {
         return receipt;
     };
+    if genesis.root_account_hash.is_some() {
+        let Some(account) = ledger.account_mut(&debit.payer) else { return receipt; };
+        if meter_native_debit(genesis, account, Some(block_height), u128::from(fee)).is_err() {
+            return receipt;
+        }
+    }
     if !apply_fee_claim_debit(ledger, &debit) {
         return receipt;
     }
@@ -244,6 +256,7 @@ pub fn claim_rejected_transfer_fee(
             minimum_fee,
         },
         state_expansion_fee,
+        block_height,
     )
 }
 
@@ -285,6 +298,7 @@ pub fn claim_rejected_payment_v2_fee(
             minimum_fee,
         },
         state_expansion_fee,
+        block_height,
     )
 }
 
@@ -333,6 +347,7 @@ pub fn claim_rejected_asset_transaction_fee(
             minimum_fee,
         },
         state_expansion_fee,
+        block_height,
     )
 }
 
@@ -376,6 +391,7 @@ pub fn claim_rejected_escrow_transaction_fee(
             minimum_fee,
         },
         state_expansion_fee,
+        block_height,
     )
 }
 
@@ -419,6 +435,7 @@ pub fn claim_rejected_nft_transaction_fee(
             minimum_fee,
         },
         state_expansion_fee,
+        block_height,
     )
 }
 
@@ -463,6 +480,7 @@ pub fn claim_rejected_offer_transaction_fee(
             minimum_fee,
         },
         state_expansion_fee,
+        block_height,
     )
 }
 
@@ -517,6 +535,7 @@ pub fn claim_rejected_atomic_swap_fee(
             &transaction.authorization_0,
             scheme,
             &signing_bytes,
+            block_height,
             minimum_fee_0,
         ),
         prepare_atomic_swap_owner(
@@ -525,6 +544,7 @@ pub fn claim_rejected_atomic_swap_fee(
             &transaction.authorization_1,
             scheme,
             &signing_bytes,
+            block_height,
             minimum_fee_1,
         ),
     ) else {

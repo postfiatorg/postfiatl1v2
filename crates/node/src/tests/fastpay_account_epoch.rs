@@ -41,6 +41,10 @@ fn six_member_fastpay_certificate_survives_root_key_replacement() {
     let first = root_dir.join("validator-0");
     let mut genesis = Genesis::new_with_validator_count("postfiat-epoch-test", 6);
     genesis.root_account_hash = Some(ChainHash::Sha3_384);
+    let governor = postfiat_rpc_sdk::root_accounts::GovernanceBackup::generate().unwrap();
+    genesis.account_governance = Some(postfiat_types::root_accounts::GovernanceRoster {
+        threshold: 1, members: vec![governor.member("account-governor".into())],
+    });
     let domain = Domain {
         chain_hash: ChainHash::Sha3_384,
         chain_id: genesis.chain_id.clone(),
@@ -104,6 +108,12 @@ fn six_member_fastpay_certificate_survives_root_key_replacement() {
         batch_file: batch_file.clone(),
     })
     .unwrap();
+    let mut batch: postfiat_types::GovernanceActionBatch = serde_json::from_slice(&fs::read(&batch_file).unwrap()).unwrap();
+    batch.root_approval = Some(postfiat_types::root_accounts::GovernanceApproval {
+        nonce: 1, inclusion_height: 1, next_roster: None, retire_everyday_at: None, witnesses: vec![],
+    });
+    governor.approve(&domain, &mut batch, "account-governor", 0).unwrap();
+    atomic_write(&batch_file, serde_json::to_vec(&batch).unwrap()).unwrap();
     assert!(
         apply_unsigned_governance_fixture_for_test(ApplyBatchOptions {
             data_dir: first.clone(),

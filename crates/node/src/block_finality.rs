@@ -1652,6 +1652,9 @@ fn account_tx_rows_for_transparent_batch(
                 None,
                 None,
             ),
+            AssetTransactionOperation::RootPayment(op) => (
+                op.account.clone(), op.recipient.clone(), op.amount, None, None, None, None,
+            ),
             AssetTransactionOperation::SetFastPayGuard(op) => (
                 unsigned.source.clone(),
                 op.account.clone(),

@@ -166,6 +166,8 @@ pub(crate) fn fixture_account(
                 Some(bytes_to_hex(&actor.everyday.public_key)),
             );
             account.root_authority = Some(postfiat_types::RootAuthority {
+                root_sequence: None,
+                spending: Default::default(),
                 epochs: Vec::new(),
                 free_edit: false,
                 protection_fees: 0,
@@ -364,6 +366,8 @@ fn probe_asset_fixture(
     let account = trial.account_mut(&actor.address).unwrap();
     account.public_key_hex = Some(bytes_to_hex(&actor.everyday.public_key));
     account.root_authority = Some(postfiat_types::RootAuthority {
+        root_sequence: None,
+        spending: Default::default(),
         epochs: Vec::new(),
         free_edit: false,
         protection_fees: 0,
@@ -462,6 +466,8 @@ mod appointment_invariants {
     fn bound(address: &str, key: String) -> Account {
         let mut account = Account::new(address, 1000, Some(key));
         account.root_authority = Some(RootAuthority {
+            root_sequence: None,
+            spending: Default::default(),
             epochs: Vec::new(),
             free_edit: false,
             protection_fees: 0,

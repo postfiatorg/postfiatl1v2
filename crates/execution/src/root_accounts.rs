@@ -30,6 +30,7 @@ pub(super) fn apply_control(
             "control does not match current appointment".into(),
         ));
     }
+    let spending = current.map(|a| a.spending).unwrap_or_default();
     let free_edit = first || (current.is_some_and(|a| a.free_edit) && tx.unsigned.fee > 0);
     let protection_fees = current.map_or(0, |a| a.protection_fees);
     let epoch = op
@@ -81,6 +82,8 @@ pub(super) fn apply_control(
         .expect("account checked above");
     account.public_key_hex = Some(key_hex);
     account.root_authority = Some(RootAuthority {
+        root_sequence: None,
+        spending,
         epochs,
         free_edit,
         protection_fees,
@@ -141,7 +144,10 @@ pub(super) fn apply_fastpay_guard(
     let row = authority
         .epochs
         .last()
-        .filter(|r| r.epoch == edit.epoch && r.guard != edit.enabled)
+        .filter(|r| {
+            r.epoch == edit.epoch
+                && (r.guard != edit.enabled || authority.spending.limit != edit.limit)
+        })
         .ok_or((
             "bad_guard_edit",
             "guard edit requires the current epoch and a changed policy".into(),
@@ -166,6 +172,7 @@ pub(super) fn apply_fastpay_guard(
     let account = ledger.account_mut(&edit.account).expect("checked account");
     let epochs = advance_epoch(account, epoch, &key, edit.enabled, height)?;
     let auth = account.root_authority.as_mut().expect("checked authority");
+    auth.spending.limit = edit.limit;
     auth.epochs = epochs;
     auth.epoch = epoch;
     auth.free_edit &= fee != 0;
@@ -176,5 +183,94 @@ pub(super) fn apply_fastpay_guard(
         .get_mut(&fingerprint)
         .expect("checked binding")
         .epoch = epoch;
+    Ok(())
+}
+
+/// The outer verifier has authenticated the address root and its next sequence.
+pub(super) fn apply_payment(
+    ledger: &mut LedgerState,
+    tx: &SignedAssetTransaction,
+    op: &postfiat_types::RootPayment,
+    height: u64,
+) -> Result<(), (&'static str, String)> {
+    let sender = ledger
+        .account(&op.account)
+        .ok_or(("missing_sender", "missing payment account".into()))?;
+    let retired = ledger.everyday_retired(height);
+    match (&op.everyday_approval, retired) {
+        (Some(approval), false) => {
+            let auth = sender
+                .root_authority
+                .as_ref()
+                .ok_or(("bad_key_epoch", "missing appointment".into()))?;
+            let key = sender
+                .public_key_hex
+                .as_ref()
+                .and_then(|s| postfiat_crypto_provider::hex_to_bytes(s).ok())
+                .ok_or(("bad_everyday_key", "missing appointed key".into()))?;
+            let sig = postfiat_crypto_provider::hex_to_bytes(approval)
+                .map_err(|_| ("bad_signature", "invalid approval".into()))?;
+            let unsigned = &tx.unsigned;
+            postfiat_crypto_provider::signature::verify(
+                EVERYDAY,
+                &key,
+                b"postfiat.account.payment.approval.v1",
+                &op.approval_bytes(
+                    &unsigned.chain_id,
+                    &unsigned.genesis_hash,
+                    unsigned.protocol_version,
+                    unsigned.sequence,
+                    unsigned.fee,
+                ),
+                &sig,
+            )
+            .map_err(|_| ("bad_signature", "invalid everyday payment approval".into()))?;
+            if auth.epoch != op.epoch {
+                return Err(("bad_key_epoch", "payment epoch mismatch".into()));
+            }
+        }
+        (None, true) => {}
+        _ => {
+            return Err((
+                "bad_payment_mode",
+                "payment witnesses do not match scheme policy".into(),
+            ))
+        }
+    }
+    let after = sender.balance.checked_sub(op.amount).ok_or((
+        "insufficient_funds",
+        "payment amount exceeds balance".into(),
+    ))?;
+    let recipient_balance = if op.account == op.recipient {
+        after
+    } else {
+        ledger.account(&op.recipient).map_or(0, |a| a.balance)
+    };
+    let credit = recipient_balance
+        .checked_add(op.amount)
+        .ok_or(("balance_overflow", "recipient balance overflow".into()))?;
+    if (op.account != op.recipient && after < super::ACCOUNT_RESERVE)
+        || credit < super::ACCOUNT_RESERVE
+    {
+        return Err((
+            "below_account_reserve",
+            "payment must preserve the account reserve".into(),
+        ));
+    }
+    let sender = ledger.account_mut(&op.account).expect("checked sender");
+    if sender.root_authority.as_ref().is_none_or(|a| a.epoch == 0) {
+        sender.root_authority = Some(RootAuthority {
+            root_sequence: None,
+            spending: Default::default(),
+            epochs: Vec::new(),
+            free_edit: false,
+            protection_fees: 0,
+            root_public_key_hex: tx.public_key_hex.clone(),
+            everyday_scheme: String::new(),
+            epoch: 1,
+        });
+    }
+    sender.balance = after;
+    ledger.ensure_account(&op.recipient).balance = credit;
     Ok(())
 }

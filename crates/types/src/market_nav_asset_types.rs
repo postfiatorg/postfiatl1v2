@@ -3764,6 +3764,9 @@ fn pftl_uniswap_receipt_merkle_node(left: &[u8; 48], right: &[u8; 48]) -> [u8; 4
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LedgerState {
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub everyday_retirement_height: Option<u64>,
     /// Present from root-profile genesis. Retired key fingerprints stay bound so
     /// an outstanding key-only output can never be redirected to another address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3892,6 +3895,17 @@ pub struct LedgerState {
 }
 
 impl LedgerState {
+    pub fn everyday_cutoff(&self) -> Option<u64> {
+        if self.everyday_key_owners.is_none() { return None; }
+        let lane = self.fastpay_recovery_policy.as_ref()
+            .and_then(|p| p.retired_schemes.get(root_accounts::EVERYDAY.algorithm_id()).copied());
+        self.everyday_retirement_height.into_iter().chain(lane).min()
+    }
+
+    pub fn everyday_retired(&self, height: u64) -> bool {
+        self.everyday_cutoff().is_some_and(|h| height >= h)
+    }
+
     pub fn solana_clients(&self) -> impl Iterator<Item = &SolanaRouteState> {
         self.solana_route.iter().chain(self.additional_solana_routes.values())
     }
@@ -4013,6 +4027,7 @@ impl LedgerState {
 
     pub fn new(accounts: Vec<Account>) -> Self {
         Self {
+            everyday_retirement_height: None,
             everyday_key_owners: None,
             accounts,
             asset_definitions: Vec::new(),
@@ -4076,6 +4091,7 @@ impl LedgerState {
         trustlines: Vec<TrustLine>,
     ) -> Self {
         Self {
+            everyday_retirement_height: None,
             everyday_key_owners: None,
             accounts,
             asset_definitions,
@@ -4140,6 +4156,7 @@ impl LedgerState {
         escrows: Vec<Escrow>,
     ) -> Self {
         Self {
+            everyday_retirement_height: None,
             everyday_key_owners: None,
             accounts,
             asset_definitions,
@@ -4199,6 +4216,7 @@ impl LedgerState {
 
     pub fn new_with_nfts(accounts: Vec<Account>, nfts: Vec<NftDefinition>) -> Self {
         Self {
+            everyday_retirement_height: None,
             everyday_key_owners: None,
             accounts,
             asset_definitions: Vec::new(),
@@ -4263,6 +4281,7 @@ impl LedgerState {
         offers: Vec<Offer>,
     ) -> Self {
         Self {
+            everyday_retirement_height: None,
             everyday_key_owners: None,
             accounts,
             asset_definitions,
@@ -4322,6 +4341,7 @@ impl LedgerState {
 
     pub fn empty() -> Self {
         Self {
+            everyday_retirement_height: None,
             everyday_key_owners: None,
             accounts: Vec::new(),
             asset_definitions: Vec::new(),

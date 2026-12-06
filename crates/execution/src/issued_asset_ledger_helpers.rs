@@ -1688,6 +1688,7 @@ fn assert_issued_supply_ledger_inventory_complete(ledger: &LedgerState) {
     // Compile-time exhaustiveness: adding a ledger lane requires an explicit
     // issued-supply classification here and at the global node+Orchard boundary.
     let LedgerState {
+        everyday_retirement_height: _,
         everyday_key_owners: _,
         accounts: _,
         asset_definitions: _,

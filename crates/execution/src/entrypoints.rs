@@ -183,10 +183,12 @@ fn account_schemes(genesis: &Genesis, root_control: bool) -> AllowedSchemes {
 enum AccountAuthError {
     SenderMismatch,
     BadSignature,
+    Retired,
 }
 impl AccountAuthError {
     fn receipt(self, id: String, mismatch: &'static str) -> Receipt {
         match self {
+            Self::Retired => Receipt::rejected(id, "everyday_scheme_retired", "everyday authorization retired"),
             Self::SenderMismatch => Receipt::rejected(id, "sender_mismatch", mismatch),
             Self::BadSignature => {
                 Receipt::rejected(id, "bad_signature", "signature verification failed")
@@ -262,6 +264,7 @@ fn verify_account_signature(
     public_key: &[u8],
     signing_bytes: &[u8],
     signature: &[u8],
+    height: Option<u64>,
 ) -> Result<(), AccountAuthError> {
     use AccountAuthError::{BadSignature, SenderMismatch};
     #[cfg(feature = "new-devnet-accounts")]
@@ -269,6 +272,9 @@ fn verify_account_signature(
         use postfiat_types::root_accounts::{RootAddress, EVERYDAY, ROOT};
         let account = ledger.account(sender).ok_or(SenderMismatch)?;
         if scheme == EVERYDAY {
+            if ledger.everyday_cutoff().is_some_and(|stop| height.is_none_or(|h| h >= stop)) {
+                return Err(AccountAuthError::Retired);
+            }
             return verify_appointed_key(account, public_key, &[], signing_bytes, signature);
         }
         let root = public_key.try_into().map_err(|_| SenderMismatch)?;
@@ -290,7 +296,7 @@ fn verify_account_signature(
         )
         .map_err(|_| BadSignature);
     }
-    let _ = (genesis, ledger);
+    let _ = (genesis, ledger, height);
     if address_from_public_key(public_key) != sender {
         return Err(SenderMismatch);
     }
@@ -302,6 +308,27 @@ fn verify_account_signature(
         signature,
     )
     .map_err(|_| BadSignature)
+}
+
+/// Track an everyday-authorized native debit on the committing account.
+fn meter_native_debit(
+    genesis: &Genesis,
+    payer: &mut postfiat_types::Account,
+    height: Option<u64>,
+    amount: u128,
+) -> Result<(), &'static str> {
+    if genesis.root_account_hash.is_none() {
+        return Ok(());
+    }
+    let auth = payer.root_authority.as_mut().ok_or("missing_account_authority")?;
+    let width = genesis.account_window_blocks.map_or(100, |width| width.get());
+    // Heightless projections retain the current window. Consensus supplies the block height.
+    let height = match height {
+        Some(h) if h != 0 => h,
+        _ => auth.spending.window.checked_mul(width).and_then(|h| h.checked_add(1)).ok_or("bad_guard_height")?,
+    };
+    auth.spending = auth.spending.after_debit(height, width, amount)?;
+    Ok(())
 }
 
 pub fn execute_transfer(
@@ -485,7 +512,7 @@ fn execute_transfer_checked(
     };
 
     if let Err(error) = verify_account_signature(genesis, ledger, &transfer.unsigned.from,
-        scheme, &public_key, &transfer.unsigned.signing_bytes(), &signature) {
+        scheme, &public_key, &transfer.unsigned.signing_bytes(), &signature, destination_memo_rule.map(|r| r.0)) {
         return error.receipt(tx_id, "sender address does not match public key");
     }
 
@@ -615,6 +642,9 @@ fn execute_transfer_checked(
             "sender account does not exist before state mutation",
         );
     };
+    if let Err(code) = meter_native_debit(genesis, sender, destination_memo_rule.map(|r| r.0), u128::from(total_debit)) {
+        return Receipt::rejected(tx_id, code, "payment exceeds the account spending policy");
+    }
     if sender.public_key_hex.is_none() {
         sender.public_key_hex = Some(transfer.public_key_hex.clone());
     }
@@ -781,7 +811,7 @@ fn execute_payment_v2_checked(
     };
 
     if let Err(error) = verify_account_signature(genesis, ledger, &payment.unsigned.from,
-        scheme, &public_key, &payment.unsigned.signing_bytes(), &signature) {
+        scheme, &public_key, &payment.unsigned.signing_bytes(), &signature, destination_memo_rule.map(|r| r.0)) {
         return error.receipt(tx_id, "sender address does not match public key");
     }
 
@@ -910,6 +940,9 @@ fn execute_payment_v2_checked(
             "sender account does not exist before state mutation",
         );
     };
+    if let Err(code) = meter_native_debit(genesis, sender, destination_memo_rule.map(|r| r.0), u128::from(total_debit)) {
+        return Receipt::rejected(tx_id, code, "payment exceeds the account spending policy");
+    }
     if sender.public_key_hex.is_none() {
         sender.public_key_hex = Some(payment.public_key_hex.clone());
     }
@@ -1220,18 +1253,19 @@ fn execute_asset_transaction_with_checked_preimage(
         Err(error) => return Receipt::rejected(tx_id, "bad_signature", error.to_string()),
     };
 
+    if genesis.root_account_hash.is_some() && ledger.everyday_retired(block_height)
+        && matches!(transaction.unsigned.operation, AssetTransactionOperation::AppointEverydayKey(_) | AssetTransactionOperation::ReplaceEverydayKey(_)) {
+        return Receipt::rejected(tx_id, "everyday_scheme_retired", "appointment requires an active scheme");
+    }
     let control = transaction.unsigned.operation.root_control_epoch();
     if let Some(expected_epoch) = control {
-        let epoch = ledger
-            .account(&transaction.unsigned.source)
-            .and_then(|a| a.root_authority.as_ref())
-            .map_or(0, |a| a.epoch);
-        if epoch != expected_epoch || epoch.checked_add(1) != Some(transaction.unsigned.sequence) {
+        let auth = ledger.account(&transaction.unsigned.source).and_then(|a| a.root_authority.as_ref());
+        if auth.map_or(0, |a| a.epoch) != expected_epoch || auth.map_or(0, |a| a.root_sequence()).checked_add(1) != Some(transaction.unsigned.sequence) {
             return Receipt::rejected(tx_id, "bad_key_epoch", "root sequence or epoch mismatch");
         }
     }
     if let Err(error) = verify_account_signature(genesis, ledger, &transaction.unsigned.source,
-        scheme, &public_key, signing_bytes, &signature) {
+        scheme, &public_key, signing_bytes, &signature, Some(block_height)) {
         return error.receipt(tx_id, "asset transaction source does not match public key");
     }
 
@@ -1249,7 +1283,7 @@ fn execute_asset_transaction_with_checked_preimage(
         }
     }
 
-    let Some(expected_sequence) = control.unwrap_or(source.sequence).checked_add(1) else {
+    let Some(expected_sequence) = control.map_or(source.sequence, |_| source.root_authority.as_ref().map_or(0, |a| a.root_sequence())).checked_add(1) else {
         return Receipt::rejected(tx_id, "sequence_overflow", "source sequence is exhausted");
     };
     if transaction.unsigned.sequence != expected_sequence {
@@ -1275,17 +1309,10 @@ fn execute_asset_transaction_with_checked_preimage(
         block_height,
         compatibility,
     );
-    let prepaid = transaction.unsigned.operation.can_use_prepaid_edit()
+    let prepaid = transaction.unsigned.operation.can_use_prepaid_edit(source)
         && transaction.unsigned.fee == 0
         && source.root_authority.as_ref().is_some_and(|a| a.free_edit);
-    let spendable_charge = match transaction
-        .unsigned
-        .operation
-        .spendable_fee(source, transaction.unsigned.fee)
-    {
-        Ok(amount) => amount,
-        Err(code) => return Receipt::rejected(tx_id, code, "replacement requires a prepaid edit or protected fees"),
-    };
+    let spendable_charge = transaction.unsigned.operation.spendable_fee(source, transaction.unsigned.fee);
     let protected_charge = transaction.unsigned.fee - spendable_charge;
     if transaction.unsigned.fee < minimum_fee && !prepaid {
         return Receipt::rejected(
@@ -1330,7 +1357,7 @@ fn execute_asset_transaction_with_checked_preimage(
             "source account does not exist before state mutation",
         );
     };
-    if source.public_key_hex.is_none() {
+    if source.public_key_hex.is_none() && control.is_none() {
         source.public_key_hex = Some(transaction.public_key_hex.clone());
     }
     source.balance = source_after_fee;
@@ -1381,6 +1408,11 @@ fn execute_asset_transaction_with_checked_preimage(
             ACCOUNT_RESERVE,
             state_expansion_fee,
         );
+    }
+    if control.is_some() {
+        let auth = next_ledger.account_mut(&transaction.unsigned.source)
+            .and_then(|a| a.root_authority.as_mut()).expect("successful root operation binds authority");
+        auth.root_sequence = (expected_sequence != auth.epoch).then_some(expected_sequence);
     }
     if let Err(error) = next_ledger.validate_asset_state(&genesis.chain_id) {
         return Receipt::rejected(tx_id, "invalid_asset_state", error)
@@ -1587,6 +1619,7 @@ pub fn execute_atomic_swap_transaction_with_compatibility(
         &transaction.authorization_0,
         scheme,
         &signing_bytes,
+        block_height,
         minimum_fee_0,
     ) {
         Ok(prepared) => prepared,
@@ -1598,6 +1631,7 @@ pub fn execute_atomic_swap_transaction_with_compatibility(
         &transaction.authorization_1,
         scheme,
         &signing_bytes,
+        block_height,
         minimum_fee_1,
     ) {
         Ok(prepared) => prepared,
@@ -1684,6 +1718,7 @@ fn prepare_atomic_swap_owner(
     authorization: &AtomicSwapAuthorization,
     scheme: SignatureScheme,
     signing_bytes: &[u8],
+    block_height: u64,
     minimum_fee: u64,
 ) -> Result<AtomicSwapOwnerPreparation, (&'static str, String)> {
     if authorization.algorithm_id != scheme.algorithm_id() {
@@ -1696,9 +1731,10 @@ fn prepare_atomic_swap_owner(
         .map_err(|error| ("bad_public_key", error.to_string()))?;
     let signature = hex_to_bytes(&authorization.signature_hex)
         .map_err(|error| ("bad_signature", error.to_string()))?;
-    verify_account_signature(genesis, ledger, &leg.owner, scheme, &public_key, signing_bytes, &signature)
+    verify_account_signature(genesis, ledger, &leg.owner, scheme, &public_key, signing_bytes, &signature, Some(block_height))
         .map_err(|error| match error {
             AccountAuthError::SenderMismatch => ("sender_mismatch", format!("atomic swap authorization does not match owner `{}`", leg.owner)),
+            AccountAuthError::Retired => ("everyday_scheme_retired", "everyday authorization retired".to_owned()),
             AccountAuthError::BadSignature => ("bad_signature", format!("atomic swap signature verification failed for `{}`", leg.owner)),
         })?;
     let account = ledger.account(&leg.owner).ok_or_else(|| {
@@ -1987,7 +2023,7 @@ fn execute_escrow_transaction_inner(
     };
 
     if let Err(error) = verify_account_signature(genesis, ledger, &transaction.unsigned.source,
-        scheme, &public_key, &transaction.unsigned.signing_bytes(), &signature) {
+        scheme, &public_key, &transaction.unsigned.signing_bytes(), &signature, Some(block_height)) {
         return error.receipt(tx_id, "escrow transaction source does not match public key");
     }
 
@@ -2223,7 +2259,7 @@ fn execute_nft_transaction_inner(
     };
 
     if let Err(error) = verify_account_signature(genesis, ledger, &transaction.unsigned.source,
-        scheme, &public_key, &transaction.unsigned.signing_bytes(), &signature) {
+        scheme, &public_key, &transaction.unsigned.signing_bytes(), &signature, Some(block_height)) {
         return error.receipt(tx_id, "nft transaction source does not match public key");
     }
 
@@ -2465,7 +2501,7 @@ pub fn execute_offer_transaction_with_compatibility(
     };
 
     if let Err(error) = verify_account_signature(genesis, ledger, &transaction.unsigned.source,
-        scheme, &public_key, &transaction.unsigned.signing_bytes(), &signature) {
+        scheme, &public_key, &transaction.unsigned.signing_bytes(), &signature, Some(block_height)) {
         return error.receipt(tx_id, "offer transaction source does not match public key");
     }
 

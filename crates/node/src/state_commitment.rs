@@ -773,6 +773,7 @@ fn validate_issued_supply_custody_inventory(
     // Deliberately exhaustive. Any new replicated field must be classified as
     // live issued custody or explicit non-custody before this code compiles.
     let LedgerState {
+        everyday_retirement_height: _,
         everyday_key_owners: _,
         accounts: _,
         asset_definitions,
@@ -1130,6 +1131,28 @@ pub(super) struct LegacyJsonShieldedState<'a> {
 }
 
 pub(super) fn append_governance_state(bytes: &mut Vec<u8>, governance: &GovernanceState) {
+    if let Some(height) = governance.everyday_retirement_height {
+        append_canonical_u64(bytes, "governance.everyday.retirement", height);
+    }
+    if governance.account_governance_nonce != 0 {
+        append_canonical_u64(
+            bytes,
+            "governance.account.nonce",
+            governance.account_governance_nonce,
+        );
+    }
+    if let Some(roster) = &governance.account_governance_roster {
+        append_canonical_u32(
+            bytes,
+            "governance.account.threshold",
+            u32::from(roster.threshold),
+        );
+        append_canonical_usize(bytes, "governance.account.members", roster.members.len());
+        for member in &roster.members {
+            append_canonical_str(bytes, "governance.account.member", &member.id);
+            append_canonical_str(bytes, "governance.account.key", &member.public_key_hex);
+        }
+    }
     assert_governance_state_commitment_inventory_complete(governance);
     append_canonical_u32(
         bytes,
@@ -1303,6 +1326,9 @@ pub(super) fn append_ledger_state(
     pre_age_release_campaign_commitments: bool,
 ) -> io::Result<()> {
     assert_ledger_state_commitment_inventory_complete(ledger);
+    if let Some(height) = ledger.everyday_retirement_height {
+        append_canonical_u64(bytes, "ledger.everyday.retirement", height);
+    }
     if let Some(owners) = &ledger.everyday_key_owners {
         append_canonical_usize(bytes, "ledger.everyday_key_count", owners.len());
         for (fingerprint, owner) in owners {
@@ -1981,6 +2007,7 @@ pub(super) fn append_ledger_state(
 // build until its state-root commitment and regression are added here.
 fn assert_ledger_state_commitment_inventory_complete(ledger: &LedgerState) {
     let LedgerState {
+        everyday_retirement_height: _,
         everyday_key_owners: _,
         accounts: _,
         asset_definitions: _,
@@ -2043,6 +2070,8 @@ fn assert_ledger_state_commitment_inventory_complete(ledger: &LedgerState) {
 // reviewed. Nested canonical encoders retain their own field-level tests.
 fn assert_genesis_commitment_inventory_complete(genesis: &Genesis) {
     let Genesis {
+        account_window_blocks: _,
+        account_governance: _,
         root_account_hash: _, // Committed by genesis_hash.
         chain_id: _,
         protocol_version: _,
@@ -2078,6 +2107,9 @@ fn assert_genesis_commitment_inventory_complete(genesis: &Genesis) {
 
 fn assert_governance_state_commitment_inventory_complete(governance: &GovernanceState) {
     let GovernanceState {
+        everyday_retirement_height: _,
+        account_governance_nonce: _,
+        account_governance_roster: _,
         active_validator_count: _,
         active_validators: _,
         crypto_policy_version: _,
@@ -2278,6 +2310,16 @@ pub(super) fn append_account(bytes: &mut Vec<u8>, prefix: &str, account: &Accoun
             &authority.everyday_scheme,
         );
         append_canonical_u64(bytes, &format!("{prefix}.key_epoch"), authority.epoch);
+        if let Some(seq) = authority.root_sequence {
+            append_canonical_u64(bytes, "account.root_sequence", seq);
+        }
+        if let Some(limit) = authority.spending.limit {
+            append_canonical_u64(bytes, "account.spending.limit", limit);
+        }
+        if authority.spending.window != 0 || authority.spending.used != 0 {
+            append_canonical_u64(bytes, "account.spending.window", authority.spending.window);
+            append_canonical_u128(bytes, "account.spending.used", authority.spending.used);
+        }
         append_canonical_usize(bytes, "account.epoch_count", authority.epochs.len());
         for row in &authority.epochs {
             append_canonical_u64(bytes, "account.epoch", row.epoch);

@@ -2395,6 +2395,7 @@ pub(super) fn build_governance_action_batch_with_fastswap_bootstraps(
         ),
     )?;
     Ok(GovernanceActionBatch {
+        root_approval: None,
         batch_id,
         amendments,
         validator_registry_updates: registry_updates,
@@ -2653,6 +2654,26 @@ pub fn build_storage_commitment_cancellation_batch(
     Ok(batch)
 }
 
+fn verify_account_policy_batch_id(
+    genesis: &Genesis,
+    batch: &GovernanceActionBatch,
+) -> io::Result<()> {
+    let expected = genesis
+        .root_account_hash
+        .zip(batch.root_approval.as_ref())
+        .and_then(|(hash, approval)| {
+            let digest = hex_to_bytes(&genesis_hash(genesis)).ok()?.try_into().ok()?;
+            postfiat_types::root_accounts::account_policy_batch_id(hash, &digest, approval).ok()
+        });
+    if expected.as_ref() == Some(&batch.batch_id) {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "governance batch has no recognized actions",
+    ))
+}
+
 pub(super) fn verify_governance_action_batch_id(
     genesis: &Genesis,
     batch: &GovernanceActionBatch,
@@ -2777,6 +2798,9 @@ pub(super) fn verify_governance_action_batch_id(
         && batch.storage_commitment_activations.is_empty()
         && batch.storage_commitment_cancellations.is_empty()
     {
+        if batch.root_approval.is_some() {
+            return verify_account_policy_batch_id(genesis, batch);
+        }
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "governance batch has no actions",
@@ -3045,6 +3069,9 @@ pub(super) fn verify_archived_governance_action_batch_id(
         && batch.storage_commitment_activations.is_empty()
         && batch.storage_commitment_cancellations.is_empty()
     {
+        if batch.root_approval.is_some() {
+            return verify_account_policy_batch_id(genesis, batch);
+        }
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "governance batch has no actions",
@@ -3737,6 +3764,18 @@ fn verify_one_pending_validator_registry_update(
 }
 
 pub(super) fn verify_signed_governance_batch(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    registry: &ValidatorRegistry,
+    batch: &GovernanceActionBatch,
+    proposal_slot: u64,
+) -> io::Result<()> {
+    crate::execution_actions::verify_account_governance(genesis, governance, batch, proposal_slot)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    verify_governance_action_authorizations(genesis, governance, registry, batch, proposal_slot)
+}
+
+pub(super) fn verify_governance_action_authorizations(
     genesis: &Genesis,
     governance: &GovernanceState,
     registry: &ValidatorRegistry,

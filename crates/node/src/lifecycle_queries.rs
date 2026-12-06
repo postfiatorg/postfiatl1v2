@@ -747,6 +747,8 @@ pub(super) fn root_faucet_account(
     })?;
     let mut account = Account::new(RootAddress::derive(hash, root).to_string(), balance, None);
     account.root_authority = Some(postfiat_types::RootAuthority {
+        root_sequence: None,
+        spending: Default::default(),
         epochs: Vec::new(),
         free_edit: false,
         protection_fees: 0,
@@ -2691,7 +2693,7 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
         None if operation.is_root_control() => sender
             .root_authority
             .as_ref()
-            .map_or(0, |a| a.epoch)
+            .map_or(0, |a| a.root_sequence())
             .checked_add(1)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "root sequence overflow"))?,
         None => mempool.next_sequence(&options.source, base_sequence.unwrap_or(sender.sequence))?,
@@ -2727,20 +2729,13 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
     };
 
     let root_control = operation.is_root_control();
-    let prepaid = operation.can_use_prepaid_edit()
+    let prepaid = operation.can_use_prepaid_edit(sender)
         && sender
             .root_authority
             .as_ref()
             .is_some_and(|authority| authority.free_edit);
     let minimum_fee = if prepaid { 0 } else { minimum_fee };
-    let spendable_fee = operation
-        .spendable_fee(sender, minimum_fee)
-        .map_err(|code| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("{code}: replacement requires {minimum_fee} protected atoms"),
-            )
-        })?;
+    let spendable_fee = operation.spendable_fee(sender, minimum_fee);
     let sender_balance_after_fee = sender.balance.checked_sub(spendable_fee);
     let sender_meets_reserve_after_fee = (root_control && spendable_fee == 0)
         || sender_balance_after_fee.is_some_and(|balance| {

@@ -1019,6 +1019,6 @@ fn legacy_fee_claim_refuses_authenticated_ml_dsa_87_payment() {
         fee: u.fee,
         minimum_fee,
     };
-    assert!(single_signer_fee_claim_debit(&fixture.genesis, &ledger, claim).is_none());
+    assert!(single_signer_fee_claim_debit(&fixture.genesis, &ledger, claim, 1).is_none());
     assert_eq!(ledger, original);
 }

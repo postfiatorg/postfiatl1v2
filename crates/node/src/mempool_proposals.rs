@@ -1494,7 +1494,7 @@ fn precheck_asset_transaction(
         if epoch != auth.map_or(0, |a| a.epoch) {
             return Err(("bad_key_epoch", "root appointment mismatch".into()));
         }
-        if signed.unsigned.operation.can_use_prepaid_edit()
+        if signed.unsigned.operation.can_use_prepaid_edit(source)
             && auth.is_some_and(|a| a.free_edit)
             && signed.unsigned.fee == 0
         {
@@ -1504,13 +1504,7 @@ fn precheck_asset_transaction(
             let spendable = signed
                 .unsigned
                 .operation
-                .spendable_fee(source, signed.unsigned.fee)
-                .map_err(|code| {
-                    (
-                        code,
-                        "replacement requires a prepaid edit or protected fees".into(),
-                    )
-                })?;
+                .spendable_fee(source, signed.unsigned.fee);
             if spendable == 0 {
                 return Ok(());
             }

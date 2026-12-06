@@ -352,6 +352,12 @@ pub struct Genesis {
     #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_account_hash: Option<crate::root_accounts::ChainHash>,
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_window_blocks: Option<std::num::NonZeroU64>,
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_governance: Option<root_accounts::GovernanceRoster>,
     pub chain_id: String,
     pub protocol_version: u32,
     pub validator_count: u32,
@@ -503,6 +509,8 @@ impl Genesis {
             heartbeat_block_activation_height: None,
             block_clock_activation_height: None,
             root_account_hash: None,
+            account_window_blocks: None,
+            account_governance: None,
             late_vote_window_ms: None,
         }
     }
@@ -530,6 +538,8 @@ impl Genesis {
             heartbeat_block_activation_height: None,
             block_clock_activation_height: None,
             root_account_hash: None,
+            account_window_blocks: None,
+            account_governance: None,
             late_vote_window_ms: None,
         }
     }
@@ -568,6 +578,15 @@ impl Genesis {
         #[cfg(not(feature = "new-devnet-accounts"))]
         if self.root_account_hash.is_some() {
             return Err("root accounts require the new-devnet-accounts feature".into());
+        }
+        if let Some(roster) = &self.account_governance {
+            if self.root_account_hash.is_none() || self.replicated_state_v2_activation_height != Some(0) {
+                return Err("account governance requires root accounts and state commitment v2 at genesis".into());
+            }
+            roster.validate()?;
+        }
+        if self.account_window_blocks.is_some() && self.root_account_hash.is_none() {
+            return Err("account window requires the root account profile".into());
         }
         validate_chain_id(&self.chain_id)?;
         if self.protocol_version == 0 {

@@ -4344,6 +4344,8 @@ mod tests {
         let old_hex = bytes_to_hex(&old.public_key);
         let mut owner = postfiat_types::Account::new(&root, 1000, Some(old_hex));
         owner.root_authority = Some(postfiat_types::RootAuthority {
+            root_sequence: None,
+            spending: Default::default(),
             epochs: vec![],
             epoch: 1,
             everyday_scheme: EVERYDAY.algorithm_id().into(),

@@ -1714,6 +1714,15 @@ fn apply_asset_operation(
             authority.protection_fees = authority.protection_fees.checked_add(op.amount).ok_or(("amount_overflow", "fee reserve overflow".into()))?;
             Ok(())
         }
+        AssetTransactionOperation::RootPayment(op) => {
+            #[cfg(feature = "new-devnet-accounts")]
+            if genesis.root_account_hash.is_some() {
+                require_destination_memo(ledger, &op.recipient, 0, compatibility, block_height)?;
+                return root_accounts::apply_payment(ledger, transaction, op, block_height);
+            }
+            let _ = op;
+            Err(("root_profile_inactive", "root account profile is inactive".into()))
+        }
         AssetTransactionOperation::SetFastPayGuard(op) => {
             #[cfg(feature = "new-devnet-accounts")]
             if genesis.root_account_hash.is_some() {
