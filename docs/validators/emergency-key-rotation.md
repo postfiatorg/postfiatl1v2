@@ -50,3 +50,22 @@ To schedule committee-wide voting retirement, use `retire FIRST_EFFECTIVE` in pl
 
 - `docs/runbooks/validator-emergency-key-rotation.md`
 - `scripts/testnet-remote-emergency-key-rotation-rehearsal` and its reports *(archived outside this repository; see `scripts/README.md` and `reports/README.md`)*
+
+### Reproduce the six-validator rehearsal
+
+Use a fresh local directory on a machine with Rust and Python. The checkpoint fixture uses the Python packages `rlp` and `eth-hash` with a Keccak backend. The commands start disposable loopback peers and generate their keys locally.
+
+```bash
+work=$(mktemp -d)
+target=${CARGO_TARGET_DIR:-target}
+cargo build --locked --release -p postfiat-node --features new-devnet-accounts \
+  --bin postfiat-node --example validator_profile_network
+cargo build --locked --release -p postfiat-rpc-sdk --features new-devnet-accounts \
+  --bin postfiat-root-account
+"$target/release/examples/validator_profile_network" "$work/fixture" --external-lane-extended
+python3 scripts/devnet-validator-profile-check --binary "$target/release/postfiat-node" \
+  --work-dir "$work" --fixture-dir "$work/fixture" --root-wallet "$target/release/postfiat-root-account" \
+  --fixture-tool "$target/release/examples/validator_profile_network" --rehearse --extended-accounts --external-lane
+```
+
+The sixth validator joins from genesis at height 4, when the replacement key takes effect. Another validator restarts at height 5. The emergency voting suite takes effect at height 8. The rehearsal checks each peer’s block hash and state root across the completed history. Its output directory contains disposable signing keys along with the public evidence.
