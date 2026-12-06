@@ -359,6 +359,10 @@ fn account_verification_units(batch: &TransactionBatch) -> u64 {
         )
         .sum();
     for tx in &batch.asset_transactions {
+        if let Asset::VaultBridgeRedeemSettle(op) = &tx.unsigned.operation {
+            // The outer authorization, the business quorum and a possible fee claim recheck observers.
+            units += 2 * op.account_observer_work();
+        }
         units += match &tx.unsigned.operation {
             Asset::RootPayment(op) => {
                 ROOT_VERIFY_FEE + approval_work(op.everyday_approval.as_deref())

@@ -23,6 +23,9 @@ postfiat-root-account approve-deposit EVERYDAY_BACKUP EPOCH UNSIGNED_DEPOSIT_JSO
 postfiat-root-account cosign-deposit ROOT_BACKUP APPROVAL_FILE SIGNED_FILE
 postfiat-root-account recover-deposit ROOT_BACKUP EPOCH UNSIGNED_DEPOSIT_JSON SIGNED_FILE
 postfiat-root-account assemble-swap UNSIGNED_FILE AUTHORIZATION_0 AUTHORIZATION_1 TX_FILE
+postfiat-root-account approve-observation CHAIN GENESIS_HEX VERSION EVERYDAY_BACKUP ATTESTOR EPOCH EXPIRY SETTLEMENT_JSON OUTPUT
+postfiat-root-account cosign-observation CHAIN GENESIS_HEX VERSION ROOT_BACKUP ATTESTOR EXPIRY APPROVED_JSON OUTPUT
+postfiat-root-account recover-observation CHAIN GENESIS_HEX VERSION ROOT_BACKUP ATTESTOR EPOCH EXPIRY SETTLEMENT_JSON OUTPUT
 postfiat-root-account approve-object escrow|offer|nft|swap-leg-0|swap-leg-1 EVERYDAY_BACKUP KEY_EPOCH UNSIGNED_FILE APPROVAL_FILE
 postfiat-root-account cosign-object escrow|offer|nft|swap-leg-0|swap-leg-1 ROOT_BACKUP APPROVAL_FILE TX_FILE
 postfiat-root-account recover-object escrow|offer|nft|swap-leg-0|swap-leg-1 ROOT_BACKUP KEY_EPOCH UNSIGNED_FILE TX_FILE
@@ -281,6 +284,40 @@ fn run(args: &[String]) -> Result<(), String> {
                 &bounded_read(input, 128 * 1024)?,
             )?;
             create_file(output, &signed)
+        }
+        ["approve-observation", chain, gen, ver, path, who, epoch, expiry, input, output] => {
+            use postfiat_rpc_sdk::root_accounts::objects::{sign_observation, Signer};
+            let day: EverydayBackup = serde_json::from_slice(&bounded_read(path, 8192)?)
+                .map_err(|_| "invalid everyday backup")?;
+            let bytes = sign_observation(
+                &domain(chain, gen, ver)?,
+                &bounded_read(input, 1024 * 1024)?,
+                who,
+                number(expiry)?,
+                Signer::Approve(&day, number(epoch)?),
+            )?;
+            create_file(output, &bytes)
+        }
+        ["cosign-observation", chain, gen, ver, path, who, expiry, input, output]
+        | ["recover-observation", chain, gen, ver, path, who, _, expiry, input, output] => {
+            use postfiat_rpc_sdk::root_accounts::objects::{sign_observation, Signer};
+            let root: RootBackup = serde_json::from_slice(&bounded_read(path, 4096)?)
+                .map_err(|_| "invalid root backup")?;
+            let mut d = domain(chain, gen, ver)?;
+            d.chain_hash = root.chain_hash();
+            let signer = if args[0] == "cosign-observation" {
+                Signer::Cosign(&root)
+            } else {
+                Signer::Recover(&root, number(args[6])?)
+            };
+            let bytes = sign_observation(
+                &d,
+                &bounded_read(input, 1024 * 1024)?,
+                who,
+                number(expiry)?,
+                signer,
+            )?;
+            create_file(output, &bytes)
         }
         ["export-public", path, public] => {
             let b: EverydayBackup = serde_json::from_slice(&bounded_read(path, 8192)?)

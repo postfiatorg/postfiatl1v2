@@ -2892,6 +2892,8 @@ fn governed_route_real_anvil_deposit_withdrawal_roundtrip() {
             settlement_receipt_hash: observation_root.clone(),
             settled_atoms: amount,
             withdrawal_observations: vec![VaultBridgeWithdrawalExecutionAttestation {
+                observer_scheme: None,
+                account_grant: None,
                 attestor: holder,
                 observation_root,
                 signature_hex: bytes_to_hex(&observation_signature),

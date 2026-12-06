@@ -2370,6 +2370,11 @@ pub struct VaultBridgeRedeemSettleOperation {
 }
 
 impl VaultBridgeRedeemSettleOperation {
+    pub fn account_observer_work(&self) -> u64 {
+        self.withdrawal_observations.iter().map(|a| a.account_grant.as_ref().map_or(if a.observer_scheme.is_some() { root_accounts::ROOT_VERIFY_FEE } else { 1 }, |g|
+            root_accounts::ROOT_VERIFY_FEE + root_accounts::approval_work(g.authority.everyday_approval.as_deref()))).sum()
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         self.validate_for_signer("")
     }
@@ -2404,7 +2409,7 @@ impl VaultBridgeRedeemSettleOperation {
         }
         let mut attestors = BTreeSet::new();
         for attestation in &self.withdrawal_observations {
-            if algorithm == root_accounts::EVERYDAY.algorithm_id() {
+            if root_accounts::everyday_scheme(algorithm).is_some() {
                 if !root_accounts::RootAddress::is_canonical(&attestation.attestor) {
                     return Err("withdrawal attestor requires a root account address".into());
                 }
@@ -2442,6 +2447,15 @@ impl VaultBridgeRedeemSettleOperation {
                 )
                 .as_bytes(),
             );
+            if let Some(scheme) = &attestation.observer_scheme {
+                bytes.extend_from_slice(b"withdrawal.observer.scheme.v1\0");
+                bytes.extend_from_slice(scheme.as_bytes());
+            }
+            if let Some(grant) = &attestation.account_grant {
+                bytes.extend_from_slice(b"withdrawal.observer.grant.v1\0");
+                bytes.extend_from_slice(&grant.expires_at_height.to_be_bytes());
+                grant.authority.append_witness(&mut bytes);
+            }
             attestation.observation.append_signing_bytes(
                 &mut bytes,
                 &format!("withdrawal_observation[{index}].observation"),
@@ -5018,7 +5032,14 @@ impl SignedAssetTransaction {
         }
         root_accounts::AccountIntent::from_root(&self.unsigned.source, &self.public_key_hex, || {
             if let Some(mode) = &self.unsigned.root_business {
-                let mut body = self.unsigned.business_signing_bytes();
+                let mut unsigned = self.unsigned.clone();
+                if let AssetTransactionOperation::VaultBridgeRedeemSettle(settle) = &mut unsigned.operation {
+                    for a in &mut settle.withdrawal_observations {
+                        a.signature_hex.clear();
+                        if let Some(day) = a.account_grant.as_mut().and_then(|g| g.authority.everyday_approval.as_mut()) { day.clear(); }
+                    }
+                }
+                let mut body = unsigned.business_signing_bytes();
                 mode.append_mode(&mut body);
                 return body;
             }

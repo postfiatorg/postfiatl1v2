@@ -183,3 +183,93 @@ fn sign_swap_leg(
     })
     .map_err(|e| e.to_string())
 }
+
+/// Prepare an attestor's fixed withdrawal grant before the settlement payer signs.
+pub fn sign_observation(
+    domain: &Domain,
+    input: &[u8],
+    attestor: &str,
+    expires: u64,
+    signer: Signer<'_>,
+) -> std::result::Result<Vec<u8>, String> {
+    use postfiat_types::{VaultBridgeRedeemSettleOperation, WithdrawalObserverGrant};
+    let mut settlement: VaultBridgeRedeemSettleOperation =
+        serde_json::from_slice(input).map_err(|e| e.to_string())?;
+    let slot = settlement
+        .withdrawal_observations
+        .iter()
+        .position(|o| o.attestor == attestor)
+        .ok_or("observer is missing")?;
+    let observer = &mut settlement.withdrawal_observations[slot];
+    let epoch = match signer {
+        Signer::Approve(_, epoch) | Signer::Recover(_, epoch) => {
+            if epoch == 0 || expires == 0 || observer.account_grant.is_some() {
+                return Err("expected a new grant with positive epoch and expiry".into());
+            }
+            observer.account_grant = Some(WithdrawalObserverGrant {
+                expires_at_height: expires,
+                authority: RootBusinessAuthorization {
+                    epoch,
+                    everyday_approval: matches!(signer, Signer::Approve(..)).then(String::new),
+                },
+            });
+            epoch
+        }
+        Signer::Cosign(_) => {
+            let grant = observer
+                .account_grant
+                .as_ref()
+                .ok_or("missing observer approval")?;
+            if grant.expires_at_height != expires || grant.authority.everyday_approval.is_none() {
+                return Err("observer expiry or mode mismatch".into());
+            }
+            grant.authority.epoch
+        }
+    };
+    let unsigned = settlement.withdrawal_observations[slot]
+        .grant_bytes(
+            &domain.chain_id,
+            &bytes_to_hex(&domain.genesis),
+            domain.protocol_version,
+            &settlement,
+        )
+        .expect("present grant");
+    let observer = &mut settlement.withdrawal_observations[slot];
+    match signer {
+        Signer::Approve(day, _) => {
+            let key = day.restore()?;
+            let bytes = RootBusinessAuthorization::approval_bytes(unsigned, epoch);
+            observer
+                .account_grant
+                .as_mut()
+                .expect("present grant")
+                .authority
+                .everyday_approval = Some(bytes_to_hex(
+                &signature::sign(
+                    key.scheme,
+                    &key.private_key,
+                    b"postfiat.account.business.approval.v1",
+                    &bytes,
+                )
+                .map_err(|e| e.to_string())?,
+            ));
+            observer.signature_hex.clear();
+        }
+        Signer::Cosign(root) | Signer::Recover(root, _) => {
+            if root.address.to_string() != attestor {
+                return Err("observer does not match the signing root".into());
+            }
+            let key = root.restore(domain)?;
+            observer.signature_hex = bytes_to_hex(
+                &sign_hash_witness(
+                    &key.private_key,
+                    b"postfiat.vault.withdrawal.observer.v1",
+                    &unsigned,
+                )
+                .map_err(|e| e.to_string())?,
+            );
+            observer.validate()?;
+        }
+    }
+    serde_json::to_vec(&settlement).map_err(|e| e.to_string())
+}

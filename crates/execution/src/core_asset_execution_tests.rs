@@ -1036,12 +1036,86 @@
         let signature = fixture_sign(observer_key, &observation.signing_bytes())
             .expect("sign withdrawal observation");
         let attestation = VaultBridgeWithdrawalExecutionAttestation {
+                observer_scheme: None,
+                account_grant: None,
             attestor: fixture_address(&observer_key.public_key),
             observation_root: observation_root.clone(),
             signature_hex: bytes_to_hex(&signature),
             observation,
         };
         (observation_root, attestation)
+    }
+
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn guarded_observer_grant_binds_beneficiary_amount_epoch_and_expiry() {
+        if !root_fixture_enabled() { return; }
+        use postfiat_types::root_accounts::{EVERYDAY, ROOT};
+        use postfiat_crypto_provider::signature;
+        let genesis = fixture_genesis("postfiat-local");
+        let (mut ledger, observer_key, _, asset_id, redemption_id) = vault_bridge_stage2_redemption_fixture();
+        let payer = ml_dsa_65_keygen().unwrap();
+        let issuer = fixture_address(&payer.public_key);
+        ledger.nav_assets[0].redemption_account = issuer.clone();
+        ledger.accounts.push(fixture_account(issuer.clone(), 100_000, Some(bytes_to_hex(&payer.public_key))));
+        initialize_appointment_index(&mut ledger);
+        let actor = appointed_fixture::actor(&observer_key.public_key);
+        let account = ledger.account_mut(&actor.address).unwrap();
+        let authority = account.root_authority.as_mut().unwrap();
+        authority.spending.limit = Some(0);
+        authority.epochs.last_mut().unwrap().guard = true;
+        let (settlement_receipt_hash, observation) = withdrawal_attestation_for_redemption(&ledger.vault_bridge_redemptions[0], &observer_key);
+        let mut op = VaultBridgeRedeemSettleOperation { issuer_or_redemption_account: issuer, asset_id, redemption_id, settlement_receipt_hash, settled_atoms: 1_000_000, withdrawal_observations: vec![observation] };
+        let check = |state: &LedgerState, op: &VaultBridgeRedeemSettleOperation, height|
+            crate::verify_vault_bridge_withdrawal_attestation_signature(&genesis,state,height,op,&op.withdrawal_observations[0]);
+        assert!(check(&ledger,&op,10).is_err());
+        op.withdrawal_observations[0].account_grant = Some(postfiat_types::WithdrawalObserverGrant {
+            authority: postfiat_types::RootBusinessAuthorization { epoch: 1, everyday_approval: Some(String::new()) }, expires_at_height: 12,
+        });
+        let body = op.withdrawal_observations[0].grant_bytes(&genesis.chain_id,&genesis_hash(&genesis),genesis.protocol_version,&op).unwrap();
+        let sign = |op: &mut VaultBridgeRedeemSettleOperation, body: &[u8]| {
+            op.withdrawal_observations[0].signature_hex = bytes_to_hex(&signature::sign(ROOT,
+                &signature::root_key_from_seeds(&actor.root_seeds).private_key,b"postfiat.vault.withdrawal.observer.v1",body).unwrap());
+        };
+        op.withdrawal_observations[0].account_grant.as_mut().unwrap().authority.everyday_approval = Some(bytes_to_hex(&signature::sign(EVERYDAY, &actor.everyday.private_key,
+            b"postfiat.account.business.approval.v1",&postfiat_types::RootBusinessAuthorization::approval_bytes(body.clone(),1)).unwrap()));
+        sign(&mut op, &body);
+        assert!(check(&ledger,&op,12).is_ok());
+        assert!(check(&ledger,&op,13).is_err());
+        let fee_rules = AssetExecutionCompatibility::strict().with_rejected_tx_fee_activation_height(Some(1));
+        let claim = |state: &mut LedgerState, operation: &VaultBridgeRedeemSettleOperation, height| {
+            let signed = signed_asset_transaction(&genesis, &payer, "vault_bridge_redeem_settle", 5000, 1, AssetTransactionOperation::VaultBridgeRedeemSettle(operation.clone()));
+            let failure = Receipt::rejected(asset_transaction_tx_id(&signed), "insufficient_funds", "fee fixture");
+            crate::claim_rejected_asset_transaction_fee(&genesis, state, &signed, failure, height, fee_rules)
+        };
+        let mut fees = ledger.clone();
+        let mut missing = op.clone();
+        missing.withdrawal_observations.clear();
+        assert!(!claim(&mut fees, &missing, 12).code.starts_with(postfiat_types::RECEIPT_CODE_FEE_CLAIMED_PREFIX));
+        assert!(!claim(&mut fees, &op, 13).code.starts_with(postfiat_types::RECEIPT_CODE_FEE_CLAIMED_PREFIX));
+        assert_eq!(fees, ledger);
+        let paid = claim(&mut fees, &op, 12);
+        assert!(paid.code.starts_with(postfiat_types::RECEIPT_CODE_FEE_CLAIMED_PREFIX), "{paid:?}");
+        assert_eq!(fees.account(&op.issuer_or_redemption_account).unwrap().sequence, 1);
+        let mut changed = op.clone();
+        changed.settled_atoms -= 1;
+        assert!(check(&ledger,&changed,12).is_err());
+        changed = op.clone();
+        changed.withdrawal_observations[0].observation.recipient = format!("0x{}", "44".repeat(20));
+        assert!(changed.validate().is_err());
+        let mut retired = ledger.clone();
+        retired.everyday_retirement_height = Some(12);
+        assert!(check(&retired,&op,12).is_err());
+        op.withdrawal_observations[0].account_grant.as_mut().unwrap().authority.everyday_approval = None;
+        let body = op.withdrawal_observations[0].grant_bytes(&genesis.chain_id,&genesis_hash(&genesis),genesis.protocol_version,&op).unwrap();
+        sign(&mut op, &body);
+        assert!(check(&retired,&op,12).is_ok());
+        let before = retired.clone();
+        crate::apply_vault_bridge_redeem_settle_with_compatibility(&genesis, &mut retired, &op, 12, AssetExecutionCompatibility::strict()).unwrap();
+        assert_ne!(before, retired);
+        let after = retired.clone();
+        assert!(crate::apply_vault_bridge_redeem_settle_with_compatibility(&genesis,&mut retired,&op,12,AssetExecutionCompatibility::strict()).is_err());
+        assert_eq!(retired, after);
     }
 
     #[test]

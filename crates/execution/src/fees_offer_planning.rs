@@ -91,7 +91,11 @@ pub fn minimum_asset_transaction_fee(transaction: &SignedAssetTransaction) -> u6
         }
         _ => successor_verification_fee(&transaction.algorithm_id),
     }};
-    MIN_TRANSFER_FEE.max(byte_fee).saturating_add(verify_charge)
+    let observer_work = match &transaction.unsigned.operation {
+        AssetTransactionOperation::VaultBridgeRedeemSettle(op) if op.withdrawal_observations.iter().any(|a| a.account_grant.is_some()) => op.account_observer_work(),
+        _ => 0,
+    };
+    MIN_TRANSFER_FEE.max(byte_fee).saturating_add(verify_charge).saturating_add(observer_work)
 }
 
 pub fn asset_transaction_state_expansion_fee(

@@ -362,6 +362,9 @@ pub fn claim_rejected_asset_transaction_fee(
         return receipt;
     }
 
+    if !fee_claim_requested(&receipt, block_height, compatibility) || verify_settlement_fee_observers(genesis, ledger, transaction, block_height, compatibility).is_err() {
+        return receipt;
+    }
     #[cfg(feature = "new-devnet-accounts")]
     if transaction.unsigned.root_business.is_some()
         || matches!(transaction.unsigned.operation, AssetTransactionOperation::RootPayment(_)) {

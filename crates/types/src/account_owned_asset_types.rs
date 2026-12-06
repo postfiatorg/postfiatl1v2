@@ -2841,14 +2841,45 @@ pub fn vault_bridge_withdrawal_execution_observation_root(
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultBridgeWithdrawalExecutionAttestation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observer_scheme: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_grant: Option<WithdrawalObserverGrant>,
     pub attestor: String,
     pub observation_root: String,
     pub signature_hex: String,
     pub observation: VaultBridgeWithdrawalExecutionObservation,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WithdrawalObserverGrant {
+    pub authority: RootBusinessAuthorization,
+    pub expires_at_height: u64,
+}
+
 impl VaultBridgeWithdrawalExecutionAttestation {
+    pub fn grant_bytes(&self, chain: &str, digest: &str, version: u32, settlement: &VaultBridgeRedeemSettleOperation) -> Option<Vec<u8>> {
+        let grant = self.account_grant.as_ref()?;
+        Some(serde_json::to_vec(&("postfiat.vault.withdrawal.observer.v1", chain, digest, version,
+            &settlement.issuer_or_redemption_account, &settlement.asset_id, &settlement.redemption_id, settlement.settled_atoms, &self.attestor, &self.observation_root, grant.authority.epoch,
+            grant.expires_at_height, grant.authority.everyday_approval.is_some())).expect("scalar observer grant"))
+    }
+
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(scheme) = &self.observer_scheme {
+            if !cfg!(feature = "new-devnet-accounts") || scheme != root_accounts::SUCCESSOR.algorithm_id()
+                || self.account_grant.is_some() || !root_accounts::RootAddress::is_canonical(&self.attestor)
+                || self.signature_hex.len() != root_accounts::SUCCESSOR.signature_len() * 2 {
+                return Err("invalid withdrawal observer successor witness".into());
+            }
+        }
+        if let Some(grant) = &self.account_grant {
+            grant.authority.validate(root_accounts::ROOT.algorithm_id(), &self.attestor)?;
+            if grant.expires_at_height == 0 || self.signature_hex.len() != root_accounts::ROOT.signature_len() * 2 {
+                return Err("invalid withdrawal observer grant expiry or root witness".into());
+            }
+        }
         validate_text_field(
             "vault_bridge_withdrawal_attestation.attestor",
             &self.attestor,
@@ -2862,7 +2893,7 @@ impl VaultBridgeWithdrawalExecutionAttestation {
             "vault_bridge_withdrawal_attestation.signature_hex",
             &self.signature_hex,
             if cfg!(feature = "new-devnet-accounts") && root_accounts::RootAddress::is_canonical(&self.attestor) {
-                root_accounts::EVERYDAY.signature_len() * 2
+                if self.account_grant.is_some() || self.observer_scheme.is_some() { root_accounts::ROOT.signature_len() * 2 } else { root_accounts::EVERYDAY.signature_len() * 2 }
             } else {
                 MAX_TRANSFER_SIGNATURE_HEX_LEN
             },
@@ -2893,6 +2924,8 @@ fn standalone_withdrawal_attestation_uses_the_profile_signature_cap() {
         log_index: 0, confirmation_depth: 1,
     };
     let mut attestation = VaultBridgeWithdrawalExecutionAttestation {
+        observer_scheme: None,
+                account_grant: None,
         attestor: root_accounts::RootAddress([4; 32]).to_string(),
         observation_root: vault_bridge_withdrawal_execution_observation_root(&observation).unwrap(),
         signature_hex: "ab".repeat(root_accounts::EVERYDAY.signature_len()),
