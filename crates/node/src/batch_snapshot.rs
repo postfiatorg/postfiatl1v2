@@ -935,7 +935,11 @@ pub fn bridge_transfer(options: BridgeTransferOptions) -> io::Result<BridgeTrans
         return Err(error);
     }
 
-    match apply_simulated_transfer(&mut bridge, request.clone()) {
+    match postfiat_bridge::apply_simulated_transfer_for_profile(
+        &mut bridge,
+        request.clone(),
+        genesis.validator_profile.is_some(),
+    ) {
         Ok(transfer) => {
             store.write_bridge(&bridge)?;
             store.append_receipt(Receipt::accepted(
@@ -1332,7 +1336,12 @@ fn verify_bridge_state(
             witness_epoch: transfer.witness_epoch,
             witness_attestation: transfer.witness_attestation.clone(),
         };
-        let replayed = apply_simulated_transfer(&mut replay, request).map_err(|error| {
+        let replayed = postfiat_bridge::apply_simulated_transfer_for_profile(
+            &mut replay,
+            request,
+            genesis.validator_profile.is_some(),
+        )
+        .map_err(|error| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -1413,8 +1422,23 @@ fn build_bridge_witness_attestation(
         .map(|index| index + 1)
         .unwrap_or(1)
         .max(1);
-    let validator_keys = ensure_validator_keys(store, validator_count)?;
+    let validator_keys = if genesis.validator_profile.is_some() {
+        read_validator_key_file(&store.data_dir().join(VALIDATOR_KEYS_FILE))?
+    } else {
+        ensure_validator_keys(store, validator_count)?
+    };
     let key_record = validator_key_record(&validator_keys, signer)?;
+    let scheme = genesis
+        .validator_scheme(&key_record.algorithm_id)
+        .map_err(invalid_data)?;
+    if genesis.validator_profile.is_some()
+        && !load_active_validator_pubkeys(store.data_dir())?
+            .contains(&(signer.to_owned(), key_record.public_key_hex.clone()))
+    {
+        return Err(invalid_data(
+            "bridge witness key differs from the effective validator registry",
+        ));
+    }
     let genesis_hash_hex = genesis_hash(genesis);
     let chain_domain = BridgeWitnessChainDomain {
         chain_id: &genesis.chain_id,
@@ -1433,13 +1457,23 @@ fn build_bridge_witness_attestation(
     let private_key =
         Zeroizing::new(hex_to_bytes(&key_record.private_key_hex).map_err(invalid_data)?);
     let signature_seed = bridge_witness_signature_seed(&message)?;
-    let signature = ml_dsa_65_sign_with_context_seed(
-        &private_key,
-        &message,
-        BRIDGE_WITNESS_SIGNATURE_CONTEXT,
-        &signature_seed,
-    )
-    .map_err(invalid_data)?;
+    let signature = if genesis.validator_profile.is_some() {
+        postfiat_crypto_provider::signature::sign(
+            scheme,
+            &private_key,
+            BRIDGE_WITNESS_SIGNATURE_CONTEXT,
+            &message,
+        )
+        .map_err(invalid_data)?
+    } else {
+        ml_dsa_65_sign_with_context_seed(
+            &private_key,
+            &message,
+            BRIDGE_WITNESS_SIGNATURE_CONTEXT,
+            &signature_seed,
+        )
+        .map_err(invalid_data)?
+    };
     let attestation_id = bridge_witness_attestation_id(
         chain_domain,
         domain,

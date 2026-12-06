@@ -107,6 +107,7 @@ pub struct TasknodeBindingProof {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ValidatorSignerKey {
+    Link,
     Vote,
     Proposal,
 }
@@ -119,6 +120,11 @@ pub enum ValidatorSignerKey {
 /// the validator key). With the proposal key: block proposal signatures and
 /// consensus-v2 proposals. Every other context is refused.
 pub fn validator_signer_key_for_context(context: &[u8]) -> Option<ValidatorSignerKey> {
+    if cfg!(feature = "new-devnet-accounts")
+        && context == postfiat_types::validator_profile::LINK_ENVELOPE_CONTEXT
+    {
+        return Some(ValidatorSignerKey::Link);
+    }
     if crate::validator_signer_guard::is_fastpay_context(context)
         || crate::validator_signer_guard::is_fastswap_context(context)
     {
@@ -263,6 +269,8 @@ pub struct ValidatorSignerDescription {
     /// The signer process's own uid and pid.
     pub uid: u32,
     pub pid: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub link_keys: Vec<ValidatorPublicKey>,
     pub vote_keys: Vec<ValidatorPublicKey>,
     pub proposal_keys: Vec<ValidatorPublicKey>,
     #[serde(default)]
@@ -462,6 +470,7 @@ pub struct ValidatorSignerServeOptions {
 
 /// The keys the signer process holds, by role.
 struct HeldKeys {
+    link: Option<KeyFileSigner>,
     vote: KeyFileSigner,
     proposal: KeyFileSigner,
     /// Has its own locks: one for consensus marks, one for the lane record.
@@ -469,10 +478,11 @@ struct HeldKeys {
 }
 
 impl HeldKeys {
-    fn for_key(&self, key: ValidatorSignerKey) -> &KeyFileSigner {
+    fn for_key(&self, key: ValidatorSignerKey) -> Option<&KeyFileSigner> {
         match key {
-            ValidatorSignerKey::Vote => &self.vote,
-            ValidatorSignerKey::Proposal => &self.proposal,
+            ValidatorSignerKey::Link => self.link.as_ref(),
+            ValidatorSignerKey::Vote => Some(&self.vote),
+            ValidatorSignerKey::Proposal => Some(&self.proposal),
         }
     }
 
@@ -488,6 +498,7 @@ impl HeldKeys {
         ValidatorSignerDescription {
             uid: current_euid(),
             pid: std::process::id(),
+            link_keys: self.link.as_ref().map(public).unwrap_or_default(),
             vote_keys: public(&self.vote),
             proposal_keys: public(&self.proposal),
             durable_double_sign_protection: self.guard.available(),
@@ -552,7 +563,12 @@ impl HeldKeys {
                         );
                     }
                 }
-                let signer = self.for_key(key);
+                let Some(signer) = self.for_key(key) else {
+                    return ValidatorSignerResponse::refusal(
+                        "validator_signer_key_mismatch",
+                        "link key is not configured",
+                    );
+                };
                 let signed = signer
                     .validator_key(context.as_bytes(), Some(validator_id))
                     .and_then(|public| {
@@ -724,6 +740,14 @@ pub fn validator_signer_serve(
     options: ValidatorSignerServeOptions,
     on_ready: impl FnOnce(&ValidatorSignerDescription),
 ) -> io::Result<()> {
+    validator_signer_serve_with_link(options, None, on_ready)
+}
+
+pub fn validator_signer_serve_with_link(
+    options: ValidatorSignerServeOptions,
+    link_file: Option<&Path>,
+    on_ready: impl FnOnce(&ValidatorSignerDescription),
+) -> io::Result<()> {
     if options.allowed_peer_uids.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -738,6 +762,33 @@ pub fn validator_signer_serve(
     }
     let (vote, proposal, fingerprints, vote_keys, proposal_keys) =
         load_signer_key_files(&options.key_file, options.proposal_key_file.as_deref())?;
+    let link = link_file.map(KeyFileSigner::open).transpose()?;
+    if let Some(link) = &link {
+        let public: std::collections::BTreeSet<_> = link
+            .keys
+            .validators
+            .iter()
+            .map(|k| &k.public_key_hex)
+            .collect();
+        if !cfg!(feature = "new-devnet-accounts")
+            || link.keys.validators.is_empty()
+            || public.len() != link.keys.validators.len()
+            || link.keys.validators.iter().any(|k| {
+                k.algorithm_id != postfiat_types::validator_profile::EMERGENCY.algorithm_id()
+                    || !vote_keys
+                        .iter()
+                        .any(|v| v.node_id == k.node_id && v.algorithm_id != ML_DSA_65_ALGORITHM)
+            })
+            || vote_keys
+                .iter()
+                .chain(&proposal_keys)
+                .any(|v| public.contains(&v.public_key_hex))
+        {
+            return Err(invalid_data(
+                "link key must be distinct and registered for a profile validator",
+            ));
+        }
+    }
     let domain = match (&options.chain_id, &options.genesis_hash) {
         (Some(chain_id), Some(genesis_hash)) => Some(crate::validator_signer_guard::GuardDomain {
             chain_id: chain_id.clone(),
@@ -847,6 +898,7 @@ pub fn validator_signer_serve(
         );
     }
     let keys = Arc::new(HeldKeys {
+        link,
         vote,
         proposal,
         guard,
@@ -1046,6 +1098,7 @@ impl SocketSigner {
 
     fn keys(&self, key: ValidatorSignerKey) -> &[ValidatorPublicKey] {
         match key {
+            ValidatorSignerKey::Link => &self.description.link_keys,
             ValidatorSignerKey::Vote => &self.description.vote_keys,
             ValidatorSignerKey::Proposal => &self.description.proposal_keys,
         }
@@ -1779,6 +1832,82 @@ mod validator_signer_tests {
         serde_json::from_slice(&body).expect("response json")
     }
 
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn profile_socket_uses_an_independent_link_identity() {
+        use postfiat_crypto_provider::signature;
+        use postfiat_types::validator_profile::{ACTIVE, EMERGENCY, LINK_ENVELOPE_CONTEXT};
+        let root = temp_root("profile-link");
+        let make_key = |name: &str, scheme| {
+            let key = signature::keygen(scheme).expect("profile key");
+            let record = ValidatorKeyRecord {
+                node_id: "validator-0".into(),
+                algorithm_id: scheme.algorithm_id().into(),
+                public_key_hex: bytes_to_hex(&key.public_key),
+                private_key_hex: bytes_to_hex(&key.private_key),
+            };
+            let path = root.join(name);
+            write_validator_key_file(
+                &path,
+                &ValidatorKeyFile {
+                    validators: vec![record],
+                },
+            )
+            .unwrap();
+            (path, key.public_key)
+        };
+        let (active_file, active) = make_key("vote.json", ACTIVE);
+        let (link_file, link) = make_key("link.json", EMERGENCY);
+        let socket = root.join("signer.sock");
+        let options = ValidatorSignerServeOptions {
+            state_dir: root.join("guard"),
+            initialize_state: true,
+            chain_id: Some("profile-signer".into()),
+            genesis_hash: Some("a".repeat(96)),
+            min_height: None,
+            import_owned_locks: None,
+            import_fastswap_state: None,
+            import_consensus_marks: None,
+            key_file: active_file,
+            proposal_key_file: None,
+            socket: socket.clone(),
+            allowed_peer_uids: vec![current_euid()],
+            socket_group: None,
+            deadline_ms: 10000,
+            max_connections: Some(2),
+        };
+        let mut reused = options.clone();
+        reused.key_file = link_file.clone();
+        assert!(validator_signer_serve_with_link(reused, Some(&link_file), |_| {}).is_err());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            validator_signer_serve_with_link(options, Some(&link_file), |_| tx.send(()).unwrap())
+        });
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let client = SocketSigner::connect(&socket, Duration::from_secs(10)).unwrap();
+        assert_eq!(
+            client.description().vote_keys[0].public_key_hex,
+            bytes_to_hex(&active)
+        );
+        assert_eq!(
+            client.description().link_keys[0].public_key_hex,
+            bytes_to_hex(&link)
+        );
+        let signature = client
+            .sign("validator-0", LINK_ENVELOPE_CONTEXT, b"frame")
+            .unwrap();
+        signature::verify(
+            EMERGENCY,
+            &link,
+            LINK_ENVELOPE_CONTEXT,
+            b"frame",
+            &signature,
+        )
+        .unwrap();
+        handle.join().unwrap().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn signer_describes_its_public_key_and_uid_and_never_returns_key_material() {
         let root = temp_root("describe");
@@ -1925,6 +2054,7 @@ mod validator_signer_tests {
             durable_double_sign_protection: true,
             fastpay_entries: 0,
             highest_signed_height: None,
+            link_keys: vec![],
             vote_keys: vec![ValidatorPublicKey::from(key)],
             proposal_keys: vec![ValidatorPublicKey::from(key)],
         };

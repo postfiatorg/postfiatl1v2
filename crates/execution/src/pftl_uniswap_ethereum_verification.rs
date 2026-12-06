@@ -398,6 +398,8 @@ pub(crate) fn committee_for_policy<'a>(
                 && committee.domain.chain.chain_id == genesis.chain_id
                 && committee.domain.chain.genesis_hash == FastSwapOpaqueHashV1(expected_genesis)
                 && committee.domain.chain.protocol_version == genesis.protocol_version
+                && committee.domain.signature_scheme().ok()
+                    == Some(genesis.account_signature_scheme(false))
         })
         .ok_or_else(|| {
             (

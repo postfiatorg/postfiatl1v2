@@ -410,7 +410,7 @@ pub fn sign_cobalt_authority_transition(
     let key_record = validator_key_record(&key_file, &options.validator)?;
     if key_record.algorithm_id != registry_record.algorithm_id
         || key_record.public_key_hex != registry_record.public_key_hex
-        || key_record.algorithm_id != ML_DSA_65_ALGORITHM
+        || genesis.validator_scheme(&key_record.algorithm_id).is_err()
     {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -423,7 +423,7 @@ pub fn sign_cobalt_authority_transition(
         old_registry_root: transition.old_registry_root.clone(),
         proposal_slot: transition.activation_height,
         expires_at_height: options.expires_at_height,
-        algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        algorithm_id:key_record.algorithm_id.clone(),
         signature_hex: String::new(),
     };
     let signing_bytes = crate::cobalt_handoff::cobalt_authority_transition_approval_signing_bytes(
@@ -433,10 +433,9 @@ pub fn sign_cobalt_authority_transition(
     let private_key =
         Zeroizing::new(hex_to_bytes(&key_record.private_key_hex).map_err(invalid_data)?);
     approval.signature_hex = bytes_to_hex(
-        &ml_dsa_65_sign_with_context(
-            &private_key,
-            &signing_bytes,
-            crate::cobalt_handoff::COBALT_AUTHORITY_TRANSITION_SIGNATURE_CONTEXT_V1,
+        &postfiat_crypto_provider::signature::sign(
+            genesis.validator_scheme(&key_record.algorithm_id).map_err(invalid_data)?, &private_key,
+            crate::cobalt_handoff::COBALT_AUTHORITY_TRANSITION_SIGNATURE_CONTEXT_V1, &signing_bytes,
         )
         .map_err(invalid_data)?,
     );

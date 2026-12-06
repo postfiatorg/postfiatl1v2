@@ -707,7 +707,10 @@ impl SignerGuard {
         // a vote/proposal signature under another ML-DSA context.
         // A Task Node binding proof has no consensus slot either; the signer
         // has already checked that the message is a current challenge.
-        if context == TRANSPORT_AUTH_CONTEXT || context == TASKNODE_VALIDATOR_BINDING_CONTEXT {
+        if context == TRANSPORT_AUTH_CONTEXT
+            || context == TASKNODE_VALIDATOR_BINDING_CONTEXT
+            || context == postfiat_types::validator_profile::LINK_ENVELOPE_CONTEXT
+        {
             return Ok(());
         }
         // An attendance vote says "I verified this block" and nothing else:

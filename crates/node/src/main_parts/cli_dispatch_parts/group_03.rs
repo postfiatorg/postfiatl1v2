@@ -640,7 +640,7 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                 .transpose()
                 .map_err(|_| "--deadline-ms must be a u64".to_string())?
                 .unwrap_or(postfiat_node::VALIDATOR_SIGNER_DEFAULT_DEADLINE_MS);
-            postfiat_node::validator_signer_serve(
+            postfiat_node::validator_signer_serve_with_link(
                 postfiat_node::ValidatorSignerServeOptions {
                     state_dir: flag_value(flags, "--state-dir").map(PathBuf::from)
                         .ok_or_else(|| "validator-signer-serve requires --state-dir".to_string())?,
@@ -662,6 +662,7 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                     deadline_ms,
                     max_connections: None,
                 },
+                flag_value(flags, "--link-key-file").map(std::path::Path::new),
                 |description| {
                     let ready = serde_json::json!({
                         "schema": "postfiat.validator_signer.ready.v1",

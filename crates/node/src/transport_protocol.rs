@@ -79,7 +79,7 @@ pub(super) fn sign_transport_envelope_auth(
     }
     #[cfg(feature = "new-devnet-accounts")]
     if let Some(expected) = profile_link_key(data_dir, topology, signer)? {
-        let context = TRANSPORT_AUTH_CONTEXT;
+        let context = postfiat_types::validator_profile::LINK_ENVELOPE_CONTEXT;
         let message = transport_auth_message(topology, frame)?;
         let socket = postfiat_node::registered_validator_signer_for_data_dir(data_dir);
         let signature = if let Some(socket) = socket {
@@ -205,7 +205,7 @@ pub(super) fn validate_transport_envelope_auth(
         if auth.algorithm_id != scheme.algorithm_id() || auth.public_key_hex != expected { return Err("transport link identity mismatch".into()); }
         let public = decode_transport_hex("link identity", &expected, Some(scheme.public_key_len()))?;
         let signature = decode_transport_hex("link signature", &auth.signature_hex, Some(scheme.signature_len()))?;
-        return postfiat_crypto_provider::signature::verify(scheme, &public, TRANSPORT_AUTH_CONTEXT, &transport_auth_message(topology, frame)?, &signature).map_err(|_| "transport link signature mismatch".into());
+        return postfiat_crypto_provider::signature::verify(scheme, &public, postfiat_types::validator_profile::LINK_ENVELOPE_CONTEXT, &transport_auth_message(topology, frame)?, &signature).map_err(|_| "transport link signature mismatch".into());
     }
     if auth.algorithm_id != ML_DSA_65_ALGORITHM {
         return Err(format!(

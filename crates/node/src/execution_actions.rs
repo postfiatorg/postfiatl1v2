@@ -6009,7 +6009,11 @@ pub(super) fn execute_bridge_batch(
                         witness_epoch: action.witness_epoch,
                         witness_attestation: action.witness_attestation.clone(),
                     };
-                    match apply_simulated_transfer(bridge, request) {
+                    match postfiat_bridge::apply_simulated_transfer_for_profile(
+                        bridge,
+                        request,
+                        genesis.validator_profile.is_some(),
+                    ) {
                         Ok(transfer) => Receipt::accepted(
                             transfer.transfer_id,
                             "bridge transfer action applied",

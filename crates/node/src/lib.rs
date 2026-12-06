@@ -18,7 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
 use postfiat_bridge::{
-    apply_simulated_transfer, bridge_witness_attestation_id, bridge_witness_attestation_message,
+    bridge_witness_attestation_id, bridge_witness_attestation_message,
     pftl_uniswap_apply_primary_subscription_with_receipt, pftl_uniswap_bridge_claims_status,
     pftl_uniswap_bridge_ledger_from_config, pftl_uniswap_bridge_ledger_hash,
     pftl_uniswap_bridge_packet_status, pftl_uniswap_bridge_routes_status,

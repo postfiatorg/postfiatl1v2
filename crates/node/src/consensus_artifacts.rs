@@ -3826,16 +3826,6 @@ pub(super) fn verify_signed_governance_batch(
             )
             .map_err(invalid_data);
     }
-    if genesis.validator_profile.is_some() || batch.profile_approval.is_some() {
-        postfiat_types::validator_profile::verify_batch_approval(
-            genesis,
-            &genesis_hash(genesis),
-            governance,
-            batch,
-            proposal_slot,
-        )
-        .map_err(invalid_data)?;
-    }
     for amendment in &batch.amendments {
         if let Some((_, message)) =
             crate::execution_actions::pq_governance_domain_rejection(amendment, Some(genesis))
@@ -5634,16 +5624,20 @@ pub(super) fn sign_owned_lane_message(
     message: &[u8],
     payload_json: &str,
 ) -> io::Result<Vec<u8>> {
-    if let Some(signer) = crate::registered_validator_signer_for_data_dir(data_dir) {
-        return signer.sign_with_payload(validator_id, context, message, Some(payload_json));
-    }
+    let socket = crate::registered_validator_signer_for_data_dir(data_dir);
     #[cfg(feature = "new-devnet-accounts")]
     if NodeStore::new(data_dir)
         .read_genesis()?
         .validator_profile
         .is_some()
     {
-        let signer = validator_signer_for(&data_dir.join(VALIDATOR_KEYS_FILE))?;
+        let file;
+        let signer: &dyn crate::validator_signer::ValidatorSigner = if let Some(signer) = &socket {
+            signer.as_ref()
+        } else {
+            file = validator_signer_for(&data_dir.join(VALIDATOR_KEYS_FILE))?;
+            file.as_ref()
+        };
         let key = signer.validator_key(context, Some(validator_id))?;
         if key.algorithm_id != postfiat_types::validator_profile::ACTIVE.algorithm_id()
             || !load_active_validator_pubkeys(data_dir)?
@@ -5653,7 +5647,12 @@ pub(super) fn sign_owned_lane_message(
                 "owned-lane signer differs from the active ML committee identity",
             ));
         }
-        return signer.sign(validator_id, context, message);
+        if socket.is_none() {
+            return signer.sign(validator_id, context, message);
+        }
+    }
+    if let Some(signer) = socket {
+        return signer.sign_with_payload(validator_id, context, message, Some(payload_json));
     }
     let secret_key = load_owned_validator_secret_key(data_dir, validator_id)?;
     postfiat_crypto_provider::ml_dsa_65_sign_with_context(&secret_key, message, context)

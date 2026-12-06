@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 
 pub const ACTIVE: SignatureScheme = SignatureScheme::MlDsa87;
 pub const EMERGENCY: SignatureScheme = SignatureScheme::SlhDsaSha2_256s;
+pub const LINK_ENVELOPE_CONTEXT: &[u8] = b"postfiat-l1-v2/validator-link-envelope/v1";
 pub const REGISTRATION_CONTEXT: &[u8] = b"postfiat-l1-v2/registry-control/v2";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
