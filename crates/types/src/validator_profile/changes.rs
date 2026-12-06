@@ -535,12 +535,11 @@ impl GovernanceBatchApproval {
     }
 }
 
-pub fn verify_batch_approval(
+/// The council authorizes ordinary governance batches. Profile roster changes
+/// use their own nonce, roster digest and authorization rules.
+pub fn check_batch_roster_domain(
     genesis: &Genesis,
-    genesis_hash: &str,
-    state: &crate::GovernanceState,
     batch: &crate::GovernanceActionBatch,
-    height: u64,
 ) -> Result<(), String> {
     if genesis.validator_profile.is_some()
         && (!batch.validator_registry_updates.is_empty()
@@ -552,6 +551,17 @@ pub fn verify_batch_approval(
     {
         return Err("profile validator roster requires a validator change".into());
     }
+    Ok(())
+}
+
+pub fn verify_batch_approval(
+    genesis: &Genesis,
+    genesis_hash: &str,
+    state: &crate::GovernanceState,
+    batch: &crate::GovernanceActionBatch,
+    height: u64,
+) -> Result<(), String> {
+    check_batch_roster_domain(genesis, batch)?;
     match (&genesis.validator_profile, &batch.profile_approval) {
         (None, None) => Ok(()),
         (Some(profile), Some(witness)) if batch.validator_change.is_none() => {

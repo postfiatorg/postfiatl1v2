@@ -1987,3 +1987,107 @@ fn retired_lane_keeps_only_members_with_an_ml_lane_key() {
     }
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+fn signed_profile_council_cannot_apply_legacy_roster_actions() {
+    use postfiat_crypto_provider::signature::{sign, verify};
+    use postfiat_types::validator_profile::{
+        Approval, GovernanceBatchApproval, GOVERNANCE_CONTEXT,
+    };
+    use serde_json::json;
+
+    let mut genesis = Genesis::new_with_validator_count("council-scope", 6);
+    genesis.root_account_hash = Some(postfiat_types::root_accounts::ChainHash::Sha3_384);
+    let (council, _) = super::fastpay_account_epoch::registrations::register(&mut genesis).unwrap();
+    let domain = genesis_hash(&genesis);
+    let mut state = GovernanceState::new(6);
+    state.active_validators = local_validator_ids(6).unwrap();
+    let before = state.clone();
+    let mut common = json!({
+        "chain_id": "", "genesis_hash": "", "protocol_version": 1, "instance_id": "",
+        "proposal_id": "", "certificate_id": "", "proposer": "", "validators": [],
+        "quorum": 0, "support": [], "votes": []
+    });
+    let mut amendment = common.clone();
+    amendment["amendment_id"] = "".into();
+    amendment["kind"] = crate::GOVERNANCE_KIND_VALIDATOR_SET.into();
+    amendment["value"] = 4.into();
+    for (field, value) in [
+        ("schema", json!("")),
+        ("update_id", json!("")),
+        ("activation_height", json!(2)),
+        ("previous_registry_root", json!("")),
+        ("new_registry_root", json!("")),
+        ("operation", json!("")),
+        ("subject_node_id", json!("")),
+    ] {
+        common[field] = value;
+    }
+    let transition = json!({
+        "schema":"","transition_id":"","chain_id":"","genesis_hash":"",
+        "from_authority_mode":0,"to_authority_mode":0,"transition_kind":"",
+        "old_registry_root":"","cobalt_lock_hash":"","trust_graph_root":"",
+        "cobalt_registry_root":"","amendment_sequence":0,"activation_height":2,
+        "cobalt_protocol_version":0,"authority_scope":"","validators":[],
+        "approval_quorum":0,"approvals":[]
+    });
+    for (field, item) in [
+        ("amendments", amendment),
+        ("validator_registry_updates", common),
+        ("cobalt_authority_transitions", transition),
+    ] {
+        let mut wire = json!({"batch_id": "test"});
+        wire[field] = json!([item]);
+        let mut batch: GovernanceActionBatch = serde_json::from_value(wire).unwrap();
+        let mut approval = GovernanceBatchApproval {
+            nonce: 1,
+            inclusion_height: 1,
+            signatures: vec![],
+        };
+        let message = approval
+            .signing_message(&genesis, &domain, &batch, "council-0")
+            .unwrap();
+        let signature = sign(
+            council.scheme,
+            &council.private_key,
+            GOVERNANCE_CONTEXT,
+            &message,
+        )
+        .unwrap();
+        verify(
+            council.scheme,
+            &council.public_key,
+            GOVERNANCE_CONTEXT,
+            &message,
+            &signature,
+        )
+        .unwrap();
+        approval.signatures.push(Approval {
+            position: 0,
+            signature: bytes_to_hex(&signature),
+        });
+        batch.profile_approval = Some(approval);
+        let receipts = crate::execution_actions::execute_governance_batch_with_replay(
+            &mut state,
+            None,
+            Some(&genesis),
+            &batch,
+            1,
+            false,
+            &[],
+            None,
+        );
+        assert_eq!(receipts.len(), 1);
+        assert!(!receipts[0].accepted, "{field}");
+        assert_eq!(receipts[0].code, "governance_approval_refused");
+        assert_eq!(state, before);
+        assert_eq!(
+            verify_governance_action_batch_id(&genesis, &batch)
+                .unwrap_err()
+                .to_string(),
+            "profile validator roster requires a validator change",
+            "{field}"
+        );
+    }
+}

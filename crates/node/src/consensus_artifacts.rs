@@ -2771,6 +2771,8 @@ pub fn verify_governance_action_batch_id(
     genesis: &Genesis,
     batch: &GovernanceActionBatch,
 ) -> io::Result<()> {
+    postfiat_types::validator_profile::check_batch_roster_domain(genesis, batch)
+        .map_err(invalid_data)?;
     if batch.validator_change.is_some() {
         return verify_validator_change_id(genesis, batch);
     }
