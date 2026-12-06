@@ -447,6 +447,29 @@ pub fn sign_transaction_with_object_key(
     input: &[u8],
     descriptor: Option<&[u8]>,
 ) -> std::result::Result<Vec<u8>, String> {
+    sign_account_input(backup, epoch, family, input, descriptor, None)
+}
+
+/// Sign using the chain hash selected by the caller. An explicit descriptor
+/// in the prepared transaction must agree with the selected genesis.
+pub fn sign_everyday_transaction_for_hash(
+    backup: &EverydayBackup,
+    epoch: u64,
+    family: &str,
+    input: &[u8],
+    hash: ChainHash,
+) -> std::result::Result<Vec<u8>, String> {
+    sign_account_input(backup, epoch, family, input, None, Some(hash))
+}
+
+fn sign_account_input(
+    backup: &EverydayBackup,
+    epoch: u64,
+    family: &str,
+    input: &[u8],
+    descriptor: Option<&[u8]>,
+    hash: Option<ChainHash>,
+) -> std::result::Result<Vec<u8>, String> {
     use postfiat_types::root_accounts::object_key::ObjectKey;
     use postfiat_types::*;
     let key = backup.restore()?;
@@ -472,17 +495,23 @@ pub fn sign_transaction_with_object_key(
         .map(|sig| bytes_to_hex(&sig))
         .map_err(|err| err.to_string())
     };
+    let signing_intent = |prepared: Option<postfiat_types::root_accounts::EverydayIntent>| {
+        if prepared.is_some_and(|intent| {
+            intent.epoch != epoch || hash.is_some_and(|selected| selected != intent.chain_hash)
+        }) {
+            return Err("prepared intent differs from the signing domain".to_string());
+        }
+        Ok(postfiat_types::root_accounts::EverydayIntent {
+            chain_hash: hash.unwrap_or_else(|| prepared.unwrap_or_default().chain_hash),
+            epoch,
+        })
+    };
     macro_rules! account_tx {
         ($unsigned:ty, $signed:ident, $source:ident, $destinations:expr $(, $intent:ident)?) => {{
             let unsigned: $unsigned = serde_json::from_slice(input).map_err(|e| e.to_string())?;
             $(
                 let mut unsigned = unsigned;
-                let mut intent = unsigned.$intent.unwrap_or_default();
-                if unsigned.$intent.is_some() && intent.epoch != epoch {
-                    return Err("intent epoch differs from the signing appointment".into());
-                }
-                intent.epoch = epoch;
-                unsigned.$intent = Some(intent);
+                unsigned.$intent = Some(signing_intent(unsigned.$intent)?);
             )?
             unsigned.validate()?;
             let signature_hex = sign(
@@ -546,7 +575,7 @@ pub fn sign_transaction_with_object_key(
             let chain = deposit.domain.chain_id.clone();
             let digest = bytes_to_hex(&deposit.domain.genesis_hash.0);
             let account = crate::WalletAccount::Appointed {
-                chain_hash: deposit.everyday_intent.unwrap_or_default().chain_hash,
+                chain_hash: signing_intent(deposit.everyday_intent)?.chain_hash,
                 backup,
                 chain_id: &chain,
                 genesis_hash: &digest,
@@ -632,6 +661,9 @@ pub fn sign_transaction_with_object_key(
             };
             if leg.root_authority.is_some() {
                 return Err("swap leg requires its declared root approval".into());
+            }
+            if signing_intent(leg.everyday_intent)? != leg.everyday_intent.unwrap_or_default() {
+                return Err("prepare the shared swap with the signing appointment".into());
             }
             let owner = &leg.owner;
             let auth = AtomicSwapAuthorization {
@@ -856,6 +888,55 @@ impl GovernanceBackup {
 mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
+    #[test]
+    fn everyday_wallet_binds_selected_hash_and_epoch_before_signing() {
+        let key = EverydayBackup::generate().unwrap();
+        let public = key.restore().unwrap().public_key;
+        let mut input = serde_json::json!({
+            "chain_id": "wallet-hash", "genesis_hash": "01".repeat(48), "protocol_version": 1,
+            "address_namespace": "postfiat.address.v1", "transaction_kind": "transparent_transfer",
+            "signature_algorithm_id": EVERYDAY.algorithm_id(), "from": RootAddress([1; 32]).to_string(),
+            "to": RootAddress([2; 32]).to_string(), "amount": 1, "fee": 100, "sequence": 1
+        });
+        let hash = ChainHash::Sha384;
+        let sign = |body: &serde_json::Value| {
+            sign_everyday_transaction_for_hash(
+                &key,
+                4,
+                "transfer",
+                &serde_json::to_vec(body).unwrap(),
+                hash,
+            )
+        };
+        let first: postfiat_types::SignedTransfer =
+            serde_json::from_slice(&sign(&input).unwrap()).unwrap();
+        let intent = first.unsigned.everyday_intent.unwrap();
+        assert_eq!((intent.chain_hash, intent.epoch), (hash, 4));
+        input["everyday_intent"] = serde_json::to_value(intent).unwrap();
+        let second: postfiat_types::SignedTransfer =
+            serde_json::from_slice(&sign(&input).unwrap()).unwrap();
+        assert_ne!(first.signature_hex, second.signature_hex);
+        for tx in [&first, &second] {
+            signature::verify(
+                EVERYDAY,
+                &public,
+                &postfiat_types::root_accounts::everyday_context(4),
+                &tx.unsigned.signing_bytes(),
+                &postfiat_crypto_provider::hex_to_bytes(&tx.signature_hex).unwrap(),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            postfiat_execution::transfer_tx_id(&first),
+            postfiat_execution::transfer_tx_id(&second)
+        );
+        input["everyday_intent"]["chain_hash"] = "SHA3-384".into();
+        assert!(sign(&input).is_err());
+        input["everyday_intent"]["chain_hash"] = "SHA-384".into();
+        input["everyday_intent"]["epoch"] = 3.into();
+        assert!(sign(&input).is_err());
+    }
+
     #[test]
     fn restore_profile_one_spec_vector() {
         // The HKDF expansion object holds keyed SHA-384 states.

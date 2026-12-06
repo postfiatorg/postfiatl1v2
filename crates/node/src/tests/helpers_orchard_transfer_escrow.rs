@@ -3229,31 +3229,63 @@
     }
 
     #[cfg(feature = "new-devnet-accounts")]
-    #[test]
-    fn appointed_profile_native_note_action_preserves_account_balances() {
-        let data_dir = unique_test_dir("profile-native-note-action");
+    fn profile_orchard_store(label: &str) -> (PathBuf, Genesis) {
+        let data_dir = unique_test_dir(label);
         let mut genesis = Genesis::new("postfiat-local");
         genesis.root_account_hash = Some(postfiat_types::root_accounts::ChainHash::Sha3_384);
         genesis.account_governance = Some(postfiat_types::root_accounts::GovernanceRoster {
-            members: vec![postfiat_rpc_sdk::root_accounts::GovernanceBackup::generate().unwrap().member("governor".into())],
+            members: vec![
+                postfiat_rpc_sdk::root_accounts::GovernanceBackup::generate()
+                    .unwrap()
+                    .member("governor".into()),
+            ],
             threshold: 1,
         });
+        let faucet = data_dir.with_extension("faucet");
+        init_with_genesis_and_faucet(
+            data_dir.clone(),
+            "validator-0".into(),
+            genesis.clone(),
+            GenesisFaucetKeyTarget::WriteOutsideDataDir(faucet.clone()),
+        )
+        .unwrap();
+        fs::remove_file(faucet).unwrap();
+        (data_dir, genesis)
+    }
+
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn appointed_profile_native_note_action_preserves_account_balances() {
+        let (data_dir, genesis) = profile_orchard_store("profile-native-note-action");
         let store = NodeStore::new(&data_dir);
-        store.init(&genesis, &NodeState::initialized("fixture")).unwrap();
         let action = test_orchard_action_for_genesis(&genesis);
         let path = data_dir.join("note.json");
         fs::write(&path, serde_json::to_vec(&action).unwrap()).unwrap();
         let batch = create_orchard_action_batch(OrchardActionBatchOptions {
-            data_dir: data_dir.clone(), action_file: path, batch_file: data_dir.join("note.batch"),
-        }).unwrap();
+            data_dir: data_dir.clone(),
+            action_file: path,
+            batch_file: data_dir.join("note.batch"),
+        })
+        .unwrap();
         let mut accounts = store.read_ledger().unwrap();
         let parent = accounts.clone();
         let mut notes = store.read_shielded().unwrap();
         let governance = store.read_governance().unwrap();
         let rules = asset_execution_compatibility_for_genesis_and_governance(&genesis, &governance);
         let mut apply = |notes: &mut ShieldedState| {
-            crate::execution_actions::execute_shielded_batch(&genesis, &mut accounts, notes,
-                &batch, 1, rules, false, None, &governance, false).remove(0)
+            crate::execution_actions::execute_shielded_batch(
+                &genesis,
+                &mut accounts,
+                notes,
+                &batch,
+                1,
+                rules,
+                false,
+                None,
+                &governance,
+                false,
+            )
+            .remove(0)
         };
         let accepted = apply(&mut notes);
         assert!(accepted.accepted, "{accepted:?}");
@@ -4195,6 +4227,15 @@
     fn shielded_swap_action_batch_fails_closed_without_consensus_conservation_proof() {
         let (data_dir, genesis) =
             shielded_swap_test_dir("postfiat-shielded-swap-action-batch-test");
+        assert_shielded_swap_unavailable(data_dir, genesis);
+        #[cfg(feature = "new-devnet-accounts")]
+        {
+            let (dir, profile) = profile_orchard_store("profile-shielded-swap");
+            assert_shielded_swap_unavailable(dir, profile);
+        }
+    }
+
+    fn assert_shielded_swap_unavailable(data_dir: PathBuf, genesis: Genesis) {
         let action =
             valid_shielded_swap_action_for_genesis(&genesis, orchard_empty_anchor(), "swap-good");
         let action_file = write_shielded_swap_action_file(&data_dir, "swap-action.json", &action);
@@ -4230,6 +4271,7 @@
         .expect("apply fail-closed shielded swap batch");
         assert_eq!(receipts.len(), 1);
         assert!(!receipts[0].accepted, "{receipts:?}");
+        assert_eq!((receipts[0].fee_charged, receipts[0].fee_burned), (0, 0));
         assert_eq!(
             receipts[0].code,
             "shielded_swap_proof_verifier_unimplemented"
@@ -4958,7 +5000,7 @@
         assert_eq!(shielded_report.turnstile_event_count, 1);
 
         let scan = orchard_wallet_scan(OrchardWalletScanOptions {
-            data_dir,
+            data_dir: data_dir.clone(),
             spending_key_hex: None,
             key_file: None,
             view_key_file: Some(orchard_view_key_file),
@@ -4969,6 +5011,103 @@
             .outputs
             .iter()
             .any(|output| output.value == 25 && !output.spent));
+        #[cfg(feature = "new-devnet-accounts")]
+        {
+            let index = scan
+                .outputs
+                .iter()
+                .find(|o| o.value == 25 && !o.spent)
+                .unwrap()
+                .output_index;
+            let (profile_dir, genesis) = profile_orchard_store("profile-orchard-withdraw");
+            let profile = NodeStore::new(&profile_dir);
+            // Reuse the authenticated test note commitment. Build its spend proof
+            // afresh against the profile genesis and its fixed payout address.
+            profile
+                .write_shielded(&store.read_shielded().unwrap())
+                .unwrap();
+            let recipient = postfiat_types::root_accounts::RootAddress([7; 32]).to_string();
+            let mut ledger = profile.read_ledger().unwrap();
+            ledger
+                .accounts
+                .push(postfiat_types::Account::new(&recipient, 1, None));
+            profile.write_ledger(&ledger).unwrap();
+            let action_file = profile_dir.join("withdraw.json");
+            create_orchard_withdraw_action(OrchardWithdrawActionOptions {
+                data_dir: profile_dir.clone(),
+                spending_key_hex: None,
+                key_file: Some(data_dir.join("orchard-deposit-wallet.json")),
+                input_output_index: index,
+                to: recipient.clone(),
+                amount: 23,
+                fee: 2,
+                change_address_raw_hex: None,
+                change_key_file: None,
+                change_view_key_file: None,
+                memo_hex: None,
+                policy_id: None,
+                disclosure_hash: None,
+                action_file: action_file.clone(),
+                overwrite: false,
+            })
+            .unwrap();
+            let prepare = |to: String| {
+                create_orchard_withdraw_action_batch(OrchardWithdrawActionBatchOptions {
+                    data_dir: profile_dir.clone(),
+                    action_file: action_file.clone(),
+                    to,
+                    amount: 23,
+                    fee: 2,
+                    policy_id: None,
+                    disclosure_hash: None,
+                    batch_file: profile_dir.join("withdraw.batch"),
+                })
+            };
+            let other = postfiat_types::root_accounts::RootAddress([8; 32]).to_string();
+            assert!(prepare(other.clone())
+                .unwrap_err()
+                .to_string()
+                .contains("external binding"));
+            let batch = prepare(recipient.clone()).unwrap();
+            let mut changed = batch.clone();
+            let ShieldedAction::OrchardWithdrawV1(payload) = &mut changed.actions[0] else {
+                unreachable!()
+            };
+            payload.to = other;
+            let governance = profile.read_governance().unwrap();
+            let rules = asset_execution_compatibility_for_genesis_and_governance(&genesis, &governance);
+            let apply = |batch, ledger: &mut LedgerState, notes: &mut ShieldedState| {
+                crate::execution_actions::execute_shielded_batch(
+                    &genesis,
+                    ledger,
+                    notes,
+                    batch,
+                    1,
+                    rules,
+                    false,
+                    None,
+                    &governance,
+                    false,
+                )
+                .remove(0)
+            };
+            let mut notes = profile.read_shielded().unwrap();
+            let before = (ledger.clone(), notes.clone());
+            let refused = apply(&changed, &mut ledger, &mut notes);
+            assert!(!refused.accepted);
+            assert_eq!(refused.fee_charged, 0);
+            assert_eq!((&ledger, &notes), (&before.0, &before.1));
+            let receipt = apply(&batch, &mut ledger, &mut notes);
+            assert!(receipt.accepted, "{receipt:?}");
+            assert_eq!((receipt.fee_charged, receipt.fee_burned), (2, 2));
+            assert_eq!(ledger.account(&recipient).unwrap().balance, 24);
+            let settled = (ledger.clone(), notes.clone());
+            let repeated = apply(&batch, &mut ledger, &mut notes);
+            assert!(!repeated.accepted);
+            assert_eq!(repeated.fee_charged, 0);
+            assert_eq!((ledger, notes), settled);
+            fs::remove_dir_all(profile_dir).unwrap();
+        }
     }
 
     #[test]

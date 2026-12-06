@@ -6,7 +6,7 @@ use postfiat_types::{
     SignedOwnedDepositV1,
 };
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Input {
     Owned(OwnedDepositV1),
@@ -19,6 +19,20 @@ impl Input {
             Self::Owned(d) => (&d.domain, &d.source_address, &d.source_pubkey),
             Self::Lane(d) => (&d.domain, &d.source_address, &d.source_pubkey),
         }
+    }
+
+    fn for_root(mut self, epoch: u64, hash: Option<ChainHash>) -> Result<Self> {
+        let intent = match &mut self {
+            Self::Owned(deposit) => deposit.everyday_intent.take(),
+            Self::Lane(deposit) => deposit.everyday_intent.take(),
+        };
+        if intent.is_some_and(|intent| {
+            intent.epoch != epoch || hash.is_some_and(|hash| hash != intent.chain_hash)
+        }) {
+            return Err("prepared deposit differs from the signing domain");
+        }
+        // The root witness signs its own epoch and the root account binds the chain hash.
+        Ok(self)
     }
 
     fn bytes(&self) -> Result<Vec<u8>> {
@@ -47,7 +61,12 @@ pub fn approve(key: &EverydayBackup, epoch: u64, input: Input) -> Result<Approva
         pair.scheme,
         &pair.private_key,
         codec::CONTEXT,
-        &codec::signing_bytes(&input.bytes()?, epoch, true, 0),
+        &codec::signing_bytes(
+            &input.clone().for_root(epoch, None)?.bytes()?,
+            epoch,
+            true,
+            0,
+        ),
     )
     .map_err(|_| "cannot sign deposit approval")?;
     Ok(Approval {
@@ -64,6 +83,7 @@ pub fn sign(
     input: Input,
     approval: Option<&[u8]>,
 ) -> Result<FastLanePrimaryTransactionV1> {
+    let input = input.for_root(epoch, Some(hash))?;
     let (chain, owner, primary) = input.parts();
     let d = Domain {
         chain_id: chain.chain_id.clone(),
@@ -132,4 +152,73 @@ pub fn sign(
             },
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use postfiat_types::{root_accounts::EverydayIntent, FastSwapOpaqueHashV1};
+
+    #[test]
+    fn prepared_deposit_can_be_cosigned_after_key_replacement() {
+        let domain = Domain {
+            chain_id: "wallet-deposit".into(),
+            genesis: [9; 48],
+            protocol_version: 1,
+            chain_hash: ChainHash::Sha384,
+        };
+        let root = RootBackup::generate(&domain).unwrap();
+        let day = EverydayBackup::generate().unwrap();
+        let public = day.restore().unwrap().public_key;
+        let deposit = OwnedDepositV1 {
+            everyday_intent: Some(EverydayIntent {
+                chain_hash: domain.chain_hash,
+                epoch: 6,
+            }),
+            domain: FastSwapChainDomainV1 {
+                chain_id: domain.chain_id.clone(),
+                genesis_hash: FastSwapOpaqueHashV1(domain.genesis),
+                protocol_version: 1,
+            },
+            source_address: root.address.to_string(),
+            source_pubkey: public.clone(),
+            sequence: 9,
+            fee_pft: 500,
+            destination_owner_pubkey: public,
+            asset: "PFT".into(),
+            amount_atoms: 200,
+            valid_through_height: 50,
+            nonce: [4; 32],
+        };
+        assert!(approve(&day, 5, Input::Owned(deposit.clone())).is_err());
+        let approval = approve(&day, 6, Input::Owned(deposit.clone())).unwrap();
+        assert!(sign(
+            &root,
+            ChainHash::Sha3_384,
+            6,
+            approval.input.clone(),
+            Some(&approval.signature)
+        )
+        .is_err());
+        let dual = sign(
+            &root,
+            domain.chain_hash,
+            6,
+            approval.input,
+            Some(&approval.signature),
+        )
+        .unwrap();
+        let FastLanePrimaryOperationV1::OwnedDeposit { signed } = dual.operation else {
+            panic!("expected owned deposit")
+        };
+        let mut expected = deposit;
+        expected.everyday_intent = None;
+        assert_eq!(signed.deposit, expected);
+        assert_eq!(
+            codec::DepositWitness::decode(&signed.signature)
+                .unwrap()
+                .epoch,
+            6
+        );
+    }
 }

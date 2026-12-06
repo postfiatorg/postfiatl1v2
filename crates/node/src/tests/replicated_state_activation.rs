@@ -2216,7 +2216,6 @@ fn existing_chain_governance_schedule_switches_only_at_the_recorded_height() {
 #[test]
 fn existing_chain_storage_activation_can_cancel_only_before_cutover() {
     let data_dir = unique_test_dir("postfiat-existing-chain-storage-cancellation");
-    let output_dir = unique_test_dir("postfiat-existing-chain-cancel-generation");
     init(InitOptions {
         data_dir: data_dir.clone(),
         chain_id: "postfiat-existing-chain-storage-cancellation".to_owned(),
@@ -2224,6 +2223,76 @@ fn existing_chain_storage_activation_can_cancel_only_before_cutover() {
         validator_count: 1,
     })
     .expect("initialize existing-chain cancellation source");
+    check_storage_cancellation(data_dir, |_, _, _, _, _| {});
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+fn guarded_storage_schedule_and_cancellation_replay() {
+    use postfiat_rpc_sdk::root_accounts::{Domain, GovernanceBackup};
+    use postfiat_types::root_accounts::{ChainHash, GovernanceRoster};
+
+    let data_dir = unique_test_dir("postfiat-guarded-storage-cancellation");
+    let faucet_path = unique_test_dir("postfiat-guarded-storage-test-faucet");
+    let signer = GovernanceBackup::generate().unwrap();
+    let mut genesis = Genesis::new_with_validator_count("guarded-storage-cancellation", 1);
+    genesis.root_account_hash = Some(ChainHash::Sha3_384);
+    genesis.account_governance = Some(GovernanceRoster {
+        members: vec![signer.member("member".into())],
+        threshold: 1,
+    });
+    let domain = Domain {
+        chain_id: genesis.chain_id.clone(),
+        chain_hash: ChainHash::Sha3_384,
+        genesis: hex_to_bytes(&genesis_hash(&genesis))
+            .unwrap()
+            .try_into()
+            .unwrap(),
+        protocol_version: genesis.protocol_version,
+    };
+    init_with_genesis_and_faucet(
+        data_dir.clone(),
+        "validator-0".into(),
+        genesis,
+        GenesisFaucetKeyTarget::WriteOutsideDataDir(faucet_path.clone()),
+    )
+    .unwrap();
+    std::fs::remove_file(faucet_path).unwrap();
+    check_storage_cancellation(data_dir, |genesis, governance, ledger, batch, height| {
+        batch.root_approval = Some(
+            serde_json::from_value(serde_json::json!({
+                "nonce": governance.account_governance_nonce + 1, "inclusion_height": height
+            }))
+            .unwrap(),
+        );
+        assert!(crate::execution_actions::verify_account_governance(
+            genesis, governance, batch, height
+        )
+        .is_err());
+        let mut trial = ledger.clone();
+        let mut trial_governance = governance.clone();
+        let refused = execute_governance_batch(
+            &mut trial_governance,
+            Some(&mut trial),
+            Some(genesis),
+            batch,
+            height,
+        );
+        assert_eq!(refused[0].code, "account_governance_refused");
+        assert_eq!(refused[0].fee_charged, 0);
+        assert_eq!(trial, *ledger);
+        assert_eq!(trial_governance, *governance);
+        signer.approve(&domain, batch, "member", 0).unwrap();
+        crate::execution_actions::verify_account_governance(genesis, governance, batch, height)
+            .unwrap();
+    });
+}
+
+fn check_storage_cancellation(
+    data_dir: PathBuf,
+    sign: impl Fn(&Genesis, &GovernanceState, &LedgerState, &mut GovernanceActionBatch, u64),
+) {
+    let output_dir = unique_test_dir("postfiat-existing-chain-cancel-generation");
     let store = NodeStore::new(&data_dir);
     let genesis = store.read_genesis().expect("read cancellation genesis");
     let mut governance = store.read_governance().expect("read cancellation governance");
@@ -2241,10 +2310,11 @@ fn existing_chain_storage_activation_can_cancel_only_before_cutover() {
         amendment_file: data_dir.join("cancellation-seed-amendment.json"),
     })
     .expect("ratify cancellation seed amendment");
-    let seed_batch = build_governance_action_batch(&genesis, vec![seed_amendment], Vec::new())
+    let mut seed_batch = build_governance_action_batch(&genesis, vec![seed_amendment], Vec::new())
         .expect("build cancellation seed batch");
+    sign(&genesis, &governance, &ledger, &mut seed_batch, 1);
     let seed_receipts =
-        execute_governance_batch(&mut governance, Some(&mut ledger), None, &seed_batch, 1);
+        execute_governance_batch(&mut governance, Some(&mut ledger), Some(&genesis), &seed_batch, 1);
     assert!(seed_receipts[0].accepted, "{seed_receipts:?}");
     let seed = activation_test_journal(
         &store,
@@ -2288,17 +2358,18 @@ fn existing_chain_storage_activation_can_cancel_only_before_cutover() {
         amendment_file: activation_amendment_file.clone(),
     })
     .expect("authorize cancellable storage activation");
-    let activation_batch = create_storage_activation_batch(StorageActivationBatchOptions {
+    let mut activation_batch = create_storage_activation_batch(StorageActivationBatchOptions {
         data_dir: data_dir.clone(),
         record_file: activation_record_file,
         authorization_amendment_file: activation_amendment_file,
         batch_file: data_dir.join("cancellable-storage-activation-batch.json"),
     })
     .expect("create cancellable storage activation batch");
+    sign(&genesis, &governance, &ledger, &mut activation_batch, 2);
     let activation_receipts = execute_governance_batch(
         &mut governance,
         Some(&mut ledger),
-        None,
+        Some(&genesis),
         &activation_batch,
         2,
     );
@@ -2342,17 +2413,18 @@ fn existing_chain_storage_activation_can_cancel_only_before_cutover() {
         amendment_file: cancellation_amendment_file.clone(),
     })
     .expect("authorize storage cancellation");
-    let cancellation_batch = create_storage_cancellation_batch(StorageCancellationBatchOptions {
+    let mut cancellation_batch = create_storage_cancellation_batch(StorageCancellationBatchOptions {
         data_dir: data_dir.clone(),
         record_file: cancellation_record_file,
         authorization_amendment_file: cancellation_amendment_file,
         batch_file: data_dir.join("storage-cancellation-batch.json"),
     })
     .expect("create authorized storage cancellation batch");
+    sign(&genesis, &governance, &ledger, &mut cancellation_batch, 3);
     let cancellation_receipts = execute_governance_batch(
         &mut governance,
         Some(&mut ledger),
-        None,
+        Some(&genesis),
         &cancellation_batch,
         3,
     );

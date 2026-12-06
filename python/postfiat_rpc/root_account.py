@@ -126,6 +126,8 @@ def prepare(args):
                              "expires_at_height": height + args.valid_blocks, "recovery_closes_at_height": height + args.recovery_blocks},
                 "inputs": inputs, "to_address": recipient, "asset": asset,
                 "amount": args.amount, "fee": args.fee, "nonce": 1 + secrets.randbelow((1 << 63) - 1)}
+    if args.command in ("prepare-pay", "prepare-deposit"):
+        body["everyday_intent"] = {"chain_hash": genesis["root_account_hash"], "epoch": epoch}
     with args.output.open("x", encoding="utf-8") as output:
         json.dump(body, output, separators=(",", ":"))
     result = {"unsigned_file": str(args.output), "epoch": epoch, "height": status["block_height"]}
@@ -345,7 +347,14 @@ def main():
             "recovery": ("mempool_submit_fastlane_primary_finality", "fastlane_primary_json"),
         }[args.kind]
         payload = args.transaction.read_text(encoding="utf-8")
-        response = PostFiatRpcClient(args.endpoint, timeout_seconds=120).call_response(method, {field: payload})
+        client = PostFiatRpcClient(args.endpoint, timeout_seconds=120)
+        params = {field: payload}
+        if args.kind == "swap":
+            parent = client.status()
+            params.update(proxy_required_current_height=parent["block_height"],
+                          proxy_required_parent_hash=parent["block_tip_hash"],
+                          proxy_required_state_root=parent["state_root"])
+        response = client.call_response(method, params)
         if args.kind == "nft":
             print(json.dumps({"status": "admitted", "result": response["result"]}, indent=2))
             return 0

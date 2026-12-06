@@ -776,6 +776,10 @@ fn fast_ingress_lifecycle_requires_a_bonded_mint() {
     let wrong_chain = execute_asset_transaction(&genesis, &mut ledger, &foreign, 10);
     assert_eq!(wrong_chain.code, "pfusdc_fast_ingress_lifecycle_public_values_mismatch");
     assert_eq!(ledger, parent);
+    #[cfg(feature = "new-devnet-accounts")]
+    if root_fixture_enabled() {
+        check_seeded_lifecycle(&genesis, &key, &asset, &sender, &parent);
+    }
     let reason = execute_asset_transaction(&genesis, &mut ledger, &tx, 10);
     assert_eq!(reason.code, "pfusdc_fast_ingress_lifecycle_public_values_invalid", "{reason:?}");
     assert_eq!(parent, ledger);
@@ -788,6 +792,162 @@ fn fast_ingress_lifecycle_requires_a_bonded_mint() {
     let repeated = crate::claim_rejected_asset_transaction_fee(&genesis, &mut ledger, &tx, reason, 10, rules);
     assert_eq!(repeated.fee_charged, 0);
     assert_eq!(ledger, charged);
+}
+
+/// Start from an escrowed mint in the selected profile. The lifecycle proof authenticates
+/// the age of its assertion; the fixture supplies the earlier deposit and checkpoint.
+#[cfg(feature = "new-devnet-accounts")]
+fn check_seeded_lifecycle(
+    genesis: &Genesis,
+    key: &postfiat_crypto_provider::MlDsa65KeyPair,
+    asset: &AssetDefinition,
+    payer: &str,
+    starting: &LedgerState,
+) {
+    use postfiat_types::{
+        EthereumArbitrumFinalityStateV2, FastIngressCampaignStateV1, FastIngressMintRecordV1,
+    };
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../tests/fixtures/bonded_guarded_age_release.json"
+    ))
+    .unwrap();
+    let finality: EthereumArbitrumFinalityStateV2 =
+        serde_json::from_value(fixture["finality"].clone()).unwrap();
+    finality.validate().unwrap();
+    let verifier = finality.fast_ingress_verifier.as_ref().unwrap();
+    let bytes = hex_to_bytes(fixture["public_values_hex"].as_str().unwrap()).unwrap();
+    let values =
+        postfiat_types::PfUsdcBondedLifecyclePublicValuesV1::from_canonical_bytes(&bytes).unwrap();
+    assert_eq!(values.pftl_genesis_hash, genesis_hash(genesis));
+    assert_eq!(verifier.asset_id, asset.asset_id);
+    let mut evidence = vault_bridge_evidence(10, "33");
+    evidence.vault_address.clone_from(&finality.vault_address);
+    evidence.token_address.clone_from(&finality.token_address);
+    evidence.route_binding = postfiat_types::vault_bridge_route_binding(
+        &values.route_profile_hash,
+        values.route_epoch.try_into().unwrap(),
+    )
+    .unwrap();
+    evidence.deposit_id = vault_bridge_deposit_id(&evidence).unwrap();
+    let record = VaultBridgeDepositRecord::new(
+        &asset.asset_id,
+        vault_bridge_deposit_evidence_root(&evidence).unwrap(),
+        evidence.clone(),
+        &values.route_profile_hash,
+        NAV_PROFILE_VERIFIER_SP1_ARBITRUM_BONDED_V1,
+        "11".repeat(48),
+        "22".repeat(48),
+        payer,
+        1,
+        100,
+    )
+    .unwrap();
+    let profile = NavProofProfile::new(
+        payer,
+        NAV_PROFILE_VERIFIER_SP1_ARBITRUM_FINALITY_V1,
+        format!("vault_bridge:{}", evidence.source_domain()),
+        100,
+        2,
+        100,
+        0,
+        0,
+        0,
+        0,
+        "8a".repeat(32),
+        format!("0x{}", "11".repeat(32)),
+        NAV_SP1_PROOF_ENCODING_GROTH16,
+        4096,
+        16384,
+    )
+    .unwrap()
+    .with_vault_bridge_route_policy_hash(&values.route_profile_hash)
+    .unwrap();
+    let mut state = starting.clone();
+    state.nav_assets[0]
+        .proof_profile
+        .clone_from(&profile.profile_id);
+    state.nav_proof_profiles = vec![profile];
+    state.vault_bridge_deposits = vec![record];
+    let mint = FastIngressMintRecordV1 {
+        mint_id: "03".repeat(32),
+        deposit_key: "04".repeat(32),
+        source_chain_id: evidence.source_chain_id,
+        vault_address: evidence.vault_address,
+        deposit_id: evidence.deposit_id,
+        amount_atoms: evidence.amount_atoms,
+        recipient: evidence.pftl_recipient,
+        route_id: fixture["route_id"].as_str().unwrap().into(),
+        route_epoch: values.route_epoch,
+        source_assertion_id: values.source_assertion_id.clone(),
+        initial_latest_confirmed_assertion_id: values.latest_confirmed_assertion_id.clone(),
+        source_l1_block_hash: "05".repeat(32),
+        source_l2_block_hash: "06".repeat(32),
+        accepted_height: 1,
+        status: postfiat_types::FAST_INGRESS_MINT_STATUS_ESCROWED.into(),
+        claimed: false,
+    };
+    let campaign = FastIngressCampaignStateV1 {
+        schema: postfiat_types::FAST_INGRESS_CAMPAIGN_SCHEMA_V1.into(),
+        route_profile_hash: values.route_profile_hash.clone(),
+        route_epoch: values.route_epoch,
+        manifest_hash: values.manifest_hash.clone(),
+        asset_id: asset.asset_id.clone(),
+        cap_atoms: verifier.cap_atoms,
+        age_margin_blocks: verifier.age_margin_blocks,
+        age_release_enabled: verifier.age_release_enabled,
+        exposure_total_atoms: mint.amount_atoms,
+        paused: false,
+        mints: vec![mint],
+    };
+    let mut next_finality = finality.clone();
+    next_finality
+        .verify_and_advance_bonded_lifecycle(&values)
+        .unwrap();
+    let mut next_campaign = campaign.clone();
+    assert_eq!(
+        next_campaign.apply_age_release(&values).unwrap(),
+        evidence.amount_atoms
+    );
+    assert_eq!(
+        next_campaign.exposure_total_atoms,
+        campaign.exposure_total_atoms
+    );
+    state.fast_ingress_campaigns = vec![campaign];
+    state.ethereum_arbitrum_finality_states = vec![finality];
+    let make = |proof: Vec<u8>| {
+        let op = AssetTransactionOperation::VaultBridgeFastIngressLifecycle(
+            postfiat_types::VaultBridgeFastIngressLifecycleOperation {
+                operator: payer.into(),
+                asset_id: asset.asset_id.clone(),
+                route_profile_hash: values.route_profile_hash.clone(),
+                source_assertion_id: values.source_assertion_id.clone(),
+                source_proof_kind: NAV_PROFILE_VERIFIER_SP1_ARBITRUM_BONDED_V1.into(),
+                source_proof_hash: postfiat_types::pfusdc_ingress_proof_hash_v1(&proof),
+                source_public_values_hash: postfiat_types::pfusdc_ingress_public_values_hash_v1(
+                    &bytes,
+                ),
+                source_proof_bytes: proof,
+                source_public_values: bytes.clone(),
+            },
+        );
+        signed_asset_transaction_with_minimum_fee(
+            genesis,
+            &state,
+            key,
+            op.transaction_kind(),
+            1,
+            op,
+        )
+    };
+    let archived: serde_json::Value = serde_json::from_str(include_str!(
+        "../tests/fixtures/bonded_lifecycle_age_release.json"
+    ))
+    .unwrap();
+    let foreign = make(hex_to_bytes(archived["groth16_proof_hex"].as_str().unwrap()).unwrap());
+    let mut trial = state.clone();
+    let denied = crate::execute_asset_transaction(genesis, &mut trial, &foreign, 10);
+    assert_eq!(denied.code, "sp1_proof_invalid");
+    assert_eq!(trial, state);
 }
 
 #[cfg(feature = "new-devnet-accounts")]

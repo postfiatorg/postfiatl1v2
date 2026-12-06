@@ -171,6 +171,7 @@ fn read_orchard_delivery(path: &str, hash: ChainHash) -> Result<OrchardIngressFi
 
 fn run(args: &[String]) -> Result<(), String> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let explicit_hash = args.first() == Some(&"--chain-hash");
     let (hash, args) = match args.as_slice() {
         ["--chain-hash", "SHA-384", rest @ ..] => (ChainHash::Sha384, rest),
         ["--chain-hash", "SHA3-384", rest @ ..] => (ChainHash::Sha3_384, rest),
@@ -558,12 +559,17 @@ fn run(args: &[String]) -> Result<(), String> {
             };
             let key: EverydayBackup = serde_json::from_slice(&bounded_read(backup_path, 8192)?)
                 .map_err(|_| "invalid everyday backup")?;
-            let signed = postfiat_rpc_sdk::root_accounts::sign_everyday_transaction(
-                &key,
-                number(epoch)?,
-                family,
-                &bounded_read(input, 128 * 1024)?,
-            )?;
+            let epoch = number(epoch)?;
+            let input = bounded_read(input, 128 * 1024)?;
+            let signed = if explicit_hash {
+                postfiat_rpc_sdk::root_accounts::sign_everyday_transaction_for_hash(
+                    &key, epoch, family, &input, hash,
+                )
+            } else {
+                postfiat_rpc_sdk::root_accounts::sign_everyday_transaction(
+                    &key, epoch, family, &input,
+                )
+            }?;
             create_file(output, &signed)
         }
         ["recover-owned", chain, gen, ver, path, epoch, seq, fee, id, version, amount, output, descriptor @ ..]
