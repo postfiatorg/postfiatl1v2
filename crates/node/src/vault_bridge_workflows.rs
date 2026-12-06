@@ -3591,18 +3591,18 @@ fn replay_vault_bridge_reserve_bundle_data(
         .asset_definitions
         .push(bundle.asset_definition.clone());
     ledger.nav_assets.push(bundle.nav_asset.clone());
-    ledger.trustlines = bundle.trustlines.clone();
-    ledger.escrows = bundle.escrows.clone();
-    ledger.offers = bundle.offers.clone();
-    ledger.fast_lane_reserves = bundle.fast_lane_reserves.clone();
-    ledger.pftl_uniswap_routes = bundle.pftl_uniswap_routes.clone();
+    ledger.trustlines = postfiat_types::ledger_vec(bundle.trustlines.clone());
+    ledger.escrows = postfiat_types::ledger_vec(bundle.escrows.clone());
+    ledger.offers = postfiat_types::ledger_vec(bundle.offers.clone());
+    ledger.fast_lane_reserves = postfiat_types::ledger_vec(bundle.fast_lane_reserves.clone());
+    ledger.pftl_uniswap_routes = postfiat_types::ledger_vec(bundle.pftl_uniswap_routes.clone());
     ledger
         .nav_reserve_packets
         .push(bundle.reserve_packet.clone());
-    ledger.vault_bridge_bucket_states = bundle.buckets.clone();
-    ledger.vault_bridge_receipts = bundle.receipts.clone();
-    ledger.vault_bridge_allocations = bundle.allocations.clone();
-    ledger.vault_bridge_redemptions = bundle.redemptions.clone();
+    ledger.vault_bridge_bucket_states = postfiat_types::ledger_vec(bundle.buckets.clone());
+    ledger.vault_bridge_receipts = postfiat_types::ledger_vec(bundle.receipts.clone());
+    ledger.vault_bridge_allocations = postfiat_types::ledger_vec(bundle.allocations.clone());
+    ledger.vault_bridge_redemptions = postfiat_types::ledger_vec(bundle.redemptions.clone());
     ledger.validate_asset_state(&bundle.chain_id)?;
     let mut shielded = ShieldedState::empty();
     if !bundle.asset_orchard_balances.is_empty() {

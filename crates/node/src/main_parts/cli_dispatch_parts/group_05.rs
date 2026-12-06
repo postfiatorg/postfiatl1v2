@@ -3284,6 +3284,22 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
             print!("{json}");
             Ok(())
         }
+        #[cfg(feature = "keyed-ledger")]
+        "engine-checkpoint-export" | "engine-checkpoint-import" => {
+            let path = |flag| flag_value(flags, flag).map(Path::new).ok_or_else(|| format!("missing {flag}"));
+            let data = path("--data-dir")?;
+            let snapshot = path("--snapshot-dir")?;
+            let cut = if command == "engine-checkpoint-export" {
+                postfiat_node::keyed_ledger::export_checkpoint(data, snapshot)
+            } else {
+                postfiat_node::keyed_ledger::import_checkpoint(data, snapshot,
+                    flag_value(flags, "--node-id").ok_or("missing --node-id")?, path("--genesis-file")?,
+                    path("--faucet-account-file")?, path("--genesis-registry-file")?,
+                    flag_value(flags, "--expected-state-root").ok_or("missing --expected-state-root")?)
+            }.map_err(|error| format!("{command} failed: {error}"))?;
+            println!("{}", serde_json::to_string(&cut).map_err(|e| e.to_string())?);
+            Ok(())
+        }
         "snapshot-export" => {
             let data_dir = flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR);
             let snapshot_dir =

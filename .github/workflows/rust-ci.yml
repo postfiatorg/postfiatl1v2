@@ -15,6 +15,16 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
 
 jobs:
+  collection-dependency:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - run: rustup toolchain install nightly-2026-10-27 --profile minimal
+      - name: collection dependency
+        env:
+          RUSTFLAGS: -Zsanitizer=address
+        run: cargo +nightly-2026-10-27 test --locked --target x86_64-unknown-linux-gnu -p postfiat-types --features keyed-ledger,test-second-release --test keyed_ledger collection_dependency
+
   release-node:
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -47,6 +57,10 @@ jobs:
         run: cargo fmt --all -- --check
       - name: cargo check
         run: cargo check --workspace --all-targets --locked
+      - name: Check keyed ledger projection and journal
+        run: |
+          cargo test --locked -p postfiat-types --features keyed-ledger,test-second-release --test keyed_ledger
+          cargo check --locked -p postfiat-node --features keyed-ledger --all-targets
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets --features postfiat-state-engine/work-counts --locked -- -D warnings
 

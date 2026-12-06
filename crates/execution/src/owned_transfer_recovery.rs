@@ -547,6 +547,17 @@ pub fn apply_owned_transfer_certificate_v3_with_fee_v1(
     verification_height: u64,
     fee_v1_active: bool,
 ) -> Result<OwnedTransferOutcome, OwnedTransferError> {
+    audit_ledger_fixture!(
+        ledger,
+        "apply_owned_transfer_certificate_v3_with_fee_v1",
+        apply_owned_transfer_certificate_v3_with_fee_v1(
+            ledger,
+            certificate,
+            context,
+            verification_height,
+            fee_v1_active
+        )
+    );
     apply_owned_transfer_certificate_v3_at_decision(
         ledger,
         certificate,
@@ -615,6 +626,17 @@ pub fn apply_owned_unwrap_certificate_v3_with_fee_v1(
     verification_height: u64,
     fee_v1_active: bool,
 ) -> Result<OwnedUnwrapOutcome, OwnedTransferError> {
+    audit_ledger_fixture!(
+        ledger,
+        "apply_owned_unwrap_certificate_v3_with_fee_v1",
+        apply_owned_unwrap_certificate_v3_with_fee_v1(
+            ledger,
+            certificate,
+            context,
+            verification_height,
+            fee_v1_active
+        )
+    );
     apply_owned_unwrap_certificate_v3_at_decision(
         ledger,
         certificate,
@@ -727,14 +749,7 @@ fn ensure_fastpay_inputs_unfenced(
     ledger: &LedgerState,
     inputs: &[postfiat_types::OwnedObjectRef],
 ) -> Result<(), OwnedTransferError> {
-    if inputs.iter().any(|input| {
-        ledger.fastpay_version_fences.iter().any(|fence| {
-            fence
-                .inputs
-                .iter()
-                .any(|fenced| fenced.id == input.id && fenced.version == input.version)
-        })
-    }) {
+    if inputs.iter().any(|input| ledger.fastpay_input_fenced(input)) {
         return Err(OwnedTransferError::VersionFenced);
     }
     Ok(())
@@ -821,6 +836,11 @@ pub fn record_fastpay_recovery_reveal_v1(
     context: FastPayRecoveryVerificationContext<'_>,
     current_height: u64,
 ) -> Result<postfiat_types::FastPayRecoveryRevealV1, OwnedTransferError> {
+    audit_ledger_fixture!(
+        ledger,
+        "record_fastpay_recovery_reveal_v1",
+        record_fastpay_recovery_reveal_v1(ledger, certificate.clone(), context, current_height)
+    );
     let recovery = certificate.recovery();
     if current_height <= recovery.expires_at_height {
         return Err(OwnedTransferError::NotYetValid);
@@ -892,6 +912,11 @@ pub fn execute_fastpay_recovery_decision_v1(
     context: FastPayRecoveryVerificationContext<'_>,
     current_height: u64,
 ) -> Result<postfiat_types::FastPayVersionFenceV1, OwnedTransferError> {
+    audit_ledger_fixture!(
+        ledger,
+        "execute_fastpay_recovery_decision_v1",
+        execute_fastpay_recovery_decision_v1(ledger, request, context, current_height)
+    );
     request
         .validate_shape()
         .map_err(|_| OwnedTransferError::InvalidRecovery)?;
@@ -1299,6 +1324,11 @@ pub fn record_fastpay_recovery_reveal_v2(
     context: FastPayRecoveryVerificationContext<'_>,
     current_height: u64,
 ) -> Result<postfiat_types::FastPayRecoveryRevealV1, OwnedTransferError> {
+    audit_ledger_fixture!(
+        ledger,
+        "record_fastpay_recovery_reveal_v2",
+        record_fastpay_recovery_reveal_v2(ledger, certificate.clone(), context, current_height)
+    );
     if certificate.inputs().len() > postfiat_types::MAX_OWNED_INPUTS_PER_TRANSFER {
         return Err(OwnedTransferError::ResourceLimitExceeded);
     }
@@ -1394,6 +1424,11 @@ pub fn execute_fastpay_recovery_decision_v2(
     context: FastPayRecoveryVerificationContext<'_>,
     current_height: u64,
 ) -> Result<postfiat_types::FastPayVersionFenceV1, OwnedTransferError> {
+    audit_ledger_fixture!(
+        ledger,
+        "execute_fastpay_recovery_decision_v2",
+        execute_fastpay_recovery_decision_v2(ledger, request, context, current_height)
+    );
     request
         .validate_shape()
         .map_err(|_| OwnedTransferError::InvalidRecovery)?;
@@ -1674,6 +1709,16 @@ pub fn execute_fastpay_recovery_governance_update_with_rules_v1(
     finalized_height: u64,
     committee_rules_v1_active: bool,
 ) -> Result<FastPayRecoveryGovernanceOutcomeV1, String> {
+    audit_ledger_fixture!(
+        ledger,
+        "execute_fastpay_recovery_governance_update_with_rules_v1",
+        execute_fastpay_recovery_governance_update_with_rules_v1(
+            ledger,
+            bootstrap,
+            finalized_height,
+            committee_rules_v1_active
+        )
+    );
     bootstrap.validate_payload_binding()?;
     let mut prospective = ledger.clone();
     let outcome = match (

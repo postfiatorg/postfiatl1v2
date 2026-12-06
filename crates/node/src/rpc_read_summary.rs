@@ -172,7 +172,7 @@ fn build_rpc_read_summary(
             committed_registry,
         ),
         fastpay_recovery_policy: ledger.fastpay_recovery_policy.clone(),
-        fastpay_recovery_committees: ledger.fastpay_recovery_committees.clone(),
+        fastpay_recovery_committees: ledger.fastpay_recovery_committees.to_vec(),
     })
 }
 
@@ -246,7 +246,7 @@ fn summary_with_pending_count(
     let state_root = meta.finalized_state_root.clone();
     let storage = transactional_storage_status_report(
         meta,
-        storage_commitment_version(storage_commitment_activation_height, block_height),
+        storage_commitment_version(&genesis, storage_commitment_activation_height, block_height),
         postfiat_storage::transactional::TransactionalWorkCounters::default(),
     );
     let report = status_report_from_parts(StatusReportParts {

@@ -1,3 +1,5 @@
+pub(super) const LEDGER_ENGINE_STATE_DOMAIN: &str = "postfiat.replicated_state.v3";
+
 pub(super) use super::state_commitment_governance::*;
 use super::*;
 
@@ -8,6 +10,19 @@ pub(super) fn effective_storage_commitment_activation_height(
     genesis
         .ordered_history_v2_activation_height
         .or_else(|| governance.storage_commitment_activation_height())
+}
+
+pub(crate) fn require_validator_ledger_profile(genesis: &Genesis) -> io::Result<()> {
+    if genesis.ledger_engine_activation_height.is_some() {
+        #[cfg(feature = "keyed-ledger")]
+        crate::keyed_ledger::install_ledger_reader();
+        #[cfg(not(feature = "keyed-ledger"))]
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "genesis requires a keyed-ledger node",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -47,9 +62,52 @@ pub(super) fn replicated_state_root_v2(
     shielded: &ShieldedState,
     bridge: &BridgeState,
 ) -> io::Result<String> {
+    // Standalone history verification has a typed state and no writable engine.
+    #[cfg(feature = "keyed-ledger")]
+    if genesis.ledger_engine_activation_height.is_some() {
+        let wrapped = crate::keyed_ledger::wrapped_ledger_root(genesis, ledger)?;
+        return ordered_history_state_root(
+            genesis,
+            governance,
+            ledger,
+            ordered_history,
+            shielded,
+            bridge,
+            Some(&wrapped),
+        );
+    }
+    ordered_history_state_root(
+        genesis,
+        governance,
+        ledger,
+        ordered_history,
+        shielded,
+        bridge,
+        None,
+    )
+}
+
+/// Shared v2/v3 envelope. A caller selecting v3 supplies the wrapped component
+/// from its authenticated engine or the unsigned preview of locally executed changes.
+pub(crate) fn ordered_history_state_root(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    ledger: &LedgerState,
+    ordered_history: &postfiat_storage::OrderedHistoryCommitment,
+    shielded: &ShieldedState,
+    bridge: &BridgeState,
+    ledger_engine_root: Option<&[u8; 48]>,
+) -> io::Result<String> {
     #[cfg(test)]
     BLOCK_ROOT_HASHES.with(|count| count.set(count.get() + 1));
     assert_genesis_commitment_inventory_complete(genesis);
+    #[cfg(feature = "keyed-ledger")]
+    if ledger_engine_root.is_some() {
+        crate::keyed_ledger::validation::check_issued_caps(ledger, shielded)?;
+    } else {
+        verify_global_issued_asset_supply_caps_with_non_nav_spread(ledger, shielded, true)?;
+    }
+    #[cfg(not(feature = "keyed-ledger"))]
     verify_global_issued_asset_supply_caps_with_non_nav_spread(ledger, shielded, true)?;
     let genesis_hash_hex = genesis_hash(genesis);
     ordered_history.validate_domain(
@@ -83,17 +141,37 @@ pub(super) fn replicated_state_root_v2(
         genesis.protocol_version,
     );
     append_governance_state(&mut state_bytes, governance);
-    append_ledger_state(
-        &mut state_bytes,
-        ledger,
-        true,
-        true,
-        false,
-        false,
-        commit_fastlane_state,
-        false,
-        false,
-    )?;
+    let domain = match (
+        genesis.ledger_engine_activation_height,
+        genesis.ledger_engine_row_version,
+        ledger_engine_root,
+    ) {
+        (None, None, None) => {
+            append_ledger_state(
+                &mut state_bytes,
+                ledger,
+                true,
+                true,
+                false,
+                false,
+                commit_fastlane_state,
+                false,
+                false,
+            )?;
+            "postfiat.replicated_state.v2"
+        }
+        (Some(1), Some(1), Some(root)) if commit_fastlane_state && ordered_history.count >= 1 => {
+            validate_engine_ledger_commitments(ledger)?;
+            append_canonical_bytes_commitment(&mut state_bytes, "ledger_engine_root", root);
+            LEDGER_ENGINE_STATE_DOMAIN
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ledger engine component does not match the genesis profile",
+            ))
+        }
+    };
     append_canonical_str(
         &mut state_bytes,
         "ordered_history_schema",
@@ -112,7 +190,122 @@ pub(super) fn replicated_state_root_v2(
     pq_payment_fixture::check_state_domain(&genesis_hash_hex, shielded)?;
     append_shielded_state(&mut state_bytes, shielded);
     append_bridge_state(&mut state_bytes, bridge);
-    Ok(hash_hex("postfiat.replicated_state.v2", &state_bytes))
+    Ok(hash_hex(domain, &state_bytes))
+}
+
+/// Fallible encodings in the activated v2 ledger commitment. Keep validation
+/// separate from the v3 hash so it cannot change the envelope preimage.
+fn validate_engine_ledger_commitments(ledger: &LedgerState) -> io::Result<()> {
+    assert_ledger_state_commitment_inventory_complete(ledger);
+    let scan_beacons = || {
+        let mut beacons = std::collections::BTreeSet::new();
+        ledger
+            .beacon_finality_states
+            .iter()
+            .all(|s| beacons.insert((&s.route_profile_hash, s.route_epoch)))
+    };
+    #[cfg(feature = "keyed-ledger")]
+    let unique_beacons = ledger
+        .beacon_finality_states
+        .indexed_identities_unique()
+        .unwrap_or_else(scan_beacons);
+    #[cfg(not(feature = "keyed-ledger"))]
+    let unique_beacons = scan_beacons();
+    if !unique_beacons {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "duplicate beacon anchor key",
+        ));
+    }
+    macro_rules! check_records {
+        ($field:ident, $encoder:ident $(, $arg:expr)*) => {{
+            #[cfg(feature = "keyed-ledger")]
+            {
+                use crate::keyed_ledger::validation::{check_rows, CheckedRows};
+                static CHECKED: CheckedRows = std::sync::Mutex::new(Vec::new());
+                check_rows(&CHECKED, &ledger.$field, encoding_key!($($arg),*), |record| {
+                    record.$encoder($($arg),*).map(|_| ()).map_err(|error|
+                        io::Error::new(io::ErrorKind::InvalidData, format!("{}: {error:?}", stringify!($field))))
+                })?;
+            }
+            #[cfg(not(feature = "keyed-ledger"))]
+            for record in ledger.$field.iter() {
+                record.$encoder($($arg),*).map_err(|error| {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("{}: {error:?}", stringify!($field)))
+                })?;
+            }
+        }};
+    }
+    #[cfg(feature = "keyed-ledger")]
+    macro_rules! encoding_key {
+        () => {
+            None
+        };
+        ($version:expr) => {
+            Some($version)
+        };
+    }
+    check_records!(ethereum_arbitrum_finality_states, state_commitment_bytes);
+    check_records!(fast_ingress_campaigns, state_commitment_bytes);
+    check_records!(arc_finality_states, state_commitment_bytes);
+    check_records!(external_lanes, state_commitment_bytes);
+    check_records!(beacon_finality_states, state_commitment_bytes);
+    check_records!(fast_lane_reserves, state_commitment_bytes);
+    check_records!(fast_lane_deposit_receipts, state_commitment_bytes);
+    check_records!(fast_lane_asset_rules, canonical_bytes);
+    check_records!(fast_lane_holder_permits, state_commitment_bytes);
+    check_records!(fastswap_policy_snapshots, state_commitment_bytes);
+    check_records!(fastswap_committees, state_commitment_bytes);
+    check_records!(fast_lane_prepare_fences, state_commitment_bytes);
+    check_records!(fast_lane_checkpoint_anchors, state_commitment_bytes);
+    let version = postfiat_types::FastPayRecoveryCommitmentVersion::for_committees(
+        &ledger.fastpay_recovery_committees,
+    )
+    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if let Some(policy) = &ledger.fastpay_recovery_policy {
+        policy
+            .state_commitment_bytes()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    }
+    check_records!(fastpay_recovery_committees, state_commitment_bytes);
+    check_records!(
+        fastpay_recovery_reveals,
+        state_commitment_bytes_for_version,
+        version
+    );
+    check_records!(
+        fastpay_version_fences,
+        state_commitment_bytes_for_version,
+        version
+    );
+    for route in ledger.solana_route.iter() {
+        serde_json::to_writer(io::sink(), route)?;
+    }
+    serde_json::to_writer(io::sink(), &ledger.additional_solana_routes)?;
+    macro_rules! check_serialized_rows {
+        ($field:ident, $check:expr) => {{
+            #[cfg(feature = "keyed-ledger")]
+            {
+                use crate::keyed_ledger::validation::{check_rows, CheckedRows};
+                static CHECKED: CheckedRows = std::sync::Mutex::new(Vec::new());
+                check_rows(&CHECKED, &ledger.$field, None, $check)?;
+            }
+            #[cfg(not(feature = "keyed-ledger"))]
+            ledger.$field.iter().try_for_each($check)?;
+        }};
+    }
+    fn json_row<T: serde::Serialize>(row: &T) -> io::Result<()> {
+        serde_json::to_writer(io::sink(), row).map_err(Into::into)
+    }
+    check_serialized_rows!(yolo_target_registrations, json_row);
+    check_serialized_rows!(yolo_target_receipts, json_row);
+    check_serialized_rows!(pftl_uniswap_source_custody, json_row);
+    check_serialized_rows!(vault_bridge_receipts, |row| {
+        row.solana_deposit_evidence
+            .as_ref()
+            .map_or(Ok(()), json_row)
+    });
+    Ok(())
 }
 
 pub(super) fn legacy_nav_incomplete_replicated_state_root(
@@ -1681,7 +1874,7 @@ pub(super) fn append_ledger_state(
         )?;
     }
 
-    if let Some(route) = &ledger.solana_route {
+    if let Some(route) = ledger.solana_route.as_ref() {
         append_canonical_bytes_commitment(
             bytes,
             "ledger.solana_route.v1",
@@ -2039,6 +2232,8 @@ fn assert_genesis_commitment_inventory_complete(genesis: &Genesis) {
         native_supply_atoms: _,
         replicated_state_v2_activation_height: _,
         ordered_history_v2_activation_height: _,
+        ledger_engine_activation_height: _,
+        ledger_engine_row_version: _,
         bridge_verification_activation_height: _,
         orchard_aware_bridge_claim_activation_height: _,
         pfusdc_source_series_activation_height: _,

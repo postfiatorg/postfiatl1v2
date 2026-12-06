@@ -8,7 +8,7 @@ use std::{
     sync::Arc,
 };
 use tree::{Row, Tree};
-const FIXED: usize = 6 + 48 + 8 + 48 + 4 + 48 + 48 + 8 + 8 + 32 + 32 + 1;
+pub(crate) const FIXED: usize = 6 + 48 + 8 + 48 + 4 + 48 + 48 + 8 + 8 + 32 + 32 + 1;
 pub(crate) type Sum = [u8; 32];
 pub(crate) fn sync_dir(dir: &Path, c: &Config) -> Result<()> {
     File::open(dir)?.sync_all()?;

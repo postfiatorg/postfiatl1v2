@@ -790,7 +790,7 @@ mod tests {
             let mut epoch_one = registered.clone();
             epoch_one[size - 1].1 = key(99);
             let mut ledger = fixture().0;
-            ledger.fastpay_recovery_committees = vec![
+            ledger.fastpay_recovery_committees = postfiat_types::ledger_vec(vec![
                 postfiat_types::FastPayRecoveryCommitteeV1::from_public_keys(
                     CHAIN.to_string(),
                     "11".repeat(48),
@@ -801,7 +801,7 @@ mod tests {
                     epoch_one,
                 )
                 .unwrap(),
-            ];
+            ]);
             let prepared = prepare_next_fastpay_committee(inputs(
                 &ledger,
                 &ids,

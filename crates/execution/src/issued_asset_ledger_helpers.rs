@@ -912,10 +912,7 @@ pub fn credit_issued_asset_from_shielded_pool_with_compatibility(
 }
 
 fn trustline_index(ledger: &LedgerState, account: &str, asset_id: &str) -> Option<usize> {
-    ledger
-        .trustlines
-        .iter()
-        .position(|line| line.account == account && line.asset_id == asset_id)
+    ledger.trustline_for_account_asset_position(account, asset_id)
 }
 
 /// Post-activation (`asset_gate_v1`) implicit line creator.
@@ -1067,17 +1064,11 @@ fn apply_prepared_issued_asset_credit(
 }
 
 fn escrow_index(ledger: &LedgerState, escrow_id: &str) -> Option<usize> {
-    ledger
-        .escrows
-        .iter()
-        .position(|escrow| escrow.escrow_id == escrow_id)
+    ledger.escrow_position(escrow_id)
 }
 
 fn offer_index(ledger: &LedgerState, offer_id: &str) -> Option<usize> {
-    ledger
-        .offers
-        .iter()
-        .position(|offer| offer.offer_id == offer_id)
+    ledger.offer_position(offer_id)
 }
 
 fn lock_offer_reserve(

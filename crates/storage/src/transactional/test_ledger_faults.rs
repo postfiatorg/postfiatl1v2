@@ -40,3 +40,12 @@ impl TransactionalStore {
         tx.commit().unwrap();
     }
 }
+
+#[cfg(feature = "ledger-engine")]
+pub fn checkpoint_boundary(stage: &str) {
+    if std::env::var("POSTFIAT_TEST_CHECKPOINT_STAGE").as_deref() == Ok(stage) {
+        assert!(std::env::var_os("POSTFIAT_TEST_ENGINE_CHILD_DIR").is_some());
+        unsafe { libc::raise(libc::SIGKILL) };
+        unreachable!();
+    }
+}

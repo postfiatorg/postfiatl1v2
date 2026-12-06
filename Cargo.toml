@@ -40,6 +40,7 @@ exclude = [
     "programs/pfusdc-ingress",
     "programs/pfusdc-sol-ingress",
     "programs/pftl-uniswap-receipt",
+    "third_party/imbl-sized-chunks",
     "third_party/fips204",
     "third_party/fips205",
     "tools/pfusdc-tier4-prover",
@@ -72,5 +73,6 @@ zeroize = "1"
 zip32 = "0.2.1"
 
 [patch.crates-io]
+imbl-sized-chunks = { path = "third_party/imbl-sized-chunks" }
 fips205 = { path = "third_party/fips205" }
 halo2_proofs = { path = "third_party/halo2_proofs" }

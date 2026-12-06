@@ -12,3 +12,29 @@ include!("pftl_uniswap_bridge_policy_update_tests.rs");
 include!("signer_committee_rotation_dry_run_tests.rs");
 include!("recipient_format_execution_tests.rs");
 include!("rejected_fee_claim_execution_tests.rs");
+
+#[cfg(feature = "engine-fixture-audit")]
+#[test]
+fn reserve_overlay_survives_engine_reload_with_shared_backing() {
+    let (mut ledger, asset) = nav_reserve_fixture();
+    let bucket = &mut ledger.vault_bridge_bucket_states[0];
+    bucket.gross_receipt_atoms = 100_000_000;
+    bucket.counted_value_atoms = 100_000_000;
+    bucket.outstanding_vault_bridge_atoms = 100_000_000;
+    let route = &mut ledger.pftl_uniswap_routes[0];
+    route.route_id = "pftl-route-z".into();
+    route.settlement_reserve_atoms = 80_000_000;
+    let mut second = route.clone();
+    second.route_id = "pftl-route-a".into();
+    ledger.pftl_uniswap_routes.push(second);
+    ledger.validate_asset_state("postfiat-local").unwrap();
+    ledger.validate_nav_state("postfiat-local").unwrap();
+    let restored = crate::engine_fixture_audit::reloaded_parent(&ledger);
+    let overlay = |l: &LedgerState| {
+        nav_subscription_reserve_overlay_for_asset(l, &asset)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(overlay(&ledger).source_root, overlay(&restored).source_root);
+    assert_eq!(overlay(&restored).value_nav_units, 10_000_000_000);
+}

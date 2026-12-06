@@ -29,6 +29,8 @@ use postfiat_types::{
 use serde::{Deserialize, Serialize};
 
 pub mod backend_mode;
+#[cfg(feature = "ledger-engine")]
+mod engine_anchor;
 pub mod fastswap_store;
 pub mod integrity;
 mod mempool_file;
@@ -484,11 +486,44 @@ impl NodeStore {
             .map_err(|error| parse_error(&self.data_dir.join(NODE_STATE_FILE), "node state", error))
     }
 
+    #[cfg(feature = "ledger-engine")]
+    pub fn require_engine_writer(&self) -> io::Result<()> {
+        self.ensure_writable()
+    }
+
+    #[cfg(feature = "ledger-engine")]
+    pub fn ledger_engine_seal_key(&self) -> [u8; 32] {
+        self.integrity_key
+            .mac(b"postfiat.ledger-engine.local-seal.v1", b"")[..32]
+            .try_into()
+            .unwrap()
+    }
+
+    #[cfg(feature = "ledger-engine")]
+    fn engine_parent(&self) -> io::Result<Option<Arc<LedgerState>>> {
+        if !self.data_dir.join(GENESIS_FILE).try_exists()? {
+            return Ok(None);
+        }
+        let genesis = self.read_genesis()?;
+        if genesis.ledger_engine_activation_height.is_none() {
+            return Ok(None);
+        }
+        self.transactional_store()?.meta()?;
+        let read = ENGINE_LEDGER_READER
+            .get()
+            .ok_or_else(|| io::Error::other("engine interpreter is not installed"))?;
+        read(self, &genesis).map(Some)
+    }
+
     pub fn write_ledger(&self, ledger: &LedgerState) -> io::Result<()> {
         self.write_json(self.data_dir.join(LEDGER_FILE), ledger)
     }
 
     pub fn read_ledger(&self) -> io::Result<LedgerState> {
+        #[cfg(feature = "ledger-engine")]
+        if let Some(ledger) = self.engine_parent()? {
+            return Ok(Arc::unwrap_or_clone(ledger));
+        }
         if self.transactional_storage_active()? {
             return self
                 .transactional_store()?
@@ -501,6 +536,10 @@ impl NodeStore {
     /// An immutable finalized base for block execution. Callers replay their
     /// speculative journal on a private copy before modifying the ledger.
     pub fn read_block_ledger(&self) -> io::Result<Arc<LedgerState>> {
+        #[cfg(feature = "ledger-engine")]
+        if let Some(ledger) = self.engine_parent()? {
+            return Ok(ledger);
+        }
         if self.transactional_storage_active()? {
             return self
                 .transactional_store()?
@@ -4704,4 +4743,13 @@ std::thread_local! { static WORK_COUNT: std::cell::Cell<u64> = const { std::cell
 #[cfg(feature = "admission-work-counts")]
 pub fn take_mempool_reads() -> u64 {
     WORK_COUNT.with(|n| n.replace(0))
+}
+
+#[cfg(feature = "ledger-engine")]
+type EngineLedgerReader = fn(&NodeStore, &Genesis) -> io::Result<Arc<LedgerState>>;
+#[cfg(feature = "ledger-engine")]
+static ENGINE_LEDGER_READER: std::sync::OnceLock<EngineLedgerReader> = std::sync::OnceLock::new();
+#[cfg(feature = "ledger-engine")]
+pub fn install_engine_ledger_reader(reader: EngineLedgerReader) {
+    let _ = ENGINE_LEDGER_READER.set(reader);
 }

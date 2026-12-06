@@ -7,6 +7,20 @@
 
 pub use postfiat_types::pftl_uniswap_route_state_hash;
 
+#[cfg(all(test, feature = "engine-fixture-audit"))]
+mod engine_fixture_audit;
+
+// Exercise the real dispatch paths, including fully qualified calls from nested fixtures.
+macro_rules! audit_ledger_fixture {
+    ($ledger:ident, $kind:expr, $call:expr) => {
+        #[cfg(all(test, feature = "engine-fixture-audit"))]
+        if let Some(result) = crate::engine_fixture_audit::compare($ledger, $kind, |$ledger| $call)
+        {
+            return result;
+        }
+    };
+}
+
 include!("entrypoints.rs");
 include!("recipient_format.rs");
 include!("fees_offer_planning.rs");

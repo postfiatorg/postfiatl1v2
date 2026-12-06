@@ -2756,3 +2756,506 @@ fn ambiguous_active_transactional_state_blocks_vote_without_mutation() {
     std::fs::remove_dir_all(data_dir).expect("remove active-storage vote-block fixture");
     std::fs::remove_dir_all(sweep_dir).expect("remove active-storage sweep fixture");
 }
+
+#[test]
+fn carried_over_genesis_and_raw_ledger_component_are_domain_bound() -> io::Result<()> {
+    use crate::state_commitment::ordered_history_state_root;
+    use postfiat_storage::OrderedHistoryCommitment;
+
+    let mut genesis = Genesis::new("carried-over-vector");
+    genesis.replicated_state_v2_activation_height = Some(1);
+    genesis.ordered_history_v2_activation_height = Some(1);
+    let legacy_json = genesis.to_json().unwrap();
+    assert!(!legacy_json.contains("ledger_engine"));
+    genesis.ledger_engine_row_version = Some(1);
+    assert!(genesis.validate().is_err());
+    genesis.ledger_engine_activation_height = Some(1);
+    assert_eq!(
+        Genesis::from_json(&genesis.to_json().unwrap()).unwrap(),
+        genesis
+    );
+
+    let genesis_digest = genesis_hash(&genesis);
+    let start = OrderedHistoryCommitment::genesis(
+        &genesis.chain_id,
+        &genesis_digest,
+        genesis.protocol_version,
+    )?;
+    let first = start.append("first")?;
+    let governance = GovernanceState::new(1);
+    let ledger = LedgerState::empty();
+    let shielded = ShieldedState::empty();
+    let bridge = BridgeState::empty();
+    let hash = |history: &OrderedHistoryCommitment, component| {
+        ordered_history_state_root(
+            &genesis,
+            &governance,
+            &ledger,
+            history,
+            &shielded,
+            &bridge,
+            component,
+        )
+    };
+    let root = [0xa5; 48];
+    assert!(hash(&first, None).is_err());
+    assert!(hash(&start, Some(&root)).is_err());
+    let mut wrong = first.clone();
+    wrong.chain_id.push('x');
+    assert!(hash(&wrong, Some(&root)).is_err());
+
+    // Independent SHA3-384 vector with a raw binary component between
+    // governance and the ordered-history fields.
+    assert_eq!(
+        hash(&first, Some(&root))?,
+        "c015844f2155213bf795f7051ee6c92ddc882a54042a7ce937419bf2acc7ed29314223d796f2d0b286ff18080eaf4eb6"
+    );
+    assert_ne!(hash(&first, Some(&root))?, hash(&first, Some(&[0; 48]))?);
+
+    let mut invalid_ledger = ledger;
+    invalid_ledger
+        .collected_private_fees
+        .insert("unknown-issued-series".into(), 1);
+    assert!(ordered_history_state_root(
+        &genesis,
+        &governance,
+        &invalid_ledger,
+        &first,
+        &shielded,
+        &bridge,
+        Some(&root)
+    )
+    .is_err());
+    let mut invalid_shielded = shielded;
+    invalid_shielded.pq_fixture = Some(postfiat_types::PqFixtureState {
+        commitments: vec![],
+        spent_serials: vec![],
+        root: String::new(),
+        reserve: 0,
+    });
+    assert!(ordered_history_state_root(
+        &genesis,
+        &governance,
+        &LedgerState::empty(),
+        &first,
+        &invalid_shielded,
+        &bridge,
+        Some(&root)
+    )
+    .is_err());
+    Ok(())
+}
+
+#[cfg(not(feature = "keyed-ledger"))]
+#[test]
+fn validator_without_engine_rejects_engine_genesis_before_initialization_or_signing() -> io::Result<()> {
+    let fixture = unique_test_dir("ledger-engine-profile-refusal");
+    std::fs::create_dir(&fixture)?;
+    let store = NodeStore::new(&fixture);
+    let mut genesis = Genesis::new("carried-over-validator");
+    genesis.replicated_state_v2_activation_height = Some(1);
+    genesis.ordered_history_v2_activation_height = Some(1);
+    genesis.ledger_engine_activation_height = Some(1);
+    genesis.ledger_engine_row_version = Some(1);
+    store.write_genesis(&genesis)?;
+    let genesis_file = fixture.join("input.json");
+    std::fs::write(&genesis_file, genesis.to_json().expect("serialize genesis"))?;
+    let data_dir = fixture.join("validator");
+    let init_error = init_from_genesis_file(InitFromGenesisFileOptions {
+        data_dir: data_dir.clone(),
+        node_id: "validator-0".into(),
+        genesis_file,
+    })
+    .expect_err("refuse a validator without a signing-compatible row projection");
+    assert_eq!(
+        init_error.kind(),
+        io::ErrorKind::Unsupported,
+        "{init_error}"
+    );
+    assert!(!data_dir.exists());
+    let guard_error =
+        crate::storage_vote_guard::require_unambiguous_storage_for_vote(&fixture, 1, None)
+            .expect_err("refuse to sign this genesis even from a preexisting data directory");
+    assert!(
+        guard_error
+            .to_string()
+            .contains("requires a keyed-ledger node"),
+        "{guard_error}"
+    );
+    std::fs::remove_dir_all(fixture)
+}
+
+#[cfg(feature = "keyed-ledger")]
+fn engine_test_genesis() -> Genesis {
+    let mut genesis = Genesis::new("engine-activation-test");
+    genesis.ordered_history_v2_activation_height = Some(1);
+    genesis.replicated_state_v2_activation_height = Some(1);
+    genesis.ledger_engine_row_version = Some(1);
+    genesis.ledger_engine_activation_height = Some(1);
+    genesis
+}
+
+#[cfg(feature = "keyed-ledger")]
+#[test]
+fn engine_genesis_and_certified_transfer() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let genesis = engine_test_genesis();
+    for height in [None, Some(0), Some(2)] {
+        let mut wrong = genesis.clone();
+        wrong.replicated_state_v2_activation_height = height;
+        assert!(wrong.validate().is_err());
+        wrong = genesis.clone();
+        wrong.ordered_history_v2_activation_height = height;
+        assert!(wrong.validate().is_err());
+    }
+    init_with_genesis(dir.path().to_owned(), "validator-0".into(), genesis.clone())?;
+    let store = NodeStore::new(dir.path());
+    let ledger = store.read_ledger()?;
+    assert_eq!(ledger.accounts.len(), 1);
+    assert!(store.transactional_store()?.ledger()?.is_none());
+    crate::storage_vote_guard::require_unambiguous_storage_for_vote(dir.path(), 1, Some("genesis"))?;
+    let journal = backend_equivalence_transfer_journal(&store, &genesis);
+    crate::storage_commit::apply_transactional_ordered_commit_delta(&store, &genesis, &journal, Some(1))?;
+    assert_ne!(store.read_ledger()?, ledger);
+    let tip = store.read_chain_tip()?;
+    assert_eq!(tip.height, 1);
+    assert_eq!(tip.state_root, current_replicated_state_root(&store, &genesis)?);
+    crate::storage_vote_guard::require_unambiguous_storage_for_vote(dir.path(), 2, Some(&tip.block_hash))?;
+    Ok(())
+}
+
+#[cfg(feature = "keyed-ledger")]
+#[test]
+fn engine_commit_crash_child() -> io::Result<()> {
+    let Some(dir) = std::env::var_os("POSTFIAT_TEST_ENGINE_CHILD_DIR") else { return Ok(()); };
+    let dir = PathBuf::from(dir);
+    let genesis = engine_test_genesis();
+    init_with_genesis(dir.clone(), "validator-0".into(), genesis.clone())?;
+    let store = NodeStore::new(&dir);
+    let journal = backend_equivalence_transfer_journal(&store, &genesis);
+    crate::storage_commit::apply_transactional_ordered_commit_delta(&store, &genesis, &journal, Some(1))?;
+    crate::keyed_ledger::forget_test_parent(&dir)?;
+    let journal = backend_equivalence_transfer_journal(&store, &genesis);
+    std::fs::write(dir.join("test-expectation.json"), serde_json::to_vec(&journal)?)?;
+    std::env::set_var("POSTFIAT_TEST_ENGINE_COMMIT_CUT", std::env::var("POSTFIAT_TEST_ENGINE_TARGET").unwrap());
+    crate::storage_commit::apply_transactional_ordered_commit_delta(&store, &genesis, &journal, Some(1))?;
+    Ok(())
+}
+
+#[cfg(feature = "keyed-ledger")]
+#[test]
+fn engine_commit_recovers_each_process_exit() -> io::Result<()> {
+    let genesis = engine_test_genesis();
+    crate::state_commitment::require_validator_ledger_profile(&genesis)?;
+    // Cargo can replace a linked test binary while this parent is running.
+    // Re-exec the kernel's reference to the running image when available.
+    #[cfg(target_os = "linux")]
+    let executable = PathBuf::from("/proc/self/exe");
+    #[cfg(not(target_os = "linux"))]
+    let executable = std::env::current_exe()?;
+    for cut in 1..256 {
+        let dir = tempfile::tempdir()?;
+        let status = std::process::Command::new(&executable)
+            .args(["--exact", "tests::replicated_state_activation::engine_commit_crash_child", "--nocapture"])
+            .env("POSTFIAT_TEST_ENGINE_CHILD_DIR", dir.path())
+            .env("POSTFIAT_TEST_ENGINE_TARGET", cut.to_string())
+            .output()?;
+        assert!(status.status.success() || std::os::unix::process::ExitStatusExt::signal(&status.status) == Some(libc::SIGKILL), "child {cut}: {}", String::from_utf8_lossy(&status.stderr));
+        if status.status.success() {
+            // Simulate a torn final sector with the entire signed evidence body present.
+            // The interpreter can validate the evidence before the WAL publishes the view.
+            let wal = dir.path().join("ledger-engine/wal/0000000000000002");
+            let file = std::fs::OpenOptions::new().write(true).open(wal)?;
+            file.set_len(file.metadata()?.len() - 1)?;
+            file.sync_all()?;
+        }
+        let journal: OrderedCommitDeltaJournal = serde_json::from_reader(std::fs::File::open(dir.path().join("test-expectation.json"))?)?;
+        let store = NodeStore::new(dir.path());
+        // Redb repairs an interrupted write only on a writer handle.
+        drop(store.transactional_store()?);
+        let reader = NodeStore::try_new_read_only(dir.path())?;
+        let pending = reader.transactional_store()?.engine_recovery_snapshot()?.1;
+        if pending {
+            assert!(reader.read_chain_tip().is_err());
+            assert!(reader.read_governance().is_err());
+            assert!(reader.read_blocks().is_err());
+        }
+        drop(reader);
+        if pending { crate::keyed_ledger::runtime::verify_pending_redo_for_test(&store, &genesis)?; }
+        crate::keyed_ledger::recover_before_service(dir.path())?;
+        let tip = store.read_chain_tip()?;
+        crate::storage_vote_guard::require_unambiguous_storage_for_vote(dir.path(), tip.height+1, Some(&tip.block_hash))?;
+        if tip.height == 1 {
+            crate::storage_commit::apply_transactional_ordered_commit_delta(&store, &genesis, &journal, Some(1))?;
+        }
+        assert_eq!(store.read_ledger()?, journal.ledger.unwrap());
+        assert_eq!(store.read_chain_tip()?.state_root, journal.block.header.state_root);
+        assert_eq!(store.transactional_store()?.block(2)?.unwrap(), journal.block);
+        assert_eq!(current_replicated_state_root(&store, &genesis)?, journal.block.header.state_root);
+        if status.status.success() {
+            assert!(cut > 3);
+            println!("Verified {} cross-store process-exit boundaries and a torn signed WAL record", cut-1);
+            return Ok(());
+        }
+    }
+    panic!("cross-store commit exceeded crash-test budget")
+}
+
+#[cfg(feature = "keyed-ledger")]
+#[test]
+fn engine_checkpoint_uses_pinned_committee_and_all_domains() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let data = tmp.path().join("source");
+    let genesis = engine_test_genesis();
+    let genesis_file = tmp.path().join("genesis.json");
+    std::fs::write(&genesis_file, genesis.to_json().map_err(invalid_data)?)?;
+    init_with_genesis(data.clone(), "validator-0".into(), genesis.clone())?;
+    let store = NodeStore::new(&data);
+    let journal = backend_equivalence_transfer_journal(&store, &genesis);
+    crate::storage_commit::apply_transactional_ordered_commit_delta(&store, &genesis, &journal, Some(1))?;
+    let snapshot = tmp.path().join("cut");
+    let cut = crate::keyed_ledger::export_checkpoint(&data, &snapshot)?;
+    let registry = data.join(VALIDATOR_REGISTRY_GENESIS_FILE);
+    let import = |dest: &Path, registry: &Path| crate::keyed_ledger::import_checkpoint(
+        dest, &snapshot, "receiver", &genesis_file, &data.join(FAUCET_ACCOUNT_FILE), registry, &cut.state_root);
+    let dest = tmp.path().join("receiver");
+    assert_eq!(import(&dest, &registry)?, cut);
+    let receiver = NodeStore::new(&dest);
+    assert_eq!(receiver.read_ledger()?, store.read_ledger()?);
+    assert_eq!(receiver.read_receipts()?, store.read_receipts()?);
+    crate::storage_vote_guard::require_unambiguous_storage_for_vote(&dest, 2, Some(&cut.block_hash))?;
+    let other = tmp.path().join("other");
+    init_with_genesis(other.clone(), "other".into(), genesis)?;
+    let reject = tmp.path().join("reject");
+    assert!(import(&reject, &other.join(VALIDATOR_REGISTRY_GENESIS_FILE)).is_err());
+    assert!(!reject.exists());
+    let record = snapshot.join("0000000000000001.json");
+    let mut bytes: serde_json::Value = serde_json::from_reader(std::fs::File::open(&record)?)?;
+    bytes["wrapped"] = "00".repeat(48).into();
+    std::fs::write(record, serde_json::to_vec(&bytes)?)?;
+    assert!(import(&reject, &registry).is_err());
+    assert!(!reject.exists());
+    Ok(())
+}
+
+#[cfg(feature = "keyed-ledger")]
+#[test]
+fn restart_recovery_restores_registry_mirror() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let genesis = engine_test_genesis();
+    init_with_genesis(dir.path().into(), "validator-0".into(), genesis.clone())?;
+    let store = NodeStore::new(dir.path());
+    let journal = backend_equivalence_transfer_journal(&store, &genesis);
+    crate::storage_commit::apply_transactional_ordered_commit_delta(&store, &genesis, &journal, Some(1))?;
+    let path = dir.path().join(VALIDATOR_REGISTRY_FILE);
+    let expected = read_validator_registry_file(&path)?;
+    std::fs::remove_file(&path)?;
+    crate::keyed_ledger::recover_before_service(dir.path())?;
+    assert_eq!(read_validator_registry_file(&path)?, expected);
+    Ok(())
+}
+
+#[cfg(feature = "keyed-ledger")]
+#[test]
+fn live_and_replay_execution_parity_checks_candidate_before_publication() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let genesis = engine_test_genesis();
+    init_with_genesis(dir.path().into(), "validator-0".into(), genesis.clone())?;
+    let store = NodeStore::new(dir.path());
+    let mut journal = backend_equivalence_transfer_journal(&store, &genesis);
+    journal.ledger = Some(store.read_ledger()?);
+    assert!(crate::storage_commit::apply_transactional_ordered_commit_delta(&store, &genesis, &journal, Some(1)).is_err());
+    assert_eq!(store.read_chain_tip()?.height, 0);
+    Ok(())
+}
+
+#[cfg(feature = "keyed-ledger")]
+#[test]
+fn live_and_replay_execution_parity_checks_domain_size_before_root() {
+    let genesis = engine_test_genesis();
+    let governance = GovernanceState::new(genesis.validator_count);
+    let ledger = LedgerState::empty();
+    let shielded = ShieldedState::empty();
+    let mut bridge = BridgeState::empty();
+    // Each NUL occupies six JSON bytes. Exercise the estimator with typed state only.
+    bridge.replay_cache.push("\0".repeat(postfiat_storage::MAX_STATE_FILE_BYTES as usize / 6 + 1));
+    let proposal = BlockProposalPlan { genesis: &genesis, governance: &governance,
+        ledger: &ledger, ordered_batches: &[], ordered_history: None, shielded: &shielded, bridge: &bridge,
+        block_height: 1, parent_hash: "genesis".into(), view: 0, batch_kind: BATCH_KIND_TRANSPARENT,
+        batch_id: "test", payload: &(), receipts: &[], fastpay_pre_state_effects: vec![] };
+    let commit = OrderedCommitPlan { genesis: &genesis, governance: &governance, ledger: &ledger,
+        ordered_batches: &[], ordered_history: None, shielded: &shielded, bridge: &bridge, block_height: 1,
+        parent_hash: "genesis".into(), batch_kind: BATCH_KIND_TRANSPARENT, batch_id: "test", payload: &(),
+        batch_receipts: &[], archived_payload_json: None, validator_keys: None, external_certificate: None,
+        external_validator_registry: None, external_certificate_preverified: false, historical_replay: None,
+        certificate_validators: &[], fastpay_pre_state_effects: &[] };
+    for result in [crate::block_state_work::proposal_root(&proposal), crate::block_state_work::commit_root(&commit, &[])] {
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("replicated bridge state"), "{error}");
+    }
+}
+
+#[cfg(feature = "keyed-ledger")]
+#[test]
+fn checkpoint_format_reopens_only_the_certified_suffix() -> io::Result<()> {
+    let genesis = engine_test_genesis();
+    let dir = tempfile::tempdir()?;
+    init_with_genesis(dir.path().into(), "validator-0".into(), genesis.clone())?;
+    let store = NodeStore::new(dir.path());
+    for height in 1..=2 {
+        let journal = backend_equivalence_transfer_journal(&store, &genesis);
+        let heights = crate::keyed_ledger::trace_executions(|| {
+            crate::storage_commit::apply_transactional_ordered_commit_delta(&store, &genesis, &journal, Some(1))?;
+            Ok(())
+        })?;
+        assert_eq!(heights, vec![height], "live and replay execution parity");
+    }
+    let heights = crate::keyed_ledger::trace_executions(|| {
+        crate::keyed_ledger::forget_test_parent(dir.path())?;
+        crate::keyed_ledger::recover_before_service(dir.path())
+    })?;
+    assert_eq!(heights, vec![2]);
+    Ok(())
+}
+
+#[cfg(feature = "keyed-ledger")]
+#[test]
+fn background_checkpoint() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let genesis = engine_test_genesis();
+    init_with_genesis(dir.path().into(), "validator-0".into(), genesis.clone())?;
+    let store = NodeStore::new(dir.path());
+    let engine = dir.path().join("ledger-engine");
+    let original = std::fs::read(engine.join("CURRENT"))?;
+    let barrier = std::fs::File::open(engine.join("archive"))?;
+    barrier.lock()?;
+    let journal = backend_equivalence_transfer_journal(&store, &genesis);
+    crate::storage_commit::apply_transactional_ordered_commit_delta(&store, &genesis, &journal, Some(1))?;
+    assert_eq!(store.read_chain_tip()?.height, 1);
+    assert_eq!(std::fs::read(engine.join("CURRENT"))?, original);
+    drop(barrier);
+    crate::keyed_ledger::recover_before_service(dir.path())?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::fs::read(engine.join("CURRENT"))? == original {
+        assert!(std::time::Instant::now() < deadline, "background checkpoint");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(store.read_chain_tip()?.state_root, journal.block.header.state_root);
+    Ok(())
+}
+
+#[cfg(feature = "keyed-ledger")]
+#[test]
+fn background_checkpoint_after_restart_recovery() -> io::Result<()> {
+    for reopen in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let genesis = engine_test_genesis();
+        init_with_genesis(dir.path().into(), "validator-0".into(), genesis.clone())?;
+        let store = NodeStore::new(dir.path());
+        let apply = || {
+            let journal = backend_equivalence_transfer_journal(&store, &genesis);
+            crate::storage_commit::apply_transactional_ordered_commit_delta(&store, &genesis, &journal, Some(1))
+        };
+        apply()?;
+        let base = crate::keyed_ledger::export_checkpoint(dir.path(), &dir.path().join("first"))?;
+        let barrier = std::fs::File::open(dir.path().join("ledger-engine/archive"))?;
+        barrier.lock()?;
+        apply()?;
+        if reopen {
+            crate::keyed_ledger::forget_test_parent(dir.path())?;
+            crate::keyed_ledger::recover_before_service(dir.path())?;
+        }
+        apply()?;
+        apply()?;
+        crate::keyed_ledger::FULL_RESTORES.lock().unwrap().insert(base.block_hash.clone(), 0);
+        drop(barrier);
+        let cut = crate::keyed_ledger::export_checkpoint(dir.path(), &dir.path().join("second"))?;
+        assert_eq!(cut.height, 4);
+        let restores = crate::keyed_ledger::FULL_RESTORES.lock().unwrap().remove(&base.block_hash);
+        assert_eq!(restores, Some(0), "background checkpoint");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "keyed-ledger")]
+#[test]
+fn background_checkpoint_restart_recovery() -> io::Result<()> {
+    use std::os::unix::process::ExitStatusExt;
+    for stage in [
+        "segment switch", "checkpoint staging create", "archive rename", "pack sync",
+        "generation rename", "anchor chunk", "anchor manifest", "pointer temp create",
+        "pointer sync", "pointer close", "pointer rename", "retired unlink",
+    ] {
+        let dir = tempfile::tempdir()?;
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "tests::replicated_state_activation::background_checkpoint_child"])
+            .env("POSTFIAT_TEST_ENGINE_CHILD_DIR", dir.path())
+            .env("POSTFIAT_TEST_CHECKPOINT_TARGET", stage)
+            .output()?;
+        assert_eq!(output.status.signal(), Some(libc::SIGKILL), "{stage}: {}", String::from_utf8_lossy(&output.stdout));
+        let store = NodeStore::new(dir.path());
+        crate::keyed_ledger::recover_before_service(dir.path())?;
+        let tip = store.read_chain_tip()?;
+        assert_eq!(tip.height, 1, "{stage}");
+        assert_eq!(tip.state_root, std::fs::read_to_string(dir.path().join("expected-root"))?, "{stage}");
+        crate::storage_vote_guard::require_unambiguous_storage_for_vote(dir.path(), 2, Some(&tip.block_hash))?;
+        crate::keyed_ledger::forget_test_parent(dir.path())?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "keyed-ledger")]
+#[test]
+fn background_checkpoint_child() -> io::Result<()> {
+    let Some(dir) = std::env::var_os("POSTFIAT_TEST_ENGINE_CHILD_DIR") else {return Ok(());};
+    let dir = PathBuf::from(dir);
+    let genesis = engine_test_genesis();
+    init_with_genesis(dir.clone(), "validator-0".into(), genesis.clone())?;
+    let store = NodeStore::new(&dir);
+    let journal = backend_equivalence_transfer_journal(&store, &genesis);
+    std::fs::write(dir.join("expected-root"), &journal.block.header.state_root)?;
+    std::env::set_var("POSTFIAT_TEST_CHECKPOINT_STAGE", std::env::var("POSTFIAT_TEST_CHECKPOINT_TARGET").unwrap());
+    crate::storage_commit::apply_transactional_ordered_commit_delta(&store, &genesis, &journal, Some(1))?;
+    crate::keyed_ledger::forget_test_parent(&dir)
+}
+
+#[cfg(feature = "keyed-ledger")]
+#[test]
+fn checkpoint_format_publication() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let genesis = engine_test_genesis();
+    init_with_genesis(dir.path().into(), "validator-0".into(), genesis.clone())?;
+    let store = NodeStore::new(dir.path());
+    let journal = backend_equivalence_transfer_journal(&store, &genesis);
+    crate::storage_commit::apply_transactional_ordered_commit_delta(&store, &genesis, &journal, Some(1))?;
+    crate::keyed_ledger::forget_test_parent(dir.path())?;
+    drop(store);
+    let reader = NodeStore::try_new_read_only(dir.path())?;
+    assert_eq!(reader.read_chain_tip()?.height, 1);
+    let pointer = dir.path().join("ledger-engine/CURRENT");
+    let original = std::fs::read(&pointer)?;
+    std::fs::write(&pointer, &original[..1])?;
+    let served = [
+        ("service", crate::keyed_ledger::check_service_publication(dir.path()).is_ok()),
+        ("tip", reader.read_chain_tip().is_ok()), ("blocks", reader.read_blocks().is_ok()),
+        ("governance", reader.read_governance().is_ok()), ("bridge", reader.read_bridge().is_ok()),
+        ("shielded", reader.read_shielded().is_ok()), ("ledger", reader.read_ledger().is_ok()),
+    ];
+    assert!(served.iter().all(|(_, ok)| !ok), "checkpoint format: {served:?}");
+    std::fs::write(&pointer, &original)?;
+    assert_eq!(reader.read_chain_tip()?.height, 1);
+    let engine = dir.path().join("ledger-engine");
+    let rows = engine.join("gen").join(bytes_to_hex(&original)).join("rows");
+    let wal = engine.join("wal/0000000000000002");
+    for component in [rows, wal] {
+        let bytes = std::fs::read(&component)?;
+        let mut incomplete = bytes.clone();
+        if let Some(byte) = incomplete.last_mut() { *byte ^= 1; } else { incomplete.push(1); }
+        std::fs::write(&component, incomplete)?;
+        assert!(reader.read_chain_tip().is_err());
+        assert!(reader.read_ledger().is_err());
+        std::fs::write(&component, bytes)?;
+        assert_eq!(reader.read_chain_tip()?.height, 1);
+    }
+    Ok(())
+}
