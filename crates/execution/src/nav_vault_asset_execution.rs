@@ -7958,6 +7958,9 @@ fn apply_vault_bridge_burn_to_redeem(
         block_height,
     )
     .map_err(|error| ("bad_vault_bridge_redemption", error))?;
+    if let Some(intent) = transaction.account_intent() {
+        redemption.bind_creation_intent(intent).map_err(|error| ("bad_vault_bridge_redemption", error))?;
+    }
     // The owner and minimum rules are second-release rules.
     if solana_exit && second && !solana_destination_owner_is_wallet(&operation.destination_ref) {
         return Err((

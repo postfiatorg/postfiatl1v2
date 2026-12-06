@@ -3211,6 +3211,9 @@ pub fn pftl_chain_numeric_id(chain_id: &str) -> Result<u64, String> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultBridgeRedemption {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    pub creation_intent: Option<root_accounts::AccountIntent>,
     pub redemption_id: String,
     pub owner: String,
     pub owner_sequence: u64,
@@ -3350,6 +3353,7 @@ impl VaultBridgeRedemption {
         let withdrawal_packet_evm_digest =
             vault_bridge_withdrawal_packet_evm_digest(&withdrawal_packet)?;
         let redemption = Self {
+            creation_intent: None,
             redemption_id,
             owner,
             owner_sequence,
@@ -3519,10 +3523,30 @@ impl VaultBridgeRedemption {
         Ok(())
     }
 
+    pub fn bind_creation_intent(&mut self, intent: root_accounts::AccountIntent) -> Result<(), String> {
+        if self.withdrawal_packet.burn_tx_id != intent.id {
+            return Err("withdrawal packet must reference its creating intent".into());
+        }
+        let id = intent.object_id(b"postfiat.vault-bridge-redemption.v2")?;
+        let mut packet = self.withdrawal_packet.clone();
+        packet.withdrawal_id.clone_from(&id);
+        let packet_hash = vault_bridge_withdrawal_packet_hash(&packet)?;
+        let digest = vault_bridge_withdrawal_packet_evm_digest(&packet)?;
+        self.withdrawal_packet = packet;
+        self.withdrawal_packet_hash = packet_hash;
+        self.withdrawal_packet_evm_digest = digest;
+        self.redemption_id = id;
+        self.creation_intent = Some(intent);
+        Ok(())
+    }
+
     pub fn validate_for_chain(&self, chain_id: &str) -> Result<(), String> {
         self.validate_in(Some(chain_id))?;
-        let expected =
-            vault_bridge_redemption_id(chain_id, &self.owner, &self.asset_id, self.owner_sequence)?;
+        let expected = match &self.creation_intent {
+            Some(intent) if intent.id == self.withdrawal_packet.burn_tx_id => intent.object_id(b"postfiat.vault-bridge-redemption.v2")?,
+            Some(_) => return Err("vault withdrawal has an inconsistent creating intent".into()),
+            None => vault_bridge_redemption_id(chain_id, &self.owner, &self.asset_id, self.owner_sequence)?,
+        };
         if self.redemption_id != expected {
             return Err(
                 "vault_bridge_redemption.redemption_id does not match chain, owner, asset, and sequence"
@@ -3560,6 +3584,9 @@ impl VaultBridgeRedemption {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NavRedemption {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    pub creation_intent: Option<root_accounts::AccountIntent>,
     pub redemption_id: String,
     pub owner: String,
     pub owner_sequence: u64,
@@ -3639,6 +3666,7 @@ impl NavRedemption {
         let redemption_claim = nav_amount_claim_ceil(amount, nav_per_unit, unit_scale)
             .map_err(|error| format!("nav_redemption claim invalid: {error}"))?;
         let redemption = Self {
+            creation_intent: None,
             redemption_id,
             owner,
             owner_sequence,
@@ -3712,8 +3740,10 @@ impl NavRedemption {
 
     pub fn validate_for_chain(&self, chain_id: &str) -> Result<(), String> {
         self.validate()?;
-        let expected_id =
-            nav_redemption_id(chain_id, &self.owner, &self.asset_id, self.owner_sequence)?;
+        let expected_id = match &self.creation_intent {
+            Some(intent) => intent.object_id(b"postfiat.nav-redemption.v2")?,
+            None => nav_redemption_id(chain_id, &self.owner, &self.asset_id, self.owner_sequence)?,
+        };
         if self.redemption_id != expected_id {
             return Err(
                 "nav_redemption.redemption_id does not match chain, owner, asset, and sequence"

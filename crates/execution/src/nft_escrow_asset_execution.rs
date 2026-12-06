@@ -3393,12 +3393,11 @@ fn apply_asset_operation(
                     "nav redeem amount exceeds owner balance".to_string(),
                 ));
             }
-            let redemption_id = nav_redemption_id(
-                &genesis.chain_id,
-                &operation.owner,
-                &operation.asset_id,
-                transaction.unsigned.sequence,
-            )
+            let intent = transaction.account_intent();
+            let redemption_id = match &intent {
+                Some(origin) => origin.object_id(b"postfiat.nav-redemption.v2"),
+                None => nav_redemption_id(&genesis.chain_id, &operation.owner, &operation.asset_id, transaction.unsigned.sequence),
+            }
             .map_err(|error| ("bad_nav_redemption", error))?;
             if ledger
                 .nav_redemptions
@@ -3424,6 +3423,8 @@ fn apply_asset_operation(
                 operation.reserve_packet_hash.clone(),
             )
             .map_err(|error| ("bad_nav_redemption", error))?;
+            redemption.redemption_id = redemption_id;
+            redemption.creation_intent = intent;
             if nav_profile_for_asset(ledger, &nav_asset).is_some() {
                 redemption.created_at_height = block_height;
             }

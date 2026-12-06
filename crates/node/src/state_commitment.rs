@@ -2440,8 +2440,12 @@ pub(super) fn append_trustline(bytes: &mut Vec<u8>, prefix: &str, trustline: &Tr
     );
 }
 
-pub(super) fn append_escrow(bytes: &mut Vec<u8>, prefix: &str, escrow: &Escrow) {
-    if let Some(intent) = &escrow.creation_intent {
+fn append_creation_intent(
+    bytes: &mut Vec<u8>,
+    prefix: &str,
+    intent: Option<&postfiat_types::root_accounts::AccountIntent>,
+) {
+    if let Some(intent) = intent {
         append_canonical_u8(
             bytes,
             &format!("{prefix}.creation_hash"),
@@ -2452,6 +2456,10 @@ pub(super) fn append_escrow(bytes: &mut Vec<u8>, prefix: &str, escrow: &Escrow) 
         );
         append_canonical_str(bytes, &format!("{prefix}.creation_intent"), &intent.id);
     }
+}
+
+pub(super) fn append_escrow(bytes: &mut Vec<u8>, prefix: &str, escrow: &Escrow) {
+    append_creation_intent(bytes, prefix, escrow.creation_intent.as_ref());
     append_canonical_str(bytes, &format!("{prefix}.escrow_id"), &escrow.escrow_id);
     append_canonical_str(bytes, &format!("{prefix}.owner"), &escrow.owner);
     append_canonical_u64(
@@ -2513,17 +2521,7 @@ pub(super) fn append_nft(bytes: &mut Vec<u8>, prefix: &str, nft: &NftDefinition)
 }
 
 pub(super) fn append_offer(bytes: &mut Vec<u8>, prefix: &str, offer: &Offer) {
-    if let Some(intent) = &offer.creation_intent {
-        append_canonical_u8(
-            bytes,
-            &format!("{prefix}.creation_hash"),
-            match intent.chain_hash {
-                postfiat_types::root_accounts::ChainHash::Sha3_384 => 1,
-                postfiat_types::root_accounts::ChainHash::Sha384 => 2,
-            },
-        );
-        append_canonical_str(bytes, &format!("{prefix}.creation_intent"), &intent.id);
-    }
+    append_creation_intent(bytes, prefix, offer.creation_intent.as_ref());
     append_canonical_str(bytes, &format!("{prefix}.offer_id"), &offer.offer_id);
     append_canonical_str(bytes, &format!("{prefix}.owner"), &offer.owner);
     append_canonical_u64(
@@ -3633,6 +3631,7 @@ pub(super) fn append_vault_bridge_redemption(
     redemption: &VaultBridgeRedemption,
     legacy_domainless_withdrawal_packet: bool,
 ) {
+    append_creation_intent(bytes, prefix, redemption.creation_intent.as_ref());
     append_canonical_str(
         bytes,
         &format!("{prefix}.redemption_id"),
@@ -4866,6 +4865,7 @@ pub(super) fn append_owned_object(bytes: &mut Vec<u8>, prefix: &str, object: &Ow
 }
 
 pub(super) fn append_nav_redemption(bytes: &mut Vec<u8>, prefix: &str, redemption: &NavRedemption) {
+    append_creation_intent(bytes, prefix, redemption.creation_intent.as_ref());
     append_canonical_str(
         bytes,
         &format!("{prefix}.redemption_id"),
