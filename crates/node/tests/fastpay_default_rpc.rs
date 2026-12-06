@@ -822,6 +822,15 @@ fn receipt_snapshot_integrity_error_is_returned_not_replaced_by_a_direct_read() 
 }
 
 #[cfg(feature = "new-devnet-accounts")]
+fn request_test_governance() -> postfiat_types::root_accounts::GovernanceRoster {
+    let governor = postfiat_rpc_sdk::root_accounts::GovernanceBackup::generate().unwrap();
+    postfiat_types::root_accounts::GovernanceRoster {
+        members: vec![governor.member("request-governor".into())],
+        threshold: 1,
+    }
+}
+
+#[cfg(feature = "new-devnet-accounts")]
 #[test]
 fn guarded_request_size_limits() {
     use postfiat_crypto_provider::{
@@ -857,6 +866,7 @@ fn guarded_request_size_limits() {
     let data_dir = root_dir.join("chain");
     let mut genesis = Genesis::new_with_validator_count("request-size-test", 1);
     genesis.root_account_hash = Some(ChainHash::Sha3_384);
+    genesis.account_governance = Some(request_test_governance());
     let domain = Domain {
         chain_id: genesis.chain_id.clone(),
         chain_hash: ChainHash::Sha3_384,
@@ -1266,6 +1276,27 @@ fn guarded_request_size_limits() {
             batch.fastlane_primary_transactions.as_slice(),
             std::slice::from_ref(tx)
         );
+        if serde_json::to_vec(tx).unwrap().len() > postfiat_mempool_dag::MAX_BATCH_PAYLOAD_BYTES {
+            let domain = postfiat_mempool_dag::MempoolBatchDomain {
+                root_accounts: true,
+                account_verification_units: genesis.account_verification_units,
+                chain_id: genesis.chain_id.clone(),
+                genesis_hash: genesis_hash(&genesis),
+                protocol_version: genesis.protocol_version,
+            };
+            let budget = |candidate: &TransactionBatch, external| {
+                postfiat_mempool_dag::check_account_budget_with_external_work(
+                    &domain,
+                    candidate,
+                    |_| true,
+                    external,
+                )
+            };
+            assert!(budget(&batch, 1).is_err());
+            let mut mixed = batch.clone();
+            mixed.fastlane_primary_transactions.push(tx.clone());
+            assert!(budget(&mixed, 0).is_err());
+        }
         let receipts = apply_batch(ApplyBatchOptions {
             data_dir: dir.into(),
             batch_file,
@@ -1478,6 +1509,7 @@ fn everyday_public_key_read_requests() {
         let genesis_file = root.join("genesis.json");
         let mut genesis = Genesis::new_with_validator_count("owner-read-test", 4);
         genesis.root_account_hash = enabled.then_some(ChainHash::Sha3_384);
+        genesis.account_governance = enabled.then(request_test_governance);
         fs::write(&genesis_file, serde_json::to_vec(&genesis).unwrap()).unwrap();
         init_chain_from_genesis_file(
             InitFromGenesisFileOptions {
@@ -1568,6 +1600,7 @@ fn request_file_profile_follows_effective_data_dir() {
     for (data_dir, enabled) in [(&chain, true), (&legacy, false)] {
         let mut genesis = Genesis::new_with_validator_count("file-read-test", 1);
         genesis.root_account_hash = enabled.then_some(ChainHash::Sha3_384);
+        genesis.account_governance = enabled.then(request_test_governance);
         let file = parent.join("genesis.json");
         fs::write(&file, serde_json::to_vec(&genesis).unwrap()).unwrap();
         init_chain_from_genesis_file(

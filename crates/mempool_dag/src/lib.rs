@@ -488,6 +488,21 @@ fn account_verification_units(batch: &TransactionBatch) -> u64 {
     units.saturating_mul(2)
 }
 
+fn isolated_profile_primary<'a>(
+    domain: &MempoolBatchDomain,
+    batch: &'a TransactionBatch,
+) -> Option<&'a postfiat_types::FastLanePrimaryTransactionV1> {
+    match batch.fastlane_primary_transactions.as_slice() {
+        [tx] if batch.transaction_count() == 1
+            && tx.canonical_byte_limit(domain.root_accounts)
+                == postfiat_types::MAX_ROOT_FASTPAY_REQUEST_BYTES =>
+        {
+            Some(tx)
+        }
+        _ => None,
+    }
+}
+
 // A selected profile reserves a paid edit and a ticket redemption in different
 // parts of the existing payload. Both still pay the full verification work.
 fn check_account_budget(
@@ -576,6 +591,17 @@ pub fn check_account_budget_with_external_work(
         return Err(AvailabilityError::new(
             "batch exceeds regular account verification budget",
         ));
+    }
+    // A single profile-sized primary has its own transport limit. Keep the
+    // regular byte reservation for mixed payloads and accompanying direct work.
+    if let Some(tx) = isolated_profile_primary(domain, batch).filter(|_| external_units == 0) {
+        let bytes = serde_json::to_vec(tx).map_err(|e| AvailabilityError::new(e.to_string()))?;
+        if bytes.len() > postfiat_types::MAX_ROOT_FASTPAY_REQUEST_BYTES {
+            return Err(AvailabilityError::new(
+                "isolated primary exceeds its account byte budget",
+            ));
+        }
+        return Ok(());
     }
     let bytes = serde_json::to_vec(batch)
         .map_err(|e| AvailabilityError::new(e.to_string()))?
@@ -790,21 +816,17 @@ fn reference_for_batch_with_fastlane_primary(
     ))
     .map_err(|error| AvailabilityError::new(error.to_string()))?;
     // The proposer isolates a recovery larger than the ordinary compact batch cap.
-    let limit = match batch.fastlane_primary_transactions.as_slice() {
-        [tx] if batch.transaction_count() == 1
-            && tx.canonical_byte_limit(domain.root_accounts)
-                == postfiat_types::MAX_ROOT_FASTPAY_REQUEST_BYTES =>
-        {
-            // Each of the eight transaction families adds a comma and a pair of brackets.
-            let header = serde_json::to_vec(&(
-                &domain.chain_id,
-                &domain.genesis_hash,
-                domain.protocol_version,
-            ))
-            .map_err(|error| AvailabilityError::new(error.to_string()))?;
-            postfiat_types::MAX_ROOT_FASTPAY_REQUEST_BYTES + header.len() + 8 * 3
-        }
-        _ => MAX_BATCH_PAYLOAD_BYTES,
+    let limit = if isolated_profile_primary(domain, batch).is_some() {
+        // Each of the eight transaction families adds a comma and a pair of brackets.
+        let header = serde_json::to_vec(&(
+            &domain.chain_id,
+            &domain.genesis_hash,
+            domain.protocol_version,
+        ))
+        .map_err(|error| AvailabilityError::new(error.to_string()))?;
+        postfiat_types::MAX_ROOT_FASTPAY_REQUEST_BYTES + header.len() + 8 * 3
+    } else {
+        MAX_BATCH_PAYLOAD_BYTES
     };
     if payload.len() > limit {
         return Err(AvailabilityError::new(format!(
