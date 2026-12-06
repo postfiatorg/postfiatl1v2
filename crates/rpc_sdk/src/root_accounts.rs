@@ -118,6 +118,20 @@ impl RootBackup {
     pub fn public_key(&self, domain: &Domain) -> Result<Vec<u8>> {
         Ok(self.restore(domain)?.public_key)
     }
+    pub fn sign_governance_relay(
+        &self,
+        domain: &Domain,
+        epoch: u64,
+        body: &[u8; 48],
+    ) -> Result<Vec<u8>> {
+        let key = self.restore(domain)?;
+        sign_hash_witness(
+            &key.private_key,
+            &postfiat_types::root_accounts::everyday_context(epoch),
+            &postfiat_types::root_accounts::GovernanceRelayFee::signed_message(body),
+        )
+        .map_err(|_| "governance recovery relay signing failed")
+    }
     fn restore(&self, domain: &Domain) -> Result<SignatureKeyPair> {
         if self.profile != 1
             || self.general_hash != domain.chain_hash

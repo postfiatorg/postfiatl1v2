@@ -336,6 +336,36 @@ pub(super) fn apply_payment(
     Ok(())
 }
 
+/// Apply the root sequence of a separately authenticated governance relay after retirement.
+pub fn authorize_recovered_relay(
+    hash: postfiat_types::root_accounts::ChainHash,
+    ledger: &LedgerState,
+    payer: &mut postfiat_types::Account,
+    fee: &postfiat_types::root_accounts::GovernanceRelayFee,
+    height: u64,
+) -> Result<(), &'static str> {
+    let key = postfiat_crypto_provider::hex_to_bytes(&fee.public_key_hex)
+        .map_err(|_| "invalid relay root")?;
+    let key = key
+        .as_slice()
+        .try_into()
+        .map_err(|_| "invalid relay root length")?;
+    let authority = payer.root_authority.as_ref();
+    if !ledger.requires_account_recovery(payer, height)
+        || postfiat_types::root_accounts::RootAddress::derive(hash, key).to_string()
+            != payer.address
+        || authority.is_some_and(|a| a.epoch != 0 && a.root_public_key_hex != fee.public_key_hex)
+        || authority.map_or(0, |a| a.epoch) != fee.epoch
+        || authority.map_or(0, |a| a.root_sequence()).checked_add(1) != Some(fee.sequence)
+    {
+        return Err("governance recovery payer root, epoch or sequence differs");
+    }
+    bind_recovered_account(payer, &fee.public_key_hex, height);
+    let auth = payer.root_authority.as_mut().expect("bound recovery root");
+    auth.root_sequence = (fee.sequence != auth.epoch).then_some(fee.sequence);
+    Ok(())
+}
+
 pub(super) fn bind_recovered_account(
     sender: &mut postfiat_types::Account,
     public_key_hex: &str,

@@ -219,7 +219,7 @@ def round_trip(binaries, directory):
     write("holder-over-budget.batch", oversized)
     run("postfiat-node", "propose-batch", "--data-dir", "chain", "--batch-kind", "shielded",
         "--batch-file", "holder-over-budget.batch", "--proposal-file", "over-budget.proposal",
-        rejected=True, reason="shielded funding exceeds the account verification budget")
+        rejected=True, reason="exceeds the account verification budget")
     assert before_holder == rpc("account", {"address": holder})
     node("propose-batch", "--batch-kind", "shielded", "--batch-file", "holder-dual.batch", "--proposal-file", "holder-dual.proposal")
     receipt, = node("apply-shield-batch", "--batch-file", "holder-dual.batch")
@@ -283,23 +283,28 @@ def round_trip(binaries, directory):
         payer = rpc("account", {"address": holder})
         sequence = payer["sequence"] + 1
         epoch = payer["root_authority"]["epoch"]
-        wallet("governance-policy", *domain, 1, height, height + 5, "-", label + ".policy")
+        wallet("governance-policy", *domain, 1, height, height + 1, "-", label + ".policy")
         wallet("governance-relay-fee", *domain, "holder-day", holder, epoch, sequence, fee,
                label + ".policy", label + ".fee")
         wallet("governance-sign", *domain, "fixture-governor", "local-governor", 0,
                label + ".fee", label + ".signed")
         return payer
 
-    before = governance_fee("zero-allowance", 20, 5)
+    before = governance_fee("zero-allowance", 20, 500)
     run("postfiat-node", "propose-batch", "--data-dir", "chain", "--batch-kind", "governance",
         "--batch-file", "zero-allowance.signed", "--proposal-file", "zero.proposal",
         rejected=True, reason="guard_limit_exceeded")
     assert rpc("account", {"address": holder}) == before
     authority = before["root_authority"]
-    wallet("payment-limit", *domain, "holder-root", authority["epoch"], 5, 2000, "relay-allowance",
+    wallet("payment-limit", *domain, "holder-root", authority["epoch"], 500, 2000, "relay-allowance",
            authority.get("root_sequence", authority["epoch"]) + 1)
     submit_asset("relay-allowance")
-    before = governance_fee("permitted-relay", 21, 5)
+    before = governance_fee("permitted-relay", 21, 500)
+    governance_fee("underpriced", 21, 5)
+    run("postfiat-node", "propose-batch", "--data-dir", "chain", "--batch-kind", "governance",
+        "--batch-file", "underpriced.signed", "--proposal-file", "underpriced.proposal",
+        rejected=True, reason="below signed size and verification minimum")
+    assert rpc("account", {"address": holder}) == before
     unsigned_fee = read("permitted-relay.signed")
     fee_terms = unsigned_fee["root_approval"]["relay_fee"]
     witness = fee_terms["signature_hex"]
@@ -319,15 +324,42 @@ def round_trip(binaries, directory):
          "--proposal-file", "fee.proposal")
     receipt, = node("apply-governance-batch", "--batch-file", "permitted-relay.signed")
     after = rpc("account", {"address": holder})
-    assert receipt["accepted"] and receipt["fee_charged"] == receipt["fee_burned"] == 5
-    assert after["sequence"] == before["sequence"] + 1 and after["balance"] == before["balance"] - 5
-    assert after["root_authority"]["spending"]["used"] == before["root_authority"]["spending"]["used"] + 5
+    assert receipt["accepted"] and receipt["fee_charged"] == receipt["fee_burned"] == 500
+    assert after["sequence"] == before["sequence"] + 1 and after["balance"] == before["balance"] - 500
+    assert after["root_authority"]["spending"]["used"] == before["root_authority"]["spending"]["used"] + 500
     run("postfiat-node", "apply-governance-batch", "--data-dir", "chain", "--batch-file",
         "permitted-relay.signed", rejected=True)
     assert rpc("account", {"address": holder}) == after
     replay = node("verify-blocks")
     assert replay["verified"] and replay["block_count"] == 21
-    print("The governance fee payer authorized five atoms. The node burned them once and replayed all 21 blocks.")
+    print("The governance fee payer authorized 500 atoms. The node burned them once and replayed all 21 blocks.")
+
+    # On the first retired block a root relay advances only the root counter.
+    write("same-roster", read("genesis")["account_governance"])
+    wallet("governance-policy", *domain, 2, 22, "-", "same-roster", "roster.policy", 23, "-")
+    authority = after["root_authority"]
+    epoch = authority["epoch"]
+    root_sequence = authority.get("root_sequence", epoch) + 1
+    for command, key, sequence, name in (
+            ("governance-relay-fee", "holder-day", after["sequence"] + 1, "retired-payer"),
+            ("governance-recover-fee", "holder-root", root_sequence, "root-payer")):
+        wallet(command, *domain, key, holder, epoch, sequence, 1000, "roster.policy", name + ".fee")
+        wallet("governance-sign", *domain, "fixture-governor", "local-governor", 0, name + ".fee", name + ".signed")
+    run("postfiat-node", "propose-batch", "--data-dir", "chain", "--batch-kind", "governance",
+        "--batch-file", "retired-payer.signed", "--proposal-file", "retired.proposal",
+        rejected=True, reason="governance relay suite retired")
+    assert rpc("account", {"address": holder}) == after
+    node("propose-batch", "--batch-kind", "governance", "--batch-file", "root-payer.signed",
+         "--proposal-file", "root-payer.proposal")
+    receipt, = node("apply-governance-batch", "--batch-file", "root-payer.signed")
+    assert receipt["accepted"] and receipt["fee_charged"] == receipt["fee_burned"] == 1000
+    assert 2 * 128 < receipt["minimum_fee"] <= 1000
+    recovered = rpc("account", {"address": holder})
+    assert recovered["balance"] == after["balance"] - 1000 and recovered["sequence"] == after["sequence"]
+    assert recovered["root_authority"]["root_sequence"] == root_sequence
+    assert recovered["root_authority"]["spending"] == after["root_authority"]["spending"]
+    assert node("verify-blocks")["block_count"] == 22
+    print("Replayed the first retired height with a root-paid governance relay and an unchanged everyday meter.")
 
 
 if __name__ == "__main__":

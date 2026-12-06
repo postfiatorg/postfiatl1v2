@@ -86,6 +86,14 @@ pub struct GovernanceRelayFee {
 }
 
 impl GovernanceRelayFee {
+    pub fn verification_work(&self) -> u64 {
+        if self.scheme == ROOT.algorithm_id() {
+            super::ROOT_VERIFY_FEE
+        } else {
+            super::everyday_work(&self.scheme)
+        }
+    }
+
     pub fn signed_message(body: &[u8; 48]) -> Vec<u8> {
         [
             b"postfiat.account.governance-relay-fee.v1\0".as_slice(),
@@ -95,10 +103,15 @@ impl GovernanceRelayFee {
     }
 
     pub fn verify(&self, body: &[u8; 48]) -> Result<(), String> {
-        let scheme = super::everyday_scheme(&self.scheme).ok_or("unknown governance fee scheme")?;
-        if self.epoch == 0
+        let recovery = self.scheme == ROOT.algorithm_id();
+        let scheme = if recovery {
+            ROOT
+        } else {
+            super::everyday_scheme(&self.scheme).ok_or("unknown governance fee scheme")?
+        };
+        if (!recovery && self.epoch == 0)
             || self.sequence == 0
-            || self.fee < super::everyday_work(&self.scheme)
+            || self.fee < self.verification_work()
             || !super::RootAddress::is_canonical(&self.payer)
         {
             return Err("invalid governance relay fee terms".into());

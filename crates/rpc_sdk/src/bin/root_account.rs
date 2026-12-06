@@ -20,6 +20,7 @@ postfiat-root-account genesis-digest GENESIS_FILE
 postfiat-root-account governance-key MEMBER_ID BACKUP PUBLIC_MEMBER_FILE
 postfiat-root-account governance-policy CHAIN GENESIS_HEX VERSION NONCE INCLUSION_HEIGHT RETIRE_HEIGHT_OR_DASH NEXT_ROSTER_OR_DASH BATCH_FILE [ROSTER_HEIGHT_OR_DASH CANCEL_ROSTER_NONCE_OR_DASH [SUCCESSOR_HEIGHT_OR_DASH CANCEL_PARAMETER_NONCE_OR_DASH]]
 postfiat-root-account governance-relay-fee CHAIN GENESIS_HEX VERSION EVERYDAY_BACKUP PAYER EPOCH SEQUENCE FEE PROPOSED_BATCH FEE_SIGNED_BATCH
+postfiat-root-account governance-recover-fee CHAIN GENESIS_HEX VERSION ROOT_BACKUP PAYER EPOCH ROOT_SEQUENCE FEE PROPOSED_BATCH FEE_SIGNED_BATCH
 postfiat-root-account governance-sign CHAIN GENESIS_HEX VERSION BACKUP MEMBER_ID ROSTER_POSITION PROPOSED_BATCH SIGNED_BATCH
 postfiat-root-account approve-deposit EVERYDAY_BACKUP EPOCH UNSIGNED_DEPOSIT_JSON APPROVAL_FILE
 postfiat-root-account cosign-deposit ROOT_BACKUP APPROVAL_FILE SIGNED_FILE
@@ -308,16 +309,36 @@ fn run(args: &[String]) -> Result<(), String> {
                 &serde_json::to_vec(&batch).map_err(|_| "cannot encode account policy")?,
             )
         }
-        ["governance-relay-fee", chain, gen, ver, path, payer, epoch, sequence, fee, input, output] =>
+        [mode @ ("governance-relay-fee" | "governance-recover-fee"), chain, gen, ver, path, payer, epoch, sequence, fee, input, output] =>
         {
             use postfiat_types::root_accounts::{
                 account_policy_batch_id, governance_body, GovernanceRelayFee, RootAddress,
             };
             let mut d = domain(chain, gen, ver)?;
             d.chain_hash = hash;
-            let wallet: EverydayBackup = serde_json::from_slice(&bounded_read(path, 8192)?)
-                .map_err(|_| "invalid everyday backup")?;
-            let key = wallet.restore()?;
+            enum Payer {
+                Everyday(EverydayBackup),
+                Recovery(RootBackup),
+            }
+            let backup = bounded_read(path, 8192)?;
+            let (wallet, scheme, public_key) = if *mode == "governance-recover-fee" {
+                let wallet: RootBackup =
+                    serde_json::from_slice(&backup).map_err(|_| "invalid root backup")?;
+                let key = wallet.public_key(&d)?;
+                if wallet.address != payer.parse::<RootAddress>().map_err(|_| "invalid payer")? {
+                    return Err("relay payer differs from the restored root".into());
+                }
+                (
+                    Payer::Recovery(wallet),
+                    postfiat_types::root_accounts::ROOT,
+                    key,
+                )
+            } else {
+                let wallet: EverydayBackup =
+                    serde_json::from_slice(&backup).map_err(|_| "invalid everyday backup")?;
+                let key = wallet.restore()?;
+                (Payer::Everyday(wallet), key.scheme, key.public_key)
+            };
             let mut batch: postfiat_types::GovernanceActionBatch =
                 serde_json::from_slice(&bounded_read(input, 16 * 1024 * 1024)?)
                     .map_err(|_| "invalid proposed batch")?;
@@ -342,8 +363,8 @@ fn run(args: &[String]) -> Result<(), String> {
                 epoch,
                 sequence: number(sequence)?,
                 fee: number(fee)?,
-                scheme: key.scheme.algorithm_id().into(),
-                public_key_hex: bytes_to_hex(&key.public_key),
+                scheme: scheme.algorithm_id().into(),
+                public_key_hex: bytes_to_hex(&public_key),
                 signature_hex: String::new(),
             });
             if policy_only {
@@ -355,8 +376,11 @@ fn run(args: &[String]) -> Result<(), String> {
                 .as_mut()
                 .and_then(|a| a.relay_fee.as_mut())
                 .ok_or("missing relay fee")?;
-            relay.signature_hex =
-                bytes_to_hex(&wallet.sign(epoch, &GovernanceRelayFee::signed_message(&body))?);
+            let signature = match wallet {
+                Payer::Everyday(w) => w.sign(epoch, &GovernanceRelayFee::signed_message(&body))?,
+                Payer::Recovery(w) => w.sign_governance_relay(&d, epoch, &body)?,
+            };
+            relay.signature_hex = bytes_to_hex(&signature);
             relay.verify(&body)?;
             create_file(
                 output,

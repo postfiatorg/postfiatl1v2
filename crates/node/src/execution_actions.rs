@@ -1564,6 +1564,34 @@ pub(super) fn execute_ledgerless_archived_governance_batch(
     )
 }
 
+/// The account envelope carries raw key and signature bytes. The legacy action
+/// body retains its existing encoding.
+fn governance_relay_minimum(batch: &GovernanceActionBatch) -> Result<u64, String> {
+    let Some(approval) = &batch.root_approval else {
+        return Ok(0);
+    };
+    let Some(fee) = &approval.relay_fee else {
+        return Ok(0);
+    };
+    let length = serde_json::to_vec(batch).map_err(|e| e.to_string())?.len();
+    let hex_overhead = approval
+        .witnesses
+        .iter()
+        .map(|member| member.signature_hex.len() / 2)
+        .sum::<usize>()
+        + fee.public_key_hex.len() / 2
+        + fee.signature_hex.len() / 2;
+    let raw_bytes = length
+        .checked_sub(hex_overhead)
+        .ok_or("invalid governance fee envelope")?;
+    let bytes_fee = raw_bytes
+        .div_ceil(postfiat_execution::TRANSFER_FEE_BYTE_QUANTUM)
+        .max(1) as u64;
+    let work = fee.verification_work()
+        + approval.witnesses.len() as u64 * postfiat_types::root_accounts::ROOT_VERIFY_FEE;
+    Ok(bytes_fee * postfiat_execution::TRANSFER_FEE_PER_QUANTUM + work)
+}
+
 /// Compute the fee payer's next account without publishing a partial governance action.
 pub(super) fn governance_relay_account(
     genesis: &Genesis,
@@ -1578,15 +1606,34 @@ pub(super) fn governance_relay_account(
     else {
         return Ok(None);
     };
+    let mut payer = ledger
+        .account(&fee.payer)
+        .cloned()
+        .ok_or("missing governance fee payer")?;
+    payer.balance = payer
+        .balance
+        .checked_sub(fee.fee)
+        .filter(|n| *n >= postfiat_execution::ACCOUNT_RESERVE)
+        .ok_or("governance relay fee exceeds available balance")?;
+    if fee.scheme == postfiat_types::root_accounts::ROOT.algorithm_id() {
+        #[cfg(feature = "new-devnet-accounts")]
+        {
+            let hash = genesis
+                .root_account_hash
+                .ok_or("root-account genesis required")?;
+            postfiat_execution::root_accounts::authorize_recovered_relay(
+                hash, ledger, &mut payer, fee, height,
+            )?;
+            return Ok(Some(payer));
+        }
+        #[cfg(not(feature = "new-devnet-accounts"))]
+        return Err("root-account profile required".into());
+    }
     let suite = postfiat_types::root_accounts::everyday_scheme(&fee.scheme)
         .ok_or("unknown governance relay scheme")?;
     if !ledger.allows_appointment(suite, height) {
         return Err("governance relay suite retired".into());
     }
-    let mut payer = ledger
-        .account(&fee.payer)
-        .cloned()
-        .ok_or("missing governance fee payer")?;
     let auth = payer
         .root_authority
         .as_mut()
@@ -1598,11 +1645,6 @@ pub(super) fn governance_relay_account(
     {
         return Err("governance fee payer epoch, key or spend sequence differs".into());
     }
-    payer.balance = payer
-        .balance
-        .checked_sub(fee.fee)
-        .filter(|n| *n >= postfiat_execution::ACCOUNT_RESERVE)
-        .ok_or("governance relay fee exceeds available balance")?;
     auth.spending = auth
         .spending
         .after_debit(
@@ -1650,9 +1692,12 @@ pub(super) fn verify_account_governance(
         );
     }
     if let Some(fee) = &approval.relay_fee {
+        if fee.fee < governance_relay_minimum(batch)? {
+            return Err("governance relay fee below signed size and verification minimum".into());
+        }
         crate::account_block_budget::check_total(
             genesis,
-            postfiat_types::root_accounts::everyday_work(&fee.scheme),
+            fee.verification_work(),
             approval.witnesses.len() as u64 * postfiat_types::root_accounts::ROOT_VERIFY_FEE,
         )
         .map_err(|e| e.to_string())?;
@@ -1852,7 +1897,8 @@ pub(super) fn execute_governance_batch_with_replay(
             let receipt = &mut receipts[0];
             receipt.fee_charged = fee.fee;
             receipt.fee_burned = fee.fee;
-            receipt.minimum_fee = postfiat_types::root_accounts::everyday_work(&fee.scheme);
+            receipt.minimum_fee =
+                governance_relay_minimum(batch).expect("validated governance relay minimum");
             receipt.account_reserve = postfiat_execution::ACCOUNT_RESERVE;
         }
         shadow.account_governance_nonce = approval.nonce;
