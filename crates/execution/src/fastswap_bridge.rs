@@ -511,28 +511,24 @@ pub fn execute_fastlane_deposit_with_compatibility(
     } else {
         None
     };
-    if root_debit.is_some() {
-        if deposit.destination_owner_pubkey.len()
-            != postfiat_types::root_accounts::EVERYDAY.public_key_len()
-        {
-            return Err(FastLaneBridgeError::InvalidSignature);
-        }
-    } else if root_accounts_active {
-        if ledger.everyday_retired(finalized_height)
-            || ledger
-                .account(&deposit.source_address)
-                .is_some_and(|a| a.spending_guard_enabled())
-            || !crate::verify_lane_account(
-                ledger,
-                &deposit.source_address,
-                &signed.algorithm_id,
-                &deposit.source_pubkey,
-                FASTLANE_DEPOSIT_CONTEXT_V1,
-                &deposit
-                    .signing_bytes()
-                    .map_err(|_| FastLaneBridgeError::Codec)?,
-                &signed.signature,
-            )
+    if root_accounts_active {
+        if root_debit.is_none()
+            && (!postfiat_types::root_accounts::everyday_scheme(&signed.algorithm_id)
+                .is_some_and(|s| ledger.allows_appointment(s, finalized_height))
+                || ledger
+                    .account(&deposit.source_address)
+                    .is_some_and(|a| a.spending_guard_enabled())
+                || !crate::verify_lane_account(
+                    ledger,
+                    &deposit.source_address,
+                    &signed.algorithm_id,
+                    &deposit.source_pubkey,
+                    FASTLANE_DEPOSIT_CONTEXT_V1,
+                    &deposit
+                        .signing_bytes()
+                        .map_err(|_| FastLaneBridgeError::Codec)?,
+                    &signed.signature,
+                ))
         {
             return Err(FastLaneBridgeError::InvalidSignature);
         }

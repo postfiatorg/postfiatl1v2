@@ -423,8 +423,9 @@ pub(super) fn recoverable_object(
     op: &postfiat_types::RecoverOwnedObject,
     height: u64,
 ) -> Option<usize> {
-    if !ledger.everyday_retired(height)
-        || ledger.account(&op.account)?.root_authority.as_ref()?.epoch != op.epoch
+    let holder = ledger.account(&op.account)?;
+    if !ledger.requires_account_recovery(holder, height)
+        || holder.root_authority.as_ref()?.epoch != op.epoch
     {
         return None;
     }

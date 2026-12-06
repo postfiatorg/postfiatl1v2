@@ -630,7 +630,12 @@ pub fn cosign_fastpay_order(
     let ctx = postfiat_types::root_accounts::everyday_lane_context(lane, epoch);
     let public = postfiat_crypto_provider::hex_to_bytes(pk).map_err(|e| e.to_string())?;
     let everyday = postfiat_crypto_provider::hex_to_bytes(witness).map_err(|e| e.to_string())?;
-    signature::verify(EVERYDAY, &public, &ctx, &bytes, &everyday).map_err(|e| e.to_string())?;
+    let scheme = if everyday.len() == EVERYDAY.signature_len() {
+        EVERYDAY
+    } else {
+        postfiat_types::root_accounts::SUCCESSOR
+    };
+    signature::verify(scheme, &public, &ctx, &bytes, &everyday).map_err(|e| e.to_string())?;
     let root = backup.restore(domain)?;
     let approval = sign_hash_witness(&root.private_key, &ctx, &bytes).map_err(|e| e.to_string())?;
     witness.push_str(&bytes_to_hex(&approval));

@@ -430,7 +430,13 @@ pub enum OwnedAccountAuthority<'a> {
     Epoch(&'a postfiat_types::root_accounts::EverydayEpoch, &'a str),
 }
 
-impl OwnedAccountAuthority<'_> {
+impl<'a> OwnedAccountAuthority<'a> {
+    fn scheme(self) -> &'a str {
+        #[cfg(feature = "new-devnet-accounts")]
+        if let Self::Epoch(row, _) = self { return &row.everyday_scheme; }
+        postfiat_types::root_accounts::EVERYDAY.algorithm_id()
+    }
+
     fn guarded(self) -> bool {
         #[cfg(feature = "new-devnet-accounts")]
         if let Self::Epoch(row, _) = self {
@@ -473,16 +479,17 @@ pub(crate) fn verify_owned_owner_authorization(
     };
     #[cfg(feature = "new-devnet-accounts")]
     if let OwnedAccountAuthority::Epoch(row, root) = authority {
-        use postfiat_types::root_accounts::{everyday_lane_context, EVERYDAY, ROOT};
-        if row.public_key_hex != owner_pubkey_hex || row.everyday_scheme != EVERYDAY.algorithm_id()
+        use postfiat_types::root_accounts::{everyday_lane_context, everyday_scheme, ROOT};
+        let Some(scheme) = everyday_scheme(&row.everyday_scheme) else { return false; };
+        if row.public_key_hex != owner_pubkey_hex
         {
             return false;
         }
-        let Some((everyday, cosignature)) = owner_sig.split_at_checked(EVERYDAY.signature_len())
+        let Some((everyday, cosignature)) = owner_sig.split_at_checked(scheme.signature_len())
         else {
             return false;
         };
-        if verify_at_epoch(&owner_pk, context, signing_bytes, everyday, row.epoch).is_err() {
+        if verify_signature(scheme, &owner_pk, &everyday_lane_context(context,row.epoch), signing_bytes, everyday).is_err() {
             return false;
         }
         return if row.guard {
@@ -664,7 +671,7 @@ fn account_for_appointed_key<'a>(
     let authority = account.root_authority.as_ref()?;
     (account.public_key_hex.as_deref() == Some(key) && authority.epoch > 0
         && authority.epoch == binding.epoch
-        && authority.everyday_scheme == postfiat_types::root_accounts::EVERYDAY.algorithm_id())
+        && postfiat_types::root_accounts::everyday_scheme(&authority.everyday_scheme).is_some())
     .then_some(account)
 }
 
@@ -722,7 +729,7 @@ pub fn current_owned_key<'a>(
         Some(owner) => {
             let account = ledger.account(owner)?;
             let appointment = account.root_authority.as_ref()?;
-            (appointment.epoch > 0 && appointment.everyday_scheme == postfiat_types::root_accounts::EVERYDAY.algorithm_id())
+            (appointment.epoch > 0 && postfiat_types::root_accounts::everyday_scheme(&appointment.everyday_scheme).is_some())
                 .then_some(account.public_key_hex.as_deref()?)
         }
         None if ledger.everyday_key_owners.is_none() => Some(&object.owner_pubkey_hex),
@@ -1186,13 +1193,12 @@ fn apply_owned_deposit_for_profile(
         Some(crate::deposit_authority::VerifiedDeposit::verify(hash, ledger, &deposit.source_address, &deposit.source_pubkey,
             &deposit.signing_bytes().map_err(|_| OwnedTransferError::InvalidDomain)?, &signed.signature, finalized_height, deposit.sequence, deposit.fee_pft).ok_or(OwnedTransferError::OwnerAuthFailed)?)
     } else { None };
-    if root_debit.is_some() {
-        if deposit.destination_owner_pubkey.len() != postfiat_types::root_accounts::EVERYDAY.public_key_len() {return Err(OwnedTransferError::OwnerAuthFailed);}
-    } else if root_accounts_active {
-        if ledger.everyday_retired(finalized_height)
+    if root_accounts_active {
+        if root_debit.is_none() && (!postfiat_types::root_accounts::everyday_scheme(&signed.algorithm_id)
+            .is_some_and(|scheme|ledger.allows_appointment(scheme,finalized_height))
             || ledger.account(&deposit.source_address).is_some_and(|a| a.spending_guard_enabled())
             || !crate::verify_lane_account(ledger, &deposit.source_address, &signed.algorithm_id, &deposit.source_pubkey,
-        postfiat_types::OWNED_DEPOSIT_CONTEXT_V1, &deposit.signing_bytes().map_err(|_| OwnedTransferError::InvalidDomain)?, &signed.signature) || deposit.destination_owner_pubkey.len() != postfiat_types::root_accounts::EVERYDAY.public_key_len() {
+                postfiat_types::OWNED_DEPOSIT_CONTEXT_V1, &deposit.signing_bytes().map_err(|_| OwnedTransferError::InvalidDomain)?, &signed.signature)) {
             return Err(OwnedTransferError::OwnerAuthFailed);
         }
     } else {
@@ -1219,12 +1225,13 @@ fn apply_owned_deposit_for_profile(
     let owner_key = bytes_to_hex(&deposit.destination_owner_pubkey);
     let owner_address = if root_accounts_active {
         let owner = appointed_object_owner(ledger, &owner_key).ok_or(OwnedTransferError::NotOwner)?;
+        let account = ledger.account(&owner).ok_or(OwnedTransferError::NotOwner)?;
+        let auth = account.root_authority.as_ref().ok_or(OwnedTransferError::NotOwner)?;
+        let suite = postfiat_types::root_accounts::everyday_scheme(&auth.everyday_scheme).ok_or(OwnedTransferError::NotOwner)?;
+        let first_spend = finalized_height.checked_add(1).ok_or(OwnedTransferError::InvalidRecovery)?;
+        if !ledger.allows_appointment(suite, first_spend) { return Err(OwnedTransferError::InvalidRecovery); }
         if let Some(policy) = &ledger.fastpay_recovery_policy {
-            let guarded = ledger.account(&owner)
-                .and_then(|account| account.root_authority.as_ref())
-                .and_then(|authority| authority.epochs.last())
-                .is_some_and(|row| row.guard);
-            check_fastpay_suites(policy, finalized_height.saturating_add(1), guarded)?;
+            check_fastpay_suites(policy, first_spend, &auth.everyday_scheme, account.spending_guard_enabled())?;
         }
         Some(owner)
     } else {

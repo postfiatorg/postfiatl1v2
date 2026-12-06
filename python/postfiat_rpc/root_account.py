@@ -42,7 +42,7 @@ def prepare(args):
     epoch = authority.get("epoch", 0)
     max_atoms = (1 << 64) - 1
     scheme = authority.get("everyday_scheme")
-    allowed = ("ML-DSA-87", "SLH-DSA-SHAKE-256s") if args.command == "prepare-pay" else ("ML-DSA-87",)
+    allowed = ("ML-DSA-87", "SLH-DSA-SHAKE-256s")
     if epoch < 1 or scheme not in allowed or not account.get("public_key_hex"):
         raise ValueError("an appointed everyday key is required")
     if not 0 < args.amount <= max_atoms or (args.fee is not None and not 0 < args.fee <= max_atoms):
@@ -64,7 +64,7 @@ def prepare(args):
                 "sequence": quote["sequence"], "fee": fee, "amount": args.amount}
     elif args.command == "prepare-deposit":
         destination = args.recipient_key.read_bytes()
-        if len(destination) != 2592 or args.blocks < 1 or args.fee < 1:
+        if len(destination) not in (64, 2592) or args.blocks < 1 or args.fee < 1:
             raise ValueError("invalid everyday public key, validity period or fee")
         body = {"domain": {"chain_id": chain, "genesis_hash": list(bytes.fromhex(digest)), "protocol_version": version},
                 "source_address": owner, "source_pubkey": list(bytes.fromhex(account["public_key_hex"])),

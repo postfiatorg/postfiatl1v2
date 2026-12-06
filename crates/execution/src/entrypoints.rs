@@ -225,18 +225,6 @@ fn verify_appointed_key(
         .map_err(|_| AccountAuthError::BadSignature)
 }
 
-#[cfg(feature = "new-devnet-accounts")]
-fn verify_at_epoch(public_key: &[u8], domain: &[u8], message: &[u8], signature: &[u8], epoch: u64) -> Result<(), AccountAuthError> {
-    verify_signature(
-        postfiat_types::root_accounts::EVERYDAY,
-        public_key,
-        &postfiat_types::root_accounts::everyday_lane_context(domain, epoch),
-        message,
-        signature,
-    )
-    .map_err(|_| AccountAuthError::BadSignature)
-}
-
 /// The primary lane supplies its existing application domain in addition to the appointment epoch.
 pub fn verify_lane_account(
     ledger: &LedgerState,

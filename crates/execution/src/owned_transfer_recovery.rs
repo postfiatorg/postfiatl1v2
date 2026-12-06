@@ -167,7 +167,10 @@ fn eligible_fastpay_owner<'a>(
             FastPayAuthorityUse::Vote => height.saturating_add(1),
             _ => height,
         };
-        check_fastpay_suites(policy, suite_height, authority.guarded())?;
+        if !postfiat_types::root_accounts::everyday_scheme(authority.scheme()).is_some_and(|s|ledger.allows_appointment(s,suite_height)) {
+            return Err(OwnedTransferError::InvalidRecovery);
+        }
+        check_fastpay_suites(policy, suite_height, authority.scheme(), authority.guarded())?;
     }
     Ok(authority)
 }
@@ -227,12 +230,13 @@ fn fastpay_owner_profile<'a>(
 fn check_fastpay_suites(
     policy: &postfiat_types::FastPayRecoveryPolicyV1,
     height: u64,
+    owner_scheme: &str,
     guarded: bool,
 ) -> Result<(), OwnedTransferError> {
-    use postfiat_types::root_accounts::{EVERYDAY, ROOT};
+    use postfiat_types::root_accounts::ROOT;
     if policy.retired_schemes.iter().any(|(id, stop)| {
             height >= *stop
-                && (id == EVERYDAY.algorithm_id()
+                && (id == owner_scheme
                     || id == SignatureScheme::MlDsa65.algorithm_id()
                     || (guarded && id == ROOT.algorithm_id()))
         })
@@ -290,7 +294,10 @@ pub fn check_fastpay_direct_window(
         .fastpay_recovery_policy
         .as_ref()
         .ok_or(OwnedTransferError::InvalidRecovery)?;
-    check_fastpay_suites(policy, admission_height, authority.guarded())
+    if !postfiat_types::root_accounts::everyday_scheme(authority.scheme()).is_some_and(|s|ledger.allows_appointment(s,admission_height)) {
+        return Err(OwnedTransferError::InvalidRecovery);
+    }
+    check_fastpay_suites(policy, admission_height, authority.scheme(), authority.guarded())
 }
 
 fn validate_fastpay_v3_recovery(
@@ -626,7 +633,7 @@ fn certificate_owner_from_account<'a>(
         let root = account.root_authority.as_ref().ok_or(OwnedTransferError::OwnerAuthFailed)?;
         let epoch = recovery.owner_key_epoch.ok_or(OwnedTransferError::OwnerAuthFailed)?;
         let row = root.epoch_at_start(epoch, recovery.valid_from_height).ok_or(OwnedTransferError::OwnerAuthFailed)?;
-        check_fastpay_suites(policy, height, row.guard)?;
+        check_fastpay_suites(policy, height, &row.everyday_scheme, row.guard)?;
         return Ok(OwnedAccountAuthority::Epoch(row, &root.root_public_key_hex));
     }
     let _ = (policy, height);

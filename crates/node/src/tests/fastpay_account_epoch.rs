@@ -413,6 +413,49 @@ fn exercise_epoch(transactional: bool, deposit_only: bool) {
         unreachable!()
     };
     checked(&approved).unwrap();
+    // The committee retains its own suite. Only the account's appointed owner changes.
+    {
+        use postfiat_types::root_accounts::{EverydayEpoch, EverydaySuccessor, KeyAppointment, ScheduledAccountParameters, SUCCESSOR, everyday_key_fingerprint};
+        let mut next = guard_ledger.clone();
+        let scheme = SUCCESSOR.algorithm_id();
+        let backup = EverydayBackup::generate_for(scheme).unwrap();
+        let owner_key = backup.restore().unwrap().public_key;
+        let owner_hex = bytes_to_hex(&owner_key);
+        next.everyday_retirement_height = Some(tip + 1);
+        next.account_parameters = Some(ScheduledAccountParameters {nonce:1, successor:EverydaySuccessor {scheme:scheme.into(),effective_height:tip + 1}});
+        let payer = next.account_mut(&root.address.to_string()).unwrap();
+        payer.public_key_hex = Some(owner_hex.clone());
+        let auth = payer.root_authority.as_mut().unwrap();
+        auth.epochs.last_mut().unwrap().superseded_at_height = Some(tip + 1);
+        auth.epoch += 1;
+        auth.everyday_scheme = scheme.into();
+        let epoch = auth.epoch;
+        auth.epochs.push(EverydayEpoch {epoch,everyday_scheme:scheme.into(),public_key_hex:owner_hex,
+            guard:true,active_from_height:tip + 1,superseded_at_height:None});
+        next.everyday_key_owners.as_mut().unwrap().insert(everyday_key_fingerprint(&owner_key),KeyAppointment{owner:root.address.to_string(),epoch});
+        let mut policy=payload.policy.clone();
+        policy.retired_schemes.insert(EVERYDAY.algorithm_id().into(),tip+1);
+        let authorize=|order:&SignedOwnedUnwrapOrderV3|postfiat_execution::validate_owned_unwrap_v3_admission(
+            &next,order,&committee.certificate_domain(),1,&policy,tip+1);
+        let successor=signed_at(&backup,epoch,tip+1);
+        assert!(authorize(&successor).is_err());
+        assert!(authorize(&approved).is_err());
+        let mut dual=FastPaySignedOrderV1::Unwrap(successor);
+        postfiat_rpc_sdk::root_accounts::cosign_fastpay_order(&root,&domain,epoch,&mut dual).unwrap();
+        let FastPaySignedOrderV1::Unwrap(successor)=dual else {unreachable!()};
+        authorize(&successor).unwrap();
+        let object=&next.owned_objects.iter().find(|o|o.id==signed.order.inputs[0].id).unwrap();
+        let terms=RecoverOwnedObject {account:root.address.to_string(),epoch,input:signed.order.inputs[0].clone(),asset:object.asset.clone(),amount:object.value};
+        let sequence=next.account(&terms.account).unwrap().root_authority.as_ref().unwrap().root_sequence()+1;
+        let cold:SignedAssetTransaction=serde_json::from_slice(&postfiat_rpc_sdk::root_accounts::sign_owned_recovery(&root,&domain,terms,sequence,1000).unwrap()).unwrap();
+        let rules=postfiat_execution::AssetExecutionCompatibility::strict().with_account_profile(&genesis).with_rejected_tx_fee_activation_height(Some(1));
+        let before=next.clone();
+        assert!(!postfiat_execution::execute_asset_transaction_with_compatibility(&genesis,&mut next,&cold,tip+1,rules).accepted);
+        let rejection=Receipt::rejected(postfiat_execution::asset_transaction_tx_id(&cold),"insufficient_funds","fee fixture");
+        let fee=postfiat_execution::claim_rejected_asset_transaction_fee(&genesis,&mut next,&cold,rejection,tip+1,rules);
+        assert_eq!(fee.fee_charged,0);
+        assert_eq!(next,before);
+    }
     owned_unwrap_apply_v3(options(2), &cert_json, &validators[2]).unwrap();
     let blocks = store.read_blocks().unwrap();
     assert_eq!(
