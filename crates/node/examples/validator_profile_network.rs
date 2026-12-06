@@ -17,6 +17,8 @@ use std::{
 use zeroize::Zeroizing;
 #[path = "validator_profile_network/lane.rs"]
 mod lane;
+#[path = "validator_profile_network/solana.rs"]
+mod solana;
 #[path = "../../types/test_support/validator_registrations.rs"]
 mod validator_registrations;
 #[path = "validator_profile_network/vault.rs"]
@@ -78,12 +80,13 @@ fn main() -> Result<()> {
     g.atomic_swap_activation_height = Some(1);
     let mode = std::env::args().nth(2);
     let short_lane = mode.as_deref() == Some("--external-lane");
+    let full_workload = mode.as_deref() == Some("--external-lane-extended-ml");
     let lane_committee = match mode.as_deref() {
         None => None,
-        Some("--external-lane" | "--external-lane-extended") => Some(lane::configure(dir, &mut g)?),
+        Some("--external-lane" | "--external-lane-extended" | "--external-lane-extended-ml") => Some(lane::configure(dir, &mut g)?),
         Some(_) => {
             return Err(
-                "expected --external-lane or --external-lane-extended after the output directory"
+                "expected --external-lane, --external-lane-extended or --external-lane-extended-ml after the output directory"
                     .into(),
             )
         }
@@ -112,7 +115,7 @@ fn main() -> Result<()> {
     let mut history = vec![];
     let next = keygen(ACTIVE)?;
     signer_file(dir, "validator-0-new.json", "validator-0", &next)?;
-    for (nonce, included, effective) in [(1, 2, 4), (3, 6, 8)] {
+    for (nonce, included, effective) in [(1, 2, 4), (3, 6, if full_workload { 129 } else { 8 })] {
         let epoch = profile.epoch_at(&history, included)?;
         let change = if nonce == 1 {
             Change::Rotate {
@@ -244,6 +247,29 @@ fn main() -> Result<()> {
         let mut gate = postfiat_node::build_governance_action_batch(&g, vec![amendment], vec![])?;
         approve(&mut gate, nonce, height)?;
         write(dir, "assets-governance.json", &gate)?;
+    }
+    if full_workload {
+        let amendments = [
+            postfiat_types::GOVERNANCE_KIND_VAULT_BRIDGE_ROUTE_AUTHORITY_ACTIVATION_HEIGHT,
+            postfiat_types::SOLANA_ACTIVATION_HEIGHT,
+        ]
+        .into_iter()
+        .map(|kind| {
+            postfiat_consensus_cobalt::ratify_governance_amendment(
+                &domain,
+                &postfiat_consensus_cobalt::EssentialSubsetConfig::all_of(names.clone()),
+                kind,
+                127,
+                names.clone(),
+            )
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut gates = postfiat_node::build_governance_action_batch(&g, amendments, vec![])?;
+        approve(&mut gates, 7, 126)?;
+        write(dir, "solana-gates.json", &gates)?;
+        let mut route = solana::prepare(dir, &g, &chain, &names)?;
+        approve(&mut route, 8, 127)?;
+        write(dir, "solana-activation.json", &route)?;
     }
     if !short_lane {
         let amendments = [

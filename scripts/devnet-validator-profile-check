@@ -82,6 +82,16 @@ if args.external_lane:
         parser.error(
             "generate a matching --external-lane or --external-lane-extended fixture"
         )
+retirement = 8
+full_workload = bool(fixtures and (fixtures / "solana-handoff.json").is_file())
+if full_workload:
+    if not (args.external_lane and args.extended_accounts):
+        parser.error(
+            "the full voting workload requires --external-lane and --extended-accounts"
+        )
+    retirement = json.loads((fixtures / "change-3.json").read_text())[
+        "validator_change"
+    ]["first_effective"]
 run_dir = Path(tempfile.mkdtemp(dir=args.work_dir, prefix="vote-profile-"))
 topology = run_dir / "topology.json"
 if fixtures:
@@ -515,6 +525,9 @@ def account_batch(height, i):
         submit(
             dict(operation="fund_protection", funder=owner, recipient=owner, amount=400)
         )
+    elif full_workload and height == 128:
+        operation = json.loads((fixtures / "solana-handoff.json").read_text())
+        submit(dict(operation="solana_bridge_proof_v1", submitter=owner, **operation))
     elif args.external_lane and height == checkpoint_height + 1:
         from fixtures.validator_profile_external_lane import release_operation
 
@@ -1021,6 +1034,9 @@ def check_finality_artifacts(height):
 
 
 print(run_dir, flush=True)
+if full_workload:
+    shutil.copyfile(fixtures / "workload-faucet.json", run_dir / "faucet.json")
+    (run_dir / "faucet.json").chmod(0o600)
 run(
     "init",
     "--genesis-file",
@@ -1029,8 +1045,11 @@ run(
     dirs[0],
     "--node-id",
     "validator-0",
-    "--faucet-key-output",
-    run_dir / "faucet.json",
+    *(
+        ["--faucet-account-file", fixtures / "workload-faucet-public.json"]
+        if full_workload
+        else ["--faucet-key-output", run_dir / "faucet.json"]
+    ),
 )
 snap = run_dir / "bootstrap"
 run("snapshot-export", "--data-dir", dirs[0], "--snapshot-dir", snap)
@@ -1109,6 +1128,11 @@ try:
         last = prune_height + (38 if args.extended_accounts else 32)
         governance_files[checkpoint_height + 3] = "assets-governance.json"
         governance_files[checkpoint_height] = "checkpoint-bootstrap.json"
+    if full_workload:
+        last = retirement
+        governance_files.update(
+            {126: "solana-gates.json", 127: "solana-activation.json"}
+        )
     for h in range(1, last + 1):
         i = h % 6
         if h == 4:
@@ -1117,7 +1141,7 @@ try:
             stop(3)
             start(3)
             ready(3)
-        if h == 8:
+        if h == retirement:
             for j in range(6):
                 install(j, "active", "committee_keys.json")
                 install(j, "emergency", "validator_keys.json")
@@ -1148,7 +1172,11 @@ try:
             batch = fixtures / governance_file
         else:
             kind = "transparent"
-            batch = account_batch(h, i) if args.root_wallet else heartbeat(h)
+            batch = (
+                account_batch(h, i)
+                if args.root_wallet and not (full_workload and h == retirement)
+                else heartbeat(h)
+            )
         now = time.monotonic()
         result = json.loads(
             run(
@@ -1219,7 +1247,12 @@ try:
                     "complete state verification disagrees with the certified chain"
                 )
         print(f"All six histories matched at all {len(records)} heights", flush=True)
-        for height, role in [(1, "active"), (4, "new"), (7, "new"), (8, "emergency")]:
+        for height, role in [
+            (1, "active"),
+            (4, "new"),
+            (7, "new"),
+            (retirement, "emergency"),
+        ]:
             check_finality_artifacts(height)
             request = run_dir / "registry-query.json"
             request.write_text(
@@ -1266,10 +1299,10 @@ try:
         for height, identity, accepted in [
             (4, "active", False),
             (7, "emergency", False),
-            (8, "new", False),
-            (9, "emergency", True),
+            (retirement, "new", False),
+            (retirement + 1, "emergency", True),
             (4, "link", False),
-            (8, "link", False),
+            (retirement, "link", False),
         ]:
             destination = run_dir / f"timeout-{height}-{identity}.json"
             try:
