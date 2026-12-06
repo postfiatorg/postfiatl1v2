@@ -2767,6 +2767,32 @@ pub fn create_block_vote(options: BlockVoteOptions) -> io::Result<BlockVoteFile>
     Ok(create_block_vote_with_timings(options)?.vote)
 }
 
+/// Re-execute a profile proposal and reserve its local vote lock before a V2 signature.
+pub fn validate_profile_vote_target(
+    data_dir: &Path,
+    validator: &str,
+    batch: &Path,
+    proposal: &Path,
+    timeout: Option<&Path>,
+    height: u64,
+) -> io::Result<BlockVoteTargetTimingReport> {
+    let store = NodeStore::try_new(data_dir)?;
+    let genesis = store.read_genesis()?;
+    if genesis.validator_profile.is_none() {
+        return Err(invalid_data("expected a validator profile"));
+    }
+    let checked = block_vote_target_with_timings(
+        &store,
+        &genesis,
+        Some(batch),
+        Some(proposal),
+        timeout,
+        Some(height),
+    )?;
+    reserve_profile_vote_target(&store, &genesis, &checked.target, validator)?;
+    Ok(checked.timings)
+}
+
 pub fn create_block_vote_with_timings(
     options: BlockVoteOptions,
 ) -> io::Result<BlockVoteWithTimingsReport> {
@@ -2846,10 +2872,26 @@ pub fn create_block_vote_for_verified_proposal(
     }
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
-    let proposal = options.proposal;
-    validate_block_proposal_file(&proposal, &genesis)?;
-    verify_block_proposal_signature_if_present(&store, &proposal)?;
-    if let Some(block_height) = options.block_height {
+    let target =
+        verified_proposal_vote_target(&store, &genesis, &options.proposal, options.block_height)?;
+    create_block_vote_for_target(
+        &store,
+        &genesis,
+        target,
+        &options.key_file,
+        options.validator_id.as_deref(),
+        &options.vote_file,
+    )
+}
+fn verified_proposal_vote_target(
+    store: &NodeStore,
+    genesis: &Genesis,
+    proposal: &BlockProposalFile,
+    height: Option<u64>,
+) -> io::Result<BlockVoteTarget> {
+    validate_block_proposal_file(proposal, genesis)?;
+    verify_block_proposal_signature_if_present(store, proposal)?;
+    if let Some(block_height) = height {
         if proposal.block_height != block_height {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -2861,31 +2903,59 @@ pub fn create_block_vote_for_verified_proposal(
         }
     }
     let governance =
-        governance_with_due_validator_registry_activations(&store, &genesis, proposal.block_height)?;
-    validate_bridge_exit_root_activation(&proposal, &genesis, &governance)?;
-    validate_external_lane_export_root_activation(&proposal, &genesis, &governance)?;
+        governance_with_due_validator_registry_activations(store, genesis, proposal.block_height)?;
+    validate_bridge_exit_root_activation(proposal, genesis, &governance)?;
+    validate_external_lane_export_root_activation(proposal, genesis, &governance)?;
     crate::block_clock::validate_proposal_block_clock(
-        &store,
-        &genesis,
-        &proposal,
+        store,
+        genesis,
+        proposal,
         Some(crate::block_clock::unix_now_ms()),
     )?;
     let validators = active_validator_ids(&governance)?;
-    let proposal_hash = block_proposal_hash(&proposal)?;
-    let target = BlockVoteTarget {
-        evidence: OwnedBlockEvidence::from_proposal(&proposal),
+    let proposal_hash = block_proposal_hash(proposal)?;
+    Ok(BlockVoteTarget {
+        evidence: OwnedBlockEvidence::from_proposal(proposal),
         validators,
         block_hash: None,
         proposal_hash: Some(proposal_hash),
-    };
-    create_block_vote_for_target(
-        &store,
-        &genesis,
-        target,
-        &options.key_file,
-        options.validator_id.as_deref(),
-        &options.vote_file,
-    )
+    })
+}
+
+pub fn reserve_profile_proposal_vote(
+    dir: &Path,
+    validator: &str,
+    proposal: &BlockProposalFile,
+    height: u64,
+) -> io::Result<()> {
+    let store = NodeStore::try_new(dir)?;
+    let genesis = store.read_genesis()?;
+    if genesis.validator_profile.is_none() {
+        return Err(invalid_data("expected a validator profile"));
+    }
+    let target = verified_proposal_vote_target(&store, &genesis, proposal, Some(height))?;
+    reserve_profile_vote_target(&store, &genesis, &target, validator)
+}
+
+fn reserve_profile_vote_target(
+    store: &NodeStore,
+    genesis: &Genesis,
+    target: &BlockVoteTarget,
+    validator: &str,
+) -> io::Result<()> {
+    let height = target.evidence.height;
+    let (validators, _) = consensus_artifacts::committee_for_vote_height(store, genesis, height)?;
+    if validators != target.validators || !validators.iter().any(|member| member == validator) {
+        return Err(invalid_data(
+            "validator or proposal committee differs from the governing epoch",
+        ));
+    }
+    storage_vote_guard::require_unambiguous_storage_for_vote(
+        store.data_dir(),
+        height,
+        Some(&target.evidence.parent_hash),
+    )?;
+    reserve_block_proposal_vote_lock(store, genesis, target, validator).map(|_| ())
 }
 
 pub fn read_block_vote_for_verified_proposal(

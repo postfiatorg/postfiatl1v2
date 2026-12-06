@@ -145,6 +145,18 @@ fn profile_link_key(
         .ok_or_else(|| "transport signer is not a registered link identity".into())
 }
 
+#[cfg(feature = "new-devnet-accounts")]
+pub(super) fn current_session_link(
+    dir: &Path,
+    topology: &NetworkTopology,
+    peer: &str,
+) -> Result<String, String> {
+    match profile_link_key(dir, topology, peer, LinkLookup::Current)? {
+        ProfileLinkKey::Registered(key) => Ok(key),
+        _ => Err("validator sessions require registered profile links".into()),
+    }
+}
+
 pub(super) fn sign_transport_envelope_auth(
     data_dir: &Path,
     topology: &NetworkTopology,
@@ -1856,6 +1868,7 @@ pub(super) fn validate_signed_proposal_policy(
 }
 
 pub(super) fn validate_transport_block_vote_response(
+    profile: bool,
     response: &TransportBlockVoteResponse,
     topology: &NetworkTopology,
     local_status: &StatusReport,
@@ -1879,34 +1892,50 @@ pub(super) fn validate_transport_block_vote_response(
     {
         return Err("transport block vote response message mismatch".to_string());
     }
-    if response.block_height != envelope.block_height
-        || response.vote.block_height != envelope.block_height
-    {
-        return Err("transport block vote response height mismatch".to_string());
+    if response.block_height != envelope.block_height || response.view != envelope.view {
+        return Err("transport block vote response round mismatch".into());
     }
-    if response.view != envelope.view || response.vote.view != envelope.view {
-        return Err("transport block vote response view mismatch".to_string());
-    }
-    if response.vote.chain_id != local_status.chain_id
-        || response.vote.genesis_hash != local_status.genesis_hash
-        || response.vote.protocol_version != local_status.protocol_version
-    {
-        return Err("transport block vote response vote domain mismatch".to_string());
-    }
-    if response.vote.schema != "postfiat.block_vote.v1" {
-        return Err(format!(
-            "transport block vote response vote schema `{}` is not supported",
-            transport_text(&response.vote.schema, TRANSPORT_KIND_BYTES)
-        ));
-    }
-    if response.vote.block_hash.is_some() || response.vote.proposal_hash.is_none() {
-        return Err(
+    if profile {
+        if response.vote.is_some()
+            || !response.vote_file.is_empty()
+            || envelope.consensus_v2.is_none()
+        {
+            return Err("profile vote response requires only a V2 vote".into());
+        }
+    } else {
+        let vote = response
+            .vote
+            .as_ref()
+            .ok_or("missing block certificate vote")?;
+        if response.block_height != envelope.block_height
+            || vote.block_height != envelope.block_height
+        {
+            return Err("transport block vote response height mismatch".to_string());
+        }
+        if response.view != envelope.view || vote.view != envelope.view {
+            return Err("transport block vote response view mismatch".to_string());
+        }
+        if vote.chain_id != local_status.chain_id
+            || vote.genesis_hash != local_status.genesis_hash
+            || vote.protocol_version != local_status.protocol_version
+        {
+            return Err("transport block vote response vote domain mismatch".to_string());
+        }
+        if vote.schema != "postfiat.block_vote.v1" {
+            return Err(format!(
+                "transport block vote response vote schema `{}` is not supported",
+                transport_text(&vote.schema, TRANSPORT_KIND_BYTES)
+            ));
+        }
+        if vote.block_hash.is_some() || vote.proposal_hash.is_none() {
+            return Err(
             "transport block vote response must contain a proposal vote, not a committed block vote"
                 .to_string(),
         );
-    }
-    if response.vote.vote.validator != to || !response.vote.vote.accept {
-        return Err("transport block vote response vote validator mismatch".to_string());
+        }
+        if vote.vote.validator != to || !vote.vote.accept {
+            return Err("transport block vote response vote validator mismatch".to_string());
+        }
     }
     match (
         envelope.consensus_v2.as_ref(),
@@ -1928,7 +1957,7 @@ pub(super) fn validate_transport_block_vote_response(
             return Err("transport response carried unsolicited consensus v2 vote".to_string())
         }
     }
-    if response.vote_file.trim().is_empty() {
+    if !profile && response.vote_file.trim().is_empty() {
         return Err("transport block vote response vote file is empty".to_string());
     }
     if !response.verified {

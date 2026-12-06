@@ -393,16 +393,63 @@ pub(super) fn transport_batch_serve(
     })
 }
 
+fn with_standalone_transport_request<T>(
+    stream: &TcpStream,
+    dir: &Path,
+    topology: &NetworkTopology,
+    local: &str,
+    context: &str,
+    process: impl FnOnce(&str, Option<&str>, &mut dyn std::io::Write) -> Result<T, String>,
+) -> Result<T, String> {
+    let line = read_standalone_transport_frame(stream, context)?;
+    let mut writer = standalone_transport_writer(stream)?;
+    #[cfg(feature = "new-devnet-accounts")]
+    if transport_envelope_schema(&line)? == transport_session::HELLO {
+        let (reply, mut session) = transport_session::accept(dir, topology, local, &line)?;
+        write_json_line(&mut writer, &reply)?;
+        let limit = transport_frame_limit(dir);
+        let encrypted = read_transport_line_with_limit(
+            stream,
+            context,
+            None,
+            None,
+            transport_session::wire_limit(limit),
+        )
+        .map_err(TransportLineReadError::into_message)?;
+        session.check_peer(dir, topology)?;
+        let plain = session.open(&encrypted, limit)?;
+        let peer = session.peer.clone();
+        let mut writer = transport_session::Answer {
+            writer,
+            channel: Some(&mut session),
+            pending: Vec::new(),
+            limit,
+        };
+        return process(&plain, Some(&peer), &mut writer);
+    }
+    #[cfg(not(feature = "new-devnet-accounts"))]
+    let _ = (dir, topology, local);
+    process(&line, None, &mut writer)
+}
+
 pub(super) fn handle_transport_batch_service_connection(
     stream: &mut TcpStream,
     data_dir: &Path,
     topology: &NetworkTopology,
     local_status: &StatusReport,
 ) -> Result<TransportBatchAck, String> {
-    let line = read_standalone_transport_frame(stream, "transport batch service read")?;
-    let ack = prepare_transport_batch_ack(data_dir, topology, local_status, &line)?;
-    write_json_line(&mut standalone_transport_writer(stream)?, &ack)?;
-    Ok(ack)
+    with_standalone_transport_request(
+        stream,
+        data_dir,
+        topology,
+        &local_status.node_id,
+        "transport batch service read",
+        |line, peer, mut writer| {
+            let ack = prepare_transport_batch_ack(data_dir, topology, local_status, line, peer)?;
+            write_json_line(&mut writer, &ack)?;
+            Ok(ack)
+        },
+    )
 }
 
 fn write_applied_transport_ack(
@@ -421,10 +468,18 @@ fn prepare_transport_batch_ack(
     topology: &NetworkTopology,
     local_status: &StatusReport,
     line: &str,
+    session_peer: Option<&str>,
 ) -> Result<TransportBatchAck, String> {
     let envelope = parse_transport_batch_envelope(line)?;
     validate_transport_batch_envelope(&envelope, topology, local_status)?;
-    validate_transport_envelope_auth(envelope.auth.as_ref(), data_dir, topology, &envelope.frame)?;
+    validate_transport_request_sender(
+        session_peer,
+        envelope.auth.as_ref(),
+        data_dir,
+        topology,
+        &envelope.frame,
+        &local_status.node_id,
+    )?;
     #[derive(serde::Deserialize)]
     struct CertificateHeight {
         block_height: u64,
@@ -606,6 +661,24 @@ fn apply_transport_batch_with_verified_certificate_with_timings(
         .map_err(|error| error.to_string())
 }
 
+fn validate_transport_request_sender(
+    peer: Option<&str>,
+    auth: Option<&TransportEnvelopeAuth>,
+    dir: &Path,
+    topology: &NetworkTopology,
+    frame: &FramedMessage,
+    local: &str,
+) -> Result<(), String> {
+    if let Some(peer) = peer {
+        if auth.is_some() || frame.from != peer || frame.to.as_deref() != Some(local) {
+            return Err("request differs from authenticated validator session".into());
+        }
+        Ok(())
+    } else {
+        validate_transport_envelope_auth(auth, dir, topology, frame)
+    }
+}
+
 fn transport_batch_send(
     data_dir: PathBuf,
     topology_file: PathBuf,
@@ -655,27 +728,64 @@ fn transport_batch_send(
         &framed_payload,
     )
     .map_err(|error| format!("transport batch frame failed: {error}"))?;
-    let auth = sign_transport_envelope_auth(&data_dir, &topology, &local_status.node_id, &frame)?;
+    let profile = limit != MAX_TRANSPORT_FRAME_BYTES;
+    let auth = if profile {
+        None
+    } else {
+        Some(sign_transport_envelope_auth(
+            &data_dir,
+            &topology,
+            &local_status.node_id,
+            &frame,
+        )?)
+    };
     let envelope = TransportBatchEnvelope {
         schema: TRANSPORT_BATCH_SCHEMA.to_string(),
         topology_id: topology.topology_id.clone(),
         batch_kind: batch_kind.clone(),
         frame,
-        auth: Some(auth),
+        auth,
         payload_json,
         certificate_json,
     };
     let peer_address = socket_address(&peer.host, peer.p2p_port);
-    let stream = connect_transport_stream(&peer_address, timeout_ms, "transport batch dial")?;
-    set_stream_timeout(&stream, timeout_ms)?;
-    write_transport_frame_io(&mut standalone_transport_writer(&stream)?,
-        &serde_json::to_string(&envelope).map_err(|e| e.to_string())?, limit).map_err(|e| e.to_string())?;
-    // The peer acknowledges only after durable apply. Limit connect and write separately
-    // so a slow verifier or a contended store does not trigger overlapping redeliveries.
-    stream
-        .set_read_timeout(Some(Duration::from_secs(90)))
-        .map_err(|error| format!("transport batch apply timeout: {error}"))?;
-    let line = read_transport_line(&stream, "transport batch ack read")?;
+    let exchange = || -> Result<String, String> {
+        let stream = connect_transport_stream(&peer_address, timeout_ms, "transport batch dial")?;
+        set_stream_timeout(&stream, timeout_ms)?;
+        write_transport_frame_io(
+            &mut standalone_transport_writer(&stream)?,
+            &serde_json::to_string(&envelope).map_err(|e| e.to_string())?,
+            limit,
+        )
+        .map_err(|e| e.to_string())?;
+        // The peer acknowledges only after durable apply. Limit connect and write separately
+        // so a slow verifier or a contended store does not trigger overlapping redeliveries.
+        stream
+            .set_read_timeout(Some(Duration::from_secs(90)))
+            .map_err(|error| format!("transport batch apply timeout: {error}"))?;
+        read_transport_line(&stream, "transport batch ack read")
+    };
+    #[cfg(feature = "new-devnet-accounts")]
+    let exchange = || {
+        if profile {
+            profile_transport_exchange(
+                &data_dir,
+                &topology,
+                &local_status.node_id,
+                &to,
+                &peer_address,
+                &serde_json::to_string(&envelope).map_err(|e| e.to_string())?,
+                timeout_ms,
+                None,
+                limit,
+                90_000,
+            )
+            .map(|r| r.0)
+        } else {
+            exchange()
+        }
+    };
+    let line = exchange()?;
     let mut ack =
         certified_delivery_response(&line, &data_dir, &topology, &local_status, &to, &envelope)?;
     validate_transport_batch_ack(&ack, &topology, &local_status, &to, &envelope)?;
@@ -2102,6 +2212,8 @@ fn handle_transport_validator_connection(
     request_slots: &TransportValidatorRequestSlots,
 ) -> Result<(), String> {
     let frame_limit = transport_frame_limit(&data_dir);
+    #[cfg(feature = "new-devnet-accounts")]
+    let mut session: Option<transport_session::Session> = None;
     let mut handled_request_count = 0u64;
     loop {
         if handled_request_count >= TRANSPORT_VALIDATOR_MAX_REQUESTS_PER_CONNECTION {
@@ -2142,7 +2254,15 @@ fn handle_transport_validator_connection(
         else {
             break;
         };
-        let line_result = read_transport_validator_request(&stream, frame_limit, request_slots, deadline);
+        let wire_limit = frame_limit;
+        #[cfg(feature = "new-devnet-accounts")]
+        let wire_limit = if session.is_some() {
+            transport_session::wire_limit(frame_limit)
+        } else {
+            wire_limit
+        };
+        let line_result =
+            read_transport_validator_request(&stream, wire_limit, request_slots, deadline);
         let transport_read_ms = monotonic_elapsed_ms(read_start);
         let line = match line_result {
             Ok(line) => line,
@@ -2194,6 +2314,20 @@ fn handle_transport_validator_connection(
         // rpc-serve, a separate process, must get the store between reads.
         // Validator-loop inbox messages (tx_share, timeout_vote) only enqueue
         // into memory and never touch the transactional store either.
+        #[cfg(feature = "new-devnet-accounts")]
+        let line = if let Some(channel) = session.as_mut() {
+            channel.check_peer(&data_dir, &topology)?;
+            let opened = channel.open(&line, frame_limit)?;
+            if !matches!(
+                transport_envelope_schema(&opened)?.as_str(),
+                TRANSPORT_BLOCK_VOTE_REQUEST_SCHEMA | TRANSPORT_BATCH_SCHEMA
+            ) {
+                return Err("unexpected validator vote session request".into());
+            }
+            opened
+        } else {
+            line
+        };
         let kind = transport_envelope_schema(&line).unwrap_or_else(|_| "unknown".to_owned());
         let (store_lease, local_status) =
             match transport_request_store_and_status(&data_dir, &topology, &kind, &shared_state) {
@@ -2219,13 +2353,39 @@ fn handle_transport_validator_connection(
             timeout: Duration::from_millis(request_slots.request_timeout_ms.max(1)),
             started: None,
         };
+        #[cfg(feature = "new-devnet-accounts")]
+        if kind == transport_session::HELLO {
+            let (reply, channel) =
+                transport_session::accept(&data_dir, &topology, &local_status.node_id, &line)?;
+            drop(store_lease);
+            write_json_line(&mut { socket }, &reply)?;
+            session = Some(channel);
+            continue;
+        }
+        #[cfg(feature = "new-devnet-accounts")]
+        let peer = session.as_ref().map(|s| s.peer.clone());
+        #[cfg(not(feature = "new-devnet-accounts"))]
+        let peer: Option<String> = None;
+        #[cfg(feature = "new-devnet-accounts")]
+        let socket = transport_session::Answer {
+            writer: socket,
+            channel: session.as_mut(),
+            pending: Vec::new(),
+            limit: frame_limit,
+        };
         let mut writer = WriteAfterStoreRelease {
             socket,
             lease: store_lease,
         };
         match kind.as_str() {
             TRANSPORT_BATCH_SCHEMA => {
-                match prepare_transport_batch_ack(&data_dir, &topology, &local_status, &line) {
+                match prepare_transport_batch_ack(
+                    &data_dir,
+                    &topology,
+                    &local_status,
+                    &line,
+                    peer.as_deref(),
+                ) {
                     Ok(ack) => {
                         drop(writer.lease.take());
                         let delivered = write_applied_transport_ack(&mut writer, &ack, |height| {
@@ -2291,6 +2451,7 @@ fn handle_transport_validator_connection(
                 &line,
                 require_signed_proposal,
                 transport_read_ms,
+                peer.as_deref(),
             ) {
                 Ok(response) => {
                     {
@@ -2977,18 +3138,26 @@ fn handle_transport_block_vote_connection(
     require_signed_proposal: bool,
 ) -> Result<TransportBlockVoteResponse, String> {
     let read_start = Instant::now();
-    let line = read_standalone_transport_frame(stream, "transport block vote request read")?;
-    let transport_read_ms = monotonic_elapsed_ms(read_start);
-    handle_transport_block_vote_line(
-        &mut standalone_transport_writer(stream)?,
+    with_standalone_transport_request(
+        stream,
         data_dir,
-        key_file,
-        vote_dir,
         topology,
-        local_status,
-        &line,
-        require_signed_proposal,
-        transport_read_ms,
+        &local_status.node_id,
+        "transport block vote request read",
+        |line, peer, mut writer| {
+            handle_transport_block_vote_line(
+                &mut writer,
+                data_dir,
+                key_file,
+                vote_dir,
+                topology,
+                local_status,
+                line,
+                require_signed_proposal,
+                monotonic_elapsed_ms(read_start),
+                peer,
+            )
+        },
     )
 }
 
@@ -3244,17 +3413,27 @@ fn handle_transport_block_proposal_line(
     // Reserve the normal durable one-proposal-per-height vote lock before
     // emitting either proposer signature. Replays of the same proposal are
     // allowed; a conflicting request fails closed.
-    let lock_vote_file = request_dir.join("proposer-lock.block_vote.json");
-    create_block_vote_for_verified_proposal(BlockVoteForVerifiedProposalOptions {
-        data_dir: data_dir.to_path_buf(),
-        verify_block_log: false,
-        key_file: key_file.to_path_buf(),
-        validator_id: Some(local_status.node_id.clone()),
-        proposal: unsigned.clone(),
-        block_height: Some(envelope.block_height),
-        vote_file: lock_vote_file,
-    })
-    .map_err(|error| format!("transport block proposal lock failed: {error}"))?;
+    if genesis.validator_profile.is_some() {
+        postfiat_node::reserve_profile_proposal_vote(
+            data_dir,
+            &local_status.node_id,
+            &unsigned,
+            envelope.block_height,
+        )
+        .map_err(|e| e.to_string())?;
+    } else {
+        let lock_vote_file = request_dir.join("proposer-lock.block_vote.json");
+        create_block_vote_for_verified_proposal(BlockVoteForVerifiedProposalOptions {
+            data_dir: data_dir.to_path_buf(),
+            verify_block_log: false,
+            key_file: key_file.to_path_buf(),
+            validator_id: Some(local_status.node_id.clone()),
+            proposal: unsigned.clone(),
+            block_height: Some(envelope.block_height),
+            vote_file: lock_vote_file,
+        })
+        .map_err(|error| format!("transport block proposal lock failed: {error}"))?;
+    }
 
     let proposal = sign_verified_block_proposal(
         data_dir,
@@ -3325,6 +3504,7 @@ fn handle_transport_block_vote_line(
     line: &str,
     require_signed_proposal: bool,
     transport_read_ms: f64,
+    session_peer: Option<&str>,
 ) -> Result<TransportBlockVoteResponse, String> {
     let total_start = Instant::now();
     let mut timings = TransportBlockVoteHandlingTimingReport {
@@ -3355,7 +3535,14 @@ fn handle_transport_block_vote_line(
     timings.request_validate_ms = monotonic_elapsed_ms(stage_start);
 
     let stage_start = Instant::now();
-    validate_transport_envelope_auth(envelope.auth.as_ref(), data_dir, topology, &envelope.frame)?;
+    validate_transport_request_sender(
+        session_peer,
+        envelope.auth.as_ref(),
+        data_dir,
+        topology,
+        &envelope.frame,
+        &local_status.node_id,
+    )?;
     timings.auth_validate_ms = monotonic_elapsed_ms(stage_start);
 
     let stage_start = Instant::now();
@@ -3509,47 +3696,75 @@ fn handle_transport_block_vote_line(
         })
         .transpose()?;
     let stage_start = Instant::now();
-    let vote_with_timings = if envelope.consensus_v2.as_ref().is_some_and(|request| {
-        request.phase == postfiat_types::ConsensusV2Phase::Precommit
-    }) {
-        let vote = read_block_vote_for_verified_proposal(
+    let profile = postfiat_storage::NodeStore::try_new_read_only(data_dir)
+        .and_then(|s| s.read_genesis())
+        .map_err(|e| e.to_string())?
+        .validator_profile
+        .is_some();
+    let legacy_vote = if profile {
+        if envelope.consensus_v2.is_none() {
+            return Err("profile requires a V2 vote request".into());
+        }
+        let target = postfiat_node::validate_profile_vote_target(
             data_dir,
-            consensus_block_proposal
-                .as_ref()
-                .ok_or_else(|| "consensus v2 precommit omitted block proposal".to_string())?,
-            &vote_file,
+            &local_status.node_id,
+            &batch_file,
+            &proposal_file,
+            timeout_certificate_file.as_deref(),
+            envelope.block_height,
         )
         .map_err(|error| {
-            format!("transport consensus v2 precommit prepare-vote recovery failed: {error}")
-        })?;
-        BlockVoteWithTimingsReport {
-            vote,
-            timings: BlockVoteCreationTimingReport {
-                schema: "postfiat.block_vote_creation_timing.v1".to_string(),
-                total_ms: monotonic_elapsed_ms(stage_start),
-                ..BlockVoteCreationTimingReport::default()
-            },
-        }
-    } else {
-        create_block_vote_with_timings(BlockVoteOptions {
-            data_dir: data_dir.to_path_buf(),
-            verify_block_log: false,
-            key_file: key_file.to_path_buf(),
-            validator_id: Some(local_status.node_id.clone()),
-            batch_file: Some(batch_file),
-            proposal_file: Some(proposal_file),
-            timeout_certificate_file,
-            block_height: Some(envelope.block_height),
-            vote_file: vote_file.clone(),
-        })
-        .map_err(|error| {
-            // Asked to vote on a block whose parent it lacks: pull it.
             nudge_validator_catch_up(data_dir, envelope.block_height);
-            format!("transport block vote signing failed: {error}")
-        })?
+            format!("profile proposal verification failed: {error}")
+        })?;
+        timings.block_vote_breakdown.target_breakdown = target;
+        None
+    } else {
+        let report = if envelope
+            .consensus_v2
+            .as_ref()
+            .is_some_and(|request| request.phase == postfiat_types::ConsensusV2Phase::Precommit)
+        {
+            let vote = read_block_vote_for_verified_proposal(
+                data_dir,
+                consensus_block_proposal
+                    .as_ref()
+                    .ok_or_else(|| "consensus v2 precommit omitted block proposal".to_string())?,
+                &vote_file,
+            )
+            .map_err(|error| {
+                format!("transport consensus v2 precommit prepare-vote recovery failed: {error}")
+            })?;
+            BlockVoteWithTimingsReport {
+                vote,
+                timings: BlockVoteCreationTimingReport {
+                    schema: "postfiat.block_vote_creation_timing.v1".to_string(),
+                    total_ms: monotonic_elapsed_ms(stage_start),
+                    ..BlockVoteCreationTimingReport::default()
+                },
+            }
+        } else {
+            create_block_vote_with_timings(BlockVoteOptions {
+                data_dir: data_dir.to_path_buf(),
+                verify_block_log: false,
+                key_file: key_file.to_path_buf(),
+                validator_id: Some(local_status.node_id.clone()),
+                batch_file: Some(batch_file),
+                proposal_file: Some(proposal_file),
+                timeout_certificate_file,
+                block_height: Some(envelope.block_height),
+                vote_file: vote_file.clone(),
+            })
+            .map_err(|error| {
+                // Asked to vote on a block whose parent it lacks: pull it.
+                nudge_validator_catch_up(data_dir, envelope.block_height);
+                format!("transport block vote signing failed: {error}")
+            })?
+        };
+        timings.block_vote_breakdown = report.timings;
+        Some(report.vote)
     };
     timings.vote_creation_ms = monotonic_elapsed_ms(stage_start);
-    timings.block_vote_breakdown = vote_with_timings.timings;
 
     let consensus_v2_vote = match envelope.consensus_v2.as_ref() {
         None => None,
@@ -3629,8 +3844,12 @@ fn handle_transport_block_vote_line(
         payload_hash: envelope.frame.payload_hash.clone(),
         block_height: envelope.block_height,
         view: envelope.view,
-        vote_file: vote_file.display().to_string(),
-        vote: vote_with_timings.vote,
+        vote_file: if profile {
+            String::new()
+        } else {
+            vote_file.display().to_string()
+        },
+        vote: legacy_vote,
         consensus_v2_vote,
         state: transport_hello(topology, local_status),
         timings: None,
@@ -3883,15 +4102,20 @@ pub(super) fn transport_block_vote_request(
     .map_err(|error| format!("transport block vote frame failed: {error}"))?;
     timings.request_frame_ms = monotonic_elapsed_ms(stage_start);
 
+    let profile = limit != MAX_TRANSPORT_FRAME_BYTES;
     let envelope = TransportBlockVoteRequestEnvelope {
         schema: TRANSPORT_BLOCK_VOTE_REQUEST_SCHEMA.to_string(),
         topology_id: topology.topology_id.clone(),
-        auth: Some(sign_transport_envelope_auth(
-            &options.data_dir,
-            &topology,
-            &local_status.node_id,
-            &frame,
-        )?),
+        auth: if profile {
+            None
+        } else {
+            Some(sign_transport_envelope_auth(
+                &options.data_dir,
+                &topology,
+                &local_status.node_id,
+                &frame,
+            )?)
+        },
         frame,
         block_height,
         view,
@@ -3908,14 +4132,35 @@ pub(super) fn transport_block_vote_request(
         .map_err(|error| format!("transport block vote request serialization failed: {error}"))?;
     timings.request_json_serde_ms += monotonic_elapsed_ms(stage_start);
 
-    let (line, transport_connect_ms, transport_write_ms, transport_read_ms) =
+    let exchange = || {
         transport_block_vote_request_exchange(
             &peer_address,
             &envelope_json,
             options.timeout_ms,
             options.deadline,
             limit,
-        )?;
+        )
+    };
+    #[cfg(feature = "new-devnet-accounts")]
+    let exchange = || {
+        if profile {
+            profile_transport_exchange(
+                &options.data_dir,
+                &topology,
+                &local_status.node_id,
+                &options.to,
+                &peer_address,
+                &envelope_json,
+                options.timeout_ms,
+                options.deadline,
+                limit,
+                options.timeout_ms,
+            )
+        } else {
+            exchange()
+        }
+    };
+    let (line, transport_connect_ms, transport_write_ms, transport_read_ms) = exchange()?;
     timings.transport_connect_ms = transport_connect_ms;
     timings.transport_write_ms = transport_write_ms;
     timings.transport_read_ms = transport_read_ms;
@@ -3926,6 +4171,11 @@ pub(super) fn transport_block_vote_request(
 
     let stage_start = Instant::now();
     validate_transport_block_vote_response(
+        postfiat_storage::NodeStore::try_new_read_only(&options.data_dir)
+            .and_then(|s| s.read_genesis())
+            .map_err(|e| e.to_string())?
+            .validator_profile
+            .is_some(),
         &response,
         &topology,
         &local_status,
@@ -3941,24 +4191,26 @@ pub(super) fn transport_block_vote_request(
     }
     timings.response_validate_ms = monotonic_elapsed_ms(stage_start);
 
-    if let Some(parent) = options
-        .vote_file
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        std::fs::create_dir_all(parent).map_err(|error| {
-            format!("transport block vote output directory create failed: {error}")
-        })?;
-    }
-    let stage_start = Instant::now();
-    let vote_json = serde_json::to_string_pretty(&response.vote)
-        .map_err(|error| format!("transport block vote serialization failed: {error}"))?;
-    timings.vote_json_serde_ms = monotonic_elapsed_ms(stage_start);
+    if let Some(vote) = &response.vote {
+        if let Some(parent) = options
+            .vote_file
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                format!("transport block vote output directory create failed: {error}")
+            })?;
+        }
+        let stage_start = Instant::now();
+        let vote_json = serde_json::to_string_pretty(vote)
+            .map_err(|error| format!("transport block vote serialization failed: {error}"))?;
+        timings.vote_json_serde_ms = monotonic_elapsed_ms(stage_start);
 
     let stage_start = Instant::now();
     std::fs::write(&options.vote_file, vote_json.as_bytes())
         .map_err(|error| format!("transport block vote output write failed: {error}"))?;
     timings.vote_file_write_ms = monotonic_elapsed_ms(stage_start);
+    }
     bound_transport_hello_summary(&mut response.state);
     response.vote_file = transport_text(&response.vote_file, TRANSPORT_DETAIL_BYTES).to_owned();
     if let Some(remote) = &response.timings {
@@ -3993,7 +4245,11 @@ pub(super) fn transport_block_vote_request(
         retry_errors: Vec::new(),
         request,
         response,
-        vote_file: options.vote_file.display().to_string(),
+        vote_file: if profile {
+            String::new()
+        } else {
+            options.vote_file.display().to_string()
+        },
         timings,
         verified: true,
     })
@@ -4487,6 +4743,23 @@ fn transport_vote_exchange_on_stream(
     deadline: Option<Instant>,
     limit: u64,
 ) -> Result<(String, f64, f64), TransportVoteExchangeError> {
+    transport_exchange_with_read_timeout(
+        stream,
+        envelope_json,
+        timeout_ms,
+        timeout_ms,
+        deadline,
+        limit,
+    )
+}
+fn transport_exchange_with_read_timeout(
+    stream: &mut TcpStream,
+    envelope_json: &str,
+    timeout_ms: u64,
+    response_timeout_ms: u64,
+    deadline: Option<Instant>,
+    limit: u64,
+) -> Result<(String, f64, f64), TransportVoteExchangeError> {
     let write_timeout_ms = vote_request_step_timeout_ms(timeout_ms, deadline)
         .map_err(TransportVoteExchangeError::Failed)?;
     set_stream_timeout(stream, write_timeout_ms).map_err(|error| {
@@ -4516,7 +4789,7 @@ fn transport_vote_exchange_on_stream(
         }
     })?;
     let transport_write_ms = monotonic_elapsed_ms(write_start);
-    let read_timeout_ms = vote_request_step_timeout_ms(timeout_ms, deadline)
+    let read_timeout_ms = vote_request_step_timeout_ms(response_timeout_ms, deadline)
         .map_err(TransportVoteExchangeError::Failed)?;
     set_stream_timeout(stream, read_timeout_ms).map_err(TransportVoteExchangeError::Failed)?;
     let read_start = Instant::now();
@@ -4532,6 +4805,77 @@ fn transport_vote_exchange_on_stream(
             })?;
     let transport_read_ms = monotonic_elapsed_ms(read_start);
     Ok((line, transport_write_ms, transport_read_ms))
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+#[allow(clippy::too_many_arguments)]
+fn profile_transport_exchange(
+    dir: &Path,
+    topology: &NetworkTopology,
+    local: &str,
+    peer: &str,
+    address: &str,
+    request: &str,
+    timeout: u64,
+    deadline: Option<Instant>,
+    limit: u64,
+    read_timeout: u64,
+) -> Result<(String, f64, f64, f64), String> {
+    type Pool = std::collections::HashMap<
+        (PathBuf, String, String, String, String),
+        (TcpStream, transport_session::Session),
+    >;
+    static POOL: std::sync::OnceLock<Mutex<Pool>> = std::sync::OnceLock::new();
+    let pool = POOL.get_or_init(Mutex::default);
+    let id = (
+        dir.to_path_buf(),
+        topology.topology_id.clone(),
+        local.to_owned(),
+        peer.to_owned(),
+        address.to_owned(),
+    );
+    let cached = pool
+        .lock()
+        .map_err(|_| "validator session pool is poisoned")?
+        .remove(&id);
+    let start = Instant::now();
+    let (mut stream, mut channel) = match cached.filter(|(s, _)| !pooled_transport_stream_closed(s))
+    {
+        Some(pair) => pair,
+        None => {
+            let mut stream = connect_transport_stream(
+                address,
+                vote_request_step_timeout_ms(timeout, deadline)?,
+                "validator session dial",
+            )?;
+            let session = transport_session::initiate(dir, topology, local, peer, |hello| {
+                transport_vote_exchange_on_stream(&mut stream, hello, timeout, deadline, 96 * 1024)
+                    .map(|v| v.0)
+                    .map_err(TransportVoteExchangeError::into_message)
+            })?;
+            (stream, session)
+        }
+    };
+    channel.check_peer(dir, topology)?;
+    let connect_ms = monotonic_elapsed_ms(start);
+    let sealed = channel.seal(request.as_bytes(), limit)?;
+    let (reply, write_ms, read_ms) = transport_exchange_with_read_timeout(
+        &mut stream,
+        &sealed,
+        timeout,
+        read_timeout,
+        deadline,
+        transport_session::wire_limit(limit),
+    )
+    .map_err(TransportVoteExchangeError::into_message)?;
+    let result = channel.open(&reply, limit)?;
+    let mut guard = pool
+        .lock()
+        .map_err(|_| "validator session pool is poisoned")?;
+    if guard.len() < 128 {
+        guard.insert(id, (stream, channel));
+    }
+    Ok((result, connect_ms, write_ms, read_ms))
 }
 
 fn transport_block_vote_request_exchange(
@@ -4871,10 +5215,10 @@ fn prepare_reply_counts_toward_quorum(
     )>,
     counted: &BTreeSet<String>,
 ) -> Result<(), String> {
-    if request.response.vote.vote.validator != target {
+    if request.response.voter() != Some(target) {
         return Err(format!(
             "remote vote validator `{}` did not match expected `{target}`",
-            request.response.vote.vote.validator
+            request.response.voter().unwrap_or("missing")
         ));
     }
     let Some((proposal, (domain, validators))) = consensus_v2 else {
@@ -5375,19 +5719,27 @@ fn observe_block_vote_request(
 ) -> BlockVoteObservation {
     use postfiat_node::block_vote_records::{vote_refusal_class, BlockVoteOutcome};
     let (outcome, vote_id, refusal_class) = match result {
-        Ok(report) if report.response.vote.vote.validator != target => (
+        Ok(report) if report.response.voter() != Some(target) => (
             BlockVoteOutcome::Refused,
             None,
             Some("invalid_vote_response".to_string()),
         ),
-        Ok(report) if !report.response.vote.vote.accept => (
-            BlockVoteOutcome::Refused,
-            None,
-            Some("vote_not_accepted".to_string()),
-        ),
+        Ok(report)
+            if report
+                .response
+                .vote
+                .as_ref()
+                .is_some_and(|v| !v.vote.accept) =>
+        {
+            (
+                BlockVoteOutcome::Refused,
+                None,
+                Some("vote_not_accepted".to_string()),
+            )
+        }
         Ok(report) => (
             BlockVoteOutcome::Accepted,
-            Some(report.response.vote.vote.vote_id.clone()),
+            report.response.observation_id(),
             None,
         ),
         Err(error)
@@ -5889,19 +6241,34 @@ pub(super) fn transport_peer_certified_batch_round(
     let local_consensus_v2_timeout_certificate = consensus_v2_timeout_certificate.clone();
     let local_vote_block_height = proposal.block_height;
     let local_vote_output_file = local_vote_file.clone();
+    let profile = genesis.validator_profile.is_some();
     let local_vote_handle = std::thread::spawn(move || {
         let local_vote_start = Instant::now();
-        let local_vote =
-            create_block_vote_for_verified_proposal(BlockVoteForVerifiedProposalOptions {
-                data_dir: local_vote_data_dir.clone(),
-                verify_block_log: false,
-                key_file: local_vote_key_file.clone(),
-                validator_id: Some(local_vote_validator_id.clone()),
-                proposal: local_vote_proposal,
-                block_height: Some(local_vote_block_height),
-                vote_file: local_vote_output_file,
-            })
-            .map_err(|error| format!("peer certified batch round local vote failed: {error}"))?;
+        let local_vote = if profile {
+            postfiat_node::reserve_profile_proposal_vote(
+                &local_vote_data_dir,
+                &local_vote_validator_id,
+                &local_vote_proposal,
+                local_vote_block_height,
+            )
+            .map_err(|e| e.to_string())?;
+            None
+        } else {
+            Some(
+                create_block_vote_for_verified_proposal(BlockVoteForVerifiedProposalOptions {
+                    data_dir: local_vote_data_dir.clone(),
+                    verify_block_log: false,
+                    key_file: local_vote_key_file.clone(),
+                    validator_id: Some(local_vote_validator_id.clone()),
+                    proposal: local_vote_proposal,
+                    block_height: Some(local_vote_block_height),
+                    vote_file: local_vote_output_file,
+                })
+                .map_err(|error| {
+                    format!("peer certified batch round local vote failed: {error}")
+                })?,
+            )
+        };
         let consensus_v2_vote = match local_consensus_v2_proposal.as_ref() {
             Some(proposal) => Some(
                 create_consensus_v2_prepare_vote(
@@ -6154,15 +6521,25 @@ pub(super) fn transport_peer_certified_batch_round(
                 .collect::<Result<Vec<_>, String>>()
         })?
     };
-    let (local_vote, local_consensus_v2_prepare_vote, local_vote_ms) = local_vote_handle
-        .join()
-        .map_err(|_| "peer certified batch round local vote thread panicked".to_string())??;
-    if local_vote.vote.validator != local_status.node_id {
-        return Err(format!(
-            "local vote validator `{}` did not match source `{}`",
-            local_vote.vote.validator, local_status.node_id
-        ));
+    let (local_vote, local_consensus_v2_prepare_vote, local_vote_ms) =
+        local_vote_handle
+            .join()
+            .map_err(|_| "peer certified batch round local vote thread panicked".to_string())??;
+    if local_vote
+        .as_ref()
+        .is_some_and(|v| v.vote.validator != local_status.node_id)
+    {
+        return Err("local vote validator differs from source".into());
     }
+    let proposer_vote_id = local_vote
+        .as_ref()
+        .map(|v| v.vote.vote_id.clone())
+        .or_else(|| {
+            local_consensus_v2_prepare_vote
+                .as_ref()
+                .map(profile_vote_observation_id)
+        })
+        .ok_or("missing proposer vote")?;
     let mut consensus_v2_prepare_votes = local_consensus_v2_prepare_vote
         .into_iter()
         .collect::<Vec<_>>();
@@ -6194,10 +6571,11 @@ pub(super) fn transport_peer_certified_batch_round(
                 return Err(error);
             }
         };
-        if request.response.vote.vote.validator != outcome.target {
+        if request.response.voter() != Some(outcome.target.as_str()) {
             let error = format!(
                 "remote vote validator `{}` did not match expected `{}`",
-                request.response.vote.vote.validator, outcome.target
+                request.response.voter().unwrap_or("missing"),
+                outcome.target
             );
             vote_request_timings.push(TransportPeerTargetTimingReport {
                 target: outcome.target.clone(),
@@ -6239,13 +6617,17 @@ pub(super) fn transport_peer_certified_batch_round(
             transactional_work: None,
             storage_work: None,
         });
-        remote_vote_files.push(outcome.vote_file);
+        if !profile {
+            remote_vote_files.push(outcome.vote_file);
+        }
         prepared_targets.push(outcome.target);
         vote_requests.push(request);
     }
     let vote_requests_ms = monotonic_elapsed_ms(vote_requests_start);
     let mut vote_files = Vec::with_capacity(vote_requests.len() + 1);
-    vote_files.push(local_vote_file.clone());
+    if !profile {
+        vote_files.push(local_vote_file.clone());
+    }
     vote_files.extend(remote_vote_files);
 
     let certificate_start = Instant::now();
@@ -6729,7 +7111,7 @@ pub(super) fn transport_peer_certified_batch_round(
             block_hash: local_state.block_tip_hash.clone(),
             certificate_id: certification.certificate_id.clone(),
             proposer: local_status.node_id.clone(),
-            proposer_vote_id: local_vote.vote.vote_id.clone(),
+            proposer_vote_id,
             quorum: certificate.certificate.quorum,
             required_remote_vote_count,
             requested_peers: targets.clone(),
@@ -6901,7 +7283,11 @@ pub(super) fn transport_peer_certified_batch_round(
         deferred_certified_send_jobs,
         block_vote_record,
         certification,
-        local_vote_file: local_vote_file.display().to_string(),
+        local_vote_file: if profile {
+            String::new()
+        } else {
+            local_vote_file.display().to_string()
+        },
         vote_requests,
         vote_request_failures,
         unresolved_vote_targets,

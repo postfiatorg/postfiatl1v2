@@ -416,14 +416,47 @@ struct TransportBlockVoteResponse {
     payload_hash: String,
     block_height: u64,
     view: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     vote_file: String,
-    vote: BlockVoteFile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vote: Option<BlockVoteFile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     consensus_v2_vote: Option<postfiat_types::ConsensusV2Vote>,
     state: TransportHello,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     timings: Option<TransportBlockVoteHandlingTimingReport>,
     verified: bool,
+}
+
+impl TransportBlockVoteResponse {
+    fn voter(&self) -> Option<&str> {
+        self.vote
+            .as_ref()
+            .map(|v| v.vote.validator.as_str())
+            .or_else(|| {
+                self.consensus_v2_vote
+                    .as_ref()
+                    .map(|v| v.validator.as_str())
+            })
+    }
+
+    fn observation_id(&self) -> Option<String> {
+        self.vote
+            .as_ref()
+            .map(|v| v.vote.vote_id.clone())
+            .or_else(|| {
+                self.consensus_v2_vote
+                    .as_ref()
+                    .map(profile_vote_observation_id)
+            })
+    }
+}
+
+fn profile_vote_observation_id(vote: &postfiat_types::ConsensusV2Vote) -> String {
+    postfiat_crypto_provider::hash_hex(
+        "postfiat.profile.vote-observation.v1",
+        vote.signature.signature_hex.as_bytes(),
+    )
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -4134,6 +4167,8 @@ mod certified_delivery_quorum;
 mod certified_send_completed_index;
 mod transport_protocol;
 mod transport_runtime;
+#[cfg(feature = "new-devnet-accounts")]
+mod transport_session;
 mod validator_catch_up;
 use certified_delivery_quorum::*;
 use certified_send_completed_index::*;
