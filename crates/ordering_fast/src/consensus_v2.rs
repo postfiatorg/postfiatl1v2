@@ -6,7 +6,9 @@ use postfiat_types::{
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use postfiat_crypto_provider::{hex_to_bytes, ML_DSA_65_ALGORITHM};
+#[cfg(test)]
+use postfiat_crypto_provider::ML_DSA_65_ALGORITHM;
+use postfiat_crypto_provider::{hex_to_bytes, SignatureScheme};
 use postfiat_types::{
     ConsensusV2BlockRef, ConsensusV2Commit, ConsensusV2Domain, ConsensusV2Phase,
     ConsensusV2Proposal, ConsensusV2QcRef, ConsensusV2QuorumCertificate, ConsensusV2Round,
@@ -55,6 +57,8 @@ pub struct ConsensusV2ValidatorSet {
     pub committee_root: String,
     #[serde(skip)]
     pub compact_vote_activation_height: Option<u64>,
+    #[serde(skip)]
+    profile_scheme: Option<SignatureScheme>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,10 +74,44 @@ pub struct ConsensusV2SafetyModelReport {
 
 impl ConsensusV2ValidatorSet {
     pub fn try_new(validators: Vec<ConsensusV2Validator>) -> Result<Self, OrderingError> {
+        Self::from_keys(validators, None)
+    }
+
+    pub fn vote_scheme(&self) -> SignatureScheme {
+        self.profile_scheme.unwrap_or(SignatureScheme::MlDsa65)
+    }
+
+    #[cfg(feature = "new-devnet-accounts")]
+    pub fn for_profile(
+        validators: Vec<ConsensusV2Validator>,
+        scheme: SignatureScheme,
+        roster_digest: [u8; 48],
+    ) -> Result<Self, OrderingError> {
+        if !matches!(
+            scheme,
+            SignatureScheme::MlDsa87 | SignatureScheme::SlhDsaSha2_256s
+        ) {
+            return Err(OrderingError::new("unsupported profile vote suite"));
+        }
+        let mut set = Self::from_keys(validators, Some(scheme))?;
+        set.committee_root = postfiat_crypto_provider::bytes_to_hex(&roster_digest);
+        set.compact_vote_activation_height = Some(1);
+        Ok(set)
+    }
+
+    fn from_keys(
+        validators: Vec<ConsensusV2Validator>,
+        profile_scheme: Option<SignatureScheme>,
+    ) -> Result<Self, OrderingError> {
+        let scheme = profile_scheme.unwrap_or(SignatureScheme::MlDsa65);
         let mut by_id = BTreeMap::new();
         for validator in validators {
             validate_text("validator id", &validator.validator_id)?;
-            validate_hex_len("validator public key", &validator.public_key_hex, 1952)?;
+            validate_hex_len(
+                "validator public key",
+                &validator.public_key_hex,
+                scheme.public_key_len(),
+            )?;
             if by_id
                 .insert(validator.validator_id.clone(), validator)
                 .is_some()
@@ -101,6 +139,7 @@ impl ConsensusV2ValidatorSet {
             quorum,
             committee_root,
             compact_vote_activation_height: None,
+            profile_scheme,
         })
     }
 
@@ -473,27 +512,41 @@ pub fn consensus_v2_proposal_signing_bytes(
     proposal: &ConsensusV2Proposal,
 ) -> Result<Vec<u8>, OrderingError> {
     validate_proposal_shape(proposal)?;
-    Ok(canonical_consensus_v2_proposal(proposal))
+    let scheme = match &proposal.signature {
+        ProposalSignature::Legacy { signature } => vote_signature_scheme(&signature.algorithm_id)?,
+        ProposalSignature::Compact { signature_set } => match signature_set.votes.as_slice() {
+            [vote] => vote.scheme,
+            _ => return Err(OrderingError::new("expected one proposal signature")),
+        },
+    };
+    Ok(tagged_vote_message(
+        canonical_consensus_v2_proposal(proposal),
+        scheme,
+    ))
 }
 
 pub fn consensus_v2_vote_signing_bytes(vote: &ConsensusV2Vote) -> Result<Vec<u8>, OrderingError> {
     validate_vote_shape(vote)?;
-    Ok(canonical_consensus_v2_vote(vote, false))
+    Ok(tagged_vote_message(
+        canonical_consensus_v2_vote(vote, false),
+        vote_signature_scheme(&vote.signature.algorithm_id)?,
+    ))
 }
 
 pub fn consensus_v2_timeout_vote_signing_bytes(
     vote: &ConsensusV2TimeoutVote,
 ) -> Result<Vec<u8>, OrderingError> {
     validate_timeout_vote_shape(vote)?;
-    Ok(canonical_consensus_v2_timeout_vote(vote, false))
+    Ok(tagged_vote_message(
+        canonical_consensus_v2_timeout_vote(vote, false),
+        vote_signature_scheme(&vote.signature.algorithm_id)?,
+    ))
 }
 
 pub fn consensus_v2_proposal_id(proposal: &ConsensusV2Proposal) -> Result<String, OrderingError> {
+    let message = consensus_v2_proposal_signing_bytes(proposal)?;
     Ok(hash_canonical(CONSENSUS_V2_PROPOSAL_ID_DOMAIN, |bytes| {
-        bytes.extend(
-            consensus_v2_proposal_signing_bytes(proposal)
-                .expect("shape validated before canonical proposal hash"),
-        );
+        bytes.extend(message);
     }))
 }
 
@@ -1421,10 +1474,29 @@ fn validate_safety_state(state: &ConsensusV2SafetyState) -> Result<(), OrderingE
     Ok(())
 }
 
+fn vote_signature_scheme(id: &str) -> Result<SignatureScheme, OrderingError> {
+    match SignatureScheme::from_algorithm_id(id) {
+        Some(SignatureScheme::MlDsa65) => Ok(SignatureScheme::MlDsa65),
+        #[cfg(feature = "new-devnet-accounts")]
+        Some(scheme @ (SignatureScheme::MlDsa87 | SignatureScheme::SlhDsaSha2_256s)) => Ok(scheme),
+        _ => Err(OrderingError::new(
+            "consensus v2 signature algorithm mismatch",
+        )),
+    }
+}
+
+fn tagged_vote_message(mut message: Vec<u8>, scheme: SignatureScheme) -> Vec<u8> {
+    if scheme != SignatureScheme::MlDsa65 {
+        message.push(postfiat_types::compact_vote::compact_scheme_tag(scheme));
+    }
+    message
+}
+
 fn validate_signature_shape(
     signature: &postfiat_types::ConsensusV2Signature,
 ) -> Result<(), OrderingError> {
-    if signature.algorithm_id != ML_DSA_65_ALGORITHM {
+    let scheme = vote_signature_scheme(&signature.algorithm_id)?;
+    if signature.public_key_hex.len() != 2 * scheme.public_key_len() {
         return Err(OrderingError::new(
             "consensus v2 signature algorithm mismatch",
         ));
@@ -1433,7 +1505,7 @@ fn validate_signature_shape(
     validate_hex_len(
         "consensus v2 signature public key",
         &signature.public_key_hex,
-        1952,
+        scheme.public_key_len(),
     )?;
     let signature_bytes = hex_to_bytes(&signature.signature_hex)
         .map_err(|_| OrderingError::new("consensus v2 signature is not valid hex"))?;
@@ -1455,7 +1527,10 @@ fn verify_signature(
     let validator = validators
         .get(validator_id)
         .ok_or_else(|| OrderingError::new("consensus v2 signer is not in the committee"))?;
-    if signature.signer != validator_id || signature.public_key_hex != validator.public_key_hex {
+    if signature.algorithm_id != validators.vote_scheme().algorithm_id()
+        || signature.signer != validator_id
+        || signature.public_key_hex != validator.public_key_hex
+    {
         return Err(OrderingError::new(
             "consensus v2 signature identity mismatch",
         ));
@@ -1465,7 +1540,7 @@ fn verify_signature(
     let signature_bytes = hex_to_bytes(&signature.signature_hex)
         .map_err(|_| OrderingError::new("consensus v2 signature decode failed"))?;
     if postfiat_crypto_provider::signature::verify(
-        postfiat_crypto_provider::signature::SignatureScheme::MlDsa65,
+        validators.vote_scheme(),
         &public_key,
         context,
         message,

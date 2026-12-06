@@ -1,7 +1,7 @@
 use std::io;
 use std::path::Path;
 
-use postfiat_crypto_provider::{bytes_to_hex, ML_DSA_65_ALGORITHM};
+use postfiat_crypto_provider::bytes_to_hex;
 use postfiat_ordering_fast::{
     certify_consensus_v2_votes, consensus_v2_block_ref,
     consensus_v2_block_ref_with_bridge_exit_root, consensus_v2_block_ref_with_commitment_roots,
@@ -84,7 +84,7 @@ pub fn create_consensus_v2_proposal_for_block(
         valid_qc,
         timeout_certificate_id,
         proposer: key.node_id.clone(),
-        signature: signature_shell(&key.node_id, &key.public_key_hex).into(),
+        signature: signature_shell(&key).into(),
     };
     let merge_height = live_consensus_v2_timeout_qc_merge_activation_height(data_dir)?;
     if validators.compact_at(proposal.round.height) {
@@ -99,7 +99,7 @@ pub fn create_consensus_v2_proposal_for_block(
         .map_err(ordering_error)?;
     }
     let message = consensus_v2_proposal_signing_bytes(&proposal).map_err(ordering_error)?;
-    let mut signature = signature_shell(&key.node_id, &key.public_key_hex);
+    let mut signature = signature_shell(&key);
     signature.signature_hex =
         bytes_to_hex(&signer.sign(&key.node_id, CONSENSUS_V2_PROPOSAL_CONTEXT, &message)?);
     validators
@@ -329,7 +329,7 @@ pub fn create_consensus_v2_timeout_vote(
                 phase: ConsensusV2Phase::Precommit,
                 high_qc: high_qc.cloned(),
                 validator: validator_id.to_string(),
-                signature: signature_shell(validator_id, &key.public_key_hex),
+                signature: signature_shell(&key),
             };
             let message = consensus_v2_timeout_vote_signing_bytes(&vote).map_err(ordering_error)?;
             vote.signature.signature_hex = bytes_to_hex(&signer.sign(
@@ -536,7 +536,7 @@ fn sign_consensus_v2_vote(
         phase,
         block,
         validator: key.node_id.clone(),
-        signature: signature_shell(&key.node_id, &key.public_key_hex),
+        signature: signature_shell(&key),
     };
     let message = consensus_v2_vote_signing_bytes(&vote).map_err(ordering_error)?;
     vote.signature.signature_hex =
@@ -583,11 +583,11 @@ fn consensus_v2_parent_block_id(
     Ok(block.parent_hash.clone())
 }
 
-fn signature_shell(signer: &str, public_key_hex: &str) -> ConsensusV2Signature {
+fn signature_shell(key: &crate::validator_signer::ValidatorPublicKey) -> ConsensusV2Signature {
     ConsensusV2Signature {
-        algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
-        signer: signer.to_string(),
-        public_key_hex: public_key_hex.to_string(),
+        algorithm_id: key.algorithm_id.clone(),
+        signer: key.node_id.clone(),
+        public_key_hex: key.public_key_hex.clone(),
         signature_hex: "00".to_string(),
     }
 }
