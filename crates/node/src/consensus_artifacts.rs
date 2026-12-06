@@ -5155,6 +5155,50 @@ pub fn owned_certificate_domain(
 }
 
 pub fn owned_apply_report(options: NodeOptions, cert_json: &str) -> io::Result<OwnedApplyReport> {
+    let profile_store = NodeStore::new(&options.data_dir);
+    if profile_store.read_genesis()?.root_account_hash.is_some() {
+        let cert: postfiat_types::OwnedTransferCertificateV3 =
+            serde_json::from_str(cert_json).map_err(invalid_data)?;
+        let mut view = read_fastpay_ledger(&profile_store)?;
+        let committee = view
+            .fastpay_recovery_committees
+            .iter()
+            .find(|c| {
+                c.committee_epoch == cert.order.recovery.committee_epoch
+                    && c.registry_root == cert.order.domain.registry_id
+            })
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "unknown FastPay committee")
+            })?;
+        let (quorum, validator_count) = (committee.quorum, committee.validators.len());
+        let outcome = postfiat_execution::apply_fastpay_transfer_outputs(
+            &mut view,
+            &postfiat_execution::transfer_v3_semantic_order(&cert.order),
+            &cert.owner_pubkey_hex,
+            false,
+            true,
+        )
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("FastPay transfer report: {e:?}"),
+            )
+        })?;
+        let summary = owned_apply_v3(
+            options,
+            cert_json,
+            &profile_store.read_node_state()?.node_id,
+        )?;
+        return Ok(OwnedApplyReport {
+            schema: "postfiat-owned-apply-report-v1".into(),
+            quorum,
+            validator_count,
+            consumed_count: outcome.consumed,
+            created_count: outcome.created.len(),
+            created_objects: outcome.created,
+            summary,
+        });
+    }
     let cert: postfiat_types::OwnedTransferCertificate =
         serde_json::from_str(cert_json).map_err(|error| {
             io::Error::new(
@@ -5226,6 +5270,51 @@ pub fn owned_unwrap_apply_report(
     options: NodeOptions,
     cert_json: &str,
 ) -> io::Result<OwnedUnwrapApplyReport> {
+    let profile_store = NodeStore::new(&options.data_dir);
+    if profile_store.read_genesis()?.root_account_hash.is_some() {
+        let cert: postfiat_types::OwnedUnwrapCertificateV3 =
+            serde_json::from_str(cert_json).map_err(invalid_data)?;
+        let mut view = read_fastpay_ledger(&profile_store)?;
+        let committee = view
+            .fastpay_recovery_committees
+            .iter()
+            .find(|c| {
+                c.committee_epoch == cert.order.recovery.committee_epoch
+                    && c.registry_root == cert.order.domain.registry_id
+            })
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "unknown FastPay committee")
+            })?;
+        let (quorum, validator_count) = (committee.quorum, committee.validators.len());
+        let outcome = postfiat_execution::apply_fastpay_unwrap_outputs(
+            &mut view,
+            &postfiat_execution::unwrap_v3_semantic_order(&cert.order),
+            &cert.owner_pubkey_hex,
+            false,
+            true,
+        )
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("FastPay unwrap report: {e:?}"),
+            )
+        })?;
+        let summary = owned_unwrap_apply_v3(
+            options,
+            cert_json,
+            &profile_store.read_node_state()?.node_id,
+        )?;
+        return Ok(OwnedUnwrapApplyReport {
+            schema: "postfiat-owned-unwrap-apply-report-v1".into(),
+            quorum,
+            validator_count,
+            consumed_count: outcome.consumed,
+            credited: outcome.credited,
+            credited_to: outcome.credited_to,
+            change_object: outcome.change_object,
+            summary,
+        });
+    }
     let cert: postfiat_types::OwnedUnwrapCertificate =
         serde_json::from_str(cert_json).map_err(|error| {
             io::Error::new(
@@ -5303,6 +5392,13 @@ pub fn owned_sign(
     signed_order_json: &str,
     validator_id: &str,
 ) -> io::Result<String> {
+    if NodeStore::new(&options.data_dir)
+        .read_genesis()?
+        .root_account_hash
+        .is_some()
+    {
+        return owned_sign_v3(options, signed_order_json, validator_id);
+    }
     let signed: postfiat_types::SignedOwnedTransferOrder = serde_json::from_str(signed_order_json)
         .map_err(|error| {
             io::Error::new(
@@ -5363,6 +5459,13 @@ pub fn owned_unwrap_sign(
     signed_order_json: &str,
     validator_id: &str,
 ) -> io::Result<String> {
+    if NodeStore::new(&options.data_dir)
+        .read_genesis()?
+        .root_account_hash
+        .is_some()
+    {
+        return owned_unwrap_sign_v3(options, signed_order_json, validator_id);
+    }
     let signed: postfiat_types::SignedOwnedUnwrapOrder = serde_json::from_str(signed_order_json)
         .map_err(|error| {
             io::Error::new(

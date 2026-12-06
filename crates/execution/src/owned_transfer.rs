@@ -117,9 +117,21 @@ fn ensure_owned_object_capacity_v2(
             return Err(OwnedTransferError::ResourceLimitExceeded);
         }
     }
+    let cap_key = |key| {
+        if ledger.everyday_key_owners.is_some() {
+            let binding = appointed_binding(ledger, key).ok_or(OwnedTransferError::NotOwner)?;
+            ledger
+                .account(&binding.owner)
+                .and_then(|a| a.public_key_hex.as_deref())
+                .ok_or(OwnedTransferError::NotOwner)
+        } else {
+            Ok(key)
+        }
+    };
+    let owner_pubkey_hex = cap_key(owner_pubkey_hex)?;
     let mut created_by_owner = std::collections::BTreeMap::<&str, usize>::new();
     for target_pk in output_owners {
-        *created_by_owner.entry(*target_pk).or_insert(0) += 1;
+        *created_by_owner.entry(cap_key(target_pk)?).or_insert(0) += 1;
     }
     // Count existing objects for growing owners in one ledger traversal. Keep owner
     // checks in sorted order so orders with multiple cap failures report the same error.
@@ -414,6 +426,18 @@ pub fn validate_owned_unwrap_admission(
 pub enum OwnedAccountAuthority<'a> {
     Legacy,
     Appointed(Option<&'a postfiat_types::Account>),
+    #[cfg(feature = "new-devnet-accounts")]
+    Epoch(&'a postfiat_types::root_accounts::EverydayEpoch, &'a str),
+}
+
+impl OwnedAccountAuthority<'_> {
+    fn guarded(self) -> bool {
+        #[cfg(feature = "new-devnet-accounts")]
+        if let Self::Epoch(row, _) = self {
+            return row.guard;
+        }
+        false
+    }
 }
 
 fn object_owner_profile<'a>(ledger: &'a LedgerState, owner: &str) -> OwnedAccountAuthority<'a> {
@@ -421,6 +445,16 @@ fn object_owner_profile<'a>(ledger: &'a LedgerState, owner: &str) -> OwnedAccoun
         return OwnedAccountAuthority::Legacy;
     }
     let account = account_for_appointed_key(ledger, owner);
+    #[cfg(feature = "new-devnet-accounts")]
+    if let Some(auth) = account.and_then(|a| a.root_authority.as_ref()) {
+        if let Some(row) = auth
+            .epochs
+            .last()
+            .filter(|r| r.epoch == auth.epoch && r.superseded_at_height.is_none())
+        {
+            return OwnedAccountAuthority::Epoch(row, &auth.root_public_key_hex);
+        }
+    }
     OwnedAccountAuthority::Appointed(account)
 }
 
@@ -437,11 +471,47 @@ pub(crate) fn verify_owned_owner_authorization(
     ) else {
         return false;
     };
+    #[cfg(feature = "new-devnet-accounts")]
+    if let OwnedAccountAuthority::Epoch(row, root) = authority {
+        use postfiat_types::root_accounts::{everyday_lane_context, EVERYDAY, ROOT};
+        if row.public_key_hex != owner_pubkey_hex || row.everyday_scheme != EVERYDAY.algorithm_id()
+        {
+            return false;
+        }
+        let Some((everyday, cosignature)) = owner_sig.split_at_checked(EVERYDAY.signature_len())
+        else {
+            return false;
+        };
+        if verify_at_epoch(&owner_pk, context, signing_bytes, everyday, row.epoch).is_err() {
+            return false;
+        }
+        return if row.guard {
+            hex_to_bytes(root).is_ok_and(|pk| {
+                verify_signature(
+                    ROOT,
+                    &pk,
+                    &everyday_lane_context(context, row.epoch),
+                    signing_bytes,
+                    cosignature,
+                )
+                .is_ok()
+            })
+        } else {
+            cosignature.is_empty()
+        };
+    }
     if let OwnedAccountAuthority::Appointed(account) = authority {
         #[cfg(feature = "new-devnet-accounts")]
-        return account.is_some_and(|account| verify_appointed_key(
-            account, &owner_pk, context, signing_bytes, &owner_sig,
-        ).is_ok());
+        return account
+            .filter(|a| {
+                !a.root_authority
+                    .as_ref()
+                    .and_then(|a| a.epochs.last())
+                    .is_some_and(|r| r.guard)
+            })
+            .is_some_and(|account| {
+                verify_appointed_key(account, &owner_pk, context, signing_bytes, &owner_sig).is_ok()
+            });
         #[cfg(not(feature = "new-devnet-accounts"))]
         {
             let _ = account;
@@ -535,8 +605,18 @@ pub(crate) fn apply_owned_transfer_with_cap_v2(
     owner_pubkey_hex: &str,
     cap_v2: bool,
 ) -> Result<OwnedTransferOutcome, OwnedTransferError> {
+    apply_fastpay_transfer_outputs(ledger, order, owner_pubkey_hex, cap_v2, false)
+}
+
+pub fn apply_fastpay_transfer_outputs(
+    ledger: &mut LedgerState,
+    order: &postfiat_types::OwnedTransferOrder,
+    owner_pubkey_hex: &str,
+    cap_v2: bool,
+    certified: bool,
+) -> Result<OwnedTransferOutcome, OwnedTransferError> {
     let mut consume_indices =
-        prepare_owned_transfer_with_cap_v2(ledger, order, owner_pubkey_hex, cap_v2)?;
+        prepare_fastpay_transfer(ledger, order, owner_pubkey_hex, cap_v2, certified)?;
 
     let input_owner = common_input_owner(ledger, &consume_indices);
     // Retire consumed inputs (descending so swap_remove keeps earlier indices valid).
@@ -548,9 +628,9 @@ pub(crate) fn apply_owned_transfer_with_cap_v2(
     let mut created = owned_transfer_output_objects(owner_pubkey_hex, order.nonce, &order.outputs);
     for output in &mut created {
         output.owner_address = if output.owner_pubkey_hex == owner_pubkey_hex {
-            input_owner.clone().or_else(|| appointed_object_owner(ledger, &output.owner_pubkey_hex))
+            input_owner.clone()
         } else {
-            appointed_object_owner(ledger, &output.owner_pubkey_hex)
+            fastpay_output_address(ledger, &output.owner_pubkey_hex, certified).map(str::to_owned)
         };
     }
     ledger.owned_objects.extend(created.iter().cloned());
@@ -565,16 +645,54 @@ fn appointed_object_owner(ledger: &LedgerState, key: &str) -> Option<String> {
     current_appointed_owner(ledger, key).map(str::to_owned)
 }
 
-fn account_for_appointed_key<'a>(ledger: &'a LedgerState, key: &str) -> Option<&'a postfiat_types::Account> {
-    let owners = ledger.everyday_key_owners.as_ref()?;
+fn appointed_binding<'a>(
+    ledger: &'a LedgerState,
+    key: &str,
+) -> Option<&'a postfiat_types::root_accounts::KeyAppointment> {
     let bytes = postfiat_crypto_provider::hex_to_bytes(key).ok()?;
-    let binding = owners.get(&postfiat_types::root_accounts::everyday_key_fingerprint(&bytes))?;
+    ledger.everyday_key_owners.as_ref()?.get(
+        &postfiat_types::root_accounts::everyday_key_fingerprint(&bytes),
+    )
+}
+
+fn account_for_appointed_key<'a>(
+    ledger: &'a LedgerState,
+    key: &str,
+) -> Option<&'a postfiat_types::Account> {
+    let binding = appointed_binding(ledger, key)?;
     let account = ledger.account(&binding.owner)?;
     let authority = account.root_authority.as_ref()?;
     (account.public_key_hex.as_deref() == Some(key) && authority.epoch > 0
         && authority.epoch == binding.epoch
         && authority.everyday_scheme == postfiat_types::root_accounts::EVERYDAY.algorithm_id())
-        .then_some(account)
+    .then_some(account)
+}
+
+fn fastpay_output_address<'a>(
+    ledger: &'a LedgerState,
+    key: &str,
+    certified: bool,
+) -> Option<&'a str> {
+    if certified {
+        appointed_binding(ledger, key).map(|binding| binding.owner.as_str())
+    } else {
+        current_appointed_owner(ledger, key)
+    }
+}
+
+fn fastpay_input_owned(
+    ledger: &LedgerState,
+    object: &postfiat_types::OwnedObject,
+    key: &str,
+    certified: bool,
+) -> bool {
+    if certified && ledger.everyday_key_owners.is_some() {
+        return object
+            .owner_address
+            .as_deref()
+            .is_some_and(|owner| fastpay_output_address(ledger, key, true) == Some(owner));
+    }
+    current_owned_key(ledger, object) == Some(key)
 }
 
 fn current_appointed_owner<'a>(ledger: &'a LedgerState, key: &str) -> Option<&'a str> {
@@ -632,6 +750,16 @@ fn prepare_owned_transfer_with_cap_v2(
     owner_pubkey_hex: &str,
     cap_v2: bool,
 ) -> Result<Vec<usize>, OwnedTransferError> {
+    prepare_fastpay_transfer(ledger, order, owner_pubkey_hex, cap_v2, false)
+}
+
+fn prepare_fastpay_transfer(
+    ledger: &LedgerState,
+    order: &postfiat_types::OwnedTransferOrder,
+    owner_pubkey_hex: &str,
+    cap_v2: bool,
+    certified: bool,
+) -> Result<Vec<usize>, OwnedTransferError> {
     if order.inputs.is_empty() {
         return Err(OwnedTransferError::EmptyInputs);
     }
@@ -681,7 +809,7 @@ fn prepare_owned_transfer_with_cap_v2(
         if object.version != input.version {
             return Err(OwnedTransferError::VersionMismatch);
         }
-        if current_owned_key(ledger, object) != Some(owner_pubkey_hex) {
+        if !fastpay_input_owned(ledger, object, owner_pubkey_hex, certified) {
             return Err(OwnedTransferError::NotOwner);
         }
         input_value = input_value
@@ -697,7 +825,9 @@ fn prepare_owned_transfer_with_cap_v2(
     let asset = asset.ok_or(OwnedTransferError::EmptyInputs)?;
     let mut output_ids = std::collections::BTreeSet::new();
     for (index, output) in order.outputs.iter().enumerate() {
-        if ledger.everyday_key_owners.is_some() && appointed_object_owner(ledger, &output.owner_pubkey_hex).is_none() {
+        if ledger.everyday_key_owners.is_some()
+            && fastpay_output_address(ledger, &output.owner_pubkey_hex, certified).is_none()
+        {
             return Err(OwnedTransferError::NotOwner);
         }
         if output.asset != asset {
@@ -743,8 +873,18 @@ pub(crate) fn apply_owned_unwrap_with_cap_v2(
     owner_pubkey_hex: &str,
     cap_v2: bool,
 ) -> Result<OwnedUnwrapOutcome, OwnedTransferError> {
+    apply_fastpay_unwrap_outputs(ledger, order, owner_pubkey_hex, cap_v2, false)
+}
+
+pub fn apply_fastpay_unwrap_outputs(
+    ledger: &mut LedgerState,
+    order: &postfiat_types::OwnedUnwrapOrder,
+    owner_pubkey_hex: &str,
+    cap_v2: bool,
+    certified: bool,
+) -> Result<OwnedUnwrapOutcome, OwnedTransferError> {
     let (mut consume_indices, input_value) =
-        prepare_owned_unwrap(ledger, order, owner_pubkey_hex)?;
+        prepare_fastpay_unwrap(ledger, order, owner_pubkey_hex, certified)?;
     let required = order
         .amount
         .checked_add(order.fee)
@@ -824,6 +964,15 @@ fn prepare_owned_unwrap(
     order: &postfiat_types::OwnedUnwrapOrder,
     owner_pubkey_hex: &str,
 ) -> Result<(Vec<usize>, u64), OwnedTransferError> {
+    prepare_fastpay_unwrap(ledger, order, owner_pubkey_hex, false)
+}
+
+fn prepare_fastpay_unwrap(
+    ledger: &LedgerState,
+    order: &postfiat_types::OwnedUnwrapOrder,
+    owner_pubkey_hex: &str,
+    certified: bool,
+) -> Result<(Vec<usize>, u64), OwnedTransferError> {
     if order.inputs.is_empty() {
         return Err(OwnedTransferError::EmptyInputs);
     }
@@ -857,7 +1006,7 @@ fn prepare_owned_unwrap(
         if object.version != input.version {
             return Err(OwnedTransferError::VersionMismatch);
         }
-        if current_owned_key(ledger, object) != Some(owner_pubkey_hex) {
+        if !fastpay_input_owned(ledger, object, owner_pubkey_hex, certified) {
             return Err(OwnedTransferError::NotOwner);
         }
         if object.asset != order.asset {

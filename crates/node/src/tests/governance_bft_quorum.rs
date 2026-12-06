@@ -1283,6 +1283,7 @@ fn fastpay_signing_and_committee_prepare_follow_governed_membership() {
     // governed active set (validator-0..4 + validator-6).
     let mut ledger = c.store.read_ledger().unwrap();
     ledger.fastpay_recovery_policy = Some(postfiat_types::FastPayRecoveryPolicyV1 {
+        retired_schemes: Default::default(),
         schema: postfiat_types::FASTPAY_RECOVERY_POLICY_SCHEMA_V1.to_string(),
         activation_height: 11,
         max_validity_blocks: 100,

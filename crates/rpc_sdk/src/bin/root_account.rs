@@ -14,12 +14,14 @@ use zeroize::Zeroizing;
 const HELP: &str = "postfiat-root-account create CHAIN GENESIS_HEX VERSION ROOT_BACKUP [SHA3-384|SHA-384]
 postfiat-root-account sign-transfer EVERYDAY_BACKUP KEY_EPOCH UNSIGNED_JSON SIGNED_JSON
 postfiat-root-account sign FAMILY EVERYDAY_BACKUP KEY_EPOCH UNSIGNED_JSON OUTPUT_JSON
-Families: transfer, payment, asset, escrow, nft, offer, swap-leg-0 and swap-leg-1.
+Families: transfer, payment, asset, escrow, nft, offer, swap-leg-0, swap-leg-1, fastpay-transfer, fastpay-unwrap, fastpay-cancel-transfer and fastpay-cancel-unwrap.
+postfiat-root-account fastpay-cosign CHAIN GENESIS_HEX VERSION ROOT_BACKUP KEY_EPOCH TAGGED_SIGNED_ORDER OUTPUT_JSON
 postfiat-root-account export-root-public CHAIN GENESIS_HEX VERSION ROOT_BACKUP PUBLIC_ACCOUNT_FILE
 postfiat-root-account everyday EVERYDAY_BACKUP PUBLIC_KEY_FILE
 postfiat-root-account export-public EVERYDAY_BACKUP PUBLIC_KEY_FILE
 postfiat-root-account consent CHAIN GENESIS_HEX VERSION ROOT_ADDRESS KEY_EPOCH EVERYDAY_BACKUP CONSENT_FILE
 postfiat-root-account appoint CHAIN GENESIS_HEX VERSION ROOT_BACKUP CONSENT_FILE FEE TX_FILE
+postfiat-root-account fastpay-guard CHAIN GENESIS_HEX VERSION ROOT_BACKUP KEY_EPOCH on|off FEE TX_FILE
 postfiat-root-account replace CHAIN GENESIS_HEX VERSION ROOT_BACKUP CONSENT_FILE ROOT_SEQUENCE KEY_EPOCH FEE TX_FILE
 
 Set --chain-hash SHA-384 before the command for SHA-384 genesis. The default is SHA3-384. Keep ROOT_BACKUP offline. Run everyday on the everyday device
@@ -160,6 +162,43 @@ fn run(args: &[String]) -> Result<(), String> {
                 output,
                 &serde_json::to_vec(&account).map_err(|_| "cannot encode public account")?,
             )
+        }
+        ["fastpay-cosign", chain, gen, ver, path, epoch, input, output] => {
+            let mut d = domain(chain, gen, ver)?;
+            d.chain_hash = hash;
+            let root: RootBackup = serde_json::from_slice(&bounded_read(path, 4096)?)
+                .map_err(|_| "invalid root backup")?;
+            let mut order = serde_json::from_slice(&bounded_read(input, 128 * 1024)?)
+                .map_err(|_| "invalid tagged FastPay order")?;
+            postfiat_rpc_sdk::root_accounts::cosign_fastpay_order(
+                &root,
+                &d,
+                number(epoch)?,
+                &mut order,
+            )?;
+            create_file(
+                output,
+                &serde_json::to_vec(&order).map_err(|_| "cannot encode FastPay approval")?,
+            )
+        }
+        ["fastpay-guard", chain, gen, ver, path, epoch, setting, fee, output] => {
+            let mut d = domain(chain, gen, ver)?;
+            d.chain_hash = hash;
+            let root: RootBackup = serde_json::from_slice(&bounded_read(path, 4096)?)
+                .map_err(|_| "invalid root backup")?;
+            let enabled = match *setting {
+                "on" => true,
+                "off" => false,
+                _ => return Err("guard setting must be on or off".into()),
+            };
+            let tx = postfiat_rpc_sdk::root_accounts::sign_fastpay_guard(
+                &root,
+                &d,
+                number(epoch)?,
+                enabled,
+                number(fee)?,
+            )?;
+            create_file(output, &tx)
         }
         [cmd @ ("appoint" | "replace"), chain, gen, ver, path, public, tail @ ..] => {
             let mut d = domain(chain, gen, ver)?;

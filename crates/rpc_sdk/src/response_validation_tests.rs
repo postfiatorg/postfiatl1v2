@@ -1175,6 +1175,7 @@
             validator_count: 4,
             quorum: 3,
             policy: postfiat_types::FastPayRecoveryPolicyV1 {
+                retired_schemes: Default::default(),
                 schema: postfiat_types::FASTPAY_RECOVERY_POLICY_SCHEMA_V1.to_string(),
                 activation_height: 90,
                 max_validity_blocks: 20,
@@ -1182,6 +1183,7 @@
             },
         };
         let recovery = postfiat_types::FastPayOrderRecoveryV1 {
+            owner_key_epoch: None,
             schema: postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
             committee_epoch: 7,
             lock_id: "00".repeat(48),

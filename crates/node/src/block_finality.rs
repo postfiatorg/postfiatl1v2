@@ -478,7 +478,10 @@ fn tx_finality_transaction_rows(
         .iter()
         .map(|(tx_id, receipt)| (tx_id.as_str(), receipt))
         .collect::<HashMap<_, _>>();
-    account_tx_rows_for_archived_block(block, &archive_entry, &receipt_by_tx)
+    let Ok(ledger) = fastpay_index_ledger(store, block) else {
+        return Vec::new();
+    };
+    account_tx_rows_for_archived_block(ledger.as_ref(), block, &archive_entry, &receipt_by_tx)
         .map(|rows| rows.into_iter().filter(|row| row.tx_id == tx_id).collect())
         .unwrap_or_default()
 }
@@ -740,10 +743,15 @@ fn account_tx_scan(
             continue;
         }
         archive_lookup_count = archive_lookup_count.saturating_add(1);
-        let matching = account_tx_rows_for_block(block, &archive, &receipt_by_tx)?
-            .into_iter()
-            .filter(|row| row.from_address == options.address || row.to_address == options.address)
-            .collect::<Vec<_>>();
+        let matching = account_tx_rows_for_block(
+            fastpay_index_ledger(store, block)?.as_ref(),
+            block,
+            &archive,
+            &receipt_by_tx,
+        )?
+        .into_iter()
+        .filter(|row| row.from_address == options.address || row.to_address == options.address)
+        .collect::<Vec<_>>();
         row_count += matching.len();
         block_rows.push(matching);
         if row_count > scan_limit {
@@ -891,6 +899,7 @@ fn account_tx_indexes_batch_kind(batch_kind: &str) -> bool {
 /// The `account_tx` rows of one block. The disk index, the index rebuild, the
 /// archive scan and `tx` all build rows through this function.
 fn account_tx_rows_for_block(
+    ledger: Option<&LedgerState>,
     block: &BlockRecord,
     archive: &BatchArchive,
     receipt_by_tx: &HashMap<&str, &Receipt>,
@@ -907,15 +916,16 @@ fn account_tx_rows_for_block(
                     ),
                 )
             })?;
-        account_tx_rows_for_archived_block(block, archive_entry, receipt_by_tx)?
+        account_tx_rows_for_archived_block(ledger, block, archive_entry, receipt_by_tx)?
     } else {
-        account_tx_rows_for_fastpay_effects(block)?
+        account_tx_rows_for_fastpay_effects(ledger, block)?
     };
     let _ = &mut rows;
     Ok(rows)
 }
 
 fn account_tx_rows_for_archived_block(
+    ledger: Option<&LedgerState>,
     block: &BlockRecord,
     archive_entry: &BatchArchiveEntry,
     receipt_by_tx: &HashMap<&str, &Receipt>,
@@ -929,7 +939,7 @@ fn account_tx_rows_for_archived_block(
         }
         _ => Vec::new(),
     };
-    rows.extend(account_tx_rows_for_fastpay_effects(block)?);
+    rows.extend(account_tx_rows_for_fastpay_effects(ledger, block)?);
     Ok(rows)
 }
 
@@ -974,7 +984,12 @@ fn fastpay_order_tx_finality_from_store(
     let Some((block, effect, effect_index)) = found else {
         return Ok(None);
     };
-    let transaction_rows = account_tx_rows_for_fastpay_effect(&block, &effect, effect_index)?;
+    let transaction_rows = account_tx_rows_for_fastpay_effect(
+        fastpay_index_ledger(store, &block)?.as_ref(),
+        &block,
+        &effect,
+        effect_index,
+    )?;
     let fee = match effect.certificate.as_ref() {
         Some(postfiat_types::FastPayCertificateV1::Transfer(cert)) => cert.order.fee,
         Some(postfiat_types::FastPayCertificateV1::Unwrap(cert)) => cert.order.fee,
@@ -1004,6 +1019,18 @@ fn fastpay_order_tx_finality_from_store(
     }))
 }
 
+fn fastpay_index_ledger(store: &NodeStore, block: &BlockRecord) -> io::Result<Option<LedgerState>> {
+    if block
+        .fastpay_pre_state_effects
+        .iter()
+        .filter_map(|f| f.certificate.as_ref())
+        .any(|c| c.recovery().owner_key_epoch.is_some())
+    {
+        return store.read_ledger().map(Some);
+    }
+    Ok(None)
+}
+
 fn fastpay_address_from_pubkey_hex(pubkey_hex: &str) -> io::Result<String> {
     let bytes = hex_to_bytes(pubkey_hex).map_err(|error| {
         io::Error::new(
@@ -1014,10 +1041,14 @@ fn fastpay_address_from_pubkey_hex(pubkey_hex: &str) -> io::Result<String> {
     Ok(address_from_public_key(&bytes))
 }
 
-fn account_tx_rows_for_fastpay_effects(block: &BlockRecord) -> io::Result<Vec<AccountTxRow>> {
+fn account_tx_rows_for_fastpay_effects(
+    ledger: Option<&LedgerState>,
+    block: &BlockRecord,
+) -> io::Result<Vec<AccountTxRow>> {
     let mut rows = Vec::new();
     for (effect_index, effect) in block.fastpay_pre_state_effects.iter().enumerate() {
         rows.extend(account_tx_rows_for_fastpay_effect(
+            ledger,
             block,
             effect,
             effect_index as u64,
@@ -1027,6 +1058,7 @@ fn account_tx_rows_for_fastpay_effects(block: &BlockRecord) -> io::Result<Vec<Ac
 }
 
 fn account_tx_rows_for_fastpay_effect(
+    ledger: Option<&LedgerState>,
     block: &BlockRecord,
     effect: &postfiat_types::FastPayVersionFenceV1,
     effect_index: u64,
@@ -1041,10 +1073,34 @@ fn account_tx_rows_for_fastpay_effect(
     let Some(certificate) = effect.certificate.as_ref() else {
         return Ok(Vec::new());
     };
+    // The appointment index retains every fingerprint after rotation. Read
+    // it only for epoch-bound orders, including when rebuilding old history.
+
+    let address_for = |hex: &str| -> io::Result<String> {
+        if certificate.recovery().owner_key_epoch.is_some() {
+            let ledger = ledger.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "missing FastPay account ledger")
+            })?;
+            let key = hex_to_bytes(hex).map_err(invalid_data)?;
+            let fingerprint = postfiat_types::root_accounts::everyday_key_fingerprint(&key);
+            return ledger
+                .everyday_key_owners
+                .as_ref()
+                .and_then(|owners| owners.get(&fingerprint))
+                .map(|binding| binding.owner.clone())
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "missing FastPay account binding",
+                    )
+                });
+        }
+        fastpay_address_from_pubkey_hex(hex)
+    };
     let mut rows = Vec::new();
     match certificate {
         postfiat_types::FastPayCertificateV1::Transfer(cert) => {
-            let from_address = fastpay_address_from_pubkey_hex(&cert.owner_pubkey_hex)?;
+            let from_address = address_for(&cert.owner_pubkey_hex)?;
             let memo_hash = payment_memos_hash(&cert.order.memos);
             let memo_count = Some(cert.order.memos.len() as u64);
             let memo_bytes = Some(
@@ -1058,7 +1114,7 @@ fn account_tx_rows_for_fastpay_effect(
             );
             let memos = Some(payment_memo_views(&cert.order.memos));
             for (output_index, output) in cert.order.outputs.iter().enumerate() {
-                let to_address = fastpay_address_from_pubkey_hex(&output.owner_pubkey_hex)?;
+                let to_address = address_for(&output.owner_pubkey_hex)?;
                 let tx_role = if from_address == to_address {
                     "fastpay_self_transfer"
                 } else {
@@ -1102,7 +1158,7 @@ fn account_tx_rows_for_fastpay_effect(
             }
         }
         postfiat_types::FastPayCertificateV1::Unwrap(cert) => {
-            let from_address = fastpay_address_from_pubkey_hex(&cert.owner_pubkey_hex)?;
+            let from_address = address_for(&cert.owner_pubkey_hex)?;
             let memo_hash = payment_memos_hash(&cert.order.memos);
             let memo_count = Some(cert.order.memos.len() as u64);
             let memo_bytes = Some(
@@ -1596,9 +1652,33 @@ fn account_tx_rows_for_transparent_batch(
                 None,
                 None,
             ),
-            AssetTransactionOperation::FundProtection(op) => (op.funder.clone(), op.recipient.clone(), op.amount, None, None, None, None),
-            AssetTransactionOperation::AppointEverydayKey(op) | AssetTransactionOperation::ReplaceEverydayKey(op) => (
-                unsigned.source.clone(), op.account.clone(), 0, None, None, None, None,
+            AssetTransactionOperation::SetFastPayGuard(op) => (
+                unsigned.source.clone(),
+                op.account.clone(),
+                0,
+                None,
+                None,
+                None,
+                None,
+            ),
+            AssetTransactionOperation::FundProtection(op) => (
+                op.funder.clone(),
+                op.recipient.clone(),
+                op.amount,
+                None,
+                None,
+                None,
+                None,
+            ),
+            AssetTransactionOperation::AppointEverydayKey(op)
+            | AssetTransactionOperation::ReplaceEverydayKey(op) => (
+                unsigned.source.clone(),
+                op.account.clone(),
+                0,
+                None,
+                None,
+                None,
+                None,
             ),
             AssetTransactionOperation::AccountSet(operation) => (
                 unsigned.source.clone(),

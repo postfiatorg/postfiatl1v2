@@ -23,6 +23,8 @@ pub struct Account {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RootAuthority {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub epochs: Vec<root_accounts::EverydayEpoch>,
     #[serde(default)]
     pub free_edit: bool,
     #[serde(default)]
@@ -30,6 +32,13 @@ pub struct RootAuthority {
     pub root_public_key_hex: String,
     pub everyday_scheme: String,
     pub epoch: u64,
+}
+
+impl RootAuthority {
+    pub fn epoch_at_start(&self, epoch: u64, start: u64) -> Option<&root_accounts::EverydayEpoch> {
+        let index = usize::try_from(epoch.checked_sub(1)?).ok()?;
+        self.epochs.get(index).filter(|row| row.epoch == epoch && row.contains(start))
+    }
 }
 
 /// A FastPay-style owned-value object (UTXO): single owner, single-consumption

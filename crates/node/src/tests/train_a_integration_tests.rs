@@ -351,6 +351,7 @@ fn train_a_account_tx_v6_fastpay_rows_and_tx_order_hash_lookup() {
     let mut order = OwnedTransferOrderV3 {
         domain: domain.clone(),
         recovery: FastPayOrderRecoveryV1 {
+            owner_key_epoch: None,
             schema: FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
             committee_epoch: 1,
             lock_id: "00".repeat(48),

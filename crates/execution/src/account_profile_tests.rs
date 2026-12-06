@@ -89,11 +89,38 @@ mod appointed_fixture {
 }
 
 pub(crate) fn initialize_appointment_index(ledger: &mut LedgerState) {
-    ledger.everyday_key_owners = Some(ledger.accounts.iter().filter_map(|a| {
-        let key = hex_to_bytes(a.public_key_hex.as_ref()?).ok()?;
-        let binding = postfiat_types::root_accounts::KeyAppointment { owner: a.address.clone(), epoch: a.root_authority.as_ref()?.epoch };
-        Some((postfiat_types::root_accounts::everyday_key_fingerprint(&key), binding))
-    }).collect());
+    for account in &mut ledger.accounts {
+        if let (Some(auth), Some(key)) = (&mut account.root_authority, &account.public_key_hex) {
+            if auth.epoch == 1 && auth.epochs.is_empty() {
+                auth.epochs
+                    .push(postfiat_types::root_accounts::EverydayEpoch {
+                        epoch: 1,
+                        everyday_scheme: auth.everyday_scheme.clone(),
+                        public_key_hex: key.clone(),
+                        guard: false,
+                        active_from_height: 0,
+                        superseded_at_height: None,
+                    });
+            }
+        }
+    }
+    ledger.everyday_key_owners = Some(
+        ledger
+            .accounts
+            .iter()
+            .filter_map(|a| {
+                let key = hex_to_bytes(a.public_key_hex.as_ref()?).ok()?;
+                let binding = postfiat_types::root_accounts::KeyAppointment {
+                    owner: a.address.clone(),
+                    epoch: a.root_authority.as_ref()?.epoch,
+                };
+                Some((
+                    postfiat_types::root_accounts::everyday_key_fingerprint(&key),
+                    binding,
+                ))
+            })
+            .collect(),
+    );
 }
 
 pub(crate) fn fixture_public(key: &MlDsa65KeyPair) -> String {
@@ -139,7 +166,9 @@ pub(crate) fn fixture_account(
                 Some(bytes_to_hex(&actor.everyday.public_key)),
             );
             account.root_authority = Some(postfiat_types::RootAuthority {
-            free_edit: false, protection_fees: 0,
+                epochs: Vec::new(),
+                free_edit: false,
+                protection_fees: 0,
                 root_public_key_hex: actor.root_public.clone(),
                 everyday_scheme: fixture_algorithm().into(),
                 epoch: 1,
@@ -335,7 +364,9 @@ fn probe_asset_fixture(
     let account = trial.account_mut(&actor.address).unwrap();
     account.public_key_hex = Some(bytes_to_hex(&actor.everyday.public_key));
     account.root_authority = Some(postfiat_types::RootAuthority {
-            free_edit: false, protection_fees: 0,
+        epochs: Vec::new(),
+        free_edit: false,
+        protection_fees: 0,
         root_public_key_hex: actor.root_public.clone(),
         everyday_scheme: EVERYDAY.algorithm_id().into(),
         epoch: 1,
@@ -431,7 +462,9 @@ mod appointment_invariants {
     fn bound(address: &str, key: String) -> Account {
         let mut account = Account::new(address, 1000, Some(key));
         account.root_authority = Some(RootAuthority {
-            free_edit: false, protection_fees: 0,
+            epochs: Vec::new(),
+            free_edit: false,
+            protection_fees: 0,
             root_public_key_hex: "12".repeat(64),
             everyday_scheme: EVERYDAY.algorithm_id().into(),
             epoch: 1,
@@ -470,7 +503,12 @@ mod appointment_invariants {
                 algorithm_id: ROOT.algorithm_id().into(),
             };
             let before = ledger.clone();
-            assert_eq!(crate::root_accounts::apply_control(&mut ledger, &tx, &op).unwrap_err().0, "everyday_key_in_use");
+            assert_eq!(
+                crate::root_accounts::apply_control(&mut ledger, &tx, &op, 10)
+                    .unwrap_err()
+                    .0,
+                "everyday_key_in_use"
+            );
             assert_eq!(before, ledger);
         }
     }

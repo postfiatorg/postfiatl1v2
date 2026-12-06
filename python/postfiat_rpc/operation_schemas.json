@@ -54,6 +54,7 @@
   "pftl_uniswap_route_init_v2": "PftlUniswapRouteInitV2Operation",
   "pftl_uniswap_route_pause": "PftlUniswapRoutePauseOperation",
   "replace_everyday_key": "EverydayKeyAppointment",
+  "set_fastpay_guard": "FastPayGuardEdit",
   "solana_bridge_proof_v1": "SolanaProofOperation",
   "trust_set": "TrustSetOperation",
   "vault_bridge_bucket_impair": "VaultBridgeBucketImpairOperation",
@@ -216,6 +217,11 @@
     "required",
     "EthereumExternalEventProofV1"
    ]
+  },
+  "FastPayGuardEdit": {
+   "account": "required",
+   "epoch": "required",
+   "enabled": "required"
   },
   "FastSwapChainDomainV1": {
    "chain_id": "required",

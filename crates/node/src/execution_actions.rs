@@ -1913,6 +1913,9 @@ pub(super) fn execute_governance_batch_with_replay(
                             "fastpay_recovery_bootstrap_applied",
                             "FastPay recovery governance bootstrap applied",
                         ),
+                        postfiat_execution::FastPayRecoveryGovernanceOutcomeV1::RetirementScheduled => (
+                            "fastpay_scheme_retirement_scheduled", "FastPay signature suite retirement scheduled",
+                        ),
                         postfiat_execution::FastPayRecoveryGovernanceOutcomeV1::CommitteeRotated => (
                             "fastpay_recovery_committee_rotated",
                             "FastPay recovery committee rotation applied",

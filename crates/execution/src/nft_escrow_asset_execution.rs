@@ -1714,10 +1714,27 @@ fn apply_asset_operation(
             authority.protection_fees = authority.protection_fees.checked_add(op.amount).ok_or(("amount_overflow", "fee reserve overflow".into()))?;
             Ok(())
         }
-        AssetTransactionOperation::AppointEverydayKey(op) | AssetTransactionOperation::ReplaceEverydayKey(op) => {
+        AssetTransactionOperation::SetFastPayGuard(op) => {
             #[cfg(feature = "new-devnet-accounts")]
             if genesis.root_account_hash.is_some() {
-                return root_accounts::apply_control(ledger, transaction, op);
+                return root_accounts::apply_fastpay_guard(
+                    ledger,
+                    op,
+                    block_height,
+                    transaction.unsigned.fee,
+                );
+            }
+            let _ = op;
+            Err((
+                "root_profile_inactive",
+                "FastPay guard requires root accounts".into(),
+            ))
+        }
+        AssetTransactionOperation::AppointEverydayKey(op)
+        | AssetTransactionOperation::ReplaceEverydayKey(op) => {
+            #[cfg(feature = "new-devnet-accounts")]
+            if genesis.root_account_hash.is_some() {
+                return root_accounts::apply_control(ledger, transaction, op, block_height);
             }
             let _ = op;
             Err(("root_profile_inactive", "root account profile is inactive".into()))

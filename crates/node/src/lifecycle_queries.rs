@@ -747,6 +747,7 @@ pub(super) fn root_faucet_account(
     })?;
     let mut account = Account::new(RootAddress::derive(hash, root).to_string(), balance, None);
     account.root_authority = Some(postfiat_types::RootAuthority {
+        epochs: Vec::new(),
         free_edit: false,
         protection_fees: 0,
         root_public_key_hex: bytes_to_hex(public_key),
@@ -2720,7 +2721,7 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
     };
 
     let root_control = operation.is_root_control();
-    let prepaid = matches!(operation, AssetTransactionOperation::ReplaceEverydayKey(_))
+    let prepaid = operation.can_use_prepaid_edit()
         && sender
             .root_authority
             .as_ref()

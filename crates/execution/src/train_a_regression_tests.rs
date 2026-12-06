@@ -1822,6 +1822,7 @@ fn pillar2_fastpay_fee_v1_formula_admission_and_account_soft_cap() {
     .expect("committee");
     let domain = committee.certificate_domain();
     let policy = FastPayRecoveryPolicyV1 {
+        retired_schemes: Default::default(),
         schema: FASTPAY_RECOVERY_POLICY_SCHEMA_V1.to_string(),
         activation_height: 1,
         max_validity_blocks: 50,
@@ -1842,6 +1843,7 @@ fn pillar2_fastpay_fee_v1_formula_admission_and_account_soft_cap() {
     let mut order = OwnedTransferOrderV3 {
         domain: domain.clone(),
         recovery: FastPayOrderRecoveryV1 {
+            owner_key_epoch: crate::tests::root_fixture_enabled().then_some(1),
             schema: FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
             committee_epoch: 1,
             lock_id: "00".repeat(48),

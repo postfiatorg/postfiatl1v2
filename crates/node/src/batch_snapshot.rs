@@ -701,7 +701,7 @@ fn apply_batch_with_timings_inner(
             &shielded,
             &certificate.fastpay_pre_state_effects,
         )?,
-        None => fastpay_pre_state_effects_for_next_block(&store, &ledger)?,
+        None => fastpay_block_effects(&store, &mut ledger, &shielded)?,
     };
 
     let stage_start = std::time::Instant::now();
@@ -1116,7 +1116,7 @@ pub fn apply_bridge_batch_with_replay(
             &shielded,
             &certificate.fastpay_pre_state_effects,
         )?,
-        None => fastpay_pre_state_effects_for_next_block(&store, &ledger)?,
+        None => fastpay_block_effects(&store, &mut ledger, &shielded)?,
     };
 
     let receipts = execute_bridge_batch(

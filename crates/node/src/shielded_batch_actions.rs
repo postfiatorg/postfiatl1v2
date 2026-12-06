@@ -1635,7 +1635,7 @@ pub fn apply_shielded_batch_with_replay(
             &shielded,
             &certificate.fastpay_pre_state_effects,
         )?,
-        None => fastpay_pre_state_effects_for_next_block(&store, &ledger)?,
+        None => fastpay_block_effects(&store, &mut ledger, &shielded)?,
     };
     let receipts = execute_shielded_batch(
         &genesis,

@@ -3459,6 +3459,7 @@
         committee.registry_root = committee.computed_root().expect("historical committee root");
         let payload = postfiat_types::FastPayRecoveryGovernancePayloadV1 {
             policy: postfiat_types::FastPayRecoveryPolicyV1 {
+                retired_schemes: Default::default(),
                 schema: postfiat_types::FASTPAY_RECOVERY_POLICY_SCHEMA_V1.to_string(),
                 activation_height,
                 max_validity_blocks: 20,

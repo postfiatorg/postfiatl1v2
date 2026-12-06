@@ -2278,6 +2278,22 @@ pub(super) fn append_account(bytes: &mut Vec<u8>, prefix: &str, account: &Accoun
             &authority.everyday_scheme,
         );
         append_canonical_u64(bytes, &format!("{prefix}.key_epoch"), authority.epoch);
+        append_canonical_usize(bytes, "account.epoch_count", authority.epochs.len());
+        for row in &authority.epochs {
+            append_canonical_u64(bytes, "account.epoch", row.epoch);
+            append_canonical_str(bytes, "account.epoch.scheme", &row.everyday_scheme);
+            append_canonical_str(bytes, "account.epoch.key", &row.public_key_hex);
+            append_canonical_bool(bytes, "account.epoch.guard", row.guard);
+            append_canonical_u64(bytes, "account.epoch.from", row.active_from_height);
+            append_canonical_bool(
+                bytes,
+                "account.epoch.closed",
+                row.superseded_at_height.is_some(),
+            );
+            if let Some(end) = row.superseded_at_height {
+                append_canonical_u64(bytes, "account.epoch.end", end);
+            }
+        }
         append_canonical_bool(bytes, &format!("{prefix}.free_edit"), authority.free_edit);
         append_canonical_u64(
             bytes,

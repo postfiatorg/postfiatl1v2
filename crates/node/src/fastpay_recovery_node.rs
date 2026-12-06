@@ -417,6 +417,9 @@ fn hydrate_fastpay_state_from_snapshot_sidecar(
     let replayed_count = effects.len();
     if !effects.is_empty() {
         let empty_shielded = ShieldedState::empty();
+        for fence in &effects {
+            check_pending_fastpay_window(&snapshot.ledger, fence, sidecar.finalized_height)?;
+        }
         replay_confirmed_fastpay_fences_dependency_ordered(
             &mut snapshot.ledger,
             &empty_shielded,
@@ -604,6 +607,11 @@ pub fn prewarm_fastpay_ledger_cache_from_sidecar(data_dir: &std::path::Path) -> 
     let replayed_count = effects.len();
     if !effects.is_empty() {
         let empty_shielded = ShieldedState::empty();
+        if effects.iter().any(|f| {
+            check_pending_fastpay_window(&snapshot.ledger, f, sidecar.finalized_height).is_err()
+        }) {
+            return false;
+        }
         if replay_confirmed_fastpay_fences_dependency_ordered(
             &mut snapshot.ledger,
             &empty_shielded,
@@ -1436,6 +1444,9 @@ fn read_shared_fastpay_ledger(store: &NodeStore) -> io::Result<std::sync::Arc<Le
         // supply conservation (`supply_after + fee == supply_before`) is
         // invariant to the constant shielded reserve and needs no shielded read.
         let empty_shielded = ShieldedState::empty();
+        for fence in &effects {
+            check_pending_fastpay_window(&ledger, fence, tip.height)?;
+        }
         replay_confirmed_fastpay_fences_dependency_ordered(
             std::sync::Arc::make_mut(&mut ledger),
             &empty_shielded,
@@ -1967,7 +1978,7 @@ pub(super) fn prune_fastpay_speculative_wal_after_block_commit(
     Ok(())
 }
 
-fn fastpay_height(store: &NodeStore) -> io::Result<u64> {
+pub(super) fn fastpay_height(store: &NodeStore) -> io::Result<u64> {
     store
         .read_chain_tip()
         .map(|tip| tip.height)
@@ -2260,6 +2271,49 @@ fn fastpay_domain_for_committee_with_genesis(
     Ok(domain)
 }
 
+fn reserve_fastpay_vote_capacity(
+    store: &NodeStore,
+    ledger: &LedgerState,
+    lock: &str,
+) -> io::Result<()> {
+    if ledger.everyday_key_owners.is_none() {
+        return Ok(());
+    }
+    let locks = load_owned_input_locks_for_snapshot(store.data_dir())?;
+    // Inputs still present at their reserved version are outstanding. The
+    // execution check deduplicates an order's several inputs and retries.
+    let live: BTreeSet<_> = ledger
+        .owned_objects
+        .iter()
+        .map(|o| (o.id.as_str(), o.version))
+        .collect();
+    let obligations = locks.iter().filter_map(|(key, value)| {
+        let (versioned, _) = key.rsplit_once(':')?;
+        let (id, version) = versioned.rsplit_once(':')?;
+        live.contains(&(id, version.parse().ok()?))
+            .then(|| value.as_str())
+            .flatten()
+    });
+    let mut pending: BTreeSet<_> = obligations.chain(std::iter::once(lock)).collect();
+    for reveal in &ledger.fastpay_recovery_reveals {
+        pending.remove(reveal.lock_id.as_str());
+    }
+    for fence in &ledger.fastpay_version_fences {
+        pending.remove(fence.lock_id.as_str());
+    }
+    if pending
+        .len()
+        .saturating_add(ledger.fastpay_recovery_reveals.len())
+        > postfiat_types::MAX_FASTPAY_RECOVERY_REVEALS
+    {
+        return Err(fastpay_invalid_data(
+            "FastPay recovery filing capacity is reserved",
+        ));
+    }
+    postfiat_execution::ensure_fastpay_obligation_capacity(ledger, lock, pending.into_iter())
+        .map_err(|e| fastpay_invalid_data(format!("FastPay settlement capacity: {e:?}")))
+}
+
 fn ensure_fastpay_unanchored_count(pending: usize) -> io::Result<()> {
     if pending >= postfiat_types::MAX_FASTPAY_PRE_STATE_EFFECTS_PER_BLOCK {
         return Err(io::Error::new(
@@ -2304,6 +2358,8 @@ pub fn owned_sign_v3_typed(
     )?;
     if height < committee.valid_from_height
         || height > committee.new_orders_through_height
+        || (state.ledger.everyday_key_owners.is_some()
+            && signed.order.recovery.valid_from_height < committee.valid_from_height)
         || signed.order.recovery.valid_from_height > committee.new_orders_through_height
     {
         return Err(io::Error::new(
@@ -2340,6 +2396,7 @@ pub fn owned_sign_v3_typed(
             "FastPay v3 transfer order digest mismatch",
         ));
     }
+    reserve_fastpay_vote_capacity(&store, &state.ledger, &signed.order.recovery.lock_id)?;
     let signature = sign_for_fastpay_committee(
         &options.data_dir,
         &committee,
@@ -2386,6 +2443,8 @@ pub fn owned_unwrap_sign_v3(
     )?;
     if height < committee.valid_from_height
         || height > committee.new_orders_through_height
+        || (state.ledger.everyday_key_owners.is_some()
+            && signed.order.recovery.valid_from_height < committee.valid_from_height)
         || signed.order.recovery.valid_from_height > committee.new_orders_through_height
     {
         return Err(io::Error::new(
@@ -2422,6 +2481,7 @@ pub fn owned_unwrap_sign_v3(
             "FastPay v3 unwrap order digest mismatch",
         ));
     }
+    reserve_fastpay_vote_capacity(&store, &state.ledger, &signed.order.recovery.lock_id)?;
     let signature = sign_for_fastpay_committee(
         &options.data_dir,
         &committee,
@@ -2528,6 +2588,7 @@ pub fn owned_cancel_attest_v3_typed(
     };
     let signing_bytes = attestation.signing_bytes().map_err(fastpay_invalid_data)?;
     let payload_json = serde_json::to_string(&attestation).map_err(fastpay_invalid_data)?;
+    reserve_fastpay_vote_capacity(&store, &state.ledger, &recovery.lock_id)?;
     let signature = sign_for_fastpay_committee(
         &options.data_dir,
         &committee,
@@ -2599,6 +2660,22 @@ fn fastpay_ack_for_fence(
         .validate_shape()
         .map_err(fastpay_invalid_data)?;
     Ok(acknowledgement)
+}
+
+fn check_pending_fastpay_window(
+    ledger: &LedgerState,
+    fence: &postfiat_types::FastPayVersionFenceV1,
+    height: u64,
+) -> io::Result<()> {
+    if ledger.everyday_key_owners.is_none() {
+        return Ok(());
+    }
+    let cert = fence
+        .certificate
+        .as_ref()
+        .ok_or_else(|| fastpay_invalid_data("pending FastPay effect omitted its certificate"))?;
+    postfiat_execution::check_fastpay_direct_window(ledger, cert, height, height)
+        .map_err(|e| fastpay_invalid_data(format!("ineligible pending FastPay certificate: {e:?}")))
 }
 
 fn matching_confirmed_fence<'a>(
@@ -2716,10 +2793,12 @@ fn rollback_fastpay_speculative_effect(
                 nonce: certificate.order.nonce,
                 memos: certificate.order.memos.clone(),
             };
-            let outcome = postfiat_execution::apply_owned_transfer(
+            let outcome = postfiat_execution::apply_fastpay_transfer_outputs(
                 &mut scratch,
                 &order,
                 &certificate.owner_pubkey_hex,
+                false,
+                true,
             )
             .map_err(|error| {
                 fastpay_invalid_data(format!("FastPay transfer rollback model: {error:?}"))
@@ -2753,10 +2832,12 @@ fn rollback_fastpay_speculative_effect(
                 nonce: certificate.order.nonce,
                 memos: certificate.order.memos.clone(),
             };
-            let outcome = postfiat_execution::apply_owned_unwrap(
+            let outcome = postfiat_execution::apply_fastpay_unwrap_outputs(
                 &mut scratch,
                 &order,
                 &certificate.owner_pubkey_hex,
+                false,
+                true,
             )
             .map_err(|error| {
                 fastpay_invalid_data(format!("FastPay unwrap rollback model: {error:?}"))
@@ -2926,6 +3007,14 @@ pub fn owned_apply_v3_typed(
         certificate.order.recovery.committee_epoch,
         &certificate.order.domain.registry_id,
     )?;
+    if state.ledger.everyday_key_owners.is_some()
+        && !(committee.valid_from_height..=committee.new_orders_through_height)
+            .contains(&certificate.order.recovery.valid_from_height)
+    {
+        return Err(fastpay_invalid_data(
+            "order start outside the recorded committee window",
+        ));
+    }
     let signer = fastpay_local_signer_eligible(&options.data_dir, &committee, validator_id)?;
     if signer {
         local_fastpay_signer_public_key(&options.data_dir, &committee, validator_id)?;
@@ -2937,6 +3026,14 @@ pub fn owned_apply_v3_typed(
         &certificate.order.recovery.lock_id,
         &certificate_digest,
     ) {
+        if state.ledger.everyday_key_owners.is_some()
+            && check_pending_fastpay_window(&state.ledger, existing, height).is_err()
+            && certified_fastpay_fence(&store, &state.ledger, &existing.lock_id)?.is_none()
+        {
+            return Err(fastpay_invalid_data(
+                "unanchored FastPay certificate is no longer eligible",
+            ));
+        }
         let response =
             fastpay_apply_outcome(&options, &committee, validator_id, signer, domain, existing)?;
         if let Some(cache_key) = state.cache_key {
@@ -3039,6 +3136,14 @@ pub fn owned_unwrap_apply_v3(
         certificate.order.recovery.committee_epoch,
         &certificate.order.domain.registry_id,
     )?;
+    if state.ledger.everyday_key_owners.is_some()
+        && !(committee.valid_from_height..=committee.new_orders_through_height)
+            .contains(&certificate.order.recovery.valid_from_height)
+    {
+        return Err(fastpay_invalid_data(
+            "order start outside the recorded committee window",
+        ));
+    }
     let signer = fastpay_local_signer_eligible(&options.data_dir, &committee, validator_id)?;
     if signer {
         local_fastpay_signer_public_key(&options.data_dir, &committee, validator_id)?;
@@ -3050,6 +3155,14 @@ pub fn owned_unwrap_apply_v3(
         &certificate.order.recovery.lock_id,
         &certificate_digest,
     ) {
+        if state.ledger.everyday_key_owners.is_some()
+            && check_pending_fastpay_window(&state.ledger, existing, height).is_err()
+            && certified_fastpay_fence(&store, &state.ledger, &existing.lock_id)?.is_none()
+        {
+            return Err(fastpay_invalid_data(
+                "unanchored FastPay certificate is no longer eligible",
+            ));
+        }
         let response =
             fastpay_apply_response(&options, &committee, validator_id, signer, domain, existing)?;
         if let Some(cache_key) = state.cache_key {
@@ -3530,6 +3643,7 @@ mod burn5_recovery_tests {
                     nonce: 1,
                     memos: Vec::new(),
                     recovery: postfiat_types::FastPayOrderRecoveryV1 {
+                        owner_key_epoch: None,
                         committee_epoch: 1,
                         expires_at_height: 10,
                         lock_id: "55".repeat(48),

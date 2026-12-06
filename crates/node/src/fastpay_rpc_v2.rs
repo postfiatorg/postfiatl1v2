@@ -327,11 +327,15 @@ fn encode_recovery(rec: &FastPayOrderRecoveryV1) -> Result<Vec<u8>, String> {
     pb_varint(4, rec.expires_at_height, &mut out);
     pb_varint(5, rec.recovery_closes_at_height, &mut out);
     pb_bytes(6, &hex_to_raw(&rec.lock_id)?, &mut out);
+    if let Some(epoch) = rec.owner_key_epoch {
+        pb_varint(7, epoch, &mut out);
+    }
     Ok(out)
 }
 
 fn decode_recovery(buf: &[u8]) -> Result<FastPayOrderRecoveryV1, String> {
     let mut schema = String::new();
+    let mut owner_key_epoch = None;
     let mut committee_epoch = 0u64;
     let mut valid_from_height = 0u64;
     let mut expires_at_height = 0u64;
@@ -351,10 +355,14 @@ fn decode_recovery(buf: &[u8]) -> Result<FastPayOrderRecoveryV1, String> {
                 }
                 lock_id = bytes_to_lower_hex(raw);
             }
+            7 if cfg!(feature = "new-devnet-accounts") => {
+                owner_key_epoch = Some(wire_u64(&val, "recovery.owner_key_epoch")?)
+            }
             _ => {}
         }
     }
     Ok(FastPayOrderRecoveryV1 {
+        owner_key_epoch,
         schema,
         committee_epoch,
         valid_from_height,
@@ -434,7 +442,12 @@ fn decode_signed_order(
             }
             2 => {
                 let raw = wire_bytes(&val, "order.owner_signature")?;
-                if raw.len() != scheme.signature_len() {
+                if raw.len() != scheme.signature_len()
+                    && !(scheme == postfiat_types::root_accounts::EVERYDAY
+                        && raw.len()
+                            == scheme.signature_len()
+                                + postfiat_types::root_accounts::ROOT.signature_len())
+                {
                     return Err(format!(
                         "owner_signature size does not match {scheme:?}, got {}",
                         raw.len()

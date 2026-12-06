@@ -318,7 +318,9 @@ pub fn execute_fastlane_primary_transaction_with_compatibility(
                 policy: &policy,
                 quorum: committee.quorum,
             };
-            let recorded = if compatibility.fastpay_recovery_v2_active(finalized_height) {
+            let recorded = if ledger.everyday_key_owners.is_some()
+                || compatibility.fastpay_recovery_v2_active(finalized_height)
+            {
                 crate::record_fastpay_recovery_reveal_v2(
                     &mut prospective,
                     certificate.clone(),
@@ -347,7 +349,8 @@ pub fn execute_fastlane_primary_transaction_with_compatibility(
             }
         }
         FastLanePrimaryOperationV1::FastPayRecoveryDecision { request } => {
-            let recovery_v2 = compatibility.fastpay_recovery_v2_active(finalized_height);
+            let recovery_v2 = ledger.everyday_key_owners.is_some()
+                || compatibility.fastpay_recovery_v2_active(finalized_height);
             if !recovery_v2 && !request.cancel_attestations.is_empty() {
                 return Receipt::rejected(
                     tx_id,
@@ -376,6 +379,7 @@ pub fn execute_fastlane_primary_transaction_with_compatibility(
                 policy: &policy,
                 quorum: committee.quorum,
             };
+            let fence_count = prospective.fastpay_version_fences.len();
             let decided = if recovery_v2 {
                 crate::execute_fastpay_recovery_decision_v2(
                     &mut prospective,
@@ -396,8 +400,27 @@ pub fn execute_fastlane_primary_transaction_with_compatibility(
                     *ledger = prospective;
                     match fence.decision {
                         postfiat_types::FastPayRecoveryDecisionV1::Confirmed { .. } => {
-                            Receipt::accepted(tx_id, "FastPay recovery confirmed certified payment")
-                                .with_code(FASTPAY_RECOVERY_CONFIRMED)
+                            let receipt = Receipt::accepted(
+                                tx_id,
+                                "FastPay recovery confirmed certified payment",
+                            )
+                            .with_code(FASTPAY_RECOVERY_CONFIRMED);
+                            if ledger.everyday_key_owners.is_some()
+                                && ledger.fastpay_version_fences.len() > fence_count
+                            {
+                                let burn = match &request.signed_order {
+                                    postfiat_types::FastPaySignedOrderV1::Transfer(v) => v
+                                        .order
+                                        .outputs
+                                        .first()
+                                        .filter(|o| o.asset == crate::OWNED_NATIVE_ASSET)
+                                        .map_or(0, |_| v.order.fee),
+                                    postfiat_types::FastPaySignedOrderV1::Unwrap(v) => v.order.fee,
+                                };
+                                receipt.with_fee_policy(burn, burn, 0, 0)
+                            } else {
+                                receipt
+                            }
                         }
                         postfiat_types::FastPayRecoveryDecisionV1::Cancelled => {
                             Receipt::accepted(tx_id, "FastPay abandoned lock cancelled and fenced")
@@ -477,6 +500,7 @@ mod tests {
         let mut order = OwnedTransferOrderV3 {
             domain: committee.certificate_domain(),
             recovery: FastPayOrderRecoveryV1 {
+                owner_key_epoch: None,
                 schema: FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
                 committee_epoch: 1,
                 lock_id: "00".repeat(48),
@@ -532,6 +556,7 @@ mod tests {
         };
         let mut ledger = LedgerState::empty();
         ledger.fastpay_recovery_policy = Some(FastPayRecoveryPolicyV1 {
+            retired_schemes: Default::default(),
             schema: FASTPAY_RECOVERY_POLICY_SCHEMA_V1.to_string(),
             activation_height: 90,
             max_validity_blocks: 20,

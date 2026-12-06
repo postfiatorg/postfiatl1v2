@@ -36,6 +36,7 @@ fn owner_signed_transfer(
     let mut order = postfiat_types::OwnedTransferOrderV3 {
         domain,
         recovery: postfiat_types::FastPayOrderRecoveryV1 {
+            owner_key_epoch: None,
             schema: postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
             committee_epoch,
             lock_id: "00".repeat(48),
@@ -93,6 +94,7 @@ fn fastpay_committee_prepare_and_certificate_threshold_at_each_size() {
         let mut epoch_one_keys = registered.clone();
         epoch_one_keys[rotated].1 = bytes_to_hex(&old_key.public_key);
         let policy = postfiat_types::FastPayRecoveryPolicyV1 {
+            retired_schemes: Default::default(),
             schema: postfiat_types::FASTPAY_RECOVERY_POLICY_SCHEMA_V1.to_string(),
             activation_height: 11,
             max_validity_blocks: 100,
@@ -346,6 +348,7 @@ fn fastpay_committee_prepare_and_status_check_from_data_dir_at_each_size() {
             .1 = bytes_to_hex(&ml_dsa_65_keygen_from_seed(&[201; 32]).public_key);
         let mut ledger = store.read_ledger().unwrap();
         ledger.fastpay_recovery_policy = Some(postfiat_types::FastPayRecoveryPolicyV1 {
+            retired_schemes: Default::default(),
             schema: postfiat_types::FASTPAY_RECOVERY_POLICY_SCHEMA_V1.to_string(),
             activation_height: 11,
             max_validity_blocks: 100,
@@ -495,6 +498,7 @@ fn rotated_committee_pays_with_any_single_validator_off(size: usize) {
     )
     .expect("epoch 1");
     let policy = postfiat_types::FastPayRecoveryPolicyV1 {
+        retired_schemes: Default::default(),
         schema: postfiat_types::FASTPAY_RECOVERY_POLICY_SCHEMA_V1.to_string(),
         activation_height: 2,
         max_validity_blocks: 4,

@@ -31,6 +31,7 @@ fn certificate_at_bound(
     )
     .unwrap();
     let recovery = FastPayOrderRecoveryV1 {
+        owner_key_epoch: None,
         schema: FASTPAY_ORDER_RECOVERY_SCHEMA_V1.into(),
         committee_epoch: 7,
         lock_id: String::new(),
@@ -328,6 +329,7 @@ fn fresh_fastpay_orders_and_recovery_requests_follow_the_address_after_rotation(
     let old_hex = bytes_to_hex(&old.public_key);
     let mut account = Account::new(&owner, 100, Some(old_hex.clone()));
     account.root_authority = Some(RootAuthority {
+        epochs: Vec::new(),
         free_edit: true,
         protection_fees: 0,
         root_public_key_hex: "aa".repeat(64),
@@ -347,7 +349,17 @@ fn fresh_fastpay_orders_and_recovery_requests_follow_the_address_after_rotation(
     let mut rotated = ledger.clone();
     let account = rotated.account_mut(&owner).unwrap();
     account.public_key_hex = Some(bytes_to_hex(&replacement.public_key));
-    account.root_authority.as_mut().unwrap().epoch = 2;
+    let auth = account.root_authority.as_mut().unwrap();
+    auth.epoch = 2;
+    auth.epochs[0].superseded_at_height = Some(100);
+    auth.epochs.push(EverydayEpoch {
+        epoch: 2,
+        public_key_hex: bytes_to_hex(&replacement.public_key),
+        everyday_scheme: EVERYDAY.algorithm_id().into(),
+        guard: false,
+        active_from_height: 100,
+        superseded_at_height: None,
+    });
     rotated.everyday_key_owners.as_mut().unwrap().insert(
         everyday_key_fingerprint(&replacement.public_key),
         KeyAppointment {
@@ -379,6 +391,7 @@ fn fresh_fastpay_orders_and_recovery_requests_follow_the_address_after_rotation(
             )
         };
         let mut transfer = template.order.clone();
+        transfer.recovery.owner_key_epoch = Some(epoch);
         transfer.outputs = vec![OwnedOutputSpec {
             owner_pubkey_hex: public.clone(),
             value: 99,
@@ -463,5 +476,438 @@ fn fresh_fastpay_orders_and_recovery_requests_follow_the_address_after_rotation(
                 }
             }
         }
+    }
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+mod certified_epoch_tests {
+    use super::*;
+    use postfiat_crypto_provider::{
+        bytes_to_hex, ml_dsa_65_keygen_from_seed, ml_dsa_65_sign_with_context, signature,
+    };
+    use postfiat_types::{root_accounts::*, *};
+
+    fn exercise(path: &str) {
+        let old = signature::keygen_from_seed(EVERYDAY, &[31; 32]).unwrap();
+        let next = signature::keygen_from_seed(EVERYDAY, &[32; 32]).unwrap();
+        let owner = RootAddress([7; 32]).to_string();
+        let recipient = RootAddress([8; 32]).to_string();
+        let public = bytes_to_hex(&old.public_key);
+        let key = |guard, epoch, hex: &str, from, end| EverydayEpoch {
+            epoch,
+            everyday_scheme: EVERYDAY.algorithm_id().into(),
+            public_key_hex: hex.into(),
+            guard,
+            active_from_height: from,
+            superseded_at_height: end,
+        };
+        let account = |epoch, hex: &str, epochs| {
+            let mut a = Account::new(&owner, 100, Some(hex.into()));
+            a.root_authority = Some(RootAuthority {
+                root_public_key_hex: "12".repeat(64),
+                everyday_scheme: EVERYDAY.algorithm_id().into(),
+                epoch,
+                epochs,
+                free_edit: false,
+                protection_fees: 0,
+            });
+            a
+        };
+        let mut ledger = LedgerState::new(vec![account(
+            1u64,
+            &public,
+            vec![key(false, 1, &public, 90, None)],
+        )]);
+        crate::tests::initialize_appointment_index(&mut ledger);
+        ledger.owned_objects.push(OwnedObject {
+            id: "payment".into(),
+            version: 1,
+            owner_pubkey_hex: public.clone(),
+            owner_address: Some(owner.clone()),
+            value: 100,
+            asset: "PFT".into(),
+        });
+        let keys = (0..6)
+            .map(|i| (format!("member-{i}"), ml_dsa_65_keygen_from_seed(&[i; 32])))
+            .collect::<Vec<_>>();
+        let pks = keys
+            .iter()
+            .map(|(id, k)| (id.clone(), bytes_to_hex(&k.public_key)))
+            .collect::<Vec<_>>();
+        let committee = FastPayRecoveryCommitteeV1::from_public_keys(
+            "chain".into(),
+            "11".repeat(48),
+            3,
+            7,
+            90,
+            110,
+            pks.clone(),
+        )
+        .unwrap();
+        let domain = committee.certificate_domain();
+        let policy = policy();
+        let ctx = FastPayRecoveryVerificationContext {
+            validator_public_keys: &pks,
+            expected_domain: &domain,
+            committee_epoch: 7,
+            policy: &policy,
+            quorum: committee.quorum,
+        };
+        assert_eq!(committee.quorum, 5);
+        let mut order = OwnedUnwrapOrderV3 {
+            domain: domain.clone(),
+            recovery: signed_certificate("payment").0.order.recovery,
+            inputs: vec![OwnedObjectRef {
+                id: "payment".into(),
+                version: 1,
+            }],
+            to_address: recipient.clone(),
+            amount: 98,
+            fee: 1,
+            asset: "PFT".into(),
+            nonce: 1,
+            memos: vec![],
+        };
+        order.recovery.owner_key_epoch = Some(1);
+        if path == "transfer" {
+            let receiver = signature::keygen_from_seed(EVERYDAY, &[33; 32]).unwrap();
+            let receiver_next = signature::keygen_from_seed(EVERYDAY, &[34; 32]).unwrap();
+            let receiver_hex = bytes_to_hex(&receiver.public_key);
+            let mut receiver_account = account(
+                1,
+                &receiver_hex,
+                vec![key(false, 1, &receiver_hex, 90, None)],
+            );
+            receiver_account.address.clone_from(&recipient);
+            ledger.accounts.push(receiver_account);
+            crate::tests::initialize_appointment_index(&mut ledger);
+            let mut transfer = OwnedTransferOrderV3 {
+                domain: domain.clone(),
+                recovery: order.recovery,
+                inputs: order.inputs,
+                outputs: vec![OwnedOutputSpec {
+                    owner_pubkey_hex: receiver_hex.clone(),
+                    asset: "PFT".into(),
+                    value: 99,
+                }],
+                fee: 1,
+                nonce: 2,
+                memos: vec![],
+            };
+            transfer.recovery.lock_id = fastpay_transfer_lock_id_v1(&transfer);
+            let bytes = owned_transfer_v3_signing_bytes(&transfer);
+            let signed = SignedOwnedTransferOrderV3 {
+                owner_pubkey_hex: public.clone(),
+                order: transfer.clone(),
+                owner_signature_hex: bytes_to_hex(
+                    &signature::sign(
+                        EVERYDAY,
+                        &old.private_key,
+                        &everyday_lane_context(OWNED_TRANSFER_CONTEXT_V3, 1),
+                        &bytes,
+                    )
+                    .unwrap(),
+                ),
+            };
+            validate_owned_transfer_v3_admission(&ledger, &signed, &domain, 7, &policy, 100)
+                .unwrap();
+            let votes = keys
+                .iter()
+                .take(committee.quorum)
+                .map(|(id, k)| OwnedTransferVote {
+                    validator_id: id.clone(),
+                    signature_hex: bytes_to_hex(
+                        &ml_dsa_65_sign_with_context(
+                            &k.private_key,
+                            &bytes,
+                            OWNED_TRANSFER_CONTEXT_V3,
+                        )
+                        .unwrap(),
+                    ),
+                })
+                .collect();
+            let cert = OwnedTransferCertificateV3 {
+                order: transfer,
+                owner_pubkey_hex: public.clone(),
+                owner_signature_hex: signed.owner_signature_hex.clone(),
+                votes,
+            };
+            for (address, previous, replacement) in [
+                (&owner, &public, &next),
+                (&recipient, &receiver_hex, &receiver_next),
+            ] {
+                let hex = bytes_to_hex(&replacement.public_key);
+                let mut rotated = account(
+                    2,
+                    &hex,
+                    vec![
+                        key(false, 1, previous, 90, Some(101)),
+                        key(false, 2, &hex, 101, None),
+                    ],
+                );
+                rotated.address.clone_from(address);
+                *ledger.account_mut(address).unwrap() = rotated;
+                ledger.everyday_key_owners.as_mut().unwrap().insert(
+                    everyday_key_fingerprint(&replacement.public_key),
+                    KeyAppointment {
+                        owner: address.clone(),
+                        epoch: 2,
+                    },
+                );
+            }
+            // The recipient's offline verifier reads the sender's finalized account history.
+            verify_owned_transfer_certificate_v3_with_owner_profile(
+                &cert,
+                ctx,
+                101,
+                OwnedAccountAuthority::Appointed(ledger.account(&owner)),
+            )
+            .unwrap();
+            let check_recipient = |ledger: &LedgerState| {
+                assert_eq!(ledger.owned_objects.len(), 1);
+                let coin = &ledger.owned_objects[0];
+                assert_eq!(coin.value, 99);
+                assert_eq!(coin.owner_address.as_deref(), Some(recipient.as_str()));
+                assert_eq!(
+                    current_owned_key(ledger, coin),
+                    Some(bytes_to_hex(&receiver_next.public_key).as_str())
+                );
+            };
+            let mut direct = ledger.clone();
+            apply_owned_transfer_certificate_v3(&mut direct, &cert, ctx, 101).unwrap();
+            check_recipient(&direct);
+            record_fastpay_recovery_reveal_v2(
+                &mut ledger,
+                FastPayCertificateV1::Transfer(cert),
+                ctx,
+                111,
+            )
+            .unwrap();
+            let request = FastPayRecoveryDecisionRequestV1 {
+                schema: FASTPAY_RECOVERY_DECISION_REQUEST_SCHEMA_V1.into(),
+                submitted_at_height: 120,
+                signed_order: FastPaySignedOrderV1::Transfer(signed),
+                cancel_attestations: vec![],
+            };
+            execute_fastpay_recovery_decision_v2(&mut ledger, &request, ctx, 120).unwrap();
+            check_recipient(&ledger);
+            return;
+        }
+        order.recovery.lock_id = fastpay_unwrap_lock_id_v1(&order);
+        let bytes = owned_unwrap_v3_signing_bytes(&order);
+        let signed = SignedOwnedUnwrapOrderV3 {
+            order: order.clone(),
+            owner_pubkey_hex: public.clone(),
+            owner_signature_hex: bytes_to_hex(
+                &signature::sign(
+                    EVERYDAY,
+                    &old.private_key,
+                    &everyday_lane_context(OWNED_UNWRAP_CONTEXT_V3, 1),
+                    &bytes,
+                )
+                .unwrap(),
+            ),
+        };
+        let votes = keys
+            .iter()
+            .take(committee.quorum)
+            .map(|(id, k)| {
+                validate_owned_unwrap_v3_admission(&ledger, &signed, &domain, 7, &policy, 100)
+                    .unwrap();
+                OwnedUnwrapVote {
+                    validator_id: id.clone(),
+                    signature_hex: bytes_to_hex(
+                        &ml_dsa_65_sign_with_context(
+                            &k.private_key,
+                            &bytes,
+                            OWNED_UNWRAP_CONTEXT_V3,
+                        )
+                        .unwrap(),
+                    ),
+                }
+            })
+            .collect();
+        let cert = OwnedUnwrapCertificateV3 {
+            order,
+            owner_pubkey_hex: public.clone(),
+            owner_signature_hex: signed.owner_signature_hex.clone(),
+            votes,
+        };
+        let guard = path == "guard";
+        let new_hex = if guard {
+            public.clone()
+        } else {
+            bytes_to_hex(&next.public_key)
+        };
+        let change = if path == "strict" { 100 } else { 101 };
+        *ledger.account_mut(&owner).unwrap() = account(
+            2u64,
+            &new_hex,
+            vec![
+                key(false, 1, &public, 90, Some(change)),
+                key(guard, 2, &new_hex, change, None),
+            ],
+        );
+        ledger.everyday_key_owners.as_mut().unwrap().insert(
+            everyday_key_fingerprint(if guard {
+                &old.public_key
+            } else {
+                &next.public_key
+            }),
+            KeyAppointment {
+                owner: owner.clone(),
+                epoch: 2,
+            },
+        );
+        let request = FastPayRecoveryDecisionRequestV1 {
+            schema: FASTPAY_RECOVERY_DECISION_REQUEST_SCHEMA_V1.into(),
+            submitted_at_height: 120,
+            signed_order: FastPaySignedOrderV1::Unwrap(signed.clone()),
+            cancel_attestations: vec![],
+        };
+        assert!(
+            validate_owned_unwrap_v3_admission(&ledger, &signed, &domain, 7, &policy, 101).is_err()
+        );
+        assert!(validate_fastpay_cancel_attestation_request_v1(
+            &ledger,
+            &request.signed_order,
+            &domain,
+            7,
+            &policy,
+            111
+        )
+        .is_err());
+        for decide in [
+            execute_fastpay_recovery_decision_v1,
+            execute_fastpay_recovery_decision_v2,
+        ] {
+            assert!(decide(&mut ledger.clone(), &request, ctx, 120).is_err());
+        }
+        let wrapped = FastPayCertificateV1::Unwrap(cert.clone());
+        ledger.fastpay_recovery_committees.push(committee.clone());
+        ledger.fastpay_recovery_policy = Some(policy.clone());
+        if path == "retirement" {
+            for stop in [103, 120] {
+                let mut scheduled = ledger.clone();
+                let mut new_policy = policy.clone();
+                new_policy
+                    .retired_schemes
+                    .insert(EVERYDAY.algorithm_id().into(), stop);
+                let update = recovery_governance_update(new_policy.clone(), committee.clone());
+                assert_eq!(
+                    execute_fastpay_recovery_governance_update_v1(&mut scheduled, &update, 101),
+                    Ok(FastPayRecoveryGovernanceOutcomeV1::RetirementScheduled)
+                );
+                let cutoff = FastPayRecoveryVerificationContext {
+                    policy: &new_policy,
+                    ..ctx
+                };
+                if stop == 103 {
+                    apply_owned_unwrap_certificate_v3(
+                        &mut scheduled.clone(),
+                        &cert,
+                        cutoff,
+                        stop - 1,
+                    )
+                    .unwrap();
+                    assert!(apply_owned_unwrap_certificate_v3(
+                        &mut scheduled.clone(),
+                        &cert,
+                        cutoff,
+                        stop
+                    )
+                    .is_err());
+                    assert!(check_fastpay_anchor_height(&scheduled, &wrapped, stop - 1).is_ok());
+                    assert!(check_fastpay_anchor_height(&scheduled, &wrapped, stop).is_err());
+                    assert!(record_fastpay_recovery_reveal_v2(
+                        &mut scheduled.clone(),
+                        wrapped.clone(),
+                        cutoff,
+                        111
+                    )
+                    .is_err());
+                } else {
+                    record_fastpay_recovery_reveal_v2(&mut scheduled, wrapped.clone(), cutoff, 111)
+                        .unwrap();
+                    execute_fastpay_recovery_decision_v2(&mut scheduled, &request, cutoff, stop)
+                        .unwrap();
+                    assert_eq!(scheduled.account(&recipient).unwrap().balance, 98);
+                }
+                let undo = recovery_governance_update(policy.clone(), committee.clone());
+                assert!(
+                    execute_fastpay_recovery_governance_update_v1(&mut scheduled, &undo, 102)
+                        .is_err()
+                );
+            }
+            return;
+        }
+        if path == "direct" {
+            assert!(check_fastpay_anchor_height(&ledger, &wrapped, 100).is_err());
+            assert!(check_fastpay_anchor_height(&ledger, &wrapped, 101).is_ok());
+            assert!(check_fastpay_anchor_height(&ledger, &wrapped, 111).is_ok());
+            assert!(check_fastpay_anchor_height(&ledger, &wrapped, 112).is_err());
+            assert!(record_fastpay_recovery_reveal_v2(
+                &mut ledger.clone(),
+                wrapped.clone(),
+                ctx,
+                110
+            )
+            .is_err());
+            assert!(record_fastpay_recovery_reveal_v2(
+                &mut ledger.clone(),
+                wrapped.clone(),
+                ctx,
+                120
+            )
+            .is_err());
+        }
+        match path {
+            "recovery" => {
+                record_fastpay_recovery_reveal_v2(
+                    &mut ledger,
+                    FastPayCertificateV1::Unwrap(cert),
+                    ctx,
+                    111,
+                )
+                .unwrap();
+                execute_fastpay_recovery_decision_v2(&mut ledger, &request, ctx, 120).unwrap();
+            }
+            "strict" => {
+                assert!(apply_owned_unwrap_certificate_v3(&mut ledger, &cert, ctx, 101).is_err());
+                return;
+            }
+            _ => {
+                apply_owned_unwrap_certificate_v3(&mut ledger, &cert, ctx, 101).unwrap();
+            }
+        }
+        assert_eq!(ledger.account(&recipient).unwrap().balance, 98);
+        assert_eq!(
+            current_owned_key(&ledger, &ledger.owned_objects[0]),
+            Some(new_hex.as_str())
+        );
+    }
+    #[test]
+    fn certified_epoch_transfer_follows_both_rotated_accounts() {
+        exercise("transfer");
+    }
+    #[test]
+    fn certified_epoch_suite_retirement() {
+        exercise("retirement");
+    }
+    #[test]
+    fn certified_epoch_direct() {
+        exercise("direct");
+    }
+    #[test]
+    fn certified_epoch_recovery() {
+        exercise("recovery");
+    }
+    #[test]
+    fn certified_epoch_guard() {
+        exercise("guard");
+    }
+    #[test]
+    fn certified_epoch_strict_cutoff() {
+        exercise("strict");
     }
 }

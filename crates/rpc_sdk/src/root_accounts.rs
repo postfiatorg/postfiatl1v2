@@ -215,10 +215,7 @@ pub fn sign_control(
     epoch: u64,
     fee: u64,
 ) -> Result<Vec<u8>> {
-    use postfiat_types::{
-        AssetTransactionOperation, SignedAssetTransaction, UnsignedAssetTransaction,
-        ADDRESS_NAMESPACE,
-    };
+    use postfiat_types::AssetTransactionOperation;
     let (appointment, first) = match op {
         Operation::Appoint(consent) if epoch == 0 => (consent, true),
         Operation::Replace(consent) if (1..u64::MAX).contains(&epoch) => (consent, false),
@@ -242,6 +239,38 @@ pub fn sign_control(
     } else {
         AssetTransactionOperation::ReplaceEverydayKey(appointment)
     };
+    sign_root_operation(backup, domain, operation, sequence, fee)
+}
+
+pub fn sign_fastpay_guard(
+    backup: &RootBackup,
+    domain: &Domain,
+    epoch: u64,
+    enabled: bool,
+    fee: u64,
+) -> Result<Vec<u8>> {
+    if epoch == 0 {
+        return Err("guard requires an appointed account");
+    }
+    let sequence = epoch.checked_add(1).ok_or("key epoch exhausted")?;
+    let operation = postfiat_types::AssetTransactionOperation::SetFastPayGuard(
+        postfiat_types::FastPayGuardEdit {
+            account: backup.address.to_string(),
+            epoch,
+            enabled,
+        },
+    );
+    sign_root_operation(backup, domain, operation, sequence, fee)
+}
+
+fn sign_root_operation(
+    backup: &RootBackup,
+    domain: &Domain,
+    operation: postfiat_types::AssetTransactionOperation,
+    sequence: u64,
+    fee: u64,
+) -> Result<Vec<u8>> {
+    use postfiat_types::{SignedAssetTransaction, UnsignedAssetTransaction, ADDRESS_NAMESPACE};
     let unsigned = UnsignedAssetTransaction {
         chain_id: domain.chain_id.clone(),
         genesis_hash: bytes_to_hex(&domain.genesis),
@@ -331,7 +360,43 @@ pub fn sign_everyday_transaction(
             serde_json::to_vec(&signed).map_err(|e| e.to_string())
         }};
     }
+    macro_rules! fastpay_order {
+        ($order:ty, $signed:ident, $lock:path, $bytes:path, $context:path) => {{
+            let order: $order = serde_json::from_slice(input).map_err(|e| e.to_string())?;
+            let eligible_epoch = order.recovery.owner_key_epoch.is_some_and(|original| {
+                original != 0
+                    && (original == epoch
+                        || (family.starts_with("fastpay-cancel-") && original < epoch))
+            });
+            if !eligible_epoch || order.recovery.lock_id != $lock(&order) {
+                return Err("FastPay owner epoch or lock does not match the order".into());
+            }
+            let context = postfiat_types::root_accounts::everyday_lane_context($context, epoch);
+            let signature = signature::sign(EVERYDAY, &key.private_key, &context, &$bytes(&order))
+                .map_err(|e| e.to_string())?;
+            serde_json::to_vec(&$signed {
+                order,
+                owner_pubkey_hex: bytes_to_hex(&key.public_key),
+                owner_signature_hex: bytes_to_hex(&signature),
+            })
+            .map_err(|e| e.to_string())
+        }};
+    }
     match family {
+        "fastpay-transfer" | "fastpay-cancel-transfer" => fastpay_order!(
+            OwnedTransferOrderV3,
+            SignedOwnedTransferOrderV3,
+            fastpay_transfer_lock_id_v1,
+            postfiat_execution::owned_transfer_v3_signing_bytes,
+            postfiat_execution::OWNED_TRANSFER_CONTEXT_V3
+        ),
+        "fastpay-unwrap" | "fastpay-cancel-unwrap" => fastpay_order!(
+            OwnedUnwrapOrderV3,
+            SignedOwnedUnwrapOrderV3,
+            fastpay_unwrap_lock_id_v1,
+            postfiat_execution::owned_unwrap_v3_signing_bytes,
+            postfiat_execution::OWNED_UNWRAP_CONTEXT_V3
+        ),
         "transfer" => account_tx!(
             UnsignedTransfer,
             SignedTransfer,
@@ -398,6 +463,48 @@ pub fn sign_everyday_transaction(
         }
         _ => Err("unknown transaction family".into()),
     }
+}
+
+/// Verify the everyday signature before adding offline root approval to the
+/// same typed order. The root never needs the everyday backup.
+pub fn cosign_fastpay_order(
+    backup: &RootBackup,
+    domain: &Domain,
+    epoch: u64,
+    signed: &mut postfiat_types::FastPaySignedOrderV1,
+) -> std::result::Result<(), String> {
+    use postfiat_types::FastPaySignedOrderV1;
+    let chain = signed.domain();
+    if chain.chain_id != domain.chain_id
+        || chain.protocol_version != domain.protocol_version
+        || chain.genesis_hash != bytes_to_hex(&domain.genesis)
+        || epoch == 0
+    {
+        return Err("guard approval domain mismatch".into());
+    }
+    let (bytes, lane, pk, witness) = match signed {
+        FastPaySignedOrderV1::Transfer(v) => (
+            postfiat_execution::owned_transfer_v3_signing_bytes(&v.order),
+            postfiat_execution::OWNED_TRANSFER_CONTEXT_V3,
+            &v.owner_pubkey_hex,
+            &mut v.owner_signature_hex,
+        ),
+        FastPaySignedOrderV1::Unwrap(v) => (
+            postfiat_execution::owned_unwrap_v3_signing_bytes(&v.order),
+            postfiat_execution::OWNED_UNWRAP_CONTEXT_V3,
+            &v.owner_pubkey_hex,
+            &mut v.owner_signature_hex,
+        ),
+    };
+    let ctx = postfiat_types::root_accounts::everyday_lane_context(lane, epoch);
+    let public = postfiat_crypto_provider::hex_to_bytes(pk).map_err(|e| e.to_string())?;
+    let everyday = postfiat_crypto_provider::hex_to_bytes(witness).map_err(|e| e.to_string())?;
+    signature::verify(EVERYDAY, &public, &ctx, &bytes, &everyday).map_err(|e| e.to_string())?;
+    let root = backup.restore(domain)?;
+    let approval =
+        signature::sign(ROOT, &root.private_key, &ctx, &bytes).map_err(|e| e.to_string())?;
+    witness.push_str(&bytes_to_hex(&approval));
+    Ok(())
 }
 
 #[cfg(test)]

@@ -1220,10 +1220,13 @@ fn execute_asset_transaction_with_checked_preimage(
         Err(error) => return Receipt::rejected(tx_id, "bad_signature", error.to_string()),
     };
 
-    let control = transaction.unsigned.operation.root_appointment();
-    if let Some(op) = control {
-        let epoch = ledger.account(&op.account).and_then(|a| a.root_authority.as_ref()).map_or(0, |a| a.epoch);
-        if epoch != op.epoch || epoch.checked_add(1) != Some(transaction.unsigned.sequence) {
+    let control = transaction.unsigned.operation.root_control_epoch();
+    if let Some(expected_epoch) = control {
+        let epoch = ledger
+            .account(&transaction.unsigned.source)
+            .and_then(|a| a.root_authority.as_ref())
+            .map_or(0, |a| a.epoch);
+        if epoch != expected_epoch || epoch.checked_add(1) != Some(transaction.unsigned.sequence) {
             return Receipt::rejected(tx_id, "bad_key_epoch", "root sequence or epoch mismatch");
         }
     }
@@ -1246,12 +1249,8 @@ fn execute_asset_transaction_with_checked_preimage(
         }
     }
 
-    let Some(expected_sequence) = control.map_or(source.sequence, |op| op.epoch).checked_add(1) else {
-        return Receipt::rejected(
-            tx_id,
-            "sequence_overflow",
-            "source sequence is exhausted",
-        );
+    let Some(expected_sequence) = control.unwrap_or(source.sequence).checked_add(1) else {
+        return Receipt::rejected(tx_id, "sequence_overflow", "source sequence is exhausted");
     };
     if transaction.unsigned.sequence != expected_sequence {
         return Receipt::rejected(
@@ -1276,9 +1275,14 @@ fn execute_asset_transaction_with_checked_preimage(
         block_height,
         compatibility,
     );
-    let prepaid = matches!(&transaction.unsigned.operation, AssetTransactionOperation::ReplaceEverydayKey(_))
-        && transaction.unsigned.fee == 0 && source.root_authority.as_ref().is_some_and(|a| a.free_edit);
-    let spendable_charge = match transaction.unsigned.operation.spendable_fee(source, transaction.unsigned.fee) {
+    let prepaid = transaction.unsigned.operation.can_use_prepaid_edit()
+        && transaction.unsigned.fee == 0
+        && source.root_authority.as_ref().is_some_and(|a| a.free_edit);
+    let spendable_charge = match transaction
+        .unsigned
+        .operation
+        .spendable_fee(source, transaction.unsigned.fee)
+    {
         Ok(amount) => amount,
         Err(code) => return Receipt::rejected(tx_id, code, "replacement requires a prepaid edit or protected fees"),
     };

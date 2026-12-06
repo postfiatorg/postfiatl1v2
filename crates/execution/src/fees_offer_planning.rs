@@ -75,8 +75,13 @@ pub fn minimum_asset_transaction_fee(transaction: &SignedAssetTransaction) -> u6
         .saturating_mul(TRANSFER_FEE_PER_QUANTUM);
     let verify_charge = match transaction.unsigned.operation {
         // First appointment also prepays a future protective edit.
-        AssetTransactionOperation::AppointEverydayKey(_) => 2 * postfiat_types::root_accounts::ROOT_VERIFY_FEE,
-        AssetTransactionOperation::ReplaceEverydayKey(_) => postfiat_types::root_accounts::ROOT_VERIFY_FEE,
+        AssetTransactionOperation::AppointEverydayKey(_) => {
+            2 * postfiat_types::root_accounts::ROOT_VERIFY_FEE
+        }
+        AssetTransactionOperation::ReplaceEverydayKey(_)
+        | AssetTransactionOperation::SetFastPayGuard(_) => {
+            postfiat_types::root_accounts::ROOT_VERIFY_FEE
+        }
         _ => 0,
     };
     MIN_TRANSFER_FEE.max(byte_fee).saturating_add(verify_charge)

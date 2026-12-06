@@ -1096,6 +1096,7 @@
         cases.push(("activation height", ledger));
 
         let recovery_policy = FastPayRecoveryPolicyV1 {
+            retired_schemes: Default::default(),
             schema: FASTPAY_RECOVERY_POLICY_SCHEMA_V1.to_string(),
             activation_height: 90,
             max_validity_blocks: 20,
@@ -1141,6 +1142,7 @@
                     registry_id: "34".repeat(48),
                 },
                 recovery: FastPayOrderRecoveryV1 {
+                    owner_key_epoch: None,
                     schema: FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
                     committee_epoch: 1,
                     lock_id: lock_id.clone(),

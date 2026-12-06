@@ -105,6 +105,7 @@ mod recovery_v2 {
             let mut order = postfiat_types::OwnedTransferOrderV3 {
                 domain: self.committee.certificate_domain(),
                 recovery: postfiat_types::FastPayOrderRecoveryV1 {
+                    owner_key_epoch: None,
                     schema: postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
                     committee_epoch: self.committee.committee_epoch,
                     lock_id: "00".repeat(48),

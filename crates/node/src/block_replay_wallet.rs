@@ -2295,6 +2295,11 @@ pub(super) fn verify_replayed_blocks_with_exports(
 
     for block in &blocks.blocks {
         validate_fastpay_pre_state_effects(&block.fastpay_pre_state_effects)?;
+        validate_fastpay_anchor_height(
+            &ledger,
+            &block.fastpay_pre_state_effects,
+            block.header.height,
+        )?;
         for effect in &block.fastpay_pre_state_effects {
             if !replayed_fastpay_locks.insert(effect.lock_id.clone()) {
                 return Err(io::Error::new(
@@ -3041,6 +3046,68 @@ pub(super) fn fastpay_pre_state_effects_for_next_block(
     Ok(effects)
 }
 
+fn validate_fastpay_anchor_height(
+    ledger: &LedgerState,
+    effects: &[postfiat_types::FastPayVersionFenceV1],
+    height: u64,
+) -> io::Result<()> {
+    if ledger.everyday_key_owners.is_none() {
+        return Ok(());
+    }
+    for fence in effects {
+        let certificate = fence.certificate.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "direct effect lacks certificate",
+            )
+        })?;
+        postfiat_execution::check_fastpay_anchor_height(ledger, certificate, height).map_err(
+            |e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("ineligible direct FastPay anchor at {height}: {e:?}"),
+                )
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Unanchored journals are retained for recovery. Project the eligible effects
+/// onto the proposal overlay before comparing local and peer evidence.
+pub(super) fn fastpay_block_effects(
+    store: &NodeStore,
+    ledger: &mut LedgerState,
+    shielded: &ShieldedState,
+) -> io::Result<Vec<postfiat_types::FastPayVersionFenceV1>> {
+    let local = fastpay_pre_state_effects_for_next_block(store, ledger)?;
+    if ledger.everyday_key_owners.is_none() || local.is_empty() {
+        return Ok(local);
+    }
+    let height = fastpay_recovery_node::fastpay_height(store)?
+        .checked_add(1)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "height overflow"))?;
+    if validate_fastpay_anchor_height(ledger, &local, height).is_ok() {
+        return Ok(local);
+    }
+    let mut next = ledger.clone();
+    rollback_unanchored_fastpay_effects_for_certified_block(store, &mut next, &local)?;
+    let activation = store.read_governance()?.fastpay_fee_v1_activation_height();
+    let mut eligible: Vec<_> = local
+        .iter()
+        .filter(|f| validate_fastpay_anchor_height(&next, std::slice::from_ref(*f), height).is_ok())
+        .collect();
+    let mut kept = Vec::new();
+    while let Some(index) = next_replayable_fastpay_effect_index(&next, &eligible) {
+        let effect = eligible.remove(index);
+        replay_confirmed_fastpay_fence(&mut next, shielded, effect, activation)?;
+        kept.push(effect.clone());
+    }
+    kept.sort_by(|a, b| a.lock_id.cmp(&b.lock_id));
+    *ledger = next;
+    Ok(kept)
+}
+
 pub(super) fn reconcile_fastpay_pre_state_effects(
     store: &NodeStore,
     ledger: &mut LedgerState,
@@ -3049,7 +3116,13 @@ pub(super) fn reconcile_fastpay_pre_state_effects(
 ) -> io::Result<Vec<postfiat_types::FastPayVersionFenceV1>> {
     validate_fastpay_pre_state_effects(supplied)?;
 
-    let local = fastpay_pre_state_effects_for_next_block(store, ledger)?;
+    if ledger.everyday_key_owners.is_some() && !supplied.is_empty() {
+        let height = fastpay_recovery_node::fastpay_height(store)?
+            .checked_add(1)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "height overflow"))?;
+        validate_fastpay_anchor_height(ledger, supplied, height)?;
+    }
+    let local = fastpay_block_effects(store, ledger, shielded)?;
     for expected in &local {
         if !supplied.iter().any(|effect| effect == expected) {
             return Err(io::Error::new(
@@ -3082,7 +3155,13 @@ pub(super) fn reconcile_certified_fastpay_pre_state_effects(
     supplied: &[postfiat_types::FastPayVersionFenceV1],
 ) -> io::Result<Vec<postfiat_types::FastPayVersionFenceV1>> {
     validate_fastpay_pre_state_effects(supplied)?;
-    let local = fastpay_pre_state_effects_for_next_block(store, ledger)?;
+    if ledger.everyday_key_owners.is_some() && !supplied.is_empty() {
+        let height = fastpay_recovery_node::fastpay_height(store)?
+            .checked_add(1)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "height overflow"))?;
+        validate_fastpay_anchor_height(ledger, supplied, height)?;
+    }
+    let local = fastpay_block_effects(store, ledger, shielded)?;
     if local
         .iter()
         .any(|expected| !supplied.iter().any(|effect| effect == expected))

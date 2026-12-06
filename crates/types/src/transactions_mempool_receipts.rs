@@ -3961,6 +3961,13 @@ impl EverydayKeyAppointment {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FastPayGuardEdit {
+    pub account: String,
+    pub epoch: u64,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FundProtection {
     pub funder: String,
     pub recipient: String,
@@ -3974,6 +3981,8 @@ pub enum AssetTransactionOperation {
     FundProtection(FundProtection),
     #[serde(rename = "appoint_everyday_key")]
     AppointEverydayKey(EverydayKeyAppointment),
+    #[serde(rename = "set_fastpay_guard")]
+    SetFastPayGuard(FastPayGuardEdit),
     #[serde(rename = "replace_everyday_key")]
     ReplaceEverydayKey(EverydayKeyAppointment),
     #[serde(rename = "yolo_target_register_v1")]
@@ -4127,6 +4136,8 @@ impl<'de> Deserialize<'de> for AssetTransactionOperation {
             }
             #[cfg(feature = "new-devnet-accounts")]
             "appoint_everyday_key" => decode_operation!(EverydayKeyAppointment, AppointEverydayKey),
+            #[cfg(feature = "new-devnet-accounts")]
+            "set_fastpay_guard" => decode_operation!(FastPayGuardEdit, SetFastPayGuard),
             #[cfg(feature = "new-devnet-accounts")]
             "replace_everyday_key" => decode_operation!(EverydayKeyAppointment, ReplaceEverydayKey),
             #[cfg(feature = "new-devnet-accounts")]
@@ -4301,21 +4312,35 @@ impl AssetTransactionOperation {
         self.is_root_control() || matches!(self, Self::FundProtection(_))
     }
 
-    pub fn root_appointment(&self) -> Option<&EverydayKeyAppointment> {
+    pub fn root_control_epoch(&self) -> Option<u64> {
         match self {
-            Self::AppointEverydayKey(op) | Self::ReplaceEverydayKey(op) => Some(op),
+            Self::AppointEverydayKey(op) | Self::ReplaceEverydayKey(op) => Some(op.epoch),
+            Self::SetFastPayGuard(op) => Some(op.epoch),
             _ => None,
         }
     }
 
     pub fn is_root_control(&self) -> bool {
-        matches!(self, Self::AppointEverydayKey(_) | Self::ReplaceEverydayKey(_))
+        self.root_control_epoch().is_some()
+    }
+
+    pub fn can_use_prepaid_edit(&self) -> bool {
+        matches!(
+            self,
+            Self::ReplaceEverydayKey(_)
+                | Self::SetFastPayGuard(FastPayGuardEdit { enabled: true, .. })
+        )
     }
 
     /// After appointment, a root edit can only consume funds the everyday signer cannot spend.
     pub fn spendable_fee(&self, source: &Account, fee: u64) -> Result<u64, &'static str> {
-        if matches!(self, Self::ReplaceEverydayKey(_)) {
-            if fee > source.root_authority.as_ref().map_or(0, |auth| auth.protection_fees) {
+        if matches!(self, Self::ReplaceEverydayKey(_) | Self::SetFastPayGuard(_)) {
+            if fee
+                > source
+                    .root_authority
+                    .as_ref()
+                    .map_or(0, |auth| auth.protection_fees)
+            {
                 return Err("insufficient_protection_fees");
             }
             return Ok(0);
@@ -4334,6 +4359,7 @@ impl AssetTransactionOperation {
             Self::FundProtection(_) => "fund_protection",
             Self::AppointEverydayKey(_) => "appoint_everyday_key",
             Self::ReplaceEverydayKey(_) => "replace_everyday_key",
+            Self::SetFastPayGuard(_) => "set_fastpay_guard",
             Self::AccountSet(_) => ACCOUNT_SET_TRANSACTION_KIND,
             Self::AssetBurn(_) => ASSET_BURN_TRANSACTION_KIND,
             Self::AssetClawback(_) => ASSET_CLAWBACK_TRANSACTION_KIND,
@@ -4423,6 +4449,7 @@ impl AssetTransactionOperation {
             Self::IssuedPayment(operation) => operation.validate(),
             Self::IssuedPaymentV2(operation) => operation.validate(),
             Self::AppointEverydayKey(op) | Self::ReplaceEverydayKey(op) => op.validate(),
+            Self::SetFastPayGuard(op) => validate_text_field("guard.account", &op.account),
             Self::FundProtection(op) => {
                 if !root_accounts::RootAddress::is_canonical(&op.funder) || !root_accounts::RootAddress::is_canonical(&op.recipient) || op.amount == 0 {
                     return Err("fund_protection requires a root recipient and a positive amount".into());
@@ -4502,6 +4529,7 @@ impl AssetTransactionOperation {
             Self::IssuedPayment(operation) => operation.from == source,
             Self::IssuedPaymentV2(operation) => operation.from == source,
             Self::AppointEverydayKey(op) | Self::ReplaceEverydayKey(op) => op.account == source,
+            Self::SetFastPayGuard(op) => op.account == source,
             Self::FundProtection(op) => op.funder == source,
             Self::AccountSet(operation) => operation.account == source,
             Self::AssetBurn(operation) => operation.owner == source,
@@ -4584,8 +4612,19 @@ impl AssetTransactionOperation {
             Self::IssuedPaymentV2(operation) => {
                 bytes.extend_from_slice(&operation.signing_bytes())
             }
-            Self::AppointEverydayKey(op) | Self::ReplaceEverydayKey(op) => bytes.extend(op.signing_bytes()),
-            Self::FundProtection(op) => bytes.extend(format!("funder={}\nrecipient={}\namount={}\n", op.funder, op.recipient, op.amount).as_bytes()),
+            Self::AppointEverydayKey(op) | Self::ReplaceEverydayKey(op) => {
+                bytes.extend(op.signing_bytes())
+            }
+            Self::SetFastPayGuard(op) => bytes.extend(
+                serde_json::to_vec(&(&op.account, op.epoch, op.enabled)).expect("scalar tuple"),
+            ),
+            Self::FundProtection(op) => bytes.extend(
+                format!(
+                    "funder={}\nrecipient={}\namount={}\n",
+                    op.funder, op.recipient, op.amount
+                )
+                .as_bytes(),
+            ),
             Self::AccountSet(operation) => bytes.extend_from_slice(&operation.signing_bytes()),
             Self::AssetBurn(operation) => bytes.extend_from_slice(&operation.signing_bytes()),
             Self::AssetClawback(operation) => bytes.extend_from_slice(&operation.signing_bytes()),
