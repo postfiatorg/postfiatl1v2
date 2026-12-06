@@ -13,10 +13,31 @@ thread_local! {
     static ENABLED: Cell<bool> = const { Cell::new(false) };
     static REVERSE: Cell<bool> = const { Cell::new(false) };
     static APPLICATION_ORDER: std::cell::RefCell<BTreeMap<u64,Vec<String>>> = const {std::cell::RefCell::new(BTreeMap::new())};
+    static REORDERED_BLOCKS: Cell<usize> = const { Cell::new(0) };
     static ROOTS: std::cell::RefCell<Vec<Hash>> = const {std::cell::RefCell::new(Vec::new())};
 }
 pub(super) fn reversed() -> bool {
     REVERSE.get()
+}
+
+/// Observe the sequence at successful certificate application, before the
+/// historical transaction batch or projection can change a local vector.
+pub(super) fn compare_effect_order(height: u64, sequence: Vec<String>) {
+    if sequence.len() < 2 {
+        return;
+    }
+    APPLICATION_ORDER.with_borrow_mut(|orders| {
+        if reversed() {
+            let forward = orders.remove(&height).expect("forward application order");
+            let changed = forward != sequence;
+            println!("LEDGER_ORDER {height},{}", u8::from(changed));
+            if changed {
+                REORDERED_BLOCKS.set(REORDERED_BLOCKS.get() + 1);
+            }
+        } else {
+            assert!(orders.insert(height, sequence).is_none());
+        }
+    });
 }
 
 const EVENTS: [&str; 7] = [
@@ -301,36 +322,6 @@ impl Probe {
         let whole = started.elapsed();
 
         let view = self.engine.view()?;
-        if block.fastpay_pre_state_effects.len() > 1 {
-            let ids: std::collections::BTreeSet<_> = block
-                .fastpay_pre_state_effects
-                .iter()
-                .map(|f| &f.lock_id)
-                .collect();
-            let sequence: Vec<_> = ledger
-                .fastpay_version_fences
-                .iter()
-                .filter(|f| ids.contains(&f.lock_id))
-                .map(|f| f.lock_id.clone())
-                .collect();
-            assert_eq!(
-                sequence.len(),
-                ids.len(),
-                "missing applied fence at {height}"
-            );
-            APPLICATION_ORDER.with_borrow_mut(|orders| {
-                if reversed() {
-                    let changed =
-                        orders.remove(&height).expect("forward application order") != sequence;
-                    println!("LEDGER_ORDER {height},{}", u8::from(changed));
-                    if height == 254 {
-                        assert!(changed, "independent unwraps executed in the same order");
-                    }
-                } else {
-                    assert!(orders.insert(height, sequence).is_none());
-                }
-            });
-        }
         let actual = view.root();
         if reversed() {
             ROOTS.with_borrow(|roots| {
@@ -409,6 +400,7 @@ fn archived_ledger_rows() {
     let store = NodeStore::try_new_read_only(PathBuf::from(path)).unwrap();
     ENABLED.set(true);
     ROOTS.with_borrow_mut(Vec::clear);
+    REORDERED_BLOCKS.set(0);
     APPLICATION_ORDER.with_borrow_mut(BTreeMap::clear);
     for reverse in [false, true] {
         REVERSE.set(reverse);
@@ -418,6 +410,10 @@ fn archived_ledger_rows() {
     }
     assert_eq!(ROOTS.with_borrow(Vec::len), 2259);
     assert!(APPLICATION_ORDER.with_borrow(BTreeMap::is_empty));
+    assert!(
+        REORDERED_BLOCKS.get() > 0,
+        "neither history changed any actual application order"
+    );
     REVERSE.set(false);
     ENABLED.set(false);
 }

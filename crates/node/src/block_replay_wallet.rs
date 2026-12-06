@@ -2328,11 +2328,19 @@ pub(super) fn verify_replayed_blocks_with_exports(
         } else {
             effects
         };
-        replay_confirmed_fastpay_fences_dependency_ordered(
+        #[cfg(all(test, feature = "keyed-ledger"))]
+        let mut applications = Vec::new();
+        replay_fastpay_effects_observed(
             &mut ledger,
             &shielded,
             effects,
             governance.fastpay_fee_v1_activation_height(),
+            |_effect| {
+                #[cfg(all(test, feature = "keyed-ledger"))]
+                if keyed_probe.is_some() {
+                    applications.push(_effect.lock_id.clone());
+                }
+            },
         )
         .map_err(|error| {
             io::Error::new(
@@ -2343,6 +2351,18 @@ pub(super) fn verify_replayed_blocks_with_exports(
                 ),
             )
         })?;
+        #[cfg(all(test, feature = "keyed-ledger"))]
+        if keyed_probe.is_some() {
+            assert_eq!(applications.len(), effects.len());
+            if block.header.height == 254 {
+                println!(
+                    "LEDGER_EXEC_254 reversed={} supplied={:?} applied={applications:?}",
+                    crate::keyed_ledger_replay::reversed(),
+                    effects.iter().map(|e| &e.lock_id).collect::<Vec<_>>()
+                );
+            }
+            crate::keyed_ledger_replay::compare_effect_order(block.header.height, applications);
+        }
         #[cfg(all(test, feature = "keyed-ledger"))]
         if let Some(other) = alternate {
             let left = postfiat_types::keyed_ledger::entries(&other)?;
@@ -2941,6 +2961,22 @@ pub(super) fn replay_confirmed_fastpay_fences_dependency_ordered(
     effects: &[postfiat_types::FastPayVersionFenceV1],
     fastpay_fee_v1_activation_height: Option<u64>,
 ) -> io::Result<()> {
+    replay_fastpay_effects_observed(
+        ledger,
+        shielded,
+        effects,
+        fastpay_fee_v1_activation_height,
+        |_| {},
+    )
+}
+
+fn replay_fastpay_effects_observed(
+    ledger: &mut LedgerState,
+    shielded: &ShieldedState,
+    effects: &[postfiat_types::FastPayVersionFenceV1],
+    fastpay_fee_v1_activation_height: Option<u64>,
+    mut applied: impl FnMut(&postfiat_types::FastPayVersionFenceV1),
+) -> io::Result<()> {
     if effects.is_empty() {
         return Ok(());
     }
@@ -2981,6 +3017,7 @@ pub(super) fn replay_confirmed_fastpay_fences_dependency_ordered(
                 format!("FastPay effect `{}` replay failed: {error}", effect.lock_id),
             )
         })?;
+        applied(effect);
     }
 
     *ledger = next;

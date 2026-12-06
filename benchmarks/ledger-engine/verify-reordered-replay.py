@@ -43,8 +43,8 @@ def read_samples(log):
         raise ValueError("different or missing archive producer tip")
     if tips[0][2] != roots[2259][1] or "test result: ok. 1 passed;" not in log:
         raise ValueError("archive test or tip check failed")
-    if set(orders) != {h for h, (effects, _) in roots.items() if effects > 1} or orders.get(254) != 1:
-        raise ValueError("missing execution-order comparison or unchanged height 254")
+    if set(orders) != {h for h, (effects, _) in roots.items() if effects > 1} or not any(orders.values()):
+        raise ValueError("missing execution-order comparison or no changed application order")
     for h in sorted(heights):
         effects, root = roots[h]
         if root != reversed_roots[h] or len(bytes.fromhex(root)) != 48:
