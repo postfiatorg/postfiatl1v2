@@ -56,7 +56,14 @@ impl Runtime {
         let registry =
             read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_GENESIS_FILE))?;
         let domains = Domains::genesis(genesis, registry)?;
-        let genesis_state_root = replicated_state_root(genesis, &domains.governance, &ledger, &[], &domains.shielded, &domains.bridge)?;
+        let genesis_state_root = replicated_state_root(
+            genesis,
+            &domains.governance,
+            &ledger,
+            &[],
+            &domains.shielded,
+            &domains.bridge,
+        )?;
         drop(ledger);
         let verifier = Arc::new(Verifier::new(genesis.clone(), genesis_digest, domains)?);
         let shared = verifier.clone();
@@ -163,7 +170,10 @@ impl Runtime {
                 "redb domains differ from independently replayed engine tip",
             ));
         }
-        if meta.finalized_height == 0 && (meta.finalized_block_hash != "genesis" || self.genesis_state_root != meta.finalized_state_root) {
+        if meta.finalized_height == 0
+            && (meta.finalized_block_hash != "genesis"
+                || self.genesis_state_root != meta.finalized_state_root)
+        {
             return Err(invalid("redb height-zero root differs from pinned genesis"));
         }
         if meta.finalized_height > 0 {

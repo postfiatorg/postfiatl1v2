@@ -101,3 +101,8 @@ optional = true
 name = "pftl-pq-walletd"
 path = "src/bin/pftl_pq_walletd.rs"
 required-features = ["pq-wallet"]
+
+[[example]]
+name = "engine-network-fixture"
+path = "../../benchmarks/ledger-engine/network-fixture.rs"
+required-features = ["keyed-ledger"]

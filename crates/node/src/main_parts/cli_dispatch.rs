@@ -474,6 +474,27 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
         }
     }
 
+    #[cfg(feature = "engine-growth-fixture")]
+    if command == "engine-benchmark-replica" || command == "transport-peer-certified-batch-round" {
+        let dir = Path::new(flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR));
+        if command == "engine-benchmark-replica" {
+            let store = NodeStore::new(dir);
+            let genesis = store.read_genesis().map_err(|e| e.to_string())?;
+            if !matches!(genesis.chain_id.as_str(), "ledger-engine-growth-1" | "ledger-engine-growth-1000000" | "ledger-engine-growth-5000000")
+                || genesis.ledger_engine_activation_height != Some(1) || store.read_chain_tip().map_err(|e| e.to_string())?.height != 0 {
+                return Err("requires a disposable height-zero growth fixture".into());
+            }
+            let mut state = store.read_node_state().map_err(|e| e.to_string())?;
+            state.node_id = flag_value(flags, "--node-id").ok_or("missing --node-id")?.to_owned();
+            store.write_node_state(&state).map_err(|e| e.to_string())?;
+            println!("true");
+            return Ok(());
+        }
+        if flag_present(flags, "--measure-warm-engine") {
+            let ledger = NodeStore::new(dir).read_block_ledger().map_err(|e| e.to_string())?;
+            eprintln!("Warmed {} authenticated accounts before starting the round timer", ledger.accounts.len());
+        }
+    }
     match command {
         "transport-validator-node" => validator_loop::run_transport_validator_node_cli(flags),
         "init"
