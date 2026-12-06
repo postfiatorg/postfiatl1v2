@@ -475,7 +475,12 @@ fn solana_proofs_from_an_appointed_everyday_key() {
                 denied.code, receipt.code, receipt.accepted
             );
         }
+        let before = ledger.clone();
         let receipt = execute_route_candidate(&genesis, &governance, &mut ledger, tx, 10);
+        if kind == SOLANA_DEPOSIT_PROOF {
+            assert_eq!(ledger, before);
+            assert_eq!((receipt.fee_charged, receipt.fee_burned), (0, 0));
+        }
         assert_eq!(receipt.code, expected, "{receipt:?}");
         eprintln!(
             "PROFILE_RECEIPT\tsolana_bridge_proof_v1\t{}\t{}\t{}",

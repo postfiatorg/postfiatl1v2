@@ -424,6 +424,24 @@ fn orchard_deposit_funding_transfer_stays_on_plain_execute_transfer() {
         let receipt = crate::execution_actions::execute_orchard_deposit_shielded_action(&root_genesis, &mut accounts, &mut shielded, "launch", 0,
             &OrchardDepositActionPayload { action_json: String::new(), funding_transfer: funding.clone(), amount: 64, fee: 0, policy_id: String::new(), disclosure_hash: String::new() });
         assert_eq!(receipt.code, "orchard_private_pool_disabled_at_launch");
+        assert_eq!((receipt.fee_charged, receipt.fee_burned), (0, 0));
+        let dir = unique_test_dir("native-orchard-launch");
+        let store = NodeStore::new(&dir);
+        let governor = postfiat_rpc_sdk::root_accounts::GovernanceBackup::generate().unwrap();
+        root_genesis.account_governance = Some(postfiat_types::root_accounts::GovernanceRoster {
+            members: vec![governor.member("governor".into())],
+            threshold: 1,
+        });
+        store.init(&root_genesis, &NodeState::initialized("fixture")).unwrap();
+        let output = dir.join("deposit.batch");
+        let err = create_orchard_deposit_action_batch(OrchardDepositActionBatchOptions {
+            data_dir: dir.clone(),
+            deposit_file: dir.join("unopened.input"),
+            batch_file: output.clone(),
+        }).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!output.exists());
+        fs::remove_dir_all(dir).unwrap();
         assert!(receipt.message.contains("private pool launch setting"));
         assert_eq!(accounts, ledger);
         assert_eq!(shielded, before);

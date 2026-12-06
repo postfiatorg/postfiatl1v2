@@ -682,8 +682,8 @@ fn fast_ingress_lifecycle_requires_a_bonded_mint() {
     ledger.asset_definitions.push(asset.clone());
     let op = AssetTransactionOperation::VaultBridgeFastIngressLifecycle(
         postfiat_types::VaultBridgeFastIngressLifecycleOperation {
-            operator: sender,
-            asset_id: asset.asset_id,
+            operator: sender.clone(),
+            asset_id: asset.asset_id.clone(),
             route_profile_hash: "42".repeat(48),
             source_assertion_id: "53".repeat(32),
             source_proof_kind: NAV_PROFILE_VERIFIER_SP1_ARBITRUM_BONDED_V1.into(),
@@ -701,11 +701,41 @@ fn fast_ingress_lifecycle_requires_a_bonded_mint() {
         1,
         op,
     );
+    let initial = ledger.clone();
     let result = execute_asset_transaction(&genesis, &mut ledger, &tx, 10);
     assert_eq!(
         result.code, "pfusdc_fast_ingress_mint_missing",
         "{result:?}"
     );
+    assert_eq!(initial, ledger);
+    let evidence = vault_bridge_evidence(10, "33");
+    let policy = "42".repeat(48);
+    let profile = NavProofProfile::new(
+        &sender, NAV_PROFILE_VERIFIER_SP1_ARBITRUM_FINALITY_V1,
+        format!("vault_bridge:{}", evidence.source_domain()), 100, 2, 100, 0, 0, 0, 0,
+        "8a".repeat(32), format!("0x{}", "11".repeat(32)), NAV_SP1_PROOF_ENCODING_GROTH16,
+        4096, 16384,
+    ).unwrap().with_vault_bridge_route_policy_hash(&policy).unwrap();
+    ledger.nav_assets[0].proof_profile.clone_from(&profile.profile_id);
+    ledger.nav_proof_profiles.push(profile);
+    ledger.vault_bridge_deposits.push(VaultBridgeDepositRecord::new(
+        &asset.asset_id, vault_bridge_deposit_evidence_root(&evidence).unwrap(), evidence,
+        policy, NAV_PROFILE_VERIFIER_SP1_ARBITRUM_BONDED_V1, "11".repeat(48),
+        "22".repeat(48), &sender, 1, 100,
+    ).unwrap());
+    let parent = ledger.clone();
+    let reason = execute_asset_transaction(&genesis, &mut ledger, &tx, 10);
+    assert_eq!(reason.code, "pfusdc_fast_ingress_lifecycle_public_values_invalid", "{reason:?}");
+    assert_eq!(parent, ledger);
+    let rules = AssetExecutionCompatibility::strict().with_rejected_tx_fee_activation_height(Some(1));
+    let receipt = crate::claim_rejected_asset_transaction_fee(&genesis, &mut ledger, &tx, reason.clone(), 10, rules);
+    assert_eq!(receipt.fee_burned, tx.unsigned.fee);
+    assert_eq!(receipt.fee_charged, tx.unsigned.fee);
+    assert_eq!(ledger.vault_bridge_deposits, parent.vault_bridge_deposits);
+    let charged = ledger.clone();
+    let repeated = crate::claim_rejected_asset_transaction_fee(&genesis, &mut ledger, &tx, reason, 10, rules);
+    assert_eq!(repeated.fee_charged, 0);
+    assert_eq!(ledger, charged);
 }
 
 #[cfg(feature = "new-devnet-accounts")]

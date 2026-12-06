@@ -2243,6 +2243,24 @@ fn debug_note_relay_preserves_an_appointed_accounts_balance_and_counters() {
 fn guarded_fastlane_issuer_admission() {
     use postfiat_types::FastLanePrimaryTransactionV1 as Primary;
     let fixtures = PathBuf::from(std::env::var_os("PFT_TEST_FASTLANE_FIXTURES").unwrap());
+    for label in ["deposit", "owned-deposit", "redeem"] {
+        let input = fs::File::open(fixtures.join(format!("{label}.json"))).unwrap();
+        let (genesis, parent, height, approved, refused): (Genesis, LedgerState, u64, Primary, Primary) =
+            serde_json::from_reader(input).unwrap();
+        let dir = unique_test_dir(label);
+        let store = NodeStore::new(&dir);
+        store.init(&genesis, &NodeState::initialized("fixture")).unwrap();
+        store.write_ledger(&parent).unwrap();
+        let mut tip = reconstruct_chain_tip_for_genesis(&store, &genesis).unwrap();
+        tip.height = height - 1;
+        store.write_chain_tip(&tip).unwrap();
+        assert!(admit_fastlane_primary_to_mempool(&dir, refused).is_err());
+        assert!(store.read_mempool().unwrap().pending_fastlane_primary.is_empty());
+        let accepted = admit_fastlane_primary_to_mempool(&dir, approved.clone()).unwrap();
+        assert_eq!(accepted.transaction, approved);
+        assert_eq!(store.read_ledger().unwrap(), parent);
+        fs::remove_dir_all(dir).unwrap();
+    }
     for height in [4, 5, 10] {
         let input = fs::File::open(fixtures.join(format!("issuer-{height}.json"))).unwrap();
         let (genesis, ledger, signed_height, approved, everyday, bare): (

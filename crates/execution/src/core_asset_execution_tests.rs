@@ -1086,6 +1086,36 @@
             signed_asset_transaction(&genesis, &payer, "vault_bridge_redeem_settle", 5000, 1,
                 AssetTransactionOperation::VaultBridgeRedeemSettle(settlement.clone()))
         };
+        // An observer authorizes this settlement on this chain only. Even a
+        // freshly signed outer envelope cannot extend the observer's grant.
+        let rules = AssetExecutionCompatibility::strict().with_rejected_tx_fee_activation_height(Some(1));
+        for scope in ["other-chain", "other-redemption", "other-adapter"] {
+            let mut foreign = op.clone();
+            let mut terms = foreign.clone();
+            if scope == "other-redemption" {
+                terms.redemption_id = "ab".repeat(48);
+            }
+            let chain = if scope == "other-chain" { "another-chain" } else { &genesis.chain_id };
+            let body = foreign.withdrawal_observations[0].grant_bytes(
+                chain, &genesis_hash(&genesis), genesis.protocol_version, &terms,
+            ).unwrap();
+            let context: &[u8] = if scope == "other-adapter" {
+                postfiat_types::FASTLANE_ISSUER_INSTRUCTION_CONTEXT
+            } else { b"postfiat.vault.withdrawal.observer.v1" };
+            let witness = &mut foreign.withdrawal_observations[0];
+            witness.account_grant.as_mut().unwrap().authority.everyday_approval = Some(bytes_to_hex(
+                &signature::sign(EVERYDAY, &actor.everyday.private_key, b"postfiat.account.business.approval.v1",
+                    &postfiat_types::RootBusinessAuthorization::approval_bytes(body.clone(), 1)).unwrap()));
+            witness.signature_hex = bytes_to_hex(&signature::sign(ROOT,
+                &signature::root_key_from_seeds(&actor.root_seeds).private_key, context, &body).unwrap());
+            let signed = envelope(&foreign);
+            let mut scratch = ledger.clone();
+            let refusal = crate::execute_asset_transaction(&genesis, &mut scratch, &signed, 12);
+            assert_eq!(refusal.code, "invalid_observer_grant", "{scope}");
+            let fee = crate::claim_rejected_asset_transaction_fee(&genesis, &mut scratch, &signed, refusal, 12, rules);
+            assert_eq!(fee.fee_charged, 0, "{scope}");
+            assert_eq!(scratch, ledger, "{scope}");
+        }
         let accepted = envelope(&op);
         let mut expired = op.clone();
         expired.withdrawal_observations[0].account_grant.as_mut().unwrap().expires_at_height = 11;
