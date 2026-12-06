@@ -1550,6 +1550,19 @@ fn exercise_root_admission(member_count: usize) {
             data_dir: data_dir.clone(), signed_transfer_json: serde_json::to_string(&signed).unwrap(),
         }).unwrap();
     };
+    let check_control_fee = |tx: &SignedAssetTransaction| {
+        let original = store.read_ledger().unwrap();
+        let mut ledger = original.clone();
+        let rules = postfiat_execution::AssetExecutionCompatibility::strict().with_rejected_tx_fee_activation_height(Some(1));
+        for valid in [true, false] {
+            let mut signed = tx.clone();
+            if !valid { signed.signature_hex.replace_range(..2, if signed.signature_hex.starts_with("00") { "01" } else { "00" }); }
+            let rejected = Receipt::rejected(postfiat_execution::asset_transaction_tx_id(&signed), "insufficient_funds", "control fee fixture");
+            let receipt = postfiat_execution::claim_rejected_asset_transaction_fee(&genesis, &mut ledger, &signed, rejected.clone(), 10, rules);
+            assert_eq!(receipt, rejected);
+            assert_eq!(ledger, original);
+        }
+    };
     for (operation, sequence) in [
         (Operation::Appoint(key_a.consent(&domain, root.address, 0).unwrap()), 1),
         (Operation::Replace(everyday.consent(&domain, root.address, 1).unwrap()), 2),
@@ -1639,6 +1652,7 @@ fn exercise_root_admission(member_count: usize) {
             sign_control(&root, &domain, operation, quote.sequence, sequence - 1, quote.minimum_fee).unwrap(),
         ).unwrap();
         let tx: SignedAssetTransaction = serde_json::from_str(&json).unwrap();
+        check_control_fee(&tx);
         let domain = mempool_batch_domain(&genesis);
         let build = |domain, assets| postfiat_mempool_dag::build_mixed_transaction_batch_with_assets(
             domain, vec![], vec![], assets,
@@ -1697,6 +1711,8 @@ fn exercise_root_admission(member_count: usize) {
             include_pending("control", 1);
         }
     }
+    let guard = postfiat_rpc_sdk::root_accounts::sign_spending_guard(&root, &domain, 2, 3, true, Some(100), 1000).unwrap();
+    check_control_fee(&serde_json::from_slice(&guard).unwrap());
     let sender = root.address.to_string();
     let intent = crate::PftlSwapIntentV1 {
         schema: crate::PFTL_SWAP_INTENT_SCHEMA_V1.into(), chain_id: genesis.chain_id.clone(),
