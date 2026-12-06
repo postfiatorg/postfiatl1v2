@@ -96,9 +96,22 @@ def exercise(binaries, directory):
     commit("asset-transaction", "recovered-funding")
     submit("asset-transaction", "recovered-funding", success=False)
     assert account(fresh)["root_authority"]["protection_fees"] == 120
+    wallet("governance-key", "successor", "governor2", "public2")
+    write("successor-roster", {"members": [read("public2")], "threshold": 1})
+    write("original-roster", read("genesis")["account_governance"])
+    wallet("governance-policy", *domain, 2, 7, "-", "successor-roster", "rotate")
+    wallet("governance-sign", *domain, "governor0", "member-0", 0, "rotate", "rotate-one")
+    node("apply-governance-batch", "--batch-file", "rotate-one", success=False)
+    wallet("governance-sign", *domain, "governor1", "member-1", 1, "rotate-one", "rotate-two")
+    assert node("apply-governance-batch", "--batch-file", "rotate-two")[0]["accepted"]
+    wallet("governance-policy", *domain, 3, 8, "-", "original-roster", "restore-roster")
+    wallet("governance-sign", *domain, "governor0", "member-0", 0, "restore-roster", "prior-member")
+    node("apply-governance-batch", "--batch-file", "prior-member", success=False)
+    wallet("governance-sign", *domain, "governor2", "successor", 0, "restore-roster", "current-member")
+    assert node("apply-governance-batch", "--batch-file", "current-member")[0]["accepted"]
     verified = node("verify-blocks")
-    assert verified["verified"] and verified["block_count"] == 6
-    print("Verified six blocks across the first-effective retirement height.")
+    assert verified["verified"] and verified["block_count"] == 8
+    print("Verified eight blocks across retirement, governance roster replacement and restoration.")
 
 
 if __name__ == "__main__":
