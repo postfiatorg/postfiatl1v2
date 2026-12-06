@@ -1804,7 +1804,7 @@ fn guarded_asset_fixture_admission() {
         let mut governance = store.read_governance().unwrap();
         let features: &[&str] = match kind {
             "account_set" | "issued_payment_v2" => &[postfiat_types::GOVERNANCE_KIND_REQUIRE_MEMO_V2_ACTIVATION_HEIGHT],
-            "bridge_hold_claim" | "bridge_hold_return" => &[postfiat_types::GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT],
+            "bridge_hold_claim" | "bridge_hold_return" | "offer_prune_ineligible" => &[postfiat_types::GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT],
             "external_lane_export_v1" => &[postfiat_types::GOVERNANCE_KIND_EXTERNAL_LANE_EXPORT_ROOT_ACTIVATION_HEIGHT],
             "yolo_target_register_v1" | "yolo_target_submit_v1" => &[postfiat_types::GOVERNANCE_KIND_YOLO_TARGET_ACTIVATION_HEIGHT],
             "atomic_swap" => &[postfiat_types::GOVERNANCE_KIND_ATOMIC_SWAP_ACTIVATION_HEIGHT],

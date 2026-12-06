@@ -388,8 +388,12 @@ pub fn claim_rejected_asset_transaction_fee(
         return receipt;
     }
     let unsigned = &transaction.unsigned;
-    let minimum_fee = minimum_asset_transaction_fee_for_ledger(ledger, transaction);
-    let state_expansion_fee = asset_transaction_state_expansion_fee(ledger, transaction);
+    let (minimum_fee, state_expansion_fee) = if genesis.root_account_hash.is_some() {
+        (minimum_asset_transaction_fee_for_ledger_with_compatibility(ledger, transaction, block_height, compatibility),
+         asset_transaction_state_expansion_fee_with_compatibility(ledger, transaction, block_height, compatibility))
+    } else {
+        (minimum_asset_transaction_fee_for_ledger(ledger, transaction), asset_transaction_state_expansion_fee(ledger, transaction))
+    };
     let signing_bytes = unsigned.signing_bytes();
     claim_single_signer_fee(
         genesis,
