@@ -149,6 +149,7 @@ fn has_order(field: &str) -> bool {
         "vault_bridge_receipts"
             | "vault_bridge_bucket_states"
             | "vault_bridge_deposits"
+            | "pftl_uniswap_routes"
             | "fastpay_recovery_committees"
             | "fastswap_committees"
             | "fast_lane_checkpoint_anchors"
@@ -353,6 +354,21 @@ fn committee_predecessors_restore_execution_order_and_reject_broken_links() {
 }
 
 #[test]
+fn swap_remove_out_of_bounds_preserves_pending_writes() {
+    let mut ledger = LedgerState::empty();
+    ledger.accounts.push(Account::new("a", 1, None));
+    ledger.accounts.push(Account::new("b", 2, None));
+    let mirror = Mirror::new(&mut ledger).unwrap();
+    ledger.accounts[1].balance = 3;
+    let expected = mirror.pending(&ledger).unwrap();
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ledger.accounts.swap_remove(99);
+    }))
+    .is_err());
+    assert_eq!(mirror.pending(&ledger).unwrap(), expected);
+}
+
+#[test]
 fn complete_row_codec_matches_frozen_fixture() {
     use sha3::{Digest, Sha3_384};
     let ledger: LedgerState =
@@ -366,7 +382,7 @@ fn complete_row_codec_matches_frozen_fixture() {
     }
     assert_eq!(
         postfiat_crypto_provider::bytes_to_hex(&hash.finalize()),
-        "ecf7d7a8f99bdc9970b17319410be9bfedfe0f51f1db07285ec4b66bf6e8e263e7f6f20c2baa448f5636aa53621f922d"
+        "fcae1f9439afff954b422b12df2ce664a581864dd89472f559f3c73ea0369e221908cc190569349d85122c84e6c0332a"
     );
 }
 
@@ -435,4 +451,24 @@ proptest! {
             }
         }
     }
+}
+
+#[test]
+fn a_speculative_copy_only_detaches_the_collection_it_writes() {
+    let mut parent = LedgerState::empty();
+    parent.accounts.push(Account::new("first", 7, None));
+    parent.accounts.push(Account::new("second", 8, None));
+    parent.collected_private_fees.insert("fees".into(), 3);
+    let mirror = Mirror::new(&mut parent).unwrap();
+    let mut child = parent.clone();
+
+    assert_eq!(child.accounts.as_ptr(), parent.accounts.as_ptr());
+    child.collected_private_fees.insert("fees".into(), 4);
+    assert_eq!(child.accounts.as_ptr(), parent.accounts.as_ptr());
+    child.accounts[1].balance = 4;
+    assert_ne!(child.accounts.as_ptr(), parent.accounts.as_ptr());
+    assert_eq!(parent.accounts[1].balance, 8);
+    assert_eq!(parent.collected_private_fees["fees"], 3);
+    assert!(mirror.pending_attached(&parent).unwrap().is_empty());
+    assert_eq!(mirror.pending_attached(&child).unwrap().len(), 2);
 }

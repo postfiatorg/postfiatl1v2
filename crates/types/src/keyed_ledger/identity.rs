@@ -4,7 +4,7 @@ use crate::*;
 use serde::{de::DeserializeOwned, Serialize};
 use std::io;
 
-pub trait LedgerRecord: Serialize + DeserializeOwned {
+pub trait LedgerRecord: Clone + Serialize + DeserializeOwned {
     fn identity(&self) -> io::Result<Vec<u8>>;
 
     fn keys(&self, tag: u8) -> io::Result<Vec<Vec<u8>>> {

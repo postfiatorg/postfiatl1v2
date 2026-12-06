@@ -3244,8 +3244,7 @@
         assert!(receipt.message.contains("asset_clawback.asset_id"));
     }
 
-    #[test]
-    fn a666_nav_overlay_counts_only_vault_backed_primary_market_reserve() {
+    fn nav_reserve_fixture() -> (LedgerState, String) {
         let issuer = "issuer".to_string();
         let settlement =
             AssetDefinition::new("postfiat-local", &issuer, "pfUSDC", 1, 6)
@@ -3333,6 +3332,12 @@
             },
         );
 
+        (ledger, nav_asset_id)
+    }
+
+    #[test]
+    fn a666_nav_overlay_counts_only_vault_backed_primary_market_reserve() {
+        let (mut ledger, nav_asset_id) = nav_reserve_fixture();
         let overlay = nav_subscription_reserve_overlay(
             &ledger,
             ledger.nav_asset(&nav_asset_id).expect("A666 nav"),

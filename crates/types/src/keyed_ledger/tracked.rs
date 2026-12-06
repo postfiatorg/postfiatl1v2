@@ -1,5 +1,6 @@
 //! A write journal travels with each speculative copy. Shared borrows expose the
-//! original collection. Every mutable borrow goes through a recording operation.
+//! original collection. Clones share each collection until its first mutable
+//! borrow. Every mutable borrow goes through a recording operation.
 use super::LedgerRecord;
 use imbl::OrdSet;
 use serde::{Deserialize, Serialize};
@@ -13,7 +14,7 @@ use std::{
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Tracked<C, K: Ord + Clone> {
-    inner: C,
+    inner: Arc<C>,
     #[serde(skip)]
     journal: Option<Journal<K>>,
 }
@@ -52,7 +53,7 @@ impl<C, K: Ord + Clone> Tracked<C, K> {
 impl<C, K: Ord + Clone> From<C> for Tracked<C, K> {
     fn from(inner: C) -> Self {
         Self {
-            inner,
+            inner: Arc::new(inner),
             journal: None,
         }
     }
@@ -79,11 +80,11 @@ impl<C, K: Ord + Clone> Deref for Tracked<C, K> {
         &self.inner
     }
 }
-impl<C: IntoIterator, K: Ord + Clone> IntoIterator for Tracked<C, K> {
+impl<C: IntoIterator + Clone, K: Ord + Clone> IntoIterator for Tracked<C, K> {
     type Item = C::Item;
     type IntoIter = C::IntoIter;
     fn into_iter(self) -> Self::IntoIter {
-        self.inner.into_iter()
+        Arc::unwrap_or_clone(self.inner).into_iter()
     }
 }
 impl<'a, C, K: Ord + Clone> IntoIterator for &'a Tracked<C, K>
@@ -93,7 +94,7 @@ where
     type Item = <&'a C as IntoIterator>::Item;
     type IntoIter = <&'a C as IntoIterator>::IntoIter;
     fn into_iter(self) -> Self::IntoIter {
-        (&self.inner).into_iter()
+        self.inner.as_ref().into_iter()
     }
 }
 
@@ -101,13 +102,13 @@ pub type LedgerVec<T> = Tracked<Vec<T>, usize>;
 pub type LedgerMap<T> = Tracked<BTreeMap<String, T>, String>;
 pub type LedgerOption<T> = Tracked<Option<T>, ()>;
 
-impl<T> LedgerOption<T> {
+impl<T: Clone> LedgerOption<T> {
     pub fn as_mut(&mut self) -> Option<&mut T> {
         self.mark(());
-        self.inner.as_mut()
+        Arc::make_mut(&mut self.inner).as_mut()
     }
     pub fn unwrap(self) -> T {
-        self.inner.unwrap()
+        Arc::unwrap_or_clone(self.inner).unwrap()
     }
 }
 impl<T, I: std::slice::SliceIndex<[T]>> Index<I> for LedgerVec<T> {
@@ -119,7 +120,7 @@ impl<T, I: std::slice::SliceIndex<[T]>> Index<I> for LedgerVec<T> {
 impl<T: LedgerRecord> IndexMut<usize> for LedgerVec<T> {
     fn index_mut(&mut self, index: usize) -> &mut T {
         self.touch(index);
-        &mut self.inner[index]
+        &mut Arc::make_mut(&mut self.inner)[index]
     }
 }
 impl Journal<usize> {
@@ -151,7 +152,7 @@ impl<T: LedgerRecord> LedgerVec<T> {
     }
     pub fn push(&mut self, value: T) {
         self.mark(self.len());
-        self.inner.push(value);
+        Arc::make_mut(&mut self.inner).push(value);
     }
     pub fn pop(&mut self) -> Option<T> {
         let i = self.len().checked_sub(1)?;
@@ -159,11 +160,11 @@ impl<T: LedgerRecord> LedgerVec<T> {
         if let Some(j) = &mut self.journal {
             j.keys.remove(&i);
         }
-        self.inner.pop()
+        Arc::make_mut(&mut self.inner).pop()
     }
     pub fn get_mut(&mut self, i: usize) -> Option<&mut T> {
         self.touch(i);
-        self.inner.get_mut(i)
+        Arc::make_mut(&mut self.inner).get_mut(i)
     }
     pub fn first_mut(&mut self) -> Option<&mut T> {
         self.get_mut(0)
@@ -181,9 +182,14 @@ impl<T: LedgerRecord> LedgerVec<T> {
             }
             j.keys = j.keys.iter().map(|i| len - 1 - i).collect();
         }
-        self.inner.reverse();
+        Arc::make_mut(&mut self.inner).reverse();
     }
     pub fn swap_remove(&mut self, i: usize) -> T {
+        assert!(
+            i < self.len(),
+            "swap_remove index {i} exceeds length {}",
+            self.len()
+        );
         let last = self.len() - 1;
         if self
             .journal
@@ -200,7 +206,7 @@ impl<T: LedgerRecord> LedgerVec<T> {
                 j.keys.insert(i);
             }
         }
-        self.inner.swap_remove(i)
+        Arc::make_mut(&mut self.inner).swap_remove(i)
     }
     pub fn remove(&mut self, i: usize) -> T {
         if self
@@ -219,7 +225,7 @@ impl<T: LedgerRecord> LedgerVec<T> {
                 .map(|&k| if k > i { k - 1 } else { k })
                 .collect();
         }
-        self.inner.remove(i)
+        Arc::make_mut(&mut self.inner).remove(i)
     }
     pub fn truncate(&mut self, len: usize) {
         while self.len() > len {
@@ -231,7 +237,7 @@ impl<T: LedgerRecord> LedgerVec<T> {
     }
     pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
         if self.journal.is_none() {
-            self.inner.retain(keep);
+            Arc::make_mut(&mut self.inner).retain(keep);
             return;
         }
         // Finish caller code before touching the vector or its journal.
@@ -255,11 +261,11 @@ impl<T: LedgerRecord> LedgerVec<T> {
         }
         journal.keys = dirty;
         let mut mask = retained.into_iter();
-        self.inner.retain(|_| mask.next().unwrap());
+        Arc::make_mut(&mut self.inner).retain(|_| mask.next().unwrap());
     }
     pub fn sort_by_key<B: Ord>(&mut self, mut key: impl FnMut(&T) -> B) {
         let Some(j) = &mut self.journal else {
-            self.inner.sort_by_key(key);
+            Arc::make_mut(&mut self.inner).sort_by_key(key);
             return;
         };
         let mut order: Vec<_> = (0..self.inner.len()).collect();
@@ -283,7 +289,7 @@ impl<T: LedgerRecord> LedgerVec<T> {
                 if next == start {
                     break;
                 }
-                self.inner.swap(i, next);
+                Arc::make_mut(&mut self.inner).swap(i, next);
                 i = next;
             }
         }
@@ -296,7 +302,7 @@ impl<T: LedgerRecord> LedgerVec<T> {
     }
     pub fn iter_mut(&mut self) -> MutRows<'_, T> {
         MutRows {
-            rows: self.inner.iter_mut().enumerate(),
+            rows: Arc::make_mut(&mut self.inner).iter_mut().enumerate(),
             journal: self.journal.as_mut(),
         }
     }
@@ -363,38 +369,40 @@ impl<'a, T: LedgerRecord> IntoIterator for &'a mut LedgerVec<T> {
         self.iter_mut()
     }
 }
-impl<T> LedgerMap<T> {
+impl<T: Clone> LedgerMap<T> {
     pub fn clear(&mut self) {
         // Wholesale replacement uses the namespace comparison.
         *self = Self::default();
     }
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
         let journal = &mut self.journal;
-        self.inner.iter_mut().map(move |(k, v)| {
-            if let Some(j) = journal {
-                j.keys.insert(k.clone());
-            }
-            v
-        })
+        Arc::make_mut(&mut self.inner)
+            .iter_mut()
+            .map(move |(k, v)| {
+                if let Some(j) = journal {
+                    j.keys.insert(k.clone());
+                }
+                v
+            })
     }
     pub fn insert(&mut self, k: String, v: T) -> Option<T> {
         self.mark(k.clone());
-        self.inner.insert(k, v)
+        Arc::make_mut(&mut self.inner).insert(k, v)
     }
     pub fn remove(&mut self, k: &str) -> Option<T> {
         self.mark(k.into());
-        self.inner.remove(k)
+        Arc::make_mut(&mut self.inner).remove(k)
     }
     pub fn get_mut(&mut self, k: &str) -> Option<&mut T> {
         self.mark(k.into());
-        self.inner.get_mut(k)
+        Arc::make_mut(&mut self.inner).get_mut(k)
     }
     pub fn entry(&mut self, k: String) -> std::collections::btree_map::Entry<'_, String, T> {
         self.mark(k.clone());
-        self.inner.entry(k)
+        Arc::make_mut(&mut self.inner).entry(k)
     }
 }
-impl<T> Extend<(String, T)> for LedgerMap<T> {
+impl<T: Clone> Extend<(String, T)> for LedgerMap<T> {
     fn extend<I: IntoIterator<Item = (String, T)>>(&mut self, iter: I) {
         for (k, v) in iter {
             self.insert(k, v);
@@ -404,12 +412,12 @@ impl<T> Extend<(String, T)> for LedgerMap<T> {
 
 impl<T: PartialEq> PartialEq<Vec<T>> for LedgerVec<T> {
     fn eq(&self, rhs: &Vec<T>) -> bool {
-        self.inner == *rhs
+        self.inner.as_ref() == rhs
     }
 }
 impl<T: PartialEq> PartialEq<LedgerVec<T>> for Vec<T> {
     fn eq(&self, rhs: &LedgerVec<T>) -> bool {
-        *self == rhs.inner
+        self == rhs.inner.as_ref()
     }
 }
 

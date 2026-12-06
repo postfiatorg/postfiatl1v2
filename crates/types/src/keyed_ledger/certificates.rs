@@ -127,7 +127,7 @@ impl Certified for FastPayRecoveryRevealV1 {
     }
 }
 
-impl<T: Certified + Serialize + DeserializeOwned> LedgerRecord for T {
+impl<T: Certified + Clone + Serialize + DeserializeOwned> LedgerRecord for T {
     fn identity(&self) -> io::Result<Vec<u8>> {
         Ok(self.owner_id().as_bytes().to_vec())
     }
@@ -167,7 +167,7 @@ impl<T: Certified + Serialize + DeserializeOwned> LedgerRecord for T {
     }
 }
 
-pub(super) fn restore<T: Certified + Serialize + DeserializeOwned>(
+pub(super) fn restore<T: Certified + Clone + Serialize + DeserializeOwned>(
     dest: &mut LedgerVec<T>,
     suffix: &[u8],
     value: &[u8],

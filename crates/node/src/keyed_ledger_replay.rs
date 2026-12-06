@@ -13,6 +13,7 @@ thread_local! {
     static ENABLED: Cell<bool> = const { Cell::new(false) };
     static REVERSE: Cell<bool> = const { Cell::new(false) };
     static APPLICATION_ORDER: std::cell::RefCell<BTreeMap<u64,Vec<String>>> = const {std::cell::RefCell::new(BTreeMap::new())};
+    static RECEIPTS: std::cell::RefCell<BTreeMap<u64, Vec<Receipt>>> = const { std::cell::RefCell::new(BTreeMap::new()) };
     static REORDERED_BLOCKS: Cell<usize> = const { Cell::new(0) };
     static ROOTS: std::cell::RefCell<Vec<Hash>> = const {std::cell::RefCell::new(Vec::new())};
 }
@@ -188,6 +189,26 @@ impl Probe {
             phases,
             _directory: directory,
         }))
+    }
+
+    pub(super) fn reload_parent(&mut self) -> io::Result<LedgerState> {
+        let (ledger, mirror) = crate::keyed_ledger::restore_ledger(&self.engine.view()?)?;
+        self.mirror = mirror;
+        Ok(ledger)
+    }
+
+    pub(super) fn compare_receipts(&self, height: u64, receipts: &[Receipt]) {
+        RECEIPTS.with_borrow_mut(|saved| {
+            if reversed() {
+                assert_eq!(
+                    saved.remove(&height).as_deref(),
+                    Some(receipts),
+                    "reloaded receipts at height {height}"
+                );
+            } else {
+                assert!(saved.insert(height, receipts.to_vec()).is_none());
+            }
+        });
     }
 
     pub(super) fn restored_effects(
@@ -408,6 +429,7 @@ fn archived_ledger_rows() {
         assert!(report.verified);
         assert_eq!(report.block_count, 2259);
     }
+    assert!(RECEIPTS.with_borrow(BTreeMap::is_empty));
     assert_eq!(ROOTS.with_borrow(Vec::len), 2259);
     assert!(APPLICATION_ORDER.with_borrow(BTreeMap::is_empty));
     assert!(

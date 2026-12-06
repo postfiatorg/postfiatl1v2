@@ -97,6 +97,7 @@ ordered_fields! {
     146 => vault_bridge_receipts,
     147 => vault_bridge_bucket_states,
     150 => vault_bridge_deposits,
+    151 => pftl_uniswap_routes,
     157 => fastpay_recovery_committees,
     166 => fastswap_committees,
     168 => fast_lane_checkpoint_anchors,

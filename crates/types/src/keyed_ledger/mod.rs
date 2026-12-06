@@ -105,7 +105,7 @@ impl<T: LedgerRecord> Field for LedgerVec<T> {
         Ok(())
     }
 }
-impl<T: Serialize + DeserializeOwned> Field for LedgerMap<T> {
+impl<T: Clone + Serialize + DeserializeOwned> Field for LedgerMap<T> {
     fn all(&self, tag: u8, out: &mut Rows) -> io::Result<()> {
         for (k, v) in self.iter() {
             out.insert(key(tag, k.as_bytes()), encode(v)?);

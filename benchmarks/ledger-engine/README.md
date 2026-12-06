@@ -22,7 +22,8 @@ The archive experiment maps valid, uniquely identified records from the carried-
 | vault_bridge_bucket_states | bucket_id | Predecessor link. Solana exit selects the first bucket matching its payout predicate. |
 | vault_bridge_allocations, vault_bridge_redemptions | allocation_id, redemption_id | Unordered. Supply allocation release sorts by creation height and allocation ID. |
 | vault_bridge_deposits | asset_id and evidence_root | Predecessor link. The lifecycle selection may match more than one deposit under a policy. |
-| pftl_uniswap_routes, pftl_uniswap_source_custody, pftl_uniswap_receipts | route_id, (route_id, asset_id), receipt_hash | Unordered for execution. |
+| pftl_uniswap_routes | route_id | Predecessor link. The NAV overlay allocates shared settlement backing in route order. |
+| pftl_uniswap_source_custody, pftl_uniswap_receipts | (route_id, asset_id), receipt_hash | Unordered for execution. |
 | owned_objects | object ID | Unordered. A swap removal moves another object in local memory. |
 | fastpay_recovery_committees, fastswap_committees | committee epoch in each namespace | Predecessor links. Committee activation and signing consult the last committee. |
 | fastpay_recovery_reveals, fastpay_version_fences | certificate_digest, lock_id | Unordered. Decision selection sorts eligible reveals. Local speculative rollback has a separate application sequence. |
@@ -79,7 +80,9 @@ Set `POSTFIAT_MAIN_LEDGER_SCRATCH` to a new directory path with an existing pare
 
 Regenerate the source inventory with `python3 benchmarks/ledger-engine/transaction-fields.py > benchmarks/ledger-engine/transaction-fields.csv` in a Python environment with `tree-sitter` and `tree-sitter-rust`. The generator checks dispatch coverage against the Rust enums.
 
-## Identity-keyed archive timings
+The execution fixture audit compares complete receipts and post-execution roots on fresh engine reloads. Run `cargo test --locked -p postfiat-execution --features engine-fixture-audit --lib`. The second archive pass also reconstructs its parent from authenticated engine rows at every height.
+
+## Identity-keyed archive timings before route-order links
 
 Both histories re-executed all 2,259 archived blocks and verified their historical commitments. The journal and full typed projection agreed at every height in the forward pass. All 2,259 experimental post-block roots also agreed between the two histories. The test reversed the candidate list for each multi-effect block and recorded the successful application sequence. Of 777 effects, 88 blocks contained multiple effects. The sequences differed at heights 269, 271, 273, 2,032, 2,033, 2,034 and 2,035. At height 254 both schedules had to apply lock `6ddcaec0` before `56434acf`. The [per-block table](identity-blocks.csv) gives the two roots, order-change flag and storage phases for every height.
 

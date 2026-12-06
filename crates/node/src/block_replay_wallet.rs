@@ -2306,6 +2306,10 @@ pub(super) fn verify_replayed_blocks_with_exports(
             }
         }
         #[cfg(all(test, feature = "keyed-ledger"))]
+        if let Some(probe) = keyed_probe.as_mut().filter(|_| crate::keyed_ledger_replay::reversed()) {
+            ledger = probe.reload_parent()?;
+        }
+        #[cfg(all(test, feature = "keyed-ledger"))]
         let alternate =
             if let Some(probe) = keyed_probe.as_ref().filter(|_| block.header.height == 254) {
                 let mut reverse = block.fastpay_pre_state_effects.clone();
@@ -2437,6 +2441,10 @@ pub(super) fn verify_replayed_blocks_with_exports(
                 validator_registry: &validator_registry,
             },
         )?;
+        #[cfg(all(test, feature = "keyed-ledger"))]
+        if let Some(probe) = &keyed_probe {
+            probe.compare_receipts(block.header.height, &receipts);
+        }
         // The export root is recomputed from the replayed exports, so a header
         // whose root, or whose number of exports, disagrees fails here.
         let replayed_export_root = external_lane_export_root_for_block(

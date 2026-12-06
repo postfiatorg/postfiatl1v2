@@ -1,3 +1,5 @@
+#[cfg(feature = "engine-fixture-audit")]
+include!("engine_fixture_audit.rs");
 include!("core_asset_execution_tests.rs");
 include!("fx_fix_execution_tests.rs");
 include!("market_nav_execution_tests.rs");

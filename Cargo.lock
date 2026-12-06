@@ -3239,9 +3239,11 @@ dependencies = [
  "postfiat-bridge",
  "postfiat-crypto-provider",
  "postfiat-nav-reserve-protocol",
+ "postfiat-state-engine",
  "postfiat-types",
  "serde_json",
  "sp1-verifier",
+ "tempfile",
 ]
 
 [[package]]
