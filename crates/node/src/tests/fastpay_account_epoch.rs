@@ -49,6 +49,20 @@ fn owned_deposit_settlement_window_boundary() {
     exercise_epoch(false, true);
 }
 
+#[test]
+#[ignore = "started by the six-member fixture"]
+fn replay_and_restart_recovery() {
+    let dir = PathBuf::from(std::env::var_os("POSTFIAT_TEST_RESTART_DIR").unwrap());
+    let cert_json = fs::read_to_string(dir.join("retry-certificate.json")).unwrap();
+    let cert: OwnedUnwrapCertificateV3 = serde_json::from_str(&cert_json).unwrap();
+    let recovered = read_fastpay_ledger(&NodeStore::new(&dir)).unwrap();
+    assert_eq!(recovered.account(&cert.order.to_address).unwrap().balance, 98);
+    assert_eq!(recovered.fastpay_version_fences.iter().filter(|f| f.lock_id == cert.order.recovery.lock_id).count(), 1);
+    let retry = owned_unwrap_apply_report(NodeOptions {data_dir: dir.clone()}, &cert_json).unwrap();
+    assert_eq!((retry.quorum, retry.credited), (5, 0));
+    fs::write(dir.join("restart-verified"), b"ok").unwrap();
+}
+
 fn exercise_epoch(transactional: bool, deposit_only: bool) {
     let root_dir = unique_test_dir("fastpay-account-epoch");
     fs::create_dir_all(&root_dir).unwrap();
@@ -333,13 +347,13 @@ fn exercise_epoch(transactional: bool, deposit_only: bool) {
         &minority_store.read_shielded().unwrap(), &[]).unwrap();
     assert!(local_suffix.account(&recipient).is_none_or(|a| a.balance == 0));
     owned_unwrap_apply_v3(minority_options(), &cert_json, &validators[4]).unwrap();
-    let restarted = root_dir.join("restarted");
-    copy_fastpay_node_dir(&minority, &restarted);
-    let recovered = read_fastpay_ledger(&NodeStore::new(&restarted)).unwrap();
-    assert_eq!(recovered.account(&recipient).unwrap().balance, 98);
-    assert_eq!(recovered.fastpay_version_fences.iter().filter(|f| f.lock_id == signed.order.recovery.lock_id).count(), 1);
-    let retry = owned_unwrap_apply_report(NodeOptions {data_dir: restarted}, &cert_json).unwrap();
-    assert_eq!(retry.quorum, 5);
+    fs::write(minority.join("retry-certificate.json"), &cert_json).unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "tests::fastpay_account_epoch::replay_and_restart_recovery", "--ignored"])
+        .env("POSTFIAT_TEST_RESTART_DIR", &minority)
+        .status().unwrap();
+    assert!(status.success());
+    assert_eq!(fs::read(minority.join("restart-verified")).unwrap(), b"ok");
     let signed_at = |backup: &EverydayBackup, epoch, start| {
         let mut body = signed.order.clone();
         body.nonce += 1;
