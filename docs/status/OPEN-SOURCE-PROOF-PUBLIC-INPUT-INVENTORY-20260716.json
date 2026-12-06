@@ -119,7 +119,7 @@
     "crates/types/src/market_nav_asset_types.rs": "6731bc2f1616730653d33be51b6a5cb0766599ededaf0b7a1d4b3ad13160f8ff",
     "crates/ethereum-contracts/src/ERC20BridgeVaultL1.sol": "0ccced8deed6a10d1ec631c7b78cfa14dcf5b5490cf50a9ca4bfcd1cdc6aa08a",
     "crates/execution/src/vault_bridge_profile_resolution.rs": "8ffdb016183c6afce588c08625b00071bab0c231506d1065787a963c9962ae16",
-    "crates/node/src/execution_actions.rs": "5980538642e51d13e61d3c7fbfdfb968aa3492cd20f7018ac52495b6f738b46b"
+    "crates/node/src/execution_actions.rs": "bed3942218f0b5ac7f6d52e63a8bda1062471a086cf358d8d0633bade1c6797c"
   },
   "systems": [
     {
@@ -1699,6 +1699,14 @@
     "scope": "Re-pin of execution_actions.rs for generalized governance supersession and rollback replay verification. No proof statement, public-value layout, route policy, execution rule, or ELF changed.",
     "sources": {
       "crates/node/src/execution_actions.rs": "Re-pinned. Removes governance_amendment_has_materialized_current_value and recorded_superseded_current_value so expected_governance_amendment_supersessions_with_previous and expected_governance_amendment_rollbacks_with_previous always compute expected previous_value by replaying GovernanceState through governance_amendment_current_value. Execution, state roots, and ingress route policy selection are unchanged."
+    }
+  },
+  "ledger_engine_fixture_source_refresh": {
+    "date": "2026-12-06",
+    "branch": "feat/ledger-on-engine-2",
+    "scope": "Re-pin the node executor after adding test-only differential replay around the transparent, governance, shielded and bridge batch entry points.",
+    "sources": {
+      "crates/node/src/execution_actions.rs": "The differential fixtures call the existing dispatchers with an engine-reloaded parent and compare complete results. The ingress route selection and proof public inputs retain their existing definitions."
     }
   }
 }
