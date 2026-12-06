@@ -3752,9 +3752,15 @@ fn validate_account_algorithm(unsigned: &Value) -> Result<(), RpcResponseValidat
     };
     let owner = string_field(unsigned, owner_field)?;
     let expected = if cfg!(feature = "new-devnet-accounts") && postfiat_types::root_accounts::RootAddress::is_canonical(owner)
-        && is_supported_asset_transaction_kind(kind) && unsigned.get("root_business").is_some_and(Value::is_object) {
+        && (is_supported_asset_transaction_kind(kind) || is_supported_escrow_transaction_kind(kind)
+            || is_supported_offer_transaction_kind(kind) || is_supported_nft_transaction_kind(kind))
+        && unsigned.get("root_business").is_some_and(Value::is_object) {
         postfiat_types::root_accounts::ROOT.algorithm_id()
     } else { response_account_algorithm(owner, kind) };
+    if expected == postfiat_types::root_accounts::EVERYDAY.algorithm_id()
+        && unsigned.get("signature_algorithm_id").and_then(Value::as_str) == Some(postfiat_types::root_accounts::SUCCESSOR.algorithm_id()) {
+        return Ok(());
+    }
     expect_string_eq(unsigned, "signature_algorithm_id", expected)
 }
 
@@ -3762,7 +3768,7 @@ fn validate_account_envelope_key(envelope: &Value) -> Result<(), RpcResponseVali
     let unsigned = field(envelope, "unsigned")?;
     let algorithm = string_field(unsigned, "signature_algorithm_id")?;
     expect_string_eq(envelope, "algorithm_id", algorithm)?;
-    for scheme in [postfiat_types::root_accounts::EVERYDAY, postfiat_types::root_accounts::ROOT] {
+    for scheme in [postfiat_types::root_accounts::EVERYDAY, postfiat_types::root_accounts::ROOT, postfiat_types::root_accounts::SUCCESSOR] {
         if algorithm == scheme.algorithm_id() {
             lower_hex_field(envelope, "public_key_hex", scheme.public_key_len() * 2)?;
             lower_hex_field(envelope, "signature_hex", scheme.signature_len() * 2)?;

@@ -210,13 +210,7 @@ fn validate_signed_atomic_swap_finality_request_params(
 fn validate_signed_atomic_swap_request_json(
     params: &Map<String, Value>,
 ) -> Result<(), RpcRequestValidationError> {
-    let raw = string_param(params, "signed_atomic_swap_transaction_json")?;
-    if raw.len() > MAX_RPC_SIGNED_TRANSFER_JSON_BYTES {
-        return Err(invalid_request_params(
-            "signed_atomic_swap_transaction_json",
-            format!("expected at most {MAX_RPC_SIGNED_TRANSFER_JSON_BYTES} bytes"),
-        ));
-    }
+    let raw = nonempty_string_param(params, "signed_atomic_swap_transaction_json")?;
     let transaction = serde_json::from_str::<postfiat_types::SignedAtomicSwapTransaction>(raw)
         .map_err(|error| {
             invalid_request_params("signed_atomic_swap_transaction_json", error.to_string())

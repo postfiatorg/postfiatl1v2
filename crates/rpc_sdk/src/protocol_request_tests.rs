@@ -5557,3 +5557,26 @@
         }
         fs::remove_file(path).unwrap();
     }
+
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn root_object_envelope_limits_only_credit_complete_signed_witnesses() {
+        let root = postfiat_types::root_accounts::ROOT;
+        let signature = "a5".repeat(root.signature_len());
+        for (method, key, kind) in [
+            (METHOD_MEMPOOL_SUBMIT_SIGNED_ESCROW_TRANSACTION, "signed_escrow_transaction_json", RpcRequestKind::MempoolSubmitSignedEscrowTransaction),
+            (METHOD_MEMPOOL_SUBMIT_SIGNED_OFFER_TRANSACTION, "signed_offer_transaction_json", RpcRequestKind::MempoolSubmitSignedOfferTransaction),
+            (METHOD_MEMPOOL_SUBMIT_SIGNED_NFT_TRANSACTION, "signed_nft_transaction_json", RpcRequestKind::MempoolSubmitSignedNftTransaction),
+        ] {
+            let mut body = json!({"unsigned": {"root_business": {"epoch": 1, "everyday_approval": signature}},
+                                  "algorithm_id": root.algorithm_id(), "signature_hex": signature});
+            let request = |tx: &Value| RpcRequest::new("object", method, json!({key: tx.to_string()}));
+            assert!(validate_request_for_profile(&request(&body), None, Some(kind), true).is_ok());
+            assert!(validate_request(&request(&body), None, Some(kind)).is_err());
+            body["algorithm_id"] = json!("ML-DSA-87");
+            assert!(validate_request_for_profile(&request(&body), None, Some(kind), true).is_err());
+            body["algorithm_id"] = json!(root.algorithm_id());
+            body["padding"] = json!("0".repeat(MAX_RPC_SIGNED_TRANSFER_JSON_BYTES));
+            assert!(validate_request_for_profile(&request(&body), None, Some(kind), true).is_err());
+        }
+    }

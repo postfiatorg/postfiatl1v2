@@ -2848,10 +2848,45 @@ fn contains_key_material_marker(value: &str) -> bool {
     .any(|marker| value.contains(marker))
 }
 
+/// Extra space in a selected-profile envelope belongs to complete hash witnesses.
+fn signed_account_param_limit(key: &str, value: &str) -> Option<usize> {
+    let base = match key {
+        "signed_asset_transaction_json" => MAX_RPC_SIGNED_ASSET_TRANSACTION_JSON_BYTES,
+        "signed_escrow_transaction_json" | "signed_offer_transaction_json"
+        | "signed_nft_transaction_json" | "signed_atomic_swap_transaction_json" => MAX_RPC_SIGNED_TRANSFER_JSON_BYTES,
+        _ => return None,
+    };
+    let width = 2 * postfiat_types::root_accounts::ROOT.signature_len();
+    let swap = key == "signed_atomic_swap_transaction_json";
+    if value.len() <= base || value.len() > base + width * if swap { 4 } else { 2 } {
+        return Some(base);
+    }
+    let Ok(tx) = serde_json::from_str::<Value>(value) else { return Some(base); };
+    let witness = |signature: &Value| {
+        usize::from(signature.as_str().is_some_and(|s| s.len() == width && s.bytes().all(|b| b.is_ascii_hexdigit()))) * width
+    };
+    let root = postfiat_types::root_accounts::ROOT.algorithm_id();
+    let extra = if swap {
+        [("leg_0", "authorization_0"), ("leg_1", "authorization_1")].iter().map(|&(leg, slot)| {
+            let auth = &tx[slot];
+            if tx["unsigned"][leg]["root_authority"].is_object() && auth["algorithm_id"].as_str() == Some(root) {
+                witness(&auth["signature_hex"]) + witness(&auth["everyday_approval"])
+            } else { 0 }
+        }).sum()
+    } else if tx["unsigned"]["root_business"].is_object() && tx["algorithm_id"].as_str() == Some(root) {
+        witness(&tx["signature_hex"]) + witness(&tx["unsigned"]["root_business"]["everyday_approval"])
+    } else { 0 };
+    Some(base + extra)
+}
+
 fn validate_param_value(method: &str, key: &str, value: &Value, root_accounts: bool) -> Result<(), RpcProtocolError> {
     match value {
         Value::String(value) => {
-            let max_bytes = if root_accounts && matches!(key, "order_json" | "cert_json" | "order_json_gzip_base64" | "fastlane_primary_json") {
+            let signed_limit = (cfg!(feature = "new-devnet-accounts") && root_accounts)
+                .then(|| signed_account_param_limit(key, value)).flatten();
+            let max_bytes = if let Some(limit) = signed_limit {
+                limit
+            } else if root_accounts && matches!(key, "order_json" | "cert_json" | "order_json_gzip_base64" | "fastlane_primary_json") {
                 MAX_ROOT_FASTPAY_REQUEST_BYTES
             } else if cfg!(feature = "new-devnet-accounts") && root_accounts && matches!(
                 (method, key),
@@ -3846,7 +3881,7 @@ fn validate_mempool_submit_signed_asset_transaction_request_params(
 ) -> Result<(), RpcRequestValidationError> {
     let params = request_params(params)?;
     require_only_params(params, &["signed_asset_transaction_json"])?;
-    string_param(params, "signed_asset_transaction_json")?;
+    nonempty_string_param(params, "signed_asset_transaction_json")?;
     Ok(())
 }
 
@@ -3855,7 +3890,7 @@ fn validate_mempool_submit_signed_escrow_transaction_request_params(
 ) -> Result<(), RpcRequestValidationError> {
     let params = request_params(params)?;
     require_only_params(params, &["signed_escrow_transaction_json"])?;
-    string_param(params, "signed_escrow_transaction_json")?;
+    nonempty_string_param(params, "signed_escrow_transaction_json")?;
     Ok(())
 }
 
@@ -3864,7 +3899,7 @@ fn validate_mempool_submit_signed_nft_transaction_request_params(
 ) -> Result<(), RpcRequestValidationError> {
     let params = request_params(params)?;
     require_only_params(params, &["signed_nft_transaction_json"])?;
-    string_param(params, "signed_nft_transaction_json")?;
+    nonempty_string_param(params, "signed_nft_transaction_json")?;
     Ok(())
 }
 
@@ -3873,7 +3908,7 @@ fn validate_mempool_submit_signed_offer_transaction_request_params(
 ) -> Result<(), RpcRequestValidationError> {
     let params = request_params(params)?;
     require_only_params(params, &["signed_offer_transaction_json"])?;
-    string_param(params, "signed_offer_transaction_json")?;
+    nonempty_string_param(params, "signed_offer_transaction_json")?;
     Ok(())
 }
 
