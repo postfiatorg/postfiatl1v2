@@ -712,7 +712,7 @@ fn apply_batch_with_timings_inner(
         .orchard
         .as_ref()
         .map_or(&[][..], |pool| pool.asset_orchard_balances.as_slice());
-    let receipts = execute_transparent_batch_with_orchard(
+    let receipts = crate::execution_actions::execute_transparent_batch_with_limits(
         &genesis,
         &governance,
         &mut ledger,
@@ -720,7 +720,7 @@ fn apply_batch_with_timings_inner(
         block_height,
         compatibility,
         orchard_balances,
-    );
+    )?;
     let execute_batch_ms = apply_batch_elapsed_ms(stage_start);
 
     let batch_id = ordered_reference.batch_id;

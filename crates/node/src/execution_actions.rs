@@ -222,6 +222,65 @@ impl TransparentInput<'_> {
     }
 }
 
+pub(super) fn execute_transparent_batch_with_limits(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    ledger: &mut LedgerState,
+    batch: &TransactionBatch,
+    block_height: u64,
+    asset_execution_compatibility: AssetExecutionCompatibility,
+    orchard_balances: &[postfiat_types::AssetOrchardAssetBalance],
+) -> io::Result<Vec<Receipt>> {
+    if genesis.root_account_hash.is_none() {
+        return Ok(execute_transparent_batch_with_orchard(
+            genesis,
+            governance,
+            ledger,
+            batch,
+            block_height,
+            asset_execution_compatibility,
+            orchard_balances,
+        ));
+    }
+    let edits: Vec<_> = batch
+        .asset_transactions
+        .iter()
+        .map(|tx| {
+            ledger
+                .account(&tx.unsigned.source)
+                .is_some_and(|payer| tx.unsigned.operation.can_use_prepaid_edit(payer))
+        })
+        .collect();
+    let domain = mempool_batch_domain(genesis);
+    let budget = |success: &dyn Fn(usize) -> bool| {
+        postfiat_mempool_dag::check_account_budget_with_edits(&domain, batch, |i| {
+            edits[i] && success(i)
+        })
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    };
+    budget(&|_| true)?;
+    let execute = |state: &mut LedgerState| {
+        execute_transparent_batch_with_orchard(
+            genesis,
+            governance,
+            state,
+            batch,
+            block_height,
+            asset_execution_compatibility,
+            orchard_balances,
+        )
+    };
+    if !edits.iter().any(|edit| *edit) {
+        return Ok(execute(ledger));
+    }
+    let mut staged = ledger.clone();
+    let receipts = execute(&mut staged);
+    let offset = batch.transactions.len() + batch.payments_v2.len();
+    budget(&|index| receipts[offset + index].accepted)?;
+    *ledger = staged;
+    Ok(receipts)
+}
+
 pub(super) fn execute_transparent_batch_with_orchard(
     genesis: &Genesis,
     governance: &GovernanceState,
@@ -836,7 +895,7 @@ pub(super) fn execute_transparent_batch_for_archive_replay(
         asset_execution_compatibility_for_genesis_and_governance(genesis, governance);
     ensure_atomic_swap_batch_allowed(batch, block.header.height, compatibility)?;
     if genesis.root_account_hash.is_some() {
-        return Ok(execute_transparent_batch_with_orchard(
+        return execute_transparent_batch_with_limits(
             genesis,
             governance,
             ledger,
@@ -844,7 +903,7 @@ pub(super) fn execute_transparent_batch_for_archive_replay(
             block.header.height,
             compatibility,
             orchard_balances,
-        ));
+        );
     }
     // Same fee-claim and memo rules as live execution of the certified block.
     let compatibility = transparent_block_fee_claim_compatibility(compatibility, governance);

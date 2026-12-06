@@ -80,6 +80,7 @@ pub fn build_transaction_batch(
 ) -> Result<AvailableTransactionBatch, AvailabilityError> {
     let reference = reference_for_transactions(domain, &transactions)?;
     let batch = TransactionBatch::new(reference.batch_id.clone(), transactions);
+    check_account_budget(domain, &batch)?;
     Ok(AvailableTransactionBatch { reference, batch })
 }
 
@@ -97,6 +98,7 @@ pub fn build_mixed_transaction_batch(
         transactions,
         payments_v2,
     );
+    check_account_budget(domain, &batch)?;
     Ok(AvailableTransactionBatch { reference, batch })
 }
 
@@ -121,6 +123,7 @@ pub fn build_mixed_transaction_batch_with_assets(
         payments_v2,
         asset_transactions,
     );
+    check_account_budget(domain, &batch)?;
     Ok(AvailableTransactionBatch { reference, batch })
 }
 
@@ -153,6 +156,7 @@ pub fn build_mixed_transaction_batch_with_escrows(
         asset_transactions,
         escrow_transactions,
     );
+    check_account_budget(domain, &batch)?;
     Ok(AvailableTransactionBatch { reference, batch })
 }
 
@@ -189,6 +193,7 @@ pub fn build_mixed_transaction_batch_with_nfts(
         escrow_transactions,
         nft_transactions,
     );
+    check_account_budget(domain, &batch)?;
     Ok(AvailableTransactionBatch { reference, batch })
 }
 
@@ -229,6 +234,7 @@ pub fn build_mixed_transaction_batch_with_offers(
         nft_transactions,
         offer_transactions,
     );
+    check_account_budget(domain, &batch)?;
     Ok(AvailableTransactionBatch { reference, batch })
 }
 
@@ -274,6 +280,7 @@ pub fn build_mixed_transaction_batch_with_atomic_swaps(
         nft_transactions,
         offer_transactions,
     );
+    check_account_budget(domain, &batch)?;
     Ok(AvailableTransactionBatch { reference, batch })
 }
 
@@ -288,6 +295,7 @@ pub fn build_heartbeat_batch(
     let reference = reference_for_heartbeat(domain, height)?;
     let mut batch = TransactionBatch::new(reference.batch_id.clone(), Vec::new());
     batch.heartbeat_height = Some(height);
+    check_account_budget(domain, &batch)?;
     Ok(AvailableTransactionBatch { reference, batch })
 }
 
@@ -397,20 +405,104 @@ fn account_verification_units(batch: &TransactionBatch) -> u64 {
     units.saturating_mul(2)
 }
 
+// A selected profile reserves a paid edit and a ticket redemption in different
+// parts of the existing payload. Both still pay the full verification work.
+fn check_account_budget(
+    domain: &MempoolBatchDomain,
+    batch: &TransactionBatch,
+) -> Result<(), AvailabilityError> {
+    check_account_budget_with_edits(domain, batch, |_| true)
+}
+
+pub fn check_account_budget_with_edits(
+    domain: &MempoolBatchDomain,
+    batch: &TransactionBatch,
+    eligible: impl Fn(usize) -> bool,
+) -> Result<(), AvailabilityError> {
+    if !domain.root_accounts {
+        return Ok(());
+    }
+    use postfiat_types::{
+        root_accounts::{MAX_ROOT_RPC_BYTES, ROOT_VERIFY_FEE},
+        AssetTransactionOperation as Asset,
+    };
+    let limit = u64::from(
+        domain
+            .account_verification_units
+            .map_or(4096, |value| value.get()),
+    );
+    let edit_units = 2 * (ROOT_VERIFY_FEE + 1);
+    let total = account_verification_units(batch);
+    if total > limit {
+        return Err(AvailabilityError::new(
+            "batch exceeds account signature verification budget",
+        ));
+    }
+    let mut tickets = 0;
+    let mut paid = false;
+    let mut ticket_size = 0;
+    let mut paid_size = 0;
+    for (index, tx) in batch.asset_transactions.iter().enumerate() {
+        let edit = match &tx.unsigned.operation {
+            Asset::ReplaceEverydayKey(_) => true,
+            Asset::SetFastPayGuard(edit) => edit.enabled,
+            _ => false,
+        };
+        if !edit {
+            continue;
+        }
+        if !eligible(index) {
+            if tx.unsigned.fee == 0 {
+                return Err(AvailabilityError::new(
+                    "ticket-funded edit must succeed and qualify for protection",
+                ));
+            }
+            continue;
+        }
+        let size = serde_json::to_vec(tx)
+            .map_err(|e| AvailabilityError::new(e.to_string()))?
+            .len();
+        if size > MAX_ROOT_RPC_BYTES {
+            return Err(AvailabilityError::new(
+                "account edit exceeds reserved byte capacity",
+            ));
+        }
+        if tx.unsigned.fee == 0 {
+            tickets += 1;
+            ticket_size = size;
+        } else if !paid {
+            paid = true;
+            paid_size = size;
+        }
+    }
+    if tickets > 1 {
+        return Err(AvailabilityError::new(
+            "batch exceeds ticket-funded edit capacity",
+        ));
+    }
+    let unoccupied = u64::from(tickets == 0) + u64::from(!paid);
+    if total.saturating_add(unoccupied * edit_units) > limit {
+        return Err(AvailabilityError::new(
+            "batch exceeds regular account verification budget",
+        ));
+    }
+    let bytes = serde_json::to_vec(batch)
+        .map_err(|e| AvailabilityError::new(e.to_string()))?
+        .len();
+    let other = bytes.saturating_sub(ticket_size + paid_size);
+    if other > MAX_BATCH_PAYLOAD_BYTES - 2 * MAX_ROOT_RPC_BYTES {
+        return Err(AvailabilityError::new(
+            "batch exceeds regular account byte budget",
+        ));
+    }
+    Ok(())
+}
+
 pub fn reference_for_batch(
     domain: &MempoolBatchDomain,
     batch: &TransactionBatch,
 ) -> Result<BatchReference, AvailabilityError> {
-    if domain.root_accounts {
-        let limit = domain
-            .account_verification_units
-            .map_or(4096, |value| value.get());
-        if account_verification_units(batch) > u64::from(limit) {
-            return Err(AvailabilityError::new(
-                "batch exceeds account signature verification budget",
-            ));
-        }
-    }
+    check_account_budget(domain, batch)?;
     if let Some(height) = batch.heartbeat_height {
         if !batch.is_empty() {
             return Err(AvailabilityError::new(
@@ -499,6 +591,7 @@ pub fn attach_fastlane_primary_transactions(
     batch.fastlane_primary_transactions = transactions;
     let reference = reference_for_batch_with_fastlane_primary(domain, &batch)?;
     batch.batch_id = reference.batch_id.clone();
+    check_account_budget(domain, &batch)?;
     Ok(AvailableTransactionBatch { reference, batch })
 }
 
@@ -1483,11 +1576,41 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("verification budget"));
-        domain.account_verification_units = std::num::NonZeroU32::new(cost as u32);
+        domain.account_verification_units = std::num::NonZeroU32::new(
+            (cost + 4 * (postfiat_types::root_accounts::ROOT_VERIFY_FEE + 1)) as u32,
+        );
         assert!(!reference_for_batch(&domain, &batch)
             .unwrap_err()
             .to_string()
             .contains("verification budget"));
+    }
+
+    #[test]
+    fn paid_and_ticket_edits_have_separate_capacity() {
+        use postfiat_types::{AssetTransactionOperation, FastPayGuardEdit};
+        let mut domain = batch_domain("postfiat-local");
+        domain.root_accounts = true;
+        let mut edit = signed_asset(1);
+        edit.unsigned.operation = AssetTransactionOperation::SetFastPayGuard(FastPayGuardEdit {
+            limit: Some(5),
+            epoch: 1,
+            enabled: true,
+            account: edit.unsigned.source.clone(),
+        });
+        edit.unsigned.fee = 0;
+        let mut paid = edit.clone();
+        paid.unsigned.fee = 1000;
+        let mut batch = TransactionBatch::new_with_asset_transactions(
+            "fixture",
+            vec![],
+            vec![],
+            vec![edit.clone(), paid],
+        );
+        domain.account_verification_units = std::num::NonZeroU32::new(516);
+        assert!(check_account_budget_with_edits(&domain, &batch, |_| true).is_ok());
+        assert!(check_account_budget_with_edits(&domain, &batch, |i| i != 0).is_err());
+        batch.asset_transactions.push(edit);
+        assert!(check_account_budget(&domain, &batch).is_err());
     }
 
     fn heavy_signed(sequence: u64) -> SignedTransfer {

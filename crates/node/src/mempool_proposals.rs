@@ -4000,15 +4000,32 @@ fn create_mempool_batch_with_max_bytes_inner(
     let mut byte_limit_reached = false;
     let mut deferred_senders = HashSet::<String>::new();
 
-    let (controls, ordinary) = std::mem::take(&mut mempool.pending_asset_transactions)
+    let (mut controls, ordinary) = std::mem::take(&mut mempool.pending_asset_transactions)
         .into_iter()
         .partition::<Vec<_>, _>(|e| e.transaction.unsigned.uses_root_authority());
     mempool.pending_asset_transactions = ordinary;
+    let mut reserved_edits = std::collections::HashSet::new();
+    let mut included_ticket = false;
+    controls.sort_by_key(|entry| {
+        let tx = &entry.transaction.unsigned;
+        !dry_run_ledger
+            .account(&tx.source)
+            .is_some_and(|account| tx.operation.can_use_prepaid_edit(account))
+    });
     for entry in controls {
         if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
             continue;
         }
         let (size, compact) = candidate_batch_entry_bytes(&entry.transaction, max_batch_bytes)?;
+        let tx = &entry.transaction.unsigned;
+        let qualifies = dry_run_ledger
+            .account(&tx.source)
+            .is_some_and(|account| tx.operation.can_use_prepaid_edit(account));
+        let ticket = qualifies && tx.fee == 0;
+        if ticket && included_ticket {
+            remaining_asset_transactions.push(entry);
+            continue;
+        }
         if selected_count
             >= options
                 .max_transactions
@@ -4036,6 +4053,13 @@ fn create_mempool_batch_with_max_bytes_inner(
             &[],
         );
         if receipt.accepted {
+            if qualifies {
+                reserved_edits.insert((
+                    entry.transaction.unsigned.source.clone(),
+                    entry.transaction.unsigned.sequence,
+                ));
+            }
+            included_ticket |= ticket;
             selected_tx_ids.insert(entry.tx_id);
             asset_transactions.push(entry.transaction);
             selected_count += 1;
@@ -4424,22 +4448,54 @@ fn create_mempool_batch_with_max_bytes_inner(
         ));
     }
 
-    let base_batch = build_mixed_transaction_batch_with_atomic_swaps(
-        &batch_domain,
+    let candidate = TransactionBatch {
+        batch_id: "0".repeat(96),
         transactions,
         payments_v2,
         asset_transactions,
         atomic_swap_transactions,
+        fastlane_primary_transactions,
         escrow_transactions,
         nft_transactions,
         offer_transactions,
+        heartbeat_height: None,
+    };
+    if let Err(error) =
+        postfiat_mempool_dag::check_account_budget_with_edits(&batch_domain, &candidate, |index| {
+            let tx = &candidate.asset_transactions[index].unsigned;
+            reserved_edits.contains(&(tx.source.clone(), tx.sequence))
+        })
+    {
+        if selected_count < 2 {
+            return Err(invalid_data(error));
+        }
+        // Nothing has been removed from the queue. Reconsider a smaller prefix so
+        // an otherwise valid combination exceeding the budget remains available.
+        return create_mempool_batch_with_max_bytes_inner(
+            MempoolBatchOptions {
+                max_transactions: selected_count / 2,
+                ..options
+            },
+            max_batch_bytes,
+            remove_selected,
+        );
+    }
+    let base_batch = build_mixed_transaction_batch_with_atomic_swaps(
+        &batch_domain,
+        candidate.transactions,
+        candidate.payments_v2,
+        candidate.asset_transactions,
+        candidate.atomic_swap_transactions,
+        candidate.escrow_transactions,
+        candidate.nft_transactions,
+        candidate.offer_transactions,
     )
     .map_err(invalid_data)?
     .batch;
     let batch = attach_fastlane_primary_transactions(
         &batch_domain,
         base_batch,
-        fastlane_primary_transactions,
+        candidate.fastlane_primary_transactions,
     )
     .map_err(invalid_data)?
     .batch;
@@ -5008,7 +5064,7 @@ fn build_transparent_batch_proposal(
         .orchard
         .as_ref()
         .map_or(&[][..], |pool| pool.asset_orchard_balances.as_slice());
-    let receipts = execute_transparent_batch_with_orchard(
+    let receipts = crate::execution_actions::execute_transparent_batch_with_limits(
         &genesis,
         &governance,
         &mut ledger,
@@ -5016,7 +5072,7 @@ fn build_transparent_batch_proposal(
         block_height,
         compatibility,
         orchard_balances,
-    );
+    )?;
     let batch_id = ordered_reference.batch_id;
     let (proposed_ordered_batches, ordered_history) =
         proposed_ordered_state(store, &genesis, &batch_id, block_height)?;

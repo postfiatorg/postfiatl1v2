@@ -594,8 +594,8 @@ impl Genesis {
             roster.validate()?;
         }
         if let Some(limit) = self.account_verification_units {
-            if self.root_account_hash.is_none() || u64::from(limit.get()) < 2 * (root_accounts::ROOT_VERIFY_FEE + 1) {
-                return Err("account verification budget must fit an authenticated account edit on a root-account genesis".into());
+            if self.root_account_hash.is_none() || u64::from(limit.get()) < 4 * (root_accounts::ROOT_VERIFY_FEE + 1) {
+                return Err("account verification budget must fit both a ticket-funded and a paid account edit".into());
             }
         }
         if self.account_window_blocks.is_some() && self.root_account_hash.is_none() {
