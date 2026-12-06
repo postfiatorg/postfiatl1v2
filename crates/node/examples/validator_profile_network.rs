@@ -211,6 +211,7 @@ fn main() -> Result<()> {
         batch.profile_approval = Some(approval);
         Ok(())
     };
+    let lane_mode = lane_committee.is_some();
     if let Some(committee) = lane_committee {
         let mut bootstrap = lane::bootstrap(&g, &chain, committee)?;
         approve(&mut bootstrap, 4, 9)?;
@@ -223,6 +224,18 @@ fn main() -> Result<()> {
         genesis_hash: chain.clone(),
         protocol_version: g.protocol_version,
     };
+    if lane_mode {
+        let amendment = postfiat_consensus_cobalt::ratify_governance_amendment(
+            &domain,
+            &postfiat_consensus_cobalt::EssentialSubsetConfig::all_of(names.clone()),
+            postfiat_types::GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT,
+            13,
+            names.clone(),
+        )?;
+        let mut gate = postfiat_node::build_governance_action_batch(&g, vec![amendment], vec![])?;
+        approve(&mut gate, 5, 12)?;
+        write(dir, "assets-governance.json", &gate)?;
+    }
     let amendments = [
         postfiat_types::GOVERNANCE_KIND_REQUIRE_MEMO_V2_ACTIVATION_HEIGHT,
         postfiat_types::GOVERNANCE_KIND_YOLO_TARGET_ACTIVATION_HEIGHT,

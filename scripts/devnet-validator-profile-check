@@ -510,9 +510,36 @@ def account_batch(height, i):
         asset = next(
             a["asset_id"] for a in ledger["asset_definitions"] if a["code"] == "TEST"
         )
-        if height == 9:
+        if args.external_lane and height == 17:
+            offer = next(
+                o for o in ledger["offers"] if o.get("expiration_height") == 17
+            )
+            submit(
+                dict(
+                    operation="offer_prune_ineligible",
+                    pruner=owner,
+                    offer_ids=[offer["offer_id"]],
+                ),
+                family="offer",
+            )
+        elif args.external_lane and height == 16:
+            submit(
+                dict(
+                    operation="offer_create",
+                    owner=second,
+                    taker_gets_asset_id=asset,
+                    taker_gets_amount=2,
+                    taker_pays_asset_id="PFT",
+                    taker_pays_amount=3,
+                    expiration_height=17,
+                ),
+                "offer",
+                second,
+                key,
+            )
+        elif height == 9 or (args.external_lane and height == 13):
             appoint(second, "second-root.json", key, "second")
-        elif height == 10:
+        elif height == 10 or (args.external_lane and height == 14):
             submit(
                 dict(
                     operation="trust_set",
@@ -525,7 +552,7 @@ def account_batch(height, i):
                 sender=second,
                 key=key,
             )
-        elif height == 11:
+        elif height == 11 or (args.external_lane and height == 15):
             submit(
                 dict(
                     operation="issued_payment",
@@ -824,12 +851,12 @@ def account_batch(height, i):
                 signed_payment_v2_json=(run_dir / "signed-payment.json").read_text(),
             )
     else:
-        if args.extended_accounts:
+        if args.extended_accounts or args.external_lane:
             dest = wallet("create", *domain, "second-root.json").strip().lower()
             (run_dir / "second-address").write_text(dest)
         else:
             dest = "pf" + "ab" * 32
-        fund(dest, 1000000 if args.extended_accounts else 1000)
+        fund(dest, 1000000 if args.extended_accounts or args.external_lane else 1000)
     batch = run_dir / f"account-batch-{height}.json"
     run(
         "mempool-batch",
@@ -1024,7 +1051,8 @@ try:
         25: "memo-governance.json",
     }
     if args.external_lane:
-        last = 11
+        last = 17 if (fixtures / "assets-governance.json").is_file() else 11
+        governance_files[12] = "assets-governance.json"
         governance_files[9] = "checkpoint-bootstrap.json"
     for h in range(1, last + 1):
         i = h % 6
