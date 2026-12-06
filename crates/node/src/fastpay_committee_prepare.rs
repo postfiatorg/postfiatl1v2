@@ -410,10 +410,12 @@ fn verify_fastpay_committee_batch(
     let signatures_checked = if signatures == 0 && independent.is_none() {
         false
     } else {
+        let lane = lane_registry_at(genesis, governance, registry, slot)?;
         crate::consensus_artifacts::verify_fastpay_committee_rules_v1_with_min_window(
             independent.is_some(),
             active,
-            &lane_registry_at(genesis, governance, registry, slot)?,
+            &lane,
+            &crate::consensus_artifacts::lane_validator_ids(genesis, &lane, active),
             bootstrap,
             min_window_blocks,
         )?;
@@ -471,7 +473,8 @@ pub fn fastpay_committee_prepare(
     let rules_active = governance.fastpay_committee_rules_v1_active(next_block);
     let active = active_validator_ids(&governance)?;
     let lane_registry = lane_registry_at(&genesis, &governance, &registry, next_block)?;
-    let eligible = crate::consensus_artifacts::lane_validator_ids(&lane_registry, &active);
+    let eligible =
+        crate::consensus_artifacts::lane_validator_ids(&genesis, &lane_registry, &active);
     let registered =
         crate::consensus_artifacts::validator_pubkeys_for_ids(&lane_registry, &eligible)?;
     let members = match &options.registry_file {
