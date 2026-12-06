@@ -2690,6 +2690,7 @@ mod rpc_serve_request_tests {
 
     fn recipient_format_rpc_signed_transfer_json(to: &str) -> String {
         let unsigned = postfiat_types::UnsignedTransfer {
+            everyday_intent: None,
             chain_id: "postfiat-local".to_string(),
             genesis_hash: "ab".repeat(48),
             protocol_version: 1,

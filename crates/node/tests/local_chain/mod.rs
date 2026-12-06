@@ -556,6 +556,7 @@ impl LocalChain {
         ))
         .expect("transfer quote");
         let unsigned = UnsignedTransfer {
+            everyday_intent: None,
             chain_id: quote.chain_id,
             genesis_hash: quote.genesis_hash,
             protocol_version: quote.protocol_version,

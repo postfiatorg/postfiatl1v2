@@ -8,6 +8,8 @@ pub fn atomic_swap_transaction_tx_id(
     transaction: &postfiat_types::SignedAtomicSwapTransaction,
 ) -> String {
     if let Some(intent) = transaction.account_intent() { return intent.id; }
+    #[cfg(feature = "new-devnet-accounts")]
+    if let Some(id) = transaction.everyday_tx_id() { return id; }
     hash_hex(
         postfiat_types::ATOMIC_SWAP_TRANSACTION_TX_ID_DOMAIN,
         &transaction.tx_id_preimage_bytes(),

@@ -2174,7 +2174,23 @@ pub fn block_proposer_for_status(
     }
     let store = NodeStore::new(options.data_dir);
     let governance = store.read_governance()?;
-    let validators = active_validator_ids(&governance)?;
+    let (validators, active_validator_count) = if cfg!(feature = "new-devnet-accounts")
+        && !governance.validator_registry_updates.is_empty()
+        && store.read_genesis()?.root_account_hash.is_some()
+    {
+        let registry =
+            read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
+        let validators =
+            crate::block_clock::committee_at(&governance, &registry, options.block_height)?
+                .validators;
+        let count = u32::try_from(validators.len()).map_err(invalid_data)?;
+        (validators, count)
+    } else {
+        (
+            active_validator_ids(&governance)?,
+            governance.active_validator_count,
+        )
+    };
     let proposer =
         leader_for_view(&validators, options.block_height, options.view).map_err(invalid_data)?;
     Ok(BlockProposerReport {
@@ -2185,7 +2201,7 @@ pub fn block_proposer_for_status(
         local_node_id: status_report.node_id.clone(),
         block_height: options.block_height,
         view: options.view,
-        active_validator_count: governance.active_validator_count,
+        active_validator_count,
         local_is_proposer: status_report.node_id == proposer,
         proposer,
     })

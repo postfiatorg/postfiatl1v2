@@ -368,6 +368,7 @@ fn atomic_node_fixture() -> AtomicNodeFixture {
         expires_at_height: 100,
         swap_nonce: "22".repeat(48),
         leg_0: AtomicSwapLeg {
+            everyday_intent: None,
             root_authority: None,
             owner: owner_0.clone(),
             recipient: owner_1.clone(),
@@ -378,6 +379,7 @@ fn atomic_node_fixture() -> AtomicNodeFixture {
             fee: 1_000,
         },
         leg_1: AtomicSwapLeg {
+            everyday_intent: None,
             root_authority: None,
             owner: owner_1.clone(),
             recipient: owner_0.clone(),
@@ -1826,6 +1828,7 @@ fn atomic_swap_delta_journal_recovery_never_exposes_a_half_swap() {
         expires_at_height: 100,
         swap_nonce: "22".repeat(48),
         leg_0: AtomicSwapLeg {
+            everyday_intent: None,
             root_authority: None,
             owner: owner_0_file.address.clone(),
             recipient: owner_1_file.address.clone(),
@@ -1836,6 +1839,7 @@ fn atomic_swap_delta_journal_recovery_never_exposes_a_half_swap() {
             fee: 10_000,
         },
         leg_1: AtomicSwapLeg {
+            everyday_intent: None,
             root_authority: None,
             owner: owner_1_file.address.clone(),
             recipient: owner_0_file.address.clone(),

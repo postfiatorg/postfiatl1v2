@@ -226,6 +226,7 @@ fn atomic_execution_fixture() -> AtomicExecutionFixture {
             expires_at_height: 100,
             swap_nonce: "33".repeat(48),
             leg_0: AtomicSwapLeg {
+                everyday_intent: None,
                 root_authority: None,
                 owner: owner_0.clone(),
                 recipient: owner_1.clone(),
@@ -236,6 +237,7 @@ fn atomic_execution_fixture() -> AtomicExecutionFixture {
                 fee: fee_0,
             },
             leg_1: AtomicSwapLeg {
+                everyday_intent: None,
                 root_authority: None,
                 owner: owner_1.clone(),
                 recipient: owner_0.clone(),

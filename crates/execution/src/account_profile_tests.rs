@@ -312,6 +312,14 @@ macro_rules! object_fixture_entry {
                     if tx.algorithm_id != EVERYDAY.algorithm_id() || !first_object_probe(kind) { return result; }
                     initialize_appointment_index(&mut state);
                     let auth = state.account_mut(&actor.address).unwrap().root_authority.as_mut().unwrap();
+                    let mut other = tx.clone();
+                    let body = tx.unsigned.signing_bytes();
+                    let context = postfiat_types::root_accounts::everyday_context(auth.epoch);
+                    let second = signature::sign(EVERYDAY, &actor.everyday.private_key, &context, &body).unwrap();
+                    signature::verify(EVERYDAY, &actor.everyday.public_key, &context, &body, &second).unwrap();
+                    other.signature_hex = bytes_to_hex(&second);
+                    assert_ne!(other.signature_hex, tx.signature_hex);
+                    assert_eq!(crate::$txid(&other), crate::$txid(tx));
                     auth.epochs.last_mut().unwrap().guard = true;
                     auth.spending.limit = Some(0);
                     let mut dual = tx.clone();
@@ -321,6 +329,7 @@ macro_rules! object_fixture_entry {
                     dual.public_key_hex = actor.root_public.clone();
                     dual.signature_hex = "00".repeat(ROOT.signature_len());
                     let epoch = auth.epoch;
+                    dual.unsigned.everyday_intent = None;
                     dual.unsigned.root_business = Some(postfiat_types::RootBusinessAuthorization {
                         epoch, everyday_approval: Some("00".repeat(EVERYDAY.signature_len())),
                     });
@@ -581,6 +590,14 @@ fn probe_guarded_asset(
         probe_guarded_asset(genesis,ledger,tx,next,compatibility,&|g,s,t|
             crate::execute_asset_transaction_with_compatibility(g,s,t,next,compatibility));
     }
+    let mut other = tx.clone();
+    let context = postfiat_types::root_accounts::everyday_context(epoch);
+    let body = tx.unsigned.signing_bytes();
+    let second = signature::sign(EVERYDAY, &actor.everyday.private_key, &context, &body).unwrap();
+    signature::verify(EVERYDAY, &actor.everyday.public_key, &context, &body, &second).unwrap();
+    other.signature_hex = bytes_to_hex(&second);
+    assert_ne!(other.signature_hex, tx.signature_hex);
+    assert_eq!(asset_transaction_tx_id(&other), asset_transaction_tx_id(tx));
     let mut repriced;
     let tx = if kind == "issued_payment_v2" {
         repriced = tx.clone();
@@ -620,6 +637,7 @@ fn probe_guarded_asset(
     both.unsigned.signature_algorithm_id = both.algorithm_id.clone();
     both.public_key_hex = actor.root_public.clone();
     both.signature_hex = "00".repeat(ROOT.signature_len());
+    both.unsigned.everyday_intent = None;
     both.unsigned.root_business = Some(postfiat_types::RootBusinessAuthorization {epoch,everyday_approval: Some("00".repeat(EVERYDAY.signature_len()))});
     for _ in 0..3 {
         both.unsigned.fee = both.unsigned.fee.max(minimum_asset_transaction_fee_for_ledger_with_compatibility(&state,&both,height,compatibility));
@@ -807,6 +825,7 @@ mod appointment_invariants {
             };
             let tx = SignedAssetTransaction {
                 unsigned: UnsignedAssetTransaction {
+                    everyday_intent: None,
                     root_business: None,
                     chain_id: "test".into(), genesis_hash: "00".repeat(48), protocol_version: 1,
                     address_namespace: ADDRESS_NAMESPACE.into(), transaction_kind: operation.transaction_kind().into(),

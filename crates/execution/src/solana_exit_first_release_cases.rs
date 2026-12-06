@@ -75,6 +75,7 @@ mod first_release_cases {
         };
         let transaction = SignedAssetTransaction {
             unsigned: postfiat_types::UnsignedAssetTransaction {
+                everyday_intent: None,
                 root_business: None,
                 chain_id: genesis.chain_id.clone(),
                 genesis_hash: genesis_hash(genesis),

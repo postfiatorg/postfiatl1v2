@@ -1029,6 +1029,7 @@ mod transport_batch_payload_tests {
             .balance;
         let before_owned_count = before_deposit.owned_objects.len();
         let deposit = postfiat_types::OwnedDepositV1 {
+            everyday_intent: None,
             domain: postfiat_types::FastSwapChainDomainV1 {
                 chain_id: deposit_genesis.chain_id,
                 genesis_hash: postfiat_types::FastSwapOpaqueHashV1(deposit_genesis_hash),

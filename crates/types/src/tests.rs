@@ -951,6 +951,7 @@ fn ledger_state_preserves_legacy_empty_serialization() {
 #[test]
 fn unsigned_transfer_validation_rejects_malformed_fields() {
     let mut transfer = UnsignedTransfer {
+        everyday_intent: None,
         chain_id: "postfiat-local".to_string(),
         genesis_hash: "a".repeat(96),
         protocol_version: 1,
@@ -991,6 +992,7 @@ fn unsigned_transfer_validation_rejects_malformed_fields() {
 #[test]
 fn signed_transfer_validation_rejects_malformed_or_oversized_hex() {
     let unsigned = UnsignedTransfer {
+        everyday_intent: None,
         chain_id: "postfiat-local".to_string(),
         genesis_hash: "a".repeat(96),
         protocol_version: 1,
@@ -1047,6 +1049,7 @@ fn transfer_hex_caps_track_allowed_schemes_and_preserve_default() {
 
     let mut transfer = SignedTransfer {
         unsigned: UnsignedTransfer {
+            everyday_intent: None,
             chain_id: "postfiat-local".to_string(),
             genesis_hash: "a".repeat(96),
             protocol_version: 1,
@@ -1077,6 +1080,7 @@ fn transfer_hex_caps_track_allowed_schemes_and_preserve_default() {
 
 fn payment_v2_with_memos(memos: Vec<PaymentMemo>) -> UnsignedPaymentV2 {
     UnsignedPaymentV2 {
+        everyday_intent: None,
         chain_id: "postfiat-local".to_string(),
         genesis_hash: "a".repeat(96),
         protocol_version: 1,
@@ -1094,6 +1098,7 @@ fn payment_v2_with_memos(memos: Vec<PaymentMemo>) -> UnsignedPaymentV2 {
 
 fn asset_create_unsigned() -> UnsignedAssetTransaction {
     UnsignedAssetTransaction {
+        everyday_intent: None,
         root_business: None,
         chain_id: "postfiat-local".to_string(),
         genesis_hash: "a".repeat(96),
@@ -1120,6 +1125,7 @@ fn asset_create_unsigned() -> UnsignedAssetTransaction {
 
 fn escrow_create_unsigned() -> UnsignedEscrowTransaction {
     UnsignedEscrowTransaction {
+        everyday_intent: None,
         root_business: None,
         chain_id: "postfiat-local".to_string(),
         genesis_hash: "a".repeat(96),
@@ -1144,6 +1150,7 @@ fn escrow_create_unsigned() -> UnsignedEscrowTransaction {
 
 fn nft_mint_unsigned() -> UnsignedNftTransaction {
     UnsignedNftTransaction {
+        everyday_intent: None,
         root_business: None,
         chain_id: "postfiat-local".to_string(),
         genesis_hash: "a".repeat(96),
@@ -1170,6 +1177,7 @@ fn nft_mint_unsigned() -> UnsignedNftTransaction {
 
 fn offer_create_unsigned() -> UnsignedOfferTransaction {
     UnsignedOfferTransaction {
+        everyday_intent: None,
         root_business: None,
         chain_id: "postfiat-local".to_string(),
         genesis_hash: "a".repeat(96),
@@ -1194,6 +1202,7 @@ fn offer_create_unsigned() -> UnsignedOfferTransaction {
 #[test]
 fn legacy_transfer_signing_bytes_are_unchanged() {
     let transfer = UnsignedTransfer {
+        everyday_intent: None,
         chain_id: "postfiat-local".to_string(),
         genesis_hash: "a".repeat(96),
         protocol_version: 1,
@@ -1363,6 +1372,7 @@ fn asset_transaction_validation_covers_all_asset_operations() {
     let asset_id = issued_asset_id("postfiat-local", issuer, "USD", 1).expect("asset id");
 
     let trust_set = UnsignedAssetTransaction {
+        everyday_intent: None,
         root_business: None,
         chain_id: "postfiat-local".to_string(),
         genesis_hash: "a".repeat(96),
@@ -1446,6 +1456,7 @@ fn asset_transaction_validation_covers_all_asset_operations() {
     );
 
     let wrong_clawback_source = UnsignedAssetTransaction {
+        everyday_intent: None,
         source: holder.to_string(),
         ..asset_clawback.clone()
     };
@@ -1915,6 +1926,7 @@ fn nav_reserve_profile_identity_and_signing_bind_every_successor_field() {
         "public tooling and consensus must derive one exact successor profile",
     );
     let unsigned = UnsignedAssetTransaction {
+        everyday_intent: None,
         root_business: None,
         chain_id: "postfiat-local".to_string(),
         genesis_hash: "77".repeat(48),

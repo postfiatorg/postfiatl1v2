@@ -468,6 +468,7 @@ fn sign_first_transfer(
         .read_genesis()
         .expect("genesis");
     let unsigned = postfiat_types::UnsignedTransfer {
+        everyday_intent: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: postfiat_execution::genesis_hash(&genesis),
         protocol_version: genesis.protocol_version,
@@ -2889,6 +2890,7 @@ fn sign_transfer_from_data_dir(
 ) -> SignedTransfer {
     let genesis = NodeStore::new(data_dir).read_genesis().expect("genesis");
     let unsigned = postfiat_types::UnsignedTransfer {
+        everyday_intent: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: postfiat_execution::genesis_hash(&genesis),
         protocol_version: genesis.protocol_version,

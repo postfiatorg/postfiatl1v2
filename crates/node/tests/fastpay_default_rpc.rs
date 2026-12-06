@@ -1507,6 +1507,7 @@ fn guarded_request_size_limits() {
                     .unwrap();
                 let signed = postfiat_rpc_sdk::wallet_sign_transfer_from_fields(
                     postfiat_rpc_sdk::WalletAccount::Appointed {
+                        chain_hash: postfiat_types::root_accounts::ChainHash::Sha3_384,
                         backup: &key,
                         owner: root.address,
                         epoch: 2,

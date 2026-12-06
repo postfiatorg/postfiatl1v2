@@ -249,6 +249,23 @@ pub fn verify_lane_account(
     }
 }
 
+/// Check the same signed appointment for execution, admission preview and fee claims.
+fn everyday_intent_matches(
+    supplied: Option<postfiat_types::root_accounts::EverydayIntent>,
+    chain_hash: Option<postfiat_types::root_accounts::ChainHash>,
+    ledger: &LedgerState, source: &str, algorithm: &str,
+) -> bool {
+    use postfiat_types::root_accounts::{everyday_scheme, RootAddress};
+    if !cfg!(feature = "new-devnet-accounts") || everyday_scheme(algorithm).is_none()
+        || !RootAddress::is_canonical(source) {
+        return supplied.is_none();
+    }
+    let intent = supplied.unwrap_or_default();
+    chain_hash == Some(intent.chain_hash) && ledger.account(source)
+        .and_then(|account| account.root_authority.as_ref())
+        .is_some_and(|auth| auth.epoch == intent.epoch && intent.epoch != 0)
+}
+
 /// Authenticate an existing transaction preimage against the authority selected in genesis.
 #[allow(clippy::too_many_arguments)]
 fn verify_account_signature(
@@ -456,6 +473,10 @@ fn execute_transfer_checked(
         );
     }
 
+    if !everyday_intent_matches(transfer.unsigned.everyday_intent, genesis.root_account_hash, ledger,
+        &transfer.unsigned.from, &transfer.algorithm_id) {
+        return Receipt::rejected(tx_id, "sender_mismatch", "account intent differs from the current appointment");
+    }
     if transfer.unsigned.address_namespace != ADDRESS_NAMESPACE {
         return Receipt::rejected(
             tx_id,
@@ -761,6 +782,10 @@ fn execute_payment_v2_checked(
         );
     }
 
+    if !everyday_intent_matches(payment.unsigned.everyday_intent, genesis.root_account_hash, ledger,
+        &payment.unsigned.from, &payment.algorithm_id) {
+        return Receipt::rejected(tx_id, "sender_mismatch", "account intent differs from the current appointment");
+    }
     if payment.unsigned.address_namespace != ADDRESS_NAMESPACE {
         return Receipt::rejected(
             tx_id,
@@ -1186,6 +1211,11 @@ fn execute_asset_transaction_with_checked_preimage(
     paired_orchard_credit: u64,
     orchard_delivery: Option<&str>,
 ) -> Receipt {
+    if !everyday_intent_matches(transaction.unsigned.everyday_intent, genesis.root_account_hash, ledger,
+        &transaction.unsigned.source, &transaction.algorithm_id) {
+        return Receipt::rejected(tx_id, "sender_mismatch", "account intent differs from the current appointment");
+    }
+
     if let AssetTransactionOperation::AssetBurn(burn) = &transaction.unsigned.operation {
         if burn.orchard_delivery.as_deref() != orchard_delivery
             || (orchard_delivery.is_some() && genesis.root_account_hash.is_none()) {
@@ -1788,6 +1818,9 @@ fn prepare_atomic_swap_owner(
     block_height: u64,
     minimum_fee: u64,
 ) -> Result<AtomicSwapOwnerPreparation, (&'static str, String)> {
+    if !everyday_intent_matches(leg.everyday_intent, genesis.root_account_hash, ledger, &leg.owner, &authorization.algorithm_id) {
+        return Err(("sender_mismatch", "swap leg differs from the current appointment".into()));
+    }
     let root = leg.root_authority.is_some();
     let scheme = if root {
         if genesis.root_account_hash.is_none() {
@@ -2069,6 +2102,11 @@ fn execute_escrow_transaction_inner(
     compatibility: AssetExecutionCompatibility,
 ) -> Receipt {
     let tx_id = escrow_transaction_tx_id(transaction);
+    if !everyday_intent_matches(transaction.unsigned.everyday_intent, genesis.root_account_hash, ledger,
+        &transaction.unsigned.source, &transaction.algorithm_id) {
+        return Receipt::rejected(tx_id, "sender_mismatch", "account intent differs from the current appointment");
+    }
+
 
     let root = transaction.unsigned.root_business.is_some();
     if root && genesis.root_account_hash.is_none() {
@@ -2310,6 +2348,11 @@ fn execute_nft_transaction_inner(
     compatibility: AssetExecutionCompatibility,
 ) -> Receipt {
     let tx_id = nft_transaction_tx_id(transaction);
+    if !everyday_intent_matches(transaction.unsigned.everyday_intent, genesis.root_account_hash, ledger,
+        &transaction.unsigned.source, &transaction.algorithm_id) {
+        return Receipt::rejected(tx_id, "sender_mismatch", "account intent differs from the current appointment");
+    }
+
 
     let root = transaction.unsigned.root_business.is_some();
     if root && genesis.root_account_hash.is_none() {
@@ -2556,6 +2599,11 @@ pub fn execute_offer_transaction_with_compatibility(
     compatibility: AssetExecutionCompatibility,
 ) -> Receipt {
     let tx_id = offer_transaction_tx_id(transaction);
+    if !everyday_intent_matches(transaction.unsigned.everyday_intent, genesis.root_account_hash, ledger,
+        &transaction.unsigned.source, &transaction.algorithm_id) {
+        return Receipt::rejected(tx_id, "sender_mismatch", "account intent differs from the current appointment");
+    }
+
 
     let root = transaction.unsigned.root_business.is_some();
     if root && genesis.root_account_hash.is_none() {

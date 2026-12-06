@@ -1954,6 +1954,7 @@
         );
         let offer = SignedOfferTransaction {
             unsigned: UnsignedOfferTransaction {
+                everyday_intent: None,
                 root_business: None,
                 chain_id: genesis.chain_id.clone(),
                 genesis_hash: genesis_hash(&genesis),

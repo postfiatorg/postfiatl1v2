@@ -1496,6 +1496,11 @@ fn apply_owned_deposit_for_profile(
 ) -> Result<postfiat_types::OwnedObject, OwnedTransferError> {
     let root_accounts_active = compatibility.root_accounts_active || ledger.everyday_key_owners.is_some();
     let deposit = &signed.deposit;
+    if !crate::everyday_intent_matches(deposit.everyday_intent, compatibility.deposit_account_hash, ledger,
+        &deposit.source_address, &signed.algorithm_id) {
+        return Err(OwnedTransferError::OwnerAuthFailed);
+    }
+
     let issued = deposit.asset != OWNED_NATIVE_ASSET;
     if issued && (!cfg!(feature = "new-devnet-accounts") || ledger.everyday_key_owners.is_none()) {
         return Err(OwnedTransferError::UnsupportedAsset);

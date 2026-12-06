@@ -50,6 +50,7 @@ fn signed_transfer_for(
     sequence: u64,
 ) -> SignedTransfer {
     let unsigned = UnsignedTransfer {
+        everyday_intent: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
@@ -82,6 +83,7 @@ fn signed_payment_for(
     memos: Vec<PaymentMemo>,
 ) -> SignedPaymentV2 {
     let unsigned = UnsignedPaymentV2 {
+        everyday_intent: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
@@ -274,6 +276,7 @@ fn transparent_batch_enforces_require_memo_after_activation() {
     let exchange_key = key(22);
     let flag_batch = |sequence: u64, set_flags: u32, clear_flags: u32| {
         let unsigned = postfiat_types::UnsignedAssetTransaction {
+            everyday_intent: None,
             root_business: None,
             chain_id: fixture.genesis.chain_id.clone(),
             genesis_hash: genesis_hash(&fixture.genesis),
@@ -495,6 +498,7 @@ fn recipient_failures_claim_fees_with_both_gates_and_replay_identically() {
 fn issued_payment_v2_uses_recipient_validation_and_exposes_memos() {
     let fixture = batch_fixture();
     let unsigned = postfiat_types::UnsignedAssetTransaction {
+        everyday_intent: None,
         root_business: None,
         chain_id: fixture.genesis.chain_id.clone(),
         genesis_hash: genesis_hash(&fixture.genesis),

@@ -625,6 +625,7 @@ mod tests {
         ledger.fastswap_committees.push(committee);
         ledger.fast_lane_asset_rules.push(rule.clone());
         let deposit = FastLaneDepositV1 {
+            everyday_intent: None,
             domain: chain,
             source_address: address,
             source_pubkey: owner.public_key.clone(),
@@ -687,6 +688,7 @@ mod tests {
             flags: 0,
         }]);
         let deposit = OwnedDepositV1 {
+            everyday_intent: None,
             domain: FastSwapChainDomainV1 {
                 chain_id: "owned-deposit-test".to_owned(),
                 genesis_hash: FastSwapOpaqueHashV1([52; 48]),
@@ -770,6 +772,7 @@ mod tests {
         ];
         let account_before = ledger.accounts[0].clone();
         let deposit = OwnedDepositV1 {
+            everyday_intent: None,
             domain: FastSwapChainDomainV1 {
                 chain_id: "owned-deposit-test".to_owned(),
                 genesis_hash: FastSwapOpaqueHashV1([55; 48]),
@@ -826,6 +829,7 @@ mod tests {
             flags: 0,
         }]);
         let deposit = OwnedDepositV1 {
+            everyday_intent: None,
             domain: FastSwapChainDomainV1 {
                 chain_id: "owned-deposit-test".to_owned(),
                 genesis_hash: FastSwapOpaqueHashV1([62; 48]),

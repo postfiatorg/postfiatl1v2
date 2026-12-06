@@ -14,6 +14,7 @@ fn atomic_swap_hash_fixture() -> SignedAtomicSwapTransaction {
             expires_at_height: 99,
             swap_nonce: "dd".repeat(48),
             leg_0: postfiat_types::AtomicSwapLeg {
+                everyday_intent: None,
                 root_authority: None,
                 owner: owner_0.clone(),
                 recipient: owner_1.clone(),
@@ -24,6 +25,7 @@ fn atomic_swap_hash_fixture() -> SignedAtomicSwapTransaction {
                 fee: 22,
             },
             leg_1: postfiat_types::AtomicSwapLeg {
+                everyday_intent: None,
                 root_authority: None,
                 owner: owner_1.clone(),
                 recipient: owner_0.clone(),

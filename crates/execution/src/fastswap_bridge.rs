@@ -481,6 +481,16 @@ pub fn execute_fastlane_deposit_with_compatibility(
     let root_accounts_active =
         compatibility.root_accounts_active || ledger.everyday_key_owners.is_some();
     let deposit = &signed.deposit;
+    if !crate::everyday_intent_matches(
+        deposit.everyday_intent,
+        compatibility.deposit_account_hash,
+        ledger,
+        &deposit.source_address,
+        &signed.algorithm_id,
+    ) {
+        return Err(FastLaneBridgeError::InvalidSignature);
+    }
+
     if &deposit.domain != expected_domain {
         return Err(FastLaneBridgeError::DomainMismatch);
     }
@@ -1084,6 +1094,7 @@ mod tests {
         };
         permit.permit_id = permit.computed_id().expect("permit id");
         let deposit = postfiat_types::FastLaneDepositV1 {
+            everyday_intent: None,
             domain: domain(),
             source_address: owner_address,
             source_pubkey: owner.public_key.clone(),
@@ -1176,6 +1187,7 @@ mod tests {
         }]);
         let before = ledger.clone();
         let deposit = postfiat_types::FastLaneDepositV1 {
+            everyday_intent: None,
             domain: domain(),
             source_address: address,
             source_pubkey: owner.public_key,

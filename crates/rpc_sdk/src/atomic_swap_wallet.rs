@@ -30,9 +30,13 @@ pub fn wallet_sign_atomic_swap_from_quote_with_fee_limit<'a>(
             "atomic swap quote does not match its request: {error}"
         ))
     })?;
-    let unsigned = quote.unsigned_transaction.clone();
+    let mut unsigned = quote.unsigned_transaction.clone();
     let owner_0_backup = owner_0_backup.into();
     let owner_1_backup = owner_1_backup.into();
+    unsigned.leg_0.everyday_intent =
+        owner_0_backup.everyday_intent(unsigned.leg_0.everyday_intent)?;
+    unsigned.leg_1.everyday_intent =
+        owner_1_backup.everyday_intent(unsigned.leg_1.everyday_intent)?;
     let key_0 = owner_0_backup.key(
         &unsigned.chain_id,
         &unsigned.genesis_hash,

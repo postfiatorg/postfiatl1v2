@@ -48,6 +48,7 @@ fn signed_payment_v2_from_faucet(data_dir: &Path, memos: Vec<PaymentMemo>) -> Si
     let mut fee = MIN_TRANSFER_FEE;
     loop {
         let unsigned = UnsignedPaymentV2 {
+            everyday_intent: None,
             chain_id: genesis.chain_id.clone(),
             genesis_hash: genesis_hash(&genesis),
             protocol_version: genesis.protocol_version,

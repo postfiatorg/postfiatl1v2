@@ -1967,6 +1967,7 @@ fn reject_dev_key_asset_finality(
     let quote =
         decode_asset_fee_quote_summary(&quote_response).expect("decode rejected asset quote");
     let unsigned = UnsignedAssetTransaction {
+        everyday_intent: None,
         root_business: None,
         chain_id: quote.chain_id,
         genesis_hash: quote.genesis_hash,
@@ -2119,6 +2120,7 @@ fn submit_dev_key_asset_finality_observed(
     let quote =
         decode_asset_fee_quote_summary(&quote_response).expect("decode dev-key asset quote");
     let unsigned = UnsignedAssetTransaction {
+        everyday_intent: None,
         root_business: None,
         chain_id: quote.chain_id,
         genesis_hash: quote.genesis_hash,
@@ -2222,6 +2224,7 @@ fn submit_faucet_transfer_finality(
     assert_eq!(quote.to, recipient, "{label} quote recipient");
     assert_eq!(quote.amount, amount, "{label} quote amount");
     let unsigned = UnsignedTransfer {
+        everyday_intent: None,
         chain_id: quote.chain_id,
         genesis_hash: quote.genesis_hash,
         protocol_version: quote.protocol_version,

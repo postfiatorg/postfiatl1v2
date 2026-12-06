@@ -27,6 +27,7 @@ pub fn sign(
                             "expected an unsigned operation and an appointed everyday key".into(),
                         );
                     }
+                    tx.everyday_intent = None;
                     tx.signature_algorithm_id = ROOT.algorithm_id().into();
                     let body = RootBusinessAuthorization::approval_bytes(
                         tx.business_signing_bytes(),
@@ -62,6 +63,7 @@ pub fn sign(
                         return Err("expected an unsigned recovery operation".into());
                     }
                     tx.signature_algorithm_id = ROOT.algorithm_id().into();
+                    tx.everyday_intent = None;
                     tx.root_business = Some(RootBusinessAuthorization {
                         epoch,
                         everyday_approval: None,

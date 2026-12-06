@@ -513,6 +513,9 @@ mod fastlane_u128_hex_serde {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FastLaneDepositV1 {
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub everyday_intent: Option<crate::root_accounts::EverydayIntent>,
     pub domain: FastSwapChainDomainV1,
     pub source_address: String,
     pub source_pubkey: Vec<u8>,
@@ -549,7 +552,9 @@ impl FastLaneDepositV1 {
         encoder.fixed(&self.asset_rule_hash.0)?;
         encoder.u64(self.amount_atoms);
         encoder.fixed(&self.nonce)?;
-        Ok(encoder.finish())
+        let mut bytes = encoder.finish();
+        if let Some(intent) = self.everyday_intent { intent.append_signed(&mut bytes); }
+        Ok(bytes)
     }
 
     pub fn deposit_id(&self) -> Result<FastSwapDepositIdV1, FastSwapCodecError> {
@@ -573,6 +578,9 @@ pub struct SignedFastLaneDepositV1 {
 /// the resulting object ID is derived deterministically from this envelope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnedDepositV1 {
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub everyday_intent: Option<crate::root_accounts::EverydayIntent>,
     pub domain: FastSwapChainDomainV1,
     pub source_address: String,
     pub source_pubkey: Vec<u8>,
@@ -601,7 +609,9 @@ impl OwnedDepositV1 {
         encoder.u64(self.amount_atoms);
         encoder.u64(self.valid_through_height);
         encoder.fixed(&self.nonce)?;
-        Ok(encoder.finish())
+        let mut bytes = encoder.finish();
+        if let Some(intent) = self.everyday_intent { intent.append_signed(&mut bytes); }
+        Ok(bytes)
     }
 }
 
@@ -1133,6 +1143,14 @@ impl FastLanePrimaryTransactionV1 {
         #[cfg(feature = "new-devnet-accounts")]
         if root_accounts {
             use crate::root_accounts::{deposit::DepositWitness, ROOT};
+            let everyday = match &self.operation {
+                FastLanePrimaryOperationV1::Deposit { signed } => signed.deposit.everyday_intent
+                    .unwrap_or_default().id(&signed.deposit.source_address, &signed.algorithm_id, &signed.deposit.signing_bytes()?),
+                FastLanePrimaryOperationV1::OwnedDeposit { signed } => signed.deposit.everyday_intent
+                    .unwrap_or_default().id(&signed.deposit.source_address, &signed.algorithm_id, &signed.deposit.signing_bytes()?),
+                _ => None,
+            };
+            if let Some(id) = everyday { return Ok(FastSwapOpaqueHashV1(id)); }
             let deposit = match &self.operation {
                 FastLanePrimaryOperationV1::Deposit { signed } if signed.algorithm_id == ROOT.algorithm_id() =>
                     Some((&signed.deposit.source_address, &signed.signature, signed.deposit.signing_bytes()?)),
@@ -2733,6 +2751,7 @@ mod fastswap_types_tests {
     #[test]
     fn owned_deposit_encoding_binds_every_authorization_and_economic_field() {
         let baseline = OwnedDepositV1 {
+            everyday_intent: None,
             domain: FastSwapChainDomainV1 {
                 chain_id: "postfiat-owned-deposit-vector".to_owned(),
                 genesis_hash: FastSwapOpaqueHashV1([81; 48]),

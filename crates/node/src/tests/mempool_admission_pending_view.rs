@@ -78,6 +78,7 @@ fn sign_transfer(
     sequence: u64,
 ) -> SignedTransfer {
     let unsigned = UnsignedTransfer {
+        everyday_intent: None,
         chain_id: net.genesis.chain_id.clone(),
         genesis_hash: genesis_hash(&net.genesis),
         protocol_version: net.genesis.protocol_version,
@@ -118,6 +119,7 @@ fn sign_payment_v2(
     let mut fee = MIN_TRANSFER_FEE;
     loop {
         let unsigned = UnsignedPaymentV2 {
+            everyday_intent: None,
             chain_id: net.genesis.chain_id.clone(),
             genesis_hash: genesis_hash(&net.genesis),
             protocol_version: net.genesis.protocol_version,
@@ -1610,6 +1612,7 @@ fn exercise_root_admission(member_count: usize) {
                     pending.pending_asset_transactions.push(MempoolAssetTransactionEntry::new(asset_transaction_tx_id(&tx), tx));
                     let transfer = postfiat_rpc_sdk::wallet_sign_transfer_from_fields(
                         postfiat_rpc_sdk::WalletAccount::Appointed {
+                            chain_hash: postfiat_types::root_accounts::ChainHash::Sha3_384,
                             backup: key, owner: member.address, epoch: 1, chain_id: &genesis.chain_id,
                             genesis_hash: &genesis_hash(&genesis), protocol_version: genesis.protocol_version,
                         },
@@ -1702,6 +1705,7 @@ fn exercise_root_admission(member_count: usize) {
                 let (c, c_key) = &members[1];
                 let c_key = c_key.restore().unwrap();
                 let deposit = postfiat_types::OwnedDepositV1 {
+                    everyday_intent: None,
                     domain: postfiat_types::FastSwapChainDomainV1 {
                         chain_id: domain.chain_id.clone(),
                         genesis_hash: postfiat_types::FastSwapOpaqueHashV1(domain.genesis),
@@ -1864,6 +1868,7 @@ fn exercise_root_admission(member_count: usize) {
     let response = postfiat_rpc_sdk::success_response("quote", &quote, vec![]).unwrap();
     postfiat_rpc_sdk::validate_response_kind(&response, postfiat_rpc_sdk::RpcResponseKind::TransferFeeQuote).unwrap();
     let unsigned = UnsignedTransfer {
+        everyday_intent: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(&genesis),
         protocol_version: genesis.protocol_version,
@@ -2071,6 +2076,7 @@ fn guarded_asset_fixture_admission() {
             spending.limit = Some(spending.limit.unwrap().checked_add(1).unwrap());
             store.write_ledger(&ledger).unwrap();
         }
+        let initial_queue = store.read_mempool().unwrap();
         let dual_error = submit(&dual).err().map(|error| error.to_string());
         let nested = label.ends_with(".nested");
         let refused = if nested {

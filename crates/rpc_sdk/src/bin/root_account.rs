@@ -818,6 +818,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 }
                 tx.signature_algorithm_id =
                     postfiat_types::root_accounts::ROOT.algorithm_id().into();
+                tx.everyday_intent = None;
                 tx.root_business = Some(postfiat_types::RootBusinessAuthorization {
                     epoch: number(args[2])?,
                     everyday_approval: None,

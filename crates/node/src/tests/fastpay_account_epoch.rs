@@ -172,6 +172,7 @@ fn exercise_epoch(transactional: bool, deposit_only: bool) {
     commit_control(&first, std::str::from_utf8(&appoint).unwrap());
     let key = old.restore().unwrap();
     let deposit = OwnedDepositV1 {
+        everyday_intent: None,
         domain: FastSwapChainDomainV1 {
             chain_id: genesis.chain_id.clone(),
             genesis_hash: FastSwapOpaqueHashV1(domain.genesis),

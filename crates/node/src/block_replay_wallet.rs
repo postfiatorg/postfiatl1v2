@@ -4018,6 +4018,7 @@ pub fn wallet_sign_transfer_appointed(
 ) -> io::Result<SignedTransfer> {
     let backup = read_everyday_backup(&options.key_file)?;
     let wallet = postfiat_rpc_sdk::WalletAccount::Appointed {
+        chain_hash: postfiat_types::root_accounts::ChainHash::Sha3_384,
         backup: &backup,
         owner,
         epoch,
@@ -4048,6 +4049,7 @@ pub fn wallet_sign_asset_transaction_appointed(
 ) -> io::Result<SignedAssetTransaction> {
     let backup = read_everyday_backup(&options.key_file)?;
     let wallet = postfiat_rpc_sdk::WalletAccount::Appointed {
+        chain_hash: postfiat_types::root_accounts::ChainHash::Sha3_384,
         backup: &backup,
         owner,
         epoch,
@@ -4078,6 +4080,7 @@ pub fn wallet_sign_escrow_transaction_appointed(
 ) -> io::Result<SignedEscrowTransaction> {
     let backup = read_everyday_backup(&options.key_file)?;
     let wallet = postfiat_rpc_sdk::WalletAccount::Appointed {
+        chain_hash: postfiat_types::root_accounts::ChainHash::Sha3_384,
         backup: &backup,
         owner,
         epoch,
@@ -4108,6 +4111,7 @@ pub fn wallet_sign_offer_transaction_appointed(
 ) -> io::Result<SignedOfferTransaction> {
     let backup = read_everyday_backup(&options.key_file)?;
     let wallet = postfiat_rpc_sdk::WalletAccount::Appointed {
+        chain_hash: postfiat_types::root_accounts::ChainHash::Sha3_384,
         backup: &backup,
         owner,
         epoch,
@@ -4154,6 +4158,7 @@ pub fn wallet_sign_transfer(options: WalletSignTransferOptions) -> io::Result<Si
     let private_key =
         Zeroizing::new(hex_to_bytes(&key_file.private_key_hex).map_err(invalid_data)?);
     let unsigned = UnsignedTransfer {
+        everyday_intent: None,
         chain_id: options.chain_id,
         genesis_hash: options.genesis_hash,
         protocol_version: options.protocol_version,
@@ -4226,6 +4231,7 @@ pub fn wallet_sign_asset_transaction(
     let private_key =
         Zeroizing::new(hex_to_bytes(&key_file.private_key_hex).map_err(invalid_data)?);
     let unsigned = UnsignedAssetTransaction {
+        everyday_intent: None,
         root_business: None,
         chain_id: options.chain_id,
         genesis_hash: options.genesis_hash,
@@ -4298,6 +4304,7 @@ pub fn wallet_sign_escrow_transaction(
     let private_key =
         Zeroizing::new(hex_to_bytes(&key_file.private_key_hex).map_err(invalid_data)?);
     let unsigned = UnsignedEscrowTransaction {
+        everyday_intent: None,
         root_business: None,
         chain_id: options.chain_id,
         genesis_hash: options.genesis_hash,
@@ -4370,6 +4377,7 @@ pub fn wallet_sign_offer_transaction(
     let private_key =
         Zeroizing::new(hex_to_bytes(&key_file.private_key_hex).map_err(invalid_data)?);
     let unsigned = UnsignedOfferTransaction {
+        everyday_intent: None,
         root_business: None,
         chain_id: options.chain_id,
         genesis_hash: options.genesis_hash,
@@ -4438,6 +4446,7 @@ pub fn wallet_test_vector(options: WalletTestVectorOptions) -> io::Result<Wallet
     let mut signed_transfer = None;
     for _ in 0..8 {
         let unsigned = UnsignedTransfer {
+            everyday_intent: None,
             chain_id: genesis.chain_id.clone(),
             genesis_hash: genesis_hash_hex.clone(),
             protocol_version: genesis.protocol_version,

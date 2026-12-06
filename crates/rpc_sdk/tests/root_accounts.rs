@@ -184,6 +184,7 @@ fn offline_cli_emits_verifiable_controls_and_restores_public_key() {
     let previous: postfiat_rpc_sdk::root_accounts::EverydayBackup =
         serde_json::from_slice(&read("online-a")).unwrap();
     let unsigned = postfiat_types::UnsignedTransfer {
+        everyday_intent: None,
         chain_id: chain.chain_id.clone(),
         genesis_hash: genesis,
         protocol_version: chain.protocol_version,

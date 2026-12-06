@@ -345,6 +345,7 @@ fn signed_escrow_transaction(
 ) -> SignedEscrowTransaction {
     let public_key_hex = fixture_public(key_pair);
     let unsigned = UnsignedEscrowTransaction {
+        everyday_intent: None,
         root_business: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),

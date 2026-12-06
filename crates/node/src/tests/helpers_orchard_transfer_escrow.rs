@@ -229,6 +229,7 @@
         let mut fee = MIN_TRANSFER_FEE;
         for _ in 0..8 {
             let unsigned = UnsignedAssetTransaction {
+                everyday_intent: None,
                 root_business: None,
                 chain_id: genesis.chain_id.clone(),
                 genesis_hash: genesis_hash(genesis),
@@ -273,6 +274,7 @@
         let mut fee = MIN_TRANSFER_FEE;
         for _ in 0..8 {
             let unsigned = UnsignedEscrowTransaction {
+                everyday_intent: None,
                 root_business: None,
                 chain_id: genesis.chain_id.clone(),
                 genesis_hash: genesis_hash(genesis),
@@ -317,6 +319,7 @@
         let mut fee = MIN_TRANSFER_FEE;
         for _ in 0..8 {
             let unsigned = UnsignedNftTransaction {
+                everyday_intent: None,
                 root_business: None,
                 chain_id: genesis.chain_id.clone(),
                 genesis_hash: genesis_hash(genesis),
@@ -386,6 +389,7 @@
         let mut fee = MIN_TRANSFER_FEE;
         for _ in 0..8 {
             let unsigned = UnsignedOfferTransaction {
+                everyday_intent: None,
                 root_business: None,
                 chain_id: genesis.chain_id.clone(),
                 genesis_hash: genesis_hash(genesis),
@@ -3224,6 +3228,45 @@
         std::fs::remove_dir_all(data_dir).expect("cleanup pool report test");
     }
 
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn appointed_profile_native_note_action_preserves_account_balances() {
+        let data_dir = unique_test_dir("profile-native-note-action");
+        let mut genesis = Genesis::new("postfiat-local");
+        genesis.root_account_hash = Some(postfiat_types::root_accounts::ChainHash::Sha3_384);
+        genesis.account_governance = Some(postfiat_types::root_accounts::GovernanceRoster {
+            members: vec![postfiat_rpc_sdk::root_accounts::GovernanceBackup::generate().unwrap().member("governor".into())],
+            threshold: 1,
+        });
+        let store = NodeStore::new(&data_dir);
+        store.init(&genesis, &NodeState::initialized("fixture")).unwrap();
+        let action = test_orchard_action_for_genesis(&genesis);
+        let path = data_dir.join("note.json");
+        fs::write(&path, serde_json::to_vec(&action).unwrap()).unwrap();
+        let batch = create_orchard_action_batch(OrchardActionBatchOptions {
+            data_dir: data_dir.clone(), action_file: path, batch_file: data_dir.join("note.batch"),
+        }).unwrap();
+        let mut accounts = store.read_ledger().unwrap();
+        let parent = accounts.clone();
+        let mut notes = store.read_shielded().unwrap();
+        let governance = store.read_governance().unwrap();
+        let rules = asset_execution_compatibility_for_genesis_and_governance(&genesis, &governance);
+        let mut apply = |notes: &mut ShieldedState| {
+            crate::execution_actions::execute_shielded_batch(&genesis, &mut accounts, notes,
+                &batch, 1, rules, false, None, &governance, false).remove(0)
+        };
+        let accepted = apply(&mut notes);
+        assert!(accepted.accepted, "{accepted:?}");
+        assert_eq!((accepted.fee_charged, accepted.fee_burned), (0, 0));
+        let settled = notes.clone();
+        let duplicate = apply(&mut notes);
+        assert!(!duplicate.accepted);
+        assert_eq!((duplicate.fee_charged, duplicate.fee_burned), (0, 0));
+        assert_eq!(notes, settled);
+        assert_eq!(accounts, parent);
+        fs::remove_dir_all(data_dir).unwrap();
+    }
+
     #[test]
     fn orchard_action_gate_verifies_applies_and_rejects_duplicate_nullifiers() {
         let data_dir = unique_test_dir("postfiat-orchard-action-test");
@@ -5486,6 +5529,7 @@
         );
 
         let unsigned = UnsignedPaymentV2 {
+            everyday_intent: None,
             chain_id: genesis.chain_id.clone(),
             genesis_hash: genesis_hash(&genesis),
             protocol_version: genesis.protocol_version,

@@ -150,7 +150,8 @@ fn guarded_fastlane_deposit_and_first_retired_block_use_the_root_sequence() {
         }
         .encode_object()
     };
-    let registered_committee = exercise_issuer_controls(&genesis, &ledger, &domain, &address, &day, &root);
+    let registered_committee =
+        exercise_issuer_controls(&genesis, &ledger, &domain, &address, &day, &root);
     for dual in [true, false] {
         let primary = if dual {
             day.public_key.clone()
@@ -278,6 +279,7 @@ fn guarded_fastlane_deposit_and_first_retired_block_use_the_root_sequence() {
     }
     let signed = |sequence, dual| {
         let body = FastLaneDepositV1 {
+            everyday_intent: None,
             domain: domain.clone(),
             source_address: address.clone(),
             source_pubkey: if dual {
@@ -347,7 +349,9 @@ fn guarded_fastlane_deposit_and_first_retired_block_use_the_root_sequence() {
     let mut parent = ledger.clone();
     parent.fastswap_committees.push(registered_committee);
     parent.fast_lane_asset_rules.push(rule.clone());
+    check_everyday_intents(&genesis, &parent, &day, &address, &both.deposit);
     let owned = OwnedDepositV1 {
+        everyday_intent: None,
         domain: domain.clone(),
         source_address: address.clone(),
         source_pubkey: day.public_key.clone(),
@@ -361,7 +365,9 @@ fn guarded_fastlane_deposit_and_first_retired_block_use_the_root_sequence() {
     };
     let body = owned.signing_bytes().unwrap();
     let mut witness = proof(deposit::CONTEXT, &body, true);
-    witness = deposit::DepositWitness::decode_object(&witness).unwrap().encode();
+    witness = deposit::DepositWitness::decode_object(&witness)
+        .unwrap()
+        .encode();
     let to_primary = |operation| FastLanePrimaryTransactionV1 { operation };
     let owned = SignedOwnedDepositV1 {
         deposit: owned,
@@ -373,13 +379,27 @@ fn guarded_fastlane_deposit_and_first_retired_block_use_the_root_sequence() {
     let mut wrong_lane = both.clone();
     wrong_lane.deposit.amount_atoms += 1;
     for (label, valid, invalid) in [
-        ("deposit", FastLanePrimaryOperationV1::Deposit { signed: both.clone() }, FastLanePrimaryOperationV1::Deposit { signed: wrong_lane }),
-        ("owned-deposit", FastLanePrimaryOperationV1::OwnedDeposit { signed: owned }, FastLanePrimaryOperationV1::OwnedDeposit { signed: wrong_owned }),
+        (
+            "deposit",
+            FastLanePrimaryOperationV1::Deposit {
+                signed: both.clone(),
+            },
+            FastLanePrimaryOperationV1::Deposit { signed: wrong_lane },
+        ),
+        (
+            "owned-deposit",
+            FastLanePrimaryOperationV1::OwnedDeposit { signed: owned },
+            FastLanePrimaryOperationV1::OwnedDeposit {
+                signed: wrong_owned,
+            },
+        ),
     ] {
         let (valid, invalid) = (to_primary(valid), to_primary(invalid));
         let height = 8;
         let mut applied = parent.clone();
-        let execute = |state: &mut LedgerState, tx| postfiat_execution::fastlane_primary::execute_fastlane_primary_transaction_with_compatibility(state, tx, height, compatibility);
+        let execute = |state: &mut LedgerState, tx| {
+            postfiat_execution::fastlane_primary::execute_fastlane_primary_transaction_with_compatibility(state, tx, height, compatibility)
+        };
         let rejected = execute(&mut applied, &invalid);
         assert!(!rejected.accepted, "{label}");
         assert_eq!((rejected.fee_burned, rejected.fee_charged), (0, 0));
@@ -388,11 +408,16 @@ fn guarded_fastlane_deposit_and_first_retired_block_use_the_root_sequence() {
         assert!(receipt.accepted, "{label}: {receipt:?}");
         assert_eq!((receipt.fee_burned, receipt.fee_charged), (500, 500));
         let payer = applied.account(&address).unwrap();
-        assert_eq!(payer.balance, parent.account(&address).unwrap().balance - 600);
+        assert_eq!(
+            payer.balance,
+            parent.account(&address).unwrap().balance - 600
+        );
         assert_eq!(payer.sequence, 0);
         assert_eq!(payer.root_authority.as_ref().unwrap().root_sequence(), 2);
         if let Some(dir) = std::env::var_os("PFT_TEST_FASTLANE_FIXTURES") {
-            let file = std::fs::File::create(std::path::PathBuf::from(dir).join(format!("{label}.json"))).unwrap();
+            let file =
+                std::fs::File::create(std::path::PathBuf::from(dir).join(format!("{label}.json")))
+                    .unwrap();
             serde_json::to_writer(file, &(&genesis, &parent, height, &valid, &invalid)).unwrap();
         }
     }
@@ -422,6 +447,157 @@ fn guarded_fastlane_deposit_and_first_retired_block_use_the_root_sequence() {
     assert_eq!(source.sequence, 0);
     assert_eq!(source.root_authority.as_ref().unwrap().root_sequence(), 3);
     assert_eq!(ledger.fast_lane_deposit_receipts.len(), 2);
+}
+
+fn check_everyday_intents(
+    genesis: &Genesis,
+    parent: &LedgerState,
+    key: &postfiat_crypto_provider::signature::SignatureKeyPair,
+    source: &str,
+    deposit: &FastLaneDepositV1,
+) {
+    use postfiat_execution::{
+        execute_payment_v2_with_compatibility, execute_transfer_with_compatibility,
+        payment_v2_tx_id, transfer_tx_id, AssetExecutionCompatibility,
+    };
+    use postfiat_types::root_accounts::{everyday_context, everyday_lane_context, EverydayIntent};
+    let intent = EverydayIntent {
+        chain_hash: genesis.root_account_hash.unwrap(),
+        epoch: 1,
+    };
+    let mut state = parent.clone();
+    let authority = state
+        .account_mut(source)
+        .unwrap()
+        .root_authority
+        .as_mut()
+        .unwrap();
+    authority.epochs[0].guard = false;
+    authority.spending.limit = None;
+    let rules = AssetExecutionCompatibility::strict().with_account_profile(genesis);
+    let sign = |domain: &[u8], body: &[u8]| {
+        signature::sign(EVERYDAY, &key.private_key, domain, body).unwrap()
+    };
+    let unsigned = UnsignedTransfer {
+        everyday_intent: Some(intent),
+        chain_id: genesis.chain_id.clone(),
+        genesis_hash: postfiat_execution::genesis_hash(genesis),
+        protocol_version: genesis.protocol_version,
+        address_namespace: ADDRESS_NAMESPACE.into(),
+        transaction_kind: "transparent_transfer".into(),
+        signature_algorithm_id: EVERYDAY.algorithm_id().into(),
+        from: source.into(),
+        to: source.into(),
+        amount: 1,
+        fee: 500,
+        sequence: 1,
+    };
+    let transfer = || SignedTransfer {
+        unsigned: unsigned.clone(),
+        algorithm_id: EVERYDAY.algorithm_id().into(),
+        public_key_hex: bytes_to_hex(&key.public_key),
+        signature_hex: bytes_to_hex(&sign(&everyday_context(1), &unsigned.signing_bytes())),
+    };
+    let a = transfer();
+    let b = transfer();
+    assert_ne!(a.signature_hex, b.signature_hex);
+    assert_eq!(transfer_tx_id(&a), transfer_tx_id(&b));
+    for tx in [a, b] {
+        let receipt =
+            execute_transfer_with_compatibility(genesis, &mut state.clone(), &tx, 8, rules);
+        assert!(receipt.accepted, "{receipt:?}");
+    }
+    let mut payment: UnsignedPaymentV2 = serde_json::from_value({
+        let mut value = serde_json::to_value(unsigned).unwrap();
+        value["transaction_kind"] = "payment_v2".into();
+        value
+    })
+    .unwrap();
+    let signed_payment = |unsigned: &UnsignedPaymentV2| SignedPaymentV2 {
+        unsigned: unsigned.clone(),
+        algorithm_id: EVERYDAY.algorithm_id().into(),
+        public_key_hex: bytes_to_hex(&key.public_key),
+        signature_hex: bytes_to_hex(&sign(&everyday_context(1), &unsigned.signing_bytes())),
+    };
+    let a = signed_payment(&payment);
+    let b = signed_payment(&payment);
+    assert_ne!(a.signature_hex, b.signature_hex);
+    assert_eq!(payment_v2_tx_id(&a), payment_v2_tx_id(&b));
+    for tx in [&a, &b] {
+        let receipt =
+            execute_payment_v2_with_compatibility(genesis, &mut state.clone(), tx, 8, rules);
+        assert!(receipt.accepted, "{receipt:?}");
+    }
+    payment.everyday_intent.as_mut().unwrap().epoch += 1;
+    let stale = signed_payment(&payment);
+    assert_ne!(payment_v2_tx_id(&a), payment_v2_tx_id(&stale));
+    let mut scratch = state.clone();
+    let refused = execute_payment_v2_with_compatibility(genesis, &mut scratch, &stale, 8, rules);
+    assert!(!refused.accepted);
+    let claim = postfiat_execution::claim_rejected_payment_v2_fee(
+        genesis,
+        &mut scratch,
+        &stale,
+        refused,
+        8,
+        rules.with_rejected_tx_fee_activation_height(Some(1)),
+    );
+    assert_eq!(claim.fee_charged, 0);
+    assert_eq!(scratch, state);
+
+    let mut deposit = deposit.clone();
+    deposit.everyday_intent = Some(intent);
+    deposit.sequence = 1;
+    let owned = OwnedDepositV1 {
+        everyday_intent: Some(intent),
+        domain: deposit.domain.clone(),
+        source_address: source.into(),
+        source_pubkey: key.public_key.clone(),
+        sequence: 1,
+        fee_pft: 500,
+        destination_owner_pubkey: key.public_key.clone(),
+        asset: "PFT".into(),
+        amount_atoms: 100,
+        valid_through_height: 12,
+        nonce: [4; 32],
+    };
+    for is_owned in [false, true] {
+        let primary = || {
+            let operation = if is_owned {
+                FastLanePrimaryOperationV1::OwnedDeposit {
+                    signed: SignedOwnedDepositV1 {
+                        deposit: owned.clone(),
+                        algorithm_id: EVERYDAY.algorithm_id().into(),
+                        signature: sign(
+                            &everyday_lane_context(OWNED_DEPOSIT_CONTEXT_V1, 1),
+                            &owned.signing_bytes().unwrap(),
+                        ),
+                    },
+                }
+            } else {
+                FastLanePrimaryOperationV1::Deposit {
+                    signed: SignedFastLaneDepositV1 {
+                        deposit: deposit.clone(),
+                        algorithm_id: EVERYDAY.algorithm_id().into(),
+                        signature: sign(
+                            &everyday_lane_context(FASTLANE_DEPOSIT_CONTEXT_V1, 1),
+                            &deposit.signing_bytes().unwrap(),
+                        ),
+                    },
+                }
+            };
+            FastLanePrimaryTransactionV1 { operation }
+        };
+        let a = primary();
+        let b = primary();
+        assert_ne!(a, b);
+        assert_eq!(a.tx_id().unwrap(), b.tx_id().unwrap());
+        for tx in [a, b] {
+            let receipt = postfiat_execution::fastlane_primary::execute_fastlane_primary_transaction_with_compatibility(
+                &mut state.clone(), &tx, 8, rules);
+            assert!(receipt.accepted, "{receipt:?}");
+        }
+    }
 }
 
 fn exercise_issuer_controls(
@@ -475,30 +651,52 @@ fn exercise_issuer_controls(
     };
     let effects = FastLaneExitEffectsV1 {
         exit_id: FastLaneExitIdV1([4; 48]),
-        consumed: vec![FastObjectKeyV1 { object_id: FastObjectIdV1([3; 32]), version: 1 }],
+        consumed: vec![FastObjectKeyV1 {
+            object_id: FastObjectIdV1([3; 32]),
+            version: 1,
+        }],
         claim: claim.clone(),
     };
     let digest = effects.digest().unwrap();
-    let votes = keys.iter().enumerate().take(5).map(|(index, key)| {
-        let mut vote = FastLaneExitVoteV1 {
-            committee: committee.domain.clone(),
-            exit_id: effects.exit_id,
-            effects_digest: digest,
-            validator_id: committee.validators[index].validator_id.clone(),
-            signature: vec![],
-        };
-        vote.signature = ml_dsa_65_sign_with_context(&key.private_key, &vote.signing_bytes().unwrap(), FASTLANE_EXIT_VOTE_CONTEXT_V1).unwrap();
-        vote
-    }).collect();
-    let redeem = SignedFastLaneRedeemV1 { claim, exit_effects_qc: FastLaneExitCertificateV1 { effects, votes } };
+    let votes = keys
+        .iter()
+        .enumerate()
+        .take(5)
+        .map(|(index, key)| {
+            let mut vote = FastLaneExitVoteV1 {
+                committee: committee.domain.clone(),
+                exit_id: effects.exit_id,
+                effects_digest: digest,
+                validator_id: committee.validators[index].validator_id.clone(),
+                signature: vec![],
+            };
+            vote.signature = ml_dsa_65_sign_with_context(
+                &key.private_key,
+                &vote.signing_bytes().unwrap(),
+                FASTLANE_EXIT_VOTE_CONTEXT_V1,
+            )
+            .unwrap();
+            vote
+        })
+        .collect();
+    let redeem = SignedFastLaneRedeemV1 {
+        claim,
+        exit_effects_qc: FastLaneExitCertificateV1 { effects, votes },
+    };
     let mut redirect = redeem.clone();
     redirect.claim.destination_address = RootAddress([33; 32]).to_string();
-    let transaction = |signed| FastLanePrimaryTransactionV1 { operation: FastLanePrimaryOperationV1::Redeem { signed } };
+    let transaction = |signed| FastLanePrimaryTransactionV1 {
+        operation: FastLanePrimaryOperationV1::Redeem { signed },
+    };
     let (valid, invalid) = (transaction(redeem), transaction(redirect));
     let mut parent = ledger.clone();
-    parent.fast_lane_reserves.push(FastLaneReserveBalanceV1 { asset_id: native, amount_atoms: 10 });
+    parent.fast_lane_reserves.push(FastLaneReserveBalanceV1 {
+        asset_id: native,
+        amount_atoms: 10,
+    });
     let mut trial = parent.clone();
-    let rules = postfiat_execution::AssetExecutionCompatibility::strict().with_account_profile(genesis);
+    let rules =
+        postfiat_execution::AssetExecutionCompatibility::strict().with_account_profile(genesis);
     let refused = apply(&mut trial, &invalid, 8, rules);
     assert!(!refused.accepted);
     assert_eq!((refused.fee_burned, refused.fee_charged), (0, 0));
@@ -516,7 +714,8 @@ fn exercise_issuer_controls(
     assert_eq!(repeat.fee_charged, 0);
     assert_eq!(trial, settled);
     if let Some(dir) = std::env::var_os("PFT_TEST_FASTLANE_FIXTURES") {
-        let file = std::fs::File::create(std::path::PathBuf::from(dir).join("redeem.json")).unwrap();
+        let file =
+            std::fs::File::create(std::path::PathBuf::from(dir).join("redeem.json")).unwrap();
         serde_json::to_writer(file, &(genesis, &parent, 8, &valid, &invalid)).unwrap();
     }
     let mut definition = AssetDefinition::new(&chain.chain_id, issuer, "AUTH", 1, 6).unwrap();

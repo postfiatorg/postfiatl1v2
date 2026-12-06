@@ -259,6 +259,8 @@ pub fn claim_rejected_transfer_fee(
     block_height: u64,
     compatibility: AssetExecutionCompatibility,
 ) -> Receipt {
+    if !everyday_intent_matches(transfer.unsigned.everyday_intent, genesis.root_account_hash, ledger,
+        &transfer.unsigned.from, &transfer.algorithm_id) { return receipt; }
     if genesis.root_account_hash.is_some()
         && destination_address_rejection_for_genesis(genesis, &transfer_destination_addresses(transfer)).is_some()
     {
@@ -307,6 +309,8 @@ pub fn claim_rejected_payment_v2_fee(
     block_height: u64,
     compatibility: AssetExecutionCompatibility,
 ) -> Receipt {
+    if !everyday_intent_matches(payment.unsigned.everyday_intent, genesis.root_account_hash, ledger,
+        &payment.unsigned.from, &payment.algorithm_id) { return receipt; }
     if genesis.root_account_hash.is_some()
         && destination_address_rejection_for_genesis(genesis, &payment_v2_destination_addresses(payment)).is_some()
     {
@@ -356,6 +360,9 @@ pub fn claim_rejected_asset_transaction_fee(
     block_height: u64,
     compatibility: AssetExecutionCompatibility,
 ) -> Receipt {
+    if !everyday_intent_matches(transaction.unsigned.everyday_intent, genesis.root_account_hash, ledger,
+        &transaction.unsigned.source, &transaction.algorithm_id) { return receipt; }
+
     if matches!(&transaction.unsigned.operation, AssetTransactionOperation::AssetBurn(burn) if burn.orchard_delivery.is_some()) {
         // Bound burns execute only in the matching atomic shielded entry.
         return receipt;
@@ -437,6 +444,9 @@ pub fn claim_rejected_escrow_transaction_fee(
     block_height: u64,
     compatibility: AssetExecutionCompatibility,
 ) -> Receipt {
+    if !everyday_intent_matches(transaction.unsigned.everyday_intent, genesis.root_account_hash, ledger,
+        &transaction.unsigned.source, &transaction.algorithm_id) { return receipt; }
+
     if genesis.root_account_hash.is_some()
         && destination_address_rejection_for_genesis(genesis, &escrow_transaction_destination_addresses(transaction)).is_some()
     {
@@ -494,6 +504,9 @@ pub fn claim_rejected_nft_transaction_fee(
     block_height: u64,
     compatibility: AssetExecutionCompatibility,
 ) -> Receipt {
+    if !everyday_intent_matches(transaction.unsigned.everyday_intent, genesis.root_account_hash, ledger,
+        &transaction.unsigned.source, &transaction.algorithm_id) { return receipt; }
+
     if genesis.root_account_hash.is_some()
         && destination_address_rejection_for_genesis(genesis, &nft_transaction_destination_addresses(transaction)).is_some()
     {
@@ -550,6 +563,9 @@ pub fn claim_rejected_offer_transaction_fee(
     block_height: u64,
     compatibility: AssetExecutionCompatibility,
 ) -> Receipt {
+    if !everyday_intent_matches(transaction.unsigned.everyday_intent, genesis.root_account_hash, ledger,
+        &transaction.unsigned.source, &transaction.algorithm_id) { return receipt; }
+
     if transaction.unsigned.root_business.is_none() && genesis.root_account_hash.is_some()
         && ledger.account(&transaction.unsigned.source).is_some_and(|a| a.spending_guard_enabled())
         && !matches!(transaction.unsigned.operation, OfferTransactionOperation::OfferPruneIneligible(_)) {

@@ -167,3 +167,53 @@ fn account_intents_bind_the_network_hash_and_object_domain() {
         assert!(AccountIntent::from_root(&owner, &bytes_to_hex(&[18; 64]), Vec::new).is_none());
     }
 }
+
+/// Public metadata needed to look up an everyday intent without loading a ledger.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EverydayIntent {
+    pub chain_hash: ChainHash,
+    pub epoch: u64,
+}
+
+impl Default for EverydayIntent {
+    fn default() -> Self {
+        Self {
+            chain_hash: ChainHash::Sha3_384,
+            epoch: 1,
+        }
+    }
+}
+
+impl EverydayIntent {
+    pub fn append_signed(self, bytes: &mut Vec<u8>) {
+        if self != Self::default() {
+            self.append_to(bytes);
+        }
+    }
+
+    fn append_to(self, bytes: &mut Vec<u8>) {
+        bytes.extend_from_slice(b"postfiat.everyday.intent.v2\0");
+        bytes.push(match self.chain_hash {
+            ChainHash::Sha3_384 => 0,
+            ChainHash::Sha384 => 1,
+        });
+        bytes.extend_from_slice(&self.epoch.to_be_bytes());
+    }
+
+    pub fn id(self, source: &str, algorithm: &str, body: &[u8]) -> Option<[u8; 48]> {
+        if !cfg!(feature = "new-devnet-accounts")
+            || !RootAddress::is_canonical(source)
+            || everyday_scheme(algorithm).is_none()
+            || self.epoch == 0
+        {
+            return None;
+        }
+        let mut intent = Vec::new();
+        self.append_to(&mut intent);
+        intent.extend_from_slice(algorithm.as_bytes());
+        intent.push(0);
+        intent.extend_from_slice(body);
+        self.chain_hash.intent_digest(&intent)
+    }
+}

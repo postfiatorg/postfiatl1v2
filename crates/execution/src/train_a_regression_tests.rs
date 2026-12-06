@@ -100,6 +100,7 @@ fn sign_asset_tx(
     operation: AssetTransactionOperation,
 ) -> SignedAssetTransaction {
     let unsigned = UnsignedAssetTransaction {
+        everyday_intent: None,
         root_business: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
@@ -131,6 +132,7 @@ fn sign_escrow_tx(
     operation: EscrowTransactionOperation,
 ) -> SignedEscrowTransaction {
     let unsigned = UnsignedEscrowTransaction {
+        everyday_intent: None,
         root_business: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
@@ -162,6 +164,7 @@ fn sign_nft_tx(
     operation: NftTransactionOperation,
 ) -> SignedNftTransaction {
     let unsigned = UnsignedNftTransaction {
+        everyday_intent: None,
         root_business: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
@@ -192,6 +195,7 @@ fn sign_offer_tx(
     operation: OfferTransactionOperation,
 ) -> SignedOfferTransaction {
     let unsigned = UnsignedOfferTransaction {
+        everyday_intent: None,
         root_business: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
@@ -1408,6 +1412,7 @@ fn fastlane_permit_fixture(revoked_at_height: u64) -> FastLanePermitFixture {
     let cert = FastLaneControlCertificateV1 { action, votes };
     // Deposit referencing the revoked permit MUST fail with HolderPermitInvalid!
     let deposit = postfiat_types::FastLaneDepositV1 {
+        everyday_intent: None,
         domain: chain_domain.clone(),
         source_address: holder.address.clone(),
         source_pubkey: postfiat_crypto_provider::hex_to_bytes(&holder.public_key_hex).unwrap(),
@@ -1623,6 +1628,7 @@ fn fastlane_deposit_checks_the_destination_through_the_asset_gate() {
         1,
     );
     let deposit = postfiat_types::FastLaneDepositV1 {
+        everyday_intent: None,
         domain: chain_domain.clone(),
         source_address: source.address.clone(),
         source_pubkey: postfiat_crypto_provider::hex_to_bytes(&source.public_key_hex).unwrap(),

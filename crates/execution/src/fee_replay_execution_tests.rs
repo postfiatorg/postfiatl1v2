@@ -1010,6 +1010,7 @@
         let mut fee = MIN_TRANSFER_FEE;
         for _ in 0..8 {
             let unsigned = UnsignedTransfer {
+                everyday_intent: None,
                 chain_id: genesis.chain_id.clone(),
                 genesis_hash: genesis_hash(genesis),
                 protocol_version: genesis.protocol_version,
@@ -1065,6 +1066,7 @@
             let from = fixture_address(&pair.public_key);
             let funded = LedgerState::new(vec![fixture_account(from.clone(), 1_000, None)]);
             let unsigned = UnsignedTransfer {
+                everyday_intent: None,
                 chain_id: genesis.chain_id.clone(),
                 genesis_hash: genesis_hash(&genesis),
                 protocol_version: genesis.protocol_version,

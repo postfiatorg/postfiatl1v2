@@ -369,6 +369,7 @@ fn sign_root_operation(
 ) -> Result<Vec<u8>> {
     use postfiat_types::{UnsignedAssetTransaction, ADDRESS_NAMESPACE};
     let unsigned = UnsignedAssetTransaction {
+        everyday_intent: None,
         root_business: None,
         chain_id: domain.chain_id.clone(),
         genesis_hash: bytes_to_hex(&domain.genesis),
@@ -472,8 +473,17 @@ pub fn sign_transaction_with_object_key(
         .map_err(|err| err.to_string())
     };
     macro_rules! account_tx {
-        ($unsigned:ty, $signed:ident, $source:ident, $destinations:expr) => {{
+        ($unsigned:ty, $signed:ident, $source:ident, $destinations:expr $(, $intent:ident)?) => {{
             let unsigned: $unsigned = serde_json::from_slice(input).map_err(|e| e.to_string())?;
+            $(
+                let mut unsigned = unsigned;
+                let mut intent = unsigned.$intent.unwrap_or_default();
+                if unsigned.$intent.is_some() && intent.epoch != epoch {
+                    return Err("intent epoch differs from the signing appointment".into());
+                }
+                intent.epoch = epoch;
+                unsigned.$intent = Some(intent);
+            )?
             unsigned.validate()?;
             let signature_hex = sign(
                 &unsigned.signature_algorithm_id,
@@ -536,6 +546,7 @@ pub fn sign_transaction_with_object_key(
             let chain = deposit.domain.chain_id.clone();
             let digest = bytes_to_hex(&deposit.domain.genesis_hash.0);
             let account = crate::WalletAccount::Appointed {
+                chain_hash: deposit.everyday_intent.unwrap_or_default().chain_hash,
                 backup,
                 chain_id: &chain,
                 genesis_hash: &digest,
@@ -565,31 +576,36 @@ pub fn sign_transaction_with_object_key(
             UnsignedTransfer,
             SignedTransfer,
             from,
-            postfiat_execution::transfer_destination_addresses
+            postfiat_execution::transfer_destination_addresses,
+            everyday_intent
         ),
         "payment" => account_tx!(
             UnsignedPaymentV2,
             SignedPaymentV2,
             from,
-            postfiat_execution::payment_v2_destination_addresses
+            postfiat_execution::payment_v2_destination_addresses,
+            everyday_intent
         ),
         "escrow" => account_tx!(
             UnsignedEscrowTransaction,
             SignedEscrowTransaction,
             source,
-            postfiat_execution::escrow_transaction_destination_addresses
+            postfiat_execution::escrow_transaction_destination_addresses,
+            everyday_intent
         ),
         "nft" => account_tx!(
             UnsignedNftTransaction,
             SignedNftTransaction,
             source,
-            postfiat_execution::nft_transaction_destination_addresses
+            postfiat_execution::nft_transaction_destination_addresses,
+            everyday_intent
         ),
         "offer" => account_tx!(
             UnsignedOfferTransaction,
             SignedOfferTransaction,
             source,
-            |_tx: &SignedOfferTransaction| Vec::<(&str, &str)>::new()
+            |_tx: &SignedOfferTransaction| Vec::<(&str, &str)>::new(),
+            everyday_intent
         ),
         "asset" => {
             let unsigned: UnsignedAssetTransaction =
@@ -601,7 +617,8 @@ pub fn sign_transaction_with_object_key(
                 UnsignedAssetTransaction,
                 SignedAssetTransaction,
                 source,
-                postfiat_execution::asset_transaction_destination_addresses
+                postfiat_execution::asset_transaction_destination_addresses,
+                everyday_intent
             )
         }
         "swap-leg-0" | "swap-leg-1" => {
@@ -726,6 +743,7 @@ pub fn approve_business(
     if epoch == 0 || tx.root_business.is_some() || tx.operation.is_root_control() {
         return Err("expected a business operation for an appointed account");
     }
+    tx.everyday_intent = None;
     tx.signature_algorithm_id = ROOT.algorithm_id().into();
     let key = backup.restore()?;
     let approval = signature::sign(

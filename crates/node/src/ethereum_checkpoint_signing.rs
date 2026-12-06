@@ -2130,6 +2130,7 @@ mod tests {
         let mut fee = postfiat_execution::MIN_TRANSFER_FEE;
         for _ in 0..8 {
             let unsigned = UnsignedAssetTransaction {
+                everyday_intent: None,
                 root_business: None,
                 chain_id: genesis.chain_id.clone(),
                 genesis_hash: postfiat_execution::genesis_hash(genesis),

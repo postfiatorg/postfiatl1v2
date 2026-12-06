@@ -905,6 +905,7 @@ pub(super) fn build_signed_transfer_for_key(
     let mut fee = postfiat_execution::MIN_TRANSFER_FEE;
     for _ in 0..8 {
         let unsigned = UnsignedTransfer {
+            everyday_intent: None,
             chain_id: genesis.chain_id.clone(),
             genesis_hash: genesis_hash(genesis),
             protocol_version: genesis.protocol_version,
@@ -950,6 +951,7 @@ pub(super) fn quote_signed_transfer(
     sequence: u64,
 ) -> io::Result<SignedTransfer> {
     let unsigned = UnsignedTransfer {
+        everyday_intent: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
@@ -1001,6 +1003,7 @@ pub(super) fn quote_signed_payment_v2(
     memos: Vec<PaymentMemo>,
 ) -> io::Result<SignedPaymentV2> {
     let unsigned = UnsignedPaymentV2 {
+        everyday_intent: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
@@ -1046,6 +1049,7 @@ pub(super) fn quote_asset_for_scheme(
 ) -> io::Result<SignedAssetTransaction> {
     let transaction_kind = operation.transaction_kind().to_string();
     let unsigned = UnsignedAssetTransaction {
+        everyday_intent: None,
         root_business: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
@@ -1079,6 +1083,7 @@ pub(super) fn quote_signed_escrow_transaction(
     let scheme = genesis.account_signature_scheme(false);
     let transaction_kind = operation.transaction_kind().to_string();
     let unsigned = UnsignedEscrowTransaction {
+        everyday_intent: None,
         root_business: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
@@ -1112,6 +1117,7 @@ pub(super) fn quote_signed_nft_transaction(
     let scheme = genesis.account_signature_scheme(false);
     let transaction_kind = operation.transaction_kind().to_string();
     let unsigned = UnsignedNftTransaction {
+        everyday_intent: None,
         root_business: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
@@ -1145,6 +1151,7 @@ pub(super) fn quote_signed_offer_transaction(
     let scheme = genesis.account_signature_scheme(false);
     let transaction_kind = operation.transaction_kind().to_string();
     let unsigned = UnsignedOfferTransaction {
+        everyday_intent: None,
         root_business: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),

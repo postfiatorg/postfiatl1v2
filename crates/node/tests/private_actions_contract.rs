@@ -69,6 +69,7 @@ fn domain(genesis: &Genesis) -> PrivateActionDomain {
 fn burn(genesis: &Genesis) -> SignedAssetTransaction {
     SignedAssetTransaction {
         unsigned: UnsignedAssetTransaction {
+            everyday_intent: None,
             root_business: None,
             chain_id: genesis.chain_id.clone(),
             genesis_hash: genesis_hash(genesis),

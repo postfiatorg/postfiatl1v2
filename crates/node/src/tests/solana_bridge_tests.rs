@@ -425,6 +425,7 @@ fn solana_proofs_from_an_appointed_everyday_key() {
             dual.unsigned.signature_algorithm_id = dual.algorithm_id.clone();
             dual.public_key_hex = bytes_to_hex(root);
             dual.signature_hex = "00".repeat(ROOT.signature_len());
+            dual.unsigned.everyday_intent = None;
             dual.unsigned.root_business = Some(postfiat_types::RootBusinessAuthorization {
                 epoch: 1,
                 everyday_approval: Some("00".repeat(EVERYDAY.signature_len())),

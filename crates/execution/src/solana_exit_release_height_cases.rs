@@ -92,6 +92,7 @@ mod release_height_cases {
         };
         let transaction = SignedAssetTransaction {
             unsigned: postfiat_types::UnsignedAssetTransaction {
+                everyday_intent: None,
                 root_business: None,
                 chain_id: genesis.chain_id.clone(),
                 genesis_hash: genesis_hash(&genesis),
@@ -128,6 +129,7 @@ mod release_height_cases {
         let holder = address_from_public_key(&key.public_key);
         let mut ledger = series_ledger(&genesis, &holder);
         let unsigned = postfiat_types::UnsignedAssetTransaction {
+            everyday_intent: None,
             root_business: None,
             chain_id: genesis.chain_id.clone(),
             genesis_hash: genesis_hash(&genesis),

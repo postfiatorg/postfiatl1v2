@@ -3407,6 +3407,7 @@ mod admission_route_tests {
             ));
             let sign = |sequence| {
                 let unsigned = UnsignedTransfer {
+                    everyday_intent: None,
                     chain_id: genesis.chain_id.clone(),
                     genesis_hash: postfiat_execution::genesis_hash(&genesis),
                     protocol_version: genesis.protocol_version,

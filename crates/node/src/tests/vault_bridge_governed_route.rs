@@ -150,6 +150,7 @@ fn deposit_transaction(
     evidence.deposit_id = vault_bridge_deposit_id(&evidence).expect("deposit id");
     SignedAssetTransaction {
         unsigned: UnsignedAssetTransaction {
+            everyday_intent: None,
             root_business: None,
             chain_id: genesis.chain_id.clone(),
             genesis_hash: genesis_hash(genesis),
@@ -2106,6 +2107,7 @@ fn sign_governed_bridge_asset(
     operation: AssetTransactionOperation,
 ) -> SignedAssetTransaction {
     let unsigned = UnsignedAssetTransaction {
+        everyday_intent: None,
         root_business: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),

@@ -1111,7 +1111,7 @@
             let signed = envelope(&foreign);
             let mut scratch = ledger.clone();
             let refusal = crate::execute_asset_transaction(&genesis, &mut scratch, &signed, 12);
-            assert_eq!(refusal.code, "invalid_observer_grant", "{scope}");
+            assert_eq!(refusal.code, "bad_signature", "{scope}");
             let fee = crate::claim_rejected_asset_transaction_fee(&genesis, &mut scratch, &signed, refusal, 12, rules);
             assert_eq!(fee.fee_charged, 0, "{scope}");
             assert_eq!(scratch, ledger, "{scope}");
@@ -1355,6 +1355,7 @@
     ) -> SignedTransfer {
         let public_key_hex = fixture_public(key_pair);
         let unsigned = UnsignedTransfer {
+            everyday_intent: None,
             chain_id: genesis.chain_id.clone(),
             genesis_hash: genesis_hash(genesis),
             protocol_version: genesis.protocol_version,
@@ -1412,6 +1413,7 @@
     ) -> SignedPaymentV2 {
         let public_key_hex = fixture_public(key_pair);
         let unsigned = UnsignedPaymentV2 {
+            everyday_intent: None,
             chain_id: genesis.chain_id.clone(),
             genesis_hash: genesis_hash(genesis),
             protocol_version: genesis.protocol_version,
@@ -1445,6 +1447,7 @@
     ) -> SignedAssetTransaction {
         let public_key_hex = fixture_public(key_pair);
         let unsigned = UnsignedAssetTransaction {
+            everyday_intent: None,
             root_business: None,
             chain_id: genesis.chain_id.clone(),
             genesis_hash: genesis_hash(genesis),
@@ -1504,6 +1507,7 @@
     ) -> SignedEscrowTransaction {
         let public_key_hex = fixture_public(key_pair);
         let unsigned = UnsignedEscrowTransaction {
+            everyday_intent: None,
             root_business: None,
             chain_id: genesis.chain_id.clone(),
             genesis_hash: genesis_hash(genesis),
@@ -1563,6 +1567,7 @@
     ) -> SignedNftTransaction {
         let public_key_hex = fixture_public(key_pair);
         let unsigned = UnsignedNftTransaction {
+            everyday_intent: None,
             root_business: None,
             chain_id: genesis.chain_id.clone(),
             genesis_hash: genesis_hash(genesis),
@@ -1622,6 +1627,7 @@
     ) -> SignedOfferTransaction {
         let public_key_hex = fixture_public(key_pair);
         let unsigned = UnsignedOfferTransaction {
+            everyday_intent: None,
             root_business: None,
             chain_id: genesis.chain_id.clone(),
             genesis_hash: genesis_hash(genesis),

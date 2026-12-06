@@ -125,6 +125,7 @@ fn deposit(args: &[String]) -> Result<(), String> {
         return Err("deposit amount must be positive".to_owned());
     }
     let value = FastLaneDepositV1 {
+        everyday_intent: None,
         domain: payload.committee.domain.chain,
         source_address,
         source_pubkey: source_pubkey.clone(),

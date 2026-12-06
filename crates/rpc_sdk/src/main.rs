@@ -3285,6 +3285,7 @@ mod atomic_swap_cli_tests {
                 expires_at_height: 99,
                 swap_nonce: "dd".repeat(48),
                 leg_0: postfiat_types::AtomicSwapLeg {
+                    everyday_intent: None,
                     root_authority: None,
                     owner: owner_0.clone(),
                     recipient: owner_1.clone(),
@@ -3295,6 +3296,7 @@ mod atomic_swap_cli_tests {
                     fee: 22,
                 },
                 leg_1: postfiat_types::AtomicSwapLeg {
+                    everyday_intent: None,
                     root_authority: None,
                     owner: owner_1.clone(),
                     recipient: owner_0.clone(),
@@ -3470,6 +3472,7 @@ mod atomic_swap_cli_tests {
             expires_at_height: 99,
             swap_nonce: "dd".repeat(48),
             leg_0: postfiat_types::AtomicSwapLeg {
+                everyday_intent: None,
                 root_authority: None,
                 owner: owner_0.address.clone(),
                 recipient: owner_1.address.clone(),
@@ -3480,6 +3483,7 @@ mod atomic_swap_cli_tests {
                 fee: 22,
             },
             leg_1: postfiat_types::AtomicSwapLeg {
+                everyday_intent: None,
                 root_authority: None,
                 owner: owner_1.address.clone(),
                 recipient: owner_0.address.clone(),

@@ -1422,6 +1422,7 @@ pub(super) mod release_path {
     ) -> SignedAssetTransaction {
         let faucet = read_transfer_key_file(&chain.data_dir, None).expect("faucet key");
         let unsigned = UnsignedAssetTransaction {
+            everyday_intent: None,
             root_business: None,
             chain_id: chain.genesis.chain_id.clone(),
             genesis_hash: genesis_hash(&chain.genesis),

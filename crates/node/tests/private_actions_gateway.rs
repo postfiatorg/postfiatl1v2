@@ -171,6 +171,7 @@ fn asset_operation(
     })
     .unwrap_or_else(|error| panic!("quote {label}: {error}"));
     let unsigned = UnsignedAssetTransaction {
+        everyday_intent: None,
         root_business: None,
         chain_id: quote.chain_id,
         genesis_hash: quote.genesis_hash,

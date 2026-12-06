@@ -41,6 +41,8 @@ pub fn wallet_sign_fastlane_deposit_with_fee_limit<'a>(
 ) -> Result<SignedFastLaneDepositV1, WalletSdkError> {
     fee_limit.check(deposit.fee_pft)?;
     let source_backup = source_backup.into();
+    let mut deposit = deposit;
+    deposit.everyday_intent = source_backup.everyday_intent(deposit.everyday_intent)?;
     let key = lane_key(source_backup, &deposit.domain)?;
     if key.public_key != deposit.source_pubkey
         || source_backup.address(&key.public_key) != deposit.source_address
@@ -81,6 +83,8 @@ pub fn wallet_sign_owned_deposit_with_fee_limit<'a>(
 ) -> Result<FastLanePrimaryTransactionV1, WalletSdkError> {
     fee_limit.check(deposit.fee_pft)?;
     let source_backup = source_backup.into();
+    let mut deposit = deposit;
+    deposit.everyday_intent = source_backup.everyday_intent(deposit.everyday_intent)?;
     let key = lane_key(source_backup, &deposit.domain)?;
     if key.public_key != deposit.source_pubkey
         || source_backup.address(&key.public_key) != deposit.source_address
@@ -261,6 +265,7 @@ mod tests {
         let other = wallet_backup_from_master_seed(chain_id, "06".repeat(32), 0).expect("other");
         let source = derive_wallet_key_pair(&backup).expect("source key");
         let deposit = FastLaneDepositV1 {
+            everyday_intent: None,
             domain: FastSwapChainDomainV1 {
                 chain_id: chain_id.to_owned(),
                 genesis_hash: FastSwapOpaqueHashV1([1; 48]),
@@ -296,6 +301,7 @@ mod tests {
         let other = wallet_backup_from_master_seed(chain_id, "08".repeat(32), 0).expect("other");
         let source = derive_wallet_key_pair(&backup).expect("source key");
         let deposit = OwnedDepositV1 {
+            everyday_intent: None,
             domain: FastSwapChainDomainV1 {
                 chain_id: chain_id.to_owned(),
                 genesis_hash: FastSwapOpaqueHashV1([9; 48]),
@@ -439,6 +445,7 @@ mod tests {
             ];
             let genesis = "03".repeat(48);
             let accounts = [0, 1].map(|index| WalletAccount::Appointed {
+                chain_hash: postfiat_types::root_accounts::ChainHash::Sha3_384,
                 backup: &backups[index],
                 owner: RootAddress([index as u8 + 1; 32]),
                 epoch: index as u64 + 2,

@@ -5734,6 +5734,7 @@ mod burn5_tests {
         };
         let asset_transaction = |kind: &str, operation| SignedAssetTransaction {
             unsigned: postfiat_types::UnsignedAssetTransaction {
+                everyday_intent: None,
                 root_business: None,
                 chain_id: "amount-test".to_string(),
                 genesis_hash: String::new(),
@@ -5774,6 +5775,7 @@ mod burn5_tests {
     fn offer_entry(sender: &str, sequence: u64) -> MempoolOfferTransactionEntry {
         let transaction = SignedOfferTransaction {
             unsigned: postfiat_types::UnsignedOfferTransaction {
+                everyday_intent: None,
                 root_business: None,
                 chain_id: "quota-test".to_string(),
                 genesis_hash: String::new(),
@@ -5801,6 +5803,7 @@ mod burn5_tests {
     fn transfer_entry(sender: &str) -> MempoolEntry {
         let transfer = SignedTransfer {
             unsigned: postfiat_types::UnsignedTransfer {
+                everyday_intent: None,
                 chain_id: "quota-test".to_string(),
                 genesis_hash: String::new(),
                 protocol_version: 1,
@@ -5884,6 +5887,7 @@ mod mempool_batch_tests {
             let due = root_control_due_height(&source, height);
             let tx = SignedAssetTransaction {
                 unsigned: postfiat_types::UnsignedAssetTransaction {
+                    everyday_intent: None,
                     root_business: None,
                     chain_id: String::new(),
                     genesis_hash: String::new(),
@@ -6064,6 +6068,7 @@ mod mempool_batch_tests {
         let mut fee = postfiat_execution::MIN_TRANSFER_FEE;
         for _ in 0..8 {
             let unsigned = UnsignedPaymentV2 {
+                everyday_intent: None,
                 chain_id: genesis.chain_id.clone(),
                 genesis_hash: genesis_hash(genesis),
                 protocol_version: genesis.protocol_version,
@@ -6107,6 +6112,7 @@ mod mempool_batch_tests {
 
         let make_transfer = |from: &str, seq: u64| SignedTransfer {
             unsigned: UnsignedTransfer {
+                everyday_intent: None,
                 chain_id: domain.chain_id.clone(),
                 genesis_hash: domain.genesis_hash.clone(),
                 protocol_version: domain.protocol_version,
@@ -6154,6 +6160,7 @@ mod mempool_batch_tests {
 
         let p1 = SignedPaymentV2 {
             unsigned: UnsignedPaymentV2 {
+                everyday_intent: None,
                 chain_id: domain.chain_id.clone(),
                 genesis_hash: domain.genesis_hash.clone(),
                 protocol_version: domain.protocol_version,

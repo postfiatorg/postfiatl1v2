@@ -237,6 +237,11 @@ pub fn atomic_swap_fee_quote(
         io::Error::new(io::ErrorKind::InvalidInput, "leg_1 owner sequence overflow")
     })?;
 
+    let intent = |account: &postfiat_types::Account| {
+        let chain_hash = genesis.root_account_hash?;
+        let epoch = account.root_authority.as_ref()?.epoch;
+        Some(postfiat_types::root_accounts::EverydayIntent { chain_hash, epoch })
+    };
     let unsigned = UnsignedAtomicSwapTransaction {
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(&genesis),
@@ -252,6 +257,7 @@ pub fn atomic_swap_fee_quote(
         expires_at_height: options.expires_at_height,
         swap_nonce: options.swap_nonce,
         leg_0: AtomicSwapLeg {
+            everyday_intent: intent(owner_0),
             root_authority: None,
             owner: options.leg_0.owner,
             recipient: options.leg_0.recipient,
@@ -262,6 +268,7 @@ pub fn atomic_swap_fee_quote(
             fee: MIN_TRANSFER_FEE,
         },
         leg_1: AtomicSwapLeg {
+            everyday_intent: intent(owner_1),
             root_authority: None,
             owner: options.leg_1.owner,
             recipient: options.leg_1.recipient,

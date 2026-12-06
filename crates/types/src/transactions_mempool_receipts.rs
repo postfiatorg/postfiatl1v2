@@ -1,5 +1,8 @@
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnsignedTransfer {
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub everyday_intent: Option<crate::root_accounts::EverydayIntent>,
     pub chain_id: String,
     pub genesis_hash: String,
     pub protocol_version: u32,
@@ -32,7 +35,7 @@ impl UnsignedTransfer {
     }
 
     pub fn signing_bytes(&self) -> Vec<u8> {
-        format!(
+        let mut out = format!(
             "postfiat.transfer.v1\nchain_id={}\ngenesis_hash={}\nprotocol_version={}\naddress_namespace={}\ntransaction_kind={}\nsignature_algorithm_id={}\nfrom={}\nto={}\namount={}\nfee={}\nsequence={}\n",
             self.chain_id,
             self.genesis_hash,
@@ -46,7 +49,9 @@ impl UnsignedTransfer {
             self.fee,
             self.sequence
         )
-        .into_bytes()
+        .into_bytes();
+        if let Some(intent) = self.everyday_intent { intent.append_signed(&mut out); }
+        out
     }
 }
 
@@ -147,6 +152,9 @@ fn validate_native_payment_memos(memos: &[PaymentMemo]) -> Result<(), String> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnsignedPaymentV2 {
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub everyday_intent: Option<crate::root_accounts::EverydayIntent>,
     pub chain_id: String,
     pub genesis_hash: String,
     pub protocol_version: u32,
@@ -226,6 +234,7 @@ impl UnsignedPaymentV2 {
                 .as_bytes(),
             );
         }
+        if let Some(intent) = self.everyday_intent { intent.append_signed(&mut out); }
         out
     }
 }
@@ -4977,6 +4986,9 @@ impl RootBusinessAuthorization {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnsignedAssetTransaction {
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub everyday_intent: Option<crate::root_accounts::EverydayIntent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
     pub root_business: Option<RootBusinessAuthorization>,
@@ -5077,6 +5089,7 @@ impl UnsignedAssetTransaction {
         )
         .into_bytes();
         out.extend_from_slice(&self.operation.signing_bytes());
+        if let Some(intent) = self.everyday_intent { intent.append_signed(&mut out); }
         out
     }
 }
@@ -5090,6 +5103,19 @@ pub struct SignedAssetTransaction {
 }
 
 impl SignedAssetTransaction {
+    pub fn everyday_tx_id(&self) -> Option<String> {
+        if !cfg!(feature = "new-devnet-accounts") || root_accounts::everyday_scheme(&self.algorithm_id).is_none() { return None; }
+        let mut unsigned = self.unsigned.clone();
+        if let AssetTransactionOperation::VaultBridgeRedeemSettle(op) = &mut unsigned.operation {
+            for attestation in &mut op.withdrawal_observations {
+                attestation.signature_hex.clear();
+                if let Some(day) = attestation.account_grant.as_mut().and_then(|g| g.authority.everyday_approval.as_mut()) { day.clear(); }
+            }
+        }
+        self.unsigned.everyday_intent.unwrap_or_default().id(&self.unsigned.source, &self.algorithm_id,
+            &unsigned.signing_bytes()).map(|id| bytes_to_hex(&id))
+    }
+
     pub fn account_intent(&self) -> Option<root_accounts::AccountIntent> {
         if !self.unsigned.uses_root_authority() {
             return None;
@@ -5178,6 +5204,9 @@ impl SwapRootAuthority {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AtomicSwapLeg {
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub everyday_intent: Option<crate::root_accounts::EverydayIntent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
     pub root_authority: Option<SwapRootAuthority>,
@@ -5226,6 +5255,7 @@ impl AtomicSwapLeg {
             self.fee
         )
         .into_bytes();
+        if let Some(intent) = self.everyday_intent { intent.append_signed(&mut bytes); }
         if let Some(role) = self.root_authority {
             bytes.extend_from_slice(b"swap-account-mode\0");
             bytes.push(match role { SwapRootAuthority::Dual { .. } => 2, SwapRootAuthority::Recovery { .. } => 3 });
@@ -5374,6 +5404,12 @@ pub struct SignedAtomicSwapTransaction {
 }
 
 impl SignedAtomicSwapTransaction {
+    pub fn everyday_tx_id(&self) -> Option<String> {
+        let leg = &self.unsigned.leg_0;
+        leg.everyday_intent.unwrap_or_default().id(&leg.owner, &self.authorization_0.algorithm_id,
+            &self.unsigned.signing_bytes()).map(|id| bytes_to_hex(&id))
+    }
+
     pub fn account_intent(&self) -> Option<root_accounts::AccountIntent> {
         [(&self.unsigned.leg_0,&self.authorization_0),(&self.unsigned.leg_1,&self.authorization_1)]
             .into_iter().find_map(|(leg, auth)| {
@@ -5596,6 +5632,9 @@ impl EscrowTransactionOperation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnsignedEscrowTransaction {
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub everyday_intent: Option<crate::root_accounts::EverydayIntent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
     pub root_business: Option<RootBusinessAuthorization>,
@@ -5665,6 +5704,7 @@ impl UnsignedEscrowTransaction {
         )
         .into_bytes();
         out.extend_from_slice(&self.operation.signing_bytes());
+        if let Some(intent) = self.everyday_intent { intent.append_signed(&mut out); }
         out
     }
 }
@@ -5678,6 +5718,12 @@ pub struct SignedEscrowTransaction {
 }
 
 impl SignedEscrowTransaction {
+    pub fn everyday_tx_id(&self) -> Option<String> {
+        if !cfg!(feature = "new-devnet-accounts") || root_accounts::everyday_scheme(&self.algorithm_id).is_none() { return None; }
+        self.unsigned.everyday_intent.unwrap_or_default().id(&self.unsigned.source, &self.algorithm_id,
+            &self.unsigned.signing_bytes()).map(|id| bytes_to_hex(&id))
+    }
+
     pub fn account_intent(&self) -> Option<root_accounts::AccountIntent> {
         let mode = self.unsigned.root_business.as_ref()?;
         root_accounts::AccountIntent::from_root(&self.unsigned.source, &self.public_key_hex, || {
@@ -5921,6 +5967,9 @@ impl NftTransactionOperation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnsignedNftTransaction {
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub everyday_intent: Option<crate::root_accounts::EverydayIntent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
     pub root_business: Option<RootBusinessAuthorization>,
@@ -5990,6 +6039,7 @@ impl UnsignedNftTransaction {
         )
         .into_bytes();
         out.extend_from_slice(&self.operation.signing_bytes());
+        if let Some(intent) = self.everyday_intent { intent.append_signed(&mut out); }
         out
     }
 }
@@ -6003,6 +6053,12 @@ pub struct SignedNftTransaction {
 }
 
 impl SignedNftTransaction {
+    pub fn everyday_tx_id(&self) -> Option<String> {
+        if !cfg!(feature = "new-devnet-accounts") || root_accounts::everyday_scheme(&self.algorithm_id).is_none() { return None; }
+        self.unsigned.everyday_intent.unwrap_or_default().id(&self.unsigned.source, &self.algorithm_id,
+            &self.unsigned.signing_bytes()).map(|id| bytes_to_hex(&id))
+    }
+
     pub fn account_intent(&self) -> Option<root_accounts::AccountIntent> {
         let mode = self.unsigned.root_business.as_ref()?;
         root_accounts::AccountIntent::from_root(&self.unsigned.source, &self.public_key_hex, || {
@@ -6203,6 +6259,9 @@ impl OfferTransactionOperation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnsignedOfferTransaction {
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub everyday_intent: Option<crate::root_accounts::EverydayIntent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
     pub root_business: Option<RootBusinessAuthorization>,
@@ -6272,6 +6331,7 @@ impl UnsignedOfferTransaction {
         )
         .into_bytes();
         out.extend_from_slice(&self.operation.signing_bytes());
+        if let Some(intent) = self.everyday_intent { intent.append_signed(&mut out); }
         out
     }
 }
@@ -6285,6 +6345,12 @@ pub struct SignedOfferTransaction {
 }
 
 impl SignedOfferTransaction {
+    pub fn everyday_tx_id(&self) -> Option<String> {
+        if !cfg!(feature = "new-devnet-accounts") || root_accounts::everyday_scheme(&self.algorithm_id).is_none() { return None; }
+        self.unsigned.everyday_intent.unwrap_or_default().id(&self.unsigned.source, &self.algorithm_id,
+            &self.unsigned.signing_bytes()).map(|id| bytes_to_hex(&id))
+    }
+
     pub fn account_intent(&self) -> Option<root_accounts::AccountIntent> {
         let mode = self.unsigned.root_business.as_ref()?;
         root_accounts::AccountIntent::from_root(&self.unsigned.source, &self.public_key_hex, || {
