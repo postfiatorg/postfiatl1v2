@@ -40,12 +40,7 @@ pub fn execute_fastswap_governance_bootstrap(
     bootstrap: &FastSwapGovernanceBootstrapV1,
     finalized_height: u64,
 ) -> Result<(), FastSwapControlError> {
-    let expected = if ledger.everyday_key_owners.is_some() {
-        2
-    } else {
-        FASTSWAP_SCHEMA_VERSION_V1
-    };
-    if bootstrap.payload.committee.domain.fastswap_schema_version != expected {
+    if !bootstrap.payload.committee.domain.matches_validator_profile(ledger.everyday_key_owners.is_some()) {
         return Err(FastSwapControlError::InvalidBootstrap);
     }
     bootstrap
@@ -409,6 +404,9 @@ pub fn register_fastswap_committee(
     committee: FastSwapCommitteeV1,
     final_checkpoint: Option<&FastLaneCheckpointCertificateV1>,
 ) -> Result<(), FastSwapControlError> {
+    if !committee.domain.matches_validator_profile(ledger.everyday_key_owners.is_some()) {
+        return Err(FastSwapControlError::InvalidCommittee);
+    }
     committee
         .validate()
         .map_err(|_| FastSwapControlError::InvalidCommittee)?;
@@ -554,7 +552,13 @@ mod tests {
             .collect();
         let certificate = FastLaneControlCertificateV1 { action, votes };
         let mut ledger = LedgerState::empty();
-        ledger.fastswap_committees.push(committee);
+        let mut selected = ledger.clone();
+        selected.everyday_key_owners = Some(Default::default());
+        assert_eq!(
+            register_fastswap_committee(&mut selected, committee.clone(), None),
+            Err(FastSwapControlError::InvalidCommittee)
+        );
+        register_fastswap_committee(&mut ledger, committee, None).expect("main committee");
         execute_fastlane_control(&mut ledger, &certificate, 10).expect("control");
         assert_eq!(ledger.fast_lane_asset_rules, vec![rule.clone()]);
         let after = ledger.clone();

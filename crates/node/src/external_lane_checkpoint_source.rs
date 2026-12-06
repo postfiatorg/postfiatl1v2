@@ -231,7 +231,11 @@ fn active_lane(data_dir: &Path, lane_id: &str) -> io::Result<ActiveLane> {
     let committee = ledger
         .fastswap_committees
         .iter()
-        .find(|committee| committee.domain.chain == chain && selector.matches(lane, committee))
+        .find(|committee| {
+            committee.domain.chain == chain
+                && committee.domain.matches_validator_profile(genesis.validator_profile.is_some())
+                && selector.matches(lane, committee)
+        })
         .ok_or_else(|| {
             refuse(
                 ExternalLaneCheckpointRefusal::CommitteeMissing,
