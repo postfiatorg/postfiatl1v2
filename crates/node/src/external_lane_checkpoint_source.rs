@@ -188,6 +188,7 @@ pub struct ExternalLaneLockProofOptions {
 /// PFTL block height: the genesis policy's, or the one the last committed
 /// committee move binds (the selector `execute_external_lane_release` uses).
 struct ActiveLane {
+    account_scheme: postfiat_crypto_provider::signature::SignatureScheme,
     lane: GenesisExternalLane,
     committee: FastSwapCommitteeV1,
     route_config_digest: [u8; 48],
@@ -247,6 +248,7 @@ fn active_lane(data_dir: &Path, lane_id: &str) -> io::Result<ActiveLane> {
     committee.validate().map_err(invalid_data)?;
     let policy = &lane.policy;
     Ok(ActiveLane {
+        account_scheme: genesis.account_signature_scheme(false),
         lane: lane.clone(),
         committee: committee.clone(),
         route_config_digest: lane.route_config_digest().map_err(invalid_data)?,
@@ -838,10 +840,10 @@ pub fn build_external_lane_lock_proof(
             log_index,
         },
     };
-    operation
-        .validate()
-        .map_err(|error| refuse(ExternalLaneCheckpointRefusal::OperationInvalid, error))?;
     let operation = AssetTransactionOperation::ExternalLaneReleaseV1(operation);
+    operation
+        .validate_for_signer(lane.account_scheme.algorithm_id())
+        .map_err(|error| refuse(ExternalLaneCheckpointRefusal::OperationInvalid, error))?;
     write_json(&options.operation_file, &operation)?;
     Ok(operation)
 }

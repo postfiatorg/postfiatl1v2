@@ -3,7 +3,7 @@
 import hashlib
 
 
-def primary_policy(epoch, packet):
+def primary_policy(epoch, packet, spread_recipient=None):
     policy = dict(
         policy_epoch=epoch,
         issue_multiplier_bps=10000,
@@ -18,6 +18,8 @@ def primary_policy(epoch, packet):
         pricing_nav_epoch=1,
         pricing_reserve_packet_hash=packet,
     )
+    if spread_recipient is not None:
+        policy["spread_recipient"] = spread_recipient
     preimage = "".join(f"{field}={value}\n" for field, value in policy.items())
     policy["policy_hash"] = hashlib.sha3_384(
         b"postfiat.pftl_uniswap.primary_market_policy.v2\0" + preimage.encode()
@@ -73,7 +75,7 @@ def route_operation(step, ledger, owner, holder, settlement, submit):
                 operation="nav_asset_register",
                 issuer=owner,
                 asset_id=nav if step == 3 else settlement,
-                reserve_operator=owner,
+                reserve_operator=holder if step == 3 else owner,
                 proof_profile=profile,
                 valuation_unit="usd_1e6",
                 redemption_account=owner,
@@ -90,7 +92,7 @@ def route_operation(step, ledger, owner, holder, settlement, submit):
             )
         )
     elif step == 6:
-        if any(a["attestor"] == holder for a in ledger["nav_attestors"]):
+        if any(a["address"] == holder for a in ledger["nav_attestors"]):
             submit(
                 dict(
                     operation="fund_protection",
@@ -185,14 +187,14 @@ def route_operation(step, ledger, owner, holder, settlement, submit):
                 next_route_epoch=2,
                 next_route_config_digest="b2" * 48,
                 live_value_enabled=True,
-                next_primary_market_policy=primary_policy(2, packet),
+                next_primary_market_policy=primary_policy(2, packet, holder),
             )
         )
     else:
         policy = dict(
             route_epoch=2,
             policy_epoch=2,
-            policy_hash=primary_policy(2, packet)["policy_hash"],
+            policy_hash=primary_policy(2, packet, holder)["policy_hash"],
         )
         reservation = "31" * 48 if step in (13, 14) else "32" * 48
         if step in (13, 15):
@@ -240,6 +242,7 @@ def route_operation(step, ledger, owner, holder, settlement, submit):
                     **route,
                     settlement_asset_id=settlement,
                     funding_nonce="43" * 48,
+                    funding_sequence=1,
                     amount_atoms=5,
                 )
             )
