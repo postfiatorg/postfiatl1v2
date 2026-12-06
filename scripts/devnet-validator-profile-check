@@ -951,7 +951,7 @@ try:
     if args.extended_accounts:
         last = (
             (
-                (77 if args.fixture_tool else 58)
+                (79 if args.fixture_tool else 58)
                 if json.loads(genesis.read_text()).get("atomic_swap_activation_height")
                 else 48
             )
