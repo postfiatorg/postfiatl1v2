@@ -585,8 +585,7 @@ fn probe_guarded_asset(
     let day = execute(genesis,&mut day_state,tx);
     assert!(!day.accepted && day_state == state, "{kind}: everyday zero-limit refusal");
     // A fixed beneficiary may collect with the everyday key when the signed fee fits.
-    if matches!(tx.unsigned.operation, AssetTransactionOperation::ExternalLaneReleaseV1(_)
-        | AssetTransactionOperation::BridgeHoldClaim(_)) {
+    if !crate::everyday_asset_needs_root(&state, &tx.unsigned.operation, height) && !matches!(tx.unsigned.operation, AssetTransactionOperation::FundProtection(_)) {
         let mut allowed = state.clone();
         allowed.account_mut(&actor.address).unwrap().root_authority.as_mut().unwrap().spending.limit = Some(u64::MAX);
         let before = allowed.clone();

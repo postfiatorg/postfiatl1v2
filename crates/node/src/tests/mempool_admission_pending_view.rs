@@ -1788,7 +1788,7 @@ fn guarded_asset_fixture_admission() {
         let kind = path.file_stem().unwrap().to_str().unwrap();
         // Execution examples start partway through the route. Supply in those
         // snapshots includes tokens already in circulation at the finalized epoch.
-        if matches!(kind, "pftl_uniswap_destination_consume" | "pftl_uniswap_order_release"
+        if matches!(kind, "atomic_swap" | "pftl_uniswap_destination_consume" | "pftl_uniswap_order_release"
             | "pftl_uniswap_return_import" | "vault_bridge_bucket_impair" | "vault_bridge_redeem_settle") {
             for i in 0..ledger.nav_assets.len() {
                 let nav = &ledger.nav_assets[i];
@@ -1859,7 +1859,7 @@ fn guarded_asset_fixture_admission() {
                 }).map(|_| ()),
             }
         };
-        if matches!(kind, "external_lane_release_v1" | "bridge_hold_claim" | "escrow_finish" | "offer_prune_ineligible") {
+        if matches!(kind, "external_lane_release_v1" | "bridge_hold_claim" | "escrow_finish" | "offer_prune_ineligible" | "pftl_uniswap_destination_consume" | "pftl_uniswap_refund_source" | "pftl_uniswap_return_import") {
             let sender = day["unsigned"]["source"].as_str().unwrap();
             let initial_queue = store.read_mempool().unwrap();
             let mut scratch = ledger.clone();
