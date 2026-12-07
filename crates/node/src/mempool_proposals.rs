@@ -1827,11 +1827,25 @@ fn precheck_fastlane_deposit(
         }
         OwnedDeposit { signed } => {
             let d = &signed.deposit;
+            let native_amount = if d.asset == postfiat_execution::OWNED_NATIVE_ASSET {
+                d.amount_atoms
+            } else {
+                let funded = ledger
+                    .trustline_for_account_asset(&d.source_address, &d.asset)
+                    .is_some_and(|line| line.balance >= d.amount_atoms);
+                if !funded {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "FastLane primary admission rejected `owned_deposit_rejected`: signed account-to-FastPay deposit rejected: NotConserved",
+                    ));
+                }
+                0
+            };
             (
                 &d.source_address,
                 &d.source_pubkey,
                 d.sequence,
-                d.amount_atoms,
+                native_amount,
                 d.fee_pft,
                 true,
             )
@@ -1850,15 +1864,10 @@ fn precheck_fastlane_deposit(
         .account(source)
         .ok_or_else(|| refused("AccountMissing", "UnknownInput"))?;
     let root_debit = genesis.root_account_hash.is_some()
-        && match &transaction.operation {
-            Deposit { signed } => {
-                signed.algorithm_id == postfiat_types::root_accounts::ROOT.algorithm_id()
-            }
-            OwnedDeposit { signed } => {
-                signed.algorithm_id == postfiat_types::root_accounts::ROOT.algorithm_id()
-            }
-            _ => false,
-        };
+        && matches!(
+            &transaction.operation,
+            Deposit { signed } if signed.algorithm_id == postfiat_types::root_accounts::ROOT.algorithm_id()
+        );
     let previous = if root_debit {
         account
             .root_authority
@@ -1884,7 +1893,14 @@ fn precheck_fastlane_deposit(
     let debit = native_amount
         .checked_add(fee)
         .ok_or_else(|| refused("AmountOverflow", "Overflow"))?;
-    if account.balance < debit {
+    let remaining = account
+        .balance
+        .checked_sub(debit)
+        .ok_or_else(|| refused("InsufficientBalance", "NotConserved"))?;
+    if owned
+        && genesis.root_account_hash.is_some()
+        && remaining < postfiat_execution::ACCOUNT_RESERVE
+    {
         return Err(refused("InsufficientBalance", "NotConserved"));
     }
     Ok(())

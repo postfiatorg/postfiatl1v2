@@ -80,11 +80,8 @@ impl<T: LedgerRecord> Field for LedgerVec<T> {
             let mut current = Rows::new();
             self.all(tag, &mut current)?;
             mirror.compare_namespace(tag, &current, out);
-            if matches!(tag, 30 | 31) {
-                mirror.compare_namespace(tag + 24, &current, out);
-            }
             for (k, v) in current {
-                mirror.compare(k, Some(v), out);
+                mirror.compare_record(k, v, out)?;
             }
             return Ok(());
         };
@@ -98,10 +95,10 @@ impl<T: LedgerRecord> Field for LedgerVec<T> {
             }
         }
         for (k, v) in current {
-            if mirror.rows.contains_key(&k) && !old.contains(&k) {
+            if k[0] != certificates::BODY && mirror.rows.contains_key(&k) && !old.contains(&k) {
                 return Err(bad("duplicate ledger record identity"));
             }
-            mirror.compare(k, Some(v), out);
+            mirror.compare_record(k, v, out)?;
         }
         Ok(())
     }
@@ -321,6 +318,18 @@ impl Mirror {
             out.insert(k, v);
         }
     }
+    fn compare_record(&self, k: Vec<u8>, v: Vec<u8>, out: &mut Changes) -> io::Result<()> {
+        if k[0] == certificates::BODY {
+            if let Some(existing) = self.rows.get(&k).or_else(|| out.get(&k)?.as_ref()) {
+                if *existing != v {
+                    return Err(bad("conflicting certificate bodies for digest"));
+                }
+                return Ok(());
+            }
+        }
+        self.compare(k, Some(v), out);
+        Ok(())
+    }
     /// Sum the balances on the union of account identities changed by either
     /// child. Every other balance is identical on both sides of conservation.
     pub fn changed_account_totals(
@@ -406,15 +415,13 @@ impl Mirror {
 
 macro_rules! schema {
     (
-        certificates { $($meta:literal + $cert:literal => $owner:ident,)* }
+        certificates { $($meta:literal => $owner:ident,)* }
         root_scalar { $($rtag:literal => $rfield:ident,)* }
         $($kind:ident { $($tag:literal => $field:ident,)* })*
     ) => {
         pub const FIELDS: &[(u8, &str, &str)] = &[
-            $(
-                ($meta, stringify!($owner), "certified vector"),
-                ($cert, concat!(stringify!($owner), ".certificate"), "certificate"),
-            )*
+            (certificates::BODY, "fastpay_certificate", "certificate"),
+            $(($meta, stringify!($owner), "certified vector"),)*
             $(($rtag, stringify!($rfield), "root_scalar"),)*
             $($(($tag, stringify!($field), stringify!($kind)),)*)*
         ];
@@ -437,11 +444,11 @@ macro_rules! schema {
                 #[deny(unreachable_patterns)]
                 match *tag {
                     $(
-                        $meta => certificates::restore(&mut ledger.$owner, suffix, v, $cert, rows)?,
-                        $cert => {}
+                        $meta => certificates::restore(&mut ledger.$owner, suffix, v, rows)?,
                     )*
                     $($rtag => root_scalar_restore(&mut ledger.$rfield, suffix, v)?,)*
                     $($($tag => ledger.$field.restore(suffix, v)?,)*)*
+                    certificates::BODY => {}
                     tag if order::is_order_tag(tag) => {}
                     _ => return Err(bad("unknown ledger field")),
                 }
@@ -463,6 +470,7 @@ macro_rules! schema {
             $($(ledger.$field.changes($tag, mirror, &mut delta)?;)*)*
             $(root_scalar_changes(&ledger.$rfield, $rtag, mirror, &mut delta)?;)*
             $(ledger.$owner.changes($meta, mirror, &mut delta)?;)*
+            certificates::remove_unreferenced(ledger, mirror, &mut delta)?;
             order::changes(ledger,mirror,&mut delta)?;
             Ok(delta)
         }
@@ -479,8 +487,8 @@ macro_rules! schema {
 }
 schema! {
     certificates {
-        30 + 54 => fastpay_recovery_reveals,
-        31 + 55 => fastpay_version_fences,
+        30 => fastpay_recovery_reveals,
+        31 => fastpay_version_fences,
     }
     root_scalar {
         57 => everyday_retirement_height,

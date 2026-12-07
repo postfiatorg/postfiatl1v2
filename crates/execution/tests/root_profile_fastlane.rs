@@ -1,5 +1,8 @@
 #![cfg(feature = "new-devnet-accounts")]
 
+#[path = "../../types/test_support/validator_registrations.rs"]
+mod registrations;
+
 use postfiat_crypto_provider::{bytes_to_hex, signature};
 use postfiat_execution::fastswap_bridge::execute_fastlane_deposit_with_compatibility;
 use postfiat_types::root_accounts::{
@@ -25,6 +28,7 @@ fn guarded_fastlane_deposit_and_first_retired_block_use_the_root_sequence() {
         }],
         threshold: 1,
     });
+    registrations::register(&mut genesis).unwrap();
     let compatibility =
         postfiat_execution::AssetExecutionCompatibility::strict().with_account_profile(&genesis);
     let mut ledger = LedgerState::new(vec![]);

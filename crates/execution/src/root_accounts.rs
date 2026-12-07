@@ -464,10 +464,7 @@ pub(super) fn recoverable_object(
     let object = &ledger.owned_objects[idx];
     let key = postfiat_crypto_provider::hex_to_bytes(&object.owner_pubkey_hex).ok()?;
     if let Some(descriptor) = postfiat_types::root_accounts::object_key::ObjectKey::decode(&key) {
-        if descriptor.owner.to_string() != op.account
-            || !ledger.everyday_retired(height)
-            || ledger.allows_appointment(descriptor.scheme, height)
-        {
+        if descriptor.owner.to_string() != op.account || !ledger.everyday_retired(height) {
             return None;
         }
     } else {

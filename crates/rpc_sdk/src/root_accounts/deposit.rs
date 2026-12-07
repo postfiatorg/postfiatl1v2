@@ -53,6 +53,11 @@ pub struct Approval {
 }
 
 pub fn approve(key: &EverydayBackup, epoch: u64, input: Input) -> Result<Approval> {
+    if matches!(input, Input::Owned(_)) {
+        return Err(
+            "FastPay owned deposits use everyday signing and `wrap-cosign` / `cosign_owned_deposit`, not `approve-deposit`",
+        );
+    }
     let pair = key.restore()?;
     if epoch == 0 || input.parts().2 != pair.public_key {
         return Err("deposit source must match the everyday key");
@@ -83,6 +88,11 @@ pub fn sign(
     input: Input,
     approval: Option<&[u8]>,
 ) -> Result<FastLanePrimaryTransactionV1> {
+    if matches!(input, Input::Owned(_)) {
+        return Err(
+            "FastPay owned deposits use everyday signing and `wrap-cosign` / `cosign_owned_deposit`, not `cosign-deposit`/`recover-deposit`",
+        );
+    }
     let input = input.for_root(epoch, Some(hash))?;
     let (chain, owner, primary) = input.parts();
     let d = Domain {
@@ -157,7 +167,9 @@ pub fn sign(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use postfiat_types::{root_accounts::EverydayIntent, FastSwapOpaqueHashV1};
+    use postfiat_types::{
+        root_accounts::EverydayIntent, FastAssetIdV1, FastAssetRuleHashV1, FastSwapOpaqueHashV1,
+    };
 
     #[test]
     fn prepared_deposit_can_be_cosigned_after_key_replacement() {
@@ -170,28 +182,57 @@ mod tests {
         let root = RootBackup::generate(&domain).unwrap();
         let day = EverydayBackup::generate().unwrap();
         let public = day.restore().unwrap().public_key;
-        let deposit = OwnedDepositV1 {
+        let chain = FastSwapChainDomainV1 {
+            chain_id: domain.chain_id.clone(),
+            genesis_hash: FastSwapOpaqueHashV1(domain.genesis),
+            protocol_version: 1,
+        };
+        let owned = OwnedDepositV1 {
             everyday_intent: Some(EverydayIntent {
                 chain_hash: domain.chain_hash,
                 epoch: 6,
             }),
-            domain: FastSwapChainDomainV1 {
-                chain_id: domain.chain_id.clone(),
-                genesis_hash: FastSwapOpaqueHashV1(domain.genesis),
-                protocol_version: 1,
-            },
+            domain: chain.clone(),
             source_address: root.address.to_string(),
             source_pubkey: public.clone(),
             sequence: 9,
             fee_pft: 500,
-            destination_owner_pubkey: public,
+            destination_owner_pubkey: public.clone(),
             asset: "PFT".into(),
             amount_atoms: 200,
             valid_through_height: 50,
             nonce: [4; 32],
         };
-        assert!(approve(&day, 5, Input::Owned(deposit.clone())).is_err());
-        let approval = approve(&day, 6, Input::Owned(deposit.clone())).unwrap();
+        // FastPay OwnedDeposit must use everyday signing + wrap-cosign / cosign_owned_deposit.
+        let owned_approve_err = approve(&day, 6, Input::Owned(owned.clone()))
+            .err()
+            .expect("OwnedDeposit must be rejected by approve-deposit");
+        assert!(owned_approve_err.contains("wrap-cosign"));
+        let owned_sign_err = sign(&root, domain.chain_hash, 6, Input::Owned(owned), None)
+            .err()
+            .expect("OwnedDeposit must be rejected by cosign-deposit/recover-deposit");
+        assert!(owned_sign_err.contains("wrap-cosign"));
+
+        // FastSwap bridge Deposit continues to use DepositWitness through approve + sign.
+        let lane = FastLaneDepositV1 {
+            everyday_intent: Some(EverydayIntent {
+                chain_hash: domain.chain_hash,
+                epoch: 6,
+            }),
+            domain: chain,
+            source_address: root.address.to_string(),
+            source_pubkey: public.clone(),
+            sequence: 9,
+            fee_pft: 500,
+            destination_owner_pubkey: public,
+            destination_holder_permit_id: None,
+            asset_id: FastAssetIdV1::native_pft(),
+            asset_rule_hash: FastAssetRuleHashV1([0; 48]),
+            amount_atoms: 200,
+            nonce: [4; 32],
+        };
+        assert!(approve(&day, 5, Input::Lane(lane.clone())).is_err());
+        let approval = approve(&day, 6, Input::Lane(lane.clone())).unwrap();
         assert!(sign(
             &root,
             ChainHash::Sha3_384,
@@ -208,10 +249,10 @@ mod tests {
             Some(&approval.signature),
         )
         .unwrap();
-        let FastLanePrimaryOperationV1::OwnedDeposit { signed } = dual.operation else {
-            panic!("expected owned deposit")
+        let FastLanePrimaryOperationV1::Deposit { signed } = dual.operation else {
+            panic!("expected fastlane deposit")
         };
-        let mut expected = deposit;
+        let mut expected = lane;
         expected.everyday_intent = None;
         assert_eq!(signed.deposit, expected);
         assert_eq!(

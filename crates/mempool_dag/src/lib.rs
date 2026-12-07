@@ -442,9 +442,23 @@ fn account_verification_units(batch: &TransactionBatch) -> u64 {
                 everyday_work(id)
             }
         };
+    let owned_deposit_work = |id: &str, signature: &[u8]| {
+        if id == ROOT.algorithm_id() {
+            deposit_work(id, signature)
+        } else {
+            let base = everyday_work(id);
+            if signature.len() > postfiat_types::root_accounts::EVERYDAY.signature_len() {
+                base.saturating_add(ROOT_VERIFY_FEE)
+            } else {
+                base
+            }
+        }
+    };
     for tx in &batch.fastlane_primary_transactions {
         units += match &tx.operation {
-            Lane::OwnedDeposit { signed } => deposit_work(&signed.algorithm_id, &signed.signature),
+            Lane::OwnedDeposit { signed } => {
+                owned_deposit_work(&signed.algorithm_id, &signed.signature)
+            }
             Lane::Deposit { signed } => deposit_work(&signed.algorithm_id, &signed.signature),
             Lane::Redeem { signed } => signed.exit_effects_qc.votes.len() as u64,
             Lane::AnchorCheckpoint { certificate } => certificate.votes.len() as u64,
@@ -2205,5 +2219,69 @@ mod tests {
         loaded.transactions.push(signed(1));
         assert!(reference_for_batch(&domain, &loaded).is_err());
         assert!(build_heartbeat_batch(&domain, 0).is_err());
+    }
+
+    #[test]
+    fn guarded_owned_deposit_charges_root_verification_work_budget() {
+        use postfiat_types::root_accounts::{EVERYDAY, ROOT, ROOT_VERIFY_FEE};
+        use postfiat_types::{
+            FastLanePrimaryOperationV1, FastLanePrimaryTransactionV1, FastSwapChainDomainV1,
+            FastSwapOpaqueHashV1, OwnedDepositV1, SignedOwnedDepositV1,
+        };
+        use std::num::NonZeroU32;
+
+        let mut domain = batch_domain("postfiat-local");
+        domain.root_accounts = true;
+
+        let make_batch = |sig_len: usize| {
+            let deposit = OwnedDepositV1 {
+                everyday_intent: None,
+                domain: FastSwapChainDomainV1 {
+                    chain_id: domain.chain_id.clone(),
+                    genesis_hash: FastSwapOpaqueHashV1([0x11; 48]),
+                    protocol_version: domain.protocol_version,
+                },
+                source_address: "pft_source".to_string(),
+                source_pubkey: vec![0x11; EVERYDAY.public_key_len()],
+                sequence: 1,
+                asset: "PFT".to_string(),
+                amount_atoms: 1_000,
+                fee_pft: 10,
+                destination_owner_pubkey: vec![0x22; EVERYDAY.public_key_len()],
+                valid_through_height: 50,
+                nonce: [0x44; 32],
+            };
+            let tx = FastLanePrimaryTransactionV1 {
+                operation: FastLanePrimaryOperationV1::OwnedDeposit {
+                    signed: SignedOwnedDepositV1 {
+                        deposit,
+                        algorithm_id: EVERYDAY.algorithm_id().to_string(),
+                        signature: vec![0x33; sig_len],
+                    },
+                },
+            };
+            let mut batch = TransactionBatch::new("fixture", Vec::new());
+            batch.fastlane_primary_transactions.push(tx);
+            batch
+        };
+
+        let unguarded = make_batch(EVERYDAY.signature_len());
+        let guarded = make_batch(EVERYDAY.signature_len() + ROOT.signature_len());
+
+        // Unguarded: 1 everyday verify * 2 = 2 units.
+        // Guarded: (1 everyday verify + 128 ROOT verify) * 2 = 258 units.
+        assert_eq!(account_verification_units(&unguarded), 2);
+        assert_eq!(account_verification_units(&guarded), 258);
+
+        // Two unoccupied protective edit slots reserve 2 * (4 * ROOT_VERIFY_FEE) = 1024 units.
+        let reserved_edit_units = (2 * 4 * ROOT_VERIFY_FEE) as u32;
+        domain.account_verification_units = NonZeroU32::new(258 + reserved_edit_units);
+        assert!(check_account_budget_with_edits(&domain, &guarded, |_| true).is_ok());
+
+        domain.account_verification_units = NonZeroU32::new(257 + reserved_edit_units);
+        assert!(check_account_budget_with_edits(&domain, &guarded, |_| true)
+            .unwrap_err()
+            .to_string()
+            .contains("verification budget"));
     }
 }

@@ -714,6 +714,14 @@ pub fn parent(store: &NodeStore, genesis: &Genesis) -> io::Result<Arc<LedgerStat
     with_runtime(store, genesis, |runtime| Ok(runtime.ledger.clone()))
 }
 
+#[cfg(test)]
+pub(crate) fn durable_view(
+    store: &NodeStore,
+    genesis: &Genesis,
+) -> io::Result<postfiat_state_engine::View> {
+    with_runtime(store, genesis, |runtime| runtime.db.view())
+}
+
 pub(crate) fn prepare_commit(
     store: &NodeStore,
     genesis: &Genesis,

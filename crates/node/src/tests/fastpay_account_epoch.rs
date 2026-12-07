@@ -1045,6 +1045,69 @@ fn exercise_independent_object(
     let committed = ledger.clone();
     assert!(!control(&mut ledger, wire, cutoff + 2).accepted);
     assert_eq!(ledger, committed);
+
+    // High #1 regression: a persisted SUCCESSOR-scheme ObjectKey remains cold-recoverable
+    // after FastPay retirement H, while an active FastPay version reservation still blocks it.
+    let successor_obj = OwnedObject {
+        id: "aa".repeat(32),
+        version: 1,
+        asset: "PFT".into(),
+        owner_pubkey_hex: bytes_to_hex(&fresh),
+        owner_address: Some(account.clone()),
+        value: 5_000,
+    };
+    ledger.owned_objects.push(successor_obj.clone());
+    let successor_spend = sign_order(&new_key, &fresh, &successor_obj, 4, cutoff + 1);
+    assert!(admit(&ledger, &successor_spend, cutoff + 1).is_err());
+
+    let successor_terms = RecoverOwnedObject {
+        account: account.clone(),
+        epoch: 4,
+        input: OwnedObjectRef {
+            id: successor_obj.id.clone(),
+            version: successor_obj.version,
+        },
+        asset: successor_obj.asset.clone(),
+        amount: successor_obj.value,
+        rebind_descriptor: None,
+    };
+    let reserved_fence = postfiat_types::FastPayVersionFenceV1 {
+        schema: postfiat_types::FASTPAY_VERSION_FENCE_SCHEMA_V1.into(),
+        operation: postfiat_types::FastPayOperationKindV1::Transfer,
+        origin: postfiat_types::FastPayFenceOriginV1::OrderedRecovery,
+        committee_epoch: 1,
+        registry_root: "00".repeat(48),
+        lock_id: "11".repeat(48),
+        inputs: vec![successor_terms.input.clone()],
+        decision: postfiat_types::FastPayRecoveryDecisionV1::Cancelled,
+        certificate: None,
+        decided_at_height: cutoff,
+        next_versions: vec![OwnedObjectRef {
+            id: successor_obj.id.clone(),
+            version: successor_obj.version + 1,
+        }],
+    };
+    ledger.fastpay_version_fences.push(reserved_fence);
+    let reserved_before = ledger.clone();
+    let recover_wire = sign_owned_recovery(root, domain, successor_terms, 6, 2000).unwrap();
+    assert!(!control(&mut ledger, recover_wire.clone(), cutoff + 1).accepted);
+    assert_eq!(ledger, reserved_before);
+
+    ledger.fastpay_version_fences.pop();
+    let balance_before = ledger.account(&account).unwrap().balance;
+    let receipt = control(&mut ledger, recover_wire, cutoff + 1);
+    assert!(receipt.accepted, "{receipt:?}");
+    assert_eq!(
+        ledger.account(&account).unwrap().balance,
+        balance_before + successor_obj.value - 2000
+    );
+    assert!(
+        !ledger
+            .owned_objects
+            .iter()
+            .any(|item| item.id == successor_obj.id),
+        "cold recovery must consume the persisted SUCCESSOR ObjectKey object"
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1878,5 +1941,142 @@ fn persisted_profile_checkpoint_checks_each_header_commitment() {
     }
     store.write_blocks(&original).unwrap();
     assert!(verify().unwrap().verified);
+    fs::remove_dir_all(parent).unwrap();
+}
+
+#[test]
+fn issued_asset_owned_deposit_mempool_admission_checks_trustline_not_pft_principal() {
+    let parent = unique_test_dir("issued-owned-deposit-mempool");
+    fs::create_dir_all(&parent).unwrap();
+    let dir = parent.join("node");
+    let backup = parent.join("test-faucet.json");
+    let mut genesis = Genesis::new("issued-owned-deposit-mempool");
+    genesis.root_account_hash = Some(ChainHash::Sha3_384);
+    let (_, members) = registrations::register(&mut genesis).unwrap();
+    init_with_genesis_and_faucet(
+        dir.clone(),
+        "validator-0".into(),
+        genesis.clone(),
+        GenesisFaucetKeyTarget::WriteOutsideDataDir(backup.clone()),
+    )
+    .unwrap();
+    let key = &members[0].0;
+    write_validator_key_file(
+        &dir.join(VALIDATOR_KEYS_FILE),
+        &ValidatorKeyFile {
+            validators: vec![ValidatorKeyRecord {
+                node_id: "validator-0".into(),
+                algorithm_id: key.scheme.algorithm_id().into(),
+                public_key_hex: bytes_to_hex(&key.public_key),
+                private_key_hex: bytes_to_hex(&key.private_key),
+            }],
+        },
+    )
+    .unwrap();
+    let domain = Domain {
+        chain_hash: ChainHash::Sha3_384,
+        chain_id: genesis.chain_id.clone(),
+        genesis: hex_to_bytes(&genesis_hash(&genesis))
+            .unwrap()
+            .try_into()
+            .unwrap(),
+        protocol_version: genesis.protocol_version,
+    };
+    let root: RootBackup = serde_json::from_slice(&fs::read(backup).unwrap()).unwrap();
+    let wallet = EverydayBackup::generate().unwrap();
+    let appointment = wallet.consent(&domain, root.address, 0).unwrap();
+    let tx = sign_control(&root, &domain, Operation::Appoint(appointment), 1, 0, 1500).unwrap();
+    commit_control(&dir, std::str::from_utf8(&tx).unwrap());
+
+    let store = NodeStore::new(&dir);
+    let mut ledger = store.read_ledger().unwrap();
+    let holder = root.address.to_string();
+    let issuer = RootAddress([9; 32]).to_string();
+    let asset = AssetDefinition::new(&genesis.chain_id, &issuer, "WRP", 1, 0).unwrap();
+    let asset_id = asset.asset_id.clone();
+    ledger.asset_definitions.push(asset);
+    let mut line = TrustLine::new(&holder, &issuer, &asset_id, 100_000, 0).unwrap();
+    line.balance = 100_000;
+    ledger.trustlines.push(line);
+
+    let fee_pft = 500u64;
+    let reserve = postfiat_execution::ACCOUNT_RESERVE;
+    ledger.account_mut(&holder).unwrap().balance = reserve + fee_pft;
+    store.write_ledger(&ledger).unwrap();
+
+    let everyday = wallet.restore().unwrap();
+    let genesis_bytes: [u8; 48] = hex_to_bytes(&genesis_hash(&genesis))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let make_deposit = |amount_atoms: u64, seq: u64, nonce_byte: u8| {
+        let deposit = OwnedDepositV1 {
+            everyday_intent: None,
+            domain: FastSwapChainDomainV1 {
+                chain_id: genesis.chain_id.clone(),
+                genesis_hash: FastSwapOpaqueHashV1(genesis_bytes),
+                protocol_version: genesis.protocol_version,
+            },
+            source_address: holder.clone(),
+            source_pubkey: everyday.public_key.clone(),
+            sequence: seq,
+            asset: asset_id.clone(),
+            amount_atoms,
+            fee_pft,
+            destination_owner_pubkey: everyday.public_key.clone(),
+            valid_through_height: 100,
+            nonce: [nonce_byte; 32],
+        };
+        let sig = signature::sign(
+            EVERYDAY,
+            &everyday.private_key,
+            &everyday_lane_context(OWNED_DEPOSIT_CONTEXT_V1, 1),
+            &deposit.signing_bytes().unwrap(),
+        )
+        .unwrap();
+        let signed = SignedOwnedDepositV1 {
+            deposit,
+            algorithm_id: EVERYDAY.algorithm_id().into(),
+            signature: sig,
+        };
+        FastLanePrimaryTransactionV1 {
+            operation: FastLanePrimaryOperationV1::OwnedDeposit { signed },
+        }
+    };
+
+    // Modest PFT balance (reserve + fee_pft << 100_000 principal) must admit funded issued wrap.
+    let valid = make_deposit(100_000, 1, 1);
+    let admitted = admit_fastlane_primary_to_mempool(&dir, valid.clone()).unwrap();
+    assert_eq!(admitted.transaction, valid);
+
+    // Clear mempool before negative checks.
+    let mut mempool = store.read_mempool().unwrap();
+    mempool.pending_fastlane_primary.clear();
+    store.write_mempool(&mempool).unwrap();
+
+    // Principal above trustline balance must be refused.
+    let over_trustline = make_deposit(100_001, 1, 2);
+    assert!(admit_fastlane_primary_to_mempool(&dir, over_trustline).is_err());
+
+    // PFT balance below reserve + fee_pft must be refused.
+    let mut low_pft = ledger.clone();
+    low_pft.account_mut(&holder).unwrap().balance = reserve + fee_pft - 1;
+    store.write_ledger(&low_pft).unwrap();
+    assert!(admit_fastlane_primary_to_mempool(&dir, valid.clone()).is_err());
+
+    // Execution of the admitted wrap leaves PFT at ACCOUNT_RESERVE and debits the trustline.
+    let mut executed = ledger.clone();
+    let receipt =
+        crate::execution_actions::execute_fastlane_primary_for_chain(&genesis, &mut executed, &valid, 2);
+    assert!(receipt.accepted, "{receipt:?}");
+    assert_eq!(executed.account(&holder).unwrap().balance, reserve);
+    assert_eq!(
+        executed
+            .trustline_for_account_asset(&holder, &asset_id)
+            .unwrap()
+            .balance,
+        0
+    );
+
     fs::remove_dir_all(parent).unwrap();
 }

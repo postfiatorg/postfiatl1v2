@@ -424,6 +424,44 @@ fn encode_signed_order(signed: &SignedOwnedTransferOrderV3) -> Result<Vec<u8>, S
     Ok(out)
 }
 
+fn valid_fastpay_v2_owner_key(
+    raw: &[u8],
+    scheme: postfiat_crypto_provider::SignatureScheme,
+) -> bool {
+    if raw.len() == scheme.public_key_len() {
+        return true;
+    }
+    #[cfg(feature = "new-devnet-accounts")]
+    if scheme == postfiat_types::root_accounts::EVERYDAY {
+        return postfiat_types::root_accounts::object_key::ObjectKey::decode(raw).is_some_and(
+            |descriptor| descriptor.scheme == postfiat_types::root_accounts::EVERYDAY,
+        );
+    }
+    false
+}
+
+fn is_root_profile_owner_key_hex(owner_pubkey_hex: &str) -> bool {
+    #[cfg(feature = "new-devnet-accounts")]
+    {
+        let everyday = postfiat_types::root_accounts::EVERYDAY;
+        if owner_pubkey_hex.len() == everyday.public_key_len() * 2 {
+            return true;
+        }
+        return postfiat_crypto_provider::hex_to_bytes(owner_pubkey_hex)
+            .ok()
+            .and_then(|raw| {
+                postfiat_types::root_accounts::object_key::ObjectKey::decode(&raw)
+                    .map(|descriptor| descriptor.scheme == everyday)
+            })
+            .unwrap_or(false);
+    }
+    #[cfg(not(feature = "new-devnet-accounts"))]
+    {
+        let _ = owner_pubkey_hex;
+        false
+    }
+}
+
 fn decode_signed_order(
     buf: &[u8],
     scheme: postfiat_crypto_provider::SignatureScheme,
@@ -442,7 +480,7 @@ fn decode_signed_order(
         match num {
             1 => {
                 let raw = wire_bytes(&val, "order.owner_pubkey")?;
-                if raw.len() != scheme.public_key_len() {
+                if !valid_fastpay_v2_owner_key(raw, scheme) {
                     return Err(format!(
                         "owner_pubkey size does not match {scheme:?}, got {}",
                         raw.len()
@@ -489,7 +527,7 @@ fn decode_signed_order(
                     match f {
                         1 => {
                             let raw = wire_bytes(&v, "output.owner_pubkey")?;
-                            if raw.len() != scheme.public_key_len() {
+                            if !valid_fastpay_v2_owner_key(raw, scheme) {
                                 return Err(format!(
                                     "output.owner_pubkey size does not match {scheme:?}"
                                 ));
@@ -633,10 +671,10 @@ pub fn encode_fastpay_rpc_v2_request_frame(req: &FastPayRpcV2Request) -> Result<
     let root_profile = cfg!(feature = "new-devnet-accounts")
         && match &req.payload {
             FastPayRpcV2MethodPayload::OwnedSignV3(order) => {
-                order.owner_pubkey_hex.len() == everyday.public_key_len() * 2
+                is_root_profile_owner_key_hex(&order.owner_pubkey_hex)
             }
             FastPayRpcV2MethodPayload::OwnedApplyV3Full(cert) => {
-                cert.owner_pubkey_hex.len() == everyday.public_key_len() * 2
+                is_root_profile_owner_key_hex(&cert.owner_pubkey_hex)
             }
             FastPayRpcV2MethodPayload::OwnedApplyV3Fast { votes, .. } => votes
                 .first()
@@ -1492,5 +1530,125 @@ mod tests {
             }
             let _ = decode_fastpay_rpc_v2_frame(&buf);
         }
+    }
+
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn fastpay_v2_accepts_canonical_everyday_object_key_and_rejects_successor_or_root_tail() {
+        use postfiat_types::root_accounts::{
+            object_key::ObjectKey, RootAddress, EVERYDAY, ROOT, SUCCESSOR,
+        };
+        use postfiat_types::{
+            FastPayOrderRecoveryV1, OwnedCertificateDomain, OwnedObjectRef, OwnedOutputSpec,
+            OwnedTransferCertificateV3, OwnedTransferOrderV3, SignedOwnedTransferOrderV3,
+            FASTPAY_ORDER_RECOVERY_SCHEMA_V1, OWNED_CERTIFICATE_DOMAIN_SCHEMA_V2,
+        };
+
+        let everyday_descriptor = ObjectKey::encode(
+            RootAddress([7; 32]),
+            EVERYDAY,
+            &vec![0x42; EVERYDAY.public_key_len()],
+        )
+        .unwrap();
+        let everyday_descriptor_hex = postfiat_crypto_provider::bytes_to_hex(&everyday_descriptor);
+
+        let make_order = |owner_pubkey_hex: String| OwnedTransferOrderV3 {
+            domain: OwnedCertificateDomain {
+                schema: OWNED_CERTIFICATE_DOMAIN_SCHEMA_V2.into(),
+                chain_id: "postfiat-devnet".into(),
+                genesis_hash: "11".repeat(48),
+                protocol_version: 1,
+                registry_id: "44".repeat(48),
+            },
+            recovery: FastPayOrderRecoveryV1 {
+                owner_key_epoch: Some(1),
+                schema: FASTPAY_ORDER_RECOVERY_SCHEMA_V1.into(),
+                committee_epoch: 1,
+                lock_id: "22".repeat(48),
+                valid_from_height: 10,
+                expires_at_height: 15,
+                recovery_closes_at_height: 20,
+            },
+            inputs: vec![OwnedObjectRef {
+                id: "obj-1".into(),
+                version: 0,
+            }],
+            outputs: vec![OwnedOutputSpec {
+                asset: "PFT".into(),
+                owner_pubkey_hex,
+                value: 100,
+            }],
+            fee: 1,
+            nonce: 1,
+            memos: Vec::new(),
+        };
+
+        let bare_sig_hex = "ab".repeat(EVERYDAY.signature_len());
+        let sign_req = FastPayRpcV2Request {
+            request_id: 42,
+            validator_id: "validator-0".into(),
+            payload: FastPayRpcV2MethodPayload::OwnedSignV3(SignedOwnedTransferOrderV3 {
+                order: make_order(everyday_descriptor_hex.clone()),
+                owner_pubkey_hex: everyday_descriptor_hex.clone(),
+                owner_signature_hex: bare_sig_hex.clone(),
+            }),
+        };
+        let frame = encode_fastpay_rpc_v2_request_frame(&sign_req).unwrap();
+        assert_eq!(
+            decode_fastpay_rpc_v2_frame_for_scheme(&frame, EVERYDAY),
+            Ok(sign_req)
+        );
+
+        let full_req = FastPayRpcV2Request {
+            request_id: 43,
+            validator_id: "validator-0".into(),
+            payload: FastPayRpcV2MethodPayload::OwnedApplyV3Full(OwnedTransferCertificateV3 {
+                order: make_order(everyday_descriptor_hex.clone()),
+                owner_pubkey_hex: everyday_descriptor_hex.clone(),
+                owner_signature_hex: bare_sig_hex.clone(),
+                votes: vec![OwnedTransferVote {
+                    validator_id: "validator-0".into(),
+                    signature_hex: "cd".repeat(EVERYDAY.signature_len()),
+                }],
+            }),
+        };
+        let full_frame = encode_fastpay_rpc_v2_request_frame(&full_req).unwrap();
+        assert_eq!(
+            decode_fastpay_rpc_v2_frame_for_scheme(&full_frame, EVERYDAY),
+            Ok(full_req)
+        );
+
+        // A SUCCESSOR ObjectKey descriptor must be refused on the EVERYDAY FastPay v2 surface.
+        let successor_descriptor = ObjectKey::encode(
+            RootAddress([7; 32]),
+            SUCCESSOR,
+            &vec![0x55; SUCCESSOR.public_key_len()],
+        )
+        .unwrap();
+        let successor_hex = postfiat_crypto_provider::bytes_to_hex(&successor_descriptor);
+        let successor_req = FastPayRpcV2Request {
+            request_id: 44,
+            validator_id: "validator-0".into(),
+            payload: FastPayRpcV2MethodPayload::OwnedSignV3(SignedOwnedTransferOrderV3 {
+                order: make_order(successor_hex.clone()),
+                owner_pubkey_hex: successor_hex,
+                owner_signature_hex: bare_sig_hex,
+            }),
+        };
+        let successor_frame = encode_fastpay_rpc_v2_request_frame(&successor_req).unwrap();
+        assert!(decode_fastpay_rpc_v2_frame_for_scheme(&successor_frame, EVERYDAY).is_err());
+
+        // Appending an SLH-DSA root co-sign tail to an in-lane FastPay v2 order must be refused.
+        let tail_req = FastPayRpcV2Request {
+            request_id: 45,
+            validator_id: "validator-0".into(),
+            payload: FastPayRpcV2MethodPayload::OwnedSignV3(SignedOwnedTransferOrderV3 {
+                order: make_order(everyday_descriptor_hex.clone()),
+                owner_pubkey_hex: everyday_descriptor_hex,
+                owner_signature_hex: "ab".repeat(EVERYDAY.signature_len() + ROOT.signature_len()),
+            }),
+        };
+        let tail_frame = encode_fastpay_rpc_v2_request_frame(&tail_req).unwrap();
+        assert!(decode_fastpay_rpc_v2_frame_for_scheme(&tail_frame, EVERYDAY).is_err());
     }
 }

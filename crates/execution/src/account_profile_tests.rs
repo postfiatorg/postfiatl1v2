@@ -37,15 +37,101 @@ pub(crate) fn fixture_profile(mut genesis: Genesis) -> Genesis {
 
 #[cfg(feature = "new-devnet-accounts")]
 fn install_fixture_governance(genesis: &mut Genesis) {
+    use postfiat_crypto_provider::signature;
     use postfiat_types::root_accounts::{GovernanceMember, GovernanceRoster};
-    static ROSTER: std::sync::OnceLock<GovernanceRoster> = std::sync::OnceLock::new();
-    genesis.account_governance = Some(ROSTER.get_or_init(|| {
-        let key = postfiat_crypto_provider::signature::root_key_from_seeds(&[193; 96]);
-        GovernanceRoster {
-            members: vec![GovernanceMember { id: "fixture-governor".into(), public_key_hex: bytes_to_hex(&key.public_key) }],
-            threshold: 1,
+    use postfiat_types::validator_profile::{
+        ProfileGovernanceKey, ValidatorBinding, ValidatorGenesis, ValidatorRegistration, ACTIVE,
+        EMERGENCY, REGISTRATION_CONTEXT,
+    };
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    static ROSTER: OnceLock<GovernanceRoster> = OnceLock::new();
+    genesis.account_governance = Some(
+        ROSTER
+            .get_or_init(|| {
+                let key = signature::root_key_from_seeds(&[193; 96]);
+                GovernanceRoster {
+                    members: vec![GovernanceMember {
+                        id: "fixture-governor".into(),
+                        public_key_hex: bytes_to_hex(&key.public_key),
+                    }],
+                    threshold: 1,
+                }
+            })
+            .clone(),
+    );
+    genesis.consensus_v2_activation_height = Some(1);
+    genesis.compact_vote_activation_height = Some(1);
+    if genesis.validator_profile.is_some() {
+        return;
+    }
+    let cache_key = genesis.to_json().expect("fixture genesis JSON");
+    static PROFILES: OnceLock<Mutex<HashMap<String, ValidatorGenesis>>> = OnceLock::new();
+    let cache = PROFILES.get_or_init(Default::default);
+    if let Some(cached) = cache.lock().unwrap().get(&cache_key).cloned() {
+        genesis.validator_profile = Some(cached);
+        return;
+    }
+    let gov = signature::root_key_from_seeds(&[194; 96]);
+    let mut profile = ValidatorGenesis {
+        nonce_hex: bytes_to_hex(&gov.public_key[..32]),
+        validators: vec![],
+        governance: vec![ProfileGovernanceKey {
+            member_id: "fixture-council-0".into(),
+            public_key: bytes_to_hex(&gov.public_key),
+        }],
+        governance_threshold: 1,
+    };
+    let mut keys = vec![];
+    let mut ids = (0..genesis.validator_count)
+        .map(|i| format!("validator-{i}"))
+        .collect::<Vec<_>>();
+    ids.sort();
+    for (i, id) in ids.into_iter().enumerate() {
+        let mut active_seed = [0u8; 32];
+        active_seed[0] = 0xa0u8.wrapping_add(i as u8);
+        let active = signature::keygen_from_seed(ACTIVE, &active_seed).unwrap();
+        let mut emergency_seed = [0u8; 96];
+        emergency_seed[0] = 0xb0u8.wrapping_add(i as u8);
+        let emergency = signature::root_key_from_seeds(&emergency_seed);
+        let mut link_seed = [0u8; 96];
+        link_seed[0] = 0xc0u8.wrapping_add(i as u8);
+        let link = signature::root_key_from_seeds(&link_seed);
+        profile.validators.push(ValidatorRegistration {
+            binding: ValidatorBinding {
+                validator_id: id,
+                vote_key: bytes_to_hex(&active.public_key),
+                emergency_key: bytes_to_hex(&emergency.public_key),
+                link_key: bytes_to_hex(&link.public_key),
+            },
+            vote_proof: String::new(),
+            emergency_proof: String::new(),
+            link_proof: String::new(),
+        });
+        keys.push((active, emergency, link));
+    }
+    let descriptor = profile.descriptor_digest(genesis).unwrap();
+    for (m, (active, emergency, link)) in profile.validators.iter_mut().zip(&keys) {
+        for (slot, scheme, key, proof) in [
+            (0, ACTIVE, active, &mut m.vote_proof),
+            (2, EMERGENCY, emergency, &mut m.emergency_proof),
+            (3, EMERGENCY, link, &mut m.link_proof),
+        ] {
+            let msg = ValidatorGenesis::registration_message(
+                &genesis.chain_id,
+                &descriptor,
+                &m.binding,
+                slot,
+            )
+            .unwrap();
+            *proof = bytes_to_hex(
+                &signature::sign(scheme, &key.private_key, REGISTRATION_CONTEXT, &msg).unwrap(),
+            );
         }
-    }).clone());
+    }
+    cache.lock().unwrap().insert(cache_key, profile.clone());
+    genesis.validator_profile = Some(profile);
 }
 
 pub(crate) fn fixture_algorithm() -> &'static str {
@@ -507,6 +593,11 @@ fn probe_asset_fixture(
     let mut unsigned: UnsignedAssetTransaction = serde_json::from_value(fields).unwrap();
     unsigned.genesis_hash = genesis_hash(&genesis);
     unsigned.signature_algorithm_id = EVERYDAY.algorithm_id().into();
+    if let AssetTransactionOperation::PftlUniswapRouteInitV2(op) = &mut unsigned.operation {
+        if let Some(root) = committee_roots.get(&op.ethereum_verification_policy.committee_root) {
+            op.ethereum_verification_policy.committee_root = *root;
+        }
+    }
     let event = match &mut unsigned.operation {
         AssetTransactionOperation::PftlUniswapDestinationConsume(op) => op.external_event_proof.as_mut(),
         AssetTransactionOperation::PftlUniswapRefundSource(op) => op.external_event_proof.as_mut(),
@@ -515,16 +606,52 @@ fn probe_asset_fixture(
     };
     if let Some(proof) = event {
         let mut checkpoint = proof.checkpoint_certificate.checkpoint.clone();
+        if let Some(updated_root) = committee_roots.get(&checkpoint.committee_root) {
+            checkpoint.committee_root = *updated_root;
+        }
         let Some(committee) = trial.fastswap_committees.iter().find(|committee|
             committee.domain.committee_root == checkpoint.committee_root
             && committee.domain.committee_epoch == checkpoint.authority_epoch) else { return; };
         // Only the four deterministic keys of the local Ethereum receipt fixture
         // can attest its unchanged receipts root on this new fixture chain.
-        let keys: Vec<_> = (0_u8..4).map(|i| ml_dsa_65_keygen_from_seed(&[0x91 + i; 32])).collect();
+        let keys: Vec<_> = (0_u8..4)
+            .map(|i| {
+                let legacy = ml_dsa_65_keygen_from_seed(&[0x91 + i; 32]);
+                let seed = postfiat_crypto_provider::hash_bytes(
+                    "fixture.ethereum.checkpoint.validator",
+                    &legacy.public_key,
+                );
+                postfiat_crypto_provider::signature::keygen_from_seed(
+                    postfiat_types::validator_profile::ACTIVE,
+                    seed[..32].try_into().unwrap(),
+                )
+                .unwrap()
+            })
+            .collect();
         if committee.validators.len() != keys.len() || !committee.validators.iter().zip(&keys)
             .all(|(v, k)| v.public_key == k.public_key) { return; }
         checkpoint.pftl_domain = committee.domain.chain.clone();
-        proof.checkpoint_certificate = p0_ethereum_checkpoint_certificate(committee, &keys, checkpoint);
+        let votes = keys
+            .iter()
+            .enumerate()
+            .take(usize::from(committee.domain.quorum))
+            .map(|(index, key)| {
+                let mut vote = EthereumCheckpointVoteV1 {
+                    validator_id: committee.validators[index].validator_id.clone(),
+                    signature: Vec::new(),
+                };
+                let signing_bytes = vote.signing_bytes(&checkpoint).expect("checkpoint vote bytes");
+                vote.signature = postfiat_crypto_provider::signature::sign(
+                    postfiat_types::validator_profile::ACTIVE,
+                    &key.private_key,
+                    ETHEREUM_CHECKPOINT_VOTE_CONTEXT_V1,
+                    &signing_bytes,
+                )
+                .expect("checkpoint vote signature");
+                vote
+            })
+            .collect();
+        proof.checkpoint_certificate = EthereumCheckpointCertificateV1 { checkpoint, votes };
     }
     let mut signed = SignedAssetTransaction {
         unsigned,
@@ -831,9 +958,13 @@ fn check_seeded_lifecycle(
         serde_json::from_value(fixture["finality"].clone()).unwrap();
     finality.validate().unwrap();
     let verifier = finality.fast_ingress_verifier.as_ref().unwrap();
-    let bytes = hex_to_bytes(fixture["public_values_hex"].as_str().unwrap()).unwrap();
-    let values =
-        postfiat_types::PfUsdcBondedLifecyclePublicValuesV1::from_canonical_bytes(&bytes).unwrap();
+    let raw_bytes = hex_to_bytes(fixture["public_values_hex"].as_str().unwrap()).unwrap();
+    let mut values =
+        postfiat_types::PfUsdcBondedLifecyclePublicValuesV1::from_canonical_bytes(&raw_bytes)
+            .unwrap();
+    values.pftl_genesis_hash = genesis_hash(genesis);
+    values.seal().unwrap();
+    let bytes = values.canonical_bytes_without_commitment().unwrap();
     assert_eq!(values.pftl_genesis_hash, genesis_hash(genesis));
     assert_eq!(verifier.asset_id, asset.asset_id);
     let mut evidence = vault_bridge_evidence(10, "33");

@@ -541,7 +541,13 @@ impl Verifier {
             &recent,
             0,
         )?;
-        recent.push(block.clone());
+        // The restart clock consults headers. Keep the FastPay witness in the
+        // certified evidence, outside this separately persisted clock window.
+        recent.push(BlockRecord {
+            header: block.header.clone(),
+            receipt_ids: block.receipt_ids.clone(),
+            fastpay_pre_state_effects: Vec::new(),
+        });
         Ok(())
     }
 
@@ -549,7 +555,10 @@ impl Verifier {
         self.clock.lock().unwrap().clone()
     }
 
-    pub fn restore_clock(&self, clock: Vec<BlockRecord>) {
+    pub fn restore_clock(&self, mut clock: Vec<BlockRecord>) {
+        for block in &mut clock {
+            block.fastpay_pre_state_effects.clear();
+        }
         *self.clock.lock().unwrap() = clock;
     }
 
