@@ -552,4 +552,307 @@ mod tests {
             assert_eq!(compact_block_certificate_id("postfiat-compact-vote-vector",&"a".repeat(96),1,&evidence,&certificate,&set).unwrap(),expected);
         }
     }
+
+    const COMPACT_GENESIS_JSON: &str = r#"{"chain_id":"postfiat-compact-refusal-test","protocol_version":1,"validator_count":4,"native_supply_atoms":1000000000,"replicated_state_v2_activation_height":0,"consensus_v2_activation_height":1,"compact_vote_activation_height":1}"#;
+    const COMMITTEE_SIZE: usize = 4;
+    const QUORUM: usize = 3;
+    const BLOCK_HEIGHT: u64 = 3;
+    const SLOT_MISMATCH: &str = "compact vote slot or committee mismatch";
+    const NOT_ASCENDING: &str = "duplicate or out of order";
+
+    type CertificateChange = fn(&mut BlockCertificate);
+    type CertificateRefusal = (&'static str, CertificateChange, &'static str);
+
+    /// The refusal texts that differ between the apply path and the relay check.
+    struct VerifierReasons {
+        registry_root: &'static str,
+        below_quorum: &'static str,
+        scheme: &'static str,
+    }
+
+    fn compact_votes(certificate: &mut BlockCertificate) -> &mut CompactVoteSet {
+        let CertificateVotes::Compact { vote_set } = &mut certificate.votes else {
+            panic!("expected a compact block certificate")
+        };
+        vote_set
+    }
+
+    /// Gives the first vote another scheme's tag and a signature of that scheme's
+    /// length, so the codec accepts the set and only the registry's scheme refuses it.
+    fn retag(certificate: &mut BlockCertificate, scheme: SignatureScheme) {
+        let vote = &mut compact_votes(certificate).votes[0];
+        vote.scheme = scheme;
+        vote.signature.resize(scheme.signature_len(), 0);
+    }
+
+    /// Changes to a valid compact block certificate that a verifier must refuse
+    /// before it checks any block vote signature.
+    fn block_vote_set_refusals(reasons: &VerifierReasons) -> [CertificateRefusal; 10] {
+        [
+            (
+                "another slot kind",
+                |c| compact_votes(c).kind = CompactVoteSetKind::Prepare,
+                SLOT_MISMATCH,
+            ),
+            (
+                "another committee root in the vote set",
+                |c| compact_votes(c).committee_root[0] ^= 1,
+                SLOT_MISMATCH,
+            ),
+            (
+                "another registry root on the certificate",
+                |c| c.registry_root = "0".repeat(96),
+                reasons.registry_root,
+            ),
+            (
+                "a larger committee size",
+                |c| compact_votes(c).committee_size += 1,
+                SLOT_MISMATCH,
+            ),
+            (
+                "fewer votes than the quorum",
+                |c| compact_votes(c).votes.truncate(QUORUM - 1),
+                reasons.below_quorum,
+            ),
+            (
+                "an ML-DSA-87 tag",
+                |c| retag(c, SignatureScheme::MlDsa87),
+                reasons.scheme,
+            ),
+            (
+                "an SLH-DSA-SHA2-256s tag",
+                |c| retag(c, SignatureScheme::SlhDsaSha2_256s),
+                reasons.scheme,
+            ),
+            (
+                "an SLH-DSA-SHAKE-256s tag",
+                |c| retag(c, SignatureScheme::SlhDsaShake256s),
+                reasons.scheme,
+            ),
+            (
+                "positions out of order",
+                |c| compact_votes(c).votes.swap(0, 1),
+                NOT_ASCENDING,
+            ),
+            (
+                "a repeated position",
+                |c| {
+                    let votes = &mut compact_votes(c).votes;
+                    votes[1].signer_position = votes[0].signer_position;
+                },
+                NOT_ASCENDING,
+            ),
+        ]
+    }
+
+    fn assert_block_vote_set_refusals<T>(
+        valid: &BlockCertificateFile,
+        reasons: &VerifierReasons,
+        verify: impl Fn(&BlockCertificateFile) -> io::Result<T>,
+    ) {
+        for (row, change, reason) in block_vote_set_refusals(reasons) {
+            let mut file = valid.clone();
+            change(&mut file.certificate);
+            let Err(err) = verify(&file) else {
+                panic!("{row}: accepted")
+            };
+            assert!(
+                err.to_string().contains(reason),
+                "{row}: refused with `{err}`, expected `{reason}`"
+            );
+        }
+    }
+
+    fn compact_test_keys(validators: &[String]) -> ValidatorKeyFile {
+        ValidatorKeyFile {
+            validators: validators
+                .iter()
+                .enumerate()
+                .map(|(index, node_id)| {
+                    let pair = postfiat_crypto_provider::ml_dsa_65_keygen_from_seed(
+                        &[u8::try_from(index).expect("small index") + 1; 32],
+                    );
+                    ValidatorKeyRecord {
+                        node_id: node_id.clone(),
+                        algorithm_id: postfiat_crypto_provider::ML_DSA_65_ALGORITHM.to_string(),
+                        public_key_hex: bytes_to_hex(&pair.public_key),
+                        private_key_hex: bytes_to_hex(&pair.private_key),
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    fn certificate_file(
+        genesis: &Genesis,
+        evidence: &BlockEvidence<'_>,
+        certificate_id: String,
+        certificate: BlockCertificate,
+        proposal_hash: Option<String>,
+    ) -> BlockCertificateFile {
+        BlockCertificateFile {
+            schema: BLOCK_CERTIFICATE_FILE_SCHEMA.to_string(),
+            chain_id: genesis.chain_id.clone(),
+            genesis_hash: genesis_hash(genesis),
+            protocol_version: genesis.protocol_version,
+            block_height: evidence.height,
+            view: evidence.view,
+            proposer: evidence.proposer.to_string(),
+            block_hash: None,
+            proposal_hash,
+            certificate_id,
+            certificate,
+            fastpay_pre_state_effects: Vec::new(),
+            consensus_v2_commit: None,
+            block_time_ms: None,
+            late_votes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn compact_block_certificate_refuses_a_bad_vote_set_before_any_signature() {
+        let genesis: Genesis = serde_json::from_str(COMPACT_GENESIS_JSON).unwrap();
+        let validators: Vec<String> = (0..COMMITTEE_SIZE)
+            .map(|i| format!("validator-{i}"))
+            .collect();
+        let keys = compact_test_keys(&validators);
+        let registry = validator_registry_from_keys_for_validators(&keys, &validators).unwrap();
+        let (parent, batch, state, receipt) = (
+            "d".repeat(96),
+            "4".repeat(96),
+            "f".repeat(96),
+            "6".repeat(96),
+        );
+        let receipts = [receipt];
+        let evidence = BlockEvidence {
+            height: BLOCK_HEIGHT,
+            view: 0,
+            parent_hash: &parent,
+            proposer: "validator-3",
+            batch_kind: "transparent",
+            batch_id: &batch,
+            state_root: &state,
+            bridge_exit_root: None,
+            pftl_uniswap_receipt_root: None,
+            external_lane_export_root: None,
+            time_and_late_votes_root: None,
+            receipt_ids: &receipts,
+            fastpay_pre_state_effects: &[],
+        };
+        let (certificate_id, certificate) =
+            block_certificate(&genesis, &evidence, &keys, &validators).unwrap();
+        assert!(matches!(
+            certificate.votes,
+            CertificateVotes::Compact { .. }
+        ));
+        let proposal_hash = "9".repeat(96);
+        let valid = certificate_file(
+            &genesis,
+            &evidence,
+            certificate_id.clone(),
+            certificate,
+            Some(proposal_hash.clone()),
+        );
+        let verify = |file: &BlockCertificateFile| {
+            verify_external_block_certificate_timed(
+                &genesis,
+                &evidence,
+                file,
+                Some(&proposal_hash),
+                &registry,
+                &validators,
+                None,
+            )
+        };
+        assert_eq!(verify(&valid).unwrap().0, certificate_id);
+        let reasons = VerifierReasons {
+            registry_root: "compact block certificate registry root mismatch",
+            below_quorum: "external block certificate quorum mismatch",
+            scheme: "compact block vote scheme differs from registry",
+        };
+        assert_block_vote_set_refusals(&valid, &reasons, verify);
+    }
+
+    /// The relay check verifies the commit's signatures, not the block votes,
+    /// whose signatures also bind execution results. A file without a commit is
+    /// refused only at that last step, so every vote-set check before it passed.
+    #[test]
+    fn compact_relay_check_refuses_a_bad_vote_set_before_the_commit() {
+        let genesis: Genesis = serde_json::from_str(COMPACT_GENESIS_JSON).unwrap();
+        let data_dir = std::env::temp_dir().join(format!(
+            "postfiat-compact-relay-refusals-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let validators: Vec<String> = (0..COMMITTEE_SIZE)
+            .map(|i| format!("validator-{i}"))
+            .collect();
+        let registry = validator_registry_from_keys_for_validators(
+            &compact_test_keys(&validators),
+            &validators,
+        )
+        .unwrap();
+        write_validator_registry_file(&data_dir.join(VALIDATOR_REGISTRY_FILE), &registry).unwrap();
+        let store = NodeStore::new(&data_dir);
+        store
+            .write_governance(&GovernanceState::new(COMMITTEE_SIZE as u32))
+            .unwrap();
+        let (names, registry) = committee_for_vote_height(&store, &genesis, BLOCK_HEIGHT).unwrap();
+        let root = validator_registry_root(&registry, &names).unwrap();
+        let committee_root: [u8; 48] = hex_to_bytes(&root).unwrap().try_into().unwrap();
+        let vote_set = CompactVoteSet {
+            kind: CompactVoteSetKind::BlockCertificate,
+            committee_root,
+            committee_size: COMMITTEE_SIZE as u16,
+            votes: (0..COMMITTEE_SIZE as u16)
+                .map(|signer_position| CompactVote {
+                    signer_position,
+                    scheme: SignatureScheme::MlDsa65,
+                    signature: vec![0; SignatureScheme::MlDsa65.signature_len()],
+                })
+                .collect(),
+        };
+        let certificate = BlockCertificate {
+            validators: names.clone(),
+            quorum: QUORUM,
+            registry_root: root,
+            votes: CertificateVotes::Compact { vote_set },
+        };
+        let (parent, batch, state) = ("d".repeat(96), "4".repeat(96), "f".repeat(96));
+        let evidence = BlockEvidence {
+            height: BLOCK_HEIGHT,
+            view: 0,
+            parent_hash: &parent,
+            proposer: "validator-3",
+            batch_kind: "transparent",
+            batch_id: &batch,
+            state_root: &state,
+            bridge_exit_root: None,
+            pftl_uniswap_receipt_root: None,
+            external_lane_export_root: None,
+            time_and_late_votes_root: None,
+            receipt_ids: &[],
+            fastpay_pre_state_effects: &[],
+        };
+        let valid = certificate_file(&genesis, &evidence, String::new(), certificate, None);
+        let verify = |file: &BlockCertificateFile| {
+            check_transport_certificate_file(&data_dir, &genesis, file)
+        };
+        let err = verify(&valid).unwrap_err();
+        assert!(
+            err.to_string().contains("missing compact consensus commit"),
+            "{err}"
+        );
+        let reasons = VerifierReasons {
+            registry_root: "compact block certificate committee mismatch",
+            below_quorum: "compact vote set below quorum",
+            scheme: "compact block certificate committee mismatch",
+        };
+        assert_block_vote_set_refusals(&valid, &reasons, verify);
+        std::fs::remove_dir_all(&data_dir).unwrap();
+    }
 }

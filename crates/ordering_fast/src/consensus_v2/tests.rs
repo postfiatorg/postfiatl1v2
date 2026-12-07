@@ -1109,6 +1109,245 @@ fn compact_view_change_preserves_the_signed_high_qc() {
     assert!(serde_json::from_value::<ConsensusV2Proposal>(wire).is_err());
 }
 
+const SLOT_MISMATCH: &str = "compact vote slot or committee mismatch";
+const SCHEME_MISMATCH: &str = "compact signature scheme differs from committee";
+const NOT_ASCENDING: &str = "duplicate or out of order";
+const COMPACT_HEIGHT: u64 = 5;
+
+type SetChange = fn(&mut postfiat_types::compact_vote::CompactVoteSet);
+type SetRefusal = (&'static str, SetChange, &'static str);
+
+/// Gives the first vote another scheme's tag and a signature of that scheme's
+/// length, so the codec accepts the set and only the committee's scheme refuses it.
+fn retag(set: &mut postfiat_types::compact_vote::CompactVoteSet, scheme: SignatureScheme) {
+    set.votes[0].scheme = scheme;
+    set.votes[0].signature.resize(scheme.signature_len(), 0);
+}
+
+/// Changes to a valid compact set that every slot must refuse before a key is
+/// resolved or a signature is checked.
+fn compact_slot_refusals() -> [SetRefusal; 6] {
+    [
+        (
+            "another slot kind",
+            |set| {
+                set.kind = if set.kind == Kind::Prepare {
+                    Kind::Precommit
+                } else {
+                    Kind::Prepare
+                }
+            },
+            SLOT_MISMATCH,
+        ),
+        (
+            "another committee root",
+            |set| set.committee_root[0] ^= 1,
+            SLOT_MISMATCH,
+        ),
+        (
+            "a larger committee size",
+            |set| set.committee_size += 1,
+            SLOT_MISMATCH,
+        ),
+        (
+            "an ML-DSA-87 tag",
+            |set| retag(set, SignatureScheme::MlDsa87),
+            SCHEME_MISMATCH,
+        ),
+        (
+            "an SLH-DSA-SHA2-256s tag",
+            |set| retag(set, SignatureScheme::SlhDsaSha2_256s),
+            SCHEME_MISMATCH,
+        ),
+        (
+            "an SLH-DSA-SHAKE-256s tag",
+            |set| retag(set, SignatureScheme::SlhDsaShake256s),
+            SCHEME_MISMATCH,
+        ),
+    ]
+}
+
+/// The slot refusals plus those of a set that carries a quorum of votes.
+/// `below_quorum` is the verifier's own vote-count refusal, which runs first.
+fn compact_quorum_refusals(below_quorum: &'static str) -> Vec<SetRefusal> {
+    let mut rows = compact_slot_refusals().to_vec();
+    rows.extend([
+        (
+            "fewer votes than the quorum",
+            (|set| {
+                set.votes.pop();
+            }) as SetChange,
+            below_quorum,
+        ),
+        (
+            "positions out of order",
+            |set| set.votes.swap(0, 1),
+            NOT_ASCENDING,
+        ),
+        (
+            "a repeated position",
+            |set| set.votes[1].signer_position = set.votes[0].signer_position,
+            NOT_ASCENDING,
+        ),
+    ]);
+    rows
+}
+
+fn assert_refused(row: &str, result: Result<(), OrderingError>, reason: &str) {
+    let err = result.expect_err(row).to_string();
+    assert!(
+        err.contains(reason),
+        "{row}: refused with `{err}`, expected `{reason}`"
+    );
+}
+
+fn compact_committee() -> (
+    ConsensusV2ValidatorSet,
+    Vec<MlDsa65KeyPair>,
+    ConsensusV2Domain,
+) {
+    let (mut validators, keys) = committee(4);
+    validators.compact_vote_activation_height = Some(1);
+    let domain = domain(&validators);
+    (validators, keys, domain)
+}
+
+#[test]
+fn compact_quorum_certificate_refuses_a_bad_vote_set_before_any_signature() {
+    let (validators, keys, d) = compact_committee();
+    let round = ConsensusV2Round {
+        height: COMPACT_HEIGHT,
+        view: 0,
+    };
+    let phase = ConsensusV2Phase::Prepare;
+    let votes = signed_votes(&d, &validators, &keys, round, phase, None);
+    let valid = certify_consensus_v2_votes(&d, &validators, round, phase, None, votes).unwrap();
+    verify_consensus_v2_qc(&d, &validators, &valid).unwrap();
+    for (row, change, reason) in compact_quorum_refusals("consensus v2 QC committee mismatch") {
+        let mut certificate = valid.clone();
+        let CertificateVotes::Compact { vote_set } = &mut certificate.votes else {
+            panic!("expected a compact QC")
+        };
+        change(vote_set);
+        assert_refused(
+            row,
+            verify_consensus_v2_qc(&d, &validators, &certificate),
+            reason,
+        );
+    }
+}
+
+#[test]
+fn compact_timeout_certificate_refuses_a_bad_vote_set_before_any_signature() {
+    let (validators, keys, d) = compact_committee();
+    let round = ConsensusV2Round {
+        height: COMPACT_HEIGHT,
+        view: 0,
+    };
+    let graph = ConsensusV2QcGraph::default();
+    let timeouts = signed_timeout_votes(&d, &validators, &keys, round, &[]);
+    let valid = certify_consensus_v2_timeouts(
+        &d,
+        &validators,
+        round,
+        ConsensusV2Phase::Precommit,
+        timeouts,
+        &graph,
+        None,
+    )
+    .unwrap();
+    verify_consensus_v2_timeout_certificate(&d, &validators, &valid, &graph, None).unwrap();
+    for (row, change, reason) in compact_quorum_refusals("consensus v2 TC committee mismatch") {
+        let mut certificate = valid.clone();
+        let TimeoutVotes::Compact { vote_set, .. } = &mut certificate.votes else {
+            panic!("expected a compact TC")
+        };
+        change(vote_set);
+        assert_refused(
+            row,
+            verify_consensus_v2_timeout_certificate(&d, &validators, &certificate, &graph, None),
+            reason,
+        );
+    }
+    type HighQcChange = fn(&mut Vec<Option<ConsensusV2QcRef>>);
+    let high_qc_rows: [(&str, HighQcChange); 2] = [
+        ("one high QC more than votes", |high_qcs| {
+            high_qcs.push(None)
+        }),
+        ("one high QC fewer than votes", |high_qcs| {
+            high_qcs.pop();
+        }),
+    ];
+    for (row, change) in high_qc_rows {
+        let mut certificate = valid.clone();
+        let TimeoutVotes::Compact { vote_high_qcs, .. } = &mut certificate.votes else {
+            panic!("expected a compact TC")
+        };
+        change(vote_high_qcs);
+        assert_refused(
+            row,
+            verify_consensus_v2_timeout_certificate(&d, &validators, &certificate, &graph, None),
+            "compact timeout high QC count mismatch",
+        );
+    }
+}
+
+#[test]
+fn compact_proposal_refuses_a_bad_signature_set_before_the_signature() {
+    let (validators, keys, d) = compact_committee();
+    let round = ConsensusV2Round {
+        height: COMPACT_HEIGHT,
+        view: 0,
+    };
+    let block = consensus_v2_block_ref(
+        &d,
+        COMPACT_HEIGHT,
+        "1".repeat(96),
+        "2".repeat(96),
+        "3".repeat(96),
+    )
+    .unwrap();
+    let mut valid = signed_proposal(&d, &validators, &keys, round, block, None, None);
+    let signature = valid.signature.legacy_mut().unwrap().clone();
+    validators
+        .set_proposal_signature(&mut valid, signature)
+        .unwrap();
+    let graph = ConsensusV2QcGraph::default();
+    verify_consensus_v2_proposal(&d, &validators, &valid, None, &graph, None).unwrap();
+    let mut rows = compact_slot_refusals().to_vec();
+    rows.extend([
+        (
+            "a second vote",
+            (|set| {
+                let mut vote = set.votes[0].clone();
+                vote.signer_position = (vote.signer_position + 1) % set.committee_size;
+                set.votes.push(vote);
+            }) as SetChange,
+            "a proposal signature holds one vote",
+        ),
+        (
+            "the position of a validator other than the leader",
+            |set| {
+                set.votes[0].signer_position =
+                    (set.votes[0].signer_position + 1) % set.committee_size
+            },
+            "consensus v2 signature identity mismatch",
+        ),
+    ]);
+    for (row, change, reason) in rows {
+        let mut proposal = valid.clone();
+        let ProposalSignature::Compact { signature_set } = &mut proposal.signature else {
+            panic!("expected a compact proposal signature")
+        };
+        change(signature_set);
+        assert_refused(
+            row,
+            verify_consensus_v2_proposal(&d, &validators, &proposal, None, &graph, None),
+            reason,
+        );
+    }
+}
+
 #[cfg(feature = "new-devnet-accounts")]
 #[test]
 fn profile_compact_quorum_uses_tagged_votes_from_the_selected_roster() {
