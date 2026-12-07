@@ -85,7 +85,10 @@ impl LedgerRecord for OwnedObject {
         })
     }
     fn index_terms(&self) -> Vec<Vec<u8>> {
-        vec![self.owner_pubkey_hex.as_bytes().to_vec()]
+        match &self.owner_address {
+            Some(address) => vec![pair_key("address", address)],
+            None => vec![self.owner_pubkey_hex.as_bytes().to_vec()],
+        }
     }
 }
 

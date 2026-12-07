@@ -10,7 +10,14 @@ publish = false
 [lib]
 path = "src/lib.rs"
 
+[features]
+new-devnet-accounts = ["postfiat-execution/new-devnet-accounts", "dep:hkdf", "dep:sha2", "dep:getrandom", "dep:tempfile"]
+
 [dependencies]
+tempfile = { version = "3", optional = true }
+hkdf = { version = "0.13", optional = true }
+sha2 = { version = "0.11", features = ["zeroize"], optional = true }
+getrandom = { version = "0.2", optional = true }
 postfiat-crypto-provider = { path = "../crypto_provider" }
 postfiat-execution = { path = "../execution" }
 postfiat-types = { path = "../types" }
@@ -24,3 +31,8 @@ flate2 = { workspace = true }
 [dev-dependencies]
 postfiat-types = { path = "../types", features = ["test-second-release"] }
 postfiat-bridge = { path = "../bridge" }
+
+[[bin]]
+name = "postfiat-root-account"
+path = "src/bin/root_account.rs"
+required-features = ["new-devnet-accounts"]

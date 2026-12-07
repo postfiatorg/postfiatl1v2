@@ -966,6 +966,7 @@ fn validate_issued_supply_custody_inventory(
     // Deliberately exhaustive. Any new replicated field must be classified as
     // live issued custody or explicit non-custody before this code compiles.
     let LedgerState {
+        everyday_key_owners: _,
         accounts: _,
         asset_definitions,
         trustlines,
@@ -1495,6 +1496,14 @@ pub(super) fn append_ledger_state(
     pre_age_release_campaign_commitments: bool,
 ) -> io::Result<()> {
     assert_ledger_state_commitment_inventory_complete(ledger);
+    if let Some(owners) = &ledger.everyday_key_owners {
+        append_canonical_usize(bytes, "ledger.everyday_key_count", owners.len());
+        for (fingerprint, owner) in owners {
+            append_canonical_str(bytes, "ledger.everyday_key", fingerprint);
+            append_canonical_str(bytes, "ledger.everyday_owner", &owner.owner);
+            append_canonical_u64(bytes, "ledger.everyday_epoch", owner.epoch);
+        }
+    }
     let mut accounts = ledger.accounts.iter().collect::<Vec<_>>();
     accounts.sort_by(|left, right| left.address.cmp(&right.address));
     append_canonical_usize(bytes, "ledger.account_count", accounts.len());
@@ -2165,6 +2174,7 @@ pub(super) fn append_ledger_state(
 // build until its state-root commitment and regression are added here.
 fn assert_ledger_state_commitment_inventory_complete(ledger: &LedgerState) {
     let LedgerState {
+        everyday_key_owners: _,
         accounts: _,
         asset_definitions: _,
         trustlines: _,
@@ -2226,6 +2236,7 @@ fn assert_ledger_state_commitment_inventory_complete(ledger: &LedgerState) {
 // reviewed. Nested canonical encoders retain their own field-level tests.
 fn assert_genesis_commitment_inventory_complete(genesis: &Genesis) {
     let Genesis {
+        root_account_hash: _, // Committed by genesis_hash.
         chain_id: _,
         protocol_version: _,
         validator_count: _,
@@ -2450,6 +2461,41 @@ pub(super) fn append_account(bytes: &mut Vec<u8>, prefix: &str, account: &Accoun
     // Flags are committed only when nonzero, so every account that never ran
     // `account_set` (all accounts before require-memo activation) encodes
     // byte-for-byte as before and historical state roots are unchanged.
+    if let Some(authority) = &account.root_authority {
+        append_canonical_str(
+            bytes,
+            &format!("{prefix}.root_public_key_hex"),
+            &authority.root_public_key_hex,
+        );
+        append_canonical_str(
+            bytes,
+            &format!("{prefix}.everyday_scheme"),
+            &authority.everyday_scheme,
+        );
+        append_canonical_u64(bytes, &format!("{prefix}.key_epoch"), authority.epoch);
+        append_canonical_usize(bytes, "account.epoch_count", authority.epochs.len());
+        for row in &authority.epochs {
+            append_canonical_u64(bytes, "account.epoch", row.epoch);
+            append_canonical_str(bytes, "account.epoch.scheme", &row.everyday_scheme);
+            append_canonical_str(bytes, "account.epoch.key", &row.public_key_hex);
+            append_canonical_bool(bytes, "account.epoch.guard", row.guard);
+            append_canonical_u64(bytes, "account.epoch.from", row.active_from_height);
+            append_canonical_bool(
+                bytes,
+                "account.epoch.closed",
+                row.superseded_at_height.is_some(),
+            );
+            if let Some(end) = row.superseded_at_height {
+                append_canonical_u64(bytes, "account.epoch.end", end);
+            }
+        }
+        append_canonical_bool(bytes, &format!("{prefix}.free_edit"), authority.free_edit);
+        append_canonical_u64(
+            bytes,
+            &format!("{prefix}.protection_fees"),
+            authority.protection_fees,
+        );
+    }
     if account.flags != 0 {
         append_canonical_u32(bytes, &format!("{prefix}.flags"), account.flags);
     }
@@ -4919,6 +4965,9 @@ pub(super) fn append_owned_object(bytes: &mut Vec<u8>, prefix: &str, object: &Ow
         &format!("{prefix}.owner_pubkey_hex"),
         &object.owner_pubkey_hex,
     );
+    if let Some(address) = &object.owner_address {
+        append_canonical_str(bytes, &format!("{prefix}.owner_address"), address);
+    }
     append_canonical_u64(bytes, &format!("{prefix}.value"), object.value);
     append_canonical_str(bytes, &format!("{prefix}.asset"), &object.asset);
 }

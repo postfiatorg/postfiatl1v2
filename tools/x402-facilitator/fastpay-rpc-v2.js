@@ -12,6 +12,7 @@ const tls = require('node:tls');
 
 const FASTPAY_RPC_V2_VERSION = 2;
 const MAX_FASTPAY_V2_FRAME_BYTES = 65_536;
+const MAX_FASTPAY_V2_ROOT_FRAME_BYTES = 131072;
 
 const METHOD_OWNED_SIGN_V3 = 1;
 const METHOD_OWNED_APPLY_V3_FAST = 2;
@@ -141,6 +142,7 @@ function encodeRecovery(rec) {
   pbVarint(4, rec.expires_at_height, c);
   pbVarint(5, rec.recovery_closes_at_height, c);
   pbBytes(6, hexToBuf(rec.lock_id), c);
+  if (rec.owner_key_epoch != null) pbVarint(7, rec.owner_key_epoch, c);
   return Buffer.concat(c);
 }
 
@@ -237,9 +239,10 @@ function decodeApplyAck(buf) {
   };
 }
 
-function wrapV2Frame(body) {
-  if (body.length === 0 || body.length > MAX_FASTPAY_V2_FRAME_BYTES) {
-    throw new Error(`FastPay v2 request frame size ${body.length} exceeds cap ${MAX_FASTPAY_V2_FRAME_BYTES}`);
+function wrapV2Frame(body, ownerKeyEpoch) {
+  const limit = ownerKeyEpoch == null ? MAX_FASTPAY_V2_FRAME_BYTES : MAX_FASTPAY_V2_ROOT_FRAME_BYTES;
+  if (body.length === 0 || body.length > limit) {
+    throw new Error(`FastPay v2 request frame size ${body.length} exceeds cap ${limit}`);
   }
   const hdr = Buffer.allocUnsafe(5);
   hdr[0] = FASTPAY_RPC_V2_VERSION;
@@ -253,10 +256,10 @@ function encodeSignRequestFrame({ requestId, validatorId, signedOrder }) {
   pbVarint(2, METHOD_OWNED_SIGN_V3, c);
   pbString(3, validatorId, c);
   pbBytes(4, encodeSignedOrder(signedOrder), c);
-  return wrapV2Frame(Buffer.concat(c));
+  return wrapV2Frame(Buffer.concat(c), signedOrder.order.recovery.owner_key_epoch);
 }
 
-function encodeApplyFastRequestFrame({ requestId, validatorId, lockId, votes }) {
+function encodeApplyFastRequestFrame({ requestId, validatorId, lockId, votes, ownerKeyEpoch }) {
   const inner = [];
   pbBytes(1, hexToBuf(lockId), inner);
   for (const v of votes) pbBytes(2, encodeVote(v), inner);
@@ -265,7 +268,7 @@ function encodeApplyFastRequestFrame({ requestId, validatorId, lockId, votes }) 
   pbVarint(2, METHOD_OWNED_APPLY_V3_FAST, c);
   pbString(3, validatorId, c);
   pbBytes(5, Buffer.concat(inner), c);
-  return wrapV2Frame(Buffer.concat(c));
+  return wrapV2Frame(Buffer.concat(c), ownerKeyEpoch);
 }
 
 function encodeApplyFullRequestFrame({ requestId, validatorId, certificate }) {
@@ -285,7 +288,7 @@ function encodeApplyFullRequestFrame({ requestId, validatorId, certificate }) {
   pbVarint(2, METHOD_OWNED_APPLY_V3_FULL, c);
   pbString(3, validatorId, c);
   pbBytes(6, Buffer.concat(inner), c);
-  return wrapV2Frame(Buffer.concat(c));
+  return wrapV2Frame(Buffer.concat(c), certificate.order.recovery.owner_key_epoch);
 }
 
 function decodeResponseBody(buf) {
@@ -420,6 +423,7 @@ class FastPayRpcV2Client {
       requestId,
       validatorId,
       lockId: certificate.order.recovery.lock_id,
+      ownerKeyEpoch: certificate.order.recovery.owner_key_epoch,
       votes: certificate.votes,
     });
     const resp = await this._sendFrame(fastFrame);

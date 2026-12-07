@@ -639,7 +639,7 @@ mod tests {
     pub(super) const LANE_ID: &str = "base-erc20";
 
     pub(super) fn lane_genesis() -> Genesis {
-        let mut genesis = Genesis::new("postfiat-lane-release");
+        let mut genesis = crate::tests::fixture_genesis("postfiat-lane-release");
         genesis.native_supply_atoms = Some(postfiat_types::GENESIS_NATIVE_SUPPLY_ATOMS);
         genesis.external_lanes = Some(vec![GenesisExternalLane {
             id: LANE_ID.to_string(),
@@ -921,6 +921,43 @@ mod tests {
             .policy
             .exports_enabled = true;
         genesis
+    }
+
+    #[test]
+    fn signed_external_lane_export_uses_the_account_profile() {
+        use crate::tests::*;
+        use postfiat_types::AssetTransactionOperation;
+        let g = export_genesis();
+        let mut state = lane_ledger(&g);
+        let key = postfiat_crypto_provider::ml_dsa_65_keygen_from_seed(&[31; 32]);
+        let address = fixture_address(&key.public_key);
+        state.accounts[0] = fixture_account(
+            &address,
+            state.accounts[0].balance,
+            Some(fixture_public(&key)),
+        );
+        apply_external_lane_release(
+            &g,
+            &mut state,
+            lock(1, ACCOUNT_RESERVE + 1000, &address),
+            10,
+            ExternalLaneReleaseCaps::genesis(),
+        )
+        .unwrap();
+        let operation = AssetTransactionOperation::ExternalLaneExportV1(export_op(&address, 100));
+        let tx = signed_asset_transaction_with_minimum_fee(
+            &g,
+            &state,
+            &key,
+            operation.transaction_kind(),
+            1,
+            operation,
+        );
+        let rules = crate::AssetExecutionCompatibility::strict()
+            .with_external_lane_release_caps(ExternalLaneReleaseCaps::genesis())
+            .with_external_lane_export_root_activation_height(Some(0));
+        let receipt = execute_asset_transaction_with_compatibility(&g, &mut state, &tx, 11, rules);
+        assert!(receipt.accepted, "{receipt:?}");
     }
 
     fn export_op(sender: &str, amount_atoms: u64) -> ExternalLaneExportOperationV1 {
@@ -1658,6 +1695,52 @@ mod proof_tests {
         for claim in [amount, nonce, recipient] {
             assert_eq!(refusal(&fx, &claim, &proof).0, EXTERNAL_LANE_LOCK_MISMATCH);
         }
+    }
+
+    #[test]
+    fn signed_external_lane_release_uses_the_account_profile() {
+        use crate::tests::*;
+        use postfiat_types::AssetTransactionOperation;
+        let mut fx = fixture_on(8453);
+        let key = ml_dsa_65_keygen_from_seed(&[32; 32]);
+        let address = fixture_address(&key.public_key);
+        fx.ledger.accounts[0] = fixture_account(
+            &address,
+            fx.ledger.accounts[0].balance,
+            Some(fixture_public(&key)),
+        );
+        let recipient = fixture_address(&fx.keys[0].public_key);
+        let amount = crate::ACCOUNT_RESERVE + 100;
+        let (root, receipt_proof) = locked_receipt(LOCK, 7, &recipient, amount);
+        let proof = EthereumExternalEventProofV1 {
+            checkpoint_certificate: certify(&fx, checkpoint(&fx, root), 5),
+            receipt_proof,
+            log_index: 0,
+        };
+        let mut release = release_operation(&fx, proof);
+        release.submitter = address;
+        release.recipient = recipient;
+        release.amount_atoms = amount;
+        let op = AssetTransactionOperation::ExternalLaneReleaseV1(release);
+        let tx = signed_asset_transaction_with_minimum_fee(
+            &fx.genesis,
+            &fx.ledger,
+            &key,
+            op.transaction_kind(),
+            1,
+            op,
+        );
+        let rules = crate::AssetExecutionCompatibility::strict()
+            .with_external_lane_release_caps(ExternalLaneReleaseCaps::genesis())
+            .with_external_lane_committees(ExternalLaneCommittees::genesis());
+        let result = execute_asset_transaction_with_compatibility(
+            &fx.genesis,
+            &mut fx.ledger,
+            &tx,
+            11,
+            rules,
+        );
+        assert!(result.accepted, "{result:?}");
     }
 
     fn release_operation(

@@ -828,6 +828,7 @@ fn refund_issued_asset_escrow_to_owner(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AssetExecutionCompatibility {
+    root_accounts_active: bool,
     pub allow_legacy_nav_subscription_source_root: bool,
     pub allow_legacy_cash_omitted_sp1_verified_net_assets: bool,
     pub emit_legacy_domainless_withdrawal_packet: bool,
@@ -919,6 +920,11 @@ impl ExternalLaneGovernedInputs {
 }
 
 impl AssetExecutionCompatibility {
+    pub fn with_account_profile(mut self, genesis: &Genesis) -> Self {
+        self.root_accounts_active = genesis.root_account_hash.is_some();
+        self
+    }
+
     pub const fn with_external_lane_committees(
         mut self,
         committees: postfiat_types::ExternalLaneCommittees,
@@ -944,6 +950,7 @@ impl AssetExecutionCompatibility {
 
     pub const fn strict() -> Self {
         Self {
+            root_accounts_active: false,
             allow_legacy_nav_subscription_source_root: false,
             allow_legacy_cash_omitted_sp1_verified_net_assets: false,
             emit_legacy_domainless_withdrawal_packet: false,
@@ -984,6 +991,7 @@ impl AssetExecutionCompatibility {
 
     pub const fn wan_devnet_legacy_replay() -> Self {
         Self {
+            root_accounts_active: false,
             allow_legacy_nav_subscription_source_root: true,
             allow_legacy_cash_omitted_sp1_verified_net_assets: true,
             emit_legacy_domainless_withdrawal_packet: true,
@@ -1024,6 +1032,7 @@ impl AssetExecutionCompatibility {
 
     pub const fn wan_devnet_legacy_nav_replay() -> Self {
         Self {
+            root_accounts_active: false,
             allow_legacy_nav_subscription_source_root: true,
             allow_legacy_cash_omitted_sp1_verified_net_assets: true,
             emit_legacy_domainless_withdrawal_packet: false,
@@ -1064,6 +1073,7 @@ impl AssetExecutionCompatibility {
 
     pub const fn wan_devnet_legacy_cash_omitted_sp1_replay() -> Self {
         Self {
+            root_accounts_active: false,
             allow_legacy_nav_subscription_source_root: true,
             allow_legacy_cash_omitted_sp1_verified_net_assets: true,
             emit_legacy_domainless_withdrawal_packet: false,
@@ -1104,6 +1114,7 @@ impl AssetExecutionCompatibility {
 
     pub const fn wan_devnet_legacy_strict_domain_validation() -> Self {
         Self {
+            root_accounts_active: false,
             allow_legacy_nav_subscription_source_root: false,
             allow_legacy_cash_omitted_sp1_verified_net_assets: false,
             emit_legacy_domainless_withdrawal_packet: false,
@@ -1698,6 +1709,40 @@ fn apply_asset_operation(
                 block_height,
                 compatibility,
             )
+        }
+        AssetTransactionOperation::FundProtection(op) => {
+            let source = ledger.account_mut(&op.funder).ok_or(("missing_sender", "missing funding account".into()))?;
+            source.balance = source.balance.checked_sub(op.amount).filter(|balance| *balance >= ACCOUNT_RESERVE)
+                .ok_or(("insufficient_funds", "funding must preserve the account reserve".into()))?;
+            let authority = ledger.account_mut(&op.recipient).and_then(|a| a.root_authority.as_mut()).filter(|a| a.epoch > 0)
+                .ok_or(("unbound_recipient", "funding requires a bound root account".into()))?;
+            authority.protection_fees = authority.protection_fees.checked_add(op.amount).ok_or(("amount_overflow", "fee reserve overflow".into()))?;
+            Ok(())
+        }
+        AssetTransactionOperation::SetFastPayGuard(op) => {
+            #[cfg(feature = "new-devnet-accounts")]
+            if genesis.root_account_hash.is_some() {
+                return root_accounts::apply_fastpay_guard(
+                    ledger,
+                    op,
+                    block_height,
+                    transaction.unsigned.fee,
+                );
+            }
+            let _ = op;
+            Err((
+                "root_profile_inactive",
+                "FastPay guard requires root accounts".into(),
+            ))
+        }
+        AssetTransactionOperation::AppointEverydayKey(op)
+        | AssetTransactionOperation::ReplaceEverydayKey(op) => {
+            #[cfg(feature = "new-devnet-accounts")]
+            if genesis.root_account_hash.is_some() {
+                return root_accounts::apply_control(ledger, transaction, op, block_height);
+            }
+            let _ = op;
+            Err(("root_profile_inactive", "root account profile is inactive".into()))
         }
         AssetTransactionOperation::AccountSet(operation) => {
             if transaction.unsigned.transaction_kind != postfiat_types::ACCOUNT_SET_TRANSACTION_KIND
@@ -3748,6 +3793,7 @@ fn apply_asset_operation(
                 ));
             }
             apply_vault_bridge_redeem_settle_with_compatibility(
+                genesis,
                 ledger,
                 operation,
                 block_height,

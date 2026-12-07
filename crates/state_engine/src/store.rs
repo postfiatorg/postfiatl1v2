@@ -1,6 +1,7 @@
 mod checkpoint_copy;
 mod publication;
 use super::*;
+use crate::resources::StoreFile;
 use pack::{Output, Pack, Sum};
 pub use publication::Publication;
 use rayon::prelude::*;
@@ -15,23 +16,10 @@ use std::{
 };
 use tree::{Row, Tree};
 pub(crate) type Verify = dyn Fn(&View, &[u8]) -> Result<Block> + Send + Sync;
-// A descriptor inherited across fork may outlive its owning checkpoint.
-struct ArchiveLock(File);
-impl ArchiveLock {
-    fn try_new(file: File) -> std::result::Result<Self, fs::TryLockError> {
-        file.try_lock()?;
-        Ok(Self(file))
-    }
-}
-impl Drop for ArchiveLock {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
 #[derive(Clone)]
 struct Segment {
     start: u64,
-    file: Arc<File>,
+    file: Arc<StoreFile>,
 }
 fn segment_path(dir: &Path, h: u64) -> PathBuf {
     dir.join("wal").join(format!("{h:016x}"))
@@ -96,7 +84,7 @@ fn new_segment(dir: &Path, h: u64, c: &Config) -> Result<Segment> {
         Err(e) => return Err(e),
     };
     reserve_wal(dir, &file, c, 0, 0)?;
-    file.lock_shared()?;
+    let file = StoreFile::shared(file)?;
     file.sync_all()?;
     c.event("segment create sync")?;
     pack::sync_dir(&dir.join("wal"), c)?;
@@ -113,7 +101,7 @@ fn unsorted_origin(
 ) -> Result<(Tree, u64, u64)> {
     let mut leaves = Vec::new();
     let scratch = tempfile::tempfile_in(dir)?;
-    let source = Arc::new(scratch.try_clone()?);
+    let source = Arc::new(StoreFile::Plain(scratch.try_clone()?));
     let mut rows_bytes = 0u64;
     let mut pos = 0u64;
     let mut growth = None;
@@ -167,7 +155,7 @@ fn sorted_origin(
     path: &Path,
     c: &Config,
 ) -> Result<(Tree, u64, u64)> {
-    let file = Arc::new(File::open(path)?);
+    let file = Arc::new(StoreFile::Plain(File::open(path)?));
     let mut index = tree::PackIndex::new(rows.size_hint().0 as u64, c)?;
     let mut count = 0;
     let mut pos = 0u64;
@@ -232,7 +220,7 @@ fn sorted_origin(
 /// Exclusive writer. Readers can be sent independent snapshots on other threads.
 pub struct Engine {
     dir: PathBuf,
-    _lock: File,
+    _lock: StoreFile,
     parked: bool,
     // A held inode prevents reuse while a parked process can still reference it.
     writer_generation: Option<File>,
@@ -297,7 +285,7 @@ impl TipRecord {
     }
 }
 enum Retired {
-    Segment(Weak<File>, PathBuf),
+    Segment(Weak<StoreFile>, PathBuf),
     Pack(Weak<pack::Generation>, PathBuf),
 }
 impl Drop for Engine {
@@ -307,8 +295,6 @@ impl Drop for Engine {
         for worker in self.reclaim.drain(..) {
             let _ = worker.join();
         }
-        // Release explicitly even when a concurrent fork briefly inherits our FD.
-        let _ = self._lock.unlock();
     }
 }
 impl Engine {
@@ -414,7 +400,7 @@ impl Engine {
         verify: impl Fn(&View, &[u8]) -> Result<Block> + Send + Sync + 'static,
         witness: Option<Arc<dyn Witness>>,
     ) -> Result<Self> {
-        Self::open_locked(dir, c, verify, witness, false)
+        Self::open_locked(dir, File::open(dir)?, c, verify, witness, false)
     }
 
     /// Wait for a cooperating node process to finish its engine operation.
@@ -424,22 +410,22 @@ impl Engine {
         verify: impl Fn(&View, &[u8]) -> Result<Block> + Send + Sync + 'static,
         witness: Option<Arc<dyn Witness>>,
     ) -> Result<Self> {
-        Self::open_locked(dir, c, verify, witness, true)
+        Self::open_locked(dir, File::open(dir)?, c, verify, witness, true)
     }
 
     fn open_locked(
         dir: &Path,
+        lock: File,
         c: Config,
         verify: impl Fn(&View, &[u8]) -> Result<Block> + Send + Sync + 'static,
         witness: Option<Arc<dyn Witness>>,
         wait: bool,
     ) -> Result<Self> {
-        let lock = File::open(dir)?;
-        if wait {
-            lock.lock()?;
+        let lock = if wait {
+            StoreFile::exclusive_wait(lock)?
         } else {
-            lock.try_lock()?;
-        }
+            StoreFile::exclusive(lock)?
+        };
         // Invalidate any other process's parked writer before opening WAL files.
         match fs::remove_file(dir.join("PARKED")) {
             Ok(()) => (),
@@ -458,12 +444,12 @@ impl Engine {
         // CURRENT can only name a digest. Neither type of temp is selectable.
         remove_temps(dir, false, &c)?;
         let guard = File::open(dir.join("archive"))?;
-        let staging_lock = match ArchiveLock::try_new(guard) {
-            Ok(lock) => Some(lock),
+        let staging = match StoreFile::exclusive(guard) {
+            Ok(guard) => Some(guard),
             Err(fs::TryLockError::WouldBlock) => None, // a previous writer's build is still alive
             Err(fs::TryLockError::Error(error)) => return Err(error),
         };
-        if staging_lock.is_some() {
+        if staging.is_some() {
             remove_temps(&dir.join("gen"), true, &c)?;
         }
         let verify = Arc::new(verify);
@@ -548,14 +534,12 @@ impl Engine {
             if db.view.height.checked_add(1) != Some(h) {
                 return Err(bad("interior segment gap"));
             }
-            let file = Arc::new(
-                OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .custom_flags(libc::O_NOFOLLOW)
-                    .open(p)?,
-            );
-            file.lock_shared()?;
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(p)?;
+            let file = Arc::new(StoreFile::shared(file)?);
             db.scan(file.clone(), h, h == last, &mut ancestry)?;
             // A complete record can survive a process exit in the kernel page cache.
             // Make it durable before a witness or a reader can observe the recovered tip.
@@ -569,7 +553,7 @@ impl Engine {
         ancestry.reconcile(db.witness.as_deref(), db.view.height)?;
         // Only the authenticated pointers select a generation. Inspect other
         // hash-named directories solely for lease-aware garbage collection.
-        if staging_lock.is_some() {
+        if staging.is_some() {
             for entry in fs::read_dir(dir.join("gen"))? {
                 let entry = entry?;
                 if let Some(name) = entry.file_name().to_str() {
@@ -679,7 +663,7 @@ impl Engine {
     }
     fn scan(
         &mut self,
-        file: Arc<File>,
+        file: Arc<StoreFile>,
         first: u64,
         last: bool,
         ancestry: &mut Ancestry,
@@ -767,7 +751,7 @@ impl Engine {
         self.offset = pos;
         Ok(())
     }
-    fn check_partial(&self, tail: &[u8], file: Arc<File>, pos: u64) -> Result<()> {
+    fn check_partial(&self, tail: &[u8], file: Arc<StoreFile>, pos: u64) -> Result<()> {
         // Validate every known fixed field that has arrived. Once the evidence is
         // present its independent execution determines even the missing suffix bytes.
         if tail.len() < 8 {
@@ -1097,7 +1081,7 @@ impl Engine {
         {
             return Err(bad("checkpoint requires certified cut"));
         }
-        let guard = ArchiveLock::try_new(File::open(self.dir.join("archive"))?)?;
+        let guard = StoreFile::exclusive(File::open(self.dir.join("archive"))?)?;
         let h = self
             .view
             .height
@@ -1236,17 +1220,17 @@ impl Engine {
                     .read(true)
                     .custom_flags(flags)
                     .open(path)?;
-                match lease.try_lock() {
-                    Ok(()) => (),
+                let lease = match StoreFile::exclusive(lease) {
+                    Ok(lease) => lease,
                     Err(std::fs::TryLockError::WouldBlock) => {
                         i += 1;
                         continue;
                     }
                     Err(std::fs::TryLockError::Error(e)) => return Err(e),
-                }
+                };
                 if is_dir {
                     for name in ["rows", "manifest"] {
-                        match rustix::fs::unlinkat(&lease, name, rustix::fs::AtFlags::empty()) {
+                        match rustix::fs::unlinkat(&*lease, name, rustix::fs::AtFlags::empty()) {
                             Ok(()) => c.event("retired file unlink")?,
                             Err(rustix::io::Errno::NOENT) => (),
                             Err(e) => return Err(e.into()),
@@ -1273,7 +1257,7 @@ pub struct Checkpoint {
     cut: View,
     base: View,
     commitment: Sum,
-    guard: ArchiveLock,
+    guard: StoreFile,
     closed: Vec<Segment>,
     tip_evidence: Vec<u8>,
     job: Arc<()>,
@@ -1285,7 +1269,7 @@ pub struct BuiltCheckpoint {
     rebased: Tree,
     session: Arc<()>,
     _job: Arc<()>,
-    _guard: ArchiveLock,
+    _guard: StoreFile,
     commitment: Sum,
     view: View,
     cut: View,
@@ -1426,7 +1410,7 @@ fn verified_record(
     verify: &Verify,
     bytes: &[u8],
     e: &[u8],
-    file: Arc<File>,
+    file: Arc<StoreFile>,
     pos: u64,
 ) -> Result<View> {
     let staged = codec::stage(parent, e, verify, None, file, pos)?;
@@ -1469,7 +1453,7 @@ fn verify_archive(
     verify: &Verify,
     ancestry: &mut Ancestry,
 ) -> Result<()> {
-    let mut file = Arc::new(tempfile::tempfile_in(dir)?);
+    let mut file = Arc::new(StoreFile::Plain(tempfile::tempfile_in(dir)?));
     let mut offset = 0u64;
     let mut commitment = [0; 32];
     let mut tip = None;
@@ -1530,7 +1514,7 @@ fn verify_archive(
                         .disk_reserve
                         .saturating_add(replay.packed_bytes),
                 )?;
-                let fresh = Arc::new(tempfile::tempfile_in(dir)?);
+                let fresh = Arc::new(StoreFile::Plain(tempfile::tempfile_in(dir)?));
                 offset = 0;
                 replay.tree = pack::copy_rows(&replay, fresh.clone(), |_, sealed, pos| {
                     pack::write_all(&fresh, sealed, &replay.config, "archive live row copy")?;
@@ -1671,11 +1655,15 @@ impl Checkpoint {
         let path = tmp.path().join("rows");
         let mut rows = Output::new(&path, c)?;
         rows.reserve(self.cut.packed_bytes)?;
-        let tree = pack::copy_rows(&self.cut, Arc::new(File::open(&path)?), |r, sealed, pos| {
-            rows.blob(&r.key)?;
-            rows.blob(sealed)?;
-            Ok(pos + 8 + r.key.len() as u64)
-        })?;
+        let tree = pack::copy_rows(
+            &self.cut,
+            Arc::new(StoreFile::Plain(File::open(&path)?)),
+            |r, sealed, pos| {
+                rows.blob(&r.key)?;
+                rows.blob(sealed)?;
+                Ok(pos + 8 + r.key.len() as u64)
+            },
+        )?;
         let receipt = rows.finish()?;
         if receipt.0 != self.cut.packed_bytes {
             return Err(bad("streamed pack length"));
@@ -1725,17 +1713,88 @@ mod archive_lock_tests {
     use super::*;
 
     #[test]
+    fn failed_open_releases_writer_lock_with_a_duplicated_descriptor() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = File::open(dir.path())?;
+        let inherited = file.try_clone()?;
+        let config = Config::new(
+            Origin {
+                chain_id: vec![1],
+                genesis_digest: [0; 48],
+                version: 1,
+                parent_id: [0; 48],
+                wrapped_root: [0; 48],
+            },
+            Limits {
+                record: 1024,
+                stage: 1024,
+                resident: 1 << 30,
+                leases: 1,
+                disk_reserve: 0,
+            },
+            &[0; 32],
+        )?;
+        // The directory lacks gen/. Both public open modes take this error
+        // after acquiring the writer lock on the supplied file description.
+        for wait in [false, true] {
+            let err = Engine::open_locked(
+                dir.path(),
+                file.try_clone()?,
+                config.clone(),
+                |_, _| unreachable!(),
+                None,
+                wait,
+            )
+            .err()
+            .expect("missing gen directory");
+            assert_eq!(err.kind(), io::ErrorKind::NotFound);
+            let next = StoreFile::exclusive(File::open(dir.path())?)?;
+            assert!(matches!(
+                inherited.try_lock(),
+                Err(fs::TryLockError::WouldBlock)
+            ));
+            drop(next);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn checkpoint_lock_ends_with_its_owner_when_a_descriptor_is_duplicated() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let file = File::open(dir.path())?;
         let inherited = file.try_clone()?;
-        let owner = ArchiveLock::try_new(file)?;
+        let owner = StoreFile::exclusive(file)?;
         assert!(File::open(dir.path())?.try_lock().is_err());
         drop(owner);
-        let next = ArchiveLock::try_new(File::open(dir.path())?)?;
+        let next = StoreFile::exclusive(File::open(dir.path())?)?;
         drop(inherited);
         assert!(File::open(dir.path())?.try_lock().is_err());
         drop(next);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn replay_and_restart_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let acquire = || StoreFile::exclusive(File::open(dir.path()).unwrap());
+    for shared in [false, true] {
+        let lock = if shared {
+            StoreFile::shared(File::open(dir.path()).unwrap()).unwrap()
+        } else {
+            acquire().unwrap()
+        };
+        let owner = Arc::new(lock);
+        let pin = owner.clone();
+        let inherited = owner.try_clone().unwrap();
+        drop(owner);
+        assert!(matches!(acquire(), Err(fs::TryLockError::WouldBlock)));
+        drop(pin);
+        let next = acquire().unwrap();
+        drop(inherited);
+        assert!(matches!(acquire(), Err(fs::TryLockError::WouldBlock)));
+        drop(next);
+        assert!(acquire().is_ok());
     }
 }

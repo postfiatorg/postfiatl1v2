@@ -56,6 +56,10 @@ pub const MAX_FASTPAY_RECOVERY_VALIDATORS: usize = 128;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FastPayRecoveryPolicyV1 {
+    /// Signed, permanent suite retirement heights for the root-account lane.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    pub retired_schemes: std::collections::BTreeMap<String, u64>,
     pub schema: String,
     pub activation_height: u64,
     pub max_validity_blocks: u64,
@@ -99,6 +103,17 @@ impl FastPayRecoveryPolicyV1 {
         if self.schema != FASTPAY_RECOVERY_POLICY_SCHEMA_V1 {
             return Err("FastPay recovery policy schema mismatch".to_string());
         }
+        if self.retired_schemes.iter().any(|(scheme, height)| {
+            *height == 0
+                || ![
+                    crate::root_accounts::EVERYDAY.algorithm_id(),
+                    postfiat_crypto_provider::signature::SignatureScheme::MlDsa65.algorithm_id(),
+                    crate::root_accounts::ROOT.algorithm_id(),
+                ]
+                .contains(&scheme.as_str())
+        }) {
+            return Err("invalid FastPay scheme retirement".into());
+        }
         if self.activation_height == 0
             || self.max_validity_blocks == 0
             || self.max_validity_blocks > MAX_FASTPAY_VALIDITY_BLOCKS
@@ -117,6 +132,10 @@ impl FastPayRecoveryPolicyV1 {
         bytes.extend_from_slice(&self.activation_height.to_be_bytes());
         bytes.extend_from_slice(&self.max_validity_blocks.to_be_bytes());
         bytes.extend_from_slice(&self.max_recovery_blocks.to_be_bytes());
+        for (scheme, height) in &self.retired_schemes {
+            fastpay_commit_text(&mut bytes, scheme);
+            bytes.extend_from_slice(&height.to_be_bytes());
+        }
         Ok(bytes)
     }
 }
@@ -916,6 +935,9 @@ impl FastPayRecoveryGovernanceBootstrapV1 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FastPayOrderRecoveryV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    pub owner_key_epoch: Option<u64>,
     pub schema: String,
     pub committee_epoch: u64,
     /// Domain-separated SHA3-384 digest, lowercase hex without a prefix.
@@ -1695,6 +1717,10 @@ pub fn fastpay_transfer_lock_preimage_v1(order: &OwnedTransferOrderV3) -> Vec<u8
         fastpay_append_text(&mut bytes, &memo.memo_format);
         fastpay_append_text(&mut bytes, &memo.memo_data);
     }
+    if let Some(epoch) = order.recovery.owner_key_epoch {
+        bytes.extend_from_slice(b"postfiat.fastpay.owner-epoch.v1\0");
+        bytes.extend_from_slice(&epoch.to_le_bytes());
+    }
     bytes
 }
 
@@ -1724,6 +1750,10 @@ pub fn fastpay_unwrap_lock_preimage_v1(order: &OwnedUnwrapOrderV3) -> Vec<u8> {
         fastpay_append_text(&mut bytes, &memo.memo_type);
         fastpay_append_text(&mut bytes, &memo.memo_format);
         fastpay_append_text(&mut bytes, &memo.memo_data);
+    }
+    if let Some(epoch) = order.recovery.owner_key_epoch {
+        bytes.extend_from_slice(b"postfiat.fastpay.owner-epoch.v1\0");
+        bytes.extend_from_slice(&epoch.to_le_bytes());
     }
     bytes
 }
@@ -2258,6 +2288,7 @@ mod fastpay_recovery_type_tests {
 
     fn policy() -> FastPayRecoveryPolicyV1 {
         FastPayRecoveryPolicyV1 {
+            retired_schemes: Default::default(),
             schema: FASTPAY_RECOVERY_POLICY_SCHEMA_V1.to_string(),
             activation_height: 90,
             max_validity_blocks: 20,
@@ -2269,6 +2300,7 @@ mod fastpay_recovery_type_tests {
         let mut order = OwnedTransferOrderV3 {
             domain: domain(),
             recovery: FastPayOrderRecoveryV1 {
+                owner_key_epoch: None,
                 schema: FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
                 committee_epoch: 7,
                 lock_id: "00".repeat(48),

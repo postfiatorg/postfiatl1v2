@@ -5139,6 +5139,7 @@ mod tests {
                         registry_id: "11".repeat(48),
                     },
                     recovery: postfiat_types::FastPayOrderRecoveryV1 {
+                        owner_key_epoch: None,
                         schema: postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_owned(),
                         committee_epoch: 1,
                         lock_id: "22".repeat(48),

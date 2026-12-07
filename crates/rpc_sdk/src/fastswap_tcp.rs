@@ -27,6 +27,7 @@ type ConnectionPool = BTreeMap<(String, &'static str), ConnectionSlot>;
 pub struct TcpFastSwapTransportV1 {
     endpoints: Arc<BTreeMap<String, String>>,
     timeout: Duration,
+    root_accounts: bool,
     connections: Arc<Mutex<ConnectionPool>>,
     compact_payloads: Arc<AtomicBool>,
 }
@@ -47,9 +48,17 @@ impl TcpFastSwapTransportV1 {
         Ok(Self {
             endpoints: Arc::new(endpoints),
             timeout,
+            root_accounts: false,
             connections: Arc::new(Mutex::new(BTreeMap::new())),
             compact_payloads: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Select request limits for a chain with root accounts enabled.
+    #[cfg(feature = "new-devnet-accounts")]
+    pub fn with_root_accounts(mut self, root_accounts: bool) -> Self {
+        self.root_accounts = root_accounts;
+        self
     }
 
     pub fn validator_ids(&self) -> impl Iterator<Item = &str> {
@@ -219,7 +228,7 @@ impl TcpFastSwapTransportV1 {
 impl FastSwapRpcTransportV1 for TcpFastSwapTransportV1 {
     fn call(&self, validator_id: &str, request: &RpcRequest) -> Result<RpcResponse, String> {
         request
-            .validate_protocol()
+            .validate_protocol_for_profile(self.root_accounts)
             .map_err(|error| format!("FastSwap RPC request invalid: {error}"))?;
         let endpoint = self
             .endpoints
@@ -328,6 +337,41 @@ mod tests {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn root_accounts_transport_accepts_everyday_owner_key() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+        let request =
+            crate::fastswap_objects_request("inventory", "ab".repeat(2592), None, None, 10);
+        let transport = TcpFastSwapTransportV1::new(
+            BTreeMap::from([("v".into(), endpoint)]),
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        assert!(transport.call("v", &request).unwrap_err().contains("4096"));
+        let expected = request.clone();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(serde_json::from_str::<RpcRequest>(&line).unwrap(), expected);
+            let response = error_response(expected.id, "test_only", "fixture response", vec![]);
+            serde_json::to_writer(reader.get_mut(), &response).unwrap();
+            reader.get_mut().write_all(b"\n").unwrap();
+        });
+        assert_eq!(
+            transport
+                .with_root_accounts(true)
+                .call("v", &request)
+                .unwrap()
+                .id,
+            "inventory"
+        );
+        server.join().unwrap();
+    }
 
     #[test]
     fn persistent_transport_reuses_one_lane_connection_and_checks_response_id() {

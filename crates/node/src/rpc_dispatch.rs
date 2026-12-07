@@ -2985,13 +2985,27 @@ pub(super) fn rpc_manifests_alias(data_dir: PathBuf) -> Result<serde_json::Value
 }
 
 fn run_rpc_request_file(flags: &[String], request_file: &str) -> Result<(), String> {
-    let request = read_request_file(request_file)
-        .map_err(|error| format!("rpc request read failed: {error}"))?;
-
+    // Both profile checks must use the same bounded request read. The request's
+    // data_dir overrides the command-line fallback when dispatch builds the flags below.
+    let request = postfiat_rpc_sdk::read_request_file_for_profile(
+        request_file,
+        cfg!(feature = "new-devnet-accounts"),
+    )
+    .map_err(|error| format!("rpc request read failed: {error}"))?;
     let params = request
         .params
         .as_object()
         .ok_or("rpc request params must be an object")?;
+    let data_dir = params
+        .get("data_dir")
+        .map(serde_json::Value::as_str)
+        .unwrap_or_else(|| flag_value(flags, "--data-dir"));
+    let root_accounts = data_dir
+        .and_then(|path| NodeStore::new(Path::new(path)).read_genesis().ok())
+        .is_some_and(|genesis| genesis.root_account_hash.is_some());
+    request
+        .validate_protocol_for_profile(root_accounts)
+        .map_err(|error| format!("rpc request read failed: {error}"))?;
     let mut rpc_flags = vec![
         "--id".to_string(),
         request.id,

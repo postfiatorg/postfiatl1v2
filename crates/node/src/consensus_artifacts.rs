@@ -2107,9 +2107,10 @@ pub(super) fn verify_development_pq_payments(
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         if inner[64..72] != [0; 8] {
             let address = format!("pf{}", bytes_to_hex(&inner[84..104]));
-            if let Some((_, reason)) =
-                postfiat_execution::destination_address_rejection(&[("pq_exit", &address)])
-            {
+            if let Some((_, reason)) = postfiat_execution::destination_address_rejection_for_genesis(
+                genesis,
+                &[("pq_exit", &address)],
+            ) {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
             }
         }
@@ -3335,6 +3336,7 @@ pub(super) fn mempool_batch_domain(genesis: &Genesis) -> MempoolBatchDomain {
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
+        root_accounts: genesis.root_account_hash.is_some(),
     }
 }
 
@@ -5153,6 +5155,26 @@ pub fn owned_certificate_domain(
 }
 
 pub fn owned_apply_report(options: NodeOptions, cert_json: &str) -> io::Result<OwnedApplyReport> {
+    let profile_store = NodeStore::new(&options.data_dir);
+    if profile_store.read_genesis()?.root_account_hash.is_some() {
+        let cert: postfiat_types::OwnedTransferCertificateV3 =
+            serde_json::from_str(cert_json).map_err(invalid_data)?;
+        let result = crate::fastpay_recovery_node::owned_apply_v3_with_result(
+            options,
+            cert,
+            &profile_store.read_node_state()?.node_id,
+        )?;
+        let effect = result.effect;
+        return Ok(OwnedApplyReport {
+            schema: "postfiat-owned-apply-report-v1".into(),
+            quorum: result.quorum,
+            validator_count: result.validator_count,
+            consumed_count: effect.as_ref().map_or(0, |e| e.consumed),
+            created_count: effect.as_ref().map_or(0, |e| e.created.len()),
+            created_objects: effect.map_or_else(Vec::new, |e| e.created),
+            summary: result.response.to_json_string()?,
+        });
+    }
     let cert: postfiat_types::OwnedTransferCertificate =
         serde_json::from_str(cert_json).map_err(|error| {
             io::Error::new(
@@ -5224,6 +5246,28 @@ pub fn owned_unwrap_apply_report(
     options: NodeOptions,
     cert_json: &str,
 ) -> io::Result<OwnedUnwrapApplyReport> {
+    let profile_store = NodeStore::new(&options.data_dir);
+    if profile_store.read_genesis()?.root_account_hash.is_some() {
+        let cert: postfiat_types::OwnedUnwrapCertificateV3 =
+            serde_json::from_str(cert_json).map_err(invalid_data)?;
+        let credited_to = cert.order.to_address.clone();
+        let result = crate::fastpay_recovery_node::owned_unwrap_apply_v3_with_result(
+            options,
+            cert,
+            &profile_store.read_node_state()?.node_id,
+        )?;
+        let effect = result.effect;
+        return Ok(OwnedUnwrapApplyReport {
+            schema: "postfiat-owned-unwrap-apply-report-v1".into(),
+            quorum: result.quorum,
+            validator_count: result.validator_count,
+            consumed_count: effect.as_ref().map_or(0, |e| e.consumed),
+            credited: effect.as_ref().map_or(0, |e| e.credited),
+            credited_to,
+            change_object: effect.and_then(|e| e.change_object),
+            summary: result.response,
+        });
+    }
     let cert: postfiat_types::OwnedUnwrapCertificate =
         serde_json::from_str(cert_json).map_err(|error| {
             io::Error::new(
@@ -5301,6 +5345,13 @@ pub fn owned_sign(
     signed_order_json: &str,
     validator_id: &str,
 ) -> io::Result<String> {
+    if NodeStore::new(&options.data_dir)
+        .read_genesis()?
+        .root_account_hash
+        .is_some()
+    {
+        return owned_sign_v3(options, signed_order_json, validator_id);
+    }
     let signed: postfiat_types::SignedOwnedTransferOrder = serde_json::from_str(signed_order_json)
         .map_err(|error| {
             io::Error::new(
@@ -5361,6 +5412,13 @@ pub fn owned_unwrap_sign(
     signed_order_json: &str,
     validator_id: &str,
 ) -> io::Result<String> {
+    if NodeStore::new(&options.data_dir)
+        .read_genesis()?
+        .root_account_hash
+        .is_some()
+    {
+        return owned_unwrap_sign_v3(options, signed_order_json, validator_id);
+    }
     let signed: postfiat_types::SignedOwnedUnwrapOrder = serde_json::from_str(signed_order_json)
         .map_err(|error| {
             io::Error::new(

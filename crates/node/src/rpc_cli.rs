@@ -131,6 +131,8 @@ struct RpcServeOptions {
 }
 
 struct RpcServeConnectionContext {
+    root_accounts: bool,
+    max_request_bytes: usize,
     data_dir: PathBuf,
     spool_dir: PathBuf,
     node_id: String,
@@ -691,7 +693,7 @@ fn rpc_serve_params_carry_proxy_parent_pins(
 const RPC_OWNED_SIGN_DECOMPRESSED_MAX_BYTES: u64 = 128 * 1024;
 const RPC_OWNED_SIGN_ENCODED_MAX_BYTES: usize = 256 * 1024;
 
-fn rpc_owned_sign_order_json(request: &RpcRequest) -> Result<String, String> {
+fn rpc_owned_sign_order_json(request: &RpcRequest, root_accounts: bool) -> Result<String, String> {
     if let Some(order_json) = request.params.get("order_json").and_then(|value| value.as_str()) {
         if !order_json.is_empty() {
             return Ok(order_json.to_string());
@@ -703,19 +705,25 @@ fn rpc_owned_sign_order_json(request: &RpcRequest) -> Result<String, String> {
         .and_then(|value| value.as_str())
         .filter(|value| !value.is_empty())
         .ok_or_else(|| "requires order_json or order_json_gzip_base64".to_string())?;
-    if encoded.len() > RPC_OWNED_SIGN_ENCODED_MAX_BYTES {
+    let encoded_limit = RPC_OWNED_SIGN_ENCODED_MAX_BYTES;
+    let decoded_limit = if root_accounts {
+        262_144
+    } else {
+        RPC_OWNED_SIGN_DECOMPRESSED_MAX_BYTES
+    };
+    if encoded.len() > encoded_limit {
         return Err("compressed order exceeds encoded byte cap".to_string());
     }
     let compressed = BASE64_STANDARD
         .decode(encoded)
         .map_err(|error| format!("compressed order base64 decode failed: {error}"))?;
     let mut decoder = GzDecoder::new(compressed.as_slice());
-    let mut limited = (&mut decoder).take(RPC_OWNED_SIGN_DECOMPRESSED_MAX_BYTES + 1);
+    let mut limited = (&mut decoder).take(decoded_limit + 1);
     let mut order_json = String::new();
     limited
         .read_to_string(&mut order_json)
         .map_err(|error| format!("compressed order gzip decode failed: {error}"))?;
-    if order_json.len() as u64 > RPC_OWNED_SIGN_DECOMPRESSED_MAX_BYTES {
+    if order_json.len() as u64 > decoded_limit {
         return Err("compressed order exceeds decompressed byte cap".to_string());
     }
     if order_json.is_empty() {
@@ -901,7 +909,7 @@ fn handle_rpc_serve_connection(
     context: &mut RpcServeConnectionContext,
 ) -> RpcServeEventRecord {
     let handler_started = Instant::now();
-    let line = match read_rpc_line(reader, "rpc serve read") {
+    let line = match read_rpc_line_bounded(reader, "rpc serve read", context.max_request_bytes) {
         Ok(line) => line,
         Err(error) => {
             let id = format!("remote-{request_index}");
@@ -927,7 +935,7 @@ fn handle_rpc_serve_connection(
             );
         }
     };
-    if let Err(error) = validate_rpc_serve_request_line(&line) {
+    if let Err(error) = validate_rpc_serve_request_line_bounded(&line, context.max_request_bytes) {
         let id = format!("remote-{request_index}");
         let response = rpc_serve_error_response(&id, "rpc_request_too_large", &error);
         let written = send_rpc_serve_reply(reader, &response);
@@ -1012,7 +1020,7 @@ fn handle_rpc_serve_connection(
     let publication: std::io::Result<()> = Ok(());
     let mut response = if let Err(error) = publication {
         rpc_serve_error_response(&id, "storage_unavailable", &error.to_string())
-    } else if let Err(error) = request.validate_protocol() {
+    } else if let Err(error) = request.validate_protocol_for_profile(context.root_accounts) {
         rpc_serve_error_response(&id, "rpc_protocol_error", &error.to_string())
     } else if rpc_value_contains_key_material(&request.params) {
         rpc_serve_error_response(
@@ -1555,7 +1563,7 @@ fn handle_rpc_serve_connection(
                 "owned_sign_v3 requires validator_id",
             )
         } else {
-            match rpc_owned_sign_order_json(&request) {
+            match rpc_owned_sign_order_json(&request, context.root_accounts) {
                 Ok(order_json) => match crate::owned_sign_v3(
                     NodeOptions {
                         data_dir: context.data_dir.clone(),
@@ -1594,7 +1602,7 @@ fn handle_rpc_serve_connection(
                 "owned_cancel_attest_v3 requires validator_id",
             )
         } else {
-            match rpc_owned_sign_order_json(&request) {
+            match rpc_owned_sign_order_json(&request, context.root_accounts) {
                 Ok(order_json) => match crate::owned_cancel_attest_v3(
                     NodeOptions {
                         data_dir: context.data_dir.clone(),
@@ -1670,7 +1678,7 @@ fn handle_rpc_serve_connection(
                 "owned_unwrap_sign_v3 requires validator_id",
             )
         } else {
-            match rpc_owned_sign_order_json(&request) {
+            match rpc_owned_sign_order_json(&request, context.root_accounts) {
                 Ok(order_json) => match crate::owned_unwrap_sign_v3(
                     NodeOptions {
                         data_dir: context.data_dir.clone(),
@@ -1906,7 +1914,7 @@ fn handle_rpc_serve_connection(
             .get("validator_id")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        match rpc_owned_sign_order_json(&request) {
+        match rpc_owned_sign_order_json(&request, context.root_accounts) {
         Ok(order_json) => {
             match crate::owned_sign(
                 NodeOptions { data_dir: context.data_dir.clone() },
@@ -1958,7 +1966,7 @@ fn handle_rpc_serve_connection(
             .get("validator_id")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        match rpc_owned_sign_order_json(&request) {
+        match rpc_owned_sign_order_json(&request, context.root_accounts) {
         Ok(order_json) => {
             match crate::owned_unwrap_sign(
                 NodeOptions { data_dir: context.data_dir.clone() },
@@ -4140,11 +4148,16 @@ fn validate_rpc_serve_orchard_batch_create_request(request: &RpcRequest) -> Resu
     Ok(())
 }
 
+#[cfg(test)]
 fn validate_rpc_serve_request_line(line: &str) -> Result<(), String> {
+    validate_rpc_serve_request_line_bounded(line, MAX_RPC_REQUEST_BYTES)
+}
+
+fn validate_rpc_serve_request_line_bounded(line: &str, max_bytes: usize) -> Result<(), String> {
     let request = line.strip_suffix('\n').unwrap_or(line);
-    if request.len() > MAX_RPC_REQUEST_BYTES {
+    if request.len() > max_bytes {
         return Err(format!(
-            "rpc request exceeded {MAX_RPC_REQUEST_BYTES} bytes"
+            "rpc request exceeded {max_bytes} bytes"
         ));
     }
     // Other RPC methods have a larger historical frame limit. Inspect just the
@@ -6305,6 +6318,8 @@ mod child_dispatch_limit_tests {
         max_child_dispatch_per_peer: u64,
     ) -> RpcServeConnectionContext {
         RpcServeConnectionContext {
+            root_accounts: false,
+            max_request_bytes: MAX_RPC_REQUEST_BYTES,
             data_dir: PathBuf::from("child-dispatch-test"),
             spool_dir: PathBuf::from("child-dispatch-test"),
             node_id: "test-node".to_string(),

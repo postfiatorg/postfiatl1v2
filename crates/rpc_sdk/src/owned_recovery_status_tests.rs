@@ -27,6 +27,7 @@ mod owned_recovery_status {
                 registry_id: "22".repeat(48),
             },
             recovery: FastPayOrderRecoveryV1 {
+                owner_key_epoch: None,
                 schema: FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
                 committee_epoch: 7,
                 lock_id: "00".repeat(48),

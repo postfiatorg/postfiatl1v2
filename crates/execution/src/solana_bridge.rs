@@ -161,6 +161,14 @@ fn credit_verified(
     }
     let mut ids = std::collections::BTreeSet::new();
     for evidence in &values.receipts {
+        if genesis.root_account_hash.is_some()
+            && !postfiat_types::root_accounts::RootAddress::is_canonical(&evidence.recipient)
+        {
+            return Err((
+                "invalid_recipient_address",
+                "Solana receipt requires a root account recipient".into(),
+            ));
+        }
         if evidence.program_id != profile.vault_address
             || evidence.slot < pins.anchor_slot
             || pins

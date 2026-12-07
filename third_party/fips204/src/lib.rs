@@ -416,9 +416,10 @@ macro_rules! functionality {
             type ByteArray = [u8; SK_LEN];
 
 
-            fn try_from_bytes(sk: Self::ByteArray) -> Result<Self, &'static str> {
-                let esk = ml_dsa::expand_private::<K, L, SK_LEN>(ETA, &sk)?;
-                Ok(esk)
+            fn try_from_bytes(mut sk: Self::ByteArray) -> Result<Self, &'static str> {
+                let expanded = ml_dsa::expand_private::<K, L, SK_LEN>(ETA, &sk);
+                sk.zeroize();
+                expanded
             }
 
 

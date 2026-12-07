@@ -1297,6 +1297,7 @@ pub(super) mod fastpay_rule {
         let mut order = types::OwnedTransferOrderV3 {
             domain: domain_v3(),
             recovery: types::FastPayOrderRecoveryV1 {
+                owner_key_epoch: None,
                 schema: types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
                 committee_epoch: 1,
                 lock_id: String::new(),
@@ -2472,6 +2473,7 @@ mod fastswap_rule {
             exit_id: FastLaneExitIdV1([6; 48]),
             consumed: vec![object(5, 1)],
             claim: FastLaneExitClaimV1 {
+                owner_address: None,
                 exit_claim_id: FastSwapExitClaimIdV1([6; 48]),
                 committee: domain(),
                 owner_pubkey: vec![1, 2, 3],

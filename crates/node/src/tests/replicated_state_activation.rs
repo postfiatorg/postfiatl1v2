@@ -2895,6 +2895,186 @@ fn engine_test_genesis() -> Genesis {
     genesis
 }
 
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+fn keyed_root_profile_restart() -> io::Result<()> {
+    use postfiat_rpc_sdk::root_accounts::{
+        cosign_owned_deposit, sign_control, sign_fastpay_guard, Domain, EverydayBackup, Operation,
+        RootBackup,
+    };
+    use postfiat_types::root_accounts::{everyday_key_fingerprint, ChainHash};
+
+    let dir = tempfile::tempdir()?;
+    let data = dir.path();
+    let mut genesis = engine_test_genesis();
+    genesis.root_account_hash = Some(ChainHash::Sha3_384);
+    init_with_genesis(data.into(), "validator-0".into(), genesis.clone())?;
+    let domain = Domain {
+        chain_id: genesis.chain_id.clone(),
+        chain_hash: ChainHash::Sha3_384,
+        genesis: hex_to_bytes(&genesis_hash(&genesis))
+            .unwrap()
+            .try_into()
+            .unwrap(),
+        protocol_version: genesis.protocol_version,
+    };
+    let root: RootBackup =
+        serde_json::from_reader(std::fs::File::open(data.join(FAUCET_KEY_FILE))?)?;
+    let key = EverydayBackup::generate().unwrap();
+    let public = key.restore().unwrap().public_key;
+    let appointment = key.consent(&domain, root.address, 0).unwrap();
+    let commit = || -> io::Result<()> {
+        let batch_file = data.join("test-batch.json");
+        create_mempool_batch(MempoolBatchOptions {
+            data_dir: data.into(),
+            batch_file: batch_file.clone(),
+            max_transactions: 1,
+        })?;
+        let receipts = apply_batch(ApplyBatchOptions {
+            data_dir: data.into(),
+            batch_file,
+            certificate_file: None,
+        })?;
+        assert_eq!(receipts.len(), 1);
+        assert!(receipts[0].accepted, "{receipts:?}");
+        Ok(())
+    };
+    for signed in [
+        sign_control(&root, &domain, Operation::Appoint(appointment), 1, 0, 1500).unwrap(),
+        sign_fastpay_guard(&root, &domain, 1, true, 0).unwrap(),
+    ] {
+        submit_signed_asset_transaction_json_to_mempool(SignedAssetTransactionJsonSubmitOptions {
+            data_dir: data.into(),
+            signed_asset_transaction_json: String::from_utf8(signed).unwrap(),
+        })?;
+        commit()?;
+    }
+
+    let store = NodeStore::new(data);
+    let tip = store.read_chain_tip()?;
+    assert_eq!(tip.height, 2);
+    let before = store.read_ledger()?;
+    assert!(store.transactional_store()?.ledger()?.is_none());
+    assert!(!data.join("ledger.json").exists());
+    drop(store);
+    crate::keyed_ledger::forget_test_parent(data)?;
+
+    // Release qualification also supplies the separately built default binary.
+    if let Some(binary) = std::env::var_os("POSTFIAT_TEST_DEFAULT_NODE") {
+        let output = std::process::Command::new(binary)
+            .args(["status", "--data-dir"])
+            .arg(data)
+            .output()?;
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && error.contains("unknown field `root_account_hash`"),
+            "{error}"
+        );
+        println!(
+            "default binary refused root store: {}",
+            error.lines().next().unwrap()
+        );
+    }
+    if let Some(binary) = std::env::var_os("POSTFIAT_TEST_ROOT_NODE") {
+        let output = std::process::Command::new(binary)
+            .args(["verify-blocks", "--data-dir"])
+            .arg(data)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let replay: BlockVerificationReport = serde_json::from_slice(&output.stdout)?;
+        assert!(replay.verified);
+        assert_eq!(replay.block_count as u64, tip.height);
+        assert_eq!(replay.tip_hash, tip.block_hash);
+        assert_eq!(replay.state_root, tip.state_root);
+        println!(
+            "root binary verified height {} at {}",
+            tip.height, tip.state_root
+        );
+    }
+    let store = NodeStore::new(data);
+    let mut wrong = genesis.clone();
+    wrong.root_account_hash = None;
+    let error = crate::keyed_ledger::runtime::parent(&store, &wrong).unwrap_err();
+    assert!(
+        error.to_string().contains("genesis account profile"),
+        "{error}"
+    );
+    let ledger = store.read_ledger()?;
+    assert_eq!(ledger, before);
+    assert_eq!(store.read_chain_tip()?.state_root, tip.state_root);
+    assert_eq!(
+        current_replicated_state_root(&store, &genesis)?,
+        tip.state_root
+    );
+    let owner = root.address.to_string();
+    let binding = &ledger.everyday_key_owners.as_ref().unwrap()[&everyday_key_fingerprint(&public)];
+    assert_eq!(binding.owner, owner);
+    assert_eq!(binding.epoch, 2);
+    let account = ledger.account(&owner).unwrap();
+    let auth = account.root_authority.as_ref().unwrap();
+    assert_eq!(auth.epoch, 2);
+    assert!(auth.epochs.last().unwrap().guard);
+
+    let deposit = postfiat_types::OwnedDepositV1 {
+        domain: postfiat_types::FastSwapChainDomainV1 {
+            chain_id: genesis.chain_id.clone(),
+            genesis_hash: postfiat_types::FastSwapOpaqueHashV1(domain.genesis),
+            protocol_version: genesis.protocol_version,
+        },
+        source_address: owner.clone(),
+        source_pubkey: public.clone(),
+        sequence: account.sequence + 1,
+        fee_pft: 1,
+        destination_owner_pubkey: public,
+        asset: "PFT".into(),
+        amount_atoms: 50,
+        valid_through_height: 20,
+        nonce: [1; 32],
+    };
+    let mut wrap = postfiat_rpc_sdk::wallet_sign_owned_deposit(
+        postfiat_rpc_sdk::WalletAccount::Appointed {
+            backup: &key,
+            owner: root.address,
+            epoch: auth.epoch,
+            chain_id: &genesis.chain_id,
+            genesis_hash: &genesis_hash(&genesis),
+            protocol_version: genesis.protocol_version,
+        },
+        deposit,
+    )
+    .unwrap();
+    let mut attempt = ledger.clone();
+    let refusal = postfiat_execution::fastlane_primary::execute_fastlane_primary_transaction(
+        &mut attempt,
+        &wrap,
+        tip.height + 1,
+    );
+    assert!(
+        !refusal.accepted && refusal.code == "owned_deposit_rejected",
+        "{refusal:?}"
+    );
+    assert_eq!(attempt, ledger);
+    let postfiat_types::FastLanePrimaryOperationV1::OwnedDeposit { signed } = &mut wrap.operation
+    else {
+        unreachable!()
+    };
+    cosign_owned_deposit(&root, &domain, auth.epoch, signed).unwrap();
+    admit_fastlane_primary_to_mempool(data, wrap)?;
+    commit()?;
+    let after = store.read_ledger()?;
+    assert_eq!(after.owned_objects.len(), 1);
+    assert_eq!(
+        after.owned_objects[0].owner_address.as_deref(),
+        Some(owner.as_str())
+    );
+    assert_eq!(store.read_chain_tip()?.height, 3);
+    Ok(())
+}
+
 #[cfg(feature = "keyed-ledger")]
 #[test]
 fn engine_genesis_and_certified_transfer() -> io::Result<()> {

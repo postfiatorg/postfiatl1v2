@@ -138,7 +138,58 @@ impl<T: Clone + Serialize + DeserializeOwned> Field for LedgerMap<T> {
         Ok(())
     }
 }
-impl<T: Serialize + DeserializeOwned> Field for Option<T> {
+// 0xff is not a UTF-8 map key. This marker distinguishes an active, empty
+// index from the absent index on all historical ledgers.
+const APPOINTMENTS_PRESENT: &[u8] = &[0xff];
+
+impl Field for Option<LedgerMap<crate::root_accounts::KeyAppointment>> {
+    fn all(&self, tag: u8, out: &mut Rows) -> io::Result<()> {
+        if let Some(map) = self {
+            if !cfg!(feature = "new-devnet-accounts") {
+                return Err(bad("appointment rows require new-devnet-accounts"));
+            }
+            map.all(tag, out)?;
+            out.insert(key(tag, APPOINTMENTS_PRESENT), Vec::new());
+        }
+        Ok(())
+    }
+    fn restore(&mut self, suffix: &[u8], value: &[u8]) -> io::Result<()> {
+        if !cfg!(feature = "new-devnet-accounts") {
+            return Err(bad("appointment rows require new-devnet-accounts"));
+        }
+        let map = self.get_or_insert_with(Default::default);
+        if suffix == APPOINTMENTS_PRESENT {
+            if !value.is_empty() {
+                return Err(bad("invalid appointment index marker"));
+            }
+            Ok(())
+        } else {
+            map.restore(suffix, value)
+        }
+    }
+    fn attached(&self, epoch: &Arc<()>, tag: u8) -> bool {
+        self.as_ref().is_some_and(|map| map.attached(epoch, tag))
+    }
+    fn arm_field(&mut self, epoch: &Arc<()>, tag: u8) {
+        if let Some(map) = self {
+            map.arm_field(epoch, tag);
+        }
+    }
+    fn changes(&self, tag: u8, mirror: &Mirror, out: &mut Changes) -> io::Result<()> {
+        match self {
+            Some(map) if map.attached(&mirror.epoch, tag) => map.changes(tag, mirror, out),
+            None if !mirror.rows.contains_key(&key(tag, APPOINTMENTS_PRESENT)) => Ok(()),
+            _ => replaced(self, tag, mirror, out),
+        }
+    }
+}
+// Scalar options occupy one row. Appointment maps keep each binding independently addressable.
+trait Scalar: Serialize + DeserializeOwned {}
+impl Scalar for u64 {}
+impl Scalar for crate::FastPayRecoveryPolicyV1 {}
+impl Scalar for crate::SolanaRouteState {}
+
+impl<T: Scalar> Field for Option<T> {
     fn all(&self, tag: u8, out: &mut Rows) -> io::Result<()> {
         if let Some(v) = self {
             out.insert(vec![tag], encode(v)?);
@@ -158,7 +209,7 @@ impl<T: Serialize + DeserializeOwned> Field for Option<T> {
         Ok(())
     }
 }
-impl<T: Serialize + DeserializeOwned> Field for LedgerOption<T> {
+impl<T: Scalar> Field for LedgerOption<T> {
     fn all(&self, tag: u8, out: &mut Rows) -> io::Result<()> {
         (**self).all(tag, out)
     }
@@ -437,6 +488,9 @@ schema! {
         51 => nft_collection_policies,
         52 => asset_bridge_holds,
         53 => revoked_fast_lane_holder_permits,
+    }
+    optional_map {
+        56 => everyday_key_owners,
     }
     tracked_option {
         45 => solana_route,

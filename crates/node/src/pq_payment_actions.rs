@@ -298,7 +298,7 @@ pub(super) fn withdraw_fees(
         id,
         held,
     )?;
-    check_pq_recipient(ledger, recipient, height, compatibility)?;
+    check_pq_recipient(genesis, ledger, recipient, height, compatibility)?;
     let (index, balance) = prepare_pq_line_balance(ledger, asset, recipient, amount, true)?;
     ledger.trustlines[index].balance = balance;
     if remaining == 0 {
@@ -356,7 +356,7 @@ pub(super) fn apply(
         .transpose()?;
     let recipient = if terms.mode == Mode::Exit {
         let address = format!("pf{}", bytes_to_hex(&inner[84..104]));
-        check_pq_recipient(ledger, &address, height, compatibility)?;
+        check_pq_recipient(genesis, ledger, &address, height, compatibility)?;
         Some(address)
     } else {
         None

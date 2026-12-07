@@ -102,20 +102,22 @@ pub struct AtomicSwapTargetBatchOptions {
 }
 
 fn atomic_swap_quote_placeholder(
+    genesis: &Genesis,
     unsigned: UnsignedAtomicSwapTransaction,
 ) -> SignedAtomicSwapTransaction {
-    let placeholder_public_key = "00".repeat(ML_DSA_65_PUBLIC_KEY_BYTES);
-    let placeholder_signature = "00".repeat(ML_DSA_65_SIGNATURE_BYTES);
+    let scheme = genesis.account_signature_scheme(false);
+    let placeholder_public_key = "00".repeat(scheme.public_key_len());
+    let placeholder_signature = "00".repeat(scheme.signature_len());
     SignedAtomicSwapTransaction {
         authorization_0: AtomicSwapAuthorization {
             owner: unsigned.leg_0.owner.clone(),
-            algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+            algorithm_id: scheme.algorithm_id().to_string(),
             public_key_hex: placeholder_public_key.clone(),
             signature_hex: placeholder_signature.clone(),
         },
         authorization_1: AtomicSwapAuthorization {
             owner: unsigned.leg_1.owner.clone(),
-            algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+            algorithm_id: scheme.algorithm_id().to_string(),
             public_key_hex: placeholder_public_key,
             signature_hex: placeholder_signature,
         },
@@ -238,7 +240,10 @@ pub fn atomic_swap_fee_quote(
         genesis_hash: genesis_hash(&genesis),
         protocol_version: genesis.protocol_version,
         address_namespace: ADDRESS_NAMESPACE.to_string(),
-        signature_algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        signature_algorithm_id: genesis
+            .account_signature_scheme(false)
+            .algorithm_id()
+            .into(),
         rfq_hash: options.rfq_hash,
         market_envelope_hash: options.market_envelope_hash,
         nav_epoch: options.nav_epoch,
@@ -267,7 +272,7 @@ pub fn atomic_swap_fee_quote(
         .validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
 
-    let mut quote_transaction = atomic_swap_quote_placeholder(unsigned);
+    let mut quote_transaction = atomic_swap_quote_placeholder(&genesis, unsigned);
     validate_atomic_swap_market_binding(&ledger, &quote_transaction).map_err(
         |(code, message)| {
             io::Error::new(

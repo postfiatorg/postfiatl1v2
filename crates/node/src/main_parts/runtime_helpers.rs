@@ -747,14 +747,14 @@ fn print_usage() {
   postfiat-node vault-bridge-replay-reserve-packet --bundle DIR
 {faucet_usage}  postfiat-node wallet-keygen [--chain-id ID] (--master-seed-hex HEX | --master-seed-hex-file PATH) [--account-index N] --key-file PATH --backup-file PATH [--overwrite]
   postfiat-node wallet-restore --backup-file PATH --key-file PATH [--overwrite]
-  postfiat-node wallet-sign-transfer --key-file PATH --quote-file QUOTE_JSON
-  postfiat-node wallet-sign-transfer --key-file PATH --chain-id ID --genesis-hash HASH --protocol-version N --to ADDRESS --amount AMOUNT --fee FEE --sequence N
-  postfiat-node wallet-sign-asset-transaction --key-file PATH --quote-file ASSET_QUOTE_JSON
-  postfiat-node wallet-sign-asset-transaction --key-file PATH --chain-id ID --genesis-hash HASH --protocol-version N --fee FEE --sequence N --operation-json JSON
-  postfiat-node wallet-sign-escrow-transaction --key-file PATH --quote-file ESCROW_QUOTE_JSON
-  postfiat-node wallet-sign-escrow-transaction --key-file PATH --chain-id ID --genesis-hash HASH --protocol-version N --fee FEE --sequence N --operation-json JSON
-  postfiat-node wallet-sign-offer-transaction --key-file PATH --quote-file OFFER_QUOTE_JSON
-  postfiat-node wallet-sign-offer-transaction --key-file PATH --chain-id ID --genesis-hash HASH --protocol-version N --fee FEE --sequence N --operation-json JSON
+  postfiat-node wallet-sign-transfer --key-file PATH [--account ROOT --key-epoch N] --quote-file QUOTE_JSON
+  postfiat-node wallet-sign-transfer --key-file PATH [--account ROOT --key-epoch N] --chain-id ID --genesis-hash HASH --protocol-version N --to ADDRESS --amount AMOUNT --fee FEE --sequence N
+  postfiat-node wallet-sign-asset-transaction --key-file PATH [--account ROOT --key-epoch N] --quote-file ASSET_QUOTE_JSON
+  postfiat-node wallet-sign-asset-transaction --key-file PATH [--account ROOT --key-epoch N] --chain-id ID --genesis-hash HASH --protocol-version N --fee FEE --sequence N --operation-json JSON
+  postfiat-node wallet-sign-escrow-transaction --key-file PATH [--account ROOT --key-epoch N] --quote-file ESCROW_QUOTE_JSON
+  postfiat-node wallet-sign-escrow-transaction --key-file PATH [--account ROOT --key-epoch N] --chain-id ID --genesis-hash HASH --protocol-version N --fee FEE --sequence N --operation-json JSON
+  postfiat-node wallet-sign-offer-transaction --key-file PATH [--account ROOT --key-epoch N] --quote-file OFFER_QUOTE_JSON
+  postfiat-node wallet-sign-offer-transaction --key-file PATH [--account ROOT --key-epoch N] --chain-id ID --genesis-hash HASH --protocol-version N --fee FEE --sequence N --operation-json JSON
   postfiat-node wallet-test-vector [--chain-id ID] [--validators N] (--master-seed-hex HEX | --master-seed-hex-file PATH) [--account-index N] --to ADDRESS --amount AMOUNT [--sequence N] [--signature-seed-hex HEX | --signature-seed-hex-file PATH]
   postfiat-node orchard-test-vector [--chain-id ID] [--validators N] [--spending-key-seed-hex HEX] [--value N] [--fee N] [--build-seed-hex HEX] [--proof-seed-hex HEX] [--signature-seed-hex HEX] [--external-binding-hash HEX | --no-external-binding]
 {transfer_usage}  postfiat-node mempool-submit-signed-transfer [--data-dir PATH] --transfer-file PATH

@@ -31,6 +31,17 @@ pub fn validate_fast_asset_control(
     signed: &SignedFastAssetControlCommandV1,
     finalized_height: u64,
 ) -> Result<PreparedFastSwapV1, FastAssetControlError> {
+    validate_fast_asset_control_with_accounts(state, None, signed, finalized_height, false)
+}
+
+pub fn validate_fast_asset_control_with_accounts(
+    state: &FastLaneStateV1,
+    accounts: Option<&postfiat_types::LedgerState>,
+    signed: &SignedFastAssetControlCommandV1,
+    finalized_height: u64,
+    certified: bool,
+) -> Result<PreparedFastSwapV1, FastAssetControlError> {
+    let root_accounts = accounts.filter(|l| l.everyday_key_owners.is_some());
     let bytes = signed
         .command
         .canonical_bytes()
@@ -41,7 +52,20 @@ pub fn validate_fast_asset_control(
     if finalized_height > signed.command.expires_at_height {
         return Err(FastAssetControlError::Expired);
     }
-    if signed.algorithm_id != FASTSWAP_ML_DSA_65
+    if let Some(ledger) = root_accounts {
+        if !crate::fastswap::verify_lane_authority(
+            ledger,
+            &signed.command.issuer_address,
+            &signed.algorithm_id,
+            &signed.command.issuer_control_pubkey,
+            FASTLANE_ASSET_CONTROL_CONTEXT_V1,
+            &bytes,
+            &signed.signature,
+            certified,
+        ) {
+            return Err(FastAssetControlError::InvalidAuthorization);
+        }
+    } else if signed.algorithm_id != FASTSWAP_ML_DSA_65
         || !ml_dsa_65_verify_with_context(
             &signed.command.issuer_control_pubkey,
             &bytes,
@@ -79,7 +103,8 @@ pub fn validate_fast_asset_control(
     if rule.asset_id != input.asset_id
         || rule.rule_hash().ok() != Some(input.asset_rule_hash)
         || rule.issuer_address != signed.command.issuer_address
-        || rule.issuer_control_pubkey != signed.command.issuer_control_pubkey
+        || (root_accounts.is_none()
+            && rule.issuer_control_pubkey != signed.command.issuer_control_pubkey)
         || !rule.fast_lane_enabled
         || finalized_height < rule.valid_from_height
         || finalized_height > rule.valid_through_height
@@ -126,6 +151,13 @@ pub fn validate_fast_asset_control(
         return Err(FastAssetControlError::OutputCollision);
     }
     let output = postfiat_types::FastAssetObjectV1 {
+        owner_address: if signed.command.action == FastAssetControlActionV1::Clawback {
+            (input.owner_address.is_some()
+                && postfiat_types::root_accounts::RootAddress::is_canonical(&rule.issuer_address))
+            .then(|| rule.issuer_address.clone())
+        } else {
+            input.owner_address.clone()
+        },
         key: output_key,
         owner_pubkey: if signed.command.action == FastAssetControlActionV1::Clawback {
             signed.command.issuer_control_pubkey.clone()

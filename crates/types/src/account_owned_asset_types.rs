@@ -10,11 +10,35 @@ pub struct Account {
     pub balance: u64,
     pub sequence: u64,
     pub public_key_hex: Option<String>,
+    /// The appointed everyday key occupies the existing public_key_hex field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    pub root_authority: Option<RootAuthority>,
     /// Owner-set account flags. Zero is omitted from JSON and from the
     /// canonical state commitment, so every pre-existing account encodes
     /// byte-for-byte as before.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub flags: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootAuthority {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub epochs: Vec<root_accounts::EverydayEpoch>,
+    #[serde(default)]
+    pub free_edit: bool,
+    #[serde(default)]
+    pub protection_fees: u64,
+    pub root_public_key_hex: String,
+    pub everyday_scheme: String,
+    pub epoch: u64,
+}
+
+impl RootAuthority {
+    pub fn epoch_at_start(&self, epoch: u64, start: u64) -> Option<&root_accounts::EverydayEpoch> {
+        let index = usize::try_from(epoch.checked_sub(1)?).ok()?;
+        self.epochs.get(index).filter(|row| row.epoch == epoch && row.contains(start))
+    }
 }
 
 /// A FastPay-style owned-value object (UTXO): single owner, single-consumption
@@ -25,7 +49,11 @@ pub struct OwnedObject {
     /// Hex of the 32-byte object id.
     pub id: String,
     pub version: u64,
-    /// Hex of the ML-DSA-65 public key authorized to spend this object.
+    /// Root-derived address of the known owner at creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    pub owner_address: Option<String>,
+    /// Hex of the public key authorized to spend this object.
     pub owner_pubkey_hex: String,
     pub value: u64,
     pub asset: String,
@@ -441,6 +469,7 @@ impl Account {
             balance,
             sequence: 0,
             public_key_hex,
+            root_authority: None,
             flags: 0,
         }
     }
@@ -2820,7 +2849,11 @@ impl VaultBridgeWithdrawalExecutionAttestation {
         validate_lower_hex_max(
             "vault_bridge_withdrawal_attestation.signature_hex",
             &self.signature_hex,
-            MAX_TRANSFER_SIGNATURE_HEX_LEN,
+            if cfg!(feature = "new-devnet-accounts") && root_accounts::RootAddress::is_canonical(&self.attestor) {
+                root_accounts::EVERYDAY.signature_len() * 2
+            } else {
+                MAX_TRANSFER_SIGNATURE_HEX_LEN
+            },
         )?;
         self.observation.validate()?;
         let expected_root = vault_bridge_withdrawal_execution_observation_root(&self.observation)?;
@@ -2832,6 +2865,33 @@ impl VaultBridgeWithdrawalExecutionAttestation {
         }
         Ok(())
     }
+}
+
+#[test]
+fn standalone_withdrawal_attestation_uses_the_profile_signature_cap() {
+    let observation = VaultBridgeWithdrawalExecutionObservation {
+        tx_exists: true, receipt_status: 1, source_chain_id: 1,
+        vault_address: format!("0x{}", "11".repeat(20)),
+        token_address: format!("0x{}", "22".repeat(20)),
+        recipient: format!("0x{}", "33".repeat(20)), amount_atoms: 1,
+        withdrawal_id: "a".repeat(VAULT_BRIDGE_REDEMPTION_ID_HEX_LEN),
+        withdrawal_packet_hash: "b".repeat(VAULT_BRIDGE_HEX_HASH_LEN),
+        block_hash: "c".repeat(VAULT_BRIDGE_EVM_BYTES32_HEX_LEN),
+        tx_hash: "d".repeat(VAULT_BRIDGE_EVM_BYTES32_HEX_LEN),
+        log_index: 0, confirmation_depth: 1,
+    };
+    let mut attestation = VaultBridgeWithdrawalExecutionAttestation {
+        attestor: root_accounts::RootAddress([4; 32]).to_string(),
+        observation_root: vault_bridge_withdrawal_execution_observation_root(&observation).unwrap(),
+        signature_hex: "ab".repeat(root_accounts::EVERYDAY.signature_len()),
+        observation,
+    };
+    #[cfg(feature = "new-devnet-accounts")]
+    attestation.validate().unwrap();
+    #[cfg(not(feature = "new-devnet-accounts"))]
+    assert!(attestation.validate().unwrap_err().contains("signature_hex"));
+    attestation.signature_hex.truncate(MAX_TRANSFER_SIGNATURE_HEX_LEN);
+    attestation.validate().unwrap();
 }
 
 pub fn vault_bridge_withdrawal_packet_legacy_domainless_hash(

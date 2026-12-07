@@ -30,6 +30,7 @@ mod owned_recovery_capabilities {
             validator_count: 4,
             quorum: 3,
             policy: FastPayRecoveryPolicyV1 {
+                retired_schemes: Default::default(),
                 schema: FASTPAY_RECOVERY_POLICY_SCHEMA_V1.to_string(),
                 activation_height: 90,
                 max_validity_blocks: 20,
