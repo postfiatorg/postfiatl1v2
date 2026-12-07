@@ -29,7 +29,12 @@ impl Legacy {
         for (name, at) in [("rows", 218), ("archive", 258)] {
             let mut file = File::open(path.join(name))?;
             let mut h = Sha256::new();
-            let length = u64::from_be_bytes(manifest[at..at + 8].try_into().unwrap());
+            let length = u64::from_be_bytes(
+                manifest
+                    .get(at..at + 8)
+                    .and_then(|bytes| bytes.try_into().ok())
+                    .ok_or_else(|| bad("legacy manifest bounds"))?,
+            );
             if file.metadata()?.len() != length
                 || std::io::copy(&mut file, &mut h)? != length
                 || h.finalize().as_slice() != &manifest[at + 8..at + 40]
@@ -40,7 +45,9 @@ impl Legacy {
         Ok(Self { path, manifest })
     }
     fn height(&self) -> u64 {
-        u64::from_be_bytes(self.manifest[54..62].try_into().unwrap())
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&self.manifest[54..62]);
+        u64::from_be_bytes(bytes)
     }
     fn compare(&self, root: &Path) -> Result<()> {
         let dir = root

@@ -12,7 +12,7 @@ use std::{
     io::{self, BufReader, Read, Seek},
     os::unix::fs::{FileExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, PoisonError, Weak},
 };
 use tree::{Row, Tree};
 pub(crate) type Verify = dyn Fn(&View, &[u8]) -> Result<Block> + Send + Sync;
@@ -253,15 +253,19 @@ struct TipRecord {
     checksum: Sum,
 }
 impl TipRecord {
-    fn new(segment: u64, offset: u64, record: &[u8]) -> Self {
-        Self {
+    fn new(segment: u64, offset: u64, record: &[u8]) -> Result<Self> {
+        let checksum: Sum = record
+            .len()
+            .checked_sub(32)
+            .and_then(|start| record.get(start..))
+            .and_then(|tail| tail.try_into().ok())
+            .ok_or_else(|| bad("short WAL record checksum"))?;
+        Ok(Self {
             segment,
             offset,
             length: record.len() as u64,
-            checksum: record[record.len() - 32..]
-                .try_into()
-                .expect("verified WAL checksum"),
-        }
+            checksum,
+        })
     }
     fn verify(&self, dir: &Path) -> Result<()> {
         let mut f = File::open(segment_path(dir, self.segment))?;
@@ -503,7 +507,9 @@ impl Engine {
         if names.first_key_value().map(|(h, _)| *h) != Some(first) {
             return Err(bad("missing cut successor"));
         }
-        let last = *names.last_key_value().unwrap().0;
+        let Some((&last, _)) = names.last_key_value() else {
+            return Err(bad("missing cut successor"));
+        };
         let mut db = Self {
             dir: dir.into(),
             _lock: lock,
@@ -710,8 +716,9 @@ impl Engine {
             };
             match verify() {
                 Ok(Some((view, e))) => {
+                    let tip_record = TipRecord::new(first, pos, &record)?;
                     self.segment_sums.entry(first).or_default().update(&record);
-                    self.tip_record = Some(TipRecord::new(first, pos, &record));
+                    self.tip_record = Some(tip_record);
                     self.view = view;
                     self.tip_evidence = Some(e);
                     ancestry.observe(self.view.height, self.view.id)?;
@@ -728,6 +735,9 @@ impl Engine {
                         return Err(error);
                     }
                     ancestry.require_found()?;
+                    let Some(watched) = ancestry.watched else {
+                        return Err(error);
+                    };
                     let damage = DamagedAppend {
                         verified_tip: (self.view.height, self.view.id),
                         segment_first: first,
@@ -735,9 +745,7 @@ impl Engine {
                         length: bytes,
                         sha256: Sha256::digest(&record).into(),
                     };
-                    if !w.confirm_damaged_append(&damage)?
-                        || w.current()? != ancestry.watched.unwrap()
-                    {
+                    if !w.confirm_damaged_append(&damage)? || w.current()? != watched {
                         return Err(error);
                     }
                 }
@@ -784,7 +792,11 @@ impl Engine {
         {
             return Err(bad("partial prior checkpoint"));
         }
-        let total = u64::from_be_bytes(tail[..8].try_into().unwrap());
+        let total = u64::from_be_bytes(
+            tail[..8]
+                .try_into()
+                .map_err(|_| bad("short partial WAL header"))?,
+        );
         let Some(&tag) = tail.get(174) else {
             return Ok(());
         };
@@ -869,6 +881,11 @@ impl Engine {
         generation_matches
     }
 
+    fn active_segment(&self) -> Result<&Segment> {
+        self.segments
+            .last()
+            .ok_or_else(|| bad("missing open WAL segment"))
+    }
     fn ready(&self) -> Result<()> {
         if self.parked {
             return Err(bad("writer is parked"));
@@ -914,7 +931,7 @@ impl Engine {
         if fs::metadata(path.join("rows"))?.len() != self.base.packed_bytes {
             return Err(bad("durable generation rows length"));
         }
-        let segment = self.segments.last().expect("open WAL");
+        let segment = self.active_segment()?;
         if fs::metadata(segment_path(&self.dir, segment.start))?.len() != self.offset {
             return Err(bad("durable active WAL length"));
         }
@@ -951,7 +968,7 @@ impl Engine {
                 changes,
             })
         };
-        let wal = self.segments.last().expect("open WAL");
+        let wal = self.active_segment()?;
         Ok(codec::stage(
             &self.view,
             &[],
@@ -967,7 +984,7 @@ impl Engine {
     /// Stage the complete envelope before another store commits its half.
     pub fn preflight(&self, evidence: &[u8], block: Block) -> Result<usize> {
         self.ready()?;
-        let wal = self.segments.last().expect("open WAL");
+        let wal = self.active_segment()?;
         let staged = codec::stage(
             &self.view,
             evidence,
@@ -1002,7 +1019,9 @@ impl Engine {
         }
         self.ready()?;
         let tip = (h, id);
-        let file = self.segments.last().unwrap().file.clone();
+        let active = self.active_segment()?;
+        let active_start = active.start;
+        let file = active.file.clone();
         let codec::Staged {
             view: next,
             record,
@@ -1015,6 +1034,7 @@ impl Engine {
             file.clone(),
             self.offset,
         )?;
+        let tip_record = TipRecord::new(active_start, self.offset, &record)?;
         let end = self
             .offset
             .checked_add(record.len() as u64)
@@ -1053,19 +1073,21 @@ impl Engine {
             self.view.config.event("witness advance")?
         }
         if self.compacting.upgrade().is_some() {
-            self.overlay.lock().unwrap().extend(patch);
+            self.overlay
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(patch);
         } else {
-            self.overlay.lock().unwrap().clear();
+            self.overlay
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
         }
         self.segment_sums
-            .entry(self.segments.last().unwrap().start)
+            .entry(active_start)
             .or_default()
             .update(&record);
-        self.tip_record = Some(TipRecord::new(
-            self.segments.last().unwrap().start,
-            self.offset,
-            &record,
-        ));
+        self.tip_record = Some(tip_record);
         self.tip_evidence = Some(retained);
         self.view = next;
         self.offset = end;
@@ -1091,8 +1113,9 @@ impl Engine {
         let job = Arc::new(());
         self.overlay = Overlay::default();
         self.compacting = Arc::downgrade(&job);
+        let _ = self.active_segment()?;
         self.stopped = true;
-        let active = self.segments.last().unwrap();
+        let active = self.active_segment()?;
         if active.start == h {
             if self.offset != 0 || active.file.metadata()?.len() != 0 {
                 return Err(bad("nonempty cut successor"));
@@ -1243,7 +1266,10 @@ impl Engine {
                 }
             }
             c.event("retired unlink")?;
-            pack::sync_dir(path.parent().unwrap(), c)?;
+            let parent = path
+                .parent()
+                .ok_or_else(|| bad("retired path missing parent"))?;
+            pack::sync_dir(parent, c)?;
             self.retired.swap_remove(i);
         }
         Ok(())
@@ -1286,7 +1312,7 @@ impl BuiltCheckpoint {
 type Overlay = Arc<Mutex<BTreeMap<Hash, Tree>>>;
 fn merge_overlay(tree: &Tree, overlay: &Overlay, c: &Config) -> Result<Tree> {
     // Only changed paths enter this merge. A delete carries Tree::Empty.
-    let changes = std::mem::take(&mut *overlay.lock().unwrap());
+    let changes = std::mem::take(&mut *overlay.lock().unwrap_or_else(PoisonError::into_inner));
     let _merge = c.memory(
         changes
             .len()
@@ -1300,7 +1326,7 @@ fn merge_overlay(tree: &Tree, overlay: &Overlay, c: &Config) -> Result<Tree> {
         .collect::<Vec<_>>();
     tree.patch(&changes, 0, &|bytes| {
         let worker = rayon::current_thread_index().unwrap_or(slabs.len() - 1);
-        let mut slab = slabs[worker].lock().unwrap();
+        let mut slab = slabs[worker].lock().unwrap_or_else(PoisonError::into_inner);
         if slab.0 < bytes {
             slab.1 = None;
             slab.0 = bytes.max(32 << 10);
@@ -1342,12 +1368,11 @@ impl Ancestry {
                 self.found = true;
             } else if h > w && self.last != Some(h) {
                 disk_space(&self.dir, self.config.disk_reserve.saturating_add(48))?;
-                pack::write_all(
-                    self.later.as_ref().unwrap(),
-                    &id,
-                    &self.config,
-                    "ancestry spool write",
-                )?;
+                let later = self
+                    .later
+                    .as_ref()
+                    .ok_or_else(|| bad("missing ancestry spool"))?;
+                pack::write_all(later, &id, &self.config, "ancestry spool write")?;
             }
             self.last = Some(h);
         }
@@ -1362,7 +1387,10 @@ impl Ancestry {
     fn reconcile(&mut self, w: Option<&dyn Witness>, height: u64) -> Result<()> {
         self.require_found()?;
         if let (Some(w), Some(mut tip)) = (w, self.watched) {
-            let ids = self.later.as_mut().unwrap();
+            let ids = self
+                .later
+                .as_mut()
+                .ok_or_else(|| bad("missing ancestry spool"))?;
             ids.rewind()?;
             while tip.0 < height {
                 let mut id = [0; 48];
@@ -1573,7 +1601,10 @@ fn install_archive(tmp: &Path, path: &Path, c: &Config) -> Result<()> {
         }
         Err(e) => return Err(e.into()),
     }
-    pack::sync_dir(path.parent().unwrap(), c)
+    let parent = path
+        .parent()
+        .ok_or_else(|| bad("archive path missing parent"))?;
+    pack::sync_dir(parent, c)
 }
 impl Checkpoint {
     pub fn with_verifier(

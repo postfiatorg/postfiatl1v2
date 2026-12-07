@@ -11,18 +11,36 @@ impl TransactionalStore {
     /// Commit a test record at the same tip without notifying BlockReads.
     /// Keeping the writer lease open isolates the signing check from file watches.
     pub fn inject_fixture_ledger_fault(&self, fault: LedgerFault) {
-        assert_eq!(self.meta().unwrap().chain_id, "fastpay-active-storage-test");
-        let tx = self.begin_durable_write().unwrap();
+        if let Err(error) = self.try_inject_fixture_ledger_fault(fault) {
+            panic!("fixture ledger fault injection failed: {error}");
+        }
+    }
+
+    fn try_inject_fixture_ledger_fault(&self, fault: LedgerFault) -> StorageResult<()> {
+        assert_eq!(self.meta()?.chain_id, "fastpay-active-storage-test");
+        let tx = self.begin_durable_write()?;
         match fault {
             LedgerFault::OneDamagedByte => {
-                let mut table = tx.open_table(CURRENT_STATE).unwrap();
+                let mut table = tx.open_table(CURRENT_STATE).map_err(database_error)?;
                 let key = STATE_LEDGER.as_bytes();
-                let mut record = table.get(key).unwrap().unwrap().value().to_vec();
-                *record.last_mut().unwrap() ^= 1;
-                table.insert(key, record.as_slice()).unwrap();
+                let mut record = table
+                    .get(key)
+                    .map_err(database_error)?
+                    .ok_or_else(|| database_error("missing ledger record for fault injection"))?
+                    .value()
+                    .to_vec();
+                let last = record
+                    .last_mut()
+                    .ok_or_else(|| database_error("empty ledger record for fault injection"))?;
+                *last ^= 1;
+                table
+                    .insert(key, record.as_slice())
+                    .map_err(database_error)?;
             }
             LedgerFault::DifferentBalance => {
-                let mut ledger = self.ledger().unwrap().unwrap();
+                let mut ledger = self
+                    .ledger()?
+                    .ok_or_else(|| database_error("missing ledger for fault injection"))?;
                 ledger.accounts[0].balance += 1;
                 write_current_state(
                     &tx,
@@ -33,11 +51,11 @@ impl TransactionalStore {
                     None,
                     &self.integrity_key,
                     &self.counters,
-                )
-                .unwrap();
+                )?;
             }
         }
-        tx.commit().unwrap();
+        tx.commit().map_err(database_error)?;
+        Ok(())
     }
 }
 

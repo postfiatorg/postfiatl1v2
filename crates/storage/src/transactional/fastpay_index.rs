@@ -49,8 +49,12 @@ fn resolve(
     block: impl FnOnce(u64) -> StorageResult<Option<BlockRecord>>,
 ) -> StorageResult<(u64, u32, FastPayVersionFenceV1)> {
     let bytes: &[u8; 13] = raw.try_into().map_err(|_| corrupt_location())?;
-    let height = u64::from_be_bytes(bytes[1..9].try_into().unwrap());
-    let index = u32::from_be_bytes(bytes[9..].try_into().unwrap());
+    let mut height_bytes = [0_u8; 8];
+    height_bytes.copy_from_slice(&bytes[1..9]);
+    let mut index_bytes = [0_u8; 4];
+    index_bytes.copy_from_slice(&bytes[9..]);
+    let height = u64::from_be_bytes(height_bytes);
+    let index = u32::from_be_bytes(index_bytes);
     let mut block = block(height)?
         .filter(|b| b.header.height == height)
         .ok_or_else(corrupt_location)?;

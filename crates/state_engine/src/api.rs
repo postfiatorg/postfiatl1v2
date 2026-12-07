@@ -206,13 +206,12 @@ impl View {
         self.tree.find(key, path)
     }
     pub fn wrapped(&self) -> Hash {
-        wrap(
+        digest::wrap_validated(
             &self.config.chain,
             &self.config.genesis,
             self.version,
             &self.root(),
         )
-        .expect("validated chain ID")
     }
     pub fn checkpoint(&self) -> Tip {
         self.prior
@@ -229,7 +228,8 @@ impl View {
         }
         codec::length(key.len())?;
         if let Some(cache) = &self.cache {
-            if let Some(v) = cache.lock().unwrap().values.get(key) {
+            let guard = cache.lock().map_err(|_| bad("read cache lock poisoned"))?;
+            if let Some(v) = guard.values.get(key) {
                 return Ok(v.as_ref().map(|(_, bytes)| bytes.clone()));
             }
         }
@@ -242,7 +242,7 @@ impl View {
             })
             .transpose()?;
         if let Some(cache) = &self.cache {
-            let mut cache = cache.lock().unwrap();
+            let mut cache = cache.lock().map_err(|_| bad("read cache lock poisoned"))?;
             let charge = key
                 .len()
                 .saturating_add(value.as_ref().map_or(0, Vec::len))

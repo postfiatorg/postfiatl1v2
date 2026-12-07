@@ -6,7 +6,7 @@ use std::{
     os::fd::AsRawFd,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, PoisonError,
     },
 };
 pub(crate) enum StoreFile {
@@ -57,7 +57,11 @@ pub(crate) struct Usage {
 pub(crate) struct Memory(Arc<Usage>, usize);
 impl Drop for Memory {
     fn drop(&mut self) {
-        *self.0.pending.lock().unwrap() -= self.1;
+        *self
+            .0
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) -= self.1;
     }
 }
 // Each snapshot owns a distinct open file description and one byte-range lock.
@@ -150,7 +154,11 @@ pub(crate) fn proc_kib(field: &str) -> Result<usize> {
 }
 impl Config {
     pub(crate) fn memory(&self, bytes: usize) -> Result<Memory> {
-        let mut pending = self.usage.pending.lock().unwrap();
+        let mut pending = self
+            .usage
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let rss = proc_kib("VmRSS:")?.saturating_mul(1024);
         if rss.saturating_add(*pending).saturating_add(bytes) > self.resident_limit {
             return Err(bad("total resident limit"));
