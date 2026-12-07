@@ -987,9 +987,9 @@ mod root_profile_fastpay_tests {
         execute_fastpay_recovery_decision_v2,
         fastlane_primary::execute_fastlane_primary_transaction, genesis_hash,
         owned_deposit_object_id, owned_transfer_v3_signing_bytes, owned_unwrap_v3_signing_bytes,
-        validate_owned_transfer_v3_admission, validate_owned_unwrap_v3_admission,
-        FastPayRecoveryVerificationContext, OwnedTransferError, OWNED_TRANSFER_CONTEXT_V3,
-        OWNED_UNWRAP_CONTEXT_V3,
+        record_fastpay_recovery_reveal_v2, validate_owned_transfer_v3_admission,
+        validate_owned_unwrap_v3_admission, FastPayRecoveryVerificationContext, OwnedTransferError,
+        OWNED_TRANSFER_CONTEXT_V3, OWNED_UNWRAP_CONTEXT_V3,
     };
     use postfiat_node::{
         admit_fastlane_primary_to_mempool, apply_batch, create_mempool_batch,
@@ -1004,7 +1004,7 @@ mod root_profile_fastpay_tests {
     };
     use postfiat_storage::NodeStore;
     use postfiat_types::{
-        root_accounts::{everyday_lane_context, ChainHash, EVERYDAY, ROOT},
+        root_accounts::{everyday_lane_context, ChainHash, RootAddress, EVERYDAY, ROOT},
         *,
     };
 
@@ -1403,23 +1403,120 @@ mod root_profile_fastpay_tests {
     }
 
     /// T1: In-lane, a guarded account uses its everyday key alone for transfers,
-    /// unwraps and cancel decisions. A 29,792 B SLH-DSA root tail is refused with
+    /// unwraps, recovery reveals and cancel decisions. A valid 29,792 B SLH-DSA
+    /// tail signed by the account's matching root key is refused with
     /// OwnerAuthFailed and rejected by the FastPay v2 decoder.
     #[test]
     fn guarded_account_in_lane_uses_everyday_key_only() {
         let root_dir = unique_root();
         fs::create_dir_all(&root_dir).unwrap();
         let members = make_committee_members(4);
-        let (dir, _genesis, _domain, root, key, committee, inputs, _receiver) =
-            setup_seeded_root_chain(&root_dir, "t1", 2, &members, 3);
+        let (dir, genesis, domain, _faucet_root, _faucet_key, committee, _faucet_inputs, _receiver) =
+            setup_seeded_root_chain(&root_dir, "t1", 2, &members, 0);
         let store = NodeStore::new(&dir);
-        let ledger = store.read_ledger().unwrap();
+        let mut ledger = store.read_ledger().unwrap();
         let policy = ledger.fastpay_recovery_policy.clone().unwrap();
         let cert_domain = committee.certificate_domain();
-        let public = bytes_to_hex(&key.restore().unwrap().public_key);
-        let root_kp = signature::root_key_from_seeds(&[91; 96]);
 
-        // Transfer signed by everyday key alone
+        // Provision a guarded account whose actual root key pair is held by this test.
+        let root_kp = signature::root_key_from_seeds(&[91; 96]);
+        let root_pk_bytes: [u8; 64] = root_kp.public_key.as_slice().try_into().unwrap();
+        let root_addr = RootAddress::derive(ChainHash::Sha3_384, &root_pk_bytes);
+        let key = EverydayBackup::generate().unwrap();
+        let public = bytes_to_hex(&key.restore().unwrap().public_key);
+        ledger
+            .accounts
+            .push(Account::new(root_addr.to_string(), 100_000, None));
+        let sign_root_control = |operation: AssetTransactionOperation, sequence: u64, fee: u64| {
+            let unsigned = UnsignedAssetTransaction {
+                chain_id: domain.chain_id.clone(),
+                genesis_hash: bytes_to_hex(&domain.genesis),
+                protocol_version: domain.protocol_version,
+                address_namespace: ADDRESS_NAMESPACE.into(),
+                transaction_kind: operation.transaction_kind().into(),
+                signature_algorithm_id: ROOT.algorithm_id().into(),
+                source: root_addr.to_string(),
+                fee,
+                sequence,
+                operation,
+            };
+            unsigned.validate().unwrap();
+            let sig = signature::sign(
+                ROOT,
+                &root_kp.private_key,
+                postfiat_crypto_provider::TX_SIGNATURE_CONTEXT,
+                &unsigned.signing_bytes(),
+            )
+            .unwrap();
+            SignedAssetTransaction {
+                unsigned,
+                algorithm_id: ROOT.algorithm_id().into(),
+                public_key_hex: bytes_to_hex(&root_kp.public_key),
+                signature_hex: bytes_to_hex(&sig),
+            }
+        };
+        let consent = key.consent(&domain, root_addr, 0).unwrap();
+        for (height, tx) in [
+            (
+                1,
+                sign_root_control(
+                    AssetTransactionOperation::AppointEverydayKey(consent),
+                    1,
+                    1500,
+                ),
+            ),
+            (
+                2,
+                sign_root_control(
+                    AssetTransactionOperation::SetFastPayGuard(FastPayGuardEdit {
+                        account: root_addr.to_string(),
+                        epoch: 1,
+                        enabled: true,
+                    }),
+                    2,
+                    0,
+                ),
+            ),
+        ] {
+            let receipt =
+                postfiat_execution::execute_asset_transaction(&genesis, &mut ledger, &tx, height);
+            assert!(receipt.accepted, "{receipt:?}");
+        }
+        let auth = ledger
+            .account(&root_addr.to_string())
+            .unwrap()
+            .root_authority
+            .as_ref()
+            .unwrap();
+        assert_eq!(auth.epoch, 2);
+        assert!(auth.epochs.last().is_some_and(|r| r.guard));
+        assert_eq!(auth.root_public_key_hex, bytes_to_hex(&root_kp.public_key));
+
+        let inputs: Vec<OwnedObjectRef> = (0..4)
+            .map(|i| OwnedObjectRef {
+                id: format!("t1-obj-{i:089x}"),
+                version: 1,
+            })
+            .collect();
+        for input in &inputs {
+            ledger.owned_objects.push(OwnedObject {
+                value: 1,
+                id: input.id.clone(),
+                version: input.version,
+                asset: "PFT".into(),
+                owner_pubkey_hex: public.clone(),
+                owner_address: Some(root_addr.to_string()),
+            });
+        }
+        let sign_matching_root_tail = |context: &[u8], signing_bytes: &[u8]| {
+            let ctx = everyday_lane_context(context, 2);
+            let tail = signature::sign(ROOT, &root_kp.private_key, &ctx, signing_bytes).unwrap();
+            assert_eq!(tail.len(), ROOT.signature_len());
+            signature::verify(ROOT, &root_kp.public_key, &ctx, signing_bytes, &tail).unwrap();
+            tail
+        };
+
+        // 1. Transfer signed by everyday key alone vs matching-root tail
         let mut transfer = OwnedTransferOrderV3 {
             domain: cert_domain.clone(),
             recovery: FastPayOrderRecoveryV1 {
@@ -1462,14 +1559,10 @@ mod root_profile_fastpay_tests {
         )
         .unwrap();
 
-        let transfer_tail = signature::sign(
-            ROOT,
-            &root_kp.private_key,
-            &everyday_lane_context(OWNED_TRANSFER_CONTEXT_V3, 2),
+        let transfer_tail = sign_matching_root_tail(
+            OWNED_TRANSFER_CONTEXT_V3,
             &owned_transfer_v3_signing_bytes(&transfer),
-        )
-        .unwrap();
-        assert_eq!(transfer_tail.len(), ROOT.signature_len());
+        );
         let mut tailed_transfer = signed_transfer.clone();
         tailed_transfer
             .owner_signature_hex
@@ -1486,7 +1579,7 @@ mod root_profile_fastpay_tests {
             Err(OwnedTransferError::OwnerAuthFailed)
         );
 
-        // FastPay v2 decoder accepts everyday width and refuses everyday + root tail
+        // 2. FastPay v2 decoder accepts everyday width and refuses matching-root tail
         let v2_ok_req = FastPayRpcV2Request {
             request_id: 1,
             validator_id: "validator-0".into(),
@@ -1511,7 +1604,7 @@ mod root_profile_fastpay_tests {
             "unexpected v2 decode error: {v2_err:?}"
         );
 
-        // Unwrap signed by everyday key alone
+        // 3. Unwrap signed by everyday key alone vs matching-root tail
         let mut unwrap = OwnedUnwrapOrderV3 {
             domain: cert_domain.clone(),
             recovery: FastPayOrderRecoveryV1 {
@@ -1524,7 +1617,7 @@ mod root_profile_fastpay_tests {
                 recovery_closes_at_height: 12,
             },
             inputs: vec![inputs[1].clone()],
-            to_address: root.address.to_string(),
+            to_address: root_addr.to_string(),
             amount: 1,
             asset: "PFT".into(),
             fee: 0,
@@ -1544,13 +1637,10 @@ mod root_profile_fastpay_tests {
         .unwrap();
         validate_owned_unwrap_v3_admission(&ledger, &signed_unwrap, &cert_domain, 1, &policy, 5)
             .unwrap();
-        let unwrap_tail = signature::sign(
-            ROOT,
-            &root_kp.private_key,
-            &everyday_lane_context(OWNED_UNWRAP_CONTEXT_V3, 2),
+        let unwrap_tail = sign_matching_root_tail(
+            OWNED_UNWRAP_CONTEXT_V3,
             &owned_unwrap_v3_signing_bytes(&unwrap),
-        )
-        .unwrap();
+        );
         let mut tailed_unwrap = signed_unwrap;
         tailed_unwrap
             .owner_signature_hex
@@ -1567,7 +1657,67 @@ mod root_profile_fastpay_tests {
             Err(OwnedTransferError::OwnerAuthFailed)
         );
 
-        // Cancel decision signed by everyday key alone
+        let validator_pks: Vec<_> = members
+            .iter()
+            .map(|(id, k)| (id.clone(), bytes_to_hex(&k.public_key)))
+            .collect();
+        let verify_ctx = FastPayRecoveryVerificationContext {
+            validator_public_keys: &validator_pks,
+            expected_domain: &cert_domain,
+            committee_epoch: committee.committee_epoch,
+            policy: &policy,
+            quorum: committee.quorum,
+        };
+
+        // 4. Recovery reveal signed by everyday key alone vs matching-root tail
+        let reveal_tx = build_signed_reveal(
+            &key,
+            &committee,
+            &members,
+            vec![inputs[3].clone()],
+            1,
+            vec![],
+            3,
+            4,
+            9,
+            committee.quorum,
+        );
+        let FastLanePrimaryOperationV1::FastPayRecoveryReveal {
+            certificate: FastPayCertificateV1::Transfer(reveal_cert),
+        } = reveal_tx.operation
+        else {
+            unreachable!()
+        };
+        let mut ledger_reveal_ok = ledger.clone();
+        record_fastpay_recovery_reveal_v2(
+            &mut ledger_reveal_ok,
+            FastPayCertificateV1::Transfer(reveal_cert.clone()),
+            verify_ctx,
+            6,
+        )
+        .unwrap();
+        assert_eq!(ledger_reveal_ok.fastpay_recovery_reveals.len(), 1);
+        let reveal_tail = sign_matching_root_tail(
+            OWNED_TRANSFER_CONTEXT_V3,
+            &owned_transfer_v3_signing_bytes(&reveal_cert.order),
+        );
+        let mut tailed_reveal_cert = reveal_cert;
+        tailed_reveal_cert
+            .owner_signature_hex
+            .push_str(&bytes_to_hex(&reveal_tail));
+        let mut ledger_reveal_bad = ledger.clone();
+        assert_eq!(
+            record_fastpay_recovery_reveal_v2(
+                &mut ledger_reveal_bad,
+                FastPayCertificateV1::Transfer(tailed_reveal_cert),
+                verify_ctx,
+                6,
+            ),
+            Err(OwnedTransferError::OwnerAuthFailed)
+        );
+        assert_eq!(ledger_reveal_bad, ledger);
+
+        // 5. Cancel decision signed by everyday key alone vs matching-root tail
         let mut cancel_order = OwnedTransferOrderV3 {
             domain: cert_domain.clone(),
             recovery: FastPayOrderRecoveryV1 {
@@ -1623,17 +1773,6 @@ mod root_profile_fastpay_tests {
                 a
             })
             .collect();
-        let validator_pks: Vec<_> = members
-            .iter()
-            .map(|(id, k)| (id.clone(), bytes_to_hex(&k.public_key)))
-            .collect();
-        let verify_ctx = FastPayRecoveryVerificationContext {
-            validator_public_keys: &validator_pks,
-            expected_domain: &cert_domain,
-            committee_epoch: committee.committee_epoch,
-            policy: &policy,
-            quorum: committee.quorum,
-        };
         let decision_ok = FastPayRecoveryDecisionRequestV1 {
             schema: FASTPAY_RECOVERY_DECISION_REQUEST_SCHEMA_V1.into(),
             submitted_at_height: 6,
@@ -1646,13 +1785,10 @@ mod root_profile_fastpay_tests {
                 .unwrap();
         assert_eq!(fence.decision, FastPayRecoveryDecisionV1::Cancelled);
 
-        let cancel_tail = signature::sign(
-            ROOT,
-            &root_kp.private_key,
-            &everyday_lane_context(OWNED_TRANSFER_CONTEXT_V3, 2),
+        let cancel_tail = sign_matching_root_tail(
+            OWNED_TRANSFER_CONTEXT_V3,
             &owned_transfer_v3_signing_bytes(&cancel_order),
-        )
-        .unwrap();
+        );
         let mut tailed_cancel = cancel_signed;
         tailed_cancel
             .owner_signature_hex
