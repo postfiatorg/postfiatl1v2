@@ -1014,7 +1014,13 @@ fn handle_rpc_serve_connection(
     let mut health_cache_hit = false;
     let mut in_process_read_used = false;
     let mut in_process_read_cache_hit = false;
-    let mut response = if let Err(error) = request.validate_protocol_for_profile(context.root_accounts) {
+    #[cfg(feature = "keyed-ledger")]
+    let publication = postfiat_node::keyed_ledger::check_service_publication(&context.data_dir);
+    #[cfg(not(feature = "keyed-ledger"))]
+    let publication: std::io::Result<()> = Ok(());
+    let mut response = if let Err(error) = publication {
+        rpc_serve_error_response(&id, "storage_unavailable", &error.to_string())
+    } else if let Err(error) = request.validate_protocol_for_profile(context.root_accounts) {
         rpc_serve_error_response(&id, "rpc_protocol_error", &error.to_string())
     } else if rpc_value_contains_key_material(&request.params) {
         rpc_serve_error_response(

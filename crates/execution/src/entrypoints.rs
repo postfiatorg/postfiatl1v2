@@ -149,7 +149,7 @@ pub const OFFER_STATE_EXPANSION_FEE: u64 = 10;
 pub const YOLO_TARGET_REGISTRATION_STATE_EXPANSION_FEE: u64 = 10;
 pub const YOLO_TARGET_RECEIPT_STATE_EXPANSION_FEE: u64 = 10;
 pub const OFFER_MATCH_CROSS_FEE: u64 = 1;
-pub const NATIVE_PFT_ESCROW_ASSET_ID: &str = "PFT";
+pub const NATIVE_PFT_ESCROW_ASSET_ID: &str = postfiat_types::NATIVE_PFT_ASSET;
 // Historical reserved sink address. Fees burn at execution and are not credited here.
 pub const FEE_COLLECTOR_ADDRESS: &str = "pffee000000000000000000000000000000000000";
 
@@ -360,6 +360,17 @@ fn execute_transfer_checked(
     destination_memo_rule: Option<(u64, AssetExecutionCompatibility)>,
     allowed_schemes: &AllowedSchemes,
 ) -> Receipt {
+    audit_ledger_fixture!(
+        ledger,
+        "execute_transfer_checked",
+        execute_transfer_checked(
+            genesis,
+            ledger,
+            transfer,
+            destination_memo_rule,
+            allowed_schemes
+        )
+    );
     let tx_id = transfer_tx_id(transfer);
 
     if let Err(error) = transfer.validate_with_allowed_schemes(allowed_schemes) {
@@ -662,6 +673,11 @@ fn execute_payment_v2_checked(
     payment: &SignedPaymentV2,
     destination_memo_rule: Option<(u64, AssetExecutionCompatibility)>,
 ) -> Receipt {
+    audit_ledger_fixture!(
+        ledger,
+        "execute_payment_v2_checked",
+        execute_payment_v2_checked(genesis, ledger, payment, destination_memo_rule)
+    );
     let tx_id = payment_v2_tx_id(payment);
 
     if let Err(error) = payment.validate_with_allowed_schemes(&account_schemes(genesis, false)) {
@@ -1113,6 +1129,21 @@ fn execute_asset_transaction_with_checked_preimage(
     orchard_balances: &[AssetOrchardAssetBalance],
     paired_orchard_credit: u64,
 ) -> Receipt {
+    audit_ledger_fixture!(
+        ledger,
+        transaction.unsigned.operation.transaction_kind(),
+        execute_asset_transaction_with_checked_preimage(
+            genesis,
+            ledger,
+            transaction,
+            block_height,
+            tx_id.clone(),
+            signing_bytes,
+            compatibility,
+            orchard_balances,
+            paired_orchard_credit
+        )
+    );
     if transaction.unsigned.operation.requires_root_profile() && genesis.root_account_hash.is_none() {
         return Receipt::rejected(tx_id, "root_profile_inactive", "root profile is inactive");
     }
@@ -1452,6 +1483,17 @@ pub fn execute_atomic_swap_transaction_with_compatibility(
     block_height: u64,
     compatibility: AssetExecutionCompatibility,
 ) -> Receipt {
+    audit_ledger_fixture!(
+        ledger,
+        "execute_atomic_swap_transaction_with_compatibility",
+        execute_atomic_swap_transaction_with_compatibility(
+            genesis,
+            ledger,
+            transaction,
+            block_height,
+            compatibility
+        )
+    );
     let tx_id = atomic_swap_transaction_tx_id(transaction);
     let issuer_endpoint = [&transaction.unsigned.leg_0, &transaction.unsigned.leg_1]
         .iter()
@@ -1900,6 +1942,11 @@ fn execute_escrow_transaction_inner(
     block_height: u64,
     compatibility: AssetExecutionCompatibility,
 ) -> Receipt {
+    audit_ledger_fixture!(
+        ledger,
+        transaction.unsigned.operation.transaction_kind(),
+        execute_escrow_transaction_inner(genesis, ledger, transaction, block_height, compatibility)
+    );
     let tx_id = escrow_transaction_tx_id(transaction);
 
     if let Err(error) = transaction.validate_with_allowed_schemes(&account_schemes(genesis, false)) {
@@ -2136,6 +2183,11 @@ fn execute_nft_transaction_inner(
     block_height: u64,
     compatibility: AssetExecutionCompatibility,
 ) -> Receipt {
+    audit_ledger_fixture!(
+        ledger,
+        transaction.unsigned.operation.transaction_kind(),
+        execute_nft_transaction_inner(genesis, ledger, transaction, block_height, compatibility)
+    );
     let tx_id = nft_transaction_tx_id(transaction);
 
     if let Err(error) = transaction.validate_with_allowed_schemes(&account_schemes(genesis, false)) {
@@ -2376,6 +2428,17 @@ pub fn execute_offer_transaction_with_compatibility(
     block_height: u64,
     compatibility: AssetExecutionCompatibility,
 ) -> Receipt {
+    audit_ledger_fixture!(
+        ledger,
+        transaction.unsigned.operation.transaction_kind(),
+        execute_offer_transaction_with_compatibility(
+            genesis,
+            ledger,
+            transaction,
+            block_height,
+            compatibility
+        )
+    );
     let tx_id = offer_transaction_tx_id(transaction);
 
     if let Err(error) = transaction.validate_with_allowed_schemes(&account_schemes(genesis, false)) {

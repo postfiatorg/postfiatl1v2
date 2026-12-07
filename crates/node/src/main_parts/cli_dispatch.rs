@@ -419,6 +419,8 @@ struct AssetOrchardSwapLiveRoundReport {
 }
 
 fn main() {
+    #[cfg(feature = "keyed-ledger")]
+    postfiat_node::keyed_ledger::install_ledger_reader();
     let args = env::args().skip(1).collect::<Vec<_>>();
     if args.first().is_some_and(|command| command == "upgrade") {
         let code = run_upgrade_command(&args[1..]);
@@ -459,12 +461,67 @@ fn main() {
     }
 }
 
+#[cfg(feature = "engine-growth-fixture")]
+include!("../../../../benchmarks/ledger-engine/growth-session.rs");
+
 fn run_cli(args: Vec<String>) -> Result<(), String> {
     let Some(command) = args.first().map(String::as_str) else {
         return Err("missing command".to_string());
     };
     let flags = &args[1..];
+    #[cfg(feature = "keyed-ledger")]
+    if command == "engine-audit-native-supply" {
+        let dir = flag_value(flags, "--data-dir").ok_or("missing --data-dir")?;
+        let store = NodeStore::try_new(dir).map_err(|e| e.to_string())?;
+        if store.read_genesis().map_err(|e| e.to_string())?.ledger_engine_activation_height != Some(1) {
+            return Err("requires the ledger engine profile".into());
+        }
+        let ledger = store.read_block_ledger().map_err(|e| e.to_string())?;
+        let shielded = store.read_shielded().map_err(|e| e.to_string())?;
+        let result = postfiat_node::audit_engine_native_supply(&ledger, &shielded).map_err(|e| e.to_string())?;
+        println!("{}", serde_json::to_string(&result).map_err(|e| e.to_string())?);
+        return Ok(());
+    }
+    #[cfg(feature = "engine-growth-fixture")]
+    if command == "engine-benchmark-session" { return run_growth_session(flags); }
+    #[cfg(feature = "keyed-ledger")]
+    if matches!(
+        command,
+        "transport-validator-node"
+            | "transport-validator-serve"
+            | "transport-block-vote-listen"
+            | "transport-batch-serve"
+            | "transport-batch-listen"
+            | "transport-listen"
+            | "rpc-serve"
+    ) {
+        let dir = Path::new(flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR));
+        if dir.join("genesis.json").is_file() {
+            postfiat_node::keyed_ledger::recover_before_service(dir).map_err(|e| format!("storage recovery failed: {e}"))?;
+        }
+    }
 
+    #[cfg(feature = "engine-growth-fixture")]
+    if command == "engine-benchmark-replica" || command == "transport-peer-certified-batch-round" {
+        let dir = Path::new(flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR));
+        if command == "engine-benchmark-replica" {
+            let store = NodeStore::new(dir);
+            let genesis = store.read_genesis().map_err(|e| e.to_string())?;
+            if !matches!(genesis.chain_id.as_str(), "ledger-engine-growth-1" | "ledger-engine-growth-1000000" | "ledger-engine-growth-5000000")
+                || genesis.ledger_engine_activation_height != Some(1) || store.read_chain_tip().map_err(|e| e.to_string())?.height != 0 {
+                return Err("requires a disposable height-zero growth fixture".into());
+            }
+            let mut state = store.read_node_state().map_err(|e| e.to_string())?;
+            state.node_id = flag_value(flags, "--node-id").ok_or("missing --node-id")?.to_owned();
+            store.write_node_state(&state).map_err(|e| e.to_string())?;
+            println!("true");
+            return Ok(());
+        }
+        if flag_present(flags, "--measure-warm-engine") {
+            let ledger = NodeStore::new(dir).read_block_ledger().map_err(|e| e.to_string())?;
+            eprintln!("Warmed {} authenticated accounts before starting the round timer", ledger.accounts.len());
+        }
+    }
     match command {
         "transport-validator-node" => validator_loop::run_transport_validator_node_cli(flags),
         "init"
@@ -842,6 +899,8 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
         | "bridge-batch-pause"
         | "bridge-batch-resume"
         | "apply-bridge-batch"
+        | "engine-checkpoint-export"
+        | "engine-checkpoint-import"
         | "snapshot-export"
         | "snapshot-export-finalized-checkpoint"
         | "snapshot-import"

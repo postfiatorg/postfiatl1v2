@@ -21,7 +21,7 @@ pub const OWNED_UNWRAP_CONTEXT: &[u8] = b"postfiat-l1-v2/owned-unwrap/v2";
 /// claims to be an issued asset while actually being native-PFT-backed.
 /// Issued-asset deposits require a trustline-debiting consensus deposit path
 /// (FastSwapV1 packet P6); until then they fail closed here.
-pub const OWNED_NATIVE_ASSET: &str = "PFT";
+pub const OWNED_NATIVE_ASSET: &str = postfiat_types::NATIVE_PFT_ASSET;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OwnedTransferError {
@@ -149,25 +149,12 @@ fn ensure_owned_object_capacity_v2(
     if existing_by_owner.is_empty() {
         return Ok(());
     }
-    // Resolve each growing output owner once. Scanning the inventory must
-    // not repeat an account lookup for every object on the chain.
-    let mut by_address = std::collections::BTreeMap::new();
-    if ledger.everyday_key_owners.is_some() {
-        for &key in existing_by_owner.keys() {
-            if let Some(address) = current_appointed_owner(ledger, key) {
-                by_address.insert(address, key);
-            }
-        }
-    }
-    for object in &ledger.owned_objects {
-        let key = match &object.owner_address {
-            Some(address) => by_address.get(address.as_str()).copied(),
-            None if ledger.everyday_key_owners.is_none() => Some(object.owner_pubkey_hex.as_str()),
-            None => None,
+    for (key, count) in &mut existing_by_owner {
+        *count = if ledger.everyday_key_owners.is_some() {
+            current_appointed_owner(ledger, key).map_or(0, |address| ledger.owned_count_for_address(address))
+        } else {
+            ledger.owned_count_for(key)
         };
-        if let Some(count) = key.and_then(|key| existing_by_owner.get_mut(key)) {
-            *count += 1;
-        }
     }
     for (target_pk, current_for_owner) in existing_by_owner {
         let created_for_owner = created_by_owner[target_pk];
@@ -498,6 +485,11 @@ pub fn apply_owned_certificate(
     expected_domain: &postfiat_types::OwnedCertificateDomain,
     quorum: usize,
 ) -> Result<OwnedTransferOutcome, OwnedTransferError> {
+    audit_ledger_fixture!(
+        ledger,
+        "apply_owned_certificate",
+        apply_owned_certificate(ledger, cert, validator_pks, expected_domain, quorum)
+    );
     if &cert.order.domain != expected_domain || !valid_owned_certificate_domain(expected_domain) {
         return Err(OwnedTransferError::InvalidDomain);
     }
@@ -521,6 +513,11 @@ pub fn apply_owned_unwrap_certificate(
     expected_domain: &postfiat_types::OwnedCertificateDomain,
     quorum: usize,
 ) -> Result<OwnedUnwrapOutcome, OwnedTransferError> {
+    audit_ledger_fixture!(
+        ledger,
+        "apply_owned_unwrap_certificate",
+        apply_owned_unwrap_certificate(ledger, cert, validator_pks, expected_domain, quorum)
+    );
     if &cert.order.domain != expected_domain || !valid_owned_certificate_domain(expected_domain) {
         return Err(OwnedTransferError::InvalidDomain);
     }
@@ -567,6 +564,11 @@ pub(crate) fn apply_owned_transfer_with_cap_v2(
     owner_pubkey_hex: &str,
     cap_v2: bool,
 ) -> Result<OwnedTransferOutcome, OwnedTransferError> {
+    audit_ledger_fixture!(
+        ledger,
+        "apply_owned_transfer_with_cap_v2",
+        apply_owned_transfer_with_cap_v2(ledger, order, owner_pubkey_hex, cap_v2)
+    );
     apply_fastpay_transfer_outputs(ledger, order, owner_pubkey_hex, cap_v2, false)
 }
 
@@ -762,12 +764,8 @@ fn prepare_fastpay_transfer(
         if !input_ids.insert(input.id.as_str()) {
             return Err(OwnedTransferError::DuplicateInput);
         }
-        let (index, object) = ledger
-            .owned_objects
-            .iter()
-            .enumerate()
-            .find(|(_, object)| object.id == input.id)
-            .ok_or(OwnedTransferError::UnknownInput)?;
+        let index = ledger.owned_object_position(&input.id).ok_or(OwnedTransferError::UnknownInput)?;
+        let object = &ledger.owned_objects[index];
         if object.version != input.version {
             return Err(OwnedTransferError::VersionMismatch);
         }
@@ -800,10 +798,7 @@ fn prepare_fastpay_transfer(
         }
         let output_id = owned_output_id(owner_pubkey_hex, order.nonce, index, output);
         if !output_ids.insert(output_id.clone())
-            || ledger
-                .owned_objects
-                .iter()
-                .any(|object| object.id == output_id)
+            || ledger.owned_object(&output_id).is_some()
         {
             return Err(OwnedTransferError::DuplicateOutput);
         }
@@ -835,6 +830,11 @@ pub(crate) fn apply_owned_unwrap_with_cap_v2(
     owner_pubkey_hex: &str,
     cap_v2: bool,
 ) -> Result<OwnedUnwrapOutcome, OwnedTransferError> {
+    audit_ledger_fixture!(
+        ledger,
+        "apply_owned_unwrap_with_cap_v2",
+        apply_owned_unwrap_with_cap_v2(ledger, order, owner_pubkey_hex, cap_v2)
+    );
     apply_fastpay_unwrap_outputs(ledger, order, owner_pubkey_hex, cap_v2, false)
 }
 
@@ -886,7 +886,7 @@ pub fn apply_fastpay_unwrap_outputs(
             asset: order.asset.clone(),
         };
         let id = owned_output_id(owner_pubkey_hex, order.nonce, 0, &spec);
-        if ledger.owned_objects.iter().any(|object| object.id == id) {
+        if ledger.owned_object(&id).is_some() {
             return Err(OwnedTransferError::DuplicateOutput);
         }
         Some(postfiat_types::OwnedObject {
@@ -959,12 +959,8 @@ fn prepare_fastpay_unwrap(
         if !input_ids.insert(input.id.as_str()) {
             return Err(OwnedTransferError::DuplicateInput);
         }
-        let (index, object) = ledger
-            .owned_objects
-            .iter()
-            .enumerate()
-            .find(|(_, object)| object.id == input.id)
-            .ok_or(OwnedTransferError::UnknownInput)?;
+        let index = ledger.owned_object_position(&input.id).ok_or(OwnedTransferError::UnknownInput)?;
+        let object = &ledger.owned_objects[index];
         if object.version != input.version {
             return Err(OwnedTransferError::VersionMismatch);
         }
@@ -1067,10 +1063,7 @@ pub fn wrap_to_owned(
     if amount == 0 {
         return Err(OwnedTransferError::NotConserved);
     }
-    if ledger
-        .owned_objects
-        .iter()
-        .any(|object| object.id == object_id)
+    if ledger.owned_object(&object_id).is_some()
     {
         return Err(OwnedTransferError::DuplicateOutput);
     }
@@ -1123,6 +1116,11 @@ pub fn apply_owned_deposit(
     signed: &postfiat_types::SignedOwnedDepositV1,
     finalized_height: u64,
 ) -> Result<postfiat_types::OwnedObject, OwnedTransferError> {
+    audit_ledger_fixture!(
+        ledger,
+        "apply_owned_deposit",
+        apply_owned_deposit(ledger, signed, finalized_height)
+    );
     apply_owned_deposit_for_profile(ledger, signed, finalized_height, false)
 }
 
@@ -1217,10 +1215,7 @@ fn apply_owned_deposit_for_profile(
         None
     };
     let object_id = owned_deposit_object_id(deposit)?;
-    if ledger
-        .owned_objects
-        .iter()
-        .any(|object| object.id == object_id)
+    if ledger.owned_object(&object_id).is_some()
     {
         return Err(OwnedTransferError::DuplicateOutput);
     }
@@ -1274,10 +1269,7 @@ pub fn unwrap_from_owned(
     owner_pubkey_hex: &str,
     to_address: &str,
 ) -> Result<u64, OwnedTransferError> {
-    let idx = ledger
-        .owned_objects
-        .iter()
-        .position(|o| o.id == object_id)
+    let idx = ledger.owned_object_position(object_id)
         .ok_or(OwnedTransferError::UnknownInput)?;
     if current_owned_key(ledger, &ledger.owned_objects[idx]) != Some(owner_pubkey_hex) {
         return Err(OwnedTransferError::NotOwner);

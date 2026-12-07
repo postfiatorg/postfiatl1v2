@@ -1548,10 +1548,7 @@ fn private_primary_route_v2_mut<'a>(
     ledger: &'a mut LedgerState,
     route_id: &str,
 ) -> io::Result<&'a mut PftlUniswapRouteV2State> {
-    ledger
-        .pftl_uniswap_routes
-        .iter_mut()
-        .find(|route| route.route_id == route_id)
+    ledger.pftl_uniswap_route_mut(&route_id)
         .and_then(|route| route.v2.as_mut())
         .ok_or_else(|| {
             io::Error::new(
@@ -1636,7 +1633,7 @@ pub fn apply_shielded_batch_with_replay(
             &shielded,
             &certificate.fastpay_pre_state_effects,
         )?,
-        None => fastpay_block_effects(&store, &mut ledger, &shielded)?,
+        None => crate::block_replay_wallet::select_local_fastpay_effects(&store, &mut ledger, &shielded)?,
     };
     let receipts = execute_shielded_batch(
         &genesis,
@@ -1648,7 +1645,7 @@ pub fn apply_shielded_batch_with_replay(
         governance.orchard_pool_paused,
         governance.shielded_atomic_batch_activation_height(),
         &governance,
-        historical_replay.is_some(),
+        historical_replay.is_some() && genesis.ledger_engine_activation_height.is_none(),
     );
     pq_payment_fixture::ensure_valid(&batch, &receipts)?;
     ensure_atomic_shielded_batch_accepted(&batch, &receipts)?;

@@ -518,9 +518,7 @@ pub fn build_pftl_swap_quote(options: PftlSwapQuoteOptions) -> io::Result<PftlSw
         .checked_add(1)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block height overflow"))?;
     let route = ledger
-        .pftl_uniswap_routes
-        .iter()
-        .find(|route| route.route_id == options.route_id)
+        .pftl_uniswap_route(&options.route_id)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "PFTL swap route missing"))?;
     route.validate().map_err(|error| {
         io::Error::new(

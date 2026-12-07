@@ -459,7 +459,7 @@ mod tests {
             .unwrap(),
         );
         ledger.asset_definitions.push(family);
-        ledger.solana_route = Some(route.clone());
+        ledger.solana_route = postfiat_types::ledger_option(Some(route.clone()));
         (genesis, ledger, route, values)
     }
 
@@ -513,7 +513,7 @@ mod tests {
         .unwrap();
         journal[163..195].copy_from_slice(&hex_to_bytes(EXIT_VAULT).unwrap());
         journal[195..227].copy_from_slice(&hex_to_bytes(&pins.route_binding).unwrap());
-        ledger.solana_route = Some(route.clone());
+        ledger.solana_route = postfiat_types::ledger_option(Some(route.clone()));
         credit(&genesis, &mut ledger, &route, &journal).unwrap();
         let nav = &mut ledger.nav_assets[0];
         nav.finalized_epoch = 1;
@@ -551,7 +551,7 @@ mod tests {
         .unwrap();
         journal[163..195].copy_from_slice(&hex_to_bytes(EXIT_VAULT).unwrap());
         journal[195..227].copy_from_slice(&hex_to_bytes(&pins.route_binding).unwrap());
-        ledger.solana_route = Some(route.clone());
+        ledger.solana_route = postfiat_types::ledger_option(Some(route.clone()));
         let gate =
             AssetExecutionCompatibility::strict().with_asset_gate_v1_activation_height(Some(1));
         credit_verified(
@@ -756,7 +756,7 @@ mod tests {
         // A different deposit ID and transaction signature, same owner.
         journal[99..163].fill(21);
         journal[235..267].fill(22);
-        ledger.solana_route = Some(route.clone());
+        ledger.solana_route = postfiat_types::ledger_option(Some(route.clone()));
         let gate = open_exit().with_asset_gate_v1_activation_height(Some(1));
         credit_verified(
             &genesis,
@@ -1501,7 +1501,7 @@ mod tests {
             )
             .unwrap();
             journal[195..227].copy_from_slice(&hex_to_bytes(&pins.route_binding).unwrap());
-            ledger.solana_route = Some(route.clone());
+            ledger.solana_route = postfiat_types::ledger_option(Some(route.clone()));
             credit(&genesis, &mut ledger, &route, &journal).unwrap();
             ledger.validate_asset_state(&genesis.chain_id).unwrap();
             let rows = ledger
@@ -1593,7 +1593,7 @@ mod tests {
             "solana_source_mismatch"
         );
         route.client.epoch = 11;
-        ledger.solana_route = Some(route.clone());
+        ledger.solana_route = postfiat_types::ledger_option(Some(route.clone()));
         credit(&genesis, &mut ledger, &route, &values).unwrap();
         let receipt = ledger.vault_bridge_receipts[0]
             .solana_deposit_evidence
@@ -1639,9 +1639,9 @@ mod tests {
         let (genesis, mut ledger, route, _) = setup();
         let mut substituted = route.clone();
         substituted.client.total_stake = "1".into();
-        ledger.solana_route = Some(substituted);
+        ledger.solana_route = postfiat_types::ledger_option(Some(substituted));
         assert!(ledger.validate_asset_state(&genesis.chain_id).is_err());
-        ledger.solana_route = Some(route);
+        ledger.solana_route = postfiat_types::ledger_option(Some(route));
         ledger.validate_asset_state(&genesis.chain_id).unwrap();
     }
 
@@ -1692,7 +1692,7 @@ mod tests {
         pins.handoff_program_vkey = postfiat_types::SOLANA_RELEASE_HANDOFF_VKEY.into();
         route.client = anchor;
         let hash = route.profile.profile_hash().unwrap();
-        ledger.solana_route = Some(route);
+        ledger.solana_route = postfiat_types::ledger_option(Some(route));
         let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../node/testdata/solana-bridge/ranked");
         for (epoch, total) in [(6, "100"), (7, "105")] {

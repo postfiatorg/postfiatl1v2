@@ -66,7 +66,7 @@ impl Default for PqEpoch {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PqIndexes {
     pub pairs: u64,
     serials: OrdSet<Node>,

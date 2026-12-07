@@ -64,6 +64,17 @@ pub fn remove_rpc_read_summary(data_dir: &Path) -> io::Result<()> {
     }
 }
 
+#[cfg(feature = "ledger-engine")]
+impl TransactionalStore {
+    fn bind_node_directory(&self, data_dir: &Path) -> StorageResult<()> {
+        let root = fs::canonicalize(data_dir).map_err(database_error)?;
+        if self.node_directory.get_or_init(|| root.clone()) != &root {
+            return Err(database_error("checkpoint format node directory differs"));
+        }
+        Ok(())
+    }
+}
+
 /// Run the authenticated logical scan using an existing generation and its node-local
 /// key. Opening for maintenance must never initialize a missing key or redb database.
 pub fn verify_existing_generation(
@@ -101,6 +112,8 @@ pub fn verify_existing_generation(
         .map_or(data_dir, |pointer| &pointer.database_directory);
     let database =
         lease::acquire_transactional_store(directory, node.integrity_key.clone(), false)?;
+    #[cfg(feature = "ledger-engine")]
+    database.bind_node_directory(data_dir)?;
     let before = database.meta()?;
     if let Some(pointer) = &pointer {
         validate_generation_pointer_binding(pointer, &before)?;
@@ -139,18 +152,52 @@ pub fn verify_existing_generation(
 }
 
 impl NodeStore {
+    #[cfg(feature = "ledger-engine")]
+    pub fn published_transactional_meta(data_dir: &Path) -> io::Result<TransactionalStoreMetaV1> {
+        if let Some(held) = validated_handle(data_dir) {
+            return Ok(held.meta()?);
+        }
+        let reader = Self::try_new_read_only(data_dir)?;
+        let budget = lease::writer_lease_deadline().min(std::time::Duration::from_millis(100));
+        let deadline = std::time::Instant::now() + budget;
+        loop {
+            match reader.transactional_store() {
+                Ok(store) => return Ok(store.meta()?),
+                Err(error) if error.is_database_contention() => {
+                    // A local writer may have finished binding its generation while we opened.
+                    if let Some(held) = validated_handle(data_dir) {
+                        return Ok(held.meta()?);
+                    }
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        return Err(StorageError::new(
+                            StorageErrorCode::WriterBusy,
+                            "publication read deadline exhausted",
+                        )
+                        .into());
+                    }
+                    std::thread::sleep(remaining.min(std::time::Duration::from_millis(5)));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
     pub fn open_transactional_store(&self) -> StorageResult<TransactionalStore> {
         let directory = self
             .transactional_database_directory()
             .map_err(|error| StorageError::new(StorageErrorCode::Database, error.to_string()))?;
-        if self.read_only {
+        let store = if self.read_only {
             TransactionalStore::open_read_only_with_integrity_key(
                 &directory,
                 self.integrity_key.clone(),
             )
         } else {
             TransactionalStore::open_with_integrity_key(&directory, self.integrity_key.clone())
-        }
+        }?;
+        #[cfg(feature = "ledger-engine")]
+        store.bind_node_directory(&self.data_dir)?;
+        Ok(store)
     }
 
     pub fn open_transactional_store_at(
@@ -312,8 +359,13 @@ impl NodeStore {
         } else {
             shared_transactional_store(&directory, self.integrity_key.clone())?
         };
+        #[cfg(feature = "ledger-engine")]
+        store.bind_node_directory(&self.data_dir)?;
         if let Some(pointer) = pointer.as_ref() {
-            validate_generation_pointer_binding(pointer, &store.meta()?)?;
+            validate_generation_pointer_binding(
+                pointer,
+                store.engine_recovery_snapshot()?.0.meta(),
+            )?;
         }
         if !self.read_only {
             remember_validated_handle(&self.data_dir, &store);

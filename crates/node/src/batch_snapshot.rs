@@ -56,19 +56,10 @@ pub(super) fn build_block_proposal_from_state<T: Serialize>(
         plan.receipts,
         block_height,
     )?;
-    let pftl_uniswap_receipt_root = if plan
+    let pftl_uniswap_receipt_root = plan
         .ledger
-        .pftl_uniswap_routes
-        .iter()
-        .any(|route| route.v2.is_some())
-    {
-        Some(
-            postfiat_types::pftl_uniswap_consensus_receipt_root(&plan.ledger.pftl_uniswap_receipts)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
-        )
-    } else {
-        None
-    };
+        .block_pftl_receipt_root()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let external_lane_export_root = external_lane_export_root_for_block(
         plan.genesis,
         plan.governance,
@@ -250,9 +241,7 @@ pub(super) fn bridge_exit_leaves_for_block(
             ));
         }
         let bucket = ledger
-            .vault_bridge_bucket_states
-            .iter()
-            .find(|bucket| bucket.bucket_id == redemption.bucket_id)
+            .vault_bridge_bucket(&redemption.bucket_id)
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -701,7 +690,11 @@ fn apply_batch_with_timings_inner(
             &shielded,
             &certificate.fastpay_pre_state_effects,
         )?,
-        None => fastpay_block_effects(&store, &mut ledger, &shielded)?,
+        None => crate::block_replay_wallet::select_local_fastpay_effects(
+            &store,
+            &mut ledger,
+            &shielded,
+        )?,
     };
 
     let stage_start = std::time::Instant::now();
@@ -1116,7 +1109,11 @@ pub fn apply_bridge_batch_with_replay(
             &shielded,
             &certificate.fastpay_pre_state_effects,
         )?,
-        None => fastpay_block_effects(&store, &mut ledger, &shielded)?,
+        None => crate::block_replay_wallet::select_local_fastpay_effects(
+            &store,
+            &mut ledger,
+            &shielded,
+        )?,
     };
 
     let receipts = execute_bridge_batch(
@@ -1124,7 +1121,14 @@ pub fn apply_bridge_batch_with_replay(
         &mut bridge,
         &batch,
         governance.bridge_witness_epoch,
-        &validator_registry,
+        if genesis.ledger_engine_activation_height.is_some() {
+            due_activations
+                .registry
+                .as_ref()
+                .unwrap_or(&validator_registry)
+        } else {
+            &validator_registry
+        },
     );
     let consensus_proposal = build_block_proposal_from_state(BlockProposalPlan {
         genesis: &genesis,
@@ -1182,7 +1186,10 @@ pub fn apply_bridge_batch_with_replay(
         &store,
         &commit_lock,
         OrderedCommitWrite {
-            ledger: None,
+            ledger: genesis
+                .ledger_engine_activation_height
+                .is_some()
+                .then_some(ledger),
             governance: due_activations.governance_changed.then_some(governance),
             shielded: None,
             bridge: Some(bridge),
@@ -1801,6 +1808,16 @@ fn export_snapshot_with_basis(
     basis: SnapshotVerificationBasis,
 ) -> io::Result<SnapshotManifest> {
     let dest = &options.snapshot_dir;
+    if NodeStore::try_new(&options.data_dir)?
+        .read_genesis()?
+        .ledger_engine_activation_height
+        .is_some()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "use engine-checkpoint-export for this genesis",
+        ));
+    }
     if dest.join(".integrity.key").try_exists()?
         || (dest.join(GENESIS_FILE).try_exists()?
             && !dest.join(SNAPSHOT_MANIFEST_FILE).try_exists()?)
@@ -3976,6 +3993,13 @@ fn import_snapshot_into_staging(
                 io::ErrorKind::InvalidData,
                 format!("snapshot file `{}` byte length mismatch", file.name),
             ));
+        }
+        if file.name == GENESIS_FILE
+            && serde_json::from_slice::<Genesis>(&bytes)?
+                .ledger_engine_activation_height
+                .is_some()
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "use engine-checkpoint-import with independently pinned genesis, committee and root"));
         }
         if file.name == BATCH_ARCHIVE_FILE {
             let portable: postfiat_storage::pq_archive::SnapshotBatchArchive =

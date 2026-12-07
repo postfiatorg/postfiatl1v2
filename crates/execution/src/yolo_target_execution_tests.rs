@@ -197,7 +197,7 @@ fn yolo_consensus_state_limits_are_exact() {
         inclusion_height: 12,
         operation: submission.clone(),
     };
-    ledger.yolo_target_receipts = vec![receipt.clone(); MAX_YOLO_TARGET_RECEIPTS];
+    ledger.yolo_target_receipts = postfiat_types::ledger_vec(vec![receipt.clone(); MAX_YOLO_TARGET_RECEIPTS]);
     assert!(ledger.validate_asset_state("bounded-yolo").is_ok());
     assert_eq!(
         submit_yolo_target_receipt(&mut ledger, &submission, &"34".repeat(48), 12)

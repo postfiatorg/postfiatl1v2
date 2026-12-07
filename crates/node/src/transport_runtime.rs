@@ -53,7 +53,13 @@ fn join_transport_worker(
 ) -> Result<(), String> {
     match handle.join() {
         Err(_) => Err("transport validator service worker thread panicked".to_string()),
-        Ok(Err(error)) if !shutdown => Err(error),
+        Ok(Err(error)) if !shutdown => {
+            eprintln!(
+                "transport connection closed: {}",
+                transport_text(&error, TRANSPORT_DETAIL_BYTES)
+            );
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -147,6 +153,14 @@ pub(super) fn transport_listen(
         let line = read_standalone_transport_frame(&stream, "transport read")?;
         let mut hello = parse_transport_hello(&line)?;
         validate_transport_hello(&hello, &topology, &local_status)?;
+        #[cfg(feature = "keyed-ledger")]
+        if let Err(error) = postfiat_node::keyed_ledger::check_service_publication(&data_dir) {
+            let _ = write_json_line(
+                &mut standalone_transport_writer(&stream)?,
+                &serde_json::json!({"error": error.to_string()}),
+            );
+            continue;
+        }
         let response = transport_hello(&topology, &local_status);
         write_json_line(&mut standalone_transport_writer(&stream)?, &response)?;
         bound_transport_hello_summary(&mut hello);
@@ -315,19 +329,14 @@ pub(super) fn transport_batch_serve(
         ) {
             Ok(ack) => ack,
             Err(error) => {
-                let state_after = status(NodeOptions {
-                    data_dir: data_dir.clone(),
-                })
-                .map_err(|error| {
-                    format!("transport batch service rejection status failed: {error}")
-                })?;
+                let rejection_state = transport_hello(&topology, &local_status);
                 let rejection = TransportBatchServeRejection {
                     schema: "postfiat-transport-batch-serve-rejection-v1".to_string(),
                     node_id: local_status.node_id.clone(),
                     topology_id: topology.topology_id.clone(),
                     batch_index,
                     error: transport_text(&error, TRANSPORT_DETAIL_BYTES).to_owned(),
-                    state: transport_hello(&topology, &state_after),
+                    state: rejection_state,
                 };
                 if let Some(writer) = event_writer.as_mut() {
                     let event = TransportBatchServeEvent {
@@ -425,6 +434,8 @@ fn prepare_transport_batch_ack(
     let envelope = parse_transport_batch_envelope(line)?;
     validate_transport_batch_envelope(&envelope, topology, local_status)?;
     validate_transport_envelope_auth(envelope.auth.as_ref(), data_dir, topology, &envelope.frame)?;
+    #[cfg(feature = "keyed-ledger")]
+    postfiat_node::keyed_ledger::check_service_publication(data_dir).map_err(|e| e.to_string())?;
     #[derive(serde::Deserialize)]
     struct CertificateHeight {
         block_height: u64,
@@ -2007,12 +2018,13 @@ fn transport_connection_idle_or_closed(error: &str) -> bool {
 }
 
 #[cfg(test)]
-static BUSY_REQUEST_DIRS: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+static REQUEST_ERRORS: Mutex<BTreeMap<PathBuf, &'static str>> = Mutex::new(BTreeMap::new());
 
 fn transport_request_store_and_status(
     data_dir: &Path,
     topology: &NetworkTopology,
     kind: &str,
+    _line: &str,
     shared_state: &Mutex<TransportValidatorServeSharedState>,
 ) -> Result<
     (
@@ -2022,11 +2034,35 @@ fn transport_request_store_and_status(
     String,
 > {
     #[cfg(test)]
-    if BUSY_REQUEST_DIRS.lock().unwrap().remove(data_dir) {
-        return Err("storage_writer_busy".into());
+    if let Some(error) = REQUEST_ERRORS.lock().unwrap().remove(data_dir) {
+        return Err(error.into());
     }
     let skip_upfront_store_lease = kind == TRANSPORT_CATCH_UP_READ_REQUEST_SCHEMA
         || crate::validator_loop::is_validator_loop_schema(kind);
+    if !skip_upfront_store_lease && !matches!(
+        kind,
+        TRANSPORT_BATCH_SCHEMA
+            | TRANSPORT_BLOCK_VOTE_REQUEST_SCHEMA
+            | TRANSPORT_BLOCK_PROPOSAL_REQUEST_SCHEMA
+            | TRANSPORT_HEALTH_REQUEST_SCHEMA
+            | TRANSPORT_BLOCK_CLOCK_FIELDS_REQUEST_SCHEMA
+            | TRANSPORT_LATE_VOTE_RELAY_SCHEMA
+    ) {
+        return Err(format!("transport validator service schema `{kind}` is not supported"));
+    }
+    #[cfg(feature = "keyed-ledger")]
+    if !skip_upfront_store_lease
+        && postfiat_node::keyed_ledger::uses_engine_publication(data_dir).map_err(|e| e.to_string())?
+    {
+        #[derive(serde::Deserialize)]
+        struct SignedFrame {
+            auth: TransportEnvelopeAuth,
+            frame: FramedMessage,
+        }
+        let signed: SignedFrame = serde_json::from_str(_line).map_err(|e| e.to_string())?;
+        validate_transport_envelope_auth(Some(&signed.auth), data_dir, topology, &signed.frame)?;
+        postfiat_storage::NodeStore::published_transactional_meta(data_dir).map_err(|e| e.to_string())?;
+    }
     let store_lease = if skip_upfront_store_lease || kind == TRANSPORT_BLOCK_PROPOSAL_REQUEST_SCHEMA
     {
         None
@@ -2192,9 +2228,9 @@ fn handle_transport_validator_connection(
         // into memory and never touch the transactional store either.
         let kind = transport_envelope_schema(&line).unwrap_or_else(|_| "unknown".to_owned());
         let (store_lease, local_status) =
-            match transport_request_store_and_status(&data_dir, &topology, &kind, &shared_state) {
+            match transport_request_store_and_status(&data_dir, &topology, &kind, &line, &shared_state) {
                 Ok(state) => state,
-                Err(error) if error.contains("storage_writer_busy") => {
+                Err(error) => {
                     record_cached_transport_refusal(
                         Some(&mut stream),
                         &topology,
@@ -2206,7 +2242,6 @@ fn handle_transport_validator_connection(
                     )?;
                     break;
                 }
-                Err(error) => return Err(error),
             };
         handled_request_count = handled_request_count.saturating_add(1);
         let socket = TransportValidatorAnswerWriter {
@@ -3352,6 +3387,8 @@ fn handle_transport_block_vote_line(
 
     let stage_start = Instant::now();
     validate_transport_envelope_auth(envelope.auth.as_ref(), data_dir, topology, &envelope.frame)?;
+    #[cfg(feature = "keyed-ledger")]
+    postfiat_node::keyed_ledger::check_service_publication(data_dir).map_err(|e| e.to_string())?;
     timings.auth_validate_ms = monotonic_elapsed_ms(stage_start);
 
     let stage_start = Instant::now();
@@ -5166,6 +5203,44 @@ fn collect_consensus_v2_precommit_votes(
     Ok(votes)
 }
 
+/// A certified heartbeat intentionally has no receipts. Match its deterministic
+/// batch ID and the exact durable header before reporting a successful apply.
+fn committed_engine_heartbeat(
+    data_dir: &Path,
+    certification: &BatchCertificateRoundReport,
+    state: &TransportHello,
+) -> Result<bool, String> {
+    if certification.batch_kind != "transparent" || state.block_height != certification.block_height {
+        return Ok(false);
+    }
+    let store = NodeStore::new(data_dir);
+    let genesis = store.read_genesis().map_err(|error| error.to_string())?;
+    if genesis.ledger_engine_activation_height != Some(1) {
+        return Ok(false);
+    }
+    let domain = postfiat_mempool_dag::MempoolBatchDomain {
+        root_accounts: genesis.root_account_hash.is_some(),
+        chain_id: certification.chain_id.clone(),
+        genesis_hash: certification.genesis_hash.clone(),
+        protocol_version: certification.protocol_version,
+    };
+    let heartbeat = postfiat_mempool_dag::build_heartbeat_batch(&domain, certification.block_height)
+        .map_err(|error| error.to_string())?;
+    if heartbeat.batch.batch_id != certification.batch_id {
+        return Ok(false);
+    }
+    let block = store.transactional_store().map_err(|error| error.to_string())?
+        .block(certification.block_height).map_err(|error| error.to_string())?;
+    Ok(block.is_some_and(|block| {
+        block.header.batch_id == certification.batch_id
+            && block.header.certificate_id == certification.certificate_id
+            && block.header.block_hash == state.block_tip_hash
+            && block.header.state_root == state.state_root
+            && block.header.receipt_count == 0
+            && block.receipt_ids.is_empty()
+    }))
+}
+
 pub(super) fn transport_certified_batch_round(
     options: TransportCertifiedBatchRoundOptions,
 ) -> Result<TransportCertifiedBatchRoundReport, String> {
@@ -5250,7 +5325,8 @@ pub(super) fn transport_certified_batch_round(
         .filter(|receipt| receipt.accepted)
         .count() as u64;
     let local_rejected_count = local_receipt_count.saturating_sub(local_accepted_count);
-    let local_apply_verified = local_receipt_count > 0
+    let local_apply_verified = (local_receipt_count > 0
+        || committed_engine_heartbeat(&options.data_dir, &certification, &local_state)?)
         && local_rejected_count == 0
         && local_state.block_height == certification.block_height
         && local_state.block_tip_hash != "genesis";
@@ -6718,7 +6794,8 @@ pub(super) fn transport_peer_certified_batch_round(
         .filter(|receipt| receipt.accepted)
         .count() as u64;
     let local_rejected_count = local_receipt_count.saturating_sub(local_accepted_count);
-    let local_apply_verified = local_receipt_count > 0
+    let local_apply_verified = (local_receipt_count > 0
+        || committed_engine_heartbeat(&options.data_dir, &certification, &local_state)?)
         && local_rejected_count == 0
         && local_state.block_height == certification.block_height
         && local_state.block_tip_hash != "genesis";

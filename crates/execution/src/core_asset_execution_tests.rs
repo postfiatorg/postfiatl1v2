@@ -1116,7 +1116,7 @@
         };
 
         let mut missing_historical = ledger.clone();
-        missing_historical.nav_proof_profiles = vec![current_profile];
+        missing_historical.nav_proof_profiles = postfiat_types::ledger_vec(vec![current_profile]);
         let before = missing_historical.clone();
         let error = apply_vault_bridge_redeem_settle(&mut missing_historical, &operation, 12)
             .expect_err("missing pinned redemption profile must fail closed");
@@ -3246,8 +3246,7 @@
         assert!(receipt.message.contains("asset_clawback.asset_id"));
     }
 
-    #[test]
-    fn a666_nav_overlay_counts_only_vault_backed_primary_market_reserve() {
+    fn nav_reserve_fixture() -> (LedgerState, String) {
         let issuer = "issuer".to_string();
         let settlement =
             AssetDefinition::new("postfiat-local", &issuer, "pfUSDC", 1, 6)
@@ -3335,6 +3334,12 @@
             },
         );
 
+        (ledger, nav_asset_id)
+    }
+
+    #[test]
+    fn a666_nav_overlay_counts_only_vault_backed_primary_market_reserve() {
+        let (mut ledger, nav_asset_id) = nav_reserve_fixture();
         let overlay = nav_subscription_reserve_overlay(
             &ledger,
             ledger.nav_asset(&nav_asset_id).expect("A666 nav"),

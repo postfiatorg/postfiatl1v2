@@ -720,3 +720,9 @@ include!("lib_tests.rs");
 #[cfg(test)]
 #[path = "block_format_golden_tests.rs"]
 mod block_format_golden_tests;
+
+#[cfg(feature = "keyed-ledger")]
+pub mod keyed_ledger;
+
+#[cfg(all(test, feature = "keyed-ledger"))]
+mod keyed_ledger_replay;
