@@ -59,6 +59,11 @@ fn route_profile() -> VaultBridgeRouteProfileRecordV1 {
 }
 
 fn fixture() -> PfUsdcEgressProofWitnessV1 {
+    fixture_at(10)
+}
+
+/// The fixture's withdrawal, finalized and exported in a block at `height`.
+fn fixture_at(height: u64) -> PfUsdcEgressProofWitnessV1 {
     let chain_id = "postfiat-tier4-test".to_string();
     let protocol_version = 2;
     let genesis = test_genesis(&chain_id, protocol_version, None);
@@ -84,7 +89,7 @@ fn fixture() -> PfUsdcEgressProofWitnessV1 {
         amount_atoms: 1_000_000,
         source_bucket_id: "13".repeat(48),
         destination_hash: "14".repeat(48),
-        finalized_height: 10,
+        finalized_height: height,
         evidence_root: "15".repeat(48),
     };
     let packet_hash = vault_bridge_withdrawal_packet_hash(&packet).expect("packet hash");
@@ -111,17 +116,14 @@ fn fixture() -> PfUsdcEgressProofWitnessV1 {
     let merkle_proof = bridge_exit_merkle_proof_v1(&leaves, 0).expect("Merkle proof");
     let block_ref = consensus_v2_block_ref_with_bridge_exit_root(
         &domain,
-        10,
+        height,
         "aa".repeat(48),
         "bb".repeat(48),
         "cc".repeat(48),
         exit_root.clone(),
     )
     .expect("block ref");
-    let round = ConsensusV2Round {
-        height: 10,
-        view: 0,
-    };
+    let round = ConsensusV2Round { height, view: 0 };
     let proposal = signed_proposal(&domain, &validators, &keys, round, block_ref.clone());
     let prepare_qc = certify_consensus_v2_votes(
         &domain,
@@ -959,7 +961,8 @@ fn egress_signed_for(
     target: u64,
     compact: &dyn Fn(u64) -> bool,
 ) -> PfUsdcEgressProofWitnessV1 {
-    let mut witness = fixture();
+    let mut witness = fixture_at(target);
+    assert_eq!(witness.withdrawal_packet.finalized_height, target);
     witness.genesis.compact_vote_activation_height = activation;
     witness.genesis_hash = witness.genesis.validated_hash().expect("genesis hash");
     let signing_chain = signing_chain.unwrap_or(&witness.chain_id).to_string();
