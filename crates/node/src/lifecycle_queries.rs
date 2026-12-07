@@ -5970,6 +5970,7 @@ pub fn fastpay_recovery_committee(
             epoch,
         );
     }
+    let _store_lease = store.transactional_store_lease()?;
     let commit_lock = store.lock_ordered_commit()?;
     fastpay_recovery_committee_locked(&store, epoch, &commit_lock)
 }
@@ -6097,6 +6098,7 @@ pub fn fastpay_admission_differences(
 /// count, quorum, policy). Both reads share one ordered-commit lock.
 pub fn fastpay_admission_export(data_dir: &Path) -> io::Result<FastPayAdmissionFile> {
     let store = NodeStore::new(data_dir);
+    let _store_lease = store.transactional_store_lease()?;
     let commit_lock = store.lock_ordered_commit()?;
     let report = fastpay_recovery_committee_locked(&store, None, &commit_lock)?;
     let caps = owned_recovery_capabilities_v3_locked(&store, &commit_lock)?;

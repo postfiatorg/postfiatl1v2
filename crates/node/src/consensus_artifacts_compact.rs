@@ -473,11 +473,15 @@ pub fn compact_vote_registry_at(data_dir: &Path, height: u64) -> io::Result<serd
 }
 
 pub fn next_profile_vote_registry(data_dir: &Path) -> io::Result<Option<serde_json::Value>> {
-    let store = NodeStore::try_new_read_only(data_dir)?;
-    let genesis = store.read_genesis()?;
+    let genesis = NodeStore::try_new_read_only(data_dir)?.read_genesis()?;
     if genesis.validator_profile.is_none() {
         return Ok(None);
     }
+    // Use the bounded transactional lease so live `rpc-serve` queries wait
+    // cleanly across sibling-process commits instead of failing immediately
+    // on `ReadOnlyDatabase::open` lock contention.
+    let store = NodeStore::try_new(data_dir)?;
+    let _store_lease = store.transactional_store_lease()?;
     let tip = read_chain_tip_or_reconstruct_for_genesis_read_only(&store, &genesis)?;
     let height = tip
         .height

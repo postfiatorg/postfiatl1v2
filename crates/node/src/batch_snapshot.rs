@@ -1103,6 +1103,7 @@ pub fn apply_bridge_batch_with_replay(
     replay_block_file: Option<PathBuf>,
 ) -> io::Result<Vec<Receipt>> {
     let store = NodeStore::new(&options.data_dir);
+    let _store_lease = store.transactional_store_lease()?;
     let commit_lock = store.lock_ordered_commit()?;
     recover_ordered_commit_journal_locked(&store, &commit_lock)?;
     let genesis = store.read_genesis()?;

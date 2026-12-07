@@ -1612,9 +1612,13 @@ fn next_signer_registry(data_dir: &Path) -> io::Result<ValidatorRegistry> {
     let registry = read_validator_registry_file(&data_dir.join(VALIDATOR_REGISTRY_FILE))?;
     #[cfg(feature = "new-devnet-accounts")]
     if data_dir.join(postfiat_storage::GENESIS_FILE).try_exists()? {
-        let store = NodeStore::try_new_read_only(data_dir)?;
-        let genesis = store.read_genesis()?;
+        let genesis = NodeStore::try_new_read_only(data_dir)?.read_genesis()?;
         if genesis.validator_profile.is_some() {
+            // Use a live store with the bounded transactional writer lease rather
+            // than `try_new_read_only`: read-only redb opens fail immediately on
+            // sibling-process contention during concurrent startup and readiness.
+            let store = NodeStore::try_new(data_dir)?;
+            let _store_lease = store.transactional_store_lease()?;
             let next_height =
                 read_chain_tip_or_reconstruct_for_genesis_read_only(&store, &genesis)?
                     .height

@@ -206,3 +206,149 @@ fn typed_ledger_reopens_after_each_engine_io_boundary() -> io::Result<()> {
     }
     unreachable!()
 }
+
+#[test]
+fn recover_before_service_lock_order_child() -> io::Result<()> {
+    let Ok(dir) = std::env::var("POSTFIAT_LOCK_ORDER_TEST_DIR") else {
+        return Ok(());
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let mode = std::env::var("POSTFIAT_LOCK_ORDER_MODE").unwrap_or_else(|_| "recover".into());
+    let iters: usize = std::env::var("POSTFIAT_LOCK_ORDER_ITERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let deadline = std::time::Duration::from_secs(5);
+    for _ in 0..iters {
+        postfiat_storage::transactional::with_writer_lease_deadline(deadline, || {
+            match mode.as_str() {
+                "recover" => crate::keyed_ledger::recover_before_service(&dir),
+                "status" => crate::status(crate::NodeOptions {
+                    data_dir: dir.clone(),
+                })
+                .map(|_| ()),
+                other => Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unknown test mode `{other}`"),
+                )),
+            }
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn recover_before_service_obeys_redb_before_commit_lock_order() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let data_dir = dir.path().join("node");
+    let genesis_file = dir.path().join("genesis.json");
+    let mut genesis = crate::Genesis::new_with_validator_count("lock-order-test", 4);
+    genesis.ordered_history_v2_activation_height = Some(1);
+    genesis.replicated_state_v2_activation_height = Some(1);
+    genesis.ledger_engine_activation_height = Some(1);
+    genesis.ledger_engine_row_version = Some(1);
+    std::fs::write(&genesis_file, serde_json::to_vec(&genesis)?)?;
+    crate::init_from_genesis_file(crate::InitFromGenesisFileOptions {
+        data_dir: data_dir.clone(),
+        node_id: "validator-0".to_string(),
+        genesis_file,
+    })?;
+
+    let exe = std::env::current_exe()?;
+    let store = postfiat_storage::NodeStore::try_new(&data_dir)?;
+
+    // Part 1: deterministic, scheduler-independent lock-order proof.
+    // Parent holds ONLY `.ordered-commit.lock` (Lock 2) and spawns a child
+    // running `recover_before_service`. Because canonical lock order acquires
+    // the transactional redb lease (Lock 1) BEFORE `.ordered-commit.lock`
+    // (Lock 2), the child MUST acquire redb first and then wait on the parent's
+    // commit lock. Probing `transactional_store_lease()` with a short deadline
+    // must therefore observe `storage_writer_busy` while the parent still holds
+    // `.ordered-commit.lock` — a condition that is impossible under the old
+    // inverted order (`commit_lock` -> `redb`).
+    let commit_lock = store.lock_ordered_commit()?;
+    let child = std::process::Command::new(&exe)
+        .args([
+            "--exact",
+            "keyed_ledger::engine_reload_tests::recover_before_service_lock_order_child",
+        ])
+        .env("POSTFIAT_LOCK_ORDER_TEST_DIR", &data_dir)
+        .env("POSTFIAT_LOCK_ORDER_MODE", "recover")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut child_held_redb_before_commit_lock = false;
+    while std::time::Instant::now() < wait_deadline {
+        match postfiat_storage::transactional::with_writer_lease_deadline(
+            std::time::Duration::from_millis(25),
+            || store.transactional_store_lease(),
+        ) {
+            Err(err)
+                if err.kind() == io::ErrorKind::WouldBlock
+                    && err.to_string().contains("storage_writer_busy") =>
+            {
+                child_held_redb_before_commit_lock = true;
+                break;
+            }
+            Ok(lease) => {
+                drop(lease);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    drop(commit_lock);
+    let out = child.wait_with_output()?;
+    assert!(
+        child_held_redb_before_commit_lock,
+        "recover_before_service did not acquire the redb lease before `.ordered-commit.lock`"
+    );
+    assert!(
+        out.status.success(),
+        "recover_before_service child failed after parent released commit lock:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+
+    // Part 2: simultaneous `recover_before_service` and `status` across two
+    // sibling processes (mirrors `transport-validator-node` + `rpc-serve`
+    // cold start on a keyed-ledger data directory).
+    let recover_child = std::process::Command::new(&exe)
+        .args([
+            "--exact",
+            "keyed_ledger::engine_reload_tests::recover_before_service_lock_order_child",
+        ])
+        .env("POSTFIAT_LOCK_ORDER_TEST_DIR", &data_dir)
+        .env("POSTFIAT_LOCK_ORDER_MODE", "recover")
+        .env("POSTFIAT_LOCK_ORDER_ITERS", "6")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let status_child = std::process::Command::new(&exe)
+        .args([
+            "--exact",
+            "keyed_ledger::engine_reload_tests::recover_before_service_lock_order_child",
+        ])
+        .env("POSTFIAT_LOCK_ORDER_TEST_DIR", &data_dir)
+        .env("POSTFIAT_LOCK_ORDER_MODE", "status")
+        .env("POSTFIAT_LOCK_ORDER_ITERS", "6")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let recover_out = recover_child.wait_with_output()?;
+    let status_out = status_child.wait_with_output()?;
+    assert!(
+        recover_out.status.success(),
+        "concurrent recover_before_service failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&recover_out.stdout),
+        String::from_utf8_lossy(&recover_out.stderr),
+    );
+    assert!(
+        status_out.status.success(),
+        "concurrent status failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&status_out.stdout),
+        String::from_utf8_lossy(&status_out.stderr),
+    );
+    Ok(())
+}
