@@ -126,48 +126,31 @@ mod export_v2 {
         assert_eq!(&cp[9 * 32..], &encoded[37 * 32..40 * 32]);
     }
 
-    /// `export.json`, `later-block.json` and `gap-block.json` are a hand-built
-    /// synthetic export: one validator, `validator-0` with the ML-DSA-65 key of
-    /// seed `[1; 32]`, on the chain of the genesis in `export.json`. With
-    /// `PFTL_EXPORT_V2_SYNTHETIC_FIXTURE_DIR` set, this test signs every block
-    /// of the committed files again under the hash of that genesis, keeping
-    /// each block's height, parent, batch, state root and receipt root, and
-    /// writes the three files and the guest's public values
-    /// (`navcoin-export-values.bin`) into that directory. Signatures are
-    /// hedged, so the JSON differs per run. The public values do not.
-    #[test]
-    fn writes_the_synthetic_export_fixtures_when_requested() {
+    /// Signs every block of `input` and of `extra` again under the hash of the
+    /// witness genesis by `validator-0` (seed `[1; 32]`), keeping each block's
+    /// height, parent, batch, state root and receipt root. A block at or above
+    /// the genesis's compact vote activation height is signed in the compact
+    /// form, every other one in the legacy form. Returns `extra` re-signed.
+    fn resign_export(input: &mut ExportProofInput, extra: &[BlockRecord]) -> Vec<BlockRecord> {
         use postfiat_pfusdc_proofs::test_support::{
-            committee_records, seeded_committee, signed_archived_block,
+            committee_records, seeded_committee, signed_archived_block, signing_form,
         };
-        let Ok(dir) = std::env::var("PFTL_EXPORT_V2_SYNTHETIC_FIXTURE_DIR") else {
-            return;
-        };
-        let dir = std::path::Path::new(&dir);
-        let later: BlockRecord = serde_json::from_str(include_str!(
-            "../../../programs/pftl-uniswap-receipt-v2/fixtures/later-block.json"
-        ))
-        .unwrap();
-        let gap: BlockRecord = serde_json::from_str(include_str!(
-            "../../../programs/pftl-uniswap-receipt-v2/fixtures/gap-block.json"
-        ))
-        .unwrap();
-        let mut input = receipt();
         let ExportProofInput::Receipt {
             witness,
             target_payload_json,
             ..
-        } = &mut input
+        } = input
         else {
             unreachable!()
         };
         let (validators, keys) = seeded_committee(1);
         assert_eq!(committee_records(&validators), witness.committee);
         witness.genesis_hash = witness.genesis.validated_hash().unwrap();
-        let (chain_id, genesis_hash, protocol) = (
+        let (chain_id, genesis_hash, protocol, compact_from) = (
             witness.chain_id.clone(),
             witness.genesis_hash.clone(),
             witness.protocol_version,
+            witness.genesis.compact_vote_activation_height,
         );
         // Each template's old block ID gives way to its new one.
         let mut renamed = std::collections::BTreeMap::new();
@@ -177,12 +160,13 @@ mod export_v2 {
         );
         let mut sign = |template: &BlockRecord, epoch: u64, payload: &str| {
             let header = &template.header;
+            let compact = compact_from.is_some_and(|from| header.height >= from);
             let block = signed_archived_block(
                 &chain_id,
                 &genesis_hash,
                 protocol,
                 epoch,
-                &validators,
+                &signing_form(&validators, header.height, compact),
                 &keys,
                 header.height,
                 renamed[&header.parent_hash].clone(),
@@ -203,8 +187,37 @@ mod export_v2 {
             );
         }
         witness.block = sign(&witness.block, witness.committee_epoch, target_payload_json);
-        let later = sign(&later, witness.committee_epoch, target_payload_json);
-        let gap = sign(&gap, witness.committee_epoch, target_payload_json);
+        extra
+            .iter()
+            .map(|block| sign(block, witness.committee_epoch, target_payload_json))
+            .collect()
+    }
+
+    /// `export.json`, `later-block.json` and `gap-block.json` are a hand-built
+    /// synthetic export: one validator, `validator-0` with the ML-DSA-65 key of
+    /// seed `[1; 32]`, on the chain of the genesis in `export.json`. With
+    /// `PFTL_EXPORT_V2_SYNTHETIC_FIXTURE_DIR` set, this test signs every block
+    /// of the committed files again ([`resign_export`]) and writes the three
+    /// files and the guest's public values (`navcoin-export-values.bin`) into
+    /// that directory. Signatures are hedged, so the JSON differs per run. The
+    /// public values do not.
+    #[test]
+    fn writes_the_synthetic_export_fixtures_when_requested() {
+        let Ok(dir) = std::env::var("PFTL_EXPORT_V2_SYNTHETIC_FIXTURE_DIR") else {
+            return;
+        };
+        let dir = std::path::Path::new(&dir);
+        let later: BlockRecord = serde_json::from_str(include_str!(
+            "../../../programs/pftl-uniswap-receipt-v2/fixtures/later-block.json"
+        ))
+        .unwrap();
+        let gap: BlockRecord = serde_json::from_str(include_str!(
+            "../../../programs/pftl-uniswap-receipt-v2/fixtures/gap-block.json"
+        ))
+        .unwrap();
+        let mut input = receipt();
+        let [later, gap] =
+            <[BlockRecord; 2]>::try_from(resign_export(&mut input, &[later, gap])).unwrap();
         let values = input.verify().expect("the re-signed export");
         let pretty =
             |value: serde_json::Value| serde_json::to_string_pretty(&value).unwrap() + "\n";
@@ -223,6 +236,49 @@ mod export_v2 {
             std::fs::write(dir.join(name), json).unwrap();
         }
         std::fs::write(dir.join("navcoin-export-values.bin"), values).unwrap();
+    }
+
+    /// `export.json` on a chain whose genesis activates compact votes at the
+    /// first block of the segment, every block signed again in the compact
+    /// form: each receipt entry point accepts it through to the export values.
+    #[test]
+    fn compact_vote_export_verifies_in_full() {
+        let mut input = receipt();
+        let ExportProofInput::Receipt { witness, .. } = &mut input else {
+            unreachable!()
+        };
+        let first = witness.finality_ancestry[0].block.header.height;
+        assert!(witness.genesis.compact_vote_activation_height.is_none());
+        witness.genesis.compact_vote_activation_height = Some(first);
+        resign_export(&mut input, &[]);
+        let ExportProofInput::Receipt { witness, .. } = &input else {
+            unreachable!()
+        };
+        for block in witness
+            .finality_ancestry
+            .iter()
+            .map(|step| &step.block)
+            .chain([&witness.block])
+        {
+            let commit = block.header.consensus_v2_commit.as_ref().unwrap();
+            assert!(
+                matches!(
+                    commit.proposal.signature,
+                    postfiat_types::ProposalSignature::Compact { .. }
+                ),
+                "block {} is signed in the compact form",
+                block.header.height
+            );
+        }
+        let values = input.verify().expect("the compact-vote export");
+        // Another genesis hash and other block IDs: the same layout, other values.
+        assert_eq!(
+            values.len(),
+            include_bytes!("../../ethereum-contracts/test/fixtures/navcoin-export-values.bin")
+                .len()
+        );
+        verify_pftl_uniswap_receipt_witness_v2(witness).expect("receipt witness v2");
+        verify_pftl_uniswap_receipt_witness_v1(witness).expect("receipt witness v1");
     }
 
     #[test]
