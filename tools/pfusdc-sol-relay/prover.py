@@ -15,6 +15,30 @@ from storage import Invalid, locked, save
 
 GPU_LOCK = "/workspace/b23-gpu/prover.lock"
 
+LEGACY_RC1_DEPOSIT_VKEYS = frozenset(
+    {
+        "0x00261c92add760ef9bdb5e396780a70d473aa5cf967918af128da12a8a650226",
+        "0x00d29f5e1ef34f0bcb12cc5a31cbc31dff20db652d6aab1c50babaedca16c867",
+        "0x00503a8b7322a326ebd7a347b388641c9916e573328ba7f665808d7627a932f6",
+    }
+)
+
+
+def is_legacy_rc1_deposit(cfg):
+    fmt = cfg.get("deposit_receipt_format")
+    if fmt == "rc1":
+        return True
+    if fmt == "rc2":
+        return False
+    return cfg.get("deposit_vkey") in LEGACY_RC1_DEPOSIT_VKEYS
+
+
+def host_kind(cfg, kind):
+    if kind == "deposit" and is_legacy_rc1_deposit(cfg):
+        return "deposit-legacy-v1"
+    prefix = guest_prefix(cfg, kind)
+    return {"handoff": "epoch-handoff", "keys": "key-table"}.get(prefix, kind)
+
 
 def remote_prove(cfg, elf, witness, kind, out):
     target = cfg.get("gpu_ssh", "root@ssh8.vast.ai")
@@ -120,14 +144,13 @@ def guest_prefix(cfg, kind):
 
 
 def native_journal(cfg, kind, job):
-    prefix = guest_prefix(cfg, kind)
-    host_kind = {"handoff": "epoch-handoff", "keys": "key-table"}.get(prefix, kind)
+    selected_kind = host_kind(cfg, kind)
     try:
         subprocess.run(
             [
                 cfg["host"],
                 "inspect",
-                host_kind,
+                selected_kind,
                 job / "witness.bin",
                 job / "native.bin",
             ],
@@ -142,7 +165,7 @@ def prove(cfg, kind, job, native=None):
     """Prove the job's witness. `native`, when given, finishes the native check that runs
     alongside the proof request; the warm journal is compared only after it returns."""
     prefix = guest_prefix(cfg, kind)
-    host_kind = {"handoff": "epoch-handoff", "keys": "key-table"}.get(prefix, kind)
+    selected_kind = host_kind(cfg, kind)
     elf = cfg[prefix + "_elf"]
     with tempfile.TemporaryDirectory(prefix="sol-proof-") as tmp:
         out = Path(tmp)
@@ -176,7 +199,7 @@ def prove(cfg, kind, job, native=None):
             raise Invalid("unsupported prover")
         elif backend != "cpu":
             try:
-                backend = remote_prove(cfg, elf, job / "witness.bin", host_kind, out)
+                backend = remote_prove(cfg, elf, job / "witness.bin", selected_kind, out)
             except (OSError, subprocess.CalledProcessError):
                 if backend != "auto":
                     raise
@@ -190,7 +213,7 @@ def prove(cfg, kind, job, native=None):
                     job / "witness.bin",
                     "groth16",
                     out,
-                    host_kind,
+                    selected_kind,
                 ],
                 check=True,
                 env={**os.environ, "SP1_PROVER": "cpu"},

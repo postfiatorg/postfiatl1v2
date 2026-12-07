@@ -361,6 +361,62 @@ class RootRecipientFormatTest(unittest.TestCase):
         with self.assertRaises(Invalid):
             source.journal(self._journal(b"PFSOLDP4", recipient_bytes=bytes([0x11]) * 32, tip=1011))
 
+    def test_native_journal_selects_legacy_rc1_or_rc2_verifier_and_enforces_magic(self):
+        legacy_vkey = "0x00503a8b7322a326ebd7a347b388641c9916e573328ba7f665808d7627a932f6"
+        v3_vkey = "0x0008c4d8abed7c608aec72b44bd29c6aceac9ea850619af9c68b55e3e21aef27"
+        self.assertEqual(prover.host_kind({"deposit_vkey": legacy_vkey}, "deposit"), "deposit-legacy-v1")
+        self.assertEqual(
+            prover.host_kind({"deposit_vkey": legacy_vkey, "deposit_receipt_format": "rc1"}, "deposit"),
+            "deposit-legacy-v1",
+        )
+        self.assertEqual(
+            prover.host_kind({"deposit_vkey": v3_vkey, "deposit_receipt_format": "rc2"}, "deposit"),
+            "deposit",
+        )
+        self.assertEqual(prover.host_kind({"deposit_vkey": v3_vkey}, "deposit"), "deposit")
+
+        # Verify native_journal passes the selected kind to the host inspect command.
+        job = Path(tempfile.mkdtemp())
+        (job / "witness.bin").write_bytes(b"w")
+        seen = []
+
+        def fake_run(argv, check):
+            seen.append(argv)
+            Path(argv[4]).write_bytes(b"out")
+
+        with mock.patch.object(prover.subprocess, "run", fake_run):
+            prover.native_journal({"host": "host", "deposit_receipt_format": "rc1"}, "deposit", job)
+            prover.native_journal({"host": "host", "deposit_receipt_format": "rc2"}, "deposit", job)
+        self.assertEqual(seen[0][1:3], ["inspect", "deposit-legacy-v1"])
+        self.assertEqual(seen[1][1:3], ["inspect", "deposit"])
+
+        # Strict journal magic check in Relay.run refuses cross-format native journals.
+        for fmt, vkey, bad_journal, expected_msg in [
+            ("rc1", legacy_vkey, self._journal(b"PFSOLDP3", recipient_bytes=bytes([0xAB]) * 32), "legacy RC1 route"),
+            ("rc2", v3_vkey, self._journal(b"PFSOLDP1", recipient_bytes=bytes([0x11]) * 20), "root RC2 route"),
+        ]:
+            work = Path(tempfile.mkdtemp())
+            cfg = {
+                "state": str(work / "state"),
+                "ledger": "stub",
+                "anchor": {},
+                "prover": "cpu",
+                "deposit_vkey": vkey,
+                "deposit_receipt_format": fmt,
+                "profile_hash": "H",
+            }
+            relay = jobs.Relay(cfg)
+            jpath = relay.create("deposit", SIG)[0]
+            location = {"kind": "deposit", "slot": 1011, "signature": SIG, "receipts": []}
+            with (
+                mock.patch.object(jobs, "locate", lambda *a: location),
+                mock.patch.object(jobs, "capture", lambda *a: None),
+                mock.patch.object(jobs, "build", lambda c, l, p: (p / "witness.bin").write_bytes(b"w")),
+                mock.patch.object(jobs, "native_journal", lambda c, k, p: bad_journal),
+            ):
+                with self.assertRaisesRegex(Invalid, expected_msg):
+                    relay.run(jpath, proof_only=True)
+
 
 if __name__ == "__main__":
     unittest.main()

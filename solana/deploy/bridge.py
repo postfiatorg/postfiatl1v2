@@ -244,6 +244,9 @@ def main():
     p.add_argument("--payer", type=Path, required=True)
     p.add_argument("--log", type=Path, help="append-only transaction ledger, defaults to per-genesis file")
     p.add_argument("--mint", help="defaults to Circle USDC for public clusters")
+    p.add_argument("--chain-id", help="destination Post Fiat chain ID for route binding calculation")
+    p.add_argument("--pftl-genesis", help="destination Post Fiat genesis hash (96 hex chars) for route binding calculation")
+    p.add_argument("--route-id", help="optional Solana route ID override for route binding calculation")
     p.add_argument("--route", help="optional cross-check of the computed route binding, in hex")
     p.add_argument("--source", help="depositor's USDC token account")
     p.add_argument("--signature", help="landed deposit transaction for accounting")
@@ -270,7 +273,14 @@ def main():
             require(mint, "initialize needs the cluster mint")
             local_route = local or (c.genesis not in MINTS and urlparse(args.rpc).hostname in
                                     ("localhost", "127.0.0.1", "::1"))
-            route = route_binding(c.genesis, vault.pubkey(), local=local_route)
+            route = route_binding(
+                c.genesis,
+                vault.pubkey(),
+                local=local_route,
+                chain_id=args.chain_id,
+                pftl_genesis=args.pftl_genesis,
+                route_id=args.route_id,
+            )
             if args.route is not None:
                 require(bytes.fromhex(args.route.removeprefix("0x")) == route, "route binding mismatch")
             mint_account = c.account(pk(mint))

@@ -30,7 +30,15 @@ sys.path.insert(0, str(ROOT / "tools/pfusdc-sol-relay"))
 from jobs import Relay, job_id
 from storage import locked
 from source import journal
-from deposit_index import deposits_at
+from deposit_index import RECEIPT_TAGS, deposits_at
+
+LEGACY_RC1_DEPOSIT_VKEYS = frozenset(
+    {
+        "0x00261c92add760ef9bdb5e396780a70d473aa5cf967918af128da12a8a650226",
+        "0x00d29f5e1ef34f0bcb12cc5a31cbc31dff20db652d6aab1c50babaedca16c867",
+        "0x00503a8b7322a326ebd7a347b388641c9916e573328ba7f665808d7627a932f6",
+    }
+)
 
 
 def configure(activation, url, archive=None):
@@ -82,8 +90,30 @@ def configure(activation, url, archive=None):
         cfg["private_devnet_genesis"] = bytes(
             Hash.from_string(read(STATE / "cluster.json")["genesis"])
         ).hex()
+    deposit_row = programs["aggregate"]
+    deposit_elf = MANIFEST.parent / deposit_row["elf_path"]
+    governed_deposit_vkey = p["verifier_program_vkey"]
+    if governed_deposit_vkey == deposit_row["program_vkey"]:
+        if (
+            hashlib.sha256(deposit_elf.read_bytes()).hexdigest()
+            != deposit_row["elf_sha256"]
+        ):
+            raise ValueError("guest ELF mismatch")
+        cfg["deposit_elf"] = str(deposit_elf)
+        cfg["deposit_vkey"] = deposit_row["program_vkey"]
+        cfg["deposit_receipt_format"] = "rc2"
+    elif governed_deposit_vkey in LEGACY_RC1_DEPOSIT_VKEYS:
+        # Preserve a pre-existing legacy RC1 activation's governed vkey and select
+        # the legacy RC1/DP1 native verifier instead of overwriting with the v3 key.
+        cfg["deposit_elf"] = os.environ.get("SOL_LEGACY_DEPOSIT_ELF", str(deposit_elf))
+        cfg["deposit_vkey"] = governed_deposit_vkey
+        cfg["deposit_vkey_pending"] = deposit_row["program_vkey"]
+        cfg["deposit_receipt_format"] = "rc1"
+    else:
+        raise ValueError(
+            "governed deposit vkey matches neither current manifest nor legacy RC1 keys"
+        )
     for role, kind in [
-        ("deposit", "aggregate"),
         ("keys", "key_table"),
         ("handoff", "handoff"),
     ]:
@@ -219,6 +249,34 @@ def preprove(relay, cursor, stop):
         epoch, ranks = epoch + 1, int(candidate[0].name)
 
 
+def process_slot(cfg, relay, cursor, checkpoint, url, root, state, slot, record):
+    """Consume one rooted slot in order; advance cursor only after all jobs succeed."""
+    epoch = record["epoch"]
+    events = record["events"]
+    if epoch > cursor["epoch"]:
+        # Acquire a proved stake update before handling this epoch's credits.
+        next_epoch = cursor["epoch"] + 1
+        candidate = table_for_epoch(root, next_epoch)
+        if candidate is None:
+            return False
+        directory, _ = candidate
+        job = handoff_job(relay, next_epoch, cursor["ranks"], candidate)
+        reply = relay.run(job)
+        if reply["status"] != "accepted":
+            raise RuntimeError("handoff pending")
+        cursor.update(epoch=next_epoch, ranks=int(directory.name))
+        save(checkpoint, cursor)
+        if epoch != next_epoch:
+            return False
+    if any(e["tag"] in RECEIPT_TAGS for e in events):
+        for sig in deposits_at(state, url, cfg["vault_program"], slot, events):
+            job = relay.create("deposit", sig)[0]
+            relay.run(job)
+    cursor["slot"] = slot
+    save(checkpoint, cursor)
+    return True
+
+
 def run():
     activated = STATE / "local-activation.json"
     while not activated.exists():
@@ -260,29 +318,10 @@ def run():
                     if slot <= cursor["slot"]:
                         continue
                     record = read(f)
-                    epoch = record["epoch"]
-                    events = record["events"]
-                    if epoch > cursor["epoch"]:
-                        # Acquire a proved stake update before handling this epoch's credits.
-                        next_epoch = cursor["epoch"] + 1
-                        candidate = table_for_epoch(root, next_epoch)
-                        if candidate is None:
-                            break
-                        directory, _ = candidate
-                        job = handoff_job(relay, next_epoch, cursor["ranks"], candidate)
-                        reply = relay.run(job)
-                        if reply["status"] != "accepted":
-                            raise RuntimeError("handoff pending")
-                        cursor.update(epoch=next_epoch, ranks=int(directory.name))
-                        save(checkpoint, cursor)
-                        if epoch != next_epoch:
-                            break
-                    if any(e["tag"] == "PFSOLRC1" for e in events):
-                        for sig in deposits_at(STATE, url, cfg["vault_program"], slot, events):
-                            job = relay.create("deposit", sig)[0]
-                            relay.run(job)
-                    cursor["slot"] = slot
-                    save(checkpoint, cursor)
+                    if not process_slot(
+                        cfg, relay, cursor, checkpoint, url, root, STATE, slot, record
+                    ):
+                        break
                 time.sleep(0.2)
         finally:
             stop.set()
