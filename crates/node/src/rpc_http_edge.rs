@@ -122,6 +122,7 @@ const MAX_UPSTREAM_REPLY_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct RpcHttpEdgeOptions {
+    pub validator_profile: bool,
     pub listen_host: String,
     pub listen_port: u16,
     pub upstream_host: String,
@@ -285,7 +286,11 @@ enum ReadError {
 /// `budget`: the per-read socket timeout alone would let a client that sends
 /// one byte at a time hold a connection for hours. Reads are buffered; the
 /// edge serves one request per connection, so nothing read ahead is lost.
-fn read_http_request(stream: &mut TcpStream, budget: Duration) -> Result<HttpRequest, ReadError> {
+fn read_http_request(
+    stream: &mut TcpStream,
+    budget: Duration,
+    profile: bool,
+) -> Result<HttpRequest, ReadError> {
     let deadline = std::time::Instant::now() + budget;
     let too_slow = ReadError::Status(408, "request_timeout", "the request did not arrive in time");
     let mut reader = std::io::BufReader::with_capacity(MAX_HEADER_BYTES, &*stream);
@@ -364,11 +369,20 @@ fn read_http_request(stream: &mut TcpStream, budget: Duration) -> Result<HttpReq
         }
     }
     let length = content_length.unwrap_or(0);
-    if length > MAX_RPC_REQUEST_BYTES {
+    let limit = if profile {
+        postfiat_rpc_sdk::MAX_PROFILE_COMMITTEE_FRAME_BYTES
+    } else {
+        MAX_RPC_REQUEST_BYTES
+    };
+    if length > limit {
         return Err(ReadError::Status(
             413,
             "request_too_large",
-            "request body exceeds 64 KiB",
+            if profile {
+                "request body exceeds the profile size limit"
+            } else {
+                "request body exceeds 64 KiB"
+            },
         ));
     }
     let mut body = vec![0_u8; length];
@@ -420,7 +434,11 @@ fn write_error(stream: &mut TcpStream, status: u16, code: &str, message: &str) {
 }
 
 /// One request line to the loopback `rpc-serve`, one reply line back.
-fn forward(options: &RpcHttpEdgeOptions, request_line: &str) -> Result<String, String> {
+fn forward(
+    options: &RpcHttpEdgeOptions,
+    method: &str,
+    request_line: &str,
+) -> Result<String, String> {
     let timeout = Duration::from_millis(options.timeout_ms);
     let mut upstream = TcpStream::connect((options.upstream_host.as_str(), options.upstream_port))
         .map_err(|error| format!("connect: {error}"))?;
@@ -432,9 +450,17 @@ fn forward(options: &RpcHttpEdgeOptions, request_line: &str) -> Result<String, S
         .and_then(|()| upstream.flush())
         .map_err(|error| format!("write: {error}"))?;
     let mut reply = String::new();
-    BufReader::new(upstream.take(MAX_UPSTREAM_REPLY_BYTES))
-        .read_line(&mut reply)
-        .map_err(|error| format!("read: {error}"))?;
+    BufReader::new(upstream.take(
+        if options.validator_profile && postfiat_rpc_sdk::is_fastpay_rpc_method(method) {
+            postfiat_rpc_sdk::FASTPAY_RPC_JSON_FRAME_LIMIT as u64
+        } else if options.validator_profile {
+            postfiat_types::validator_profile::MAX_PROFILE_FRAME_BYTES as u64
+        } else {
+            MAX_UPSTREAM_REPLY_BYTES
+        },
+    ))
+    .read_line(&mut reply)
+    .map_err(|error| format!("read: {error}"))?;
     if !reply.ends_with('\n') {
         return Err("the node closed the connection before a full reply".to_string());
     }
@@ -446,7 +472,11 @@ fn handle_connection(
     options: &RpcHttpEdgeOptions,
     limiter: &std::sync::Mutex<RateLimiter>,
 ) {
-    let request = match read_http_request(stream, Duration::from_millis(options.timeout_ms)) {
+    let request = match read_http_request(
+        stream,
+        Duration::from_millis(options.timeout_ms),
+        options.validator_profile,
+    ) {
         Ok(request) => request,
         Err(ReadError::Status(status, code, message)) => {
             return write_error(stream, status, code, message)
@@ -456,7 +486,7 @@ fn handle_connection(
     match (request.method.as_str(), request.path.as_str()) {
         ("GET", "/healthz") => {
             let probe = r#"{"version":"postfiat-local-rpc-v1","id":"edge-healthz","method":"status","params":{}}"#;
-            let ready = forward(options, probe)
+            let ready = forward(options, "status", probe)
                 .ok()
                 .and_then(|reply| serde_json::from_str::<serde_json::Value>(&reply).ok())
                 .is_some_and(|reply| {
@@ -501,8 +531,19 @@ fn handle_connection(
                     &format!("rpc method `{method}` is not served at this endpoint"),
                 );
             }
+            if options.validator_profile
+                && postfiat_rpc_sdk::is_fastpay_rpc_method(method)
+                && request.body.len() > postfiat_rpc_sdk::FASTPAY_RPC_JSON_FRAME_LIMIT
+            {
+                return write_error(
+                    stream,
+                    413,
+                    "request_too_large",
+                    "FastPay JSON frame exceeds its limit",
+                );
+            }
             // Re-serialized, so the forwarded request is exactly one line.
-            match forward(options, &value.to_string()) {
+            match forward(options, method, &value.to_string()) {
                 Ok(reply) => write_response(stream, 200, reply.as_bytes()),
                 Err(error) => write_error(stream, 502, "upstream_unavailable", &error),
             }
@@ -524,6 +565,7 @@ mod tests {
 
     fn options(upstream_port: u16) -> RpcHttpEdgeOptions {
         RpcHttpEdgeOptions {
+            validator_profile: false,
             listen_host: "127.0.0.1".to_string(),
             listen_port: 0,
             upstream_host: "127.0.0.1".to_string(),
@@ -594,6 +636,23 @@ mod tests {
                 body.len()
             ),
         )
+    }
+
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn profile_http_body_reaches_the_method_policy() {
+        let (node, received) = fake_node(r#"{"ok":true}"#);
+        let mut opts = options(node);
+        opts.validator_profile = true;
+        let port = start_edge(opts, 2);
+        for (method, bytes) in [
+            ("owned_apply_v3", 232_000),
+            ("mempool_submit_signed_payment_v2", 66_000),
+        ] {
+            let body = serde_json::json!({"id":"request","method":method, "params":{"data":"x".repeat(bytes)}});
+            assert_eq!(post(port, &body.to_string()).0, 403);
+        }
+        assert!(received.try_recv().is_err());
     }
 
     #[test]

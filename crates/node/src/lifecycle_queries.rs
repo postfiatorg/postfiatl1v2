@@ -899,7 +899,27 @@ fn finish_init_with_genesis(
             write_key_file(key_path, faucet_key)?;
         }
     }
-    if let Some(registry) = public_registry {
+    if let Some(profile) = genesis.validator_profile.as_ref() {
+        let registry = ValidatorRegistry {
+            validators: profile
+                .validators
+                .iter()
+                .map(|v| ValidatorRegistryRecord {
+                    node_id: v.binding.validator_id.clone(),
+                    algorithm_id: postfiat_types::validator_profile::ACTIVE
+                        .algorithm_id()
+                        .into(),
+                    public_key_hex: v.binding.vote_key.clone(),
+                })
+                .collect(),
+        };
+        if public_registry.is_some_and(|supplied| supplied != &registry) {
+            return Err(invalid_data(
+                "checkpoint registry differs from the genesis validator profile",
+            ));
+        }
+        write_validator_registry_file(&data_dir.join(VALIDATOR_REGISTRY_FILE), &registry)?;
+    } else if let Some(registry) = public_registry {
         validate_validator_registry_for_count(registry, genesis.validator_count)?;
         write_validator_registry_file(&data_dir.join(VALIDATOR_REGISTRY_FILE), registry)?;
     } else {
@@ -2273,7 +2293,11 @@ pub fn block_proposer_for_status(
     }
     let store = NodeStore::new(options.data_dir);
     let governance = store.read_governance()?;
-    let validators = active_validator_ids(&governance)?;
+    let validators = if governance.validator_changes.is_empty() {
+        active_validator_ids(&governance)?
+    } else {
+        active_validator_ids_for_block(store.data_dir(), options.block_height)?
+    };
     let proposer =
         leader_for_view(&validators, options.block_height, options.view).map_err(invalid_data)?;
     Ok(BlockProposerReport {
@@ -2284,7 +2308,7 @@ pub fn block_proposer_for_status(
         local_node_id: status_report.node_id.clone(),
         block_height: options.block_height,
         view: options.view,
-        active_validator_count: governance.active_validator_count,
+        active_validator_count: u32::try_from(validators.len()).map_err(invalid_data)?,
         local_is_proposer: status_report.node_id == proposer,
         proposer,
     })
@@ -2658,13 +2682,34 @@ pub fn transfer_fee_quote(options: TransferFeeQuoteOptions) -> io::Result<Transf
     })
 }
 
-pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuoteReport> {
-    if options.operation_json.len() > MAX_SIGNED_TRANSFER_JSON_BYTES {
+pub(super) fn check_asset_json_size(data_dir: &Path, len: usize, label: &str) -> io::Result<()> {
+    if len <= MAX_SIGNED_TRANSFER_JSON_BYTES {
+        return Ok(());
+    }
+    let limit = if cfg!(feature = "new-devnet-accounts")
+        && NodeStore::try_new_read_only(data_dir)
+            .and_then(|store| store.read_genesis())
+            .is_ok_and(|genesis| genesis.validator_profile.is_some())
+    {
+        postfiat_rpc_sdk::MAX_PROFILE_COMMITTEE_FRAME_BYTES
+    } else {
+        MAX_SIGNED_TRANSFER_JSON_BYTES
+    };
+    if len > limit {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("asset operation JSON exceeds {MAX_SIGNED_TRANSFER_JSON_BYTES} bytes"),
+            format!("{label} JSON exceeds {limit} bytes"),
         ));
     }
+    Ok(())
+}
+
+pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuoteReport> {
+    check_asset_json_size(
+        &options.data_dir,
+        options.operation_json.len(),
+        "asset operation",
+    )?;
     let operation: AssetTransactionOperation =
         serde_json::from_str(&options.operation_json).map_err(invalid_data)?;
     let store = NodeStore::new(&options.data_dir);

@@ -159,7 +159,7 @@ pub(super) fn verify_blocks_from_store(
     let mut certificate_governance = history_checkpoint
         .as_ref()
         .map(|checkpoint| checkpoint.governance.clone())
-        .unwrap_or_else(|| GovernanceState::new(genesis.validator_count));
+        .unwrap_or_else(|| genesis.initial_governance());
     let mut certificate_validator_registry = history_checkpoint
         .as_ref()
         .map(|checkpoint| checkpoint.validator_registry.clone())
@@ -292,6 +292,7 @@ pub(super) fn verify_blocks_from_store(
         let (certificate_validators, signing_registry) =
             if genesis.compact_votes_at(block.header.height) {
                 compact_committee = consensus_artifacts::vote_registry_at(
+                    &genesis,
                     &certificate_governance,
                     &certificate_validator_registry,
                     block.header.height,
@@ -465,19 +466,6 @@ pub(super) fn verify_replayed_block_identity(
                 ),
             )
         })?;
-        let validators = certificate_validators
-            .iter()
-            .map(|validator_id| {
-                let record = validator_registry_record(signing_registry, validator_id)?;
-                Ok(postfiat_ordering_fast::ConsensusV2Validator {
-                    validator_id: validator_id.clone(),
-                    public_key_hex: record.public_key_hex.clone(),
-                })
-            })
-            .collect::<io::Result<Vec<_>>>()?;
-        let mut validators = postfiat_ordering_fast::ConsensusV2ValidatorSet::try_new(validators)
-            .map_err(invalid_data)?;
-        validators.compact_vote_activation_height = genesis.compact_vote_activation_height;
         let committee_epoch = 1u64
             .checked_add(
                 certificate_governance
@@ -498,6 +486,14 @@ pub(super) fn verify_replayed_block_identity(
                     "consensus v2 replay committee epoch overflow",
                 )
             })?;
+        let (validators, committee_epoch) = consensus_artifacts::validator_set_for_height(
+            genesis,
+            certificate_governance,
+            signing_registry,
+            certificate_validators,
+            block.header.height,
+            committee_epoch,
+        )?;
         let domain = postfiat_ordering_fast::consensus_v2_domain(
             genesis.chain_id.clone(),
             genesis_hash(genesis),
@@ -512,7 +508,7 @@ pub(super) fn verify_replayed_block_identity(
             &postfiat_ordering_fast::ConsensusV2QcGraph::default(),
             postfiat_types::consensus_v2_timeout_qc_merge_activation_height(
                 genesis,
-                &certificate_governance,
+                certificate_governance,
             ),
         )
         .map_err(invalid_data)?;
@@ -523,8 +519,20 @@ pub(super) fn verify_replayed_block_identity(
         };
         if committed.height != block.header.height
             || committed.parent_block_id != expected_parent
-            || committed.payload_hash != payload_hash
+            || committed.payload_hash
+                != crate::consensus_v2_finality::finality_payload_commitment(
+                    genesis,
+                    payload_hash,
+                    &block.receipt_ids,
+                    &block.fastpay_pre_state_effects,
+                )?
             || committed.state_root != block.header.state_root
+            || (genesis.validator_profile.is_some()
+                && (committed.bridge_exit_root != block.header.bridge_exit_root
+                    || committed.pftl_uniswap_receipt_root
+                        != block.header.pftl_uniswap_receipt_root
+                    || committed.external_lane_export_root
+                        != block.header.external_lane_export_root))
             || committed.time_and_late_votes_root != block_evidence.time_and_late_votes_root
             || commit.proposal.proposer != block.header.proposer
             || commit.proposal.round.view != block.header.view
@@ -595,7 +603,8 @@ pub(super) fn verify_archived_payload(
             verify_archived_payload_id(block, &batch.batch_id)?;
             verify_archived_payload_receipt_count(
                 block,
-                (batch.amendments.len()
+                (usize::from(batch.validator_change.is_some())
+                    + batch.amendments.len()
                     + batch.validator_registry_updates.len()
                     + batch.cobalt_authority_transitions.len()
                     + batch.governance_agent_dry_runs.len()
@@ -1427,10 +1436,11 @@ pub(super) fn update_governance_for_certificate_replay(
         return Ok(());
     }
     let batch: GovernanceActionBatch = parse_archived_payload(block, archive_entry)?;
-    if batch
-        .amendments
-        .iter()
-        .any(|a| consensus_artifacts::requires_pq_registry(a, governance, block.header.height))
+    if genesis.validator_profile.is_some()
+        || batch
+            .amendments
+            .iter()
+            .any(|a| consensus_artifacts::requires_pq_registry(a, governance, block.header.height))
         || postfiat_types::governance_bft_quorum_v1_active(genesis, governance, block.header.height)
         || consensus_artifacts::fastpay_committee_rules_v1_require_signatures(
             governance,
@@ -1541,6 +1551,15 @@ pub(super) fn activate_validator_registry_updates_for_height(
                 ),
             ));
         }
+    }
+    if genesis.validator_profile.is_some() {
+        let (members, effective) =
+            consensus_artifacts::vote_registry_at(genesis, governance, registry, block_height)?;
+        if active_validator_ids(governance)? != members {
+            set_active_validator_ids(governance, members)?;
+        }
+        *registry = effective;
+        return Ok(());
     }
     let due_updates = governance
         .validator_registry_updates
@@ -1716,6 +1735,9 @@ pub(super) fn live_validator_registry_after_due_updates(
     governance: &GovernanceState,
     block_height: u64,
 ) -> io::Result<Option<ValidatorRegistry>> {
+    if genesis.validator_profile.is_some() {
+        return Ok(None);
+    }
     let registry = read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
     registry_after_due_updates(genesis, governance, block_height, registry)
 }
@@ -1726,6 +1748,9 @@ pub(super) fn registry_after_due_updates(
     block_height: u64,
     mut registry: ValidatorRegistry,
 ) -> io::Result<Option<ValidatorRegistry>> {
+    if genesis.validator_profile.is_some() {
+        return Ok(None);
+    }
     let applied_prefix_len = applied_validator_registry_update_prefix_len(
         &registry,
         &governance.validator_registry_updates,
@@ -1819,7 +1844,7 @@ pub(super) fn validator_set_state_for_block_from(
             }
         };
         let (members, registry) =
-            consensus_artifacts::vote_registry_at(&governance, registry, block_height)?;
+            consensus_artifacts::vote_registry_at(genesis, &governance, registry, block_height)?;
         set_active_validator_ids(&mut governance, members)?;
         return Ok((governance, registry));
     }
@@ -1964,6 +1989,18 @@ pub(super) fn activate_committed_registry(
     block_height: u64,
     mut registry: ValidatorRegistry,
 ) -> io::Result<DueValidatorRegistryActivations> {
+    if genesis.validator_profile.is_some() {
+        let (names, next) =
+            consensus_artifacts::vote_registry_at(genesis, governance, &registry, block_height)?;
+        let changed = active_validator_ids(governance)? != names;
+        if changed {
+            set_active_validator_ids(governance, names)?;
+        }
+        return Ok(DueValidatorRegistryActivations {
+            registry: (next != registry).then_some(next),
+            governance_changed: changed,
+        });
+    }
     let applied_prefix_len = applied_validator_registry_update_prefix_len(
         &registry,
         &governance.validator_registry_updates,
@@ -2291,7 +2328,7 @@ pub(super) fn verify_replayed_blocks_with_exports(
         let faucet_account = read_genesis_faucet_account_file(store.data_dir(), genesis)?;
         validator_registry = read_validator_registry_replay_base(store)?;
         validate_validator_registry_for_count(&validator_registry, genesis.validator_count)?;
-        governance = GovernanceState::new(genesis.validator_count);
+        governance = genesis.initial_governance();
         registry_update_ids = HashSet::new();
         ledger = genesis_ledger_state(genesis, faucet_account)?;
         ordered_batches = Vec::<String>::new();
@@ -3982,6 +4019,7 @@ pub(super) fn execute_block_payload(
                     &batch,
                     block.header.height,
                 )
+                || genesis.validator_profile.is_some()
                 || batch.amendments.iter().any(|a| {
                     consensus_artifacts::requires_pq_registry(
                         a,

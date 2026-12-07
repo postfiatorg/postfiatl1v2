@@ -3,9 +3,7 @@ use crate::tests::{
     fixture_account, fixture_address, fixture_algorithm, fixture_profile, fixture_public,
     fixture_sign,
 };
-use postfiat_crypto_provider::{
-    bytes_to_hex, ml_dsa_65_keygen_from_seed, ml_dsa_65_sign_with_context, MlDsa65KeyPair,
-};
+use postfiat_crypto_provider::{bytes_to_hex, ml_dsa_65_keygen_from_seed, MlDsa65KeyPair};
 use postfiat_types::{
     asset_bridge_hold_key, escrow_id, fastpay_transfer_lock_id_v1, issued_asset_id, nft_id,
     offer_id, Account, AssetBurnOperation, AssetClawbackOperation, AssetCreateOperation,
@@ -1173,7 +1171,10 @@ fn fastlane_permit_fixture(revoked_at_height: u64) -> FastLanePermitFixture {
     let genesis = test_genesis();
     let issuer = test_key(30);
     let holder = test_key(31);
-    let vals = [test_key(32), test_key(33), test_key(34), test_key(35)];
+    let scheme = genesis.account_signature_scheme(false);
+    let vals = [32, 33, 34, 35].map(|seed| {
+        postfiat_crypto_provider::signature::keygen_from_seed(scheme, &[seed; 32]).unwrap()
+    });
     let mut ledger = LedgerState::new(vec![
         funded_account(&issuer, 50_000_000),
         funded_account(&holder, 50_000_000),
@@ -1247,7 +1248,11 @@ fn fastlane_permit_fixture(revoked_at_height: u64) -> FastLanePermitFixture {
     let mut committee = FastSwapCommitteeV1 {
         domain: FastSwapCommitteeDomainV1 {
             chain: chain_domain.clone(),
-            fastswap_schema_version: FASTSWAP_SCHEMA_VERSION_V1,
+            fastswap_schema_version: if genesis.root_account_hash.is_some() {
+                2
+            } else {
+                FASTSWAP_SCHEMA_VERSION_V1
+            },
             committee_epoch: 1,
             committee_root: FastSwapCommitteeRootV1([0; 48]),
             validator_count: 4,
@@ -1258,7 +1263,7 @@ fn fastlane_permit_fixture(revoked_at_height: u64) -> FastLanePermitFixture {
             .enumerate()
             .map(|(i, v)| FastSwapValidatorV1 {
                 validator_id: format!("val-{i}"),
-                public_key: v.keypair.public_key.clone(),
+                public_key: v.public_key.clone(),
             })
             .collect(),
     };
@@ -1314,10 +1319,11 @@ fn fastlane_permit_fixture(revoked_at_height: u64) -> FastLanePermitFixture {
                 validator_id: format!("val-{i}"),
                 signature: Vec::new(),
             };
-            vote.signature = ml_dsa_65_sign_with_context(
-                &v.keypair.private_key,
-                &vote.signing_bytes().unwrap(),
+            vote.signature = postfiat_crypto_provider::signature::sign(
+                scheme,
+                &v.private_key,
                 FASTLANE_CONTROL_CONTEXT_V1,
+                &vote.signing_bytes().unwrap(),
             )
             .unwrap();
             vote

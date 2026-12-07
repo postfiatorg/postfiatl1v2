@@ -319,7 +319,7 @@ pub fn verify_fastlane_exit_certificate(
             .iter()
             .find(|row| row.validator_id == vote.validator_id)
             .ok_or(FastLaneBridgeError::UnknownExitValidator)?;
-        if !ml_dsa_65_verify_with_context(
+        if !committee.verify_member_signature(
             &validator.public_key,
             &vote
                 .signing_bytes()

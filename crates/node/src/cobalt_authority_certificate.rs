@@ -472,7 +472,9 @@ fn validate_registry_binding(
         }
     }
 
-    let mut committee = CobaltSignatureCommittee::default();
+    let record = validator_registry_record(registry, &active_validators[0])?;
+    let mut committee = CobaltSignatureCommittee::for_algorithm(&record.algorithm_id)
+        .map_err(consensus_certificate_error)?;
     for (validator, public_key_hex) in &binding.peers {
         committee
             .insert_hex(validator.clone(), public_key_hex)

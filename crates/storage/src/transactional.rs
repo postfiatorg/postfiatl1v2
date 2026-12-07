@@ -1969,7 +1969,16 @@ impl TransactionalStore {
         }
         {
             let height_key = ordered_u64_key(commit.new_tip.height);
-            let block_bytes = encode_json(commit.block, MAX_RECORD_BYTES)?;
+            let block_limit = if cfg!(feature = "new-devnet-accounts")
+                && matches!(
+                    commit.block.header.certificate.votes,
+                    postfiat_types::CertificateVotes::Precommit { .. }
+                ) {
+                postfiat_types::validator_profile::MAX_PROFILE_BLOCK_BYTES
+            } else {
+                MAX_RECORD_BYTES
+            };
+            let block_bytes = encode_json(commit.block, block_limit)?;
             let mut blocks = transaction
                 .open_table(BLOCKS_BY_HEIGHT)
                 .map_err(database_error)?;
@@ -1978,7 +1987,7 @@ impl TransactionalStore {
                 BLOCKS_BY_HEIGHT_TABLE,
                 &height_key,
                 &block_bytes,
-                MAX_RECORD_BYTES,
+                block_limit,
                 &self.integrity_key,
                 &self.counters,
             )?;
@@ -4734,6 +4743,13 @@ fn decode_authenticated_value(
     max_payload: usize,
     integrity_key: &IntegrityKey,
 ) -> StorageResult<Vec<u8>> {
+    // Only authenticated block rows can have the larger profile encoding.
+    let max_payload =
+        if cfg!(feature = "new-devnet-accounts") && table_name == BLOCKS_BY_HEIGHT_TABLE {
+            postfiat_types::validator_profile::MAX_PROFILE_BLOCK_BYTES
+        } else {
+            max_payload
+        };
     if encoded.len() < 1 + MAC_BYTES {
         return Err(StorageError::new(
             StorageErrorCode::CorruptRecord,
@@ -5376,6 +5392,13 @@ mod tests {
     }
 
     fn committed_one_block(label: &str) -> (TestDir, TransactionalStore) {
+        committed_one_block_with(label, |_| {})
+    }
+
+    fn committed_one_block_with(
+        label: &str,
+        configure: impl FnOnce(&mut BlockRecord),
+    ) -> (TestDir, TransactionalStore) {
         let dir = TestDir::new(label);
         let store = TransactionalStore::open(&dir.0).expect("open committed fixture store");
         let old_tip = genesis_tip();
@@ -5391,7 +5414,8 @@ mod tests {
         let receipt = receipt("tx-1", true);
         let new_tip = next_tip(1);
         let new_commitment = old_commitment.append("batch-1").expect("fixture append");
-        let block = block(vec![receipt.tx_id.clone()]);
+        let mut block = block(vec![receipt.tx_id.clone()]);
+        configure(&mut block);
         let archive = archive();
         store
             .commit_finalized_block(CommitFinalizedBlock {
@@ -5408,6 +5432,28 @@ mod tests {
             })
             .expect("commit fixture block");
         (dir, store)
+    }
+
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn profile_block_record_above_legacy_limit_survives_reopen() {
+        let size = 52_934_450;
+        let (dir, store) = committed_one_block_with("profile-block-limit", |block| {
+            block.header.certificate.votes = postfiat_types::CertificateVotes::Precommit {
+                precommit: postfiat_types::PrecommitReference {
+                    certificate_id: block.header.certificate_id.clone(),
+                    signer_positions: (0..35).collect(),
+                },
+            };
+            // Storage treats the consensus evidence as opaque. Exercise its byte boundary.
+            block.header.proposer = "a".repeat(size);
+        });
+        drop(store);
+        let reopened = TransactionalStore::open(&dir.0).unwrap();
+        assert_eq!(
+            reopened.block(1).unwrap().unwrap().header.proposer.len(),
+            size
+        );
     }
 
     #[test]

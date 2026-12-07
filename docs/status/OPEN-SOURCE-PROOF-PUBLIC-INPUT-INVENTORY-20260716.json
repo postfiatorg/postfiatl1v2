@@ -119,7 +119,7 @@
     "crates/types/src/market_nav_asset_types.rs": "95fe6522db6ae35755e421f7c5ff2406bffda0f19c92c8a9d0d916ff56e01825",
     "crates/ethereum-contracts/src/ERC20BridgeVaultL1.sol": "0ccced8deed6a10d1ec631c7b78cfa14dcf5b5490cf50a9ca4bfcd1cdc6aa08a",
     "crates/execution/src/vault_bridge_profile_resolution.rs": "8ffdb016183c6afce588c08625b00071bab0c231506d1065787a963c9962ae16",
-    "crates/node/src/execution_actions.rs": "c51e98c764ea7e9728549806aaf1d6e1b2b514ca58fb744887145110ed33f84e"
+    "crates/node/src/execution_actions.rs": "b10059bcb8c73d84ddd18ae50f2ec4d3db8d319a278956b4e58736a0337275ab"
   },
   "systems": [
     {
@@ -1313,8 +1313,8 @@
       "name": "PFT lane export egress",
       "status": "Committed guest identity comes from two matching builds of the withdrawal source that selects the vote format from the authenticated genesis. No proof or verifier with that identity is recorded here.",
       "proof_system_id": "sp1-pft-lane-export-v1",
-      "program_vkey": "0x000382c90d21a8c8c81399d92c091246341864bd5a8bac6a028a6727ae3fb755",
-      "elf_sha256": "25ff1743151c75c4a21cc6dd69f9749819d821525728173aa8a4345530b7a87e",
+      "program_vkey": "0x0015bf5094c21c5b6d40e97af3a8affedcdb862ebbd35d70a055ae3c2259ef1f",
+      "elf_sha256": "a4a8e0218ee866aff90d512d41c5d68154b5b7d5ecef06238c9c515dd689d434",
       "program": "programs/pft-lane-export",
       "withdrawal_public_values_schema": "postfiat.pfusdc.egress_public_values.v1",
       "checkpoint_public_values_schema": "postfiat.pfusdc.checkpoint_public_values.v1",
@@ -1707,6 +1707,13 @@
     "scope": "Re-pin the node executor after adding test-only differential replay around the transparent, governance, shielded and bridge batch entry points.",
     "sources": {
       "crates/node/src/execution_actions.rs": "The differential fixtures call the existing dispatchers with an engine-reloaded parent and compare complete results. The ingress route selection and proof public inputs retain their existing definitions."
+    }
+  },
+  "validator_profile_source_refresh": {
+    "date": "2026-12-07",
+    "branch": "feat/sig-validators",
+    "sources": {
+      "crates/node/src/execution_actions.rs": "PR #568 adds validator-profile governance dispatch and replay handling, and forwards the profile to simulated bridge transfers. Ethereum mainnet pfUSDC ingress logic is unchanged."
     }
   }
 }

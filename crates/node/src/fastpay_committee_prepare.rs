@@ -72,11 +72,11 @@ pub(super) fn fastpay_committee_health_from(
     }
     // The signing path's list: the next block's active set with its current
     // keys, so health counts exactly the validators that can sign.
-    let inputs =
-        load_active_validator_pubkeys_from(data_dir, committed_registry).map(|registered| {
-            let active: Vec<String> = registered.iter().map(|(id, _)| id.clone()).collect();
-            (active, registered)
-        });
+    let inputs = load_next_validator_keys(data_dir, committed_registry, true).map(|roster| {
+        let registered = roster.public_keys;
+        let active: Vec<String> = registered.iter().map(|(id, _)| id.clone()).collect();
+        (active, registered)
+    });
     Some(match inputs {
         Ok((active, registered)) => postfiat_types::fastpay_committee_health_v1(
             &ledger.fastpay_recovery_committees,
@@ -235,6 +235,11 @@ pub fn prepare_next_fastpay_committee(
         ));
     }
 
+    if inputs.ledger.everyday_key_owners.is_some()
+        && inputs.active_validators.len() > postfiat_types::FASTPAY_LAUNCH_COMMITTEE_CAP
+    {
+        return Err("FastPay committee exceeds the active validator cap of 7".into());
+    }
     let mut active = inputs.active_validators.to_vec();
     active.sort();
     let mut members = inputs.member_keys.to_vec();
@@ -258,7 +263,7 @@ pub fn prepare_next_fastpay_committee(
         ));
     }
 
-    let mut committee = postfiat_types::FastPayRecoveryCommitteeV1::from_public_keys(
+    let mut committee = postfiat_types::FastPayRecoveryCommitteeV1::from_public_keys_for_scheme(
         previous.chain_id.clone(),
         previous.genesis_hash.clone(),
         previous.protocol_version,
@@ -269,6 +274,7 @@ pub fn prepare_next_fastpay_committee(
         valid_from,
         new_orders_through,
         members,
+        previous.scheme()?,
     )?;
     if inputs.commitment_version == postfiat_types::FastPayRecoveryCommitmentVersion::V1 {
         if previous.commitment_version()? == postfiat_types::FastPayRecoveryCommitmentVersion::V2 {
@@ -316,8 +322,44 @@ fn dry_run_fastpay_committee_batch(
     batch: &GovernanceActionBatch,
     height: u64,
 ) -> io::Result<String> {
-    let mut governance = governance.clone();
     let mut ledger = ledger.clone();
+    if genesis.validator_profile.is_some() && batch.profile_approval.is_none() {
+        // A preview precedes the council signing ceremony. Exercise the lane
+        // transition on scratch state without submitting an unsigned batch.
+        let [bootstrap] = batch.fastpay_recovery_bootstraps.as_slice() else {
+            return Err(refused("expected one FastPay committee rotation"));
+        };
+        if let Some((code, reason)) =
+            crate::execution_actions::governance_amendment_rejection_with_genesis(
+                &bootstrap.amendment,
+                height,
+                Some(genesis),
+            )
+        {
+            return Err(refused(format!("{code}: {reason}")));
+        }
+        if governance
+            .amendments
+            .iter()
+            .any(|a| a.amendment_id == bootstrap.amendment.amendment_id)
+        {
+            return Err(refused("FastPay committee amendment already applied"));
+        }
+        let outcome = postfiat_execution::execute_fastpay_recovery_governance_update_with_rules_v1(
+            &mut ledger,
+            bootstrap,
+            height,
+            governance.fastpay_committee_rules_v1_active(height),
+        )
+        .map_err(refused)?;
+        return match outcome {
+            postfiat_execution::FastPayRecoveryGovernanceOutcomeV1::CommitteeRotated => {
+                Ok("unsigned_fastpay_committee_rotation_prepared".into())
+            }
+            _ => Err(refused("preview did not rotate the FastPay committee")),
+        };
+    }
+    let mut governance = governance.clone();
     let shielded = store.read_shielded()?;
     let receipts = crate::execution_actions::execute_governance_batch_with_replay(
         &mut governance,
@@ -376,8 +418,14 @@ fn verify_fastpay_committee_batch(
              this node's validator set and registry",
         ));
     }
-    bootstrap.validate_payload_binding().map_err(refused)?;
-    let signatures = bootstrap.amendment.signed_authorizations.len();
+    bootstrap
+        .validate_payload_binding_with_profile(genesis.validator_profile.is_some())
+        .map_err(refused)?;
+    let independent = batch.profile_approval.as_ref();
+    let signatures = independent.map_or(
+        bootstrap.amendment.signed_authorizations.len(),
+        |approval| approval.signatures.len(),
+    );
     let slot = match proposal_slot {
         Some(slot) => slot,
         None if signatures == 0 => next_block,
@@ -402,12 +450,15 @@ fn verify_fastpay_committee_batch(
             active.len()
         )));
     }
-    let signatures_checked = if signatures == 0 {
+    let signatures_checked = if signatures == 0 && independent.is_none() {
         false
     } else {
+        let lane = lane_registry_at(genesis, governance, registry, slot)?;
         crate::consensus_artifacts::verify_fastpay_committee_rules_v1_with_min_window(
+            independent.is_some(),
             active,
-            registry,
+            &lane,
+            &crate::consensus_artifacts::lane_validator_ids(genesis, &lane, active),
             bootstrap,
             min_window_blocks,
         )?;
@@ -434,14 +485,13 @@ fn verify_fastpay_committee_batch(
         "payload_matches_prepared": true,
         "amendment_quorum": bootstrap.amendment.quorum,
         "signatures": signatures,
-        "signatures_required": required,
+        "signatures_required": genesis.validator_profile.as_ref().map_or(required, |profile| usize::from(profile.governance_threshold)),
         "signatures_checked": signatures_checked,
-        "signers": bootstrap
-            .amendment
-            .signed_authorizations
-            .iter()
-            .map(|authorization| authorization.validator.clone())
-            .collect::<Vec<_>>(),
+        "signers": if let (Some(approval), Some(profile)) = (independent, &genesis.validator_profile) {
+            approval.signatures.iter().filter_map(|signature| profile.governance.get(usize::from(signature.position))).map(|key|key.member_id.clone()).collect::<Vec<_>>()
+        } else {
+            bootstrap.amendment.signed_authorizations.iter().map(|authorization|authorization.validator.clone()).collect()
+        },
         "proposal_slot": slot,
         "dry_run": dry_run,
     }))
@@ -465,27 +515,27 @@ pub fn fastpay_committee_prepare(
     let (governance, registry) = validator_set_state_for_block(&store, &genesis, next_block)?;
     let rules_active = governance.fastpay_committee_rules_v1_active(next_block);
     let active = active_validator_ids(&governance)?;
-    let registered = active_validator_pubkeys_in(&registry, &governance)?;
+    let lane_registry = lane_registry_at(&genesis, &governance, &registry, next_block)?;
+    let eligible =
+        crate::consensus_artifacts::lane_validator_ids(&genesis, &lane_registry, &active);
+    let registered =
+        crate::consensus_artifacts::validator_pubkeys_for_ids(&lane_registry, &eligible)?;
     let members = match &options.registry_file {
         Some(path) => read_validator_registry_file(path)?
             .validators
             .into_iter()
-            .filter(|record| active.contains(&record.node_id))
+            .filter(|record| eligible.contains(&record.node_id))
             .map(|record| {
-                if record.algorithm_id != ML_DSA_65_ALGORITHM {
+                if genesis.validator_scheme(&record.algorithm_id).is_err() {
                     return Err(refused(format!(
-                        "{} registry key is not ML-DSA-65",
+                        "{} registry key differs from the genesis scheme",
                         record.node_id
                     )));
                 }
                 Ok((record.node_id, record.public_key_hex))
             })
             .collect::<io::Result<Vec<_>>>()?,
-        None => registered
-            .iter()
-            .filter(|(id, _)| active.contains(id))
-            .cloned()
-            .collect(),
+        None => registered.clone(),
     };
     let commitment_version = match options.commitment_version {
         None | Some(2) => postfiat_types::FastPayRecoveryCommitmentVersion::V2,
@@ -499,7 +549,7 @@ pub fn fastpay_committee_prepare(
     let prepared = prepare_next_fastpay_committee(FastPayCommitteeInputs {
         ledger: &ledger,
         installing_height: next_block,
-        active_validators: &active,
+        active_validators: &eligible,
         registered_keys: &registered,
         member_keys: &members,
         requested_valid_from_height: options.valid_from_height,
@@ -550,7 +600,7 @@ pub fn fastpay_committee_prepare(
     let health_now = postfiat_types::fastpay_committee_health_v1(
         &ledger.fastpay_recovery_committees,
         tip.height,
-        &active,
+        &eligible,
         &registered,
         settings,
     );
@@ -560,7 +610,7 @@ pub fn fastpay_committee_prepare(
     let health_after = postfiat_types::fastpay_committee_health_v1(
         &rotated.fastpay_recovery_committees,
         record.valid_from_height,
-        &active,
+        &eligible,
         &registered,
         settings.without_expiry(),
     )

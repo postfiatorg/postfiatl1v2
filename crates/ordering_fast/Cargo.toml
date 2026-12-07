@@ -10,6 +10,9 @@ publish = false
 [lib]
 path = "src/lib.rs"
 
+[features]
+new-devnet-accounts = ["postfiat-types/new-devnet-accounts"]
+
 [dependencies]
 postfiat-crypto-provider = { path = "../crypto_provider" }
 postfiat-mempool-dag = { path = "../mempool_dag" }
