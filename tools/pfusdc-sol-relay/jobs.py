@@ -241,7 +241,15 @@ class Relay:
 
             # A warm deposit proof is requested as soon as the witness is built; the host's
             # native check runs meanwhile and gates the proof's journal and the submit.
-            alongside = kind == "deposit" and self.cfg.get("prover") == "warm"
+            # Legacy RC1 routes without a dedicated legacy_prover_socket run check_native first.
+            alongside = (
+                kind == "deposit"
+                and self.cfg.get("prover") == "warm"
+                and (
+                    not is_legacy_rc1_deposit(self.cfg)
+                    or bool(self.cfg.get("legacy_prover_socket"))
+                )
+            )
 
             def witness():
                 build(self.cfg, location, path)

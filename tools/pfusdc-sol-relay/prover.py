@@ -15,13 +15,19 @@ from storage import Invalid, locked, save
 
 GPU_LOCK = "/workspace/b23-gpu/prover.lock"
 
-LEGACY_RC1_DEPOSIT_VKEYS = frozenset(
+LEGACY_RC1_AGGREGATE_VKEYS = frozenset(
     {
-        "0x00261c92add760ef9bdb5e396780a70d473aa5cf967918af128da12a8a650226",
-        "0x00d29f5e1ef34f0bcb12cc5a31cbc31dff20db652d6aab1c50babaedca16c867",
         "0x00503a8b7322a326ebd7a347b388641c9916e573328ba7f665808d7627a932f6",
     }
 )
+LEGACY_RC1_MONOLITHIC_VKEYS = frozenset(
+    {
+        "0x00261c92add760ef9bdb5e396780a70d473aa5cf967918af128da12a8a650226",
+        "0x00d29f5e1ef34f0bcb12cc5a31cbc31dff20db652d6aab1c50babaedca16c867",
+        "0x00d6660363b12c0f79e50ca5ec8217db5c852e3b24a4ffa2ae62a38bad5c2c77",
+    }
+)
+LEGACY_RC1_DEPOSIT_VKEYS = LEGACY_RC1_AGGREGATE_VKEYS | LEGACY_RC1_MONOLITHIC_VKEYS
 
 
 def is_legacy_rc1_deposit(cfg):
@@ -31,6 +37,10 @@ def is_legacy_rc1_deposit(cfg):
     if fmt == "rc2":
         return False
     return cfg.get("deposit_vkey") in LEGACY_RC1_DEPOSIT_VKEYS
+
+
+def is_legacy_rc1_aggregate(cfg):
+    return is_legacy_rc1_deposit(cfg) and cfg.get("deposit_vkey") in LEGACY_RC1_AGGREGATE_VKEYS
 
 
 def host_kind(cfg, kind):
@@ -166,21 +176,55 @@ def prove(cfg, kind, job, native=None):
     alongside the proof request; the warm journal is compared only after it returns."""
     prefix = guest_prefix(cfg, kind)
     selected_kind = host_kind(cfg, kind)
-    elf = cfg[prefix + "_elf"]
+    legacy_rc1 = kind == "deposit" and is_legacy_rc1_deposit(cfg)
+    legacy_agg = kind == "deposit" and is_legacy_rc1_aggregate(cfg)
+    elf = (
+        cfg.get("legacy_deposit_elf") or cfg.get("deposit_elf", "")
+        if legacy_rc1
+        else cfg[prefix + "_elf"]
+    )
     with tempfile.TemporaryDirectory(prefix="sol-proof-") as tmp:
         out = Path(tmp)
         backend = cfg.get("prover", "auto")
+        if legacy_rc1:
+            # Never send a legacy RC1 witness to the rebuilt RC2-only warm aggregate server.
+            legacy_socket = cfg.get("legacy_prover_socket")
+            if legacy_agg:
+                if not legacy_socket:
+                    raise Invalid(
+                        "legacy RC1 aggregate route requires legacy_prover_socket; "
+                        "refusing to route RC1 witness to RC2 warm prover"
+                    )
+                backend = "warm"
+            elif backend == "warm":
+                if legacy_socket:
+                    backend = "warm"
+                elif elf:
+                    backend = "cpu"
+                else:
+                    raise Invalid(
+                        "legacy RC1 monolithic route requires legacy_deposit_elf or "
+                        "legacy_prover_socket; refusing to route RC1 witness to RC2 warm prover"
+                    )
+            elif not elf:
+                raise Invalid(
+                    "legacy RC1 monolithic route requires legacy_deposit_elf"
+                )
         if backend == "warm":
             script = Path(__file__).resolve().parents[1] / "pfusdc-sol-ingress-host/scripts/prove.py"
             response = out / "response.json"
             # A second route's handoff waits here so it cannot occupy the
             # warm service's other request slot while the handoff GPU is busy.
             gate = cfg.get("handoff_prover_lock") if kind == "handoff" else None
+            socket_path = cfg["legacy_prover_socket"] if legacy_rc1 else cfg["prover_socket"]
+            warm_mode = (
+                ("parallel" if legacy_agg else "deposit")
+                if legacy_rc1
+                else {"deposit": "parallel", "keys": "key_table", "handoff": "handoff"}[kind]
+            )
             with locked(Path(gate)) if gate else nullcontext():
                 subprocess.run(
-                    ["python3", script, cfg["prover_socket"],
-                     {"deposit":"parallel","keys":"key_table","handoff":"handoff"}[kind],
-                     "groth16", job/"witness.bin", response],
+                    ["python3", script, socket_path, warm_mode, "groth16", job / "witness.bin", response],
                     check=True,
                 )
             report = json.loads(response.read_bytes())
@@ -205,6 +249,8 @@ def prove(cfg, kind, job, native=None):
                     raise
                 backend = "cpu"
         if backend == "cpu":
+            if native is not None:
+                native()
             subprocess.run(
                 [
                     cfg["host"],
@@ -224,6 +270,15 @@ def prove(cfg, kind, job, native=None):
         verify(cfg, kind, out)
         for name in ("public.bin", "proof.bin"):
             save(job / name, (out / name).read_bytes())
+        if cfg.get("prover") == "warm" and backend != "warm":
+            save(
+                job / "prover-timing.json",
+                {
+                    "backend": backend,
+                    "mode": selected_kind,
+                    "program_vkey": pin,
+                },
+            )
         return backend
 
 

@@ -41,10 +41,22 @@ def route_binding(
         pftl_genesis_bytes = bytes(pftl_genesis)
     if len(pftl_genesis_bytes) != 48:
         raise ValueError("Post Fiat genesis hash must be 48 bytes (96 hex chars)")
+    public_route = PUBLIC_ROUTES.get(genesis)
     if route_id is not None:
         route = route_id.encode() if isinstance(route_id, str) else bytes(route_id)
+        if route not in (
+            b"solana-mainnet-usdc-v1",
+            b"solana-devnet-usdc-v1",
+            b"solana-local-usdc-v1",
+        ):
+            raise ValueError("invalid Solana route ID")
+        if public_route is not None:
+            if route != public_route:
+                raise ValueError("Solana genesis differs from route ID")
+        elif route not in (b"solana-local-usdc-v1", b"solana-devnet-usdc-v1"):
+            raise ValueError("Solana genesis differs from route ID")
     else:
-        route = PUBLIC_ROUTES.get(genesis)
+        route = public_route
         if local and route is None:
             if test_route not in ("local", "devnet"):
                 raise ValueError("invalid private test cluster route")

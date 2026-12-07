@@ -136,6 +136,54 @@ class BridgeInitializeRouteBindingTest(unittest.TestCase):
         self.assertEqual(len(sent), 1)
         self.assertEqual(cfg_data[32:64], expected)
 
+    def test_explicit_route_id_rejects_mismatched_public_devnet_genesis_before_sending(self):
+        new_chain = "postfiat-pq-devnet-1"
+        new_pftl_genesis = "ab" * 48
+        # Compute the digest for mainnet route on a public devnet genesis; even with a matching
+        # --route check, initialize must fail closed before sending vault.initialize.
+        mismatched = hashlib.sha256(
+            rb.DOMAIN
+            + new_chain.encode()
+            + bytes.fromhex(new_pftl_genesis)
+            + b"solana-mainnet-usdc-v1"
+            + bytes(Hash.from_string(self.sol_genesis))
+            + bytes(self.vault.pubkey())
+        ).digest()
+        with self.assertRaisesRegex(ValueError, "Solana genesis differs from route ID"):
+            self._run_initialize(
+                [
+                    "--chain-id",
+                    new_chain,
+                    "--pftl-genesis",
+                    new_pftl_genesis,
+                    "--route-id",
+                    "solana-mainnet-usdc-v1",
+                    "--route",
+                    mismatched.hex(),
+                ]
+            )
+
+    def test_explicit_route_id_allows_private_devnet_and_refuses_mainnet_on_private_genesis(self):
+        private_genesis = str(Hash(bytes([0x42]) * 32))
+        new_chain = "postfiat-pq-devnet-1"
+        new_pftl_genesis = "cd" * 48
+        binding = rb.route_binding(
+            private_genesis,
+            self.vault.pubkey(),
+            chain_id=new_chain,
+            pftl_genesis=new_pftl_genesis,
+            route_id="solana-devnet-usdc-v1",
+        )
+        self.assertEqual(len(binding), 32)
+        with self.assertRaisesRegex(ValueError, "Solana genesis differs from route ID"):
+            rb.route_binding(
+                private_genesis,
+                self.vault.pubkey(),
+                chain_id=new_chain,
+                pftl_genesis=new_pftl_genesis,
+                route_id="solana-mainnet-usdc-v1",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

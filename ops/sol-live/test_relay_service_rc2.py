@@ -250,12 +250,27 @@ class RelayWatcherRc2Test(unittest.TestCase):
         self.assertEqual(cfg_v3["deposit_receipt_format"], "rc2")
 
         legacy_vkey = "0x00503a8b7322a326ebd7a347b388641c9916e573328ba7f665808d7627a932f6"
-        cfg_legacy = self.relay_service.configure(
-            self._activation(legacy_vkey), "http://rpc.test"
-        )
+        with mock.patch.dict(
+            "os.environ",
+            {"SOL_LEGACY_PROVER_SOCKET": "/run/legacy.sock", "SOL_LEGACY_DEPOSIT_ELF": ""},
+            clear=False,
+        ):
+            cfg_legacy = self.relay_service.configure(
+                self._activation(legacy_vkey), "http://rpc.test"
+            )
         self.assertEqual(cfg_legacy["deposit_vkey"], legacy_vkey)
         self.assertEqual(cfg_legacy["deposit_vkey_pending"], self.v3_deposit_vkey)
         self.assertEqual(cfg_legacy["deposit_receipt_format"], "rc1")
+        self.assertEqual(cfg_legacy["deposit_elf"], "")
+        self.assertEqual(cfg_legacy["legacy_prover_socket"], "/run/legacy.sock")
+
+        archived_vkey = "0x00d6660363b12c0f79e50ca5ec8217db5c852e3b24a4ffa2ae62a38bad5c2c77"
+        cfg_archived = self.relay_service.configure(
+            self._activation(archived_vkey), "http://rpc.test"
+        )
+        self.assertEqual(cfg_archived["deposit_vkey"], archived_vkey)
+        self.assertEqual(cfg_archived["deposit_receipt_format"], "rc1")
+        self.assertEqual(cfg_archived["deposit_elf"], "")
 
         with self.assertRaisesRegex(ValueError, "governed deposit vkey"):
             self.relay_service.configure(

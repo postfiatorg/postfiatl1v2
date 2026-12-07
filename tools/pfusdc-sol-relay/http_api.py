@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+from prover import is_legacy_rc1_deposit
 from storage import DEPOSIT, AwaitingSource, Invalid, encode, load
 
 
@@ -93,9 +94,19 @@ def serve(relay, port):
                     relay.route
                 ]:
                     try:
-                        for field in ("host", "deposit_elf", "key_file"):
+                        for field in ("host", "key_file"):
                             if not Path(relay.cfg[field]).is_file():
                                 raise FileNotFoundError("missing " + field)
+                        if is_legacy_rc1_deposit(relay.cfg):
+                            legacy_socket = relay.cfg.get("legacy_prover_socket", "")
+                            legacy_elf = relay.cfg.get("legacy_deposit_elf") or relay.cfg.get("deposit_elf", "")
+                            if not (
+                                (legacy_socket and Path(legacy_socket).exists())
+                                or (legacy_elf and Path(legacy_elf).is_file())
+                            ):
+                                raise FileNotFoundError("missing legacy deposit prover")
+                        elif not Path(relay.cfg["deposit_elf"]).is_file():
+                            raise FileNotFoundError("missing deposit_elf")
                         if relay.cfg["ledger"] == "node":
                             relay.ledger.route()
                         else:

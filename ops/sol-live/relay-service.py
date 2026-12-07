@@ -37,6 +37,7 @@ LEGACY_RC1_DEPOSIT_VKEYS = frozenset(
         "0x00261c92add760ef9bdb5e396780a70d473aa5cf967918af128da12a8a650226",
         "0x00d29f5e1ef34f0bcb12cc5a31cbc31dff20db652d6aab1c50babaedca16c867",
         "0x00503a8b7322a326ebd7a347b388641c9916e573328ba7f665808d7627a932f6",
+        "0x00d6660363b12c0f79e50ca5ec8217db5c852e3b24a4ffa2ae62a38bad5c2c77",
     }
 )
 
@@ -104,8 +105,14 @@ def configure(activation, url, archive=None):
         cfg["deposit_receipt_format"] = "rc2"
     elif governed_deposit_vkey in LEGACY_RC1_DEPOSIT_VKEYS:
         # Preserve a pre-existing legacy RC1 activation's governed vkey and select
-        # the legacy RC1/DP1 native verifier instead of overwriting with the v3 key.
-        cfg["deposit_elf"] = os.environ.get("SOL_LEGACY_DEPOSIT_ELF", str(deposit_elf))
+        # the legacy RC1/DP1 verifier without pointing it at the rebuilt RC2 ELF or warm server.
+        legacy_elf = os.environ.get("SOL_LEGACY_DEPOSIT_ELF", "")
+        legacy_socket = os.environ.get("SOL_LEGACY_PROVER_SOCKET", "")
+        cfg["deposit_elf"] = legacy_elf
+        if legacy_elf:
+            cfg["legacy_deposit_elf"] = legacy_elf
+        if legacy_socket:
+            cfg["legacy_prover_socket"] = legacy_socket
         cfg["deposit_vkey"] = governed_deposit_vkey
         cfg["deposit_vkey_pending"] = deposit_row["program_vkey"]
         cfg["deposit_receipt_format"] = "rc1"
