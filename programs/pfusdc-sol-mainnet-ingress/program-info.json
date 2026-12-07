@@ -1,7 +1,7 @@
 {
   "schema": "postfiat-sp1-program-set-info-v1",
   "sp1_version": "6.3.1",
-  "build_command": "cargo prove build --docker --tag v6.3.1 --locked --features guest --output-directory elf",
+  "build_command": "cargo prove build --locked --features guest --binaries pfusdc-sol-ingress-program pfusdc-sol-delta-shard pfusdc-sol-deposit-aggregate --output-directory elf",
   "cargo_lock_sha256": "c450a22e2e32cc55a1c95844250895dbd8ec764e2c8150bf59b8d0165e829b91",
   "cargo_toml_sha256": "060e2d6a3d9a3175cb9a3afedd08fd4e41fa96d4d1f1c92e53acc3c740a4df10",
   "source_commit": "b4852dd4d9fabcf828d55340a44c07b952f92081",
@@ -14,8 +14,9 @@
       "kind": "deposit",
       "program": "pfusdc-sol-ingress-program",
       "elf_path": "elf/pfusdc-sol-ingress-program",
-      "elf_sha256": "78619aeae5aa823940cf3c194ea7ce256f405fa814bc2c81fd2bb2cf425a6217",
-      "program_vkey": "0x00d29f5e1ef34f0bcb12cc5a31cbc31dff20db652d6aab1c50babaedca16c867"
+      "elf_sha256": "be3657fc2e024470e0215416290e47ebcd6c34effcf4f03e63019947e2f3bce5",
+      "program_vkey": "0x0089c561aed78e3ab7cacf550671ae06107816d877d38c38a070dab4f3691b30",
+      "journal_tag": "PFSOLDP3/PFSOLDP4"
     },
     {
       "kind": "key_table",
@@ -37,16 +38,17 @@
       "kind": "delta_shard",
       "program": "pfusdc-sol-delta-shard",
       "elf_path": "elf/pfusdc-sol-delta-shard",
-      "elf_sha256": "5fd57ea8b9432c14f94da218e96eb20b600fea94c5e1adeef073f547edecad83",
-      "program_vkey": "0x002d18dc66bb6a40224ebd4d057c4d157413ef43a6a92b3aa66a4fba0bb0a956"
+      "elf_sha256": "7554186b460c2cc2b938aed91002c1d9596c09d09deb9098c2f9cf4d85854eda",
+      "program_vkey": "0x00727930805aea55efb2a3a840b8c6a7386107c46a4ad7d962590bc9590597af"
     },
     {
       "kind": "aggregate",
       "program": "pfusdc-sol-deposit-aggregate",
       "elf_path": "elf/pfusdc-sol-deposit-aggregate",
-      "elf_sha256": "84127cfa76de2854e1bea408a8e7910092515d24647f4a8683e7935ca585d6cb",
-      "program_vkey": "0x00503a8b7322a326ebd7a347b388641c9916e573328ba7f665808d7627a932f6"
+      "elf_sha256": "46f8c2ee25d7bf31bcd2fec614f9511690abb648dc0b9bc415676551c28e0347",
+      "program_vkey": "0x0008c4d8abed7c608aec72b44bd29c6aceac9ea850619af9c68b55e3e21aef27",
+      "journal_tag": "PFSOLDP3/PFSOLDP4"
     }
   ],
-  "proof_status": "see docs/review/solana-ingress-proving-speed.md for measured proof modes by guest"
+  "proof_status": "elf_and_vkey_derived_no_proof_generated"
 }

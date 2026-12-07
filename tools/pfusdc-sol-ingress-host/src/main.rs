@@ -34,7 +34,7 @@ fn synth(count: u32) -> Vec<u8> {
         let (old_lamports, new_lamports, owner);
         if index == 0 {
             let mut data = RECEIPT_MAGIC.to_vec();
-            data.extend_from_slice(&route); data.extend_from_slice(&[0x33; 20]); data.extend_from_slice(&5_000_000u64.to_le_bytes());
+            data.extend_from_slice(&route); data.extend_from_slice(&[0x33; 32]); data.extend_from_slice(&5_000_000u64.to_le_bytes());
             data.extend_from_slice(&[1; 32]); data.extend_from_slice(&[0x44; 32]);
             old = vec![]; new = data; old_lamports = 0; new_lamports = 1_809_600; owner = vault;
         } else {

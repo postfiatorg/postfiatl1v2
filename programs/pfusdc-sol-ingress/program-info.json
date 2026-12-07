@@ -1,21 +1,22 @@
 {
   "schema": "postfiat-sp1-program-set-info-v1",
   "sp1_version": "6.3.1",
-  "build_command": "cargo prove build --docker --tag v6.3.1 --locked --features guest --output-directory elf",
+  "build_command": "cargo prove build --locked --features guest --binaries pfusdc-sol-ingress-program --output-directory elf",
   "cargo_lock_sha256": "36ce126fb896971e245913748549826e46d71344414bf9e7023f648f29427c4e",
   "cargo_toml_sha256": "5bc458f50c39a6a476607eee0d5c2c9c80f6a1799a0232aebd56e12c24c633c2",
   "source_commit": "4c0d6db1477df55177f3497cd472c9200af47b77",
   "docker_image": "ghcr.io/succinctlabs/sp1@sha256:0942a27dbe8e38f4b14f3732e779df4027b17bde93e9fbc9e8c773c15eb63400",
-  "build_count": 2,
+  "build_count": 1,
   "clean_source_trees": 1,
-  "byte_exact_replay": true,
+  "byte_exact_replay": false,
   "programs": [
     {
       "kind": "deposit",
       "program": "pfusdc-sol-ingress-program",
       "elf_path": "elf/pfusdc-sol-ingress-program",
-      "elf_sha256": "e0b55fd1f816bd20ebf80ade5c7c0e50ccc17c5e2287e1f7667a6cc4f49324d7",
-      "program_vkey": "0x00261c92add760ef9bdb5e396780a70d473aa5cf967918af128da12a8a650226"
+      "elf_sha256": "28f7d80b7785f2dbc0ee405c5529448f2e5e650bafb650ee729a75ae17afcd4e",
+      "program_vkey": "0x00cbd09ad02231b2f1db144942b8b2991d2af0117b8574d5933fe699b5092fe2",
+      "journal_tag": "PFSOLDP3"
     },
     {
       "kind": "key_table",

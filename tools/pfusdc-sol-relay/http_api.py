@@ -131,7 +131,7 @@ def serve(relay, port):
                     )
                 if url.path == "/api/bridge/jobs":
                     recipient = query.get("recipient", [""])[0].lower()
-                    if not re.fullmatch(r"pf[0-9a-f]{40}", recipient):
+                    if not re.fullmatch(r"pf(?:[0-9a-f]{40}|[0-9a-f]{64})", recipient):
                         raise Invalid("invalid recipient")
                     limit = max(1, min(100, int(query.get("limit", ["20"])[0])))
                     jobs = [

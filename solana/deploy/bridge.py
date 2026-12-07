@@ -219,8 +219,9 @@ def initialize(c, vault, mint, route):
 def deposit(c, vault, mint, args):
     require(c.genesis != "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d", "test deposit requires a test cluster")
     nonce = bytes.fromhex(args.nonce)
-    recipient = bytes.fromhex(args.recipient)
-    require(len(nonce) == 32 and len(recipient) == 20, "invalid nonce or PFTL recipient")
+    recipient = bytes.fromhex(args.recipient.removeprefix("pf"))
+    receipt_magic = {32: b"PFSOLRC2", 20: b"PFSOLRC1"}.get(len(recipient))
+    require(len(nonce) == 32 and receipt_magic is not None, "invalid nonce or PFTL recipient")
     config, custody = pda(vault, b"config"), pda(vault, b"custody")
     receipt = pda(vault, b"receipt", nonce)
     source = pk(args.source)
@@ -231,7 +232,7 @@ def deposit(c, vault, mint, args):
         c.send("vault.deposit.1-atom", [ix])
     cfg, record = c.account(config), c.account(receipt)
     require(record["owner"] == str(vault) and record["data"] ==
-            b"PFSOLRC1" + cfg["data"][32:64] + recipient + struct.pack("<Q", 1) + nonce + bytes(c.owner),
+            receipt_magic + cfg["data"][32:64] + recipient + struct.pack("<Q", 1) + nonce + bytes(c.owner),
             "unexpected deposit receipt")
     c.event(receipt=str(receipt), amount_atoms=1, depositor=str(c.owner))
 
@@ -247,7 +248,7 @@ def main():
     p.add_argument("--source", help="depositor's USDC token account")
     p.add_argument("--signature", help="landed deposit transaction for accounting")
     p.add_argument("--nonce", help="32-byte deposit nonce, hex")
-    p.add_argument("--recipient", help="20-byte PFTL recipient, hex")
+    p.add_argument("--recipient", help="32-byte PFTL root recipient (or legacy 20-byte recipient), hex with optional pf prefix")
     args = p.parse_args()
     vault, recorder = (load(DIRECTORY / f"{name}.json") for name in ("vault", "recorder"))
     c = Cluster(args)

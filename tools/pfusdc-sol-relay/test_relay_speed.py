@@ -290,5 +290,77 @@ class WarmProveTest(unittest.TestCase):
         self.assertEqual((job / "public.bin").read_bytes(), b"journal")
 
 
+class RootRecipientFormatTest(unittest.TestCase):
+    def _journal(self, magic, *, recipient_bytes, slot=1011, tip=None):
+        out = bytearray(magic)
+        out.extend(bytes([4]) * 32)
+        out.extend((600).to_bytes(16, "little"))
+        out.append(1)
+        out.extend(slot.to_bytes(8, "little"))
+        out.extend(bytes([3]) * 32)
+        out.extend((50093).to_bytes(2, "little"))
+        out.extend(bytes([6]) * 64)
+        out.extend(bytes.fromhex(VAULT))
+        out.extend(bytes([8]) * 32)
+        out.extend((1).to_bytes(4, "little"))
+        out.extend((1).to_bytes(4, "little"))
+        out.extend(bytes([9]) * 32)  # deposit_id
+        out.extend(bytes([6]) * 32)  # receipt_address (keys[5] in transaction())
+        out.extend(recipient_bytes)
+        out.extend((5_000_000).to_bytes(8, "little"))
+        out.extend(bytes([12]) * 32)  # nonce
+        out.extend(bytes([1]) * 32)  # depositor (keys[0] in transaction())
+        if tip is not None:
+            out.extend(tip.to_bytes(8, "little"))
+        return bytes(out)
+
+    def test_v3_32_byte_deposit_location_and_bind(self):
+        recipient = bytes([0xAB]) * 32
+        nonce = bytes([12]) * 32
+        data = bytes([1]) + (5_000_000).to_bytes(8, "little") + recipient + nonce
+        keys = [b58(bytes([i + 1]) * 32) for i in range(8)] + [b58(bytes.fromhex(VAULT))]
+        tx = {
+            "slot": 1011,
+            "transaction": {
+                "signatures": [SIG],
+                "message": {
+                    "accountKeys": keys,
+                    "recentBlockhash": keys[0],
+                    "instructions": [{"programIdIndex": 8, "accounts": list(range(8)), "data": b58(data)}],
+                },
+            },
+            "meta": {"err": None},
+        }
+        loc = source.deposit_location(tx, SIG, VAULT)
+        self.assertEqual(loc["receipts"][0]["pftl_recipient"], "pf" + recipient.hex())
+        self.assertEqual(loc["receipts"][0]["nonce"], nonce.hex())
+
+        pub = source.journal(self._journal(b"PFSOLDP3", recipient_bytes=recipient))
+        self.assertEqual(pub["receipts"][0]["pftl_recipient"], "pf" + recipient.hex())
+        self.assertEqual(pub["receipts"][0]["amount_atoms"], "5000000")
+        selected = source.bind(loc, pub)
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(selected[0]["pftl_recipient"], "pf" + recipient.hex())
+
+        pub_anc = source.journal(self._journal(b"PFSOLDP4", recipient_bytes=recipient, tip=1101))
+        self.assertEqual(pub_anc["certificate_slot"], 1101)
+        self.assertEqual(pub_anc["receipts"][0]["pftl_recipient"], "pf" + recipient.hex())
+
+    def test_legacy_and_v3_journal_lengths_are_strictly_separated(self):
+        legacy = self._journal(b"PFSOLDP1", recipient_bytes=bytes([0x11]) * 20)
+        decoded_legacy = source.journal(legacy)
+        self.assertEqual(decoded_legacy["receipts"][0]["pftl_recipient"], "pf" + "11" * 20)
+
+        legacy_anc = self._journal(b"PFSOLDP2", recipient_bytes=bytes([0x11]) * 20, tip=1101)
+        self.assertEqual(source.journal(legacy_anc)["certificate_slot"], 1101)
+
+        with self.assertRaises(Invalid):
+            source.journal(self._journal(b"PFSOLDP3", recipient_bytes=bytes([0x11]) * 20))
+        with self.assertRaises(Invalid):
+            source.journal(self._journal(b"PFSOLDP1", recipient_bytes=bytes([0x11]) * 32))
+        with self.assertRaises(Invalid):
+            source.journal(self._journal(b"PFSOLDP4", recipient_bytes=bytes([0x11]) * 32, tip=1011))
+
+
 if __name__ == "__main__":
     unittest.main()
