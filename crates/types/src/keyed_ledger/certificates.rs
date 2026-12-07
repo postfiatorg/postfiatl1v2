@@ -1,7 +1,9 @@
-//! The two embedded FastPay certificate fields are independent rows. Metadata
+//! A reveal and a fence may reference the same digest-keyed body. Metadata
 //! tuples follow the order below. Destructuring and construction are exhaustive.
 use super::*;
 use crate::{FastPayCertificateV1, FastPayRecoveryRevealV1, FastPayVersionFenceV1};
+
+pub(super) const BODY: u8 = 55;
 
 pub(super) trait Certified: Sized {
     fn index_terms(&self) -> Vec<Vec<u8>> {
@@ -9,16 +11,12 @@ pub(super) trait Certified: Sized {
     }
     fn owner_id(&self) -> &str;
     fn body_id(&self) -> Option<&str>;
-    fn has_body(&self) -> bool;
     fn parts(&self) -> io::Result<(Vec<u8>, Option<&FastPayCertificateV1>)>;
     fn join(metadata: &[u8], certificate: Option<FastPayCertificateV1>) -> io::Result<Self>;
 }
 impl Certified for FastPayVersionFenceV1 {
     fn index_terms(&self) -> Vec<Vec<u8>> {
         self.inputs.iter().map(super::fence_key).collect()
-    }
-    fn has_body(&self) -> bool {
-        self.certificate.is_some()
     }
     fn owner_id(&self) -> &str {
         &self.lock_id
@@ -90,9 +88,6 @@ impl Certified for FastPayVersionFenceV1 {
     }
 }
 impl Certified for FastPayRecoveryRevealV1 {
-    fn has_body(&self) -> bool {
-        true
-    }
     fn owner_id(&self) -> &str {
         &self.certificate_digest
     }
@@ -143,17 +138,6 @@ impl<T: Certified + Clone + Serialize + DeserializeOwned + Send + Sync + 'static
         Ok(self.owner_id().as_bytes().to_vec())
     }
 
-    fn keys(&self, tag: u8) -> io::Result<Vec<Vec<u8>>> {
-        let mut keys = vec![key(tag, self.owner_id().as_bytes())];
-        if self.has_body() {
-            let id = self
-                .body_id()
-                .ok_or_else(|| bad("missing certificate digest"))?;
-            keys.push(key(tag + 24, id.as_bytes()));
-        }
-        Ok(keys)
-    }
-
     fn write_rows(&self, tag: u8, rows: &mut Rows) -> io::Result<()> {
         let (metadata, certificate) = self.parts()?;
         let reference = certificate
@@ -169,13 +153,113 @@ impl<T: Certified + Clone + Serialize + DeserializeOwned + Send + Sync + 'static
             meta.extend(n.to_be_bytes());
             meta.extend(id.as_bytes());
         }
-        meta.extend(metadata);
-        identity::insert(rows, key(tag, self.owner_id().as_bytes()), meta)?;
         if let (Some(c), Some(id)) = (certificate, reference) {
-            identity::insert(rows, key(tag + 24, id.as_bytes()), encode(c)?)?;
+            let (body, permutation) = canonical_body(c)?;
+            if !permutation.is_empty() {
+                meta[0] = 2;
+                meta.extend((permutation.len() as u32).to_be_bytes());
+                for position in permutation {
+                    meta.extend(position.to_be_bytes());
+                }
+            }
+            let k = key(BODY, id.as_bytes());
+            if let Some(previous) = rows.get(&k) {
+                if *previous != body {
+                    return Err(bad("conflicting certificate bodies for digest"));
+                }
+            } else {
+                rows.insert(k, body);
+            }
         }
-        Ok(())
+        meta.extend(metadata);
+        identity::insert(rows, key(tag, self.owner_id().as_bytes()), meta)
     }
+}
+
+// The execution digest sorts signers. Preserve the exact order of each
+// authenticated witness while storing the expensive signatures only once.
+fn canonical_body(c: &FastPayCertificateV1) -> io::Result<(Vec<u8>, Vec<u32>)> {
+    fn order<T>(votes: &[T], id: impl Fn(&T) -> &str) -> io::Result<Vec<u32>> {
+        if votes.windows(2).all(|w| id(&w[0]) <= id(&w[1])) {
+            return Ok(Vec::new());
+        }
+        let len = u32::try_from(votes.len()).map_err(|_| bad("too many votes"))?;
+        let mut positions: Vec<_> = (0..len).collect();
+        positions.sort_by_key(|&i| id(&votes[i as usize]));
+        Ok(positions)
+    }
+    let positions = match c {
+        FastPayCertificateV1::Transfer(c) => order(&c.votes, |v| &v.validator_id)?,
+        FastPayCertificateV1::Unwrap(c) => order(&c.votes, |v| &v.validator_id)?,
+    };
+    if positions.is_empty() {
+        return Ok((encode(c)?, positions));
+    }
+    let mut sorted = c.clone();
+    match &mut sorted {
+        FastPayCertificateV1::Transfer(c) => {
+            c.votes.sort_by(|a, b| a.validator_id.cmp(&b.validator_id))
+        }
+        FastPayCertificateV1::Unwrap(c) => {
+            c.votes.sort_by(|a, b| a.validator_id.cmp(&b.validator_id))
+        }
+    }
+    Ok((encode(&sorted)?, positions))
+}
+
+fn split_reference(value: &[u8]) -> io::Result<(Option<&[u8]>, &[u8])> {
+    match value.split_first() {
+        Some((0, tail)) => Ok((None, tail)),
+        Some((1 | 2, tail)) => {
+            let (size, tail) = tail
+                .split_first_chunk::<4>()
+                .ok_or_else(|| bad("short digest size"))?;
+            let (id, tail) = tail
+                .split_at_checked(u32::from_be_bytes(*size) as usize)
+                .ok_or_else(|| bad("short digest"))?;
+            Ok((Some(id), tail))
+        }
+        _ => Err(bad("invalid certificate reference marker")),
+    }
+}
+
+// Normal settlement only adds references. A rollback or collection replacement
+// can drop the last owner. Inspect the survivors once only in that case.
+pub(super) fn remove_unreferenced(
+    ledger: &LedgerState,
+    mirror: &Mirror,
+    delta: &mut Changes,
+) -> io::Result<()> {
+    let mut removed = std::collections::BTreeSet::new();
+    for (k, new) in delta.range(vec![30]..vec![32]) {
+        if let Some(old) = mirror.rows.get(k) {
+            if let Some(id) = split_reference(old)?.0 {
+                if new
+                    .as_deref()
+                    .map(split_reference)
+                    .transpose()?
+                    .and_then(|r| r.0)
+                    != Some(id)
+                {
+                    removed.insert(id);
+                }
+            }
+        }
+    }
+    if !removed.is_empty() {
+        for reveal in &ledger.fastpay_recovery_reveals {
+            removed.remove(reveal.certificate_digest.as_bytes());
+        }
+        for fence in &ledger.fastpay_version_fences {
+            if let Some(id) = fence.body_id().filter(|_| fence.certificate.is_some()) {
+                removed.remove(id.as_bytes());
+            }
+        }
+        for id in removed {
+            delta.insert(key(BODY, id), None);
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn restore<
@@ -184,33 +268,53 @@ pub(super) fn restore<
     dest: &mut LedgerVec<T>,
     suffix: &[u8],
     value: &[u8],
-    cert: u8,
     rows: &Rows,
 ) -> io::Result<()> {
-    let (marker, tail) = value
-        .split_first()
-        .ok_or_else(|| bad("missing certificate metadata"))?;
-    let (reference, metadata) = match marker {
-        0 => (None, tail),
-        1 => {
-            let (size, tail) = tail
-                .split_first_chunk::<4>()
-                .ok_or_else(|| bad("short digest size"))?;
-            let (id, rest) = tail
-                .split_at_checked(u32::from_be_bytes(*size) as usize)
-                .ok_or_else(|| bad("short digest"))?;
-            (Some(id), rest)
-        }
-        _ => return Err(bad("invalid certificate reference marker")),
-    };
-    let body = reference
+    let (reference, mut metadata) = split_reference(value)?;
+    let mut body: Option<FastPayCertificateV1> = reference
         .map(|id| {
             read(
-                rows.get(&key(cert, id))
+                rows.get(&key(BODY, id))
                     .ok_or_else(|| bad("missing certificate body"))?,
             )
         })
         .transpose()?;
+    if value[0] == 2 {
+        let (count, rest) = metadata
+            .split_first_chunk::<4>()
+            .ok_or_else(|| bad("short vote order"))?;
+        let count = u32::from_be_bytes(*count) as usize;
+        let (raw, tail) = rest
+            .split_at_checked(
+                count
+                    .checked_mul(4)
+                    .ok_or_else(|| bad("vote count overflow"))?,
+            )
+            .ok_or_else(|| bad("short vote order"))?;
+        fn reorder<T>(votes: &mut Vec<T>, raw: &[u8]) -> io::Result<()> {
+            if raw.len() / 4 != votes.len() {
+                return Err(bad("incorrect vote count"));
+            }
+            let mut ordered: Vec<_> = raw
+                .chunks_exact(4)
+                .zip(votes.drain(..))
+                .map(|(b, v)| (u32::from_be_bytes(b.try_into().unwrap()), v))
+                .collect();
+            ordered.sort_by_key(|(i, _)| *i);
+            for (i, (position, v)) in ordered.into_iter().enumerate() {
+                if position as usize != i {
+                    return Err(bad("invalid vote order"));
+                }
+                votes.push(v);
+            }
+            Ok(())
+        }
+        match body.as_mut().ok_or_else(|| bad("missing ordered body"))? {
+            FastPayCertificateV1::Transfer(c) => reorder(&mut c.votes, raw)?,
+            FastPayCertificateV1::Unwrap(c) => reorder(&mut c.votes, raw)?,
+        }
+        metadata = tail;
+    }
     let v = T::join(metadata, body)?;
     if v.owner_id().as_bytes() != suffix
         || reference.is_some_and(|id| Some(id) != v.body_id().map(str::as_bytes))

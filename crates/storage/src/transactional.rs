@@ -686,12 +686,12 @@ impl TransactionalStore {
             let mut indexes = transaction
                 .open_table(HISTORY_INDEXES)
                 .map_err(database_error)?;
-            for entry in &missing {
+            for (key, value) in &missing {
                 insert_authenticated(
                     &mut indexes,
                     HISTORY_INDEXES_TABLE,
-                    &fastpay_order_index_key(&entry.order_hash)?,
-                    &encode_json(entry, MAX_RECORD_BYTES)?,
+                    key,
+                    value,
                     MAX_RECORD_BYTES,
                     &self.integrity_key,
                     counters,
@@ -1342,10 +1342,7 @@ impl TransactionalStore {
         &self,
         lock_id: &str,
     ) -> StorageResult<Option<(u64, FastPayVersionFenceV1)>> {
-        let key = fastpay_anchor_key(lock_id)?;
-        let record: Option<StoredFastPayAnchorV1> =
-            self.read_json_record(HISTORY_INDEXES, HISTORY_INDEXES_TABLE, &key)?;
-        checked_anchor(record, lock_id)
+        self.read_snapshot()?.anchor_at(lock_id)
     }
 
     /// Point lookup of a confirmed FastPay order by its canonical immutable `order_hash`.
@@ -1353,9 +1350,7 @@ impl TransactionalStore {
         &self,
         order_hash: &str,
     ) -> StorageResult<Option<FastPayOrderIndexEntryV1>> {
-        let key = fastpay_order_index_key(order_hash)?;
-        let record: Option<FastPayOrderIndexEntryV1> =
-            self.read_json_record(HISTORY_INDEXES, HISTORY_INDEXES_TABLE, &key)?;
+        let record = self.read_snapshot()?.order_at(order_hash)?;
         match record {
             Some(record)
                 if record.schema == FASTPAY_ORDER_INDEX_SCHEMA_V1
@@ -1751,16 +1746,17 @@ impl TransactionalStore {
                 .map_err(database_error)?;
             for (effect_index, effect) in commit.block.fastpay_pre_state_effects.iter().enumerate()
             {
-                let record = StoredFastPayAnchorV1 {
-                    schema: STORED_FASTPAY_ANCHOR_SCHEMA.to_owned(),
-                    finalized_height: commit.new_tip.height,
-                    effect: effect.clone(),
-                };
+                let anchor_bytes = fastpay_index::anchor_bytes(
+                    effect,
+                    commit.new_tip.height,
+                    effect_index as u32,
+                    engine_redo.is_some(),
+                )?;
                 insert_authenticated(
                     &mut history_indexes,
                     HISTORY_INDEXES_TABLE,
                     &fastpay_anchor_key(&effect.lock_id)?,
-                    &encode_json(&record, MAX_RECORD_BYTES)?,
+                    &anchor_bytes,
                     MAX_RECORD_BYTES,
                     &self.integrity_key,
                     &self.counters,
@@ -1770,11 +1766,13 @@ impl TransactionalStore {
                     commit.new_tip.height,
                     effect_index as u32,
                 ) {
+                    let order_bytes =
+                        fastpay_index::order_bytes(&order_entry, engine_redo.is_some())?;
                     insert_authenticated(
                         &mut history_indexes,
                         HISTORY_INDEXES_TABLE,
                         &fastpay_order_index_key(&order_entry.order_hash)?,
-                        &encode_json(&order_entry, MAX_RECORD_BYTES)?,
+                        &order_bytes,
                         MAX_RECORD_BYTES,
                         &self.integrity_key,
                         &self.counters,
@@ -2110,6 +2108,10 @@ impl TransactionalStore {
                 "transactional store tip changed before retained-history prune",
             ));
         }
+        let keyed = meta_table
+            .get(ENGINE_PUBLICATION)
+            .map_err(database_error)?
+            .is_some();
         let previous_history_base_height = meta.history_base_height;
         let mut pruned_blocks = Vec::new();
         {
@@ -2424,6 +2426,7 @@ impl TransactionalStore {
                 fastpay_index::write_block_anchors(
                     &transaction,
                     &block,
+                    keyed,
                     &self.integrity_key,
                     &self.counters,
                 )?;
@@ -2904,7 +2907,9 @@ impl TransactionalStore {
                     format!("FastPay anchor `{lock_id}` is missing from the history index"),
                 )
             })?;
-            let observed: StoredFastPayAnchorV1 = decode_json(&raw)?;
+            let observed = fastpay_index::anchor(&raw, |h| {
+                fastpay_index::block_at(&blocks, h, &self.integrity_key, &self.counters)
+            })?;
             if observed != *expected {
                 return Err(StorageError::new(
                     StorageErrorCode::CorruptRecord,
@@ -2927,7 +2932,9 @@ impl TransactionalStore {
                     format!("FastPay order `{order_hash}` is missing from the history index"),
                 )
             })?;
-            let observed: FastPayOrderIndexEntryV1 = decode_json(&raw)?;
+            let observed = fastpay_index::order(&raw, |h| {
+                fastpay_index::block_at(&blocks, h, &self.integrity_key, &self.counters)
+            })?;
             if observed != *expected {
                 return Err(StorageError::new(
                     StorageErrorCode::CorruptRecord,
@@ -4253,13 +4260,17 @@ fn verify_idempotent_commit(
         .open_table(HISTORY_INDEXES)
         .map_err(database_error)?;
     for (effect_index, effect) in commit.block.fastpay_pre_state_effects.iter().enumerate() {
-        let stored: StoredFastPayAnchorV1 = required_json_record(
+        let load = |h| Ok((h == stored_block.header.height).then(|| stored_block.clone()));
+        let raw = read_authenticated(
             &history_indexes,
             HISTORY_INDEXES_TABLE,
             &fastpay_anchor_key(&effect.lock_id)?,
+            MAX_RECORD_BYTES,
             integrity_key,
             counters,
-        )?;
+        )?
+        .ok_or_else(|| idempotent_conflict("FastPay anchor index"))?;
+        let stored = fastpay_index::anchor(&raw, load)?;
         if stored.schema != STORED_FASTPAY_ANCHOR_SCHEMA
             || stored.finalized_height != commit.new_tip.height
             || stored.effect != *effect
@@ -4271,13 +4282,16 @@ fn verify_idempotent_commit(
             commit.new_tip.height,
             effect_index as u32,
         ) {
-            let stored_order: FastPayOrderIndexEntryV1 = required_json_record(
+            let raw = read_authenticated(
                 &history_indexes,
                 HISTORY_INDEXES_TABLE,
                 &fastpay_order_index_key(&expected_order.order_hash)?,
+                MAX_RECORD_BYTES,
                 integrity_key,
                 counters,
-            )?;
+            )?
+            .ok_or_else(|| idempotent_conflict("FastPay order index"))?;
+            let stored_order = fastpay_index::order(&raw, load)?;
             if stored_order != expected_order {
                 return Err(idempotent_conflict("FastPay order index"));
             }

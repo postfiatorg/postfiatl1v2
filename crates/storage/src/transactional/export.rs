@@ -44,6 +44,22 @@ impl TransactionalStore {
                 MAX_RECORD_BYTES,
                 &self.integrity_key,
             )?;
+            let canonical = if canonical.first() == Some(&1) {
+                let blocks = transaction
+                    .open_table(BLOCKS_BY_HEIGHT)
+                    .map_err(database_error)?;
+                let load =
+                    |h| fastpay_index::block_at(&blocks, h, &self.integrity_key, &self.counters);
+                if key.value().starts_with(FASTPAY_ANCHOR_KEY_PREFIX) {
+                    encode_json(&fastpay_index::anchor(&canonical, load)?, MAX_RECORD_BYTES)?
+                } else if key.value().starts_with(FASTPAY_ORDER_INDEX_KEY_PREFIX) {
+                    encode_json(&fastpay_index::order(&canonical, load)?, MAX_RECORD_BYTES)?
+                } else {
+                    return Err(database_error("unknown FastPay index key"));
+                }
+            } else {
+                canonical
+            };
             let canonical_json = String::from_utf8(canonical).map_err(|_| {
                 StorageError::new(
                     StorageErrorCode::CorruptRecord,

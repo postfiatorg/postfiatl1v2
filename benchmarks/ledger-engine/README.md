@@ -27,7 +27,7 @@ The archive experiment maps valid, uniquely identified records from the carried-
 | owned_objects | object ID | Unordered. A swap removal moves another object in local memory. |
 | fastpay_recovery_committees, fastswap_committees | committee epoch in each namespace | Predecessor links. Committee activation and signing consult the last committee. |
 | fastpay_recovery_reveals, fastpay_version_fences | certificate_digest, lock_id | Unordered. Decision selection sorts eligible reveals. Local speculative rollback has a separate application sequence. |
-| reveal and fence certificate bodies | certificate_digest in each body namespace | Unordered. Owner metadata carries an optional reference. |
+| reveal and fence certificate bodies | certificate_digest in shared namespace 55 | Unordered. Owner metadata carries an optional reference. |
 | fast_lane_reserves, fast_lane_deposit_receipts, redeemed_fast_lane_exit_claims | asset ID, deposit ID, exit claim ID | Unordered. Checkpoint construction sorts contributing IDs. |
 | fast_lane_asset_rules, fast_lane_holder_permits, fastswap_policy_snapshots | rule_hash(), permit_id, policy_hash | Unordered. Execution selects the registered digest or permit. |
 | fast_lane_prepare_fences | committee epoch and policy epoch | Unordered. Registration requires a unique pair. |
@@ -40,7 +40,13 @@ The archive experiment maps valid, uniquely identified records from the carried-
 
 Each predecessor is a separate small row under namespace 128 + the data tag and the same record identity. A missing predecessor denotes the first element. Decode requires exactly one chain containing all records. The storage format keeps nested fields and signed arrays in their original order. The table covers top-level ledger collections. [Order links](../../crates/types/src/keyed_ledger/order.rs) · [Vault execution](../../crates/execution/src/nav_vault_asset_execution.rs) · [Order book](../../crates/execution/src/fees_offer_planning.rs) · [Checkpoint execution](../../crates/execution/src/fastswap_checkpoint.rs)
 
-Values use the slice's compact typed JSON. Certified metadata prefixes its tuple with a zero or one byte and, when a body exists, a u32 length and its digest text. The all-fields fixture pins the framed key/value stream to a golden digest. A field or serializer change that alters that fixture requires a codec decision. The fixed fixture defines row encoding v1 together with the namespace and order registries.
+Values use the slice's compact typed JSON. Certified metadata prefixes its tuple with marker 0 for no body, or marker 1 plus the big-endian u32 length and UTF-8 certificate digest. The body sorts votes by validator ID. Marker 2 adds a big-endian u32 vote count and one u32 original position per sorted vote, preserving each owner's wire order. The fence inputs also carry the spent-version guard. Restore rebuilds its in-memory lookup.
+
+Keyed redb lock and order indexes each store a 13-byte reference (marker 1, big-endian u64 block height, big-endian u32 effect position) inside the 49-byte authentication envelope. Both the redb block and the engine's certified replay evidence still carry the full witness. The active engine checkpoint manifest also retains its tip evidence until replacement. Retained-history checkpoint anchors without a source block continue to include the full effect.
+
+The all-fields fixture pins the framed key/value stream to a golden digest. A field or serializer change that alters that fixture requires a codec decision. The fixed fixture defines row encoding v1 together with the namespace and order registries.
+
+The [FastPay storage test](../../crates/node/src/tests/fastpay_compact_fences.rs) prints uncompressed ledger, index, block and evidence bytes after 100 one-input payments and checks certificate retrieval on both restored nodes. Run it with `cargo test --locked -p postfiat-node --features keyed-ledger --lib fastpay_compact_fence_budget_and_two_node_restore -- --nocapture`. The ignored `_10000` variant uses the same workload.
 
 ## Change detection
 

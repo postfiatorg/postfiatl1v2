@@ -25,6 +25,8 @@ mod tests {
     mod consensus_history;
     mod atomic_swap_consensus;
     mod fastpay_payment_safety;
+    #[cfg(feature = "keyed-ledger")]
+    mod fastpay_compact_fences;
     mod block_ledger_work;
     mod owned_lock_wal_format;
     mod fastpay_recovery_committee_read_tests;
