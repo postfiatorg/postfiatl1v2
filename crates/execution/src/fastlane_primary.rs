@@ -100,7 +100,7 @@ pub fn execute_fastlane_primary_transaction_with_compatibility(
     finalized_height: u64,
     compatibility: crate::AssetExecutionCompatibility,
 ) -> Receipt {
-    let tx_id = match transaction.tx_id_for_profile(ledger.everyday_key_owners.is_some()) {
+    let tx_id = match transaction.tx_id() {
         Ok(id) => bytes_to_hex(&id.0),
         Err(error) => {
             return Receipt::rejected(

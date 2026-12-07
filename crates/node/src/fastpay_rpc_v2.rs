@@ -33,7 +33,7 @@ pub const MAX_FASTPAY_V2_FRAME_BYTES: usize = 65_536;
 
 fn frame_limit(scheme: postfiat_crypto_provider::SignatureScheme) -> usize {
     if scheme == postfiat_types::root_accounts::EVERYDAY {
-        postfiat_rpc_sdk::MAX_ROOT_FASTPAY_REQUEST_BYTES
+        postfiat_types::FASTSWAP_MAX_INTENT_BYTES
     } else {
         MAX_FASTPAY_V2_FRAME_BYTES
     }
@@ -453,12 +453,7 @@ fn decode_signed_order(
             }
             2 => {
                 let raw = wire_bytes(&val, "order.owner_signature")?;
-                if raw.len() != scheme.signature_len()
-                    && !(scheme == postfiat_types::root_accounts::EVERYDAY
-                        && raw.len()
-                            == scheme.signature_len()
-                                + postfiat_types::root_accounts::ROOT.signature_len())
-                {
+                if raw.len() != scheme.signature_len() {
                     return Err(format!(
                         "owner_signature size does not match {scheme:?}, got {}",
                         raw.len()
@@ -1402,7 +1397,7 @@ mod tests {
 
     #[test]
     fn frame_error_reports_profile_limit() {
-        let limit = postfiat_rpc_sdk::MAX_ROOT_FASTPAY_REQUEST_BYTES;
+        let limit = postfiat_types::FASTSWAP_MAX_INTENT_BYTES;
         let len = limit + 1;
         let mut header = vec![FASTPAY_RPC_V2_VERSION];
         header.extend_from_slice(&(len as u32).to_be_bytes());

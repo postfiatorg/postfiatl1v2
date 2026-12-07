@@ -12,7 +12,7 @@ const tls = require('node:tls');
 
 const FASTPAY_RPC_V2_VERSION = 2;
 const MAX_FASTPAY_V2_FRAME_BYTES = 65_536;
-const MAX_ROOT_FASTPAY_V2_FRAME_BYTES = 2 * 1024 * 1024;
+const MAX_FASTPAY_V2_ROOT_FRAME_BYTES = 131072;
 
 const METHOD_OWNED_SIGN_V3 = 1;
 const METHOD_OWNED_APPLY_V3_FAST = 2;
@@ -240,7 +240,7 @@ function decodeApplyAck(buf) {
 }
 
 function wrapV2Frame(body, ownerKeyEpoch) {
-  const limit = ownerKeyEpoch == null ? MAX_FASTPAY_V2_FRAME_BYTES : MAX_ROOT_FASTPAY_V2_FRAME_BYTES;
+  const limit = ownerKeyEpoch == null ? MAX_FASTPAY_V2_FRAME_BYTES : MAX_FASTPAY_V2_ROOT_FRAME_BYTES;
   if (body.length === 0 || body.length > limit) {
     throw new Error(`FastPay v2 request frame size ${body.length} exceeds cap ${limit}`);
   }

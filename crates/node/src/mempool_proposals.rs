@@ -886,16 +886,21 @@ pub fn admit_fastlane_primary_to_mempool(
 ) -> io::Result<MempoolFastLanePrimaryEntry> {
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis()?;
-    isolated_guarded_recovery_batch(&mempool_batch_domain(&genesis), &transaction)?;
-    // Computing the ID encodes the transaction under this chain's canonical byte limit.
+    // Computing the ID encodes the transaction under the canonical byte limit.
     let tx_id = bytes_to_hex(
         &transaction
-            .tx_id_for_profile(genesis.root_account_hash.is_some())
+            .tx_id()
             .map_err(|error| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("FastLane primary encoding failed: {error:?}"),
-                )
+                let message = match error {
+                    postfiat_types::FastSwapCodecError::LengthExceeded("canonical bytes") => {
+                        format!(
+                            "FastLane primary encoding failed: {error:?} (limit {} bytes)",
+                            postfiat_types::FASTSWAP_MAX_INTENT_BYTES
+                        )
+                    }
+                    _ => format!("FastLane primary encoding failed: {error:?}"),
+                };
+                io::Error::new(io::ErrorKind::InvalidData, message)
             })?
             .0,
     );
@@ -2549,16 +2554,21 @@ fn verify_mempool_with_prefix(
                 format!("mempool FastLane primary entry {index} has empty tx id"),
             ));
         }
-        isolated_guarded_recovery_batch(&mempool_batch_domain(genesis), &entry.transaction)?;
         let expected_tx_id = bytes_to_hex(
             &entry
                 .transaction
-                .tx_id_for_profile(genesis.root_account_hash.is_some())
+                .tx_id()
                 .map_err(|error| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("FastLane tx id failed: {error:?}"),
-                    )
+                    let message = match error {
+                        postfiat_types::FastSwapCodecError::LengthExceeded("canonical bytes") => {
+                            format!(
+                                "FastLane tx id failed: {error:?} (limit {} bytes)",
+                                postfiat_types::FASTSWAP_MAX_INTENT_BYTES
+                            )
+                        }
+                        _ => format!("FastLane tx id failed: {error:?}"),
+                    };
+                    io::Error::new(io::ErrorKind::InvalidData, message)
                 })?
                 .0,
         );
@@ -3313,24 +3323,6 @@ impl CompactBatchPayloadTracker {
         self.family_counts[idx] = self.family_counts[idx].saturating_add(1);
         self.entries_bytes = self.entries_bytes.saturating_add(extra_entry_bytes);
     }
-
-    fn projected_bytes_with_reserved(
-        &self,
-        family: BatchPayloadFamily,
-        entry_bytes: usize,
-        reserved: Option<(BatchPayloadFamily, usize)>,
-    ) -> usize {
-        let Some((reserved_family, reserved_bytes)) = reserved else {
-            return self.projected_bytes(family, entry_bytes);
-        };
-        let mut next = Self {
-            domain_header_bytes: self.domain_header_bytes,
-            entries_bytes: self.entries_bytes,
-            family_counts: self.family_counts,
-        };
-        next.record(family, entry_bytes);
-        next.projected_bytes(reserved_family, reserved_bytes)
-    }
 }
 
 fn candidate_batch_entry_bytes<T: serde::Serialize>(
@@ -3346,57 +3338,6 @@ fn candidate_batch_entry_bytes<T: serde::Serialize>(
     Ok((escaped_bytes, compact_bytes))
 }
 
-/// Prepare the exact bytes we will persist and send for a recovery that cannot
-/// safely share an ordinary batch. Admission and selection use the same check.
-fn isolated_guarded_recovery_batch(
-    domain: &MempoolBatchDomain,
-    tx: &postfiat_types::FastLanePrimaryTransactionV1,
-) -> io::Result<Option<(TransactionBatch, String)>> {
-    if tx.canonical_byte_limit(domain.root_accounts)
-        != postfiat_types::MAX_ROOT_FASTPAY_REQUEST_BYTES
-    {
-        return Ok(None);
-    }
-    let compact = compact_json_bytes(tx)?;
-    check_recovery_size(
-        compact,
-        postfiat_types::MAX_ROOT_FASTPAY_REQUEST_BYTES,
-        "compact transaction",
-    )?;
-    let tracker = CompactBatchPayloadTracker::new(domain)?;
-    if tracker.projected_bytes(BatchPayloadFamily::FastLanePrimary, compact)
-        <= postfiat_mempool_dag::MAX_BATCH_PAYLOAD_BYTES
-        && escaped_json_entry_bytes(tx)?.saturating_add(1024) <= MAX_VALIDATOR_LOOP_BLOCK_BYTES
-    {
-        return Ok(None);
-    }
-    let batch = attach_fastlane_primary_transactions(
-        domain,
-        TransactionBatch::new("", vec![]),
-        vec![tx.clone()],
-    )
-    .map_err(invalid_data)?
-    .batch;
-    let mut json = serde_json::to_string(&batch).map_err(invalid_data)?;
-    json.push('\n');
-    check_recovery_size(
-        compact_json_bytes(&json)?,
-        MAX_VALIDATOR_LOOP_BLOCK_BYTES,
-        "escaped batch",
-    )?;
-    Ok(Some((batch, json)))
-}
-
-fn check_recovery_size(bytes: usize, limit: usize, encoding: &str) -> io::Result<()> {
-    if bytes > limit {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("guarded recovery {encoding} size {bytes} exceeds limit {limit}"),
-        ));
-    }
-    Ok(())
-}
-
 fn exceeds_batch_byte_caps(
     selected_count: usize,
     used_bytes: usize,
@@ -3406,48 +3347,13 @@ fn exceeds_batch_byte_caps(
     family: BatchPayloadFamily,
     tx_compact_bytes: usize,
 ) -> bool {
-    exceeds_batch_byte_caps_with_reserved(
-        selected_count,
-        used_bytes,
-        tx_escaped_bytes,
-        max_batch_bytes,
-        compact_payload,
-        family,
-        tx_compact_bytes,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn exceeds_batch_byte_caps_with_reserved(
-    selected_count: usize,
-    used_bytes: usize,
-    tx_escaped_bytes: usize,
-    max_batch_bytes: Option<usize>,
-    compact_payload: &CompactBatchPayloadTracker,
-    family: BatchPayloadFamily,
-    tx_compact_bytes: usize,
-    reserved_recovery: Option<(usize, usize)>,
-) -> bool {
-    if selected_count == 0 && reserved_recovery.is_none() {
+    if selected_count == 0 {
         return false;
     }
-    let (reserved_escaped, reserved_compact) = match reserved_recovery {
-        Some((escaped, compact)) => (
-            escaped,
-            Some((BatchPayloadFamily::FastLanePrimary, compact)),
-        ),
-        None => (0, None),
-    };
-    let exceeds_escaped = max_batch_bytes.is_some_and(|limit| {
-        used_bytes
-            .saturating_add(tx_escaped_bytes)
-            .saturating_add(reserved_escaped)
-            > limit
-    });
-    let exceeds_compact =
-        compact_payload.projected_bytes_with_reserved(family, tx_compact_bytes, reserved_compact)
-            > postfiat_mempool_dag::MAX_BATCH_PAYLOAD_BYTES;
+    let exceeds_escaped =
+        max_batch_bytes.is_some_and(|limit| used_bytes.saturating_add(tx_escaped_bytes) > limit);
+    let exceeds_compact = compact_payload.projected_bytes(family, tx_compact_bytes)
+        > postfiat_mempool_dag::MAX_BATCH_PAYLOAD_BYTES;
     exceeds_escaped || exceeds_compact
 }
 
@@ -3847,11 +3753,6 @@ pub fn prune_unexecutable_mempool_entries(data_dir: &Path) -> io::Result<usize> 
         if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
             continue;
         }
-        if isolated_guarded_recovery_batch(&mempool_batch_domain(&genesis), &entry.transaction)
-            .is_err()
-        {
-            continue;
-        }
         let receipt = execute_fastlane_primary_for_chain_with_compatibility(
             &genesis,
             &mut dry_run_ledger,
@@ -3995,82 +3896,6 @@ fn create_mempool_batch_with_max_bytes_inner(
     let read_tx_ids = mempool_state_tx_ids(&mempool);
     sort_mempool_families_by_sender_sequence(&mut mempool);
     let batch_domain = mempool_batch_domain(&genesis);
-    // Recheck entries from older pending files. An isolated recovery that
-    // depends on pending work must wait for that work to enter a block.
-    let mut deferred_recoveries = Vec::new();
-    let has_guarded = batch_domain.root_accounts
-        && mempool.pending_fastlane_primary.iter().any(|entry| {
-            entry.transaction.canonical_byte_limit(true)
-                == postfiat_types::MAX_ROOT_FASTPAY_REQUEST_BYTES
-        });
-    if has_guarded {
-        let mut ordinary_fastlane = Vec::new();
-        let mut protected = None;
-        let mut isolated = None;
-        for entry in std::mem::take(&mut mempool.pending_fastlane_primary) {
-            let prepared = match isolated_guarded_recovery_batch(&batch_domain, &entry.transaction)
-            {
-                Ok(None) => {
-                    ordinary_fastlane.push(entry);
-                    continue;
-                }
-                Ok(Some(batch)) => batch,
-                Err(error) if error.kind() == io::ErrorKind::InvalidData => continue,
-                Err(error) => return Err(error),
-            };
-            if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
-                continue;
-            }
-            if isolated.is_none() {
-                let executable = |base: &LedgerState| {
-                    execute_fastlane_primary_for_chain_with_compatibility(
-                        &genesis,
-                        &mut base.clone(),
-                        &entry.transaction,
-                        block_height,
-                        asset_execution_compatibility,
-                    )
-                    .accepted
-                };
-                if executable(&ledger)
-                    && (mempool.pending_asset_transactions.is_empty()
-                        || executable(protected.get_or_insert_with(|| {
-                            protective_control_view(
-                                &genesis,
-                                &ledger,
-                                &mempool.pending_asset_transactions,
-                                block_height,
-                                asset_execution_compatibility,
-                            )
-                            .0
-                        })))
-                {
-                    isolated = Some((entry, prepared));
-                    continue;
-                }
-            }
-            deferred_recoveries.push(entry);
-        }
-        mempool.pending_fastlane_primary = ordinary_fastlane;
-        if let Some((entry, (batch, json))) = isolated {
-            atomic_write(&options.batch_file, json)?;
-            mempool.pending_fastlane_primary.extend(deferred_recoveries);
-            if !remove_selected {
-                mempool.pending_fastlane_primary.push(entry);
-            }
-            remove_consumed_mempool_entries(&store, &read_tx_ids, &mempool, None)?;
-            return Ok(batch);
-        }
-    }
-    let max_batch_bytes = if has_guarded {
-        Some(
-            max_batch_bytes
-                .unwrap_or(MAX_VALIDATOR_LOOP_BLOCK_BYTES)
-                .min(MAX_VALIDATOR_LOOP_BLOCK_BYTES),
-        )
-    } else {
-        max_batch_bytes
-    };
     let mut compact_payload = CompactBatchPayloadTracker::new(&batch_domain)?;
     let mut dry_run_ledger = ledger;
     let mut transactions = Vec::new();
@@ -4086,7 +3911,7 @@ fn create_mempool_batch_with_max_bytes_inner(
     let mut remaining_payments_v2 = Vec::new();
     let mut remaining_asset_transactions = Vec::new();
     let mut remaining_atomic_swaps = Vec::new();
-    let mut remaining_fastlane_primary = deferred_recoveries;
+    let mut remaining_fastlane_primary = Vec::new();
     let mut remaining_escrow_transactions = Vec::new();
     let mut remaining_nft_transactions = Vec::new();
     let mut remaining_offer_transactions = Vec::new();
@@ -4162,63 +3987,10 @@ fn create_mempool_batch_with_max_bytes_inner(
         };
         retain_executable_ordinary_entries(&mut mempool, &execution, &mut overlay);
     }
-    let mut reserved_recovery: Option<(usize, usize)> = None;
-    if has_guarded && selected_count < options.max_transactions {
-        // Place non-isolated guarded recoveries ahead of ordinary FastLane entries
-        // and reserve room for the first executable one so ordinary transfers in the
-        // same block cannot consume the 1 MiB compact payload budget and starve it.
-        let (mut guarded_recoveries, mut ordinary_fastlane): (Vec<_>, Vec<_>) =
-            std::mem::take(&mut mempool.pending_fastlane_primary)
-                .into_iter()
-                .partition(|entry| {
-                    entry.transaction.canonical_byte_limit(true)
-                        == postfiat_types::MAX_ROOT_FASTPAY_REQUEST_BYTES
-                });
-        let mut reserved_index = None;
-        for (index, entry) in guarded_recoveries.iter().enumerate() {
-            if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
-                continue;
-            }
-            let (tx_bytes, tx_compact_bytes) =
-                candidate_batch_entry_bytes(&entry.transaction, max_batch_bytes)?;
-            if exceeds_batch_byte_caps(
-                selected_count,
-                used_bytes,
-                tx_bytes,
-                max_batch_bytes,
-                &compact_payload,
-                BatchPayloadFamily::FastLanePrimary,
-                tx_compact_bytes,
-            ) {
-                continue;
-            }
-            let receipt = execute_fastlane_primary_for_chain_with_compatibility(
-                &genesis,
-                &mut dry_run_ledger.clone(),
-                &entry.transaction,
-                block_height,
-                asset_execution_compatibility,
-            );
-            if receipt.accepted {
-                reserved_recovery = Some((tx_bytes, tx_compact_bytes));
-                reserved_index = Some(index);
-                break;
-            }
-        }
-        if let Some(index) = reserved_index.filter(|&index| index > 0) {
-            let chosen = guarded_recoveries.remove(index);
-            guarded_recoveries.insert(0, chosen);
-        }
-        guarded_recoveries.append(&mut ordinary_fastlane);
-        mempool.pending_fastlane_primary = guarded_recoveries;
-    }
-    let reserved_slots = usize::from(reserved_recovery.is_some());
-    let mut ordinary_byte_limit_reached = false;
     let pending = std::mem::take(&mut mempool.pending);
     for entry in pending {
-        if selected_count.saturating_add(reserved_slots) >= options.max_transactions
+        if selected_count >= options.max_transactions
             || byte_limit_reached
-            || ordinary_byte_limit_reached
             || deferred_senders.contains(&entry.transfer.unsigned.from)
         {
             remaining.push(entry);
@@ -4229,7 +4001,7 @@ fn create_mempool_batch_with_max_bytes_inner(
         }
         let (tx_bytes, tx_compact_bytes) =
             candidate_batch_entry_bytes(&entry.transfer, max_batch_bytes)?;
-        if exceeds_batch_byte_caps_with_reserved(
+        if exceeds_batch_byte_caps(
             selected_count,
             used_bytes,
             tx_bytes,
@@ -4237,13 +4009,8 @@ fn create_mempool_batch_with_max_bytes_inner(
             &compact_payload,
             BatchPayloadFamily::Transfer,
             tx_compact_bytes,
-            reserved_recovery,
         ) {
-            if reserved_recovery.is_some() {
-                ordinary_byte_limit_reached = true;
-            } else {
-                byte_limit_reached = true;
-            }
+            byte_limit_reached = true;
             remaining.push(entry);
             continue;
         }
@@ -4266,9 +4033,8 @@ fn create_mempool_batch_with_max_bytes_inner(
     }
     let pending_payment_v2 = std::mem::take(&mut mempool.pending_payment_v2);
     for entry in pending_payment_v2 {
-        if selected_count.saturating_add(reserved_slots) >= options.max_transactions
+        if selected_count >= options.max_transactions
             || byte_limit_reached
-            || ordinary_byte_limit_reached
             || deferred_senders.contains(&entry.payment.unsigned.from)
         {
             remaining_payments_v2.push(entry);
@@ -4279,7 +4045,7 @@ fn create_mempool_batch_with_max_bytes_inner(
         }
         let (tx_bytes, tx_compact_bytes) =
             candidate_batch_entry_bytes(&entry.payment, max_batch_bytes)?;
-        if exceeds_batch_byte_caps_with_reserved(
+        if exceeds_batch_byte_caps(
             selected_count,
             used_bytes,
             tx_bytes,
@@ -4287,13 +4053,8 @@ fn create_mempool_batch_with_max_bytes_inner(
             &compact_payload,
             BatchPayloadFamily::PaymentV2,
             tx_compact_bytes,
-            reserved_recovery,
         ) {
-            if reserved_recovery.is_some() {
-                ordinary_byte_limit_reached = true;
-            } else {
-                byte_limit_reached = true;
-            }
+            byte_limit_reached = true;
             remaining_payments_v2.push(entry);
             continue;
         }
@@ -4320,9 +4081,8 @@ fn create_mempool_batch_with_max_bytes_inner(
     for entry in pending_asset_transactions {
         let is_export = entry.transaction.unsigned.transaction_kind
             == postfiat_types::EXTERNAL_LANE_EXPORT_TRANSACTION_KIND_V1;
-        if selected_count.saturating_add(reserved_slots) >= options.max_transactions
+        if selected_count >= options.max_transactions
             || byte_limit_reached
-            || ordinary_byte_limit_reached
             || (is_export && exports >= export_bound)
             || deferred_senders.contains(&entry.transaction.unsigned.source)
         {
@@ -4339,7 +4099,7 @@ fn create_mempool_batch_with_max_bytes_inner(
         }
         let (tx_bytes, tx_compact_bytes) =
             candidate_batch_entry_bytes(&entry.transaction, max_batch_bytes)?;
-        if exceeds_batch_byte_caps_with_reserved(
+        if exceeds_batch_byte_caps(
             selected_count,
             used_bytes,
             tx_bytes,
@@ -4347,13 +4107,8 @@ fn create_mempool_batch_with_max_bytes_inner(
             &compact_payload,
             BatchPayloadFamily::Asset,
             tx_compact_bytes,
-            reserved_recovery,
         ) {
-            if reserved_recovery.is_some() {
-                ordinary_byte_limit_reached = true;
-            } else {
-                byte_limit_reached = true;
-            }
+            byte_limit_reached = true;
             remaining_asset_transactions.push(entry);
             continue;
         }
@@ -4383,11 +4138,7 @@ fn create_mempool_batch_with_max_bytes_inner(
         }
         let leg_deferred = deferred_senders.contains(&entry.transaction.unsigned.leg_0.owner)
             || deferred_senders.contains(&entry.transaction.unsigned.leg_1.owner);
-        if selected_count.saturating_add(reserved_slots) >= options.max_transactions
-            || byte_limit_reached
-            || ordinary_byte_limit_reached
-            || leg_deferred
-        {
+        if selected_count >= options.max_transactions || byte_limit_reached || leg_deferred {
             if leg_deferred {
                 deferred_senders.insert(entry.transaction.unsigned.leg_0.owner.clone());
                 deferred_senders.insert(entry.transaction.unsigned.leg_1.owner.clone());
@@ -4400,7 +4151,7 @@ fn create_mempool_batch_with_max_bytes_inner(
         }
         let (tx_bytes, tx_compact_bytes) =
             candidate_batch_entry_bytes(&entry.transaction, max_batch_bytes)?;
-        if exceeds_batch_byte_caps_with_reserved(
+        if exceeds_batch_byte_caps(
             selected_count,
             used_bytes,
             tx_bytes,
@@ -4408,13 +4159,8 @@ fn create_mempool_batch_with_max_bytes_inner(
             &compact_payload,
             BatchPayloadFamily::AtomicSwap,
             tx_compact_bytes,
-            reserved_recovery,
         ) {
-            if reserved_recovery.is_some() {
-                ordinary_byte_limit_reached = true;
-            } else {
-                byte_limit_reached = true;
-            }
+            byte_limit_reached = true;
             remaining_atomic_swaps.push(entry);
             continue;
         }
@@ -5869,22 +5615,6 @@ mod mempool_batch_tests {
         assert!(max_gap <= bound);
         assert!(last_served.iter().all(|last| start + 255 - last <= bound));
         eprintln!("256 full batches, all 64 challenger buckets served, longest gap {max_gap}");
-    }
-
-    #[test]
-    fn guarded_recovery_encoding_boundaries() {
-        for (encoding, limit) in [
-            (
-                "compact transaction",
-                postfiat_types::MAX_ROOT_FASTPAY_REQUEST_BYTES,
-            ),
-            ("escaped batch", MAX_VALIDATOR_LOOP_BLOCK_BYTES),
-        ] {
-            assert!(check_recovery_size(limit, limit, encoding).is_ok());
-            let error = check_recovery_size(limit + 1, limit, encoding).unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-            assert!(error.to_string().contains(encoding));
-        }
     }
 
     fn fresh_mempool_test_dir(label: &str) -> PathBuf {

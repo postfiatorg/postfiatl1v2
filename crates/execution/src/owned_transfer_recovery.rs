@@ -167,7 +167,7 @@ fn eligible_fastpay_owner<'a>(
             FastPayAuthorityUse::Vote => height.saturating_add(1),
             _ => height,
         };
-        check_fastpay_suites(policy, suite_height, authority.guarded())?;
+        check_fastpay_suites(policy, suite_height, false)?;
     }
     Ok(authority)
 }
@@ -213,7 +213,7 @@ fn fastpay_owner_profile<'a>(
         }
         .filter(|r| r.public_key_hex == key)
         .ok_or(OwnedTransferError::OwnerAuthFailed)?;
-        Ok(OwnedAccountAuthority::Epoch(row, &auth.root_public_key_hex))
+        Ok(OwnedAccountAuthority::Epoch(row))
     }
     #[cfg(not(feature = "new-devnet-accounts"))]
     {
@@ -222,8 +222,8 @@ fn fastpay_owner_profile<'a>(
     }
 }
 
-/// The current committee wire uses ML-DSA-65. The owner uses ML-DSA-87
-/// and, when guarded, also supplies the root signature.
+/// The current committee wire uses ML-DSA-65. The owner uses ML-DSA-87;
+/// a guarded source wrap also supplies the root signature.
 fn check_fastpay_suites(
     policy: &postfiat_types::FastPayRecoveryPolicyV1,
     height: u64,
@@ -280,7 +280,7 @@ pub fn check_fastpay_direct_window(
     }) {
         return Err(OwnedTransferError::InvalidRecovery);
     }
-    let authority = fastpay_owner_profile(
+    fastpay_owner_profile(
         ledger,
         fastpay_certificate_owner(certificate),
         recovery,
@@ -290,7 +290,7 @@ pub fn check_fastpay_direct_window(
         .fastpay_recovery_policy
         .as_ref()
         .ok_or(OwnedTransferError::InvalidRecovery)?;
-    check_fastpay_suites(policy, admission_height, authority.guarded())
+    check_fastpay_suites(policy, admission_height, false)
 }
 
 fn validate_fastpay_v3_recovery(
@@ -628,8 +628,8 @@ fn certificate_owner_from_account<'a>(
         let row = root.epoch_at_start(epoch, recovery.valid_from_height).ok_or(OwnedTransferError::OwnerAuthFailed)?;
         // Offline verification receives the finalized tip. The certificate can
         // first settle in its successor; the order validity window still uses the tip.
-        check_fastpay_suites(policy, height.saturating_add(1), row.guard)?;
-        return Ok(OwnedAccountAuthority::Epoch(row, &root.root_public_key_hex));
+        check_fastpay_suites(policy, height.saturating_add(1), false)?;
+        return Ok(OwnedAccountAuthority::Epoch(row));
     }
     let _ = (policy, height);
     if matches!(authority, OwnedAccountAuthority::Legacy) && recovery.owner_key_epoch.is_some() {

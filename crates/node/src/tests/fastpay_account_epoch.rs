@@ -394,13 +394,12 @@ fn exercise_epoch(transactional: bool, deposit_only: bool) {
             tip + 1,
         )
     };
-    assert!(checked(&guard_only).is_err());
-    let mut both = FastPaySignedOrderV1::Unwrap(guard_only);
-    postfiat_rpc_sdk::root_accounts::cosign_fastpay_order(&root, &domain, 2, &mut both).unwrap();
-    let FastPaySignedOrderV1::Unwrap(approved) = both else {
-        unreachable!()
-    };
-    checked(&approved).unwrap();
+    checked(&guard_only).unwrap();
+    let mut tailed = guard_only;
+    tailed
+        .owner_signature_hex
+        .push_str(&"ab".repeat(postfiat_types::root_accounts::ROOT.signature_len()));
+    assert_eq!(checked(&tailed), Err(postfiat_execution::OwnedTransferError::OwnerAuthFailed));
     owned_unwrap_apply_v3(options(2), &cert_json, &validators[2]).unwrap();
     let blocks = store.read_blocks().unwrap();
     assert_eq!(

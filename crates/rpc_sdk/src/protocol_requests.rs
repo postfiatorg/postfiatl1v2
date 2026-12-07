@@ -236,7 +236,6 @@ pub const MAX_RPC_ASSET_OPERATION_JSON_BYTES: usize = 96 * 1024;
 /// Signed asset envelopes add ML-DSA material to the proof-bearing operation.
 pub const MAX_RPC_SIGNED_ASSET_TRANSACTION_JSON_BYTES: usize = 128 * 1024;
 pub const MAX_RPC_FASTPAY_JSON_BYTES: usize = 64 * 1024;
-pub use postfiat_types::MAX_ROOT_FASTPAY_REQUEST_BYTES;
 pub const MAX_RPC_ORCHARD_ACTION_JSON_BYTES: usize = 48 * 1024;
 pub const MAX_RPC_ORCHARD_DEPOSIT_JSON_BYTES: usize = 48 * 1024;
 pub const MAX_RPC_SHIELDED_SWAP_JSON_BYTES: usize = 8 * 1024 * 1024;
@@ -2850,7 +2849,7 @@ fn validate_param_value(method: &str, key: &str, value: &Value, root_accounts: b
     match value {
         Value::String(value) => {
             let max_bytes = if root_accounts && matches!(key, "order_json" | "cert_json" | "order_json_gzip_base64" | "fastlane_primary_json") {
-                MAX_ROOT_FASTPAY_REQUEST_BYTES
+                MAX_RPC_FASTLANE_PRIMARY_JSON_BYTES
             } else if cfg!(feature = "new-devnet-accounts") && root_accounts && matches!(
                 (method, key),
                 (METHOD_OWNED_OBJECTS, "owner_public_key_hex")

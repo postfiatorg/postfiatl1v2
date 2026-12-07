@@ -705,9 +705,12 @@ fn rpc_owned_sign_order_json(request: &RpcRequest, root_accounts: bool) -> Resul
         .and_then(|value| value.as_str())
         .filter(|value| !value.is_empty())
         .ok_or_else(|| "requires order_json or order_json_gzip_base64".to_string())?;
-    let root_limit = postfiat_rpc_sdk::MAX_ROOT_FASTPAY_REQUEST_BYTES;
-    let encoded_limit = if root_accounts { root_limit } else { RPC_OWNED_SIGN_ENCODED_MAX_BYTES };
-    let decoded_limit = if root_accounts { root_limit as u64 } else { RPC_OWNED_SIGN_DECOMPRESSED_MAX_BYTES };
+    let encoded_limit = RPC_OWNED_SIGN_ENCODED_MAX_BYTES;
+    let decoded_limit = if root_accounts {
+        262_144
+    } else {
+        RPC_OWNED_SIGN_DECOMPRESSED_MAX_BYTES
+    };
     if encoded.len() > encoded_limit {
         return Err("compressed order exceeds encoded byte cap".to_string());
     }
