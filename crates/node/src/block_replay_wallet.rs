@@ -2339,6 +2339,11 @@ pub(super) fn verify_replayed_blocks_with_exports(
 
     for block in &blocks.blocks {
         validate_fastpay_pre_state_effects(&block.fastpay_pre_state_effects)?;
+        validate_fastpay_anchor_height(
+            &ledger,
+            &block.fastpay_pre_state_effects,
+            block.header.height,
+        )?;
         for effect in &block.fastpay_pre_state_effects {
             if !replayed_fastpay_locks.insert(effect.lock_id.clone()) {
                 return Err(io::Error::new(
@@ -3198,7 +3203,7 @@ pub(super) fn select_local_fastpay_effects(
     ledger: &mut LedgerState,
     shielded: &ShieldedState,
 ) -> io::Result<Vec<postfiat_types::FastPayVersionFenceV1>> {
-    let effects = fastpay_pre_state_effects_for_next_block(store, ledger)?;
+    let effects = fastpay_block_effects(store, ledger, shielded)?;
     #[cfg(feature = "keyed-ledger")]
     if store
         .read_genesis()?
@@ -3237,6 +3242,71 @@ fn execute_engine_pre_state_effects(
     Ok(supplied.to_vec())
 }
 
+pub(super) fn validate_fastpay_anchor_height(
+    ledger: &LedgerState,
+    effects: &[postfiat_types::FastPayVersionFenceV1],
+    height: u64,
+) -> io::Result<()> {
+    if ledger.everyday_key_owners.is_none() {
+        return Ok(());
+    }
+    for fence in effects {
+        let certificate = fence.certificate.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "direct effect lacks certificate",
+            )
+        })?;
+        postfiat_execution::check_fastpay_anchor_height(ledger, certificate, height).map_err(
+            |e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("ineligible direct FastPay anchor at {height}: {e:?}"),
+                )
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Unanchored journals are retained for recovery. Project the eligible effects
+/// onto the proposal overlay before comparing local and peer evidence.
+pub(super) fn fastpay_block_effects(
+    store: &NodeStore,
+    ledger: &mut LedgerState,
+    shielded: &ShieldedState,
+) -> io::Result<Vec<postfiat_types::FastPayVersionFenceV1>> {
+    let local = fastpay_pre_state_effects_for_next_block(store, ledger)?;
+    if ledger.everyday_key_owners.is_none() || local.is_empty() {
+        return Ok(local);
+    }
+    let height = fastpay_recovery_node::fastpay_height(store)?
+        .checked_add(1)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "height overflow"))?;
+    if validate_fastpay_anchor_height(ledger, &local, height).is_ok() {
+        return Ok(local);
+    }
+    let mut next = ledger.clone();
+    rollback_unanchored_fastpay_effects_for_certified_block(store, &mut next, &local)?;
+    let activation = store.read_governance()?.fastpay_fee_v1_activation_height();
+    let local_locks: BTreeSet<_> = local.iter().map(|f| &f.lock_id).collect();
+    let mut eligible: Vec<_> = ledger
+        .fastpay_version_fences
+        .iter()
+        .filter(|f| local_locks.contains(&f.lock_id))
+        .filter(|f| validate_fastpay_anchor_height(&next, std::slice::from_ref(*f), height).is_ok())
+        .collect();
+    let mut kept = Vec::new();
+    while let Some(index) = next_replayable_fastpay_effect_index(&next, &eligible) {
+        let effect = eligible.remove(index);
+        replay_confirmed_fastpay_fence(&mut next, shielded, effect, activation)?;
+        kept.push(effect.clone());
+    }
+    kept.sort_by(|a, b| a.lock_id.cmp(&b.lock_id));
+    *ledger = next;
+    Ok(kept)
+}
+
 pub(super) fn reconcile_fastpay_pre_state_effects(
     store: &NodeStore,
     ledger: &mut LedgerState,
@@ -3245,7 +3315,13 @@ pub(super) fn reconcile_fastpay_pre_state_effects(
 ) -> io::Result<Vec<postfiat_types::FastPayVersionFenceV1>> {
     validate_fastpay_pre_state_effects(supplied)?;
 
-    let local = fastpay_pre_state_effects_for_next_block(store, ledger)?;
+    if ledger.everyday_key_owners.is_some() && !supplied.is_empty() {
+        let height = fastpay_recovery_node::fastpay_height(store)?
+            .checked_add(1)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "height overflow"))?;
+        validate_fastpay_anchor_height(ledger, supplied, height)?;
+    }
+    let local = fastpay_block_effects(store, ledger, shielded)?;
     for expected in &local {
         if !supplied.iter().any(|effect| effect == expected) {
             return Err(io::Error::new(
@@ -3286,6 +3362,12 @@ pub(super) fn reconcile_certified_fastpay_pre_state_effects(
     supplied: &[postfiat_types::FastPayVersionFenceV1],
 ) -> io::Result<Vec<postfiat_types::FastPayVersionFenceV1>> {
     validate_fastpay_pre_state_effects(supplied)?;
+    if ledger.everyday_key_owners.is_some() && !supplied.is_empty() {
+        let height = fastpay_recovery_node::fastpay_height(store)?
+            .checked_add(1)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "height overflow"))?;
+        validate_fastpay_anchor_height(ledger, supplied, height)?;
+    }
     #[cfg(feature = "keyed-ledger")]
     if store
         .read_genesis()?
@@ -3455,6 +3537,7 @@ pub(crate) fn scan_native_pft_supply(
     // Deliberately exhaustive. A new ledger or shielded-state field fails the
     // build until it is classified as native custody or explicitly non-native.
     let LedgerState {
+        everyday_key_owners: _,
         accounts,
         asset_definitions: _,
         trustlines: _,
@@ -3539,6 +3622,13 @@ pub(crate) fn scan_native_pft_supply(
             return Err(duplicate("account", &account.address));
         }
         add(&mut total, u128::from(account.balance), "account balances")?;
+        if let Some(authority) = &account.root_authority {
+            add(
+                &mut total,
+                u128::from(authority.protection_fees),
+                "protected fee reserves",
+            )?;
+        }
     }
     let mut attestor_ids = std::collections::BTreeSet::new();
     for attestor in nav_attestors {
@@ -4100,6 +4190,146 @@ pub fn wallet_restore(options: WalletRestoreOptions) -> io::Result<WalletKeyRepo
         &options.key_file,
         Some(&options.backup_file),
     ))
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+pub(super) fn read_everyday_backup(
+    path: &Path,
+) -> io::Result<postfiat_rpc_sdk::root_accounts::EverydayBackup> {
+    use std::io::Read;
+    validate_private_file_permissions(path, "everyday backup")?;
+    let mut data = Zeroizing::new(Vec::with_capacity(8193));
+    std::fs::File::open(path)?
+        .take(8193)
+        .read_to_end(&mut data)?;
+    if data.len() > 8192 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "everyday backup exceeds size limit",
+        ));
+    }
+    serde_json::from_slice(&data)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid everyday backup"))
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+pub fn wallet_sign_transfer_appointed(
+    options: WalletSignTransferOptions,
+    owner: postfiat_types::root_accounts::RootAddress,
+    epoch: u64,
+) -> io::Result<SignedTransfer> {
+    let backup = read_everyday_backup(&options.key_file)?;
+    let wallet = postfiat_rpc_sdk::WalletAccount::Appointed {
+        backup: &backup,
+        owner,
+        epoch,
+        chain_id: &options.chain_id,
+        genesis_hash: &options.genesis_hash,
+        protocol_version: options.protocol_version,
+    };
+    postfiat_rpc_sdk::wallet_sign_transfer_from_fields(
+        wallet,
+        postfiat_rpc_sdk::WalletSignTransferFields {
+            chain_id: options.chain_id.clone(),
+            genesis_hash: options.genesis_hash.clone(),
+            protocol_version: options.protocol_version,
+            to: options.to,
+            amount: options.amount,
+            fee: options.fee,
+            sequence: options.sequence,
+        },
+    )
+    .map_err(invalid_data)
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+pub fn wallet_sign_asset_transaction_appointed(
+    options: WalletSignAssetTransactionOptions,
+    owner: postfiat_types::root_accounts::RootAddress,
+    epoch: u64,
+) -> io::Result<SignedAssetTransaction> {
+    let backup = read_everyday_backup(&options.key_file)?;
+    let wallet = postfiat_rpc_sdk::WalletAccount::Appointed {
+        backup: &backup,
+        owner,
+        epoch,
+        chain_id: &options.chain_id,
+        genesis_hash: &options.genesis_hash,
+        protocol_version: options.protocol_version,
+    };
+    postfiat_rpc_sdk::wallet_sign_asset_transaction_from_fields(
+        wallet,
+        postfiat_rpc_sdk::WalletSignAssetTransactionFields {
+            chain_id: options.chain_id.clone(),
+            genesis_hash: options.genesis_hash.clone(),
+            protocol_version: options.protocol_version,
+            source: options.expected_source.unwrap_or_else(|| owner.to_string()),
+            operation: options.operation,
+            fee: options.fee,
+            sequence: options.sequence,
+        },
+    )
+    .map_err(invalid_data)
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+pub fn wallet_sign_escrow_transaction_appointed(
+    options: WalletSignEscrowTransactionOptions,
+    owner: postfiat_types::root_accounts::RootAddress,
+    epoch: u64,
+) -> io::Result<SignedEscrowTransaction> {
+    let backup = read_everyday_backup(&options.key_file)?;
+    let wallet = postfiat_rpc_sdk::WalletAccount::Appointed {
+        backup: &backup,
+        owner,
+        epoch,
+        chain_id: &options.chain_id,
+        genesis_hash: &options.genesis_hash,
+        protocol_version: options.protocol_version,
+    };
+    postfiat_rpc_sdk::wallet_sign_escrow_transaction_from_fields(
+        wallet,
+        postfiat_rpc_sdk::WalletSignEscrowTransactionFields {
+            chain_id: options.chain_id.clone(),
+            genesis_hash: options.genesis_hash.clone(),
+            protocol_version: options.protocol_version,
+            source: options.expected_source.unwrap_or_else(|| owner.to_string()),
+            operation: options.operation,
+            fee: options.fee,
+            sequence: options.sequence,
+        },
+    )
+    .map_err(invalid_data)
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+pub fn wallet_sign_offer_transaction_appointed(
+    options: WalletSignOfferTransactionOptions,
+    owner: postfiat_types::root_accounts::RootAddress,
+    epoch: u64,
+) -> io::Result<SignedOfferTransaction> {
+    let backup = read_everyday_backup(&options.key_file)?;
+    let wallet = postfiat_rpc_sdk::WalletAccount::Appointed {
+        backup: &backup,
+        owner,
+        epoch,
+        chain_id: &options.chain_id,
+        genesis_hash: &options.genesis_hash,
+        protocol_version: options.protocol_version,
+    };
+    postfiat_rpc_sdk::wallet_sign_offer_transaction_from_fields(
+        wallet,
+        postfiat_rpc_sdk::WalletSignOfferTransactionFields {
+            chain_id: options.chain_id.clone(),
+            genesis_hash: options.genesis_hash.clone(),
+            protocol_version: options.protocol_version,
+            source: options.expected_source.unwrap_or_else(|| owner.to_string()),
+            operation: options.operation,
+            fee: options.fee,
+            sequence: options.sequence,
+        },
+    )
+    .map_err(invalid_data)
 }
 
 pub fn wallet_sign_transfer(options: WalletSignTransferOptions) -> io::Result<SignedTransfer> {

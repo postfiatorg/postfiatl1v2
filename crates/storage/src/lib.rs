@@ -425,7 +425,9 @@ impl NodeStore {
         self.write_genesis(genesis)?;
         self.write_node_state(node_state)?;
         self.write_governance(&GovernanceState::new(genesis.validator_count))?;
-        self.write_ledger(&LedgerState::empty())?;
+        if genesis.ledger_engine_activation_height.is_none() {
+            self.write_ledger(&LedgerState::empty())?;
+        }
         self.write_receipts(&[])?;
         self.write_blocks(&BlockLog::empty())?;
         self.write_batch_archive(&BatchArchive::empty())?;

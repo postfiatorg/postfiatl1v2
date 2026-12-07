@@ -12,6 +12,7 @@ path = "src/lib.rs"
 
 [features]
 engine-fixture-audit = ["postfiat-types/keyed-ledger"]
+new-devnet-accounts = ["postfiat-types/new-devnet-accounts"]
 experimental-slh = ["postfiat-crypto-provider/experimental-slh"]
 
 [dependencies]

@@ -246,6 +246,7 @@ fn bench_ordering(iterations: usize) -> Result<BenchReport, Box<dyn Error>> {
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash_hex.clone(),
         protocol_version: genesis.protocol_version,
+        root_accounts: genesis.root_account_hash.is_some(),
     };
     let start = Instant::now();
     for index in 0..iterations {

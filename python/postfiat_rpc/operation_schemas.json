@@ -1,6 +1,7 @@
 {
  "operations": {
   "account_set": "AccountSetOperation",
+  "appoint_everyday_key": "EverydayKeyAppointment",
   "asset_burn": "AssetBurnOperation",
   "asset_clawback": "AssetClawbackOperation",
   "asset_create": "AssetCreateOperation",
@@ -11,6 +12,7 @@
   "escrow_finish": "EscrowFinishOperation",
   "external_lane_export_v1": "ExternalLaneExportOperationV1",
   "external_lane_release_v1": "ExternalLaneReleaseOperationV1",
+  "fund_protection": "FundProtection",
   "fx_fix_pause_v1": "FxFixPauseOperationV1",
   "fx_fix_register_v1": "FxFixRegisterOperationV1",
   "fx_fix_reservation_create_v1": "FxFixReservationCreateOperationV1",
@@ -51,6 +53,8 @@
   "pftl_uniswap_route_init": "PftlUniswapRouteInitOperation",
   "pftl_uniswap_route_init_v2": "PftlUniswapRouteInitV2Operation",
   "pftl_uniswap_route_pause": "PftlUniswapRoutePauseOperation",
+  "replace_everyday_key": "EverydayKeyAppointment",
+  "set_fastpay_guard": "FastPayGuardEdit",
   "solana_bridge_proof_v1": "SolanaProofOperation",
   "trust_set": "TrustSetOperation",
   "vault_bridge_bucket_impair": "VaultBridgeBucketImpairOperation",
@@ -189,6 +193,12 @@
    "handoff_controller_code_hash": "required",
    "wrapped_navcoin_code_hash": "required"
   },
+  "EverydayKeyAppointment": {
+   "account": "required",
+   "epoch": "required",
+   "consent_signature_base64": "required",
+   "everyday_public_key_base64": "required"
+  },
   "ExternalLaneExportOperationV1": {
    "sender": "required",
    "lane_id": "required",
@@ -208,10 +218,20 @@
     "EthereumExternalEventProofV1"
    ]
   },
+  "FastPayGuardEdit": {
+   "account": "required",
+   "epoch": "required",
+   "enabled": "required"
+  },
   "FastSwapChainDomainV1": {
    "chain_id": "required",
    "genesis_hash": "required",
    "protocol_version": "required"
+  },
+  "FundProtection": {
+   "funder": "required",
+   "recipient": "required",
+   "amount": "required"
   },
   "FxFixPacketV1": {
    "version": "required",

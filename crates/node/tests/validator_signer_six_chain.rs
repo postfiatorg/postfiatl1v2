@@ -897,6 +897,7 @@ fn prepare_fastpay(seed: &Path, keys: &Path, objects: usize) -> FastPayFixture {
     .expect("committee");
     let payload = postfiat_types::FastPayRecoveryGovernancePayloadV1 {
         policy: postfiat_types::FastPayRecoveryPolicyV1 {
+            retired_schemes: Default::default(),
             schema: postfiat_types::FASTPAY_RECOVERY_POLICY_SCHEMA_V1.to_string(),
             activation_height: 2,
             max_validity_blocks: 8,
@@ -1067,6 +1068,7 @@ impl FastPayFixture {
         let mut order = postfiat_types::OwnedTransferOrderV3 {
             domain: self.committee.certificate_domain(),
             recovery: postfiat_types::FastPayOrderRecoveryV1 {
+                owner_key_epoch: None,
                 schema: postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
                 committee_epoch: self.committee.committee_epoch,
                 lock_id: String::new(),

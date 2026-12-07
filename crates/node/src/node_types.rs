@@ -3523,6 +3523,8 @@ pub struct OwnedObjectsInventoryRevision {
 /// the caller asked to omit the per-object owner key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnedObjectsRow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_address: Option<String>,
     pub id: String,
     pub version: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3534,6 +3536,7 @@ pub struct OwnedObjectsRow {
 impl OwnedObjectsRow {
     pub fn from_object(object: OwnedObject, omit_owner_key: bool) -> Self {
         Self {
+            owner_address: object.owner_address,
             id: object.id,
             version: object.version,
             owner_pubkey_hex: (!omit_owner_key).then_some(object.owner_pubkey_hex),
@@ -3545,6 +3548,7 @@ impl OwnedObjectsRow {
     /// The full object; an omitted owner key is the report's owner.
     pub fn as_object(&self, report: &OwnedObjectsReport) -> OwnedObject {
         OwnedObject {
+            owner_address: self.owner_address.clone(),
             id: self.id.clone(),
             version: self.version,
             owner_pubkey_hex: self

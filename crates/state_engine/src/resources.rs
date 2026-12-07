@@ -9,6 +9,46 @@ use std::{
         Arc, Mutex,
     },
 };
+pub(crate) enum StoreFile {
+    Plain(fs::File),
+    Locked(fs::File),
+}
+
+impl StoreFile {
+    pub(crate) fn exclusive(file: fs::File) -> std::result::Result<Self, fs::TryLockError> {
+        file.try_lock()?;
+        Ok(Self::Locked(file))
+    }
+
+    pub(crate) fn exclusive_wait(file: fs::File) -> Result<Self> {
+        file.lock()?;
+        Ok(Self::Locked(file))
+    }
+
+    pub(crate) fn shared(file: fs::File) -> Result<Self> {
+        file.lock_shared()?;
+        Ok(Self::Locked(file))
+    }
+}
+
+impl std::ops::Deref for StoreFile {
+    type Target = fs::File;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Plain(file) | Self::Locked(file) => file,
+        }
+    }
+}
+
+impl Drop for StoreFile {
+    fn drop(&mut self) {
+        if let Self::Locked(file) = self {
+            let _ = file.unlock();
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Usage {
     pending: Mutex<usize>,

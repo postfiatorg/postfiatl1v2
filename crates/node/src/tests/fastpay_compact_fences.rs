@@ -27,6 +27,7 @@ fn install_committee(
     let payload = FastPayRecoveryGovernancePayloadV1 {
         committee: committee.clone(),
         policy: FastPayRecoveryPolicyV1 {
+            retired_schemes: Default::default(),
             schema: FASTPAY_RECOVERY_POLICY_SCHEMA_V1.into(),
             activation_height: 2,
             max_validity_blocks: 4,
@@ -100,6 +101,7 @@ fn payment(
     let mut order = OwnedTransferOrderV3 {
         domain: committee.certificate_domain(),
         recovery: FastPayOrderRecoveryV1 {
+            owner_key_epoch: None,
             schema: FASTPAY_ORDER_RECOVERY_SCHEMA_V1.into(),
             committee_epoch: 1,
             lock_id: String::new(),

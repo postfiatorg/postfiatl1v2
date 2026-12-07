@@ -162,6 +162,7 @@ fn bridge_pause_resume_and_empty_heartbeat_match_after_engine_reload() -> io::Re
     genesis.consensus_v2_activation_height = Some(1);
     genesis.heartbeat_block_activation_height = Some(1);
     let domain = postfiat_mempool_dag::MempoolBatchDomain {
+        root_accounts: genesis.root_account_hash.is_some(),
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(&genesis),
         protocol_version: genesis.protocol_version,

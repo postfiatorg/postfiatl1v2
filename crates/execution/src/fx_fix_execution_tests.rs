@@ -36,25 +36,25 @@
         MlDsa65KeyPair,
         postfiat_types::FxFixPacketV1,
     ) {
-        let genesis = Genesis::new("postfiat-local");
+        let genesis = fixture_genesis("postfiat-local");
         let operator_key = ml_dsa_65_keygen().expect("operator keygen");
         let base_issuer_key = ml_dsa_65_keygen().expect("base issuer keygen");
         let quote_issuer_key = ml_dsa_65_keygen().expect("quote issuer keygen");
-        let operator = address_from_public_key(&operator_key.public_key);
-        let base_issuer = address_from_public_key(&base_issuer_key.public_key);
-        let quote_issuer = address_from_public_key(&quote_issuer_key.public_key);
+        let operator = fixture_address(&operator_key.public_key);
+        let base_issuer = fixture_address(&base_issuer_key.public_key);
+        let quote_issuer = fixture_address(&quote_issuer_key.public_key);
         let mut ledger = LedgerState::new(vec![
-            Account::new(
+            fixture_account(
                 operator.clone(),
                 1_000_000,
                 Some(bytes_to_hex(&operator_key.public_key)),
             ),
-            Account::new(
+            fixture_account(
                 base_issuer.clone(),
                 1_000_000,
                 Some(bytes_to_hex(&base_issuer_key.public_key)),
             ),
-            Account::new(
+            fixture_account(
                 quote_issuer.clone(),
                 1_000_000,
                 Some(bytes_to_hex(&quote_issuer_key.public_key)),
@@ -92,6 +92,17 @@
         let receipt = execute_asset_transaction(&genesis, &mut ledger, &register, 10);
         assert!(receipt.accepted, "{}: {}", receipt.code, receipt.message);
         assert_eq!(ledger.fx_fix_states.len(), 1);
+
+        let mut pause_ledger = ledger.clone();
+        let pause = signed_asset_transaction_with_minimum_fee(
+            &genesis, &pause_ledger, &operator_key, postfiat_types::FX_FIX_PAUSE_TRANSACTION_KIND_V1, 2,
+            AssetTransactionOperation::FxFixPauseV1(postfiat_types::FxFixPauseOperationV1 {
+                operator: packet.operator.clone(), fix_packet_hash: packet.packet_hash.clone(), paused: true,
+            }),
+        );
+        let receipt = execute_asset_transaction(&genesis, &mut pause_ledger, &pause, 10);
+        assert!(receipt.accepted, "{receipt:?}");
+        assert!(pause_ledger.fx_fix_states[0].paused);
 
         let duplicate = signed_asset_transaction_with_minimum_fee(
             &genesis,

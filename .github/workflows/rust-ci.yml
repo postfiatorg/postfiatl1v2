@@ -8,6 +8,12 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  # A newer push to the same pull request cancels that pull request's older first-attempt runs.
+  # Every other run (main, manual, scheduled, and any rerun) has its own group and is never cancelled.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && format('pr-{0}', github.event.number) || format('run-{0}-{1}', github.run_id, github.run_attempt) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
+
 jobs:
   collection-dependency:
     runs-on: ubuntu-latest
@@ -27,9 +33,26 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustup toolchain install 1.95.0 --profile minimal
       - name: Build the production node with its release features
-        run: cargo build --locked --release -p postfiat-node --bin postfiat-node
+        run: |
+          cargo build --locked --release -p postfiat-node --bin postfiat-node
+          cp target/release/postfiat-node "$RUNNER_TEMP/postfiat-node-default"
       - name: Generate a testnet config bundle above ten validators
         run: POSTFIAT_NODE_BIN=target/release/postfiat-node scripts/test-testnet-config-bundle
+      - name: Test opt-in new-devnet account formats and offline signer
+        run: cargo test --locked --release -p postfiat-rpc-sdk --features new-devnet-accounts --test root_accounts
+      - name: Execute the appointed account transaction inventory
+        run: scripts/test-appointed-account-kinds
+      - name: Request size limits
+        run: |
+          cargo test --locked --release -p postfiat-node --features new-devnet-accounts --test fastpay_default_rpc -- root_profile_request_size_limits
+          node tools/x402-facilitator/test_request_size_limits.js
+      - name: Replay and restart recovery
+        env:
+          POSTFIAT_TEST_DEFAULT_NODE: ${{ runner.temp }}/postfiat-node-default
+          POSTFIAT_TEST_ROOT_NODE: ${{ github.workspace }}/target/release/postfiat-node
+        run: cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- six_member_replay_and_restart_recovery keyed_root_profile_restart
+      - name: Admission cost and ordering improvement
+        run: cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- admission_cost_and_ordering_improvement
 
   check:
     runs-on: ubuntu-latest

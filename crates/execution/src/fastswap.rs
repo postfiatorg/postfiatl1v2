@@ -76,7 +76,7 @@ pub fn validate_fastswap_admission(
     signed: &SignedFastSwapIntentV1,
     finalized_height: u64,
 ) -> Result<PreparedFastSwapV1, FastSwapAdmissionError> {
-    validate_fastswap_admission_inner(state, None, signed, finalized_height, false)
+    validate_fastswap_admission_inner(state, None, signed, finalized_height, false, false)
 }
 
 /// Recomputes the effects of a FastSwap intent already decided by a quorum-signed
@@ -87,7 +87,7 @@ pub fn validate_fastswap_certified_effects(
     signed: &SignedFastSwapIntentV1,
     finalized_height: u64,
 ) -> Result<PreparedFastSwapV1, FastSwapAdmissionError> {
-    validate_fastswap_admission_inner(state, None, signed, finalized_height, true)
+    validate_fastswap_admission_inner(state, None, signed, finalized_height, false, true)
 }
 
 /// Fast-lane intent admission with live L1 ledger enforcement (Train A Pillar 8 M1):
@@ -99,14 +99,15 @@ pub fn validate_fastswap_admission_with_ledger(
     signed: &SignedFastSwapIntentV1,
     finalized_height: u64,
 ) -> Result<PreparedFastSwapV1, FastSwapAdmissionError> {
-    validate_fastswap_admission_inner(state, Some(ledger), signed, finalized_height, false)
+    validate_fastswap_admission_inner(state, Some(ledger), signed, finalized_height, true, false)
 }
 
-fn validate_fastswap_admission_inner(
+pub fn validate_fastswap_admission_inner(
     state: &FastLaneStateV1,
     ledger: Option<&postfiat_types::LedgerState>,
     signed: &SignedFastSwapIntentV1,
     finalized_height: u64,
+    enforce_asset_gate: bool,
     allow_fenced_certified: bool,
 ) -> Result<PreparedFastSwapV1, FastSwapAdmissionError> {
     signed.intent.validate_canonical_shape()?;
@@ -121,13 +122,13 @@ fn validate_fastswap_admission_inner(
         return Err(FastSwapAdmissionError::PolicyFenced);
     }
     validate_policy(policy, signed, finalized_height)?;
-    validate_asset_rules(state, signed, finalized_height)?;
-    if let Some(ledger) = ledger {
+    validate_asset_rules(state, ledger, signed, finalized_height)?;
+    if let Some(ledger) = ledger.filter(|_| enforce_asset_gate && !allow_fenced_certified) {
         validate_fastswap_ledger_asset_gate(ledger, signed, finalized_height)?;
     }
     validate_reciprocal(signed)?;
-    validate_authorization(signed, 0)?;
-    validate_authorization(signed, 1)?;
+    validate_authorization(state, ledger, signed, 0, allow_fenced_certified)?;
+    validate_authorization(state, ledger, signed, 1, allow_fenced_certified)?;
 
     let swap_id = signed.swap_id()?;
     let intent_id = signed.intent.intent_id()?;
@@ -277,6 +278,7 @@ fn validate_reciprocal(signed: &SignedFastSwapIntentV1) -> Result<(), FastSwapAd
 
 fn validate_asset_rules(
     state: &FastLaneStateV1,
+    ledger: Option<&postfiat_types::LedgerState>,
     signed: &SignedFastSwapIntentV1,
     finalized_height: u64,
 ) -> Result<(), FastSwapAdmissionError> {
@@ -319,7 +321,12 @@ fn validate_asset_rules(
                     .get(&permit_id)
                     .ok_or(FastSwapAdmissionError::UnsupportedHolderPermit)?;
                 if permit.asset_id != recipient.receives_asset_id
-                    || permit.owner_pubkey != recipient.owner_pubkey
+                    || !permit_owner_matches(
+                        ledger,
+                        &permit.owner_pubkey,
+                        &recipient.owner_pubkey,
+                        &recipient.owner_address,
+                    )
                     || finalized_height < permit.valid_from_height
                     || finalized_height > permit.valid_through_height
                 {
@@ -376,15 +383,109 @@ fn validate_fastswap_ledger_asset_gate(
     Ok(())
 }
 
+pub(super) fn permit_owner_matches(
+    ledger: Option<&postfiat_types::LedgerState>,
+    permit_key: &[u8],
+    key: &[u8],
+    owner: &str,
+) -> bool {
+    match ledger.and_then(|l| l.everyday_key_owners.as_ref()) {
+        Some(index) => index
+            .get(&postfiat_types::root_accounts::everyday_key_fingerprint(
+                permit_key,
+            ))
+            .is_some_and(|binding| binding.owner == owner),
+        None => permit_key == key,
+    }
+}
+
+/// Historical keys are eligible only while recomputing effects bound by a previously
+/// verified DecisionQC. New votes check the current ledger appointment.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn verify_lane_authority(
+    ledger: &postfiat_types::LedgerState,
+    address: &str,
+    algorithm: &str,
+    key: &[u8],
+    domain: &[u8],
+    message: &[u8],
+    signature: &[u8],
+    certified: bool,
+) -> bool {
+    #[cfg(feature = "new-devnet-accounts")]
+    if certified {
+        return algorithm == postfiat_types::root_accounts::EVERYDAY.algorithm_id()
+            && ledger
+                .everyday_key_owners
+                .as_ref()
+                .and_then(|index| {
+                    index.get(&postfiat_types::root_accounts::everyday_key_fingerprint(
+                        key,
+                    ))
+                })
+                .is_some_and(|binding| {
+                    if binding.owner != address {
+                        return false;
+                    }
+                    let verifies = |epoch| {
+                        crate::verify_at_epoch(key, domain, message, signature, epoch).is_ok()
+                    };
+                    if verifies(binding.epoch) {
+                        return true;
+                    }
+                    let public = postfiat_crypto_provider::bytes_to_hex(key);
+                    ledger
+                        .account(address)
+                        .and_then(|a| a.root_authority.as_ref())
+                        .is_some_and(|auth| {
+                            auth.epochs.iter().rev().any(|row| {
+                                row.epoch != binding.epoch
+                                    && row.public_key_hex == public
+                                    && verifies(row.epoch)
+                            })
+                        })
+                });
+    }
+    let _ = certified;
+    crate::verify_lane_account(ledger, address, algorithm, key, domain, message, signature)
+}
+
 fn validate_authorization(
+    state: &FastLaneStateV1,
+    ledger: Option<&postfiat_types::LedgerState>,
     signed: &SignedFastSwapIntentV1,
     role: u8,
+    certified: bool,
 ) -> Result<(), FastSwapAdmissionError> {
     let (party, authorization) = if role == 0 {
         (&signed.intent.party_0, &signed.authorization_0)
     } else {
         (&signed.intent.party_1, &signed.authorization_1)
     };
+    if let Some(ledger) = ledger.filter(|l| l.everyday_key_owners.is_some()) {
+        if authorization.role != role
+            || authorization.public_key != party.owner_pubkey
+            || !crate::fastswap_bridge::inputs_name_owner(
+                state,
+                party.asset_inputs.iter().chain(&party.fee_inputs),
+                &party.owner_address,
+            )
+        {
+            return Err(FastSwapAdmissionError::OwnerAddressMismatch(role));
+        }
+        return verify_lane_authority(
+            ledger,
+            &party.owner_address,
+            &authorization.algorithm_id,
+            &authorization.public_key,
+            FASTSWAP_INTENT_CONTEXT_V1,
+            &signed.intent.canonical_bytes()?,
+            &authorization.signature,
+            certified,
+        )
+        .then_some(())
+        .ok_or(FastSwapAdmissionError::AuthorizationInvalid(role));
+    }
     if authorization.role != role
         || authorization.algorithm_id != FASTSWAP_ML_DSA_65
         || authorization.public_key != party.owner_pubkey
@@ -484,7 +585,7 @@ fn validate_input<'state>(
     if object.control_state != FastAssetControlStateV1::Spendable {
         return Err(FastSwapAdmissionError::InputFrozen(key));
     }
-    if object.owner_pubkey != party.owner_pubkey {
+    if !object.matches_owner(&party.owner_address, &party.owner_pubkey) {
         return Err(FastSwapAdmissionError::InputOwnerMismatch(key));
     }
     if object.asset_id != expected_asset || object.asset_rule_hash != expected_rule {
@@ -507,7 +608,7 @@ fn create_party_outputs(
 ) -> Result<(), FastSwapAdmissionError> {
     push_output(
         swap_id,
-        recipient.owner_pubkey.clone(),
+        recipient,
         offered_by.offered_asset_id,
         offered_by.offered_asset_rule_hash,
         offered_by.offered_amount,
@@ -518,7 +619,7 @@ fn create_party_outputs(
     if offered_by.asset_change > 0 {
         push_output(
             swap_id,
-            offered_by.owner_pubkey.clone(),
+            offered_by,
             offered_by.offered_asset_id,
             offered_by.offered_asset_rule_hash,
             offered_by.asset_change,
@@ -530,7 +631,7 @@ fn create_party_outputs(
     if offered_by.fee_change > 0 {
         push_output(
             swap_id,
-            offered_by.owner_pubkey.clone(),
+            offered_by,
             FastAssetIdV1::native_pft(),
             postfiat_types::FastAssetRuleHashV1::ZERO,
             offered_by.fee_change,
@@ -545,7 +646,7 @@ fn create_party_outputs(
 #[allow(clippy::too_many_arguments)]
 fn push_output(
     swap_id: FastSwapIdV1,
-    owner_pubkey: Vec<u8>,
+    party: &FastSwapPartyV1,
     asset_id: FastAssetIdV1,
     asset_rule_hash: postfiat_types::FastAssetRuleHashV1,
     amount_atoms: u64,
@@ -556,6 +657,7 @@ fn push_output(
     if amount_atoms == 0 {
         return Err(FastSwapAdmissionError::AssetConservation);
     }
+    let owner_pubkey = party.owner_pubkey.clone();
     let index = *output_index;
     *output_index = output_index
         .checked_add(1)
@@ -574,6 +676,10 @@ fn push_output(
         .try_into()
         .map_err(|_| FastSwapAdmissionError::AmountOverflow)?;
     created.push(FastAssetObjectV1 {
+        owner_address: postfiat_types::root_accounts::RootAddress::is_canonical(
+            &party.owner_address,
+        )
+        .then(|| party.owner_address.clone()),
         key: FastObjectKeyV1 {
             object_id: FastObjectIdV1(object_id),
             version: 1,
@@ -653,6 +759,7 @@ mod tests {
         amount: u64,
     ) -> FastAssetObjectV1 {
         FastAssetObjectV1 {
+            owner_address: None,
             key: FastObjectKeyV1 {
                 object_id: FastObjectIdV1([id; 32]),
                 version: 1,
@@ -849,17 +956,114 @@ mod tests {
 
     #[test]
     fn valid_dual_auth_swap_produces_deterministic_conserved_effects() {
-        let fixture = self::fixture();
-        let first = validate_fastswap_admission(&fixture.state, &fixture.signed, 110)
-            .expect("valid admission");
-        let second = validate_fastswap_admission(&fixture.state, &fixture.signed, 110)
-            .expect("deterministic repeat");
+        let mut fixture = self::fixture();
+        let mut ledger = postfiat_types::LedgerState::new(Vec::new());
+        if crate::tests::root_fixture_enabled() {
+            let keys = [
+                ml_dsa_65_keygen_from_seed(&[1; 32]),
+                ml_dsa_65_keygen_from_seed(&[2; 32]),
+            ];
+            for (party, key) in [
+                &mut fixture.signed.intent.party_0,
+                &mut fixture.signed.intent.party_1,
+            ]
+            .into_iter()
+            .zip(&keys)
+            {
+                party.owner_address = crate::tests::fixture_address(&key.public_key);
+                party.owner_pubkey =
+                    postfiat_crypto_provider::hex_to_bytes(&crate::tests::fixture_public(key))
+                        .unwrap();
+                ledger.accounts.push(crate::tests::fixture_account(
+                    &party.owner_address,
+                    1000,
+                    None,
+                ));
+                for input in party.asset_inputs.iter().chain(&party.fee_inputs) {
+                    let object = fixture.state.objects.get_mut(input).unwrap();
+                    object.owner_address = Some(party.owner_address.clone());
+                    object.owner_pubkey.clone_from(&party.owner_pubkey);
+                }
+            }
+            crate::tests::initialize_appointment_index(&mut ledger);
+            let message = fixture.signed.intent.canonical_bytes().unwrap();
+            for (auth, key) in [
+                &mut fixture.signed.authorization_0,
+                &mut fixture.signed.authorization_1,
+            ]
+            .into_iter()
+            .zip(&keys)
+            {
+                auth.algorithm_id = crate::tests::fixture_algorithm().into();
+                auth.public_key =
+                    postfiat_crypto_provider::hex_to_bytes(&crate::tests::fixture_public(key))
+                        .unwrap();
+                auth.signature = crate::tests::fixture_context_sign(
+                    key,
+                    FASTSWAP_INTENT_CONTEXT_V1,
+                    &message,
+                    true,
+                );
+            }
+        }
+        let check = |state: &FastLaneStateV1,
+                     signed: &SignedFastSwapIntentV1,
+                     ledger: &postfiat_types::LedgerState| {
+            validate_fastswap_admission_inner(state, Some(ledger), signed, 110, false, false)
+        };
+        let first = check(&fixture.state, &fixture.signed, &ledger).expect("valid admission");
+        let second = check(&fixture.state, &fixture.signed, &ledger).expect("deterministic repeat");
         assert_eq!(first, second);
         assert_eq!(first.effects.receipt.code, "fastswap_applied");
         assert!(first.effects.receipt.accepted);
         assert_eq!(first.effects.consumed.len(), 4);
         assert_eq!(first.effects.created.len(), 6);
+        if crate::tests::root_fixture_enabled() {
+            for object in &first.effects.created {
+                let owner = [
+                    &fixture.signed.intent.party_0,
+                    &fixture.signed.intent.party_1,
+                ]
+                .into_iter()
+                .find(|party| party.owner_pubkey == object.owner_pubkey)
+                .unwrap();
+                assert_eq!(
+                    object.owner_address.as_deref(),
+                    Some(owner.owner_address.as_str())
+                );
+            }
+        }
         assert_eq!(first.effects.fee_burns[0].amount_atoms, 2);
+
+        #[cfg(feature = "new-devnet-accounts")]
+        if crate::tests::root_fixture_enabled() {
+            assert!(validate_fastswap_admission(&fixture.state, &fixture.signed, 110).is_err());
+            let before_rotation = ledger.clone();
+            let address = &fixture.signed.intent.party_0.owner_address;
+            let account = ledger.account_mut(address).unwrap();
+            account.public_key_hex = Some(crate::tests::fixture_public(
+                &ml_dsa_65_keygen_from_seed(&[9; 32]),
+            ));
+            account.root_authority.as_mut().unwrap().epoch += 1;
+            assert!(check(&fixture.state, &fixture.signed, &ledger).is_err());
+            assert_eq!(
+                validate_fastswap_admission_inner(
+                    &fixture.state,
+                    Some(&ledger),
+                    &fixture.signed,
+                    110,
+                    false,
+                    true
+                )
+                .unwrap(),
+                first
+            );
+            let party = &fixture.signed.intent.party_0;
+            for input in party.asset_inputs.iter().chain(&party.fee_inputs) {
+                fixture.state.objects.get_mut(input).unwrap().owner_address = None;
+            }
+            assert!(check(&fixture.state, &fixture.signed, &before_rotation).is_err());
+        }
     }
 
     #[test]
@@ -984,7 +1188,7 @@ mod tests {
         fixture.signed.intent.party_0.receives_asset_rule_hash = new_hash;
 
         assert_eq!(
-            validate_asset_rules(&fixture.state, &fixture.signed, 110),
+            validate_asset_rules(&fixture.state, None, &fixture.signed, 110),
             Err(FastSwapAdmissionError::UnsupportedHolderPermit)
         );
 
@@ -1002,7 +1206,8 @@ mod tests {
             .state
             .holder_permits
             .insert(permit.permit_id, permit.clone());
-        validate_asset_rules(&fixture.state, &fixture.signed, 110).expect("live exact permit");
+        validate_asset_rules(&fixture.state, None, &fixture.signed, 110)
+            .expect("live exact permit");
 
         fixture
             .state
@@ -1011,7 +1216,7 @@ mod tests {
             .expect("permit")
             .valid_through_height = 109;
         assert_eq!(
-            validate_asset_rules(&fixture.state, &fixture.signed, 110),
+            validate_asset_rules(&fixture.state, None, &fixture.signed, 110),
             Err(FastSwapAdmissionError::UnsupportedHolderPermit)
         );
     }

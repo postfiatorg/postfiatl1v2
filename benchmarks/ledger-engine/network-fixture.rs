@@ -127,6 +127,7 @@ fn main() -> Result<()> {
                 &FastPayRecoveryGovernancePayloadV1 {
                     committee,
                     policy: FastPayRecoveryPolicyV1 {
+                        retired_schemes: Default::default(),
                         schema: FASTPAY_RECOVERY_POLICY_SCHEMA_V1.into(),
                         activation_height: start,
                         max_validity_blocks: 20,
@@ -187,6 +188,7 @@ fn main() -> Result<()> {
         "heartbeat" => {
             let batch = postfiat_mempool_dag::build_heartbeat_batch(
                 &postfiat_mempool_dag::MempoolBatchDomain {
+                    root_accounts: genesis.root_account_hash.is_some(),
                     chain_id: genesis.chain_id.clone(),
                     genesis_hash: postfiat_execution::genesis_hash(&genesis),
                     protocol_version: genesis.protocol_version,
@@ -213,6 +215,7 @@ fn main() -> Result<()> {
                 .ok_or("missing owned deposit")?;
             let domain = committee.certificate_domain();
             let recovery = FastPayOrderRecoveryV1 {
+                owner_key_epoch: None,
                 schema: FASTPAY_ORDER_RECOVERY_SCHEMA_V1.into(),
                 committee_epoch: committee.committee_epoch,
                 lock_id: "00".repeat(48),

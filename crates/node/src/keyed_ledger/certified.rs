@@ -234,6 +234,7 @@ pub(super) fn execute(
     verifier.check_clock(block, &post, &committee, &registry)?;
     replay::verify_archived_payload(genesis, block, archive)?;
     replay::validate_fastpay_pre_state_effects(&block.fastpay_pre_state_effects)?;
+    replay::validate_fastpay_anchor_height(&ledger, &block.fastpay_pre_state_effects, height)?;
     for fence in &block.fastpay_pre_state_effects {
         if ledger.fastpay_fence(&fence.lock_id).is_some() {
             return Err(invalid("FastPay pre-state effect already anchored"));

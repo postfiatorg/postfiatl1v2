@@ -767,6 +767,12 @@ impl<T: Clone> LedgerMap<T> {
         Arc::make_mut(&mut self.inner).entry(k)
     }
 }
+impl<T: Clone> FromIterator<(String, T)> for LedgerMap<T> {
+    fn from_iter<I: IntoIterator<Item = (String, T)>>(iter: I) -> Self {
+        iter.into_iter().collect::<imbl::OrdMap<_, _>>().into()
+    }
+}
+
 impl<T: Clone> Extend<(String, T)> for LedgerMap<T> {
     fn extend<I: IntoIterator<Item = (String, T)>>(&mut self, iter: I) {
         for (k, v) in iter {

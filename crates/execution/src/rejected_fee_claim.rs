@@ -28,6 +28,7 @@
 /// the feature the transaction uses is disabled at this height (XRPL
 /// `tefMAX_LEDGER` / `temDISABLED`).
 pub const FEE_CLAIM_EXCLUDED_REJECTION_CODES: &[&str] = &[
+    "root_profile_inactive",
     "swap_expired",
     "atomic_swap_paused",
     "atomic_swap_not_active",
@@ -117,16 +118,12 @@ fn single_signer_fee_claim_debit(
     {
         return None;
     }
-    let scheme = AllowedSchemes::default()
+    let scheme = account_schemes(genesis, false)
         .parse(claim.signature_algorithm_id)
         .ok()?;
     let public_key = hex_to_bytes(claim.public_key_hex).ok()?;
     let signature = hex_to_bytes(claim.signature_hex).ok()?;
-    if address_from_public_key(&public_key) != claim.payer
-        || !verify_account_signature(scheme, &public_key, claim.signing_bytes, &signature)
-    {
-        return None;
-    }
+    verify_account_signature(genesis, ledger, claim.payer, scheme, &public_key, claim.signing_bytes, &signature).ok()?;
     let account = ledger.account(claim.payer)?;
     if account
         .public_key_hex
@@ -259,7 +256,7 @@ pub fn claim_rejected_payment_v2_fee(
     block_height: u64,
     compatibility: AssetExecutionCompatibility,
 ) -> Receipt {
-    if !fee_claim_requested(&receipt, block_height, compatibility) || payment.validate().is_err() {
+    if !fee_claim_requested(&receipt, block_height, compatibility) || payment.validate_with_allowed_schemes(&account_schemes(genesis, false)).is_err() {
         return receipt;
     }
     let unsigned = &payment.unsigned;
@@ -301,10 +298,10 @@ pub fn claim_rejected_asset_transaction_fee(
     block_height: u64,
     compatibility: AssetExecutionCompatibility,
 ) -> Receipt {
-    if !fee_claim_requested(&receipt, block_height, compatibility)
+    if transaction.unsigned.operation.is_root_control() || !fee_claim_requested(&receipt, block_height, compatibility)
         || transaction
-            .validate_with_legacy_vault_bridge_consume_supply_operator(
-                !compatibility.bridge_verification_rules_active(block_height),
+            .validate_for_account_schemes(
+                !compatibility.bridge_verification_rules_active(block_height), &account_schemes(genesis, false),
             )
             .is_err()
     {
@@ -497,7 +494,7 @@ pub fn claim_rejected_atomic_swap_fee(
     {
         return receipt;
     }
-    let Ok(scheme) = AllowedSchemes::default().parse(&unsigned.signature_algorithm_id) else {
+    let Ok(scheme) = account_schemes(genesis, false).parse(&unsigned.signature_algorithm_id) else {
         return receipt;
     };
     let minimum_fee_0 =
@@ -515,7 +512,7 @@ pub fn claim_rejected_atomic_swap_fee(
     let signing_bytes = unsigned.signing_bytes();
     let (Ok(prepared_0), Ok(prepared_1)) = (
         prepare_atomic_swap_owner(
-            ledger,
+            genesis, ledger,
             &unsigned.leg_0,
             &transaction.authorization_0,
             scheme,
@@ -523,7 +520,7 @@ pub fn claim_rejected_atomic_swap_fee(
             minimum_fee_0,
         ),
         prepare_atomic_swap_owner(
-            ledger,
+            genesis, ledger,
             &unsigned.leg_1,
             &transaction.authorization_1,
             scheme,

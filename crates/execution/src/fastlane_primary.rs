@@ -1,4 +1,4 @@
-use crate::apply_owned_deposit;
+use crate::apply_owned_deposit_for_profile;
 use crate::fastswap_bridge::execute_fastlane_redeem;
 use crate::fastswap_checkpoint::anchor_fastlane_checkpoint;
 
@@ -191,7 +191,12 @@ pub fn execute_fastlane_primary_transaction_with_compatibility(
                      orders now or later, so the funds could not leave the owned lane",
                 );
             }
-            match apply_owned_deposit(ledger, signed, finalized_height) {
+            match apply_owned_deposit_for_profile(
+                ledger,
+                signed,
+                finalized_height,
+                compatibility.root_accounts_active,
+            ) {
                 Ok(_) => Receipt::accepted(tx_id, "signed account-to-FastPay deposit applied")
                     .with_code(OWNED_DEPOSIT_APPLIED)
                     .with_fee_policy(signed.deposit.fee_pft, signed.deposit.fee_pft, 1, 0),
@@ -203,6 +208,17 @@ pub fn execute_fastlane_primary_transaction_with_compatibility(
             }
         }
         FastLanePrimaryOperationV1::Redeem { signed } => {
+            if (compatibility.root_accounts_active || ledger.everyday_key_owners.is_some())
+                && !postfiat_types::root_accounts::RootAddress::is_canonical(
+                    &signed.claim.destination_address,
+                )
+            {
+                return Receipt::rejected(
+                    tx_id,
+                    "invalid_recipient_address",
+                    "redeem requires a root account destination",
+                );
+            }
             let Some(committee) = ledger
                 .fastswap_committees
                 .iter()
@@ -315,7 +331,9 @@ pub fn execute_fastlane_primary_transaction_with_compatibility(
                 policy: &policy,
                 quorum: committee.quorum,
             };
-            let recorded = if compatibility.fastpay_recovery_v2_active(finalized_height) {
+            let recorded = if ledger.everyday_key_owners.is_some()
+                || compatibility.fastpay_recovery_v2_active(finalized_height)
+            {
                 crate::record_fastpay_recovery_reveal_v2(
                     &mut prospective,
                     certificate.clone(),
@@ -344,7 +362,8 @@ pub fn execute_fastlane_primary_transaction_with_compatibility(
             }
         }
         FastLanePrimaryOperationV1::FastPayRecoveryDecision { request } => {
-            let recovery_v2 = compatibility.fastpay_recovery_v2_active(finalized_height);
+            let recovery_v2 = ledger.everyday_key_owners.is_some()
+                || compatibility.fastpay_recovery_v2_active(finalized_height);
             if !recovery_v2 && !request.cancel_attestations.is_empty() {
                 return Receipt::rejected(
                     tx_id,
@@ -373,6 +392,7 @@ pub fn execute_fastlane_primary_transaction_with_compatibility(
                 policy: &policy,
                 quorum: committee.quorum,
             };
+            let fence_count = prospective.fastpay_version_fences.len();
             let decided = if recovery_v2 {
                 crate::execute_fastpay_recovery_decision_v2(
                     &mut prospective,
@@ -393,8 +413,27 @@ pub fn execute_fastlane_primary_transaction_with_compatibility(
                     *ledger = prospective;
                     match fence.decision {
                         postfiat_types::FastPayRecoveryDecisionV1::Confirmed { .. } => {
-                            Receipt::accepted(tx_id, "FastPay recovery confirmed certified payment")
-                                .with_code(FASTPAY_RECOVERY_CONFIRMED)
+                            let receipt = Receipt::accepted(
+                                tx_id,
+                                "FastPay recovery confirmed certified payment",
+                            )
+                            .with_code(FASTPAY_RECOVERY_CONFIRMED);
+                            if ledger.everyday_key_owners.is_some()
+                                && ledger.fastpay_version_fences.len() > fence_count
+                            {
+                                let burn = match &request.signed_order {
+                                    postfiat_types::FastPaySignedOrderV1::Transfer(v) => v
+                                        .order
+                                        .outputs
+                                        .first()
+                                        .filter(|o| o.asset == crate::OWNED_NATIVE_ASSET)
+                                        .map_or(0, |_| v.order.fee),
+                                    postfiat_types::FastPaySignedOrderV1::Unwrap(v) => v.order.fee,
+                                };
+                                receipt.with_fee_policy(burn, burn, 0, 0)
+                            } else {
+                                receipt
+                            }
                         }
                         postfiat_types::FastPayRecoveryDecisionV1::Cancelled => {
                             Receipt::accepted(tx_id, "FastPay abandoned lock cancelled and fenced")
@@ -474,6 +513,7 @@ mod tests {
         let mut order = OwnedTransferOrderV3 {
             domain: committee.certificate_domain(),
             recovery: FastPayOrderRecoveryV1 {
+                owner_key_epoch: None,
                 schema: FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
                 committee_epoch: 1,
                 lock_id: "00".repeat(48),
@@ -529,6 +569,7 @@ mod tests {
         };
         let mut ledger = LedgerState::empty();
         ledger.fastpay_recovery_policy = Some(FastPayRecoveryPolicyV1 {
+            retired_schemes: Default::default(),
             schema: FASTPAY_RECOVERY_POLICY_SCHEMA_V1.to_string(),
             activation_height: 90,
             max_validity_blocks: 20,
@@ -536,6 +577,7 @@ mod tests {
         });
         ledger.fastpay_recovery_committees.push(committee);
         ledger.owned_objects.push(OwnedObject {
+            owner_address: None,
             id: input_id.to_string(),
             version: 1,
             owner_pubkey_hex,
@@ -584,6 +626,7 @@ mod tests {
         };
         let address = address_from_public_key(&owner.public_key);
         let mut ledger = LedgerState::new(vec![Account {
+            root_authority: None,
             address: address.clone(),
             balance: 100,
             sequence: 0,
@@ -647,6 +690,7 @@ mod tests {
         let owner = ml_dsa_65_keygen_from_seed(&[51; 32]);
         let address = address_from_public_key(&owner.public_key);
         let mut ledger = LedgerState::new(vec![Account {
+            root_authority: None,
             address: address.clone(),
             balance: 100,
             sequence: 0,
@@ -717,6 +761,7 @@ mod tests {
         let owner = ml_dsa_65_keygen_from_seed(&[54; 32]);
         let address = address_from_public_key(&owner.public_key);
         let mut ledger = LedgerState::new(vec![Account {
+            root_authority: None,
             address: address.clone(),
             balance: 100,
             sequence: 0,
@@ -726,6 +771,7 @@ mod tests {
         ledger.owned_objects = postfiat_types::ledger_vec(
             (0..postfiat_types::MAX_OWNED_OBJECTS)
                 .map(|index| OwnedObject {
+                    owner_address: None,
                     id: format!("occupied-object-{index}"),
                     version: 1,
                     owner_pubkey_hex: "occupied-owner".to_string(),
@@ -784,6 +830,7 @@ mod tests {
         let owner = ml_dsa_65_keygen_from_seed(&[61; 32]);
         let address = address_from_public_key(&owner.public_key);
         let base = LedgerState::new(vec![Account {
+            root_authority: None,
             address: address.clone(),
             balance: 100,
             sequence: 0,

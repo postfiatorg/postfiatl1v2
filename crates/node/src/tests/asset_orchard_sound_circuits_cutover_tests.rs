@@ -1695,6 +1695,7 @@ fn builders_batch_wrappers_and_real_proof_differential_switch_at_cutover_height(
         let issuer = ledger.asset_definitions[0].issuer.clone();
         let holder = "rCutoverHolder0000000000000000001".to_string();
         ledger.accounts.push(Account {
+            root_authority: None,
             address: holder.clone(),
             balance: 100_000_000,
             sequence: 0,

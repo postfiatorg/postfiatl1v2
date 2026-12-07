@@ -152,6 +152,7 @@ fn object(
     let mut deposit_id = [0u8; 48];
     deposit_id[..8].copy_from_slice(&id.to_be_bytes());
     FastAssetObjectV1 {
+        owner_address: None,
         key: FastObjectKeyV1 {
             object_id: FastObjectIdV1(object_id),
             version: 1,

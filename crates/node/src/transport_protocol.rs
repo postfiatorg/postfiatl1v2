@@ -724,9 +724,14 @@ pub(super) fn read_transport_line(stream: &TcpStream, context: &str) -> Result<S
         .map_err(TransportLineReadError::into_message)
 }
 
+#[cfg(test)]
 pub(super) fn read_rpc_line<R: BufRead>(reader: &mut R, context: &str) -> Result<String, String> {
+    read_rpc_line_bounded(reader, context, MAX_RPC_REQUEST_BYTES)
+}
+
+pub(super) fn read_rpc_line_bounded<R: BufRead>(reader: &mut R, context: &str, max_bytes: usize) -> Result<String, String> {
     let mut bytes = Vec::new();
-    let max_line_bytes = MAX_RPC_REQUEST_BYTES as u64 + 1;
+    let max_line_bytes = max_bytes as u64 + 1;
     let limit = max_line_bytes + 1;
     let read = reader
         .take(limit)
@@ -737,7 +742,7 @@ pub(super) fn read_rpc_line<R: BufRead>(reader: &mut R, context: &str) -> Result
     }
     if bytes.len() as u64 > max_line_bytes {
         return Err(format!(
-            "{context} exceeded {MAX_RPC_REQUEST_BYTES} request bytes"
+            "{context} exceeded {max_bytes} request bytes"
         ));
     }
     if !bytes.ends_with(b"\n") {

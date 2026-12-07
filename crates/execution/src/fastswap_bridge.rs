@@ -56,7 +56,15 @@ pub fn validate_fastlane_exit(
     state: &FastLaneStateV1,
     signed: &SignedFastLaneExitIntentV1,
 ) -> Result<FastLaneExitEffectsV1, FastLaneBridgeError> {
-    validate_fastlane_exit_authorization(state, signed)?;
+    validate_fastlane_exit_with_accounts(state, None, signed)
+}
+
+pub fn validate_fastlane_exit_with_accounts(
+    state: &FastLaneStateV1,
+    accounts: Option<&LedgerState>,
+    signed: &SignedFastLaneExitIntentV1,
+) -> Result<FastLaneExitEffectsV1, FastLaneBridgeError> {
+    validate_fastlane_exit_authorization(state, accounts, signed)?;
     let intent = &signed.intent;
     let mut total = 0_u64;
     for key in &intent.inputs {
@@ -73,7 +81,7 @@ pub fn validate_fastlane_exit(
         ) {
             return Err(FastLaneBridgeError::ExitObjectFrozen);
         }
-        if object.owner_pubkey != intent.owner_pubkey {
+        if !object.matches_owner(&intent.owner_address, &intent.owner_pubkey) {
             return Err(FastLaneBridgeError::ExitOwnerMismatch);
         }
         if object.asset_id != intent.asset_id || object.asset_rule_hash != intent.asset_rule_hash {
@@ -95,6 +103,9 @@ pub fn validate_fastlane_exit(
     append_string(&mut claim_preimage, &intent.destination_address)?;
     let claim_digest = hash_bytes("postfiat.fastlane.exit_claim_id.v1", &claim_preimage);
     let claim = FastLaneExitClaimV1 {
+        owner_address: accounts
+            .filter(|l| l.everyday_key_owners.is_some())
+            .map(|_| intent.owner_address.clone()),
         exit_claim_id: FastSwapExitClaimIdV1(
             claim_digest
                 .try_into()
@@ -114,9 +125,52 @@ pub fn validate_fastlane_exit(
     })
 }
 
+pub(super) fn inputs_name_owner<'a>(
+    state: &FastLaneStateV1,
+    inputs: impl Iterator<Item = &'a FastObjectKeyV1>,
+    owner: &str,
+) -> bool {
+    let mut inputs = inputs.peekable();
+    inputs.peek().is_some()
+        && inputs.all(|key| {
+            state
+                .objects
+                .get(key)
+                .is_some_and(|object| object.owner_address.as_deref() == Some(owner))
+        })
+}
+
 pub fn validate_fastlane_exit_authorization(
     state: &FastLaneStateV1,
+    accounts: Option<&LedgerState>,
     signed: &SignedFastLaneExitIntentV1,
+) -> Result<(), FastLaneBridgeError> {
+    check_exit_authorization(state, accounts, signed, None)
+}
+
+/// Reissue a vote for the exact exit already recorded in the validator store.
+pub fn validate_applied_fastlane_exit(
+    state: &FastLaneStateV1,
+    accounts: Option<&LedgerState>,
+    signed: &SignedFastLaneExitIntentV1,
+    effects: &FastLaneExitEffectsV1,
+) -> Result<(), FastLaneBridgeError> {
+    if signed
+        .intent
+        .exit_id()
+        .map_err(|_| FastLaneBridgeError::Codec)?
+        != effects.exit_id
+    {
+        return Err(FastLaneBridgeError::ExitClaimMismatch);
+    }
+    check_exit_authorization(state, accounts, signed, Some(effects))
+}
+
+fn check_exit_authorization(
+    state: &FastLaneStateV1,
+    accounts: Option<&LedgerState>,
+    signed: &SignedFastLaneExitIntentV1,
+    applied: Option<&FastLaneExitEffectsV1>,
 ) -> Result<(), FastLaneBridgeError> {
     let intent = &signed.intent;
     if intent.committee != state.committee
@@ -128,7 +182,30 @@ pub fn validate_fastlane_exit_authorization(
     let canonical = intent
         .canonical_bytes()
         .map_err(|_| FastLaneBridgeError::Codec)?;
-    if signed.algorithm_id != FASTSWAP_ML_DSA_65
+    if let Some(ledger) = accounts.filter(|l| l.everyday_key_owners.is_some()) {
+        if !postfiat_types::root_accounts::RootAddress::is_canonical(&intent.destination_address)
+            || !match applied {
+                Some(effects) => {
+                    effects.claim.owner_address.as_ref() == Some(&intent.owner_address)
+                        && effects.claim.owner_pubkey == intent.owner_pubkey
+                        && effects.consumed == intent.inputs
+                }
+                None => inputs_name_owner(state, intent.inputs.iter(), &intent.owner_address),
+            }
+            || !crate::fastswap::verify_lane_authority(
+                ledger,
+                &intent.owner_address,
+                &signed.algorithm_id,
+                &intent.owner_pubkey,
+                FASTLANE_EXIT_CONTEXT_V1,
+                &canonical,
+                &signed.signature,
+                applied.is_some(),
+            )
+        {
+            return Err(FastLaneBridgeError::InvalidSignature);
+        }
+    } else if signed.algorithm_id != FASTSWAP_ML_DSA_65
         || address_from_public_key(&intent.owner_pubkey) != intent.owner_address
         || !ml_dsa_65_verify_with_context(
             &intent.owner_pubkey,
@@ -178,7 +255,11 @@ pub fn apply_fastlane_exit(
             .objects
             .remove(key)
             .ok_or(FastLaneBridgeError::ExitObjectMissing)?;
-        if object.owner_pubkey != effects.claim.owner_pubkey
+        if object.owner_address != effects.claim.owner_address
+            || !object.matches_owner(
+                effects.claim.owner_address.as_deref().unwrap_or(""),
+                &effects.claim.owner_pubkey,
+            )
             || object.asset_id != effects.claim.asset_id
             || object.asset_rule_hash != effects.claim.asset_rule_hash
             || !matches!(
@@ -400,6 +481,8 @@ pub fn execute_fastlane_deposit_with_compatibility(
             compatibility
         )
     );
+    let root_accounts_active =
+        compatibility.root_accounts_active || ledger.everyday_key_owners.is_some();
     let deposit = &signed.deposit;
     if &deposit.domain != expected_domain {
         return Err(FastLaneBridgeError::DomainMismatch);
@@ -407,21 +490,45 @@ pub fn execute_fastlane_deposit_with_compatibility(
     if deposit.amount_atoms == 0 || deposit.fee_pft == 0 {
         return Err(FastLaneBridgeError::ZeroAmount);
     }
-    if signed.algorithm_id != FASTSWAP_ML_DSA_65
-        || !ml_dsa_65_verify_with_context(
+    if root_accounts_active {
+        if !crate::verify_lane_account(
+            ledger,
+            &deposit.source_address,
+            &signed.algorithm_id,
             &deposit.source_pubkey,
+            FASTLANE_DEPOSIT_CONTEXT_V1,
             &deposit
                 .signing_bytes()
                 .map_err(|_| FastLaneBridgeError::Codec)?,
             &signed.signature,
-            FASTLANE_DEPOSIT_CONTEXT_V1,
+        ) {
+            return Err(FastLaneBridgeError::InvalidSignature);
+        }
+    } else {
+        if signed.algorithm_id != FASTSWAP_ML_DSA_65
+            || !ml_dsa_65_verify_with_context(
+                &deposit.source_pubkey,
+                &deposit
+                    .signing_bytes()
+                    .map_err(|_| FastLaneBridgeError::Codec)?,
+                &signed.signature,
+                FASTLANE_DEPOSIT_CONTEXT_V1,
+            )
+        {
+            return Err(FastLaneBridgeError::InvalidSignature);
+        }
+        if address_from_public_key(&deposit.source_pubkey) != deposit.source_address {
+            return Err(FastLaneBridgeError::SourceKeyMismatch);
+        }
+    }
+    let owner_address = if root_accounts_active {
+        Some(
+            crate::appointed_object_owner(ledger, &bytes_to_hex(&deposit.destination_owner_pubkey))
+                .ok_or(FastLaneBridgeError::AccountMissing)?,
         )
-    {
-        return Err(FastLaneBridgeError::InvalidSignature);
-    }
-    if address_from_public_key(&deposit.source_pubkey) != deposit.source_address {
-        return Err(FastLaneBridgeError::SourceKeyMismatch);
-    }
+    } else {
+        None
+    };
     if rule.asset_id != deposit.asset_id
         || rule.rule_hash().map_err(|_| FastLaneBridgeError::Codec)? != deposit.asset_rule_hash
     {
@@ -447,7 +554,12 @@ pub fn execute_fastlane_deposit_with_compatibility(
                 .ok_or(FastLaneBridgeError::HolderPermitInvalid)?;
             if permit.computed_id().ok() != Some(permit_id)
                 || permit.asset_id != deposit.asset_id
-                || permit.owner_pubkey != deposit.destination_owner_pubkey
+                || !crate::fastswap::permit_owner_matches(
+                    Some(ledger),
+                    &permit.owner_pubkey,
+                    &deposit.destination_owner_pubkey,
+                    owner_address.as_deref().unwrap_or(""),
+                )
                 || finalized_height < permit.valid_from_height
                 || finalized_height > permit.valid_through_height
                 || ledger
@@ -467,7 +579,9 @@ pub fn execute_fastlane_deposit_with_compatibility(
         let asset = ledger
             .asset_definition(&bytes_to_hex(&deposit.asset_id.0))
             .ok_or(FastLaneBridgeError::AssetDefinitionMismatch)?;
-        let destination = address_from_public_key(&deposit.destination_owner_pubkey);
+        let destination = owner_address
+            .clone()
+            .unwrap_or_else(|| address_from_public_key(&deposit.destination_owner_pubkey));
         if !matches!(
             crate::asset_gate(
                 ledger,
@@ -563,6 +677,7 @@ pub fn execute_fastlane_deposit_with_compatibility(
     )?;
     let initial_object_key = initial_deposit_object_key(deposit_id, deposit)?;
     let receipt = FastLaneDepositReceiptV1 {
+        owner_address,
         deposit_id,
         accepted: true,
         code: "fastlane_deposit_applied".to_owned(),
@@ -586,7 +701,8 @@ pub fn import_finalized_fastlane_deposit(
     }
     if state.imported_deposits.contains(&receipt.deposit_id) {
         if let Some(existing) = state.objects.get(&receipt.initial_object_key) {
-            if existing.asset_id != receipt.asset_id
+            if existing.owner_address != receipt.owner_address
+                || existing.asset_id != receipt.asset_id
                 || existing.asset_rule_hash != receipt.asset_rule_hash
                 || existing.amount_atoms != receipt.amount_atoms
                 || existing.owner_pubkey != receipt.destination_owner_pubkey
@@ -613,6 +729,7 @@ pub fn import_finalized_fastlane_deposit(
     state.objects.insert(
         receipt.initial_object_key,
         FastAssetObjectV1 {
+            owner_address: receipt.owner_address.clone(),
             key: receipt.initial_object_key,
             owner_pubkey: receipt.destination_owner_pubkey.clone(),
             asset_id: receipt.asset_id,
@@ -876,6 +993,7 @@ mod tests {
         line.authorized = true;
         let mut ledger = LedgerState::new_with_assets(
             vec![Account {
+                root_authority: None,
                 address: owner_address.clone(),
                 balance: 100,
                 sequence: 0,
@@ -978,6 +1096,7 @@ mod tests {
         };
         let address = address_from_public_key(&owner.public_key);
         let mut ledger = LedgerState::new(vec![Account {
+            root_authority: None,
             address: address.clone(),
             balance: 5,
             sequence: 0,
@@ -1038,6 +1157,7 @@ mod tests {
         fast_state.objects.insert(
             key,
             FastAssetObjectV1 {
+                owner_address: None,
                 key,
                 owner_pubkey: owner.public_key.clone(),
                 asset_id: native,
@@ -1050,6 +1170,7 @@ mod tests {
             },
         );
         let mut ledger = LedgerState::new(vec![Account {
+            root_authority: None,
             address: owner_address.clone(),
             balance: 5,
             sequence: 0,
@@ -1083,6 +1204,64 @@ mod tests {
             algorithm_id: FASTSWAP_ML_DSA_65.to_owned(),
             intent,
         };
+        #[cfg(feature = "new-devnet-accounts")]
+        {
+            use postfiat_crypto_provider::signature::{keygen_from_seed, sign};
+            use postfiat_types::root_accounts::{everyday_lane_context, RootAddress, EVERYDAY};
+            let root = RootAddress([8; 32]).to_string();
+            let mut state = fast_state.clone();
+            let mut root_ledger = LedgerState::new(vec![Account::new(&root, 1000, None)]);
+            let keys: Vec<_> = [1, 2]
+                .into_iter()
+                .map(|b| keygen_from_seed(EVERYDAY, &[b; 32]).unwrap())
+                .collect();
+            let obj = state.objects.get_mut(&key).unwrap();
+            obj.owner_address = Some(root.clone());
+            obj.owner_pubkey.clone_from(&keys[0].public_key);
+            let mut retired = None;
+            for (i, signer) in keys.iter().enumerate() {
+                let epoch = (i + 1) as u64;
+                let a = root_ledger.account_mut(&root).unwrap();
+                a.public_key_hex = Some(bytes_to_hex(&signer.public_key));
+                a.root_authority = Some(postfiat_types::RootAuthority {
+                    epochs: Vec::new(),
+                    free_edit: false,
+                    protection_fees: 0,
+                    root_public_key_hex: "00".repeat(64),
+                    everyday_scheme: EVERYDAY.algorithm_id().into(),
+                    epoch,
+                });
+                crate::tests::initialize_appointment_index(&mut root_ledger);
+                if let Some(old) = retired.as_ref() {
+                    assert!(
+                        validate_fastlane_exit_with_accounts(&state, Some(&root_ledger), old)
+                            .is_err()
+                    );
+                }
+                assert!(
+                    validate_fastlane_exit_with_accounts(&state, Some(&root_ledger), &signed)
+                        .is_err()
+                );
+                let mut exit = signed.clone();
+                exit.algorithm_id = EVERYDAY.algorithm_id().into();
+                exit.intent.owner_address.clone_from(&root);
+                exit.intent.destination_address.clone_from(&root);
+                exit.intent.owner_pubkey.clone_from(&signer.public_key);
+                exit.signature = sign(
+                    EVERYDAY,
+                    &signer.private_key,
+                    &everyday_lane_context(FASTLANE_EXIT_CONTEXT_V1, epoch),
+                    &exit.intent.canonical_bytes().unwrap(),
+                )
+                .unwrap();
+                let effects =
+                    validate_fastlane_exit_with_accounts(&state, Some(&root_ledger), &exit)
+                        .unwrap();
+                assert_eq!(effects.claim.owner_address.as_deref(), Some(root.as_str()));
+                apply_fastlane_exit(&mut state.clone(), &effects).unwrap();
+                retired = Some(exit);
+            }
+        }
         let effects = validate_fastlane_exit(&fast_state, &signed).expect("valid exit");
         apply_fastlane_exit(&mut fast_state, &effects).expect("apply exit");
         assert!(!fast_state.objects.contains_key(&key));
@@ -1146,6 +1325,116 @@ mod tests {
         assert_eq!(ledger, after);
     }
 
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn issuer_controls_follow_the_current_appointment() {
+        use postfiat_crypto_provider::signature::{keygen_from_seed, sign};
+        use postfiat_types::root_accounts::{everyday_lane_context, RootAddress, EVERYDAY};
+        use postfiat_types::{
+            FastAssetControlActionV1 as Action, FastAssetControlCommandV1,
+            SignedFastAssetControlCommandV1, FASTLANE_ASSET_CONTROL_CONTEXT_V1,
+        };
+        let owner = RootAddress([3; 32]).to_string();
+        let prior = keygen_from_seed(EVERYDAY, &[3; 32]).unwrap();
+        let current = keygen_from_seed(EVERYDAY, &[4; 32]).unwrap();
+        let asset_id = FastAssetIdV1([1; 48]);
+        let rule = FastAssetRuleV1 {
+            asset_id,
+            asset_definition_hash: FastAssetDefinitionHashV1::ZERO,
+            issuer_address: owner.clone(),
+            issuer_control_pubkey: prior.public_key.clone(),
+            requires_authorization: false,
+            freeze_enabled: true,
+            clawback_enabled: true,
+            fast_lane_enabled: true,
+            valid_from_height: 1,
+            valid_through_height: 100,
+        };
+        let asset_rule_hash = rule.rule_hash().unwrap();
+        let mut state = state(rule);
+        let key = FastObjectKeyV1 {
+            object_id: FastObjectIdV1([7; 32]),
+            version: 1,
+        };
+        state.objects.insert(
+            key,
+            FastAssetObjectV1 {
+                owner_address: Some(RootAddress([9; 32]).to_string()),
+                key,
+                owner_pubkey: vec![4; EVERYDAY.public_key_len()],
+                asset_id,
+                asset_rule_hash,
+                amount_atoms: 10,
+                control_state: postfiat_types::FastAssetControlStateV1::Spendable,
+                origin: FastObjectOriginV1::Deposit {
+                    deposit_id: postfiat_types::FastSwapDepositIdV1([12; 48]),
+                },
+            },
+        );
+        let mut account = Account::new(&owner, 100, Some(bytes_to_hex(&current.public_key)));
+        account.root_authority = Some(postfiat_types::RootAuthority {
+            epochs: Vec::new(),
+            free_edit: false,
+            protection_fees: 0,
+            root_public_key_hex: "00".repeat(64),
+            everyday_scheme: EVERYDAY.algorithm_id().into(),
+            epoch: 2,
+        });
+        let mut ledger = LedgerState::new(vec![account]);
+        crate::tests::initialize_appointment_index(&mut ledger);
+        for action in [Action::Freeze, Action::Unfreeze, Action::Clawback] {
+            state.objects.get_mut(&key).unwrap().control_state = if action == Action::Unfreeze {
+                postfiat_types::FastAssetControlStateV1::Frozen {
+                    control_certificate_id: postfiat_types::FastSwapControlCertificateIdV1([8; 48]),
+                }
+            } else {
+                postfiat_types::FastAssetControlStateV1::Spendable
+            };
+            for (epoch, signer) in [(1, &prior), (2, &current)] {
+                let command = FastAssetControlCommandV1 {
+                    domain: state.committee.clone(),
+                    action,
+                    input: key,
+                    issuer_address: owner.clone(),
+                    issuer_control_pubkey: signer.public_key.clone(),
+                    expires_at_height: 80,
+                    nonce: [9; 32],
+                };
+                let signature = sign(
+                    EVERYDAY,
+                    &signer.private_key,
+                    &everyday_lane_context(FASTLANE_ASSET_CONTROL_CONTEXT_V1, epoch),
+                    &command.canonical_bytes().unwrap(),
+                )
+                .unwrap();
+                let signed = SignedFastAssetControlCommandV1 {
+                    command,
+                    algorithm_id: EVERYDAY.algorithm_id().into(),
+                    signature,
+                };
+                let result =
+                    crate::fastswap_asset_control::validate_fast_asset_control_with_accounts(
+                        &state,
+                        Some(&ledger),
+                        &signed,
+                        5,
+                        false,
+                    );
+                if epoch == 1 {
+                    assert!(result.is_err());
+                } else {
+                    let prepared = result.unwrap();
+                    if action == Action::Clawback {
+                        assert_eq!(
+                            prepared.effects.created[0].owner_address.as_deref(),
+                            Some(owner.as_str())
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn exit_loses_cleanly_to_an_existing_swap_reservation() {
         let owner = ml_dsa_65_keygen_from_seed(&[15; 32]);
@@ -1173,6 +1462,7 @@ mod tests {
         fast_state.objects.insert(
             key,
             FastAssetObjectV1 {
+                owner_address: None,
                 key,
                 owner_pubkey: owner.public_key.clone(),
                 asset_id: native,

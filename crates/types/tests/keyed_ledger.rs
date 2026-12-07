@@ -191,20 +191,26 @@ fn semantic_value(l: &LedgerState) -> serde_json::Value {
 proptest! {
     #[test]
     fn round_trip_every_namespace(
-        multiplicity in prop::collection::vec(0..4usize, 53),
+        multiplicity in prop::collection::vec(0..4usize, 56),
         map_key in ".{0,12}",
     ) {
         // Each seed row is a typed, synthetic storage value. Consensus validity
         // is deliberately irrelevant to the storage bijection.
         let mut doc: serde_json::Value = serde_json::from_str(include_str!("fixtures/all_ledger_fields.json")).unwrap();
         let object = doc.as_object_mut().unwrap();
+        #[cfg(feature = "new-devnet-accounts")]
+        object.insert("everyday_key_owners".into(), serde_json::json!({"k":{"owner":"owner","epoch":1}}));
         let full: LedgerState = serde_json::from_value(serde_json::Value::Object(object.clone())).unwrap();
         let full_rows = entries(&full).unwrap();
-        let known: std::collections::BTreeSet<_> = postfiat_types::keyed_ledger::FIELDS.iter().map(|x|x.0)
-            .chain(postfiat_types::keyed_ledger::ORDER_FIELDS.iter().map(|x|x.0)).collect();
-        prop_assert_eq!(known.len(),postfiat_types::keyed_ledger::FIELDS.len()+postfiat_types::keyed_ledger::ORDER_FIELDS.len());
-        prop_assert_eq!(known,full_rows.keys().map(|k|k[0]).collect());
-        for (tag,field,kind) in postfiat_types::keyed_ledger::FIELDS {
+        let fields: Vec<_> = postfiat_types::keyed_ledger::FIELDS.iter()
+            .filter(|(_, field, _)| *field != "everyday_key_owners" || cfg!(feature = "new-devnet-accounts"))
+            .collect();
+        let order = postfiat_types::keyed_ledger::ORDER_FIELDS;
+        let known: std::collections::BTreeSet<_> = fields.iter().map(|x| x.0)
+            .chain(order.iter().map(|x| x.0)).collect();
+        prop_assert_eq!(known.len(), fields.len() + order.len());
+        prop_assert_eq!(known, full_rows.keys().map(|k| k[0]).collect());
+        for (tag,field,kind) in fields {
             prop_assert!(full_rows.keys().any(|k| k[0] == *tag), "missing fixture for {}",field);
             if *kind == "certificate" { continue; }
             let n = multiplicity[usize::from(*tag)-1];
@@ -214,7 +220,7 @@ proptest! {
                     let row=seed.as_array().unwrap()[0].clone();
                     *seed=serde_json::Value::Array((0..n).rev().map(|i| variant(*tag,row.clone(),i)).collect());
                 }
-                "map" => {
+                "map" | "optional_map" => {
                     let rows = seed.as_object_mut().unwrap();
                     let value = rows.remove("k").unwrap();
                     for i in 0..n { rows.insert(format!("{map_key}{i}"),value.clone()); }
@@ -564,6 +570,7 @@ fn owner_index_tracks_candidate_changes_across_removals_and_commits() {
     let mut ledger = LedgerState::empty();
     for n in 0..75 {
         ledger.owned_objects.push(postfiat_types::OwnedObject {
+            owner_address: None,
             id: format!("{n:064x}"),
             version: 1,
             owner_pubkey_hex: format!("owner{}", n % 3),
@@ -635,6 +642,69 @@ fn collection_dependency() {
         entries(&decode(mirror.rows()).unwrap()).unwrap(),
         entries(&ledger).unwrap()
     );
+}
+
+#[test]
+fn root_account_row_is_profile_bound() {
+    let mut account = Account::new("A", 7, None);
+    let key = vec![1, b'A'];
+    let old = entries(&LedgerState::new(vec![account.clone()])).unwrap();
+    assert_eq!(
+        old[&key],
+        br#"{"address":"A","balance":7,"sequence":0,"public_key_hex":null}"#
+    );
+    account.root_authority = Some(postfiat_types::RootAuthority {
+        epochs: vec![],
+        free_edit: true,
+        protection_fees: 0,
+        root_public_key_hex: "01".into(),
+        everyday_scheme: String::new(),
+        epoch: 0,
+    });
+    let ledger = LedgerState::new(vec![account]);
+    let rows = entries(&ledger).unwrap();
+    if cfg!(feature = "new-devnet-accounts") {
+        assert_eq!(decode(&rows).unwrap(), ledger);
+        let value: serde_json::Value = serde_json::from_slice(&rows[&key]).unwrap();
+        assert_eq!(value["root_authority"]["root_public_key_hex"], "01");
+    } else {
+        assert_eq!(rows, old);
+        let mut root_rows = rows;
+        root_rows.insert(vec![56, 0xff], vec![]);
+        assert!(decode(&root_rows).is_err());
+    }
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+fn appointment_changes_preserve_absent_empty_and_populated_states() {
+    use postfiat_types::root_accounts::KeyAppointment;
+    let mut ledger = LedgerState::empty();
+    let mut mirror = Mirror::new(&mut ledger).unwrap();
+    assert!(mirror.rows().is_empty());
+    ledger.everyday_key_owners = Some(Default::default());
+    assert_eq!(mirror.advance(&mut ledger).unwrap().len(), 1);
+    let marker = vec![56, 0xff];
+    assert_eq!(mirror.rows()[&marker], Vec::<u8>::new());
+    assert_eq!(decode(mirror.rows()).unwrap(), ledger);
+    for key in ["second", "first"] {
+        ledger.everyday_key_owners.as_mut().unwrap().insert(
+            key.into(),
+            KeyAppointment {
+                owner: "A".into(),
+                epoch: 1,
+            },
+        );
+        assert_eq!(mirror.advance(&mut ledger).unwrap().len(), 1);
+    }
+    assert_eq!(mirror.rows(), &entries(&ledger).unwrap());
+    assert_eq!(decode(mirror.rows()).unwrap(), ledger);
+    let mut orphan = mirror.rows().clone();
+    orphan.remove(&marker);
+    assert!(decode(&orphan).is_err());
+    ledger.everyday_key_owners = None;
+    assert_eq!(mirror.advance(&mut ledger).unwrap().len(), 3);
+    assert!(mirror.rows().is_empty());
 }
 
 #[test]

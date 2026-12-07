@@ -7,6 +7,7 @@ fn owner_key(seed: u8) -> String {
 
 fn object(index: u64, owner: &str, asset: &str) -> postfiat_types::OwnedObject {
     postfiat_types::OwnedObject {
+        owner_address: None,
         id: format!("{:064x}", index.wrapping_mul(0x9e37_79b9_7f4a_7c15)),
         version: 1 + index % 3,
         owner_pubkey_hex: owner.to_string(),
@@ -376,6 +377,7 @@ fn owned_objects_continuation_after_a_same_tip_change_is_refused() {
     let data_dir = fixture("same-tip-change", &owner, 0);
     let store = NodeStore::new(&data_dir);
     let numbered = |n: u8| postfiat_types::OwnedObject {
+        owner_address: None,
         id: format!("{n:02x}").repeat(32),
         version: 1,
         owner_pubkey_hex: owner.clone(),
