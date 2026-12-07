@@ -56,6 +56,7 @@ impl Chain {
             &payload_file,
             serde_json::to_vec(&postfiat_types::FastPayRecoveryGovernancePayloadV1 {
                 policy: postfiat_types::FastPayRecoveryPolicyV1 {
+                    retired_schemes: Default::default(),
                     schema: postfiat_types::FASTPAY_RECOVERY_POLICY_SCHEMA_V1.to_string(),
                     activation_height: 2,
                     max_validity_blocks: 4,
@@ -364,6 +365,7 @@ impl Chain {
         let mut order = postfiat_types::OwnedTransferOrderV3 {
             domain: committee.certificate_domain(),
             recovery: postfiat_types::FastPayOrderRecoveryV1 {
+                owner_key_epoch: None,
                 schema: postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
                 committee_epoch: committee.committee_epoch,
                 lock_id: "00".repeat(48),
@@ -873,6 +875,7 @@ fn install_epoch_one(
     .unwrap();
     let mut ledger = store.read_ledger().unwrap();
     ledger.fastpay_recovery_policy = Some(postfiat_types::FastPayRecoveryPolicyV1 {
+        retired_schemes: Default::default(),
         schema: postfiat_types::FASTPAY_RECOVERY_POLICY_SCHEMA_V1.to_string(),
         activation_height: 11,
         max_validity_blocks: 100,

@@ -28,6 +28,7 @@ fn apply(fleet: &Fleet, key: &DevKeyFile, operation: AssetTransactionOperation) 
         genesis_hash: postfiat_execution::genesis_hash(&genesis),
         chain_id: genesis.chain_id,
         protocol_version: genesis.protocol_version,
+        root_accounts: genesis.root_account_hash.is_some(),
     };
     let batch = postfiat_mempool_dag::build_mixed_transaction_batch_with_assets(
         &domain,

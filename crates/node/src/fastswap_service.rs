@@ -1,12 +1,13 @@
 use postfiat_crypto_provider::{hex_to_bytes, ml_dsa_65_sign_with_context};
 use postfiat_execution::fastswap::{
-    validate_fastswap_admission, validate_fastswap_admission_with_ledger, FastSwapAdmissionError,
-    PreparedFastSwapV1,
+    validate_fastswap_admission_with_ledger, FastSwapAdmissionError, PreparedFastSwapV1,
 };
-use postfiat_execution::fastswap_asset_control::validate_fast_asset_control;
-use postfiat_execution::fastswap_bridge::{
-    validate_fastlane_exit, validate_fastlane_exit_authorization,
+#[cfg(test)]
+use postfiat_execution::{
+    fastswap::validate_fastswap_admission, fastswap_bridge::validate_fastlane_exit,
 };
+
+use postfiat_execution::fastswap_bridge::validate_applied_fastlane_exit;
 use postfiat_execution::fastswap_checkpoint::{
     build_fastlane_checkpoint, fastlane_checkpoint_drain_ready, fastlane_checkpoint_rotation_ready,
     verify_fastlane_checkpoint_certificate,
@@ -64,6 +65,7 @@ pub(crate) struct FastSwapValidatorServiceV1 {
     /// finalized height, so intent admission enforces the live asset gate
     /// and permit revocations (Train A).
     gate_ledger: Option<std::sync::Arc<LedgerState>>,
+    account_ledger: Option<std::sync::Arc<LedgerState>>,
 }
 
 impl FastSwapValidatorServiceV1 {
@@ -240,6 +242,7 @@ impl FastSwapValidatorServiceV1 {
             committee_active,
             canonical_tip: None,
             gate_ledger: None,
+            account_ledger: None,
         };
         service.refresh_canonical(data_dir)?;
         Ok(service)
@@ -391,6 +394,11 @@ impl FastSwapValidatorServiceV1 {
             .with_asset_gate_v1_activation_height(asset_gate_v1_activation_height)
             .asset_gate_v1_active(tip_after.height)
             .then(|| std::sync::Arc::new(ledger.clone()));
+        self.account_ledger = ledger.everyday_key_owners.as_ref().map(|_| {
+            self.gate_ledger
+                .clone()
+                .unwrap_or_else(|| std::sync::Arc::new(ledger.clone()))
+        });
         self.activation_height = ledger.fastswap_activation_height.unwrap_or(u64::MAX);
         self.committee_active = ledger.fastswap_committees.last() == Some(&self.committee);
         self.canonical_tip = Some(tip_after);
@@ -419,6 +427,7 @@ impl FastSwapValidatorServiceV1 {
             committee_active: true,
             canonical_tip: None,
             gate_ledger: None,
+            account_ledger: None,
         })
     }
 
@@ -433,7 +442,14 @@ impl FastSwapValidatorServiceV1 {
             Some(ledger) => {
                 validate_fastswap_admission_with_ledger(&self.state, ledger, signed, height)
             }
-            None => validate_fastswap_admission(&self.state, signed, height),
+            None => postfiat_execution::fastswap::validate_fastswap_admission_inner(
+                &self.state,
+                self.account_ledger.as_deref(),
+                signed,
+                height,
+                false,
+                false,
+            ),
         }
     }
 
@@ -448,10 +464,13 @@ impl FastSwapValidatorServiceV1 {
         signed: &SignedFastSwapIntentV1,
         height: u64,
     ) -> Result<PreparedFastSwapV1, FastSwapAdmissionError> {
-        postfiat_execution::fastswap::validate_fastswap_certified_effects(
+        postfiat_execution::fastswap::validate_fastswap_admission_inner(
             &self.state,
+            self.account_ledger.as_deref(),
             signed,
             height,
+            false,
+            true,
         )
     }
 
@@ -593,12 +612,18 @@ impl FastSwapValidatorServiceV1 {
                     .ok_or_else(|| invalid_data("applied asset control is missing effects"))?,
             }
         } else {
-            validate_fast_asset_control(&self.state, signed, self.finalized_primary_height)
-                .map_err(|error| {
-                    invalid_input(&format!(
-                        "FastLane asset control admission failed: {error:?}"
-                    ))
-                })?
+            postfiat_execution::fastswap_asset_control::validate_fast_asset_control_with_accounts(
+                &self.state,
+                self.account_ledger.as_deref(),
+                signed,
+                self.finalized_primary_height,
+                false,
+            )
+            .map_err(|error| {
+                invalid_input(&format!(
+                    "FastLane asset control admission failed: {error:?}"
+                ))
+            })?
         };
         let effects_digest = prepared.effects.digest().map_err(codec_error)?;
         if let Some(existing) = self.state.swaps.get(&operation_id) {
@@ -639,11 +664,17 @@ impl FastSwapValidatorServiceV1 {
         signed: &SignedFastAssetControlCommandV1,
     ) -> io::Result<postfiat_types::FastSwapPreviewResponseV1> {
         let effects =
-            validate_fast_asset_control(&self.state, signed, self.finalized_primary_height)
-                .map_err(|error| {
-                    invalid_input(&format!("FastLane asset control preview failed: {error:?}"))
-                })?
-                .effects;
+            postfiat_execution::fastswap_asset_control::validate_fast_asset_control_with_accounts(
+                &self.state,
+                self.account_ledger.as_deref(),
+                signed,
+                self.finalized_primary_height,
+                false,
+            )
+            .map_err(|error| {
+                invalid_input(&format!("FastLane asset control preview failed: {error:?}"))
+            })?
+            .effects;
         Ok(postfiat_types::FastSwapPreviewResponseV1 {
             schema: "postfiat-fastlane-asset-control-preview-v1".to_owned(),
             validator_id: self.validator_id.clone(),
@@ -982,11 +1013,17 @@ impl FastSwapValidatorServiceV1 {
                 .map_err(store_error)?
                 .ok_or_else(|| invalid_data("applied asset control is missing effects"))?
         } else {
-            validate_fast_asset_control(&self.state, signed, self.finalized_primary_height)
-                .map_err(|error| {
-                    invalid_input(&format!("FastLane asset control apply failed: {error:?}"))
-                })?
-                .effects
+            postfiat_execution::fastswap_asset_control::validate_fast_asset_control_with_accounts(
+                &self.state,
+                self.account_ledger.as_deref(),
+                signed,
+                self.finalized_primary_height,
+                true,
+            )
+            .map_err(|error| {
+                invalid_input(&format!("FastLane asset control apply failed: {error:?}"))
+            })?
+            .effects
         };
         if effects.digest().map_err(codec_error)? != verified.effects_digest
             || effects.receipt.code != "fastlane_asset_control_applied"
@@ -1076,7 +1113,14 @@ impl FastSwapValidatorServiceV1 {
                 .map_err(store_error)?;
         }
         let historical_height = signed.command.expires_at_height;
-        let prepared = validate_fast_asset_control(&self.state, signed, historical_height)
+        let prepared =
+            postfiat_execution::fastswap_asset_control::validate_fast_asset_control_with_accounts(
+                &self.state,
+                self.account_ledger.as_deref(),
+                signed,
+                historical_height,
+                true,
+            )
             .map_err(|error| {
                 invalid_data(&format!(
                     "certified asset control cannot reconcile local input: {error:?}"
@@ -1423,13 +1467,27 @@ impl FastSwapValidatorServiceV1 {
         if limit == 0 || limit > 100 {
             return Err(invalid_input("FastSwap object limit must be in 1..=100"));
         }
+        let bindings = self
+            .account_ledger
+            .as_ref()
+            .and_then(|l| l.everyday_key_owners.as_ref());
+        let owner = bindings.and_then(|index| {
+            index.get(&postfiat_types::root_accounts::everyday_key_fingerprint(
+                owner_pubkey,
+            ))
+        });
         let mut objects = self
             .state
             .objects
             .iter()
             .filter(|(key, object)| {
                 cursor.is_none_or(|cursor| **key > cursor)
-                    && object.owner_pubkey == owner_pubkey
+                    && match bindings {
+                        Some(_) => owner.is_some_and(|binding| {
+                            object.owner_address.as_ref() == Some(&binding.owner)
+                        }),
+                        None => object.owner_pubkey == owner_pubkey,
+                    }
                     && asset_id.is_none_or(|asset| object.asset_id == asset)
             })
             .map(|(_, object)| object.clone())
@@ -1494,7 +1552,13 @@ impl FastSwapValidatorServiceV1 {
             .applied_exit_effects(exit_id)
             .map_err(store_error)?
         {
-            validate_fastlane_exit_authorization(&self.state, signed).map_err(|error| {
+            validate_applied_fastlane_exit(
+                &self.state,
+                self.account_ledger.as_deref(),
+                signed,
+                &existing,
+            )
+            .map_err(|error| {
                 invalid_input(&format!("FastLane exit authorization failed: {error:?}"))
             })?;
             if existing.consumed != signed.intent.inputs
@@ -1509,9 +1573,15 @@ impl FastSwapValidatorServiceV1 {
             }
             existing
         } else {
-            let effects = validate_fastlane_exit(&self.state, signed).map_err(|error| {
-                invalid_input(&format!("FastLane exit admission failed: {error:?}"))
-            })?;
+            let effects =
+                postfiat_execution::fastswap_bridge::validate_fastlane_exit_with_accounts(
+                    &self.state,
+                    self.account_ledger.as_deref(),
+                    signed,
+                )
+                .map_err(|error| {
+                    invalid_input(&format!("FastLane exit admission failed: {error:?}"))
+                })?;
             self.store
                 .apply_exit(&mut self.state, effects.clone())
                 .map_err(store_error)?;
@@ -2474,6 +2544,7 @@ mod tests {
         amount_atoms: u64,
     ) -> FastAssetObjectV1 {
         FastAssetObjectV1 {
+            owner_address: None,
             key: FastObjectKeyV1 {
                 object_id: FastObjectIdV1([id; 32]),
                 version: 1,
@@ -4239,6 +4310,144 @@ mod tests {
         }));
         drop(transport);
         fs::remove_dir_all(&fixture.root).expect("cleanup");
+    }
+
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn applied_exit_and_object_query_follow_account_rotation() {
+        use postfiat_crypto_provider::{bytes_to_hex, signature};
+        use postfiat_types::root_accounts::{
+            everyday_key_fingerprint, everyday_lane_context, KeyAppointment, RootAddress, EVERYDAY,
+        };
+        let fixture = fixture();
+        let old = signature::keygen_from_seed(EVERYDAY, &[31; 32]).unwrap();
+        let next = signature::keygen_from_seed(EVERYDAY, &[32; 32]).unwrap();
+        let root = RootAddress([9; 32]).to_string();
+        let offered = &fixture.signed.intent.party_0;
+        let mut base = fixture.base.clone();
+        for input in &offered.asset_inputs {
+            let object = base.objects.get_mut(input).unwrap();
+            object.owner_address = Some(root.clone());
+            object.owner_pubkey.clone_from(&old.public_key);
+        }
+        let make_service = |base: FastLaneStateV1| {
+            FastSwapValidatorServiceV1::from_parts(
+                &fixture.root.join("root-exit"),
+                base,
+                fixture.committee.clone(),
+                "validator-0".to_string(),
+                fixture.validator_keys[0].clone(),
+                110,
+            )
+            .unwrap()
+        };
+        let old_hex = bytes_to_hex(&old.public_key);
+        let mut owner = postfiat_types::Account::new(&root, 1000, Some(old_hex));
+        owner.root_authority = Some(postfiat_types::RootAuthority {
+            epochs: vec![],
+            epoch: 1,
+            everyday_scheme: EVERYDAY.algorithm_id().into(),
+            root_public_key_hex: String::new(),
+            free_edit: true,
+            protection_fees: 0,
+        });
+        let mut ledger = LedgerState::new(vec![owner]);
+        ledger.everyday_key_owners = Some(
+            [(
+                everyday_key_fingerprint(&old.public_key),
+                KeyAppointment {
+                    owner: root.clone(),
+                    epoch: 1,
+                },
+            )]
+            .into(),
+        );
+        let mut node = make_service(base.clone());
+        node.account_ledger = Some(std::sync::Arc::new(ledger.clone()));
+        let intent = FastLaneExitIntentV1 {
+            committee: fixture.committee.domain.clone(),
+            owner_address: root.clone(),
+            owner_pubkey: old.public_key.clone(),
+            inputs: offered.asset_inputs.clone(),
+            asset_id: offered.offered_asset_id,
+            asset_rule_hash: offered.offered_asset_rule_hash,
+            amount_atoms: 10,
+            destination_address: root.clone(),
+            nonce: [31; 32],
+        };
+        let signed = SignedFastLaneExitIntentV1 {
+            signature: signature::sign(
+                EVERYDAY,
+                &old.private_key,
+                &everyday_lane_context(FASTLANE_EXIT_CONTEXT_V1, 1),
+                &intent.canonical_bytes().unwrap(),
+            )
+            .unwrap(),
+            algorithm_id: EVERYDAY.algorithm_id().into(),
+            intent,
+        };
+        let first = node.exit(&signed).unwrap();
+        assert!(offered
+            .asset_inputs
+            .iter()
+            .all(|k| !node.state.objects.contains_key(k)));
+        drop(node);
+        let mut node = make_service(base.clone());
+        // A guard edit advances the epoch while retaining the same everyday key.
+        let mut guarded = ledger.clone();
+        let authority = guarded.accounts[0].root_authority.as_mut().unwrap();
+        authority.epoch = 2;
+        authority
+            .epochs
+            .push(postfiat_types::root_accounts::EverydayEpoch {
+                epoch: 1,
+                public_key_hex: bytes_to_hex(&old.public_key),
+                everyday_scheme: EVERYDAY.algorithm_id().into(),
+                guard: false,
+                active_from_height: 1,
+                superseded_at_height: Some(2),
+            });
+        guarded
+            .everyday_key_owners
+            .as_mut()
+            .unwrap()
+            .get_mut(&everyday_key_fingerprint(&old.public_key))
+            .unwrap()
+            .epoch = 2;
+        node.account_ledger = Some(std::sync::Arc::new(guarded));
+        assert_eq!(
+            first.signing_bytes().unwrap(),
+            node.exit(&signed).unwrap().signing_bytes().unwrap()
+        );
+        ledger.accounts[0].public_key_hex = Some(bytes_to_hex(&next.public_key));
+        ledger.accounts[0].root_authority.as_mut().unwrap().epoch = 2;
+        ledger.everyday_key_owners.as_mut().unwrap().insert(
+            everyday_key_fingerprint(&next.public_key),
+            KeyAppointment {
+                owner: root.clone(),
+                epoch: 2,
+            },
+        );
+        node.account_ledger = Some(std::sync::Arc::new(ledger));
+        assert_eq!(
+            first.signing_bytes().unwrap(),
+            node.exit(&signed).unwrap().signing_bytes().unwrap()
+        );
+        let mut invalid = signed.clone();
+        invalid.signature[0] ^= 1;
+        assert!(node.exit(&invalid).is_err());
+        // A remaining object credited before the replacement is still discoverable.
+        let mut remaining = base.objects[&offered.asset_inputs[0]].clone();
+        remaining.key.version += 1;
+        node.state.objects.insert(remaining.key, remaining.clone());
+        assert_eq!(
+            node.objects(&next.public_key, Some(offered.offered_asset_id), None, 100)
+                .unwrap()
+                .objects,
+            vec![remaining]
+        );
+        drop(node);
+        fs::remove_dir_all(&fixture.root).unwrap();
     }
 
     #[test]

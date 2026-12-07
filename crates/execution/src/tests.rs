@@ -1,3 +1,4 @@
+include!("account_profile_tests.rs");
 include!("core_asset_execution_tests.rs");
 include!("fx_fix_execution_tests.rs");
 include!("market_nav_execution_tests.rs");

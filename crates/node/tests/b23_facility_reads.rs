@@ -218,6 +218,7 @@ impl Fixture {
             chain_id: genesis.chain_id.clone(),
             genesis_hash: genesis_hash(&genesis),
             protocol_version: genesis.protocol_version,
+            root_accounts: genesis.root_account_hash.is_some(),
         };
         let batch =
             build_mixed_transaction_batch_with_assets(&domain, vec![], vec![], transactions)

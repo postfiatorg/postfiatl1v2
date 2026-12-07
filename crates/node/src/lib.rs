@@ -62,8 +62,6 @@ use postfiat_crypto_provider::{
     BRIDGE_WITNESS_SIGNATURE_CONTEXT, ML_DSA_65_ALGORITHM, ML_DSA_65_PUBLIC_KEY_BYTES,
     ML_DSA_65_SIGNATURE_BYTES, TX_SIGNATURE_CONTEXT,
 };
-#[cfg(test)]
-use postfiat_execution::execute_asset_transaction_with_compatibility;
 use postfiat_execution::fastlane_primary::execute_fastlane_primary_transaction_with_compatibility;
 use postfiat_execution::{
     apply_asset_orchard_private_primary_issue_route_transition,
@@ -76,10 +74,9 @@ use postfiat_execution::{
     claim_rejected_escrow_transaction_fee, claim_rejected_nft_transaction_fee,
     claim_rejected_offer_transaction_fee, claim_rejected_payment_v2_fee,
     claim_rejected_transfer_fee, credit_issued_asset_from_shielded_pool_with_compatibility,
-    destination_address_rejection, ensure_shielded_entry_allowed_with_compatibility,
-    escrow_transaction_destination_addresses, escrow_transaction_state_expansion_fee,
-    escrow_transaction_tx_id, escrow_transaction_weight_bytes,
-    execute_asset_transaction_with_compatibility_and_orchard,
+    ensure_shielded_entry_allowed_with_compatibility, escrow_transaction_destination_addresses,
+    escrow_transaction_state_expansion_fee, escrow_transaction_tx_id,
+    escrow_transaction_weight_bytes, execute_asset_transaction_with_compatibility_and_orchard,
     execute_asset_transaction_with_replay_compatibility,
     execute_asset_transaction_with_replay_preimage_and_compatibility,
     execute_atomic_swap_transaction_with_compatibility,
@@ -102,6 +99,10 @@ use postfiat_execution::{
     validate_atomic_swap_market_binding, AssetExecutionCompatibility, ACCOUNT_RESERVE,
     FEE_COLLECTOR_ADDRESS, MIN_TRANSFER_FEE, TRANSFER_ACCOUNT_CREATION_FEE,
     TRANSFER_FEE_BYTE_QUANTUM, TRANSFER_FEE_PER_QUANTUM,
+};
+#[cfg(test)]
+use postfiat_execution::{
+    destination_address_rejection, execute_asset_transaction_with_compatibility,
 };
 #[cfg(test)]
 use postfiat_execution::{execute_asset_transaction, TRUSTLINE_STATE_EXPANSION_FEE};
@@ -314,6 +315,8 @@ mod private_action_admission;
 pub use private_action_admission::*;
 mod private_readiness_read;
 pub use private_readiness_read::*;
+/// Maximum escaped batch string accepted in a fresh validator proposal or prepare vote.
+pub const MAX_VALIDATOR_LOOP_BLOCK_BYTES: usize = 3_000_000;
 pub const MAX_NODE_TRANSPORT_FRAME_BYTES: u64 = 4 * 1024 * 1024;
 #[cfg(target_os = "linux")]
 pub mod validator_receipt_reader;

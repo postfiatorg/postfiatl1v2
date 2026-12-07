@@ -1,0 +1,576 @@
+// Reuse the operation builders, ledger setup and business assertions of the existing suite.
+// The runner selects the profile once per process. Committee fixture keys remain independent.
+thread_local! {
+    static HISTORICAL_FIXTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// An archived proof or a test for a historical scheme policy pins its original genesis.
+#[must_use]
+pub(crate) struct HistoricalFixtureScope(bool);
+
+impl Drop for HistoricalFixtureScope {
+    fn drop(&mut self) {
+        HISTORICAL_FIXTURE.set(self.0);
+    }
+}
+
+pub(crate) fn pin_historical_fixture() -> HistoricalFixtureScope {
+    HistoricalFixtureScope(HISTORICAL_FIXTURE.replace(true))
+}
+pub(crate) fn root_fixture_enabled() -> bool {
+    cfg!(feature = "new-devnet-accounts")
+        && !HISTORICAL_FIXTURE.get()
+        && std::env::var_os("PFT_TEST_ROOT_ACCOUNTS").is_some()
+}
+
+pub(crate) fn fixture_genesis(chain: impl Into<String>) -> Genesis {
+    fixture_profile(Genesis::new(chain))
+}
+
+pub(crate) fn fixture_profile(mut genesis: Genesis) -> Genesis {
+    if root_fixture_enabled() {
+        genesis.root_account_hash = Some(postfiat_types::root_accounts::ChainHash::Sha3_384);
+    }
+    genesis
+}
+
+pub(crate) fn fixture_algorithm() -> &'static str {
+    if root_fixture_enabled() {
+        postfiat_types::root_accounts::EVERYDAY.algorithm_id()
+    } else {
+        ML_DSA_65_ALGORITHM
+    }
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+mod appointed_fixture {
+    use postfiat_crypto_provider::{
+        bytes_to_hex, hash_bytes,
+        signature::{keygen_from_seed, root_key_from_seeds, SignatureKeyPair},
+    };
+    use postfiat_types::root_accounts::{ChainHash, RootAddress, EVERYDAY};
+    use std::{cell::RefCell, collections::HashMap, rc::Rc};
+
+    pub(super) struct Actor {
+        pub(super) address: String,
+        pub(super) root_public: String,
+        pub(super) everyday: SignatureKeyPair,
+    }
+    thread_local! {
+        static ACTORS: RefCell<HashMap<Vec<u8>, Rc<Actor>>> = RefCell::new(HashMap::new());
+    }
+
+    pub(super) fn actor(label: &[u8]) -> Rc<Actor> {
+        ACTORS.with_borrow_mut(|actors| {
+            actors
+                .entry(label.to_vec())
+                .or_insert_with(|| {
+                    // Deterministic test identities only. Keep no root signing key in the actor.
+                    let mut seeds = [0; 96];
+                    seeds[..48].copy_from_slice(&hash_bytes("fixture.root", label));
+                    let public = root_key_from_seeds(&seeds).public_key;
+                    let day_seed = hash_bytes("fixture.everyday", label);
+                    Rc::new(Actor {
+                        address: RootAddress::derive(
+                            ChainHash::Sha3_384,
+                            public.as_slice().try_into().unwrap(),
+                        )
+                        .to_string(),
+                        root_public: bytes_to_hex(&public),
+                        everyday: keygen_from_seed(EVERYDAY, day_seed[..32].try_into().unwrap())
+                            .unwrap(),
+                    })
+                })
+                .clone()
+        })
+    }
+    pub(super) fn by_address(address: &str) -> Option<Rc<Actor>> {
+        ACTORS.with_borrow(|actors| actors.values().find(|a| a.address == address).cloned())
+    }
+}
+
+pub(crate) fn initialize_appointment_index(ledger: &mut LedgerState) {
+    for account in &mut ledger.accounts {
+        if let (Some(auth), Some(key)) = (&mut account.root_authority, &account.public_key_hex) {
+            if auth.epoch == 1 && auth.epochs.is_empty() {
+                auth.epochs
+                    .push(postfiat_types::root_accounts::EverydayEpoch {
+                        epoch: 1,
+                        everyday_scheme: auth.everyday_scheme.clone(),
+                        public_key_hex: key.clone(),
+                        guard: false,
+                        active_from_height: 0,
+                        superseded_at_height: None,
+                    });
+            }
+        }
+    }
+    ledger.everyday_key_owners = Some(
+        ledger
+            .accounts
+            .iter()
+            .filter_map(|a| {
+                let key = hex_to_bytes(a.public_key_hex.as_ref()?).ok()?;
+                let binding = postfiat_types::root_accounts::KeyAppointment {
+                    owner: a.address.clone(),
+                    epoch: a.root_authority.as_ref()?.epoch,
+                };
+                Some((
+                    postfiat_types::root_accounts::everyday_key_fingerprint(&key),
+                    binding,
+                ))
+            })
+            .collect(),
+    );
+}
+
+pub(crate) fn fixture_public(key: &MlDsa65KeyPair) -> String {
+    #[cfg(feature = "new-devnet-accounts")]
+    if root_fixture_enabled() {
+        return bytes_to_hex(
+            &appointed_fixture::actor(&key.public_key)
+                .everyday
+                .public_key,
+        );
+    }
+    bytes_to_hex(&key.public_key)
+}
+
+pub(crate) fn fixture_destination(legacy: &str) -> String {
+    #[cfg(feature = "new-devnet-accounts")]
+    if root_fixture_enabled() {
+        return appointed_fixture::actor(legacy.as_bytes()).address.clone();
+    }
+    legacy.to_owned()
+}
+
+pub(crate) fn fixture_address(key: &[u8]) -> String {
+    #[cfg(feature = "new-devnet-accounts")]
+    if root_fixture_enabled() {
+        return appointed_fixture::actor(key).address.clone();
+    }
+    address_from_public_key(key)
+}
+
+pub(crate) fn fixture_account(
+    address: impl Into<String>,
+    balance: u64,
+    key: Option<String>,
+) -> Account {
+    let address = address.into();
+    #[cfg(feature = "new-devnet-accounts")]
+    if root_fixture_enabled() {
+        if let Some(actor) = appointed_fixture::by_address(&address) {
+            let mut account = Account::new(
+                address,
+                balance,
+                Some(bytes_to_hex(&actor.everyday.public_key)),
+            );
+            account.root_authority = Some(postfiat_types::RootAuthority {
+                epochs: Vec::new(),
+                free_edit: false,
+                protection_fees: 0,
+                root_public_key_hex: actor.root_public.clone(),
+                everyday_scheme: fixture_algorithm().into(),
+                epoch: 1,
+            });
+            return account;
+        }
+    }
+    Account::new(address, balance, key)
+}
+
+pub(crate) fn fixture_sign(key: &MlDsa65KeyPair, bytes: &[u8]) -> Result<Vec<u8>, String> {
+    #[cfg(feature = "new-devnet-accounts")]
+    if root_fixture_enabled() {
+        use postfiat_types::root_accounts::{everyday_context, EVERYDAY};
+        let actor = appointed_fixture::actor(&key.public_key);
+        return postfiat_crypto_provider::signature::sign(
+            EVERYDAY,
+            &actor.everyday.private_key,
+            &everyday_context(1),
+            bytes,
+        )
+        .map_err(|e| e.to_string());
+    }
+    ml_dsa_65_sign(&key.private_key, bytes).map_err(|e| e.to_string())
+}
+
+pub(crate) fn fixture_context_sign(
+    key: &MlDsa65KeyPair,
+    context: &[u8],
+    bytes: &[u8],
+    account_epoch: bool,
+) -> Vec<u8> {
+    #[cfg(feature = "new-devnet-accounts")]
+    if root_fixture_enabled() {
+        use postfiat_types::root_accounts::{everyday_lane_context, EVERYDAY};
+        let ctx = if account_epoch {
+            everyday_lane_context(context, 1)
+        } else {
+            context.to_owned()
+        };
+        return postfiat_crypto_provider::signature::sign(
+            EVERYDAY,
+            &appointed_fixture::actor(&key.public_key)
+                .everyday
+                .private_key,
+            &ctx,
+            bytes,
+        )
+        .unwrap();
+    }
+    let _ = account_epoch;
+    postfiat_crypto_provider::ml_dsa_65_sign_with_context(&key.private_key, bytes, context).unwrap()
+}
+
+// Record the actual receipt after production execution, including business rejections.
+// Only signed ordinary fixtures on a root-profile genesis count towards coverage.
+macro_rules! profile_entry {
+    ($name:ident, $tx:ty, $kind:expr $(, $arg:ident: $ty:ty)*) => {
+        pub(crate) fn $name(genesis: &Genesis, ledger: &mut LedgerState, tx: &$tx, $($arg: $ty),*) -> Receipt {
+            let receipt = crate::$name(genesis, ledger, tx, $($arg),*);
+            if root_fixture_enabled() && genesis.root_account_hash.is_some()
+                && tx.unsigned.signature_algorithm_id == postfiat_types::root_accounts::EVERYDAY.algorithm_id()
+            {
+                eprintln!("PROFILE_RECEIPT\t{}\t{}\t{}\t{}", $kind(tx), receipt.accepted, receipt.code, receipt.message);
+            }
+            receipt
+        }
+    };
+}
+macro_rules! single_signer_entry {
+    ($name:ident, $tx:ty $(, $arg:ident: $ty:ty)*) => {
+        profile_entry!($name, $tx, |tx: &$tx| tx.unsigned.transaction_kind.clone() $(, $arg: $ty)*);
+    };
+}
+single_signer_entry!(execute_transfer, SignedTransfer);
+single_signer_entry!(execute_transfer_with_compatibility, SignedTransfer, height: u64, rules: AssetExecutionCompatibility);
+single_signer_entry!(execute_payment_v2, SignedPaymentV2);
+single_signer_entry!(execute_payment_v2_with_compatibility, SignedPaymentV2, height: u64, rules: AssetExecutionCompatibility);
+macro_rules! asset_fixture_entry {
+    ($name:ident $(, $arg:ident: $ty:ty)*) => {
+        pub(crate) fn $name(genesis: &Genesis, ledger: &mut LedgerState, tx: &SignedAssetTransaction, $($arg: $ty),*) -> Receipt {
+            let execute = |g: &Genesis, l: &mut LedgerState, t: &SignedAssetTransaction| crate::$name(g, l, t, $($arg),*);
+            #[cfg(feature = "new-devnet-accounts")]
+            let before = (std::env::var_os("PFT_TEST_REPLAY_ACCOUNT_FIXTURES").is_some() &&
+                genesis.root_account_hash.is_none()).then(|| ledger.clone());
+            let receipt = execute(genesis, ledger, tx);
+            #[cfg(feature = "new-devnet-accounts")]
+            if receipt.accepted {
+                if let Some(state) = before { probe_asset_fixture(genesis, &state, tx, execute); }
+            }
+            if root_fixture_enabled() && genesis.root_account_hash.is_some() && tx.algorithm_id == postfiat_types::root_accounts::EVERYDAY.algorithm_id() {
+                eprintln!("PROFILE_RECEIPT\t{}\t{}\t{}\t{}", tx.unsigned.transaction_kind, receipt.accepted, receipt.code, receipt.message);
+            }
+            receipt
+        }
+    };
+}
+asset_fixture_entry!(execute_asset_transaction, height: u64);
+asset_fixture_entry!(execute_asset_transaction_with_compatibility, height: u64, rules: AssetExecutionCompatibility);
+asset_fixture_entry!(execute_asset_transaction_with_unverified_pftl_uniswap_fixture, height: u64);
+single_signer_entry!(execute_escrow_transaction, SignedEscrowTransaction, height: u64);
+single_signer_entry!(execute_nft_transaction, SignedNftTransaction);
+single_signer_entry!(execute_offer_transaction, SignedOfferTransaction, height: u64);
+profile_entry!(execute_atomic_swap_transaction_with_compatibility, SignedAtomicSwapTransaction, |_: &SignedAtomicSwapTransaction| "atomic_swap", height: u64, rules: AssetExecutionCompatibility);
+
+single_signer_entry!(execute_offer_transaction_with_compatibility, SignedOfferTransaction, height: u64, rules: AssetExecutionCompatibility);
+
+/// Some real-proof fixtures pin the genesis or issuer identity and cannot be rebuilt
+/// on another genesis. Run their individual transactions against the corresponding
+/// pre-state, translating the payer and keeping all third-party evidence intact.
+#[cfg(feature = "new-devnet-accounts")]
+fn probe_asset_fixture(
+    genesis: &Genesis,
+    ledger: &LedgerState,
+    tx: &SignedAssetTransaction,
+    execute: impl Fn(&Genesis, &mut LedgerState, &SignedAssetTransaction) -> Receipt,
+) {
+    use postfiat_types::root_accounts::{everyday_context, ChainHash, EVERYDAY};
+    use serde_json::Value;
+    fn rename(value: &mut Value, old: &str, new: &str) {
+        match value {
+            Value::String(text) if text == old => *text = new.to_owned(),
+            Value::Array(items) => items.iter_mut().for_each(|v| rename(v, old, new)),
+            Value::Object(object) => {
+                if let Some(v) = object.remove(old) { assert!(object.insert(new.to_owned(), v).is_none()); }
+                object.values_mut().for_each(|v| rename(v, old, new));
+            }
+            _ => (),
+        }
+    }
+    let mut genesis = genesis.clone();
+    genesis.root_account_hash = Some(ChainHash::Sha3_384);
+    let old = &tx.unsigned.source;
+    let Ok(pk) = hex_to_bytes(&tx.public_key_hex) else {
+        return;
+    };
+    if ledger.account(old).is_none() {
+        return;
+    }
+    let actor = appointed_fixture::actor(&pk);
+    let mut replacements = std::collections::BTreeMap::from([(old.clone(), actor.address.clone())]);
+    for asset in &ledger.asset_definitions {
+        if asset.issuer == *old && asset.source_series_id.is_empty() {
+            let id = postfiat_types::issued_asset_id(
+                &genesis.chain_id,
+                &actor.address,
+                &asset.code,
+                asset.version,
+            )
+            .unwrap();
+            replacements.insert(asset.asset_id.clone(), id);
+        }
+    }
+    for line in &ledger.trustlines {
+        let resolve = |v: &String| replacements.get(v).unwrap_or(v).clone();
+        if let Ok(id) = postfiat_types::trustline_id(
+            &resolve(&line.account),
+            &resolve(&line.issuer),
+            &resolve(&line.asset_id),
+        ) {
+            replacements.insert(line.trustline_id.clone(), id);
+        }
+    }
+    for bucket in &ledger.vault_bridge_bucket_states {
+        if let Some(asset) = replacements.get(&bucket.asset_id) {
+            let next = postfiat_types::vault_bridge_bucket_id(asset, &bucket.source_domain, &bucket.policy_hash).unwrap();
+            replacements.insert(bucket.bucket_id.clone(), next);
+        }
+    }
+    let mut state = serde_json::to_value(ledger).unwrap();
+    let mut fields = serde_json::to_value(&tx.unsigned).unwrap();
+    for (from, to) in replacements {
+        if from != to {
+            rename(&mut state, &from, &to);
+            rename(&mut fields, &from, &to);
+        }
+    }
+    let mut trial: LedgerState = serde_json::from_value(state).unwrap();
+    // Carry the same committee membership to the fixture genesis. A third-party
+    // checkpoint signed for the historical genesis will still fail verification.
+    let fixture_hash = FastSwapOpaqueHashV1(hex_to_bytes(&genesis_hash(&genesis)).unwrap().try_into().unwrap());
+    for committee in &mut trial.fastswap_committees {
+        committee.domain.chain.genesis_hash = fixture_hash;
+    }
+    for route in &mut trial.pftl_uniswap_routes {
+        if let Some(v2) = &mut route.v2 {
+            let policy = &mut v2.primary_market_policy;
+            let hash = policy.computed_hash();
+            rename(&mut fields, &policy.policy_hash, &hash);
+            policy.policy_hash = hash;
+        }
+    }
+    let account = trial.account_mut(&actor.address).unwrap();
+    account.public_key_hex = Some(bytes_to_hex(&actor.everyday.public_key));
+    account.root_authority = Some(postfiat_types::RootAuthority {
+        epochs: Vec::new(),
+        free_edit: false,
+        protection_fees: 0,
+        root_public_key_hex: actor.root_public.clone(),
+        everyday_scheme: EVERYDAY.algorithm_id().into(),
+        epoch: 1,
+    });
+    let mut unsigned: UnsignedAssetTransaction = serde_json::from_value(fields).unwrap();
+    unsigned.genesis_hash = genesis_hash(&genesis);
+    unsigned.signature_algorithm_id = EVERYDAY.algorithm_id().into();
+    let mut signed = SignedAssetTransaction {
+        unsigned,
+        algorithm_id: EVERYDAY.algorithm_id().into(),
+        public_key_hex: bytes_to_hex(&actor.everyday.public_key),
+        signature_hex: "00".repeat(EVERYDAY.signature_len()),
+    };
+    for _ in 0..3 {
+        signed.unsigned.fee = signed
+            .unsigned
+            .fee
+            .max(minimum_asset_transaction_fee_for_ledger(&trial, &signed));
+    }
+    signed.signature_hex = bytes_to_hex(
+        &postfiat_crypto_provider::signature::sign(
+            EVERYDAY,
+            &actor.everyday.private_key,
+            &everyday_context(1),
+            &signed.unsigned.signing_bytes(),
+        )
+        .unwrap(),
+    );
+    let result = execute(&genesis, &mut trial, &signed);
+    eprintln!(
+        "PROFILE_PROBE\t{}\t{}\t{}\t{}",
+        signed.unsigned.transaction_kind, result.accepted, result.code, result.message
+    );
+}
+
+#[test]
+fn fast_ingress_lifecycle_requires_a_bonded_mint() {
+    let genesis = fixture_genesis("postfiat-local");
+    let key = ml_dsa_65_keygen_from_seed(&[71; 32]);
+    let sender = fixture_address(&key.public_key);
+    let mut ledger = LedgerState::new(vec![fixture_account(
+        &sender,
+        100_000,
+        Some(fixture_public(&key)),
+    )]);
+    let asset = AssetDefinition::new(&genesis.chain_id, &sender, "pfUSDC", 1, 6).unwrap();
+    ledger.nav_assets.push(
+        NavTrackedAsset::new(
+            &asset.asset_id,
+            &sender,
+            &sender,
+            "fixture-profile",
+            "USDC_ATOMS",
+            &sender,
+        )
+        .unwrap(),
+    );
+    ledger.asset_definitions.push(asset.clone());
+    let op = AssetTransactionOperation::VaultBridgeFastIngressLifecycle(
+        postfiat_types::VaultBridgeFastIngressLifecycleOperation {
+            operator: sender,
+            asset_id: asset.asset_id,
+            route_profile_hash: "42".repeat(48),
+            source_assertion_id: "53".repeat(32),
+            source_proof_kind: NAV_PROFILE_VERIFIER_SP1_ARBITRUM_BONDED_V1.into(),
+            source_proof_hash: postfiat_types::pfusdc_ingress_proof_hash_v1(&[1]),
+            source_public_values_hash: postfiat_types::pfusdc_ingress_public_values_hash_v1(&[2]),
+            source_proof_bytes: vec![1],
+            source_public_values: vec![2],
+        },
+    );
+    let tx = signed_asset_transaction_with_minimum_fee(
+        &genesis,
+        &ledger,
+        &key,
+        op.transaction_kind(),
+        1,
+        op,
+    );
+    let result = execute_asset_transaction(&genesis, &mut ledger, &tx, 10);
+    assert_eq!(
+        result.code, "pfusdc_fast_ingress_mint_missing",
+        "{result:?}"
+    );
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+mod appointment_invariants {
+    use super::*;
+    use postfiat_types::root_accounts::{ChainHash, RootAddress, EVERYDAY, ROOT};
+    use postfiat_types::{EverydayKeyAppointment, RootAuthority};
+
+    fn bound(address: &str, key: String) -> Account {
+        let mut account = Account::new(address, 1000, Some(key));
+        account.root_authority = Some(RootAuthority {
+            epochs: Vec::new(),
+            free_edit: false,
+            protection_fees: 0,
+            root_public_key_hex: "12".repeat(64),
+            everyday_scheme: EVERYDAY.algorithm_id().into(),
+            epoch: 1,
+        });
+        account
+    }
+
+    #[test]
+    fn appointment_requires_a_previously_unappointed_key() {
+        let first = RootAddress([1; 32]).to_string();
+        let second = RootAddress([2; 32]).to_string();
+        let key = "00".repeat(EVERYDAY.public_key_len());
+        for (address, epoch) in [(&first, 1), (&second, 0)] {
+            let mut ledger = LedgerState::new(vec![
+                bound(&first, key.clone()),
+                Account::new(&second, 1000, None),
+            ]);
+            initialize_appointment_index(&mut ledger);
+            let op = EverydayKeyAppointment {
+                account: address.clone(), epoch, consent_signature_base64: String::new(),
+                everyday_public_key_base64: "A".repeat(EVERYDAY.public_key_len() / 3 * 4),
+            };
+            let operation = if epoch == 0 {
+                AssetTransactionOperation::AppointEverydayKey(op.clone())
+            } else {
+                AssetTransactionOperation::ReplaceEverydayKey(op.clone())
+            };
+            let tx = SignedAssetTransaction {
+                unsigned: UnsignedAssetTransaction {
+                    chain_id: "test".into(), genesis_hash: "00".repeat(48), protocol_version: 1,
+                    address_namespace: ADDRESS_NAMESPACE.into(), transaction_kind: operation.transaction_kind().into(),
+                    signature_algorithm_id: ROOT.algorithm_id().into(), source: address.clone(),
+                    fee: 400, sequence: epoch + 1, operation,
+                },
+                public_key_hex: "12".repeat(64), signature_hex: String::new(),
+                algorithm_id: ROOT.algorithm_id().into(),
+            };
+            let before = ledger.clone();
+            assert_eq!(
+                crate::root_accounts::apply_control(&mut ledger, &tx, &op, 10)
+                    .unwrap_err()
+                    .0,
+                "everyday_key_in_use"
+            );
+            assert_eq!(before, ledger);
+        }
+    }
+
+    #[test]
+    fn funding_the_protection_reserve_does_not_credit_spendable_balance() {
+        if !root_fixture_enabled() { return; }
+        let genesis = fixture_genesis("sponsorship");
+        let sponsor = ml_dsa_65_keygen_from_seed(&[11;32]);
+        let recipient = ml_dsa_65_keygen_from_seed(&[12;32]);
+        let from = fixture_address(&sponsor.public_key);
+        let to = fixture_address(&recipient.public_key);
+        let mut ledger = LedgerState::new(vec![fixture_account(&from, 1000, None), fixture_account(&to, 100, None)]);
+        initialize_appointment_index(&mut ledger);
+        let op = AssetTransactionOperation::FundProtection(postfiat_types::FundProtection {funder: from.clone(), recipient: to.clone(), amount: 100});
+        let signed = signed_asset_transaction_with_minimum_fee(&genesis, &ledger, &sponsor, "fund_protection", 1, op);
+        assert!(execute_asset_transaction(&genesis, &mut ledger, &signed, 1).accepted);
+        let receiver = ledger.account(&to).unwrap();
+        assert_eq!(receiver.balance, 100);
+        assert_eq!(receiver.root_authority.as_ref().unwrap().protection_fees, 100);
+        assert_eq!(ledger.account(&from).unwrap().balance, 900 - signed.unsigned.fee);
+    }
+
+    #[test]
+    fn root_destinations_require_the_genesis_address_width() {
+        let mut genesis = Genesis::new("test");
+        let legacy = format!("pf{}", "ab".repeat(20));
+        let root = RootAddress([0xab; 32]).to_string();
+        for (profile, valid, invalid) in [
+            (None, &legacy, &root),
+            (Some(ChainHash::Sha3_384), &root, &legacy),
+        ] {
+            genesis.root_account_hash = profile;
+            assert!(destination_address_rejection_for_genesis(&genesis, &[("to", valid)]).is_none());
+            assert!(destination_address_rejection_for_genesis(&genesis, &[("to", invalid)]).is_some());
+        }
+    }
+
+    #[test]
+    fn owned_unwrap_follows_the_current_appointment() {
+        let address = RootAddress([3; 32]).to_string();
+        let prior = "aa".repeat(EVERYDAY.public_key_len());
+        let current = "bb".repeat(EVERYDAY.public_key_len());
+        let mut ledger = LedgerState::new(vec![bound(&address, current.clone())]);
+        initialize_appointment_index(&mut ledger);
+        ledger.owned_objects.push(postfiat_types::OwnedObject {
+            owner_address: Some(address.clone()), owner_pubkey_hex: prior.clone(),
+            id: "test-object".into(), version: 1, value: 10, asset: OWNED_NATIVE_ASSET.into(),
+        });
+        let before = ledger.clone();
+        assert_eq!(unwrap_from_owned(&mut ledger, "test-object", &prior, &address), Err(OwnedTransferError::NotOwner));
+        assert_eq!(before, ledger);
+        assert_eq!(unwrap_from_owned(&mut ledger, "test-object", &current, &address), Ok(10));
+    }
+
+    #[test]
+    fn historical_fixture_override_restores_on_scope_exit() {
+        let before = HISTORICAL_FIXTURE.get();
+        {
+            let _scope = pin_historical_fixture();
+            assert!(HISTORICAL_FIXTURE.get());
+        }
+        assert_eq!(before, HISTORICAL_FIXTURE.get());
+    }
+}

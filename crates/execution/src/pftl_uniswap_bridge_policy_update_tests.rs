@@ -47,18 +47,18 @@ fn bridge_policy_committee(genesis: &Genesis, epoch: u64, seeds: &[u8]) -> FastS
 }
 
 fn bridge_policy_fixture() -> BridgePolicyFixture {
-    let genesis = Genesis::new("postfiat-local");
+    let genesis = fixture_genesis("postfiat-local");
     let issuer_key = ml_dsa_65_keygen_from_seed(&[0x61; 32]);
     let reserve_key = ml_dsa_65_keygen_from_seed(&[0x62; 32]);
-    let issuer = address_from_public_key(&issuer_key.public_key);
-    let reserve = address_from_public_key(&reserve_key.public_key);
+    let issuer = fixture_address(&issuer_key.public_key);
+    let reserve = fixture_address(&reserve_key.public_key);
     let mut ledger = LedgerState::new(vec![
-        Account::new(
+        fixture_account(
             issuer.clone(),
             100_000,
             Some(bytes_to_hex(&issuer_key.public_key)),
         ),
-        Account::new(
+        fixture_account(
             reserve.clone(),
             100_000,
             Some(bytes_to_hex(&reserve_key.public_key)),

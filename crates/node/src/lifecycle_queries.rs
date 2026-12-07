@@ -732,7 +732,36 @@ fn preflight_faucet_key_output_path(data_dir: &Path, key_path: &Path) -> io::Res
     Ok(())
 }
 
-fn read_public_faucet_account_file(path: &Path, faucet_balance: u64) -> io::Result<Account> {
+#[cfg(feature = "new-devnet-accounts")]
+pub(super) fn root_faucet_account(
+    hash: postfiat_types::root_accounts::ChainHash,
+    public_key: &[u8],
+    balance: u64,
+) -> io::Result<Account> {
+    use postfiat_types::root_accounts::{RootAddress, EVERYDAY};
+    let root = public_key.try_into().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid faucet root public key length",
+        )
+    })?;
+    let mut account = Account::new(RootAddress::derive(hash, root).to_string(), balance, None);
+    account.root_authority = Some(postfiat_types::RootAuthority {
+        epochs: Vec::new(),
+        free_edit: false,
+        protection_fees: 0,
+        root_public_key_hex: bytes_to_hex(public_key),
+        everyday_scheme: EVERYDAY.algorithm_id().into(),
+        epoch: 0,
+    });
+    Ok(account)
+}
+
+fn read_public_faucet_account_file(
+    path: &Path,
+    faucet_balance: u64,
+    _genesis: &Genesis,
+) -> io::Result<Account> {
     let text = read_bounded_json_text_file(path, "faucet account file")?;
     let value: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
         io::Error::new(
@@ -778,13 +807,27 @@ fn read_public_faucet_account_file(path: &Path, faucet_balance: u64) -> io::Resu
             format!("faucet account file public_key_hex has invalid hex: {error}"),
         )
     })?;
-    ml_dsa_65_validate_public_key(&public_key).map_err(|error| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("faucet account file public_key_hex is invalid ML-DSA-65: {error}"),
-        )
-    })?;
-    let derived_address = address_from_public_key(&public_key);
+    let legacy = || {
+        ml_dsa_65_validate_public_key(&public_key).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("faucet account file public_key_hex is invalid ML-DSA-65: {error}"),
+            )
+        })?;
+        Ok::<_, io::Error>(Account::new(
+            address_from_public_key(&public_key),
+            faucet_balance,
+            Some(bytes_to_hex(&public_key)),
+        ))
+    };
+    #[cfg(feature = "new-devnet-accounts")]
+    let account = match _genesis.root_account_hash {
+        Some(hash) => root_faucet_account(hash, &public_key, faucet_balance)?,
+        None => legacy()?,
+    };
+    #[cfg(not(feature = "new-devnet-accounts"))]
+    let account = legacy()?;
+    let derived_address = &account.address;
     if let Some(address_value) = object.get("address") {
         let address = address_value.as_str().ok_or_else(|| {
             io::Error::new(
@@ -801,15 +844,13 @@ fn read_public_faucet_account_file(path: &Path, faucet_balance: u64) -> io::Resu
             ));
         }
     }
-    Ok(Account::new(
-        derived_address,
-        faucet_balance,
-        Some(bytes_to_hex(&public_key)),
-    ))
+    Ok(account)
 }
 
 enum FaucetKeyWrite<'a> {
     None,
+    #[cfg(feature = "new-devnet-accounts")]
+    Root(&'a Path, &'a postfiat_rpc_sdk::root_accounts::RootBackup),
     OutsideDataDir(&'a Path, &'a DevKeyFile),
     LegacyTestFixture(&'a Path, &'a DevKeyFile),
 }
@@ -833,6 +874,11 @@ fn finish_init_with_genesis(
     write_faucet_account_file(&data_dir.join(FAUCET_ACCOUNT_FILE), &faucet_account)?;
     match faucet_key_write {
         FaucetKeyWrite::None => {}
+        #[cfg(feature = "new-devnet-accounts")]
+        FaucetKeyWrite::Root(path, backup) => {
+            let bytes = zeroize::Zeroizing::new(serde_json::to_vec(backup).map_err(invalid_data)?);
+            crate::storage_commit::atomic_write_private_key_bytes(path, &bytes)?;
+        }
         FaucetKeyWrite::OutsideDataDir(key_path, faucet_key) => {
             ensure_faucet_key_path_outside_data_dir(&data_dir, key_path)?;
             write_key_file(key_path, faucet_key)?;
@@ -881,6 +927,42 @@ fn finish_init_with_genesis(
     status(NodeOptions { data_dir })
 }
 
+#[cfg(feature = "new-devnet-accounts")]
+fn init_with_generated_root_faucet(
+    data_dir: PathBuf,
+    node_id: String,
+    genesis: Genesis,
+    balance: u64,
+    hash: postfiat_types::root_accounts::ChainHash,
+    path: &Path,
+) -> io::Result<StatusReport> {
+    use postfiat_rpc_sdk::root_accounts::{Domain, RootBackup};
+    let domain = Domain {
+        chain_id: genesis.chain_id.clone(),
+        chain_hash: hash,
+        genesis: hex_to_bytes(&genesis_hash(&genesis))
+            .map_err(invalid_data)?
+            .try_into()
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid genesis digest length")
+            })?,
+        protocol_version: genesis.protocol_version,
+    };
+    let backup =
+        RootBackup::generate(&domain).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let public = backup
+        .public_key(&domain)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let account = root_faucet_account(hash, &public, balance)?;
+    finish_init_with_genesis(
+        data_dir,
+        node_id,
+        genesis,
+        account,
+        FaucetKeyWrite::Root(path, &backup),
+    )
+}
+
 pub(super) fn init_with_genesis_and_faucet(
     data_dir: PathBuf,
     node_id: String,
@@ -895,6 +977,10 @@ pub(super) fn init_with_genesis_and_faucet(
         )),
         GenesisFaucetKeyTarget::WriteOutsideDataDir(key_path) => {
             preflight_faucet_key_output_path(&data_dir, &key_path)?;
+            #[cfg(feature = "new-devnet-accounts")]
+            if let Some(hash) = genesis.root_account_hash {
+                return init_with_generated_root_faucet(data_dir, node_id, genesis, faucet_balance, hash, &key_path);
+            }
             let mut faucet_key = create_dev_key_file()?;
             let faucet_account = Account::new(
                 faucet_key.address.clone(),
@@ -912,7 +998,7 @@ pub(super) fn init_with_genesis_and_faucet(
             result
         }
         GenesisFaucetKeyTarget::PublicAccountFile(account_path) => {
-            let faucet_account = read_public_faucet_account_file(&account_path, faucet_balance)?;
+            let faucet_account = read_public_faucet_account_file(&account_path, faucet_balance, &genesis)?;
             finish_init_with_genesis(
                 data_dir,
                 node_id,
@@ -930,6 +1016,18 @@ pub(super) fn init_with_genesis(
     genesis: Genesis,
 ) -> io::Result<StatusReport> {
     let faucet_balance = validate_genesis_for_init(&genesis)?;
+    #[cfg(feature = "new-devnet-accounts")]
+    if let Some(hash) = genesis.root_account_hash {
+        let path = data_dir.join(FAUCET_KEY_FILE);
+        return init_with_generated_root_faucet(
+            data_dir,
+            node_id,
+            genesis,
+            faucet_balance,
+            hash,
+            &path,
+        );
+    }
     let mut faucet_key = create_dev_key_file()?;
     let faucet_account = Account::new(
         faucet_key.address.clone(),
@@ -953,6 +1051,7 @@ pub(super) fn init_with_genesis(
 pub fn genesis_ledger_state(genesis: &Genesis, faucet_account: Account) -> io::Result<LedgerState> {
     validate_genesis_faucet_balance(&faucet_account, genesis)?;
     let mut ledger = LedgerState::new(vec![faucet_account]);
+    ledger.everyday_key_owners = genesis.root_account_hash.map(|_| Default::default());
     ledger.external_lanes = genesis.genesis_external_lane_states();
     Ok(ledger)
 }
@@ -963,6 +1062,25 @@ pub(super) fn validate_genesis_faucet_balance(
     account: &Account,
     genesis: &Genesis,
 ) -> io::Result<()> {
+    #[cfg(feature = "new-devnet-accounts")]
+    match (genesis.root_account_hash, &account.root_authority) {
+        (None, None) => {}
+        (Some(hash), Some(root)) => {
+            let key = hex_to_bytes(&root.root_public_key_hex).map_err(invalid_data)?;
+            if root_faucet_account(hash, &key, account.balance)? != *account {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "faucet account does not match the genesis root hash",
+                ));
+            }
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "faucet account does not match the genesis account profile",
+            ))
+        }
+    }
     let expected = genesis
         .genesis_faucet_balance_atoms()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -2448,12 +2566,12 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
     }
     let operation: AssetTransactionOperation =
         serde_json::from_str(&options.operation_json).map_err(invalid_data)?;
-    operation
-        .validate()
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
+    let scheme = genesis.account_signature_scheme(operation.is_root_control());
+    operation
+        .validate_for_signer(scheme.algorithm_id())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let ledger = admission_base_ledger(&store)?;
     let mempool = admission_snapshot(&store)?;
     let source_not_found = || {
@@ -2490,37 +2608,62 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
     // keeps the ledger after the executable mempool.
     let admission_view =
         is_export || asset_execution_compatibility.asset_gate_v1_active(block_height);
-    let orchard_balances = if admission_view {
-        store
-            .read_shielded()?
-            .orchard
-            .map_or_else(Vec::new, |pool| pool.asset_orchard_balances)
-    } else {
-        crate::mempool_proposals::pending_asset_orchard_balances(&store, &mempool)?
-    };
-    let stage = if admission_view {
-        PendingStage::Assets
-    } else {
-        PendingStage::Offers
-    };
-    let quote_ledger = mempool
-        .checkpoint(
+    let quote_ledger = if operation.is_root_control() {
+        if genesis.root_account_hash.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "root_profile_inactive",
+            ));
+        }
+        let (overlay, active) = crate::mempool_proposals::protective_control_view(
+            &genesis,
             &ledger,
-            &PendingExecution {
-                genesis: &genesis,
-                block_height,
-                compatibility: asset_execution_compatibility,
-                orchard_balances: &orchard_balances,
-            },
-            stage,
-        )
-        .map_err(|stale| {
-            if admission_view {
-                stale.into_error("asset fee quote")
-            } else {
-                stale.into_error_with_code("mempool dry-run")
-            }
-        })?;
+            &mempool.pending_asset_transactions,
+            block_height,
+            asset_execution_compatibility,
+        );
+        if mempool.pending_asset_transactions.iter().any(|entry| {
+            entry.transaction.unsigned.source == options.source && active.contains(&entry.tx_id)
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "account already has a pending root control",
+            ));
+        }
+        std::sync::Arc::new(overlay)
+    } else {
+        let orchard_balances = if admission_view {
+            store
+                .read_shielded()?
+                .orchard
+                .map_or_else(Vec::new, |pool| pool.asset_orchard_balances)
+        } else {
+            crate::mempool_proposals::pending_asset_orchard_balances(&store, &mempool)?
+        };
+        let stage = if admission_view {
+            PendingStage::Assets
+        } else {
+            PendingStage::Offers
+        };
+        mempool
+            .checkpoint(
+                &ledger,
+                &PendingExecution {
+                    genesis: &genesis,
+                    block_height,
+                    compatibility: asset_execution_compatibility,
+                    orchard_balances: &orchard_balances,
+                },
+                stage,
+            )
+            .map_err(|stale| {
+                if admission_view {
+                    stale.into_error("asset fee quote")
+                } else {
+                    stale.into_error_with_code("mempool dry-run")
+                }
+            })?
+    };
     let sender = match quote_ledger.account(&options.source) {
         Some(sender) => sender,
         None if is_export => return Err(source_not_found()),
@@ -2545,6 +2688,12 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
                 "sequence must be nonzero",
             ));
         }
+        None if operation.is_root_control() => sender
+            .root_authority
+            .as_ref()
+            .map_or(0, |a| a.epoch)
+            .checked_add(1)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "root sequence overflow"))?,
         None => mempool.next_sequence(&options.source, base_sequence.unwrap_or(sender.sequence))?,
     };
     let mempool_pending_for_sender = mempool.count(&options.source);
@@ -2577,10 +2726,26 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
         fee = minimum_fee;
     };
 
-    let sender_balance_after_fee = sender.balance.checked_sub(minimum_fee);
-    let sender_meets_reserve_after_fee = sender_balance_after_fee.is_some_and(|balance| {
-        balance >= postfiat_execution::required_account_reserve(&options.source)
-    });
+    let root_control = operation.is_root_control();
+    let prepaid = operation.can_use_prepaid_edit()
+        && sender
+            .root_authority
+            .as_ref()
+            .is_some_and(|authority| authority.free_edit);
+    let minimum_fee = if prepaid { 0 } else { minimum_fee };
+    let spendable_fee = operation
+        .spendable_fee(sender, minimum_fee)
+        .map_err(|code| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{code}: replacement requires {minimum_fee} protected atoms"),
+            )
+        })?;
+    let sender_balance_after_fee = sender.balance.checked_sub(spendable_fee);
+    let sender_meets_reserve_after_fee = (root_control && spendable_fee == 0)
+        || sender_balance_after_fee.is_some_and(|balance| {
+            balance >= postfiat_execution::required_account_reserve(&options.source)
+        });
     let sequence_source = if options.sequence.is_some() {
         "explicit".to_string()
     } else {
@@ -4233,12 +4398,33 @@ pub fn owned_objects(options: OwnedObjectsOptions) -> io::Result<OwnedObjectsRep
             format!("owner_public_key_hex must be valid hex: {error}"),
         )
     })?;
-    ml_dsa_65_validate_public_key(&owner_public_key).map_err(|error| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("owner_public_key_hex is not a valid ML-DSA-65 public key: {error}"),
+    let legacy_key = || {
+        ml_dsa_65_validate_public_key(&owner_public_key).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("owner_public_key_hex is not a valid ML-DSA-65 public key: {error}"),
+            )
+        })
+    };
+    #[cfg(feature = "new-devnet-accounts")]
+    if postfiat_types::root_accounts::is_everyday_public_key_len(owner_public_key.len()) {
+        let genesis = NodeStore::try_new(&options.data_dir)?.read_genesis()?;
+        if genesis.root_account_hash.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "everyday object key requires root accounts",
+            ));
+        }
+        postfiat_crypto_provider::signature::validate_public_key(
+            postfiat_types::root_accounts::EVERYDAY,
+            &owner_public_key,
         )
-    })?;
+        .map_err(invalid_data)?;
+    } else {
+        legacy_key()?;
+    }
+    #[cfg(not(feature = "new-devnet-accounts"))]
+    legacy_key()?;
     if let Some(asset) = options.asset.as_ref() {
         validate_query_text_field("asset", asset)?;
     }
@@ -4266,6 +4452,15 @@ pub fn owned_objects(options: OwnedObjectsOptions) -> io::Result<OwnedObjectsRep
     // ledger and the tip read below belong to one commit.
     recover_ordered_commit_journal_locked(&store, &commit_lock)?;
     let genesis = store.read_genesis()?;
+    if genesis.root_account_hash.is_some()
+        && owner_public_key.len() != postfiat_types::root_accounts::EVERYDAY.public_key_len()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected the root account's everyday public key",
+        ));
+    }
+
     let ledger = read_fastpay_ledger(&store)?;
     let tip = read_chain_tip_or_reconstruct_for_genesis_read_only(&store, &genesis)?;
     // Only on request: a gateway that groups answers by everything but
@@ -4287,17 +4482,28 @@ pub fn owned_objects(options: OwnedObjectsOptions) -> io::Result<OwnedObjectsRep
         (None, None)
     };
     drop(commit_lock);
-    let mut objects = ledger
-        .owned_objects
-        .into_iter()
-        .filter(|object| {
-            object.owner_pubkey_hex == options.owner_public_key_hex
-                && options
-                    .asset
-                    .as_ref()
-                    .is_none_or(|asset| object.asset == *asset)
-        })
-        .collect::<Vec<_>>();
+    let mut objects = {
+        let matches_owner =
+            postfiat_execution::owned_object_filter(&ledger, &options.owner_public_key_hex);
+        ledger
+            .owned_objects
+            .iter()
+            .filter(|object| {
+                matches_owner(object)
+                    && options
+                        .asset
+                        .as_ref()
+                        .is_none_or(|asset| object.asset == *asset)
+            })
+            .cloned()
+            .map(|mut object| {
+                object
+                    .owner_pubkey_hex
+                    .clone_from(&options.owner_public_key_hex);
+                object
+            })
+            .collect::<Vec<_>>()
+    };
     objects.sort_by(|left, right| {
         left.asset
             .cmp(&right.asset)
@@ -4702,11 +4908,14 @@ pub fn fastpay_fee_quote(options: FastPayFeeQuoteOptions) -> io::Result<FastPayF
         (0, 0, 0, 0, 0)
     };
     let owner_current_object_count = match options.owner_pubkey_hex.as_deref() {
-        Some(pubkey_hex) => ledger
-            .owned_objects
-            .iter()
-            .filter(|object| object.owner_pubkey_hex == pubkey_hex)
-            .count() as u64,
+        Some(pubkey_hex) => {
+            let matches_owner = postfiat_execution::owned_object_filter(&ledger, pubkey_hex);
+            ledger
+                .owned_objects
+                .iter()
+                .filter(|object| matches_owner(object))
+                .count() as u64
+        }
         None => 0,
     };
     let global_current_object_count = ledger.owned_objects.len() as u64;
@@ -5502,7 +5711,10 @@ pub(super) fn validate_owner_public_key_hex(value: &str) -> io::Result<()> {
         ));
     }
     let expected_len = ML_DSA_65_PUBLIC_KEY_BYTES * 2;
-    if value.len() != expected_len {
+    if value.len() != expected_len
+        && !(value.len().is_multiple_of(2)
+            && postfiat_types::root_accounts::is_everyday_public_key_len(value.len() / 2))
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(

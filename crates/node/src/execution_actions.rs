@@ -99,7 +99,7 @@ pub(super) fn execute_fastlane_primary_for_chain_with_compatibility(
         ledger,
         transaction,
         block_height,
-        compatibility,
+        compatibility.with_account_profile(genesis),
     )
 }
 
@@ -123,6 +123,32 @@ pub(super) fn execute_transparent_batch(
     )
 }
 
+// Receipts stay in wire order for archive indexing. Protective edits execute
+// against parent state before any ordinary account transaction.
+fn protective_receipts(
+    genesis: &Genesis,
+    ledger: &mut LedgerState,
+    batch: &TransactionBatch,
+    height: u64,
+    compatibility: AssetExecutionCompatibility,
+) -> std::collections::VecDeque<Receipt> {
+    batch
+        .asset_transactions
+        .iter()
+        .filter(|tx| tx.unsigned.operation.is_root_control())
+        .map(|tx| {
+            execute_asset_transaction_with_compatibility_and_orchard(
+                genesis,
+                ledger,
+                tx,
+                height,
+                compatibility,
+                &[],
+            )
+        })
+        .collect()
+}
+
 pub(super) fn execute_transparent_batch_with_orchard(
     genesis: &Genesis,
     governance: &GovernanceState,
@@ -135,6 +161,7 @@ pub(super) fn execute_transparent_batch_with_orchard(
     let compatibility =
         transparent_block_fee_claim_compatibility(asset_execution_compatibility, governance);
     migrate_nfts_to_keyed_state_if_needed(ledger, block_height, compatibility);
+    let mut protective = protective_receipts(genesis, ledger, batch, block_height, compatibility);
     let mut receipts = Vec::with_capacity(batch.transaction_count());
     for transfer in &batch.transactions {
         let receipt = execute_transfer_with_compatibility(
@@ -171,6 +198,14 @@ pub(super) fn execute_transparent_batch_with_orchard(
         ));
     }
     for transaction in &batch.asset_transactions {
+        if transaction.unsigned.operation.is_root_control() {
+            receipts.push(
+                protective
+                    .pop_front()
+                    .expect("one receipt per protective edit"),
+            );
+            continue;
+        }
         let receipt =
             governed_vault_bridge_route_rejection(transaction, governance, ledger, block_height)
                 .unwrap_or_else(|| {
@@ -701,6 +736,7 @@ pub(super) fn execute_transparent_batch_for_archive_replay(
     let block_height = block.header.height;
     migrate_nfts_to_keyed_state_if_needed(ledger, block_height, compatibility);
 
+    let mut protective = protective_receipts(genesis, ledger, batch, block_height, compatibility);
     let mut receipts = Vec::with_capacity(batch.transaction_count());
     for transfer in &batch.transactions {
         let receipt = execute_transfer_with_compatibility(
@@ -737,6 +773,14 @@ pub(super) fn execute_transparent_batch_for_archive_replay(
         ));
     }
     for transaction in &batch.asset_transactions {
+        if transaction.unsigned.operation.is_root_control() {
+            receipts.push(
+                protective
+                    .pop_front()
+                    .expect("one receipt per protective edit"),
+            );
+            continue;
+        }
         let receipt_index = receipts.len();
         let receipt = execute_asset_transaction_for_archive_replay(
             genesis,
@@ -1868,6 +1912,9 @@ pub(super) fn execute_governance_batch_with_replay(
                         postfiat_execution::FastPayRecoveryGovernanceOutcomeV1::Bootstrapped => (
                             "fastpay_recovery_bootstrap_applied",
                             "FastPay recovery governance bootstrap applied",
+                        ),
+                        postfiat_execution::FastPayRecoveryGovernanceOutcomeV1::RetirementScheduled => (
+                            "fastpay_scheme_retirement_scheduled", "FastPay signature suite retirement scheduled",
                         ),
                         postfiat_execution::FastPayRecoveryGovernanceOutcomeV1::CommitteeRotated => (
                             "fastpay_recovery_committee_rotated",
@@ -4687,6 +4734,14 @@ pub(super) fn execute_orchard_deposit_shielded_action(
     index: usize,
     payload: &OrchardDepositActionPayload,
 ) -> Receipt {
+    if let Err(error) = check_native_orchard_deposit_launch(genesis) {
+        let code = "orchard_private_pool_disabled_at_launch";
+        return Receipt::rejected(
+            shielded_action_rejection_id(batch_id, index, code),
+            code,
+            error.to_string(),
+        );
+    }
     if let Err(error) = validate_orchard_deposit_payload(payload) {
         return Receipt::rejected(
             shielded_action_rejection_id(batch_id, index, "orchard_deposit_bad_payload"),
@@ -4983,9 +5038,11 @@ pub(super) fn execute_asset_orchard_private_egress_action(
         );
     }
     let sound_circuits_active = compatibility.asset_orchard_sound_circuits_v1_active(block_height);
-    if let Err(error) =
-        validate_asset_orchard_private_egress_payload_for_cutover(payload, sound_circuits_active)
-    {
+    if let Err(error) = validate_asset_orchard_private_egress_payload_for_cutover(
+        genesis,
+        payload,
+        sound_circuits_active,
+    ) {
         return Receipt::rejected(
             shielded_action_rejection_id(
                 batch_id,

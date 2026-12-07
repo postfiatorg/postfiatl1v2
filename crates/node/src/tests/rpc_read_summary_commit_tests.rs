@@ -64,6 +64,7 @@ impl SummaryChain {
         let keys = read_validator_key_file(&dir.join(VALIDATOR_KEYS_FILE)).expect("keys");
         let mut ledger = store.read_ledger().expect("ledger");
         ledger.fastpay_recovery_policy = Some(postfiat_types::FastPayRecoveryPolicyV1 {
+            retired_schemes: Default::default(),
             schema: postfiat_types::FASTPAY_RECOVERY_POLICY_SCHEMA_V1.to_string(),
             activation_height: 1,
             max_validity_blocks: 20,

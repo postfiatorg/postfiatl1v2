@@ -277,6 +277,7 @@ fn owned_inventory_revision_on_every_page_and_on_the_non_transactional_store() {
     let mut ledger = store.read_ledger().unwrap();
     for index in 0..3u64 {
         ledger.owned_objects.push(postfiat_types::OwnedObject {
+            owner_address: None,
             id: format!("{index:064x}"),
             version: 1,
             owner_pubkey_hex: owner_hex.clone(),
@@ -297,6 +298,7 @@ fn owned_inventory_revision_on_every_page_and_on_the_non_transactional_store() {
     let mut order = postfiat_types::OwnedTransferOrderV3 {
         domain: owned_certificate_domain_v3(&data_dir).unwrap(),
         recovery: postfiat_types::FastPayOrderRecoveryV1 {
+            owner_key_epoch: None,
             schema: postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.into(),
             committee_epoch: 1,
             lock_id: "00".repeat(48),

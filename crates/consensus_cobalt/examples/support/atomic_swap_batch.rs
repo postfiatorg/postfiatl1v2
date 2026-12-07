@@ -99,6 +99,7 @@ pub fn build_atomic_swap_batch(
         chain_id: cobalt_domain.chain_id.clone(),
         genesis_hash: cobalt_domain.genesis_hash.clone(),
         protocol_version: cobalt_domain.protocol_version,
+        root_accounts: false,
     };
     let available = build_mixed_transaction_batch_with_atomic_swaps(
         &domain,

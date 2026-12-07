@@ -781,6 +781,7 @@ mod rpc_serve_request_tests {
         let owner_pubkey_hex = postfiat_crypto_provider::bytes_to_hex(&owner.public_key);
         let mut ledger = store.read_ledger().expect("read RPC fixture ledger");
         ledger.fastpay_recovery_policy = Some(postfiat_types::FastPayRecoveryPolicyV1 {
+            retired_schemes: Default::default(),
             schema: postfiat_types::FASTPAY_RECOVERY_POLICY_SCHEMA_V1.to_string(),
             activation_height: 1,
             max_validity_blocks: 20,
@@ -807,6 +808,7 @@ mod rpc_serve_request_tests {
             .expect("build RPC recovery committee"),
         );
         ledger.owned_objects.push(postfiat_types::OwnedObject {
+            owner_address: None,
             id: "fastpay-v3-rpc-input".to_string(),
             version: 7,
             owner_pubkey_hex: owner_pubkey_hex.clone(),
@@ -819,6 +821,7 @@ mod rpc_serve_request_tests {
             domain: postfiat_node::owned_certificate_domain_v3(&root)
                 .expect("read v3 certificate domain"),
             recovery: postfiat_types::FastPayOrderRecoveryV1 {
+                owner_key_epoch: None,
                 schema: postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
                 committee_epoch: 1,
                 lock_id: "00".repeat(48),
@@ -1162,6 +1165,7 @@ mod rpc_serve_request_tests {
             .collect::<Vec<_>>();
         let mut ledger = store.read_ledger().expect("read ledger");
         ledger.fastpay_recovery_policy = Some(postfiat_types::FastPayRecoveryPolicyV1 {
+            retired_schemes: Default::default(),
             schema: postfiat_types::FASTPAY_RECOVERY_POLICY_SCHEMA_V1.to_string(),
             activation_height: 1,
             max_validity_blocks: 20,
@@ -2519,7 +2523,7 @@ mod rpc_serve_request_tests {
             .with_param("order_json_gzip_base64", encoded)
             .expect("compressed param");
         assert_eq!(
-            rpc_owned_sign_order_json(&compressed).expect("compressed order"),
+            rpc_owned_sign_order_json(&compressed, false).expect("compressed order"),
             order_json
         );
 
@@ -2527,7 +2531,7 @@ mod rpc_serve_request_tests {
             .with_param("order_json", order_json)
             .expect("legacy param");
         assert_eq!(
-            rpc_owned_sign_order_json(&legacy).expect("legacy order"),
+            rpc_owned_sign_order_json(&legacy, false).expect("legacy order"),
             order_json
         );
     }

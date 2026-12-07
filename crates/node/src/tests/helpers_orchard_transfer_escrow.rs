@@ -1031,6 +1031,7 @@
         cases.push(("reserves", ledger));
         let mut ledger = LedgerState::empty();
         ledger.fast_lane_deposit_receipts.push(FastLaneDepositReceiptV1 {
+            owner_address: None,
             deposit_id: postfiat_types::FastSwapDepositIdV1([23; 48]),
             accepted: true,
             code: "fastlane_deposit_accepted".to_owned(),
@@ -1095,6 +1096,7 @@
         cases.push(("activation height", ledger));
 
         let recovery_policy = FastPayRecoveryPolicyV1 {
+            retired_schemes: Default::default(),
             schema: FASTPAY_RECOVERY_POLICY_SCHEMA_V1.to_string(),
             activation_height: 90,
             max_validity_blocks: 20,
@@ -1140,6 +1142,7 @@
                     registry_id: "34".repeat(48),
                 },
                 recovery: FastPayOrderRecoveryV1 {
+                    owner_key_epoch: None,
                     schema: FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
                     committee_epoch: 1,
                     lock_id: lock_id.clone(),
@@ -1396,6 +1399,7 @@
             .expect("native offer"),
         );
         ledger.owned_objects.push(OwnedObject {
+            owner_address: None,
             id: "owned-native".to_owned(),
             version: 1,
             owner_pubkey_hex: "owner-key".to_owned(),
@@ -1451,6 +1455,7 @@
 
         let mut non_native = LedgerState::new(vec![Account::new("pfaccount", 1, None)]);
         non_native.owned_objects.push(OwnedObject {
+            owner_address: None,
             id: "issued-owned".to_string(),
             version: 1,
             owner_pubkey_hex: "owner-key".to_string(),
@@ -1477,6 +1482,7 @@
             let mut property_ledger =
                 LedgerState::new(vec![Account::new("property-account", account_value, None)]);
             property_ledger.owned_objects.push(OwnedObject {
+                owner_address: None,
                 id: format!("property-owned-{iteration}"),
                 version: 1,
                 owner_pubkey_hex: "owner-key".to_string(),
@@ -1985,6 +1991,7 @@
         let mut unsupported_owned = LedgerState::empty();
         unsupported_owned.asset_definitions.push(asset.clone());
         unsupported_owned.owned_objects.push(OwnedObject {
+            owner_address: None,
             id: "issued-owned-object".to_string(),
             version: 1,
             owner_pubkey_hex: "owner-key".to_string(),

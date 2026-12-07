@@ -60,6 +60,7 @@ fn signed_offer_prune(
     };
     let signature = ml_dsa_65_sign(&key.private_key, &unsigned.signing_bytes()).expect("sign");
     let account = Account {
+        root_authority: None,
         address,
         balance: 10_000_000,
         sequence: 0,
@@ -215,6 +216,7 @@ fn review_key(seed: u8) -> ReviewKey {
 
 fn review_account(key: &ReviewKey) -> Account {
     Account {
+        root_authority: None,
         address: key.address.clone(),
         balance: 10_000_000,
         sequence: 0,

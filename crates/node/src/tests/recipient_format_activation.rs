@@ -414,6 +414,20 @@ fn orchard_deposit_funding_transfer_stays_on_plain_execute_transfer() {
     ]);
     let funding =
         recipient_format_signed_transfer(&genesis, &sender_key_file, FEE_COLLECTOR_ADDRESS, 64, 1);
+    #[cfg(feature = "new-devnet-accounts")]
+    {
+        let mut root_genesis = genesis.clone();
+        root_genesis.root_account_hash = Some(postfiat_types::root_accounts::ChainHash::Sha3_384);
+        let mut accounts = ledger.clone();
+        let mut shielded = ShieldedState::empty();
+        let before = shielded.clone();
+        let receipt = crate::execution_actions::execute_orchard_deposit_shielded_action(&root_genesis, &mut accounts, &mut shielded, "launch", 0,
+            &OrchardDepositActionPayload { action_json: String::new(), funding_transfer: funding.clone(), amount: 64, fee: 0, policy_id: String::new(), disclosure_hash: String::new() });
+        assert_eq!(receipt.code, "orchard_private_pool_disabled_at_launch");
+        assert!(receipt.message.contains("private pool launch setting"));
+        assert_eq!(accounts, ledger);
+        assert_eq!(shielded, before);
+    }
     let activation = u64::from(RECIPIENT_FORMAT_NODE_ACTIVATION_HEIGHT);
     let mut governance = GovernanceState::new(1);
     governance.apply(recipient_format_amendment(

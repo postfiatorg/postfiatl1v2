@@ -723,6 +723,14 @@ pub fn orchard_test_vector(
     })
 }
 
+fn check_native_orchard_deposit_launch(genesis: &Genesis) -> io::Result<()> {
+    if genesis.root_account_hash.is_some() {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied,
+            "native Orchard deposits are disabled by the root-profile private pool launch setting"));
+    }
+    Ok(())
+}
+
 pub fn create_orchard_deposit_action(
     options: OrchardDepositActionOptions,
 ) -> io::Result<OrchardDepositActionReport> {
@@ -740,6 +748,7 @@ pub fn create_orchard_deposit_action(
 
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
+    check_native_orchard_deposit_launch(&genesis)?;
     let ledger = store.read_ledger()?;
     let shielded = store.read_shielded()?;
     let anchor = orchard_latest_retained_anchor(&shielded, ORCHARD_DEFAULT_POOL_ID)?;
@@ -973,15 +982,12 @@ pub fn create_asset_orchard_ingress(
     let genesis = store.read_genesis()?;
     let ledger = store.read_ledger()?;
     let mempool = store.read_mempool()?;
-    let key_file = read_key_file(&options.key_file)?;
-    let source = key_file.address.clone();
-    let source_account = ledger.account(&source).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("source account `{source}` not found"),
-        )
-    })?;
-    let sequence = next_pending_sender_sequence(&mempool, &source, source_account.sequence)?;
+    let legacy_source = if genesis.root_account_hash.is_none() {
+        let source = read_key_file(&options.key_file)?.address.clone();
+        let committed = ledger.account(&source).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("source account `{source}` not found")))?.sequence;
+        let sequence = next_pending_sender_sequence(&mempool, &source, committed)?;
+        Some((source, sequence))
+    } else { None };
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
     let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
     let quote_ledger = ledger_after_executable_mempool(
@@ -992,6 +998,25 @@ pub fn create_asset_orchard_ingress(
         asset_execution_compatibility,
         &crate::mempool_proposals::pending_asset_orchard_balances(&store, &mempool)?,
     )?;
+    #[cfg(feature = "new-devnet-accounts")]
+    let appointment = if let Some(index) = &quote_ledger.everyday_key_owners {
+        let backup = crate::block_replay_wallet::read_everyday_backup(&options.key_file)?;
+        let key = backup.restore().map_err(io::Error::other)?;
+        let binding = index.get(&postfiat_types::root_accounts::everyday_key_fingerprint(&key.public_key))
+            .filter(|b| quote_ledger.account(&b.owner).is_some_and(|a| a.public_key_hex.as_deref() == Some(&bytes_to_hex(&key.public_key))))
+            .ok_or_else(|| io::Error::other("AssetOrchard ingress requires the current everyday backup"))?;
+        Some((binding.owner.clone(), binding.epoch))
+    } else { None };
+    #[cfg(not(feature = "new-devnet-accounts"))]
+    let appointment: Option<(String, u64)> = None;
+    let (source, sequence) = match (&appointment, legacy_source) {
+        (Some((owner, _)), _) => {
+            let account = quote_ledger.account(owner).ok_or_else(|| io::Error::other("appointed account missing"))?;
+            (owner.clone(), account.sequence.checked_add(1).ok_or_else(|| io::Error::other("source sequence exhausted"))?)
+        }
+        (None, Some(source)) => source,
+        _ => return Err(io::Error::other("appointed account missing")),
+    };
     let asset = quote_ledger
         .asset_definition(&options.asset_id)
         .ok_or_else(|| {
@@ -1028,7 +1053,7 @@ pub fn create_asset_orchard_ingress(
         }
         fee = minimum_fee;
     };
-    let burn_transaction = wallet_sign_asset_transaction(WalletSignAssetTransactionOptions {
+    let sign_options = WalletSignAssetTransactionOptions {
         key_file: options.key_file,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(&genesis),
@@ -1037,7 +1062,12 @@ pub fn create_asset_orchard_ingress(
         sequence,
         expected_source: Some(source.clone()),
         operation: burn_operation,
-    })?;
+    };
+    let burn_transaction = match appointment {
+        #[cfg(feature = "new-devnet-accounts")]
+        Some((owner, epoch)) => wallet_sign_asset_transaction_appointed(sign_options, owner.parse().map_err(io::Error::other)?, epoch),
+        _ => wallet_sign_asset_transaction(sign_options),
+    }?;
     let burn_transaction_id = asset_transaction_tx_id(&burn_transaction);
     let genesis_hash_32 = asset_orchard_domain_genesis_hash(&genesis_hash(&genesis))
         .map_err(invalid_data)?;
@@ -3787,6 +3817,9 @@ fn validate_asset_orchard_egress_payload_for_genesis(
     payload: &AssetOrchardEgressActionPayload,
 ) -> io::Result<()> {
     validate_asset_orchard_egress_payload(payload)?;
+    if genesis.root_account_hash.is_some() && !postfiat_types::root_accounts::RootAddress::is_canonical(&payload.to) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "asset egress requires a root account destination"));
+    }
     let genesis_hash_32 = asset_orchard_domain_genesis_hash(&genesis_hash(genesis))
         .map_err(invalid_data)?;
     let pool_domain = AssetOrchardSwapAction::expected_pool_domain(
@@ -3842,6 +3875,7 @@ fn validate_asset_orchard_egress_payload_for_genesis(
 }
 
 fn validate_asset_orchard_private_egress_payload_for_cutover(
+    genesis: &Genesis,
     payload: &AssetOrchardPrivateEgressActionPayload,
     sound_circuits_active: bool,
 ) -> io::Result<()> {
@@ -3853,6 +3887,9 @@ fn validate_asset_orchard_private_egress_payload_for_cutover(
                 ASSET_ORCHARD_POOL_ID_V1
             ),
         ));
+    }
+    if genesis.root_account_hash.is_some() && !postfiat_types::root_accounts::RootAddress::is_canonical(&payload.to) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "private asset egress requires a root account destination"));
     }
     validate_bounded_text("AssetOrchard private egress recipient", &payload.to)?;
     validate_hex_string(
@@ -3895,7 +3932,7 @@ fn validate_asset_orchard_private_egress_payload_for_genesis_with_cutover(
     payload: &AssetOrchardPrivateEgressActionPayload,
     sound_circuits_active: bool,
 ) -> io::Result<()> {
-    validate_asset_orchard_private_egress_payload_for_cutover(payload, sound_circuits_active)?;
+    validate_asset_orchard_private_egress_payload_for_cutover(genesis, payload, sound_circuits_active)?;
     let action = asset_orchard_private_egress_action_from_payload(payload)?;
     let domain = orchard_authorizing_domain(genesis, &payload.pool_id)?;
     verify_serialized_asset_orchard_private_egress_action_with_cutover(

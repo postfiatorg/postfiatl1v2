@@ -5,6 +5,8 @@ pub use certificate_votes::*;
 pub mod compact_vote;
 pub mod pq_address;
 pub mod pq_payment;
+pub mod root_accounts;
+
 include!("core_chain.rs");
 include!("block_clock_types.rs");
 include!("external_lane_types.rs");

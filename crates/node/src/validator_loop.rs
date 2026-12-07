@@ -95,7 +95,7 @@ const MAX_RECEIVED_TX_IDS: usize = 16_384;
 pub(crate) const DEFAULT_MAX_BLOCK_BYTES: usize = 2_000_000;
 /// Maximum configurable `--max-block-bytes`, reserving over 1 MB of transport
 /// frame headroom for proposals, QCs, TCs, and envelope framing.
-pub(crate) const MAX_VALIDATOR_LOOP_BLOCK_BYTES: usize = 3_000_000;
+pub(crate) use postfiat_node::MAX_VALIDATOR_LOOP_BLOCK_BYTES;
 /// Serialized byte cap per tx-share message (below the 4 MB transport frame limit).
 const MAX_SHARE_BODY_BYTES: usize = 2_000_000;
 /// How many past heights of timeout/round artifacts to keep on disk.
@@ -2363,6 +2363,7 @@ fn write_heartbeat_batch(data_dir: &Path, height: u64, batch_file: &Path) -> Res
         chain_id: genesis.chain_id.clone(),
         genesis_hash: postfiat_execution::genesis_hash(&genesis),
         protocol_version: genesis.protocol_version,
+        root_accounts: genesis.root_account_hash.is_some(),
     };
     let batch = postfiat_mempool_dag::build_heartbeat_batch(&domain, height)
         .map_err(|error| format!("validator loop heartbeat batch failed: {error}"))?

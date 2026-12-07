@@ -348,6 +348,10 @@ pub const NFT_COLLECTION_ALLOWED_FLAGS: u32 =
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Genesis {
+    /// Opt in at genesis. An older build refuses this genesis as an unknown field.
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_account_hash: Option<crate::root_accounts::ChainHash>,
     pub chain_id: String,
     pub protocol_version: u32,
     pub validator_count: u32,
@@ -498,6 +502,7 @@ impl Genesis {
             orchard_ingress_binding_v1_activation_height: None,
             heartbeat_block_activation_height: None,
             block_clock_activation_height: None,
+            root_account_hash: None,
             late_vote_window_ms: None,
         }
     }
@@ -524,6 +529,7 @@ impl Genesis {
             orchard_ingress_binding_v1_activation_height: None,
             heartbeat_block_activation_height: None,
             block_clock_activation_height: None,
+            root_account_hash: None,
             late_vote_window_ms: None,
         }
     }
@@ -548,7 +554,21 @@ impl Genesis {
         self
     }
 
+    pub fn account_signature_scheme(&self, root_control: bool) -> postfiat_crypto_provider::signature::SignatureScheme {
+        if self.root_account_hash.is_none() {
+            postfiat_crypto_provider::signature::SignatureScheme::MlDsa65
+        } else if root_control {
+            root_accounts::ROOT
+        } else {
+            root_accounts::EVERYDAY
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
+        #[cfg(not(feature = "new-devnet-accounts"))]
+        if self.root_account_hash.is_some() {
+            return Err("root accounts require the new-devnet-accounts feature".into());
+        }
         validate_chain_id(&self.chain_id)?;
         if self.protocol_version == 0 {
             return Err("genesis protocol_version must be nonzero".to_string());
@@ -1240,4 +1260,16 @@ impl BatchArchiveEntry {
         .map_err(|e| e.to_string())?;
         Ok(())
     }
+}
+
+fn account_envelope_schemes(_algorithm: &str) -> postfiat_crypto_provider::AllowedSchemes {
+    account_operation_schemes(_algorithm, false)
+}
+
+fn account_operation_schemes(algorithm: &str, root_control: bool) -> postfiat_crypto_provider::AllowedSchemes {
+    let scheme = if root_control { root_accounts::ROOT } else { root_accounts::EVERYDAY };
+    if cfg!(feature = "new-devnet-accounts") && scheme.is_built() && algorithm == scheme.algorithm_id() {
+        return postfiat_crypto_provider::AllowedSchemes::new(scheme, &[]).expect("scheme is built");
+    }
+    postfiat_crypto_provider::AllowedSchemes::default()
 }
