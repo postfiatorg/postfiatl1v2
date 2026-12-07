@@ -5342,44 +5342,20 @@ pub fn owned_apply_report(options: NodeOptions, cert_json: &str) -> io::Result<O
     if profile_store.read_genesis()?.root_account_hash.is_some() {
         let cert: postfiat_types::OwnedTransferCertificateV3 =
             serde_json::from_str(cert_json).map_err(invalid_data)?;
-        let mut view = read_fastpay_ledger(&profile_store)?;
-        let committee = view
-            .fastpay_recovery_committees
-            .iter()
-            .find(|c| {
-                c.committee_epoch == cert.order.recovery.committee_epoch
-                    && c.registry_root == cert.order.domain.registry_id
-            })
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "unknown FastPay committee")
-            })?;
-        let (quorum, validator_count) = (committee.quorum, committee.validators.len());
-        let outcome = postfiat_execution::apply_fastpay_transfer_outputs(
-            &mut view,
-            &postfiat_execution::transfer_v3_semantic_order(&cert.order),
-            &cert.owner_pubkey_hex,
-            false,
-            true,
-        )
-        .map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("FastPay transfer report: {e:?}"),
-            )
-        })?;
-        let summary = owned_apply_v3(
+        let result = crate::fastpay_recovery_node::owned_apply_v3_with_result(
             options,
-            cert_json,
+            cert,
             &profile_store.read_node_state()?.node_id,
         )?;
+        let effect = result.effect;
         return Ok(OwnedApplyReport {
             schema: "postfiat-owned-apply-report-v1".into(),
-            quorum,
-            validator_count,
-            consumed_count: outcome.consumed,
-            created_count: outcome.created.len(),
-            created_objects: outcome.created,
-            summary,
+            quorum: result.quorum,
+            validator_count: result.validator_count,
+            consumed_count: effect.as_ref().map_or(0, |e| e.consumed),
+            created_count: effect.as_ref().map_or(0, |e| e.created.len()),
+            created_objects: effect.map_or_else(Vec::new, |e| e.created),
+            summary: result.response.to_json_string()?,
         });
     }
     let cert: postfiat_types::OwnedTransferCertificate =
@@ -5457,45 +5433,22 @@ pub fn owned_unwrap_apply_report(
     if profile_store.read_genesis()?.root_account_hash.is_some() {
         let cert: postfiat_types::OwnedUnwrapCertificateV3 =
             serde_json::from_str(cert_json).map_err(invalid_data)?;
-        let mut view = read_fastpay_ledger(&profile_store)?;
-        let committee = view
-            .fastpay_recovery_committees
-            .iter()
-            .find(|c| {
-                c.committee_epoch == cert.order.recovery.committee_epoch
-                    && c.registry_root == cert.order.domain.registry_id
-            })
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "unknown FastPay committee")
-            })?;
-        let (quorum, validator_count) = (committee.quorum, committee.validators.len());
-        let outcome = postfiat_execution::apply_fastpay_unwrap_outputs(
-            &mut view,
-            &postfiat_execution::unwrap_v3_semantic_order(&cert.order),
-            &cert.owner_pubkey_hex,
-            false,
-            true,
-        )
-        .map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("FastPay unwrap report: {e:?}"),
-            )
-        })?;
-        let summary = owned_unwrap_apply_v3(
+        let credited_to = cert.order.to_address.clone();
+        let result = crate::fastpay_recovery_node::owned_unwrap_apply_v3_with_result(
             options,
-            cert_json,
+            cert,
             &profile_store.read_node_state()?.node_id,
         )?;
+        let effect = result.effect;
         return Ok(OwnedUnwrapApplyReport {
             schema: "postfiat-owned-unwrap-apply-report-v1".into(),
-            quorum,
-            validator_count,
-            consumed_count: outcome.consumed,
-            credited: outcome.credited,
-            credited_to: outcome.credited_to,
-            change_object: outcome.change_object,
-            summary,
+            quorum: result.quorum,
+            validator_count: result.validator_count,
+            consumed_count: effect.as_ref().map_or(0, |e| e.consumed),
+            credited: effect.as_ref().map_or(0, |e| e.credited),
+            credited_to,
+            change_object: effect.and_then(|e| e.change_object),
+            summary: result.response,
         });
     }
     let cert: postfiat_types::OwnedUnwrapCertificate =

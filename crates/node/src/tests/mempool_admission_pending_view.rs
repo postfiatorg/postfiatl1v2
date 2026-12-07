@@ -1438,6 +1438,30 @@ fn admission_version_backoff_has_a_fixed_attempt_budget() {
 #[cfg(feature = "new-devnet-accounts")]
 #[test]
 fn root_controls_use_the_existing_mempool_and_block_executor() {
+    exercise_root_admission(0);
+}
+
+#[test]
+#[cfg(feature = "new-devnet-accounts")]
+fn admission_cost_and_ordering_improvement() {
+    exercise_root_admission(5);
+}
+
+#[test]
+#[cfg(feature = "new-devnet-accounts")]
+#[ignore = "multi-account timing run"]
+fn admission_cost_and_ordering_improvement_timing() {
+    exercise_root_admission(45);
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+fn full_root_queue_replaces_one_control_and_its_dependent_payment() {
+    exercise_root_admission(postfiat_types::root_accounts::MAX_PENDING_ROOT_CONTROLS);
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+fn exercise_root_admission(member_count: usize) {
     use postfiat_rpc_sdk::root_accounts::{
         sign_control, Domain, EverydayBackup, Operation, RootBackup,
     };
@@ -1522,7 +1546,9 @@ fn root_controls_use_the_existing_mempool_and_block_executor() {
         assert_eq!(receipts.len(), count);
         assert!(receipts.iter().all(|r| r.accepted), "{receipts:?}");
     };
-    let peer = RootBackup::generate(&domain).unwrap();
+    let peer = std::iter::repeat_with(|| RootBackup::generate(&domain).unwrap())
+        .find(|r| member_count != 64 || r.address.0[0] % 64 == 23)
+        .unwrap();
     let peer_key = EverydayBackup::generate().unwrap();
     let submit_payment = |from: &RootBackup, to: &RootBackup, key: &EverydayBackup, amount| {
         let quote = transfer_fee_quote(TransferFeeQuoteOptions {
@@ -1546,6 +1572,166 @@ fn root_controls_use_the_existing_mempool_and_block_executor() {
         (Operation::Appoint(key_a.consent(&domain, root.address, 0).unwrap()), 1),
         (Operation::Replace(everyday.consent(&domain, root.address, 1).unwrap()), 2),
     ] {
+        if sequence == 2 && member_count > 0 {
+            let mut members: Vec<_> = (0..member_count).map(|_| (
+                std::iter::repeat_with(|| RootBackup::generate(&domain).unwrap()).find(|r| member_count != 64 || r.address.0[0] % 64 != 23).unwrap(), EverydayBackup::generate().unwrap()
+            )).collect();
+            if member_count == postfiat_types::root_accounts::MAX_PENDING_ROOT_CONTROLS {
+                // Start from the empty peer so this seeded tip has no earlier receipt journal.
+                let data_dir = other_dir.clone();
+                let store = NodeStore::new(&data_dir);
+                // Seed a persisted pending snapshot. Only the incoming control goes through admission.
+                let mut ledger = store.read_ledger().unwrap();
+                let mut pending = MempoolState::empty();
+                let control = |member: &RootBackup, key: &EverydayBackup| {
+                    let op = Operation::Appoint(key.consent(&domain, member.address, 0).unwrap());
+                    serde_json::from_slice::<SignedAssetTransaction>(&sign_control(member, &domain, op, 1, 0, 1500).unwrap()).unwrap()
+                };
+                for (member, key) in &members {
+                    let address = member.address.to_string();
+                    ledger.ensure_account(&address).balance = 100_000;
+                    let tx = control(member, key);
+                    pending.pending_asset_transactions.push(MempoolAssetTransactionEntry::new(asset_transaction_tx_id(&tx), tx));
+                    let transfer = postfiat_rpc_sdk::wallet_sign_transfer_from_fields(
+                        postfiat_rpc_sdk::WalletAccount::Appointed {
+                            backup: key, owner: member.address, epoch: 1, chain_id: &genesis.chain_id,
+                            genesis_hash: &genesis_hash(&genesis), protocol_version: genesis.protocol_version,
+                        },
+                        postfiat_rpc_sdk::WalletSignTransferFields {
+                            chain_id: genesis.chain_id.clone(), genesis_hash: genesis_hash(&genesis),
+                            protocol_version: genesis.protocol_version, to: root.address.to_string(),
+                            amount: 1, fee: 1500, sequence: 1,
+                        },
+                    ).unwrap();
+                    pending.pending.push(MempoolEntry::new(transfer_tx_id(&transfer), transfer));
+                }
+                let incoming = control(&peer, &peer_key);
+                ledger.ensure_account(&peer.address.to_string()).balance = 100_000;
+                store.write_ledger(&ledger).unwrap();
+                // Choose the scheduling height matching the incoming account's bucket.
+                let height = 64 + u64::from(peer.address.0[0] % 64);
+                let mut tip = store.read_chain_tip().unwrap();
+                tip.height = height - 1;
+                store.write_chain_tip(&tip).unwrap();
+                store.write_mempool(&pending).unwrap();
+                let options = NodeOptions { data_dir: data_dir.clone() };
+                assert_eq!(verify_mempool(options.clone()).unwrap().pending_count, 128);
+                submit_signed_asset_transaction_json_to_mempool(SignedAssetTransactionJsonSubmitOptions {
+                    data_dir: data_dir.clone(), signed_asset_transaction_json: serde_json::to_string(&incoming).unwrap(),
+                }).unwrap();
+                let updated = store.read_mempool().unwrap();
+                assert_eq!(updated.pending_asset_transactions.len(), 64);
+                assert_eq!(updated.pending.len(), 63);
+                let active: BTreeSet<_> = updated.pending_asset_transactions.iter()
+                    .map(|e| e.transaction.unsigned.source.as_str()).collect();
+                assert!(active.contains(peer.address.to_string().as_str()));
+                let displaced = members.iter().find(|(m, _)| !active.contains(m.address.to_string().as_str())).unwrap();
+                assert_ne!(displaced.0.address.0[0] % 64, peer.address.0[0] % 64);
+                assert!(updated.pending.iter().all(|e| active.contains(e.transfer.unsigned.from.as_str())));
+                assert!(updated.pending_asset_transactions[..4].iter().zip(&pending.pending_asset_transactions).all(|(new, old)| new.tx_id == old.tx_id));
+                assert_eq!(verify_mempool(options).unwrap().pending_count, 127);
+                let batch = create_mempool_batch(MempoolBatchOptions {
+                    data_dir: data_dir.clone(), batch_file: parent.join("priority.json"), max_transactions: 4,
+                }).unwrap();
+                assert_eq!(height, 87);
+                let mut expected: Vec<_> = updated.pending_asset_transactions.iter().map(|e| &e.transaction).collect();
+                expected.sort_by_key(|tx| {
+                    let bucket = tx.unsigned.source.parse::<postfiat_types::root_accounts::RootAddress>().unwrap().0[0] % 64;
+                    (bucket + 64 - 23) % 64
+                });
+                assert_eq!(batch.asset_transactions.iter().map(|tx| &tx.unsigned.source).collect::<Vec<_>>(),
+                    expected[..4].iter().map(|tx| &tx.unsigned.source).collect::<Vec<_>>());
+                let receipts = apply_batch(ApplyBatchOptions { data_dir: data_dir.clone(), batch_file: parent.join("priority.json"), certificate_file: None }).unwrap();
+                assert!(receipts.iter().all(|r| r.accepted));
+                fs::remove_dir_all(parent).unwrap();
+                return;
+            }
+            for (member, _) in &members {
+                submit_payment(&root, member, &key_a, 10_000);
+            }
+            include_pending("fund-members", member_count);
+            let measure = || {
+                view_test::set_shadow_check(false);
+                let quote = || transfer_fee_quote(TransferFeeQuoteOptions {
+                    data_dir: data_dir.clone(), from: root.address.to_string(), to: peer.address.to_string(),
+                    amount: 1, sequence: None, memo_type: None, memo_format: None, memo_data: None,
+                }).unwrap();
+                quote();
+                view_test::take_executor_runs();
+                let start = std::time::Instant::now();
+                for _ in 0..10 { quote(); }
+                let count = view_test::take_executor_runs();
+                view_test::set_shadow_check(true);
+                (count, start.elapsed())
+            };
+            let service_height = store.read_chain_tip().unwrap().height + 1;
+            members.sort_by_key(|(member, _)| (u64::from(member.address.0[0]) + 64 - service_height % 64) % 64);
+            let (base_runs, base_elapsed) = measure();
+            for (member, key) in &members {
+                let signed = sign_control(member, &domain,
+                    Operation::Appoint(key.consent(&domain, member.address, 0).unwrap()), 1, 0, 1500,
+                ).unwrap();
+                submit_signed_asset_transaction_json_to_mempool(SignedAssetTransactionJsonSubmitOptions {
+                    data_dir: data_dir.clone(), signed_asset_transaction_json: String::from_utf8(signed).unwrap(),
+                }).unwrap();
+            }
+            let (pending_runs, pending_elapsed) = measure();
+            eprintln!("ten quotes: empty={base_elapsed:?}, pending={pending_elapsed:?}, runs={pending_runs}");
+            let (last, key) = members.last().unwrap();
+            let (queued, expected_balance) = if member_count == 5 {
+                // B can spend 11,000 only after the fifth appointment and its funding transfer.
+                let (b, b_key) = &members[0];
+                submit_payment(last, b, key, 6_000);
+                submit_payment(b, &peer, b_key, 11_000);
+                let (c, c_key) = &members[1];
+                let c_key = c_key.restore().unwrap();
+                let deposit = postfiat_types::OwnedDepositV1 {
+                    domain: postfiat_types::FastSwapChainDomainV1 {
+                        chain_id: domain.chain_id.clone(),
+                        genesis_hash: postfiat_types::FastSwapOpaqueHashV1(domain.genesis),
+                        protocol_version: domain.protocol_version,
+                    },
+                    source_address: c.address.to_string(), source_pubkey: c_key.public_key.clone(),
+                    sequence: 1, fee_pft: 1, destination_owner_pubkey: key.restore().unwrap().public_key.clone(),
+                    asset: "PFT".into(), amount_atoms: 17, valid_through_height: 100, nonce: [42; 32],
+                };
+                let signature = postfiat_crypto_provider::signature::sign(
+                    EVERYDAY, &c_key.private_key, &postfiat_types::root_accounts::everyday_lane_context(
+                        postfiat_types::OWNED_DEPOSIT_CONTEXT_V1, 1), &deposit.signing_bytes().unwrap(),
+                ).unwrap();
+                admit_fastlane_primary_to_mempool(&data_dir, postfiat_types::FastLanePrimaryTransactionV1 {
+                    operation: postfiat_types::FastLanePrimaryOperationV1::OwnedDeposit {
+                        signed: postfiat_types::SignedOwnedDepositV1 {deposit, signature, algorithm_id: EVERYDAY.algorithm_id().into()},
+                    },
+                }).unwrap();
+                (3, 11_000)
+            } else {
+                submit_payment(last, &peer, key, 100);
+                (1, 100)
+            };
+            assert_eq!(verify_mempool(NodeOptions {data_dir: data_dir.clone()}).unwrap().pending_count, member_count + queued);
+            let mut count = member_count;
+            while count > 4 {
+                let batch_file = parent.join("round.json");
+                create_mempool_batch(MempoolBatchOptions {data_dir: data_dir.clone(), batch_file: batch_file.clone(),
+                    max_transactions: member_count + queued}).unwrap();
+                let receipts = apply_batch(ApplyBatchOptions {data_dir: data_dir.clone(), batch_file, certificate_file: None}).unwrap();
+                assert_eq!(receipts.len(), 4);
+                assert!(receipts.iter().all(|r| r.accepted));
+                count -= 4;
+                assert_eq!(store.read_mempool().unwrap().len(), count + queued);
+            }
+            include_pending("finish", count + queued);
+            let ledger = store.read_ledger().unwrap();
+            assert_eq!(ledger.account(&peer.address.to_string()).unwrap().balance, expected_balance);
+            if member_count == 5 {
+                let owner = last.address.to_string();
+                assert!(ledger.owned_objects.iter().any(|o| o.owner_address.as_deref() == Some(owner.as_str()) && o.value == 17));
+            }
+            assert_eq!(pending_runs, base_runs);
+            fs::remove_dir_all(parent).unwrap();
+            return;
+        }
         if sequence == 2 {
             submit_payment(&root, &peer, &key_a, 10_000);
             include_pending("fund-peer", 1);
@@ -1585,15 +1771,22 @@ fn root_controls_use_the_existing_mempool_and_block_executor() {
         let limit = postfiat_types::root_accounts::MAX_ROOT_CONTROLS_PER_BATCH;
         let error = build(&domain, vec![tx.clone(); limit + 1]).unwrap_err();
         assert!(error.to_string().contains("control verification budget exceeded"));
-        if sequence == 1 {
+        if sequence == 1 && member_count == 0 {
             assert!(quote.base_asset_fee >= 2 * postfiat_types::root_accounts::ROOT_VERIFY_FEE);
             let mut pool = MempoolState::empty();
-            for index in 1..=33 {
+            for index in 1..=65 {
                 let mut member = tx.clone();
                 member.unsigned.source = postfiat_types::root_accounts::RootAddress([index; 32]).to_string();
                 pool.pending_asset_transactions.push(MempoolAssetTransactionEntry::new(index.to_string(), member));
             }
+            assert!(crate::mempool_proposals::enforce_mempool_state_limits(&pool).is_err());
+            pool.pending_asset_transactions.pop();
             crate::mempool_proposals::enforce_mempool_state_limits(&pool).unwrap();
+            let incoming = postfiat_types::root_accounts::RootAddress([65; 32]).to_string();
+            let victim = crate::mempool_proposals::root_control_eviction(&pool, &incoming, 1).unwrap();
+            assert!(victim >= limit);
+            assert_eq!(victim, 63);
+            assert!(crate::mempool_proposals::root_control_eviction(&pool, &incoming, 2).is_none());
             assert_eq!(pool.ordinary_count(), 0);
             let mut inactive = domain.clone();
             inactive.root_accounts = false;

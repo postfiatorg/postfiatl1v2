@@ -17,7 +17,7 @@ postfiat-root-account sign FAMILY EVERYDAY_BACKUP KEY_EPOCH UNSIGNED_JSON OUTPUT
 Families: transfer, payment, asset, escrow, nft, offer, swap-leg-0, swap-leg-1, fastpay-transfer, fastpay-unwrap, fastpay-cancel-transfer and fastpay-cancel-unwrap.
 postfiat-root-account fastpay-transfer-lock UNSIGNED_ORDER LOCKED_ORDER
 postfiat-root-account fastpay-unwrap-lock UNSIGNED_ORDER LOCKED_ORDER
-postfiat-root-account fastpay-cosign CHAIN GENESIS_HEX VERSION ROOT_BACKUP KEY_EPOCH TAGGED_SIGNED_ORDER OUTPUT_JSON
+postfiat-root-account wrap-cosign CHAIN GENESIS_HEX VERSION ROOT_BACKUP KEY_EPOCH SIGNED_DEPOSIT OUTPUT_JSON
 postfiat-root-account export-root-public CHAIN GENESIS_HEX VERSION ROOT_BACKUP PUBLIC_ACCOUNT_FILE
 postfiat-root-account everyday EVERYDAY_BACKUP PUBLIC_KEY_FILE
 postfiat-root-account export-public EVERYDAY_BACKUP PUBLIC_KEY_FILE
@@ -191,23 +191,41 @@ fn run(args: &[String]) -> Result<(), String> {
                 &serde_json::to_vec(&order).map_err(|_| "cannot encode FastPay unwrap")?,
             )
         }
-        ["fastpay-cosign", chain, gen, ver, path, epoch, input, output] => {
+        ["wrap-cosign", chain, gen, ver, path, epoch, input, output] => {
             let mut d = domain(chain, gen, ver)?;
             d.chain_hash = hash;
             let root: RootBackup = serde_json::from_slice(&bounded_read(path, 4096)?)
                 .map_err(|_| "invalid root backup")?;
-            let mut order = serde_json::from_slice(&bounded_read(input, 128 * 1024)?)
-                .map_err(|_| "invalid tagged FastPay order")?;
-            postfiat_rpc_sdk::root_accounts::cosign_fastpay_order(
-                &root,
-                &d,
-                number(epoch)?,
-                &mut order,
-            )?;
-            create_file(
-                output,
-                &serde_json::to_vec(&order).map_err(|_| "cannot encode FastPay approval")?,
-            )
+            let raw = bounded_read(input, 128 * 1024)?;
+            let encoded = if let Ok(mut signed) =
+                serde_json::from_slice::<postfiat_types::SignedOwnedDepositV1>(&raw)
+            {
+                postfiat_rpc_sdk::root_accounts::cosign_owned_deposit(
+                    &root,
+                    &d,
+                    number(epoch)?,
+                    &mut signed,
+                )?;
+                serde_json::to_vec(&signed).map_err(|_| "cannot encode wrap approval")?
+            } else if let Ok(mut tx) =
+                serde_json::from_slice::<postfiat_types::FastLanePrimaryTransactionV1>(&raw)
+            {
+                let postfiat_types::FastLanePrimaryOperationV1::OwnedDeposit { ref mut signed } =
+                    tx.operation
+                else {
+                    return Err("invalid signed owned deposit".into());
+                };
+                postfiat_rpc_sdk::root_accounts::cosign_owned_deposit(
+                    &root,
+                    &d,
+                    number(epoch)?,
+                    signed,
+                )?;
+                serde_json::to_vec(&tx).map_err(|_| "cannot encode wrap approval")?
+            } else {
+                return Err("invalid signed owned deposit".into());
+            };
+            create_file(output, &encoded)
         }
         ["fastpay-guard", chain, gen, ver, path, epoch, setting, fee, output] => {
             let mut d = domain(chain, gen, ver)?;

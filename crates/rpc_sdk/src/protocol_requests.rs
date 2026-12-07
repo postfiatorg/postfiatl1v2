@@ -242,7 +242,7 @@ pub const MAX_PROFILE_COMMITTEE_FRAME_BYTES: usize = 4 * MAX_PROFILE_COMMITTEE_P
 
 pub fn is_committee_rpc_method(method: &str) -> bool {
     method.starts_with("fastswap_") || method.starts_with("fastlane_asset_control_")
-        || method == "fastlane_exit" || method.starts_with("owned_")
+        || method == "fastlane_exit"
 }
 /// Fee quotes and submissions may carry a checkpoint certificate or a shielded proof.
 pub fn is_large_profile_submission(method: &str) -> bool {
@@ -395,10 +395,18 @@ impl RpcRequest {
     }
 
     pub fn validate_protocol(&self) -> Result<(), RpcProtocolError> {
-        self.validate_with_validator_profile(false)
+        self.validate_for_profiles(false, false)
+    }
+
+    pub fn validate_protocol_for_profile(&self, root_accounts: bool) -> Result<(), RpcProtocolError> {
+        self.validate_for_profiles(root_accounts, false)
     }
 
     pub fn validate_with_validator_profile(&self, selected: bool) -> Result<(), RpcProtocolError> {
+        self.validate_for_profiles(false, selected)
+    }
+
+    pub fn validate_for_profiles(&self, root_accounts: bool, selected: bool) -> Result<(), RpcProtocolError> {
         validate_common_fields(&self.version, &self.id)?;
         if self.method.trim().is_empty() {
             return Err(RpcProtocolError::EmptyMethod);
@@ -429,7 +437,7 @@ impl RpcRequest {
                     (METHOD_MEMPOOL_SUBMIT_SIGNED_ASSET_TRANSACTION | "mempool_submit_signed_asset_transaction_finality", "signed_asset_transaction_json")) {
                 MAX_PROFILE_COMMITTEE_FRAME_BYTES
             } else if committee_payload { MAX_PROFILE_COMMITTEE_PARAM_BYTES }
-                else { max_rpc_param_string_bytes(&self.method, key) };
+                else { profile_param_limit(&self.method, key, root_accounts) };
             validate_param_value(max_bytes, key, value)?;
         }
         Ok(())
@@ -1993,29 +2001,32 @@ pub fn request_from_json(raw: &str) -> Result<RpcRequest, serde_json::Error> {
 }
 
 pub fn read_request_file(path: impl AsRef<Path>) -> io::Result<RpcRequest> {
-    read_request_file_for_profile(path, |_| false)
+    read_request_file_for_profile(path, false)
 }
 
-/// Select larger request fields from the receiving store's genesis. A file may
-/// specify its store in params, so resolve the profile after decoding the frame.
-pub fn read_request_file_for_profile(
-    path: impl AsRef<Path>,
-    selected: impl FnOnce(&RpcRequest) -> bool,
-) -> io::Result<RpcRequest> {
+pub fn read_request_file_for_profile(path: impl AsRef<Path>, root_accounts: bool) -> io::Result<RpcRequest> {
+    read_request_file_for_profiles(path, |_| (root_accounts, false))
+}
+
+pub fn read_request_file_for_profiles(path: impl AsRef<Path>, profiles: impl FnOnce(&RpcRequest) -> (bool, bool)) -> io::Result<RpcRequest> {
     let raw = read_bounded_text_file(path.as_ref(), "rpc request", MAX_RPC_REQUEST_BYTES)?;
     let request = request_from_json(&raw).map_err(invalid_json)?;
-    if let Err(error) = request.validate_protocol() {
-        if !cfg!(feature = "new-devnet-accounts") || !selected(&request) {
-            return Err(invalid_protocol_data(error));
-        }
-        request.validate_with_validator_profile(true).map_err(invalid_protocol_data)?;
-    }
+    let (root, validator) = profiles(&request);
+    request.validate_for_profiles(root, validator).map_err(invalid_protocol_data)?;
     Ok(request)
 }
 
 pub fn write_request_file(path: impl AsRef<Path>, request: &RpcRequest) -> io::Result<()> {
+    write_request_file_for_profile(path, request, false)
+}
+
+pub fn write_request_file_for_profile(
+    path: impl AsRef<Path>,
+    request: &RpcRequest,
+    root_accounts: bool,
+) -> io::Result<()> {
     request
-        .validate_protocol()
+        .validate_protocol_for_profile(root_accounts)
         .map_err(invalid_protocol_input)?;
     let json = request.to_pretty_json().map_err(invalid_json)?;
     if json.len() > MAX_RPC_REQUEST_BYTES {
@@ -2032,8 +2043,17 @@ pub fn validate_request(
     expected_id: Option<&str>,
     expected_kind: Option<RpcRequestKind>,
 ) -> Result<(), RpcRequestValidationError> {
+    validate_request_for_profile(request, expected_id, expected_kind, false)
+}
+
+pub fn validate_request_for_profile(
+    request: &RpcRequest,
+    expected_id: Option<&str>,
+    expected_kind: Option<RpcRequestKind>,
+    root_accounts: bool,
+) -> Result<(), RpcRequestValidationError> {
     request
-        .validate_protocol()
+        .validate_protocol_for_profile(root_accounts)
         .map_err(RpcRequestValidationError::Protocol)?;
     if let Some(expected) = expected_id {
         if request.id != expected {
@@ -2067,8 +2087,18 @@ pub fn validate_request_file(
     expected_id: Option<&str>,
     expected_kind: Option<RpcRequestKind>,
 ) -> io::Result<RpcRequest> {
-    let request = read_request_file(path)?;
-    validate_request(&request, expected_id, expected_kind).map_err(invalid_request_validation)?;
+    validate_request_file_for_profile(path, expected_id, expected_kind, false)
+}
+
+pub fn validate_request_file_for_profile(
+    path: impl AsRef<Path>,
+    expected_id: Option<&str>,
+    expected_kind: Option<RpcRequestKind>,
+    root_accounts: bool,
+) -> io::Result<RpcRequest> {
+    let request = read_request_file_for_profile(path, root_accounts)?;
+    validate_request_for_profile(&request, expected_id, expected_kind, root_accounts)
+        .map_err(invalid_request_validation)?;
     Ok(request)
 }
 
@@ -2854,6 +2884,21 @@ fn contains_key_material_marker(value: &str) -> bool {
     .any(|marker| value.contains(marker))
 }
 
+fn profile_param_limit(method: &str, key: &str, root_accounts: bool) -> usize {
+    if root_accounts && matches!(key, "order_json" | "cert_json" | "order_json_gzip_base64" | "fastlane_primary_json") {
+                MAX_RPC_FASTLANE_PRIMARY_JSON_BYTES
+            } else if cfg!(feature = "new-devnet-accounts") && root_accounts && matches!(
+                (method, key),
+                (METHOD_OWNED_OBJECTS, "owner_public_key_hex")
+                    | (METHOD_FASTSWAP_OBJECTS, "owner_pubkey")
+                    | ("fastpay_fee_quote", "owner_pubkey_hex")
+            ) {
+                postfiat_types::root_accounts::EVERYDAY.public_key_len() * 2
+            } else {
+                max_rpc_param_string_bytes(method, key)
+            }
+}
+
 fn validate_param_value(max_bytes: usize, key: &str, value: &Value) -> Result<(), RpcProtocolError> {
     match value {
         Value::String(value) => {
@@ -3260,7 +3305,7 @@ fn validate_request_params(
         RpcRequestKind::FastSwapObjects => {
             let params = request_params(&request.params)?;
             require_only_params(params, &["owner_pubkey", "asset_id", "cursor_object_id", "cursor_version", "limit"])?;
-            string_param(params, "owner_pubkey")?;
+            nonempty_string_param(params, "owner_pubkey")?;
             if params.contains_key("asset_id") {
                 string_param(params, "asset_id")?;
             }
@@ -3307,7 +3352,11 @@ fn validate_request_params(
             &["lock_qc_json", "decision_qc_json", "signed_command_json"],
         ),
         RpcRequestKind::MempoolSubmitFastLanePrimary => {
-            validate_fastswap_string_params(&request.params, &["fastlane_primary_json"])
+            let params = request_params(&request.params)?;
+            require_only_params(params, &["fastlane_primary_json"])?;
+            // Envelope validation already enforced this chain's payload bound.
+            nonempty_string_param(params, "fastlane_primary_json")?;
+            Ok(())
         }
     }
 }
@@ -4924,7 +4973,7 @@ fn optional_string_param(
     Ok(())
 }
 
-fn string_param<'a>(
+fn nonempty_string_param<'a>(
     params: &'a Map<String, Value>,
     key: &str,
 ) -> Result<&'a str, RpcRequestValidationError> {
@@ -4938,6 +4987,14 @@ fn string_param<'a>(
             "expected nonempty string value",
         ));
     }
+    Ok(value)
+}
+
+fn string_param<'a>(
+    params: &'a Map<String, Value>,
+    key: &str,
+) -> Result<&'a str, RpcRequestValidationError> {
+    let value = nonempty_string_param(params, key)?;
     let max_bytes = max_rpc_param_string_bytes("", key);
     if value.len() > max_bytes {
         return Err(invalid_request_params(

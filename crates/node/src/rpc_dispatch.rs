@@ -2992,11 +2992,11 @@ pub(super) fn rpc_manifests_alias(data_dir: PathBuf) -> Result<serde_json::Value
 }
 
 fn run_rpc_request_file(flags: &[String], request_file: &str) -> Result<(), String> {
-    let request = postfiat_rpc_sdk::read_request_file_for_profile(request_file, |request| {
+    let request = postfiat_rpc_sdk::read_request_file_for_profiles(request_file, |request| {
         let dir = request.params.get("data_dir").and_then(serde_json::Value::as_str)
             .or_else(|| flag_value(flags, "--data-dir")).unwrap_or(DEFAULT_DATA_DIR);
         NodeStore::try_new_read_only(dir).and_then(|store| store.read_genesis())
-            .is_ok_and(|genesis| genesis.validator_profile.is_some())
+            .map(|g| (g.root_account_hash.is_some(), g.validator_profile.is_some())).unwrap_or_default()
     })
         .map_err(|error| format!("rpc request read failed: {error}"))?;
 

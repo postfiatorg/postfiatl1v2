@@ -163,7 +163,11 @@ fn eligible_fastpay_owner<'a>(
 ) -> Result<OwnedAccountAuthority<'a>, OwnedTransferError> {
     let authority = fastpay_owner_profile(ledger, key, recovery, usage)?;
     if ledger.everyday_key_owners.is_some() {
-        check_fastpay_suites(policy, height, authority.guarded())?;
+        let suite_height = match usage {
+            FastPayAuthorityUse::Vote => height.saturating_add(1),
+            _ => height,
+        };
+        check_fastpay_suites(policy, suite_height, false)?;
     }
     Ok(authority)
 }
@@ -209,7 +213,7 @@ fn fastpay_owner_profile<'a>(
         }
         .filter(|r| r.public_key_hex == key)
         .ok_or(OwnedTransferError::OwnerAuthFailed)?;
-        Ok(OwnedAccountAuthority::Epoch(row, &auth.root_public_key_hex))
+        Ok(OwnedAccountAuthority::Epoch(row))
     }
     #[cfg(not(feature = "new-devnet-accounts"))]
     {
@@ -218,8 +222,7 @@ fn fastpay_owner_profile<'a>(
     }
 }
 
-/// Appointed owners and the profile committee use ML-DSA-87. Guarded
-/// orders also depend on the registered root suite.
+/// The committee and account use EVERYDAY. A guarded wrap also requires ROOT.
 fn check_fastpay_suites(
     policy: &postfiat_types::FastPayRecoveryPolicyV1,
     height: u64,
@@ -275,7 +278,7 @@ pub fn check_fastpay_direct_window(
     }) {
         return Err(OwnedTransferError::InvalidRecovery);
     }
-    let authority = fastpay_owner_profile(
+    fastpay_owner_profile(
         ledger,
         fastpay_certificate_owner(certificate),
         recovery,
@@ -285,7 +288,7 @@ pub fn check_fastpay_direct_window(
         .fastpay_recovery_policy
         .as_ref()
         .ok_or(OwnedTransferError::InvalidRecovery)?;
-    check_fastpay_suites(policy, admission_height, authority.guarded())
+    check_fastpay_suites(policy, admission_height, false)
 }
 
 fn validate_fastpay_v3_recovery(
@@ -617,8 +620,10 @@ fn certificate_owner_from_account<'a>(
         let root = account.root_authority.as_ref().ok_or(OwnedTransferError::OwnerAuthFailed)?;
         let epoch = recovery.owner_key_epoch.ok_or(OwnedTransferError::OwnerAuthFailed)?;
         let row = root.epoch_at_start(epoch, recovery.valid_from_height).ok_or(OwnedTransferError::OwnerAuthFailed)?;
-        check_fastpay_suites(policy, height, row.guard)?;
-        return Ok(OwnedAccountAuthority::Epoch(row, &root.root_public_key_hex));
+        // Offline verification receives the finalized tip. The certificate can
+        // first settle in its successor; the order validity window still uses the tip.
+        check_fastpay_suites(policy, height.saturating_add(1), false)?;
+        return Ok(OwnedAccountAuthority::Epoch(row));
     }
     let _ = (policy, height);
     if matches!(authority, OwnedAccountAuthority::Legacy) && recovery.owner_key_epoch.is_some() {
@@ -813,6 +818,9 @@ fn settlement_suite_height(
         {
             return reveal.revealed_at_height;
         }
+    }
+    if origin == postfiat_types::FastPayFenceOriginV1::Consensusless {
+        return verification_height.saturating_add(1);
     }
     verification_height.max(decision_height)
 }
@@ -1986,7 +1994,7 @@ pub fn validate_fastpay_cancel_attestation_request_v1(
         signed_order.recovery(),
         FastPayAuthorityUse::Cancel,
         policy,
-        current_height,
+        current_height.saturating_add(1),
     )?;
     ensure_fastpay_inputs_unfenced(ledger, signed_order.inputs())?;
     match signed_order {

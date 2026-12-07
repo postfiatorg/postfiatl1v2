@@ -2523,7 +2523,7 @@ mod rpc_serve_request_tests {
             .with_param("order_json_gzip_base64", encoded)
             .expect("compressed param");
         assert_eq!(
-            rpc_owned_sign_order_json(&compressed).expect("compressed order"),
+            rpc_owned_sign_order_json(&compressed, false).expect("compressed order"),
             order_json
         );
 
@@ -2531,7 +2531,7 @@ mod rpc_serve_request_tests {
             .with_param("order_json", order_json)
             .expect("legacy param");
         assert_eq!(
-            rpc_owned_sign_order_json(&legacy).expect("legacy order"),
+            rpc_owned_sign_order_json(&legacy, false).expect("legacy order"),
             order_json
         );
     }

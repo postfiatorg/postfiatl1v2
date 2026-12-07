@@ -315,6 +315,8 @@ mod private_action_admission;
 pub use private_action_admission::*;
 mod private_readiness_read;
 pub use private_readiness_read::*;
+/// Maximum escaped batch string accepted in a fresh validator proposal or prepare vote.
+pub const MAX_VALIDATOR_LOOP_BLOCK_BYTES: usize = 3_000_000;
 pub const MAX_NODE_TRANSPORT_FRAME_BYTES: u64 = 4 * 1024 * 1024;
 #[cfg(target_os = "linux")]
 pub mod validator_receipt_reader;

@@ -902,11 +902,20 @@ pub fn validate_owned_objects_response(
     response: &RpcResponse,
     request: &RpcRequest,
 ) -> Result<(), RpcResponseValidationError> {
+    validate_owned_objects_response_for_profile(response, request, false)
+}
+
+pub fn validate_owned_objects_response_for_profile(
+    response: &RpcResponse,
+    request: &RpcRequest,
+    root_accounts: bool,
+) -> Result<(), RpcResponseValidationError> {
     validate_response(response, Some(&request.id), true)?;
-    validate_request(
+    validate_request_for_profile(
         request,
         Some(request.id.as_str()),
         Some(RpcRequestKind::OwnedObjects),
+        root_accounts,
     )
     .map_err(|error| invalid_result("request", error.to_string()))?;
     let result = validated_summary_result(response, RpcResponseKind::OwnedObjects)?;

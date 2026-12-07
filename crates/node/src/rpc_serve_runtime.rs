@@ -199,12 +199,14 @@ fn rpc_serve_drain(
     let read_cache = Arc::new(Mutex::new(RpcServeReadCache::default()));
     let runtime_metrics = Arc::new(RpcServeRuntimeMetrics::default());
     let (event_sender, event_receiver) = mpsc::channel::<(Option<RpcServeEventRecord>, bool)>();
-    let validator_profile = NodeStore::new(&options.data_dir).read_genesis().map_err(|e| e.to_string())?.validator_profile.is_some();
+    let genesis = NodeStore::new(&options.data_dir).read_genesis().map_err(|e| e.to_string())?;
+    let validator_profile = genesis.validator_profile.is_some();
     let max_request_bytes = if validator_profile {
         postfiat_rpc_sdk::MAX_PROFILE_COMMITTEE_FRAME_BYTES
     } else { MAX_RPC_REQUEST_BYTES };
     let build_context = |peer_addr: String| RpcServeConnectionContext {
         validator_profile,
+        root_accounts: genesis.root_account_hash.is_some(),
         max_request_bytes,
         data_dir: options.data_dir.clone(),
         spool_dir: options.spool_dir.clone(),

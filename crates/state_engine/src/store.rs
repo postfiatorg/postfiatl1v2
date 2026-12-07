@@ -1,4 +1,5 @@
 use super::*;
+use crate::resources::StoreFile;
 use pack::{Output, Pack, Sum};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
@@ -15,7 +16,7 @@ pub(crate) type Verify = dyn Fn(&View, &[u8]) -> Result<Block> + Send + Sync;
 #[derive(Clone)]
 struct Segment {
     start: u64,
-    file: Arc<File>,
+    file: Arc<StoreFile>,
 }
 fn segment_path(dir: &Path, h: u64) -> PathBuf {
     dir.join("wal").join(format!("{h:016x}"))
@@ -80,7 +81,7 @@ fn new_segment(dir: &Path, h: u64, c: &Config) -> Result<Segment> {
         Err(e) => return Err(e),
     };
     reserve_wal(dir, &file, c, 0, 0)?;
-    file.lock_shared()?;
+    let file = StoreFile::shared(file)?;
     file.sync_all()?;
     c.event("segment create sync")?;
     pack::sync_dir(&dir.join("wal"), c)?;
@@ -97,7 +98,7 @@ fn unsorted_origin(
 ) -> Result<(Tree, u64, u64)> {
     let mut leaves = Vec::new();
     let scratch = tempfile::tempfile_in(dir)?;
-    let source = Arc::new(scratch.try_clone()?);
+    let source = Arc::new(StoreFile::Plain(scratch.try_clone()?));
     let mut rows_bytes = 0u64;
     let mut pos = 0u64;
     let mut growth = None;
@@ -151,7 +152,7 @@ fn sorted_origin(
     path: &Path,
     c: &Config,
 ) -> Result<(Tree, u64, u64)> {
-    let file = Arc::new(File::open(path)?);
+    let file = Arc::new(StoreFile::Plain(File::open(path)?));
     let mut index = tree::PackIndex::new(rows.size_hint().0 as u64, c)?;
     let mut count = 0;
     let mut pos = 0u64;
@@ -216,7 +217,7 @@ fn sorted_origin(
 /// Exclusive writer. Readers can be sent independent snapshots on other threads.
 pub struct Engine {
     dir: PathBuf,
-    _lock: File,
+    _lock: StoreFile,
     session: Arc<()>,
     view: View,
     genesis: Sum,
@@ -237,14 +238,8 @@ pub struct Engine {
     retired: Vec<Retired>,
 }
 enum Retired {
-    Segment(Weak<File>, PathBuf),
+    Segment(Weak<StoreFile>, PathBuf),
     Pack(Weak<pack::Generation>, PathBuf),
-}
-impl Drop for Engine {
-    fn drop(&mut self) {
-        // Release explicitly even when a concurrent fork briefly inherits our FD.
-        let _ = self._lock.unlock();
-    }
 }
 impl Engine {
     /// Initialize a fresh directory atomically from canonical rows in any order.
@@ -349,8 +344,7 @@ impl Engine {
         verify: impl Fn(&View, &[u8]) -> Result<Block> + Send + Sync + 'static,
         witness: Option<Arc<dyn Witness>>,
     ) -> Result<Self> {
-        let lock = File::open(dir)?;
-        lock.try_lock()?;
+        let lock = StoreFile::exclusive(File::open(dir)?)?;
         for name in ["gen", "wal", "archive"] {
             if !fs::symlink_metadata(dir.join(name))?.is_dir() {
                 return Err(bad("invalid store directory"));
@@ -363,12 +357,12 @@ impl Engine {
         // CURRENT can only name a digest. Neither type of temp is selectable.
         remove_temps(dir, false, &c)?;
         let guard = File::open(dir.join("archive"))?;
-        let owns_staging = match guard.try_lock() {
-            Ok(()) => true,
-            Err(fs::TryLockError::WouldBlock) => false, // a previous writer's build is still alive
+        let staging = match StoreFile::exclusive(guard) {
+            Ok(guard) => Some(guard),
+            Err(fs::TryLockError::WouldBlock) => None, // a previous writer's build is still alive
             Err(fs::TryLockError::Error(error)) => return Err(error),
         };
-        if owns_staging {
+        if staging.is_some() {
             remove_temps(&dir.join("gen"), true, &c)?;
         }
         let verify = Arc::new(verify);
@@ -449,14 +443,12 @@ impl Engine {
             if db.view.height.checked_add(1) != Some(h) {
                 return Err(bad("interior segment gap"));
             }
-            let file = Arc::new(
-                OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .custom_flags(libc::O_NOFOLLOW)
-                    .open(p)?,
-            );
-            file.lock_shared()?;
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(p)?;
+            let file = Arc::new(StoreFile::shared(file)?);
             db.scan(file.clone(), h, h == last, &mut ancestry)?;
             // A complete record can survive a process exit in the kernel page cache.
             // Make it durable before a witness or a reader can observe the recovered tip.
@@ -470,7 +462,7 @@ impl Engine {
         ancestry.reconcile(db.witness.as_deref(), db.view.height)?;
         // Only the authenticated pointers select a generation. Inspect other
         // hash-named directories solely for lease-aware garbage collection.
-        if owns_staging {
+        if staging.is_some() {
             for entry in fs::read_dir(dir.join("gen"))? {
                 let entry = entry?;
                 if let Some(name) = entry.file_name().to_str() {
@@ -507,7 +499,7 @@ impl Engine {
     }
     fn scan(
         &mut self,
-        file: Arc<File>,
+        file: Arc<StoreFile>,
         first: u64,
         last: bool,
         ancestry: &mut Ancestry,
@@ -593,7 +585,7 @@ impl Engine {
         self.offset = pos;
         Ok(())
     }
-    fn check_partial(&self, tail: &[u8], file: Arc<File>, pos: u64) -> Result<()> {
+    fn check_partial(&self, tail: &[u8], file: Arc<StoreFile>, pos: u64) -> Result<()> {
         // Validate every known fixed field that has arrived. Once the evidence is
         // present its independent execution determines even the missing suffix bytes.
         if tail.len() < 8 {
@@ -770,8 +762,7 @@ impl Engine {
         {
             return Err(bad("checkpoint requires certified cut"));
         }
-        let guard = File::open(self.dir.join("archive"))?;
-        guard.try_lock()?;
+        let guard = StoreFile::exclusive(File::open(self.dir.join("archive"))?)?;
         let h = self
             .view
             .height
@@ -890,17 +881,17 @@ impl Engine {
                     .read(true)
                     .custom_flags(flags)
                     .open(path)?;
-                match lease.try_lock() {
-                    Ok(()) => (),
+                let lease = match StoreFile::exclusive(lease) {
+                    Ok(lease) => lease,
                     Err(std::fs::TryLockError::WouldBlock) => {
                         i += 1;
                         continue;
                     }
                     Err(std::fs::TryLockError::Error(e)) => return Err(e),
-                }
+                };
                 if is_dir {
                     for name in ["rows", "manifest"] {
-                        match rustix::fs::unlinkat(&lease, name, rustix::fs::AtFlags::empty()) {
+                        match rustix::fs::unlinkat(&*lease, name, rustix::fs::AtFlags::empty()) {
                             Ok(()) => c.event("retired file unlink")?,
                             Err(rustix::io::Errno::NOENT) => (),
                             Err(e) => return Err(e.into()),
@@ -927,7 +918,7 @@ pub struct Checkpoint {
     cut: View,
     base: View,
     commitment: Sum,
-    guard: File,
+    guard: StoreFile,
     closed: Vec<Segment>,
     tip_evidence: Vec<u8>,
     job: Arc<()>,
@@ -939,7 +930,7 @@ pub struct BuiltCheckpoint {
     rebased: Tree,
     session: Arc<()>,
     _job: Arc<()>,
-    _guard: File,
+    _guard: StoreFile,
     commitment: Sum,
     view: View,
     cut: View,
@@ -1074,7 +1065,7 @@ fn verified_record(
     verify: &Verify,
     bytes: &[u8],
     e: &[u8],
-    file: Arc<File>,
+    file: Arc<StoreFile>,
     pos: u64,
 ) -> Result<View> {
     let staged = codec::stage(parent, e, verify, None, file, pos)?;
@@ -1117,7 +1108,7 @@ fn verify_archive(
     verify: &Verify,
     ancestry: &mut Ancestry,
 ) -> Result<()> {
-    let mut file = Arc::new(tempfile::tempfile_in(dir)?);
+    let mut file = Arc::new(StoreFile::Plain(tempfile::tempfile_in(dir)?));
     let mut offset = 0u64;
     let mut commitment = [0; 32];
     let mut tip = None;
@@ -1178,7 +1169,7 @@ fn verify_archive(
                         .disk_reserve
                         .saturating_add(replay.packed_bytes),
                 )?;
-                let fresh = Arc::new(tempfile::tempfile_in(dir)?);
+                let fresh = Arc::new(StoreFile::Plain(tempfile::tempfile_in(dir)?));
                 offset = 0;
                 replay.tree = pack::copy_rows(&replay, fresh.clone(), |_, sealed, pos| {
                     pack::write_all(&fresh, sealed, &replay.config, "archive live row copy")?;
@@ -1312,11 +1303,15 @@ impl Checkpoint {
         let path = tmp.path().join("rows");
         let mut rows = Output::new(&path, c)?;
         rows.reserve(self.cut.packed_bytes)?;
-        let tree = pack::copy_rows(&self.cut, Arc::new(File::open(&path)?), |r, sealed, pos| {
-            rows.blob(&r.key)?;
-            rows.blob(sealed)?;
-            Ok(pos + 8 + r.key.len() as u64)
-        })?;
+        let tree = pack::copy_rows(
+            &self.cut,
+            Arc::new(StoreFile::Plain(File::open(&path)?)),
+            |r, sealed, pos| {
+                rows.blob(&r.key)?;
+                rows.blob(sealed)?;
+                Ok(pos + 8 + r.key.len() as u64)
+            },
+        )?;
         let receipt = rows.finish()?;
         if receipt.0 != self.cut.packed_bytes {
             return Err(bad("streamed pack length"));
@@ -1358,5 +1353,30 @@ impl Checkpoint {
             origin: self.origin,
             sum,
         })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn replay_and_restart_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let acquire = || StoreFile::exclusive(File::open(dir.path()).unwrap());
+    for shared in [false, true] {
+        let lock = if shared {
+            StoreFile::shared(File::open(dir.path()).unwrap()).unwrap()
+        } else {
+            acquire().unwrap()
+        };
+        let owner = Arc::new(lock);
+        let pin = owner.clone();
+        let inherited = owner.try_clone().unwrap();
+        drop(owner);
+        assert!(matches!(acquire(), Err(fs::TryLockError::WouldBlock)));
+        drop(pin);
+        let next = acquire().unwrap();
+        drop(inherited);
+        assert!(matches!(acquire(), Err(fs::TryLockError::WouldBlock)));
+        drop(next);
+        assert!(acquire().is_ok());
     }
 }

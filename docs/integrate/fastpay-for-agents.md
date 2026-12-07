@@ -181,8 +181,8 @@ Sign a V3 transfer or unwrap with the current everyday key and put its epoch in
 `recovery.owner_key_epoch` before computing the lock ID. The node applies the
 same rules through the older transfer and unwrap RPC names on this profile.
 The offline `postfiat-root-account sign` command accepts `fastpay-transfer`
-and `fastpay-unwrap`. For a guarded order, use `fastpay-cosign` on the tagged
-signed order before collecting committee votes.
+and `fastpay-unwrap`. A guarded account needs its root only to wrap; wrapped
+coins spend with the everyday key.
 
 The committee checks the sender at its finalized tip. After a key replacement
 or guard edit, an earlier certificate can still settle. Its signed start must
@@ -191,7 +191,7 @@ and the last direct anchor is the following block. File a recovery reveal
 strictly between expiry and close, then request confirmation at or after close.
 For an uncertified cancellation, keep the original lock ID and use
 `fastpay-cancel-transfer` or `fastpay-cancel-unwrap` with the current key and
-epoch. Apply the current guard approval when required.
+epoch.
 
 The governance recovery policy can schedule a permanent signature-scheme
 retirement. At the cutoff, the node refuses new direct anchors and new reveals
