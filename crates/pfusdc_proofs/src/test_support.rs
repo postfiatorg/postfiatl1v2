@@ -447,11 +447,16 @@ pub fn chain_forms(height: u64) -> bool {
 /// `verify(target, compact)` checks a segment over heights 2 to `target` on a
 /// chain whose genesis activates compact votes at [`COMPACT_FROM`], with block
 /// `h` certified compact when `compact(h)`. The chain's own forms verify with
-/// the target before, at and after the activation height. A compact block
-/// before it, or a legacy block at or after it, in the ancestry or as the
-/// target, is refused on its format.
+/// the target before, at and up to two blocks after the activation height. A
+/// compact block before it, or a legacy block at or after it, in the ancestry
+/// or as the target, is refused on its format.
 pub fn assert_compact_boundary(verify: impl Fn(u64, &dyn Fn(u64) -> bool) -> Result<(), String>) {
-    for target in [COMPACT_FROM - 1, COMPACT_FROM, COMPACT_FROM + 1] {
+    for target in [
+        COMPACT_FROM - 1,
+        COMPACT_FROM,
+        COMPACT_FROM + 1,
+        COMPACT_FROM + 2,
+    ] {
         verify(target, &chain_forms)
             .unwrap_or_else(|error| panic!("chain forms up to {target}: {error}"));
     }
@@ -461,6 +466,7 @@ pub fn assert_compact_boundary(verify: impl Fn(u64, &dyn Fn(u64) -> bool) -> Res
         (COMPACT_FROM, COMPACT_FROM),
         (COMPACT_FROM + 1, COMPACT_FROM),
         (COMPACT_FROM + 1, COMPACT_FROM + 1),
+        (COMPACT_FROM + 2, COMPACT_FROM + 1),
     ] {
         let forms = |height: u64| chain_forms(height) != (height == wrong);
         let error = verify(target, &forms).expect_err("a block in the wrong form");
@@ -472,12 +478,19 @@ pub fn assert_compact_boundary(verify: impl Fn(u64, &dyn Fn(u64) -> bool) -> Res
 }
 
 /// On a chain whose genesis sets no activation height every block is legacy:
-/// the legacy forms verify at every height and a compact block is refused.
+/// the legacy forms verify at every height and a compact block, as the target
+/// or in the ancestry, is refused.
 pub fn assert_legacy_only(verify: impl Fn(u64, &dyn Fn(u64) -> bool) -> Result<(), String>) {
     for target in [COMPACT_FROM - 1, COMPACT_FROM, COMPACT_FROM + 1] {
         verify(target, &|_| false)
             .unwrap_or_else(|error| panic!("legacy forms up to {target}: {error}"));
         let error = verify(target, &|height| height == target).expect_err("a compact block");
         assert!(error.contains("differs from activation height"), "{error}");
+        if target > COMPACT_FROM - 1 {
+            // The segment starts at height 2: only these targets have an ancestry.
+            let error = verify(target, &|height| height == target - 1)
+                .expect_err("a compact block in the ancestry");
+            assert!(error.contains("differs from activation height"), "{error}");
+        }
     }
 }
