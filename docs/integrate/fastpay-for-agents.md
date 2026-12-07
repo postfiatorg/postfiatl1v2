@@ -20,6 +20,28 @@ WAN quorum in a 6-node fleet, with `9.33 calls/s` across `K = 8` concurrent
 | Account-balance transfers without prefunded objects | Consensus (`payment_v2`) | No prior `OwnedDepositV1` wrap needed |
 | Issued assets (`pfUSDC`, NAVCoins), escrows, NFTs, DEX offers | Consensus (`issued_payment_v2`, etc.) | FastPay v3 moves native `PFT` owned objects only |
 
+## Root-profile recovery filings
+
+The opt-in root profile accepts up to 7 active validators and 16 inputs per order.
+A seven-member committee requires five signatures. To prepare a reveal or cancellation
+from collected responses, export the `committee` object from `fastpay_recovery_committee`
+and pass the candidate FastLane transaction to the offline SDK command.
+
+```sh
+postfiat-root-account fastpay-recovery-filing committee.json collected.json filing.json
+```
+
+For a reveal, use the order's committee. For a cancellation, use the committee
+that signed the cancel attestations, which can belong to a later epoch.
+The builder verifies the witnesses, takes a quorum in validator-ID order and
+checks the 131,072-byte canonical limit. Submit `filing.json` through
+`mempool_submit_fastlane_primary`. Confirmation of a previously revealed
+certificate uses the signed order alone.
+
+The root-account CLI and web-wallet WASM both use the `new-devnet-accounts`
+feature. Build the root-profile wallet bundle with
+`scripts/build-wallet-wasm-release -- --features new-devnet-accounts`.
+
 ## End-to-end lifecycle
 
 1. **Preflight (fail closed):**
@@ -181,8 +203,8 @@ Sign a V3 transfer or unwrap with the current everyday key and put its epoch in
 `recovery.owner_key_epoch` before computing the lock ID. The node applies the
 same rules through the older transfer and unwrap RPC names on this profile.
 The offline `postfiat-root-account sign` command accepts `fastpay-transfer`
-and `fastpay-unwrap`. For a guarded order, use `fastpay-cosign` on the tagged
-signed order before collecting committee votes.
+and `fastpay-unwrap`. A guarded account needs its root only to wrap; wrapped
+coins spend with the everyday key.
 
 The committee checks the sender at its finalized tip. After a key replacement
 or guard edit, an earlier certificate can still settle. Its signed start must
@@ -191,7 +213,7 @@ and the last direct anchor is the following block. File a recovery reveal
 strictly between expiry and close, then request confirmation at or after close.
 For an uncertified cancellation, keep the original lock ID and use
 `fastpay-cancel-transfer` or `fastpay-cancel-unwrap` with the current key and
-epoch. Apply the current guard approval when required.
+epoch.
 
 The governance recovery policy can schedule a permanent signature-scheme
 retirement. At the cutoff, the node refuses new direct anchors and new reveals

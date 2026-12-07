@@ -29,6 +29,8 @@ use postfiat_types::{
 use serde::{Deserialize, Serialize};
 
 pub mod backend_mode;
+#[cfg(feature = "ledger-engine")]
+mod engine_anchor;
 pub mod fastswap_store;
 pub mod integrity;
 mod mempool_file;
@@ -422,8 +424,10 @@ impl NodeStore {
         }
         self.write_genesis(genesis)?;
         self.write_node_state(node_state)?;
-        self.write_governance(&GovernanceState::new(genesis.validator_count))?;
-        self.write_ledger(&LedgerState::empty())?;
+        self.write_governance(&genesis.initial_governance())?;
+        if genesis.ledger_engine_activation_height.is_none() {
+            self.write_ledger(&LedgerState::empty())?;
+        }
         self.write_receipts(&[])?;
         self.write_blocks(&BlockLog::empty())?;
         self.write_batch_archive(&BatchArchive::empty())?;
@@ -484,11 +488,44 @@ impl NodeStore {
             .map_err(|error| parse_error(&self.data_dir.join(NODE_STATE_FILE), "node state", error))
     }
 
+    #[cfg(feature = "ledger-engine")]
+    pub fn require_engine_writer(&self) -> io::Result<()> {
+        self.ensure_writable()
+    }
+
+    #[cfg(feature = "ledger-engine")]
+    pub fn ledger_engine_seal_key(&self) -> [u8; 32] {
+        self.integrity_key
+            .mac(b"postfiat.ledger-engine.local-seal.v1", b"")[..32]
+            .try_into()
+            .unwrap()
+    }
+
+    #[cfg(feature = "ledger-engine")]
+    fn engine_parent(&self) -> io::Result<Option<Arc<LedgerState>>> {
+        if !self.data_dir.join(GENESIS_FILE).try_exists()? {
+            return Ok(None);
+        }
+        let genesis = self.read_genesis()?;
+        if genesis.ledger_engine_activation_height.is_none() {
+            return Ok(None);
+        }
+        self.transactional_store()?.meta()?;
+        let read = ENGINE_LEDGER_READER
+            .get()
+            .ok_or_else(|| io::Error::other("engine interpreter is not installed"))?;
+        read(self, &genesis).map(Some)
+    }
+
     pub fn write_ledger(&self, ledger: &LedgerState) -> io::Result<()> {
         self.write_json(self.data_dir.join(LEDGER_FILE), ledger)
     }
 
     pub fn read_ledger(&self) -> io::Result<LedgerState> {
+        #[cfg(feature = "ledger-engine")]
+        if let Some(ledger) = self.engine_parent()? {
+            return Ok(Arc::unwrap_or_clone(ledger));
+        }
         if self.transactional_storage_active()? {
             return self
                 .transactional_store()?
@@ -501,6 +538,10 @@ impl NodeStore {
     /// An immutable finalized base for block execution. Callers replay their
     /// speculative journal on a private copy before modifying the ledger.
     pub fn read_block_ledger(&self) -> io::Result<Arc<LedgerState>> {
+        #[cfg(feature = "ledger-engine")]
+        if let Some(ledger) = self.engine_parent()? {
+            return Ok(ledger);
+        }
         if self.transactional_storage_active()? {
             return self
                 .transactional_store()?
@@ -1085,6 +1126,7 @@ impl NodeStore {
         path: PathBuf,
         value: &T,
     ) -> io::Result<()> {
+        let record_limit = self.jsonl_record_limit(&path);
         self.ensure_writable()?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -1095,11 +1137,7 @@ impl NodeStore {
             .jsonl_append_calls
             .fetch_add(1, Ordering::Relaxed);
         let payload = serde_json::to_vec(value).map_err(invalid_data)?;
-        enforce_serialized_size(
-            "JSONL record",
-            payload.len() as u64,
-            MAX_JSONL_RECORD_BYTES as u64,
-        )?;
+        enforce_serialized_size("JSONL record", payload.len() as u64, record_limit as u64)?;
         let on_disk_len = match fs::metadata(&path) {
             Ok(metadata) => metadata.len(),
             Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
@@ -1140,6 +1178,20 @@ impl NodeStore {
             &context,
         )?;
         Ok(())
+    }
+
+    fn jsonl_record_limit(&self, path: &Path) -> usize {
+        if cfg!(feature = "new-devnet-accounts")
+            && path
+                .file_name()
+                .is_some_and(|name| name == BLOCKS_APPEND_FILE)
+            && self
+                .read_genesis()
+                .is_ok_and(|g| g.validator_profile.is_some())
+        {
+            return postfiat_types::validator_profile::MAX_PROFILE_BLOCK_BYTES;
+        }
+        MAX_JSONL_RECORD_BYTES
     }
 
     fn jsonl_envelope(&self, chain: &str, payload: Vec<u8>) -> JsonlEnvelope {
@@ -1304,6 +1356,7 @@ impl NodeStore {
         path: &Path,
         label: &str,
     ) -> io::Result<Vec<T>> {
+        let record_limit = self.jsonl_record_limit(path);
         let file = match File::open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -1346,19 +1399,19 @@ impl NodeStore {
             line.clear();
             let read = reader
                 .by_ref()
-                .take(MAX_JSONL_RECORD_BYTES as u64 + 2)
+                .take(record_limit as u64 + 2)
                 .read_until(b'\n', &mut line)?;
             if read == 0 {
                 break;
             }
             line_index = line_index.saturating_add(1);
-            if line.len() > MAX_JSONL_RECORD_BYTES.saturating_add(1) {
+            if line.len() > record_limit.saturating_add(1) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
                         "{label} `{}` line {line_index} exceeds {} bytes",
                         path.display(),
-                        MAX_JSONL_RECORD_BYTES
+                        record_limit
                     ),
                 ));
             }
@@ -1648,19 +1701,16 @@ impl NodeStore {
             return Ok(JsonlTail::from_head(&head));
         }
 
+        let record_limit = self.jsonl_record_limit(path);
         let suffix_len = len.saturating_sub(head.byte_offset);
-        enforce_serialized_size(
-            "JSONL crash suffix",
-            suffix_len,
-            MAX_JSONL_RECORD_BYTES as u64 + 1,
-        )?;
+        enforce_serialized_size("JSONL crash suffix", suffix_len, record_limit as u64 + 1)?;
         let mut open_options = OpenOptions::new();
         open_options.read(true).write(!self.read_only);
         let mut file = open_options.open(path)?;
         file.seek(SeekFrom::Start(head.byte_offset))?;
         let mut suffix = Vec::with_capacity(suffix_len as usize);
         (&mut file)
-            .take(MAX_JSONL_RECORD_BYTES as u64 + 2)
+            .take(record_limit as u64 + 2)
             .read_to_end(&mut suffix)?;
         self.work_counters
             .crash_suffix_bytes_read
@@ -1726,6 +1776,7 @@ impl NodeStore {
     }
 
     fn read_jsonl_tail_full_v1(&self, path: &Path) -> io::Result<JsonlTail> {
+        let record_limit = self.jsonl_record_limit(path);
         let file = File::open(path)?;
         let len = file.metadata()?.len();
         let mut reader = BufReader::new(file);
@@ -1738,7 +1789,7 @@ impl NodeStore {
             line.clear();
             let read = reader
                 .by_ref()
-                .take(MAX_JSONL_RECORD_BYTES as u64 + 2)
+                .take(record_limit as u64 + 2)
                 .read_until(b'\n', &mut line)?;
             if read == 0 {
                 break;
@@ -1815,6 +1866,7 @@ impl NodeStore {
         if tail.byte_offset == 0 {
             return Ok(());
         }
+        let record_limit = self.jsonl_record_limit(path);
         let file = File::open(path)?;
         let len = file.metadata()?.len();
         let mut reader = BufReader::new(file);
@@ -1827,12 +1879,12 @@ impl NodeStore {
             line.clear();
             let read = reader
                 .by_ref()
-                .take(MAX_JSONL_RECORD_BYTES as u64 + 2)
+                .take(record_limit as u64 + 2)
                 .read_until(b'\n', &mut line)?;
             if read == 0 {
                 break;
             }
-            if line.len() > MAX_JSONL_RECORD_BYTES.saturating_add(1) || !line.ends_with(b"\n") {
+            if line.len() > record_limit.saturating_add(1) || !line.ends_with(b"\n") {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
@@ -4705,4 +4757,13 @@ std::thread_local! { static WORK_COUNT: std::cell::Cell<u64> = const { std::cell
 #[cfg(feature = "admission-work-counts")]
 pub fn take_mempool_reads() -> u64 {
     WORK_COUNT.with(|n| n.replace(0))
+}
+
+#[cfg(feature = "ledger-engine")]
+type EngineLedgerReader = fn(&NodeStore, &Genesis) -> io::Result<Arc<LedgerState>>;
+#[cfg(feature = "ledger-engine")]
+static ENGINE_LEDGER_READER: std::sync::OnceLock<EngineLedgerReader> = std::sync::OnceLock::new();
+#[cfg(feature = "ledger-engine")]
+pub fn install_engine_ledger_reader(reader: EngineLedgerReader) {
+    let _ = ENGINE_LEDGER_READER.set(reader);
 }

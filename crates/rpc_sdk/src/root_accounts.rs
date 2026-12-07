@@ -565,7 +565,7 @@ fn sign_account_input(
         }};
     }
     match family {
-        "owned-deposit" => {
+        "owned-deposit" | "fastpay-deposit" => {
             let deposit: OwnedDepositV1 =
                 serde_json::from_slice(input).map_err(|e| e.to_string())?;
             let owner = deposit
@@ -683,61 +683,48 @@ fn sign_account_input(
     }
 }
 
-/// Verify the everyday signature before adding offline root approval to the
-/// same typed order. The root never needs the everyday backup.
-pub fn cosign_fastpay_order(
+/// Verify the everyday signature before adding offline root approval to a
+/// FastPay wrap deposit. The root never needs the everyday backup.
+pub fn cosign_owned_deposit(
     backup: &RootBackup,
     domain: &Domain,
     epoch: u64,
-    signed: &mut postfiat_types::FastPaySignedOrderV1,
+    signed: &mut postfiat_types::SignedOwnedDepositV1,
 ) -> std::result::Result<(), String> {
-    use postfiat_types::FastPaySignedOrderV1;
-    let chain = signed.domain();
+    let chain = &signed.deposit.domain;
     if chain.chain_id != domain.chain_id
         || chain.protocol_version != domain.protocol_version
-        || chain.genesis_hash != bytes_to_hex(&domain.genesis)
+        || chain.genesis_hash.0 != domain.genesis
         || epoch == 0
     {
         return Err("guard approval domain mismatch".into());
     }
-    let (bytes, lane, pk, witness) = match signed {
-        FastPaySignedOrderV1::Transfer(v) => (
-            postfiat_execution::owned_transfer_v3_signing_bytes(&v.order),
-            postfiat_execution::OWNED_TRANSFER_CONTEXT_V3,
-            &v.owner_pubkey_hex,
-            &mut v.owner_signature_hex,
-        ),
-        FastPaySignedOrderV1::Unwrap(v) => (
-            postfiat_execution::owned_unwrap_v3_signing_bytes(&v.order),
-            postfiat_execution::OWNED_UNWRAP_CONTEXT_V3,
-            &v.owner_pubkey_hex,
-            &mut v.owner_signature_hex,
-        ),
-    };
-    let ctx = postfiat_types::root_accounts::everyday_lane_context(lane, epoch);
-    let public = postfiat_crypto_provider::hex_to_bytes(pk).map_err(|e| e.to_string())?;
-    let everyday = postfiat_crypto_provider::hex_to_bytes(witness).map_err(|e| e.to_string())?;
-    let scheme = if everyday.len() == EVERYDAY.signature_len() {
-        EVERYDAY
-    } else {
-        postfiat_types::root_accounts::SUCCESSOR
-    };
-    let dedicated = postfiat_types::root_accounts::object_key::ObjectKey::decode(&public);
-    let (signer, bytes) = if let Some(object) = dedicated {
-        if object.owner != backup.address || object.scheme != scheme {
-            return Err("object recovery address or suite differs from this signer".into());
-        }
-        (
-            object.public_key,
-            postfiat_types::root_accounts::object_key::ObjectKey::order_message(&public, &bytes),
-        )
-    } else {
-        (public.as_slice(), bytes)
-    };
-    signature::verify(scheme, signer, &ctx, &bytes, &everyday).map_err(|e| e.to_string())?;
+    if signed.algorithm_id != EVERYDAY.algorithm_id() {
+        return Err("wrap approval requires everyday signature".into());
+    }
+    if signed.deposit.source_address != backup.address.to_string() {
+        return Err("guard approval source account mismatch".into());
+    }
+    let bytes = signed
+        .deposit
+        .signing_bytes()
+        .map_err(|e| format!("{e:?}"))?;
+    let ctx = postfiat_types::root_accounts::everyday_lane_context(
+        postfiat_types::OWNED_DEPOSIT_CONTEXT_V1,
+        epoch,
+    );
+    signature::verify(
+        EVERYDAY,
+        &signed.deposit.source_pubkey,
+        &ctx,
+        &bytes,
+        &signed.signature,
+    )
+    .map_err(|e| e.to_string())?;
     let root = backup.restore(domain)?;
-    let approval = sign_hash_witness(&root.private_key, &ctx, &bytes).map_err(|e| e.to_string())?;
-    witness.push_str(&bytes_to_hex(&approval));
+    let approval =
+        signature::sign(ROOT, &root.private_key, &ctx, &bytes).map_err(|e| e.to_string())?;
+    signed.signature.extend_from_slice(&approval);
     Ok(())
 }
 

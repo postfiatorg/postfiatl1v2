@@ -287,11 +287,11 @@ fn atomic_node_fixture() -> AtomicNodeFixture {
             })),
         ),
     ]);
-    ledger.asset_definitions = vec![asset_0.clone(), asset_1.clone()];
-    ledger.trustlines = vec![
+    ledger.asset_definitions = postfiat_types::ledger_vec(vec![asset_0.clone(), asset_1.clone()]);
+    ledger.trustlines = postfiat_types::ledger_vec(vec![
         atomic_node_balance_row(&owner_0, &asset_0, 50),
         atomic_node_balance_row(&owner_1, &asset_1, 80),
-    ];
+    ]);
     let price_nav_profile = NavProofProfile::new(
         asset_0.issuer.clone(),
         NAV_PROFILE_VERIFIER_SP1_GROTH16,
@@ -350,8 +350,8 @@ fn atomic_node_fixture() -> AtomicNodeFixture {
     .expect("bridge-accounting NAV asset");
     bridge_accounting_asset.finalized_epoch = 4;
     bridge_accounting_asset.circulating_supply = 80;
-    ledger.nav_proof_profiles = vec![price_nav_profile, bridge_accounting_profile];
-    ledger.nav_assets = vec![price_nav_asset, bridge_accounting_asset];
+    ledger.nav_proof_profiles = postfiat_types::ledger_vec(vec![price_nav_profile, bridge_accounting_profile]);
+    ledger.nav_assets = postfiat_types::ledger_vec(vec![price_nav_asset, bridge_accounting_asset]);
     let (market_policy, market_envelope) =
         atomic_node_finalized_market_envelope(&asset_0.asset_id, 59, 0x31);
     ledger.market_ops_policies.push(market_policy);
@@ -1582,7 +1582,7 @@ fn atomic_swap_delta_journal_recovery_never_exposes_a_half_swap() {
         }),
     );
     assert!(execute_asset_transaction(&genesis, &mut setup_ledger, &create_b, 1).accepted);
-    let mut assets = setup_ledger.asset_definitions.clone();
+    let mut assets = setup_ledger.asset_definitions.to_vec();
     assets.sort_by(|left, right| left.asset_id.cmp(&right.asset_id));
     let asset_0 = assets[0].clone();
     let asset_1 = assets[1].clone();

@@ -29,3 +29,45 @@ pub fn ledger_encoded() {
 pub fn sidecar_published() {
     increment(|c| &mut c.sidecar_writes);
 }
+
+/// Isolate main's current-ledger operations on a newly created scratch database.
+/// No block indexes, sidecars or other state domains participate in this timer.
+pub struct LedgerWorkFixture(super::TransactionalStore);
+
+impl LedgerWorkFixture {
+    pub fn create(
+        directory: &std::path::Path,
+        genesis: &postfiat_types::LedgerState,
+    ) -> std::io::Result<Self> {
+        std::fs::create_dir(directory)?;
+        let fixture = Self(super::TransactionalStore::open(directory)?);
+        fixture.write(genesis)?;
+        Ok(fixture)
+    }
+
+    pub fn step(&self, ledger: &postfiat_types::LedgerState) -> std::io::Result<()> {
+        let parent = self
+            .0
+            .ledger()?
+            .ok_or_else(|| std::io::Error::other("missing benchmark parent"))?;
+        drop(std::hint::black_box(parent));
+        self.write(ledger)
+    }
+
+    fn write(&self, ledger: &postfiat_types::LedgerState) -> std::io::Result<()> {
+        let prepared = crate::PreparedLedger::new(ledger)?;
+        let tx = self.0.begin_durable_write()?;
+        super::write_current_state(
+            &tx,
+            super::CurrentStateUpdate {
+                ledger: Some(ledger),
+                ..Default::default()
+            },
+            Some(&prepared),
+            &self.0.integrity_key,
+            &self.0.counters,
+        )?;
+        self.0.commit_durable_write(tx)?;
+        Ok(())
+    }
+}

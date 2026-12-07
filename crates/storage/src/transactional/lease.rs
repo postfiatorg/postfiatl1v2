@@ -219,7 +219,7 @@ pub fn with_writer_lease_deadline<T>(
     operation()
 }
 
-fn writer_lease_deadline() -> std::time::Duration {
+pub(super) fn writer_lease_deadline() -> std::time::Duration {
     let configured = configured_writer_lease_deadline();
     match WRITER_LEASE_DEADLINE_OVERRIDE.with(std::cell::Cell::get) {
         Some(shorter) => shorter.min(configured),

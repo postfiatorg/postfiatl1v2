@@ -475,7 +475,14 @@ fn archived_block_role_profile() {
 fn archived_replay_rows() {
     assert!(std::env::var_os("POSTFIAT_BLOCK_PROFILE_TRACE").is_some());
     let data_dir = PathBuf::from(std::env::var_os("POSTFIAT_BLOCK_PROFILE_STORE").unwrap());
-    assert!(verify_blocks(NodeOptions { data_dir }).unwrap().verified);
+    let verified = if std::env::var_os("POSTFIAT_BLOCK_PROFILE_READ_ONLY").is_some() {
+        let store = NodeStore::try_new_read_only(data_dir).unwrap();
+        assert!(store.read_ordered_commit_journal_raw().unwrap().is_none());
+        crate::block_replay_wallet::verify_blocks_read_only(&store)
+    } else {
+        verify_blocks(NodeOptions { data_dir })
+    };
+    assert!(verified.unwrap().verified);
 }
 
 /// Seal a fresh offline copy before the normal transactional rebuild checks

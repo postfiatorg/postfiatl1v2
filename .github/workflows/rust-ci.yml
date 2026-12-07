@@ -15,6 +15,16 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
 
 jobs:
+  collection-dependency:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - run: rustup toolchain install nightly-2026-10-27 --profile minimal
+      - name: collection dependency
+        env:
+          RUSTFLAGS: -Zsanitizer=address
+        run: cargo +nightly-2026-10-27 test --locked --target x86_64-unknown-linux-gnu -p postfiat-types --features keyed-ledger,test-second-release --test keyed_ledger collection_dependency
+
   release-node:
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -23,7 +33,9 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustup toolchain install 1.95.0 --profile minimal
       - name: Build the production node with its release features
-        run: cargo build --locked --release -p postfiat-node --bin postfiat-node
+        run: |
+          cargo build --locked --release -p postfiat-node --bin postfiat-node
+          cp target/release/postfiat-node "$RUNNER_TEMP/postfiat-node-default"
       - name: Generate a testnet config bundle above ten validators
         run: POSTFIAT_NODE_BIN=target/release/postfiat-node scripts/test-testnet-config-bundle
       - name: Test opt-in new-devnet account formats and offline signer
@@ -32,10 +44,13 @@ jobs:
         run: scripts/test-appointed-account-kinds
       - name: Request size limits
         run: |
-          cargo test --locked --release -p postfiat-node --features new-devnet-accounts --test fastpay_default_rpc -- guarded_request_size_limits
+          cargo test --locked --release -p postfiat-node --features new-devnet-accounts --test fastpay_default_rpc -- root_profile_request_size_limits
           node tools/x402-facilitator/test_request_size_limits.js
       - name: Replay and restart recovery
-        run: cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- six_member_replay_and_restart_recovery
+        env:
+          POSTFIAT_TEST_DEFAULT_NODE: ${{ runner.temp }}/postfiat-node-default
+          POSTFIAT_TEST_ROOT_NODE: ${{ github.workspace }}/target/release/postfiat-node
+        run: cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- six_member_replay_and_restart_recovery keyed_root_profile_restart
       - name: Admission cost and ordering improvement
         run: cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- admission_cost_and_ordering_improvement
 
@@ -59,6 +74,10 @@ jobs:
         run: cargo fmt --all -- --check
       - name: cargo check
         run: cargo check --workspace --all-targets --locked
+      - name: Check keyed ledger projection and journal
+        run: |
+          cargo test --locked -p postfiat-types --features keyed-ledger,test-second-release --test keyed_ledger
+          cargo check --locked -p postfiat-node --features keyed-ledger --all-targets
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets --features postfiat-state-engine/work-counts --locked -- -D warnings
 

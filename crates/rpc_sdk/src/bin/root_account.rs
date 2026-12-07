@@ -15,7 +15,7 @@ const HELP: &str = "postfiat-root-account create CHAIN GENESIS_HEX VERSION ROOT_
 postfiat-root-account verify-backup CHAIN GENESIS_HEX VERSION ROOT_BACKUP EXPECTED_ADDRESS
 postfiat-root-account sign-transfer EVERYDAY_BACKUP KEY_EPOCH UNSIGNED_JSON SIGNED_JSON
 postfiat-root-account sign FAMILY EVERYDAY_BACKUP KEY_EPOCH UNSIGNED_JSON OUTPUT_JSON
-Families: transfer, payment, owned-deposit, asset, escrow, nft, offer, swap-leg-0, swap-leg-1, fastpay-transfer, fastpay-unwrap, fastpay-cancel-transfer and fastpay-cancel-unwrap.
+Families: transfer, payment, owned-deposit, fastpay-deposit, asset, escrow, nft, offer, swap-leg-0, swap-leg-1, fastpay-transfer, fastpay-unwrap, fastpay-cancel-transfer and fastpay-cancel-unwrap.
 postfiat-root-account genesis-digest GENESIS_FILE
 postfiat-root-account governance-key MEMBER_ID BACKUP PUBLIC_MEMBER_FILE
 postfiat-root-account governance-policy CHAIN GENESIS_HEX VERSION NONCE INCLUSION_HEIGHT RETIRE_HEIGHT_OR_DASH NEXT_ROSTER_OR_DASH BATCH_FILE [ROSTER_HEIGHT_OR_DASH CANCEL_ROSTER_NONCE_OR_DASH [SUCCESSOR_HEIGHT_OR_DASH CANCEL_PARAMETER_NONCE_OR_DASH]]
@@ -48,7 +48,10 @@ postfiat-root-account recover-business ROOT_BACKUP EPOCH UNSIGNED_ASSET_JSON SIG
 postfiat-root-account approve-payment CHAIN GENESIS_HEX VERSION EVERYDAY_BACKUP ACCOUNT KEY_EPOCH ROOT_SEQUENCE RECIPIENT AMOUNT FEE APPROVAL_FILE [MEMOS_JSON_FILE]
 postfiat-root-account cosign-payment CHAIN GENESIS_HEX VERSION ROOT_BACKUP APPROVAL_FILE TX_FILE
 postfiat-root-account recover-payment CHAIN GENESIS_HEX VERSION ROOT_BACKUP KEY_EPOCH ROOT_SEQUENCE RECIPIENT AMOUNT FEE TX_FILE [MEMOS_JSON_FILE]
-postfiat-root-account fastpay-cosign CHAIN GENESIS_HEX VERSION ROOT_BACKUP KEY_EPOCH TAGGED_SIGNED_ORDER OUTPUT_JSON
+postfiat-root-account fastpay-recovery-filing COMMITTEE_JSON COLLECTED_TRANSACTION_JSON OUTPUT_JSON
+postfiat-root-account fastpay-transfer-lock UNSIGNED_ORDER LOCKED_ORDER
+postfiat-root-account fastpay-unwrap-lock UNSIGNED_ORDER LOCKED_ORDER
+postfiat-root-account wrap-cosign CHAIN GENESIS_HEX VERSION ROOT_BACKUP KEY_EPOCH SIGNED_DEPOSIT OUTPUT_JSON
 postfiat-root-account export-root-public CHAIN GENESIS_HEX VERSION ROOT_BACKUP PUBLIC_ACCOUNT_FILE
 postfiat-root-account everyday EVERYDAY_BACKUP PUBLIC_KEY_FILE [ML-DSA-87|SLH-DSA-SHAKE-256s]
 postfiat-root-account export-public EVERYDAY_BACKUP PUBLIC_KEY_FILE
@@ -930,23 +933,80 @@ fn run(args: &[String]) -> Result<(), String> {
                 )?,
             )
         }
-        ["fastpay-cosign", chain, gen, ver, path, epoch, input, output] => {
+        ["fastpay-recovery-filing", committee, collected, output] => {
+            let committee = serde_json::from_slice(&bounded_read(committee, 128 * 1024)?)
+                .map_err(|e| format!("invalid committee: {e}"))?;
+            let collected: postfiat_types::FastLanePrimaryTransactionV1 =
+                serde_json::from_slice(&bounded_read(collected, 256 * 1024)?)
+                    .map_err(|e| format!("invalid collected transaction: {e}"))?;
+            let filing =
+                postfiat_rpc_sdk::build_fastpay_recovery_filing(&committee, collected.operation)?;
+            create_file(
+                output,
+                &serde_json::to_vec(&filing).map_err(|e| e.to_string())?,
+            )
+        }
+        ["fastpay-transfer-lock", input, output] => {
+            let mut order: postfiat_types::OwnedTransferOrderV3 =
+                serde_json::from_slice(&bounded_read(input, 128 * 1024)?)
+                    .map_err(|_| "invalid unsigned FastPay transfer")?;
+            if !order.recovery.lock_id.is_empty() {
+                return Err("expected a fresh order without a lock ID".into());
+            }
+            order.recovery.lock_id = postfiat_types::fastpay_transfer_lock_id_v1(&order);
+            create_file(
+                output,
+                &serde_json::to_vec(&order).map_err(|_| "cannot encode FastPay transfer")?,
+            )
+        }
+        ["fastpay-unwrap-lock", input, output] => {
+            let mut order: postfiat_types::OwnedUnwrapOrderV3 =
+                serde_json::from_slice(&bounded_read(input, 128 * 1024)?)
+                    .map_err(|_| "invalid unsigned FastPay unwrap")?;
+            if !order.recovery.lock_id.is_empty() {
+                return Err("expected a fresh order without a lock ID".into());
+            }
+            order.recovery.lock_id = postfiat_types::fastpay_unwrap_lock_id_v1(&order);
+            create_file(
+                output,
+                &serde_json::to_vec(&order).map_err(|_| "cannot encode FastPay unwrap")?,
+            )
+        }
+        ["wrap-cosign", chain, gen, ver, path, epoch, input, output] => {
             let mut d = domain(chain, gen, ver)?;
             d.chain_hash = hash;
             let root: RootBackup = serde_json::from_slice(&bounded_read(path, 4096)?)
                 .map_err(|_| "invalid root backup")?;
-            let mut order = serde_json::from_slice(&bounded_read(input, 128 * 1024)?)
-                .map_err(|_| "invalid tagged FastPay order")?;
-            postfiat_rpc_sdk::root_accounts::cosign_fastpay_order(
-                &root,
-                &d,
-                number(epoch)?,
-                &mut order,
-            )?;
-            create_file(
-                output,
-                &serde_json::to_vec(&order).map_err(|_| "cannot encode FastPay approval")?,
-            )
+            let raw = bounded_read(input, 128 * 1024)?;
+            let encoded = if let Ok(mut signed) =
+                serde_json::from_slice::<postfiat_types::SignedOwnedDepositV1>(&raw)
+            {
+                postfiat_rpc_sdk::root_accounts::cosign_owned_deposit(
+                    &root,
+                    &d,
+                    number(epoch)?,
+                    &mut signed,
+                )?;
+                serde_json::to_vec(&signed).map_err(|_| "cannot encode wrap approval")?
+            } else if let Ok(mut tx) =
+                serde_json::from_slice::<postfiat_types::FastLanePrimaryTransactionV1>(&raw)
+            {
+                let postfiat_types::FastLanePrimaryOperationV1::OwnedDeposit { ref mut signed } =
+                    tx.operation
+                else {
+                    return Err("invalid signed owned deposit".into());
+                };
+                postfiat_rpc_sdk::root_accounts::cosign_owned_deposit(
+                    &root,
+                    &d,
+                    number(epoch)?,
+                    signed,
+                )?;
+                serde_json::to_vec(&tx).map_err(|_| "cannot encode wrap approval")?
+            } else {
+                return Err("invalid signed owned deposit".into());
+            };
+            create_file(output, &encoded)
         }
         [command @ ("fastpay-guard" | "payment-limit"), chain, gen, ver, path, epoch, setting, fee, output, rest @ ..] =>
         {

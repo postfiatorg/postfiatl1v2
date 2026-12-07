@@ -310,10 +310,35 @@ fn root_accounts_cli_builds_and_binds_requests() {
         4096,
     );
     run(&["validate-request", "--input", path], 4096);
-    let primary = serde_json::json!({"version":"postfiat-local-rpc-v1","id":"large","method":"mempool_submit_fastlane_primary",
-        "params":{"fastlane_primary_json":"x".repeat(300_000)}});
-    fs::write(&request, serde_json::to_vec(&primary).unwrap()).unwrap();
-    run(&["validate-request", "--input", path], 262144);
+    for (len, ok) in [(262_144, true), (262_145, false)] {
+        let primary = serde_json::json!({
+            "version": "postfiat-local-rpc-v1",
+            "id": "large",
+            "method": "mempool_submit_fastlane_primary",
+            "params": {"fastlane_primary_json": "x".repeat(len)}
+        });
+        fs::write(&request, serde_json::to_vec(&primary).unwrap()).unwrap();
+        for extra in [&[][..], &["--root-accounts"][..]] {
+            let out = bin()
+                .args(["validate-request", "--input", path])
+                .args(extra)
+                .output()
+                .unwrap();
+            assert_eq!(
+                out.status.success(),
+                ok,
+                "len={len} extra={extra:?} stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            if !ok {
+                assert!(
+                    String::from_utf8_lossy(&out.stderr).contains("262144"),
+                    "len={len} extra={extra:?} stderr={}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+    }
     fs::remove_file(request).unwrap();
     fs::remove_file(response).unwrap();
 }

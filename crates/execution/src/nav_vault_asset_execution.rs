@@ -678,10 +678,7 @@ fn apply_nav_redeem_vault_bridge_settlement(
         ));
     }
 
-    let allocation_index = ledger
-        .vault_bridge_allocations
-        .iter()
-        .position(|allocation| allocation.allocation_id == operation.settlement_allocation_id)
+    let allocation_index = ledger.vault_bridge_allocation_position(&operation.settlement_allocation_id)
         .ok_or_else(|| {
             (
                 "missing_vault_bridge_allocation",
@@ -750,10 +747,7 @@ fn apply_nav_redeem_vault_bridge_settlement(
             )
         })?;
 
-    let bucket_index = ledger
-        .vault_bridge_bucket_states
-        .iter()
-        .position(|bucket| bucket.bucket_id == operation.settlement_bucket_id)
+    let bucket_index = ledger.vault_bridge_bucket_position(&operation.settlement_bucket_id)
         .ok_or_else(|| {
             (
                 "missing_vault_bridge_bucket",
@@ -814,10 +808,7 @@ fn apply_nav_redeem_vault_bridge_settlement(
         ));
     }
 
-    let receipt_index = ledger
-        .vault_bridge_receipts
-        .iter()
-        .position(|receipt| receipt.receipt_id == allocation.receipt_id)
+    let receipt_index = ledger.vault_bridge_receipt_position(&allocation.receipt_id)
         .ok_or_else(|| {
             (
                 "missing_vault_bridge_receipt",
@@ -1165,10 +1156,7 @@ fn apply_nav_mint_vault_bridge_settlement(
         ));
     }
 
-    let allocation_index = ledger
-        .vault_bridge_allocations
-        .iter()
-        .position(|allocation| allocation.allocation_id == operation.settlement_allocation_id)
+    let allocation_index = ledger.vault_bridge_allocation_position(&operation.settlement_allocation_id)
         .ok_or_else(|| {
             (
                 "missing_vault_bridge_allocation",
@@ -2972,10 +2960,7 @@ fn commit_bridge_receipt_credit_settled(
     settlement: BridgeCreditSettlement,
 ) -> Result<Option<postfiat_types::AssetBridgeHoldReceiptEventV1>, (&'static str, String)> {
     let claim_amount = expected_receipt.amount_atoms;
-    let receipt_index = ledger
-        .vault_bridge_receipts
-        .iter()
-        .position(|receipt| receipt.receipt_id == expected_receipt.receipt_id);
+    let receipt_index = ledger.vault_bridge_receipt_position(&expected_receipt.receipt_id);
     let mut receipt_after = if let Some(index) = receipt_index {
         let receipt = ledger.vault_bridge_receipts[index].clone();
         if receipt.asset_id != expected_receipt.asset_id
@@ -3062,10 +3047,7 @@ fn commit_bridge_receipt_credit_settled(
         ));
     }
 
-    let bucket_index = ledger
-        .vault_bridge_bucket_states
-        .iter()
-        .position(|bucket| bucket.bucket_id == receipt_after.bucket_id);
+    let bucket_index = ledger.vault_bridge_bucket_position(&receipt_after.bucket_id);
     let mut bucket_after = if let Some(index) = bucket_index {
         ledger.vault_bridge_bucket_states[index].clone()
     } else if receipt_was_counted {
@@ -3468,10 +3450,7 @@ fn apply_vault_bridge_receipt_count(
             )
         })?;
     ensure_vault_bridge_asset_policy(ledger, &nav_asset, &operation.operator)?;
-    let receipt_index = ledger
-        .vault_bridge_receipts
-        .iter()
-        .position(|receipt| receipt.receipt_id == operation.receipt_id)
+    let receipt_index = ledger.vault_bridge_receipt_position(&operation.receipt_id)
         .ok_or_else(|| {
             (
                 "missing_vault_bridge_receipt",
@@ -3574,10 +3553,7 @@ fn apply_vault_bridge_receipt_count(
         ));
     }
 
-    let bucket_index = if let Some(index) = ledger
-        .vault_bridge_bucket_states
-        .iter()
-        .position(|bucket| bucket.bucket_id == receipt.bucket_id)
+    let bucket_index = if let Some(index) = ledger.vault_bridge_bucket_position(&receipt.bucket_id)
     {
         index
     } else {
@@ -3778,10 +3754,7 @@ fn apply_vault_bridge_mint_from_receipts(
         }
     };
 
-    let bucket_index = ledger
-        .vault_bridge_bucket_states
-        .iter()
-        .position(|bucket| bucket.bucket_id == operation.bucket_id)
+    let bucket_index = ledger.vault_bridge_bucket_position(&operation.bucket_id)
         .ok_or_else(|| {
             (
                 "missing_vault_bridge_bucket",
@@ -3819,10 +3792,7 @@ fn apply_vault_bridge_mint_from_receipts(
                 "vault bridge asset mint receipt_ids must not contain duplicates".to_string(),
             ));
         }
-        let receipt_index = ledger
-            .vault_bridge_receipts
-            .iter()
-            .position(|receipt| receipt.receipt_id == *receipt_id)
+        let receipt_index = ledger.vault_bridge_receipt_position(receipt_id)
             .ok_or_else(|| {
                 (
                     "missing_vault_bridge_receipt",
@@ -4003,10 +3973,7 @@ fn apply_vault_bridge_nav_subscription_allocate_with_compatibility(
     }
     let profile = vault_bridge_profile_for_asset(ledger, &settlement_nav_asset)?;
 
-    let bucket_index = ledger
-        .vault_bridge_bucket_states
-        .iter()
-        .position(|bucket| bucket.bucket_id == operation.settlement_bucket_id)
+    let bucket_index = ledger.vault_bridge_bucket_position(&operation.settlement_bucket_id)
         .ok_or_else(|| {
             (
                 "missing_vault_bridge_bucket",
@@ -4031,10 +3998,7 @@ fn apply_vault_bridge_nav_subscription_allocate_with_compatibility(
     }
     ensure_vault_bridge_source_policy(profile, &bucket.source_domain, &bucket.policy_hash)?;
 
-    let receipt_index = ledger
-        .vault_bridge_receipts
-        .iter()
-        .position(|receipt| receipt.receipt_id == operation.settlement_receipt_id)
+    let receipt_index = ledger.vault_bridge_receipt_position(&operation.settlement_receipt_id)
         .ok_or_else(|| {
             (
                 "missing_vault_bridge_receipt",
@@ -4133,10 +4097,7 @@ fn apply_vault_bridge_nav_subscription_allocate_with_compatibility(
             ));
         }
 
-        let supply_allocation_index = ledger
-            .vault_bridge_allocations
-            .iter()
-            .position(|allocation| allocation.allocation_id == *supply_allocation_id)
+        let supply_allocation_index = ledger.vault_bridge_allocation_position(supply_allocation_id)
             .ok_or_else(|| {
                 (
                     "missing_vault_bridge_allocation",
@@ -7105,10 +7066,7 @@ fn pftl_uniswap_route_index(
     ledger: &LedgerState,
     route_id: &str,
 ) -> Result<usize, (&'static str, String)> {
-    ledger
-        .pftl_uniswap_routes
-        .iter()
-        .position(|route| route.route_id == route_id)
+    ledger.pftl_uniswap_route_position(route_id)
         .ok_or_else(|| {
             (
                 "missing_pftl_uniswap_route",
@@ -7813,10 +7771,7 @@ fn apply_vault_bridge_burn_to_redeem(
                 format!("asset `{}` does not exist", operation.asset_id),
             )
         })?;
-    let bucket_index = ledger
-        .vault_bridge_bucket_states
-        .iter()
-        .position(|bucket| bucket.bucket_id == operation.bucket_id)
+    let bucket_index = ledger.vault_bridge_bucket_position(&operation.bucket_id)
         .ok_or_else(|| {
             (
                 "missing_vault_bridge_bucket",
@@ -8032,10 +7987,7 @@ fn apply_vault_bridge_burn_to_redeem(
             .validate_for_chain(&genesis.chain_id)
             .map_err(|error| ("bad_vault_bridge_redemption", error))?;
     }
-    if ledger
-        .vault_bridge_redemptions
-        .iter()
-        .any(|existing| existing.redemption_id == redemption.redemption_id)
+    if ledger.vault_bridge_redemption(&redemption.redemption_id).is_some()
     {
         return Err((
             "duplicate_vault_bridge_redemption",
@@ -8144,10 +8096,7 @@ fn apply_vault_bridge_redeem_settle_with_compatibility(
                 .to_string(),
         ));
     }
-    let redemption_index = ledger
-        .vault_bridge_redemptions
-        .iter()
-        .position(|redemption| redemption.redemption_id == operation.redemption_id)
+    let redemption_index = ledger.vault_bridge_redemption_position(&operation.redemption_id)
         .ok_or_else(|| {
             (
                 "missing_vault_bridge_redemption",
@@ -8180,10 +8129,7 @@ fn apply_vault_bridge_redeem_settle_with_compatibility(
             "vault bridge asset redeem settlement exceeds remaining redemption amount".to_string(),
         ));
     }
-    let bucket_index = ledger
-        .vault_bridge_bucket_states
-        .iter()
-        .position(|bucket| bucket.bucket_id == redemption.bucket_id)
+    let bucket_index = ledger.vault_bridge_bucket_position(&redemption.bucket_id)
         .ok_or_else(|| {
             (
                 "missing_vault_bridge_bucket",
@@ -8517,10 +8463,7 @@ fn apply_vault_bridge_bucket_impair(
             )
         })?;
     ensure_vault_bridge_asset_policy(ledger, &nav_asset, &operation.operator)?;
-    let bucket_index = ledger
-        .vault_bridge_bucket_states
-        .iter()
-        .position(|bucket| bucket.bucket_id == operation.bucket_id)
+    let bucket_index = ledger.vault_bridge_bucket_position(&operation.bucket_id)
         .ok_or_else(|| {
             (
                 "missing_vault_bridge_bucket",

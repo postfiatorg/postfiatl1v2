@@ -159,7 +159,7 @@ pub(super) fn verify_blocks_from_store(
     let mut certificate_governance = history_checkpoint
         .as_ref()
         .map(|checkpoint| checkpoint.governance.clone())
-        .unwrap_or_else(|| GovernanceState::new(genesis.validator_count));
+        .unwrap_or_else(|| genesis.initial_governance());
     let mut certificate_validator_registry = history_checkpoint
         .as_ref()
         .map(|checkpoint| checkpoint.validator_registry.clone())
@@ -302,6 +302,7 @@ pub(super) fn verify_blocks_from_store(
         let (certificate_validators, signing_registry) =
             if genesis.compact_votes_at(block.header.height) {
                 compact_committee = consensus_artifacts::vote_registry_at(
+                    &genesis,
                     &certificate_governance,
                     &certificate_validator_registry,
                     block.header.height,
@@ -354,110 +355,14 @@ pub(super) fn verify_blocks_from_store(
                 ),
             ));
         }
-        let block_evidence = BlockEvidence::from_block(block);
-        let expected_hash = if consensus_v2_active_at(&genesis, block.header.height) {
-            let commit = block.header.consensus_v2_commit.as_ref().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "block {} is missing activated consensus v2 commit",
-                        block.header.height
-                    ),
-                )
-            })?;
-            let validators = certificate_validators
-                .iter()
-                .map(|validator_id| {
-                    let record = validator_registry_record(signing_registry, validator_id)?;
-                    Ok(postfiat_ordering_fast::ConsensusV2Validator {
-                        validator_id: validator_id.clone(),
-                        public_key_hex: record.public_key_hex.clone(),
-                    })
-                })
-                .collect::<io::Result<Vec<_>>>()?;
-            let mut validators =
-                postfiat_ordering_fast::ConsensusV2ValidatorSet::try_new(validators)
-                    .map_err(invalid_data)?;
-            validators.compact_vote_activation_height = genesis.compact_vote_activation_height;
-            let committee_epoch = 1u64
-                .checked_add(
-                    certificate_governance
-                        .validator_registry_updates
-                        .iter()
-                        // A registry update recorded for height H is committed by
-                        // the committee that was active at the start of H.  The
-                        // replacement committee signs from H + 1 onward.  This
-                        // must match `activate_validator_registry_updates_for_height`,
-                        // which deliberately applies only updates strictly older
-                        // than the block being replayed.
-                        .filter(|update| update.activation_height < block.header.height)
-                        .count() as u64,
-                )
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "consensus v2 replay committee epoch overflow",
-                    )
-                })?;
-            let domain = postfiat_ordering_fast::consensus_v2_domain(
-                genesis.chain_id.clone(),
-                genesis_hash(&genesis),
-                genesis.protocol_version,
-                committee_epoch,
-                &validators,
-            );
-            let committed = postfiat_ordering_fast::verify_consensus_v2_commit(
-                &domain,
-                &validators,
-                commit,
-                &postfiat_ordering_fast::ConsensusV2QcGraph::default(),
-                postfiat_types::consensus_v2_timeout_qc_merge_activation_height(
-                    &genesis,
-                    &certificate_governance,
-                ),
-            )
-            .map_err(invalid_data)?;
-            let expected_parent =
-                if block.header.height == 1 && block.header.parent_hash == "genesis" {
-                    consensus_v2_genesis_parent_id(&domain).map_err(invalid_data)?
-                } else {
-                    block.header.parent_hash.clone()
-                };
-            if committed.height != block.header.height
-                || committed.parent_block_id != expected_parent
-                || committed.payload_hash != payload_hash
-                || committed.state_root != block.header.state_root
-                || committed.time_and_late_votes_root != block_evidence.time_and_late_votes_root
-                || commit.proposal.proposer != block.header.proposer
-                || commit.proposal.round.view != block.header.view
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "block {} consensus v2 commit does not match replayed block",
-                        block.header.height
-                    ),
-                ));
-            }
-            committed.block_id
-        } else {
-            if block.header.consensus_v2_commit.is_some() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "block {} carries consensus v2 commit before activation",
-                        block.header.height
-                    ),
-                ));
-            }
-            block_hash(&genesis, &block_evidence, &block.header.certificate_id)?
-        };
-        if block.header.block_hash != expected_hash {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("block {} hash mismatch", block.header.height),
-            ));
-        }
+        verify_replayed_block_identity(
+            &genesis,
+            block,
+            &payload_hash,
+            &certificate_governance,
+            signing_registry,
+            certificate_validators,
+        )?;
         if block.header.batch_kind == "shielded" {
             let batch: ShieldedActionBatch = parse_archived_payload(block, archive_entry)?;
             reject_unset_orchard_ingress_binding_openings(
@@ -574,6 +479,126 @@ pub(super) fn verify_blocks_from_store(
     })
 }
 
+pub(super) fn verify_replayed_block_identity(
+    genesis: &Genesis,
+    block: &BlockRecord,
+    payload_hash: &str,
+    certificate_governance: &GovernanceState,
+    signing_registry: &ValidatorRegistry,
+    certificate_validators: &[String],
+) -> io::Result<()> {
+    let block_evidence = BlockEvidence::from_block(block);
+    let expected_hash = if consensus_v2_active_at(genesis, block.header.height) {
+        let commit = block.header.consensus_v2_commit.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "block {} is missing activated consensus v2 commit",
+                    block.header.height
+                ),
+            )
+        })?;
+        let committee_epoch = 1u64
+            .checked_add(
+                certificate_governance
+                    .validator_registry_updates
+                    .iter()
+                    // A registry update recorded for height H is committed by
+                    // the committee that was active at the start of H.  The
+                    // replacement committee signs from H + 1 onward.  This
+                    // must match `activate_validator_registry_updates_for_height`,
+                    // which deliberately applies only updates strictly older
+                    // than the block being replayed.
+                    .filter(|update| update.activation_height < block.header.height)
+                    .count() as u64,
+            )
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "consensus v2 replay committee epoch overflow",
+                )
+            })?;
+        let (validators, committee_epoch) = consensus_artifacts::validator_set_for_height(
+            genesis,
+            certificate_governance,
+            signing_registry,
+            certificate_validators,
+            block.header.height,
+            committee_epoch,
+        )?;
+        let domain = postfiat_ordering_fast::consensus_v2_domain(
+            genesis.chain_id.clone(),
+            genesis_hash(genesis),
+            genesis.protocol_version,
+            committee_epoch,
+            &validators,
+        );
+        let committed = postfiat_ordering_fast::verify_consensus_v2_commit(
+            &domain,
+            &validators,
+            commit,
+            &postfiat_ordering_fast::ConsensusV2QcGraph::default(),
+            postfiat_types::consensus_v2_timeout_qc_merge_activation_height(
+                genesis,
+                certificate_governance,
+            ),
+        )
+        .map_err(invalid_data)?;
+        let expected_parent = if block.header.height == 1 && block.header.parent_hash == "genesis" {
+            consensus_v2_genesis_parent_id(&domain).map_err(invalid_data)?
+        } else {
+            block.header.parent_hash.clone()
+        };
+        if committed.height != block.header.height
+            || committed.parent_block_id != expected_parent
+            || committed.payload_hash
+                != crate::consensus_v2_finality::finality_payload_commitment(
+                    genesis,
+                    payload_hash,
+                    &block.receipt_ids,
+                    &block.fastpay_pre_state_effects,
+                )?
+            || committed.state_root != block.header.state_root
+            || (genesis.validator_profile.is_some()
+                && (committed.bridge_exit_root != block.header.bridge_exit_root
+                    || committed.pftl_uniswap_receipt_root
+                        != block.header.pftl_uniswap_receipt_root
+                    || committed.external_lane_export_root
+                        != block.header.external_lane_export_root))
+            || committed.time_and_late_votes_root != block_evidence.time_and_late_votes_root
+            || commit.proposal.proposer != block.header.proposer
+            || commit.proposal.round.view != block.header.view
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "block {} consensus v2 commit does not match replayed block",
+                    block.header.height
+                ),
+            ));
+        }
+        committed.block_id
+    } else {
+        if block.header.consensus_v2_commit.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "block {} carries consensus v2 commit before activation",
+                    block.header.height
+                ),
+            ));
+        }
+        block_hash(genesis, &block_evidence, &block.header.certificate_id)?
+    };
+    if block.header.block_hash != expected_hash {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("block {} hash mismatch", block.header.height),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn verify_archived_payload(
     genesis: &Genesis,
     block: &BlockRecord,
@@ -616,11 +641,20 @@ pub(super) fn verify_archived_payload(
                 &batch,
                 &block.fastpay_pre_state_effects,
             )?;
+            if genesis.ledger_engine_activation_height.is_some() {
+                verify_governance_action_batch_id(genesis, &batch)?;
+                verify_archived_payload_id(block, &batch.batch_id)?;
+                return verify_archived_payload_receipt_count(
+                    block,
+                    crate::cobalt_handoff::governance_batch_action_count(&batch) as u64,
+                );
+            }
             verify_archived_governance_action_batch_id(genesis, &batch)?;
             verify_archived_payload_id(block, &batch.batch_id)?;
             verify_archived_payload_receipt_count(
                 block,
-                (batch.amendments.len()
+                (usize::from(batch.validator_change.is_some())
+                    + batch.amendments.len()
                     + batch.validator_registry_updates.len()
                     + batch.cobalt_authority_transitions.len()
                     + batch.governance_agent_dry_runs.len()
@@ -1464,10 +1498,11 @@ pub(super) fn update_governance_for_certificate_replay(
         return Ok(());
     }
     let batch: GovernanceActionBatch = parse_archived_payload(block, archive_entry)?;
-    if batch
-        .amendments
-        .iter()
-        .any(|a| consensus_artifacts::requires_pq_registry(a, governance, block.header.height))
+    if genesis.validator_profile.is_some()
+        || batch
+            .amendments
+            .iter()
+            .any(|a| consensus_artifacts::requires_pq_registry(a, governance, block.header.height))
         || postfiat_types::governance_bft_quorum_v1_active(genesis, governance, block.header.height)
         || consensus_artifacts::fastpay_committee_rules_v1_require_signatures(
             governance,
@@ -1578,6 +1613,15 @@ pub(super) fn activate_validator_registry_updates_for_height(
                 ),
             ));
         }
+    }
+    if genesis.validator_profile.is_some() {
+        let (members, effective) =
+            consensus_artifacts::vote_registry_at(genesis, governance, registry, block_height)?;
+        if active_validator_ids(governance)? != members {
+            set_active_validator_ids(governance, members)?;
+        }
+        *registry = effective;
+        return Ok(());
     }
     let due_updates = governance
         .validator_registry_updates
@@ -1753,8 +1797,22 @@ pub(super) fn live_validator_registry_after_due_updates(
     governance: &GovernanceState,
     block_height: u64,
 ) -> io::Result<Option<ValidatorRegistry>> {
-    let mut registry =
-        read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
+    if genesis.validator_profile.is_some() {
+        return Ok(None);
+    }
+    let registry = read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
+    registry_after_due_updates(genesis, governance, block_height, registry)
+}
+
+pub(super) fn registry_after_due_updates(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    block_height: u64,
+    mut registry: ValidatorRegistry,
+) -> io::Result<Option<ValidatorRegistry>> {
+    if genesis.validator_profile.is_some() {
+        return Ok(None);
+    }
     let applied_prefix_len = applied_validator_registry_update_prefix_len(
         &registry,
         &governance.validator_registry_updates,
@@ -1848,7 +1906,7 @@ pub(super) fn validator_set_state_for_block_from(
             }
         };
         let (members, registry) =
-            consensus_artifacts::vote_registry_at(&governance, registry, block_height)?;
+            consensus_artifacts::vote_registry_at(genesis, &governance, registry, block_height)?;
         set_active_validator_ids(&mut governance, members)?;
         return Ok((governance, registry));
     }
@@ -1980,10 +2038,31 @@ fn activate_due_validator_registry_updates_from(
         || store.read_block_ledger(),
         block_height,
     )?;
-    let mut registry = match registry {
+    let registry = match registry {
         Some(registry) => registry,
         None => read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?,
     };
+    activate_committed_registry(genesis, governance, block_height, registry)
+}
+
+pub(super) fn activate_committed_registry(
+    genesis: &Genesis,
+    governance: &mut GovernanceState,
+    block_height: u64,
+    mut registry: ValidatorRegistry,
+) -> io::Result<DueValidatorRegistryActivations> {
+    if genesis.validator_profile.is_some() {
+        let (names, next) =
+            consensus_artifacts::vote_registry_at(genesis, governance, &registry, block_height)?;
+        let changed = active_validator_ids(governance)? != names;
+        if changed {
+            set_active_validator_ids(governance, names)?;
+        }
+        return Ok(DueValidatorRegistryActivations {
+            registry: (next != registry).then_some(next),
+            governance_changed: changed,
+        });
+    }
     let applied_prefix_len = applied_validator_registry_update_prefix_len(
         &registry,
         &governance.validator_registry_updates,
@@ -2334,7 +2413,7 @@ fn verify_replayed_blocks_observing(
         let faucet_account = read_genesis_faucet_account_file(store.data_dir(), genesis)?;
         validator_registry = read_validator_registry_replay_base(store)?;
         validate_validator_registry_for_count(&validator_registry, genesis.validator_count)?;
-        governance = GovernanceState::new(genesis.validator_count);
+        governance = genesis.initial_governance();
         registry_update_ids = HashSet::new();
         ledger = genesis_ledger_state(genesis, faucet_account)?;
         ordered_batches = Vec::<String>::new();
@@ -2376,6 +2455,8 @@ fn verify_replayed_blocks_observing(
             ),
         ));
     }
+    #[cfg(all(test, feature = "keyed-ledger"))]
+    let mut keyed_probe = crate::keyed_ledger_replay::Probe::start(genesis, &mut ledger)?;
     let mut replay_state_root;
 
     for (index, block) in blocks.blocks.iter().enumerate() {
@@ -2395,11 +2476,49 @@ fn verify_replayed_blocks_observing(
             }
         }
         if genesis.root_account_hash.is_none() {
-            replay_confirmed_fastpay_fences_dependency_ordered(
+            #[cfg(all(test, feature = "keyed-ledger"))]
+            if let Some(probe) = keyed_probe
+                .as_mut()
+                .filter(|_| crate::keyed_ledger_replay::reversed())
+            {
+                ledger = probe.reload_parent()?;
+            }
+            #[cfg(all(test, feature = "keyed-ledger"))]
+            let alternate =
+                if let Some(probe) = keyed_probe.as_ref().filter(|_| block.header.height == 254) {
+                    let mut reverse = block.fastpay_pre_state_effects.clone();
+                    reverse.reverse();
+                    Some(probe.restored_effects(
+                        &shielded,
+                        &reverse,
+                        governance.fastpay_fee_v1_activation_height(),
+                    )?)
+                } else {
+                    None
+                };
+            let effects = &block.fastpay_pre_state_effects;
+            #[cfg(all(test, feature = "keyed-ledger"))]
+            let reverse;
+            #[cfg(all(test, feature = "keyed-ledger"))]
+            let effects = if crate::keyed_ledger_replay::reversed() && effects.len() > 1 {
+                reverse = effects.iter().rev().cloned().collect::<Vec<_>>();
+                &reverse
+            } else {
+                effects
+            };
+            #[cfg(all(test, feature = "keyed-ledger"))]
+            let mut applications = Vec::new();
+            replay_fastpay_effects_observed(
                 &mut ledger,
                 &shielded,
-                &block.fastpay_pre_state_effects,
+                effects,
                 governance.fastpay_fee_v1_activation_height(),
+                |_effect| {
+                    #[cfg(all(test, feature = "keyed-ledger"))]
+                    if keyed_probe.is_some() {
+                        applications.push(_effect.lock_id.clone());
+                    }
+                },
             )
             .map_err(|error| {
                 io::Error::new(
@@ -2410,6 +2529,39 @@ fn verify_replayed_blocks_observing(
                     ),
                 )
             })?;
+            #[cfg(all(test, feature = "keyed-ledger"))]
+            if keyed_probe.is_some() {
+                assert_eq!(applications.len(), effects.len());
+                if block.header.height == 254 {
+                    println!(
+                        "LEDGER_EXEC_254 reversed={} supplied={:?} applied={applications:?}",
+                        crate::keyed_ledger_replay::reversed(),
+                        effects.iter().map(|e| &e.lock_id).collect::<Vec<_>>()
+                    );
+                }
+                crate::keyed_ledger_replay::compare_effect_order(block.header.height, applications);
+            }
+            #[cfg(all(test, feature = "keyed-ledger"))]
+            if let Some(other) = alternate {
+                let left = postfiat_types::keyed_ledger::entries(&other)?;
+                let right = postfiat_types::keyed_ledger::entries(&ledger)?;
+                assert!(
+                    left == right,
+                    "FastPay arrival-order entries at {}",
+                    block.header.height
+                );
+                assert_eq!(
+                    postfiat_state_engine::bare_root(left)?,
+                    postfiat_state_engine::bare_root(right)?,
+                    "FastPay arrival-order root at {}",
+                    block.header.height
+                );
+                println!(
+                    "LEDGER_REORDER {} {}",
+                    block.header.height,
+                    block.fastpay_pre_state_effects.len()
+                );
+            }
         }
         let native_supply_before = native_pft_live_total(&ledger, &shielded)?;
         if ordered_batches.contains(&block.header.batch_id) {
@@ -2464,6 +2616,10 @@ fn verify_replayed_blocks_observing(
                 validator_registry: &validator_registry,
             },
         )?;
+        #[cfg(all(test, feature = "keyed-ledger"))]
+        if let Some(probe) = &keyed_probe {
+            probe.compare_receipts(block.header.height, &receipts);
+        }
         // The export root is recomputed from the replayed exports, so a header
         // whose root, or whose number of exports, disagrees fails here.
         let replayed_export_root = external_lane_export_root_for_block(
@@ -2598,6 +2754,8 @@ fn verify_replayed_blocks_observing(
         let ordered_history_v2_active =
             effective_storage_commitment_activation_height(genesis, &governance)
                 .is_some_and(|activation_height| block.header.height >= activation_height);
+        #[cfg(all(test, feature = "keyed-ledger"))]
+        let root_started = std::time::Instant::now();
         replay_state_root = if ordered_history_v2_active {
             replicated_state_root_v2(
                 genesis,
@@ -2632,6 +2790,10 @@ fn verify_replayed_blocks_observing(
                 ),
             )
         })?;
+        #[cfg(all(test, feature = "keyed-ledger"))]
+        if let Some(probe) = &mut keyed_probe {
+            probe.block(block, &mut ledger, root_started.elapsed())?;
+        }
         #[cfg(test)]
         if std::env::var_os("POSTFIAT_BLOCK_PROFILE_TRACE").is_some() {
             println!(
@@ -2820,6 +2982,24 @@ fn verify_replayed_blocks_observing(
         }
     }
 
+    #[cfg(all(test, feature = "keyed-ledger"))]
+    if let Some(probe) = &keyed_probe {
+        probe.check_archive_tip(&live_ledger)?;
+    }
+
+    if genesis.ledger_engine_activation_height.is_some() && !blocks.blocks.is_empty() {
+        // Speculative effects never enter the certified tip.
+        return replicated_state_root_v2(
+            genesis,
+            &governance,
+            &ledger,
+            ordered_history
+                .as_ref()
+                .ok_or_else(|| io::Error::other("engine replay missing history"))?,
+            &shielded,
+            &bridge,
+        );
+    }
     validate_fastpay_pre_state_effects(&tip_fastpay_effects)?;
     for effect in &tip_fastpay_effects {
         if !replayed_fastpay_locks.insert(effect.lock_id.clone()) {
@@ -2860,11 +3040,7 @@ pub(super) fn replay_confirmed_fastpay_fence(
             format!("FastPay confirmed fence is invalid: {error}"),
         )
     })?;
-    if let Some(existing) = ledger
-        .fastpay_version_fences
-        .iter()
-        .find(|fence| fence.lock_id == expected_fence.lock_id)
-    {
+    if let Some(existing) = ledger.fastpay_fence(&expected_fence.lock_id) {
         if existing == expected_fence {
             return Ok(());
         }
@@ -2977,6 +3153,22 @@ pub(super) fn replay_confirmed_fastpay_fences_dependency_ordered(
     effects: &[postfiat_types::FastPayVersionFenceV1],
     fastpay_fee_v1_activation_height: Option<u64>,
 ) -> io::Result<()> {
+    replay_fastpay_effects_observed(
+        ledger,
+        shielded,
+        effects,
+        fastpay_fee_v1_activation_height,
+        |_| {},
+    )
+}
+
+fn replay_fastpay_effects_observed(
+    ledger: &mut LedgerState,
+    shielded: &ShieldedState,
+    effects: &[postfiat_types::FastPayVersionFenceV1],
+    fastpay_fee_v1_activation_height: Option<u64>,
+    mut applied: impl FnMut(&postfiat_types::FastPayVersionFenceV1),
+) -> io::Result<()> {
     if effects.is_empty() {
         return Ok(());
     }
@@ -3017,6 +3209,7 @@ pub(super) fn replay_confirmed_fastpay_fences_dependency_ordered(
                 format!("FastPay effect `{}` replay failed: {error}", effect.lock_id),
             )
         })?;
+        applied(effect);
     }
 
     *ledger = next;
@@ -3028,15 +3221,11 @@ pub(super) fn next_replayable_fastpay_effect_index(
     pending: &[&postfiat_types::FastPayVersionFenceV1],
 ) -> Option<usize> {
     pending.iter().position(|effect| {
-        ledger
-            .fastpay_version_fences
-            .iter()
-            .any(|existing| existing.lock_id == effect.lock_id)
+        ledger.fastpay_fence(&effect.lock_id).is_some()
             || effect.inputs.iter().all(|input| {
                 ledger
-                    .owned_objects
-                    .iter()
-                    .any(|object| object.id == input.id && object.version == input.version)
+                    .owned_object(&input.id)
+                    .is_some_and(|object| object.version == input.version)
             })
     })
 }
@@ -3134,6 +3323,49 @@ pub(super) fn fastpay_pre_state_effects_for_next_block(
     Ok(effects)
 }
 
+pub(super) fn select_local_fastpay_effects(
+    store: &NodeStore,
+    ledger: &mut LedgerState,
+    shielded: &ShieldedState,
+) -> io::Result<Vec<postfiat_types::FastPayVersionFenceV1>> {
+    let effects = fastpay_block_effects(store, ledger, shielded)?;
+    #[cfg(feature = "keyed-ledger")]
+    if store
+        .read_genesis()?
+        .ledger_engine_activation_height
+        .is_some()
+    {
+        return execute_engine_pre_state_effects(store, ledger, shielded, &effects);
+    }
+    let _ = shielded;
+    Ok(effects)
+}
+
+#[cfg(feature = "keyed-ledger")]
+fn execute_engine_pre_state_effects(
+    store: &NodeStore,
+    ledger: &mut LedgerState,
+    shielded: &ShieldedState,
+    supplied: &[postfiat_types::FastPayVersionFenceV1],
+) -> io::Result<Vec<postfiat_types::FastPayVersionFenceV1>> {
+    let mut parent = store.read_ledger()?;
+    if supplied
+        .iter()
+        .any(|effect| parent.fastpay_fence(&effect.lock_id).is_some())
+    {
+        return Err(io::Error::other(
+            "block includes an already anchored FastPay effect",
+        ));
+    }
+    replay_confirmed_fastpay_fences_dependency_ordered(
+        &mut parent,
+        shielded,
+        supplied,
+        store.read_governance()?.fastpay_fee_v1_activation_height(),
+    )?;
+    *ledger = parent;
+    Ok(supplied.to_vec())
+}
 pub(super) fn validate_fastpay_anchor_height(
     ledger: &LedgerState,
     effects: &[postfiat_types::FastPayVersionFenceV1],
@@ -3248,6 +3480,14 @@ pub(super) fn reconcile_fastpay_pre_state_effects(
             ));
         }
     }
+    #[cfg(feature = "keyed-ledger")]
+    if store
+        .read_genesis()?
+        .ledger_engine_activation_height
+        .is_some()
+    {
+        return execute_engine_pre_state_effects(store, ledger, shielded, supplied);
+    }
     let fastpay_fee_v1_activation = store.read_governance()?.fastpay_fee_v1_activation_height();
     replay_confirmed_fastpay_fences_dependency_ordered(
         ledger,
@@ -3277,6 +3517,14 @@ pub(super) fn reconcile_certified_fastpay_pre_state_effects(
             .checked_add(1)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "height overflow"))?;
         validate_fastpay_anchor_height(ledger, supplied, height)?;
+    }
+    #[cfg(feature = "keyed-ledger")]
+    if store
+        .read_genesis()?
+        .ledger_engine_activation_height
+        .is_some()
+    {
+        return execute_engine_pre_state_effects(store, ledger, shielded, supplied);
     }
     let local = fastpay_pre_state_effects_for_next_block(store, ledger)?;
     if local
@@ -3361,6 +3609,68 @@ pub fn native_pft_live_total(ledger: &LedgerState, shielded: &ShieldedState) -> 
 }
 
 pub fn native_pft_supply_breakdown(
+    ledger: &LedgerState,
+    shielded: &ShieldedState,
+) -> io::Result<NativePftSupplyBreakdown> {
+    #[cfg(feature = "keyed-ledger")]
+    if let Some(supply) = incremental_native_supply(ledger, shielded)? {
+        return Ok(supply);
+    }
+    scan_native_pft_supply(ledger, shielded)
+}
+
+#[cfg(feature = "keyed-ledger")]
+fn incremental_native_supply(
+    ledger: &LedgerState,
+    shielded: &ShieldedState,
+) -> io::Result<Option<NativePftSupplyBreakdown>> {
+    let mut circulating =
+        scan_native_pft_supply(&LedgerState::empty(), shielded)?.circulating_atoms;
+    for lane in [
+        ledger.accounts.native_total(),
+        ledger.escrows.native_total(),
+        ledger.offers.native_total(),
+        ledger.nav_attestors.native_total(),
+        ledger.nav_reserve_packets.native_total(),
+        ledger.vault_bridge_deposits.native_total(),
+        ledger.owned_objects.native_total(),
+        ledger.fast_lane_reserves.native_total(),
+    ] {
+        let Some(amount) = lane else {
+            return Ok(None);
+        };
+        circulating = circulating
+            .checked_add(amount)
+            .ok_or_else(|| io::Error::other("native custody overflow"))?;
+    }
+    let Some(remainder) = ledger.external_lanes.native_total() else {
+        return Ok(None);
+    };
+    Ok(Some(NativePftSupplyBreakdown {
+        circulating_atoms: circulating,
+        external_lane_remainder_atoms: remainder,
+        live_total_atoms: circulating
+            .checked_add(remainder)
+            .ok_or_else(|| io::Error::other("native supply overflow"))?,
+    }))
+}
+
+#[cfg(feature = "keyed-ledger")]
+pub fn audit_engine_native_supply(
+    ledger: &LedgerState,
+    shielded: &ShieldedState,
+) -> io::Result<NativePftSupplyBreakdown> {
+    let scan = scan_native_pft_supply(ledger, shielded)?;
+    if incremental_native_supply(ledger, shielded)? != Some(scan) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "engine native supply differs from full audit",
+        ));
+    }
+    Ok(scan)
+}
+
+pub(crate) fn scan_native_pft_supply(
     ledger: &LedgerState,
     shielded: &ShieldedState,
 ) -> io::Result<NativePftSupplyBreakdown> {
@@ -3726,6 +4036,24 @@ pub(super) fn replay_archived_payload(
     policy: RegistryReplayPolicy<'_>,
     state: ArchivedReplayState<'_>,
 ) -> io::Result<Vec<Receipt>> {
+    execute_block_payload(
+        genesis,
+        block,
+        archive_entry,
+        policy,
+        state,
+        genesis.ledger_engine_activation_height.is_none(),
+    )
+}
+
+pub(super) fn execute_block_payload(
+    genesis: &Genesis,
+    block: &BlockRecord,
+    archive_entry: &BatchArchiveEntry,
+    policy: RegistryReplayPolicy<'_>,
+    state: ArchivedReplayState<'_>,
+    historical: bool,
+) -> io::Result<Vec<Receipt>> {
     crate::solana_exit_governance::verify_checker_activation(
         genesis,
         state.governance,
@@ -3736,6 +4064,23 @@ pub(super) fn replay_archived_payload(
         "transparent" => {
             let batch: TransactionBatch = parse_archived_payload(block, archive_entry)?;
             verify_archived_transparent_batch_id(genesis, block, &batch)?;
+            if !historical {
+                let compatibility = asset_execution_compatibility_for_genesis_and_governance(
+                    genesis,
+                    state.governance,
+                );
+                ensure_atomic_swap_batch_allowed(&batch, block.header.height, compatibility)?;
+                return crate::execution_actions::execute_transparent_batch_with_limits(
+                    genesis,
+                    state.governance,
+                    state.ledger,
+                    &batch,
+                    block.header.height,
+                    compatibility,
+                    state.shielded,
+                    &block.fastpay_pre_state_effects,
+                );
+            }
             let receipts = execute_transparent_batch_for_archive_replay(
                 genesis,
                 state.ledger,
@@ -3773,16 +4118,19 @@ pub(super) fn replay_archived_payload(
                     .vault_bridge_route_profile_activations
                     .iter()
                     .any(|activation| !activation.amendment.signed_authorizations.is_empty());
-            if policy.requires_committee_authorization(
-                state.governance,
-                state.validator_registry,
-                &batch,
-            )? || has_v2_authorization
+            if !historical
+                || policy.requires_committee_authorization(
+                    state.governance,
+                    state.validator_registry,
+                    &batch,
+                )?
+                || has_v2_authorization
                 || crate::solana_exit_governance::needs_signatures(
                     genesis,
                     &batch,
                     block.header.height,
                 )
+                || genesis.validator_profile.is_some()
                 || batch.amendments.iter().any(|a| {
                     consensus_artifacts::requires_pq_registry(
                         a,
@@ -3818,7 +4166,7 @@ pub(super) fn replay_archived_payload(
                 Some(state.validator_registry),
                 &block.fastpay_pre_state_effects,
                 block.header.height,
-                true,
+                historical,
             )
         }
         "shielded" => {
@@ -3832,22 +4180,23 @@ pub(super) fn replay_archived_payload(
             )?;
             pq_payment_fixture::check_batch_domain(genesis, &batch)?;
             consensus_artifacts::verify_development_pq_payments(genesis, &batch)?;
-            let compatibility =
-                if archived_wan_devnet_legacy_strict_domain_validation_allowed(genesis, block) {
+            let compatibility = if historical {
+                let base = if archived_wan_devnet_legacy_strict_domain_validation_allowed(
+                    genesis, block,
+                ) {
                     AssetExecutionCompatibility::wan_devnet_legacy_strict_domain_validation()
                 } else {
                     AssetExecutionCompatibility::strict()
                 };
-            let compatibility = asset_execution_compatibility_with_chain_activation(
-                compatibility,
-                genesis,
-                state.governance,
-            );
-            let check_atomic =
-                postfiat_types::pq_rehearsal_domain(&genesis.chain_id, &genesis_hash(genesis))
+                asset_execution_compatibility_with_chain_activation(base, genesis, state.governance)
+            } else {
+                asset_execution_compatibility_for_genesis_and_governance(genesis, state.governance)
+            };
+            let check_atomic = !historical
+                || (postfiat_types::pq_rehearsal_domain(&genesis.chain_id, &genesis_hash(genesis))
                     && state
                         .governance
-                        .pq_fee_schedule_in_force(block.header.height);
+                        .pq_fee_schedule_in_force(block.header.height));
             crate::execution_actions::execute_ordered_shielded_block(
                 genesis,
                 state.ledger,
@@ -3856,7 +4205,7 @@ pub(super) fn replay_archived_payload(
                 block.header.height,
                 compatibility,
                 state.governance,
-                true,
+                historical,
                 check_atomic,
                 &block.fastpay_pre_state_effects,
             )
@@ -4625,6 +4974,8 @@ mod native_bond_custody_tests {
     fn native_bond_custody_is_conserved_and_duplicate_custody_rejected() {
         let shielded = ShieldedState::empty();
         let mut ledger = LedgerState::new(vec![Account::new("pfbondowner", 100, None)]);
+        #[cfg(feature = "keyed-ledger")]
+        let _mirror = postfiat_types::keyed_ledger::Mirror::new(&mut ledger).unwrap();
         let before = native_pft_live_total(&ledger, &shielded).unwrap();
         ledger.accounts[0].balance -= 7;
         ledger.nav_attestors.push(postfiat_types::NavAttestor {
@@ -4634,6 +4985,13 @@ mod native_bond_custody_tests {
             registered_at_height: 1,
         });
         assert_eq!(native_pft_live_total(&ledger, &shielded).unwrap(), before);
+        #[cfg(feature = "keyed-ledger")]
+        assert_eq!(
+            audit_engine_native_supply(&ledger, &shielded)
+                .unwrap()
+                .live_total_atoms,
+            before
+        );
         let mut packet: postfiat_types::NavReservePacket = serde_json::from_str(include_str!(
             "../testdata/pfeth-reserve-replay/reserve-packet.json"
         ))
@@ -4642,6 +5000,13 @@ mod native_bond_custody_tests {
         ledger.accounts[0].balance -= 11;
         ledger.nav_reserve_packets.push(packet);
         assert_eq!(native_pft_live_total(&ledger, &shielded).unwrap(), before);
+        #[cfg(feature = "keyed-ledger")]
+        assert_eq!(
+            audit_engine_native_supply(&ledger, &shielded)
+                .unwrap()
+                .live_total_atoms,
+            before
+        );
         let mut deposit: postfiat_types::VaultBridgeDepositRecord = serde_json::from_str(
             include_str!("../testdata/pfeth-reserve-replay/deposit.json"),
         )
@@ -4650,6 +5015,13 @@ mod native_bond_custody_tests {
         ledger.accounts[0].balance -= 13;
         ledger.vault_bridge_deposits.push(deposit);
         assert_eq!(native_pft_live_total(&ledger, &shielded).unwrap(), before);
+        #[cfg(feature = "keyed-ledger")]
+        assert_eq!(
+            audit_engine_native_supply(&ledger, &shielded)
+                .unwrap()
+                .live_total_atoms,
+            before
+        );
         for lane in ["attestor", "packet", "deposit"] {
             let mut duplicate = ledger.clone();
             match lane {
@@ -4674,6 +5046,13 @@ mod native_bond_custody_tests {
         ledger.nav_reserve_packets[0].challenge_bond = 0;
         ledger.vault_bridge_deposits[0].challenge_bond = 0;
         assert_eq!(native_pft_live_total(&ledger, &shielded).unwrap(), before);
+        #[cfg(feature = "keyed-ledger")]
+        assert_eq!(
+            audit_engine_native_supply(&ledger, &shielded)
+                .unwrap()
+                .live_total_atoms,
+            before
+        );
         ledger.accounts[0].balance -= 1;
         assert!(verify_native_pft_transition(
             963,

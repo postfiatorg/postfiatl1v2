@@ -1,4 +1,5 @@
 pub const FASTSWAP_SCHEMA_VERSION_V1: u32 = 1;
+pub const FASTSWAP_SCHEMA_VERSION_ML_DSA_87: u32 = 2;
 pub const FASTSWAP_INTENT_CONTEXT_V1: &[u8] = b"postfiat-l1-v2/fastswap/intent/v1";
 pub const FASTSWAP_VOTE_CONTEXT_V1: &[u8] = b"postfiat-l1-v2/fastswap/vote/v1";
 pub const FASTLANE_DEPOSIT_CONTEXT_V1: &[u8] = b"postfiat-l1-v2/fastlane/deposit/v1";
@@ -11,7 +12,6 @@ pub const FASTLANE_EXIT_CONTEXT_V1: &[u8] = b"postfiat-l1-v2/fastlane/exit/v1";
 pub const FASTLANE_EXIT_VOTE_CONTEXT_V1: &[u8] = b"postfiat-l1-v2/fastlane/exit-vote/v1";
 pub const FASTSWAP_GOVERNANCE_BOOTSTRAP_KIND_PREFIX_V1: &str = "fastswap_v1_bootstrap:";
 pub const FASTSWAP_MAX_INTENT_BYTES: usize = 128 * 1024;
-pub const MAX_ROOT_FASTPAY_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 pub const FASTSWAP_MAX_ASSET_INPUTS_PER_PARTY: usize = 16;
 pub const FASTSWAP_MAX_FEE_INPUTS_PER_PARTY: usize = 4;
 pub const FASTSWAP_MAX_OUTPUTS: usize = 8;
@@ -185,7 +185,14 @@ impl FastSwapCommitteeV1 {
             return Err(FastSwapCodecError::NonCanonical("validator roster"));
         }
         let mut bytes = Vec::new();
+        let scheme = self.domain.signature_scheme()?;
+        if scheme == crate::validator_profile::ACTIVE {
+            bytes.push(crate::compact_vote::compact_scheme_tag(scheme));
+        }
         for validator in &self.validators {
+            if scheme == crate::validator_profile::ACTIVE && validator.public_key.len() != scheme.public_key_len() {
+                return Err(FastSwapCodecError::NonCanonical("validator key width"));
+            }
             append_len_bytes(&mut bytes, validator.validator_id.as_bytes())?;
             append_len_bytes(&mut bytes, &validator.public_key)?;
         }
@@ -203,6 +210,10 @@ impl FastSwapCommitteeV1 {
         Ok(())
     }
 
+    pub fn verify_member_signature(&self, key: &[u8], message: &[u8], signature: &[u8], context: &[u8]) -> bool {
+        self.domain.signature_scheme().is_ok_and(|scheme| postfiat_crypto_provider::signature::verify(scheme, key, context, message, signature).is_ok())
+    }
+
     pub fn state_commitment_bytes(&self) -> Result<Vec<u8>, FastSwapCodecError> {
         self.validate()?;
         let mut encoder = Encoder::new();
@@ -218,12 +229,27 @@ impl FastSwapCommitteeV1 {
 }
 
 impl FastSwapCommitteeDomainV1 {
-    pub fn validate(&self) -> Result<(), FastSwapCodecError> {
-        if self.fastswap_schema_version != FASTSWAP_SCHEMA_VERSION_V1 {
-            return Err(FastSwapCodecError::InvalidSchema(
-                self.fastswap_schema_version,
-            ));
+    pub fn signature_scheme(&self) -> Result<postfiat_crypto_provider::SignatureScheme, FastSwapCodecError> {
+        match self.fastswap_schema_version {
+            FASTSWAP_SCHEMA_VERSION_V1 => Ok(postfiat_crypto_provider::SignatureScheme::MlDsa65),
+            #[cfg(feature = "new-devnet-accounts")]
+            FASTSWAP_SCHEMA_VERSION_ML_DSA_87 => Ok(crate::validator_profile::ACTIVE),
+            n => Err(FastSwapCodecError::InvalidSchema(n)),
         }
+    }
+
+    /// Auxiliary committees use their governed epoch and the suite selected at genesis.
+    pub fn matches_validator_profile(&self, selected: bool) -> bool {
+        let expected = if selected {
+            crate::validator_profile::ACTIVE
+        } else {
+            postfiat_crypto_provider::SignatureScheme::MlDsa65
+        };
+        self.signature_scheme() == Ok(expected)
+    }
+
+    pub fn validate(&self) -> Result<(), FastSwapCodecError> {
+        self.signature_scheme()?;
         if self.chain.chain_id.is_empty()
             || self.chain.chain_id.len() > FASTSWAP_MAX_STRING_BYTES
         {
@@ -1058,26 +1084,8 @@ pub struct FastLanePrimaryTransactionV1 {
 }
 
 impl FastLanePrimaryTransactionV1 {
-    pub fn canonical_byte_limit(&self, root_accounts: bool) -> usize {
-        let recovery = match &self.operation {
-            FastLanePrimaryOperationV1::FastPayRecoveryReveal { certificate } => Some(certificate.recovery()),
-            FastLanePrimaryOperationV1::FastPayRecoveryDecision { request } => Some(request.signed_order.recovery()),
-            _ => None,
-        };
-        if cfg!(feature = "new-devnet-accounts") && root_accounts
-            && (recovery.is_some_and(|r| r.owner_key_epoch.is_some()) || matches!(self.operation, FastLanePrimaryOperationV1::IssuerControl { .. })) {
-            MAX_ROOT_FASTPAY_REQUEST_BYTES
-        } else {
-            FASTSWAP_MAX_INTENT_BYTES
-        }
-    }
-
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, FastSwapCodecError> {
-        self.canonical_bytes_for_profile(true)
-    }
-
-    pub fn canonical_bytes_for_profile(&self, root_accounts: bool) -> Result<Vec<u8>, FastSwapCodecError> {
-        let mut encoder = Encoder { bytes: Vec::new(), limit: self.canonical_byte_limit(root_accounts) };
+        let mut encoder = Encoder::new();
         encoder.fixed(b"PFFASTLANEPRIMARY")?;
         match &self.operation {
             FastLanePrimaryOperationV1::Deposit { signed } => {
@@ -1097,7 +1105,7 @@ impl FastLanePrimaryTransactionV1 {
             }
             FastLanePrimaryOperationV1::Control { certificate } | FastLanePrimaryOperationV1::IssuerControl { certificate, .. } => {
                 if let FastLanePrimaryOperationV1::IssuerControl { approval, .. } = &self.operation {
-                    if !root_accounts || approval.instruction.action != certificate.action { return Err(FastSwapCodecError::NonCanonical("issuer control domain")); }
+                    if !cfg!(feature = "new-devnet-accounts") || approval.instruction.action != certificate.action { return Err(FastSwapCodecError::NonCanonical("issuer control domain")); }
                     encoder.u8(8);
                     encoder.bytes(&approval.instruction.signing_bytes()?)?;
                     encoder.string(&approval.algorithm_id)?;
@@ -1136,12 +1144,8 @@ impl FastLanePrimaryTransactionV1 {
     }
 
     pub fn tx_id(&self) -> Result<FastSwapOpaqueHashV1, FastSwapCodecError> {
-        self.tx_id_for_profile(true)
-    }
-
-    pub fn tx_id_for_profile(&self, root_accounts: bool) -> Result<FastSwapOpaqueHashV1, FastSwapCodecError> {
         #[cfg(feature = "new-devnet-accounts")]
-        if root_accounts {
+        {
             use crate::root_accounts::{deposit::DepositWitness, ROOT};
             let everyday = match &self.operation {
                 FastLanePrimaryOperationV1::Deposit { signed } => signed.deposit.everyday_intent
@@ -1151,22 +1155,20 @@ impl FastLanePrimaryTransactionV1 {
                 _ => None,
             };
             if let Some(id) = everyday { return Ok(FastSwapOpaqueHashV1(id)); }
-            let deposit = match &self.operation {
-                FastLanePrimaryOperationV1::Deposit { signed } if signed.algorithm_id == ROOT.algorithm_id() =>
-                    Some((&signed.deposit.source_address, &signed.signature, signed.deposit.signing_bytes()?)),
-                FastLanePrimaryOperationV1::OwnedDeposit { signed } if signed.algorithm_id == ROOT.algorithm_id() =>
-                    Some((&signed.deposit.source_address, &signed.signature, signed.deposit.signing_bytes()?)),
-                _ => None,
-            };
-            if let Some((source, signature, body)) = deposit {
-                let intent = DepositWitness::decode(signature).ok().and_then(|w| w.intent_id(source, &body))
-                    .ok_or(FastSwapCodecError::NonCanonical("deposit intent"))?;
-                return Ok(FastSwapOpaqueHashV1(intent));
+            if let FastLanePrimaryOperationV1::Deposit { signed } = &self.operation {
+                if signed.algorithm_id == ROOT.algorithm_id() {
+                    let body = signed.deposit.signing_bytes()?;
+                    let intent = DepositWitness::decode(&signed.signature)
+                        .ok()
+                        .and_then(|w| w.intent_id(&signed.deposit.source_address, &body))
+                        .ok_or(FastSwapCodecError::NonCanonical("deposit intent"))?;
+                    return Ok(FastSwapOpaqueHashV1(intent));
+                }
             }
         }
         Ok(FastSwapOpaqueHashV1(hash48(
             b"postfiat.fastlane.primary_transaction.v1",
-            &self.canonical_bytes_for_profile(root_accounts)?,
+            &self.canonical_bytes()?,
         )))
     }
 }
@@ -2274,18 +2276,17 @@ fn phase_code(value: FastSwapPhaseV1) -> u8 {
 
 struct Encoder {
     bytes: Vec<u8>,
-    limit: usize,
 }
 
 impl Encoder {
     fn new() -> Self {
-        Self { bytes: Vec::new(), limit: FASTSWAP_MAX_INTENT_BYTES }
+        Self { bytes: Vec::new() }
     }
     fn finish(self) -> Vec<u8> {
         self.bytes
     }
     fn fixed(&mut self, value: &[u8]) -> Result<(), FastSwapCodecError> {
-        if self.bytes.len().saturating_add(value.len()) > self.limit {
+        if self.bytes.len().saturating_add(value.len()) > FASTSWAP_MAX_INTENT_BYTES {
             return Err(FastSwapCodecError::LengthExceeded("canonical bytes"));
         }
         self.bytes.extend_from_slice(value);

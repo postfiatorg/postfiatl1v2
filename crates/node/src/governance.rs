@@ -410,7 +410,7 @@ pub fn sign_cobalt_authority_transition(
     let key_record = validator_key_record(&key_file, &options.validator)?;
     if key_record.algorithm_id != registry_record.algorithm_id
         || key_record.public_key_hex != registry_record.public_key_hex
-        || key_record.algorithm_id != ML_DSA_65_ALGORITHM
+        || genesis.validator_scheme(&key_record.algorithm_id).is_err()
     {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -423,7 +423,7 @@ pub fn sign_cobalt_authority_transition(
         old_registry_root: transition.old_registry_root.clone(),
         proposal_slot: transition.activation_height,
         expires_at_height: options.expires_at_height,
-        algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        algorithm_id:key_record.algorithm_id.clone(),
         signature_hex: String::new(),
     };
     let signing_bytes = crate::cobalt_handoff::cobalt_authority_transition_approval_signing_bytes(
@@ -433,10 +433,9 @@ pub fn sign_cobalt_authority_transition(
     let private_key =
         Zeroizing::new(hex_to_bytes(&key_record.private_key_hex).map_err(invalid_data)?);
     approval.signature_hex = bytes_to_hex(
-        &ml_dsa_65_sign_with_context(
-            &private_key,
-            &signing_bytes,
-            crate::cobalt_handoff::COBALT_AUTHORITY_TRANSITION_SIGNATURE_CONTEXT_V1,
+        &postfiat_crypto_provider::signature::sign(
+            genesis.validator_scheme(&key_record.algorithm_id).map_err(invalid_data)?, &private_key,
+            crate::cobalt_handoff::COBALT_AUTHORITY_TRANSITION_SIGNATURE_CONTEXT_V1, &signing_bytes,
         )
         .map_err(invalid_data)?,
     );
@@ -674,7 +673,7 @@ pub fn create_fastpay_recovery_governance_bootstrap(
 /// Builds the unsigned governance batch that carries a FastPay recovery
 /// payload. Validator authorizations are added later by
 /// `governance-authorization-sign` and the `-assemble` command.
-pub(crate) fn unsigned_fastpay_recovery_governance_batch(
+pub fn unsigned_fastpay_recovery_governance_batch(
     genesis: &Genesis,
     payload: postfiat_types::FastPayRecoveryGovernancePayloadV1,
     validators: Vec<String>,
@@ -712,7 +711,7 @@ pub(crate) fn unsigned_fastpay_recovery_governance_batch(
     .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let bootstrap = postfiat_types::FastPayRecoveryGovernanceBootstrapV1 { amendment, payload };
     bootstrap
-        .validate_payload_binding()
+        .validate_payload_binding_with_profile(genesis.validator_profile.is_some())
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let batch = build_governance_action_batch_with_fastpay_recovery_bootstrap(genesis, bootstrap)?;
     verify_governance_action_batch_id(genesis, &batch)?;
@@ -734,7 +733,7 @@ pub fn assemble_signed_fastpay_recovery_governance_bootstrap(
     let amendment = read_amendment_file(&options.signed_amendment_file)?;
     let bootstrap = postfiat_types::FastPayRecoveryGovernanceBootstrapV1 { amendment, payload };
     bootstrap
-        .validate_payload_binding()
+        .validate_payload_binding_with_profile(genesis.validator_profile.is_some())
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let batch =
         build_governance_action_batch_with_fastpay_recovery_bootstrap(&genesis, bootstrap)?;
@@ -1591,6 +1590,9 @@ pub fn verify_governance_replay_package(
             } else {
                 None
             };
+            if genesis.validator_profile.is_some() {
+                return Err(invalid_data("legacy registry replay bundle cannot attest a profile registry transition"));
+            }
             // This offline package supplies a verified update and its two registries.
             let expected = validator_registry_update_new_validators(&update);
             let projected;
@@ -1598,7 +1600,7 @@ pub fn verify_governance_replay_package(
                 let mut history = GovernanceState::new(genesis.validator_count);
                 set_active_validator_ids(&mut history, expected.clone())?;
                 history.validator_registry_updates.push(update.clone());
-                projected = consensus_artifacts::vote_registry_at(&history, &registry, evidence.height)?;
+                projected = consensus_artifacts::vote_registry_at(&genesis, &history, &registry, evidence.height)?;
                 (&projected.0, &projected.1)
             } else {
                 (&expected, &registry)
@@ -2859,7 +2861,7 @@ fn apply_governance_batch_internal(
     crate::solana_exit_governance::verify_rotation_interlock(
         &genesis, &governance, &ledger, parent_numbered_count, &batch, block_height,
     )?;
-    let verified_registry = if crate::solana_exit_governance::needs_signatures(
+    let verified_registry = if genesis.validator_profile.is_some() || crate::solana_exit_governance::needs_signatures(
         &genesis,
         &batch,
         block_height,
@@ -2993,6 +2995,18 @@ pub fn verify_governance_with_options(
             amendment,
             CobaltGovernanceMode::Canonical,
         )?;
+    }
+    if let Some(profile) = &genesis.validator_profile {
+        let tip = read_chain_tip_or_reconstruct_for_genesis_read_only(&store, &genesis)?;
+        let epoch = profile
+            .epoch_at(&governance.validator_changes, tip.height)
+            .map_err(invalid_data)?;
+        if epoch.members.len() != governance.active_validator_count as usize
+            || !epoch.members.iter().map(|member| &member.validator_id)
+                .eq(active_validator_ids(&governance)?.iter())
+        {
+            return Err(invalid_data("active validators differ from the committed profile epoch"));
+        }
     }
     verify_governance_amendment_activation_records(&genesis, &governance)?;
     verify_governance_amendment_supersession_records(&genesis, &governance)?;

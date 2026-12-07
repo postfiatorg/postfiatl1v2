@@ -1482,8 +1482,8 @@ fn exit_review_registration_holds_rotation_until_open_or_retired() {
     if let Some(route) = ledger.solana_route.as_mut() {
         route.profile.expires_at_height = H;
     }
-    for route in ledger.additional_solana_routes.values_mut() {
-        route.profile.expires_at_height = H;
+    for key in ledger.additional_solana_routes.keys().cloned().collect::<Vec<_>>() {
+        ledger.additional_solana_routes.get_mut(&key).unwrap().profile.expires_at_height = H;
     }
     for bucket in ledger
         .vault_bridge_bucket_states

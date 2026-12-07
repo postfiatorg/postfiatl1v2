@@ -1477,6 +1477,7 @@ fn exercise_root_admission(member_count: usize) {
     genesis.account_governance = Some(postfiat_types::root_accounts::GovernanceRoster {
         members: vec![governor.member("local-governor".into())], threshold: 1,
     });
+    let (_, members) = super::fastpay_account_epoch::registrations::register(&mut genesis).unwrap();
     let genesis_file = parent.join("genesis.json");
     fs::write(&genesis_file, serde_json::to_vec(&genesis).unwrap()).unwrap();
     let domain = Domain {
@@ -1498,6 +1499,16 @@ fn exercise_root_admission(member_count: usize) {
         GenesisFaucetKeyTarget::WriteOutsideDataDir(backup_path.clone()),
     )
     .unwrap();
+    let vote_key_file = data_dir.join(VALIDATOR_KEYS_FILE);
+    let validator = &members[0].0;
+    write_validator_key_file(&vote_key_file, &ValidatorKeyFile {
+        validators: vec![ValidatorKeyRecord {
+            node_id: "validator-0".into(),
+            algorithm_id: validator.scheme.algorithm_id().into(),
+            public_key_hex: bytes_to_hex(&validator.public_key),
+            private_key_hex: bytes_to_hex(&validator.private_key),
+        }],
+    }).unwrap();
     let root: RootBackup = serde_json::from_slice(&fs::read(backup_path).unwrap()).unwrap();
     let public = parent.join("fixture-public.json");
     fs::write(&public, serde_json::to_vec(&serde_json::json!({
@@ -1521,6 +1532,17 @@ fn exercise_root_admission(member_count: usize) {
     let key_a = EverydayBackup::generate().unwrap();
     let everyday = EverydayBackup::generate().unwrap();
     let key_b = everyday.restore().unwrap();
+    let apply_certified = |dir: &Path, batch_file: PathBuf, name: &str| {
+        let certificate = super::genesis_external_lane_tests::release_path::signed_batch_certificate(
+            dir, &batch_file, name, BATCH_KIND_TRANSPARENT, &vote_key_file,
+        );
+        apply_batch(ApplyBatchOptions {
+            data_dir: dir.to_path_buf(),
+            batch_file,
+            certificate_file: Some(certificate),
+        })
+        .unwrap()
+    };
     let include_pending = |name: &str, count| {
         let batch_file = parent.join(format!("{name}.json"));
         create_mempool_batch(MempoolBatchOptions {
@@ -1539,12 +1561,7 @@ fn exercise_root_admission(member_count: usize) {
             };
             vec![control(true), control(false), transfer_tx_id(&batch.transactions[0])]
         });
-        let receipts = apply_batch(ApplyBatchOptions {
-            data_dir: data_dir.clone(),
-            batch_file,
-            certificate_file: None,
-        })
-        .unwrap();
+        let receipts = apply_certified(&data_dir, batch_file, name);
         if let Some(expected) = expected_order {
             assert_eq!(receipts.iter().map(|r| r.tx_id.clone()).collect::<Vec<_>>(), expected);
         }
@@ -1631,6 +1648,8 @@ fn exercise_root_admission(member_count: usize) {
                 let height = 64 + u64::from(peer.address.0[0] % 64);
                 let mut tip = store.read_chain_tip().unwrap();
                 tip.height = height - 1;
+                // This synthetic non-genesis tip needs a parent block ID for the signed proposal.
+                tip.block_hash = "ab".repeat(48);
                 store.write_chain_tip(&tip).unwrap();
                 store.write_mempool(&pending).unwrap();
                 let options = NodeOptions { data_dir: data_dir.clone() };
@@ -1660,7 +1679,7 @@ fn exercise_root_admission(member_count: usize) {
                 });
                 assert_eq!(batch.asset_transactions.iter().map(|tx| &tx.unsigned.source).collect::<Vec<_>>(),
                     expected[..4].iter().map(|tx| &tx.unsigned.source).collect::<Vec<_>>());
-                let receipts = apply_batch(ApplyBatchOptions { data_dir: data_dir.clone(), batch_file: parent.join("priority.json"), certificate_file: None }).unwrap();
+                let receipts = apply_certified(&data_dir, parent.join("priority.json"), "priority");
                 assert!(receipts.iter().all(|r| r.accepted));
                 fs::remove_dir_all(parent).unwrap();
                 return;
@@ -1735,7 +1754,7 @@ fn exercise_root_admission(member_count: usize) {
                 let batch_file = parent.join("round.json");
                 create_mempool_batch(MempoolBatchOptions {data_dir: data_dir.clone(), batch_file: batch_file.clone(),
                     max_transactions: member_count + queued}).unwrap();
-                let receipts = apply_batch(ApplyBatchOptions {data_dir: data_dir.clone(), batch_file, certificate_file: None}).unwrap();
+                let receipts = apply_certified(&data_dir, batch_file, "round");
                 assert_eq!(receipts.len(), 4);
                 assert!(receipts.iter().all(|r| r.accepted));
                 count -= 4;

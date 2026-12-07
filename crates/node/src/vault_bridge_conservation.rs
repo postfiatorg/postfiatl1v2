@@ -716,9 +716,7 @@ pub fn vault_bridge_conservation_audit(
         .filter(|redemption| redemption.asset_id == options.asset_id)
     {
         let bucket = ledger
-            .vault_bridge_bucket_states
-            .iter()
-            .find(|bucket| bucket.bucket_id == redemption.bucket_id)
+            .vault_bridge_bucket(&redemption.bucket_id)
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,

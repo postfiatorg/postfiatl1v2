@@ -11,6 +11,7 @@ publish = false
 path = "src/lib.rs"
 
 [features]
+engine-fixture-audit = ["postfiat-types/keyed-ledger"]
 new-devnet-accounts = ["postfiat-types/new-devnet-accounts"]
 experimental-slh = ["postfiat-crypto-provider/experimental-slh"]
 
@@ -23,6 +24,8 @@ postfiat-types = { path = "../types" }
 sp1-verifier = "6.3.1"
 
 [dev-dependencies]
+postfiat-state-engine = { path = "../state_engine" }
+tempfile = "3"
 postfiat-types = { path = "../types", features = ["test-second-release"] }
 pfusdc-sol-ingress-program = { path = "../../programs/pfusdc-sol-ingress" }
 serde_json = { workspace = true }

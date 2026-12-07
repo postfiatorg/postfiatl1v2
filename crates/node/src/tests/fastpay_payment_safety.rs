@@ -106,10 +106,15 @@ pub(super) fn commit_fastlane_primary_for_test(
         max_transactions: 1,
     })
     .unwrap_or_else(|error| panic!("build {label} batch: {error}"));
+    let certificate_file = NodeStore::new(data_dir).read_genesis().unwrap().validator_profile.is_some().then(|| {
+        super::genesis_external_lane_tests::release_path::signed_batch_certificate(
+            data_dir, &batch_file, label, BATCH_KIND_TRANSPARENT, &data_dir.join(VALIDATOR_KEYS_FILE),
+        )
+    });
     let mut receipts = apply_batch(ApplyBatchOptions {
         data_dir: data_dir.to_path_buf(),
         batch_file,
-        certificate_file: None,
+        certificate_file,
     })
     .unwrap_or_else(|error| panic!("apply {label}: {error}"));
     assert_eq!(receipts.len(), 1, "{label} receipt count");

@@ -1548,10 +1548,7 @@ fn private_primary_route_v2_mut<'a>(
     ledger: &'a mut LedgerState,
     route_id: &str,
 ) -> io::Result<&'a mut PftlUniswapRouteV2State> {
-    ledger
-        .pftl_uniswap_routes
-        .iter_mut()
-        .find(|route| route.route_id == route_id)
+    ledger.pftl_uniswap_route_mut(&route_id)
         .and_then(|route| route.v2.as_mut())
         .ok_or_else(|| {
             io::Error::new(
@@ -1637,7 +1634,7 @@ pub fn apply_shielded_batch_with_replay(
     let receipts = crate::execution_actions::execute_ordered_shielded_block(
         &genesis, &mut ledger, &mut shielded, &batch, block_height,
         asset_execution_compatibility_for_genesis_and_governance(&genesis, &governance),
-        &governance, historical_replay.is_some(), true, &fastpay_pre_state_effects,
+        &governance, historical_replay.is_some() && genesis.ledger_engine_activation_height.is_none(), true, &fastpay_pre_state_effects,
     )?;
     let consensus_proposal = build_block_proposal_from_state(BlockProposalPlan {
         genesis: &genesis,

@@ -6,12 +6,15 @@
 //! active (last) FastSwap committee, as in `verify_fastlane_control_certificate`.
 
 use super::*;
-use postfiat_crypto_provider::{ml_dsa_65_sign_with_context, ml_dsa_65_verify_with_context};
+#[cfg(test)]
+use postfiat_crypto_provider::ml_dsa_65_sign_with_context;
+#[cfg(test)]
+use postfiat_types::FASTSWAP_SCHEMA_VERSION_V1;
 use postfiat_types::{
     FastLaneControlActionV1, FastLaneControlCertificateV1, FastLaneControlVoteV1,
     FastLanePrepareFenceV1, FastSwapChainDomainV1, FastSwapCommitteeDomainV1,
     FastSwapCommitteeRootV1, FastSwapCommitteeV1, FastSwapOpaqueHashV1, FastSwapValidatorV1,
-    FASTLANE_CONTROL_CONTEXT_V1, FASTSWAP_SCHEMA_VERSION_V1,
+    FASTLANE_CONTROL_CONTEXT_V1,
 };
 use zeroize::Zeroizing;
 
@@ -92,7 +95,11 @@ fn load_control_context(data_dir: &Path) -> io::Result<ControlContext> {
     active
         .validate()
         .map_err(|error| refused(format!("{error:?}")))?;
-    if active.domain.chain != chain_domain(&genesis)? {
+    if active.domain.chain != chain_domain(&genesis)?
+        || !active
+            .domain
+            .matches_validator_profile(genesis.validator_profile.is_some())
+    {
         return Err(refused(
             "active FastSwap committee domain does not match genesis",
         ));
@@ -259,7 +266,7 @@ fn registry_committee(
     active: &FastSwapCommitteeV1,
     committee_epoch: u64,
 ) -> io::Result<FastSwapCommitteeV1> {
-    let mut validators = load_active_validator_pubkeys(data_dir)?
+    let mut validators = load_lane_registry_keys(data_dir)?
         .into_iter()
         .map(|(validator_id, public_key_hex)| {
             Ok(FastSwapValidatorV1 {
@@ -274,7 +281,7 @@ fn registry_committee(
     let mut committee = FastSwapCommitteeV1 {
         domain: FastSwapCommitteeDomainV1 {
             chain: active.domain.chain.clone(),
-            fastswap_schema_version: FASTSWAP_SCHEMA_VERSION_V1,
+            fastswap_schema_version: active.domain.fastswap_schema_version,
             committee_epoch,
             committee_root: FastSwapCommitteeRootV1::ZERO,
             validator_count: count,
@@ -313,7 +320,13 @@ pub fn fastswap_control_vote_sign(
         (Some(path), None) => {
             let key_file = read_validator_key_file(path)?;
             let key_record = validator_key_record(&key_file, &options.validator)?;
-            if key_record.algorithm_id != ML_DSA_65_ALGORITHM
+            if key_record.algorithm_id
+                != context
+                    .active
+                    .domain
+                    .signature_scheme()
+                    .map_err(|e| io::Error::other(format!("{e:?}")))?
+                    .algorithm_id()
                 || hex_to_bytes(&key_record.public_key_hex)
                     .map_err(|error| refused(format!("{error:?}")))?
                     != member.public_key
@@ -418,8 +431,17 @@ pub fn fastswap_control_vote_sign(
                 hex_to_bytes(&key_record.private_key_hex)
                     .map_err(|_| refused("validator key is not hex"))?,
             );
-            ml_dsa_65_sign_with_context(&private_key, &signing_bytes, FASTLANE_CONTROL_CONTEXT_V1)
-                .map_err(|_| refused("ML-DSA-65 signing failed"))?
+            postfiat_crypto_provider::signature::sign(
+                context
+                    .active
+                    .domain
+                    .signature_scheme()
+                    .map_err(|e| io::Error::other(format!("{e:?}")))?,
+                &private_key,
+                FASTLANE_CONTROL_CONTEXT_V1,
+                &signing_bytes,
+            )
+            .map_err(|_| refused("committee signing failed"))?
         }
         Key::Signer(signer) => {
             let payload = serde_json::to_string(&crate::FastSwapSigningPayloadV1::Control {
@@ -496,7 +518,7 @@ fn verify_control_vote(
         .map_err(|error| refused(format!("{error:?}")))?;
     if vote.committee != committee.domain
         || &vote.action_digest != action_digest
-        || !ml_dsa_65_verify_with_context(
+        || !committee.verify_member_signature(
             &member.public_key,
             &bytes,
             &vote.signature,
@@ -722,7 +744,7 @@ mod tests {
         let mut committee = fx.epoch1.clone();
         committee.domain.chain = chain_domain(&genesis).unwrap();
         committee.domain.committee_root = committee.computed_root().unwrap();
-        ledger.fastswap_committees = vec![committee.clone()];
+        ledger.fastswap_committees = postfiat_types::ledger_vec(vec![committee.clone()]);
         ledger
             .fast_lane_reserves
             .push(postfiat_types::FastLaneReserveBalanceV1 {

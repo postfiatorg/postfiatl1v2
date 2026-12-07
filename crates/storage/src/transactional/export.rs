@@ -23,7 +23,7 @@ impl TransactionalStore {
         self.counters
             .read_transactions
             .fetch_add(1, Ordering::Relaxed);
-        let transaction = self.database.begin_read().map_err(database_error)?;
+        let transaction = self.published_read()?;
         let table = transaction
             .open_table(HISTORY_INDEXES)
             .map_err(database_error)?;

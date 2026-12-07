@@ -88,7 +88,7 @@ fn guarded_fastlane_deposit_and_first_retired_block_use_the_root_sequence() {
     };
     let committee = FastSwapCommitteeDomainV1 {
         chain: domain.clone(),
-        fastswap_schema_version: FASTSWAP_SCHEMA_VERSION_V1,
+        fastswap_schema_version: FASTSWAP_SCHEMA_VERSION_ML_DSA_87,
         committee_epoch: 1,
         committee_root: FastSwapCommitteeRootV1([11; 48]),
         validator_count: 6,
@@ -350,12 +350,12 @@ fn guarded_fastlane_deposit_and_first_retired_block_use_the_root_sequence() {
     parent.fastswap_committees.push(registered_committee);
     parent.fast_lane_asset_rules.push(rule.clone());
     check_everyday_intents(&genesis, &parent, &day, &address, &both.deposit);
-    let owned = OwnedDepositV1 {
+    let owned_deposit = OwnedDepositV1 {
         everyday_intent: None,
         domain: domain.clone(),
         source_address: address.clone(),
         source_pubkey: day.public_key.clone(),
-        sequence: 2,
+        sequence: 1,
         fee_pft: 500,
         destination_owner_pubkey: day.public_key.clone(),
         asset: "PFT".into(),
@@ -363,28 +363,75 @@ fn guarded_fastlane_deposit_and_first_retired_block_use_the_root_sequence() {
         valid_through_height: 12,
         nonce: [5; 32],
     };
-    let body = owned.signing_bytes().unwrap();
-    let mut witness = proof(deposit::CONTEXT, &body, true);
-    witness = deposit::DepositWitness::decode_object(&witness)
-        .unwrap()
-        .encode();
-    let to_primary = |operation| FastLanePrimaryTransactionV1 { operation };
-    let owned = SignedOwnedDepositV1 {
-        deposit: owned,
-        signature: witness,
+    let owned_body = owned_deposit.signing_bytes().unwrap();
+    let owned_ctx = root_accounts::everyday_lane_context(OWNED_DEPOSIT_CONTEXT_V1, 1);
+    let everyday_sig =
+        signature::sign(EVERYDAY, &day.private_key, &owned_ctx, &owned_body).unwrap();
+    let root_tail = signature::sign(ROOT, &root.private_key, &owned_ctx, &owned_body).unwrap();
+    let mut everyday_plus_root = everyday_sig.clone();
+    everyday_plus_root.extend_from_slice(&root_tail);
+    let owned_everyday_only = SignedOwnedDepositV1 {
+        deposit: owned_deposit.clone(),
+        signature: everyday_sig,
+        algorithm_id: EVERYDAY.algorithm_id().into(),
+    };
+    let mut root_only_deposit = owned_deposit.clone();
+    root_only_deposit.sequence = 2;
+    let root_only_body = root_only_deposit.signing_bytes().unwrap();
+    let root_only_witness =
+        deposit::DepositWitness::decode_object(&proof(deposit::CONTEXT, &root_only_body, true))
+            .unwrap()
+            .encode();
+    let owned_root_only = SignedOwnedDepositV1 {
+        deposit: root_only_deposit,
+        signature: root_only_witness,
         algorithm_id: ROOT.algorithm_id().into(),
     };
+    let owned = SignedOwnedDepositV1 {
+        deposit: owned_deposit,
+        signature: everyday_plus_root,
+        algorithm_id: EVERYDAY.algorithm_id().into(),
+    };
+    let to_primary = |operation| FastLanePrimaryTransactionV1 { operation };
     let mut wrong_owned = owned.clone();
     wrong_owned.deposit.amount_atoms += 1;
     let mut wrong_lane = both.clone();
     wrong_lane.deposit.amount_atoms += 1;
-    for (label, valid, invalid) in [
+    // R1: guarded OwnedDeposit refuses everyday-only AND root-only; accepts everyday + root tail.
+    for (label, bad_op) in [
+        (
+            "owned-deposit-everyday-only",
+            FastLanePrimaryOperationV1::OwnedDeposit {
+                signed: owned_everyday_only,
+            },
+        ),
+        (
+            "owned-deposit-root-only",
+            FastLanePrimaryOperationV1::OwnedDeposit {
+                signed: owned_root_only,
+            },
+        ),
+    ] {
+        let mut applied = parent.clone();
+        let rejected = postfiat_execution::fastlane_primary::execute_fastlane_primary_transaction_with_compatibility(
+            &mut applied,
+            &to_primary(bad_op),
+            8,
+            compatibility,
+        );
+        assert!(!rejected.accepted, "{label}");
+        assert_eq!((rejected.fee_burned, rejected.fee_charged), (0, 0));
+        assert_eq!(applied, parent);
+    }
+    for (label, valid, invalid, expected_seq, expected_root_seq) in [
         (
             "deposit",
             FastLanePrimaryOperationV1::Deposit {
                 signed: both.clone(),
             },
             FastLanePrimaryOperationV1::Deposit { signed: wrong_lane },
+            0u64,
+            2u64,
         ),
         (
             "owned-deposit",
@@ -392,6 +439,8 @@ fn guarded_fastlane_deposit_and_first_retired_block_use_the_root_sequence() {
             FastLanePrimaryOperationV1::OwnedDeposit {
                 signed: wrong_owned,
             },
+            1u64,
+            1u64,
         ),
     ] {
         let (valid, invalid) = (to_primary(valid), to_primary(invalid));
@@ -412,8 +461,11 @@ fn guarded_fastlane_deposit_and_first_retired_block_use_the_root_sequence() {
             payer.balance,
             parent.account(&address).unwrap().balance - 600
         );
-        assert_eq!(payer.sequence, 0);
-        assert_eq!(payer.root_authority.as_ref().unwrap().root_sequence(), 2);
+        assert_eq!(payer.sequence, expected_seq);
+        assert_eq!(
+            payer.root_authority.as_ref().unwrap().root_sequence(),
+            expected_root_seq
+        );
         if let Some(dir) = std::env::var_os("PFT_TEST_FASTLANE_FIXTURES") {
             let file =
                 std::fs::File::create(std::path::PathBuf::from(dir).join(format!("{label}.json")))
@@ -608,20 +660,19 @@ fn exercise_issuer_controls(
     day: &signature::SignatureKeyPair,
     root: &signature::SignatureKeyPair,
 ) -> FastSwapCommitteeV1 {
-    use postfiat_crypto_provider::{
-        hex_to_bytes, ml_dsa_65_keygen_from_seed, ml_dsa_65_sign_with_context,
-    };
+    use postfiat_crypto_provider::hex_to_bytes;
     use postfiat_execution::fastlane_primary::execute_fastlane_primary_transaction_with_compatibility as apply;
+    use postfiat_types::validator_profile::ACTIVE;
     use FastLaneControlActionV1 as Action;
     let mut ledger = base.clone();
     let keys: Vec<_> = (0..6)
-        .map(|i| ml_dsa_65_keygen_from_seed(&[33 + i; 32]))
+        .map(|i| signature::keygen_from_seed(ACTIVE, &[33 + i; 32]).unwrap())
         .collect();
     let mut committee = FastSwapCommitteeV1 {
         domain: FastSwapCommitteeDomainV1 {
             chain: chain.clone(),
             committee_epoch: 1,
-            fastswap_schema_version: FASTSWAP_SCHEMA_VERSION_V1,
+            fastswap_schema_version: FASTSWAP_SCHEMA_VERSION_ML_DSA_87,
             validator_count: 6,
             quorum: 5,
             committee_root: FastSwapCommitteeRootV1::ZERO,
@@ -670,10 +721,11 @@ fn exercise_issuer_controls(
                 validator_id: committee.validators[index].validator_id.clone(),
                 signature: vec![],
             };
-            vote.signature = ml_dsa_65_sign_with_context(
+            vote.signature = signature::sign(
+                ACTIVE,
                 &key.private_key,
-                &vote.signing_bytes().unwrap(),
                 FASTLANE_EXIT_VOTE_CONTEXT_V1,
+                &vote.signing_bytes().unwrap(),
             )
             .unwrap();
             vote
@@ -782,10 +834,11 @@ fn exercise_issuer_controls(
                     validator_id: format!("validator-{i}"),
                     signature: vec![],
                 };
-                vote.signature = ml_dsa_65_sign_with_context(
+                vote.signature = signature::sign(
+                    ACTIVE,
                     &k.private_key,
-                    &vote.signing_bytes().unwrap(),
                     FASTLANE_CONTROL_CONTEXT_V1,
+                    &vote.signing_bytes().unwrap(),
                 )
                 .unwrap();
                 vote
@@ -914,7 +967,6 @@ fn exercise_issuer_controls(
                 approval: signed.clone(),
             },
         };
-        assert!(tx.canonical_bytes_for_profile(false).is_err());
         assert!(!apply(&mut ledger, &tx, height + 1, rules).accepted);
         assert_eq!(ledger, previous);
         let mut altered = signed;

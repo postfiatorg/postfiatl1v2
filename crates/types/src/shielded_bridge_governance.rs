@@ -1598,6 +1598,12 @@ pub struct GovernanceState {
     pub orchard_pool_paused: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub atomic_swap_paused: bool,
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub validator_changes: Vec<crate::validator_profile::ValidatorChange>,
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub profile_governance_nonce: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub validator_registry_updates: Vec<ValidatorRegistryUpdateRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1635,6 +1641,8 @@ impl GovernanceState {
             authority_mode: default_authority_mode(),
             orchard_pool_paused: false,
             atomic_swap_paused: false,
+            validator_changes: Vec::new(),
+            profile_governance_nonce: 0,
             validator_registry_updates: Vec::new(),
             cobalt_authority_transitions: Vec::new(),
             amendment_activation_records: Vec::new(),
@@ -2690,6 +2698,12 @@ pub struct GovernanceActionBatch {
     pub batch_id: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub amendments: Vec<GovernanceAmendment>,
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validator_change: Option<crate::validator_profile::ValidatorChange>,
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_approval: Option<crate::validator_profile::GovernanceBatchApproval>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub validator_registry_updates: Vec<ValidatorRegistryUpdateRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2721,6 +2735,8 @@ impl GovernanceActionBatch {
             batch_id: batch_id.into(),
             amendments,
             validator_registry_updates: Vec::new(),
+            validator_change: None,
+            profile_approval: None,
             cobalt_authority_transitions: Vec::new(),
             governance_agent_dry_runs: Vec::new(),
             fastswap_bootstraps: Vec::new(),
@@ -2741,6 +2757,8 @@ impl GovernanceActionBatch {
             batch_id: batch_id.into(),
             amendments,
             validator_registry_updates,
+            validator_change: None,
+            profile_approval: None,
             cobalt_authority_transitions: Vec::new(),
             governance_agent_dry_runs: Vec::new(),
             fastswap_bootstraps: Vec::new(),
@@ -2762,6 +2780,8 @@ impl GovernanceActionBatch {
             batch_id: batch_id.into(),
             amendments,
             validator_registry_updates,
+            validator_change: None,
+            profile_approval: None,
             cobalt_authority_transitions: Vec::new(),
             governance_agent_dry_runs,
             fastswap_bootstraps: Vec::new(),
@@ -2781,6 +2801,8 @@ impl GovernanceActionBatch {
             batch_id: batch_id.into(),
             amendments: Vec::new(),
             validator_registry_updates: Vec::new(),
+            validator_change: None,
+            profile_approval: None,
             cobalt_authority_transitions: Vec::new(),
             governance_agent_dry_runs: Vec::new(),
             fastswap_bootstraps: vec![bootstrap],
@@ -2800,6 +2822,8 @@ impl GovernanceActionBatch {
             batch_id: batch_id.into(),
             amendments: Vec::new(),
             validator_registry_updates: Vec::new(),
+            validator_change: None,
+            profile_approval: None,
             cobalt_authority_transitions: Vec::new(),
             governance_agent_dry_runs: Vec::new(),
             fastswap_bootstraps: Vec::new(),
@@ -2819,6 +2843,8 @@ impl GovernanceActionBatch {
             batch_id: batch_id.into(),
             amendments: Vec::new(),
             validator_registry_updates: Vec::new(),
+            validator_change: None,
+            profile_approval: None,
             cobalt_authority_transitions: Vec::new(),
             governance_agent_dry_runs: Vec::new(),
             fastswap_bootstraps: Vec::new(),
@@ -2838,6 +2864,8 @@ impl GovernanceActionBatch {
             batch_id: batch_id.into(),
             amendments: Vec::new(),
             validator_registry_updates: Vec::new(),
+            validator_change: None,
+            profile_approval: None,
             cobalt_authority_transitions: vec![transition],
             governance_agent_dry_runs: Vec::new(),
             fastswap_bootstraps: Vec::new(),
@@ -2858,6 +2886,8 @@ impl GovernanceActionBatch {
             batch_id: batch_id.into(),
             amendments: vec![authorization],
             validator_registry_updates: Vec::new(),
+            validator_change: None,
+            profile_approval: None,
             cobalt_authority_transitions: Vec::new(),
             governance_agent_dry_runs: Vec::new(),
             fastswap_bootstraps: Vec::new(),
@@ -2878,6 +2908,8 @@ impl GovernanceActionBatch {
             batch_id: batch_id.into(),
             amendments: vec![authorization],
             validator_registry_updates: Vec::new(),
+            validator_change: None,
+            profile_approval: None,
             cobalt_authority_transitions: Vec::new(),
             governance_agent_dry_runs: Vec::new(),
             fastswap_bootstraps: Vec::new(),

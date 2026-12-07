@@ -3284,6 +3284,22 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
             print!("{json}");
             Ok(())
         }
+        #[cfg(feature = "keyed-ledger")]
+        "engine-checkpoint-export" | "engine-checkpoint-import" => {
+            let path = |flag| flag_value(flags, flag).map(Path::new).ok_or_else(|| format!("missing {flag}"));
+            let data = path("--data-dir")?;
+            let snapshot = path("--snapshot-dir")?;
+            let cut = if command == "engine-checkpoint-export" {
+                postfiat_node::keyed_ledger::export_checkpoint(data, snapshot)
+            } else {
+                postfiat_node::keyed_ledger::import_checkpoint(data, snapshot,
+                    flag_value(flags, "--node-id").ok_or("missing --node-id")?, path("--genesis-file")?,
+                    path("--faucet-account-file")?, path("--genesis-registry-file")?,
+                    flag_value(flags, "--expected-state-root").ok_or("missing --expected-state-root")?)
+            }.map_err(|error| format!("{command} failed: {error}"))?;
+            println!("{}", serde_json::to_string(&cut).map_err(|e| e.to_string())?);
+            Ok(())
+        }
         "snapshot-export" => {
             let data_dir = flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR);
             let snapshot_dir =
@@ -3684,7 +3700,18 @@ fn run_cli_group_05(command: &str, flags: &[String]) -> Result<(), String> {
                     None => Ok(default),
                 }
             };
+            let validator_profile = match flag_value(flags, "--genesis-file") {
+                Some(path) => {
+                    let genesis: postfiat_types::Genesis = serde_json::from_reader(
+                        std::fs::File::open(path).map_err(|e| e.to_string())?
+                    ).map_err(|e| e.to_string())?;
+                    genesis.validate()?;
+                    genesis.validator_profile.is_some()
+                }
+                None => false,
+            };
             let options = RpcHttpEdgeOptions {
+                validator_profile,
                 listen_host: flag_value(flags, "--listen-host").unwrap_or("127.0.0.1").to_string(),
                 listen_port: parse_port("--listen-port", 8650)?,
                 upstream_host: flag_value(flags, "--upstream-host").unwrap_or("127.0.0.1").to_string(),

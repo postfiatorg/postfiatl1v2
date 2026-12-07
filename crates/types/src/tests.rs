@@ -4539,3 +4539,67 @@ fn consensus_v2_timeout_qc_merge_activation_height_sources() {
         Some(1)
     );
 }
+
+#[test]
+fn solana_deposit_public_values_versions_legacy_and_v3_root_magics() {
+    let build = |magic: &[u8; 8], recipient: &[u8], tip: Option<u64>| {
+        let mut out = magic.to_vec();
+        out.extend([4u8; 32]); // validator_set_hash
+        out.extend(600u128.to_le_bytes()); // total_stake
+        out.push(1); // fast_finality
+        out.extend(1011u64.to_le_bytes()); // slot
+        out.extend([3u8; 32]); // block_id
+        out.extend(50093u16.to_le_bytes()); // shred_version
+        out.extend([6u8; 64]); // bank_hash + parent_bank_hash
+        out.extend([7u8; 32]); // vault_program
+        out.extend([8u8; 32]); // route_binding
+        out.extend(1u32.to_le_bytes()); // changed_accounts
+        out.extend(1u32.to_le_bytes()); // receipt count
+        out.extend([9u8; 32]); // deposit_id
+        out.extend([10u8; 32]); // receipt_address
+        out.extend_from_slice(recipient);
+        out.extend(5_000_000u64.to_le_bytes()); // amount
+        out.extend([12u8; 32]); // nonce
+        out.extend([13u8; 32]); // depositor
+        if let Some(tip) = tip {
+            out.extend(tip.to_le_bytes());
+        }
+        out
+    };
+
+    let v1 = SolanaDepositPublicValues::decode(&build(b"PFSOLDP1", &[0x11; 20], None)).unwrap();
+    assert!(!v1.root_recipient_format);
+    assert_eq!(v1.certificate_slot, 1011);
+    assert_eq!(v1.receipts[0].recipient, format!("pf{}", "11".repeat(20)));
+    v1.receipts[0].validate().unwrap();
+
+    let v2 =
+        SolanaDepositPublicValues::decode(&build(b"PFSOLDP2", &[0x22; 20], Some(1101))).unwrap();
+    assert!(!v2.root_recipient_format);
+    assert_eq!(v2.certificate_slot, 1101);
+    assert_eq!(v2.receipts[0].recipient, format!("pf{}", "22".repeat(20)));
+
+    let v3 = SolanaDepositPublicValues::decode(&build(b"PFSOLDP3", &[0xab; 32], None)).unwrap();
+    assert!(v3.root_recipient_format);
+    assert_eq!(v3.certificate_slot, 1011);
+    assert_eq!(v3.receipts[0].recipient, format!("pf{}", "ab".repeat(32)));
+    assert!(root_accounts::RootAddress::is_canonical(
+        &v3.receipts[0].recipient
+    ));
+    v3.receipts[0].validate().unwrap();
+
+    let v4 =
+        SolanaDepositPublicValues::decode(&build(b"PFSOLDP4", &[0xcd; 32], Some(1205))).unwrap();
+    assert!(v4.root_recipient_format);
+    assert_eq!(v4.certificate_slot, 1205);
+    assert_eq!(v4.receipts[0].recipient, format!("pf{}", "cd".repeat(32)));
+    v4.receipts[0].validate().unwrap();
+
+    // Cross-magic row lengths and non-descendant ancestry must fail closed.
+    assert!(SolanaDepositPublicValues::decode(&build(b"PFSOLDP3", &[0x11; 20], None)).is_err());
+    assert!(SolanaDepositPublicValues::decode(&build(b"PFSOLDP1", &[0xab; 32], None)).is_err());
+    assert!(
+        SolanaDepositPublicValues::decode(&build(b"PFSOLDP4", &[0xcd; 32], Some(1011))).is_err()
+    );
+    assert!(SolanaDepositPublicValues::decode(&build(b"PFSOLDP9", &[0xcd; 32], None)).is_err());
+}

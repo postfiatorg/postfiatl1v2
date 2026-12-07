@@ -465,10 +465,26 @@ fn probe_asset_fixture(
     let mut trial: LedgerState = serde_json::from_value(state).unwrap();
     // Carry the fixture committee membership to the selected genesis.
     let fixture_hash = FastSwapOpaqueHashV1(hex_to_bytes(&genesis_hash(&genesis)).unwrap().try_into().unwrap());
+    let mut committee_roots = std::collections::BTreeMap::new();
     for committee in &mut trial.fastswap_committees {
+        let prior = committee.domain.committee_root;
         committee.domain.chain.genesis_hash = fixture_hash;
+        committee.domain.fastswap_schema_version = 2;
+        for member in &mut committee.validators {
+            let seed = postfiat_crypto_provider::hash_bytes("fixture.ethereum.checkpoint.validator", &member.public_key);
+            member.public_key = postfiat_crypto_provider::signature::keygen_from_seed(
+                postfiat_types::validator_profile::ACTIVE, seed[..32].try_into().unwrap(),
+            ).unwrap().public_key;
+        }
+        committee.domain.committee_root = committee.computed_root().unwrap();
+        committee_roots.insert(prior, committee.domain.committee_root);
     }
     for route in &mut trial.pftl_uniswap_routes {
+        if let Some(policy) = &mut route.ethereum_verification_policy {
+            if let Some(root) = committee_roots.get(&policy.committee_root) {
+                policy.committee_root = *root;
+            }
+        }
         if let Some(v2) = &mut route.v2 {
             let policy = &mut v2.primary_market_policy;
             let hash = policy.computed_hash();

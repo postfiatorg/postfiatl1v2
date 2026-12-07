@@ -302,4 +302,121 @@ fn offline_cli_emits_verifiable_controls_and_restores_public_key() {
             before.root_authority.as_ref().unwrap().spending
         );
     }
+
+    let daily_pk = daily.restore().unwrap().public_key;
+    let deposit = postfiat_types::OwnedDepositV1 {
+        everyday_intent: None,
+        domain: postfiat_types::FastSwapChainDomainV1 {
+            chain_id: chain.chain_id.clone(),
+            genesis_hash: postfiat_types::FastSwapOpaqueHashV1(
+                postfiat_crypto_provider::hex_to_bytes(&genesis_hash(&chain))
+                    .unwrap()
+                    .try_into()
+                    .unwrap(),
+            ),
+            protocol_version: chain.protocol_version,
+        },
+        source_address: id.to_string(),
+        source_pubkey: daily_pk.clone(),
+        sequence: 2,
+        fee_pft: 1,
+        destination_owner_pubkey: daily_pk,
+        asset: "PFT".into(),
+        amount_atoms: 100,
+        valid_through_height: 20,
+        nonce: [55; 32],
+    };
+    let deposit_tx = postfiat_rpc_sdk::wallet_sign_owned_deposit(
+        postfiat_rpc_sdk::WalletAccount::Appointed {
+            chain_hash: ChainHash::Sha3_384,
+            backup: &daily,
+            owner: id,
+            epoch: 2,
+            chain_id: &chain.chain_id,
+            genesis_hash: &genesis_hash(&chain),
+            protocol_version: chain.protocol_version,
+        },
+        deposit,
+    )
+    .unwrap();
+    let postfiat_types::FastLanePrimaryOperationV1::OwnedDeposit { ref signed } =
+        deposit_tx.operation
+    else {
+        unreachable!()
+    };
+    std::fs::write(
+        files.path().join("signed-deposit.json"),
+        serde_json::to_vec(signed).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        files.path().join("signed-deposit-tx.json"),
+        serde_json::to_vec(&deposit_tx).unwrap(),
+    )
+    .unwrap();
+    let wrap_signed = cli(&[
+        "wrap-cosign",
+        "pftl-test-1",
+        &genesis_hash(&chain),
+        "2",
+        "root.json",
+        "2",
+        "signed-deposit.json",
+        "cosigned-deposit.json",
+    ]);
+    assert!(
+        wrap_signed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&wrap_signed.stderr)
+    );
+    let cosigned: postfiat_types::SignedOwnedDepositV1 =
+        serde_json::from_slice(&read("cosigned-deposit.json")).unwrap();
+    assert_eq!(
+        cosigned.signature.len(),
+        EVERYDAY.signature_len() + postfiat_types::root_accounts::ROOT.signature_len()
+    );
+    let wrap_tx = cli(&[
+        "wrap-cosign",
+        "pftl-test-1",
+        &genesis_hash(&chain),
+        "2",
+        "root.json",
+        "2",
+        "signed-deposit-tx.json",
+        "cosigned-deposit-tx.json",
+    ]);
+    assert!(
+        wrap_tx.status.success(),
+        "{}",
+        String::from_utf8_lossy(&wrap_tx.stderr)
+    );
+    let cosigned_tx: postfiat_types::FastLanePrimaryTransactionV1 =
+        serde_json::from_slice(&read("cosigned-deposit-tx.json")).unwrap();
+    let postfiat_types::FastLanePrimaryOperationV1::OwnedDeposit { signed: tx_signed } =
+        cosigned_tx.operation
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        tx_signed.signature.len(),
+        EVERYDAY.signature_len() + postfiat_types::root_accounts::ROOT.signature_len()
+    );
+    let bytes = tx_signed.deposit.signing_bytes().unwrap();
+    let ctx = postfiat_types::root_accounts::everyday_lane_context(
+        postfiat_types::OWNED_DEPOSIT_CONTEXT_V1,
+        2,
+    );
+    let root_pk =
+        postfiat_crypto_provider::hex_to_bytes(public_account["public_key_hex"].as_str().unwrap())
+            .unwrap();
+    for sig in [&cosigned.signature, &tx_signed.signature] {
+        postfiat_crypto_provider::signature::verify(
+            postfiat_types::root_accounts::ROOT,
+            &root_pk,
+            &ctx,
+            &bytes,
+            &sig[EVERYDAY.signature_len()..],
+        )
+        .unwrap();
+    }
 }

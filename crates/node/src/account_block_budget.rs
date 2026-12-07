@@ -177,7 +177,8 @@ pub(super) fn block_effects(
             crate::reconcile_fastpay_pre_state_effects(store, ledger, shielded, effects)
         }
     } else {
-        let effects = crate::fastpay_block_effects(store, ledger, shielded)?;
+        let effects =
+            crate::block_replay_wallet::select_local_fastpay_effects(store, ledger, shielded)?;
         check_batch(genesis, batch, &effects)?;
         Ok(effects)
     }

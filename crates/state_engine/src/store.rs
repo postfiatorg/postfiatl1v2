@@ -1,12 +1,15 @@
+mod checkpoint_copy;
+mod publication;
 use super::*;
 use crate::resources::StoreFile;
 use pack::{Output, Pack, Sum};
+pub use publication::Publication;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
-    io::{self, BufReader, Seek},
+    io::{self, BufReader, Read, Seek},
     os::unix::fs::{FileExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
@@ -218,6 +221,9 @@ fn sorted_origin(
 pub struct Engine {
     dir: PathBuf,
     _lock: StoreFile,
+    parked: bool,
+    // A held inode prevents reuse while a parked process can still reference it.
+    writer_generation: Option<File>,
     session: Arc<()>,
     view: View,
     genesis: Sum,
@@ -227,6 +233,9 @@ pub struct Engine {
     segments: Vec<Segment>,
     offset: u64,
     reserved_end: u64,
+    // The expected checksum comes from independently verified or locally staged bytes.
+    tip_record: Option<TipRecord>,
+    segment_sums: BTreeMap<u64, Sha256>,
     installed: Sum,
     installed_height: u64,
     base: View,
@@ -237,9 +246,56 @@ pub struct Engine {
     reclaim: Vec<std::thread::JoinHandle<()>>,
     retired: Vec<Retired>,
 }
+struct TipRecord {
+    segment: u64,
+    offset: u64,
+    length: u64,
+    checksum: Sum,
+}
+impl TipRecord {
+    fn new(segment: u64, offset: u64, record: &[u8]) -> Self {
+        Self {
+            segment,
+            offset,
+            length: record.len() as u64,
+            checksum: record[record.len() - 32..]
+                .try_into()
+                .expect("verified WAL checksum"),
+        }
+    }
+    fn verify(&self, dir: &Path) -> Result<()> {
+        let mut f = File::open(segment_path(dir, self.segment))?;
+        if f.metadata()?.len() != self.offset + self.length {
+            return Err(bad("durable tip segment length"));
+        }
+        f.seek(io::SeekFrom::Start(self.offset))?;
+        let mut digest = Sha256::new();
+        let len = self.length - 32;
+        if io::copy(&mut (&mut f).take(len), &mut digest)? != len
+            || digest.finalize().as_slice() != self.checksum
+        {
+            return Err(bad("durable tip record checksum"));
+        }
+        let mut trailer = [0; 32];
+        f.read_exact(&mut trailer)?;
+        if trailer != self.checksum {
+            return Err(bad("durable tip checksum trailer"));
+        }
+        pack::eof(&mut f)
+    }
+}
 enum Retired {
     Segment(Weak<StoreFile>, PathBuf),
     Pack(Weak<pack::Generation>, PathBuf),
+}
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // A reopened writer can collect old segments immediately. Finish releasing
+        // our own background cut leases before handing the writer lock to it.
+        for worker in self.reclaim.drain(..) {
+            let _ = worker.join();
+        }
+    }
 }
 impl Engine {
     /// Initialize a fresh directory atomically from canonical rows in any order.
@@ -344,7 +400,38 @@ impl Engine {
         verify: impl Fn(&View, &[u8]) -> Result<Block> + Send + Sync + 'static,
         witness: Option<Arc<dyn Witness>>,
     ) -> Result<Self> {
-        let lock = StoreFile::exclusive(File::open(dir)?)?;
+        Self::open_locked(dir, File::open(dir)?, c, verify, witness, false)
+    }
+
+    /// Wait for a cooperating node process to finish its engine operation.
+    pub fn open_wait(
+        dir: &Path,
+        c: Config,
+        verify: impl Fn(&View, &[u8]) -> Result<Block> + Send + Sync + 'static,
+        witness: Option<Arc<dyn Witness>>,
+    ) -> Result<Self> {
+        Self::open_locked(dir, File::open(dir)?, c, verify, witness, true)
+    }
+
+    fn open_locked(
+        dir: &Path,
+        lock: File,
+        c: Config,
+        verify: impl Fn(&View, &[u8]) -> Result<Block> + Send + Sync + 'static,
+        witness: Option<Arc<dyn Witness>>,
+        wait: bool,
+    ) -> Result<Self> {
+        let lock = if wait {
+            StoreFile::exclusive_wait(lock)?
+        } else {
+            StoreFile::exclusive(lock)?
+        };
+        // Invalidate any other process's parked writer before opening WAL files.
+        match fs::remove_file(dir.join("PARKED")) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
         for name in ["gen", "wal", "archive"] {
             if !fs::symlink_metadata(dir.join(name))?.is_dir() {
                 return Err(bad("invalid store directory"));
@@ -420,6 +507,8 @@ impl Engine {
         let mut db = Self {
             dir: dir.into(),
             _lock: lock,
+            parked: false,
+            writer_generation: None,
             session: Arc::new(()),
             base: view.snapshot(),
             commitment: pack.commitment,
@@ -431,6 +520,8 @@ impl Engine {
             segments: vec![],
             offset: 0,
             reserved_end: 0,
+            tip_record: None,
+            segment_sums: BTreeMap::new(),
             installed: current,
             installed_height,
             tip_evidence: pack.tip_evidence,
@@ -482,8 +573,70 @@ impl Engine {
         db.collect()?;
         Ok(db)
     }
+    /// Height of the installed checkpoint generation.
+    pub fn installed_manifest(&self) -> [u8; 32] {
+        self.installed
+    }
+
+    pub fn installed_height(&self) -> u64 {
+        self.installed_height
+    }
+
+    /// Evidence of the published view. A checked but torn WAL suffix never advances this value.
+    pub fn tip_evidence(&self) -> Option<&[u8]> {
+        self.tip_evidence.as_deref()
+    }
+
+    /// Stream the installed archive against the commitment of the already verified pack.
+    /// The caller publishes its staged output only after this method returns successfully.
+    pub fn copy_checkpoint_evidence(
+        &self,
+        mut copy: impl FnMut(u64, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        self.verify_durable_tip()?;
+        let mut height = 0;
+        let mut commitment = [0; 32];
+        while height < self.installed_height {
+            let first = height + 1;
+            let path = self.dir.join("archive").join(format!("{first:016x}"));
+            let mut input = BufReader::new(File::open(path)?);
+            let len = input.get_ref().metadata()?.len();
+            if len == 0 {
+                return Err(bad("empty checkpoint archive"));
+            }
+            let mut remaining = len;
+            let mut digest = Sha256::new();
+            while remaining > 0 {
+                if height == self.installed_height {
+                    return Err(bad("archive exceeds cut"));
+                }
+                let bytes =
+                    pack::read_blob(&mut input, &mut remaining, self.view.config.record_budget)?;
+                digest.update(codec::length(bytes.len())?);
+                digest.update(&bytes);
+                height += 1;
+                copy(height, &bytes)?;
+            }
+            pack::eof(&mut input)?;
+            commitment = extend_archive(commitment, first, height, len, digest.finalize().into());
+        }
+        if commitment != self.commitment {
+            return Err(bad("checkpoint archive commitment mismatch"));
+        }
+        Ok(())
+    }
+
     /// Fully replay the installed archive, including when open used a trusted anchor.
     pub fn scrub_archive(&self) -> Result<()> {
+        self.visit_checkpoint_evidence(|_, _| Ok(()))
+    }
+
+    /// Stream the evidence for an installed cut during independent archive replay.
+    /// Publish the destination only after the entire replay succeeds.
+    pub fn visit_checkpoint_evidence(
+        &self,
+        visit: impl Fn(u64, &[u8]) -> Result<()> + Send + Sync + 'static,
+    ) -> Result<()> {
         self.ready()?;
         let c = &self.view.config;
         let pack = Pack::open(&self.dir, self.installed, c.clone())?;
@@ -495,7 +648,18 @@ impl Engine {
             return Err(bad("genesis height"));
         }
         let mut ancestry = Ancestry::new(&self.dir, None, c)?;
-        verify_archive(&self.dir, origin.view, &pack, &*self.verify, &mut ancestry)
+        let verifier = self.verify.clone();
+        verify_archive(
+            &self.dir,
+            origin.view,
+            &pack,
+            &move |parent, bytes| {
+                let block = verifier(parent, bytes)?;
+                visit(block.height, bytes)?;
+                Ok(block)
+            },
+            &mut ancestry,
+        )
     }
     fn scan(
         &mut self,
@@ -546,6 +710,8 @@ impl Engine {
             };
             match verify() {
                 Ok(Some((view, e))) => {
+                    self.segment_sums.entry(first).or_default().update(&record);
+                    self.tip_record = Some(TipRecord::new(first, pos, &record));
                     self.view = view;
                     self.tip_evidence = Some(e);
                     ancestry.observe(self.view.height, self.view.id)?;
@@ -652,7 +818,61 @@ impl Engine {
         }
         Ok(())
     }
+    /// Retain the verified in-memory state, but yield the writer lock between
+    /// node operations so the RPC and validator processes can share a store.
+    pub fn park_writer(&mut self) -> Result<()> {
+        let result = (|| {
+            self.ready()?;
+            for worker in self.reclaim.drain(..) {
+                worker.join().map_err(|_| bad("index retirement failed"))?;
+            }
+            if self.writer_generation.is_none() {
+                self.writer_generation = Some(File::create_new(self.dir.join("PARKED"))?);
+            }
+            Ok(())
+        })();
+        // Even a stopped writer must release the lease so recovery can open it.
+        self.stopped |= result.is_err();
+        self._lock.unlock()?;
+        self.parked = true;
+        result
+    }
+
+    /// Return false with the lease released if the cached state needs a reopen.
+    pub fn resume_writer(&mut self) -> Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        if !self.parked {
+            return Err(bad("writer was not parked"));
+        }
+        if self.stopped {
+            return Ok(false);
+        }
+        self._lock.lock()?;
+        let generation_matches = (|| {
+            let held = self
+                .writer_generation
+                .as_ref()
+                .ok_or_else(|| bad("missing writer generation"))?
+                .metadata()?;
+            match fs::symlink_metadata(self.dir.join("PARKED")) {
+                Ok(m) => Ok(m.is_file() && (m.dev(), m.ino()) == (held.dev(), held.ino())),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(e),
+            }
+        })();
+        if matches!(generation_matches, Ok(true)) {
+            self.parked = false;
+        } else {
+            self._lock.unlock()?;
+            self.stopped = matches!(generation_matches, Ok(false));
+        }
+        generation_matches
+    }
+
     fn ready(&self) -> Result<()> {
+        if self.parked {
+            return Err(bad("writer is parked"));
+        }
         if self.stopped {
             return Err(bad("writer stopped; reopen and reconcile"));
         }
@@ -669,6 +889,96 @@ impl Engine {
         view.lease = Some(view.config.lease(&self.dir, self.witness.clone())?);
         Ok(view)
     }
+    /// Freshly authenticate the installed manifest and the published tip record
+    /// against the verified writer state. Return height, block ID and wrapped
+    /// root. An open view alone does not re-read either durable artifact.
+    /// Historical records and packed row contents are verified at open and
+    /// individually authenticated when read. This is not an archive scrub.
+    pub fn verify_durable_tip(&self) -> Result<(u64, Hash, Hash)> {
+        self.ready()?;
+        if pack::pointer(&self.dir, "GENESIS")? != self.genesis
+            || pack::pointer(&self.dir, "CURRENT")? != self.installed
+        {
+            return Err(bad("durable generation pointer changed"));
+        }
+        let path = self.dir.join("gen").join(hex::encode(self.installed));
+        let manifest = File::open(path.join("manifest"))?;
+        let limit = pack::FIXED
+            .saturating_add(4)
+            .saturating_add(self.view.config.record_budget) as u64;
+        let mut digest = Sha256::new();
+        let bytes = io::copy(&mut manifest.take(limit.saturating_add(1)), &mut digest)?;
+        if bytes > limit || digest.finalize().as_slice() != self.installed {
+            return Err(bad("durable generation manifest changed"));
+        }
+        if fs::metadata(path.join("rows"))?.len() != self.base.packed_bytes {
+            return Err(bad("durable generation rows length"));
+        }
+        let segment = self.segments.last().expect("open WAL");
+        if fs::metadata(segment_path(&self.dir, segment.start))?.len() != self.offset {
+            return Err(bad("durable active WAL length"));
+        }
+        if self.view.height > self.installed_height {
+            self.tip_record
+                .as_ref()
+                .ok_or_else(|| bad("missing durable tip location"))?
+                .verify(&self.dir)?;
+        }
+        Ok((self.view.height, self.view.id, self.view.wrapped()))
+    }
+    /// Compute an unsigned candidate's wrapped root by staging only its changed
+    /// paths. No WAL, witness, published view or retry evidence is modified.
+    /// Only submit can publish, after independently verifying block evidence.
+    pub fn preview_wrapped_root(&self, version: u32, changes: Vec<Change>) -> Result<Hash> {
+        self.ready()?;
+        let height = self
+            .view
+            .height
+            .checked_add(1)
+            .ok_or_else(|| bad("height overflow"))?;
+        // No block ID exists yet. This private stage is dropped before return,
+        // so its temporary locations and unsigned envelope never reach disk.
+        let candidate = |parent: &View, _: &[u8]| {
+            Ok(Block {
+                height,
+                parent: parent.id(),
+                id: [0; 48],
+                version,
+                prior: parent.checkpoint(),
+                due: false,
+                signed_root: None,
+                receipts: vec![],
+                changes,
+            })
+        };
+        let wal = self.segments.last().expect("open WAL");
+        Ok(codec::stage(
+            &self.view,
+            &[],
+            candidate,
+            None,
+            wal.file.clone(),
+            self.offset,
+        )?
+        .view
+        .wrapped())
+    }
+
+    /// Stage the complete envelope before another store commits its half.
+    pub fn preflight(&self, evidence: &[u8], block: Block) -> Result<usize> {
+        self.ready()?;
+        let wal = self.segments.last().expect("open WAL");
+        let staged = codec::stage(
+            &self.view,
+            evidence,
+            |_, _| Ok(block),
+            None,
+            wal.file.clone(),
+            self.offset,
+        )?;
+        Ok(staged.record.len())
+    }
+
     /// Verify, stage and durably publish the next evidence item.
     pub fn submit(&mut self, h: u64, id: Hash, e: &[u8]) -> Result<Tip> {
         if self.stopped {
@@ -747,6 +1057,15 @@ impl Engine {
         } else {
             self.overlay.lock().unwrap().clear();
         }
+        self.segment_sums
+            .entry(self.segments.last().unwrap().start)
+            .or_default()
+            .update(&record);
+        self.tip_record = Some(TipRecord::new(
+            self.segments.last().unwrap().start,
+            self.offset,
+            &record,
+        ));
         self.tip_evidence = Some(retained);
         self.view = next;
         self.offset = end;
@@ -838,6 +1157,7 @@ impl Engine {
                 self.dir.join("gen").join(hex::encode(packed.origin)),
             ))
         }
+        self.segment_sums.retain(|&h, _| h > packed.cut.height);
         self.segments.retain(|s| {
             if s.start <= packed.cut.height {
                 self.retired.push(Retired::Segment(
@@ -858,6 +1178,25 @@ impl Engine {
         );
         self.stopped = false;
         Ok(())
+    }
+    pub fn take_index_retirement(&mut self) -> impl FnOnce() -> Result<()> + use<> {
+        let workers = std::mem::take(&mut self.reclaim);
+        move || {
+            if workers.is_empty() {
+                return Ok(());
+            }
+            for worker in workers {
+                worker.join().map_err(|_| bad("index retirement failed"))?;
+            }
+            // glibc can retain free pages in worker arenas. Return them after the
+            // retired index is gone, outside the writer and publication barriers.
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            // SAFETY: malloc_trim takes a padding size and accepts concurrent allocations.
+            unsafe {
+                libc::malloc_trim(0);
+            }
+            Ok(())
+        }
     }
     pub fn collect(&mut self) -> Result<()> {
         self.ready()?;
@@ -938,6 +1277,12 @@ pub struct BuiltCheckpoint {
     origin: Sum,
     sum: Sum,
 }
+impl BuiltCheckpoint {
+    pub fn manifest_digest(&self) -> [u8; 32] {
+        self.sum
+    }
+}
+
 type Overlay = Arc<Mutex<BTreeMap<Hash, Tree>>>;
 fn merge_overlay(tree: &Tree, overlay: &Overlay, c: &Config) -> Result<Tree> {
     // Only changed paths enter this merge. A delete carries Tree::Empty.
@@ -1231,6 +1576,13 @@ fn install_archive(tmp: &Path, path: &Path, c: &Config) -> Result<()> {
     pack::sync_dir(path.parent().unwrap(), c)
 }
 impl Checkpoint {
+    pub fn with_verifier(
+        mut self,
+        verify: impl Fn(&View, &[u8]) -> Result<Block> + Send + Sync + 'static,
+    ) -> Self {
+        self.verify = Arc::new(verify);
+        self
+    }
     pub fn build(self) -> Result<BuiltCheckpoint> {
         // Keep long background folds out of the foreground Rayon queue.
         rayon::ThreadPoolBuilder::new()
@@ -1353,6 +1705,72 @@ impl Checkpoint {
             origin: self.origin,
             sum,
         })
+    }
+}
+
+#[cfg(test)]
+mod archive_lock_tests {
+    use super::*;
+
+    #[test]
+    fn failed_open_releases_writer_lock_with_a_duplicated_descriptor() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = File::open(dir.path())?;
+        let inherited = file.try_clone()?;
+        let config = Config::new(
+            Origin {
+                chain_id: vec![1],
+                genesis_digest: [0; 48],
+                version: 1,
+                parent_id: [0; 48],
+                wrapped_root: [0; 48],
+            },
+            Limits {
+                record: 1024,
+                stage: 1024,
+                resident: 1 << 30,
+                leases: 1,
+                disk_reserve: 0,
+            },
+            &[0; 32],
+        )?;
+        // The directory lacks gen/. Both public open modes take this error
+        // after acquiring the writer lock on the supplied file description.
+        for wait in [false, true] {
+            let err = Engine::open_locked(
+                dir.path(),
+                file.try_clone()?,
+                config.clone(),
+                |_, _| unreachable!(),
+                None,
+                wait,
+            )
+            .err()
+            .expect("missing gen directory");
+            assert_eq!(err.kind(), io::ErrorKind::NotFound);
+            let next = StoreFile::exclusive(File::open(dir.path())?)?;
+            assert!(matches!(
+                inherited.try_lock(),
+                Err(fs::TryLockError::WouldBlock)
+            ));
+            drop(next);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoint_lock_ends_with_its_owner_when_a_descriptor_is_duplicated() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = File::open(dir.path())?;
+        let inherited = file.try_clone()?;
+        let owner = StoreFile::exclusive(file)?;
+        assert!(File::open(dir.path())?.try_lock().is_err());
+        drop(owner);
+        let next = StoreFile::exclusive(File::open(dir.path())?)?;
+        drop(inherited);
+        assert!(File::open(dir.path())?.try_lock().is_err());
+        drop(next);
+        Ok(())
     }
 }
 

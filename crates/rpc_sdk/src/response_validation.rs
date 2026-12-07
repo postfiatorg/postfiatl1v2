@@ -2616,7 +2616,30 @@ fn validate_asset_line_result(line: &Value) -> Result<(), RpcResponseValidationE
 }
 
 fn validate_validators_result(result: &Value) -> Result<(), RpcResponseValidationError> {
-    expect_string_eq(result, "schema", VALIDATORS_SCHEMA)?;
+    let profile = cfg!(feature = "new-devnet-accounts")
+        && string_field(result, "schema")? == "postfiat-validators-v2";
+    let (scheme, bindings) = if profile {
+        use postfiat_types::validator_profile::{ACTIVE, EMERGENCY};
+        let scheme = match string_field(result, "vote_scheme")? {
+            value if value == ACTIVE.algorithm_id() => ACTIVE,
+            value if value == EMERGENCY.algorithm_id() => EMERGENCY,
+            _ => {
+                return Err(invalid_result(
+                    "vote_scheme",
+                    "unsupported profile vote scheme",
+                ))
+            }
+        };
+        nonzero_u64_field(result, "epoch")?;
+        lower_hex_field(result, "committee_root", 96)?;
+        (scheme, Some(array_field(result, "bindings")?))
+    } else {
+        expect_string_eq(result, "schema", VALIDATORS_SCHEMA)?;
+        (
+            postfiat_crypto_provider::signature::SignatureScheme::MlDsa65,
+            None,
+        )
+    };
     clean_string_field(result, "chain_id")?;
     lower_hex_field(result, "genesis_hash", 96)?;
     nonzero_u32_field(result, "protocol_version")?;
@@ -2630,9 +2653,26 @@ fn validate_validators_result(result: &Value) -> Result<(), RpcResponseValidatio
             "expected validator_count to match validators length",
         ));
     }
-    for validator in validators {
+    if bindings.is_some_and(|list| list.len() != validators.len()) {
+        return Err(invalid_result(
+            "bindings",
+            "expected one binding per validator",
+        ));
+    }
+    for (i, validator) in validators.iter().enumerate() {
         clean_string_field(validator, "node_id")?;
-        expect_string_eq(validator, "algorithm_id", ML_DSA_65_ALGORITHM)?;
+        expect_string_eq(validator, "algorithm_id", scheme.algorithm_id())?;
+        if let Some(bindings) = bindings {
+            let binding = &bindings[i];
+            expect_string_eq(binding, "validator_id", string_field(validator, "node_id")?)?;
+            let slot = if scheme == postfiat_types::validator_profile::ACTIVE {
+                "vote_key"
+            } else {
+                "emergency_key"
+            };
+            expect_string_eq(binding, slot, string_field(validator, "public_key_hex")?)?;
+            lower_hex_field(validator, "public_key_hex", 2 * scheme.public_key_len())?;
+        }
         lower_hex_string_field(validator, "public_key_hex")?;
     }
     Ok(())
@@ -2964,7 +3004,9 @@ fn validate_block_range(
         }
         lower_hex_field(block, "header.certificate_id", 96)?;
         let cert = field(block, "header.certificate")?;
-        if let Some(ctx) = committee {
+        if cfg!(feature = "new-devnet-accounts") && cert.get("precommit").is_some() {
+            checked_profile_precommit_count(block, committee)?;
+        } else if let Some(ctx) = committee {
             if height != ctx.height || ctx.activation_height == Some(0) {
                 return Err(invalid_result(
                     "header.height",

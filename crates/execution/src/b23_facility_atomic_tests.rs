@@ -259,9 +259,9 @@ fn configure_pf_usdc_a651_market_binding(
     a651.finalized_epoch = 1;
     let envelope = atomic_market_envelope_record(&a651_leg, 1, &"ab".repeat(48));
 
-    fixture.ledger.nav_assets = vec![pf_usdc, a651];
-    fixture.ledger.market_ops_policies = vec![market_ops_policy_fixture()];
-    fixture.ledger.market_ops_envelopes = vec![envelope.clone()];
+    fixture.ledger.nav_assets = postfiat_types::ledger_vec(vec![pf_usdc, a651]);
+    fixture.ledger.market_ops_policies = postfiat_types::ledger_vec(vec![market_ops_policy_fixture()]);
+    fixture.ledger.market_ops_envelopes = postfiat_types::ledger_vec(vec![envelope.clone()]);
     fixture.transaction.unsigned.nav_epoch = envelope.epoch;
     fixture.transaction.unsigned.market_envelope_hash = envelope.envelope_hash;
     resign_atomic_swap(
@@ -320,11 +320,11 @@ fn atomic_execution_fixture() -> AtomicExecutionFixture {
             })),
         ),
     ]);
-    ledger.asset_definitions = vec![asset_0.clone(), asset_1.clone()];
-    ledger.trustlines = vec![
+    ledger.asset_definitions = postfiat_types::ledger_vec(vec![asset_0.clone(), asset_1.clone()]);
+    ledger.trustlines = postfiat_types::ledger_vec(vec![
         atomic_test_line(&owner_0, &asset_0, 20_000),
         atomic_test_line(&owner_1, &asset_1, 164_020),
-    ];
+    ]);
     let mut fee_0 = MIN_TRANSFER_FEE;
     let mut fee_1 = MIN_TRANSFER_FEE;
     let mut transaction = None;

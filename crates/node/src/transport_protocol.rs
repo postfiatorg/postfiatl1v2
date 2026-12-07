@@ -53,6 +53,110 @@ pub(super) fn read_transport_json_file<T: DeserializeOwned>(
         .map_err(|error| format!("{label} parse `{}` failed: {error}", path.display()))
 }
 
+#[cfg(feature = "new-devnet-accounts")]
+enum ProfileLinkKey {
+    Legacy,
+    Registered(String),
+    LocalHistoryReader,
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+enum LinkLookup<'a> {
+    Current,
+    OutboundHistoryRead,
+    InboundHistoryRead {
+        presented: &'a str,
+        admission: Option<&'a postfiat_types::validator_profile::ValidatorChange>,
+    },
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+fn profile_link_key(
+    data_dir: &Path,
+    topology: &NetworkTopology,
+    signer: &str,
+    lookup: LinkLookup<'_>,
+) -> Result<ProfileLinkKey, String> {
+    if !data_dir
+        .join("genesis.json")
+        .try_exists()
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(ProfileLinkKey::Legacy);
+    }
+    let store =
+        postfiat_storage::NodeStore::try_new_read_only(data_dir).map_err(|e| e.to_string())?;
+    let genesis = store.read_genesis().map_err(|e| e.to_string())?;
+    let Some(profile) = &genesis.validator_profile else {
+        return Ok(ProfileLinkKey::Legacy);
+    };
+    if topology.genesis_hash != postfiat_execution::genesis_hash(&genesis) {
+        return Err("transport domain differs from registered link domain".into());
+    }
+    if let LinkLookup::OutboundHistoryRead = lookup {
+        // The serving peer authenticates this key. A fresh client can request
+        // its certified history before its own journal contains its admission.
+        return Ok(ProfileLinkKey::LocalHistoryReader);
+    }
+    let history = store.read_governance().map_err(|e| e.to_string())?;
+    if let LinkLookup::InboundHistoryRead {
+        presented,
+        admission,
+    } = lookup
+    {
+        use postfiat_types::validator_profile::Change;
+        let registered = profile
+            .validators
+            .iter()
+            .map(|r| &r.binding)
+            .chain(
+                history
+                    .validator_changes
+                    .iter()
+                    .filter_map(|row| match &row.change {
+                        Change::Admit { binding, .. } => Some(binding.as_ref()),
+                        _ => None,
+                    }),
+            )
+            .any(|r| r.validator_id == signer && r.link_key == presented);
+        if !registered {
+            let proof = admission
+                .ok_or("history reader has no known link registration or council admission")?;
+            profile.verify_catch_up_admission(&topology.genesis_hash, proof, signer, presented)?;
+        }
+        return Ok(ProfileLinkKey::Registered(presented.into()));
+    }
+    let height = if history.validator_changes.is_empty() {
+        1
+    } else {
+        store
+            .read_chain_tip()
+            .map_err(|e| e.to_string())?
+            .height
+            .checked_add(1)
+            .ok_or("link identity height overflow")?
+    };
+    profile
+        .epoch_at(&history.validator_changes, height)?
+        .members
+        .into_iter()
+        .find(|m| m.validator_id == signer)
+        .map(|m| ProfileLinkKey::Registered(m.link_key))
+        .ok_or_else(|| "transport signer is not a registered link identity".into())
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+pub(super) fn current_session_link(
+    dir: &Path,
+    topology: &NetworkTopology,
+    peer: &str,
+) -> Result<String, String> {
+    match profile_link_key(dir, topology, peer, LinkLookup::Current)? {
+        ProfileLinkKey::Registered(key) => Ok(key),
+        _ => Err("validator sessions require registered profile links".into()),
+    }
+}
+
 pub(super) fn sign_transport_envelope_auth(
     data_dir: &Path,
     topology: &NetworkTopology,
@@ -64,6 +168,77 @@ pub(super) fn sign_transport_envelope_auth(
             "transport auth signer `{signer}` does not match frame sender `{}`",
             frame.from
         ));
+    }
+    #[cfg(feature = "new-devnet-accounts")]
+    if let requirement @ (ProfileLinkKey::Registered(_) | ProfileLinkKey::LocalHistoryReader) =
+        profile_link_key(
+            data_dir,
+            topology,
+            signer,
+            if frame.topic == super::validator_catch_up::TRANSPORT_CATCH_UP_READ_TOPIC {
+                LinkLookup::OutboundHistoryRead
+            } else {
+                LinkLookup::Current
+            },
+        )?
+    {
+        let accepts = |key: &str| match &requirement {
+            ProfileLinkKey::Registered(expected) => expected == key,
+            ProfileLinkKey::LocalHistoryReader => true,
+            ProfileLinkKey::Legacy => false,
+        };
+        let context = postfiat_types::validator_profile::LINK_ENVELOPE_CONTEXT;
+        let message = transport_auth_message(topology, frame)?;
+        let socket = postfiat_node::registered_validator_signer_for_data_dir(data_dir);
+        let (public_key_hex, signature) = if let Some(socket) = socket {
+            use postfiat_node::ValidatorSigner;
+            let key = socket
+                .validator_key(context, Some(signer))
+                .map_err(|e| e.to_string())?;
+            if !accepts(&key.public_key_hex)
+                || key.algorithm_id != postfiat_types::validator_profile::EMERGENCY.algorithm_id()
+            {
+                return Err("the transport signer does not hold the registered link key".into());
+            }
+            (
+                key.public_key_hex,
+                socket
+                    .sign(signer, context, &message)
+                    .map_err(|e| e.to_string())?,
+            )
+        } else {
+            let path = data_dir.join("validator_link_keys.json");
+            postfiat_node::refuse_key_file_in_socket_mode(&path).map_err(|e| e.to_string())?;
+            validate_transport_private_file_permissions(&path, "link key")?;
+            let keys: ValidatorKeyFile = read_transport_json_file(&path, "link key")?;
+            let key = transport_validator_key_record(&keys, signer)?;
+            if !accepts(&key.public_key_hex)
+                || key.algorithm_id != postfiat_types::validator_profile::EMERGENCY.algorithm_id()
+            {
+                return Err("link key differs from genesis registration".into());
+            }
+            let secret =
+                Zeroizing::new(hex_to_bytes(&key.private_key_hex).map_err(|e| e.to_string())?);
+            (
+                key.public_key_hex.clone(),
+                postfiat_crypto_provider::signature::sign(
+                    postfiat_types::validator_profile::EMERGENCY,
+                    &secret,
+                    context,
+                    &message,
+                )
+                .map_err(|e| e.to_string())?,
+            )
+        };
+        return Ok(TransportEnvelopeAuth {
+            schema: TRANSPORT_AUTH_SCHEMA.into(),
+            signer: signer.into(),
+            algorithm_id: postfiat_types::validator_profile::EMERGENCY
+                .algorithm_id()
+                .into(),
+            public_key_hex,
+            signature_hex: bytes_to_hex(&signature),
+        });
     }
     // `rpc-serve --finality-signer-socket` signs its envelopes through the
     // signer process too; it never reads the data directory's key file.
@@ -146,6 +321,19 @@ pub(super) fn validate_transport_envelope_auth(
     topology: &NetworkTopology,
     frame: &FramedMessage,
 ) -> Result<(), String> {
+    validate_transport_auth_for_reader(auth, data_dir, topology, frame, false, None)
+}
+
+pub(super) fn validate_transport_auth_for_reader(
+    auth: Option<&TransportEnvelopeAuth>,
+    data_dir: &Path,
+    topology: &NetworkTopology,
+    frame: &FramedMessage,
+    history_read: bool,
+    admission: Option<&postfiat_types::validator_profile::ValidatorChange>,
+) -> Result<(), String> {
+    #[cfg(not(feature = "new-devnet-accounts"))]
+    let _ = (admission, history_read);
     let auth = auth.ok_or_else(|| "transport envelope is missing authentication".to_string())?;
     if auth.schema != TRANSPORT_AUTH_SCHEMA {
         return Err(format!(
@@ -159,6 +347,26 @@ pub(super) fn validate_transport_envelope_auth(
             transport_text(&auth.signer, TRANSPORT_KIND_BYTES),
             transport_text(&frame.from, TRANSPORT_KIND_BYTES)
         ));
+    }
+    #[cfg(feature = "new-devnet-accounts")]
+    if let ProfileLinkKey::Registered(expected) = profile_link_key(
+        data_dir,
+        topology,
+        &auth.signer,
+        if history_read && frame.topic == super::validator_catch_up::TRANSPORT_CATCH_UP_READ_TOPIC {
+            LinkLookup::InboundHistoryRead {
+                presented: &auth.public_key_hex,
+                admission,
+            }
+        } else {
+            LinkLookup::Current
+        },
+    )? {
+        let scheme = postfiat_types::validator_profile::EMERGENCY;
+        if auth.algorithm_id != scheme.algorithm_id() || auth.public_key_hex != expected { return Err("transport link identity mismatch".into()); }
+        let public = decode_transport_hex("link identity", &expected, Some(scheme.public_key_len()))?;
+        let signature = decode_transport_hex("link signature", &auth.signature_hex, Some(scheme.signature_len()))?;
+        return postfiat_crypto_provider::signature::verify(scheme, &public, postfiat_types::validator_profile::LINK_ENVELOPE_CONTEXT, &transport_auth_message(topology, frame)?, &signature).map_err(|_| "transport link signature mismatch".into());
     }
     if auth.algorithm_id != ML_DSA_65_ALGORITHM {
         return Err(format!(
@@ -531,21 +739,27 @@ pub(super) fn decode_transport_hex(
     hex_to_bytes(value).map_err(|error| format!("{label} has invalid hex: {error}"))
 }
 
-pub(super) fn read_transport_payload_file(path: &PathBuf) -> Result<String, String> {
-    let metadata = std::fs::metadata(path).map_err(|error| {
-        format!(
-            "transport payload metadata `{}` failed: {error}",
-            path.display()
-        )
-    })?;
-    if metadata.len() > MAX_TRANSPORT_FRAME_BYTES {
-        return Err(format!(
-            "transport payload `{}` is too large: {} bytes",
-            path.display(),
-            metadata.len()
-        ));
+pub(super) fn has_validator_profile(data_dir: &Path) -> bool {
+    cfg!(feature = "new-devnet-accounts")
+        && postfiat_storage::NodeStore::try_new_read_only(data_dir)
+            .and_then(|store| store.read_genesis())
+            .is_ok_and(|genesis| genesis.validator_profile.is_some())
+}
+
+pub(super) fn transport_frame_limit(data_dir: &Path) -> u64 {
+    transport_frame_limit_for_profile(has_validator_profile(data_dir))
+}
+
+pub(super) fn transport_frame_limit_for_profile(profile: bool) -> u64 {
+    if profile {
+        postfiat_types::validator_profile::MAX_PROFILE_FRAME_BYTES as u64
+    } else {
+        MAX_TRANSPORT_FRAME_BYTES
     }
-    read_bounded_transport_text(path, MAX_TRANSPORT_FRAME_BYTES, "transport payload")
+}
+
+pub(super) fn read_transport_payload_file(path: &Path, limit: u64) -> Result<String, String> {
+    read_bounded_transport_text(path, limit, "transport payload")
 }
 
 pub(super) fn transport_batch_frame_payload(
@@ -659,11 +873,21 @@ pub(super) fn read_transport_line_detailed(
     deadline: Option<Instant>,
     stop: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<String, TransportLineReadError> {
+    read_transport_line_with_limit(stream, context, deadline, stop, MAX_TRANSPORT_FRAME_BYTES)
+}
+
+pub(super) fn read_transport_line_with_limit(
+    stream: &TcpStream,
+    context: &str,
+    deadline: Option<Instant>,
+    stop: Option<&std::sync::atomic::AtomicBool>,
+    max_bytes: u64,
+) -> Result<String, TransportLineReadError> {
     let timeout = stream
         .read_timeout()
         .map_err(|error| TransportLineReadError::Other(format!("{context} failed: {error}")))?;
     let reader = transport_runtime::standalone_transport_reader(stream, timeout, deadline, stop);
-    let result = read_transport_line_from(reader, context);
+    let result = read_transport_line_from(reader, context, max_bytes);
     // Persistent callers start the next frame with their configured budget.
     let _ = stream.set_read_timeout(timeout);
     result
@@ -674,10 +898,11 @@ pub(super) fn read_transport_line_detailed(
 pub(super) fn read_transport_line_from<R: std::io::Read>(
     source: R,
     context: &str,
+    max_bytes: u64,
 ) -> Result<String, TransportLineReadError> {
     let mut reader = BufReader::new(source);
     let mut bytes = Vec::new();
-    let limit = MAX_TRANSPORT_FRAME_BYTES + 1;
+    let limit = max_bytes + 1;
     let read = reader
         .by_ref()
         .take(limit)
@@ -704,9 +929,9 @@ pub(super) fn read_transport_line_from<R: std::io::Read>(
             "{context} returned empty frame"
         )));
     }
-    if bytes.len() as u64 > MAX_TRANSPORT_FRAME_BYTES {
+    if bytes.len() as u64 > max_bytes {
         return Err(TransportLineReadError::Other(format!(
-            "{context} exceeded {MAX_TRANSPORT_FRAME_BYTES} bytes"
+            "{context} exceeded {max_bytes} bytes"
         )));
     }
     if !bytes.ends_with(b"\n") {
@@ -798,18 +1023,19 @@ pub(super) fn write_transport_frame(
     stream: &mut impl std::io::Write,
     json: &str,
 ) -> Result<(), String> {
-    write_transport_frame_io(stream, json)
+    write_transport_frame_io(stream, json, MAX_TRANSPORT_FRAME_BYTES)
         .map_err(|error| format!("transport write failed: {error}"))
 }
 
 pub(super) fn write_transport_frame_io(
     stream: &mut impl std::io::Write,
     json: &str,
+    limit: u64,
 ) -> std::io::Result<()> {
-    if json.len() as u64 >= MAX_TRANSPORT_FRAME_BYTES {
+    if json.len() as u64 >= limit {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("transport frame exceeded {MAX_TRANSPORT_FRAME_BYTES} bytes"),
+            format!("transport frame exceeded {limit} bytes"),
         ));
     }
     stream.write_all(json.as_bytes())?;
@@ -1603,7 +1829,7 @@ pub(super) fn validate_transport_block_proposal_response(
         .ok_or_else(|| "transport block proposal response is unsigned".to_string())?;
     if response.proposal.proposer != target
         || signature.signer != target
-        || signature.algorithm_id != ML_DSA_65_ALGORITHM
+        || postfiat_types::validator_profile::signer_scheme(&signature.algorithm_id).is_err()
         || signature.signature_hex.is_empty()
     {
         return Err("transport block proposal response signature binding mismatch".to_string());
@@ -1649,6 +1875,7 @@ pub(super) fn validate_signed_proposal_policy(
 }
 
 pub(super) fn validate_transport_block_vote_response(
+    profile: bool,
     response: &TransportBlockVoteResponse,
     topology: &NetworkTopology,
     local_status: &StatusReport,
@@ -1672,34 +1899,50 @@ pub(super) fn validate_transport_block_vote_response(
     {
         return Err("transport block vote response message mismatch".to_string());
     }
-    if response.block_height != envelope.block_height
-        || response.vote.block_height != envelope.block_height
-    {
-        return Err("transport block vote response height mismatch".to_string());
+    if response.block_height != envelope.block_height || response.view != envelope.view {
+        return Err("transport block vote response round mismatch".into());
     }
-    if response.view != envelope.view || response.vote.view != envelope.view {
-        return Err("transport block vote response view mismatch".to_string());
-    }
-    if response.vote.chain_id != local_status.chain_id
-        || response.vote.genesis_hash != local_status.genesis_hash
-        || response.vote.protocol_version != local_status.protocol_version
-    {
-        return Err("transport block vote response vote domain mismatch".to_string());
-    }
-    if response.vote.schema != "postfiat.block_vote.v1" {
-        return Err(format!(
-            "transport block vote response vote schema `{}` is not supported",
-            transport_text(&response.vote.schema, TRANSPORT_KIND_BYTES)
-        ));
-    }
-    if response.vote.block_hash.is_some() || response.vote.proposal_hash.is_none() {
-        return Err(
+    if profile {
+        if response.vote.is_some()
+            || !response.vote_file.is_empty()
+            || envelope.consensus_v2.is_none()
+        {
+            return Err("profile vote response requires only a V2 vote".into());
+        }
+    } else {
+        let vote = response
+            .vote
+            .as_ref()
+            .ok_or("missing block certificate vote")?;
+        if response.block_height != envelope.block_height
+            || vote.block_height != envelope.block_height
+        {
+            return Err("transport block vote response height mismatch".to_string());
+        }
+        if response.view != envelope.view || vote.view != envelope.view {
+            return Err("transport block vote response view mismatch".to_string());
+        }
+        if vote.chain_id != local_status.chain_id
+            || vote.genesis_hash != local_status.genesis_hash
+            || vote.protocol_version != local_status.protocol_version
+        {
+            return Err("transport block vote response vote domain mismatch".to_string());
+        }
+        if vote.schema != "postfiat.block_vote.v1" {
+            return Err(format!(
+                "transport block vote response vote schema `{}` is not supported",
+                transport_text(&vote.schema, TRANSPORT_KIND_BYTES)
+            ));
+        }
+        if vote.block_hash.is_some() || vote.proposal_hash.is_none() {
+            return Err(
             "transport block vote response must contain a proposal vote, not a committed block vote"
                 .to_string(),
         );
-    }
-    if response.vote.vote.validator != to || !response.vote.vote.accept {
-        return Err("transport block vote response vote validator mismatch".to_string());
+        }
+        if vote.vote.validator != to || !vote.vote.accept {
+            return Err("transport block vote response vote validator mismatch".to_string());
+        }
     }
     match (
         envelope.consensus_v2.as_ref(),
@@ -1721,7 +1964,7 @@ pub(super) fn validate_transport_block_vote_response(
             return Err("transport response carried unsolicited consensus v2 vote".to_string())
         }
     }
-    if response.vote_file.trim().is_empty() {
+    if !profile && response.vote_file.trim().is_empty() {
         return Err("transport block vote response vote file is empty".to_string());
     }
     if !response.verified {

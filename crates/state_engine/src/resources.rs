@@ -20,6 +20,11 @@ impl StoreFile {
         Ok(Self::Locked(file))
     }
 
+    pub(crate) fn exclusive_wait(file: fs::File) -> Result<Self> {
+        file.lock()?;
+        Ok(Self::Locked(file))
+    }
+
     pub(crate) fn shared(file: fs::File) -> Result<Self> {
         file.lock_shared()?;
         Ok(Self::Locked(file))

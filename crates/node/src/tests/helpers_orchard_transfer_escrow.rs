@@ -1032,7 +1032,7 @@
 
         let mut cases = Vec::<(&str, LedgerState)>::new();
         let mut ledger = LedgerState::empty();
-        ledger.asset_definitions = vec![asset_definition_0.clone()];
+        ledger.asset_definitions = postfiat_types::ledger_vec(vec![asset_definition_0.clone()]);
         ledger.fast_lane_reserves.push(FastLaneReserveBalanceV1 {
             asset_id: asset_0,
             amount_atoms: 1,
@@ -1219,11 +1219,11 @@
             amount_atoms: 9,
         };
         let mut ordered = LedgerState::empty();
-        ordered.asset_definitions = vec![asset_definition_0.clone(), asset_definition_1.clone()];
-        ordered.fast_lane_reserves = vec![reserve_a.clone(), reserve_b.clone()];
+        ordered.asset_definitions = postfiat_types::ledger_vec(vec![asset_definition_0.clone(), asset_definition_1.clone()]);
+        ordered.fast_lane_reserves = postfiat_types::ledger_vec(vec![reserve_a.clone(), reserve_b.clone()]);
         let mut reversed = LedgerState::empty();
-        reversed.asset_definitions = vec![asset_definition_0, asset_definition_1];
-        reversed.fast_lane_reserves = vec![reserve_b, reserve_a];
+        reversed.asset_definitions = postfiat_types::ledger_vec(vec![asset_definition_0, asset_definition_1]);
+        reversed.fast_lane_reserves = postfiat_types::ledger_vec(vec![reserve_b, reserve_a]);
         assert_eq!(root(&ordered), root(&reversed));
         assert_eq!(
             root(&ordered),
@@ -1821,9 +1821,9 @@
                 Some(bytes_to_hex(&subscriber_key.public_key)),
             ),
         ]);
-        ledger.asset_definitions = vec![settlement.clone(), native.clone()];
-        ledger.trustlines = vec![settlement_line, native_line];
-        ledger.nav_assets = vec![settlement_nav, native_nav];
+        ledger.asset_definitions = postfiat_types::ledger_vec(vec![settlement.clone(), native.clone()]);
+        ledger.trustlines = postfiat_types::ledger_vec(vec![settlement_line, native_line]);
+        ledger.nav_assets = postfiat_types::ledger_vec(vec![settlement_nav, native_nav]);
         ledger.pftl_uniswap_routes.push(route);
 
         verify_global_issued_asset_supply_caps(&ledger, &ShieldedState::empty())
@@ -1965,7 +1965,7 @@
         };
 
         let mut duplicate_definition = LedgerState::empty();
-        duplicate_definition.asset_definitions = vec![asset.clone(), asset.clone()];
+        duplicate_definition.asset_definitions = postfiat_types::ledger_vec(vec![asset.clone(), asset.clone()]);
         assert!(state_root_error(&duplicate_definition, &ShieldedState::empty())
             .to_string()
             .contains("duplicate issued asset definition"));
@@ -1975,7 +1975,7 @@
         line.authorized = true;
         let mut duplicate_trustline = LedgerState::empty();
         duplicate_trustline.asset_definitions.push(asset.clone());
-        duplicate_trustline.trustlines = vec![line.clone(), line];
+        duplicate_trustline.trustlines = postfiat_types::ledger_vec(vec![line.clone(), line]);
         assert!(state_root_error(&duplicate_trustline, &ShieldedState::empty())
             .to_string()
             .contains("duplicate issued trustline"));
@@ -1992,7 +1992,7 @@
             asset_id: issued_fast_id,
             amount_atoms: 1,
         };
-        duplicate_reserve.fast_lane_reserves = vec![reserve.clone(), reserve];
+        duplicate_reserve.fast_lane_reserves = postfiat_types::ledger_vec(vec![reserve.clone(), reserve]);
         assert!(state_root_error(&duplicate_reserve, &ShieldedState::empty())
             .to_string()
             .contains("duplicate FastLane reserve"));
@@ -2052,7 +2052,7 @@
                 Some(bytes_to_hex(&holder_key.public_key)),
             ),
         ]);
-        ledger.asset_definitions = vec![asset.clone(), settlement.clone()];
+        ledger.asset_definitions = postfiat_types::ledger_vec(vec![asset.clone(), settlement.clone()]);
         ledger.trustlines.push(holder_line);
         ledger.nav_assets.push(
             postfiat_types::NavTrackedAsset::new(

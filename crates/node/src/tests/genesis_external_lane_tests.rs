@@ -573,7 +573,7 @@ fn populated_laneless_ledger(genesis: &Genesis) -> LedgerState {
         ),
         Account::new("pfexternallaneholder000000000000000002", 1_000, None),
     ]);
-    ledger.asset_definitions = vec![asset];
+    ledger.asset_definitions = postfiat_types::ledger_vec(vec![asset]);
     ledger.fast_lane_reserves.push(FastLaneReserveBalanceV1 {
         asset_id,
         amount_atoms: 7,
@@ -1048,7 +1048,7 @@ fn checkpoint_with_a_pruned_lane_is_accepted_and_tampering_it_is_refused() {
 fn pruned_lane_record_round_trips_and_replays_to_the_same_state() {
     let genesis = lane_genesis("postfiat-lane-recorded", 1);
     let mut ledger = LedgerState::new(Vec::new());
-    ledger.external_lanes = genesis.genesis_external_lane_states();
+    ledger.external_lanes = postfiat_types::ledger_vec(genesis.genesis_external_lane_states());
     let mut replayed = ledger.clone();
     let genesis_lane = &genesis.external_lanes()[0];
     for (nonce, height) in [(90_u64, 1_u64), (91, 2), (92, 86_402)] {
@@ -1329,7 +1329,34 @@ pub(super) mod release_path {
         nonce: u64,
         amount: u64,
     ) -> EthereumExternalEventProofV1 {
-        let lane = &chain.genesis.external_lanes()[0];
+        let mut proof = unsigned_lock_proof(&chain.genesis, &chain.recipient, committee, nonce, amount);
+        let checkpoint = &proof.checkpoint_certificate.checkpoint;
+        proof.checkpoint_certificate.votes = keys
+            .iter()
+            .enumerate()
+            .take(usize::from(committee.domain.quorum))
+            .map(|(index, key)| {
+                let mut vote = EthereumCheckpointVoteV1 {
+                    validator_id: format!("validator-{index}"),
+                    signature: Vec::new(),
+                };
+                vote.signature = ml_dsa_65_sign_with_context_seed(
+                    &key.private_key,
+                    &vote.signing_bytes(checkpoint).expect("vote bytes"),
+                    ETHEREUM_CHECKPOINT_VOTE_CONTEXT_V1,
+                    &[0xc0 + index as u8; 32],
+                )
+                .expect("vote");
+                vote
+            })
+            .collect();
+        proof
+    }
+
+    fn unsigned_lock_proof(
+        genesis: &Genesis, recipient: &str, committee: &FastSwapCommitteeV1, nonce: u64, amount: u64,
+    ) -> EthereumExternalEventProofV1 {
+        let lane = &genesis.external_lanes()[0];
         let lock_contract = lane_bytes(&lane.policy.lock_contract_address);
         let mut holder = [0_u8; 32];
         holder[12..].copy_from_slice(&[0x11; 20]);
@@ -1337,12 +1364,12 @@ pub(super) mod release_path {
             keccak(b"Locked(uint64,address,bytes32,bytes,uint64)"),
             word(nonce),
             holder,
-            keccak(chain.recipient.as_bytes()),
+            keccak(recipient.as_bytes()),
         ];
         let mut data = word(0x40).to_vec();
         data.extend_from_slice(&word(amount));
-        data.extend_from_slice(&word(chain.recipient.len() as u64));
-        data.extend_from_slice(chain.recipient.as_bytes());
+        data.extend_from_slice(&word(recipient.len() as u64));
+        data.extend_from_slice(recipient.as_bytes());
         data.resize(data.len().div_ceil(32) * 32, 0);
         let topic_items: Vec<u8> = topics.iter().flat_map(|topic| rlp(0x80, topic)).collect();
         let log = rlp(
@@ -1372,27 +1399,8 @@ pub(super) mod release_path {
             handoff_controller_code_hash: lane_bytes(&lane.policy.lock_runtime_code_hash),
             wrapped_navcoin_code_hash: lane_bytes(&lane.policy.token_runtime_code_hash),
         };
-        let votes = keys
-            .iter()
-            .enumerate()
-            .take(usize::from(committee.domain.quorum))
-            .map(|(index, key)| {
-                let mut vote = EthereumCheckpointVoteV1 {
-                    validator_id: format!("validator-{index}"),
-                    signature: Vec::new(),
-                };
-                vote.signature = ml_dsa_65_sign_with_context_seed(
-                    &key.private_key,
-                    &vote.signing_bytes(&checkpoint).expect("vote bytes"),
-                    ETHEREUM_CHECKPOINT_VOTE_CONTEXT_V1,
-                    &[0xc0 + index as u8; 32],
-                )
-                .expect("vote");
-                vote
-            })
-            .collect();
         EthereumExternalEventProofV1 {
-            checkpoint_certificate: EthereumCheckpointCertificateV1 { checkpoint, votes },
+            checkpoint_certificate: EthereumCheckpointCertificateV1 { checkpoint, votes: vec![] },
             receipt_proof: EthereumReceiptProofV1 {
                 transaction_index: 0,
                 receipt_rlp: receipt,
@@ -1400,6 +1408,11 @@ pub(super) mod release_path {
             },
             log_index: 0,
         }
+    }
+
+    #[cfg(feature = "new-devnet-accounts")]
+    mod profile_submissions {
+        include!("profile_submissions.rs");
     }
 
     fn release_tx(
@@ -1545,6 +1558,9 @@ pub(super) mod release_path {
             validator_id: Some(proposer),
         })
         .expect("proposal");
+        let certificate_file = data_dir.join(format!("{label}.certificate.json"));
+        let profile = NodeStore::new(&data_dir).read_genesis().unwrap().validator_profile.is_some();
+        let legacy = (!profile).then(|| {
         let validator_count = NodeStore::new(&data_dir).read_genesis().expect("genesis").validator_count;
         let vote_files = local_validator_ids(validator_count)
             .expect("validator ids")
@@ -1566,8 +1582,7 @@ pub(super) mod release_path {
                 vote_file
             })
             .collect();
-        let certificate_file = data_dir.join(format!("{label}.certificate.json"));
-        let mut certificate = aggregate_block_certificate(BlockCertificateOptions {
+        aggregate_block_certificate(BlockCertificateOptions {
             data_dir: data_dir.clone(),
             verify_block_log: false,
             batch_file: Some(batch_file.to_path_buf()),
@@ -1577,7 +1592,8 @@ pub(super) mod release_path {
             vote_files,
             certificate_file: certificate_file.clone(),
         })
-        .expect("block certificate");
+        .expect("block certificate")
+        });
         let consensus_proposal =
             create_consensus_v2_proposal_for_block(&data_dir, &proposal, None, &key_file)
                 .expect("consensus v2 proposal");
@@ -1594,18 +1610,19 @@ pub(super) mod release_path {
                         block: Some(consensus_proposal.block.clone()),
                         validator: key.node_id.clone(),
                         signature: postfiat_types::ConsensusV2Signature {
-                            algorithm_id: ML_DSA_65_ALGORITHM.into(),
+                            algorithm_id: key.algorithm_id.clone(),
                             signer: key.node_id.clone(),
                             public_key_hex: key.public_key_hex.clone(),
                             signature_hex: "00".into(),
                         },
                     };
                     vote.signature.signature_hex = bytes_to_hex(
-                        &postfiat_crypto_provider::ml_dsa_65_sign_with_context(
+                        &postfiat_crypto_provider::signature::sign(
+                            postfiat_types::validator_profile::signer_scheme(&key.algorithm_id).unwrap(),
                             &hex_to_bytes(&key.private_key_hex).expect("key hex"),
+                            postfiat_ordering_fast::CONSENSUS_V2_VOTE_CONTEXT,
                             &postfiat_ordering_fast::consensus_v2_vote_signing_bytes(&vote)
                                 .expect("vote bytes"),
-                            postfiat_ordering_fast::CONSENSUS_V2_VOTE_CONTEXT,
                         )
                         .expect("vote signature"),
                     );
@@ -1625,17 +1642,13 @@ pub(super) mod release_path {
         };
         let prepare_qc = qc(postfiat_types::ConsensusV2Phase::Prepare);
         let precommit_qc = qc(postfiat_types::ConsensusV2Phase::Precommit);
-        certificate.consensus_v2_commit = Some(
-            assemble_consensus_v2_commit(
-                &data_dir,
-                &proposal,
-                consensus_proposal,
-                None,
-                prepare_qc,
-                precommit_qc,
-            )
-            .expect("consensus v2 commit"),
-        );
+        let commit = assemble_consensus_v2_commit(&data_dir, &proposal, consensus_proposal, None, prepare_qc, precommit_qc).expect("consensus v2 commit");
+        let certificate = if let Some(mut certificate) = legacy {
+            certificate.consensus_v2_commit = Some(commit);
+            certificate
+        } else {
+            VerifiedBlockCertificateFile::from_profile_commit(&data_dir, &proposal, commit).expect("profile block certificate").as_block_certificate_file().clone()
+        };
         write_block_certificate_file(&certificate_file, &certificate).expect("write certificate");
         certificate_file
     }

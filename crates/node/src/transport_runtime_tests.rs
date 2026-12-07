@@ -5,6 +5,12 @@ mod bounded_accept_tests {
     use std::sync::mpsc;
 
     #[test]
+    fn limits_and_deadlines() {
+        let worker = thread::spawn(|| Err("storage_writer_busy".to_string()));
+        assert!(join_transport_worker(worker, false).is_ok());
+    }
+
+    #[test]
     fn validator_accept_poll_returns_to_the_service() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
         listener
@@ -318,6 +324,7 @@ mod bounded_accept_tests {
             r#"{"kind":"prepare"}"#,
             150,
             None,
+            MAX_TRANSPORT_FRAME_BYTES,
         );
         let still_pooled = transport_vote_stream_pool()
             .lock()
@@ -399,6 +406,7 @@ mod bounded_accept_tests {
             r#"{"kind":"prepare"}"#,
             2_000,
             None,
+            MAX_TRANSPORT_FRAME_BYTES,
         );
         let pooled_fresh = transport_vote_stream_pool()
             .lock()
@@ -471,6 +479,7 @@ mod bounded_accept_tests {
             r#"{"kind":"prepare"}"#,
             2_000,
             Some(expired_deadline),
+            MAX_TRANSPORT_FRAME_BYTES,
         );
         let still_pooled = transport_vote_stream_pool()
             .lock()
@@ -854,10 +863,10 @@ mod request_slot_tests {
         validator
             .exchange(&mut peer, Duration::from_secs(2))
             .unwrap();
-        BUSY_REQUEST_DIRS
+        REQUEST_ERRORS
             .lock()
             .unwrap()
-            .insert(validator.data_dir.clone());
+            .insert(validator.data_dir.clone(), "storage_writer_busy");
         write_request(&mut peer, &validator.health_request());
         let answer = read_transport_line(&peer, "store deadline").unwrap();
         assert_eq!(
@@ -1019,20 +1028,16 @@ mod request_slot_tests {
     }
 
     #[test]
-    fn transport_limits_observe_worker_result_during_pass() {
+    fn limits_and_deadlines_after_refusal() {
         let validator = ServedValidator::start("worker-result", 2_000);
+        let request = validator.health_request();
+        REQUEST_ERRORS.lock().unwrap().insert(validator.data_dir.clone(), "fixture status unavailable");
         let mut peer = TcpStream::connect(&validator.address).unwrap();
-        validator
-            .exchange(&mut peer, Duration::from_secs(2))
-            .unwrap();
-        std::fs::rename(&validator.data_dir, validator.root.join("moved")).unwrap();
-        write_request(&mut peer, "{}");
-        let end = Instant::now() + Duration::from_secs(2);
-        let service = validator.serve.as_ref().unwrap();
-        while !service.is_finished() && Instant::now() < end {
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert!(service.is_finished());
+        write_request(&mut peer, &request);
+        let response = read_transport_line(&peer, "limits and deadlines").unwrap();
+        assert!(serde_json::from_str::<TransportValidatorServeRejection>(&response).is_ok());
+        let mut next = TcpStream::connect(&validator.address).unwrap();
+        validator.exchange(&mut next, Duration::from_secs(2)).unwrap();
     }
 
     #[test]
@@ -1188,6 +1193,7 @@ mod request_slot_tests {
             &validator.health_request(),
             2_000,
             None,
+            MAX_TRANSPORT_FRAME_BYTES,
         );
         assert!(
             matches!(blind, Err(TransportVoteExchangeError::StaleStream(_))),
@@ -1207,7 +1213,7 @@ mod request_slot_tests {
             .insert(validator.address.clone(), idle);
         let request = validator.health_request();
         let (line, connect_ms, _, _) =
-            transport_block_vote_request_exchange(&validator.address, &request, 5_000, None)
+            transport_block_vote_request_exchange(&validator.address, &request, 5_000, None, MAX_TRANSPORT_FRAME_BYTES)
                 .expect("a closed pooled stream is replaced without an error");
         assert_eq!(
             transport_envelope_schema(&line).expect("answer schema"),
@@ -2397,5 +2403,106 @@ mod connection_refusal_vote_tests {
                        no";
         assert!(vote_attempt_retry(refused, false).final_refusal);
         assert!(!vote_attempt_retry(refused, true).final_refusal);
+    }
+}
+
+#[cfg(test)]
+mod frame_limit_tests {
+    use super::*;
+
+    #[cfg(feature = "new-devnet-accounts")]
+    mod registrations {
+        include!("../../types/test_support/validator_registrations.rs");
+    }
+
+    #[test]
+    fn standalone_delivery_and_direct_catch_up_use_the_local_genesis_limits() {
+        let check = |profile: bool| {
+            let dir = std::env::temp_dir().join(format!(
+                "postfiat-frame-limit-{}-{profile}",
+                std::process::id()
+            ));
+            let genesis = postfiat_types::Genesis::new("frame-limit");
+            #[cfg(feature = "new-devnet-accounts")]
+            let genesis = {
+                let mut genesis = genesis;
+                if profile {
+                    genesis.root_account_hash =
+                        Some(postfiat_types::root_accounts::ChainHash::Sha3_384);
+                    registrations::register(&mut genesis).unwrap();
+                }
+                genesis
+            };
+            fs::create_dir_all(&dir).unwrap();
+            NodeStore::new(&dir).write_genesis(&genesis).unwrap();
+            let topology = NetworkTopology {
+                chain_id: genesis.chain_id.clone(),
+                genesis_hash: postfiat_execution::genesis_hash(&genesis),
+                protocol_version: genesis.protocol_version,
+                topology_id: "test".into(),
+                peers: vec![],
+            };
+            let payload = "x".repeat(MAX_TRANSPORT_FRAME_BYTES as usize);
+            let frame =
+                serde_json::json!({"schema": TRANSPORT_BATCH_SCHEMA, "payload_json": &payload})
+                    .to_string();
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let address = listener.local_addr().unwrap();
+            let sender = thread::spawn(move || {
+                let mut stream = TcpStream::connect(address).unwrap();
+                writeln!(stream, "{frame}").unwrap();
+            });
+            let (stream, _) = listener.accept().unwrap();
+            let result = with_standalone_transport_request(
+                &stream,
+                &dir,
+                &topology,
+                "validator-0",
+                "standalone",
+                |line, peer, _| {
+                    assert!(peer.is_none());
+                    let parsed: serde_json::Value = serde_json::from_str(line).unwrap();
+                    assert_eq!(parsed["payload_json"].as_str(), Some(payload.as_str()));
+                    Ok(())
+                },
+            );
+            sender.join().unwrap();
+            if profile {
+                result.unwrap();
+            } else {
+                assert_eq!(result.unwrap_err(), "standalone exceeded 4194304 bytes");
+            }
+
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _request = read_transport_line(&stream, "request").unwrap();
+                let reply = success_response("blocks", &payload, Vec::new()).unwrap();
+                write_rpc_serve_response(&mut stream, reply, transport_frame_limit_for_profile(true));
+            });
+            let options = RpcCatchUpOptions {
+                data_dir: dir.clone(),
+                source_host: "127.0.0.1".into(),
+                source_rpc_port: address.port(),
+                work_dir: dir.clone(),
+                max_blocks: 1,
+                timeout_ms: 10_000,
+                transport_source: None,
+            };
+            let reply =
+                rpc_catch_up_call::<String>(&options, "blocks", serde_json::json!({}), "blocks");
+            server.join().unwrap();
+            if profile {
+                assert_eq!(reply.unwrap().len(), MAX_TRANSPORT_FRAME_BYTES as usize);
+            } else {
+                assert_eq!(
+                    reply.unwrap_err(),
+                    "rpc catch-up response read exceeded 4194304 bytes"
+                );
+            }
+            fs::remove_dir_all(dir).unwrap();
+        };
+        check(false);
+        #[cfg(feature = "new-devnet-accounts")]
+        check(true);
     }
 }

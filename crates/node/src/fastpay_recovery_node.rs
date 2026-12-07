@@ -368,9 +368,8 @@ fn hydrate_fastpay_state_from_snapshot_sidecar(
     for record in &journal.effects {
         if snapshot
             .ledger
-            .fastpay_version_fences
-            .iter()
-            .any(|f| f.lock_id == record.fence.lock_id)
+            .fastpay_fence(&record.fence.lock_id)
+            .is_some()
         {
             continue;
         }
@@ -566,9 +565,8 @@ pub fn prewarm_fastpay_ledger_cache_from_sidecar(data_dir: &std::path::Path) -> 
     for record in &journal.effects {
         if snapshot
             .ledger
-            .fastpay_version_fences
-            .iter()
-            .any(|f| f.lock_id == record.fence.lock_id)
+            .fastpay_fence(&record.fence.lock_id)
+            .is_some()
         {
             continue;
         }
@@ -1234,6 +1232,30 @@ fn store_cached_fastpay_state(state: CachedFastPayState) {
 }
 
 fn load_fastpay_state(store: &NodeStore, take_ownership: bool) -> io::Result<LoadedFastPayState> {
+    #[cfg(feature = "keyed-ledger")]
+    if store
+        .read_genesis()?
+        .ledger_engine_activation_height
+        .is_some()
+    {
+        let genesis = store.read_genesis()?;
+        let ledger = read_shared_fastpay_ledger(store)?;
+        let height = fastpay_height(store)?;
+        let pending_unanchored_count =
+            fastpay_pre_state_effects_for_next_block(store, &ledger)?.len();
+        let fee_v1_active = store
+            .read_governance()?
+            .fastpay_fee_v1_activation_height()
+            .is_some_and(|h| h > 0 && height >= h);
+        return Ok(LoadedFastPayState {
+            genesis,
+            ledger,
+            height,
+            pending_unanchored_count,
+            fee_v1_active,
+            cache_key: None,
+        });
+    }
     if store.storage_backend_mode()?.is_transactional() {
         // Hot path: check the <256 B tip-generation sidecar + stat(db_path) +
         // O(1) WAL head hash without opening redb or acquiring a writer lease.
@@ -1440,11 +1462,7 @@ fn read_shared_fastpay_ledger(store: &NodeStore) -> io::Result<std::sync::Arc<Le
         for record in &journal.effects {
             // Finalized ordered recovery/cancellation always wins over an old
             // local certificate retained for recovery and audit.
-            if ledger
-                .fastpay_version_fences
-                .iter()
-                .any(|f| f.lock_id == record.fence.lock_id)
-            {
+            if ledger.fastpay_fence(&record.fence.lock_id).is_some() {
                 continue;
             }
             let (height, sequence) = match &record.retained_tip {
@@ -1855,13 +1873,15 @@ fn retain_fastpay_speculative_effect(
                 .certificate
                 .as_ref()
                 .map(postfiat_types::FastPayCertificateV1::recovery);
-            let ordered_terminal = ledger.fastpay_version_fences.iter().any(|fence| {
-                fence.lock_id == record.fence.lock_id
-                    && fence.origin == postfiat_types::FastPayFenceOriginV1::OrderedRecovery
-            });
+            let ordered_terminal =
+                ledger
+                    .fastpay_fence(&record.fence.lock_id)
+                    .is_some_and(|fence| {
+                        fence.origin == postfiat_types::FastPayFenceOriginV1::OrderedRecovery
+                    });
             !anchored.contains(&record.fence.lock_id)
                 && !ordered_terminal
-                && (ledger.fastpay_version_fences.contains(&record.fence)
+                && (ledger.fastpay_fence(&record.fence.lock_id) == Some(&record.fence)
                     || recovery.is_some_and(|window| tip_height < window.recovery_closes_at_height))
         });
         journal.effects.push(effect);
@@ -1912,10 +1932,11 @@ fn retain_fastpay_speculative_effect(
             .map_or(true, |retained| retained.height != tip_height)
     });
     let has_ordered_terminal = journal.effects.iter().any(|record| {
-        ledger.fastpay_version_fences.iter().any(|fence| {
-            fence.lock_id == record.fence.lock_id
-                && fence.origin == postfiat_types::FastPayFenceOriginV1::OrderedRecovery
-        })
+        ledger
+            .fastpay_fence(&record.fence.lock_id)
+            .is_some_and(|fence| {
+                fence.origin == postfiat_types::FastPayFenceOriginV1::OrderedRecovery
+            })
     });
 
     let new_chain_hash =
@@ -1944,13 +1965,15 @@ fn retain_fastpay_speculative_effect(
                     .certificate
                     .as_ref()
                     .map(postfiat_types::FastPayCertificateV1::recovery);
-                let ordered_terminal = ledger.fastpay_version_fences.iter().any(|fence| {
-                    fence.lock_id == record.fence.lock_id
-                        && fence.origin == postfiat_types::FastPayFenceOriginV1::OrderedRecovery
-                });
+                let ordered_terminal =
+                    ledger
+                        .fastpay_fence(&record.fence.lock_id)
+                        .is_some_and(|fence| {
+                            fence.origin == postfiat_types::FastPayFenceOriginV1::OrderedRecovery
+                        });
                 !anchored.contains(&record.fence.lock_id)
                     && !ordered_terminal
-                    && (ledger.fastpay_version_fences.contains(&record.fence)
+                    && (ledger.fastpay_fence(&record.fence.lock_id) == Some(&record.fence)
                         || recovery
                             .is_some_and(|window| tip_height < window.recovery_closes_at_height))
             });
@@ -2002,10 +2025,11 @@ pub(super) fn prune_fastpay_speculative_wal_after_block_commit(
             .map_or(true, |retained| retained.height != tip_height)
     });
     let has_ordered_terminal = head.journal.effects.iter().any(|record| {
-        ledger.fastpay_version_fences.iter().any(|fence| {
-            fence.lock_id == record.fence.lock_id
-                && fence.origin == postfiat_types::FastPayFenceOriginV1::OrderedRecovery
-        })
+        ledger
+            .fastpay_fence(&record.fence.lock_id)
+            .is_some_and(|fence| {
+                fence.origin == postfiat_types::FastPayFenceOriginV1::OrderedRecovery
+            })
     });
     if !has_older_height_records && !has_ordered_terminal {
         return Ok(());
@@ -2031,13 +2055,14 @@ pub(super) fn prune_fastpay_speculative_wal_after_block_commit(
             .certificate
             .as_ref()
             .map(postfiat_types::FastPayCertificateV1::recovery);
-        let ordered_terminal = ledger.fastpay_version_fences.iter().any(|fence| {
-            fence.lock_id == record.fence.lock_id
-                && fence.origin == postfiat_types::FastPayFenceOriginV1::OrderedRecovery
-        });
+        let ordered_terminal = ledger
+            .fastpay_fence(&record.fence.lock_id)
+            .is_some_and(|fence| {
+                fence.origin == postfiat_types::FastPayFenceOriginV1::OrderedRecovery
+            });
         !anchored.contains(&record.fence.lock_id)
             && !ordered_terminal
-            && (ledger.fastpay_version_fences.contains(&record.fence)
+            && (ledger.fastpay_fence(&record.fence.lock_id) == Some(&record.fence)
                 || recovery.is_some_and(|window| tip_height < window.recovery_closes_at_height))
     });
     if journal.effects.len() == before_len {
@@ -2143,7 +2168,7 @@ pub(crate) fn local_fastpay_signer_public_key(
         .into_iter()
         .find(|(id, _)| id == validator_id)
         .ok_or_else(|| fastpay_invalid_data("local signer is not in the FastPay committee"))?;
-    if !load_active_validator_pubkeys(data_dir)?.contains(&expected) {
+    if !load_lane_registry_keys(data_dir)?.contains(&expected) {
         return Err(fastpay_invalid_data(
             "local signer key does not match the replicated FastPay committee",
         ));
@@ -2160,8 +2185,8 @@ pub(crate) fn fastpay_local_signer_eligible(
     committee: &postfiat_types::FastPayRecoveryCommitteeV1,
     validator_id: &str,
 ) -> io::Result<bool> {
-    let registered = load_active_validator_pubkeys(data_dir)?;
-    if !registered.iter().any(|(id, _)| id == validator_id) {
+    let roster = load_next_validator_keys(data_dir, None, true)?;
+    if !roster.active_ids.iter().any(|id| id == validator_id) {
         return Err(fastpay_invalid_data(
             "validator is not in the local validator registry",
         ));
@@ -2169,7 +2194,7 @@ pub(crate) fn fastpay_local_signer_eligible(
     Ok(committee
         .validator_public_keys()
         .into_iter()
-        .any(|member| member.0 == validator_id && registered.contains(&member)))
+        .any(|member| member.0 == validator_id && roster.public_keys.contains(&member)))
 }
 
 /// The apply response, built before any durable write: a signed
@@ -2233,10 +2258,24 @@ fn sign_for_fastpay_committee(
             .ok_or_else(|| fastpay_invalid_data("local signer is not in the FastPay committee"))?;
         let described =
             crate::ValidatorSigner::validator_key(&*signer, context, Some(validator_id))?;
-        let registry =
-            read_validator_registry_file(&data_dir.join(crate::VALIDATOR_REGISTRY_FILE))?;
-        let registered = validator_registry_record(&registry, validator_id)?;
-        if described.public_key_hex != committee_key || registered.public_key_hex != committee_key {
+        let registered_key = if NodeStore::new(data_dir)
+            .read_genesis()?
+            .validator_profile
+            .is_some()
+        {
+            bytes_to_hex(&local_fastpay_signer_public_key(
+                data_dir,
+                committee,
+                validator_id,
+            )?)
+        } else {
+            let registry =
+                read_validator_registry_file(&data_dir.join(crate::VALIDATOR_REGISTRY_FILE))?;
+            validator_registry_record(&registry, validator_id)?
+                .public_key_hex
+                .clone()
+        };
+        if described.public_key_hex != committee_key || registered_key != committee_key {
             return Err(fastpay_invalid_data(
                 "the validator signer's key does not match the replicated FastPay committee and the current registry",
             ));
@@ -2244,12 +2283,26 @@ fn sign_for_fastpay_committee(
         return signer.sign_with_payload(validator_id, context, message, Some(payload_json));
     }
     let public_key = local_fastpay_signer_public_key(data_dir, committee, validator_id)?;
-    let secret_key = load_owned_validator_secret_key(data_dir, validator_id)?;
-    let signature = ml_dsa_65_sign_with_context(&secret_key, message, context)
-        .map_err(|error| io::Error::other(format!("FastPay committee sign failed: {error}")))?;
+    let scheme = committee.scheme().map_err(fastpay_invalid_data)?;
+    let signature = if scheme == postfiat_types::validator_profile::ACTIVE {
+        let signer = validator_signer_for(&local_lane_key_path(data_dir))?;
+        signer.sign(validator_id, context, message)?
+    } else {
+        let secret_key = load_owned_validator_secret_key(data_dir, validator_id)?;
+        postfiat_crypto_provider::signature::sign(scheme, &secret_key, context, message)
+            .map_err(|error| io::Error::other(format!("FastPay committee sign failed: {error}")))?
+    };
     // Public metadata in validator_keys.json does not prove the private key's
     // identity. Verify the actual signature before reserving locks or applying.
-    if !ml_dsa_65_verify_with_context(&public_key, message, &signature, context) {
+    if postfiat_crypto_provider::signature::verify(
+        scheme,
+        &public_key,
+        context,
+        message,
+        &signature,
+    )
+    .is_err()
+    {
         return Err(fastpay_invalid_data(
             "local signing key cannot sign for the replicated FastPay committee",
         ));
@@ -2339,7 +2392,13 @@ fn fastpay_domain_for_committee_with_genesis(
     committee: &postfiat_types::FastPayRecoveryCommitteeV1,
 ) -> io::Result<postfiat_types::OwnedCertificateDomain> {
     let domain = committee.certificate_domain();
-    if domain.chain_id != genesis.chain_id
+    if committee.scheme().map_err(fastpay_invalid_data)?
+        != if genesis.validator_profile.is_some() {
+            postfiat_types::validator_profile::ACTIVE
+        } else {
+            postfiat_crypto_provider::SignatureScheme::MlDsa65
+        }
+        || domain.chain_id != genesis.chain_id
         || domain.genesis_hash != postfiat_execution::genesis_hash(genesis)
         || domain.protocol_version != genesis.protocol_version
     {
@@ -2424,6 +2483,35 @@ fn ensure_fastpay_unanchored_count(pending: usize) -> io::Result<()> {
     Ok(())
 }
 
+/// Call with the ordered-commit lock held so retirement cannot race signing.
+fn check_fastpay_signing_height(
+    store: &NodeStore,
+    genesis: &Genesis,
+    ledger: &LedgerState,
+    height: u64,
+) -> io::Result<()> {
+    let Some(profile) = &genesis.validator_profile else {
+        return Ok(());
+    };
+    let scheme = postfiat_types::root_accounts::EVERYDAY;
+    let policy = fastpay_recovery_policy(ledger)?;
+    if policy
+        .retired_schemes
+        .get(scheme.algorithm_id())
+        .is_some_and(|stop| height >= *stop)
+        || profile
+            .epoch_at(&store.read_governance()?.validator_changes, height)
+            .map_err(fastpay_invalid_data)?
+            .scheme
+            != scheme
+    {
+        return Err(fastpay_invalid_data(
+            "FastPay signing stopped at everyday suite retirement",
+        ));
+    }
+    Ok(())
+}
+
 pub fn owned_sign_v3(
     options: NodeOptions,
     signed_order_json: &str,
@@ -2451,6 +2539,12 @@ pub fn owned_sign_v3_typed(
     let state = load_fastpay_state(&store, false)?;
     ensure_fastpay_unanchored_count(state.pending_unanchored_count)?;
     let height = state.height;
+    check_fastpay_signing_height(
+        &store,
+        &state.genesis,
+        &state.ledger,
+        height.max(signed.order.recovery.recovery_closes_at_height),
+    )?;
     let committee = fastpay_recovery_committee(
         &state.ledger,
         signed.order.recovery.committee_epoch,
@@ -2543,6 +2637,12 @@ pub fn owned_unwrap_sign_v3(
     let _mutation_lock = store.lock_ordered_commit()?;
     let state = load_fastpay_state(&store, false)?;
     let height = state.height;
+    check_fastpay_signing_height(
+        &store,
+        &state.genesis,
+        &state.ledger,
+        height.max(signed.order.recovery.recovery_closes_at_height),
+    )?;
     let committee = fastpay_recovery_committee(
         &state.ledger,
         signed.order.recovery.committee_epoch,
@@ -2651,6 +2751,12 @@ pub fn owned_cancel_attest_v3_typed(
     let _mutation_lock = store.lock_ordered_commit()?;
     let state = load_fastpay_state(&store, false)?;
     let height = state.height;
+    check_fastpay_signing_height(
+        &store,
+        &state.genesis,
+        &state.ledger,
+        height.max(signed.recovery().recovery_closes_at_height),
+    )?;
     let policy = fastpay_recovery_policy(&state.ledger)?;
     let recovery = signed.recovery().clone();
     let order_committee = fastpay_recovery_committee(
@@ -2810,7 +2916,7 @@ fn matching_confirmed_fence<'a>(
 }
 
 fn restore_fastpay_swap_removed_inputs(
-    owned_objects: &mut Vec<postfiat_types::OwnedObject>,
+    owned_objects: &mut postfiat_types::LedgerVec<postfiat_types::OwnedObject>,
     prior_objects: &[FastPayPriorObjectV1],
 ) -> io::Result<()> {
     for prior in prior_objects {
@@ -2925,8 +3031,12 @@ fn rollback_fastpay_speculative_effect(
                 fastpay_invalid_data(format!("FastPay transfer rollback model: {error:?}"))
             })?;
             if ledger.owned_objects.len() < outcome.created.len()
-                || ledger.owned_objects[ledger.owned_objects.len() - outcome.created.len()..]
-                    != outcome.created
+                || !ledger
+                    .owned_objects
+                    .iter()
+                    .rev()
+                    .take(outcome.created.len())
+                    .eq(outcome.created.iter().rev())
             {
                 return Err(fastpay_invalid_data(
                     "FastPay transfer rollback outputs were changed or reordered",
@@ -3231,6 +3341,7 @@ pub(super) fn owned_apply_v3_with_result(
     let _mutation_lock = store.lock_ordered_commit()?;
     let state = load_fastpay_state(&store, true)?;
     let height = state.height;
+    check_fastpay_signing_height(&store, &state.genesis, &state.ledger, height)?;
     let committee = fastpay_recovery_committee(
         &state.ledger,
         certificate.order.recovery.committee_epoch,
@@ -3381,6 +3492,7 @@ pub(super) fn owned_unwrap_apply_v3_with_result(
     let _mutation_lock = store.lock_ordered_commit()?;
     let state = load_fastpay_state(&store, true)?;
     let height = state.height;
+    check_fastpay_signing_height(&store, &state.genesis, &state.ledger, height)?;
     let committee = fastpay_recovery_committee(
         &state.ledger,
         certificate.order.recovery.committee_epoch,
@@ -3554,10 +3666,7 @@ pub fn owned_certificate_v3(options: NodeOptions, selector: &str) -> io::Result<
 pub fn owned_recovery_status_v3(options: NodeOptions, lock_id: &str) -> io::Result<String> {
     validate_hex_string("FastPay lock ID", lock_id, Some(96))?;
     let ledger = read_fastpay_ledger(&NodeStore::new(&options.data_dir))?;
-    let fence = ledger
-        .fastpay_version_fences
-        .iter()
-        .find(|fence| fence.lock_id == lock_id);
+    let fence = ledger.fastpay_fence(&lock_id);
     let reveals = ledger
         .fastpay_recovery_reveals
         .iter()
@@ -3634,11 +3743,7 @@ fn certified_fastpay_fence(
     ledger: &LedgerState,
     lock_id: &str,
 ) -> io::Result<Option<(postfiat_types::FastPayVersionFenceV1, u64)>> {
-    let Some(fence) = ledger
-        .fastpay_version_fences
-        .iter()
-        .find(|fence| fence.lock_id == lock_id)
-    else {
+    let Some(fence) = ledger.fastpay_fence(&lock_id) else {
         return Ok(None);
     };
     if fence.origin == postfiat_types::FastPayFenceOriginV1::OrderedRecovery {
@@ -3743,6 +3848,7 @@ pub fn owned_fence_status_v3(
         }
     }
     let ledger = store.read_ledger()?;
+    check_fastpay_signing_height(&store, &genesis, &ledger, tip.height)?;
     let certified = certified_fastpay_fence(&store, &ledger, lock_id)?;
     let committee = match &certified {
         Some((fence, _)) => {
@@ -3793,9 +3899,6 @@ pub fn owned_fence_status_v3(
         status.operation = Some(fence.operation);
         status.anchored_at_or_before_height = Some(height);
     }
-    // Every signed byte is fixed; sign outside the lock so a flood of reads
-    // does not hold up block commits.
-    drop(commit_lock);
     let signing_bytes = status.signing_bytes().map_err(fastpay_invalid_data)?;
     let payload = serde_json::to_string(&status).map_err(invalid_data)?;
     status.signature_hex = bytes_to_hex(
@@ -3819,6 +3922,7 @@ pub fn owned_fence_status_v3(
             }
         })?,
     );
+    drop(commit_lock);
     status.validate_shape().map_err(fastpay_invalid_data)?;
     let mut cache = fastpay_fence_status_cache()
         .lock()
@@ -3861,7 +3965,7 @@ mod burn5_recovery_tests {
         let mut ledger = LedgerState::empty();
         let mut other = object.clone();
         other.id = "22".repeat(48);
-        ledger.owned_objects = vec![other.clone(), object.clone()];
+        ledger.owned_objects = postfiat_types::ledger_vec(vec![other.clone(), object.clone()]);
         let inputs = vec![
             postfiat_types::OwnedObjectRef {
                 id: object.id.clone(),
@@ -3890,7 +3994,7 @@ mod burn5_recovery_tests {
                 spare_2.clone(),
             ],
         ] {
-            ledger.owned_objects = objects;
+            ledger.owned_objects = postfiat_types::ledger_vec(objects);
             let certificate = postfiat_types::OwnedTransferCertificateV3 {
                 order: postfiat_types::OwnedTransferOrderV3 {
                     domain: postfiat_types::OwnedCertificateDomain {

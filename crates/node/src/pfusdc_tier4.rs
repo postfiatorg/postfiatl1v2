@@ -104,9 +104,7 @@ pub fn pfusdc_egress_witness(
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
 
     let bucket = ledger
-        .vault_bridge_bucket_states
-        .iter()
-        .find(|bucket| bucket.bucket_id == redemption.bucket_id)
+        .vault_bridge_bucket(&redemption.bucket_id)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "withdrawal bucket is absent"))?;
     let route_profile = if redemption.withdrawal_packet.source_chain_id
         == postfiat_types::SOLANA_EGRESS_PACKET_CHAIN

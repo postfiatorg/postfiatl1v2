@@ -2751,7 +2751,7 @@
             vec![asset.clone()],
             Vec::new(),
         );
-        ledger.nav_proof_profiles = vec![old_profile, current_profile.clone()];
+        ledger.nav_proof_profiles = postfiat_types::ledger_vec(vec![old_profile, current_profile.clone()]);
         ledger.nav_assets.push(nav_asset);
         let evidence_root =
             vault_bridge_deposit_evidence_root(&evidence).expect("deposit root");
@@ -2791,7 +2791,7 @@
         missing_historical.vault_bridge_deposits[0].challenger.clear();
         missing_historical.vault_bridge_deposits[0].challenge_hash.clear();
         missing_historical.vault_bridge_deposits[0].challenge_bond = 0;
-        missing_historical.nav_proof_profiles = vec![current_profile];
+        missing_historical.nav_proof_profiles = postfiat_types::ledger_vec(vec![current_profile]);
         let before = missing_historical.clone();
         let error = apply_vault_bridge_deposit_challenge(&mut missing_historical, &operation, 2)
             .expect_err("unregistered current profile must fail closed");

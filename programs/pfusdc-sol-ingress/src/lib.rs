@@ -29,9 +29,11 @@ pub mod shreds;
 
 pub const LT_ELEMENTS: usize = 1024;
 pub const LT_BYTES: usize = 2 * LT_ELEMENTS;
-pub const RECEIPT_MAGIC: &[u8; 8] = b"PFSOLRC1";
-/// magic | route_binding | pftl_recipient | amount (u64 LE) | nonce | depositor
-pub const RECEIPT_LEN: usize = 8 + 32 + 20 + 8 + 32 + 32;
+pub const RECEIPT_MAGIC: &[u8; 8] = b"PFSOLRC2";
+/// magic | route_binding | pftl_recipient (32 bytes) | amount (u64 LE) | nonce | depositor
+pub const RECEIPT_LEN: usize = 8 + 32 + 32 + 8 + 32 + 32;
+pub const PUBLIC_VALUES_ROW_LEN: usize = 32 + 32 + 32 + 8 + 32 + 32;
+pub const DEPOSIT_JOURNAL_MAGIC: &[u8; 8] = b"PFSOLDP3";
 const DEPOSIT_ID_DOMAIN: &[u8] = b"postfiat.pfusdc.solana.deposit_id.v1";
 /// Solana's largest account. A longer claim is malformed, not merely expensive.
 pub const MAX_ACCOUNT_DATA: usize = 10 * 1024 * 1024;
@@ -136,7 +138,7 @@ pub fn bank_hash(preimage: &BankHashPreimage, accounts: &LtHash) -> [u8; 32] {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Receipt {
     pub address: [u8; 32],
-    pub pftl_recipient: [u8; 20],
+    pub pftl_recipient: [u8; 32],
     pub amount: u64,
     pub nonce: [u8; 32],
     pub depositor: [u8; 32],
@@ -158,7 +160,7 @@ pub struct StatePublicValues {
 impl StatePublicValues {
     /// Fixed layout: no optional fields and no padding, so one value has one encoding.
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(132 + 4 + self.receipts.len() * 156);
+        let mut out = Vec::with_capacity(132 + 4 + self.receipts.len() * PUBLIC_VALUES_ROW_LEN);
         out.extend_from_slice(&self.bank_hash);
         out.extend_from_slice(&self.parent_bank_hash);
         out.extend_from_slice(&self.vault_program);
@@ -276,16 +278,16 @@ fn verify_state(witness: &[u8], require_receipt: bool) -> Result<StatePublicValu
                 {
                     return Err(Error::MalformedVaultAccount);
                 }
-                let amount = u64::from_le_bytes(data[60..68].try_into().expect("length checked"));
+                let amount = u64::from_le_bytes(data[72..80].try_into().expect("length checked"));
                 if amount == 0 {
                     return Err(Error::MalformedVaultAccount);
                 }
                 receipts.push(Receipt {
                     address,
-                    pftl_recipient: data[40..60].try_into().expect("length checked"),
+                    pftl_recipient: data[40..72].try_into().expect("length checked"),
                     amount,
-                    nonce: data[68..100].try_into().expect("length checked"),
-                    depositor: data[100..132].try_into().expect("length checked"),
+                    nonce: data[80..112].try_into().expect("length checked"),
+                    depositor: data[112..144].try_into().expect("length checked"),
                     deposit_id: deposit_id(&vault_program, &address, data),
                 });
             }
@@ -459,7 +461,7 @@ pub struct DepositPublicValues {
 impl DepositPublicValues {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(b"PFSOLDP1");
+        out.extend_from_slice(DEPOSIT_JOURNAL_MAGIC);
         out.extend_from_slice(&self.validator_set_hash);
         out.extend_from_slice(&self.total_stake.to_le_bytes());
         out.push(u8::from(self.fast_finality));

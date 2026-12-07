@@ -129,6 +129,18 @@ pub(super) fn verify_governance_authority_batch(
     batch: &GovernanceActionBatch,
     proposal_slot: u64,
 ) -> io::Result<GovernanceAuthorityBatchKind> {
+    if (genesis.validator_profile.is_some() && batch.root_approval.is_none())
+        || batch.profile_approval.is_some()
+    {
+        postfiat_types::validator_profile::verify_batch_approval(
+            genesis,
+            &genesis_hash(genesis),
+            governance,
+            batch,
+            proposal_slot,
+        )
+        .map_err(permission)?;
+    }
     if !batch.cobalt_authority_transitions.is_empty() {
         if batch.cobalt_authority_transitions.len() != 1
             || governance_batch_action_count(batch) != 1
@@ -255,7 +267,7 @@ pub fn verify_cobalt_authority_transition(
             || approval.old_registry_root != registry_root
             || approval.proposal_slot != proposal_slot
             || approval.expires_at_height < proposal_slot
-            || approval.algorithm_id != ML_DSA_65_ALGORITHM
+            || genesis.validator_scheme(&approval.algorithm_id).is_err()
         {
             return Err(permission(
                 "Cobalt authority transition approval binding mismatch",
@@ -554,7 +566,9 @@ pub fn verify_cobalt_validator_trust_update(
             || authorization.amendment_sequence != expected_sequence
             || authorization.proposal_slot != proposal_slot
             || authorization.expires_at_height < proposal_slot
-            || authorization.algorithm_id != ML_DSA_65_ALGORITHM
+            || genesis
+                .validator_scheme(&authorization.algorithm_id)
+                .is_err()
         {
             return Err(permission(
                 "Cobalt validator update authorization binding mismatch",
@@ -961,12 +975,19 @@ fn verify_registry_signature(
     if record.algorithm_id != algorithm_id {
         return Err(permission(format!("{label} key algorithm mismatch")));
     }
-    let public_key = decode_ml_dsa_65_public_key_hex(
-        &format!("{label} validator public key"),
-        &record.public_key_hex,
-    )?;
-    let signature = decode_ml_dsa_65_signature_hex(&format!("{label} signature"), signature_hex)?;
-    if !ml_dsa_65_verify_with_context(&public_key, message, &signature, context) {
+    let scheme =
+        postfiat_types::validator_profile::signer_scheme(algorithm_id).map_err(permission)?;
+    let public_key = hex_to_bytes(&record.public_key_hex).map_err(invalid_data)?;
+    let signature = hex_to_bytes(signature_hex).map_err(invalid_data)?;
+    if postfiat_crypto_provider::signature::verify(
+        scheme,
+        &public_key,
+        context,
+        message,
+        &signature,
+    )
+    .is_err()
+    {
         return Err(permission(format!("{label} signature verification failed")));
     }
     Ok(())
@@ -975,6 +996,7 @@ fn verify_registry_signature(
 pub(super) fn governance_batch_action_count(batch: &GovernanceActionBatch) -> usize {
     batch.account_policy_action_count()
         + batch.amendments.len()
+        + usize::from(batch.validator_change.is_some())
         + batch.validator_registry_updates.len()
         + batch.cobalt_authority_transitions.len()
         + batch.governance_agent_dry_runs.len()

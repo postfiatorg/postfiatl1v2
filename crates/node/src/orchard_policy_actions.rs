@@ -1653,10 +1653,7 @@ pub fn create_asset_orchard_private_primary_issue(
         let sound_circuits_active = sound_circuits_v1_active_for_next_block(&store, &genesis)?;
         (genesis, ledger, pool, sound_circuits_active)
     };
-    let route = ledger
-        .pftl_uniswap_routes
-        .iter()
-        .find(|route| route.route_id == options.route_id)
+    let route = ledger.pftl_uniswap_route(&options.route_id)
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1821,10 +1818,7 @@ pub fn create_asset_orchard_private_primary_redeem(
         let sound_circuits_active = sound_circuits_v1_active_for_next_block(&store, &genesis)?;
         (genesis, ledger, pool, sound_circuits_active)
     };
-    let route = ledger
-        .pftl_uniswap_routes
-        .iter()
-        .find(|route| route.route_id == options.route_id)
+    let route = ledger.pftl_uniswap_route(&options.route_id)
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,

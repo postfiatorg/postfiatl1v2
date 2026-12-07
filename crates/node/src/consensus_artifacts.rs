@@ -3,9 +3,12 @@ use super::*;
 mod compact;
 pub(crate) use compact::check_transport_certificate_file;
 pub(super) use compact::{
-    block_votes_for_height, committee_for_vote_height, vote_context_at, vote_registry_at,
+    block_votes_for_height, committee_for_vote_height, precommit_reference,
+    validator_set_for_height, vote_context_at, vote_registry_at,
 };
-pub use compact::{check_transport_certificate, compact_vote_registry_at};
+pub use compact::{
+    check_transport_certificate, compact_vote_registry_at, next_profile_vote_registry,
+};
 use compact::{compact_block_certificate_id, resolve_block_votes};
 
 impl OwnedBlockEvidence {
@@ -392,14 +395,28 @@ pub(super) fn block_certificate(
                 block_certificate_vote_message(genesis, evidence, validator, true, &registry_root)?;
             let private_key =
                 Zeroizing::new(hex_to_bytes(&key_record.private_key_hex).map_err(invalid_data)?);
-            let signature_seed = block_certificate_signature_seed(&message)?;
-            let signature = ml_dsa_65_sign_with_context_seed(
-                &private_key,
-                &message,
-                BLOCK_CERTIFICATE_SIGNATURE_CONTEXT,
-                &signature_seed,
-            )
-            .map_err(invalid_data)?;
+            let scheme = genesis
+                .validator_scheme(&key_record.algorithm_id)
+                .map_err(invalid_data)?;
+            let signature = if genesis.validator_profile.is_some() {
+                postfiat_crypto_provider::signature::sign(
+                    scheme,
+                    &private_key,
+                    BLOCK_CERTIFICATE_SIGNATURE_CONTEXT,
+                    &message,
+                )
+                .map_err(invalid_data)?
+            } else {
+                let signature_seed = block_certificate_signature_seed(&message)?;
+                ml_dsa_65_sign_with_context_seed(
+                    &private_key,
+                    &message,
+                    BLOCK_CERTIFICATE_SIGNATURE_CONTEXT,
+                    &signature_seed,
+                )
+                .map_err(invalid_data)?
+                .to_vec()
+            };
             Ok(BlockCertificateVote {
                 vote_id: block_certificate_vote_id(&message),
                 validator: validator.clone(),
@@ -517,44 +534,57 @@ pub(super) fn verify_external_block_certificate_timed(
     }
 
     let stage_start = std::time::Instant::now();
-    let votes = resolve_block_votes(
-        genesis,
-        evidence,
-        &certificate_file.certificate,
-        validator_registry,
-        expected_validators,
-    )?;
-    validate_block_certificate_vote_set(&votes, expected_validators, "external block certificate")?;
-    if let Some(timings) = &mut timings {
-        timings.certificate_vote_set_ms = apply_batch_elapsed_ms(stage_start);
-    }
-
-    let stage_start = std::time::Instant::now();
-    let registry_root = certificate_registry_root(
-        &certificate_file.certificate.registry_root,
-        validator_registry,
-        expected_validators,
-        "external block certificate",
-    )?;
-    if let Some(timings) = &mut timings {
-        timings.certificate_registry_root_ms = apply_batch_elapsed_ms(stage_start);
-    }
-
-    let stage_start = std::time::Instant::now();
-    for vote in votes.iter() {
-        verify_block_certificate_vote_for_evidence(
+    if genesis.validator_profile.is_some() {
+        compact::check_precommit_reference(
+            &certificate_file.certificate,
+            &certificate_file.certificate_id,
+            certificate_file.consensus_v2_commit.as_ref(),
+            validator_registry,
+            expected_validators,
+        )?;
+    } else {
+        let votes = resolve_block_votes(
             genesis,
             evidence,
+            &certificate_file.certificate,
             validator_registry,
-            vote,
-            &vote.validator,
-            &registry_root,
+            expected_validators,
         )?;
-    }
-    if let Some(timings) = &mut timings {
-        timings.certificate_vote_signature_ms = apply_batch_elapsed_ms(stage_start);
-    }
+        validate_block_certificate_vote_set(
+            &votes,
+            expected_validators,
+            "external block certificate",
+        )?;
+        if let Some(timings) = &mut timings {
+            timings.certificate_vote_set_ms = apply_batch_elapsed_ms(stage_start);
+        }
 
+        let stage_start = std::time::Instant::now();
+        let registry_root = certificate_registry_root(
+            &certificate_file.certificate.registry_root,
+            validator_registry,
+            expected_validators,
+            "external block certificate",
+        )?;
+        if let Some(timings) = &mut timings {
+            timings.certificate_registry_root_ms = apply_batch_elapsed_ms(stage_start);
+        }
+
+        let stage_start = std::time::Instant::now();
+        for vote in votes.iter() {
+            verify_block_certificate_vote_for_evidence(
+                genesis,
+                evidence,
+                validator_registry,
+                vote,
+                &vote.validator,
+                &registry_root,
+            )?;
+        }
+        if let Some(timings) = &mut timings {
+            timings.certificate_vote_signature_ms = apply_batch_elapsed_ms(stage_start);
+        }
+    }
     let stage_start = std::time::Instant::now();
     let certificate_id = block_certificate_id(genesis, evidence, &certificate_file.certificate)?;
     if certificate_file.certificate_id != certificate_id {
@@ -791,6 +821,15 @@ pub(super) fn verify_block_certificate_evidence(
             ),
         ));
     }
+    if genesis.validator_profile.is_some() {
+        return compact::check_precommit_reference(
+            &block.header.certificate,
+            &block.header.certificate_id,
+            block.header.consensus_v2_commit.as_ref(),
+            validator_registry,
+            expected_validators,
+        );
+    }
     let vote_set_context = format!("block {} certificate", block.header.height);
     let votes = resolve_block_votes(
         genesis,
@@ -906,12 +945,10 @@ pub(super) fn verify_block_certificate_vote_for_evidence(
     let public_key = hex_to_bytes(&registry_record.public_key_hex).map_err(invalid_data)?;
     let signature = hex_to_bytes(&vote.signature_hex).map_err(invalid_data)?;
     let verified = if genesis.compact_votes_at(evidence.height) {
-        use postfiat_crypto_provider::signature::{verify, SignatureScheme};
-        let scheme = SignatureScheme::from_algorithm_id(&registry_record.algorithm_id)
-            .filter(|scheme| *scheme == SignatureScheme::MlDsa65)
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "unsupported committee scheme")
-            })?;
+        use postfiat_crypto_provider::signature::verify;
+        let scheme = genesis
+            .validator_scheme(&registry_record.algorithm_id)
+            .map_err(invalid_data)?;
         verify(
             scheme,
             &public_key,
@@ -997,12 +1034,18 @@ pub(super) fn verify_block_timeout_vote_for_target(
     }
     let public_key = hex_to_bytes(&registry_record.public_key_hex).map_err(invalid_data)?;
     let signature = hex_to_bytes(&vote.signature_hex).map_err(invalid_data)?;
-    if !ml_dsa_65_verify_with_context(
+    let scheme = genesis
+        .validator_scheme(&registry_record.algorithm_id)
+        .map_err(invalid_data)?;
+    if postfiat_crypto_provider::signature::verify(
+        scheme,
         &public_key,
+        BLOCK_TIMEOUT_SIGNATURE_CONTEXT,
         &message,
         &signature,
-        BLOCK_TIMEOUT_SIGNATURE_CONTEXT,
-    ) {
+    )
+    .is_err()
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("block timeout vote `{expected_validator}` signature mismatch"),
@@ -1049,6 +1092,35 @@ pub(super) fn verify_block_timeout_certificate_material(
         ));
     }
     let expected_quorum = block_certificate_quorum(expected_validators)?;
+    if genesis.validator_profile.is_some() && certificate_file.certificate.votes.is_empty() {
+        let timeout = certificate_file
+            .consensus_v2_certificate
+            .as_ref()
+            .ok_or_else(|| invalid_data("missing profile timeout certificate"))?;
+        if !consensus_v2_active_at(genesis, certificate_file.block_height)
+            || !matches!(timeout.votes, postfiat_types::TimeoutVotes::Compact { .. })
+            || timeout.phase != postfiat_types::ConsensusV2Phase::Precommit
+            || timeout.validators != expected_validators
+            || timeout.quorum != expected_quorum
+            || certificate_file.certificate.quorum != timeout.quorum
+            || certificate_file.certificate.registry_root != timeout.domain.committee_root
+            || certificate_file.certificate.high_qc_id
+                != timeout
+                    .high_qc
+                    .as_ref()
+                    .map(|qc| qc.certificate_id.as_str())
+                    .unwrap_or("")
+            || !certificate_file.hotstuff_certificate_id.is_empty()
+            || certificate_file.certificate_id != timeout.certificate_id
+            || certificate_file.consensus_v2_high_qcs.len() > expected_validators.len()
+        {
+            return Err(invalid_data(
+                "profile timeout header differs from its certificate",
+            ));
+        }
+        // Callers next verify the v2 signatures against the local height's committee.
+        return Ok(());
+    }
     if certificate_file.certificate.quorum != expected_quorum
         || certificate_file.certificate.votes.len() < expected_quorum
         || certificate_file.certificate.votes.len() > expected_validators.len()
@@ -1712,6 +1784,14 @@ pub(super) fn block_certificate_id(
     evidence: &BlockEvidence<'_>,
     certificate: &BlockCertificate,
 ) -> io::Result<String> {
+    if genesis.validator_profile.is_some() {
+        return match &certificate.votes {
+            postfiat_types::CertificateVotes::Precommit { precommit } => {
+                Ok(precommit.certificate_id.clone())
+            }
+            _ => Err(invalid_data("profile block requires a precommit reference")),
+        };
+    }
     let votes = match &certificate.votes {
         postfiat_types::CertificateVotes::Compact { vote_set }
             if genesis.compact_votes_at(evidence.height) =>
@@ -2341,7 +2421,7 @@ pub(super) fn read_bridge_action_batch_file(path: &Path) -> io::Result<BridgeAct
     read_json_file(path, "bridge action batch")
 }
 
-pub(super) fn build_governance_action_batch(
+pub fn build_governance_action_batch(
     genesis: &Genesis,
     amendments: Vec<GovernanceAmendment>,
     registry_updates: Vec<ValidatorRegistryUpdateRecord>,
@@ -2407,7 +2487,7 @@ pub fn build_governance_action_batch_with_cobalt_authority_transition(
     ))
 }
 
-pub(super) fn build_governance_action_batch_with_fastswap_bootstraps(
+pub fn build_governance_action_batch_with_fastswap_bootstraps(
     genesis: &Genesis,
     fastswap_bootstraps: Vec<postfiat_types::FastSwapGovernanceBootstrapV1>,
 ) -> io::Result<GovernanceActionBatch> {
@@ -2427,6 +2507,8 @@ pub(super) fn build_governance_action_batch_with_fastswap_bootstraps(
     )?;
     Ok(GovernanceActionBatch {
         root_approval: None,
+        validator_change: None,
+        profile_approval: None,
         batch_id,
         amendments,
         validator_registry_updates: registry_updates,
@@ -2539,7 +2621,7 @@ fn verify_fastpay_recovery_bootstrap_evidence(
     bootstrap: &postfiat_types::FastPayRecoveryGovernanceBootstrapV1,
 ) -> io::Result<()> {
     bootstrap
-        .validate_payload_binding()
+        .validate_payload_binding_with_profile(genesis.validator_profile.is_some())
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     verify_governance_amendment_evidence(genesis, &bootstrap.amendment)?;
     if bootstrap.payload.committee.chain_id != genesis.chain_id
@@ -2705,10 +2787,47 @@ fn verify_account_policy_batch_id(
     ))
 }
 
-pub(super) fn verify_governance_action_batch_id(
+pub fn validator_change_batch_id(
+    genesis: &Genesis,
+    batch: &GovernanceActionBatch,
+) -> io::Result<String> {
+    let change = batch
+        .validator_change
+        .as_ref()
+        .ok_or_else(|| invalid_data("expected validator change"))?;
+    if genesis.root_account_hash.is_none()
+        || batch.profile_approval.is_some()
+        || crate::cobalt_handoff::governance_batch_action_count(batch) != 1
+    {
+        return Err(invalid_data(
+            "expected a single validator change on the root-key profile",
+        ));
+    }
+    chain_bound_action_batch_id_for_genesis_hash(
+        genesis,
+        &genesis_hash(genesis),
+        "postfiat.validator.change.batch.v2",
+        "governance",
+        change,
+    )
+}
+
+fn verify_validator_change_id(genesis: &Genesis, batch: &GovernanceActionBatch) -> io::Result<()> {
+    if validator_change_batch_id(genesis, batch)? != batch.batch_id {
+        return Err(invalid_data("validator change batch id mismatch"));
+    }
+    Ok(())
+}
+
+pub fn verify_governance_action_batch_id(
     genesis: &Genesis,
     batch: &GovernanceActionBatch,
 ) -> io::Result<()> {
+    postfiat_types::validator_profile::check_batch_roster_domain(genesis, batch)
+        .map_err(invalid_data)?;
+    if batch.validator_change.is_some() {
+        return verify_validator_change_id(genesis, batch);
+    }
     if !batch.cobalt_authority_transitions.is_empty()
         && (batch.cobalt_authority_transitions.len() != 1
             || !batch.amendments.is_empty()
@@ -2982,6 +3101,9 @@ pub(super) fn verify_archived_governance_action_batch_id(
     genesis: &Genesis,
     batch: &GovernanceActionBatch,
 ) -> io::Result<()> {
+    if batch.validator_change.is_some() {
+        return verify_validator_change_id(genesis, batch);
+    }
     if !batch.cobalt_authority_transitions.is_empty()
         && (batch.cobalt_authority_transitions.len() != 1
             || !batch.amendments.is_empty()
@@ -3493,6 +3615,7 @@ pub(super) fn validator_registry_update_authorization_signing_bytes(
 }
 
 fn verify_signed_governance_authorization_set<F>(
+    independent_approval: bool,
     label: &str,
     validators: &[String],
     quorum: usize,
@@ -3508,6 +3631,14 @@ fn verify_signed_governance_authorization_set<F>(
 where
     F: Fn(&SignedGovernanceAuthorizationV2) -> io::Result<Vec<u8>>,
 {
+    if independent_approval {
+        if !authorizations.is_empty() {
+            return Err(invalid_data(
+                "profile governance expects an independent quorum witness",
+            ));
+        }
+        return Ok(());
+    }
     if authorizations.len() != votes.len() || authorizations.len() != support.len() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -3663,13 +3794,17 @@ pub(super) fn fastpay_committee_rules_v1_require_signatures(
 ///   quorum is the BFT quorum for its size;
 /// - its order window is 1,000 to 1,000,000 blocks long.
 pub(super) fn verify_fastpay_committee_rules_v1(
+    independent_approval: bool,
     validators: &[String],
     registry: &ValidatorRegistry,
+    lane_members: &[String],
     bootstrap: &postfiat_types::FastPayRecoveryGovernanceBootstrapV1,
 ) -> io::Result<()> {
     verify_fastpay_committee_rules_v1_with_min_window(
+        independent_approval,
         validators,
         registry,
+        lane_members,
         bootstrap,
         postfiat_execution::FASTPAY_COMMITTEE_MIN_WINDOW_BLOCKS_V1,
     )
@@ -3679,15 +3814,17 @@ pub(super) fn verify_fastpay_committee_rules_v1(
 /// prepare command's `--min-window-blocks` (test fixtures). The consensus
 /// path always uses `FASTPAY_COMMITTEE_MIN_WINDOW_BLOCKS_V1`.
 pub(super) fn verify_fastpay_committee_rules_v1_with_min_window(
+    independent_approval: bool,
     validators: &[String],
     registry: &ValidatorRegistry,
+    lane_members: &[String],
     bootstrap: &postfiat_types::FastPayRecoveryGovernanceBootstrapV1,
     min_window_blocks: u64,
 ) -> io::Result<()> {
     let refuse = |message: String| Err(io::Error::new(io::ErrorKind::PermissionDenied, message));
     let required = bft_quorum_threshold(validators.len()).map_err(invalid_data)?;
     if bootstrap.amendment.quorum < required
-        || bootstrap.amendment.signed_authorizations.len() < required
+        || (!independent_approval && bootstrap.amendment.signed_authorizations.len() < required)
     {
         return refuse(format!(
             "fastpay_committee_rules_v1: a FastPay committee install needs signatures from at \
@@ -3726,7 +3863,16 @@ pub(super) fn verify_fastpay_committee_rules_v1_with_min_window(
             committee.quorum
         ));
     }
-    let mut active = validators.to_vec();
+    verify_fastpay_lane_members(registry, lane_members, committee)
+}
+
+fn verify_fastpay_lane_members(
+    registry: &ValidatorRegistry,
+    lane_members: &[String],
+    committee: &postfiat_types::FastPayRecoveryCommitteeV1,
+) -> io::Result<()> {
+    let refuse = |message: String| Err(io::Error::new(io::ErrorKind::PermissionDenied, message));
+    let mut active = lane_members.to_vec();
     active.sort();
     if committee
         .validators
@@ -3742,7 +3888,7 @@ pub(super) fn verify_fastpay_committee_rules_v1_with_min_window(
     for member in &committee.validators {
         let record = validator_registry_record(registry, &member.validator_id)?;
         if record.public_key_hex != member.public_key_hex
-            || record.algorithm_id != ML_DSA_65_ALGORITHM
+            || record.algorithm_id != member.algorithm_id
         {
             return refuse(format!(
                 "fastpay_committee_rules_v1: {} committee key is not its registered validator key",
@@ -3802,8 +3948,32 @@ pub(super) fn verify_signed_governance_batch(
     batch: &GovernanceActionBatch,
     proposal_slot: u64,
 ) -> io::Result<()> {
-    crate::execution_actions::verify_account_governance(genesis, governance, batch, proposal_slot)
+    if let Some(change) = &batch.validator_change {
+        if batch.root_approval.is_some() {
+            return Err(invalid_data(
+                "validator change cannot carry account root approval",
+            ));
+        }
+        verify_validator_change_id(genesis, batch)?;
+        return change
+            .check_with_nonce(
+                genesis,
+                &genesis_hash(genesis),
+                &governance.validator_changes,
+                proposal_slot,
+                governance.profile_governance_nonce,
+            )
+            .map_err(invalid_data);
+    }
+    if batch.profile_approval.is_none() || batch.root_approval.is_some() {
+        crate::execution_actions::verify_account_governance(
+            genesis,
+            governance,
+            batch,
+            proposal_slot,
+        )
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    }
     verify_governance_action_authorizations(genesis, governance, registry, batch, proposal_slot)
 }
 
@@ -3871,7 +4041,10 @@ pub(super) fn verify_governance_action_authorizations(
     // authorization-set check below then requires that many distinct valid
     // signatures from them, one per supporter.
     let require_bft = |label: &str, declared: usize, signed: usize| -> io::Result<()> {
-        if bft_quorum_v1 && (declared < bft_required || signed < bft_required) {
+        if bft_quorum_v1
+            && (declared < bft_required
+                || (batch.profile_approval.is_none() && signed < bft_required))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
@@ -3949,6 +4122,7 @@ pub(super) fn verify_governance_action_authorizations(
             amendment.signed_authorizations.len(),
         )?;
         verify_signed_governance_authorization_set(
+            batch.profile_approval.is_some(),
             "governance amendment",
             &amendment.validators,
             amendment.quorum,
@@ -3980,6 +4154,7 @@ pub(super) fn verify_governance_action_authorizations(
             update.signed_authorizations.len(),
         )?;
         verify_signed_governance_authorization_set(
+            batch.profile_approval.is_some(),
             "validator registry update",
             &update.validators,
             update.quorum,
@@ -4009,6 +4184,7 @@ pub(super) fn verify_governance_action_authorizations(
             amendment.signed_authorizations.len(),
         )?;
         verify_signed_governance_authorization_set(
+            batch.profile_approval.is_some(),
             "FastSwap governance bootstrap",
             &amendment.validators,
             amendment.quorum,
@@ -4037,10 +4213,26 @@ pub(super) fn verify_governance_action_authorizations(
             amendment.quorum,
             amendment.signed_authorizations.len(),
         )?;
-        if governance.fastpay_committee_rules_v1_active(proposal_slot) {
-            verify_fastpay_committee_rules_v1(&validators, registry, bootstrap)?;
+        let committee_rules = governance.fastpay_committee_rules_v1_active(proposal_slot);
+        if committee_rules || genesis.validator_profile.is_some() {
+            let lane = lane_registry_at(genesis, governance, registry, proposal_slot)?;
+            let lane_members = lane_validator_ids(genesis, &lane, &validators);
+            if committee_rules {
+                verify_fastpay_committee_rules_v1(
+                    batch.profile_approval.is_some(),
+                    &validators,
+                    &lane,
+                    &lane_members,
+                    bootstrap,
+                )?;
+            } else if lane_members.len() != validators.len()
+                || bootstrap.payload.committee.validators.len() != validators.len()
+            {
+                verify_fastpay_lane_members(&lane, &lane_members, &bootstrap.payload.committee)?;
+            }
         }
         verify_signed_governance_authorization_set(
+            batch.profile_approval.is_some(),
             "FastPay recovery governance bootstrap",
             &amendment.validators,
             amendment.quorum,
@@ -4089,6 +4281,7 @@ pub(super) fn verify_governance_action_authorizations(
             amendment.signed_authorizations.len(),
         )?;
         verify_signed_governance_authorization_set(
+            batch.profile_approval.is_some(),
             "vault bridge route profile activation",
             &amendment.validators,
             amendment.quorum,
@@ -5136,7 +5329,9 @@ pub(super) fn validate_private_file_permissions(_path: &Path, _label: &str) -> i
     Ok(())
 }
 
-pub(super) fn invalid_data(error: impl std::error::Error + Send + Sync + 'static) -> io::Error {
+pub(super) fn invalid_data(
+    error: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
 }
 
@@ -5253,7 +5448,7 @@ pub fn owned_apply_report(options: NodeOptions, cert_json: &str) -> io::Result<O
                 format!("owned-transfer cert parse failed: {error}"),
             )
         })?;
-    let validator_pks = load_active_validator_pubkeys(&options.data_dir)?;
+    let validator_pks = load_lane_registry_keys(&options.data_dir)?;
     let n = validator_pks.len();
     let quorum = bft_quorum_threshold(n).map_err(|error| {
         io::Error::new(
@@ -5346,7 +5541,7 @@ pub fn owned_unwrap_apply_report(
                 format!("owned-unwrap cert parse failed: {error}"),
             )
         })?;
-    let validator_pks = load_active_validator_pubkeys(&options.data_dir)?;
+    let validator_pks = load_lane_registry_keys(&options.data_dir)?;
     let n = validator_pks.len();
     let quorum = bft_quorum_threshold(n).map_err(|error| {
         io::Error::new(
@@ -5537,6 +5732,16 @@ pub fn owned_unwrap_sign(
     .unwrap_or_else(|_| "{}".to_string()))
 }
 
+/// A profile operator can retain the ML committee signer across a vote-suite change.
+pub fn local_lane_key_path(data_dir: &std::path::Path) -> std::path::PathBuf {
+    let lane = data_dir.join("committee_keys.json");
+    if lane.exists() {
+        lane
+    } else {
+        data_dir.join(VALIDATOR_KEYS_FILE)
+    }
+}
+
 /// Signs an owned-lane or FastPay message as `validator_id`. With a validator
 /// signer registered for `data_dir` (`rpc-serve --finality-signer-socket`)
 /// the signer process signs: it re-encodes `payload_json`, requires the same
@@ -5550,7 +5755,34 @@ pub(super) fn sign_owned_lane_message(
     message: &[u8],
     payload_json: &str,
 ) -> io::Result<Vec<u8>> {
-    if let Some(signer) = crate::registered_validator_signer_for_data_dir(data_dir) {
+    let socket = crate::registered_validator_signer_for_data_dir(data_dir);
+    #[cfg(feature = "new-devnet-accounts")]
+    if NodeStore::new(data_dir)
+        .read_genesis()?
+        .validator_profile
+        .is_some()
+    {
+        let file;
+        let signer: &dyn crate::validator_signer::ValidatorSigner = if let Some(signer) = &socket {
+            signer.as_ref()
+        } else {
+            file = validator_signer_for(&local_lane_key_path(data_dir))?;
+            file.as_ref()
+        };
+        let key = signer.validator_key(context, Some(validator_id))?;
+        if key.algorithm_id != postfiat_types::validator_profile::ACTIVE.algorithm_id()
+            || !load_lane_registry_keys(data_dir)?
+                .contains(&(validator_id.to_owned(), key.public_key_hex))
+        {
+            return Err(invalid_data(
+                "owned-lane signer differs from the active ML committee identity",
+            ));
+        }
+        if socket.is_none() {
+            return signer.sign(validator_id, context, message);
+        }
+    }
+    if let Some(signer) = socket {
         return signer.sign_with_payload(validator_id, context, message, Some(payload_json));
     }
     let secret_key = load_owned_validator_secret_key(data_dir, validator_id)?;
@@ -5954,15 +6186,28 @@ pub(super) fn load_validator_pubkeys(
 pub(super) fn load_active_validator_pubkeys(
     data_dir: &std::path::Path,
 ) -> io::Result<Vec<(String, String)>> {
-    load_active_validator_pubkeys_from(data_dir, None)
+    Ok(load_next_validator_keys(data_dir, None, false)?.public_keys)
 }
 
-/// [`load_active_validator_pubkeys`] from `committed_registry` instead of
-/// `validator_registry.json` when given.
-pub(super) fn load_active_validator_pubkeys_from(
+/// Registered lane keys for the next block.
+pub(super) fn load_lane_registry_keys(
+    data_dir: &std::path::Path,
+) -> io::Result<Vec<(String, String)>> {
+    Ok(load_next_validator_keys(data_dir, None, true)?.public_keys)
+}
+
+pub(super) struct NextValidatorKeys {
+    pub(super) active_ids: Vec<String>,
+    pub(super) public_keys: Vec<(String, String)>,
+}
+
+/// Read both sets at one height. After retirement a consensus member can
+/// hold certified effects even when it has no registered lane signing key.
+pub(super) fn load_next_validator_keys(
     data_dir: &std::path::Path,
     committed_registry: Option<&ValidatorRegistry>,
-) -> io::Result<Vec<(String, String)>> {
+    committee_keys: bool,
+) -> io::Result<NextValidatorKeys> {
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis()?;
     let tip = read_chain_tip_or_reconstruct_for_genesis_read_only(&store, &genesis)?;
@@ -5972,17 +6217,81 @@ pub(super) fn load_active_validator_pubkeys_from(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block height overflow"))?;
     let (governance, registry) =
         validator_set_state_for_block_from(&store, &genesis, next_height, committed_registry)?;
-    active_validator_pubkeys_in(&registry, &governance)
+    let active_ids = active_validator_ids(&governance)?;
+    let public_keys = if committee_keys {
+        let lane = lane_registry_at(&genesis, &governance, &registry, next_height)?;
+        validator_pubkeys_for_ids(&lane, &lane_validator_ids(&genesis, &lane, &active_ids))?
+    } else {
+        validator_pubkeys_for_ids(&registry, &active_ids)?
+    };
+    Ok(NextValidatorKeys {
+        active_ids,
+        public_keys,
+    })
+}
+
+/// The ML committee slot survives a switch of the block voting suite.
+pub(super) fn lane_registry_at<'a>(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    registry: &'a ValidatorRegistry,
+    height: u64,
+) -> io::Result<std::borrow::Cow<'a, ValidatorRegistry>> {
+    let Some(profile) = &genesis.validator_profile else {
+        return Ok(std::borrow::Cow::Borrowed(registry));
+    };
+    let epoch = profile
+        .epoch_at(&governance.validator_changes, height)
+        .map_err(invalid_data)?;
+    let validators = epoch
+        .members
+        .into_iter()
+        .filter(|member| {
+            epoch.scheme != postfiat_types::validator_profile::EMERGENCY
+                || !member.vote_key.is_empty()
+        })
+        .map(|member| ValidatorRegistryRecord {
+            node_id: member.validator_id,
+            algorithm_id: postfiat_types::validator_profile::ACTIVE
+                .algorithm_id()
+                .into(),
+            public_key_hex: member.vote_key,
+        })
+        .collect();
+    Ok(std::borrow::Cow::Owned(ValidatorRegistry { validators }))
+}
+
+/// A profile lane registry contains exactly the members with lane keys.
+pub(super) fn lane_validator_ids(
+    genesis: &Genesis,
+    registry: &ValidatorRegistry,
+    active: &[String],
+) -> Vec<String> {
+    if genesis.validator_profile.is_some() {
+        registry
+            .validators
+            .iter()
+            .map(|member| member.node_id.clone())
+            .collect()
+    } else {
+        active.to_vec()
+    }
 }
 
 pub(super) fn active_validator_pubkeys_in(
     registry: &ValidatorRegistry,
     governance: &GovernanceState,
 ) -> io::Result<Vec<(String, String)>> {
-    let validators = active_validator_ids(governance)?;
-    validate_validator_registry_for_validators(registry, &validators)?;
+    validator_pubkeys_for_ids(registry, &active_validator_ids(governance)?)
+}
+
+pub(super) fn validator_pubkeys_for_ids(
+    registry: &ValidatorRegistry,
+    validators: &[String],
+) -> io::Result<Vec<(String, String)>> {
+    validate_validator_registry_for_validators(registry, validators)?;
     Ok(
-        validator_registry_subset_for_validators(registry, &validators)?
+        validator_registry_subset_for_validators(registry, validators)?
             .validators
             .into_iter()
             .map(|record| (record.node_id, record.public_key_hex))

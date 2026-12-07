@@ -4422,6 +4422,7 @@ pub struct BlockTimeoutCertificate {
     #[serde(default)]
     pub registry_root: String,
     pub high_qc_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub votes: Vec<BlockTimeoutVote>,
 }
 

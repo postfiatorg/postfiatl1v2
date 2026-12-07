@@ -30,6 +30,7 @@ pub struct TcpFastSwapTransportV1 {
     root_accounts: bool,
     connections: Arc<Mutex<ConnectionPool>>,
     compact_payloads: Arc<AtomicBool>,
+    profile_committee: bool,
 }
 
 impl TcpFastSwapTransportV1 {
@@ -51,6 +52,7 @@ impl TcpFastSwapTransportV1 {
             root_accounts: false,
             connections: Arc::new(Mutex::new(BTreeMap::new())),
             compact_payloads: Arc::new(AtomicBool::new(false)),
+            profile_committee: false,
         })
     }
 
@@ -226,9 +228,16 @@ impl TcpFastSwapTransportV1 {
 }
 
 impl FastSwapRpcTransportV1 for TcpFastSwapTransportV1 {
+    fn for_committee(&self, committee: &FastSwapCommitteeV1) -> Self {
+        Self {
+            profile_committee: committee.domain.matches_validator_profile(true),
+            ..self.clone()
+        }
+    }
+
     fn call(&self, validator_id: &str, request: &RpcRequest) -> Result<RpcResponse, String> {
         request
-            .validate_protocol_for_profile(self.root_accounts)
+            .validate_for_profiles(self.root_accounts, self.profile_committee)
             .map_err(|error| format!("FastSwap RPC request invalid: {error}"))?;
         let endpoint = self
             .endpoints

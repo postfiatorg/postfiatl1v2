@@ -1558,7 +1558,13 @@ wss } = runtime;
         if (!validatorId || typeof validatorId !== 'string') {
             throw new Error(`${method} requires validator_id`);
         }
-        const committeeEpoch = fastpayRequestCommitteeEpoch(request);
+        // A cancellation may be witnessed by a later epoch than the signed order.
+        const committeeEpoch = method === 'owned_cancel_attest_v3'
+            ? request.params.attesting_epoch ?? null
+            : fastpayRequestCommitteeEpoch(request);
+        if (committeeEpoch !== null && (!Number.isSafeInteger(committeeEpoch) || committeeEpoch <= 0)) {
+            throw new Error('FastPay committee epoch must be a positive integer');
+        }
         const { majority, committee, quorum, attempts, wait_ms } = await waitForFastpayConvergedGroup(
             RPC_FLEET,
             { committeeEpoch },
@@ -1586,7 +1592,7 @@ wss } = runtime;
     }
 
     async function resolveRpcTarget(method) {
-        if (['owned_sign', 'owned_unwrap_sign', 'owned_sign_v3', 'owned_unwrap_sign_v3'].includes(method)) {
+        if (['owned_sign', 'owned_unwrap_sign', 'owned_sign_v3', 'owned_unwrap_sign_v3', 'owned_cancel_attest_v3'].includes(method)) {
             throw new Error(`${method} requires request-aware routing`);
         }
         if (!RPC_FLEET_CONFIGURED) {

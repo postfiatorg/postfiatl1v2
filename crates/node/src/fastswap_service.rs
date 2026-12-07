@@ -1,4 +1,4 @@
-use postfiat_crypto_provider::{hex_to_bytes, ml_dsa_65_sign_with_context};
+use postfiat_crypto_provider::hex_to_bytes;
 use postfiat_execution::fastswap::{
     validate_fastswap_admission_with_ledger, FastSwapAdmissionError, PreparedFastSwapV1,
 };
@@ -30,7 +30,7 @@ use postfiat_types::{
 use std::collections::BTreeSet;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[path = "fastswap_committee_migration.rs"]
 mod committee_migration;
@@ -90,7 +90,12 @@ impl FastSwapValidatorServiceV1 {
         let mut base = read_fastlane_base_state(&directory.join(FASTSWAP_BASE_STATE))?;
         let committee: FastSwapCommitteeV1 =
             read_bounded_json(&directory.join(FASTSWAP_COMMITTEE))?;
-        if committee.validate().is_err() || committee.domain != base.committee {
+        if committee.validate().is_err()
+            || committee.domain != base.committee
+            || !committee
+                .domain
+                .matches_validator_profile(ledger.everyday_key_owners.is_some())
+        {
             return Err(invalid_data("FastSwap committee/base-state mismatch"));
         }
         let validator = committee
@@ -118,16 +123,21 @@ impl FastSwapValidatorServiceV1 {
             }
             FastSwapSigningKeyV1::Signer(signer)
         } else {
-            let secret_key = load_validator_secret_key(data_dir, validator_id)?;
-            let self_check = postfiat_crypto_provider::ml_dsa_65_sign_with_context(
+            let key_path = fastswap_key_file(data_dir, ledger.everyday_key_owners.is_some());
+            let secret_key = load_validator_secret_key(&key_path, validator_id)?;
+            let self_check = postfiat_crypto_provider::signature::sign(
+                committee
+                    .domain
+                    .signature_scheme()
+                    .map_err(|_| invalid_data("FastSwap committee scheme"))?,
                 &secret_key,
-                b"fastswap-key-self-check-v1",
                 FASTSWAP_VOTE_CONTEXT_V1,
+                b"fastswap-key-self-check-v1",
             )
             .map_err(|error| {
                 invalid_data(&format!("FastSwap key self-check sign failed: {error}"))
             })?;
-            if !postfiat_crypto_provider::ml_dsa_65_verify_with_context(
+            if !committee.verify_member_signature(
                 &validator.public_key,
                 b"fastswap-key-self-check-v1",
                 &self_check,
@@ -1665,10 +1675,16 @@ impl FastSwapValidatorServiceV1 {
         payload: impl FnOnce() -> postfiat_node::FastSwapSigningPayloadV1,
     ) -> io::Result<Vec<u8>> {
         match &self.key {
-            FastSwapSigningKeyV1::File(secret_key) => {
-                ml_dsa_65_sign_with_context(secret_key, message, context)
-                    .map_err(|error| invalid_data(&format!("FastSwap signing failed: {error}")))
-            }
+            FastSwapSigningKeyV1::File(secret_key) => postfiat_crypto_provider::signature::sign(
+                self.committee
+                    .domain
+                    .signature_scheme()
+                    .map_err(|_| invalid_data("FastSwap committee scheme"))?,
+                secret_key,
+                context,
+                message,
+            )
+            .map_err(|error| invalid_data(&format!("FastSwap signing failed: {error}"))),
             FastSwapSigningKeyV1::Signer(signer) => {
                 let payload = serde_json::to_string(&payload())
                     .map_err(|error| invalid_data(&format!("FastSwap payload: {error}")))?;
@@ -1894,7 +1910,8 @@ fn verify_migrated_base_at_open(
         &base.policy_snapshots.values().cloned().collect::<Vec<_>>(),
     )?;
     let mut drain_view = LedgerState::empty();
-    drain_view.fast_lane_reserves = previous_checkpoint.live_object_totals.clone();
+    drain_view.fast_lane_reserves =
+        postfiat_types::ledger_vec(previous_checkpoint.live_object_totals.clone());
     drain_view
         .redeemed_fast_lane_exit_claims
         .clone_from(&ledger.redeemed_fast_lane_exit_claims);
@@ -2057,12 +2074,20 @@ fn read_fastlane_base_state(path: &Path) -> io::Result<FastLaneStateV1> {
     postfiat_storage::fastswap_store::decode_fastlane_state_file(&bytes).map_err(store_error)
 }
 
+fn fastswap_key_file(data_dir: &Path, profile: bool) -> PathBuf {
+    if profile {
+        postfiat_node::local_lane_key_path(data_dir)
+    } else {
+        data_dir.join("validator_keys.json")
+    }
+}
+
 /// FastSwap signs with the key file in this process. A process in validator
 /// signer (socket) mode refuses to read it, so FastSwap does not run there
 /// (`validator_signer_file_refused_in_socket_mode`).
-fn load_validator_secret_key(data_dir: &Path, validator_id: &str) -> io::Result<Vec<u8>> {
-    postfiat_node::refuse_key_file_in_socket_mode(&data_dir.join("validator_keys.json"))?;
-    let file: serde_json::Value = read_bounded_json(&data_dir.join("validator_keys.json"))?;
+fn load_validator_secret_key(path: &Path, validator_id: &str) -> io::Result<Vec<u8>> {
+    postfiat_node::refuse_key_file_in_socket_mode(path)?;
+    let file: serde_json::Value = read_bounded_json(path)?;
     let private_key_hex = file
         .get("validators")
         .and_then(serde_json::Value::as_array)
@@ -4376,7 +4401,8 @@ mod tests {
                     epoch: 1,
                 },
             )]
-            .into(),
+            .into_iter()
+            .collect(),
         );
         let mut node = make_service(base.clone());
         node.account_ledger = Some(std::sync::Arc::new(ledger.clone()));
@@ -5627,7 +5653,7 @@ mod tests {
             FASTSWAP_INTENT_CONTEXT_V1,
         )
         .unwrap();
-        ledger.asset_definitions = defs;
+        ledger.asset_definitions = postfiat_types::ledger_vec(defs);
         let sender = fixture.signed.intent.party_0.owner_address.clone();
         let asset_id = bytes_to_hex(&fixture.signed.intent.party_0.offered_asset_id.0);
         ledger.trustlines.push(
@@ -5811,7 +5837,7 @@ mod tests {
             .collect();
         let control = postfiat_types::FastLaneControlCertificateV1 { action, votes };
         let mut canonical = ledger.clone();
-        canonical.fastswap_committees = vec![fixture.committee.clone()];
+        canonical.fastswap_committees = postfiat_types::ledger_vec(vec![fixture.committee.clone()]);
         canonical.fastswap_policy_snapshots =
             fixture.base.policy_snapshots.values().cloned().collect();
         postfiat_execution::fastswap_control::execute_fastlane_control(

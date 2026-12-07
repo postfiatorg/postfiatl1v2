@@ -474,7 +474,7 @@ pub(super) fn recoverable_object(
         let binding = ledger.everyday_key_owners.as_ref()?.get(
             &postfiat_types::root_accounts::everyday_key_fingerprint(&key),
         )?;
-        if !ledger.requires_account_recovery(holder, height)
+        if !ledger.everyday_retired(height)
             || binding.owner != op.account
             || key.len() != postfiat_types::root_accounts::EVERYDAY.public_key_len()
         {
@@ -484,8 +484,11 @@ pub(super) fn recoverable_object(
     if let Some(encoded) = &op.rebind_descriptor {
         let incoming = postfiat_crypto_provider::hex_to_bytes(encoded).ok()?;
         let descriptor = postfiat_types::root_accounts::object_key::ObjectKey::decode(&incoming)?;
+        let next_height = height.checked_add(1)?;
         if descriptor.owner.to_string() != op.account
-            || !ledger.allows_appointment(descriptor.scheme, height.checked_add(1)?)
+            || descriptor.scheme != postfiat_types::root_accounts::EVERYDAY
+            || ledger.everyday_retired(next_height)
+            || !ledger.allows_appointment(descriptor.scheme, next_height)
             || postfiat_crypto_provider::signature::validate_public_key(
                 descriptor.scheme,
                 descriptor.public_key,
@@ -495,13 +498,7 @@ pub(super) fn recoverable_object(
             return None;
         }
         if let Some(policy) = &ledger.fastpay_recovery_policy {
-            super::check_fastpay_suites(
-                policy,
-                height.checked_add(1)?,
-                descriptor.scheme.algorithm_id(),
-                holder.spending_guard_enabled(),
-            )
-            .ok()?;
+            super::check_fastpay_suites(policy, next_height, false).ok()?;
         }
     }
     if object.owner_address.as_deref() != Some(&op.account)

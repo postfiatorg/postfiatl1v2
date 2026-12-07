@@ -1,0 +1,208 @@
+use super::*;
+use postfiat_state_engine::{wrap, Block, Config, Engine, Limits, Origin};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+fn transition(view: &View, evidence: &[u8]) -> io::Result<Block> {
+    let [height] = evidence else {
+        return Err(io::Error::other("invalid height fixture"));
+    };
+    let h = u64::from(*height);
+    if h != view.height() + 1 {
+        return Err(io::Error::other("wrong next height"));
+    }
+    let mut expected = LedgerState::empty();
+    expected.fastswap_activation_height = Some(h);
+    let rows = entries(&expected)?;
+    let wrapped = wrap(b"T", &[0; 48], 1, &bare_root(rows.clone())?)?;
+    Ok(Block {
+        height: h,
+        parent: view.id(),
+        id: [*height; 48],
+        version: 1,
+        prior: view.checkpoint(),
+        due: true,
+        signed_root: Some(wrapped),
+        receipts: vec![],
+        changes: rows.into_iter().map(|(k, v)| Change::Put(k, v)).collect(),
+    })
+}
+
+fn config() -> io::Result<Config> {
+    Config::new(
+        Origin {
+            chain_id: b"T".to_vec(),
+            genesis_digest: [0; 48],
+            version: 1,
+            parent_id: [0; 48],
+            wrapped_root: wrap(b"T", &[0; 48], 1, &[0; 48])?,
+        },
+        Limits {
+            record: 4096,
+            stage: 65536,
+            resident: 1 << 30,
+            leases: 8,
+            disk_reserve: 0,
+        },
+        &[0; 32],
+    )
+}
+
+#[test]
+fn another_writer_invalidates_parked_handles() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("engine");
+    let mut first = Engine::create(&dir, config()?, std::iter::empty(), transition, None)?;
+    first.park_writer()?;
+    assert!(first.view().is_err());
+    assert!(first.resume_writer()?);
+    first.park_writer()?;
+    let mut second = Engine::open_wait(&dir, config()?, transition, None)?;
+    second.submit(1, [1; 48], &[1])?;
+    second.park_writer()?;
+    assert!(!first.resume_writer()?);
+    assert!(first.view().is_err());
+    std::fs::File::open(&dir)?.try_lock()?;
+    drop(first);
+    assert!(second.resume_writer()?);
+    assert_eq!(second.verify_durable_tip()?.0, 1);
+    Ok(())
+}
+
+#[test]
+fn restore_tip_after_uncertain_append_and_checkpoint() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("engine");
+    for event in [
+        "tree staged",
+        "journal write",
+        "journal append",
+        "journal sync",
+    ] {
+        let path = dir.with_file_name(event);
+        let armed = Arc::new(AtomicBool::new(false));
+        let fail = armed.clone();
+        let config = config()?.with_io_hook(move |name| {
+            if name == event && fail.swap(false, Ordering::SeqCst) {
+                return Err(io::Error::other("simulated interruption"));
+            }
+            Ok(())
+        });
+        let mut engine =
+            Engine::create(&path, config.clone(), std::iter::empty(), transition, None)?;
+        engine.submit(1, [1; 48], &[1])?;
+        let cut = engine.begin_checkpoint(0)?.build()?;
+        engine.finish_checkpoint(cut)?;
+        engine.collect()?;
+        armed.store(true, Ordering::SeqCst);
+        assert!(engine.submit(2, [2; 48], &[2]).is_err());
+        drop(engine);
+        let mut engine = Engine::open(&path, config, transition, None)?;
+        let view = engine.view()?;
+        let h = if event == "tree staged" { 1 } else { 2 };
+        assert_eq!(view.height(), h);
+        let (restored, _) = restore_ledger(&view)?;
+        assert_eq!(restored.fastswap_activation_height, Some(h));
+        assert_eq!(full_root(&restored)?, view.root());
+        engine.submit(2, [2; 48], &[2])?;
+        assert_eq!(
+            restore_ledger(&engine.view()?)?
+                .0
+                .fastswap_activation_height,
+            Some(2)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn interrupted_writer_child() -> io::Result<()> {
+    let Some(dir) = std::env::var_os("POSTFIAT_ENGINE_CRASH_TEST_DIR") else {
+        return Ok(());
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let kill: usize = std::env::var("POSTFIAT_ENGINE_CRASH_STEP")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = calls.clone();
+    let c = config()?.with_io_hook(move |_| {
+        if counter.fetch_add(1, Ordering::SeqCst) + 1 == kill {
+            std::process::exit(88);
+        }
+        Ok(())
+    });
+    let mut engine = Engine::create(&dir.join("store"), c, std::iter::empty(), transition, None)?;
+    for height in 1..=2u8 {
+        engine.submit(u64::from(height), [height; 48], &[height])?;
+        std::fs::write(dir.join("ack"), [height])?;
+        let checkpoint = engine.begin_checkpoint(0)?.build()?;
+        engine.finish_checkpoint(checkpoint)?;
+        engine.collect()?;
+    }
+    engine.export_checkpoint(&dir.join("backup"))?;
+    std::fs::write(dir.join("steps"), calls.load(Ordering::SeqCst).to_string())?;
+    Ok(())
+}
+
+#[test]
+fn typed_ledger_reopens_after_each_engine_io_boundary() -> io::Result<()> {
+    let exe = std::env::current_exe()?;
+    let mut total = 0;
+    for step in 0..512 {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let child = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "keyed_ledger::engine_reload_tests::interrupted_writer_child",
+            ])
+            .env("POSTFIAT_ENGINE_CRASH_TEST_DIR", root)
+            .env("POSTFIAT_ENGINE_CRASH_STEP", step.to_string())
+            .env("RAYON_NUM_THREADS", "2")
+            .output()?;
+        if step == 0 {
+            assert!(child.status.success(), "{child:?}");
+            total = std::fs::read_to_string(root.join("steps"))?
+                .parse()
+                .unwrap();
+            assert!((1..512).contains(&total));
+        } else {
+            assert_eq!(child.status.code(), Some(88), "{child:?}");
+        }
+        let ack = match std::fs::read(root.join("ack")) {
+            Ok(bytes) => u64::from(bytes[0]),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(e),
+        };
+        for name in ["store", "backup"] {
+            let path = root.join(name);
+            if !path.try_exists()? {
+                if name == "store" {
+                    assert_eq!(ack, 0);
+                }
+                continue;
+            }
+            let db = Engine::open(&path, config()?, transition, None)?;
+            let (height, id, wrapped) = db.verify_durable_tip()?;
+            assert!((ack..=2).contains(&height));
+            if name == "backup" {
+                assert_eq!(height, 2);
+            }
+            assert_eq!(id, [height as u8; 48]);
+            let (ledger, mirror) = restore_ledger(&db.view()?)?;
+            assert_eq!(
+                ledger.fastswap_activation_height,
+                (height > 0).then_some(height)
+            );
+            assert!(mirror.pending(&ledger)?.is_empty());
+            assert_eq!(wrap(b"T", &[0; 48], 1, &full_root(&ledger)?)?, wrapped);
+        }
+        if step == total {
+            println!("Restored typed ledger across {total} process-exit boundaries");
+            return Ok(());
+        }
+    }
+    unreachable!()
+}

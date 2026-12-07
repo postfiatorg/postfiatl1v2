@@ -15,7 +15,7 @@ mod resources;
 mod store;
 mod tree;
 pub use api::*;
-pub use store::{BuiltCheckpoint, Checkpoint, Engine};
+pub use store::{BuiltCheckpoint, Checkpoint, Engine, Publication};
 pub type Tip = (u64, Hash);
 #[cfg(feature = "work-counts")]
 pub mod work;

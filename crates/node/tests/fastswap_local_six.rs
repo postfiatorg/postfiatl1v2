@@ -181,10 +181,15 @@ fn fixture(
     assert!(swap_count > 0);
     let store = NodeStore::new(seed_dir);
     let tip = store.read_chain_tip().expect("read initial chain tip");
-    let key_file: ValidatorKeyFile = serde_json::from_slice(
-        &fs::read(seed_dir.join("validator_keys.json")).expect("read validator keys"),
-    )
-    .expect("parse validator keys");
+    let genesis = store.read_genesis().expect("fixture genesis");
+    let key_path = if genesis.validator_profile.is_some() {
+        postfiat_node::local_lane_key_path(seed_dir)
+    } else {
+        seed_dir.join("validator_keys.json")
+    };
+    let key_file: ValidatorKeyFile =
+        serde_json::from_slice(&fs::read(key_path).expect("read validator keys"))
+            .expect("parse validator keys");
     assert_eq!(key_file.validators.len(), VALIDATORS);
     let validators = key_file
         .validators
@@ -195,14 +200,18 @@ fn fixture(
         })
         .collect::<Vec<_>>();
     let chain = FastSwapChainDomainV1 {
-        chain_id: CHAIN_ID.to_owned(),
+        chain_id: genesis.chain_id.clone(),
         genesis_hash: FastSwapOpaqueHashV1(fixed48(&tip.genesis_hash)),
         protocol_version: tip.protocol_version,
     };
     let mut committee = FastSwapCommitteeV1 {
         domain: FastSwapCommitteeDomainV1 {
             chain: chain.clone(),
-            fastswap_schema_version: FASTSWAP_SCHEMA_VERSION_V1,
+            fastswap_schema_version: if genesis.validator_profile.is_some() {
+                2
+            } else {
+                FASTSWAP_SCHEMA_VERSION_V1
+            },
             committee_epoch: 1,
             committee_root: FastSwapCommitteeRootV1::ZERO,
             validator_count: VALIDATORS as u16,
@@ -475,7 +484,7 @@ fn percentile(samples: &[u128], percentile: usize) -> u128 {
 #[test]
 #[ignore = "explicit six-process FastSwap release gate; run with --ignored --nocapture"]
 fn fastswap_local_six_process_quorum_replication_conservation_and_restart() {
-    let mut harness = Harness::new();
+    let harness = Harness::new();
     let seed_dir = harness.root.join("seed");
     init(InitOptions {
         data_dir: seed_dir.clone(),
@@ -488,10 +497,103 @@ fn fastswap_local_six_process_quorum_replication_conservation_and_restart() {
     let signed =
         wallet_dual_sign_fastswap_intent(&owner_0, &owner_1, intents.pop().expect("one intent"))
             .expect("dual-signed intent");
-    seed_canonical_fastswap(&seed_dir, &base, &committee);
+    drive_local_six(harness, &seed_dir, base, committee, signed);
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+#[ignore = "uses the completed devnet-validator-profile-check --extended-accounts directory"]
+fn profiled_fastswap_six_process_quorum_replication_and_restart() {
+    use postfiat_rpc_sdk::{root_accounts::EverydayBackup, WalletAccount};
+    use postfiat_types::root_accounts::RootAddress;
+    use std::os::unix::fs::OpenOptionsExt;
+    let input = PathBuf::from(
+        std::env::var_os("POSTFIAT_FASTSWAP_PROFILE_REHEARSAL")
+            .expect("set POSTFIAT_FASTSWAP_PROFILE_REHEARSAL to the extended rehearsal directory"),
+    );
+    let harness = Harness::new();
+    let seed_dir = harness.root.join("seed");
+    copy_dir(&input.join("node-0"), &seed_dir);
+    let store = NodeStore::new(&seed_dir);
+    let genesis = store.read_genesis().expect("profile genesis");
+    assert!(genesis.validator_profile.is_some());
+    let ledger = store.read_ledger().expect("appointed accounts");
+    let genesis_hash = store.read_chain_tip().unwrap().genesis_hash;
+    let mut members = vec![];
+    for i in 0..VALIDATORS {
+        let path = input.join(format!("node-{i}/committee_keys.json"));
+        let file: ValidatorKeyFile =
+            serde_json::from_slice(&fs::read(path).expect("local committee signer")).unwrap();
+        assert_eq!(file.validators.len(), 1);
+        members.extend(file.validators);
+    }
+    let path = seed_dir.join("committee_keys.json");
+    serde_json::to_writer(
+        fs::OpenOptions::new()
+            .mode(0o600)
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(path)
+            .unwrap(),
+        &ValidatorKeyFile {
+            validators: members,
+        },
+    )
+    .unwrap();
+    let (mut base, committee, mut intents, _, _) = fixture(&seed_dir, 1);
+    let mut intent = intents.pop().unwrap();
+    let backups: [EverydayBackup; 2] = ["daily.json", "second-daily.json"]
+        .map(|name| serde_json::from_slice(&fs::read(input.join(name)).unwrap()).unwrap());
+    let public = backups.each_ref().map(|b| b.restore().unwrap().public_key);
+    let bindings = [0, 1].map(|i| {
+        ledger
+            .everyday_key_owners
+            .as_ref()
+            .unwrap()
+            .get(&postfiat_types::root_accounts::everyday_key_fingerprint(
+                &public[i],
+            ))
+            .unwrap()
+    });
+    let accounts = [0, 1].map(|i| {
+        let binding = bindings[i];
+        WalletAccount::Appointed {
+            backup: &backups[i],
+            chain_id: &genesis.chain_id,
+            genesis_hash: &genesis_hash,
+            protocol_version: genesis.protocol_version,
+            owner: binding.owner.parse::<RootAddress>().unwrap(),
+            epoch: binding.epoch,
+        }
+    });
+    for (i, party) in [&mut intent.party_0, &mut intent.party_1]
+        .into_iter()
+        .enumerate()
+    {
+        party.owner_pubkey = public[i].clone();
+        party.owner_address.clone_from(&bindings[i].owner);
+        for key in party.asset_inputs.iter().chain(&party.fee_inputs) {
+            let object = base.objects.get_mut(key).unwrap();
+            object.owner_address = Some(party.owner_address.clone());
+            object.owner_pubkey = public[i].clone();
+        }
+    }
+    let signed = wallet_dual_sign_fastswap_intent(accounts[0], accounts[1], intent).unwrap();
+    drive_local_six(harness, &seed_dir, base, committee, signed);
+}
+
+fn drive_local_six(
+    mut harness: Harness,
+    seed_dir: &Path,
+    base: FastLaneStateV1,
+    committee: FastSwapCommitteeV1,
+    signed: SignedFastSwapIntentV1,
+) {
+    seed_canonical_fastswap(seed_dir, &base, &committee);
     for index in 0..VALIDATORS {
         let data_dir = harness.node(index);
-        copy_dir(&seed_dir, &data_dir);
+        copy_dir(seed_dir, &data_dir);
         rewrite_node_identity(&data_dir, &format!("validator-{index}"));
     }
 
@@ -513,7 +615,8 @@ fn fastswap_local_six_process_quorum_replication_conservation_and_restart() {
         .map(|(index, port)| (format!("validator-{index}"), format!("127.0.0.1:{port}")))
         .collect::<BTreeMap<_, _>>();
     let transport = TcpFastSwapTransportV1::new(endpoints, Duration::from_secs(20))
-        .expect("FastSwap TCP transport");
+        .expect("FastSwap TCP transport")
+        .for_committee(&committee);
 
     let preview_started = Instant::now();
     let expected = preview_fastswap(&signed, &committee, &transport).expect("quorum preview");
@@ -555,6 +658,14 @@ fn fastswap_local_six_process_quorum_replication_conservation_and_restart() {
     assert!(terminal.lock_qc.votes.len() >= 5);
     assert!(terminal.decision_qc.votes.len() >= 5);
     assert!(terminal.effects_qc.votes.len() >= 5);
+    let width = committee.domain.signature_scheme().unwrap().signature_len();
+    assert!(terminal
+        .lock_qc
+        .votes
+        .iter()
+        .chain(&terminal.decision_qc.votes)
+        .chain(&terminal.effects_qc.votes)
+        .all(|vote| vote.signature.len() == width));
 
     let replication =
         reconcile_fastswap_replication(&mut session, &committee, &transport, |_| Ok(()))

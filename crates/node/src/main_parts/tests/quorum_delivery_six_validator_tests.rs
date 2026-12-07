@@ -836,7 +836,7 @@ mod quorum_delivery_six_validator_tests {
         assert!(report
             .vote_requests
             .iter()
-            .any(|request| request.response.vote.vote.validator == "validator-5"));
+            .any(|request| request.response.voter() == Some("validator-5")));
         for index in 0..VALIDATORS {
             assert!(fleet.serving(index), "validator-{index}'s service exited");
         }
@@ -1021,7 +1021,7 @@ mod quorum_delivery_six_validator_tests {
         report
             .vote_requests
             .iter()
-            .any(|request| request.response.vote.vote.validator == validator)
+            .any(|request| request.response.voter() == Some(validator))
     }
 
     /// Two of six off (from the independent review): no block without a

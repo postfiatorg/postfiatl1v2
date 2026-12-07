@@ -87,7 +87,7 @@ pub fn verify_fastpay_apply_ack_v1(
     ) else {
         return false;
     };
-    postfiat_crypto_provider::ml_dsa_65_verify_with_context(
+    postfiat_types::validator_profile::verify_committee_key(
         &public_key,
         &bytes,
         &signature,
@@ -117,7 +117,7 @@ fn verify_fastpay_fence_status_signature_v2(
     ) else {
         return false;
     };
-    postfiat_crypto_provider::ml_dsa_65_verify_with_context(
+    postfiat_types::validator_profile::verify_committee_key(
         &public_key,
         bytes,
         &signature,
@@ -127,7 +127,7 @@ fn verify_fastpay_fence_status_signature_v2(
 
 /// The client check: a quorum of distinct committee members signed the same
 /// answer for `lock_id` (`postfiat_types::verify_fastpay_fence_status_quorum_v2`
-/// with ML-DSA-65 under the fence status context).
+/// with the registered committee suite under the fence status context).
 pub fn verify_fastpay_fence_status_quorum_ml_dsa_v2(
     statuses: &[postfiat_types::FastPayFenceStatusV2],
     committee: &postfiat_types::FastPayRecoveryCommitteeV1,
@@ -170,10 +170,10 @@ fn eligible_fastpay_owner<'a>(
     let authority = fastpay_owner_profile(ledger, key, recovery, usage)?;
     if ledger.everyday_key_owners.is_some() {
         let suite_height = usage.business_height(height);
-        if !postfiat_types::root_accounts::everyday_scheme(authority.scheme()).is_some_and(|s|ledger.allows_appointment(s,suite_height)) {
+        if ledger.everyday_retired(suite_height) {
             return Err(OwnedTransferError::InvalidRecovery);
         }
-        check_fastpay_suites(policy, suite_height, authority.scheme(), authority.guarded())?;
+        check_fastpay_suites(policy, suite_height, false)?;
     }
     Ok(authority)
 }
@@ -203,7 +203,7 @@ fn fastpay_owner_profile<'a>(
                 FastPayAuthorityUse::Cancel => root.epochs.last().ok_or(OwnedTransferError::OwnerAuthFailed)?,
                 _ => return Err(OwnedTransferError::OwnerAuthFailed),
             };
-            return Ok(OwnedAccountAuthority::ObjectKey(row, &root.root_public_key_hex, scheme, &holder.address));
+            return Ok(OwnedAccountAuthority::ObjectKey(row, scheme, &holder.address));
         }
         let binding = appointed_binding(ledger, key).ok_or(OwnedTransferError::OwnerAuthFailed)?;
         let account = ledger
@@ -231,7 +231,7 @@ fn fastpay_owner_profile<'a>(
         }
         .filter(|r| r.public_key_hex == key)
         .ok_or(OwnedTransferError::OwnerAuthFailed)?;
-        Ok(OwnedAccountAuthority::Epoch(row, &auth.root_public_key_hex))
+        Ok(OwnedAccountAuthority::Epoch(row))
     }
     #[cfg(not(feature = "new-devnet-accounts"))]
     {
@@ -240,22 +240,18 @@ fn fastpay_owner_profile<'a>(
     }
 }
 
-/// The current committee wire uses ML-DSA-65. The owner uses ML-DSA-87
-/// and, when guarded, also supplies the root signature.
+/// The committee and account use EVERYDAY. A guarded wrap also requires ROOT.
 fn check_fastpay_suites(
     policy: &postfiat_types::FastPayRecoveryPolicyV1,
     height: u64,
-    owner_scheme: &str,
     guarded: bool,
 ) -> Result<(), OwnedTransferError> {
-    use postfiat_types::root_accounts::ROOT;
+    use postfiat_types::root_accounts::{EVERYDAY, ROOT};
     if policy.retired_schemes.iter().any(|(id, stop)| {
-            height >= *stop
-                && (id == owner_scheme
-                    || id == SignatureScheme::MlDsa65.algorithm_id()
-                    || (guarded && id == ROOT.algorithm_id()))
-        })
-    {
+        height >= *stop
+            && (id == EVERYDAY.algorithm_id()
+                || (guarded && id == ROOT.algorithm_id()))
+    }) {
         return Err(OwnedTransferError::InvalidRecovery);
     }
     Ok(())
@@ -303,7 +299,7 @@ pub fn check_fastpay_direct_window(
     }) {
         return Err(OwnedTransferError::InvalidRecovery);
     }
-    let authority = fastpay_owner_profile(
+    fastpay_owner_profile(
         ledger,
         fastpay_certificate_owner(certificate),
         recovery,
@@ -313,10 +309,10 @@ pub fn check_fastpay_direct_window(
         .fastpay_recovery_policy
         .as_ref()
         .ok_or(OwnedTransferError::InvalidRecovery)?;
-    if !postfiat_types::root_accounts::everyday_scheme(authority.scheme()).is_some_and(|s|ledger.allows_appointment(s,admission_height)) {
+    if ledger.everyday_retired(admission_height) {
         return Err(OwnedTransferError::InvalidRecovery);
     }
-    check_fastpay_suites(policy, admission_height, authority.scheme(), authority.guarded())
+    check_fastpay_suites(policy, admission_height, false)
 }
 
 fn validate_fastpay_v3_recovery(
@@ -376,6 +372,7 @@ pub fn unwrap_v3_semantic_order(
 }
 
 fn verify_fastpay_votes_v3<VoteId, VoteSignature>(
+    scheme: postfiat_crypto_provider::SignatureScheme,
     signing_bytes: &[u8],
     context: &[u8],
     validator_pks: &[(String, String)],
@@ -404,12 +401,7 @@ where
         ) else {
             continue;
         };
-        if postfiat_crypto_provider::ml_dsa_65_verify_with_context(
-            &public_key,
-            signing_bytes,
-            &signature,
-            context,
-        ) {
+        if postfiat_crypto_provider::signature::verify(scheme, &public_key, context, signing_bytes, &signature).is_ok() {
             valid += 1;
         }
     }
@@ -501,10 +493,12 @@ pub fn validate_owned_transfer_v3_admission_with_fee_v1(
 fn check_independent_output_suites(ledger: &LedgerState, outputs: &[postfiat_types::OwnedOutputSpec], first_spend: u64) -> Result<(), OwnedTransferError> {
     if ledger.everyday_key_owners.is_some() {
         for output in outputs {
-            if let Some((holder, suite)) = independent_object_owner(ledger, &output.owner_pubkey_hex) {
-                if !ledger.allows_appointment(suite, first_spend) { return Err(OwnedTransferError::InvalidRecovery); }
+            if let Some((_holder, suite)) = independent_object_owner(ledger, &output.owner_pubkey_hex) {
+                if suite != postfiat_types::root_accounts::EVERYDAY || ledger.everyday_retired(first_spend) {
+                    return Err(OwnedTransferError::InvalidRecovery);
+                }
                 if let Some(policy) = &ledger.fastpay_recovery_policy {
-                    check_fastpay_suites(policy, first_spend, suite.algorithm_id(), holder.spending_guard_enabled())?;
+                    check_fastpay_suites(policy, first_spend, false)?;
                 }
             }
         }
@@ -676,12 +670,12 @@ fn certificate_owner_from_account<'a>(
         if let Ok(bytes) = postfiat_crypto_provider::hex_to_bytes(owner_key) {
             if let Some(object) = postfiat_types::root_accounts::object_key::ObjectKey::decode(&bytes) {
                 if object.owner.to_string() != account.address { return Err(OwnedTransferError::NotOwner); }
-                check_fastpay_suites(policy, height.saturating_add(1), object.scheme.algorithm_id(), row.guard)?;
-                return Ok(OwnedAccountAuthority::ObjectKey(row, &root.root_public_key_hex, object.scheme, &account.address));
+                check_fastpay_suites(policy, height.saturating_add(1), false)?;
+                return Ok(OwnedAccountAuthority::ObjectKey(row, object.scheme, &account.address));
             }
         }
-        check_fastpay_suites(policy, height.saturating_add(1), &row.everyday_scheme, row.guard)?;
-        return Ok(OwnedAccountAuthority::Epoch(row, &root.root_public_key_hex));
+        check_fastpay_suites(policy, height.saturating_add(1), false)?;
+        return Ok(OwnedAccountAuthority::Epoch(row));
     }
     let _ = (policy, height, owner_key);
     if matches!(authority, OwnedAccountAuthority::Legacy) && recovery.owner_key_epoch.is_some() {
@@ -743,6 +737,7 @@ pub fn verify_owned_transfer_certificate_v3_with_owner_profile(
         .map(|vote| (vote.validator_id.as_str(), vote.signature_hex.as_str()))
         .collect::<Vec<_>>();
     let valid = verify_fastpay_votes_v3(
+        authority.committee_scheme(),
         &signing_bytes,
         OWNED_TRANSFER_CONTEXT_V3,
         validator_pks,
@@ -810,6 +805,7 @@ pub fn verify_owned_unwrap_certificate_v3_with_owner_profile(
         .map(|vote| (vote.validator_id.as_str(), vote.signature_hex.as_str()))
         .collect::<Vec<_>>();
     let valid = verify_fastpay_votes_v3(
+        authority.committee_scheme(),
         &signing_bytes,
         OWNED_UNWRAP_CONTEXT_V3,
         validator_pks,
@@ -846,6 +842,17 @@ pub fn apply_owned_transfer_certificate_v3_with_fee_v1(
     verification_height: u64,
     fee_v1_active: bool,
 ) -> Result<OwnedTransferOutcome, OwnedTransferError> {
+    audit_ledger_fixture!(
+        ledger,
+        "apply_owned_transfer_certificate_v3_with_fee_v1",
+        apply_owned_transfer_certificate_v3_with_fee_v1(
+            ledger,
+            certificate,
+            context,
+            verification_height,
+            fee_v1_active
+        )
+    );
     apply_owned_transfer_certificate_v3_at_decision(
         ledger,
         certificate,
@@ -950,6 +957,17 @@ pub fn apply_owned_unwrap_certificate_v3_with_fee_v1(
     verification_height: u64,
     fee_v1_active: bool,
 ) -> Result<OwnedUnwrapOutcome, OwnedTransferError> {
+    audit_ledger_fixture!(
+        ledger,
+        "apply_owned_unwrap_certificate_v3_with_fee_v1",
+        apply_owned_unwrap_certificate_v3_with_fee_v1(
+            ledger,
+            certificate,
+            context,
+            verification_height,
+            fee_v1_active
+        )
+    );
     apply_owned_unwrap_certificate_v3_at_decision(
         ledger,
         certificate,
@@ -1103,14 +1121,7 @@ fn ensure_fastpay_inputs_unfenced(
     ledger: &LedgerState,
     inputs: &[postfiat_types::OwnedObjectRef],
 ) -> Result<(), OwnedTransferError> {
-    if inputs.iter().any(|input| {
-        ledger.fastpay_version_fences.iter().any(|fence| {
-            fence
-                .inputs
-                .iter()
-                .any(|fenced| fenced.id == input.id && fenced.version == input.version)
-        })
-    }) {
+    if inputs.iter().any(|input| ledger.fastpay_input_fenced(input)) {
         return Err(OwnedTransferError::VersionFenced);
     }
     Ok(())
@@ -1197,6 +1208,11 @@ pub fn record_fastpay_recovery_reveal_v1(
     context: FastPayRecoveryVerificationContext<'_>,
     current_height: u64,
 ) -> Result<postfiat_types::FastPayRecoveryRevealV1, OwnedTransferError> {
+    audit_ledger_fixture!(
+        ledger,
+        "record_fastpay_recovery_reveal_v1",
+        record_fastpay_recovery_reveal_v1(ledger, certificate.clone(), context, current_height)
+    );
     if ledger.everyday_key_owners.is_some() {
         return record_fastpay_recovery_reveal_v2(ledger, certificate, context, current_height);
     }
@@ -1279,6 +1295,11 @@ pub fn execute_fastpay_recovery_decision_v1(
     context: FastPayRecoveryVerificationContext<'_>,
     current_height: u64,
 ) -> Result<postfiat_types::FastPayVersionFenceV1, OwnedTransferError> {
+    audit_ledger_fixture!(
+        ledger,
+        "execute_fastpay_recovery_decision_v1",
+        execute_fastpay_recovery_decision_v1(ledger, request, context, current_height)
+    );
     if ledger.everyday_key_owners.is_some() {
         return execute_fastpay_recovery_decision_v2(ledger, request, context, current_height);
     }
@@ -1568,14 +1589,18 @@ fn fastpay_certificate_owner(certificate: &postfiat_types::FastPayCertificateV1)
     }
 }
 
-/// The historical owner descriptor decides the phase; the executing certificate
-/// still verifies all of the signatures required for that descriptor.
+/// Under R1, in-lane FastPay certificates are never root-authorized (everyday key only).
 pub fn fastpay_certificate_root_authorized(
     ledger: &LedgerState,
     certificate: &postfiat_types::FastPayCertificateV1,
 ) -> Result<bool, OwnedTransferError> {
-    fastpay_owner_profile(ledger, fastpay_certificate_owner(certificate),
-        certificate.recovery(), FastPayAuthorityUse::Certificate).map(|owner| owner.guarded())
+    fastpay_owner_profile(
+        ledger,
+        fastpay_certificate_owner(certificate),
+        certificate.recovery(),
+        FastPayAuthorityUse::Certificate,
+    )
+    .map(|_| false)
 }
 
 fn recovery_owner_matches(ledger: &LedgerState, certificate: &postfiat_types::FastPayCertificateV1, key: &str) -> bool {
@@ -1677,7 +1702,7 @@ pub fn verify_fastpay_cancel_attestation_v1(
     ) else {
         return false;
     };
-    postfiat_crypto_provider::ml_dsa_65_verify_with_context(
+    postfiat_types::validator_profile::verify_committee_key(
         &public_key,
         &bytes,
         &signature,
@@ -1755,7 +1780,12 @@ pub fn record_fastpay_recovery_reveal_v2(
     context: FastPayRecoveryVerificationContext<'_>,
     current_height: u64,
 ) -> Result<postfiat_types::FastPayRecoveryRevealV1, OwnedTransferError> {
-    if certificate.inputs().len() > postfiat_types::MAX_OWNED_INPUTS_PER_TRANSFER {
+    audit_ledger_fixture!(
+        ledger,
+        "record_fastpay_recovery_reveal_v2",
+        record_fastpay_recovery_reveal_v2(ledger, certificate.clone(), context, current_height)
+    );
+    if certificate.inputs().len() > postfiat_types::fastpay_input_limit(ledger.everyday_key_owners.is_some()) {
         return Err(OwnedTransferError::ResourceLimitExceeded);
     }
     let recovery = certificate.recovery();
@@ -1876,11 +1906,16 @@ pub fn execute_fastpay_recovery_decision_v2(
     context: FastPayRecoveryVerificationContext<'_>,
     current_height: u64,
 ) -> Result<postfiat_types::FastPayVersionFenceV1, OwnedTransferError> {
+    audit_ledger_fixture!(
+        ledger,
+        "execute_fastpay_recovery_decision_v2",
+        execute_fastpay_recovery_decision_v2(ledger, request, context, current_height)
+    );
     request
         .validate_shape()
         .map_err(|_| OwnedTransferError::InvalidRecovery)?;
     let inputs = request.signed_order.inputs();
-    if inputs.len() > postfiat_types::MAX_OWNED_INPUTS_PER_TRANSFER {
+    if inputs.len() > postfiat_types::fastpay_input_limit(ledger.everyday_key_owners.is_some()) {
         return Err(OwnedTransferError::ResourceLimitExceeded);
     }
     if request.submitted_at_height != current_height
@@ -2051,7 +2086,7 @@ pub fn validate_fastpay_cancel_attestation_request_v1(
     current_height: u64,
 ) -> Result<(), OwnedTransferError> {
     if signed_order.inputs().is_empty()
-        || signed_order.inputs().len() > postfiat_types::MAX_OWNED_INPUTS_PER_TRANSFER
+        || signed_order.inputs().len() > postfiat_types::fastpay_input_limit(ledger.everyday_key_owners.is_some())
     {
         return Err(OwnedTransferError::ResourceLimitExceeded);
     }
@@ -2173,7 +2208,24 @@ pub fn execute_fastpay_recovery_governance_update_with_rules_v1(
     finalized_height: u64,
     committee_rules_v1_active: bool,
 ) -> Result<FastPayRecoveryGovernanceOutcomeV1, String> {
-    bootstrap.validate_payload_binding()?;
+    audit_ledger_fixture!(
+        ledger,
+        "execute_fastpay_recovery_governance_update_with_rules_v1",
+        execute_fastpay_recovery_governance_update_with_rules_v1(
+            ledger,
+            bootstrap,
+            finalized_height,
+            committee_rules_v1_active
+        )
+    );
+    if ledger.everyday_key_owners.is_some()
+        && bootstrap.payload.committee.validators.len() > postfiat_types::FASTPAY_LAUNCH_COMMITTEE_CAP
+    {
+        return Err("FastPay committee exceeds the active validator cap of 7".into());
+    }
+    bootstrap.validate_payload_binding_with_profile(ledger.everyday_key_owners.is_some())?;
+    let expected = if ledger.everyday_key_owners.is_some() { postfiat_types::validator_profile::ACTIVE } else { postfiat_crypto_provider::SignatureScheme::MlDsa65 };
+    if bootstrap.payload.committee.scheme()? != expected { return Err("FastPay committee suite differs from chain profile".into()); }
     let next_policy = &bootstrap.payload.policy;
     if !next_policy.retired_schemes.is_empty() && ledger.everyday_key_owners.is_none() {
         return Err("suite retirement requires the root account profile".into());

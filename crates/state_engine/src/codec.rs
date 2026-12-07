@@ -82,6 +82,9 @@ pub(crate) fn evidence(record: &[u8]) -> Result<&[u8]> {
     }
     get_blob(&mut s)
 }
+// An ordinary transfer often changes just two keys. Keep those hashes on the
+// writer thread. The larger benchmark batches still split across the pool.
+pub(crate) const MIN_KEYS_PER_JOB: usize = 4;
 type Candidate<'a> = (&'a [u8], (Hash, Option<&'a [u8]>));
 fn net_candidates(
     changes: &[Change],
@@ -91,6 +94,7 @@ fn net_candidates(
     let mut paths = HashMap::new();
     let keyed = changes
         .par_iter()
+        .with_min_len(MIN_KEYS_PER_JOB)
         .map(|change| {
             let (k, v) = change.parts();
             (path_of(k), k, v)
@@ -112,7 +116,7 @@ pub(crate) struct Staged {
 pub(crate) fn stage(
     parent: &View,
     evidence: &[u8],
-    verify: &store::Verify,
+    verify: impl FnOnce(&View, &[u8]) -> Result<Block>,
     claim: Option<Tip>,
     file: Arc<StoreFile>,
     offset: u64,
@@ -169,6 +173,7 @@ pub(crate) fn stage(
     memory = checked(memory, cache.as_ref().map_or(0, |c| c.bytes))?;
     let found = keys
         .par_iter()
+        .with_min_len(MIN_KEYS_PER_JOB)
         .map(|(k, (path, _))| {
             if let Some(cached) = cache.as_ref().and_then(|c| c.values.get(*k)) {
                 Ok((None, Some(cached)))
@@ -212,6 +217,7 @@ pub(crate) fn stage(
         .into_par_iter()
         .zip(found)
         .zip(values)
+        .with_min_len(MIN_KEYS_PER_JOB)
         .map(|(((k, (path, v)), (row, cached)), sealed)| {
             let old = cached.and_then(|v| v.as_ref());
             let bytes = old
@@ -274,6 +280,7 @@ pub(crate) fn stage(
     // in raw-key order so the serial pass only assigns offsets and emits bytes.
     let prepared = ops
         .into_par_iter()
+        .with_min_len(MIN_KEYS_PER_JOB)
         .filter(|op| op.3)
         .map(|(k, path, v, _, old)| {
             let new = v
@@ -371,5 +378,24 @@ mod tests {
             }
             assert!(net_candidates(&changes, |_| [1; 48]).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod small_block_tests {
+    use super::*;
+
+    #[test]
+    fn two_row_projection_hashes_on_the_calling_thread() {
+        let caller = std::thread::current().id();
+        let changes = [
+            Change::Put(vec![1], vec![2]),
+            Change::Put(vec![27], vec![3]),
+        ];
+        net_candidates(&changes, |key| {
+            assert_eq!(std::thread::current().id(), caller);
+            digest::hash(3, &[key])
+        })
+        .unwrap();
     }
 }

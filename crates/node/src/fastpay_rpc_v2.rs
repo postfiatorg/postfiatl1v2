@@ -33,7 +33,7 @@ pub const MAX_FASTPAY_V2_FRAME_BYTES: usize = 65_536;
 
 fn frame_limit(scheme: postfiat_crypto_provider::SignatureScheme) -> usize {
     if scheme == postfiat_types::root_accounts::EVERYDAY {
-        postfiat_rpc_sdk::MAX_ROOT_FASTPAY_REQUEST_BYTES
+        postfiat_types::FASTSWAP_MAX_INTENT_BYTES
     } else {
         MAX_FASTPAY_V2_FRAME_BYTES
     }
@@ -54,7 +54,6 @@ pub const STATUS_ORDER_NOT_CACHED: u32 = 3;
 pub const STATUS_RATE_LIMITED: u32 = 4;
 pub const STATUS_INTERNAL_ERROR: u32 = 5;
 
-const ML_DSA_65_SIG_BYTES: usize = 3309;
 const HASH_48_BYTES: usize = 48;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -453,12 +452,7 @@ fn decode_signed_order(
             }
             2 => {
                 let raw = wire_bytes(&val, "order.owner_signature")?;
-                if raw.len() != scheme.signature_len()
-                    && !(scheme == postfiat_types::root_accounts::EVERYDAY
-                        && raw.len()
-                            == scheme.signature_len()
-                                + postfiat_types::root_accounts::ROOT.signature_len())
-                {
+                if raw.len() != scheme.signature_len() {
                     return Err(format!(
                         "owner_signature size does not match {scheme:?}, got {}",
                         raw.len()
@@ -576,7 +570,7 @@ fn encode_vote(vote: &OwnedTransferVote) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn decode_vote(buf: &[u8]) -> Result<OwnedTransferVote, String> {
+fn decode_vote(buf: &[u8], signature_bytes: usize) -> Result<OwnedTransferVote, String> {
     let mut validator_id = String::new();
     let mut sig_raw: Option<Vec<u8>> = None;
     for (num, val) in decode_wire_fields(buf)? {
@@ -584,9 +578,9 @@ fn decode_vote(buf: &[u8]) -> Result<OwnedTransferVote, String> {
             1 => validator_id = wire_str(&val, "vote.validator_id")?.to_string(),
             2 => {
                 let raw = wire_bytes(&val, "vote.signature")?;
-                if raw.len() != ML_DSA_65_SIG_BYTES {
+                if raw.len() != signature_bytes {
                     return Err(format!(
-                        "vote.signature must be {ML_DSA_65_SIG_BYTES} bytes, got {}",
+                        "vote.signature must be {signature_bytes} bytes, got {}",
                         raw.len()
                     ));
                 }
@@ -635,10 +629,25 @@ fn encode_held_effect(
 }
 
 pub fn encode_fastpay_rpc_v2_request_frame(req: &FastPayRpcV2Request) -> Result<Vec<u8>, String> {
-    encode_fastpay_rpc_v2_request_frame_for_scheme(
-        req,
-        postfiat_crypto_provider::SignatureScheme::MlDsa65,
-    )
+    let everyday = postfiat_types::root_accounts::EVERYDAY;
+    let root_profile = cfg!(feature = "new-devnet-accounts")
+        && match &req.payload {
+            FastPayRpcV2MethodPayload::OwnedSignV3(order) => {
+                order.owner_pubkey_hex.len() == everyday.public_key_len() * 2
+            }
+            FastPayRpcV2MethodPayload::OwnedApplyV3Full(cert) => {
+                cert.owner_pubkey_hex.len() == everyday.public_key_len() * 2
+            }
+            FastPayRpcV2MethodPayload::OwnedApplyV3Fast { votes, .. } => votes
+                .first()
+                .is_some_and(|vote| vote.signature_hex.len() == everyday.signature_len() * 2),
+        };
+    let scheme = if root_profile {
+        everyday
+    } else {
+        postfiat_crypto_provider::SignatureScheme::MlDsa65
+    };
+    encode_fastpay_rpc_v2_request_frame_for_scheme(req, scheme)
 }
 
 pub fn encode_fastpay_rpc_v2_request_frame_for_scheme(
@@ -804,7 +813,7 @@ fn decode_fastpay_rpc_v2_body_for_scheme(
     }
 
     let max_votes = if scheme == postfiat_types::root_accounts::EVERYDAY {
-        postfiat_types::MAX_FASTPAY_RECOVERY_VALIDATORS
+        postfiat_types::FASTPAY_LAUNCH_COMMITTEE_CAP
     } else {
         16
     };
@@ -845,6 +854,7 @@ fn decode_fastpay_rpc_v2_body_for_scheme(
                             decode_vote(
                                 wire_bytes(&v, "apply_fast.vote")
                                     .map_err(FastPayRpcV2DecodeError::Malformed)?,
+                                scheme.signature_len(),
                             )
                             .map_err(FastPayRpcV2DecodeError::Malformed)?,
                         );
@@ -887,6 +897,7 @@ fn decode_fastpay_rpc_v2_body_for_scheme(
                             decode_vote(
                                 wire_bytes(&v, "apply_full.vote")
                                     .map_err(FastPayRpcV2DecodeError::Malformed)?,
+                                scheme.signature_len(),
                             )
                             .map_err(FastPayRpcV2DecodeError::Malformed)?,
                         );
@@ -1401,8 +1412,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn profile_fastpay_v2_round_trips_large_committees() {
+        let scheme = postfiat_types::validator_profile::ACTIVE;
+        let request_with_votes = |signers| {
+            let votes = (0..signers)
+                .map(|i| OwnedTransferVote {
+                    validator_id: format!("validator-{i}"),
+                    signature_hex: "00".repeat(scheme.signature_len()),
+                })
+                .collect();
+            FastPayRpcV2Request {
+                request_id: 1,
+                validator_id: "validator-0".into(),
+                payload: FastPayRpcV2MethodPayload::OwnedApplyV3Fast {
+                    lock_id: "00".repeat(48),
+                    votes,
+                },
+            }
+        };
+        for signers in [5, 6, 7] {
+            let request = request_with_votes(signers);
+            let frame = encode_fastpay_rpc_v2_request_frame(&request).unwrap();
+            assert_eq!(
+                decode_fastpay_rpc_v2_frame_for_scheme(&frame, scheme),
+                Ok(request)
+            );
+        }
+        let frame = encode_fastpay_rpc_v2_request_frame(&request_with_votes(8)).unwrap();
+        assert_eq!(
+            decode_fastpay_rpc_v2_frame_for_scheme(&frame, scheme),
+            Err(FastPayRpcV2DecodeError::Malformed(
+                "too many votes in apply_fast_req".into()
+            ))
+        );
+    }
+
+    #[test]
     fn frame_error_reports_profile_limit() {
-        let limit = postfiat_rpc_sdk::MAX_ROOT_FASTPAY_REQUEST_BYTES;
+        let limit = postfiat_types::FASTSWAP_MAX_INTENT_BYTES;
         let len = limit + 1;
         let mut header = vec![FASTPAY_RPC_V2_VERSION];
         header.extend_from_slice(&(len as u32).to_be_bytes());

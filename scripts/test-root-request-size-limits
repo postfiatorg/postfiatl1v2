@@ -60,7 +60,7 @@ def run(node, directory, archive):
     fixture = Path(__file__).resolve().parents[1] / "crates/node/tests/fixtures/fastswap-committee-migration/7.2-activate-committee.fastlane-primary.json"
     activate = encode(json.loads(fixture.read_text())).decode()
     cases = [
-        ("mempool_submit_fastlane_primary", "fastlane_primary_json", 2 * 1024 * kib, activate, "InvalidControlCertificate"),
+        ("mempool_submit_fastlane_primary", "fastlane_primary_json", 256 * kib, activate, "InvalidControlCertificate"),
         ("mempool_submit_signed_asset_transaction", "signed_asset_transaction_json", 128 * kib, asset, "chain domain does not match local node"),
         ("shield_batch_finality", "batch_json", 8 * 1024 * kib, shielded, "shielded batch id mismatch"),
     ]

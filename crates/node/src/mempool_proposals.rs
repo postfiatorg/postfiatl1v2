@@ -127,40 +127,13 @@ pub fn submit_signed_payment_v2_json_to_mempool(
 pub fn submit_signed_asset_transaction_json_to_mempool(
     options: SignedAssetTransactionJsonSubmitOptions,
 ) -> io::Result<MempoolAssetTransactionEntry> {
-    let length = options.signed_asset_transaction_json.len();
-    let oversized = || {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("signed asset transaction JSON exceeds {MAX_SIGNED_TRANSFER_JSON_BYTES} bytes"),
-        )
-    };
-    let extra = if length > MAX_SIGNED_TRANSFER_JSON_BYTES {
-        if !cfg!(feature = "new-devnet-accounts")
-            || length
-                > MAX_SIGNED_TRANSFER_JSON_BYTES + postfiat_types::root_accounts::MAX_ROOT_RPC_BYTES
-            || NodeStore::new(&options.data_dir)
-                .read_genesis()?
-                .root_account_hash
-                .is_none()
-        {
-            return Err(oversized());
-        }
-        length - MAX_SIGNED_TRANSFER_JSON_BYTES
-    } else {
-        0
-    };
+    check_asset_json_size(
+        &options.data_dir,
+        options.signed_asset_transaction_json.len(),
+        "signed asset transaction",
+    )?;
     let signed: SignedAssetTransaction =
         serde_json::from_str(&options.signed_asset_transaction_json).map_err(invalid_data)?;
-    if extra != 0 {
-        let root = postfiat_types::root_accounts::ROOT;
-        if signed.unsigned.root_business.is_none()
-            || signed.algorithm_id != root.algorithm_id()
-            || signed.signature_hex.len() != 2 * root.signature_len()
-            || extra > 2 * root.signature_len()
-        {
-            return Err(oversized());
-        }
-    }
     admit_signed_asset_transaction_to_mempool(&options.data_dir, signed)
 }
 
@@ -956,16 +929,21 @@ pub fn admit_fastlane_primary_to_mempool(
 ) -> io::Result<MempoolFastLanePrimaryEntry> {
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis()?;
-    isolated_guarded_recovery_batch(&mempool_batch_domain(&genesis), &transaction)?;
-    // Computing the ID encodes the transaction under this chain's canonical byte limit.
+    // Computing the ID encodes the transaction under the canonical byte limit.
     let tx_id = bytes_to_hex(
         &transaction
-            .tx_id_for_profile(genesis.root_account_hash.is_some())
+            .tx_id()
             .map_err(|error| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("FastLane primary encoding failed: {error:?}"),
-                )
+                let message = match error {
+                    postfiat_types::FastSwapCodecError::LengthExceeded("canonical bytes") => {
+                        format!(
+                            "FastLane primary encoding failed: {error:?} (limit {} bytes)",
+                            postfiat_types::FASTSWAP_MAX_INTENT_BYTES
+                        )
+                    }
+                    _ => format!("FastLane primary encoding failed: {error:?}"),
+                };
+                io::Error::new(io::ErrorKind::InvalidData, message)
             })?
             .0,
     );
@@ -2683,12 +2661,18 @@ fn verify_mempool_with_prefix(
         let expected_tx_id = bytes_to_hex(
             &entry
                 .transaction
-                .tx_id_for_profile(genesis.root_account_hash.is_some())
+                .tx_id()
                 .map_err(|error| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("FastLane tx id failed: {error:?}"),
-                    )
+                    let message = match error {
+                        postfiat_types::FastSwapCodecError::LengthExceeded("canonical bytes") => {
+                            format!(
+                                "FastLane tx id failed: {error:?} (limit {} bytes)",
+                                postfiat_types::FASTSWAP_MAX_INTENT_BYTES
+                            )
+                        }
+                        _ => format!("FastLane tx id failed: {error:?}"),
+                    };
+                    io::Error::new(io::ErrorKind::InvalidData, message)
                 })?
                 .0,
         );
@@ -3473,57 +3457,6 @@ fn candidate_batch_entry_bytes<T: serde::Serialize>(
     Ok((escaped_bytes, compact_bytes))
 }
 
-/// Prepare the exact bytes we will persist and send for a recovery that cannot
-/// safely share an ordinary batch. Admission and selection use the same check.
-fn isolated_guarded_recovery_batch(
-    domain: &MempoolBatchDomain,
-    tx: &postfiat_types::FastLanePrimaryTransactionV1,
-) -> io::Result<Option<(TransactionBatch, String)>> {
-    if tx.canonical_byte_limit(domain.root_accounts)
-        != postfiat_types::MAX_ROOT_FASTPAY_REQUEST_BYTES
-    {
-        return Ok(None);
-    }
-    let compact = compact_json_bytes(tx)?;
-    check_recovery_size(
-        compact,
-        postfiat_types::MAX_ROOT_FASTPAY_REQUEST_BYTES,
-        "compact transaction",
-    )?;
-    let tracker = CompactBatchPayloadTracker::new(domain)?;
-    if tracker.projected_bytes(BatchPayloadFamily::FastLanePrimary, compact)
-        <= postfiat_mempool_dag::MAX_BATCH_PAYLOAD_BYTES
-        && escaped_json_entry_bytes(tx)?.saturating_add(1024) <= MAX_VALIDATOR_LOOP_BLOCK_BYTES
-    {
-        return Ok(None);
-    }
-    let batch = attach_fastlane_primary_transactions(
-        domain,
-        TransactionBatch::new("", vec![]),
-        vec![tx.clone()],
-    )
-    .map_err(invalid_data)?
-    .batch;
-    let mut json = serde_json::to_string(&batch).map_err(invalid_data)?;
-    json.push('\n');
-    check_recovery_size(
-        compact_json_bytes(&json)?,
-        MAX_VALIDATOR_LOOP_BLOCK_BYTES,
-        "escaped batch",
-    )?;
-    Ok(Some((batch, json)))
-}
-
-fn check_recovery_size(bytes: usize, limit: usize, encoding: &str) -> io::Result<()> {
-    if bytes > limit {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("guarded recovery {encoding} size {bytes} exceeds limit {limit}"),
-        ));
-    }
-    Ok(())
-}
-
 fn exceeds_batch_byte_caps(
     selected_count: usize,
     used_bytes: usize,
@@ -3942,11 +3875,6 @@ pub fn prune_unexecutable_mempool_entries(data_dir: &Path) -> io::Result<usize> 
         if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
             continue;
         }
-        if isolated_guarded_recovery_batch(&mempool_batch_domain(&genesis), &entry.transaction)
-            .is_err()
-        {
-            continue;
-        }
         let receipt = execute_fastlane_primary_for_chain_with_compatibility(
             &genesis,
             &mut dry_run_ledger,
@@ -4090,82 +4018,6 @@ fn create_mempool_batch_with_max_bytes_inner(
     let read_tx_ids = mempool_state_tx_ids(&mempool);
     sort_mempool_families_by_sender_sequence(&mut mempool);
     let batch_domain = mempool_batch_domain(&genesis);
-    // Recheck entries from older pending files. An isolated recovery that
-    // depends on pending work must wait for that work to enter a block.
-    let mut deferred_recoveries = Vec::new();
-    let has_guarded = batch_domain.root_accounts
-        && mempool.pending_fastlane_primary.iter().any(|entry| {
-            entry.transaction.canonical_byte_limit(true)
-                == postfiat_types::MAX_ROOT_FASTPAY_REQUEST_BYTES
-        });
-    if has_guarded {
-        let mut ordinary_fastlane = Vec::new();
-        let mut protected = None;
-        let mut isolated = None;
-        for entry in std::mem::take(&mut mempool.pending_fastlane_primary) {
-            let prepared = match isolated_guarded_recovery_batch(&batch_domain, &entry.transaction)
-            {
-                Ok(None) => {
-                    ordinary_fastlane.push(entry);
-                    continue;
-                }
-                Ok(Some(batch)) => batch,
-                Err(error) if error.kind() == io::ErrorKind::InvalidData => continue,
-                Err(error) => return Err(error),
-            };
-            if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
-                continue;
-            }
-            if isolated.is_none() {
-                let executable = |base: &LedgerState| {
-                    execute_fastlane_primary_for_chain_with_compatibility(
-                        &genesis,
-                        &mut base.clone(),
-                        &entry.transaction,
-                        block_height,
-                        asset_execution_compatibility,
-                    )
-                    .accepted
-                };
-                if executable(&ledger)
-                    && (mempool.pending_asset_transactions.is_empty()
-                        || executable(protected.get_or_insert_with(|| {
-                            protective_control_view(
-                                &genesis,
-                                &ledger,
-                                &mempool.pending_asset_transactions,
-                                block_height,
-                                asset_execution_compatibility,
-                            )
-                            .0
-                        })))
-                {
-                    isolated = Some((entry, prepared));
-                    continue;
-                }
-            }
-            deferred_recoveries.push(entry);
-        }
-        mempool.pending_fastlane_primary = ordinary_fastlane;
-        if let Some((entry, (batch, json))) = isolated {
-            atomic_write(&options.batch_file, json)?;
-            mempool.pending_fastlane_primary.extend(deferred_recoveries);
-            if !remove_selected {
-                mempool.pending_fastlane_primary.push(entry);
-            }
-            remove_consumed_mempool_entries(&store, &read_tx_ids, &mempool, None)?;
-            return Ok(batch);
-        }
-    }
-    let max_batch_bytes = if has_guarded {
-        Some(
-            max_batch_bytes
-                .unwrap_or(MAX_VALIDATOR_LOOP_BLOCK_BYTES)
-                .min(MAX_VALIDATOR_LOOP_BLOCK_BYTES),
-        )
-    } else {
-        max_batch_bytes
-    };
     let mut compact_payload = CompactBatchPayloadTracker::new(&batch_domain)?;
     let external_work =
         if genesis.root_account_hash.is_some() && !ledger.fastpay_version_fences.is_empty() {
@@ -4188,7 +4040,7 @@ fn create_mempool_batch_with_max_bytes_inner(
     let mut remaining_payments_v2 = Vec::new();
     let mut remaining_asset_transactions = Vec::new();
     let mut remaining_atomic_swaps = Vec::new();
-    let mut remaining_fastlane_primary = deferred_recoveries;
+    let mut remaining_fastlane_primary = Vec::new();
     let mut remaining_escrow_transactions = Vec::new();
     let mut remaining_nft_transactions = Vec::new();
     let mut remaining_offer_transactions = Vec::new();
@@ -5972,22 +5824,6 @@ mod mempool_batch_tests {
         assert!(max_gap <= bound);
         assert!(last_served.iter().all(|last| start + 255 - last <= bound));
         eprintln!("256 full batches, all 64 challenger buckets served, longest gap {max_gap}");
-    }
-
-    #[test]
-    fn guarded_recovery_encoding_boundaries() {
-        for (encoding, limit) in [
-            (
-                "compact transaction",
-                postfiat_types::MAX_ROOT_FASTPAY_REQUEST_BYTES,
-            ),
-            ("escaped batch", MAX_VALIDATOR_LOOP_BLOCK_BYTES),
-        ] {
-            assert!(check_recovery_size(limit, limit, encoding).is_ok());
-            let error = check_recovery_size(limit + 1, limit, encoding).unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-            assert!(error.to_string().contains(encoding));
-        }
     }
 
     fn fresh_mempool_test_dir(label: &str) -> PathBuf {

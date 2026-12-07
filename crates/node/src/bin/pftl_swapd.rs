@@ -964,6 +964,28 @@ fn resolve_published_swap(
     )
 }
 
+fn read_processed_swap_certificate(
+    path: &Path,
+    data_dir: &Path,
+) -> io::Result<BlockCertificateFile> {
+    let limit = if cfg!(feature = "new-devnet-accounts")
+        && fs::metadata(path)?.len() > MAX_PRIVATE_STATE_FILE_BYTES as u64
+        && NodeStore::try_new_read_only(data_dir)
+            .and_then(|store| store.read_genesis())
+            .is_ok_and(|genesis| genesis.validator_profile.is_some())
+    {
+        postfiat_types::validator_profile::MAX_PROFILE_BLOCK_BYTES
+    } else {
+        MAX_PRIVATE_STATE_FILE_BYTES
+    };
+    let bytes = read_file_with_bound(
+        path,
+        limit,
+        "processed swap certificate exceeds private file bound",
+    )?;
+    serde_json::from_slice(&bytes).map_err(invalid_data)
+}
+
 fn verify_processed_swap_finality(
     config: &Config,
     batch_hash: &str,
@@ -973,14 +995,7 @@ fn verify_processed_swap_finality(
     let certificate_path = config
         .processed_batch_dir
         .join(certified_round_certificate_file_name(batch_hash));
-    let certificate_bytes = fs::read(&certificate_path)?;
-    if certificate_bytes.len() > MAX_PRIVATE_STATE_FILE_BYTES {
-        return Err(invalid_data(
-            "processed swap certificate exceeds private file bound",
-        ));
-    }
-    let certificate: BlockCertificateFile =
-        serde_json::from_slice(&certificate_bytes).map_err(invalid_data)?;
+    let certificate = read_processed_swap_certificate(&certificate_path, &config.data_dir)?;
     let commit = certificate
         .consensus_v2_commit
         .as_ref()
@@ -1017,9 +1032,31 @@ fn verify_processed_swap_finality(
             "processed swap finality does not commit its signed proposal",
         ));
     }
-    let genesis = NodeStore::new(&config.data_dir).read_genesis()?;
-    let expected_payload_hash =
+    let store = NodeStore::try_new_read_only(&config.data_dir)?;
+    let genesis = store.read_genesis()?;
+    let archive_hash =
         batch_archive_payload_hash(&genesis, "shielded", batch_hash, processed_payload)?;
+    let expected_payload_hash = if genesis.validator_profile.is_some() {
+        let block = store
+            .read_blocks_window(Some(committed_block.height), 1)?
+            .into_iter()
+            .next()
+            .filter(|block| {
+                block.header.height == committed_block.height
+                    && block.header.block_hash == committed_block.block_id
+                    && block.header.batch_kind == "shielded"
+                    && block.header.batch_id == batch_hash
+            })
+            .ok_or_else(|| invalid_data("processed swap has no matching committed block"))?;
+        postfiat_node::finality_payload_commitment(
+            &genesis,
+            &archive_hash,
+            &block.receipt_ids,
+            &block.fastpay_pre_state_effects,
+        )?
+    } else {
+        archive_hash
+    };
     if committed_block.payload_hash != expected_payload_hash
         || certificate.block_height != commit.proposal.round.height
         || certificate.view != commit.proposal.round.view
@@ -2418,11 +2455,23 @@ fn validate_private_file(path: &Path, label: &str) -> io::Result<()> {
 }
 
 fn read_bounded_file(path: &Path, maximum_bytes: usize, label: &str) -> io::Result<Vec<u8>> {
+    read_file_with_bound(
+        path,
+        maximum_bytes,
+        &format!("{label} exceeds its configured size bound"),
+    )
+}
+
+fn read_file_with_bound(
+    path: &Path,
+    maximum_bytes: usize,
+    size_error: &str,
+) -> io::Result<Vec<u8>> {
     let mut file = File::open(path)?;
     if file.metadata()?.len() > maximum_bytes as u64 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("{label} exceeds its configured size bound"),
+            size_error.to_owned(),
         ));
     }
     let mut bytes = Vec::new();
@@ -2432,7 +2481,7 @@ fn read_bounded_file(path: &Path, maximum_bytes: usize, label: &str) -> io::Resu
     if bytes.len() > maximum_bytes {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("{label} exceeds its configured size bound"),
+            size_error.to_owned(),
         ));
     }
     Ok(bytes)
@@ -2892,6 +2941,29 @@ mod tests {
         root: PathBuf,
     }
 
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    #[ignore = "requires a local profile store and its processed shielded batch"]
+    fn processed_profile_block_binds_its_archived_payload() {
+        let mut config = test_config("profile-block");
+        let temp_root = config.data_dir.parent().unwrap().to_path_buf();
+        config.data_dir = PathBuf::from(env::var_os("POSTFIAT_TEST_PROFILE_DATA_DIR").unwrap());
+        let path = PathBuf::from(env::var_os("POSTFIAT_TEST_PROCESSED_BATCH").unwrap());
+        config.processed_batch_dir = path.parent().unwrap().to_path_buf();
+        let batch: ShieldedActionBatch = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let payload = serde_json::to_string(&batch).unwrap();
+        verify_processed_swap_finality(&config, &batch.batch_id, &payload).unwrap();
+        let mut other = batch.clone();
+        other.atomic = !other.atomic;
+        assert!(verify_processed_swap_finality(
+            &config,
+            &batch.batch_id,
+            &serde_json::to_string(&other).unwrap()
+        )
+        .is_err());
+        fs::remove_dir_all(temp_root).unwrap();
+    }
+
     fn test_root(label: &str) -> PathBuf {
         let suffix = hash_hex(
             "postfiat.pftl_swapd.test_root.v1",
@@ -3181,6 +3253,50 @@ mod tests {
         if *signature_hex == original {
             signature_hex.replace_range(0..2, "ff");
         }
+    }
+
+    #[test]
+    fn processed_certificate_file_uses_the_profile_block_bound() {
+        let fixture = processed_finality_fixture("certificate-size");
+        let path = fixture.root.join("padded-certificate.json");
+        let mut bytes = serde_json::to_vec(&fixture.certificate).unwrap();
+        bytes.resize(MAX_PRIVATE_STATE_FILE_BYTES + 1, b' ');
+        fs::write(&path, bytes).unwrap();
+        let error = read_processed_swap_certificate(&path, &fixture.config.data_dir).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "processed swap certificate exceeds private file bound"
+        );
+        #[cfg(feature = "new-devnet-accounts")]
+        {
+            mod registrations {
+                include!("../../../types/test_support/validator_registrations.rs");
+            }
+            let profile_dir = fixture.root.join("profile");
+            let mut genesis = postfiat_types::Genesis::new("certificate-size");
+            genesis.root_account_hash = Some(postfiat_types::root_accounts::ChainHash::Sha3_384);
+            registrations::register(&mut genesis).unwrap();
+            NodeStore::new(&profile_dir)
+                .write_genesis(&genesis)
+                .unwrap();
+            assert_eq!(
+                read_processed_swap_certificate(&path, &profile_dir).unwrap(),
+                fixture.certificate
+            );
+            File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_len(postfiat_types::validator_profile::MAX_PROFILE_BLOCK_BYTES as u64 + 1)
+                .unwrap();
+            assert_eq!(
+                read_processed_swap_certificate(&path, &profile_dir)
+                    .unwrap_err()
+                    .to_string(),
+                error.to_string()
+            );
+        }
+        fs::remove_dir_all(fixture.root).unwrap();
     }
 
     #[test]

@@ -33,7 +33,7 @@ pub(super) const TRANSPORT_CATCH_UP_READ_REQUEST_SCHEMA: &str =
     "postfiat-transport-catch-up-read-request-v1";
 const TRANSPORT_CATCH_UP_READ_RESPONSE_SCHEMA: &str =
     "postfiat-transport-catch-up-read-response-v1";
-const TRANSPORT_CATCH_UP_READ_TOPIC: &str = "catch_up_read_request";
+pub(super) const TRANSPORT_CATCH_UP_READ_TOPIC: &str = "catch_up_read_request";
 /// Each read (the tip, a window of blocks, one archived batch) is bounded by this.
 const VALIDATOR_CATCH_UP_TIMEOUT_MAX_MS: u64 = 60_000;
 /// Passes over the peers per trigger while blocks are still being applied.
@@ -71,6 +71,8 @@ struct TransportCatchUpReadRequest {
     topology_id: String,
     frame: FramedMessage,
     auth: TransportEnvelopeAuth,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    admission: Option<postfiat_types::validator_profile::ValidatorChange>,
     method: String,
     params_json: String,
     nonce: String,
@@ -242,6 +244,21 @@ impl TransportCatchUpSession {
             topology_id: topology.topology_id.clone(),
             frame,
             auth,
+            admission: {
+                #[cfg(feature = "new-devnet-accounts")]
+                {
+                    let path = data_dir.join("validator_link_admission.json");
+                    if path.try_exists().map_err(|e| e.to_string())? {
+                        Some(read_transport_json_file(&path, "public link admission")?)
+                    } else {
+                        None
+                    }
+                }
+                #[cfg(not(feature = "new-devnet-accounts"))]
+                {
+                    None
+                }
+            },
             method: method.to_string(),
             params_json,
             nonce,
@@ -251,6 +268,7 @@ impl TransportCatchUpSession {
 
     fn exchange_on(
         &self,
+        limit: u64,
         stream: &mut TcpStream,
         request: &TransportCatchUpReadRequest,
         timeout_ms: u64,
@@ -263,11 +281,12 @@ impl TransportCatchUpSession {
         stream
             .flush()
             .map_err(|error| format!("transport catch-up read flush failed: {error}"))?;
-        read_transport_line_detailed(
+        read_transport_line_with_limit(
             stream,
             "transport catch-up read response",
             None,
             Some(&self.stop),
+            limit,
         )
         .map_err(TransportLineReadError::into_message)
     }
@@ -302,7 +321,7 @@ impl TransportCatchUpSession {
                 if used < CATCH_UP_REQUESTS_PER_CONNECTION
                     && !crate::transport_runtime::pooled_transport_stream_closed(&stream)
                 {
-                    match self.exchange_on(&mut stream, &request, timeout_ms) {
+                    match self.exchange_on(transport_frame_limit(data_dir), &mut stream, &request, timeout_ms) {
                         Ok(line) => answer = Some((line, stream, used + 1)),
                         Err(error) if self.stop.load(Ordering::Acquire) => return Err(error),
                         Err(_) => request = self.signed_request(data_dir, method, &params)?,
@@ -319,7 +338,7 @@ impl TransportCatchUpSession {
                     )?;
                     self.connections_opened.fetch_add(1, Ordering::Relaxed);
                     (
-                        self.exchange_on(&mut stream, &request, timeout_ms)?,
+                        self.exchange_on(transport_frame_limit(data_dir), &mut stream, &request, timeout_ms)?,
                         stream,
                         1,
                     )
@@ -631,13 +650,22 @@ pub(super) fn transport_catch_up_read_answer(
     ) {
         return Err("transport catch-up read request payload binding mismatch".to_string());
     }
-    validate_transport_envelope_auth(Some(&request.auth), data_dir, topology, &request.frame)?;
+    super::transport_protocol::validate_transport_auth_for_reader(
+        Some(&request.auth),
+        data_dir,
+        topology,
+        &request.frame,
+        true,
+        request.admission.as_ref(),
+    )?;
 
     let outcome = admit_catch_up_request(data_dir, &request)
         .and_then(|()| begin_catch_up_serving(data_dir))
         .and_then(|_serving_guard| {
             // The store is held only while the answer is built.
             postfiat_node::hold_transactional_store(data_dir).and_then(|lease| {
+                #[cfg(feature = "keyed-ledger")]
+                postfiat_node::keyed_ledger::check_service_publication(data_dir).map_err(|e| e.to_string())?;
                 let answer = serve_transport_catch_up_read(
                     data_dir,
                     &local_status.node_id,
@@ -665,11 +693,12 @@ pub(super) fn transport_catch_up_read_answer(
     let mut encoded = serde_json::to_string(&response).map_err(|error| {
         format!("transport catch-up read response serialization failed: {error}")
     })?;
-    if encoded.len() as u64 >= MAX_TRANSPORT_FRAME_BYTES {
+    let limit = transport_frame_limit(data_dir);
+    if encoded.len() as u64 >= limit {
         // The caller halves its window on this code, as it does for rpc-serve.
         response.result = None;
         response.error = Some(format!(
-            "rpc_response_too_large: catch-up `{}` answer of {} bytes exceeds {MAX_TRANSPORT_FRAME_BYTES}",
+            "rpc_response_too_large: catch-up `{}` answer of {} bytes exceeds {limit}",
             transport_text(&request.method, TRANSPORT_KIND_BYTES),
             encoded.len()
         ));
@@ -1406,6 +1435,7 @@ mod admission_tests {
                 payload_hash: "h".to_string(),
                 payload_len: 0,
             },
+            admission: None,
             auth: TransportEnvelopeAuth {
                 schema: String::new(),
                 signer: from.to_string(),
