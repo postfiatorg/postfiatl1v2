@@ -3146,6 +3146,39 @@ fn background_checkpoint() -> io::Result<()> {
 
 #[cfg(feature = "keyed-ledger")]
 #[test]
+fn background_checkpoint_bg_race() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let genesis = engine_test_genesis();
+    init_with_genesis(dir.path().into(), "validator-0".into(), genesis.clone())?;
+    let store = NodeStore::new(dir.path());
+    let archive = std::fs::File::open(dir.path().join("ledger-engine/archive"))?;
+    archive.lock()?;
+    let apply = |journal: &OrderedCommitDeltaJournal| {
+        crate::storage_commit::apply_transactional_ordered_commit_delta(&store, &genesis, journal, Some(1))
+    };
+    apply(&backend_equivalence_transfer_journal(&store, &genesis))?;
+    drop(archive);
+    crate::keyed_ledger::runtime::checkpoint_race_test::capture(&store, &genesis)?;
+    let second = backend_equivalence_transfer_journal(&store, &genesis);
+    apply(&second)?;
+    assert!(!store.transactional_store()?.engine_recovery_snapshot()?.1);
+    let tip = store.read_chain_tip()?;
+    assert_eq!(tip.height, 2);
+    assert_eq!(tip.state_root, second.block.header.state_root);
+    let replay_root = crate::block_replay_wallet::verify_replayed_blocks(
+        &store,
+        &genesis,
+        &store.read_blocks()?,
+        &store.read_batch_archive()?,
+        &store.read_receipts()?,
+        crate::block_replay_wallet::RegistryReplayPolicy::Historical,
+    )?;
+    assert_eq!(replay_root, tip.state_root);
+    crate::keyed_ledger::forget_test_parent(dir.path())
+}
+
+#[cfg(feature = "keyed-ledger")]
+#[test]
 fn background_checkpoint_after_restart_recovery() -> io::Result<()> {
     for reopen in [false, true] {
         let dir = tempfile::tempdir()?;

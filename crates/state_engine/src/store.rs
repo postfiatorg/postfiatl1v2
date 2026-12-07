@@ -837,42 +837,52 @@ impl Engine {
     /// Retain the verified in-memory state, but yield the writer lock between
     /// node operations so the RPC and validator processes can share a store.
     pub fn park_writer(&mut self) -> Result<()> {
-        self.ready()?;
-        for worker in self.reclaim.drain(..) {
-            worker.join().map_err(|_| bad("index retirement failed"))?;
-        }
-        if self.writer_generation.is_none() {
-            self.writer_generation = Some(File::create_new(self.dir.join("PARKED"))?);
-        }
+        let result = (|| {
+            self.ready()?;
+            for worker in self.reclaim.drain(..) {
+                worker.join().map_err(|_| bad("index retirement failed"))?;
+            }
+            if self.writer_generation.is_none() {
+                self.writer_generation = Some(File::create_new(self.dir.join("PARKED"))?);
+            }
+            Ok(())
+        })();
+        // Even a stopped writer must release the lease so recovery can open it.
+        self.stopped |= result.is_err();
         self._lock.unlock()?;
         self.parked = true;
-        Ok(())
+        result
     }
 
-    /// Return false if another process opened the store during this pause.
-    /// In that case the caller must discard this instance and reopen from disk.
+    /// Return false with the lease released if the cached state needs a reopen.
     pub fn resume_writer(&mut self) -> Result<bool> {
         use std::os::unix::fs::MetadataExt;
         if !self.parked {
             return Err(bad("writer was not parked"));
         }
-        self._lock.lock()?;
-        self.parked = false;
-        let held = self
-            .writer_generation
-            .as_ref()
-            .ok_or_else(|| bad("missing writer generation"))?
-            .metadata()?;
-        let current = match fs::symlink_metadata(self.dir.join("PARKED")) {
-            Ok(m) => Some(m),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
-        };
-        if current.is_some_and(|m| m.is_file() && (m.dev(), m.ino()) == (held.dev(), held.ino())) {
-            return Ok(true);
+        if self.stopped {
+            return Ok(false);
         }
-        self.stopped = true;
-        Ok(false)
+        self._lock.lock()?;
+        let generation_matches = (|| {
+            let held = self
+                .writer_generation
+                .as_ref()
+                .ok_or_else(|| bad("missing writer generation"))?
+                .metadata()?;
+            match fs::symlink_metadata(self.dir.join("PARKED")) {
+                Ok(m) => Ok(m.is_file() && (m.dev(), m.ino()) == (held.dev(), held.ino())),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(e),
+            }
+        })();
+        if matches!(generation_matches, Ok(true)) {
+            self.parked = false;
+        } else {
+            self._lock.unlock()?;
+            self.stopped = matches!(generation_matches, Ok(false));
+        }
+        generation_matches
     }
 
     fn ready(&self) -> Result<()> {

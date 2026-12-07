@@ -64,6 +64,17 @@ pub fn remove_rpc_read_summary(data_dir: &Path) -> io::Result<()> {
     }
 }
 
+#[cfg(feature = "ledger-engine")]
+impl TransactionalStore {
+    fn bind_node_directory(&self, data_dir: &Path) -> StorageResult<()> {
+        let root = fs::canonicalize(data_dir).map_err(database_error)?;
+        if self.node_directory.get_or_init(|| root.clone()) != &root {
+            return Err(database_error("checkpoint format node directory differs"));
+        }
+        Ok(())
+    }
+}
+
 /// Run the authenticated logical scan using an existing generation and its node-local
 /// key. Opening for maintenance must never initialize a missing key or redb database.
 pub fn verify_existing_generation(
@@ -101,6 +112,8 @@ pub fn verify_existing_generation(
         .map_or(data_dir, |pointer| &pointer.database_directory);
     let database =
         lease::acquire_transactional_store(directory, node.integrity_key.clone(), false)?;
+    #[cfg(feature = "ledger-engine")]
+    database.bind_node_directory(data_dir)?;
     let before = database.meta()?;
     if let Some(pointer) = &pointer {
         validate_generation_pointer_binding(pointer, &before)?;
@@ -174,14 +187,17 @@ impl NodeStore {
         let directory = self
             .transactional_database_directory()
             .map_err(|error| StorageError::new(StorageErrorCode::Database, error.to_string()))?;
-        if self.read_only {
+        let store = if self.read_only {
             TransactionalStore::open_read_only_with_integrity_key(
                 &directory,
                 self.integrity_key.clone(),
             )
         } else {
             TransactionalStore::open_with_integrity_key(&directory, self.integrity_key.clone())
-        }
+        }?;
+        #[cfg(feature = "ledger-engine")]
+        store.bind_node_directory(&self.data_dir)?;
+        Ok(store)
     }
 
     pub fn open_transactional_store_at(
@@ -344,12 +360,7 @@ impl NodeStore {
             shared_transactional_store(&directory, self.integrity_key.clone())?
         };
         #[cfg(feature = "ledger-engine")]
-        {
-            let root = fs::canonicalize(&self.data_dir).map_err(database_error)?;
-            if store.node_directory.get_or_init(|| root.clone()) != &root {
-                return Err(database_error("checkpoint format node directory differs"));
-            }
-        }
+        store.bind_node_directory(&self.data_dir)?;
         if let Some(pointer) = pointer.as_ref() {
             validate_generation_pointer_binding(
                 pointer,

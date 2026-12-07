@@ -1,6 +1,7 @@
 use crate::bitmap::{Bitmap, Bits, BitsImpl};
 
 use super::SparseChunk;
+use core::{mem::MaybeUninit, slice};
 
 /// An iterator over references to the elements of a `SparseChunk`.
 pub struct Iter<'a, A, const N: usize>
@@ -33,10 +34,7 @@ where
     fn next(&mut self) -> Option<Self::Item> {
         if let Some(index) = self.bitmap.first_index() {
             self.bitmap.set(index, false);
-            unsafe {
-                let p: *const A = self.chunk.get_unchecked(index);
-                Some(&*p)
-            }
+            Some(unsafe { self.chunk.get_unchecked(index) })
         } else {
             None
         }
@@ -54,7 +52,7 @@ where
     BitsImpl<N>: Bits,
 {
     pub(crate) bitmap: Bitmap<N>,
-    pub(crate) chunk: &'a mut SparseChunk<A, N>,
+    pub(crate) slots: slice::IterMut<'a, MaybeUninit<A>>,
 }
 
 impl<'a, A, const N: usize> Iterator for IterMut<'a, A, N>
@@ -66,10 +64,9 @@ where
     fn next(&mut self) -> Option<Self::Item> {
         if let Some(index) = self.bitmap.first_index() {
             self.bitmap.set(index, false);
-            unsafe {
-                let p: *mut A = self.chunk.get_unchecked_mut(index);
-                Some(&mut *p)
-            }
+            let skipped = index - (N - self.slots.len());
+            let slot = self.slots.nth(skipped).unwrap();
+            Some(unsafe { slot.assume_init_mut() })
         } else {
             None
         }
@@ -152,8 +149,8 @@ pub struct OptionIterMut<'a, A, const N: usize>
 where
     BitsImpl<N>: Bits,
 {
-    pub(crate) index: usize,
-    pub(crate) chunk: &'a mut SparseChunk<A, N>,
+    pub(crate) bitmap: Bitmap<N>,
+    pub(crate) slots: slice::IterMut<'a, MaybeUninit<A>>,
 }
 
 impl<'a, A, const N: usize> Iterator for OptionIterMut<'a, A, N>
@@ -163,27 +160,17 @@ where
     type Item = Option<&'a mut A>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.index < N {
-            let result = if self.chunk.map.get(self.index) {
-                unsafe {
-                    let p: *mut A = &mut self.chunk.values_mut()[self.index];
-                    Some(Some(&mut *p))
-                }
-            } else {
-                Some(None)
-            };
-            self.index += 1;
-            result
-        } else {
-            None
-        }
+        let index = N - self.slots.len();
+        let slot = self.slots.next()?;
+        Some(
+            self.bitmap
+                .get(index)
+                .then(|| unsafe { slot.assume_init_mut() }),
+        )
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (
-            SparseChunk::<A, N>::CAPACITY - self.index,
-            Some(SparseChunk::<A, N>::CAPACITY - self.index),
-        )
+        self.slots.size_hint()
     }
 }
 

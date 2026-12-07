@@ -15,12 +15,34 @@ pub struct Publication {
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
-struct FileIdentity(u64, u64, u64, i64, i64);
+struct FileIdentity {
+    device: u64,
+    inode: u64,
+    len: u64,
+    ctime: (i64, i64),
+    mtime: (i64, i64),
+}
 
 impl FileIdentity {
     fn read(file: &File) -> Result<Self> {
         let m = file.metadata()?;
-        Ok(Self(m.dev(), m.ino(), m.len(), m.ctime(), m.ctime_nsec()))
+        Ok(Self {
+            device: m.dev(),
+            inode: m.ino(),
+            len: m.len(),
+            ctime: (m.ctime(), m.ctime_nsec()),
+            mtime: (m.mtime(), m.mtime_nsec()),
+        })
+    }
+
+    // During the filesystem timestamp tick a same-length rewrite can retain both
+    // timestamps. Only memoize a hash taken after that tick has elapsed. Allow
+    // a full extra second for coarse clocks on local Unix filesystems.
+    fn cacheable(self, now: std::time::SystemTime) -> bool {
+        now.duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_secs()).ok())
+            .is_some_and(|sec| sec.saturating_sub(self.ctime.0) > 1)
     }
 }
 
@@ -29,16 +51,20 @@ fn verify_file(path: &Path, limit: u64, expected: Sum) -> Result<File> {
     static VERIFIED: std::sync::LazyLock<Mutex<Cache>> = std::sync::LazyLock::new(Default::default);
     let mut file = File::open(path)?;
     let identity = FileIdentity::read(&file)?;
-    if identity.2 > limit {
+    if identity.len > limit {
         return Err(bad("checkpoint format file length"));
     }
-    if VERIFIED.lock().unwrap().get(path) == Some(&(identity, expected)) {
+    let cacheable = identity.cacheable(std::time::SystemTime::now());
+    if cacheable && VERIFIED.lock().unwrap().get(path) == Some(&(identity, expected)) {
         return Ok(file);
     }
     let mut sum = Sha256::new();
-    io::copy(&mut (&mut file).take(identity.2), &mut sum)?;
+    io::copy(&mut (&mut file).take(identity.len), &mut sum)?;
     if sum.finalize().as_slice() != expected || identity != FileIdentity::read(&file)? {
         return Err(bad("checkpoint format file checksum"));
+    }
+    if !cacheable {
+        return Ok(file);
     }
     let mut cache = VERIFIED.lock().unwrap();
     if cache.len() >= 128 {

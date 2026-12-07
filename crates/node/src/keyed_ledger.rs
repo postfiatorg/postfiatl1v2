@@ -198,7 +198,8 @@ pub use checkpoint::{export_checkpoint, import_checkpoint};
 #[cfg(test)]
 pub(crate) mod fixture_audit;
 
-fn uses_engine_publication(data_dir: &std::path::Path) -> io::Result<bool> {
+/// An engine genesis still requires publication checks when its files are missing.
+pub fn uses_engine_publication(data_dir: &std::path::Path) -> io::Result<bool> {
     if data_dir.join("ledger-engine").try_exists()? {
         return Ok(true);
     }

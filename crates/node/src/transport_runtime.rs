@@ -2051,7 +2051,9 @@ fn transport_request_store_and_status(
         return Err(format!("transport validator service schema `{kind}` is not supported"));
     }
     #[cfg(feature = "keyed-ledger")]
-    if !skip_upfront_store_lease && data_dir.join("ledger-engine").try_exists().map_err(|e| e.to_string())? {
+    if !skip_upfront_store_lease
+        && postfiat_node::keyed_ledger::uses_engine_publication(data_dir).map_err(|e| e.to_string())?
+    {
         #[derive(serde::Deserialize)]
         struct SignedFrame {
             auth: TransportEnvelopeAuth,
@@ -2059,7 +2061,7 @@ fn transport_request_store_and_status(
         }
         let signed: SignedFrame = serde_json::from_str(_line).map_err(|e| e.to_string())?;
         validate_transport_envelope_auth(Some(&signed.auth), data_dir, topology, &signed.frame)?;
-        postfiat_node::keyed_ledger::check_service_publication(data_dir).map_err(|e| e.to_string())?;
+        postfiat_storage::NodeStore::published_transactional_meta(data_dir).map_err(|e| e.to_string())?;
     }
     let store_lease = if skip_upfront_store_lease || kind == TRANSPORT_BLOCK_PROPOSAL_REQUEST_SCHEMA
     {

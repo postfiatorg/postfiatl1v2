@@ -3,6 +3,7 @@ use super::{certified::*, engine_changes};
 use crate::*;
 use postfiat_state_engine::{bare_root, wrap, Config, Engine, Hash, Limits, Origin};
 use postfiat_types::keyed_ledger::Mirror;
+use std::collections::btree_map::Entry;
 use std::sync::{Arc, LazyLock, Mutex};
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -124,21 +125,18 @@ impl CutJob {
         run: impl FnOnce(&mut Runtime) -> io::Result<T>,
     ) -> io::Result<Option<T>> {
         let mut stores = STORES.lock().unwrap();
-        if !stores
-            .get(path)
-            .and_then(|r| r.job.as_deref())
+        let Some(runtime) = stores.get_mut(path) else {
+            return Ok(None);
+        };
+        if !runtime
+            .job
+            .as_deref()
             .is_some_and(|job| std::ptr::eq(job, self))
+            || !runtime.db.resume_writer()?
         {
             return Ok(None);
         }
-        let mut runtime = stores.remove(path).unwrap();
-        if !runtime.db.resume_writer()? {
-            return Ok(None);
-        }
-        let result = run(&mut runtime)?;
-        runtime.db.park_writer()?;
-        stores.insert(path.to_owned(), runtime);
-        Ok(Some(result))
+        runtime.run_and_park(run).map(Some)
     }
 }
 
@@ -188,7 +186,7 @@ impl CapturedCut {
                 if let Some(built) = built {
                     runtime.db.finish_checkpoint(built)?;
                 }
-                barrier.publish_engine_tip(&runtime.db.publication()?, false)?;
+                barrier.publish_checkpoint_tip(&runtime.db.publication()?)?;
                 Ok(())
             })?;
             runtime
@@ -208,6 +206,15 @@ impl CapturedCut {
 }
 
 impl Runtime {
+    fn run_and_park<T>(&mut self, run: impl FnOnce(&mut Self) -> io::Result<T>) -> io::Result<T> {
+        let result = run(self);
+        if result.is_err() {
+            self.check_publication_on_open = true;
+        }
+        let parked = self.db.park_writer();
+        result.and_then(|value| parked.map(|()| value))
+    }
+
     fn open(store: &NodeStore, genesis: &Genesis, initialize: bool) -> io::Result<Self> {
         genesis.validate().map_err(invalid)?;
         let genesis_digest = digest(&genesis_hash(genesis))?;
@@ -489,7 +496,7 @@ impl Runtime {
             if let Some(built) = built {
                 self.db.finish_checkpoint(built)?;
             }
-            writer.publish_engine_tip(&self.db.publication()?, false)?;
+            writer.publish_checkpoint_tip(&self.db.publication()?)?;
             Ok(())
         })?;
         self.verifier
@@ -657,14 +664,11 @@ impl Runtime {
 }
 
 pub(crate) fn initialize(store: &NodeStore, genesis: &Genesis) -> io::Result<()> {
+    let path = std::fs::canonicalize(store.data_dir())?;
     let mut runtime = Runtime::open(store, genesis, true)?;
-    runtime.catch_up(store)?;
-    runtime.db.park_writer()?;
-    STORES
-        .lock()
-        .unwrap()
-        .insert(std::fs::canonicalize(store.data_dir())?, runtime);
-    Ok(())
+    let result = runtime.run_and_park(|runtime| runtime.catch_up(store));
+    STORES.lock().unwrap().insert(path, runtime);
+    result
 }
 
 fn with_runtime<T>(
@@ -677,41 +681,33 @@ fn with_runtime<T>(
     let _redb = store.transactional_store()?;
     let path = std::fs::canonicalize(store.data_dir())?;
     let mut stores = STORES.lock().unwrap();
-    let mut runtime = match stores.remove(&path) {
-        Some(mut cached) => {
-            if cached.db.resume_writer()? {
-                cached
-            } else {
-                let Runtime {
-                    db,
-                    ledger,
-                    mirror,
-                    signed_tip,
-                    origin,
-                    ..
-                } = cached;
-                drop(db);
+    let runtime = match stores.entry(path.clone()) {
+        Entry::Occupied(entry) => {
+            let cached = entry.into_mut();
+            if !cached.db.resume_writer()? {
                 let mut reopened = Runtime::open(store, genesis, false)?;
-                // An RPC reader can take the writer lease without advancing the block.
-                // Preserve candidate journals only when both authenticated bases match.
-                if signed_tip == reopened.signed_tip && origin.state == reopened.origin.state {
-                    reopened.ledger = ledger;
-                    reopened.mirror = mirror;
+                // A different writer may have taken the lease without advancing the block.
+                if cached.signed_tip == reopened.signed_tip
+                    && cached.origin.state == reopened.origin.state
+                {
+                    std::mem::swap(&mut reopened.ledger, &mut cached.ledger);
+                    std::mem::swap(&mut reopened.mirror, &mut cached.mirror);
                 }
-                reopened
+                *cached = reopened;
             }
+            cached
         }
-        None => Runtime::open(store, genesis, false)?,
+        Entry::Vacant(entry) => entry.insert(Runtime::open(store, genesis, false)?),
     };
-    if runtime.verifier.genesis != *genesis {
-        return Err(invalid("engine cache bound to different genesis"));
-    }
-    runtime.catch_up(store)?;
-    let result = run(&mut runtime)?;
-    runtime.schedule_cut(store, &path)?;
-    runtime.db.park_writer()?;
-    stores.insert(path, runtime);
-    Ok(result)
+    runtime.run_and_park(|runtime| {
+        if runtime.verifier.genesis != *genesis {
+            return Err(invalid("engine cache bound to different genesis"));
+        }
+        runtime.catch_up(store)?;
+        let result = run(runtime)?;
+        runtime.schedule_cut(store, &path)?;
+        Ok(result)
+    })
 }
 
 pub fn parent(store: &NodeStore, genesis: &Genesis) -> io::Result<Arc<LedgerState>> {
@@ -850,6 +846,67 @@ pub(crate) fn preview(
             engine_changes(runtime.mirror.pending_attached(ledger)?),
         )
     })
+}
+
+// Drive a captured height-one job at a precise foreground transaction boundary.
+#[cfg(test)]
+pub(crate) mod checkpoint_race_test {
+    use super::*;
+
+    thread_local! {
+        static CUT: std::cell::RefCell<Option<(CapturedCut, Arc<CutJob>)>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(crate) fn capture(store: &NodeStore, genesis: &Genesis) -> io::Result<()> {
+        with_runtime(store, genesis, |runtime| {
+            assert!(runtime.job.is_none());
+            let cut = runtime.capture(store)?;
+            let job = Arc::new(CutJob::default());
+            runtime.job = Some(job.clone());
+            CUT.with(|slot| *slot.borrow_mut() = Some((cut, job)));
+            Ok(())
+        })
+    }
+
+    pub(crate) fn after_domains(store: &NodeStore) -> io::Result<()> {
+        let Some((cut, job)) = CUT.take() else {
+            return Ok(());
+        };
+        let path = std::fs::canonicalize(store.data_dir())?;
+        let (snapshot, pending) = store.transactional_store()?.engine_recovery_snapshot()?;
+        assert!(pending);
+        assert_eq!(snapshot.meta().finalized_height, 2);
+        let wal = path.join("ledger-engine/wal/0000000000000001");
+        assert!(wal.exists());
+        let installed = std::fs::read(path.join("ledger-engine/CURRENT"))?;
+        let result = cut.run(store, &path, &job);
+        *job.result.lock().unwrap() =
+            Some(result.as_ref().map(|_| ()).map_err(ToString::to_string));
+        job.ready.notify_all();
+        assert_ne!(
+            installed,
+            std::fs::read(path.join("ledger-engine/CURRENT"))?
+        );
+        let warm = STORES
+            .lock()
+            .unwrap()
+            .get(&path)
+            .is_some_and(|r| r.prepared.is_some());
+        assert!(
+            result.is_ok() && warm && !wal.exists(),
+            "checkpoint={result:?}, prepared runtime resident={warm}, retired WAL exists={}",
+            wal.exists()
+        );
+        // A real checkpoint I/O error must also leave the prepared writer resumable.
+        let error = job.with_writer::<()>(&path, |_| Err(io::Error::other("fixture I/O error")));
+        assert_eq!(error.unwrap_err().to_string(), "fixture I/O error");
+        assert_eq!(
+            job.with_writer(&path, |r| Ok(r.prepared.is_some()))?,
+            Some(true)
+        );
+        assert!(store.transactional_store()?.engine_recovery_snapshot()?.1);
+        Ok(())
+    }
 }
 
 #[cfg(test)]

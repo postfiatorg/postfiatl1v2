@@ -1,6 +1,6 @@
 use core::mem::MaybeUninit;
 
-use crate::bitmap::{Bitmap, Bits, BitsImpl};
+use crate::bitmap::{Bits, BitsImpl};
 
 use ::refpool::{PoolClone, PoolDefault};
 
@@ -11,9 +11,7 @@ where
     BitsImpl<N>: Bits,
 {
     unsafe fn default_uninit(target: &mut MaybeUninit<Self>) {
-        let ptr = target.as_mut_ptr();
-        let map_ptr: *mut Bitmap<N> = &mut (*ptr).map;
-        map_ptr.write(Bitmap::new());
+        target.write(Self::new());
     }
 }
 
@@ -23,14 +21,7 @@ where
     BitsImpl<N>: Bits,
 {
     unsafe fn clone_uninit(&self, target: &mut MaybeUninit<Self>) {
-        let ptr = target.as_mut_ptr();
-        let map_ptr: *mut Bitmap<N> = &mut (*ptr).map;
-        let data_ptr: *mut _ = &mut (*ptr).data;
-        let data_ptr: *mut A = (*data_ptr).as_mut_ptr().cast();
-        map_ptr.write(self.map);
-        for index in &self.map {
-            data_ptr.add(index).write(self[index].clone());
-        }
+        target.write(self.clone());
     }
 }
 

@@ -11,8 +11,6 @@ use core::iter::FromIterator;
 use core::mem::{self, MaybeUninit};
 use core::ops::Index;
 use core::ops::IndexMut;
-use core::ptr;
-use core::slice::{from_raw_parts, from_raw_parts_mut};
 
 #[cfg(feature = "std")]
 use std::collections::{BTreeMap, HashMap};
@@ -53,7 +51,8 @@ where
     BitsImpl<N>: Bits,
 {
     map: Bitmap<N>,
-    data: MaybeUninit<[A; N]>,
+    // A set bit is the sole owner of the initialized value in that slot.
+    data: [MaybeUninit<A>; N],
 }
 
 impl<A, const N: usize> Drop for SparseChunk<A, N>
@@ -64,7 +63,7 @@ where
         if mem::needs_drop::<A>() {
             let bits = self.map;
             for index in &bits {
-                unsafe { ptr::drop_in_place(&mut self.values_mut()[index]) }
+                unsafe { self.data[index].assume_init_drop() }
             }
         }
     }
@@ -90,33 +89,11 @@ where
     /// The maximum number of elements a `SparseChunk` can contain.
     pub const CAPACITY: usize = N;
 
-    #[inline]
-    fn values(&self) -> &[A] {
-        unsafe { from_raw_parts(&self.data as *const _ as *const A, N) }
-    }
-
-    #[inline]
-    fn values_mut(&mut self) -> &mut [A] {
-        unsafe { from_raw_parts_mut(&mut self.data as *mut _ as *mut A, N) }
-    }
-
-    /// Copy the value at an index, discarding ownership of the copied value
-    #[inline]
-    unsafe fn force_read(index: usize, chunk: &Self) -> A {
-        ptr::read(&chunk.values()[index])
-    }
-
-    /// Write a value at an index without trying to drop what's already there
-    #[inline]
-    unsafe fn force_write(index: usize, value: A, chunk: &mut Self) {
-        ptr::write(&mut chunk.values_mut()[index], value)
-    }
-
     /// Construct a new empty chunk.
     pub fn new() -> Self {
         Self {
             map: Bitmap::default(),
-            data: MaybeUninit::uninit(),
+            data: [const { MaybeUninit::uninit() }; N],
         }
     }
 
@@ -161,9 +138,12 @@ where
             panic!("SparseChunk::insert: index out of bounds");
         }
         if self.map.set(index, true) {
-            Some(mem::replace(&mut self.values_mut()[index], value))
+            Some(mem::replace(
+                unsafe { self.data[index].assume_init_mut() },
+                value,
+            ))
         } else {
-            unsafe { SparseChunk::force_write(index, value, self) };
+            self.data[index].write(value);
             None
         }
     }
@@ -176,7 +156,7 @@ where
             panic!("SparseChunk::remove: index out of bounds");
         }
         if self.map.set(index, false) {
-            Some(unsafe { SparseChunk::force_read(index, self) })
+            Some(unsafe { self.data[index].assume_init_read() })
         } else {
             None
         }
@@ -220,7 +200,7 @@ where
     /// Uninhabited indices contain uninitialised data, so make sure you validate
     /// the index before using this method.
     pub unsafe fn get_unchecked(&self, index: usize) -> &A {
-        self.values().get_unchecked(index)
+        self.data.get_unchecked(index).assume_init_ref()
     }
 
     /// Get an unchecked mutable reference to the value at a given index.
@@ -230,7 +210,7 @@ where
     /// Uninhabited indices contain uninitialised data, so make sure you validate
     /// the index before using this method.
     pub unsafe fn get_unchecked_mut(&mut self, index: usize) -> &mut A {
-        self.values_mut().get_unchecked_mut(index)
+        self.data.get_unchecked_mut(index).assume_init_mut()
     }
 
     /// Make an iterator over the indices which contain values.
@@ -256,7 +236,7 @@ where
     pub fn iter_mut(&mut self) -> IterMut<'_, A, N> {
         IterMut {
             bitmap: self.map,
-            chunk: self,
+            slots: self.data.iter_mut(),
         }
     }
 
@@ -288,8 +268,8 @@ where
     /// returning an `Option<&mut A>` for each index.
     pub fn option_iter_mut(&mut self) -> OptionIterMut<'_, A, N> {
         OptionIterMut {
-            chunk: self,
-            index: 0,
+            bitmap: self.map,
+            slots: self.data.iter_mut(),
         }
     }
 
@@ -460,6 +440,23 @@ mod test {
         assert_eq!(vec![1, 5, 22, 31], indices);
         let values: Vec<_> = chunk.into_iter().collect();
         assert_eq!(vec![1, 5, 22, 31], values);
+    }
+
+    #[test]
+    fn mutable_references_across_sparse_slots() {
+        let mut chunk = SparseChunk::<Box<u32>, 32>::pair(0, Box::new(1), 31, Box::new(2));
+        let mut iter = chunk.iter_mut();
+        let first = iter.next().unwrap();
+        let last = iter.next().unwrap();
+        assert!(iter.next().is_none());
+        core::mem::swap(first, last);
+        assert_eq!(*chunk.remove(0).unwrap(), 2);
+        chunk.insert(15, Box::new(3));
+        let mut slots = chunk.option_iter_mut().collect::<Vec<_>>();
+        assert!(slots[0].is_none());
+        **slots[31].take().unwrap() += 4;
+        **slots[15].take().unwrap() += 5;
+        assert_eq!(chunk.drain().map(|v| *v).collect::<Vec<_>>(), vec![8, 5]);
     }
 
     #[test]

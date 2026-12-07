@@ -62,6 +62,7 @@ fn another_writer_invalidates_parked_handles() -> io::Result<()> {
     second.park_writer()?;
     assert!(!first.resume_writer()?);
     assert!(first.view().is_err());
+    std::fs::File::open(&dir)?.try_lock()?;
     drop(first);
     assert!(second.resume_writer()?);
     assert_eq!(second.verify_durable_tip()?.0, 1);

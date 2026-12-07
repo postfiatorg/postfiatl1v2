@@ -1094,13 +1094,41 @@ impl TransactionalStore {
         Ok((self.snapshot_from(transaction)?, pending))
     }
 
+    /// A foreground commit owns the next publication once its domains are durable.
+    /// Check in the write transaction so a new pending tip cannot race the install.
+    #[cfg(feature = "ledger-engine")]
+    pub fn publish_checkpoint_tip(
+        &self,
+        publication: &postfiat_state_engine::Publication,
+    ) -> StorageResult<()> {
+        let tx = self.begin_durable_write()?;
+        if tx.open_table(META)
+            .map_err(database_error)?
+            .get(ENGINE_PENDING)
+            .map_err(database_error)?
+            .is_some()
+        {
+            return Ok(());
+        }
+        self.write_engine_tip(tx, publication, false)
+    }
+
     #[cfg(feature = "ledger-engine")]
     pub fn publish_engine_tip(
         &self,
         publication: &postfiat_state_engine::Publication,
         publish_pending: bool,
     ) -> StorageResult<()> {
-        let tx = self.begin_durable_write()?;
+        self.write_engine_tip(self.begin_durable_write()?, publication, publish_pending)
+    }
+
+    #[cfg(feature = "ledger-engine")]
+    fn write_engine_tip(
+        &self,
+        tx: redb::WriteTransaction,
+        publication: &postfiat_state_engine::Publication,
+        publish_pending: bool,
+    ) -> StorageResult<()> {
         {
             let mut table = tx.open_table(META).map_err(database_error)?;
             let meta = read_meta(&table, &self.integrity_key, &self.counters)?;
@@ -5435,6 +5463,20 @@ mod tests {
                 .last_full_verification_height,
             Some(0)
         );
+        #[cfg(feature = "ledger-engine")]
+        {
+            // The database lives outside the node directory. Both entry points
+            // must still see an engine that has not published its first tip.
+            let engine = node_dir.0.join("ledger-engine");
+            fs::create_dir(&engine).unwrap();
+            let direct = node.open_transactional_store().unwrap().meta().unwrap_err();
+            let maintenance = verify_existing_generation(&node_dir.0, &genesis.chain_id, &hash)
+                .unwrap_err();
+            for error in [direct.to_string(), maintenance.to_string()] {
+                assert!(error.contains("checkpoint format requires restart recovery"), "{error}");
+            }
+            fs::remove_dir(engine).unwrap();
+        }
         let report = verify_existing_generation(&node_dir.0, &genesis.chain_id, &hash).unwrap();
         assert_eq!(report.previous_full_verification_height, Some(0));
         assert_eq!(report.metadata.last_full_verification_height, Some(1));

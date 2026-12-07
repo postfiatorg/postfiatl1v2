@@ -2813,6 +2813,8 @@ pub(super) fn apply_transactional_ordered_commit_delta(
     if genesis.ledger_engine_activation_height.is_some() {
         #[cfg(test)]
         crate::keyed_ledger::runtime::crash_boundary();
+        #[cfg(test)]
+        crate::keyed_ledger::runtime::checkpoint_race_test::after_domains(store)?;
         let ledger = crate::keyed_ledger::runtime::parent(store, genesis)?;
         #[cfg(test)]
         crate::keyed_ledger::runtime::crash_boundary();
