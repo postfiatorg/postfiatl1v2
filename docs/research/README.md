@@ -64,6 +64,8 @@ Keep a record short. The full data stays in its packet or pull request.
 | Ledger growth | [Why block work grows with the ledger, 4 December 2026](ledger-growth/2026-12-04-block-work-grows-with-the-ledger.md) | ledger-state, execution-and-state |
 | FastPay committee size | [Validators that fit in one FastPay certificate, 7 December 2026](fastpay-committee-size/2026-12-07-validators-per-fastpay-certificate.md) | fastpay, consensus |
 | FastPay committee size | [What a FastPay recovery filing holds, and a format that fits 16 validators, 7 December 2026](fastpay-committee-size/2026-12-07-recovery-filing-size.md) | fastpay |
+| Validator round time | [Round time of the root-key validator profile and where it goes, 7 December 2026](validator-round-time/2026-12-07-root-key-profile-round-time.md) | consensus, networking |
+| Validator round time | [The ML-KEM-1024 link handshake between validators, 7 December 2026](validator-round-time/2026-12-07-ml-kem-1024-link-handshake.md) | networking |
 
 ## On the map
 
