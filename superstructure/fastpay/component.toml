@@ -45,6 +45,9 @@ path = "docs/specs/improving-fastpay-latency.md"
 [[docs]]
 path = "docs/research/fastpay-committee-size/2026-12-07-validators-per-fastpay-certificate.md"
 
+[[docs]]
+path = "docs/research/fastpay-committee-size/2026-12-07-recovery-filing-size.md"
+
 [[proofs]]
 package = "formal/lean/fastpay-v3"
 covers = "hand-written model of recovery decision rules in crates/execution/src/owned_transfer_recovery.rs; single committee (does not cover committee rotation, cryptography, or crates/fastpay-prototype)"

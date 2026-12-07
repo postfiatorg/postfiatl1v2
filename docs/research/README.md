@@ -63,6 +63,7 @@ Keep a record short. The full data stays in its packet or pull request.
 | Validator set size | [16, 25 and 35 validators on separate machines, 4 December 2026](validator-set-size/2026-12-04-16-25-35-validators-on-separate-machines.md) | consensus, networking |
 | Ledger growth | [Why block work grows with the ledger, 4 December 2026](ledger-growth/2026-12-04-block-work-grows-with-the-ledger.md) | ledger-state, execution-and-state |
 | FastPay committee size | [Validators that fit in one FastPay certificate, 7 December 2026](fastpay-committee-size/2026-12-07-validators-per-fastpay-certificate.md) | fastpay, consensus |
+| FastPay committee size | [What a FastPay recovery filing holds, and a format that fits 16 validators, 7 December 2026](fastpay-committee-size/2026-12-07-recovery-filing-size.md) | fastpay |
 
 ## On the map
 

@@ -61,6 +61,7 @@ python3 -c 'for n in (7,16,22,23,25,35): q=2*n//3+1; c=108956+(q-11)*4632; print
 - [FastPay and FastSwap on Post Fiat](https://github.com/postfiatorg/postfiatl1v2/blob/superstructure/manifests/docs/specs/fast-lanes-v1.md), Section 6.3:
   the byte table, the caps of 16 and 22, and the erratum on the hex-text encoding.
 - [#568](https://github.com/postfiatorg/postfiatl1v2/pull/568): the cap of 7 on `main`.
+- [What a FastPay recovery filing holds](2026-12-07-recovery-filing-size.md): why `main`'s recovery filing stops at 7 validators, and encodings that fit 16 to 38.
 - [#573](https://github.com/postfiatorg/postfiatl1v2/pull/573) (draft): Section 4.3 of
   the validator set size spec, which uses this result to ask which number limits the
   new chain's validator list.
