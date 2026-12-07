@@ -7642,15 +7642,25 @@ mod tests {
         let key = lease_test_key(&dir);
         let held = TransactionalStore::open_with_integrity_key(&dir.0, key).unwrap();
         lease_initialize(&held);
-        let busy = NodeStore::published_transactional_meta(&dir.0).unwrap_err();
-        assert_eq!(busy.kind(), io::ErrorKind::WouldBlock);
-        drop(held);
-        assert_eq!(
+        let busy = with_writer_lease_deadline(std::time::Duration::from_millis(100), || {
             NodeStore::published_transactional_meta(&dir.0)
-                .unwrap()
-                .finalized_height,
-            0
-        );
+        })
+        .unwrap_err();
+        assert_eq!(busy.kind(), io::ErrorKind::WouldBlock);
+        // Under an explicit writer lease deadline longer than the contention
+        // window (>100 ms, matching sibling validator/RPC redb opens), the
+        // reader must wait and succeed instead of failing closed early.
+        let path = dir.0.clone();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            drop(held);
+        });
+        let meta = with_writer_lease_deadline(std::time::Duration::from_secs(2), || {
+            NodeStore::published_transactional_meta(&path)
+        })
+        .unwrap();
+        assert_eq!(meta.finalized_height, 0);
+        releaser.join().unwrap();
     }
 
     #[test]

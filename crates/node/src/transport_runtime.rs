@@ -2223,9 +2223,10 @@ fn transport_request_store_and_status(
         return Err(format!("transport validator service schema `{kind}` is not supported"));
     }
     #[cfg(feature = "keyed-ledger")]
-    if !skip_upfront_store_lease
-        && postfiat_node::keyed_ledger::uses_engine_publication(data_dir).map_err(|e| e.to_string())?
-    {
+    let check_publication = !skip_upfront_store_lease
+        && postfiat_node::keyed_ledger::uses_engine_publication(data_dir).map_err(|e| e.to_string())?;
+    #[cfg(feature = "keyed-ledger")]
+    if check_publication {
         #[derive(serde::Deserialize)]
         struct SignedFrame {
             auth: TransportEnvelopeAuth,
@@ -2239,7 +2240,6 @@ fn transport_request_store_and_status(
             let signed: SignedFrame = serde_json::from_str(_line).map_err(|e| e.to_string())?;
             validate_transport_envelope_auth(Some(&signed.auth), data_dir, topology, &signed.frame)?;
         }
-        postfiat_storage::NodeStore::published_transactional_meta(data_dir).map_err(|e| e.to_string())?;
     }
     #[cfg(feature = "new-devnet-accounts")]
     if let Some(channel) = session {
@@ -2251,6 +2251,10 @@ fn transport_request_store_and_status(
     } else {
         postfiat_node::hold_transactional_store(data_dir)?
     };
+    #[cfg(feature = "keyed-ledger")]
+    if check_publication {
+        postfiat_storage::NodeStore::published_transactional_meta(data_dir).map_err(|e| e.to_string())?;
+    }
     // A full status read decodes the whole ledger. Batch and block-vote validation only
     // uses identity fields from it (node id, chain id, genesis hash, protocol
     // version), which are fixed for a data directory, so vote requests reuse
