@@ -37,6 +37,7 @@ function compactFastpayVoteRequest(request) {
         'owned_unwrap_sign',
         'owned_sign_v3',
         'owned_unwrap_sign_v3',
+        'owned_cancel_attest_v3',
     ].includes(request?.method)) return request;
     const orderJson = request?.params?.order_json;
     if (typeof orderJson !== 'string' || orderJson.length === 0) return request;
@@ -1813,6 +1814,7 @@ wss.on('connection', (ws, req) => {
             'owned_unwrap_sign',
             'owned_sign_v3',
             'owned_unwrap_sign_v3',
+            'owned_cancel_attest_v3',
         ].includes(parsed.method);
         let target;
         try {

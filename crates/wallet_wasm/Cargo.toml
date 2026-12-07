@@ -10,6 +10,9 @@ publish = false
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+new-devnet-accounts = ["postfiat-execution/new-devnet-accounts"]
+
 [dependencies]
 unicode-normalization = "0.1"
 bip39 = { version = "2.2", default-features = false, features = ["zeroize"] }

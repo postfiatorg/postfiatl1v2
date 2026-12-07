@@ -110,6 +110,7 @@ pub fn build_signed_reveal(
     members: &[(String, signature::SignatureKeyPair)],
     inputs: Vec<OwnedObjectRef>,
     recipients: &[String],
+    asset: &str,
     memos: Vec<PaymentMemo>,
     valid_from_height: u64,
     expires_at_height: u64,
@@ -127,7 +128,7 @@ pub fn build_signed_reveal(
         .iter()
         .map(|public| OwnedOutputSpec {
             owner_pubkey_hex: public.clone(),
-            asset: "PFT".into(),
+            asset: asset.into(),
             value: 1,
         })
         .collect();

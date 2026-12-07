@@ -53,12 +53,12 @@ pub const MAX_FASTPAY_PRE_STATE_EFFECTS_PER_BLOCK: usize = 64;
 pub const MAX_FASTPAY_RECOVERY_COMMITTEES: usize = 64;
 pub const MAX_FASTPAY_RECOVERY_VALIDATORS: usize = 128;
 /// The active validator set is the FastPay committee under the launch rules.
-pub const FASTPAY_LAUNCH_COMMITTEE_CAP: usize = 16;
-pub const FASTPAY_PROFILE_COMMITTEE_CEILING: usize = 22;
+pub const FASTPAY_LAUNCH_COMMITTEE_CAP: usize = 7;
+pub const FASTPAY_PROFILE_COMMITTEE_CEILING: usize = 7;
 
 pub fn fastpay_input_limit(root_profile: bool) -> usize {
     if root_profile {
-        64
+        16
     } else {
         MAX_OWNED_INPUTS_PER_TRANSFER
     }

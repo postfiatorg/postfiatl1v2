@@ -5,11 +5,12 @@ mod fastpay_root_fixture;
 use fastpay_root_fixture::*;
 use postfiat_crypto_provider::{bytes_to_hex, hex_to_bytes, signature};
 use postfiat_execution::{
-    execute_fastpay_recovery_decision_v2, genesis_hash, owned_transfer_v3_signing_bytes,
-    record_fastpay_recovery_reveal_v2, FastPayRecoveryVerificationContext, OwnedTransferError,
-    OWNED_TRANSFER_CONTEXT_V3,
+    execute_fastpay_recovery_decision_v2, fastlane_primary::execute_fastlane_primary_transaction,
+    genesis_hash, owned_transfer_v3_signing_bytes, record_fastpay_recovery_reveal_v2,
+    FastPayRecoveryVerificationContext, OwnedTransferError, OWNED_TRANSFER_CONTEXT_V3,
 };
 use postfiat_node::{fastpay_rpc_v2::*, NodeOptions};
+use postfiat_rpc_sdk::build_fastpay_recovery_filing;
 use postfiat_rpc_sdk::root_accounts::{sign_control, EverydayBackup, Operation, RootBackup};
 use postfiat_storage::NodeStore;
 use postfiat_types::{
@@ -35,7 +36,7 @@ fn unique_root() -> PathBuf {
 #[test]
 fn root_fastpay_admission_install_and_committee_ceiling() {
     use postfiat_types::validator_profile::*;
-    let mut genesis = Genesis::new_with_validator_count("launch-cap", 16);
+    let mut genesis = Genesis::new_with_validator_count("launch-cap", 7);
     genesis.root_account_hash = Some(ChainHash::Sha3_384);
     let (council, _) = registrations::register(&mut genesis).unwrap();
     let profile = genesis.validator_profile.as_ref().unwrap();
@@ -55,7 +56,7 @@ fn root_fastpay_admission_install_and_committee_ceiling() {
         previous_roster: bytes_to_hex(&e.digest(ChainHash::Sha3_384).unwrap()),
         change: Change::Admit {
             binding: Box::new(ValidatorBinding {
-                validator_id: "validator-16".into(),
+                validator_id: "validator-7".into(),
                 vote_key: bytes_to_hex(&v.public_key),
                 emergency_key: bytes_to_hex(&emergency.public_key),
                 link_key: bytes_to_hex(&link.public_key),
@@ -99,20 +100,20 @@ fn root_fastpay_admission_install_and_committee_ceiling() {
         .verify_catch_up_admission(
             &hash,
             &admission,
-            "validator-16",
+            "validator-7",
             &bytes_to_hex(&link.public_key),
         )
         .unwrap();
     assert!(admission
         .check(&genesis, &hash, &[], 1)
         .unwrap_err()
-        .contains("cap of 16"));
-    let mut roster: Vec<_> = e
+        .contains("cap of 7"));
+    let roster: Vec<_> = e
         .members
         .into_iter()
         .map(|m| (m.validator_id, m.vote_key))
         .collect();
-    roster.push(("validator-16".into(), bytes_to_hex(&v.public_key)));
+
     let build = |keys| {
         FastPayRecoveryCommitteeV1::from_public_keys_for_scheme(
             genesis.chain_id.clone(),
@@ -126,6 +127,11 @@ fn root_fastpay_admission_install_and_committee_ceiling() {
         )
     };
     let committee = build(roster.clone()).unwrap();
+    assert_eq!((committee.validators.len(), committee.quorum), (7, 5));
+    let eighth = ("validator-7".to_owned(), bytes_to_hex(&v.public_key));
+    let mut oversized = roster.clone();
+    oversized.push(eighth.clone());
+    assert!(build(oversized).unwrap_err().contains("committee size"));
     let mut ids: Vec<_> = roster.iter().map(|r| r.0.clone()).collect();
     ids.sort();
     let payload = FastPayRecoveryGovernancePayloadV1 {
@@ -159,9 +165,20 @@ fn root_fastpay_admission_install_and_committee_ceiling() {
         signature: proof(&council, GOVERNANCE_CONTEXT, &message),
     });
     batch.profile_approval = Some(approval);
-    verify_batch_approval(&genesis, &hash, &GovernanceState::new(16), &batch, 1).unwrap();
+    verify_batch_approval(&genesis, &hash, &GovernanceState::new(7), &batch, 1).unwrap();
     let mut ledger = LedgerState::new(vec![]);
     ledger.everyday_key_owners = Some(Default::default());
+    // An oversized root roster cannot even be hashed for council signatures.
+    // Inject the eighth member to independently exercise the install guard.
+    batch.fastpay_recovery_bootstraps[0]
+        .payload
+        .committee
+        .validators
+        .push(FastPayRecoveryValidatorV1 {
+            validator_id: eighth.0,
+            public_key_hex: eighth.1,
+            algorithm_id: ACTIVE.algorithm_id().into(),
+        });
     assert!(
         postfiat_execution::execute_fastpay_recovery_governance_update_v1(
             &mut ledger,
@@ -169,15 +186,29 @@ fn root_fastpay_admission_install_and_committee_ceiling() {
             1
         )
         .unwrap_err()
-        .contains("cap of 16")
+        .contains("cap of 7")
     );
     assert!(ledger.fastpay_recovery_committees.is_empty());
-    for i in 17..23 {
-        let key = signature::keygen(ACTIVE).unwrap();
-        roster.push((format!("validator-{i}"), bytes_to_hex(&key.public_key)));
-    }
-    assert_eq!(build(roster[..22].to_vec()).unwrap().validators.len(), 22);
-    assert!(build(roster).unwrap_err().contains("committee size"));
+    let legacy_pk = bytes_to_hex(
+        &signature::keygen(signature::SignatureScheme::MlDsa65)
+            .unwrap()
+            .public_key,
+    );
+    let legacy = |count| {
+        FastPayRecoveryCommitteeV1::from_public_keys(
+            genesis.chain_id.clone(),
+            hash.clone(),
+            genesis.protocol_version,
+            1,
+            2,
+            50,
+            (0..count)
+                .map(|i| (format!("legacy-{i}"), legacy_pk.clone()))
+                .collect(),
+        )
+    };
+    assert_eq!(legacy(128).unwrap().validators.len(), 128);
+    assert!(legacy(129).unwrap_err().contains("committee size"));
 }
 
 fn registered_members(dir: &Path) -> Vec<(String, signature::SignatureKeyPair)> {
@@ -199,16 +230,27 @@ fn registered_members(dir: &Path) -> Vec<(String, signature::SignatureKeyPair)> 
         .collect()
 }
 
+fn max_memos() -> Vec<PaymentMemo> {
+    vec![
+        PaymentMemo {
+            memo_type: "aa".repeat(32),
+            memo_format: "bb".repeat(32),
+            memo_data: "cc".repeat(64)
+        };
+        4
+    ]
+}
+
 #[test]
-fn root_fastpay_maximum_and_first_illegal_order() {
+fn root_fastpay_maximum_all_seven_responses_and_first_illegal_order() {
     use postfiat_node::{owned_apply_v3_typed, owned_sign_v3_typed, FastPayApplyOutcomeV3};
     let root = unique_root();
     fs::create_dir_all(&root).unwrap();
-    let (dir, genesis, chain_domain, _, key, _, inputs, _) =
-        setup_seeded_root_chain(&root, "size", 16, &make_committee_members(16), 65);
+    let (dir, genesis, chain_domain, faucet, key, _, inputs, receiver) =
+        setup_seeded_root_chain(&root, "size", 7, &make_committee_members(7), 17);
     let members = registered_members(&dir);
     let committee = build_committee(&genesis, &members, 1, 50);
-    assert_eq!((members.len(), committee.quorum), (16, 11));
+    assert_eq!((members.len(), committee.quorum), (7, 5));
     let store = NodeStore::new(&dir);
     let mut base = store.read_ledger().unwrap();
     base.fastpay_recovery_committees = vec![committee.clone()];
@@ -251,22 +293,15 @@ fn root_fastpay_maximum_and_first_illegal_order() {
     let options = || NodeOptions {
         data_dir: dir.clone(),
     };
-    for count in [65, 64] {
-        let memos = vec![
-            PaymentMemo {
-                memo_type: "aa".repeat(32),
-                memo_format: "bb".repeat(32),
-                memo_data: "cc".repeat(64)
-            };
-            4
-        ];
+    for count in [17, 16] {
         let reveal = build_signed_reveal(
             &key,
             &committee,
             &members,
             inputs[..count].to_vec(),
             &recipients,
-            memos,
+            "PFT",
+            max_memos(),
             4,
             6,
             9,
@@ -283,7 +318,7 @@ fn root_fastpay_maximum_and_first_illegal_order() {
             owner_signature_hex: cert.owner_signature_hex.clone(),
             owner_pubkey_hex: cert.owner_pubkey_hex.clone(),
         };
-        if count == 65 {
+        if count == 17 {
             let message = owned_transfer_v3_signing_bytes(&cert.order);
             let owner_context = root_accounts::everyday_lane_context(
                 OWNED_TRANSFER_CONTEXT_V3,
@@ -331,9 +366,33 @@ fn root_fastpay_maximum_and_first_illegal_order() {
         }
         cert.votes = members
             .iter()
-            .take(committee.quorum)
+            .rev()
             .map(|(id, _)| owned_sign_v3_typed(options(), signed.clone(), id).unwrap())
             .collect();
+        assert_eq!(cert.votes.len(), 7);
+        let reveal_tx = build_fastpay_recovery_filing(
+            &committee,
+            FastLanePrimaryOperationV1::FastPayRecoveryReveal {
+                certificate: FastPayCertificateV1::Transfer(cert),
+            },
+        )
+        .unwrap();
+        let FastLanePrimaryOperationV1::FastPayRecoveryReveal {
+            certificate: FastPayCertificateV1::Transfer(cert),
+        } = reveal_tx.operation.clone()
+        else {
+            unreachable!()
+        };
+        let expected_ids: Vec<_> = members[..5].iter().map(|(id, _)| id).collect();
+        assert_eq!(
+            cert.votes
+                .iter()
+                .map(|v| &v.validator_id)
+                .collect::<Vec<_>>(),
+            expected_ids
+        );
+        let cancel_dir = root.join("cancel");
+        copy_dir_recursive(&dir, &cancel_dir);
         let ack = owned_apply_v3_typed(options(), cert.clone(), &members[0].0).unwrap();
         let FastPayApplyOutcomeV3::Ack(ack) = ack else {
             panic!("missing ack")
@@ -344,7 +403,11 @@ fn root_fastpay_maximum_and_first_illegal_order() {
         ));
         let envelope = FastPayCertificateV1::Transfer(cert.clone());
         let mut revealed = base.clone();
-        record_fastpay_recovery_reveal_v2(&mut revealed, envelope.clone(), context, 7).unwrap();
+        let receipt = execute_fastlane_primary_transaction(&mut revealed, &reveal_tx, 7);
+        assert!(
+            receipt.accepted && receipt.code == "fastpay_recovery_certificate_revealed",
+            "{receipt:?}"
+        );
         let tagged = FastPaySignedOrderV1::Transfer(signed.clone());
         let mut cancel = FastPayRecoveryDecisionRequestV1 {
             schema: FASTPAY_RECOVERY_DECISION_REQUEST_SCHEMA_V1.into(),
@@ -353,33 +416,62 @@ fn root_fastpay_maximum_and_first_illegal_order() {
             cancel_attestations: vec![],
         };
         execute_fastpay_recovery_decision_v2(&mut revealed, &cancel, context, 9).unwrap();
-        for (id, k) in members.iter().take(committee.quorum) {
-            let mut attestation = FastPayCancelAttestationV1 {
-                schema: FASTPAY_CANCEL_ATTESTATION_SCHEMA_V1.into(),
-                domain: domain.clone(),
-                committee_epoch: 1,
-                lock_id: cert.order.recovery.lock_id.clone(),
-                inputs: cert.order.inputs.clone(),
-                validator_id: id.clone(),
-                signature_hex: String::new(),
-            };
-            attestation.signature_hex = bytes_to_hex(
-                &signature::sign(
-                    EVERYDAY,
-                    &k.private_key,
-                    FASTPAY_CANCEL_ATTESTATION_CONTEXT_V1,
-                    &attestation.signing_bytes().unwrap(),
+        // Advance the independent, unapplied branch beyond expiry for real validator attestations.
+        while NodeStore::new(&cancel_dir).read_chain_tip().unwrap().height
+            <= cert.order.recovery.expires_at_height
+        {
+            submit_ordinary_transfer(&cancel_dir, &genesis, &faucet, &key, &receiver);
+            let path = cancel_dir.join("advance.json");
+            postfiat_node::create_mempool_batch(postfiat_node::MempoolBatchOptions {
+                data_dir: cancel_dir.clone(),
+                batch_file: path.clone(),
+                max_transactions: 1,
+            })
+            .unwrap();
+            let receipts = postfiat_node::apply_batch(postfiat_node::ApplyBatchOptions {
+                data_dir: cancel_dir.clone(),
+                certificate_file: Some(batch_certificate(&cancel_dir, &path)),
+                batch_file: path,
+            })
+            .unwrap();
+            assert!(receipts[0].accepted);
+        }
+        for (id, _) in members.iter().rev() {
+            cancel.cancel_attestations.push(
+                postfiat_node::owned_cancel_attest_v3_typed(
+                    NodeOptions {
+                        data_dir: cancel_dir.clone(),
+                    },
+                    tagged.clone(),
+                    id,
                 )
                 .unwrap(),
             );
-            cancel.cancel_attestations.push(attestation);
         }
-        let fence =
-            execute_fastpay_recovery_decision_v2(&mut base.clone(), &cancel, context, 9).unwrap();
-        assert!(matches!(
-            fence.decision,
-            FastPayRecoveryDecisionV1::Cancelled
-        ));
+        assert_eq!(cancel.cancel_attestations.len(), 7);
+        let cancel_tx = build_fastpay_recovery_filing(
+            &committee,
+            FastLanePrimaryOperationV1::FastPayRecoveryDecision { request: cancel },
+        )
+        .unwrap();
+        let FastLanePrimaryOperationV1::FastPayRecoveryDecision { request: cancel } =
+            &cancel_tx.operation
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            cancel
+                .cancel_attestations
+                .iter()
+                .map(|a| &a.validator_id)
+                .collect::<Vec<_>>(),
+            expected_ids
+        );
+        let receipt = execute_fastlane_primary_transaction(&mut base.clone(), &cancel_tx, 9);
+        assert!(
+            receipt.accepted && receipt.code == "fastpay_recovery_cancelled",
+            "{receipt:?}"
+        );
         let frame = |payload| {
             let req = FastPayRpcV2Request {
                 request_id: 1,
@@ -398,25 +490,134 @@ fn root_fastpay_maximum_and_first_illegal_order() {
         let order_size = tagged.canonical_bytes().unwrap().len();
         let cert_size = envelope.canonical_bytes().unwrap().len();
         let decision_size = cancel.canonical_bytes().unwrap().len();
-        println!("N=16 q=11 inputs=64 outputs=8 memos=4 memo_bytes=512 signed_order={order_size} certificate={cert_size} decision={decision_size} sign_frame={order_frame} apply_frame={cert_frame}");
-        let reveal_tx = FastLanePrimaryTransactionV1 {
-            operation: FastLanePrimaryOperationV1::FastPayRecoveryReveal {
-                certificate: envelope,
-            },
-        };
-        let cancel_tx = FastLanePrimaryTransactionV1 {
-            operation: FastLanePrimaryOperationV1::FastPayRecoveryDecision { request: cancel },
-        };
-        let reveal_filing = reveal_tx.canonical_bytes().map(|bytes| bytes.len());
-        let cancel_filing = cancel_tx.canonical_bytes().map(|bytes| bytes.len());
-        println!("reveal_filing={reveal_filing:?} cancel_filing={cancel_filing:?}");
-        assert!(
-            matches!(reveal_filing, Ok(size) if size <= 131_072)
-                && matches!(cancel_filing, Ok(size) if size <= 131_072),
-            "both recovery filings must fit in 131,072 bytes"
-        );
+        let reveal_bytes = reveal_tx.canonical_bytes().unwrap().len();
+        let cancel_bytes = cancel_tx.canonical_bytes().unwrap().len();
+        println!("N=7 q=5 responses=7 inputs=16 outputs=8 memos=4 memo_bytes=512 signed_order={order_size} certificate={cert_size} decision={decision_size} sign_frame={order_frame} apply_frame={cert_frame} reveal_filing={reveal_bytes} cancel_filing={cancel_bytes}");
+        assert!(reveal_bytes <= 131_072 && cancel_bytes <= 131_072);
     }
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn root_fastpay_long_validator_ids_encode_with_a_valid_distinct_quorum() {
+    let genesis = Genesis::new_with_validator_count("c".repeat(128), 7);
+    let mut members = make_committee_members(7);
+    for (i, (id, _)) in members.iter_mut().enumerate() {
+        *id = format!("{}{i}", "v".repeat(254));
+        assert_eq!(id.len(), 255);
+    }
+    let committee = build_committee(&genesis, &members, 1, 50);
+    let key = EverydayBackup::generate().unwrap();
+    let recipients: Vec<_> = (0..8)
+        .map(|_| {
+            bytes_to_hex(
+                &EverydayBackup::generate()
+                    .unwrap()
+                    .restore()
+                    .unwrap()
+                    .public_key,
+            )
+        })
+        .collect();
+    let inputs = (0..16)
+        .map(|i| OwnedObjectRef {
+            id: format!("{i:096x}"),
+            version: 1,
+        })
+        .collect();
+    let reveal = build_signed_reveal(
+        &key,
+        &committee,
+        &members,
+        inputs,
+        &recipients,
+        &"a".repeat(96),
+        max_memos(),
+        4,
+        6,
+        9,
+        7,
+    );
+    let FastLanePrimaryOperationV1::FastPayRecoveryReveal {
+        certificate: FastPayCertificateV1::Transfer(mut cert),
+    } = reveal.operation
+    else {
+        unreachable!()
+    };
+    let signed = FastPaySignedOrderV1::Transfer(SignedOwnedTransferOrderV3 {
+        order: cert.order.clone(),
+        owner_pubkey_hex: cert.owner_pubkey_hex.clone(),
+        owner_signature_hex: cert.owner_signature_hex.clone(),
+    });
+    let mut attestations = Vec::new();
+    for (id, key) in members.iter().rev() {
+        let mut a = FastPayCancelAttestationV1 {
+            schema: FASTPAY_CANCEL_ATTESTATION_SCHEMA_V1.into(),
+            domain: committee.certificate_domain(),
+            committee_epoch: 1,
+            lock_id: signed.recovery().lock_id.clone(),
+            inputs: signed.inputs().to_vec(),
+            validator_id: id.clone(),
+            signature_hex: String::new(),
+        };
+        a.signature_hex = bytes_to_hex(
+            &signature::sign(
+                EVERYDAY,
+                &key.private_key,
+                FASTPAY_CANCEL_ATTESTATION_CONTEXT_V1,
+                &a.signing_bytes().unwrap(),
+            )
+            .unwrap(),
+        );
+        attestations.push(a);
+    }
+    let make_reveal = |cert| {
+        build_fastpay_recovery_filing(
+            &committee,
+            FastLanePrimaryOperationV1::FastPayRecoveryReveal {
+                certificate: FastPayCertificateV1::Transfer(cert),
+            },
+        )
+    };
+    let make_cancel = |attestations| {
+        build_fastpay_recovery_filing(
+            &committee,
+            FastLanePrimaryOperationV1::FastPayRecoveryDecision {
+                request: FastPayRecoveryDecisionRequestV1 {
+                    schema: FASTPAY_RECOVERY_DECISION_REQUEST_SCHEMA_V1.into(),
+                    signed_order: signed.clone(),
+                    submitted_at_height: 9,
+                    cancel_attestations: attestations,
+                },
+            },
+        )
+    };
+    let reveal = make_reveal(cert.clone()).unwrap();
+    let cancel = make_cancel(attestations.clone()).unwrap();
+    let reveal_bytes = reveal.canonical_bytes().unwrap().len();
+    let cancel_bytes = cancel.canonical_bytes().unwrap().len();
+    println!("N=7 q=5 inputs=16 validator_id_bytes=255 chain_id_bytes=128 asset_bytes=96 reveal_filing={reveal_bytes} cancel_filing={cancel_bytes}");
+    assert!(reveal_bytes <= 131_072 && cancel_bytes <= 131_072);
+
+    // Six distinct valid replies still yield the same filing with shuffled, repeated and bad replies.
+    cert.votes.pop();
+    cert.votes.reverse();
+    let mut bad_vote = cert.votes.last().unwrap().clone();
+    bad_vote.signature_hex = "00".repeat(EVERYDAY.signature_len());
+    cert.votes.push(bad_vote);
+    cert.votes.push(cert.votes[0].clone());
+    assert_eq!(make_reveal(cert.clone()).unwrap(), reveal);
+    attestations.remove(0);
+    let mut wrong_lock = attestations.last().unwrap().clone();
+    wrong_lock.lock_id = "00".repeat(48);
+    attestations.push(wrong_lock);
+    attestations.push(attestations[0].clone());
+    attestations.reverse();
+    assert_eq!(make_cancel(attestations.clone()).unwrap(), cancel);
+    cert.votes.truncate(4);
+    assert!(make_reveal(cert).is_err());
+    attestations.truncate(4);
+    assert!(make_cancel(attestations).is_err());
 }
 
 #[test]
@@ -440,6 +641,7 @@ fn root_fastpay_six_signers_stop_at_retirement() {
             &members,
             inputs.clone(),
             &[],
+            "PFT",
             vec![],
             3,
             expires,

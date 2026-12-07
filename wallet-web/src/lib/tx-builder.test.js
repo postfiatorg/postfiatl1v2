@@ -1385,6 +1385,54 @@ test('recoverFastPay orders bounded cancellation for a partial lock and never ac
   assert.deepEqual(submitted.operation.request.signed_order, signedOrder);
 });
 
+test('root recovery submits and identifies the SDK filing using the attesting epoch after rotation', async () => {
+  const validators = Array.from({ length: 7 }, (_, i) => ({ validator_id: `v${i}` }));
+  const committee = epoch => ({ committee_epoch: epoch, valid_from_height: epoch === 1 ? 1 : 11,
+    new_orders_through_height: epoch === 1 ? 10 : 20, validators, quorum: 5 });
+  const certificate = { order: { recovery: { owner_key_epoch: 0, committee_epoch: 1, lock_id: 'lock',
+    expires_at_height: 6, recovery_closes_at_height: 10 } }, votes: validators };
+  const requests = [];
+  let height = 7;
+  let submitted;
+  const rpc = {
+    async fastpayRecoveryCommittee(epoch) {
+      return epoch <= 2 ? { ok: true, result: { committee: committee(epoch), height } }
+        : { ok: false, error: { code: 'fastpay_recovery_committee_unknown_epoch' } };
+    },
+    async ownedRecoveryStatus() { return { ok: true, result: { status: 'open_or_unknown' } }; },
+    async ownedCancelAttestV3(_order, id, epoch) {
+      assert.equal(epoch, 2);
+      requests.push(id);
+      return { ok: true, result: { validator_id: id } };
+    },
+    async submitFastlanePrimary(json) { submitted = json; return { ok: true, result: { tx_id: 'filing' } }; },
+  };
+  const epochs = [];
+  const wasm = {
+    wallet_build_fastpay_recovery_filing(roster, json) {
+      epochs.push(JSON.parse(roster).committee_epoch);
+      const tx = JSON.parse(json);
+      const op = tx.operation;
+      const responses = op.request ? op.request.cancel_attestations : op.certificate.certificate.votes;
+      assert.equal(responses.length, 7);
+      responses.length = 5;
+      return JSON.stringify(tx);
+    },
+    wallet_transaction_id(_kind, json) { assert.equal(json, submitted); return 'filing'; },
+  };
+  const builder = new TxBuilder(rpc, async () => wasm);
+  builder.pollReceipt = async tx_id => ({ tx_id, accepted: true,
+    code: height === 7 ? 'fastpay_recovery_certificate_revealed' : 'fastpay_recovery_cancelled' });
+  assert.equal((await builder.recoverFastPay({ certificate })).status, 'certificate_revealed');
+  assert.equal(JSON.parse(submitted).operation.certificate.certificate.votes.length, 5);
+  // After both order windows have ended, epoch 2 is still the cancellation witness.
+  height = 30;
+  assert.equal((await builder.recoverFastPay({ certificate })).status, 'cancelled');
+  assert.equal(JSON.parse(submitted).operation.request.cancel_attestations.length, 5);
+  assert.deepEqual(requests, validators.map(v => v.validator_id));
+  assert.deepEqual(epochs, [1, 2]);
+});
+
 test('sendOwnedTransfer collects FastPay quorum without waiting for slow validator', async () => {
   const calls = [];
   const validators = Array.from({ length: 6 }, (_, index) => ({ node_id: `validator-${index}` }));

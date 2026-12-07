@@ -1400,6 +1400,7 @@ mod root_profile_fastpay_tests {
             &members,
             vec![inputs[3].clone()],
             &[],
+            "PFT",
             vec![],
             3,
             4,
@@ -1873,35 +1874,27 @@ mod root_profile_fastpay_tests {
         fs::create_dir_all(&root_dir).unwrap();
 
         // --- 1. Canonical 131,072 vs 131,073 ---
-        let members = make_committee_members(16);
+        let members = make_committee_members(7);
         let (dir_base, _genesis, _domain, _root, key, committee, mut inputs, _receiver) =
-            setup_seeded_root_chain(&root_dir, "t4-canonical", 2, &members, 64);
+            setup_seeded_root_chain(&root_dir, "t4-canonical", 2, &members, 16);
 
-        let vote_count = 11;
-        let mut use_inputs = inputs.len();
-        let probe_len = loop {
-            let candidate = build_signed_reveal(
-                &key,
-                &committee,
-                &members,
-                inputs[..use_inputs].to_vec(),
-                &[],
-                vec![],
-                3,
-                4,
-                9,
-                vote_count,
-            );
-            match candidate.canonical_bytes() {
-                Ok(bytes) if bytes.len() <= FASTSWAP_MAX_INTENT_BYTES - 1 => break bytes.len(),
-                _ => {
-                    use_inputs -= 1;
-                }
-            }
-        };
-        let gap = FASTSWAP_MAX_INTENT_BYTES - probe_len;
+        let vote_count = committee.quorum;
+        let probe = build_signed_reveal(
+            &key,
+            &committee,
+            &members,
+            inputs.clone(),
+            &[],
+            "PFT",
+            vec![],
+            3,
+            4,
+            9,
+            vote_count,
+        );
+        let gap = FASTSWAP_MAX_INTENT_BYTES - probe.canonical_bytes().unwrap().len();
         // Vary a fixture object ID to hit the exact canonical encoder boundary.
-        let mut tuned_inputs = inputs[..use_inputs].to_vec();
+        let mut tuned_inputs = inputs.clone();
         tuned_inputs[0].id.push_str(&"a".repeat(gap));
         {
             let store_base = NodeStore::new(&dir_base);
@@ -1915,6 +1908,7 @@ mod root_profile_fastpay_tests {
             &members,
             tuned_inputs.clone(),
             &[],
+            "PFT",
             vec![],
             3,
             4,
@@ -1933,6 +1927,7 @@ mod root_profile_fastpay_tests {
             &members,
             over_inputs,
             &[],
+            "PFT",
             vec![],
             3,
             4,
@@ -2060,7 +2055,7 @@ mod root_profile_fastpay_tests {
         );
 
         // --- 2. FastPay v2 frame 131,072 vs 131,073 ---
-        let v2_members = make_committee_members(16);
+        let v2_members = &members;
         let v2_public = bytes_to_hex(&key.restore().unwrap().public_key);
         let make_v2_req = |extra_inputs: usize, pad_id: usize| {
             let mut req_inputs = vec![
@@ -2096,7 +2091,7 @@ mod root_profile_fastpay_tests {
                 memos: vec![],
             };
             order.recovery.lock_id = fastpay_transfer_lock_id_v1(&order);
-            let votes = v2_members[..16]
+            let votes = v2_members
                 .iter()
                 .map(|(id, _)| OwnedTransferVote {
                     validator_id: id.clone(),
@@ -2360,6 +2355,7 @@ mod root_profile_fastpay_tests {
             &members,
             vec![object],
             &[],
+            "PFT",
             vec![],
             3,
             4,

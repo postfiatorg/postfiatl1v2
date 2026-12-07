@@ -353,20 +353,26 @@ export class TxBuilder {
     if (!signedOrder || !recovery?.lock_id) {
       throw new Error('FastPay recovery requires the locally retained signed order');
     }
-    const [capabilities, statusResponse] = await Promise.all([
-      this.fastPayRecoveryCapabilities(),
+    const rootProfile = recovery.owner_key_epoch != null;
+    const [chain, statusResponse] = await Promise.all([
+      rootProfile ? this.rpc.fastpayRecoveryCommittee(recovery.committee_epoch) : this.fastPayRecoveryCapabilities(),
       this.rpc.ownedRecoveryStatus(recovery.lock_id),
     ]);
     const status = statusResponse?.ok ? statusResponse.result : null;
     if (status?.status === 'confirmed' || status?.status === 'cancelled') {
       return { status: status.status, recovery_status: status, receipt: null };
     }
-    const currentHeight = Number(capabilities.current_height);
+    if (rootProfile && !chain?.ok) throw new FastPayRecoveryPendingError(rpcErrorMessage(chain), pending);
+    const currentHeight = Number(rootProfile ? chain.result.height : chain.current_height);
     if (currentHeight <= Number(recovery.expires_at_height)) {
       throw new FastPayRecoveryPendingError(
         `FastPay recovery opens after height ${recovery.expires_at_height}`,
         pending,
       );
+    }
+    const wasm = await this.getWasm();
+    if (rootProfile && typeof wasm.wallet_build_fastpay_recovery_filing !== 'function') {
+      throw new FastPayRecoveryPendingError('Load the new-devnet-accounts wallet to file root-profile recovery', pending);
     }
     if (certificate && currentHeight < Number(recovery.recovery_closes_at_height)) {
       const reveal = {
@@ -378,14 +384,17 @@ export class TxBuilder {
           },
         },
       };
-      const submit = await this.rpc.submitFastlanePrimary(stringifyRpcJson(reveal));
+      const filingJson = rootProfile
+        ? wasm.wallet_build_fastpay_recovery_filing(stringifyRpcJson(chain.result.committee), stringifyRpcJson(reveal))
+        : stringifyRpcJson(reveal);
+      const submit = await this.rpc.submitFastlanePrimary(filingJson);
       if (!submit?.ok || !submit.result?.tx_id) {
         throw new FastPayRecoveryPendingError(
           `FastPay recovery reveal submit failed: ${rpcErrorMessage(submit)}`,
           pending,
         );
       }
-      const txId = submittedId(await this.getWasm(), 'fastlane_primary', stringifyRpcJson(reveal), submit.result);
+      const txId = submittedId(wasm, 'fastlane_primary', filingJson, submit.result);
       const receipt = await this.pollReceipt(txId, 30000);
       if (!hasAcceptedReceipt('reveal', receipt, txId)) {
         throw new FastPayRecoveryPendingError(
@@ -414,14 +423,44 @@ export class TxBuilder {
         },
       },
     };
-    const submit = await this.rpc.submitFastlanePrimary(stringifyRpcJson(decision));
+    let filingJson = stringifyRpcJson(decision);
+    if (rootProfile && status?.status !== 'certificate_revealed') {
+      if (submittedAtHeight < Number(recovery.recovery_closes_at_height)) {
+        throw new FastPayRecoveryPendingError('Waiting for the FastPay cancellation window', pending);
+      }
+      // A later committee may be the sole cancellation witness after rotation.
+      // Query installed epochs explicitly so a closed order window can still be recovered.
+      let committee = chain.result.committee;
+      while (Number(committee.new_orders_through_height) < submittedAtHeight) {
+        const nextEpoch = Number(committee.committee_epoch) + 1;
+        const next = await this.rpc.fastpayRecoveryCommittee(nextEpoch);
+        if (next?.error?.code === 'fastpay_recovery_committee_unknown_epoch') break;
+        if (!next?.ok || Number(next.result.committee.committee_epoch) !== nextEpoch) {
+          throw new FastPayRecoveryPendingError('Cannot resolve the FastPay attesting committee', pending);
+        }
+        if (Number(next.result.committee.valid_from_height) > submittedAtHeight) break;
+        committee = next.result.committee;
+      }
+      const orderJson = stringifyRpcJson(signedOrder);
+      const responses = await Promise.allSettled(committee.validators.map(
+        v => this.rpc.ownedCancelAttestV3(orderJson, v.validator_id, committee.committee_epoch),
+      ));
+      decision.operation.request.cancel_attestations = responses
+        .filter(r => r.status === 'fulfilled' && r.value?.ok).map(r => r.value.result);
+      try {
+        filingJson = wasm.wallet_build_fastpay_recovery_filing(stringifyRpcJson(committee), stringifyRpcJson(decision));
+      } catch (error) {
+        throw new FastPayRecoveryPendingError(String(error), pending);
+      }
+    }
+    const submit = await this.rpc.submitFastlanePrimary(filingJson);
     if (!submit?.ok || !submit.result?.tx_id) {
       throw new FastPayRecoveryPendingError(
         `FastPay recovery decision submit failed: ${rpcErrorMessage(submit)}`,
         pending,
       );
     }
-    const txId = submittedId(await this.getWasm(), 'fastlane_primary', stringifyRpcJson(decision), submit.result);
+    const txId = submittedId(wasm, 'fastlane_primary', filingJson, submit.result);
     const receipt = await this.pollReceipt(txId, 30000);
     if (!hasAcceptedReceipt('decision', receipt, txId)) {
       throw new FastPayRecoveryPendingError(
