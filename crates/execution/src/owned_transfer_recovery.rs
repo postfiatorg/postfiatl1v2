@@ -1685,7 +1685,7 @@ pub fn record_fastpay_recovery_reveal_v2(
     context: FastPayRecoveryVerificationContext<'_>,
     current_height: u64,
 ) -> Result<postfiat_types::FastPayRecoveryRevealV1, OwnedTransferError> {
-    if certificate.inputs().len() > postfiat_types::MAX_OWNED_INPUTS_PER_TRANSFER {
+    if certificate.inputs().len() > postfiat_types::fastpay_input_limit(ledger.everyday_key_owners.is_some()) {
         return Err(OwnedTransferError::ResourceLimitExceeded);
     }
     let recovery = certificate.recovery();
@@ -1810,7 +1810,7 @@ pub fn execute_fastpay_recovery_decision_v2(
         .validate_shape()
         .map_err(|_| OwnedTransferError::InvalidRecovery)?;
     let inputs = request.signed_order.inputs();
-    if inputs.len() > postfiat_types::MAX_OWNED_INPUTS_PER_TRANSFER {
+    if inputs.len() > postfiat_types::fastpay_input_limit(ledger.everyday_key_owners.is_some()) {
         return Err(OwnedTransferError::ResourceLimitExceeded);
     }
     if request.submitted_at_height != current_height
@@ -1981,7 +1981,7 @@ pub fn validate_fastpay_cancel_attestation_request_v1(
     current_height: u64,
 ) -> Result<(), OwnedTransferError> {
     if signed_order.inputs().is_empty()
-        || signed_order.inputs().len() > postfiat_types::MAX_OWNED_INPUTS_PER_TRANSFER
+        || signed_order.inputs().len() > postfiat_types::fastpay_input_limit(ledger.everyday_key_owners.is_some())
     {
         return Err(OwnedTransferError::ResourceLimitExceeded);
     }
@@ -2103,6 +2103,11 @@ pub fn execute_fastpay_recovery_governance_update_with_rules_v1(
     finalized_height: u64,
     committee_rules_v1_active: bool,
 ) -> Result<FastPayRecoveryGovernanceOutcomeV1, String> {
+    if ledger.everyday_key_owners.is_some()
+        && bootstrap.payload.committee.validators.len() > postfiat_types::FASTPAY_LAUNCH_COMMITTEE_CAP
+    {
+        return Err("FastPay committee exceeds the active validator cap of 16".into());
+    }
     bootstrap.validate_payload_binding_with_profile(ledger.everyday_key_owners.is_some())?;
     let expected = if ledger.everyday_key_owners.is_some() { postfiat_types::validator_profile::ACTIVE } else { postfiat_crypto_provider::SignatureScheme::MlDsa65 };
     if bootstrap.payload.committee.scheme()? != expected { return Err("FastPay committee suite differs from chain profile".into()); }

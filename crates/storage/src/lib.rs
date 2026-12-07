@@ -1096,11 +1096,7 @@ impl NodeStore {
             .jsonl_append_calls
             .fetch_add(1, Ordering::Relaxed);
         let payload = serde_json::to_vec(value).map_err(invalid_data)?;
-        enforce_serialized_size(
-            "JSONL record",
-            payload.len() as u64,
-            record_limit as u64,
-        )?;
+        enforce_serialized_size("JSONL record", payload.len() as u64, record_limit as u64)?;
         let on_disk_len = match fs::metadata(&path) {
             Ok(metadata) => metadata.len(),
             Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
@@ -1145,8 +1141,12 @@ impl NodeStore {
 
     fn jsonl_record_limit(&self, path: &Path) -> usize {
         if cfg!(feature = "new-devnet-accounts")
-            && path.file_name().is_some_and(|name| name == BLOCKS_APPEND_FILE)
-            && self.read_genesis().is_ok_and(|g| g.validator_profile.is_some())
+            && path
+                .file_name()
+                .is_some_and(|name| name == BLOCKS_APPEND_FILE)
+            && self
+                .read_genesis()
+                .is_ok_and(|g| g.validator_profile.is_some())
         {
             return postfiat_types::validator_profile::MAX_PROFILE_BLOCK_BYTES;
         }
@@ -1662,11 +1662,7 @@ impl NodeStore {
 
         let record_limit = self.jsonl_record_limit(path);
         let suffix_len = len.saturating_sub(head.byte_offset);
-        enforce_serialized_size(
-            "JSONL crash suffix",
-            suffix_len,
-            record_limit as u64 + 1,
-        )?;
+        enforce_serialized_size("JSONL crash suffix", suffix_len, record_limit as u64 + 1)?;
         let mut open_options = OpenOptions::new();
         open_options.read(true).write(!self.read_only);
         let mut file = open_options.open(path)?;

@@ -734,7 +734,7 @@ fn prepare_fastpay_transfer(
     if order.outputs.is_empty() {
         return Err(OwnedTransferError::EmptyOutputs);
     }
-    if order.inputs.len() > postfiat_types::MAX_OWNED_INPUTS_PER_TRANSFER
+    if order.inputs.len() > postfiat_types::fastpay_input_limit(ledger.everyday_key_owners.is_some())
         || order.outputs.len() > postfiat_types::MAX_OWNED_OUTPUTS_PER_TRANSFER
     {
         return Err(OwnedTransferError::ResourceLimitExceeded);
@@ -953,7 +953,7 @@ fn prepare_fastpay_unwrap(
     if order.asset != OWNED_NATIVE_ASSET {
         return Err(OwnedTransferError::UnsupportedAsset);
     }
-    if order.inputs.len() > postfiat_types::MAX_OWNED_INPUTS_PER_TRANSFER {
+    if order.inputs.len() > postfiat_types::fastpay_input_limit(ledger.everyday_key_owners.is_some()) {
         return Err(OwnedTransferError::ResourceLimitExceeded);
     }
     validate_owned_memos(&order.memos)?;

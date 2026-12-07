@@ -598,7 +598,12 @@ impl SignerGuard {
                 lock,
                 ..
             } => {
-                if inputs.is_empty() || inputs.len() > postfiat_types::MAX_OWNED_INPUTS_PER_TRANSFER
+                if inputs.is_empty()
+                    || inputs.len()
+                        > postfiat_types::fastpay_input_limit(
+                            public.algorithm_id
+                                == postfiat_types::validator_profile::ACTIVE.algorithm_id(),
+                        )
                 {
                     return Err(malformed(
                         "an order needs between one and the protocol's maximum inputs",
@@ -724,7 +729,12 @@ impl SignerGuard {
                 if validator_id != public.node_id {
                     return Err(malformed("the cancel attestation names another validator"));
                 }
-                if inputs.is_empty() || inputs.len() > postfiat_types::MAX_OWNED_INPUTS_PER_TRANSFER
+                if inputs.is_empty()
+                    || inputs.len()
+                        > postfiat_types::fastpay_input_limit(
+                            public.algorithm_id
+                                == postfiat_types::validator_profile::ACTIVE.algorithm_id(),
+                        )
                 {
                     return Err(malformed(
                         "a cancel attestation needs between one and the protocol's maximum inputs",

@@ -2601,7 +2601,11 @@ pub(super) fn check_asset_json_size(data_dir: &Path, len: usize, label: &str) ->
 }
 
 pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuoteReport> {
-    check_asset_json_size(&options.data_dir, options.operation_json.len(), "asset operation")?;
+    check_asset_json_size(
+        &options.data_dir,
+        options.operation_json.len(),
+        "asset operation",
+    )?;
     let operation: AssetTransactionOperation =
         serde_json::from_str(&options.operation_json).map_err(invalid_data)?;
     let store = NodeStore::new(&options.data_dir);

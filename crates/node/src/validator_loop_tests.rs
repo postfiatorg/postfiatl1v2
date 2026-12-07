@@ -3615,9 +3615,14 @@ fn prune_old_vote_request_artifacts_and_enter_height_keep_recent_and_inflight_fi
 
     if cfg!(feature = "new-devnet-accounts") {
         let path = requests_dir.join("large-qc.proposal.json");
-        std::fs::write(&path, serde_json::to_vec(&serde_json::json!({
-            "block_height": 1, "valid_qc": "x".repeat(1_400_000),
-        })).unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "block_height": 1, "valid_qc": "x".repeat(1_400_000),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
         prune_old_vote_request_artifacts(&vote_dir, 25, false);
         assert!(path.exists());
         prune_old_vote_request_artifacts(&vote_dir, 25, true);

@@ -193,7 +193,7 @@ fn exercise_epoch(transactional: bool, deposit_only: bool) {
         for (stop, accepted) in [(height + 2, true), (height + 1, false), (height, false)] {
             let mut ledger = base.clone();
             ledger.fastpay_recovery_policy.as_mut().unwrap().retired_schemes.insert(
-                postfiat_crypto_provider::ML_DSA_65_ALGORITHM.into(), stop,
+                EVERYDAY.algorithm_id().into(), stop,
             );
             let before = ledger.clone();
             let result = crate::execution_actions::execute_fastlane_primary_for_chain(&genesis, &mut ledger, &deposit_tx, height);

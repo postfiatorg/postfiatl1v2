@@ -964,7 +964,10 @@ fn resolve_published_swap(
     )
 }
 
-fn read_processed_swap_certificate(path: &Path, data_dir: &Path) -> io::Result<BlockCertificateFile> {
+fn read_processed_swap_certificate(
+    path: &Path,
+    data_dir: &Path,
+) -> io::Result<BlockCertificateFile> {
     let limit = if cfg!(feature = "new-devnet-accounts")
         && fs::metadata(path)?.len() > MAX_PRIVATE_STATE_FILE_BYTES as u64
         && NodeStore::try_new_read_only(data_dir)
@@ -2452,10 +2455,18 @@ fn validate_private_file(path: &Path, label: &str) -> io::Result<()> {
 }
 
 fn read_bounded_file(path: &Path, maximum_bytes: usize, label: &str) -> io::Result<Vec<u8>> {
-    read_file_with_bound(path, maximum_bytes, &format!("{label} exceeds its configured size bound"))
+    read_file_with_bound(
+        path,
+        maximum_bytes,
+        &format!("{label} exceeds its configured size bound"),
+    )
 }
 
-fn read_file_with_bound(path: &Path, maximum_bytes: usize, size_error: &str) -> io::Result<Vec<u8>> {
+fn read_file_with_bound(
+    path: &Path,
+    maximum_bytes: usize,
+    size_error: &str,
+) -> io::Result<Vec<u8>> {
     let mut file = File::open(path)?;
     if file.metadata()?.len() > maximum_bytes as u64 {
         return Err(io::Error::new(
@@ -3265,7 +3276,9 @@ mod tests {
             let mut genesis = postfiat_types::Genesis::new("certificate-size");
             genesis.root_account_hash = Some(postfiat_types::root_accounts::ChainHash::Sha3_384);
             registrations::register(&mut genesis).unwrap();
-            NodeStore::new(&profile_dir).write_genesis(&genesis).unwrap();
+            NodeStore::new(&profile_dir)
+                .write_genesis(&genesis)
+                .unwrap();
             assert_eq!(
                 read_processed_swap_certificate(&path, &profile_dir).unwrap(),
                 fixture.certificate

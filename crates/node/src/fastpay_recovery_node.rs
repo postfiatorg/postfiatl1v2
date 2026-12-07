@@ -2435,6 +2435,35 @@ fn ensure_fastpay_unanchored_count(pending: usize) -> io::Result<()> {
     Ok(())
 }
 
+/// Call with the ordered-commit lock held so retirement cannot race signing.
+fn check_fastpay_signing_height(
+    store: &NodeStore,
+    genesis: &Genesis,
+    ledger: &LedgerState,
+    height: u64,
+) -> io::Result<()> {
+    let Some(profile) = &genesis.validator_profile else {
+        return Ok(());
+    };
+    let scheme = postfiat_types::root_accounts::EVERYDAY;
+    let policy = fastpay_recovery_policy(ledger)?;
+    if policy
+        .retired_schemes
+        .get(scheme.algorithm_id())
+        .is_some_and(|stop| height >= *stop)
+        || profile
+            .epoch_at(&store.read_governance()?.validator_changes, height)
+            .map_err(fastpay_invalid_data)?
+            .scheme
+            != scheme
+    {
+        return Err(fastpay_invalid_data(
+            "FastPay signing stopped at everyday suite retirement",
+        ));
+    }
+    Ok(())
+}
+
 pub fn owned_sign_v3(
     options: NodeOptions,
     signed_order_json: &str,
@@ -2462,6 +2491,7 @@ pub fn owned_sign_v3_typed(
     let state = load_fastpay_state(&store, false)?;
     ensure_fastpay_unanchored_count(state.pending_unanchored_count)?;
     let height = state.height;
+    check_fastpay_signing_height(&store, &state.genesis, &state.ledger, height)?;
     let committee = fastpay_recovery_committee(
         &state.ledger,
         signed.order.recovery.committee_epoch,
@@ -2547,6 +2577,7 @@ pub fn owned_unwrap_sign_v3(
     let _mutation_lock = store.lock_ordered_commit()?;
     let state = load_fastpay_state(&store, false)?;
     let height = state.height;
+    check_fastpay_signing_height(&store, &state.genesis, &state.ledger, height)?;
     let committee = fastpay_recovery_committee(
         &state.ledger,
         signed.order.recovery.committee_epoch,
@@ -2648,6 +2679,12 @@ pub fn owned_cancel_attest_v3_typed(
     let _mutation_lock = store.lock_ordered_commit()?;
     let state = load_fastpay_state(&store, false)?;
     let height = state.height;
+    check_fastpay_signing_height(
+        &store,
+        &state.genesis,
+        &state.ledger,
+        height.max(signed.recovery().recovery_closes_at_height),
+    )?;
     let policy = fastpay_recovery_policy(&state.ledger)?;
     let recovery = signed.recovery().clone();
     let order_committee = fastpay_recovery_committee(
@@ -3128,6 +3165,7 @@ pub(super) fn owned_apply_v3_with_result(
     let _mutation_lock = store.lock_ordered_commit()?;
     let state = load_fastpay_state(&store, true)?;
     let height = state.height;
+    check_fastpay_signing_height(&store, &state.genesis, &state.ledger, height)?;
     let committee = fastpay_recovery_committee(
         &state.ledger,
         certificate.order.recovery.committee_epoch,
@@ -3270,6 +3308,7 @@ pub(super) fn owned_unwrap_apply_v3_with_result(
     let _mutation_lock = store.lock_ordered_commit()?;
     let state = load_fastpay_state(&store, true)?;
     let height = state.height;
+    check_fastpay_signing_height(&store, &state.genesis, &state.ledger, height)?;
     let committee = fastpay_recovery_committee(
         &state.ledger,
         certificate.order.recovery.committee_epoch,
@@ -3621,6 +3660,7 @@ pub fn owned_fence_status_v3(
         }
     }
     let ledger = store.read_ledger()?;
+    check_fastpay_signing_height(&store, &genesis, &ledger, tip.height)?;
     let certified = certified_fastpay_fence(&store, &ledger, lock_id)?;
     let committee = match &certified {
         Some((fence, _)) => {
@@ -3671,9 +3711,6 @@ pub fn owned_fence_status_v3(
         status.operation = Some(fence.operation);
         status.anchored_at_or_before_height = Some(height);
     }
-    // Every signed byte is fixed; sign outside the lock so a flood of reads
-    // does not hold up block commits.
-    drop(commit_lock);
     let signing_bytes = status.signing_bytes().map_err(fastpay_invalid_data)?;
     let payload = serde_json::to_string(&status).map_err(invalid_data)?;
     status.signature_hex = bytes_to_hex(
@@ -3697,6 +3734,7 @@ pub fn owned_fence_status_v3(
             }
         })?,
     );
+    drop(commit_lock);
     status.validate_shape().map_err(fastpay_invalid_data)?;
     let mut cache = fastpay_fence_status_cache()
         .lock()

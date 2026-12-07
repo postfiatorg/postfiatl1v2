@@ -52,6 +52,25 @@ pub const MAX_FASTPAY_VERSION_FENCES: usize = 65_536;
 pub const MAX_FASTPAY_PRE_STATE_EFFECTS_PER_BLOCK: usize = 64;
 pub const MAX_FASTPAY_RECOVERY_COMMITTEES: usize = 64;
 pub const MAX_FASTPAY_RECOVERY_VALIDATORS: usize = 128;
+/// The active validator set is the FastPay committee under the launch rules.
+pub const FASTPAY_LAUNCH_COMMITTEE_CAP: usize = 16;
+pub const FASTPAY_PROFILE_COMMITTEE_CEILING: usize = 22;
+
+pub fn fastpay_input_limit(root_profile: bool) -> usize {
+    if root_profile {
+        64
+    } else {
+        MAX_OWNED_INPUTS_PER_TRANSFER
+    }
+}
+
+fn fastpay_voter_limit(root_profile: bool) -> usize {
+    if root_profile {
+        FASTPAY_PROFILE_COMMITTEE_CEILING
+    } else {
+        MAX_FASTPAY_RECOVERY_VALIDATORS
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -253,7 +272,8 @@ impl FastPayRecoveryCommitteeV1 {
     pub fn root_preimage(&self) -> Result<Vec<u8>, String> {
         let version = self.commitment_version()?;
         if self.validators.is_empty()
-            || self.validators.len() > MAX_FASTPAY_RECOVERY_VALIDATORS
+            || self.validators.len() > fastpay_voter_limit(self.validators.first().is_some_and(|v|
+                v.algorithm_id == crate::validator_profile::ACTIVE.algorithm_id()))
             || self.chain_id.is_empty()
             || validate_lower_hex_len("fastpay_committee.genesis_hash", &self.genesis_hash, 96)
                 .is_err()
@@ -1061,7 +1081,7 @@ pub struct OwnedTransferCertificateV3 {
 
 impl OwnedTransferCertificateV3 {
     pub fn validate_commitment_shape(&self) -> Result<(), String> {
-        validate_fastpay_certificate_voters(self.votes.iter().map(|vote| vote.validator_id.as_str()))
+        validate_fastpay_certificate_voters(self.votes.iter().map(|vote| vote.validator_id.as_str()), self.order.recovery.owner_key_epoch.is_some())
     }
 }
 
@@ -1099,15 +1119,16 @@ pub struct OwnedUnwrapCertificateV3 {
 
 impl OwnedUnwrapCertificateV3 {
     pub fn validate_commitment_shape(&self) -> Result<(), String> {
-        validate_fastpay_certificate_voters(self.votes.iter().map(|vote| vote.validator_id.as_str()))
+        validate_fastpay_certificate_voters(self.votes.iter().map(|vote| vote.validator_id.as_str()), self.order.recovery.owner_key_epoch.is_some())
     }
 }
 
 /// Shared by admission and V2 commitments; arrival order is not a shape constraint.
 fn validate_fastpay_certificate_voters<'a>(
     voters: impl ExactSizeIterator<Item = &'a str>,
+    root_profile: bool,
 ) -> Result<(), String> {
-    if voters.len() > MAX_FASTPAY_RECOVERY_VALIDATORS {
+    if voters.len() > fastpay_voter_limit(root_profile) {
         return Err("FastPay retained certificate exceeds the validator bound".to_string());
     }
     if voters.len() == 0 {
@@ -1209,7 +1230,7 @@ impl FastPayRecoveryDecisionRequestV1 {
         if self.schema != FASTPAY_RECOVERY_DECISION_REQUEST_SCHEMA_V1
             || self.submitted_at_height == 0
             || self.signed_order.inputs().is_empty()
-            || self.cancel_attestations.len() > MAX_FASTPAY_RECOVERY_VALIDATORS
+            || self.cancel_attestations.len() > fastpay_voter_limit(self.signed_order.recovery().owner_key_epoch.is_some())
         {
             return Err("FastPay recovery decision request shape is invalid".to_string());
         }

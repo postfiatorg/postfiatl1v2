@@ -1016,12 +1016,17 @@ fn handle_rpc_serve_connection(
     let mut in_process_read_used = false;
     let mut in_process_read_cache_hit = false;
     let selected = context.validator_profile;
-    let mut response = if context.root_accounts && method.starts_with("owned_") && line.len() > postfiat_rpc_sdk::MAX_RPC_FASTLANE_PRIMARY_JSON_BYTES + 8192 {
-        rpc_serve_error_response(&id, "rpc_request_too_large", "FastPay request exceeds the JSON frame limit")
-    } else if selected && !method.starts_with("owned_") && !postfiat_rpc_sdk::is_committee_rpc_method(&method)
-        && !postfiat_rpc_sdk::is_large_profile_submission(&method)
-        && line.len() > postfiat_types::root_accounts::MAX_ROOT_RPC_BYTES {
-        rpc_serve_error_response(&id, "rpc_request_too_large", "profile request exceeds the account frame limit")
+    let fastpay_json = postfiat_rpc_sdk::is_fastpay_rpc_method(&method);
+    let request_limit = if fastpay_json {
+        Some(postfiat_rpc_sdk::FASTPAY_RPC_JSON_FRAME_LIMIT)
+    } else if postfiat_rpc_sdk::is_committee_rpc_method(&method)
+        || postfiat_rpc_sdk::is_large_profile_submission(&method) {
+        None
+    } else {
+        Some(postfiat_types::root_accounts::MAX_ROOT_RPC_BYTES)
+    };
+    let mut response = if selected && request_limit.is_some_and(|limit| line.len() > limit) {
+        rpc_serve_error_response(&id, "rpc_request_too_large", "profile request exceeds the method frame limit")
     } else if let Err(error) = request.validate_for_profiles(context.root_accounts, selected) {
         rpc_serve_error_response(&id, "rpc_protocol_error", &error.to_string())
     } else if rpc_value_contains_key_material(&request.params) {
@@ -2086,7 +2091,14 @@ fn handle_rpc_serve_connection(
         }
     }
     let (response, written) = match reader.get_ref().writer() {
-        Ok(mut writer) => write_rpc_serve_response(&mut writer, response, context.validator_profile),
+        Ok(mut writer) => {
+            let limit = if context.root_accounts && fastpay_json {
+                postfiat_rpc_sdk::FASTPAY_RPC_JSON_FRAME_LIMIT as u64
+            } else {
+                transport_frame_limit_for_profile(context.validator_profile)
+            };
+            write_rpc_serve_response(&mut writer, response, limit)
+        }
         Err(_) => (response, false),
     };
     if !written {
@@ -2182,8 +2194,7 @@ fn rpc_serve_connection_must_close(event: &RpcServeEventRecord) -> bool {
 /// so the caller reads an error rather than waiting for its idle timeout and
 /// the connection stays usable. Returns the response and whether its whole
 /// line was written.
-fn write_rpc_serve_response<W: Write>(stream: &mut W, response: RpcResponse, profile: bool) -> (RpcResponse, bool) {
-    let limit = transport_frame_limit_for_profile(profile);
+fn write_rpc_serve_response<W: Write>(stream: &mut W, response: RpcResponse, limit: u64) -> (RpcResponse, bool) {
     let size = match serde_json::to_vec(&response) {
         Ok(mut json) if (json.len() as u64) < limit => {
             json.push(b'\n');
@@ -6763,7 +6774,7 @@ mod oversized_reply_tests {
         response.error = None;
         response.result = Some(serde_json::json!({"blocks": ["a".repeat(2_826_861), "b".repeat(2_826_861)]}));
         let mut frame = Vec::new();
-        let (returned, written) = write_rpc_serve_response(&mut frame, response, true);
+        let (returned, written) = write_rpc_serve_response(&mut frame, response, transport_frame_limit_for_profile(true));
         assert!(returned.ok && written);
         let line = super::read_transport_line_from(&frame[..], "profile blocks",
             postfiat_types::validator_profile::MAX_PROFILE_FRAME_BYTES as u64).map_err(TransportLineReadError::into_message).unwrap();
@@ -6773,9 +6784,9 @@ mod oversized_reply_tests {
     #[test]
     fn a_write_that_fails_half_way_is_reported_and_closes_the_connection() {
         let response = rpc_serve_error_response("half", "rpc_internal", "x");
-        let (_, written) = write_rpc_serve_response(&mut FailsHalfWay(10), response.clone(), false);
+        let (_, written) = write_rpc_serve_response(&mut FailsHalfWay(10), response.clone(), transport_frame_limit_for_profile(false));
         assert!(!written);
-        let (_, written) = write_rpc_serve_response(&mut Vec::new(), response.clone(), false);
+        let (_, written) = write_rpc_serve_response(&mut Vec::new(), response.clone(), transport_frame_limit_for_profile(false));
         assert!(written);
         let event = |code: &str| {
             let response = rpc_serve_error_response("e", code, "x");

@@ -1808,7 +1808,9 @@ pub fn verify_finalized_checkpoint(
     }
 
     if !checkpoint_header_roots_match(
-        genesis.validator_profile.is_some(), &committed, &checkpoint.header,
+        genesis.validator_profile.is_some(),
+        &committed,
+        &checkpoint.header,
     ) {
         let message = if genesis.validator_profile.is_some() {
             "finalized checkpoint header commitment mismatch"

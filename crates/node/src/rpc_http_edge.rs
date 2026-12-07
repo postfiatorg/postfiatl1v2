@@ -434,7 +434,11 @@ fn write_error(stream: &mut TcpStream, status: u16, code: &str, message: &str) {
 }
 
 /// One request line to the loopback `rpc-serve`, one reply line back.
-fn forward(options: &RpcHttpEdgeOptions, request_line: &str) -> Result<String, String> {
+fn forward(
+    options: &RpcHttpEdgeOptions,
+    method: &str,
+    request_line: &str,
+) -> Result<String, String> {
     let timeout = Duration::from_millis(options.timeout_ms);
     let mut upstream = TcpStream::connect((options.upstream_host.as_str(), options.upstream_port))
         .map_err(|error| format!("connect: {error}"))?;
@@ -446,11 +450,15 @@ fn forward(options: &RpcHttpEdgeOptions, request_line: &str) -> Result<String, S
         .and_then(|()| upstream.flush())
         .map_err(|error| format!("write: {error}"))?;
     let mut reply = String::new();
-    BufReader::new(upstream.take(if options.validator_profile {
-        postfiat_types::validator_profile::MAX_PROFILE_FRAME_BYTES as u64
-    } else {
-        MAX_UPSTREAM_REPLY_BYTES
-    }))
+    BufReader::new(upstream.take(
+        if options.validator_profile && postfiat_rpc_sdk::is_fastpay_rpc_method(method) {
+            postfiat_rpc_sdk::FASTPAY_RPC_JSON_FRAME_LIMIT as u64
+        } else if options.validator_profile {
+            postfiat_types::validator_profile::MAX_PROFILE_FRAME_BYTES as u64
+        } else {
+            MAX_UPSTREAM_REPLY_BYTES
+        },
+    ))
     .read_line(&mut reply)
     .map_err(|error| format!("read: {error}"))?;
     if !reply.ends_with('\n') {
@@ -478,7 +486,7 @@ fn handle_connection(
     match (request.method.as_str(), request.path.as_str()) {
         ("GET", "/healthz") => {
             let probe = r#"{"version":"postfiat-local-rpc-v1","id":"edge-healthz","method":"status","params":{}}"#;
-            let ready = forward(options, probe)
+            let ready = forward(options, "status", probe)
                 .ok()
                 .and_then(|reply| serde_json::from_str::<serde_json::Value>(&reply).ok())
                 .is_some_and(|reply| {
@@ -523,8 +531,19 @@ fn handle_connection(
                     &format!("rpc method `{method}` is not served at this endpoint"),
                 );
             }
+            if options.validator_profile
+                && postfiat_rpc_sdk::is_fastpay_rpc_method(method)
+                && request.body.len() > postfiat_rpc_sdk::FASTPAY_RPC_JSON_FRAME_LIMIT
+            {
+                return write_error(
+                    stream,
+                    413,
+                    "request_too_large",
+                    "FastPay JSON frame exceeds its limit",
+                );
+            }
             // Re-serialized, so the forwarded request is exactly one line.
-            match forward(options, &value.to_string()) {
+            match forward(options, method, &value.to_string()) {
                 Ok(reply) => write_response(stream, 200, reply.as_bytes()),
                 Err(error) => write_error(stream, 502, "upstream_unavailable", &error),
             }

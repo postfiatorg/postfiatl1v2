@@ -240,6 +240,14 @@ pub const MAX_RPC_FASTPAY_JSON_BYTES: usize = 64 * 1024;
 pub const MAX_PROFILE_COMMITTEE_PARAM_BYTES: usize = 1024 * 1024;
 pub const MAX_PROFILE_COMMITTEE_FRAME_BYTES: usize = 4 * MAX_PROFILE_COMMITTEE_PARAM_BYTES;
 
+/// Escaped transaction text plus envelope fields, checked again after decoding.
+pub const FASTPAY_RPC_JSON_FRAME_LIMIT: usize = 2 * MAX_RPC_FASTLANE_PRIMARY_JSON_BYTES + 4096;
+
+pub fn is_fastpay_rpc_method(method: &str) -> bool {
+    method.starts_with("owned_") || method.starts_with("fastpay_")
+        || matches!(method, METHOD_MEMPOOL_SUBMIT_FASTLANE_PRIMARY | METHOD_MEMPOOL_SUBMIT_FASTLANE_PRIMARY_FINALITY)
+}
+
 pub fn is_committee_rpc_method(method: &str) -> bool {
     method.starts_with("fastswap_") || method.starts_with("fastlane_asset_control_")
         || method == "fastlane_exit"
@@ -2886,17 +2894,16 @@ fn contains_key_material_marker(value: &str) -> bool {
 
 fn profile_param_limit(method: &str, key: &str, root_accounts: bool) -> usize {
     if root_accounts && matches!(key, "order_json" | "cert_json" | "order_json_gzip_base64" | "fastlane_primary_json") {
-                MAX_RPC_FASTLANE_PRIMARY_JSON_BYTES
-            } else if cfg!(feature = "new-devnet-accounts") && root_accounts && matches!(
-                (method, key),
-                (METHOD_OWNED_OBJECTS, "owner_public_key_hex")
-                    | (METHOD_FASTSWAP_OBJECTS, "owner_pubkey")
-                    | ("fastpay_fee_quote", "owner_pubkey_hex")
-            ) {
-                postfiat_types::root_accounts::EVERYDAY.public_key_len() * 2
-            } else {
-                max_rpc_param_string_bytes(method, key)
-            }
+        MAX_RPC_FASTLANE_PRIMARY_JSON_BYTES
+    } else if cfg!(feature = "new-devnet-accounts") && root_accounts && matches!(
+        (method, key),
+        (METHOD_OWNED_OBJECTS, "owner_public_key_hex") | (METHOD_FASTSWAP_OBJECTS, "owner_pubkey")
+            | ("fastpay_fee_quote", "owner_pubkey_hex")
+    ) {
+        postfiat_types::root_accounts::EVERYDAY.public_key_len() * 2
+    } else {
+        max_rpc_param_string_bytes(method, key)
+    }
 }
 
 fn validate_param_value(max_bytes: usize, key: &str, value: &Value) -> Result<(), RpcProtocolError> {

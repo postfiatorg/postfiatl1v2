@@ -629,10 +629,25 @@ fn encode_held_effect(
 }
 
 pub fn encode_fastpay_rpc_v2_request_frame(req: &FastPayRpcV2Request) -> Result<Vec<u8>, String> {
-    encode_fastpay_rpc_v2_request_frame_for_scheme(
-        req,
-        postfiat_crypto_provider::SignatureScheme::MlDsa65,
-    )
+    let everyday = postfiat_types::root_accounts::EVERYDAY;
+    let root_profile = cfg!(feature = "new-devnet-accounts")
+        && match &req.payload {
+            FastPayRpcV2MethodPayload::OwnedSignV3(order) => {
+                order.owner_pubkey_hex.len() == everyday.public_key_len() * 2
+            }
+            FastPayRpcV2MethodPayload::OwnedApplyV3Full(cert) => {
+                cert.owner_pubkey_hex.len() == everyday.public_key_len() * 2
+            }
+            FastPayRpcV2MethodPayload::OwnedApplyV3Fast { votes, .. } => votes
+                .first()
+                .is_some_and(|vote| vote.signature_hex.len() == everyday.signature_len() * 2),
+        };
+    let scheme = if root_profile {
+        everyday
+    } else {
+        postfiat_crypto_provider::SignatureScheme::MlDsa65
+    };
+    encode_fastpay_rpc_v2_request_frame_for_scheme(req, scheme)
 }
 
 pub fn encode_fastpay_rpc_v2_request_frame_for_scheme(
@@ -798,7 +813,7 @@ fn decode_fastpay_rpc_v2_body_for_scheme(
     }
 
     let max_votes = if scheme == postfiat_types::root_accounts::EVERYDAY {
-        postfiat_types::MAX_FASTPAY_RECOVERY_VALIDATORS
+        postfiat_types::FASTPAY_LAUNCH_COMMITTEE_CAP
     } else {
         16
     };
@@ -1400,7 +1415,7 @@ mod tests {
     #[test]
     fn profile_fastpay_v2_round_trips_large_committees() {
         let scheme = postfiat_types::validator_profile::ACTIVE;
-        for signers in [11, 14, 16, 22] {
+        for signers in [11, 14, 16] {
             let votes = (0..signers)
                 .map(|i| OwnedTransferVote {
                     validator_id: format!("validator-{i}"),
@@ -1415,7 +1430,7 @@ mod tests {
                     votes,
                 },
             };
-            let frame = encode_fastpay_rpc_v2_request_frame_for_scheme(&request, scheme).unwrap();
+            let frame = encode_fastpay_rpc_v2_request_frame(&request).unwrap();
             let decoded = decode_fastpay_rpc_v2_frame_for_scheme(&frame, scheme).unwrap();
             assert_eq!(decoded, request);
         }

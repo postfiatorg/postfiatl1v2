@@ -1498,7 +1498,11 @@ fn prune_old_vote_request_artifacts(vote_dir: &Path, current_height: u64, profil
             }
             let Ok(raw) = read_bounded_transport_text(
                 &entry.path(),
-                if profile { 2 * 1024 * 1024 } else { MAX_VOTE_REQUEST_PROPOSAL_BYTES },
+                if profile {
+                    2 * 1024 * 1024
+                } else {
+                    MAX_VOTE_REQUEST_PROPOSAL_BYTES
+                },
                 "vote request proposal",
             ) else {
                 continue;
