@@ -8,10 +8,12 @@ It has its own key. The pfUSDC egress program (`programs/pfusdc-egress`) binds a
 
 `elf/pft-lane-export-program` and `program-info.json` are the program's identity:
 
-- ELF sha256: `05867f9de612723a2d58a548ce8de5b67c1342f9ec4251755c82a3c456d85d9b`
-- Verifying key: `0x0096009bba753dcb98d5dee9d1aba66532a6631833c146120b001caa3e02afbb`
+- ELF sha256: `a4a8e0218ee866aff90d512d41c5d68154b5b7d5ecef06238c9c515dd689d434`
+- Verifying key: `0x0015bf5094c21c5b6d40e97af3a8affedcdb862ebbd35d70a055ae3c2259ef1f`
 
 `releases.json` records how they were produced, the latest release last:
+
+- **Main refresh (`1d01597dc`):** `pft-lane-export-identity` runs [47800595647](https://github.com/postfiatorg/postfiatl1v2/actions/runs/47800595647) (`push`) and [47803252821](https://github.com/postfiatorg/postfiatl1v2/actions/runs/47803252821) (`workflow_dispatch`) at `1d01597dc`. The guest's statement changed: #547 passes the genesis `compact_vote_activation_height` to the finality check (`verify_pftl_finality_segment_at` in `crates/pft_lane_proofs`), so the guest accepts compact certificates from that height. Linked crate merges #556, #571, #565 and #568 moved the ELF again; #565 also patches `imbl-sized-chunks` to `third_party/imbl-sized-chunks` in the guest's `Cargo.toml`. All four clean-tree builds agreed byte-for-byte. No proof has been generated and no verifier pins any lane export key.
 
 - **Main refresh (`6f5704560`):** `pft-lane-export-identity` runs [47498814629](https://github.com/postfiatorg/postfiatl1v2/actions/runs/47498814629) (`push`) and [47500554550](https://github.com/postfiatorg/postfiatl1v2/actions/runs/47500554550) (`workflow_dispatch`) at `6f5704560`. The guest source did not change; linked crate merge (#530) moved the ELF and key. All four clean-tree builds agreed byte-for-byte. No proof has been generated and no verifier pins any lane export key.
 
