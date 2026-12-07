@@ -144,7 +144,7 @@ pub(super) fn transport_listen(
             .accept()
             .map_err(|error| format!("transport accept failed: {error}"))?;
         set_stream_timeout(&stream, timeout_ms)?;
-        let line = read_standalone_transport_frame(&stream, "transport read")?;
+        let line = read_standalone_transport_frame(&stream, "transport read", MAX_TRANSPORT_FRAME_BYTES)?;
         let mut hello = parse_transport_hello(&line)?;
         validate_transport_hello(&hello, &topology, &local_status)?;
         let response = transport_hello(&topology, &local_status);
@@ -401,13 +401,13 @@ fn with_standalone_transport_request<T>(
     context: &str,
     process: impl FnOnce(&str, Option<&str>, &mut dyn std::io::Write) -> Result<T, String>,
 ) -> Result<T, String> {
-    let line = read_standalone_transport_frame(stream, context)?;
+    let limit = transport_frame_limit(dir);
+    let line = read_standalone_transport_frame(stream, context, limit)?;
     let mut writer = standalone_transport_writer(stream)?;
     #[cfg(feature = "new-devnet-accounts")]
     if transport_envelope_schema(&line)? == transport_session::HELLO {
         let (reply, mut session) = transport_session::accept(dir, topology, local, &line)?;
         write_json_line(&mut writer, &reply)?;
-        let limit = transport_frame_limit(dir);
         let encrypted = read_transport_line_with_limit(
             stream,
             context,
@@ -428,7 +428,7 @@ fn with_standalone_transport_request<T>(
         return process(&plain, Some(&peer), &mut writer);
     }
     #[cfg(not(feature = "new-devnet-accounts"))]
-    let _ = (dir, topology, local);
+    let _ = (topology, local);
     process(&line, None, &mut writer)
 }
 
@@ -1927,9 +1927,9 @@ pub(super) fn standalone_transport_reader<'a>(
     }
 }
 
-fn read_standalone_transport_frame(stream: &TcpStream, context: &str) -> Result<String, String> {
+fn read_standalone_transport_frame(stream: &TcpStream, context: &str, limit: u64) -> Result<String, String> {
     let end = Instant::now() + Duration::from_millis(TRANSPORT_VALIDATOR_IDLE_CLOSE_MS);
-    read_transport_line_detailed(stream, context, Some(end), None)
+    read_transport_line_with_limit(stream, context, Some(end), None, limit)
         .map_err(TransportLineReadError::into_message)
 }
 

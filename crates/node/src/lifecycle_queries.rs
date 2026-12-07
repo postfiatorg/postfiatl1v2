@@ -2189,7 +2189,11 @@ pub fn block_proposer_for_status(
     }
     let store = NodeStore::new(options.data_dir);
     let governance = store.read_governance()?;
-    let validators = active_validator_ids(&governance)?;
+    let validators = if governance.validator_changes.is_empty() {
+        active_validator_ids(&governance)?
+    } else {
+        active_validator_ids_for_block(store.data_dir(), options.block_height)?
+    };
     let proposer =
         leader_for_view(&validators, options.block_height, options.view).map_err(invalid_data)?;
     Ok(BlockProposerReport {
@@ -2200,7 +2204,7 @@ pub fn block_proposer_for_status(
         local_node_id: status_report.node_id.clone(),
         block_height: options.block_height,
         view: options.view,
-        active_validator_count: governance.active_validator_count,
+        active_validator_count: u32::try_from(validators.len()).map_err(invalid_data)?,
         local_is_proposer: status_report.node_id == proposer,
         proposer,
     })

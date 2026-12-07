@@ -3805,7 +3805,9 @@ pub(super) fn verify_governance_amendment_activation_records(
         replay.apply(amendment.clone());
     }
 
-    let active_validator_count_mismatch = governance.validator_registry_updates.is_empty()
+    // Profile membership is verified against the scheduled roster at the committed tip.
+    let active_validator_count_mismatch = genesis.validator_profile.is_none()
+        && governance.validator_registry_updates.is_empty()
         && replay.active_validator_count != governance.active_validator_count;
     let authority_mode_mismatch = governance.cobalt_authority_transitions.is_empty()
         && replay.authority_mode != governance.authority_mode;

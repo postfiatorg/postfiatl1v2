@@ -739,12 +739,19 @@ pub(super) fn decode_transport_hex(
     hex_to_bytes(value).map_err(|error| format!("{label} has invalid hex: {error}"))
 }
 
-pub(super) fn transport_frame_limit(data_dir: &Path) -> u64 {
-    if cfg!(feature = "new-devnet-accounts")
+pub(super) fn has_validator_profile(data_dir: &Path) -> bool {
+    cfg!(feature = "new-devnet-accounts")
         && postfiat_storage::NodeStore::try_new_read_only(data_dir)
             .and_then(|store| store.read_genesis())
             .is_ok_and(|genesis| genesis.validator_profile.is_some())
-    {
+}
+
+pub(super) fn transport_frame_limit(data_dir: &Path) -> u64 {
+    transport_frame_limit_for_profile(has_validator_profile(data_dir))
+}
+
+pub(super) fn transport_frame_limit_for_profile(profile: bool) -> u64 {
+    if profile {
         postfiat_types::validator_profile::MAX_PROFILE_FRAME_BYTES as u64
     } else {
         MAX_TRANSPORT_FRAME_BYTES

@@ -2174,8 +2174,7 @@ fn rpc_serve_connection_must_close(event: &RpcServeEventRecord) -> bool {
 /// the connection stays usable. Returns the response and whether its whole
 /// line was written.
 fn write_rpc_serve_response<W: Write>(stream: &mut W, response: RpcResponse, profile: bool) -> (RpcResponse, bool) {
-    let limit = if profile { postfiat_types::validator_profile::MAX_PROFILE_FRAME_BYTES as u64 }
-        else { MAX_TRANSPORT_FRAME_BYTES };
+    let limit = transport_frame_limit_for_profile(profile);
     let size = match serde_json::to_vec(&response) {
         Ok(mut json) if (json.len() as u64) < limit => {
             json.push(b'\n');
@@ -5175,7 +5174,8 @@ fn archive_window_backfill(
         serde_json::json!({}),
         "archive-window-backfill-source-status",
     )?;
-    validate_rpc_catch_up_domain(&local_before, &source_status)?;
+    let profile = has_validator_profile(&options.data_dir);
+    validate_rpc_catch_up_domain(&local_before, &source_status, profile)?;
 
     let mut params = serde_json::json!({
         "from_height": options.from_height,
@@ -5316,7 +5316,8 @@ fn rpc_catch_up_with_audit(
         serde_json::json!({}),
         "rpc-catch-up-source-status",
     )?;
-    validate_rpc_catch_up_domain(&local_before, &source_status)?;
+    let profile = has_validator_profile(&options.data_dir);
+    validate_rpc_catch_up_domain(&local_before, &source_status, profile)?;
 
     let local_height = local_before.block_height;
     let source_height = source_status.block_height;
@@ -5511,6 +5512,9 @@ fn rpc_catch_up_with_audit(
         data_dir: options.data_dir.clone(),
     })
     .map_err(|error| format!("rpc catch-up final status failed: {error}"))?;
+    if profile && local_after.block_height == source_height {
+        validate_rpc_catch_up_domain(&local_after, &source_status, profile)?;
+    }
     let (audit_mode_label, full_verification_count, verification) = match &audit_mode {
         RpcCatchUpAuditMode::Full => (
             "full",
@@ -5826,7 +5830,9 @@ fn rpc_catch_up_call<T: DeserializeOwned>(
     let stream = connect_transport_stream(&address, options.timeout_ms, "rpc catch-up connect")?;
     set_stream_timeout(&stream, options.timeout_ms)?;
     write_json_line(&mut standalone_transport_writer(&stream)?, &request)?;
-    let line = read_transport_line(&stream, "rpc catch-up response read")?;
+    let line = read_transport_line_with_limit(
+        &stream, "rpc catch-up response read", None, None, transport_frame_limit(&options.data_dir),
+    ).map_err(TransportLineReadError::into_message)?;
     let response: RpcResponse = serde_json::from_str(&line)
         .map_err(|error| format!("rpc catch-up response parse failed: {error}"))?;
     response
@@ -5843,14 +5849,22 @@ fn rpc_catch_up_call<T: DeserializeOwned>(
         .map_err(|error| format!("rpc catch-up {method} failed: {error}"))
 }
 
-fn validate_rpc_catch_up_domain(local: &StatusReport, source: &StatusReport) -> Result<(), String> {
+fn validate_rpc_catch_up_domain(
+    local: &StatusReport,
+    source: &StatusReport,
+    profile: bool,
+) -> Result<(), String> {
     if local.chain_id != source.chain_id
         || local.genesis_hash != source.genesis_hash
         || local.protocol_version != source.protocol_version
     {
         return Err("rpc catch-up source chain domain does not match local validator".to_string());
     }
-    if local.validator_count != source.validator_count {
+    // On a profile chain, only certified blocks can advance the local roster.
+    // Counts describe the tip and are comparable only at the same height.
+    if local.validator_count != source.validator_count
+        && (local.block_height == source.block_height || !profile)
+    {
         return Err(
             "rpc catch-up source validator count does not match local validator".to_string(),
         );
@@ -6457,6 +6471,35 @@ mod catch_up_source_not_ahead_tests {
     }
 
     #[test]
+    fn catch_up_domain_binds_genesis_and_compares_profile_counts_at_the_same_height() {
+        let local = at(0, "genesis", "start");
+        let mut source = at(4, "four", "end");
+        source.validator_count = 7;
+        assert!(validate_rpc_catch_up_domain(&local, &source, false).is_err());
+        assert!(validate_rpc_catch_up_domain(&local, &source, true).is_ok());
+        for other in [
+            StatusReport {
+                chain_id: "another-chain".into(),
+                ..source.clone()
+            },
+            StatusReport {
+                genesis_hash: "ff".repeat(48),
+                ..source.clone()
+            },
+            StatusReport {
+                protocol_version: source.protocol_version + 1,
+                ..source.clone()
+            },
+            StatusReport {
+                block_height: local.block_height,
+                ..source
+            },
+        ] {
+            assert!(validate_rpc_catch_up_domain(&local, &other, true).is_err());
+        }
+    }
+
+    #[test]
     fn a_source_at_or_below_the_local_height_must_be_on_the_local_chain() {
         let local = at(100, "block-100", "root-100");
         let unused = |_: u64| -> Result<Option<String>, String> { panic!("no block is read at equal height") };
@@ -6638,6 +6681,49 @@ mod oversized_reply_tests {
         assert_eq!(second.id, at_bound);
         assert!(second.ok, "{:?}", second.error);
         assert!(second_event.ok);
+    }
+
+    #[test]
+    fn large_private_submission_reaches_admission_and_keeps_its_one_mib_limit() {
+        for profile in [
+            false,
+            #[cfg(feature = "new-devnet-accounts")]
+            true,
+        ] {
+            let mut context = child_dispatch_limit_tests::child_dispatch_test_context(8, 8);
+            context.allow_private_action_admission = true;
+            context.validator_profile = profile;
+            if profile {
+                context.max_request_bytes = postfiat_rpc_sdk::MAX_PROFILE_COMMITTEE_FRAME_BYTES;
+            }
+            for (size, expected_error) in [
+                (150_000, "private_action_request_invalid"),
+                (
+                    postfiat_types::pq_payment::REQUEST_LIMIT,
+                    "rpc_request_too_large",
+                ),
+            ] {
+                let (mut client, server) = connected_pair();
+                let writer = std::thread::spawn(move || {
+                    let request = RpcRequest::new(
+                        "submit",
+                        "private_action_submit",
+                        serde_json::json!({ "action_json": "x".repeat(size) }),
+                    );
+                    writeln!(client, "{}", serde_json::to_string(&request).unwrap()).unwrap();
+                    let mut line = String::new();
+                    BufReader::new(client).read_line(&mut line).unwrap();
+                    serde_json::from_str::<RpcResponse>(&line).unwrap()
+                });
+                let mut reader = BufReader::new(RpcServeDeadlineStream::new(server, 10_000));
+                handle_rpc_serve_connection(&mut reader, 1, &mut context);
+                let error = writer.join().unwrap().error.unwrap();
+                assert_eq!(error.code, expected_error);
+                if size == 150_000 {
+                    assert_eq!(error.message, "protocol_version must be a u32");
+                }
+            }
+        }
     }
 
     /// A writer that takes a few bytes and then fails, as a socket does when

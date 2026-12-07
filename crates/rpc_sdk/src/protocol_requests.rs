@@ -247,7 +247,8 @@ pub fn is_committee_rpc_method(method: &str) -> bool {
 /// Fee quotes and submissions may carry a checkpoint certificate or a shielded proof.
 pub fn is_large_profile_submission(method: &str) -> bool {
     matches!(method, METHOD_ASSET_FEE_QUOTE | METHOD_MEMPOOL_SUBMIT_SIGNED_ASSET_TRANSACTION
-        | "mempool_submit_signed_asset_transaction_finality" | METHOD_SHIELD_BATCH_SWAP | "shield_batch_finality")
+        | "mempool_submit_signed_asset_transaction_finality" | METHOD_SHIELD_BATCH_SWAP | "shield_batch_finality"
+        | "private_action_submit")
 }
 pub const MAX_RPC_ORCHARD_ACTION_JSON_BYTES: usize = 48 * 1024;
 pub const MAX_RPC_ORCHARD_DEPOSIT_JSON_BYTES: usize = 48 * 1024;

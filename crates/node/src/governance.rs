@@ -3009,6 +3009,18 @@ pub fn verify_governance_with_options(
             CobaltGovernanceMode::Canonical,
         )?;
     }
+    if let Some(profile) = &genesis.validator_profile {
+        let tip = read_chain_tip_or_reconstruct_for_genesis_read_only(&store, &genesis)?;
+        let epoch = profile
+            .epoch_at(&governance.validator_changes, tip.height)
+            .map_err(invalid_data)?;
+        if epoch.members.len() != governance.active_validator_count as usize
+            || !epoch.members.iter().map(|member| &member.validator_id)
+                .eq(active_validator_ids(&governance)?.iter())
+        {
+            return Err(invalid_data("active validators differ from the committed profile epoch"));
+        }
+    }
     verify_governance_amendment_activation_records(&genesis, &governance)?;
     verify_governance_amendment_supersession_records(&genesis, &governance)?;
     verify_governance_amendment_rollback_records(&genesis, &governance)?;

@@ -488,6 +488,25 @@
             .unwrap().validate_with_validator_profile(true).is_err());
     }
 
+    #[test]
+    fn private_submission_keeps_its_action_bound_on_both_profiles() {
+        assert!(is_large_profile_submission("private_action_submit"));
+        assert!(!is_large_profile_submission("private_action_receipt"));
+        for size in [150_000, postfiat_types::pq_payment::REQUEST_LIMIT + 1] {
+            let request = RpcRequest::new(
+                "private",
+                "private_action_submit",
+                serde_json::json!({"action_json": "x".repeat(size)}),
+            );
+            for profile in [false, true] {
+                assert_eq!(
+                    request.validate_with_validator_profile(profile).is_ok(),
+                    size == 150_000
+                );
+            }
+        }
+    }
+
     #[cfg(feature = "new-devnet-accounts")]
     #[test]
     fn profile_submission_limits_cover_checkpoint_and_proof_payloads() {

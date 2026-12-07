@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn rpc_response(dir: &Path, request: &postfiat_rpc_sdk::RpcRequest) -> serde_json::Value {
+fn with_rpc_server<T>(dir: &Path, requests: usize, call: impl FnOnce(u16) -> T) -> T {
     let exe = std::env::var_os("POSTFIAT_PROFILE_TEST_NODE")
         .expect("set POSTFIAT_PROFILE_TEST_NODE to the profile postfiat-node binary");
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -43,7 +43,7 @@ fn rpc_response(dir: &Path, request: &postfiat_rpc_sdk::RpcRequest) -> serde_jso
             "--port",
             &port.to_string(),
             "--max-requests",
-            "1",
+            &requests.to_string(),
             "--timeout-ms",
             "60000",
         ])
@@ -63,18 +63,22 @@ fn rpc_response(dir: &Path, request: &postfiat_rpc_sdk::RpcRequest) -> serde_jso
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(120)))
-        .unwrap();
-    serde_json::to_writer(&mut stream, request).unwrap();
-    stream.write_all(b"\n").unwrap();
-    let mut line = String::new();
-    let read = BufReader::new(stream).read_line(&mut line);
+    let result = call(port);
     let _ = server.kill();
     server.wait().unwrap();
-    read.unwrap();
-    serde_json::from_str(&line).unwrap()
+    result
+}
+
+fn rpc_response(dir: &Path, request: &postfiat_rpc_sdk::RpcRequest) -> serde_json::Value {
+    with_rpc_server(dir, 1, |port| {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
+        serde_json::to_writer(&mut stream, request).unwrap();
+        stream.write_all(b"\n").unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    })
 }
 
 fn submit_rpc(dir: &Path, request: &postfiat_rpc_sdk::RpcRequest) -> serde_json::Value {
@@ -516,4 +520,220 @@ fn fallback_checkpoint_submissions_16() {
 #[ignore = "starts rpc-serve from POSTFIAT_PROFILE_TEST_NODE and proves a Halo2 swap"]
 fn fallback_checkpoint_submissions_35() {
     profile_checkpoint_submission(35);
+}
+
+#[test]
+#[ignore = "starts rpc-serve and rpc-catch-up from POSTFIAT_PROFILE_TEST_NODE"]
+fn certified_membership_changes_verify_and_catch_up() {
+    use postfiat_crypto_provider::signature::SignatureKeyPair;
+
+    let root = unique_test_dir("profile-membership-catch-up");
+    fs::create_dir_all(&root).unwrap();
+    let source = root.join("source");
+    let follower = root.join("validator-6");
+    let mut genesis = Genesis::new_with_validator_count("profile-membership", 6);
+    genesis.heartbeat_block_activation_height = Some(1);
+    genesis.root_account_hash = Some(ChainHash::Sha3_384);
+    let (council, members) = registrations::register(&mut genesis).unwrap();
+    let faucet = root.join("faucet-public.json");
+    let faucet_key = keygen(postfiat_types::root_accounts::ROOT).unwrap();
+    let account = serde_json::json!({"public_key_hex": bytes_to_hex(&faucet_key.public_key)});
+    fs::write(&faucet, serde_json::to_vec(&account).unwrap()).unwrap();
+    for (dir, id) in [(&source, "validator-0"), (&follower, "validator-6")] {
+        init_with_genesis_and_faucet(
+            dir.clone(),
+            id.into(),
+            genesis.clone(),
+            GenesisFaucetKeyTarget::PublicAccountFile(faucet.clone()),
+        )
+        .unwrap();
+    }
+    let options = |dir: &Path| NodeOptions {
+        data_dir: dir.to_owned(),
+    };
+    let before = status(options(&follower)).unwrap();
+    assert_eq!(
+        (
+            before.node_id.as_str(),
+            before.block_height,
+            before.validator_count
+        ),
+        ("validator-6", 0, 6)
+    );
+
+    let domain = postfiat_mempool_dag::MempoolBatchDomain {
+        chain_id: genesis.chain_id.clone(),
+        genesis_hash: genesis_hash(&genesis),
+        protocol_version: genesis.protocol_version,
+        root_accounts: true,
+    };
+    let joining = (
+        keygen(ACTIVE).unwrap(),
+        keygen(EMERGENCY).unwrap(),
+        keygen(EMERGENCY).unwrap(),
+    );
+    let binding = ValidatorBinding {
+        validator_id: "validator-6".into(),
+        vote_key: bytes_to_hex(&joining.0.public_key),
+        emergency_key: bytes_to_hex(&joining.1.public_key),
+        link_key: bytes_to_hex(&joining.2.public_key),
+    };
+    let sign_hex = |key: &SignatureKeyPair, context: &[u8], msg: &[u8]| {
+        bytes_to_hex(&sign(key.scheme, &key.private_key, context, msg).unwrap())
+    };
+    let store = NodeStore::new(&source);
+    let key_file = source.join(VALIDATOR_KEYS_FILE);
+    let batch_file = source.join("membership-batch.json");
+    for height in 1..=6 {
+        let governance = store.read_governance().unwrap();
+        let epoch = genesis
+            .validator_profile
+            .as_ref()
+            .unwrap()
+            .epoch_at(&governance.validator_changes, height)
+            .unwrap();
+        let keys = epoch
+            .members
+            .iter()
+            .map(|member| {
+                let key = members
+                    .iter()
+                    .map(|keys| &keys.0)
+                    .chain([&joining.0])
+                    .find(|key| bytes_to_hex(&key.public_key) == member.vote_key)
+                    .unwrap();
+                ValidatorKeyRecord {
+                    node_id: member.validator_id.clone(),
+                    algorithm_id: ACTIVE.algorithm_id().into(),
+                    public_key_hex: member.vote_key.clone(),
+                    private_key_hex: bytes_to_hex(&key.private_key),
+                }
+            })
+            .collect();
+        write_validator_key_file(&key_file, &ValidatorKeyFile { validators: keys }).unwrap();
+
+        let change = match height {
+            3 => Some(Change::Admit {
+                binding: Box::new(binding.clone()),
+                vote_proof: None,
+                emergency_proof: String::new(),
+                link_proof: String::new(),
+            }),
+            4 => Some(Change::Remove {
+                validator_id: "validator-5".into(),
+            }),
+            5 => Some(Change::Remove {
+                validator_id: "validator-4".into(),
+            }),
+            _ => None,
+        };
+        let kind = if let Some(change) = change {
+            let mut change = ValidatorChange {
+                nonce: height - 2,
+                first_effective: height + 1,
+                previous_roster: bytes_to_hex(&epoch.digest(ChainHash::Sha3_384).unwrap()),
+                change,
+                replacement_proof: None,
+                fallback_approval: None,
+                governance: vec![],
+            };
+            let body = change.signing_body(&domain.genesis_hash).unwrap();
+            if let Change::Admit {
+                vote_proof,
+                emergency_proof,
+                link_proof,
+                ..
+            } = &mut change.change
+            {
+                let proof = |key, slot| {
+                    sign_hex(
+                        key,
+                        REGISTRATION_CONTEXT,
+                        &[body.as_slice(), &[slot]].concat(),
+                    )
+                };
+                *vote_proof = Some(proof(&joining.0, 0));
+                *emergency_proof = proof(&joining.1, 2);
+                *link_proof = proof(&joining.2, 3);
+            }
+            change.governance.push(Approval {
+                position: 0,
+                signature: sign_hex(
+                    &council,
+                    GOVERNANCE_CONTEXT,
+                    &change
+                        .approval_message(&domain.genesis_hash, "council-0")
+                        .unwrap(),
+                ),
+            });
+            let mut batch = GovernanceActionBatch::new("", vec![]);
+            batch.validator_change = Some(change);
+            batch.batch_id = validator_change_batch_id(&genesis, &batch).unwrap();
+            fs::write(&batch_file, serde_json::to_vec(&batch).unwrap()).unwrap();
+            BATCH_KIND_GOVERNANCE
+        } else {
+            let heartbeat = postfiat_mempool_dag::build_heartbeat_batch(&domain, height)
+                .unwrap()
+                .batch;
+            fs::write(&batch_file, serde_json::to_vec(&heartbeat).unwrap()).unwrap();
+            BATCH_KIND_TRANSPARENT
+        };
+        let cert = signed_batch_certificate(&source, &batch_file, "membership", kind, &key_file);
+        let apply = ApplyBatchOptions {
+            data_dir: source.clone(),
+            batch_file: batch_file.clone(),
+            certificate_file: Some(cert),
+        };
+        if kind == BATCH_KIND_GOVERNANCE {
+            assert!(apply_governance_batch(apply).unwrap()[0].accepted);
+        } else {
+            apply_batch(apply).unwrap();
+        }
+        let tip = status(options(&source)).unwrap();
+        assert_eq!(
+            (tip.block_height, tip.validator_count),
+            (height, [6, 6, 6, 7, 6, 5][height as usize - 1])
+        );
+        assert!(verify_governance(options(&source)).unwrap().verified);
+        assert!(verify_state(options(&source)).unwrap().verified);
+        if height == 4 {
+            let out = with_rpc_server(&source, 6, |port| {
+                std::process::Command::new(std::env::var_os("POSTFIAT_PROFILE_TEST_NODE").unwrap())
+                    .args(["rpc-catch-up", "--data-dir"])
+                    .arg(&follower)
+                    .args([
+                        "--source-host",
+                        "127.0.0.1",
+                        "--source-rpc-port",
+                        &port.to_string(),
+                    ])
+                    .output()
+                    .unwrap()
+            });
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(result["applied_count"], 4);
+            assert_eq!(result["verification"]["verified"], true);
+            let caught_up = status(options(&follower)).unwrap();
+            assert_eq!((caught_up.block_height, caught_up.validator_count), (4, 7));
+            assert_eq!(caught_up.block_tip_hash, tip.block_tip_hash);
+            assert_eq!(caught_up.state_root, tip.state_root);
+        }
+    }
+    let mut corrupt = store.read_governance().unwrap();
+    let assert_invalid_roster = |state: &GovernanceState| {
+        store.write_governance(state).unwrap();
+        assert!(verify_governance(options(&source)).is_err());
+        assert!(verify_state(options(&source)).is_err());
+    };
+    corrupt.active_validators = local_validator_ids(5).unwrap();
+    assert_invalid_roster(&corrupt);
+    corrupt.active_validators = local_validator_ids(6).unwrap();
+    corrupt.active_validator_count = 6;
+    assert_invalid_roster(&corrupt);
+    fs::remove_dir_all(root).unwrap();
 }
