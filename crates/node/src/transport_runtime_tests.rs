@@ -2415,11 +2415,7 @@ mod frame_limit_tests {
 
     #[test]
     fn standalone_delivery_and_direct_catch_up_use_the_local_genesis_limits() {
-        for profile in [
-            false,
-            #[cfg(feature = "new-devnet-accounts")]
-            true,
-        ] {
+        let check = |profile: bool| {
             let dir = std::env::temp_dir().join(format!(
                 "postfiat-frame-limit-{}-{profile}",
                 std::process::id()
@@ -2502,6 +2498,9 @@ mod frame_limit_tests {
                 );
             }
             fs::remove_dir_all(dir).unwrap();
-        }
+        };
+        check(false);
+        #[cfg(feature = "new-devnet-accounts")]
+        check(true);
     }
 }

@@ -3,7 +3,7 @@ import { CHAIN_ID, GENESIS_HASH } from './utils.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { TxBuilder, buildTrustSetOperation, encodePaymentMemoFields } from './tx-builder.js';
+import { FastPayRecoveryPendingError, TxBuilder, buildTrustSetOperation, encodePaymentMemoFields } from './tx-builder.js';
 import { OWNED_OBJECTS_MAX_RESTARTS, fetchOwnedObjectsSnapshot, parseRpcJson } from './rpc-client.js';
 
 const quote = {
@@ -1383,6 +1383,21 @@ test('recoverFastPay orders bounded cancellation for a partial lock and never ac
   assert.equal(submitted.operation.kind, 'fast_pay_recovery_decision');
   assert.equal(submitted.operation.request.submitted_at_height, 121);
   assert.deepEqual(submitted.operation.request.signed_order, signedOrder);
+});
+
+test('a refused root reveal retains the pending recovery for retry', async () => {
+  const pending = { certificate: { order: { recovery: {
+    lock_id: 'lock', owner_key_epoch: 1, committee_epoch: 1, expires_at_height: 6, recovery_closes_at_height: 10,
+  } } } };
+  const rpc = {
+    fastpayRecoveryCommittee: async () => ({ ok: true, result: { height: 7, committee: {} } }),
+    ownedRecoveryStatus: async () => ({ ok: true, result: { status: 'open_or_unknown' } }),
+  };
+  const builder = new TxBuilder(rpc, async () => ({
+    wallet_build_fastpay_recovery_filing() { throw new Error('under quorum'); },
+  }));
+  await assert.rejects(builder.recoverFastPay(pending), error =>
+    error instanceof FastPayRecoveryPendingError && error.recovery === pending && /under quorum/.test(error.message));
 });
 
 test('root recovery submits and identifies the SDK filing using the attesting epoch after rotation', async () => {

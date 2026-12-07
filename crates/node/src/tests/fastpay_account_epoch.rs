@@ -332,11 +332,16 @@ fn exercise_epoch(transactional: bool, deposit_only: bool) {
         commit_control(&options(i).data_dir, if i == 2 { &guard } else { &rotate });
         assert!(owned_unwrap_sign_v3(options(i), &signed_json, id).is_err());
     }
-    let canonical = NodeStore::new(&options(1).data_dir).read_blocks().unwrap().blocks.pop().unwrap();
+    let canonical_store = NodeStore::new(&options(1).data_dir);
+    let canonical = canonical_store.read_blocks().unwrap().blocks.pop().unwrap();
     assert!(canonical.fastpay_pre_state_effects.is_empty());
     let block_file = root_dir.join("canonical-block.json");
     atomic_write(&block_file, serde_json::to_vec(&canonical).unwrap()).unwrap();
-    let batch_file = options(1).data_dir.join("control.batch.json");
+    let archive = read_archived_batch_for_block(&canonical_store, &canonical)
+        .unwrap()
+        .expect("canonical block batch in archive");
+    let batch_file = root_dir.join("canonical-batch.json");
+    fs::write(&batch_file, archive.payload_json.as_bytes()).unwrap();
     let certificate_file = root_dir.join("canonical-certificate.json");
     reconstruct_block_certificate_from_archive(BlockCertificateFromArchiveOptions {
         data_dir: minority.clone(), block_file: block_file.clone(), batch_file: batch_file.clone(),

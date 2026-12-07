@@ -1411,29 +1411,40 @@ pub fn spawn_fastpay_rpc_v2_tls_listener(
 mod tests {
     use super::*;
 
-    #[cfg(feature = "new-devnet-accounts")]
     #[test]
     fn profile_fastpay_v2_round_trips_large_committees() {
         let scheme = postfiat_types::validator_profile::ACTIVE;
-        for signers in [11, 14, 16] {
+        let request_with_votes = |signers| {
             let votes = (0..signers)
                 .map(|i| OwnedTransferVote {
                     validator_id: format!("validator-{i}"),
                     signature_hex: "00".repeat(scheme.signature_len()),
                 })
                 .collect();
-            let request = FastPayRpcV2Request {
+            FastPayRpcV2Request {
                 request_id: 1,
                 validator_id: "validator-0".into(),
                 payload: FastPayRpcV2MethodPayload::OwnedApplyV3Fast {
                     lock_id: "00".repeat(48),
                     votes,
                 },
-            };
+            }
+        };
+        for signers in [5, 6, 7] {
+            let request = request_with_votes(signers);
             let frame = encode_fastpay_rpc_v2_request_frame(&request).unwrap();
-            let decoded = decode_fastpay_rpc_v2_frame_for_scheme(&frame, scheme).unwrap();
-            assert_eq!(decoded, request);
+            assert_eq!(
+                decode_fastpay_rpc_v2_frame_for_scheme(&frame, scheme),
+                Ok(request)
+            );
         }
+        let frame = encode_fastpay_rpc_v2_request_frame(&request_with_votes(8)).unwrap();
+        assert_eq!(
+            decode_fastpay_rpc_v2_frame_for_scheme(&frame, scheme),
+            Err(FastPayRpcV2DecodeError::Malformed(
+                "too many votes in apply_fast_req".into()
+            ))
+        );
     }
 
     #[test]

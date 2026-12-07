@@ -2491,7 +2491,12 @@ pub fn owned_sign_v3_typed(
     let state = load_fastpay_state(&store, false)?;
     ensure_fastpay_unanchored_count(state.pending_unanchored_count)?;
     let height = state.height;
-    check_fastpay_signing_height(&store, &state.genesis, &state.ledger, height)?;
+    check_fastpay_signing_height(
+        &store,
+        &state.genesis,
+        &state.ledger,
+        height.max(signed.order.recovery.recovery_closes_at_height),
+    )?;
     let committee = fastpay_recovery_committee(
         &state.ledger,
         signed.order.recovery.committee_epoch,
@@ -2577,7 +2582,12 @@ pub fn owned_unwrap_sign_v3(
     let _mutation_lock = store.lock_ordered_commit()?;
     let state = load_fastpay_state(&store, false)?;
     let height = state.height;
-    check_fastpay_signing_height(&store, &state.genesis, &state.ledger, height)?;
+    check_fastpay_signing_height(
+        &store,
+        &state.genesis,
+        &state.ledger,
+        height.max(signed.order.recovery.recovery_closes_at_height),
+    )?;
     let committee = fastpay_recovery_committee(
         &state.ledger,
         signed.order.recovery.committee_epoch,

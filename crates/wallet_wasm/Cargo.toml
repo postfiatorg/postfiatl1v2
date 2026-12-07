@@ -11,7 +11,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [features]
-new-devnet-accounts = ["postfiat-execution/new-devnet-accounts"]
+new-devnet-accounts = ["postfiat-execution/new-devnet-accounts", "postfiat-rpc-sdk/new-devnet-accounts"]
 
 [dependencies]
 unicode-normalization = "0.1"

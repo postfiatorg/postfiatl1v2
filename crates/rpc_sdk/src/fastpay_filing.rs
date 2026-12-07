@@ -48,6 +48,9 @@ fn select_quorum<T>(
 }
 
 fn vote_verifies(public: &str, sig: &str, context: &[u8], message: &[u8]) -> bool {
+    if sig.bytes().any(|b| b.is_ascii_uppercase()) {
+        return false;
+    }
     let (Ok(public), Ok(sig)) = (hex_to_bytes(public), hex_to_bytes(sig)) else {
         return false;
     };

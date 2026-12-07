@@ -384,9 +384,14 @@ export class TxBuilder {
           },
         },
       };
-      const filingJson = rootProfile
-        ? wasm.wallet_build_fastpay_recovery_filing(stringifyRpcJson(chain.result.committee), stringifyRpcJson(reveal))
-        : stringifyRpcJson(reveal);
+      let filingJson = stringifyRpcJson(reveal);
+      if (rootProfile) {
+        try {
+          filingJson = wasm.wallet_build_fastpay_recovery_filing(stringifyRpcJson(chain.result.committee), filingJson);
+        } catch (error) {
+          throw new FastPayRecoveryPendingError(String(error), pending);
+        }
+      }
       const submit = await this.rpc.submitFastlanePrimary(filingJson);
       if (!submit?.ok || !submit.result?.tx_id) {
         throw new FastPayRecoveryPendingError(

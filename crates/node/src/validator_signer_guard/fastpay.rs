@@ -547,6 +547,12 @@ impl SignerGuard {
         message: &[u8],
         payload: Option<&str>,
     ) -> io::Result<()> {
+        if public.algorithm_id == postfiat_types::validator_profile::EMERGENCY.algorithm_id() {
+            return Err(refusal(
+                "validator_signer_scheme_refused",
+                "the emergency validator key cannot sign FastPay messages",
+            ));
+        }
         let payload = payload.ok_or_else(|| {
             refusal(
                 "validator_signer_payload_missing",

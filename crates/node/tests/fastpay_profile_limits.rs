@@ -599,6 +599,13 @@ fn root_fastpay_long_validator_ids_encode_with_a_valid_distinct_quorum() {
     println!("N=7 q=5 inputs=16 validator_id_bytes=255 chain_id_bytes=128 asset_bytes=96 reveal_filing={reveal_bytes} cancel_filing={cancel_bytes}");
     assert!(reveal_bytes <= 131_072 && cancel_bytes <= 131_072);
 
+    // A differently cased copy must not change the selected signature or filing ID.
+    let mut with_uppercase = cert.clone();
+    let mut upper = cert.votes[0].clone();
+    upper.signature_hex.make_ascii_uppercase();
+    with_uppercase.votes.push(upper);
+    assert_eq!(make_reveal(with_uppercase).unwrap(), reveal);
+
     // Six distinct valid replies still yield the same filing with shuffled, repeated and bad replies.
     cert.votes.pop();
     cert.votes.reverse();
@@ -625,7 +632,7 @@ fn root_fastpay_six_signers_stop_at_retirement() {
     use postfiat_node::{owned_apply_v3_typed, owned_cancel_attest_v3_typed, owned_sign_v3_typed};
     let root = unique_root();
     fs::create_dir_all(&root).unwrap();
-    let (dir, genesis, _, _, key, _, inputs, _) =
+    let (dir, genesis, _, owner, key, _, inputs, _) =
         setup_seeded_root_chain(&root, "retirement", 6, &make_committee_members(6), 1);
     let members = registered_members(&dir);
     let committee = build_committee(&genesis, &members, 1, 50);
@@ -633,6 +640,13 @@ fn root_fastpay_six_signers_stop_at_retirement() {
     let tip = store.read_chain_tip().unwrap().height;
     let mut ledger = store.read_ledger().unwrap();
     ledger.fastpay_recovery_committees = vec![committee.clone()];
+    let retirement = tip + 5;
+    ledger
+        .fastpay_recovery_policy
+        .as_mut()
+        .unwrap()
+        .retired_schemes
+        .insert(EVERYDAY.algorithm_id().into(), retirement);
     store.write_ledger(&ledger).unwrap();
     let make_order = |expires, closes| {
         let tx = build_signed_reveal(
@@ -663,6 +677,29 @@ fn root_fastpay_six_signers_stop_at_retirement() {
     };
     let (vote, cert) = make_order(tip + 2, tip + 4);
     let cancel = FastPaySignedOrderV1::Transfer(make_order(tip - 1, tip + 1).0);
+    let (crossing, _) = make_order(tip + 2, retirement);
+    let mut unwrap = OwnedUnwrapOrderV3 {
+        domain: crossing.order.domain.clone(),
+        recovery: crossing.order.recovery.clone(),
+        inputs: crossing.order.inputs.clone(),
+        to_address: owner.address.to_string(),
+        amount: 1,
+        asset: "PFT".into(),
+        fee: 0,
+        nonce: 30,
+        memos: vec![],
+    };
+    unwrap.recovery.lock_id = fastpay_unwrap_lock_id_v1(&unwrap);
+    let signed_unwrap = String::from_utf8(
+        postfiat_rpc_sdk::root_accounts::sign_everyday_transaction(
+            &key,
+            2,
+            "fastpay-unwrap",
+            &serde_json::to_vec(&unwrap).unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
     for (index, (id, k)) in members.iter().enumerate() {
         let apply_dir = root.join(format!("apply-{index}"));
         let cancel_dir = root.join(format!("cancel-{index}"));
@@ -671,6 +708,17 @@ fn root_fastpay_six_signers_stop_at_retirement() {
         let opts = |d: &Path| NodeOptions {
             data_dir: d.to_owned(),
         };
+        // Both orders close exactly at retirement. Refusal leaves their input free
+        // for the valid transfer below, which closes one block earlier.
+        for error in [
+            owned_sign_v3_typed(opts(&apply_dir), crossing.clone(), id).unwrap_err(),
+            postfiat_node::owned_unwrap_sign_v3(opts(&apply_dir), &signed_unwrap, id).unwrap_err(),
+        ] {
+            assert!(
+                error.to_string().contains("signing stopped"),
+                "{id}: {error}"
+            );
+        }
         let v = owned_sign_v3_typed(opts(&apply_dir), vote.clone(), id).unwrap();
         signature::verify(
             EVERYDAY,

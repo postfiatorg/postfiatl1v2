@@ -10,7 +10,9 @@ mod wallet_sdk;
 pub use wallet_sdk::*;
 mod atomic_swap_wallet;
 pub use atomic_swap_wallet::*;
+#[cfg(feature = "new-devnet-accounts")]
 mod fastpay_filing;
+#[cfg(feature = "new-devnet-accounts")]
 pub use fastpay_filing::build_fastpay_recovery_filing;
 mod fastswap_wallet;
 pub use fastswap_wallet::*;

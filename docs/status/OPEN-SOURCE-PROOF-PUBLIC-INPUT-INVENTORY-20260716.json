@@ -119,7 +119,7 @@
     "crates/types/src/market_nav_asset_types.rs": "0ea1afc7d6e0e8978eaf9147843c26f5a79b07742719b566c17452e8a845e18b",
     "crates/ethereum-contracts/src/ERC20BridgeVaultL1.sol": "0ccced8deed6a10d1ec631c7b78cfa14dcf5b5490cf50a9ca4bfcd1cdc6aa08a",
     "crates/execution/src/vault_bridge_profile_resolution.rs": "8ffdb016183c6afce588c08625b00071bab0c231506d1065787a963c9962ae16",
-    "crates/node/src/execution_actions.rs": "c78645aa37b654b688e7849b57e9b10998a0d89946bb0e541525ad97693add2f"
+    "crates/node/src/execution_actions.rs": "6b41c63cb2dce4ee7a4e3ca7719b94e2ea233d00bba34517f02a06bd4396b00f"
   },
   "systems": [
     {
@@ -1699,6 +1699,13 @@
     "scope": "Re-pin of execution_actions.rs for generalized governance supersession and rollback replay verification. No proof statement, public-value layout, route policy, execution rule, or ELF changed.",
     "sources": {
       "crates/node/src/execution_actions.rs": "Re-pinned. Removes governance_amendment_has_materialized_current_value and recorded_superseded_current_value so expected_governance_amendment_supersessions_with_previous and expected_governance_amendment_rollbacks_with_previous always compute expected previous_value by replaying GovernanceState through governance_amendment_current_value. Execution, state roots, and ingress route policy selection are unchanged."
+    }
+  },
+  "validator_profile_source_refresh": {
+    "date": "2026-12-07",
+    "branch": "feat/sig-validators",
+    "sources": {
+      "crates/node/src/execution_actions.rs": "PR #568 adds validator-profile governance dispatch and replay handling, and forwards the profile to simulated bridge transfers. Ethereum mainnet pfUSDC ingress logic is unchanged."
     }
   }
 }
