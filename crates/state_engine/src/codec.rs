@@ -55,8 +55,11 @@ pub(crate) fn take<'a>(s: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
     *s = y;
     Ok(x)
 }
+pub(crate) fn take_array<const N: usize>(s: &mut &[u8]) -> Result<[u8; N]> {
+    take(s, N)?.try_into().map_err(|_| bad("truncated field"))
+}
 pub(crate) fn get_blob<'a>(s: &mut &'a [u8]) -> Result<&'a [u8]> {
-    let n = u32::from_be_bytes(take(s, 4)?.try_into().unwrap());
+    let n = u32::from_be_bytes(take_array(s)?);
     take(s, n as usize)
 }
 pub(crate) fn evidence(record: &[u8]) -> Result<&[u8]> {
@@ -169,7 +172,11 @@ pub(crate) fn stage(
         return Err(bad("staging budget"));
     }
     let keys = net_candidates(&b.changes, |k| digest::hash(3, &[k]))?;
-    let cache = parent.cache.as_ref().map(|cache| cache.lock().unwrap());
+    let cache = parent
+        .cache
+        .as_ref()
+        .map(|cache| cache.lock().map_err(|_| bad("read cache lock poisoned")))
+        .transpose()?;
     memory = checked(memory, cache.as_ref().map_or(0, |c| c.bytes))?;
     let found = keys
         .par_iter()

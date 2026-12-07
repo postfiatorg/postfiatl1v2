@@ -17,13 +17,10 @@ pub(crate) fn sealed_length(value_bytes: usize) -> Result<u32> {
         .and_then(|n| n.checked_add(49))
         .ok_or_else(|| bad("sealed value length"))
 }
-/// Bind the bare tree root to the chain ID, genesis digest and active version.
-pub fn wrap(chain: &[u8], genesis: &Hash, version: u32, bare: &Hash) -> Result<Hash> {
-    if !(1..=64).contains(&chain.len()) {
-        return Err(bad("chain ID length"));
-    }
+/// Compute the domain-wrapped root for an already validated chain ID (`1..=64` bytes).
+pub(crate) fn wrap_validated(chain: &[u8], genesis: &Hash, version: u32, bare: &Hash) -> Hash {
     let len = chain.len() as u16;
-    Ok(hash(
+    hash(
         4,
         &[
             b"postfiat.state.sbk1",
@@ -33,7 +30,15 @@ pub fn wrap(chain: &[u8], genesis: &Hash, version: u32, bare: &Hash) -> Result<H
             &version.to_be_bytes(),
             bare,
         ],
-    ))
+    )
+}
+
+/// Bind the bare tree root to the chain ID, genesis digest and active version.
+pub fn wrap(chain: &[u8], genesis: &Hash, version: u32, bare: &Hash) -> Result<Hash> {
+    if !(1..=64).contains(&chain.len()) {
+        return Err(bad("chain ID length"));
+    }
+    Ok(wrap_validated(chain, genesis, version, bare))
 }
 pub(crate) fn bit(path: &Hash, d: usize) -> bool {
     path[d / 8] & (128 >> (d % 8)) != 0

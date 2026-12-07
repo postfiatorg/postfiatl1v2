@@ -122,7 +122,7 @@ impl Pack {
             return Err(bad("manifest domain"));
         }
         fn field<const N: usize>(s: &mut &[u8]) -> Result<[u8; N]> {
-            Ok(codec::take(s, N)?.try_into().unwrap())
+            codec::take_array(s)
         }
         let height = u64::from_be_bytes(field(&mut s)?);
         let id = field(&mut s)?;
@@ -480,8 +480,9 @@ pub(crate) fn visit_verified(
         let buffers = runs
             .par_iter()
             .map(|rows| {
-                let first = &rows[0];
-                let last = rows.last().unwrap();
+                let Some((first, last)) = rows.first().zip(rows.last()) else {
+                    return Err(bad("empty row batch"));
+                };
                 let len = usize::try_from(last.offset + u64::from(last.len) - first.offset)
                     .map_err(|_| bad("row batch length"))?;
                 let mut buf = vec![0; len];

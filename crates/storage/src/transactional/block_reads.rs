@@ -20,19 +20,17 @@ impl TransactionalStore {
     ) -> StorageResult<T> {
         let mut guard = self.block_reads.lock().unwrap_or_else(|e| e.into_inner());
         let snapshot = self.read_snapshot()?;
-        if guard
-            .as_ref()
-            .is_none_or(|state| state.meta != *snapshot.meta())
-        {
-            *guard = Some(BlockReads {
+        let state = match guard.as_mut() {
+            Some(state) if state.meta == *snapshot.meta() => state,
+            _ => guard.insert(BlockReads {
                 meta: snapshot.meta().clone(),
                 ledger: None,
                 anchors: HashMap::new(),
                 missing: BTreeSet::new(),
                 base_pending: None,
-            });
-        }
-        read(&snapshot, guard.as_mut().expect("initialized above"))
+            }),
+        };
+        read(&snapshot, state)
     }
 
     pub fn shared_ledger(&self) -> StorageResult<Option<Arc<LedgerState>>> {

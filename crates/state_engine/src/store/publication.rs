@@ -49,13 +49,21 @@ impl FileIdentity {
 fn verify_file(path: &Path, limit: u64, expected: Sum) -> Result<File> {
     type Cache = BTreeMap<PathBuf, (FileIdentity, Sum)>;
     static VERIFIED: std::sync::LazyLock<Mutex<Cache>> = std::sync::LazyLock::new(Default::default);
+    let lock_verified = || {
+        VERIFIED.lock().unwrap_or_else(|poisoned| {
+            let mut guard = poisoned.into_inner();
+            guard.clear();
+            VERIFIED.clear_poison();
+            guard
+        })
+    };
     let mut file = File::open(path)?;
     let identity = FileIdentity::read(&file)?;
     if identity.len > limit {
         return Err(bad("checkpoint format file length"));
     }
     let cacheable = identity.cacheable(std::time::SystemTime::now());
-    if cacheable && VERIFIED.lock().unwrap().get(path) == Some(&(identity, expected)) {
+    if cacheable && lock_verified().get(path) == Some(&(identity, expected)) {
         return Ok(file);
     }
     let mut sum = Sha256::new();
@@ -66,7 +74,7 @@ fn verify_file(path: &Path, limit: u64, expected: Sum) -> Result<File> {
     if !cacheable {
         return Ok(file);
     }
-    let mut cache = VERIFIED.lock().unwrap();
+    let mut cache = lock_verified();
     if cache.len() >= 128 {
         cache.clear();
     }
@@ -113,11 +121,13 @@ impl Publication {
         // PFCHK3 through the packed-row digest. The manifest is content-addressed.
         let mut prefix = [0; 6 + 48 + 8 + 48 + 4 + 48 + 48 + 8 + 8 + 32];
         manifest.read_exact_at(&mut prefix, 0)?;
-        let sum = prefix[prefix.len() - 32..].try_into().unwrap();
+        let sum: Sum = prefix[prefix.len() - 32..]
+            .try_into()
+            .map_err(|_| bad("checkpoint manifest prefix"))?;
         let length = u64::from_be_bytes(
             prefix[prefix.len() - 40..prefix.len() - 32]
                 .try_into()
-                .unwrap(),
+                .map_err(|_| bad("checkpoint manifest prefix"))?,
         );
         verify_file(&path.join("rows"), length, sum)?;
         let mut seen = 0;

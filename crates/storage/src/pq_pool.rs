@@ -53,9 +53,14 @@ fn persist(dir: &Path, page: &PqPair) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => (),
         Err(e) => return Err(e),
     }
-    let parent = path.parent().unwrap();
+    let parent = path
+        .parent()
+        .ok_or_else(|| bad("PQ page path missing parent"))?;
     fs::create_dir_all(parent)?;
-    sync_parent_dir(parent.parent().unwrap())?;
+    let grandparent = parent
+        .parent()
+        .ok_or_else(|| bad("PQ page directory missing parent"))?;
+    sync_parent_dir(grandparent)?;
     sync_parent_dir(parent)?;
     atomic_write(path, serde_json::to_vec(page).map_err(bad)?)
 }

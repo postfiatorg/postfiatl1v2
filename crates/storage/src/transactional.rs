@@ -1036,11 +1036,13 @@ impl TransactionalStore {
                 let publication: postfiat_state_engine::Publication =
                     serde_json::from_slice(&bytes).map_err(database_error)?;
                 let meta = read_meta(&table, &self.integrity_key, &self.counters)?;
-                let dir = self
-                    .node_directory
-                    .get()
-                    .map(PathBuf::as_path)
-                    .unwrap_or_else(|| self.database_path.parent().unwrap());
+                let dir = match self.node_directory.get() {
+                    Some(dir) => dir.as_path(),
+                    None => self
+                        .database_path
+                        .parent()
+                        .ok_or_else(|| database_error("database path missing parent directory"))?,
+                };
                 if publication.height != meta.finalized_height
                     || publication.block_hash != meta.finalized_block_hash
                 {
@@ -1059,11 +1061,13 @@ impl TransactionalStore {
             .map_err(database_error)?
             .is_none()
         {
-            let root = self
-                .node_directory
-                .get()
-                .map(PathBuf::as_path)
-                .unwrap_or_else(|| self.database_path.parent().unwrap());
+            let root = match self.node_directory.get() {
+                Some(dir) => dir.as_path(),
+                None => self
+                    .database_path
+                    .parent()
+                    .ok_or_else(|| database_error("database path missing parent directory"))?,
+            };
             if root
                 .join("ledger-engine")
                 .try_exists()
