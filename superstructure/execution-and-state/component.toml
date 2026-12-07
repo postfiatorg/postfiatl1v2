@@ -17,6 +17,9 @@ keywords = []   # source files that name one of these belong to this component
 [[docs]]
 path = "docs/specs/account-key-rotation-boundary.md"
 
+[[docs]]
+path = "docs/research/ledger-growth/2026-12-04-block-work-grows-with-the-ledger.md"
+
 [[proofs]]
 package = "formal/lean/execution-ledger"
 covers = "crates/execution/src/entrypoints.rs (execute_transfer_checked), crates/execution/src/fees_offer_planning.rs (required_account_reserve), crates/execution/src/rejected_fee_claim.rs (single-signer path only: rejection_code_is_fee_claimable, single_signer_fee_claim_debit, apply_fee_claim_debit; Ledger.burnedFees is a model-only counter and supply sums account balances only; does not cover envelope parsing, ML-DSA-65 verification, two-signer atomic-swap fee claims, escrows, offers, shielded pools, or crates/storage)"

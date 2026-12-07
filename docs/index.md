@@ -165,6 +165,8 @@ operating truth:
   `scripts/docs-handoffs-index`.
 - [Plans](plans/README.md): active and completed execution plans.
 - [Reviews](review/README.md): internal review packets and the defect inventory.
+- [Research](research/README.md): measurements and findings, with how to repeat
+  them.
 - [Postmortems](postmortems/README.md): incident write-ups.
 - [Status log](status/README.md): the state log and dated status records.
 

@@ -68,8 +68,9 @@ logs remain in the same tree but are excluded from the hosted site when needed.
 - `docs/runbooks/`: operator procedures.
 - `docs/specs/`: specifications; the site publishes the ones listed under
   Reference.
-- `docs/handoffs/`, `docs/plans/`, `docs/review/`, `docs/postmortems/` and the
-  dated files in `docs/status/`: internal engineering records.
+- `docs/handoffs/`, `docs/plans/`, `docs/review/`, `docs/research/`,
+  `docs/postmortems/` and the dated files in `docs/status/`: internal engineering
+  records.
 
 ## Reports
 
