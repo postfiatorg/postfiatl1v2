@@ -407,7 +407,7 @@ fn complete_row_codec_matches_frozen_fixture() {
     }
     assert_eq!(
         postfiat_crypto_provider::bytes_to_hex(&hash.finalize()),
-        "fcae1f9439afff954b422b12df2ce664a581864dd89472f559f3c73ea0369e221908cc190569349d85122c84e6c0332a"
+        "b41152810938cb55722557448dda8bf8020b13fe9447f4b61a74efe7341a80097d193aab48b78d0e4be9de8bc0b9579e"
     );
 }
 
@@ -705,4 +705,75 @@ fn appointment_changes_preserve_absent_empty_and_populated_states() {
     ledger.everyday_key_owners = None;
     assert_eq!(mirror.advance(&mut ledger).unwrap().len(), 3);
     assert!(mirror.rows().is_empty());
+}
+
+#[test]
+fn shared_body_survives_owner_replacement_and_preserves_each_vote_order() {
+    use postfiat_types::{FastPayCertificateV1, FastPayRecoveryDecisionV1, OwnedTransferVote};
+    let mut ledger: LedgerState =
+        serde_json::from_str(include_str!("fixtures/all_ledger_fields.json")).unwrap();
+    let mut reveal = ledger.fastpay_recovery_reveals.pop().unwrap();
+    let mut fence = ledger.fastpay_version_fences.pop().unwrap();
+    let FastPayRecoveryDecisionV1::Confirmed {
+        certificate_digest, ..
+    } = &mut fence.decision
+    else {
+        unreachable!()
+    };
+    *certificate_digest = reveal.certificate_digest.clone();
+    let FastPayCertificateV1::Transfer(cert) = &mut reveal.certificate else {
+        unreachable!()
+    };
+    cert.votes = ["b", "a", "c"]
+        .map(|id| OwnedTransferVote {
+            validator_id: id.into(),
+            signature_hex: id.into(),
+        })
+        .to_vec();
+    fence.certificate = Some(reveal.certificate.clone());
+    let Some(FastPayCertificateV1::Transfer(cert)) = &mut fence.certificate else {
+        unreachable!()
+    };
+    cert.votes.rotate_left(1);
+    ledger.fastpay_recovery_reveals.push(reveal.clone());
+    let mut mirror = Mirror::new(&mut ledger).unwrap();
+    ledger.fastpay_version_fences = vec![fence.clone()].into();
+    assert!(mirror
+        .advance(&mut ledger)
+        .unwrap()
+        .keys()
+        .all(|k| k[0] != 55));
+    assert_eq!(decode(mirror.rows()).unwrap(), ledger);
+    let mut conflict = ledger.clone();
+    let Some(FastPayCertificateV1::Transfer(cert)) =
+        &mut conflict.fastpay_version_fences[0].certificate
+    else {
+        unreachable!()
+    };
+    cert.owner_signature_hex.push('x');
+    assert!(mirror.pending(&conflict).is_err());
+    assert!(entries(&conflict).is_err());
+    let mut missing = mirror.rows().clone();
+    let body = missing.keys().find(|k| k[0] == 55).unwrap().clone();
+    missing.remove(&body);
+    assert!(decode(&missing).is_err());
+    for remove_fence in [false, true] {
+        let mut child = ledger.clone();
+        let mut projection = mirror.clone();
+        if remove_fence {
+            child.fastpay_version_fences = Default::default();
+        } else {
+            child.fastpay_recovery_reveals = Default::default();
+        }
+        assert!(projection
+            .advance(&mut child)
+            .unwrap()
+            .keys()
+            .all(|k| k[0] != 55));
+        assert_eq!(decode(projection.rows()).unwrap(), child);
+        child.fastpay_version_fences = Default::default();
+        child.fastpay_recovery_reveals = Default::default();
+        assert_eq!(projection.advance(&mut child).unwrap()[&body], None);
+        assert_eq!(projection.rows(), &entries(&child).unwrap());
+    }
 }

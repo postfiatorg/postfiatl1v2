@@ -280,6 +280,10 @@ pub(super) fn write_fastpay_ledger_snapshot_sidecar(
     fastpay_fee_v1_activation_height: Option<u64>,
     base_pending_unanchored_count: usize,
 ) -> io::Result<()> {
+    // The keyed engine already supplies the authenticated ledger on a cold read.
+    if genesis.ledger_engine_activation_height.is_some() {
+        return Ok(());
+    }
     #[cfg(test)]
     if matches!(&ledger, SidecarLedger::Decoded(_)) {
         postfiat_storage::transactional::block_work_counts::ledger_encoded();
@@ -340,7 +344,8 @@ fn read_fastpay_ledger_snapshot_sidecar(
     let path = data_dir.join(FASTPAY_LEDGER_SNAPSHOT_SIDECAR_FILE);
     let raw = std::fs::read(&path).ok()?;
     let snapshot: FastPayLedgerSnapshotSidecarV1 = serde_json::from_slice(&raw).ok()?;
-    if snapshot.schema != FASTPAY_LEDGER_SNAPSHOT_SIDECAR_SCHEMA_V1
+    if snapshot.genesis.ledger_engine_activation_height.is_some()
+        || snapshot.schema != FASTPAY_LEDGER_SNAPSHOT_SIDECAR_SCHEMA_V1
         || snapshot.generation != expected_sidecar.generation
         || snapshot.finalized_height != expected_sidecar.finalized_height
         || snapshot.finalized_block_hash != expected_sidecar.finalized_block_hash

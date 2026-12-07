@@ -71,3 +71,35 @@ impl LedgerWorkFixture {
         Ok(())
     }
 }
+
+/// Exact persisted key and sealed value lengths in one pinned read transaction.
+impl super::TransactionalStore {
+    pub fn block_row_size(&self, height: u64) -> super::StorageResult<(usize, usize)> {
+        let tx = self.published_read()?;
+        let blocks = tx
+            .open_table(super::BLOCKS_BY_HEIGHT)
+            .map_err(super::database_error)?;
+        let key = super::ordered_u64_key(height);
+        let value = blocks
+            .get(key.as_slice())
+            .map_err(super::database_error)?
+            .ok_or_else(|| super::database_error("missing fixture block"))?;
+        Ok((key.len(), value.value().len()))
+    }
+
+    pub fn fastpay_storage_row_sizes(&self) -> super::StorageResult<Vec<(Vec<u8>, usize)>> {
+        use redb::ReadableTable;
+        let tx = self.published_read()?;
+        let table = tx
+            .open_table(super::HISTORY_INDEXES)
+            .map_err(super::database_error)?;
+        table
+            .iter()
+            .map_err(super::database_error)?
+            .map(|row| {
+                let (k, v) = row.map_err(super::database_error)?;
+                Ok((k.value().to_vec(), v.value().len()))
+            })
+            .collect()
+    }
+}

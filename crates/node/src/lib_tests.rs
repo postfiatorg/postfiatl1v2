@@ -27,6 +27,8 @@ mod tests {
     mod fastpay_payment_safety;
     #[cfg(feature = "new-devnet-accounts")]
     mod fastpay_account_epoch;
+    #[cfg(feature = "keyed-ledger")]
+    mod fastpay_compact_fences;
     mod block_ledger_work;
     mod owned_lock_wal_format;
     mod fastpay_recovery_committee_read_tests;

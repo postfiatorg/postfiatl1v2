@@ -86,10 +86,7 @@ impl TransactionalStore {
                 if !state.anchors.contains_key(&fence.lock_id)
                     && !state.missing.contains(&fence.lock_id)
                 {
-                    let key = fastpay_anchor_key(&fence.lock_id)?;
-                    let record =
-                        snapshot.read_json_record(HISTORY_INDEXES, HISTORY_INDEXES_TABLE, &key)?;
-                    if let Some((_, anchor)) = checked_anchor(record, &fence.lock_id)? {
+                    if let Some((_, anchor)) = snapshot.anchor_at(&fence.lock_id)? {
                         state.anchors.insert(fence.lock_id.clone(), anchor);
                     }
                 }
