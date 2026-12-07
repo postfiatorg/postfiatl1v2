@@ -131,7 +131,7 @@ fn copy_dir(source: &Path, destination: &Path) {
 /// The first of `2 * validators` contiguous loopback ports, all free when
 /// probed: `topology-consensus-v2` gives validator `i` the ports
 /// `base + 2i` (transport) and `base + 2i + 1` (RPC).
-fn free_base_port(validators: u32) -> u16 {
+pub fn free_base_port(validators: u32) -> u16 {
     let span = u16::try_from(validators * 2).expect("port span");
     let start = 20_000 + (std::process::id() % 200) as u16 * 128;
     let mut base = start;

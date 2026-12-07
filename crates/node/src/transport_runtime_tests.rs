@@ -1101,9 +1101,12 @@ mod request_slot_tests {
                     1 => {
                         client.write_all(b"{}\n").unwrap();
                         let line = read_transport_line(&client, "rejection").unwrap();
+                        let rejection: TransportValidatorServeRejection =
+                            serde_json::from_str(&line).unwrap();
+                        assert_eq!(rejection.kind, "connection");
                         assert_eq!(
-                            serde_json::from_str::<serde_json::Value>(&line).unwrap()["kind"],
-                            "unknown"
+                            rejection.error,
+                            "transport validator service schema `unknown` is not supported"
                         );
                     }
                     2 => {
