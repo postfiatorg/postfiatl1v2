@@ -559,6 +559,7 @@ fn profiled_fastswap_six_process_quorum_replication_and_restart() {
     let accounts = [0, 1].map(|i| {
         let binding = bindings[i];
         WalletAccount::Appointed {
+            chain_hash: genesis.root_account_hash.unwrap(),
             backup: &backups[i],
             chain_id: &genesis.chain_id,
             genesis_hash: &genesis_hash,

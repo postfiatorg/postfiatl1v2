@@ -109,6 +109,7 @@ fn main() -> Result<()> {
     write(dir, "genesis.json", &g)?;
     let chain = postfiat_execution::genesis_hash(&g);
     let domain = postfiat_mempool_dag::MempoolBatchDomain {
+        account_verification_units: None,
         chain_id: g.chain_id.clone(),
         genesis_hash: chain.clone(),
         protocol_version: g.protocol_version,
