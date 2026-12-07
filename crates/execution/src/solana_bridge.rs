@@ -126,6 +126,19 @@ fn credit_verified(
         .ok_or(("invalid_solana_route", "missing Solana pins".into()))?;
     let values = SolanaDepositPublicValues::decode(public_values)
         .map_err(|e| ("invalid_solana_deposit_values", e))?;
+    if genesis.root_account_hash.is_some() && !values.root_recipient_format {
+        return Err((
+            "invalid_solana_deposit_values",
+            "Solana deposit proof on a root-account genesis requires v3 root-recipient journal magic"
+                .into(),
+        ));
+    }
+    if genesis.root_account_hash.is_none() && values.root_recipient_format {
+        return Err((
+            "invalid_solana_deposit_values",
+            "Solana v3 root-recipient journal magic requires a root-account genesis".into(),
+        ));
+    }
     let certificate_epoch = pins.slot_epoch(values.certificate_slot).ok_or((
         "solana_source_mismatch",
         "invalid Solana certificate epoch".into(),
@@ -1838,7 +1851,7 @@ mod tests {
                     changed_accounts: 2,
                     receipts: vec![guest::Receipt {
                         address: [6; 32],
-                        pftl_recipient: [7; 20],
+                        pftl_recipient: [7; 32],
                         amount: 42,
                         nonce: [8; 32],
                         depositor: [10; 32],
@@ -1848,14 +1861,738 @@ mod tests {
             },
         };
         let decoded = SolanaDepositPublicValues::decode(&journal.encode()).unwrap();
+        assert!(decoded.root_recipient_format);
         assert_eq!(decoded.validator_set_hash, "09".repeat(32));
         assert_eq!(decoded.total_stake, 900);
         assert_eq!(decoded.route_binding, "05".repeat(32));
         let receipt = &decoded.receipts[0];
         assert_eq!(receipt.slot, 1201);
         assert_eq!(receipt.program_id, "04".repeat(32));
-        assert_eq!(receipt.recipient, format!("pf{}", "07".repeat(20)));
+        assert_eq!(receipt.recipient, format!("pf{}", "07".repeat(32)));
+        assert!(postfiat_types::root_accounts::RootAddress::is_canonical(
+            &receipt.recipient
+        ));
         assert_eq!(receipt.amount_atoms, 42);
         assert_eq!(receipt.deposit_id, "0b".repeat(32));
+    }
+
+    fn build_v3_journal(
+        route: &SolanaRouteState,
+        recipient_bytes: [u8; 32],
+        amount_atoms: u64,
+        tip_slot: Option<u64>,
+    ) -> Vec<u8> {
+        let mut values = if tip_slot.is_some() {
+            b"PFSOLDP4".to_vec()
+        } else {
+            b"PFSOLDP3".to_vec()
+        };
+        values.extend([4; 32]);
+        values.extend(600u128.to_le_bytes());
+        values.push(1);
+        values.extend(1011u64.to_le_bytes());
+        values.extend([3; 32]);
+        values.extend(50093u16.to_le_bytes());
+        values.extend([6; 64]);
+        values.extend(hex_to_bytes(&route.profile.vault_address).unwrap());
+        values.extend(hex_to_bytes(&route.profile.solana.as_ref().unwrap().route_binding).unwrap());
+        values.extend(1u32.to_le_bytes());
+        values.extend(1u32.to_le_bytes());
+        values.extend([9; 32]);
+        values.extend([10; 32]);
+        values.extend(recipient_bytes);
+        values.extend(amount_atoms.to_le_bytes());
+        values.extend([12; 32]);
+        values.extend([13; 32]);
+        if let Some(tip) = tip_slot {
+            values.extend(tip.to_le_bytes());
+        }
+        values
+    }
+
+    fn setup_root_genesis(
+        recipient_bytes: [u8; 32],
+    ) -> (Genesis, LedgerState, SolanaRouteState, Vec<u8>, String) {
+        let mut genesis = Genesis::new("postfiat-root-local");
+        genesis.root_account_hash = Some(postfiat_types::root_accounts::ChainHash::Sha3_384);
+        let issuer = format!("pf{}", "01".repeat(32));
+        let family = AssetDefinition::new(&genesis.chain_id, &issuer, "pfUSDC", 1, 6).unwrap();
+        let client = SolanaLightClient {
+            epoch: 10,
+            validator_set_hash: "04".repeat(32),
+            total_stake: "600".into(),
+            known_key_table_hash: "05".repeat(32),
+            handoff: None,
+        };
+        let profile = VaultBridgeRouteProfileV1 {
+            schema: postfiat_types::VAULT_BRIDGE_ROUTE_PROFILE_SCHEMA_V1.into(),
+            route_id: SOLANA_USDC_ROUTE.into(),
+            asset_id: family.asset_id.clone(),
+            source_chain_id: 0,
+            vault_address: "07".repeat(32),
+            token_address: "08".repeat(32),
+            vault_runtime_code_hash: String::new(),
+            token_runtime_code_hash: String::new(),
+            route_epoch: 1,
+            verifier_kind: SOLANA_DEPOSIT_PROOF.into(),
+            verifier_program_vkey: format!("0x{}", "01".repeat(32)),
+            verifier_policy_hash: String::new(),
+            verifier_proof_encoding: postfiat_types::NAV_SP1_PROOF_ENCODING_GROTH16.into(),
+            evidence_tier: postfiat_types::VAULT_BRIDGE_EVIDENCE_TIER_RECEIPT_PROVEN.into(),
+            min_attestations: 0,
+            minimum_confirmations: 0,
+            min_challenge_bond: 0,
+            max_proof_bytes: 4096,
+            max_public_values_bytes: 16384,
+            max_snapshot_age_blocks: 100,
+            challenge_window_blocks: 1,
+            max_epoch_gap_blocks: 100,
+            settle_deadline_blocks: 10,
+            activation_height: 10,
+            expires_at_height: 1000,
+            solana: Some(SolanaRoutePins {
+                genesis_hash: "01".repeat(32),
+                route_binding: postfiat_types::solana_deposit_route_binding(
+                    &genesis.chain_id,
+                    &genesis_hash(&genesis),
+                    SOLANA_USDC_ROUTE,
+                    &"01".repeat(32),
+                    &"07".repeat(32),
+                )
+                .unwrap(),
+                shred_version: 50093,
+                handoff_program_vkey: format!("0x{}", "02".repeat(32)),
+                slots_per_epoch: 100,
+                epoch_warmup: false,
+                recorder_program: "06".repeat(32),
+                anchor_slot: 1010,
+                anchor: client.clone(),
+            }),
+        };
+        let route = SolanaRouteState {
+            profile,
+            client,
+            epoch_history: Default::default(),
+        };
+        let values = build_v3_journal(&route, recipient_bytes, 5_000_000, None);
+        let recipient = format!("pf{}", bytes_to_hex(&recipient_bytes));
+        assert!(postfiat_types::root_accounts::RootAddress::is_canonical(
+            &recipient
+        ));
+        let mut ledger = LedgerState::new(vec![
+            Account::new(issuer.clone(), 10_000_000_000, None),
+            Account::new(recipient.clone(), 10_000_000_000, None),
+        ]);
+        ledger.nav_assets.push(
+            NavTrackedAsset::new(
+                &family.asset_id,
+                &family.issuer,
+                &family.issuer,
+                "fixture-profile",
+                "USDC_ATOMS",
+                &family.issuer,
+            )
+            .unwrap(),
+        );
+        ledger.asset_definitions.push(family);
+        ledger.solana_route = Some(route.clone());
+        (genesis, ledger, route, values, recipient)
+    }
+
+    /// Synthetic public-values unit test (calls `credit_verified` directly, skipping SP1 Groth16
+    /// verification): verifies v3 `PFSOLDP3`/`PFSOLDP4` credit on a root-account genesis and
+    /// fail-closed rejection of legacy `PFSOLDP1`/`PFSOLDP2` magics (and vice versa on legacy
+    /// rootless genesis).
+    #[test]
+    fn root_genesis_accepts_only_v3_magics_and_legacy_genesis_rejects_v3_magics() {
+        let (genesis, mut ledger, mut route, values_v3, recipient) = setup_root_genesis([0xab; 32]);
+        let (_, _, _, mut legacy_v1) = setup();
+        legacy_v1[195..227].copy_from_slice(
+            &hex_to_bytes(&route.profile.solana.as_ref().unwrap().route_binding).unwrap(),
+        );
+        let mut legacy_v2 = legacy_v1.clone();
+        legacy_v2[..8].copy_from_slice(b"PFSOLDP2");
+        legacy_v2.extend(1101u64.to_le_bytes());
+
+        // Root-account genesis must refuse legacy v1/v2 20-byte magics fail-closed.
+        let before = ledger.clone();
+        assert_eq!(
+            credit(&genesis, &mut ledger, &route, &legacy_v1)
+                .unwrap_err()
+                .0,
+            "invalid_solana_deposit_values"
+        );
+        assert_eq!(ledger, before);
+        assert_eq!(
+            credit(&genesis, &mut ledger, &route, &legacy_v2)
+                .unwrap_err()
+                .0,
+            "invalid_solana_deposit_values"
+        );
+        assert_eq!(ledger, before);
+
+        // Root-account genesis credits v3 PFSOLDP3 to the 64-hex root address and rejects replay.
+        credit(&genesis, &mut ledger, &route, &values_v3).unwrap();
+        ledger.validate_asset_state(&genesis.chain_id).unwrap();
+        assert_eq!(ledger.trustlines.len(), 1);
+        assert_eq!(ledger.trustlines[0].account, recipient);
+        assert_eq!(ledger.trustlines[0].balance, 5_000_000);
+        let before_replay = ledger.clone();
+        assert_eq!(
+            credit(&genesis, &mut ledger, &route, &values_v3)
+                .unwrap_err()
+                .0,
+            "duplicate_solana_deposit"
+        );
+        assert_eq!(ledger, before_replay);
+
+        // Root-account genesis credits v3 ancestry PFSOLDP4 when client epoch matches tip.
+        let mut values_v4 = build_v3_journal(&route, [0xab; 32], 2_500_000, Some(1101));
+        values_v4[235..267].fill(0x99); // distinct deposit_id
+        route.client.epoch = 11;
+        ledger.solana_route = Some(route.clone());
+        credit(&genesis, &mut ledger, &route, &values_v4).unwrap();
+        ledger.validate_asset_state(&genesis.chain_id).unwrap();
+        assert_eq!(ledger.trustlines[0].balance, 7_500_000);
+
+        // Legacy/rootless genesis must refuse v3 PFSOLDP3/PFSOLDP4 fail-closed.
+        let (legacy_genesis, mut legacy_ledger, legacy_route, _) = setup();
+        let legacy_v3 = build_v3_journal(&legacy_route, [0xab; 32], 5_000_000, None);
+        let legacy_v4 = build_v3_journal(&legacy_route, [0xab; 32], 5_000_000, Some(1101));
+        let before_legacy = legacy_ledger.clone();
+        assert_eq!(
+            credit(
+                &legacy_genesis,
+                &mut legacy_ledger,
+                &legacy_route,
+                &legacy_v3
+            )
+            .unwrap_err()
+            .0,
+            "invalid_solana_deposit_values"
+        );
+        assert_eq!(legacy_ledger, before_legacy);
+        assert_eq!(
+            credit(
+                &legacy_genesis,
+                &mut legacy_ledger,
+                &legacy_route,
+                &legacy_v4
+            )
+            .unwrap_err()
+            .0,
+            "invalid_solana_deposit_values"
+        );
+        assert_eq!(legacy_ledger, before_legacy);
+    }
+
+    /// Integration test for the Solana-series -> NAVCoin funding leg on a root-account genesis.
+    ///
+    /// Note on proof scope (anti-psyop wording): Step 1 (Solana deposit credit) uses synthetic
+    /// `PFSOLDP3` public values via `credit_verified` (skipping SP1 Groth16 verification). Steps 2
+    /// and 3 execute real signed ML-DSA-87 appointed everyday-key transactions (`vault_bridge_nav_subscription_allocate`
+    /// with `consume_supply_owner = depositor` followed by `nav_mint_at_nav`) through
+    /// `execute_asset_transaction`, proving the Solana source-series balance on a 64-hex root
+    /// address funds a NAVCoin subscription with full supply/bucket reconciliation.
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn solana_series_on_root_account_funds_navcoin_subscription_and_reconciles() {
+        use postfiat_crypto_provider::signature::{
+            keygen_from_seed, root_key_from_seeds, sign as sig_sign,
+        };
+        use postfiat_types::root_accounts::{everyday_context, ChainHash, RootAddress, EVERYDAY};
+        use postfiat_types::{
+            AssetCreateOperation, NavAssetRegisterOperation, NavEpochFinalizeOperation,
+            NavProfileRegisterOperation, NavReserveSubmitOperation, TrustSetOperation,
+            UnsignedAssetTransaction, ADDRESS_NAMESPACE, ASSET_CREATE_TRANSACTION_KIND,
+            NAV_ASSET_REGISTER_TRANSACTION_KIND, NAV_EPOCH_FINALIZE_TRANSACTION_KIND,
+            NAV_PROFILE_REGISTER_TRANSACTION_KIND, NAV_PROFILE_VERIFIER_MULTI_FETCH,
+            NAV_RESERVE_SUBMIT_TRANSACTION_KIND, TRUST_SET_TRANSACTION_KIND, VAULT_BRIDGE_UNIT,
+        };
+
+        let make_root_actor = |label: u8| {
+            let mut root_seeds = [0u8; 96];
+            root_seeds[..48].fill(label);
+            let root_kp = root_key_from_seeds(&root_seeds);
+            let address = RootAddress::derive(
+                ChainHash::Sha3_384,
+                root_kp.public_key.as_slice().try_into().unwrap(),
+            );
+            let everyday = keygen_from_seed(EVERYDAY, &[label.wrapping_add(100); 32]).unwrap();
+            let mut account = Account::new(
+                address.to_string(),
+                10_000_000_000,
+                Some(bytes_to_hex(&everyday.public_key)),
+            );
+            account.root_authority = Some(postfiat_types::RootAuthority {
+                epochs: vec![postfiat_types::root_accounts::EverydayEpoch {
+                    epoch: 1,
+                    everyday_scheme: EVERYDAY.algorithm_id().into(),
+                    public_key_hex: bytes_to_hex(&everyday.public_key),
+                    guard: false,
+                    active_from_height: 0,
+                    superseded_at_height: None,
+                }],
+                free_edit: false,
+                protection_fees: 0,
+                root_public_key_hex: bytes_to_hex(&root_kp.public_key),
+                everyday_scheme: EVERYDAY.algorithm_id().into(),
+                epoch: 1,
+            });
+            (address, everyday, account)
+        };
+
+        let sign_everyday_asset_tx =
+            |genesis: &Genesis,
+             ledger: &LedgerState,
+             from: &str,
+             everyday: &postfiat_crypto_provider::signature::SignatureKeyPair,
+             kind: &str,
+             sequence: u64,
+             operation: AssetTransactionOperation|
+             -> SignedAssetTransaction {
+                let mut fee = MIN_TRANSFER_FEE;
+                for _ in 0..8 {
+                    let unsigned = UnsignedAssetTransaction {
+                        chain_id: genesis.chain_id.clone(),
+                        genesis_hash: genesis_hash(genesis),
+                        protocol_version: genesis.protocol_version,
+                        address_namespace: ADDRESS_NAMESPACE.to_string(),
+                        transaction_kind: kind.to_string(),
+                        signature_algorithm_id: EVERYDAY.algorithm_id().to_string(),
+                        source: from.to_string(),
+                        fee,
+                        sequence,
+                        operation: operation.clone(),
+                    };
+                    let signature = sig_sign(
+                        EVERYDAY,
+                        &everyday.private_key,
+                        &everyday_context(1),
+                        &unsigned.signing_bytes(),
+                    )
+                    .expect("sign everyday asset tx");
+                    let tx = SignedAssetTransaction {
+                        unsigned,
+                        algorithm_id: EVERYDAY.algorithm_id().to_string(),
+                        public_key_hex: bytes_to_hex(&everyday.public_key),
+                        signature_hex: bytes_to_hex(&signature),
+                    };
+                    let minimum_fee = minimum_asset_transaction_fee_for_ledger(ledger, &tx);
+                    if fee >= minimum_fee {
+                        return tx;
+                    }
+                    fee = minimum_fee;
+                }
+                panic!("minimum asset transaction fee did not converge");
+            };
+
+        let (issuer_addr, issuer_day, issuer_account) = make_root_actor(1);
+        let (depositor_addr, depositor_day, depositor_account) = make_root_actor(2);
+        let issuer = issuer_addr.to_string();
+        let depositor = depositor_addr.to_string();
+        assert!(RootAddress::is_canonical(&issuer));
+        assert!(RootAddress::is_canonical(&depositor));
+
+        let mut genesis = Genesis::new("postfiat-root-sol-nav");
+        genesis.root_account_hash = Some(ChainHash::Sha3_384);
+        genesis.pfusdc_source_series_activation_height = Some(1);
+        let compatibility = AssetExecutionCompatibility::strict()
+            .with_pfusdc_source_series_activation_height(Some(1));
+
+        let mut ledger = LedgerState::new(vec![issuer_account, depositor_account]);
+        ledger.everyday_key_owners = Some(
+            ledger
+                .accounts
+                .iter()
+                .filter_map(|a| {
+                    let key = hex_to_bytes(a.public_key_hex.as_ref()?).ok()?;
+                    let binding = postfiat_types::root_accounts::KeyAppointment {
+                        owner: a.address.clone(),
+                        epoch: a.root_authority.as_ref()?.epoch,
+                    };
+                    Some((
+                        postfiat_types::root_accounts::everyday_key_fingerprint(&key),
+                        binding,
+                    ))
+                })
+                .collect(),
+        );
+
+        // Create pfUSDC family asset and register its NAVCoin target asset via signed root transactions.
+        let create_pfusdc = sign_everyday_asset_tx(
+            &genesis,
+            &ledger,
+            &issuer,
+            &issuer_day,
+            ASSET_CREATE_TRANSACTION_KIND,
+            1,
+            AssetTransactionOperation::AssetCreate(AssetCreateOperation {
+                issuer: issuer.clone(),
+                code: "PFUSDC".to_string(),
+                version: 1,
+                precision: 6,
+                display_name: "pfUSDC".to_string(),
+                max_supply: Some(100_000_000),
+                requires_authorization: false,
+                freeze_enabled: true,
+                clawback_enabled: false,
+            }),
+        );
+        assert!(execute_asset_transaction(&genesis, &mut ledger, &create_pfusdc, 1).accepted);
+        let pfusdc = ledger.asset_definitions[0].clone();
+
+        let client = SolanaLightClient {
+            epoch: 10,
+            validator_set_hash: "04".repeat(32),
+            total_stake: "600".into(),
+            known_key_table_hash: "05".repeat(32),
+            handoff: None,
+        };
+        let profile = VaultBridgeRouteProfileV1 {
+            schema: postfiat_types::VAULT_BRIDGE_ROUTE_PROFILE_SCHEMA_V1.into(),
+            route_id: SOLANA_USDC_ROUTE.into(),
+            asset_id: pfusdc.asset_id.clone(),
+            source_chain_id: 0,
+            vault_address: "07".repeat(32),
+            token_address: "08".repeat(32),
+            vault_runtime_code_hash: String::new(),
+            token_runtime_code_hash: String::new(),
+            route_epoch: 1,
+            verifier_kind: SOLANA_DEPOSIT_PROOF.into(),
+            verifier_program_vkey: format!("0x{}", "01".repeat(32)),
+            verifier_policy_hash: String::new(),
+            verifier_proof_encoding: postfiat_types::NAV_SP1_PROOF_ENCODING_GROTH16.into(),
+            evidence_tier: postfiat_types::VAULT_BRIDGE_EVIDENCE_TIER_RECEIPT_PROVEN.into(),
+            min_attestations: 0,
+            minimum_confirmations: 0,
+            min_challenge_bond: 0,
+            max_proof_bytes: 4096,
+            max_public_values_bytes: 16384,
+            max_snapshot_age_blocks: 100,
+            challenge_window_blocks: 1,
+            max_epoch_gap_blocks: 100,
+            settle_deadline_blocks: 10,
+            activation_height: 10,
+            expires_at_height: 1000,
+            solana: Some(SolanaRoutePins {
+                genesis_hash: "01".repeat(32),
+                route_binding: postfiat_types::solana_deposit_route_binding(
+                    &genesis.chain_id,
+                    &genesis_hash(&genesis),
+                    SOLANA_USDC_ROUTE,
+                    &"01".repeat(32),
+                    &"07".repeat(32),
+                )
+                .unwrap(),
+                shred_version: 50093,
+                handoff_program_vkey: format!("0x{}", "02".repeat(32)),
+                slots_per_epoch: 100,
+                epoch_warmup: false,
+                recorder_program: "06".repeat(32),
+                anchor_slot: 1010,
+                anchor: client.clone(),
+            }),
+        };
+        let route = SolanaRouteState {
+            profile: profile.clone(),
+            client,
+            epoch_history: Default::default(),
+        };
+
+        // Register a vault_bridge NAV proof profile binding pfUSDC to the Solana route's source_domain and policy_hash.
+        let profile_register = sign_everyday_asset_tx(
+            &genesis,
+            &ledger,
+            &issuer,
+            &issuer_day,
+            NAV_PROFILE_REGISTER_TRANSACTION_KIND,
+            2,
+            AssetTransactionOperation::NavProfileRegister(NavProfileRegisterOperation {
+                registrant: issuer.clone(),
+                verifier_kind: NAV_PROFILE_VERIFIER_MULTI_FETCH.to_string(),
+                source_class: format!("vault_bridge:{}", profile.source_domain()),
+                max_snapshot_age_blocks: 100,
+                challenge_window_blocks: 0,
+                max_epoch_gap_blocks: 100,
+                settle_deadline_blocks: 0,
+                min_challenge_bond: 0,
+                min_attestations: 1,
+                tolerance_bp: 0,
+                bridge_observer_min_confirmations: 6,
+                valuation_policy_hash: profile.profile_hash().unwrap(),
+                vault_bridge_route_policy_hash: String::new(),
+                sp1_program_vkey: String::new(),
+                sp1_proof_encoding: String::new(),
+                max_proof_bytes: 0,
+                max_public_values_bytes: 0,
+                public_values_schema: String::new(),
+                source_manifest_hash: String::new(),
+                valuation_unit_id: String::new(),
+                max_observation_span_blocks: 0,
+                allow_controlled_sources: false,
+            }),
+        );
+        let reg_prof_receipt =
+            execute_asset_transaction(&genesis, &mut ledger, &profile_register, 2);
+        assert!(
+            reg_prof_receipt.accepted,
+            "profile register failed: {reg_prof_receipt:?}"
+        );
+        let vb_profile_id = ledger.nav_proof_profiles[0].profile_id.clone();
+
+        let register_pfusdc = sign_everyday_asset_tx(
+            &genesis,
+            &ledger,
+            &issuer,
+            &issuer_day,
+            NAV_ASSET_REGISTER_TRANSACTION_KIND,
+            3,
+            AssetTransactionOperation::NavAssetRegister(NavAssetRegisterOperation {
+                issuer: issuer.clone(),
+                asset_id: pfusdc.asset_id.clone(),
+                reserve_operator: issuer.clone(),
+                proof_profile: vb_profile_id,
+                valuation_unit: "SOURCE_UNIT".to_string(),
+                redemption_account: issuer.clone(),
+            }),
+        );
+        let reg_pfusdc_receipt =
+            execute_asset_transaction(&genesis, &mut ledger, &register_pfusdc, 3);
+        assert!(
+            reg_pfusdc_receipt.accepted,
+            "register_pfusdc failed: {reg_pfusdc_receipt:?}"
+        );
+
+        let create_nav = sign_everyday_asset_tx(
+            &genesis,
+            &ledger,
+            &issuer,
+            &issuer_day,
+            ASSET_CREATE_TRANSACTION_KIND,
+            4,
+            AssetTransactionOperation::AssetCreate(AssetCreateOperation {
+                issuer: issuer.clone(),
+                code: "PFNAV".to_string(),
+                version: 1,
+                precision: 6,
+                display_name: "pfNAV".to_string(),
+                max_supply: Some(100_000_000),
+                requires_authorization: false,
+                freeze_enabled: true,
+                clawback_enabled: false,
+            }),
+        );
+        assert!(execute_asset_transaction(&genesis, &mut ledger, &create_nav, 4).accepted);
+        let navcoin = ledger.asset_definitions[1].clone();
+
+        let register_nav = sign_everyday_asset_tx(
+            &genesis,
+            &ledger,
+            &issuer,
+            &issuer_day,
+            NAV_ASSET_REGISTER_TRANSACTION_KIND,
+            5,
+            AssetTransactionOperation::NavAssetRegister(NavAssetRegisterOperation {
+                issuer: issuer.clone(),
+                asset_id: navcoin.asset_id.clone(),
+                reserve_operator: issuer.clone(),
+                proof_profile: "nav-subscription-v0".to_string(),
+                valuation_unit: "NAV_UNIT".to_string(),
+                redemption_account: issuer.clone(),
+            }),
+        );
+        assert!(execute_asset_transaction(&genesis, &mut ledger, &register_nav, 5).accepted);
+
+        let reserve_packet_hash = "bb".repeat(48);
+        let reserve_submit = sign_everyday_asset_tx(
+            &genesis,
+            &ledger,
+            &issuer,
+            &issuer_day,
+            NAV_RESERVE_SUBMIT_TRANSACTION_KIND,
+            6,
+            AssetTransactionOperation::NavReserveSubmit(NavReserveSubmitOperation {
+                issuer: issuer.clone(),
+                submitter: issuer.clone(),
+                asset_id: navcoin.asset_id.clone(),
+                epoch: 1,
+                nav_per_unit: VAULT_BRIDGE_UNIT,
+                circulating_supply: 100_000_000,
+                verified_net_assets: 100_000_000,
+                proof_profile: "nav-subscription-v0".to_string(),
+                source_root: "01".repeat(48),
+                attestor_root: "02".repeat(48),
+                reserve_packet_hash: reserve_packet_hash.clone(),
+                reserve_accounts: Vec::new(),
+                sp1_proof_bytes: Vec::new(),
+                sp1_public_values: Vec::new(),
+            }),
+        );
+        assert!(execute_asset_transaction(&genesis, &mut ledger, &reserve_submit, 6).accepted);
+
+        let reserve_finalize = sign_everyday_asset_tx(
+            &genesis,
+            &ledger,
+            &issuer,
+            &issuer_day,
+            NAV_EPOCH_FINALIZE_TRANSACTION_KIND,
+            7,
+            AssetTransactionOperation::NavEpochFinalize(NavEpochFinalizeOperation {
+                issuer: issuer.clone(),
+                asset_id: navcoin.asset_id.clone(),
+                epoch: 1,
+                reserve_packet_hash: reserve_packet_hash.clone(),
+            }),
+        );
+        assert!(execute_asset_transaction(&genesis, &mut ledger, &reserve_finalize, 7).accepted);
+
+        ledger.solana_route = Some(route.clone());
+
+        // Step 1 (synthetic public values, skipping Groth16): credit Solana-series trustline to depositor's 64-hex root account.
+        let deposit_atoms = 5_000_000u64;
+        let journal = build_v3_journal(&route, depositor_addr.0, deposit_atoms, None);
+        credit(&genesis, &mut ledger, &route, &journal).unwrap();
+        ledger.validate_asset_state(&genesis.chain_id).unwrap();
+
+        let bucket_id = ledger.vault_bridge_bucket_states[0].bucket_id.clone();
+        let receipt_id = ledger.vault_bridge_receipts[0].receipt_id.clone();
+        let supply_allocation_id = ledger.vault_bridge_allocations[0].allocation_id.clone();
+        let solana_series_id = postfiat_types::solana_source_series_id(
+            &genesis.chain_id,
+            &pfusdc.asset_id,
+            &bucket_id,
+        );
+        assert_eq!(
+            ledger
+                .trustline_for_account_asset(&depositor, &solana_series_id)
+                .expect("depositor Solana-series trustline")
+                .balance,
+            deposit_atoms
+        );
+
+        // Depositor opens trustline for the target NAVCoin.
+        let open_nav_line = sign_everyday_asset_tx(
+            &genesis,
+            &ledger,
+            &depositor,
+            &depositor_day,
+            TRUST_SET_TRANSACTION_KIND,
+            1,
+            AssetTransactionOperation::TrustSet(TrustSetOperation {
+                account: depositor.clone(),
+                issuer: issuer.clone(),
+                asset_id: navcoin.asset_id.clone(),
+                limit: 100_000_000,
+                authorized: false,
+                frozen: false,
+                reserve_paid: TRUSTLINE_STATE_EXPANSION_FEE,
+            }),
+        );
+        let open_receipt = execute_asset_transaction(&genesis, &mut ledger, &open_nav_line, 11);
+        assert!(
+            open_receipt.accepted,
+            "open NAV line failed: {open_receipt:?}"
+        );
+
+        // Step 2: Depositor (source = depositor's root account) funds NAVCoin subscription by
+        // debiting their Solana-series trustline balance.
+        let subscribe_atoms = 3_000_000u64;
+        let allocate_tx = sign_everyday_asset_tx(
+            &genesis,
+            &ledger,
+            &depositor,
+            &depositor_day,
+            VAULT_BRIDGE_NAV_SUBSCRIPTION_ALLOCATE_TRANSACTION_KIND,
+            2,
+            AssetTransactionOperation::VaultBridgeNavSubscriptionAllocate(
+                VaultBridgeNavSubscriptionAllocateOperation {
+                    operator: issuer.clone(),
+                    nav_asset_id: navcoin.asset_id.clone(),
+                    settlement_asset_id: pfusdc.asset_id.clone(),
+                    settlement_bucket_id: bucket_id.clone(),
+                    settlement_receipt_id: receipt_id,
+                    settlement_amount_atoms: subscribe_atoms,
+                    consume_supply_owner: Some(depositor.clone()),
+                    consume_supply_allocation_id: Some(supply_allocation_id),
+                    nav_recipient: Some(depositor.clone()),
+                    subscription_id: Some("sol-root-nav-sub-1".to_string()),
+                },
+            ),
+        );
+        let allocate_receipt = execute_asset_transaction_with_compatibility(
+            &genesis,
+            &mut ledger,
+            &allocate_tx,
+            12,
+            compatibility,
+        );
+        assert!(
+            allocate_receipt.accepted,
+            "Solana-series NAV subscription allocate failed: {allocate_receipt:?}"
+        );
+        assert_eq!(
+            ledger
+                .trustline_for_account_asset(&depositor, &solana_series_id)
+                .unwrap()
+                .balance,
+            deposit_atoms - subscribe_atoms,
+            "depositor Solana-series trustline must be debited by subscription amount"
+        );
+        let sub_allocation_id = ledger
+            .vault_bridge_allocations
+            .iter()
+            .find(|a| a.purpose == VAULT_BRIDGE_ALLOCATION_PURPOSE_NAV_SUBSCRIPTION)
+            .expect("NAV subscription allocation")
+            .allocation_id
+            .clone();
+
+        // Step 3: Mint NAVCoin to the same depositor root account backed by that Solana subscription allocation.
+        let mint_tx = sign_everyday_asset_tx(
+            &genesis,
+            &ledger,
+            &issuer,
+            &issuer_day,
+            NAV_MINT_AT_NAV_TRANSACTION_KIND,
+            8,
+            AssetTransactionOperation::NavMintAtNav(NavMintAtNavOperation {
+                issuer: issuer.clone(),
+                to: depositor.clone(),
+                asset_id: navcoin.asset_id.clone(),
+                amount: subscribe_atoms,
+                epoch: 1,
+                reserve_packet_hash,
+                settlement_asset_id: pfusdc.asset_id.clone(),
+                settlement_bucket_id: bucket_id.clone(),
+                settlement_allocation_id: sub_allocation_id,
+                settlement_amount_atoms: subscribe_atoms,
+            }),
+        );
+        let mint_receipt = execute_asset_transaction_with_compatibility(
+            &genesis,
+            &mut ledger,
+            &mint_tx,
+            13,
+            compatibility,
+        );
+        assert!(mint_receipt.accepted, "NAV mint failed: {mint_receipt:?}");
+        assert_eq!(
+            ledger
+                .trustline_for_account_asset(&depositor, &navcoin.asset_id)
+                .unwrap()
+                .balance,
+            subscribe_atoms,
+            "depositor root account must receive NAVCoin credit"
+        );
+
+        // Step 4: Full supply-versus-bucket reconciliation passes.
+        ledger.validate_asset_state(&genesis.chain_id).unwrap();
+        let bucket = ledger.vault_bridge_bucket(&bucket_id).unwrap();
+        assert_eq!(bucket.counted_value_atoms, deposit_atoms);
+        assert_eq!(
+            bucket.outstanding_vault_bridge_atoms,
+            deposit_atoms - subscribe_atoms
+        );
+        assert_eq!(bucket.nav_subscription_allocations_atoms, subscribe_atoms);
     }
 }
