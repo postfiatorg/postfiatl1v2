@@ -112,6 +112,10 @@ def configure(activation, url, archive=None):
         if legacy_elf:
             cfg["legacy_deposit_elf"] = legacy_elf
         if legacy_socket:
+            if os.path.realpath(legacy_socket) == os.path.realpath(cfg["prover_socket"]):
+                raise ValueError(
+                    "SOL_LEGACY_PROVER_SOCKET must be distinct from RC2 prover_socket"
+                )
             cfg["legacy_prover_socket"] = legacy_socket
         cfg["deposit_vkey"] = governed_deposit_vkey
         cfg["deposit_vkey_pending"] = deposit_row["program_vkey"]

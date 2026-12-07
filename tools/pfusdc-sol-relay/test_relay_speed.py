@@ -543,6 +543,156 @@ class RootRecipientFormatTest(unittest.TestCase):
                 rc1_journal,
             )
 
+        # 7. RC1 aggregate WITH legacy_prover_socket == RC2 prover_socket -> fails closed.
+        with self.assertRaisesRegex(Invalid, "distinct from RC2 prover_socket"):
+            run_cold_cache(
+                {
+                    "deposit_vkey": rc1_agg_vkey,
+                    "deposit_receipt_format": "rc1",
+                    "legacy_prover_socket": "/run/rc2-warm.sock",
+                },
+                rc1_journal,
+            )
+
+        # 8. RC1 aggregate WITH ELF only (no legacy_prover_socket) -> fails closed.
+        with self.assertRaisesRegex(Invalid, "legacy_prover_socket"):
+            run_cold_cache(
+                {
+                    "deposit_vkey": rc1_agg_vkey,
+                    "deposit_receipt_format": "rc1",
+                    "legacy_deposit_elf": "/elf/rc1-agg",
+                },
+                rc1_journal,
+            )
+
+    def test_legacy_rc1_readiness_and_prover_backend_agreement(self):
+        import http.client
+        import socket
+        import threading
+
+        import http_api
+        import prover
+
+        rc1_agg_vkey = "0x00503a8b7322a326ebd7a347b388641c9916e573328ba7f665808d7627a932f6"
+        rc1_mono_vkey = "0x00d6660363b12c0f79e50ca5ec8217db5c852e3b24a4ffa2ae62a38bad5c2c77"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            token_file = root / "token"
+            token_file.write_text("secret-token\n")
+            host_file = root / "host"
+            host_file.write_bytes(b"host")
+            key_file = root / "key"
+            key_file.write_bytes(b"key")
+            elf_file = root / "legacy.elf"
+            elf_file.write_bytes(b"elf")
+            rc2_sock_path = root / "rc2.sock"
+            legacy_sock_path = root / "legacy.sock"
+            alias_sock_path = root / "rc2-alias.sock"
+            alias_sock_path.symlink_to(rc2_sock_path)
+
+            rc2_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            legacy_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                rc2_sock.bind(str(rc2_sock_path))
+                legacy_sock.bind(str(legacy_sock_path))
+
+                class FakeLedger:
+                    def route(self):
+                        return {}
+
+                class FakeRelay:
+                    def __init__(self, cfg):
+                        self.cfg = cfg
+                        self.route = cfg["route_id"]
+                        self.ledger = FakeLedger()
+                        self.jobs = root / "jobs"
+                        self.jobs.mkdir(exist_ok=True)
+
+                def check_readiness(overrides):
+                    cfg = {
+                        "http_token_file": str(token_file),
+                        "host": str(host_file),
+                        "key_file": str(key_file),
+                        "ledger": "node",
+                        "prover": "warm",
+                        "prover_socket": str(rc2_sock_path),
+                        "route_id": "solana-mainnet-usdc-v1",
+                        "profile_hash": "99" * 48,
+                        "deposit_receipt_format": "rc1",
+                        "deposit_elf": "",
+                        **overrides,
+                    }
+                    server, workers = http_api.make_server(FakeRelay(cfg), 0)
+                    port = server.server_address[1]
+                    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+                    thread.start()
+                    try:
+                        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                        conn.request("GET", "/api/bridge/readiness?route=solana-mainnet-usdc-v1")
+                        resp = conn.getresponse()
+                        body = json.loads(resp.read())
+                        conn.close()
+                        return resp.status, body, cfg
+                    finally:
+                        server.shutdown()
+                        server.server_close()
+                        workers.shutdown(wait=False)
+                        thread.join(timeout=2)
+
+                # (a) Legacy aggregate + ELF-only (no legacy_prover_socket) -> 503 AND backend refusal.
+                status, body, cfg = check_readiness(
+                    {"deposit_vkey": rc1_agg_vkey, "legacy_deposit_elf": str(elf_file), "deposit_elf": str(elf_file)}
+                )
+                self.assertEqual(status, 503, body)
+                self.assertFalse(body["ready"])
+                with self.assertRaises(Invalid):
+                    prover.legacy_rc1_deposit_backend(cfg, check_paths=False)
+
+                # (b) Legacy aggregate + legacy_prover_socket == prover_socket (and symlink alias) -> 503 AND backend refusal.
+                for same_sock in (str(rc2_sock_path), str(alias_sock_path)):
+                    status, body, cfg = check_readiness(
+                        {"deposit_vkey": rc1_agg_vkey, "legacy_prover_socket": same_sock}
+                    )
+                    self.assertEqual(status, 503, body)
+                    self.assertIn("distinct", body["message"])
+                    with self.assertRaisesRegex(Invalid, "distinct"):
+                        prover.legacy_rc1_deposit_backend(cfg, check_paths=False)
+
+                # (c) Legacy aggregate + distinct usable legacy_prover_socket -> 200 readiness.
+                status, body, cfg = check_readiness(
+                    {"deposit_vkey": rc1_agg_vkey, "legacy_prover_socket": str(legacy_sock_path)}
+                )
+                self.assertEqual(status, 200, body)
+                self.assertTrue(body["ready"])
+                self.assertEqual(
+                    prover.legacy_rc1_deposit_backend(cfg, check_paths=True),
+                    ("warm", str(legacy_sock_path), "parallel", ""),
+                )
+
+                # (d) Legacy monolithic + ELF-only -> 200; same-as-RC2 socket -> 503.
+                status, body, cfg = check_readiness(
+                    {"deposit_vkey": rc1_mono_vkey, "legacy_deposit_elf": str(elf_file)}
+                )
+                self.assertEqual(status, 200, body)
+                self.assertEqual(
+                    prover.legacy_rc1_deposit_backend(cfg, check_paths=True),
+                    ("cpu", "", "", str(elf_file)),
+                )
+                status, body, cfg = check_readiness(
+                    {
+                        "deposit_vkey": rc1_mono_vkey,
+                        "legacy_deposit_elf": str(elf_file),
+                        "legacy_prover_socket": str(rc2_sock_path),
+                    }
+                )
+                self.assertEqual(status, 503, body)
+                with self.assertRaisesRegex(Invalid, "distinct"):
+                    prover.legacy_rc1_deposit_backend(cfg, check_paths=False)
+            finally:
+                rc2_sock.close()
+                legacy_sock.close()
+
 
 if __name__ == "__main__":
     unittest.main()

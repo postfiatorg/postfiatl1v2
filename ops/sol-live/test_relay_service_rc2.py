@@ -272,6 +272,19 @@ class RelayWatcherRc2Test(unittest.TestCase):
         self.assertEqual(cfg_archived["deposit_receipt_format"], "rc1")
         self.assertEqual(cfg_archived["deposit_elf"], "")
 
+        with mock.patch.dict(
+            "os.environ",
+            {
+                "SOL_LEGACY_PROVER_SOCKET": cfg_v3["prover_socket"],
+                "SOL_LEGACY_DEPOSIT_ELF": "",
+            },
+            clear=False,
+        ):
+            with self.assertRaisesRegex(ValueError, "distinct from RC2 prover_socket"):
+                self.relay_service.configure(
+                    self._activation(legacy_vkey), "http://rpc.test"
+                )
+
         with self.assertRaisesRegex(ValueError, "governed deposit vkey"):
             self.relay_service.configure(
                 self._activation("0x" + "ff" * 32), "http://rpc.test"

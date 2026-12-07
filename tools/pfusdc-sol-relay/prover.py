@@ -43,6 +43,46 @@ def is_legacy_rc1_aggregate(cfg):
     return is_legacy_rc1_deposit(cfg) and cfg.get("deposit_vkey") in LEGACY_RC1_AGGREGATE_VKEYS
 
 
+def _same_path(left, right):
+    return bool(left and right and os.path.realpath(left) == os.path.realpath(right))
+
+
+def legacy_rc1_deposit_backend(cfg, *, check_paths=False):
+    """Single source of truth for legacy RC1 deposit backend selection and readiness.
+
+    Returns (backend, socket_path, warm_mode, elf_path) or raises Invalid.
+    Never routes a legacy RC1 witness to the rebuilt RC2 warm prover socket.
+    """
+    legacy_socket = cfg.get("legacy_prover_socket") or ""
+    prover_socket = cfg.get("prover_socket") or ""
+    if legacy_socket and _same_path(legacy_socket, prover_socket):
+        raise Invalid("legacy_prover_socket must be distinct from RC2 prover_socket")
+    elf = cfg.get("legacy_deposit_elf") or cfg.get("deposit_elf", "")
+    configured = cfg.get("prover", "auto")
+    if is_legacy_rc1_aggregate(cfg):
+        if not legacy_socket:
+            raise Invalid(
+                "legacy RC1 aggregate route requires legacy_prover_socket; "
+                "refusing to route RC1 witness to RC2 warm prover"
+            )
+        if check_paths and not Path(legacy_socket).is_socket():
+            raise Invalid("missing legacy_prover_socket")
+        return ("warm", legacy_socket, "parallel", "")
+    if configured == "warm" and legacy_socket:
+        if check_paths and not Path(legacy_socket).is_socket():
+            raise Invalid("missing legacy_prover_socket")
+        return ("warm", legacy_socket, "deposit", "")
+    if not elf:
+        raise Invalid(
+            "legacy RC1 monolithic route requires legacy_deposit_elf or "
+            "legacy_prover_socket; refusing to route RC1 witness to RC2 warm prover"
+        )
+    if check_paths and not Path(elf).is_file():
+        raise Invalid("missing legacy_deposit_elf")
+    backend = "cpu" if configured == "warm" else configured
+    return (backend, "", "", elf)
+
+
 def host_kind(cfg, kind):
     if kind == "deposit" and is_legacy_rc1_deposit(cfg):
         return "deposit-legacy-v1"
@@ -177,51 +217,23 @@ def prove(cfg, kind, job, native=None):
     prefix = guest_prefix(cfg, kind)
     selected_kind = host_kind(cfg, kind)
     legacy_rc1 = kind == "deposit" and is_legacy_rc1_deposit(cfg)
-    legacy_agg = kind == "deposit" and is_legacy_rc1_aggregate(cfg)
-    elf = (
-        cfg.get("legacy_deposit_elf") or cfg.get("deposit_elf", "")
-        if legacy_rc1
-        else cfg[prefix + "_elf"]
-    )
     with tempfile.TemporaryDirectory(prefix="sol-proof-") as tmp:
         out = Path(tmp)
-        backend = cfg.get("prover", "auto")
         if legacy_rc1:
-            # Never send a legacy RC1 witness to the rebuilt RC2-only warm aggregate server.
-            legacy_socket = cfg.get("legacy_prover_socket")
-            if legacy_agg:
-                if not legacy_socket:
-                    raise Invalid(
-                        "legacy RC1 aggregate route requires legacy_prover_socket; "
-                        "refusing to route RC1 witness to RC2 warm prover"
-                    )
-                backend = "warm"
-            elif backend == "warm":
-                if legacy_socket:
-                    backend = "warm"
-                elif elf:
-                    backend = "cpu"
-                else:
-                    raise Invalid(
-                        "legacy RC1 monolithic route requires legacy_deposit_elf or "
-                        "legacy_prover_socket; refusing to route RC1 witness to RC2 warm prover"
-                    )
-            elif not elf:
-                raise Invalid(
-                    "legacy RC1 monolithic route requires legacy_deposit_elf"
-                )
+            backend, socket_path, warm_mode, elf = legacy_rc1_deposit_backend(
+                cfg, check_paths=False
+            )
+        else:
+            backend = cfg.get("prover", "auto")
+            socket_path = cfg.get("prover_socket", "")
+            warm_mode = {"deposit": "parallel", "keys": "key_table", "handoff": "handoff"}[kind]
+            elf = cfg[prefix + "_elf"]
         if backend == "warm":
             script = Path(__file__).resolve().parents[1] / "pfusdc-sol-ingress-host/scripts/prove.py"
             response = out / "response.json"
             # A second route's handoff waits here so it cannot occupy the
             # warm service's other request slot while the handoff GPU is busy.
             gate = cfg.get("handoff_prover_lock") if kind == "handoff" else None
-            socket_path = cfg["legacy_prover_socket"] if legacy_rc1 else cfg["prover_socket"]
-            warm_mode = (
-                ("parallel" if legacy_agg else "deposit")
-                if legacy_rc1
-                else {"deposit": "parallel", "keys": "key_table", "handoff": "handoff"}[kind]
-            )
             with locked(Path(gate)) if gate else nullcontext():
                 subprocess.run(
                     ["python3", script, socket_path, warm_mode, "groth16", job / "witness.bin", response],

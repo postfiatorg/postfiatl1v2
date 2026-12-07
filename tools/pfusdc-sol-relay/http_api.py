@@ -12,11 +12,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from prover import is_legacy_rc1_deposit
+from prover import is_legacy_rc1_deposit, legacy_rc1_deposit_backend
 from storage import DEPOSIT, AwaitingSource, Invalid, encode, load
 
 
-def serve(relay, port):
+def make_server(relay, port):
     token = Path(relay.cfg["http_token_file"]).read_text().strip()
     if not token:
         raise Invalid("empty HTTP service credential")
@@ -98,13 +98,7 @@ def serve(relay, port):
                             if not Path(relay.cfg[field]).is_file():
                                 raise FileNotFoundError("missing " + field)
                         if is_legacy_rc1_deposit(relay.cfg):
-                            legacy_socket = relay.cfg.get("legacy_prover_socket", "")
-                            legacy_elf = relay.cfg.get("legacy_deposit_elf") or relay.cfg.get("deposit_elf", "")
-                            if not (
-                                (legacy_socket and Path(legacy_socket).exists())
-                                or (legacy_elf and Path(legacy_elf).is_file())
-                            ):
-                                raise FileNotFoundError("missing legacy deposit prover")
+                            legacy_rc1_deposit_backend(relay.cfg, check_paths=True)
                         elif not Path(relay.cfg["deposit_elf"]).is_file():
                             raise FileNotFoundError("missing deposit_elf")
                         if relay.cfg["ledger"] == "node":
@@ -197,5 +191,13 @@ def serve(relay, port):
                 if state["status"] != "accepted" and state.get("retryable", True):
                     enqueue(file.parent)
 
-    with Server(("127.0.0.1", port), Handler) as server:
-        server.serve_forever(poll_interval=0.5)
+    return Server(("127.0.0.1", port), Handler), workers
+
+
+def serve(relay, port):
+    server, workers = make_server(relay, port)
+    try:
+        with server:
+            server.serve_forever(poll_interval=0.5)
+    finally:
+        workers.shutdown(wait=False)

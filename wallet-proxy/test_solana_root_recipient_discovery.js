@@ -39,16 +39,21 @@ const fakeSolRelay = http.createServer((req, res) => {
     }));
 });
 
-function request(port, pathAndQuery) {
+function request(port, method, pathAndQuery, payload) {
     return new Promise((resolve, reject) => {
+        const encoded = payload === undefined ? '' : JSON.stringify(payload);
         const req = http.request({
             hostname: '127.0.0.1',
             port,
             path: pathAndQuery,
-            method: 'GET',
+            method,
             headers: {
                 Origin: 'http://localhost:5173',
                 Authorization: `Bearer ${WALLET_TOKEN}`,
+                ...(encoded ? {
+                    'Content-Type': 'application/json',
+                    'Content-Length': Buffer.byteLength(encoded),
+                } : {}),
             },
         }, (res) => {
             let body = '';
@@ -56,8 +61,12 @@ function request(port, pathAndQuery) {
             res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(body) }));
         });
         req.on('error', reject);
-        req.end();
+        req.end(encoded);
     });
+}
+
+function fileSha256(file) {
+    return require('crypto').createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 }
 
 (async () => {
@@ -66,7 +75,26 @@ function request(port, pathAndQuery) {
 
     process.env.WALLET_PROXY_API_TOKEN = WALLET_TOKEN;
     process.env.TRUSTLESS_BRIDGE_JOB_ROOT = root;
-    process.env.TRUSTLESS_BRIDGE_ROUTES_JSON = '[]';
+    process.env.TRUSTLESS_BRIDGE_ROUTES_JSON = JSON.stringify([{
+        route_id: 'ethereum-mainnet-usdc-v1',
+        source_chain_id: 1,
+        source_proof_kind: 'sp1-ethereum-finality-v1',
+        program_vkey: `0x${'6b'.repeat(32)}`,
+        manifest_hash: '6c'.repeat(32),
+        route_profile_hash: '6d'.repeat(48),
+        asset_id: '6e'.repeat(48),
+        vault_address: `0x${'11'.repeat(20)}`,
+        vault_runtime_code_hash: `0x${'12'.repeat(32)}`,
+        token_address: `0x${'13'.repeat(20)}`,
+        token_runtime_code_hash: `0x${'14'.repeat(32)}`,
+        driver_bin: process.execPath,
+        driver_sha256: fileSha256(process.execPath),
+        driver_args: ['run-job', '--job-file', '{job_file}'],
+        readiness_bin: process.execPath,
+        readiness_sha256: fileSha256(process.execPath),
+        readiness_args: ['readiness', '--route', '{route_id}'],
+        cwd: root,
+    }]);
     process.env.PFT_SOL_RELAY_URL = `http://127.0.0.1:${relayPort}`;
     process.env.PFT_SOL_RELAY_TOKEN_FILE = solTokenFile;
     process.env.PFT_SOL_RELAY_ROUTE_ID = 'solana-mainnet-usdc-v1';
@@ -77,7 +105,7 @@ function request(port, pathAndQuery) {
 
     try {
         // 1. Canonical 32-byte (pf + 64 hex) root recipient returns 200 and forwards once.
-        const rootRes = await request(proxyPort, `/api/bridge/jobs?recipient=${ROOT_RECIPIENT}`);
+        const rootRes = await request(proxyPort, 'GET', `/api/bridge/jobs?recipient=${ROOT_RECIPIENT}`);
         assert.strictEqual(rootRes.status, 200, JSON.stringify(rootRes.body));
         assert.strictEqual(rootRes.body.recipient, ROOT_RECIPIENT);
         assert.strictEqual(rootRes.body.jobs.length, 1);
@@ -87,7 +115,7 @@ function request(port, pathAndQuery) {
         assert.strictEqual(forwarded[0].auth, `Bearer ${SOL_TOKEN}`);
 
         // 2. Legacy 20-byte (pf + 40 hex) recipient returns 200 and forwards cleanly.
-        const legacyRes = await request(proxyPort, `/api/bridge/jobs?recipient=${LEGACY_RECIPIENT}`);
+        const legacyRes = await request(proxyPort, 'GET', `/api/bridge/jobs?recipient=${LEGACY_RECIPIENT}`);
         assert.strictEqual(legacyRes.status, 200, JSON.stringify(legacyRes.body));
         assert.strictEqual(legacyRes.body.recipient, LEGACY_RECIPIENT);
         assert.strictEqual(forwarded.length, 2);
@@ -101,11 +129,30 @@ function request(port, pathAndQuery) {
             `0x${'ab'.repeat(32)}`,
             'not-a-recipient',
         ]) {
-            const badRes = await request(proxyPort, `/api/bridge/jobs?recipient=${encodeURIComponent(bad)}`);
+            const badRes = await request(proxyPort, 'GET', `/api/bridge/jobs?recipient=${encodeURIComponent(bad)}`);
             assert.strictEqual(badRes.status, 400, `${bad}: ${JSON.stringify(badRes.body)}`);
             assert.strictEqual(badRes.body.code, 'invalid_bridge_recipient');
         }
         assert.strictEqual(forwarded.length, beforeBad, 'malformed recipients must never forward to solana relay');
+
+        // 4. Ethereum POST submission must still reject 64-hex recipients with HTTP 400 and create 0 durable jobs.
+        const ethPost = await request(proxyPort, 'POST', '/api/bridge/jobs', {
+            route_id: 'ethereum-mainnet-usdc-v1',
+            source_chain_id: 1,
+            deposit_tx_hash: `0x${'11'.repeat(32)}`,
+            deposit_id: `0x${'22'.repeat(32)}`,
+            pftl_recipient: ROOT_RECIPIENT,
+            depositor: `0x${'44'.repeat(20)}`,
+            amount_atoms: '1000000',
+            idempotency_key: 'eth-root-recipient-reject-1',
+        });
+        assert.strictEqual(ethPost.status, 400, JSON.stringify(ethPost.body));
+        assert.strictEqual(ethPost.body.code, 'invalid_trustless_bridge_job');
+        const jobsDir = path.join(root, 'jobs');
+        const durableJobs = fs.existsSync(jobsDir)
+            ? fs.readdirSync(jobsDir).filter((entry) => /^[0-9a-f]{64}$/.test(entry))
+            : [];
+        assert.strictEqual(durableJobs.length, 0, '64-hex Ethereum POST must not persist any durable job');
     } finally {
         await new Promise((resolve) => server.close(resolve));
         await new Promise((resolve) => fakeSolRelay.close(resolve));
