@@ -84,8 +84,9 @@ fn profile_link_key(
     {
         return Ok(ProfileLinkKey::Legacy);
     }
-    let store =
-        postfiat_storage::NodeStore::try_new_read_only(data_dir).map_err(|e| e.to_string())?;
+    // Live transport callers share the process's validated generation handle.
+    // An offline read-only open would contend with this round's own writer.
+    let store = postfiat_storage::NodeStore::try_new(data_dir).map_err(|e| e.to_string())?;
     let genesis = store.read_genesis().map_err(|e| e.to_string())?;
     let Some(profile) = &genesis.validator_profile else {
         return Ok(ProfileLinkKey::Legacy);

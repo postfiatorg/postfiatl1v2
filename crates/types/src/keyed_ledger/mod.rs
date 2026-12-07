@@ -348,7 +348,9 @@ impl Mirror {
                 None => self.rows.get(key),
             };
             row.map_or(Ok(0), |bytes| {
-                Ok(u128::from(read::<crate::Account>(bytes)?.balance))
+                read::<crate::Account>(bytes)?
+                    .native_atoms()
+                    .ok_or_else(|| bad("account supply overflow"))
             })
         };
         let mut totals = (0_u128, 0_u128);

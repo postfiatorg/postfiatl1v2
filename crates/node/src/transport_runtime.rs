@@ -755,7 +755,7 @@ fn transport_batch_send(
         )
         .map_err(|e| e.to_string())?;
         let store =
-            postfiat_storage::NodeStore::try_new_read_only(&data_dir).map_err(|e| e.to_string())?;
+            postfiat_storage::NodeStore::try_new(&data_dir).map_err(|e| e.to_string())?;
         let genesis = store.read_genesis().map_err(|e| e.to_string())?;
         let rules = genesis
             .validator_profile
@@ -2119,6 +2119,7 @@ fn cached_transport_rejection(
 /// the write uses immediate mode.
 fn record_cached_transport_refusal(
     stream: Option<&mut TcpStream>,
+    #[cfg(feature = "new-devnet-accounts")] session: Option<&mut transport_session::Session>,
     topology: &NetworkTopology,
     shared_state: &Arc<Mutex<TransportValidatorServeSharedState>>,
     event_writer: &Arc<Mutex<Option<std::fs::File>>>,
@@ -2137,8 +2138,19 @@ fn record_cached_transport_refusal(
     let rejection =
         cached_transport_rejection(topology, &identity_status, connection_index, kind, error);
     let written = stream.is_some_and(|stream| {
-        stream.set_nonblocking(true).is_ok()
-            && write_transport_validator_rejection_response(stream, &rejection).is_ok()
+        if stream.set_nonblocking(true).is_err() {
+            return false;
+        }
+        #[cfg(feature = "new-devnet-accounts")]
+        let mut stream = transport_session::Answer {
+            writer: stream,
+            channel: session,
+            pending: Vec::new(),
+            limit: transport_frame_limit_for_profile(true),
+        };
+        #[cfg(feature = "new-devnet-accounts")]
+        let stream = &mut stream;
+        write_transport_validator_rejection_response(stream, &rejection).is_ok()
     });
     {
         let mut writer = event_writer
@@ -2181,6 +2193,7 @@ fn transport_request_store_and_status(
     topology: &NetworkTopology,
     kind: &str,
     _line: &str,
+    #[cfg(feature = "new-devnet-accounts")] session: Option<&transport_session::Session>,
     shared_state: &Mutex<TransportValidatorServeSharedState>,
 ) -> Result<
     (
@@ -2195,6 +2208,9 @@ fn transport_request_store_and_status(
     }
     let skip_upfront_store_lease = kind == TRANSPORT_CATCH_UP_READ_REQUEST_SCHEMA
         || crate::validator_loop::is_validator_loop_schema(kind);
+    // The hello authenticates its own transcript and carries no service request.
+    #[cfg(feature = "new-devnet-accounts")]
+    let skip_upfront_store_lease = skip_upfront_store_lease || kind == transport_session::HELLO;
     if !skip_upfront_store_lease && !matches!(
         kind,
         TRANSPORT_BATCH_SCHEMA
@@ -2215,9 +2231,19 @@ fn transport_request_store_and_status(
             auth: TransportEnvelopeAuth,
             frame: FramedMessage,
         }
-        let signed: SignedFrame = serde_json::from_str(_line).map_err(|e| e.to_string())?;
-        validate_transport_envelope_auth(Some(&signed.auth), data_dir, topology, &signed.frame)?;
+        #[cfg(feature = "new-devnet-accounts")]
+        let signed_envelope = session.is_none();
+        #[cfg(not(feature = "new-devnet-accounts"))]
+        let signed_envelope = true;
+        if signed_envelope {
+            let signed: SignedFrame = serde_json::from_str(_line).map_err(|e| e.to_string())?;
+            validate_transport_envelope_auth(Some(&signed.auth), data_dir, topology, &signed.frame)?;
+        }
         postfiat_storage::NodeStore::published_transactional_meta(data_dir).map_err(|e| e.to_string())?;
+    }
+    #[cfg(feature = "new-devnet-accounts")]
+    if let Some(channel) = session {
+        channel.check_peer(data_dir, topology)?;
     }
     let store_lease = if skip_upfront_store_lease || kind == TRANSPORT_BLOCK_PROPOSAL_REQUEST_SCHEMA
     {
@@ -2349,6 +2375,8 @@ fn handle_transport_validator_connection(
                 if !transport_connection_idle_or_closed(&error) {
                     record_cached_transport_refusal(
                         None,
+                        #[cfg(feature = "new-devnet-accounts")]
+                        session.as_mut(),
                         &topology,
                         &shared_state,
                         &event_writer,
@@ -2376,6 +2404,8 @@ fn handle_transport_validator_connection(
         else {
             record_cached_transport_refusal(
                 Some(&mut stream),
+                #[cfg(feature = "new-devnet-accounts")]
+                session.as_mut(),
                 &topology,
                 &shared_state,
                 &event_writer,
@@ -2395,7 +2425,6 @@ fn handle_transport_validator_connection(
         // into memory and never touch the transactional store either.
         #[cfg(feature = "new-devnet-accounts")]
         let line = if let Some(channel) = session.as_mut() {
-            channel.check_peer(&data_dir, &topology)?;
             let opened = channel.open(&line, frame_limit)?;
             if !matches!(
                 transport_envelope_schema(&opened)?.as_str(),
@@ -2409,11 +2438,18 @@ fn handle_transport_validator_connection(
         };
         let kind = transport_envelope_schema(&line).unwrap_or_else(|_| "unknown".to_owned());
         let (store_lease, local_status) =
-            match transport_request_store_and_status(&data_dir, &topology, &kind, &line, &shared_state) {
+            match transport_request_store_and_status(
+                &data_dir, &topology, &kind, &line,
+                #[cfg(feature = "new-devnet-accounts")]
+                session.as_ref(),
+                &shared_state,
+            ) {
                 Ok(state) => state,
                 Err(error) => {
                     record_cached_transport_refusal(
                         Some(&mut stream),
+                        #[cfg(feature = "new-devnet-accounts")]
+                        session.as_mut(),
                         &topology,
                         &shared_state,
                         &event_writer,
@@ -2437,6 +2473,12 @@ fn handle_transport_validator_connection(
                 transport_session::accept(&data_dir, &topology, &local_status.node_id, &line)?;
             drop(store_lease);
             write_json_line(&mut { socket }, &reply)?;
+            let mut events = event_writer.lock()
+                .map_err(|_| "transport validator service event log lock poisoned".to_string())?;
+            write_transport_validator_event(
+                &mut events, &local_status, &topology, connection_index,
+                transport_session::HELLO, None, None, None, None, None,
+            )?;
             session = Some(channel);
             continue;
         }
@@ -6237,7 +6279,7 @@ pub(super) fn transport_peer_certified_batch_round(
     {
         return Err(reproposal);
     }
-    let (_local_store, proposal, consensus_v2_proposal) =
+    let (local_store, proposal, consensus_v2_proposal) =
         if local_proposer {
             let proposal = match options.proposal_key_file.as_ref() {
                 Some(key_file) => sign_verified_block_proposal(
@@ -6347,6 +6389,9 @@ pub(super) fn transport_peer_certified_batch_round(
         proposal.block_height,
         "peer certified batch round",
     )?;
+    // Profile fan-out shares short live handles for each roster lookup. Let the
+    // sibling RPC and validator processes acquire the store between those reads.
+    let _legacy_round_lease = local_store.filter(|_| genesis.validator_profile.is_none());
     let target_peer_count = targets.len();
     let vote_request_quorum = bft_quorum_threshold(target_peer_count + 1)
         .map_err(|error| format!("peer certified batch round quorum failed: {error}"))?;

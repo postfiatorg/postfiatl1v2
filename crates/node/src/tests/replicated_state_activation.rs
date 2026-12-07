@@ -2973,8 +2973,7 @@ fn engine_test_genesis() -> Genesis {
 #[test]
 fn keyed_root_profile_restart() -> io::Result<()> {
     use postfiat_rpc_sdk::root_accounts::{
-        cosign_owned_deposit, sign_control, sign_fastpay_guard, Domain, EverydayBackup, Operation,
-        RootBackup,
+        cosign_owned_deposit, sign_control, Domain, EverydayBackup, Operation, RootBackup,
     };
     use postfiat_types::root_accounts::{everyday_key_fingerprint, ChainHash};
 
@@ -3038,7 +3037,16 @@ fn keyed_root_profile_restart() -> io::Result<()> {
     };
     for signed in [
         sign_control(&root, &domain, Operation::Appoint(appointment), 1, 0, 1500).unwrap(),
-        sign_fastpay_guard(&root, &domain, 1, true, 0).unwrap(),
+        postfiat_rpc_sdk::root_accounts::sign_spending_guard(
+            &root,
+            &domain,
+            1,
+            2,
+            true,
+            Some(100_000),
+            0,
+        )
+        .unwrap(),
     ] {
         submit_signed_asset_transaction_json_to_mempool(SignedAssetTransactionJsonSubmitOptions {
             data_dir: data.into(),
@@ -3178,6 +3186,59 @@ fn keyed_root_profile_restart() -> io::Result<()> {
         Some(owner.as_str())
     );
     assert_eq!(store.read_chain_tip()?.height, 3);
+
+    // Moving live PFT into the protected fee reserve burns only the quoted fee.
+    let operation = AssetTransactionOperation::FundProtection(postfiat_types::FundProtection {
+        funder: owner.clone(),
+        recipient: owner.clone(),
+        amount: 10_000,
+    });
+    let quote = asset_fee_quote(AssetFeeQuoteOptions {
+        data_dir: data.into(),
+        source: owner.clone(),
+        operation_json: serde_json::to_string(&operation)?,
+        sequence: None,
+    })?;
+    let signed = postfiat_rpc_sdk::wallet_sign_asset_transaction_from_fields(
+        postfiat_rpc_sdk::WalletAccount::Appointed {
+            chain_hash: domain.chain_hash,
+            backup: &key,
+            owner: root.address,
+            epoch: auth.epoch,
+            chain_id: &genesis.chain_id,
+            genesis_hash: &genesis_hash(&genesis),
+            protocol_version: genesis.protocol_version,
+        },
+        postfiat_rpc_sdk::WalletSignAssetTransactionFields {
+            chain_id: genesis.chain_id.clone(),
+            genesis_hash: genesis_hash(&genesis),
+            protocol_version: genesis.protocol_version,
+            source: owner.clone(),
+            fee: quote.minimum_fee,
+            sequence: quote.sequence,
+            operation,
+        },
+    )
+    .unwrap();
+    submit_signed_asset_transaction_json_to_mempool(SignedAssetTransactionJsonSubmitOptions {
+        data_dir: data.into(),
+        signed_asset_transaction_json: serde_json::to_string(&signed)?,
+    })?;
+    commit()?;
+    let mut funded = store.read_ledger()?;
+    let account = funded.account(&owner).unwrap();
+    let prior = after.account(&owner).unwrap();
+    assert_eq!(account.balance, prior.balance - 10_000 - quote.minimum_fee);
+    assert_eq!(
+        account.root_authority.as_ref().unwrap().protection_fees,
+        prior.root_authority.as_ref().unwrap().protection_fees + 10_000
+    );
+    let _mirror = postfiat_types::keyed_ledger::Mirror::new(&mut funded)?;
+    crate::audit_engine_native_supply(&funded, &store.read_shielded()?)?;
+    let replay = verify_blocks(NodeOptions { data_dir: data.into() })?;
+    assert!(replay.verified);
+    assert_eq!(replay.block_count, 4);
+    assert_eq!(replay.state_root, store.read_chain_tip()?.state_root);
     Ok(())
 }
 
