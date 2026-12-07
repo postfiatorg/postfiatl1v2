@@ -2945,7 +2945,7 @@ pub(super) fn apply_transactional_ordered_commit_delta(
         crate::keyed_ledger::runtime::crash_boundary();
         #[cfg(test)]
         crate::keyed_ledger::runtime::checkpoint_race_test::after_domains(store)?;
-        let ledger = crate::keyed_ledger::runtime::parent(store, genesis)?;
+        let ledger = crate::keyed_ledger::runtime::commit_parent(store, genesis)?;
         #[cfg(test)]
         crate::keyed_ledger::runtime::crash_boundary();
         let meta = transactional.meta()?;
