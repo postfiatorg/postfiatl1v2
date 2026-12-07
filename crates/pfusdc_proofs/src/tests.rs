@@ -948,11 +948,23 @@ fn egress_across_activation(
     target: u64,
     compact: &dyn Fn(u64) -> bool,
 ) -> PfUsdcEgressProofWitnessV1 {
+    egress_signed_for(None, activation, target, compact)
+}
+
+/// [`egress_across_activation`] with every block signed under the domain of
+/// `signing_chain` when one is given, the witness's chain otherwise.
+fn egress_signed_for(
+    signing_chain: Option<&str>,
+    activation: Option<u64>,
+    target: u64,
+    compact: &dyn Fn(u64) -> bool,
+) -> PfUsdcEgressProofWitnessV1 {
     let mut witness = fixture();
     witness.genesis.compact_vote_activation_height = activation;
     witness.genesis_hash = witness.genesis.validated_hash().expect("genesis hash");
+    let signing_chain = signing_chain.unwrap_or(&witness.chain_id).to_string();
     let segment = signed_segment(
-        &witness.chain_id,
+        &signing_chain,
         &witness.genesis_hash,
         witness.protocol_version,
         2..=target,
@@ -960,7 +972,7 @@ fn egress_across_activation(
     );
     let (validators, keys) = committee();
     let domain = consensus_v2_domain(
-        witness.chain_id.clone(),
+        signing_chain,
         witness.genesis_hash.clone(),
         witness.protocol_version,
         segment.committee_epoch,
@@ -1067,6 +1079,58 @@ fn a_genesis_other_than_the_signed_one_is_refused() {
         assert_eq!(
             verify_checkpoint_witness_v1(&checkpoint_of(witness)).unwrap_err(),
             REFUSED
+        );
+    }
+}
+
+/// Each outer binding the genesis check compares is refused on its own, with
+/// the signed genesis and hash kept; blocks signed for another chain are
+/// refused by the finality domain, the ancestry's first.
+#[test]
+fn each_genesis_binding_and_the_signed_domain_are_checked_alone() {
+    const REFUSED: &str = "witness genesis is not the genesis the finality check proved";
+    let real = egress_across_activation(Some(COMPACT_FROM), COMPACT_FROM + 1, &chain_forms);
+    verify_egress_witness_v1(&real).expect("the signed genesis");
+
+    let mut outer_chain = real.clone();
+    outer_chain.chain_id = "foreign-chain".to_string();
+    let mut outer_version = real.clone();
+    outer_version.protocol_version += 1;
+    for witness in [outer_chain, outer_version] {
+        assert_eq!(verify_egress_witness_v1(&witness).unwrap_err(), REFUSED);
+        assert_eq!(
+            verify_checkpoint_witness_v1(&checkpoint_of(witness)).unwrap_err(),
+            REFUSED
+        );
+    }
+
+    // The ancestry is checked before the target; a segment of the target
+    // alone reaches the target's proposal.
+    for (target, refused) in [
+        (
+            COMPACT_FROM + 1,
+            "invalid consensus-v2 ancestry finality: consensus v2 QC schema or domain mismatch",
+        ),
+        (
+            2,
+            "invalid consensus-v2 finality: consensus v2 proposal domain mismatch",
+        ),
+    ] {
+        let foreign_domain = egress_signed_for(
+            Some("foreign-chain"),
+            Some(COMPACT_FROM),
+            target,
+            &chain_forms,
+        );
+        assert_eq!(foreign_domain.genesis_hash, real.genesis_hash);
+        assert_eq!(foreign_domain.finality_ancestry.len() as u64, target - 2);
+        assert_eq!(
+            verify_egress_witness_v1(&foreign_domain).unwrap_err(),
+            refused
+        );
+        assert_eq!(
+            verify_checkpoint_witness_v1(&checkpoint_of(foreign_domain)).unwrap_err(),
+            refused
         );
     }
 }
