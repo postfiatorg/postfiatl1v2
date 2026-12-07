@@ -169,6 +169,7 @@ pub const VAULT_BRIDGE_REDEMPTION_STATE_PENDING: &str = "pending";
 pub const VAULT_BRIDGE_REDEMPTION_STATE_SETTLED: &str = "settled";
 /// A Solana exit burn whose marker reads cancelled on Solana, credited back on Post Fiat.
 pub const VAULT_BRIDGE_REDEMPTION_STATE_REFUNDED: &str = "refunded";
+pub const NATIVE_PFT_ASSET: &str = "PFT";
 pub const ESCROW_STATE_OPEN: &str = "open";
 pub const ESCROW_STATE_FINISHED: &str = "finished";
 pub const ESCROW_STATE_CANCELED: &str = "canceled";
@@ -427,6 +428,11 @@ pub struct Genesis {
     /// D1). Only with the block clock; absent means 30 000 ms.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub late_vote_window_ms: Option<u64>,
+    /// Genesis-only selection of the carried-over SBK1 devnet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger_engine_activation_height: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger_engine_row_version: Option<u32>,
 }
 
 /// The earliest of the genesis option and the governed height; one-way.
@@ -516,6 +522,8 @@ impl Genesis {
             root_account_hash: None,
             validator_profile: None,
             late_vote_window_ms: None,
+            ledger_engine_activation_height: None,
+            ledger_engine_row_version: None,
         }
     }
 
@@ -544,6 +552,8 @@ impl Genesis {
             root_account_hash: None,
             validator_profile: None,
             late_vote_window_ms: None,
+            ledger_engine_activation_height: None,
+            ledger_engine_row_version: None,
         }
     }
 
@@ -606,6 +616,21 @@ impl Genesis {
                 "genesis consensus_v2_timeout_qc_merge_activation_height must be positive"
                     .to_string(),
             );
+        }
+        match (self.ledger_engine_activation_height, self.ledger_engine_row_version) {
+            (None, None) => {}
+            (Some(1), Some(1)) => {
+                // Profile validators sign the replicated state from genesis. Legacy
+                // engine chains activate it with the first ordered block.
+                let replicated_height = if self.validator_profile.is_some() { 0 } else { 1 };
+                if self.ordered_history_v2_activation_height != Some(1)
+                    || self.replicated_state_v2_activation_height != Some(replicated_height)
+                    || self.chain_id.len() > 64
+                {
+                    return Err("ledger engine requires ordered history and replicated state v2 from block one and a chain ID of at most 64 bytes".into());
+                }
+            }
+            _ => return Err("unsupported ledger engine activation height or row version".into()),
         }
         if self.ordered_history_v2_activation_height == Some(0) {
             return Err("genesis ordered_history_v2_activation_height must be positive".to_string());

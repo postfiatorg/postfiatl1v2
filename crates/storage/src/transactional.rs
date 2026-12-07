@@ -67,6 +67,8 @@ pub const TRANSACTIONAL_GENERATION_POINTER_SCHEMA: &str =
 
 const VALUE_SCHEMA_VERSION: u8 = 1;
 const VALUE_MAC_DOMAIN: &[u8] = b"postfiat.transactional-store.value.v1";
+const ENGINE_PUBLICATION: &[u8] = b"engine-publication-v1";
+const ENGINE_PENDING: &[u8] = b"engine-publication-pending-v1";
 const META_KEY: &[u8] = b"store-meta-v1";
 const MAX_ID_BYTES: usize = 1024;
 const MAX_DOMAIN_NAME_BYTES: usize = 64;
@@ -517,6 +519,10 @@ pub struct TransactionalStore {
     // Field order is drop order: the database closes before the close is
     // recorded.
     database_path: PathBuf,
+    #[cfg(feature = "ledger-engine")]
+    node_directory: OnceLock<PathBuf>,
+    #[cfg(feature = "ledger-engine")]
+    checkpoint_publication: std::sync::RwLock<()>,
     database: TransactionalDatabase,
     integrity_key: IntegrityKey,
     counters: Arc<WorkCounterState>,
@@ -594,6 +600,10 @@ impl TransactionalStore {
         let _open_record = lease::record_open(&database_path);
         let store = Self {
             database_path,
+            #[cfg(feature = "ledger-engine")]
+            node_directory: Default::default(),
+            #[cfg(feature = "ledger-engine")]
+            checkpoint_publication: Default::default(),
             database: TransactionalDatabase::ReadWrite(database),
             integrity_key,
             counters: Arc::new(WorkCounterState::default()),
@@ -728,6 +738,10 @@ impl TransactionalStore {
         let _open_record = lease::record_open(&database_path);
         Ok(Self {
             database_path,
+            #[cfg(feature = "ledger-engine")]
+            node_directory: Default::default(),
+            #[cfg(feature = "ledger-engine")]
+            checkpoint_publication: Default::default(),
             database: TransactionalDatabase::ReadOnly(database),
             integrity_key,
             counters: Arc::new(WorkCounterState::default()),
@@ -975,11 +989,183 @@ impl TransactionalStore {
         self.commit_durable_write(transaction)
     }
 
+    #[cfg(feature = "ledger-engine")]
+    pub fn with_checkpoint_publication<T>(
+        &self,
+        install: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<T> {
+        let _barrier = self
+            .checkpoint_publication
+            .write()
+            .map_err(|_| io::Error::other("checkpoint format publication failed"))?;
+        install()
+    }
+
+    fn published_read(&self) -> StorageResult<ReadTransaction> {
+        #[cfg(feature = "ledger-engine")]
+        let _barrier = self.checkpoint_publication.read().map_err(database_error)?;
+        let transaction = self.database.begin_read().map_err(database_error)?;
+        if Self::engine_pending(&transaction)? {
+            return Err(StorageError::new(
+                StorageErrorCode::WriterBusy,
+                "engine restart recovery is pending",
+            ));
+        }
+        let table = transaction.open_table(META).map_err(database_error)?;
+        if table
+            .get(ENGINE_PUBLICATION)
+            .map_err(database_error)?
+            .is_some()
+        {
+            #[cfg(not(feature = "ledger-engine"))]
+            return Err(StorageError::new(
+                StorageErrorCode::IntegrityFailure,
+                "checkpoint format requires the engine profile",
+            ));
+            #[cfg(feature = "ledger-engine")]
+            {
+                let bytes = read_authenticated(
+                    &table,
+                    META_TABLE,
+                    ENGINE_PUBLICATION,
+                    MAX_META_BYTES,
+                    &self.integrity_key,
+                    &self.counters,
+                )?
+                .ok_or_else(|| database_error("checkpoint format missing publication"))?;
+                let publication: postfiat_state_engine::Publication =
+                    serde_json::from_slice(&bytes).map_err(database_error)?;
+                let meta = read_meta(&table, &self.integrity_key, &self.counters)?;
+                let dir = self
+                    .node_directory
+                    .get()
+                    .map(PathBuf::as_path)
+                    .unwrap_or_else(|| self.database_path.parent().unwrap());
+                if publication.height != meta.finalized_height
+                    || publication.block_hash != meta.finalized_block_hash
+                {
+                    return Err(database_error(
+                        "checkpoint format differs from the published tip",
+                    ));
+                }
+                publication
+                    .verify(&dir.join("ledger-engine"))
+                    .map_err(database_error)?;
+            }
+        }
+        #[cfg(feature = "ledger-engine")]
+        if table
+            .get(ENGINE_PUBLICATION)
+            .map_err(database_error)?
+            .is_none()
+        {
+            let root = self
+                .node_directory
+                .get()
+                .map(PathBuf::as_path)
+                .unwrap_or_else(|| self.database_path.parent().unwrap());
+            if root
+                .join("ledger-engine")
+                .try_exists()
+                .map_err(database_error)?
+            {
+                return Err(database_error(
+                    "checkpoint format requires restart recovery",
+                ));
+            }
+        }
+        drop(table);
+        Ok(transaction)
+    }
+
+    fn engine_pending(transaction: &ReadTransaction) -> StorageResult<bool> {
+        let table = transaction.open_table(META).map_err(database_error)?;
+        Ok(table.get(ENGINE_PENDING).map_err(database_error)?.is_some())
+    }
+
     pub fn read_snapshot(&self) -> StorageResult<TransactionalReadSnapshot> {
+        self.snapshot_from(self.published_read()?)
+    }
+
+    /// Exclusive recovery path. Ordinary readers use a published MVCC snapshot.
+    pub fn engine_recovery_snapshot(&self) -> StorageResult<(TransactionalReadSnapshot, bool)> {
+        let transaction = self.database.begin_read().map_err(database_error)?;
+        let pending = Self::engine_pending(&transaction)?;
+        Ok((self.snapshot_from(transaction)?, pending))
+    }
+
+    /// A foreground commit owns the next publication once its domains are durable.
+    /// Check in the write transaction so a new pending tip cannot race the install.
+    #[cfg(feature = "ledger-engine")]
+    pub fn publish_checkpoint_tip(
+        &self,
+        publication: &postfiat_state_engine::Publication,
+    ) -> StorageResult<()> {
+        let tx = self.begin_durable_write()?;
+        if tx
+            .open_table(META)
+            .map_err(database_error)?
+            .get(ENGINE_PENDING)
+            .map_err(database_error)?
+            .is_some()
+        {
+            return Ok(());
+        }
+        self.write_engine_tip(tx, publication, false)
+    }
+
+    #[cfg(feature = "ledger-engine")]
+    pub fn publish_engine_tip(
+        &self,
+        publication: &postfiat_state_engine::Publication,
+        publish_pending: bool,
+    ) -> StorageResult<()> {
+        self.write_engine_tip(self.begin_durable_write()?, publication, publish_pending)
+    }
+
+    #[cfg(feature = "ledger-engine")]
+    fn write_engine_tip(
+        &self,
+        tx: redb::WriteTransaction,
+        publication: &postfiat_state_engine::Publication,
+        publish_pending: bool,
+    ) -> StorageResult<()> {
+        {
+            let mut table = tx.open_table(META).map_err(database_error)?;
+            let meta = read_meta(&table, &self.integrity_key, &self.counters)?;
+            if meta.finalized_height != publication.height
+                || meta.finalized_block_hash != publication.block_hash
+            {
+                return Err(StorageError::new(
+                    StorageErrorCode::ExpectedTipMismatch,
+                    "engine publication tip changed",
+                ));
+            }
+            if !publish_pending && table.get(ENGINE_PENDING).map_err(database_error)?.is_some() {
+                return Err(database_error("restart recovery is pending"));
+            }
+            let bytes = encode_json(publication, MAX_META_BYTES)?;
+            insert_authenticated(
+                &mut table,
+                META_TABLE,
+                ENGINE_PUBLICATION,
+                &bytes,
+                MAX_META_BYTES,
+                &self.integrity_key,
+                &self.counters,
+            )?;
+            table.remove(ENGINE_PENDING).map_err(database_error)?;
+        }
+        self.commit_durable_write(tx)
+    }
+
+    fn snapshot_from(
+        &self,
+        transaction: ReadTransaction,
+    ) -> StorageResult<TransactionalReadSnapshot> {
         self.counters
             .read_transactions
             .fetch_add(1, Ordering::Relaxed);
-        let transaction = self.database.begin_read().map_err(database_error)?;
         let table = transaction.open_table(META).map_err(database_error)?;
         let meta = read_meta(&table, &self.integrity_key, &self.counters)?;
         drop(table);
@@ -1003,7 +1189,7 @@ impl TransactionalStore {
         self.counters
             .read_transactions
             .fetch_add(1, Ordering::Relaxed);
-        let transaction = self.database.begin_read().map_err(database_error)?;
+        let transaction = self.published_read()?;
         let table = transaction.open_table(META).map_err(database_error)?;
         read_meta(&table, &self.integrity_key, &self.counters)
     }
@@ -1013,7 +1199,7 @@ impl TransactionalStore {
         self.counters
             .read_transactions
             .fetch_add(1, Ordering::Relaxed);
-        let transaction = self.database.begin_read().map_err(database_error)?;
+        let transaction = self.published_read()?;
         let table = transaction
             .open_table(ORDERED_BY_ID)
             .map_err(database_error)?;
@@ -1039,7 +1225,7 @@ impl TransactionalStore {
         self.counters
             .read_transactions
             .fetch_add(1, Ordering::Relaxed);
-        let transaction = self.database.begin_read().map_err(database_error)?;
+        let transaction = self.published_read()?;
         let meta_table = transaction.open_table(META).map_err(database_error)?;
         let meta = read_meta(&meta_table, &self.integrity_key, &self.counters)?;
         let ordered = transaction
@@ -1136,7 +1322,7 @@ impl TransactionalStore {
         self.counters
             .read_transactions
             .fetch_add(1, Ordering::Relaxed);
-        let tx = self.database.begin_read().map_err(database_error)?;
+        let tx = self.published_read()?;
         read_archive_with_bodies(&tx, &key, &self.integrity_key, &self.counters)
     }
 
@@ -1232,7 +1418,7 @@ impl TransactionalStore {
         self.counters
             .read_transactions
             .fetch_add(1, Ordering::Relaxed);
-        let transaction = self.database.begin_read().map_err(database_error)?;
+        let transaction = self.published_read()?;
         let table = transaction
             .open_table(CURRENT_STATE)
             .map_err(database_error)?;
@@ -1485,7 +1671,7 @@ impl TransactionalStore {
     where
         F: FnOnce() -> StorageResult<()>,
     {
-        self.commit_and_encode(commit, None, precommit_hook)
+        self.commit_and_encode(commit, None, None, precommit_hook)
             .map(|(outcome, _)| outcome)
     }
 
@@ -1496,13 +1682,25 @@ impl TransactionalStore {
         commit: CommitFinalizedBlock<'_>,
         prepared: Option<&crate::PreparedLedger>,
     ) -> StorageResult<(CommitOutcome, Option<Arc<serde_json::value::RawValue>>)> {
-        self.commit_and_encode(commit, prepared, || Ok(()))
+        self.commit_and_encode(commit, prepared, None, || Ok(()))
+    }
+
+    /// The keyed-ledger profile keeps the original bridge receipts. Domain
+    /// edits use the domain ID for every successful operation on that domain.
+    pub fn commit_engine_domains(
+        &self,
+        commit: CommitFinalizedBlock<'_>,
+        redo: &[u8],
+    ) -> StorageResult<CommitOutcome> {
+        self.commit_and_encode(commit, None, Some(redo), || Ok(()))
+            .map(|(outcome, _)| outcome)
     }
 
     fn commit_and_encode<F>(
         &self,
         commit: CommitFinalizedBlock<'_>,
         prepared: Option<&crate::PreparedLedger>,
+        engine_redo: Option<&[u8]>,
         precommit_hook: F,
     ) -> StorageResult<(CommitOutcome, Option<Arc<serde_json::value::RawValue>>)>
     where
@@ -1599,9 +1797,46 @@ impl TransactionalStore {
             let mut receipts_table = transaction
                 .open_table(RECEIPTS_BY_ID)
                 .map_err(database_error)?;
-            for (canonical_receipt_id, receipt) in
-                commit.block.receipt_ids.iter().zip(commit.receipts)
+            let bridge_actions =
+                if engine_redo.is_some() && commit.archive_entry.batch_kind == "bridge" {
+                    Some(
+                        decode_json::<postfiat_types::BridgeActionBatch>(
+                            commit.archive_entry.payload_json.as_bytes(),
+                        )?
+                        .actions,
+                    )
+                } else {
+                    None
+                };
+            for (index, (canonical_receipt_id, receipt)) in commit
+                .block
+                .receipt_ids
+                .iter()
+                .zip(commit.receipts)
+                .enumerate()
             {
+                let domain_edit = bridge_actions
+                    .as_ref()
+                    .and_then(|actions| actions.get(index))
+                    .is_some_and(|action| {
+                        use postfiat_types::BridgeAction;
+                        let (id, message) = match action {
+                            BridgeAction::Domain(a) => {
+                                (&a.domain_id, "bridge domain action applied")
+                            }
+                            BridgeAction::Pause(a) => (
+                                &a.domain_id,
+                                if a.paused {
+                                    "bridge pause action applied"
+                                } else {
+                                    "bridge resume action applied"
+                                },
+                            ),
+                            BridgeAction::Transfer(_) => return false,
+                        };
+                        id == canonical_receipt_id
+                            && *receipt == Receipt::accepted(id.clone(), message)
+                    });
                 let existing = read_authenticated(
                     &receipts_table,
                     RECEIPTS_BY_ID_TABLE,
@@ -1614,7 +1849,7 @@ impl TransactionalStore {
                     Some(bytes) => {
                         let history: StoredReceiptHistoryV1 = decode_json(&bytes)?;
                         validate_receipt_history(canonical_receipt_id, &history)?;
-                        validate_receipt_transition(&history, receipt)?;
+                        validate_receipt_transition(&history, receipt, domain_edit)?;
                         history
                     }
                     None => StoredReceiptHistoryV1 {
@@ -1629,6 +1864,7 @@ impl TransactionalStore {
                     ));
                 }
                 history.occurrences.push(StoredReceiptOccurrenceV1 {
+                    domain_edit,
                     finalized_height: commit.new_tip.height,
                     receipt: receipt.clone(),
                 });
@@ -1796,6 +2032,17 @@ impl TransactionalStore {
             &self.integrity_key,
             &self.counters,
         )?;
+        if let Some(redo) = engine_redo {
+            insert_authenticated(
+                &mut meta_table,
+                META_TABLE,
+                ENGINE_PENDING,
+                redo,
+                MAX_CURRENT_STATE_BYTES,
+                &self.integrity_key,
+                &self.counters,
+            )?;
+        }
         drop(meta_table);
         precommit_hook()?;
 
@@ -2251,7 +2498,7 @@ impl TransactionalStore {
         self.counters
             .read_transactions
             .fetch_add(1, Ordering::Relaxed);
-        let transaction = self.database.begin_read().map_err(database_error)?;
+        let transaction = self.published_read()?;
         let meta_table = transaction.open_table(META).map_err(database_error)?;
         let meta = read_meta(&meta_table, &self.integrity_key, &self.counters)?;
         drop(meta_table);
@@ -2937,7 +3184,7 @@ impl TransactionalStore {
         self.counters
             .read_transactions
             .fetch_add(1, Ordering::Relaxed);
-        let transaction = self.database.begin_read().map_err(database_error)?;
+        let transaction = self.published_read()?;
         let table = transaction.open_table(definition).map_err(database_error)?;
         read_authenticated(
             &table,
@@ -2994,6 +3241,36 @@ impl TransactionalStore {
 }
 
 impl TransactionalReadSnapshot {
+    #[cfg(feature = "ledger-engine")]
+    pub fn matches_publication(
+        &self,
+        publication: &postfiat_state_engine::Publication,
+    ) -> StorageResult<bool> {
+        let table = self.transaction.open_table(META).map_err(database_error)?;
+        let bytes = read_authenticated(
+            &table,
+            META_TABLE,
+            ENGINE_PUBLICATION,
+            MAX_META_BYTES,
+            &self.integrity_key,
+            &self.counters,
+        )?;
+        Ok(bytes == Some(encode_json(publication, MAX_META_BYTES)?))
+    }
+
+    /// The authenticated live transition is present only until engine publication.
+    pub fn engine_redo(&self) -> StorageResult<Option<Vec<u8>>> {
+        let table = self.transaction.open_table(META).map_err(database_error)?;
+        read_authenticated(
+            &table,
+            META_TABLE,
+            ENGINE_PENDING,
+            MAX_CURRENT_STATE_BYTES,
+            &self.integrity_key,
+            &self.counters,
+        )
+    }
+
     pub fn meta(&self) -> &TransactionalStoreMetaV1 {
         &self.meta
     }
@@ -3303,6 +3580,8 @@ struct StoredReceiptHistoryV1 {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct StoredReceiptOccurrenceV1 {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    domain_edit: bool,
     finalized_height: u64,
     receipt: Receipt,
 }
@@ -4658,7 +4937,8 @@ fn validate_receipt_history(
         if let Some(previous) = previous {
             if occurrence.finalized_height <= previous.finalized_height
                 || (occurrence.receipt != previous.receipt
-                    && (previous.receipt.accepted || !occurrence.receipt.accepted))
+                    && (previous.receipt.accepted || !occurrence.receipt.accepted)
+                    && !(previous.domain_edit && occurrence.domain_edit))
             {
                 return Err(StorageError::new(
                     StorageErrorCode::CorruptRecord,
@@ -4674,6 +4954,7 @@ fn validate_receipt_history(
 fn validate_receipt_transition(
     history: &StoredReceiptHistoryV1,
     receipt: &Receipt,
+    domain_edit: bool,
 ) -> StorageResult<()> {
     let previous = history.occurrences.last().ok_or_else(|| {
         StorageError::new(
@@ -4681,7 +4962,10 @@ fn validate_receipt_transition(
             "receipt occurrence history is empty",
         )
     })?;
-    if previous.receipt == *receipt || (!previous.receipt.accepted && receipt.accepted) {
+    if previous.receipt == *receipt
+        || (!previous.receipt.accepted && receipt.accepted)
+        || (previous.domain_edit && domain_edit)
+    {
         return Ok(());
     }
     Err(StorageError::new(
@@ -5227,6 +5511,23 @@ mod tests {
                 .last_full_verification_height,
             Some(0)
         );
+        #[cfg(feature = "ledger-engine")]
+        {
+            // The database lives outside the node directory. Both entry points
+            // must still see an engine that has not published its first tip.
+            let engine = node_dir.0.join("ledger-engine");
+            fs::create_dir(&engine).unwrap();
+            let direct = node.open_transactional_store().unwrap().meta().unwrap_err();
+            let maintenance =
+                verify_existing_generation(&node_dir.0, &genesis.chain_id, &hash).unwrap_err();
+            for error in [direct.to_string(), maintenance.to_string()] {
+                assert!(
+                    error.contains("checkpoint format requires restart recovery"),
+                    "{error}"
+                );
+            }
+            fs::remove_dir(engine).unwrap();
+        }
         let report = verify_existing_generation(&node_dir.0, &genesis.chain_id, &hash).unwrap();
         assert_eq!(report.previous_full_verification_height, Some(0));
         assert_eq!(report.metadata.last_full_verification_height, Some(1));
@@ -6604,7 +6905,7 @@ mod tests {
         assert_eq!(reopened.meta().unwrap(), meta);
         let after = reopened.shared_ledger().unwrap().unwrap();
         assert_eq!(
-            after.fastpay_version_fences,
+            after.fastpay_version_fences.as_slice(),
             [confirmed_consensusless_fastpay_effect()]
         );
         assert_eq!(*after, reopened.ledger().unwrap().unwrap());
@@ -6834,6 +7135,7 @@ mod tests {
                     let history = StoredReceiptHistoryV1 {
                         schema: STORED_RECEIPT_HISTORY_SCHEMA.to_owned(),
                         occurrences: vec![StoredReceiptOccurrenceV1 {
+                            domain_edit: false,
                             finalized_height: 1,
                             receipt: receipt("tx-1", true),
                         }],
@@ -7317,6 +7619,24 @@ mod tests {
         store
             .initialize(&tip, &commitment, CurrentStateUpdate::default())
             .expect("initialize lease test store");
+    }
+
+    #[cfg(feature = "ledger-engine")]
+    #[test]
+    fn limits_and_deadlines() {
+        let dir = TestDir::new("limits-and-deadlines");
+        let key = lease_test_key(&dir);
+        let held = TransactionalStore::open_with_integrity_key(&dir.0, key).unwrap();
+        lease_initialize(&held);
+        let busy = NodeStore::published_transactional_meta(&dir.0).unwrap_err();
+        assert_eq!(busy.kind(), io::ErrorKind::WouldBlock);
+        drop(held);
+        assert_eq!(
+            NodeStore::published_transactional_meta(&dir.0)
+                .unwrap()
+                .finalized_height,
+            0
+        );
     }
 
     #[test]

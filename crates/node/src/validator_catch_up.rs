@@ -664,6 +664,8 @@ pub(super) fn transport_catch_up_read_answer(
         .and_then(|_serving_guard| {
             // The store is held only while the answer is built.
             postfiat_node::hold_transactional_store(data_dir).and_then(|lease| {
+                #[cfg(feature = "keyed-ledger")]
+                postfiat_node::keyed_ledger::check_service_publication(data_dir).map_err(|e| e.to_string())?;
                 let answer = serve_transport_catch_up_read(
                     data_dir,
                     &local_status.node_id,

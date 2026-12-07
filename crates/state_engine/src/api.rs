@@ -109,6 +109,7 @@ impl Config {
         Ok(())
     }
 }
+#[derive(Clone)]
 pub enum Change {
     Put(Vec<u8>, Vec<u8>),
     Delete(Vec<u8>),
@@ -122,6 +123,7 @@ impl Change {
     }
 }
 /// Output of independent historical verification/execution supplied by the caller.
+#[derive(Clone)]
 pub struct Block {
     pub height: u64,
     pub parent: Hash,

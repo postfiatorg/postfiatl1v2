@@ -321,7 +321,7 @@ pub fn setup_seeded_root_chain(
             owner_address: Some(root.address.to_string()),
         })
         .collect();
-    ledger.fastpay_recovery_committees = vec![committee.clone()];
+    ledger.fastpay_recovery_committees = postfiat_types::ledger_vec(vec![committee.clone()]);
     ledger.fastpay_recovery_policy = Some(FastPayRecoveryPolicyV1 {
         schema: FASTPAY_RECOVERY_POLICY_SCHEMA_V1.into(),
         activation_height: 1,

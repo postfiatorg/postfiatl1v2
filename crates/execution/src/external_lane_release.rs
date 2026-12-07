@@ -696,7 +696,7 @@ mod tests {
             genesis.genesis_faucet_balance_atoms().expect("faucet"),
             None,
         )]);
-        ledger.external_lanes = genesis.genesis_external_lane_states();
+        ledger.external_lanes = postfiat_types::ledger_vec(genesis.genesis_external_lane_states());
         ledger
     }
 

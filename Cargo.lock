@@ -2240,6 +2240,7 @@ dependencies = [
  "imbl-sized-chunks",
  "rand_core 0.9.5",
  "rand_xoshiro",
+ "serde_core",
  "version_check",
  "wide",
 ]
@@ -2247,8 +2248,6 @@ dependencies = [
 [[package]]
 name = "imbl-sized-chunks"
 version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2a0813be332553f857953298749fa19549e8b61b80589757c29b4e2a804fa9c6"
 
 [[package]]
 name = "impl-codec"
@@ -3332,9 +3331,11 @@ dependencies = [
  "postfiat-bridge",
  "postfiat-crypto-provider",
  "postfiat-nav-reserve-protocol",
+ "postfiat-state-engine",
  "postfiat-types",
  "serde_json",
  "sp1-verifier",
+ "tempfile",
 ]
 
 [[package]]
@@ -3427,6 +3428,7 @@ dependencies = [
  "postfiat-privacy-binius-wallet",
  "postfiat-privacy-orchard",
  "postfiat-rpc-sdk",
+ "postfiat-state-engine",
  "postfiat-storage",
  "postfiat-types",
  "rand 0.8.8",
@@ -3438,6 +3440,7 @@ dependencies = [
  "sha2 0.10.9",
  "sha3 0.11.0",
  "socket2 0.6.5",
+ "tempfile",
  "zeroize",
 ]
 
@@ -3596,6 +3599,7 @@ dependencies = [
  "proptest",
  "rayon",
  "rustix",
+ "serde",
  "sha2 0.10.9",
  "sha3 0.10.9",
  "tempfile",
@@ -3607,6 +3611,7 @@ name = "postfiat-storage"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "postfiat-state-engine",
  "postfiat-types",
  "redb",
  "serde",
@@ -3621,6 +3626,8 @@ dependencies = [
  "base64 0.22.1",
  "imbl",
  "postfiat-crypto-provider",
+ "postfiat-state-engine",
+ "proptest",
  "serde",
  "serde_cbor",
  "serde_json",

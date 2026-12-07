@@ -34,3 +34,37 @@ include!("private_actions_v1.rs");
 mod tests {
     include!("tests.rs");
 }
+
+#[cfg(feature = "keyed-ledger")]
+pub mod keyed_ledger;
+#[cfg(feature = "keyed-ledger")]
+pub use keyed_ledger::{LedgerMap, LedgerOption, LedgerVec};
+#[cfg(not(feature = "keyed-ledger"))]
+pub type LedgerVec<T> = Vec<T>;
+#[cfg(not(feature = "keyed-ledger"))]
+pub type LedgerMap<T> = std::collections::BTreeMap<String, T>;
+#[cfg(not(feature = "keyed-ledger"))]
+pub type LedgerOption<T> = Option<T>;
+
+/// Move an existing vector into the active ledger representation.
+#[cfg(feature = "keyed-ledger")]
+pub fn ledger_vec<T: Clone>(rows: Vec<T>) -> LedgerVec<T> {
+    rows.into()
+}
+
+#[cfg(not(feature = "keyed-ledger"))]
+pub fn ledger_vec<T>(rows: Vec<T>) -> LedgerVec<T> {
+    rows
+}
+
+/// Move an optional record into the active ledger representation.
+pub fn ledger_option<T>(row: Option<T>) -> LedgerOption<T> {
+    #[cfg(feature = "keyed-ledger")]
+    {
+        row.into()
+    }
+    #[cfg(not(feature = "keyed-ledger"))]
+    {
+        row
+    }
+}

@@ -4942,7 +4942,9 @@ fn build_transparent_batch_proposal(
         Some(effects) => {
             reconcile_fastpay_pre_state_effects(store, &mut ledger, &shielded, effects)?
         }
-        None => fastpay_block_effects(store, &mut ledger, &shielded)?,
+        None => {
+            crate::block_replay_wallet::select_local_fastpay_effects(store, &mut ledger, &shielded)?
+        }
     };
     let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, &genesis)?;
     let block_height = chain_tip
@@ -5014,7 +5016,9 @@ fn build_governance_batch_proposal(
         Some(effects) => {
             reconcile_fastpay_pre_state_effects(store, &mut ledger, &shielded, effects)?
         }
-        None => fastpay_block_effects(store, &mut ledger, &shielded)?,
+        None => {
+            crate::block_replay_wallet::select_local_fastpay_effects(store, &mut ledger, &shielded)?
+        }
     };
     let chain_tip = read_chain_tip_or_reconstruct_for_genesis(store, &genesis)?;
     let block_height = chain_tip
@@ -5133,7 +5137,9 @@ fn build_shielded_batch_proposal_with_timings(
         Some(effects) => {
             reconcile_fastpay_pre_state_effects(store, &mut ledger, &shielded, effects)?
         }
-        None => fastpay_block_effects(store, &mut ledger, &shielded)?,
+        None => {
+            crate::block_replay_wallet::select_local_fastpay_effects(store, &mut ledger, &shielded)?
+        }
     };
 
     let stage_start = std::time::Instant::now();
@@ -5238,7 +5244,9 @@ fn build_bridge_batch_proposal(
         Some(effects) => {
             reconcile_fastpay_pre_state_effects(store, &mut ledger, &shielded, effects)?
         }
-        None => fastpay_block_effects(store, &mut ledger, &shielded)?,
+        None => {
+            crate::block_replay_wallet::select_local_fastpay_effects(store, &mut ledger, &shielded)?
+        }
     };
     let validator_registry =
         read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;

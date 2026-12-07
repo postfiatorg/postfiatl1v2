@@ -13,6 +13,9 @@ pub(crate) fn batch(mut reads: Vec<(usize, &Row)>, c: &Config) -> Result<Complet
     }
     c.event("parent value batch")?;
     reads.sort_unstable_by_key(|(_, r)| (r.file.as_raw_fd(), r.offset));
+    if c.readers.is_none() && reads.len() < 2 * crate::codec::MIN_KEYS_PER_JOB {
+        return reads.iter().map(|(i, r)| Ok((*i, r.sealed(c)?))).collect();
+    }
     let read = || {
         if reads.len() >= 32 {
             thread_local! { static RING: Option<tokio_uring::Runtime> =
@@ -33,7 +36,7 @@ pub(crate) fn batch(mut reads: Vec<(usize, &Row)>, c: &Config) -> Result<Complet
             .map(|(index, r)| Ok((*index, r.sealed(c)?)))
             .collect()
     };
-    // Always enter a Rayon worker, including callers on an async runtime.
+    // Enter a worker before starting an io_uring runtime on the larger batches.
     match &c.readers {
         Some(pool) => pool.install(read),
         None => rayon::join(read, || ()).0,

@@ -2860,7 +2860,7 @@ fn apply_governance_batch_internal(
             &shielded,
             &certificate.fastpay_pre_state_effects,
         )?,
-        None => fastpay_block_effects(&store, &mut ledger, &shielded)?,
+        None => crate::block_replay_wallet::select_local_fastpay_effects(&store, &mut ledger, &shielded)?,
     };
     crate::solana_exit_governance::verify_rotation_interlock(
         &genesis, &governance, &ledger, parent_numbered_count, &batch, block_height,

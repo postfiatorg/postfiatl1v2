@@ -11,6 +11,7 @@ publish = false
 path = "src/lib.rs"
 
 [dependencies]
+postfiat-state-engine = { path = "../state_engine", optional = true }
 libc = { workspace = true }
 postfiat-types = { path = "../types" }
 redb = { workspace = true }
@@ -20,6 +21,7 @@ sha3 = { workspace = true }
 
 [features]
 new-devnet-accounts = ["postfiat-types/new-devnet-accounts"]
+ledger-engine = ["dep:postfiat-state-engine"]
 admission-work-counts = []
 block-work-counts = []
 test-ledger-faults = []

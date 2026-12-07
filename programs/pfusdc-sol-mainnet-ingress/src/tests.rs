@@ -29,7 +29,7 @@ fn solana_account_hash(address: &[u8; 32], account: &Owned) -> Option<SolanaLtHa
     Some(SolanaLtHash::with(&hasher))
 }
 
-fn receipt_data(route: [u8; 32], recipient: [u8; 20], amount: u64, nonce: [u8; 32], depositor: [u8; 32]) -> Vec<u8> {
+fn receipt_data(route: [u8; 32], recipient: [u8; 32], amount: u64, nonce: [u8; 32], depositor: [u8; 32]) -> Vec<u8> {
     let mut data = RECEIPT_MAGIC.to_vec();
     data.extend_from_slice(&route); data.extend_from_slice(&recipient); data.extend_from_slice(&amount.to_le_bytes());
     data.extend_from_slice(&nonce); data.extend_from_slice(&depositor);
@@ -37,7 +37,7 @@ fn receipt_data(route: [u8; 32], recipient: [u8; 20], amount: u64, nonce: [u8; 3
 }
 fn receipt(address: u8, amount: u64) -> Change {
     Change { address: [address; 32], old: Owned::gone(),
-        new: Owned { lamports: 1_809_600, executable: false, owner: VAULT, data: receipt_data(ROUTE, [0x33; 20], amount, [address; 32], [0x44; 32]) } }
+        new: Owned { lamports: 1_809_600, executable: false, owner: VAULT, data: receipt_data(ROUTE, [0x33; 32], amount, [address; 32], [0x44; 32]) } }
 }
 fn token_transfer(address: u8, before: u64, after: u64) -> Change {
     let account = |amount: u64| { let mut data = vec![address; 165]; data[64..72].copy_from_slice(&amount.to_le_bytes());
@@ -116,11 +116,13 @@ fn honest_block_yields_its_receipt() {
     assert_eq!(values.changed_accounts, 4);
     assert_eq!(values.receipts.len(), 1);
     let found = &values.receipts[0];
-    assert_eq!((found.address, found.amount, found.pftl_recipient, found.depositor), ([3; 32], 5_000_000, [0x33; 20], [0x44; 32]));
+    assert_eq!((found.address, found.amount, found.pftl_recipient, found.depositor), ([3; 32], 5_000_000, [0x33; 32], [0x44; 32]));
     assert_eq!(found.deposit_id, deposit_id(&VAULT, &[3; 32], &receipt(3, 5_000_000).new.data));
     assert_eq!(values.bank_hash, world.bank_hashes().1);
     assert_eq!(values.encode(), verify_state_witness(&world.witness()).unwrap().encode());
-    assert_eq!(values.encode().len(), 136 + 156);
+    assert_eq!(values.encode().len(), 136 + PUBLIC_VALUES_ROW_LEN);
+    assert_eq!(PUBLIC_VALUES_ROW_LEN, 168);
+    assert_eq!(RECEIPT_LEN, 144);
 }
 
 #[test]

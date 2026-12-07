@@ -253,7 +253,7 @@ fn root_fastpay_maximum_all_seven_responses_and_first_illegal_order() {
     assert_eq!((members.len(), committee.quorum), (7, 5));
     let store = NodeStore::new(&dir);
     let mut base = store.read_ledger().unwrap();
-    base.fastpay_recovery_committees = vec![committee.clone()];
+    base.fastpay_recovery_committees = postfiat_types::ledger_vec(vec![committee.clone()]);
     // Eight distinct destinations exercise full public keys in the binary frame.
     let mut recipients = Vec::new();
     for _ in 0..8 {
@@ -639,7 +639,7 @@ fn root_fastpay_six_signers_stop_at_retirement() {
     let store = NodeStore::new(&dir);
     let tip = store.read_chain_tip().unwrap().height;
     let mut ledger = store.read_ledger().unwrap();
-    ledger.fastpay_recovery_committees = vec![committee.clone()];
+    ledger.fastpay_recovery_committees = postfiat_types::ledger_vec(vec![committee.clone()]);
     let retirement = tip + 5;
     ledger
         .fastpay_recovery_policy

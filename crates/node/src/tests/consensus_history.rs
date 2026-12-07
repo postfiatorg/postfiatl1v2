@@ -3969,6 +3969,16 @@ fn under_quorum_partition_votes_cannot_form_certificate() {
 
 #[test]
 fn verify_blocks_replays_historical_registry_after_live_key_rotation() {
+    verify_registry_rotation(false);
+}
+
+#[cfg(feature = "keyed-ledger")]
+#[test]
+fn live_and_replay_execution_parity_at_registry_activation() {
+    verify_registry_rotation(true);
+}
+
+fn verify_registry_rotation(engine: bool) {
     let data_dir = std::env::temp_dir().join(format!(
         "postfiat-registry-history-replay-test-{}",
         SystemTime::now()
@@ -3977,6 +3987,14 @@ fn verify_blocks_replays_historical_registry_after_live_key_rotation() {
             .as_nanos()
     ));
 
+    if engine {
+        let mut genesis = Genesis::new_with_validator_count("registry-execution-parity", 2);
+        genesis.ledger_engine_activation_height = Some(1);
+        genesis.ledger_engine_row_version = Some(1);
+        genesis.replicated_state_v2_activation_height = Some(1);
+        genesis.ordered_history_v2_activation_height = Some(1);
+        init_with_genesis(data_dir.clone(), "validator-0".into(), genesis).unwrap();
+    } else {
     init(InitOptions {
         data_dir: data_dir.clone(),
         chain_id: "postfiat-local".to_string(),
@@ -3984,6 +4002,7 @@ fn verify_blocks_replays_historical_registry_after_live_key_rotation() {
         validator_count: 2,
     })
     .expect("init registry replay test");
+    }
 
     let batch_file = data_dir.join("pre-rotation-transfer.batch.json");
     create_transfer_batch(BatchTransferOptions {
@@ -4219,6 +4238,15 @@ fn verify_blocks_replays_historical_registry_after_live_key_rotation() {
         new_root
     );
 
+    if engine {
+        #[cfg(feature = "keyed-ledger")]
+        {
+            crate::keyed_ledger::recover_before_service(&data_dir).unwrap();
+            assert_eq!(read_validator_registry_file(&registry_path).unwrap(), new_registry);
+        }
+        std::fs::remove_dir_all(data_dir).unwrap();
+        return;
+    }
     // The certificate cannot use its registry-root field to select the
     // outgoing committee for a payment after the ordered rotation. Reject
     // the root itself, before verification considers any signature.

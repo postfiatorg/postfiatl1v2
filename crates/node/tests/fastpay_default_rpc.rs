@@ -2180,7 +2180,8 @@ mod root_profile_fastpay_tests {
         let cert_genesis = cert_store.read_genesis().unwrap();
         let cert_committee = build_committee(&cert_genesis, &cert_members, 1, 50);
         let mut cert_ledger = cert_store.read_ledger().unwrap();
-        cert_ledger.fastpay_recovery_committees = vec![cert_committee.clone()];
+        cert_ledger.fastpay_recovery_committees =
+            postfiat_types::ledger_vec(vec![cert_committee.clone()]);
         cert_store.write_ledger(&cert_ledger).unwrap();
         let cert_domain = cert_committee.certificate_domain();
         let mut cert_order = OwnedTransferOrderV3 {

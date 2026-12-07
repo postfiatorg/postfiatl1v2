@@ -301,7 +301,7 @@ fn solana_proofs_from_an_appointed_everyday_key() {
     governance.apply(amendment(SOLANA_ACTIVATION_HEIGHT, 10, 0));
     assert!(activate_route(&mut governance, &mut ledger, &profile).accepted);
     for (kind, expected) in [
-        (SOLANA_DEPOSIT_PROOF, "solana_route_mismatch"),
+        (SOLANA_DEPOSIT_PROOF, "invalid_solana_deposit_values"),
         (SOLANA_HANDOFF_PROOF, "accepted"),
     ] {
         let mut tx = signed_proof(&genesis, &ledger, &profile, &original, kind, 1);
@@ -333,8 +333,9 @@ fn solana_proofs_from_an_appointed_everyday_key() {
             receipt.accepted, receipt.code, receipt.message
         );
     }
-    // The handoff is valid for the original Solana client. The deposit proof
-    // targets the historical Post Fiat genesis and must not credit this chain.
+    // The handoff is valid for the original Solana client. The archived DP1
+    // deposit proof uses the legacy 20-byte recipient format and must be
+    // rejected fail-closed on a root-account genesis without crediting.
     assert_eq!(ledger.solana_route.as_ref().unwrap().client.epoch, 1);
     assert!(ledger.trustlines.is_empty());
 }

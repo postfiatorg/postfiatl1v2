@@ -1403,7 +1403,7 @@ mod tests {
         native_asset.max_supply = Some(1_000_000);
         let settlement_asset_id = settlement_asset.asset_id.clone();
         let native_asset_id = native_asset.asset_id.clone();
-        ledger.asset_definitions = vec![settlement_asset, native_asset];
+        ledger.asset_definitions = postfiat_types::ledger_vec(vec![settlement_asset, native_asset]);
 
         let mut nav_asset = NavTrackedAsset::new(
             native_asset_id.clone(),
@@ -1427,7 +1427,7 @@ mod tests {
             issuer.clone(),
         )
         .expect("settlement NAV asset");
-        ledger.nav_assets = vec![settlement_nav_asset, nav_asset];
+        ledger.nav_assets = postfiat_types::ledger_vec(vec![settlement_nav_asset, nav_asset]);
 
         let mut settlement_line =
             TrustLine::new(&operator, &issuer, &settlement_asset_id, 1_000, 10)
@@ -1435,7 +1435,7 @@ mod tests {
         settlement_line.balance = 350;
         let native_line = TrustLine::new(&operator, &issuer, &native_asset_id, 1_000, 10)
             .expect("native trustline");
-        ledger.trustlines = vec![settlement_line, native_line];
+        ledger.trustlines = postfiat_types::ledger_vec(vec![settlement_line, native_line]);
 
         let authority_keys = (0_u8..4)
             .map(|index| ml_dsa_65_keygen_from_seed(&[0x81 + index; 32]))
@@ -1944,8 +1944,8 @@ mod tests {
             .expect("native NAV asset");
         let settlement_asset_id = settlement_asset.asset_id.clone();
         let native_asset_id = native_asset.asset_id.clone();
-        ledger.asset_definitions = vec![settlement_asset, native_asset];
-        ledger.nav_assets = vec![NavTrackedAsset::new(
+        ledger.asset_definitions = postfiat_types::ledger_vec(vec![settlement_asset, native_asset]);
+        ledger.nav_assets = postfiat_types::ledger_vec(vec![NavTrackedAsset::new(
             native_asset_id.clone(),
             issuer.clone(),
             issuer.clone(),
@@ -1953,7 +1953,7 @@ mod tests {
             "USDC",
             issuer.clone(),
         )
-        .expect("NAV asset")];
+        .expect("NAV asset")]);
 
         // validator-3's genesis key (seed 0x94) was rotated to seed 0xa4.
         let committee = |epoch: u64, seeds: [u8; 4]| {
@@ -1987,7 +1987,8 @@ mod tests {
         };
         let epoch1 = committee(1, [0x91, 0x92, 0x93, 0x94]);
         let epoch2 = committee(2, [0x91, 0x92, 0x93, 0xa4]);
-        ledger.fastswap_committees = vec![epoch1.clone(), epoch2.clone()];
+        ledger.fastswap_committees =
+            postfiat_types::ledger_vec(vec![epoch1.clone(), epoch2.clone()]);
 
         let controller_code = vec![0x60, 0x21, 0x60, 0x00];
         let wrapped_code = vec![0x60, 0x22, 0x60, 0x00];

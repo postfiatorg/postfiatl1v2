@@ -70,7 +70,7 @@ impl TransactionalStore {
             let is_base = state
                 .ledger
                 .as_ref()
-                .is_some_and(|ledger| ledger.fastpay_version_fences == fences);
+                .is_some_and(|ledger| ledger.fastpay_version_fences.as_slice() == fences);
             if let Some(result) = state.base_pending.as_ref().filter(|_| is_base) {
                 return Ok(result.clone());
             }

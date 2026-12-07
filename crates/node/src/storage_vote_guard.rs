@@ -19,6 +19,7 @@ pub(crate) fn require_unambiguous_storage_for_vote(
 ) -> io::Result<()> {
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis().map_err(vote_blocked)?;
+    crate::state_commitment::require_validator_ledger_profile(&genesis).map_err(vote_blocked)?;
     let governance = store.read_governance().map_err(vote_blocked)?;
     let Some(activation_height) =
         effective_storage_commitment_activation_height(&genesis, &governance)
@@ -106,6 +107,18 @@ pub(crate) fn require_unambiguous_storage_for_vote(
                 "activated transactional ordered tip conflicts with the parent block",
             ));
         }
+    }
+    #[cfg(feature = "keyed-ledger")]
+    if genesis.ledger_engine_activation_height.is_some() {
+        crate::keyed_ledger::runtime::parent(&store, &genesis).map_err(vote_blocked)?;
+        if transactional
+            .current_state_raw("validator_registry")
+            .map_err(vote_blocked)?
+            .is_none()
+        {
+            return Err(vote_blocked("engine vote parent has no validator registry"));
+        }
+        return Ok(());
     }
     let ledger = transactional.ledger().map_err(vote_blocked)?;
     if ledger

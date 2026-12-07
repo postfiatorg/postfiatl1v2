@@ -1445,6 +1445,11 @@ pub fn migrate_nfts_to_keyed_state_if_needed(
     if !compatibility.nft_scaling_v1_active(block_height) || ledger.nfts.is_empty() {
         return;
     }
+    audit_ledger_fixture!(
+        ledger,
+        "block.nft_activation",
+        migrate_nfts_to_keyed_state_if_needed(ledger, block_height, compatibility)
+    );
     let legacy_nfts = std::mem::take(&mut ledger.nfts);
     for nft in legacy_nfts {
         let policy_key =
@@ -3375,10 +3380,7 @@ fn apply_asset_operation(
                 transaction.unsigned.sequence,
             )
             .map_err(|error| ("bad_nav_redemption", error))?;
-            if ledger
-                .nav_redemptions
-                .iter()
-                .any(|redemption| redemption.redemption_id == redemption_id)
+            if ledger.nav_redemption(&redemption_id).is_some()
             {
                 return Err((
                     "duplicate_nav_redemption",

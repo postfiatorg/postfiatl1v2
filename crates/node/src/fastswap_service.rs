@@ -1904,7 +1904,8 @@ fn verify_migrated_base_at_open(
         &base.policy_snapshots.values().cloned().collect::<Vec<_>>(),
     )?;
     let mut drain_view = LedgerState::empty();
-    drain_view.fast_lane_reserves = previous_checkpoint.live_object_totals.clone();
+    drain_view.fast_lane_reserves =
+        postfiat_types::ledger_vec(previous_checkpoint.live_object_totals.clone());
     drain_view
         .redeemed_fast_lane_exit_claims
         .clone_from(&ledger.redeemed_fast_lane_exit_claims);
@@ -4384,7 +4385,8 @@ mod tests {
                     epoch: 1,
                 },
             )]
-            .into(),
+            .into_iter()
+            .collect(),
         );
         let mut node = make_service(base.clone());
         node.account_ledger = Some(std::sync::Arc::new(ledger.clone()));
@@ -5337,7 +5339,7 @@ mod tests {
             FASTSWAP_INTENT_CONTEXT_V1,
         )
         .unwrap();
-        ledger.asset_definitions = defs;
+        ledger.asset_definitions = postfiat_types::ledger_vec(defs);
         let sender = fixture.signed.intent.party_0.owner_address.clone();
         let asset_id = bytes_to_hex(&fixture.signed.intent.party_0.offered_asset_id.0);
         ledger.trustlines.push(
@@ -5521,7 +5523,7 @@ mod tests {
             .collect();
         let control = postfiat_types::FastLaneControlCertificateV1 { action, votes };
         let mut canonical = ledger.clone();
-        canonical.fastswap_committees = vec![fixture.committee.clone()];
+        canonical.fastswap_committees = postfiat_types::ledger_vec(vec![fixture.committee.clone()]);
         canonical.fastswap_policy_snapshots =
             fixture.base.policy_snapshots.values().cloned().collect();
         postfiat_execution::fastswap_control::execute_fastlane_control(

@@ -17,7 +17,7 @@ pub const ROUTE_ID: &str = "solana-local-usdc-v1";
 pub const CHAIN_ID: &str = "postfiat-wan-devnet-2";
 pub const GENESIS: &str = "ce22ca8c932da0998b484483a09647138a30e0bf44408dd49a8d6d452787ad25521aff3ed334da07e150a7233a3e90a9";
 pub const SUPPLY: u64 = 1000 * AMOUNT;
-const RECIPIENT: [u8; 20] = [0x33; 20];
+const RECIPIENT: [u8; 32] = [0x33; 32];
 
 pub struct Deposit {
     pub program: Pubkey,
@@ -145,5 +145,30 @@ impl Deposit {
         fs::write(directory.join("source.json"), serde_json::to_vec(&record)?)?;
         fs::write(root.join("signature"), signature.to_string())?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v3_deposit_instruction_encodes_32_byte_recipient() {
+        let deployment = Keypair::new();
+        let program = deployment.pubkey();
+        let deposit = Deposit {
+            deployment,
+            program,
+            config: Pubkey::find_program_address(&[b"config"], &program).0,
+            custody: Pubkey::find_program_address(&[b"custody"], &program).0,
+            mint: Pubkey::new_unique(),
+        };
+        let nonce = [0x55; 32];
+        let ix = deposit.instruction(Pubkey::new_unique(), Pubkey::new_unique(), nonce);
+        assert_eq!(ix.data.len(), 73);
+        assert_eq!(ix.data[0], 1);
+        assert_eq!(&ix.data[1..9], &AMOUNT.to_le_bytes());
+        assert_eq!(&ix.data[9..41], &RECIPIENT);
+        assert_eq!(&ix.data[41..73], &nonce);
     }
 }

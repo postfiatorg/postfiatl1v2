@@ -1975,10 +1975,7 @@ fn apply_asset_orchard_private_primary_action_to_state(
                 .to_string(),
         );
     }
-    let Some(route) = ledger
-        .pftl_uniswap_routes
-        .iter()
-        .find(|route| route.route_id == payload.route_id)
+    let Some(route) = ledger.pftl_uniswap_route(&payload.route_id)
     else {
         return reject(
             "missing_pftl_uniswap_route",

@@ -5,6 +5,12 @@ mod bounded_accept_tests {
     use std::sync::mpsc;
 
     #[test]
+    fn limits_and_deadlines() {
+        let worker = thread::spawn(|| Err("storage_writer_busy".to_string()));
+        assert!(join_transport_worker(worker, false).is_ok());
+    }
+
+    #[test]
     fn validator_accept_poll_returns_to_the_service() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
         listener
@@ -857,10 +863,10 @@ mod request_slot_tests {
         validator
             .exchange(&mut peer, Duration::from_secs(2))
             .unwrap();
-        BUSY_REQUEST_DIRS
+        REQUEST_ERRORS
             .lock()
             .unwrap()
-            .insert(validator.data_dir.clone());
+            .insert(validator.data_dir.clone(), "storage_writer_busy");
         write_request(&mut peer, &validator.health_request());
         let answer = read_transport_line(&peer, "store deadline").unwrap();
         assert_eq!(
@@ -1022,20 +1028,16 @@ mod request_slot_tests {
     }
 
     #[test]
-    fn transport_limits_observe_worker_result_during_pass() {
+    fn limits_and_deadlines_after_refusal() {
         let validator = ServedValidator::start("worker-result", 2_000);
+        let request = validator.health_request();
+        REQUEST_ERRORS.lock().unwrap().insert(validator.data_dir.clone(), "fixture status unavailable");
         let mut peer = TcpStream::connect(&validator.address).unwrap();
-        validator
-            .exchange(&mut peer, Duration::from_secs(2))
-            .unwrap();
-        std::fs::rename(&validator.data_dir, validator.root.join("moved")).unwrap();
-        write_request(&mut peer, "{}");
-        let end = Instant::now() + Duration::from_secs(2);
-        let service = validator.serve.as_ref().unwrap();
-        while !service.is_finished() && Instant::now() < end {
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert!(service.is_finished());
+        write_request(&mut peer, &request);
+        let response = read_transport_line(&peer, "limits and deadlines").unwrap();
+        assert!(serde_json::from_str::<TransportValidatorServeRejection>(&response).is_ok());
+        let mut next = TcpStream::connect(&validator.address).unwrap();
+        validator.exchange(&mut next, Duration::from_secs(2)).unwrap();
     }
 
     #[test]

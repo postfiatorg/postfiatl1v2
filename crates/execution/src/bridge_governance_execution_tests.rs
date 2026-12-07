@@ -337,7 +337,7 @@
             "{}",
             register_receipt.message
         );
-        assert_eq!(vec![policy_register.policy.clone()], ledger.market_ops_policies);
+        assert_eq!(vec![policy_register.policy.clone()], ledger.market_ops_policies.as_slice());
 
         let duplicate_tx = signed_asset_transaction_with_minimum_fee(
             &genesis,

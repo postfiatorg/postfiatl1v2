@@ -573,7 +573,7 @@ fn populated_laneless_ledger(genesis: &Genesis) -> LedgerState {
         ),
         Account::new("pfexternallaneholder000000000000000002", 1_000, None),
     ]);
-    ledger.asset_definitions = vec![asset];
+    ledger.asset_definitions = postfiat_types::ledger_vec(vec![asset]);
     ledger.fast_lane_reserves.push(FastLaneReserveBalanceV1 {
         asset_id,
         amount_atoms: 7,
@@ -1048,7 +1048,7 @@ fn checkpoint_with_a_pruned_lane_is_accepted_and_tampering_it_is_refused() {
 fn pruned_lane_record_round_trips_and_replays_to_the_same_state() {
     let genesis = lane_genesis("postfiat-lane-recorded", 1);
     let mut ledger = LedgerState::new(Vec::new());
-    ledger.external_lanes = genesis.genesis_external_lane_states();
+    ledger.external_lanes = postfiat_types::ledger_vec(genesis.genesis_external_lane_states());
     let mut replayed = ledger.clone();
     let genesis_lane = &genesis.external_lanes()[0];
     for (nonce, height) in [(90_u64, 1_u64), (91, 2), (92, 86_402)] {

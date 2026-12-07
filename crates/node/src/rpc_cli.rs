@@ -1015,6 +1015,10 @@ fn handle_rpc_serve_connection(
     let mut health_cache_hit = false;
     let mut in_process_read_used = false;
     let mut in_process_read_cache_hit = false;
+    #[cfg(feature = "keyed-ledger")]
+    let publication = postfiat_node::keyed_ledger::check_service_publication(&context.data_dir);
+    #[cfg(not(feature = "keyed-ledger"))]
+    let publication: std::io::Result<()> = Ok(());
     let selected = context.validator_profile;
     let fastpay_json = postfiat_rpc_sdk::is_fastpay_rpc_method(&method);
     let request_limit = if fastpay_json {
@@ -1025,7 +1029,9 @@ fn handle_rpc_serve_connection(
     } else {
         Some(postfiat_types::root_accounts::MAX_ROOT_RPC_BYTES)
     };
-    let mut response = if selected && request_limit.is_some_and(|limit| line.len() > limit) {
+    let mut response = if let Err(error) = publication {
+        rpc_serve_error_response(&id, "storage_unavailable", &error.to_string())
+    } else if selected && request_limit.is_some_and(|limit| line.len() > limit) {
         rpc_serve_error_response(&id, "rpc_request_too_large", "profile request exceeds the method frame limit")
     } else if let Err(error) = request.validate_for_profiles(context.root_accounts, selected) {
         rpc_serve_error_response(&id, "rpc_protocol_error", &error.to_string())
