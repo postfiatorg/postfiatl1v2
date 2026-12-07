@@ -2955,6 +2955,13 @@ pub(super) fn apply_transactional_ordered_commit_delta(
             meta.finalized_height,
             &ledger,
         )?;
+        let db_path = transactional.database_path().to_path_buf();
+        drop(transactional);
+        let _ = crate::fastpay_recovery_node::write_chain_tip_generation_sidecar(
+            store.data_dir(),
+            &meta,
+            &db_path,
+        );
         crate::fastpay_recovery_node::invalidate_fastpay_ledger_cache(store.data_dir());
         return Ok(outcome);
     }

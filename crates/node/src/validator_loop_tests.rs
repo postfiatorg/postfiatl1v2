@@ -3398,6 +3398,121 @@ fn stale_tip_sidecar_is_reconciled_on_startup_and_post_round_tip_read() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[cfg(feature = "keyed-ledger")]
+#[test]
+fn keyed_ledger_commit_updates_transactional_tip_sidecar() {
+    let root = fresh_temp_dir("keyed-sidecar-update");
+    let data_dir = root.join("validator-0");
+    let genesis_file = root.join("genesis.json");
+    let mut genesis = postfiat_types::Genesis::new_with_validator_count("keyed-sidecar-test", 1);
+    genesis.ordered_history_v2_activation_height = Some(1);
+    genesis.replicated_state_v2_activation_height = Some(1);
+    genesis.ledger_engine_activation_height = Some(1);
+    genesis.ledger_engine_row_version = Some(1);
+    genesis.consensus_v2_activation_height = Some(1);
+    genesis.heartbeat_block_activation_height = Some(1);
+    std::fs::write(&genesis_file, serde_json::to_vec(&genesis).unwrap()).unwrap();
+    postfiat_node::init_from_genesis_file(postfiat_node::InitFromGenesisFileOptions {
+        data_dir: data_dir.clone(),
+        node_id: "validator-0".to_string(),
+        genesis_file,
+    })
+    .expect("init keyed-ledger single validator");
+
+    let faucet = data_dir.join("faucet_key.json");
+    let work_dir = root.join("blocks");
+    let sidecar_path = data_dir.join("chain_tip_generation.v1");
+    let mut height_one_sidecar = Vec::new();
+    for height in 1..=2u64 {
+        submit_transfer_to_mempool(TransferOptions {
+            data_dir: data_dir.clone(),
+            key_file: Some(faucet.clone()),
+            to: dummy_recipient(height as usize),
+            amount: 100,
+        })
+        .expect("admit transfer");
+        commit_single_validator_mempool_block(&work_dir, &data_dir, height, 1)
+            .expect("commit keyed-ledger block");
+        assert_eq!(
+            postfiat_node::read_transactional_tip_sidecar(&data_dir).map(|(h, _)| h),
+            Some(height),
+            "keyed-ledger commit at height {height} must update chain_tip_generation.v1 sidecar"
+        );
+        assert_eq!(
+            read_tip_height(&data_dir).expect("read tip height"),
+            height,
+            "validator loop tip read must see height {height} without waiting for reconciliation"
+        );
+        if height == 1 {
+            height_one_sidecar = std::fs::read(&sidecar_path).expect("read height-1 sidecar");
+        }
+    }
+
+    // Simulate a crash between block-2 commit and sidecar write: restore the
+    // height-1 sidecar over the height-2 database, trigger `send_timeout_vote`
+    // at stale height 2, and verify self-healing restores `read_tip_height` to 2.
+    std::fs::write(&sidecar_path, &height_one_sidecar).expect("write stale height-1 sidecar");
+    assert_eq!(read_tip_height(&data_dir).expect("stale tip height"), 1);
+    let topology_file = write_single_validator_topology(&root, &data_dir, 45_270);
+    let config = ValidatorLoopConfig {
+        data_dir: data_dir.clone(),
+        topology_file,
+        key_file: data_dir.join(VALIDATOR_KEYS_FILE),
+        vote_dir: data_dir.join("votes"),
+        heartbeat_interval_ms: 600_000,
+        view_timeout_ms: 60_000,
+        max_view_timeout_ms: 300_000,
+        poll_ms: 20,
+        max_block_transactions: 64,
+        max_block_bytes: DEFAULT_MAX_BLOCK_BYTES,
+        round_timeout_ms: 5_000,
+        send_retries: 0,
+        retry_backoff_ms: 10,
+        quorum_early_full_propagation: true,
+    };
+    let mut runtime = LoopRuntime {
+        config: &config,
+        node_id: "validator-0".to_string(),
+        loop_dir: root.join("loop"),
+        events: Arc::new(Mutex::new(None)),
+        workers: PeerWorkers::default(),
+        inbox: Arc::new(ValidatorLoopInbox::new(600_000, 1)),
+        heartbeat_height: Arc::new(AtomicU64::new(2)),
+        heartbeat_view: Arc::new(AtomicU64::new(0)),
+        report: ValidatorLoopReport::default(),
+    };
+    let now = Instant::now();
+    let mut state = LoopState {
+        height: 2,
+        view: 0,
+        consecutive_failures: 0,
+        timeout_certificate: None,
+        view_entered: now,
+        expected_since: None,
+        last_block_at: now,
+        proposed: BTreeSet::new(),
+        timeout_sent_at: BTreeMap::new(),
+        leader_reshared: BTreeSet::new(),
+        timer_extended: BTreeSet::new(),
+        verified_votes: BTreeMap::new(),
+        failed_aggregations: BTreeSet::new(),
+        shared_tx_ids: BTreeSet::new(),
+        context: None,
+    };
+    send_timeout_vote(&mut runtime, &mut state).expect("timeout vote error branch returns Ok");
+    assert_eq!(
+        runtime.report.timeout_votes_signed, 0,
+        "stale timeout vote must remain blocked"
+    );
+    assert_eq!(
+        read_tip_height(&data_dir).expect("reconciled tip height"),
+        2,
+        "timeout vote ambiguity failure must reconcile stale sidecar back to height 2"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn coordinated_loop_early_error_stops_serve_and_returns_loop_error() {
     let root = fresh_temp_dir("coord-early-err");

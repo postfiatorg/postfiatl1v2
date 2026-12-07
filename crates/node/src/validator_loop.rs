@@ -2249,14 +2249,31 @@ fn send_timeout_vote(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) -> Re
     }) {
         Ok(vote) => vote,
         Err(error) => {
+            let error_text = error.to_string();
             runtime.event(
                 "timeout_vote_failed",
                 serde_json::json!({
                     "height": state.height,
                     "view": state.view,
-                    "error": error.to_string(),
+                    "error": error_text,
                 }),
             );
+            // If the local tip moved ahead of a stale `chain_tip_generation.v1`
+            // sidecar (e.g., after a crash between commit and sidecar write),
+            // reconcile the sidecar immediately so the next tick advances height.
+            if error_text.contains("storage_vote_blocked_ambiguous_local_state") {
+                if let Err(reconcile_error) = read_tip_height_authoritative(&runtime.config.data_dir)
+                {
+                    runtime.event(
+                        "sidecar_reconcile_failed",
+                        serde_json::json!({
+                            "height": state.height,
+                            "view": state.view,
+                            "error": reconcile_error,
+                        }),
+                    );
+                }
+            }
             return Ok(());
         }
     };
