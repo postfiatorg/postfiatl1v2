@@ -8,9 +8,9 @@ use postfiat_crypto_provider::{
 };
 use postfiat_ordering_fast::{
     certify_consensus_v2_votes, consensus_v2_block_ref,
-    consensus_v2_block_ref_with_bridge_exit_root, consensus_v2_domain,
-    consensus_v2_proposal_signing_bytes, consensus_v2_vote_signing_bytes, leader_for_view,
-    ConsensusV2Validator, ConsensusV2ValidatorSet, CONSENSUS_V2_PROPOSAL_CONTEXT,
+    consensus_v2_block_ref_with_bridge_exit_root, consensus_v2_block_ref_with_commitment_roots,
+    consensus_v2_domain, consensus_v2_proposal_signing_bytes, consensus_v2_vote_signing_bytes,
+    leader_for_view, ConsensusV2Validator, ConsensusV2ValidatorSet, CONSENSUS_V2_PROPOSAL_CONTEXT,
     CONSENSUS_V2_VOTE_CONTEXT,
 };
 use postfiat_types::*;
@@ -38,6 +38,28 @@ pub fn signing_form(
     let mut set = validators.clone();
     set.compact_vote_activation_height = compact.then_some(height);
     set
+}
+
+/// The payload hash a block signs for the archived text `payload`, as the V2
+/// export guest opens it.
+pub fn archive_payload_hash(
+    chain_id: &str,
+    genesis_hash: &str,
+    protocol_version: u32,
+    batch_kind: &str,
+    batch_id: &str,
+    payload: &str,
+) -> String {
+    let encoded = serde_json::to_vec(&(
+        chain_id,
+        genesis_hash,
+        protocol_version,
+        batch_kind,
+        batch_id,
+        payload,
+    ))
+    .expect("archive commitment");
+    postfiat_crypto_provider::hash_hex("postfiat.batch_archive_payload.v1", &encoded)
 }
 
 pub fn committee_records(validators: &ConsensusV2ValidatorSet) -> Vec<ValidatorRegistryEntry> {
@@ -88,22 +110,20 @@ pub fn signed_segment(
     let mut blocks = Vec::new();
     for height in heights {
         let batch_id = format!("{:096x}", 30_000 + height);
-        let archive = serde_json::to_vec(&(
-            chain_id,
-            genesis_hash,
-            protocol_version,
-            "transparent",
-            &batch_id,
-            "[]",
-        ))
-        .expect("archive commitment");
         let block = signed_block_record(
             &domain,
             &signing_form(&validators, height, compact(height)),
             &keys,
             height,
             parent,
-            postfiat_crypto_provider::hash_hex("postfiat.batch_archive_payload.v1", &archive),
+            archive_payload_hash(
+                chain_id,
+                genesis_hash,
+                protocol_version,
+                "transparent",
+                &batch_id,
+                "[]",
+            ),
             format!("{:096x}", 20_000 + height),
             None,
             "transparent",
@@ -134,8 +154,13 @@ pub fn signed_segment(
 }
 
 pub fn committee() -> (ConsensusV2ValidatorSet, Vec<MlDsa65KeyPair>) {
-    let keys = (0..6)
-        .map(|index| ml_dsa_65_keygen_from_seed(&[index as u8 + 1; 32]))
+    seeded_committee(6)
+}
+
+/// `validator-i` holds the ML-DSA-65 key of seed `[i + 1; 32]`.
+pub fn seeded_committee(count: u8) -> (ConsensusV2ValidatorSet, Vec<MlDsa65KeyPair>) {
+    let keys = (0..count)
+        .map(|index| ml_dsa_65_keygen_from_seed(&[index + 1; 32]))
         .collect::<Vec<_>>();
     let validators = keys
         .iter()
@@ -248,7 +273,7 @@ pub fn signed_block_record(
     batch_id: String,
     receipt_ids: Vec<String>,
 ) -> BlockRecord {
-    let block_ref = match bridge_exit_root.clone() {
+    let block_ref = match bridge_exit_root {
         Some(root) => consensus_v2_block_ref_with_bridge_exit_root(
             domain,
             height,
@@ -260,6 +285,86 @@ pub fn signed_block_record(
         None => consensus_v2_block_ref(domain, height, parent, payload_hash, state_root),
     }
     .expect("block ref");
+    signed_block_from_ref(
+        domain,
+        validators,
+        keys,
+        block_ref,
+        batch_kind,
+        batch_id,
+        receipt_ids,
+    )
+}
+
+/// A block of `validators` on the chain of `genesis_hash` whose signed
+/// payload hash opens to the archived text `payload`. It binds
+/// `pftl_uniswap_receipt_root` when one is given.
+#[allow(clippy::too_many_arguments)]
+pub fn signed_archived_block(
+    chain_id: &str,
+    genesis_hash: &str,
+    protocol_version: u32,
+    committee_epoch: u64,
+    validators: &ConsensusV2ValidatorSet,
+    keys: &[MlDsa65KeyPair],
+    height: u64,
+    parent: String,
+    state_root: String,
+    pftl_uniswap_receipt_root: Option<String>,
+    batch_kind: &str,
+    batch_id: String,
+    payload: &str,
+) -> BlockRecord {
+    let domain = consensus_v2_domain(
+        chain_id.to_string(),
+        genesis_hash.to_string(),
+        protocol_version,
+        committee_epoch,
+        validators,
+    );
+    let payload_hash = archive_payload_hash(
+        chain_id,
+        genesis_hash,
+        protocol_version,
+        batch_kind,
+        &batch_id,
+        payload,
+    );
+    let block_ref = match pftl_uniswap_receipt_root {
+        Some(root) => consensus_v2_block_ref_with_commitment_roots(
+            &domain,
+            height,
+            parent,
+            payload_hash,
+            state_root,
+            None,
+            root,
+        ),
+        None => consensus_v2_block_ref(&domain, height, parent, payload_hash, state_root),
+    }
+    .expect("block ref");
+    signed_block_from_ref(
+        &domain,
+        validators,
+        keys,
+        block_ref,
+        batch_kind,
+        batch_id,
+        Vec::new(),
+    )
+}
+
+/// The block `block_ref` names, proposed and certified at view 0.
+pub fn signed_block_from_ref(
+    domain: &ConsensusV2Domain,
+    validators: &ConsensusV2ValidatorSet,
+    keys: &[MlDsa65KeyPair],
+    block_ref: ConsensusV2BlockRef,
+    batch_kind: &str,
+    batch_id: String,
+    receipt_ids: Vec<String>,
+) -> BlockRecord {
+    let height = block_ref.height;
     let round = ConsensusV2Round { height, view: 0 };
     let proposal = signed_proposal(domain, validators, keys, round, block_ref.clone());
     let prepare_qc = certify_consensus_v2_votes(
@@ -303,8 +408,8 @@ pub fn signed_block_record(
             batch_kind: batch_kind.to_string(),
             batch_id,
             state_root: block_ref.state_root.clone(),
-            bridge_exit_root,
-            pftl_uniswap_receipt_root: None,
+            bridge_exit_root: block_ref.bridge_exit_root.clone(),
+            pftl_uniswap_receipt_root: block_ref.pftl_uniswap_receipt_root.clone(),
             external_lane_export_root: None,
             block_time_ms: None,
             late_votes: Vec::new(),

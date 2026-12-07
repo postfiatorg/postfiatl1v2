@@ -86,7 +86,6 @@ mod export_v2 {
     }
 
     #[test]
-    #[ignore = "export.json is hand-built under the synthetic genesis hash abab..., which no genesis hashes to; it needs a re-signed fixture"]
     fn signed_20_bps_export_and_valid_ancestry_accepted() {
         let input = receipt();
         let ExportProofInput::Receipt { witness, .. } = &input else {
@@ -127,8 +126,106 @@ mod export_v2 {
         assert_eq!(&cp[9 * 32..], &encoded[37 * 32..40 * 32]);
     }
 
+    /// `export.json`, `later-block.json` and `gap-block.json` are a hand-built
+    /// synthetic export: one validator, `validator-0` with the ML-DSA-65 key of
+    /// seed `[1; 32]`, on the chain of the genesis in `export.json`. With
+    /// `PFTL_EXPORT_V2_SYNTHETIC_FIXTURE_DIR` set, this test signs every block
+    /// of the committed files again under the hash of that genesis, keeping
+    /// each block's height, parent, batch, state root and receipt root, and
+    /// writes the three files and the guest's public values
+    /// (`navcoin-export-values.bin`) into that directory. Signatures are
+    /// hedged, so the JSON differs per run. The public values do not.
     #[test]
-    #[ignore = "export.json is hand-built under the synthetic genesis hash abab..., which no genesis hashes to; it needs a re-signed fixture"]
+    fn writes_the_synthetic_export_fixtures_when_requested() {
+        use postfiat_pfusdc_proofs::test_support::{
+            committee_records, seeded_committee, signed_archived_block,
+        };
+        let Ok(dir) = std::env::var("PFTL_EXPORT_V2_SYNTHETIC_FIXTURE_DIR") else {
+            return;
+        };
+        let dir = std::path::Path::new(&dir);
+        let later: BlockRecord = serde_json::from_str(include_str!(
+            "../../../programs/pftl-uniswap-receipt-v2/fixtures/later-block.json"
+        ))
+        .unwrap();
+        let gap: BlockRecord = serde_json::from_str(include_str!(
+            "../../../programs/pftl-uniswap-receipt-v2/fixtures/gap-block.json"
+        ))
+        .unwrap();
+        let mut input = receipt();
+        let ExportProofInput::Receipt {
+            witness,
+            target_payload_json,
+            ..
+        } = &mut input
+        else {
+            unreachable!()
+        };
+        let (validators, keys) = seeded_committee(1);
+        assert_eq!(committee_records(&validators), witness.committee);
+        witness.genesis_hash = witness.genesis.validated_hash().unwrap();
+        let (chain_id, genesis_hash, protocol) = (
+            witness.chain_id.clone(),
+            witness.genesis_hash.clone(),
+            witness.protocol_version,
+        );
+        // Each template's old block ID gives way to its new one.
+        let mut renamed = std::collections::BTreeMap::new();
+        renamed.insert(
+            witness.prior_checkpoint_block_id.clone(),
+            witness.prior_checkpoint_block_id.clone(),
+        );
+        let mut sign = |template: &BlockRecord, epoch: u64, payload: &str| {
+            let header = &template.header;
+            let block = signed_archived_block(
+                &chain_id,
+                &genesis_hash,
+                protocol,
+                epoch,
+                &validators,
+                &keys,
+                header.height,
+                renamed[&header.parent_hash].clone(),
+                header.state_root.clone(),
+                header.pftl_uniswap_receipt_root.clone(),
+                &header.batch_kind,
+                header.batch_id.clone(),
+                payload,
+            );
+            renamed.insert(header.block_hash.clone(), block.header.block_hash.clone());
+            block
+        };
+        for step in &mut witness.finality_ancestry {
+            step.block = sign(
+                &step.block,
+                step.committee_epoch,
+                &step.governance_payload_json,
+            );
+        }
+        witness.block = sign(&witness.block, witness.committee_epoch, target_payload_json);
+        let later = sign(&later, witness.committee_epoch, target_payload_json);
+        let gap = sign(&gap, witness.committee_epoch, target_payload_json);
+        let values = input.verify().expect("the re-signed export");
+        let pretty =
+            |value: serde_json::Value| serde_json::to_string_pretty(&value).unwrap() + "\n";
+        std::fs::create_dir_all(dir).unwrap();
+        for (name, json) in [
+            ("export.json", pretty(serde_json::to_value(&input).unwrap())),
+            (
+                "later-block.json",
+                pretty(serde_json::to_value(&later).unwrap()),
+            ),
+            (
+                "gap-block.json",
+                pretty(serde_json::to_value(&gap).unwrap()),
+            ),
+        ] {
+            std::fs::write(dir.join(name), json).unwrap();
+        }
+        std::fs::write(dir.join("navcoin-export-values.bin"), values).unwrap();
+    }
+
+    #[test]
     fn disagreeing_route_rejected() {
         let mut input = receipt();
         let ExportProofInput::Receipt {
@@ -184,7 +281,6 @@ mod export_v2 {
     }
 
     #[test]
-    #[ignore = "export.json is hand-built under the synthetic genesis hash abab..., which no genesis hashes to; it needs a re-signed fixture"]
     fn later_signed_checkpoint_preserves_source_identity() {
         let mut input = receipt();
         let first = input.verify().unwrap();
@@ -482,7 +578,6 @@ mod export_v2 {
     }
 
     #[test]
-    #[ignore = "export.json is hand-built under the synthetic genesis hash abab..., which no genesis hashes to; it needs a re-signed fixture"]
     fn non_contiguous_signed_heights_rejected() {
         let mut input = receipt();
         let ExportProofInput::Receipt { witness, .. } = &mut input else {
