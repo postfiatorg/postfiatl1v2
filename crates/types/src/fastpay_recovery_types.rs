@@ -52,6 +52,25 @@ pub const MAX_FASTPAY_VERSION_FENCES: usize = 65_536;
 pub const MAX_FASTPAY_PRE_STATE_EFFECTS_PER_BLOCK: usize = 64;
 pub const MAX_FASTPAY_RECOVERY_COMMITTEES: usize = 64;
 pub const MAX_FASTPAY_RECOVERY_VALIDATORS: usize = 128;
+/// The active validator set is the FastPay committee under the launch rules.
+pub const FASTPAY_LAUNCH_COMMITTEE_CAP: usize = 7;
+pub const FASTPAY_PROFILE_COMMITTEE_CEILING: usize = 7;
+
+pub fn fastpay_input_limit(root_profile: bool) -> usize {
+    if root_profile {
+        16
+    } else {
+        MAX_OWNED_INPUTS_PER_TRANSFER
+    }
+}
+
+fn fastpay_voter_limit(root_profile: bool) -> usize {
+    if root_profile {
+        FASTPAY_PROFILE_COMMITTEE_CEILING
+    } else {
+        MAX_FASTPAY_RECOVERY_VALIDATORS
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -164,6 +183,16 @@ pub struct FastPayRecoveryCommitteeV1 {
 }
 
 impl FastPayRecoveryCommitteeV1 {
+    pub fn scheme(&self) -> Result<postfiat_crypto_provider::SignatureScheme, String> {
+        let first = self.validators.first().ok_or("empty FastPay roster")?;
+        let scheme = crate::validator_profile::signer_scheme(&first.algorithm_id)?;
+        if !matches!(scheme, postfiat_crypto_provider::SignatureScheme::MlDsa65 | crate::validator_profile::ACTIVE)
+            || self.validators.iter().any(|v| v.algorithm_id != first.algorithm_id) {
+            return Err("FastPay committee must use one active ML suite".into());
+        }
+        Ok(scheme)
+    }
+
     pub fn from_public_keys(
         chain_id: String,
         genesis_hash: String,
@@ -171,7 +200,21 @@ impl FastPayRecoveryCommitteeV1 {
         committee_epoch: u64,
         valid_from_height: u64,
         new_orders_through_height: u64,
+        validator_public_keys: Vec<(String, String)>,
+    ) -> Result<Self, String> {
+        Self::from_public_keys_for_scheme(chain_id, genesis_hash, protocol_version, committee_epoch, valid_from_height, new_orders_through_height, validator_public_keys, postfiat_crypto_provider::SignatureScheme::MlDsa65)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_public_keys_for_scheme(
+        chain_id: String,
+        genesis_hash: String,
+        protocol_version: u32,
+        committee_epoch: u64,
+        valid_from_height: u64,
+        new_orders_through_height: u64,
         mut validator_public_keys: Vec<(String, String)>,
+        scheme: postfiat_crypto_provider::SignatureScheme,
     ) -> Result<Self, String> {
         validator_public_keys.sort_by(|left, right| left.0.cmp(&right.0));
         if validator_public_keys
@@ -185,7 +228,7 @@ impl FastPayRecoveryCommitteeV1 {
             .map(
                 |(validator_id, public_key_hex)| FastPayRecoveryValidatorV1 {
                     validator_id,
-                    algorithm_id: FASTSWAP_ML_DSA_65.to_string(),
+                    algorithm_id: scheme.algorithm_id().into(),
                     public_key_hex,
                 },
             )
@@ -229,7 +272,8 @@ impl FastPayRecoveryCommitteeV1 {
     pub fn root_preimage(&self) -> Result<Vec<u8>, String> {
         let version = self.commitment_version()?;
         if self.validators.is_empty()
-            || self.validators.len() > MAX_FASTPAY_RECOVERY_VALIDATORS
+            || self.validators.len() > fastpay_voter_limit(self.validators.first().is_some_and(|v|
+                v.algorithm_id == crate::validator_profile::ACTIVE.algorithm_id()))
             || self.chain_id.is_empty()
             || validate_lower_hex_len("fastpay_committee.genesis_hash", &self.genesis_hash, 96)
                 .is_err()
@@ -250,10 +294,11 @@ impl FastPayRecoveryCommitteeV1 {
             bytes.extend_from_slice(&self.new_orders_through_height.to_be_bytes());
         }
         bytes.extend_from_slice(&(self.validators.len() as u64).to_be_bytes());
+        let scheme = self.scheme()?;
         let mut previous = None;
         for validator in &self.validators {
             if validator.validator_id.is_empty()
-                || validator.algorithm_id != FASTSWAP_ML_DSA_65
+                || (scheme == crate::validator_profile::ACTIVE && (version != FastPayRecoveryCommitmentVersion::V2 || validator.public_key_hex.len() != scheme.public_key_len()*2))
                 || previous.is_some_and(|value| value >= validator.validator_id.as_str())
             {
                 return Err("FastPay recovery validators are not canonical".to_string());
@@ -261,7 +306,7 @@ impl FastPayRecoveryCommitteeV1 {
             validate_lower_hex_max(
                 "fastpay_committee.public_key_hex",
                 &validator.public_key_hex,
-                MAX_TRANSFER_PUBLIC_KEY_HEX_LEN,
+                if scheme == crate::validator_profile::ACTIVE { scheme.public_key_len()*2 } else { MAX_TRANSFER_PUBLIC_KEY_HEX_LEN },
             )?;
             fastpay_commit_text(&mut bytes, &validator.validator_id);
             fastpay_commit_text(&mut bytes, &validator.algorithm_id);
@@ -900,13 +945,22 @@ pub struct FastPayRecoveryGovernanceBootstrapV1 {
 
 impl FastPayRecoveryGovernanceBootstrapV1 {
     pub fn validate_payload_binding(&self) -> Result<(), String> {
-        let validator_ids = self
-            .payload
-            .committee
-            .validators
-            .iter()
-            .map(|validator| validator.validator_id.as_str())
-            .collect::<Vec<_>>();
+        self.validate_payload_binding_with_profile(false)
+    }
+
+    pub fn validate_payload_binding_with_profile(&self, validator_profile: bool) -> Result<(), String> {
+        let voters = &self.amendment.validators;
+        let members = &self.payload.committee.validators;
+        // The signed payload hash commits every lane member and key. The
+        // block verifier resolves the exact eligible subset at this height.
+        let roster_matches = if validator_profile
+            && self.payload.committee.scheme()? == crate::validator_profile::ACTIVE
+        {
+            voters.windows(2).all(|pair| pair[0] < pair[1])
+                && members.iter().all(|member| voters.binary_search(&member.validator_id).is_ok())
+        } else {
+            members.iter().map(|member| &member.validator_id).eq(voters)
+        };
         if self.amendment.kind
             != format!(
                 "{}{}",
@@ -922,8 +976,7 @@ impl FastPayRecoveryGovernanceBootstrapV1 {
             // recovery lane; making the amendment itself wait for that height
             // would make a future activation impossible to stage on chain.
             || self.amendment.activation_height != 0
-            || self.amendment.validators.iter().map(String::as_str).collect::<Vec<_>>()
-                != validator_ids
+            || !roster_matches
             || self.amendment.paused
         {
             return Err("FastPay recovery governance payload binding is invalid".to_string());
@@ -1028,7 +1081,7 @@ pub struct OwnedTransferCertificateV3 {
 
 impl OwnedTransferCertificateV3 {
     pub fn validate_commitment_shape(&self) -> Result<(), String> {
-        validate_fastpay_certificate_voters(self.votes.iter().map(|vote| vote.validator_id.as_str()))
+        validate_fastpay_certificate_voters(self.votes.iter().map(|vote| vote.validator_id.as_str()), self.order.recovery.owner_key_epoch.is_some())
     }
 }
 
@@ -1066,15 +1119,16 @@ pub struct OwnedUnwrapCertificateV3 {
 
 impl OwnedUnwrapCertificateV3 {
     pub fn validate_commitment_shape(&self) -> Result<(), String> {
-        validate_fastpay_certificate_voters(self.votes.iter().map(|vote| vote.validator_id.as_str()))
+        validate_fastpay_certificate_voters(self.votes.iter().map(|vote| vote.validator_id.as_str()), self.order.recovery.owner_key_epoch.is_some())
     }
 }
 
 /// Shared by admission and V2 commitments; arrival order is not a shape constraint.
 fn validate_fastpay_certificate_voters<'a>(
     voters: impl ExactSizeIterator<Item = &'a str>,
+    root_profile: bool,
 ) -> Result<(), String> {
-    if voters.len() > MAX_FASTPAY_RECOVERY_VALIDATORS {
+    if voters.len() > fastpay_voter_limit(root_profile) {
         return Err("FastPay retained certificate exceeds the validator bound".to_string());
     }
     if voters.len() == 0 {
@@ -1176,7 +1230,7 @@ impl FastPayRecoveryDecisionRequestV1 {
         if self.schema != FASTPAY_RECOVERY_DECISION_REQUEST_SCHEMA_V1
             || self.submitted_at_height == 0
             || self.signed_order.inputs().is_empty()
-            || self.cancel_attestations.len() > MAX_FASTPAY_RECOVERY_VALIDATORS
+            || self.cancel_attestations.len() > fastpay_voter_limit(self.signed_order.recovery().owner_key_epoch.is_some())
         {
             return Err("FastPay recovery decision request shape is invalid".to_string());
         }
@@ -1254,6 +1308,17 @@ pub struct FastPayCancelAttestationV1 {
     pub signature_hex: String,
 }
 
+// The registered committee selects the suite at verification. Only the
+// exact ML-DSA-87 signature width extends the legacy decoder bound.
+fn fastpay_signature_hex_bound(signature: &str) -> usize {
+    let profile_width = crate::validator_profile::ACTIVE.signature_len() * 2;
+    if cfg!(feature = "new-devnet-accounts") && signature.len() == profile_width {
+        profile_width
+    } else {
+        MAX_TRANSFER_SIGNATURE_HEX_LEN
+    }
+}
+
 impl FastPayCancelAttestationV1 {
     pub fn validate_signing_shape(&self) -> Result<(), String> {
         if self.schema != FASTPAY_CANCEL_ATTESTATION_SCHEMA_V1
@@ -1277,7 +1342,7 @@ impl FastPayCancelAttestationV1 {
         validate_lower_hex_max(
             "cancel_attestation.signature_hex",
             &self.signature_hex,
-            MAX_TRANSFER_SIGNATURE_HEX_LEN,
+            fastpay_signature_hex_bound(&self.signature_hex),
         )
     }
 
@@ -1433,7 +1498,7 @@ impl FastPayApplyAckV1 {
         validate_lower_hex_max(
             "fastpay_ack.signature_hex",
             &self.signature_hex,
-            MAX_TRANSFER_SIGNATURE_HEX_LEN,
+            fastpay_signature_hex_bound(&self.signature_hex),
         )
     }
 }
@@ -1875,7 +1940,7 @@ impl FastPayFenceStatusV2 {
         validate_lower_hex_max(
             "fence_status.signature_hex",
             &self.signature_hex,
-            MAX_TRANSFER_SIGNATURE_HEX_LEN,
+            fastpay_signature_hex_bound(&self.signature_hex),
         )
     }
 

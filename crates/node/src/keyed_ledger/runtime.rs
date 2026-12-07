@@ -1094,6 +1094,8 @@ mod tests {
             authority_mode: _,
             orchard_pool_paused: _,
             atomic_swap_paused: _,
+            validator_changes: _,
+            profile_governance_nonce: _,
             validator_registry_updates: _,
             cobalt_authority_transitions: _,
             amendment_activation_records: _,

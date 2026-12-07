@@ -1333,6 +1333,33 @@ pub(super) mod fastpay_rule {
             .map_err(|error| error.to_string())
     }
 
+    #[test]
+    fn fastpay_refuses_emergency_signing_key() {
+        let d = Directory::new();
+        let guard = d.open(true);
+        let scheme = types::validator_profile::EMERGENCY;
+        let key = ValidatorPublicKey {
+            algorithm_id: scheme.algorithm_id().into(),
+            public_key_hex: "ab".repeat(scheme.public_key_len()),
+            ..public()
+        };
+        let order = order("obj-1", 1, "alice");
+        let error = guard
+            .reserve_fastpay(
+                &key,
+                postfiat_execution::OWNED_TRANSFER_CONTEXT_V3,
+                &postfiat_execution::owned_transfer_v3_signing_bytes(&order),
+                Some(&serde_json::to_string(&order).unwrap()),
+            )
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("validator_signer_scheme_refused"),
+            "{error}"
+        );
+    }
+
     fn ack(lock_id: &str, order_digest: &str, certificate: char) -> types::FastPayApplyAckV1 {
         types::FastPayApplyAckV1 {
             schema: types::FASTPAY_APPLY_ACK_SCHEMA_V1.to_string(),

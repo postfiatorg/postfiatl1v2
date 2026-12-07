@@ -707,7 +707,10 @@ impl SignerGuard {
         // a vote/proposal signature under another ML-DSA context.
         // A Task Node binding proof has no consensus slot either; the signer
         // has already checked that the message is a current challenge.
-        if context == TRANSPORT_AUTH_CONTEXT || context == TASKNODE_VALIDATOR_BINDING_CONTEXT {
+        if context == TRANSPORT_AUTH_CONTEXT
+            || context == TASKNODE_VALIDATOR_BINDING_CONTEXT
+            || context == postfiat_types::validator_profile::LINK_ENVELOPE_CONTEXT
+        {
             return Ok(());
         }
         // An attendance vote says "I verified this block" and nothing else:
@@ -715,6 +718,15 @@ impl SignerGuard {
         // slot. It must still be an attendance message for this guard's chain,
         // signed as the key's own validator.
         if context == postfiat_types::BLOCK_ATTENDANCE_SIGNATURE_CONTEXT {
+            let scheme = postfiat_types::validator_profile::signer_scheme(&public.algorithm_id)
+                .map_err(malformed)?;
+            let message = if scheme == postfiat_crypto_provider::SignatureScheme::MlDsa65 {
+                message
+            } else {
+                message
+                    .strip_suffix(&[postfiat_types::compact_vote::compact_scheme_tag(scheme)])
+                    .ok_or_else(|| malformed("attendance scheme differs from signing key"))?
+            };
             let (domain, chain_id, genesis, height, block_id, validator): (
                 String,
                 String,
@@ -1223,7 +1235,7 @@ fn decode_slot(public: &ValidatorPublicKey, context: &[u8], message: &[u8]) -> i
         // Signature fields are absent from the signed encoding. The public key
         // and validator id come from held custody, never from caller metadata.
         let signature = ConsensusV2Signature {
-            algorithm_id: ML_DSA_65_ALGORITHM.into(),
+            algorithm_id: public.algorithm_id.clone(),
             signer: public.node_id.clone(),
             public_key_hex: public.public_key_hex.clone(),
             signature_hex: "00".into(),
@@ -1296,7 +1308,8 @@ fn decode_slot(public: &ValidatorPublicKey, context: &[u8], message: &[u8]) -> i
                 )
             }
         };
-        if !f.0.is_empty() || encoded != message || validator != public.node_id {
+        // Re-encoding checks the complete preimage including its scheme suffix.
+        if encoded != message || validator != public.node_id {
             return Err(malformed(
                 "noncanonical message or signer identity mismatch",
             ));

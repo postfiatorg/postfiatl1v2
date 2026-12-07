@@ -909,6 +909,7 @@ mod validator_set_change_tests {
                         agrees
                     );
                     let request = TransportConsensusV2VoteRequest {
+                        prior_qcs: Vec::new(),
                         phase: postfiat_types::ConsensusV2Phase::Precommit,
                         proposal: commit.proposal.clone(),
                         prepare_qc: Some(commit.prepare_qc.clone()),

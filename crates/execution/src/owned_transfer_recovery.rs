@@ -87,7 +87,7 @@ pub fn verify_fastpay_apply_ack_v1(
     ) else {
         return false;
     };
-    postfiat_crypto_provider::ml_dsa_65_verify_with_context(
+    postfiat_types::validator_profile::verify_committee_key(
         &public_key,
         &bytes,
         &signature,
@@ -117,7 +117,7 @@ fn verify_fastpay_fence_status_signature_v2(
     ) else {
         return false;
     };
-    postfiat_crypto_provider::ml_dsa_65_verify_with_context(
+    postfiat_types::validator_profile::verify_committee_key(
         &public_key,
         bytes,
         &signature,
@@ -127,7 +127,7 @@ fn verify_fastpay_fence_status_signature_v2(
 
 /// The client check: a quorum of distinct committee members signed the same
 /// answer for `lock_id` (`postfiat_types::verify_fastpay_fence_status_quorum_v2`
-/// with ML-DSA-65 under the fence status context).
+/// with the registered committee suite under the fence status context).
 pub fn verify_fastpay_fence_status_quorum_ml_dsa_v2(
     statuses: &[postfiat_types::FastPayFenceStatusV2],
     committee: &postfiat_types::FastPayRecoveryCommitteeV1,
@@ -222,8 +222,7 @@ fn fastpay_owner_profile<'a>(
     }
 }
 
-/// The current committee wire uses ML-DSA-65. The owner uses ML-DSA-87;
-/// a guarded source wrap also supplies the root signature.
+/// The committee and account use EVERYDAY. A guarded wrap also requires ROOT.
 fn check_fastpay_suites(
     policy: &postfiat_types::FastPayRecoveryPolicyV1,
     height: u64,
@@ -233,7 +232,6 @@ fn check_fastpay_suites(
     if policy.retired_schemes.iter().any(|(id, stop)| {
             height >= *stop
                 && (id == EVERYDAY.algorithm_id()
-                    || id == SignatureScheme::MlDsa65.algorithm_id()
                     || (guarded && id == ROOT.algorithm_id()))
         })
     {
@@ -350,6 +348,7 @@ pub fn unwrap_v3_semantic_order(
 }
 
 fn verify_fastpay_votes_v3<VoteId, VoteSignature>(
+    scheme: postfiat_crypto_provider::SignatureScheme,
     signing_bytes: &[u8],
     context: &[u8],
     validator_pks: &[(String, String)],
@@ -378,12 +377,7 @@ where
         ) else {
             continue;
         };
-        if postfiat_crypto_provider::ml_dsa_65_verify_with_context(
-            &public_key,
-            signing_bytes,
-            &signature,
-            context,
-        ) {
+        if postfiat_crypto_provider::signature::verify(scheme, &public_key, context, signing_bytes, &signature).is_ok() {
             valid += 1;
         }
     }
@@ -691,6 +685,7 @@ pub fn verify_owned_transfer_certificate_v3_with_owner_profile(
         .map(|vote| (vote.validator_id.as_str(), vote.signature_hex.as_str()))
         .collect::<Vec<_>>();
     let valid = verify_fastpay_votes_v3(
+        authority.committee_scheme(),
         &signing_bytes,
         OWNED_TRANSFER_CONTEXT_V3,
         validator_pks,
@@ -758,6 +753,7 @@ pub fn verify_owned_unwrap_certificate_v3_with_owner_profile(
         .map(|vote| (vote.validator_id.as_str(), vote.signature_hex.as_str()))
         .collect::<Vec<_>>();
     let valid = verify_fastpay_votes_v3(
+        authority.committee_scheme(),
         &signing_bytes,
         OWNED_UNWRAP_CONTEXT_V3,
         validator_pks,
@@ -1636,7 +1632,7 @@ pub fn verify_fastpay_cancel_attestation_v1(
     ) else {
         return false;
     };
-    postfiat_crypto_provider::ml_dsa_65_verify_with_context(
+    postfiat_types::validator_profile::verify_committee_key(
         &public_key,
         &bytes,
         &signature,
@@ -1719,7 +1715,7 @@ pub fn record_fastpay_recovery_reveal_v2(
         "record_fastpay_recovery_reveal_v2",
         record_fastpay_recovery_reveal_v2(ledger, certificate.clone(), context, current_height)
     );
-    if certificate.inputs().len() > postfiat_types::MAX_OWNED_INPUTS_PER_TRANSFER {
+    if certificate.inputs().len() > postfiat_types::fastpay_input_limit(ledger.everyday_key_owners.is_some()) {
         return Err(OwnedTransferError::ResourceLimitExceeded);
     }
     let recovery = certificate.recovery();
@@ -1849,7 +1845,7 @@ pub fn execute_fastpay_recovery_decision_v2(
         .validate_shape()
         .map_err(|_| OwnedTransferError::InvalidRecovery)?;
     let inputs = request.signed_order.inputs();
-    if inputs.len() > postfiat_types::MAX_OWNED_INPUTS_PER_TRANSFER {
+    if inputs.len() > postfiat_types::fastpay_input_limit(ledger.everyday_key_owners.is_some()) {
         return Err(OwnedTransferError::ResourceLimitExceeded);
     }
     if request.submitted_at_height != current_height
@@ -2020,7 +2016,7 @@ pub fn validate_fastpay_cancel_attestation_request_v1(
     current_height: u64,
 ) -> Result<(), OwnedTransferError> {
     if signed_order.inputs().is_empty()
-        || signed_order.inputs().len() > postfiat_types::MAX_OWNED_INPUTS_PER_TRANSFER
+        || signed_order.inputs().len() > postfiat_types::fastpay_input_limit(ledger.everyday_key_owners.is_some())
     {
         return Err(OwnedTransferError::ResourceLimitExceeded);
     }
@@ -2152,7 +2148,14 @@ pub fn execute_fastpay_recovery_governance_update_with_rules_v1(
             committee_rules_v1_active
         )
     );
-    bootstrap.validate_payload_binding()?;
+    if ledger.everyday_key_owners.is_some()
+        && bootstrap.payload.committee.validators.len() > postfiat_types::FASTPAY_LAUNCH_COMMITTEE_CAP
+    {
+        return Err("FastPay committee exceeds the active validator cap of 7".into());
+    }
+    bootstrap.validate_payload_binding_with_profile(ledger.everyday_key_owners.is_some())?;
+    let expected = if ledger.everyday_key_owners.is_some() { postfiat_types::validator_profile::ACTIVE } else { postfiat_crypto_provider::SignatureScheme::MlDsa65 };
+    if bootstrap.payload.committee.scheme()? != expected { return Err("FastPay committee suite differs from chain profile".into()); }
     let next_policy = &bootstrap.payload.policy;
     if !next_policy.retired_schemes.is_empty() && ledger.everyday_key_owners.is_none() {
         return Err("suite retirement requires the root account profile".into());

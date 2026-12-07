@@ -559,7 +559,8 @@ fn validate_rbc_signature_hex(signature_hex: &str) -> Result<(), String> {
     if signature_hex.is_empty() {
         return Err("Cobalt message signature must be nonempty".to_string());
     }
-    if signature_hex.len() > MAX_COBALT_SIGNATURE_HEX_LEN {
+    if signature_hex.len() > MAX_COBALT_SIGNATURE_HEX_LEN && ![postfiat_types::validator_profile::ACTIVE, postfiat_types::validator_profile::EMERGENCY].into_iter().any(|s|
+        signature_hex.len() == 2*s.signature_len() && postfiat_types::validator_profile::signer_scheme(s.algorithm_id()).is_ok()) {
         return Err("Cobalt signature exceeds maximum hex length".to_string());
     }
     if !signature_hex.len().is_multiple_of(2) || !is_lower_hex(signature_hex) {

@@ -795,6 +795,22 @@ pub fn wallet_verify_fastpay_apply_ack(
     Ok(true)
 }
 
+/// Verify collected witnesses and serialize the quorum filing before submission.
+#[cfg(feature = "new-devnet-accounts")]
+#[wasm_bindgen]
+pub fn wallet_build_fastpay_recovery_filing(
+    committee_json: &str,
+    transaction_json: &str,
+) -> Result<String, JsValue> {
+    let parse = |error: serde_json::Error| JsValue::from_str(&error.to_string());
+    let committee = serde_json::from_str(committee_json).map_err(parse)?;
+    let transaction: postfiat_types::FastLanePrimaryTransactionV1 =
+        serde_json::from_str(transaction_json).map_err(parse)?;
+    let filing = postfiat_rpc_sdk::build_fastpay_recovery_filing(&committee, transaction.operation)
+        .map_err(|error| JsValue::from_str(&error))?;
+    serde_json::to_string(&filing).map_err(parse)
+}
+
 /// Canonical, domain-separated signing bytes for an owned-transfer order.
 /// Mirrors `postfiat_execution::owned_transfer_signing_bytes` exactly so that
 /// signatures are interoperable between WASM and the on-chain verifier.

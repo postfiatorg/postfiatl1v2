@@ -67,6 +67,7 @@ postfiat-types = { path = "../types" }
 libc = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pki-types = "1"
+aws-lc-rs = { version = "=1.18.2", optional = true }
 serde = { workspace = true }
 serde_cbor = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
@@ -90,7 +91,7 @@ pft-binius-shielded = { path = "../../tools/pft-binius-shielded-pq/rust-prover",
 # Disposable growth-network genesis only. Production builds omit this feature.
 engine-growth-fixture = ["keyed-ledger"]
 keyed-ledger = ["postfiat-types/keyed-ledger", "dep:postfiat-state-engine", "postfiat-storage/ledger-engine"]
-new-devnet-accounts = ["postfiat-rpc-sdk/new-devnet-accounts", "keyed-ledger"]
+new-devnet-accounts = ["dep:aws-lc-rs", "postfiat-storage/new-devnet-accounts", "postfiat-rpc-sdk/new-devnet-accounts", "postfiat-ordering-fast/new-devnet-accounts", "keyed-ledger"]
 pq-wallet = ["dep:postfiat-privacy-binius-wallet"]
 pq-wallet-browser-test = ["pq-wallet"]
 
@@ -102,6 +103,15 @@ optional = true
 name = "pftl-pq-walletd"
 path = "src/bin/pftl_pq_walletd.rs"
 required-features = ["pq-wallet"]
+
+[[example]]
+name = "validator_profile_network"
+required-features = ["new-devnet-accounts"]
+
+[[bin]]
+name = "validator-profile-action"
+path = "src/bin/validator_profile_action.rs"
+required-features = ["new-devnet-accounts"]
 
 [[example]]
 name = "engine-network-fixture"

@@ -656,12 +656,27 @@ fn root_account_row_is_profile_bound() {
     account.root_authority = Some(postfiat_types::RootAuthority {
         epochs: vec![],
         free_edit: true,
-        protection_fees: 0,
+        protection_fees: u64::MAX,
         root_public_key_hex: "01".into(),
         everyday_scheme: String::new(),
         epoch: 0,
     });
-    let ledger = LedgerState::new(vec![account]);
+    let mut ledger = LedgerState::new(vec![account]);
+    let mirror = Mirror::new(&mut ledger).unwrap();
+    let expected = if cfg!(feature = "new-devnet-accounts") {
+        7 + u128::from(u64::MAX)
+    } else {
+        7
+    };
+    assert_eq!(ledger.accounts.native_total(), Some(expected));
+    let mut spent = ledger.clone();
+    spent.accounts.clear();
+    assert_eq!(
+        mirror
+            .changed_account_totals(&Default::default(), &mirror.pending(&spent).unwrap())
+            .unwrap(),
+        (expected, 0),
+    );
     let rows = entries(&ledger).unwrap();
     if cfg!(feature = "new-devnet-accounts") {
         assert_eq!(decode(&rows).unwrap(), ledger);

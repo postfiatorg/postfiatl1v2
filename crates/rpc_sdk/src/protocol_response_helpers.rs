@@ -621,6 +621,90 @@ pub struct FinalityCommitteeAtHeight<'a> {
     pub registry_root: &'a str,
 }
 
+fn checked_profile_precommit_count(
+    block: &Value,
+    ctx: Option<&FinalityCommitteeAtHeight<'_>>,
+) -> Result<u64, RpcResponseValidationError> {
+    use postfiat_types::{
+        compact_vote::{CompactVoteSet, CompactVoteSetKind},
+        validator_profile::{ACTIVE, EMERGENCY},
+    };
+    let cert = field(block, "header.certificate")?;
+    let commit = field(block, "header.consensus_v2_commit")?;
+    let qc = field(commit, "precommit_qc")?;
+    let reference = field(cert, "precommit")?;
+    let id = string_field(block, "header.certificate_id")?;
+    let height = nonzero_u64_field(block, "header.height")?;
+    let names: Vec<_> = array_field(cert, "validators")?
+        .iter()
+        .map(|name| clean_string_entry(name, "validators").map(str::to_owned))
+        .collect::<Result<_, _>>()?;
+    let q = nonzero_u64_field(cert, "quorum")?;
+    lower_hex_field(cert, "registry_root", 96)?;
+    lower_hex_field(qc, "domain.committee_root", 96)?;
+    expect_string_eq(qc, "phase", "precommit")?;
+    expect_string_eq(qc, "certificate_id", id)?;
+    expect_string_eq(reference, "certificate_id", id)?;
+    if cert.get("votes").is_some()
+        || cert.get("vote_set").is_some()
+        || qc.get("votes").is_some()
+        || names.windows(2).any(|pair| pair[0] >= pair[1])
+        || names.is_empty()
+        || q != ((2 * names.len()) / 3 + 1) as u64
+        || nonzero_u64_field(qc, "quorum")? != q
+        || field(qc, "validators")? != field(cert, "validators")?
+        || nonzero_u64_field(qc, "round.height")? != height
+        || field(qc, "round")? != field(commit, "proposal.round")?
+        || field(qc, "block")? != field(commit, "proposal.block")?
+        || string_field(qc, "block.block_id")? != string_field(block, "header.block_hash")?
+    {
+        return Err(invalid_result(
+            "precommit",
+            "inconsistent profile certificate",
+        ));
+    }
+    if let Some(ctx) = ctx {
+        if ctx.height != height
+            || !ctx
+                .activation_height
+                .is_some_and(|start| start > 0 && start <= height)
+            || ctx.validators != names
+            || ctx.registry_root != string_field(cert, "registry_root")?
+            || ctx.genesis_hash != string_field(qc, "domain.genesis_hash")?
+        {
+            return Err(invalid_result(
+                "precommit",
+                "profile committee differs from trusted context",
+            ));
+        }
+    }
+    let set = CompactVoteSet::from_base64(string_field(qc, "vote_set")?)
+        .map_err(|e| invalid_result("vote_set", e.to_string()))?;
+    set.check_slot(
+        CompactVoteSetKind::Precommit,
+        string_field(qc, "domain.committee_root")?,
+        &names,
+    )
+    .map_err(|e| invalid_result("vote_set", e))?;
+    let positions = array_field(reference, "signer_positions")?;
+    if set.votes.len() < q as usize
+        || positions
+            .iter()
+            .map(Value::as_u64)
+            .ne(set.votes.iter().map(|v| Some(u64::from(v.signer_position))))
+        || !set.votes.first().is_some_and(|v| {
+            [ACTIVE, EMERGENCY].contains(&v.scheme)
+                && set.votes.iter().all(|other| other.scheme == v.scheme)
+        })
+    {
+        return Err(invalid_result(
+            "precommit",
+            "invalid profile precommit signer set",
+        ));
+    }
+    Ok(set.votes.len() as u64)
+}
+
 fn checked_compact_block_vote_count(
     cert: &Value,
     ctx: &FinalityCommitteeAtHeight<'_>,
@@ -705,6 +789,11 @@ fn decode_tx_finality_summary_result(
         quorum: nonzero_u64_field(certificate, "quorum")?,
         validator_count: array_field(certificate, "validators")?.len() as u64,
         vote_count: match ctx {
+            _ if cfg!(feature = "new-devnet-accounts")
+                && certificate.get("precommit").is_some() =>
+            {
+                checked_profile_precommit_count(block, ctx)?
+            }
             Some(ctx)
                 if ctx
                     .activation_height

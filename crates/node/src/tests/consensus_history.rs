@@ -5329,3 +5329,152 @@ fn status_reports_complete_active_nav_profile_configuration() {
     assert_eq!(active.finalized_reserve_packet_hash, "55".repeat(48));
     fs::remove_dir_all(data_dir).expect("cleanup");
 }
+
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+fn profile_timeout_file_round_trips_committee_sized_qcs() {
+    use postfiat_types::compact_vote::{CompactVote, CompactVoteSet, CompactVoteSetKind};
+    use postfiat_types::{
+        validator_profile, CertificateVotes, ConsensusV2Domain, ConsensusV2Phase,
+        ConsensusV2QuorumCertificate, ConsensusV2Round, ConsensusV2TimeoutCertificate,
+        TimeoutVotes,
+    };
+    let dir = unique_test_dir("profile-timeout-wire");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("timeout.json");
+    for n in [16u16, 35] {
+        let names = local_validator_ids(n.into()).unwrap();
+        let quorum = usize::from(n) * 2 / 3 + 1;
+        for k in [quorum, usize::from(n)] {
+            for scheme in [validator_profile::ACTIVE, validator_profile::EMERGENCY] {
+                let domain = ConsensusV2Domain {
+                    schema: "test".into(),
+                    chain_id: "test".into(),
+                    genesis_hash: "01".repeat(48),
+                    protocol_version: 1,
+                    committee_epoch: 0,
+                    committee_root: "00".repeat(48),
+                };
+                let set = |kind| CompactVoteSet {
+                    kind,
+                    committee_root: [0; 48],
+                    committee_size: n,
+                    votes: (0..k as u16)
+                        .map(|signer_position| CompactVote {
+                            signer_position,
+                            scheme,
+                            signature: vec![0; scheme.signature_len()],
+                        })
+                        .collect(),
+                };
+                let round = ConsensusV2Round {
+                    height: 1,
+                    view: u64::from(n),
+                };
+                let timeout = ConsensusV2TimeoutCertificate {
+                    schema: "test".into(),
+                    domain: domain.clone(),
+                    round,
+                    phase: ConsensusV2Phase::Precommit,
+                    high_qc: None,
+                    validators: names.clone(),
+                    quorum,
+                    votes: TimeoutVotes::Compact {
+                        vote_set: set(CompactVoteSetKind::TimeoutCertificate),
+                        vote_high_qcs: vec![None; k],
+                    },
+                    certificate_id: "02".repeat(48),
+                };
+                // This is a serialization fixture. Consensus signature checks run in the local network.
+                let qc = ConsensusV2QuorumCertificate {
+                    schema: "test".into(),
+                    domain,
+                    round,
+                    phase: ConsensusV2Phase::Prepare,
+                    block: None,
+                    validators: names.clone(),
+                    quorum,
+                    votes: CertificateVotes::Compact {
+                        vote_set: set(CompactVoteSetKind::Prepare),
+                    },
+                    certificate_id: "03".repeat(48),
+                };
+                let qcs = (0..k)
+                    .map(|i| {
+                        let mut prior = qc.clone();
+                        prior.round.view = i as u64;
+                        prior.certificate_id = format!("{i:096x}");
+                        prior
+                    })
+                    .collect();
+                let file = BlockTimeoutCertificateFile::from_profile_timeout(timeout, qcs);
+                assert!(serde_json::to_value(&file.certificate)
+                    .unwrap()
+                    .get("votes")
+                    .is_none());
+                write_block_timeout_certificate_file(&path, &file).unwrap();
+                assert_eq!(read_block_timeout_certificate_file(&path).unwrap(), file);
+            }
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+fn finalized_checkpoint_binds_profile_header_roots() {
+    use postfiat_types::{ConsensusV2BlockRef, LateBlockVote};
+    let mut h = dummy_block_record(1).header;
+    h.block_time_ms = Some(1200);
+    let reference = ConsensusV2BlockRef {
+        height: h.height,
+        block_id: h.block_hash.clone(),
+        parent_block_id: h.parent_hash.clone(),
+        payload_hash: String::new(),
+        state_root: h.state_root.clone(),
+        bridge_exit_root: None,
+        pftl_uniswap_receipt_root: None,
+        external_lane_export_root: None,
+        time_and_late_votes_root: optional_time_and_late_votes_root(h.block_time_ms, &h.late_votes),
+    };
+    let matches = |header: &BlockHeader| {
+        crate::batch_snapshot::checkpoint_header_roots_match(true, &reference, header)
+    };
+    assert!(matches(&h));
+    let mut receipt = h.clone();
+    receipt.pftl_uniswap_receipt_root = Some("a".repeat(96));
+    let mut exports = h.clone();
+    exports.external_lane_export_root = Some("b".repeat(96));
+    let mut later = h.clone();
+    later.block_time_ms = Some(1201);
+    let mut attendance = h.clone();
+    attendance.late_votes.push(LateBlockVote {
+        block_height: 1,
+        block_id: "c".repeat(96),
+        validator: "validator-1".into(),
+        algorithm_id: postfiat_types::validator_profile::ACTIVE
+            .algorithm_id()
+            .into(),
+        signature_hex: String::new(),
+    });
+    let mut pre_clock = attendance.clone();
+    pre_clock.block_time_ms = None;
+    for (which, header) in [
+        ("receipt", receipt),
+        ("exports", exports),
+        ("clock", later),
+        ("attendance", attendance),
+    ] {
+        assert!(
+            !matches(&header),
+            "checkpoint accepted a different {which} commitment"
+        );
+    }
+    let before = ConsensusV2BlockRef {
+        time_and_late_votes_root: None,
+        ..reference
+    };
+    assert!(!crate::batch_snapshot::checkpoint_header_roots_match(
+        true, &before, &pre_clock
+    ));
+}

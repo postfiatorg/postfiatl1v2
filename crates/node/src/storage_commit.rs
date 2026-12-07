@@ -249,6 +249,31 @@ pub(super) fn validate_validator_key_file(key_file: &ValidatorKeyFile) -> io::Re
                 format!("duplicate validator key `{}`", record.node_id),
             ));
         }
+        #[cfg(feature = "new-devnet-accounts")]
+        if record.algorithm_id != ML_DSA_65_ALGORITHM {
+            let scheme = postfiat_types::validator_profile::signer_scheme(&record.algorithm_id)
+                .map_err(invalid_data)?;
+            let public = hex_to_bytes(&record.public_key_hex).map_err(invalid_data)?;
+            let private =
+                Zeroizing::new(hex_to_bytes(&record.private_key_hex).map_err(invalid_data)?);
+            let message = validator_key_self_check_message(record)?;
+            let sig = postfiat_crypto_provider::signature::sign(
+                scheme,
+                &private,
+                VALIDATOR_KEY_SELF_CHECK_CONTEXT,
+                &message,
+            )
+            .map_err(invalid_data)?;
+            postfiat_crypto_provider::signature::verify(
+                scheme,
+                &public,
+                VALIDATOR_KEY_SELF_CHECK_CONTEXT,
+                &message,
+                &sig,
+            )
+            .map_err(invalid_data)?;
+            continue;
+        }
         if record.algorithm_id != ML_DSA_65_ALGORITHM {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -448,6 +473,15 @@ pub(super) fn validate_validator_registry(registry: &ValidatorRegistry) -> io::R
                 io::ErrorKind::InvalidData,
                 format!("duplicate validator registry key `{}`", record.node_id),
             ));
+        }
+        #[cfg(feature = "new-devnet-accounts")]
+        if record.algorithm_id != ML_DSA_65_ALGORITHM {
+            let scheme = postfiat_types::validator_profile::signer_scheme(&record.algorithm_id)
+                .map_err(invalid_data)?;
+            let public = hex_to_bytes(&record.public_key_hex).map_err(invalid_data)?;
+            postfiat_crypto_provider::signature::validate_public_key(scheme, &public)
+                .map_err(invalid_data)?;
+            continue;
         }
         if record.algorithm_id != ML_DSA_65_ALGORITHM {
             return Err(io::Error::new(
@@ -1761,8 +1795,42 @@ pub(super) fn write_block_certificate_file(
     atomic_write(path, format!("{json}\n"))
 }
 
+/// Size the two standalone certificate formats by their on-disk representation.
+fn read_certificate_json<T: DeserializeOwned>(
+    path: &Path,
+    label: &str,
+    is_profile: impl FnOnce(&T) -> bool,
+) -> io::Result<T> {
+    if !cfg!(feature = "new-devnet-accounts")
+        || !std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_LOCAL_JSON_FILE_BYTES)
+    {
+        return read_json_file(path, label);
+    }
+    let limit = postfiat_types::validator_profile::MAX_PROFILE_BLOCK_BYTES as u64;
+    let mut raw = Vec::new();
+    use std::io::Read as _;
+    std::fs::File::open(path)?
+        .take(limit + 1)
+        .read_to_end(&mut raw)?;
+    if raw.len() as u64 > limit {
+        return Err(invalid_data("profile certificate exceeds its size limit"));
+    }
+    let file = serde_json::from_slice(&raw).map_err(invalid_data)?;
+    if !is_profile(&file) {
+        return Err(invalid_data(
+            "certificate exceeds the non-profile size limit",
+        ));
+    }
+    Ok(file)
+}
+
 pub(super) fn read_block_certificate_file(path: &Path) -> io::Result<BlockCertificateFile> {
-    read_json_file(path, "block certificate")
+    read_certificate_json(path, "block certificate", |file: &BlockCertificateFile| {
+        matches!(
+            file.certificate.votes,
+            postfiat_types::CertificateVotes::Precommit { .. }
+        )
+    })
 }
 
 pub(super) fn write_block_timeout_vote_file(
@@ -1788,7 +1856,13 @@ pub(super) fn write_block_timeout_certificate_file(
 pub(super) fn read_block_timeout_certificate_file(
     path: &Path,
 ) -> io::Result<BlockTimeoutCertificateFile> {
-    read_json_file(path, "block timeout certificate")
+    read_certificate_json(
+        path,
+        "block timeout certificate",
+        |file: &BlockTimeoutCertificateFile| {
+            file.certificate.votes.is_empty() && file.consensus_v2_certificate.is_some()
+        },
+    )
 }
 
 pub(super) fn write_block_equivocation_evidence_file(
@@ -2356,8 +2430,12 @@ pub(super) fn prepare_ordered_commit_timed<T: Serialize>(
             })?;
             let compact_committee;
             let (validators, registry) = if plan.genesis.compact_votes_at(height) {
-                compact_committee =
-                    consensus_artifacts::vote_registry_at(plan.governance, registry, height)?;
+                compact_committee = consensus_artifacts::vote_registry_at(
+                    plan.genesis,
+                    plan.governance,
+                    registry,
+                    height,
+                )?;
                 (compact_committee.0.as_slice(), &compact_committee.1)
             } else {
                 (plan.certificate_validators, registry)
@@ -2422,7 +2500,13 @@ pub(super) fn prepare_ordered_commit_timed<T: Serialize>(
             || commit.proposal.round.view != view
             || commit.proposal.proposer != proposer
             || commit.proposal.block.parent_block_id != expected_parent
-            || commit.proposal.block.payload_hash != payload_hash
+            || commit.proposal.block.payload_hash
+                != crate::consensus_v2_finality::finality_payload_commitment(
+                    plan.genesis,
+                    &payload_hash,
+                    block_evidence.receipt_ids,
+                    block_evidence.fastpay_pre_state_effects,
+                )?
             || commit.proposal.block.state_root != evidence_state_root
             || commit.proposal.block.bridge_exit_root != evidence_bridge_exit_root
             || commit.proposal.block.pftl_uniswap_receipt_root != evidence_pftl_uniswap_receipt_root

@@ -1995,7 +1995,7 @@ mod tests {
             .unwrap(),
         );
         ledger.asset_definitions.push(family);
-        ledger.solana_route = Some(route.clone());
+        ledger.solana_route = postfiat_types::ledger_option(Some(route.clone()));
         (genesis, ledger, route, values, recipient)
     }
 
@@ -2050,7 +2050,7 @@ mod tests {
         let mut values_v4 = build_v3_journal(&route, [0xab; 32], 2_500_000, Some(1101));
         values_v4[235..267].fill(0x99); // distinct deposit_id
         route.client.epoch = 11;
-        ledger.solana_route = Some(route.clone());
+        ledger.solana_route = postfiat_types::ledger_option(Some(route.clone()));
         credit(&genesis, &mut ledger, &route, &values_v4).unwrap();
         ledger.validate_asset_state(&genesis.chain_id).unwrap();
         assert_eq!(ledger.trustlines[0].balance, 7_500_000);
@@ -2447,7 +2447,7 @@ mod tests {
         );
         assert!(execute_asset_transaction(&genesis, &mut ledger, &reserve_finalize, 7).accepted);
 
-        ledger.solana_route = Some(route.clone());
+        ledger.solana_route = postfiat_types::ledger_option(Some(route.clone()));
 
         // Step 1 (synthetic public values, skipping Groth16): credit Solana-series trustline to depositor's 64-hex root account.
         let deposit_atoms = 5_000_000u64;
