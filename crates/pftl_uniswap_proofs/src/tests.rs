@@ -277,7 +277,15 @@ mod export_v2 {
             unreachable!()
         };
         witness.finality_ancestry[0].committee[0].node_id = "untrusted-member".into();
-        assert!(input.verify().is_err());
+        // The witness carries the signed genesis, so the refusal is the ancestry's.
+        assert_eq!(
+            witness.genesis.validated_hash().unwrap(),
+            witness.genesis_hash
+        );
+        assert_eq!(
+            input.verify().unwrap_err(),
+            "invalid consensus-v2 ancestry finality: consensus v2 QC schema or domain mismatch"
+        );
     }
 
     #[test]

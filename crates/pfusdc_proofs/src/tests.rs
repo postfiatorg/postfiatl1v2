@@ -318,9 +318,16 @@ fn exact_finalized_egress_witness_accepts_and_binds_every_boundary() {
     bad_path.merkle_proof.leaf.amount_atoms += 1;
     assert!(verify_egress_witness_v1(&bad_path).is_err());
 
+    // The foreign chain's own genesis passes the genesis check; the signed
+    // domain still names this chain.
     let mut wrong_chain = witness.clone();
     wrong_chain.chain_id = "foreign-chain".to_string();
-    assert!(verify_egress_witness_v1(&wrong_chain).is_err());
+    wrong_chain.genesis.chain_id = wrong_chain.chain_id.clone();
+    wrong_chain.genesis_hash = wrong_chain.genesis.validated_hash().expect("genesis hash");
+    assert_eq!(
+        verify_egress_witness_v1(&wrong_chain).unwrap_err(),
+        "invalid consensus-v2 finality: consensus v2 proposal domain mismatch"
+    );
 
     let mut duplicate_validator = witness.clone();
     duplicate_validator
