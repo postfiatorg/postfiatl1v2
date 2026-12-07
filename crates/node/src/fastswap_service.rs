@@ -272,6 +272,7 @@ impl FastSwapValidatorServiceV1 {
         let node_store = NodeStore::new(data_dir);
         // Canonical commit writers hold this lock through ledger and tip publication.
         // Keep the same snapshot authoritative until all local durable steps finish.
+        let _store_lease = node_store.transactional_store_lease()?;
         let _canonical_read_lock = node_store.lock_ordered_commit()?;
         let tip_before = node_store.read_chain_tip()?;
         if self.canonical_tip.as_ref() == Some(&tip_before) {

@@ -1584,6 +1584,7 @@ pub fn apply_shielded_batch_with_replay(
         consensus_artifacts::check_pq_block(&genesis, &store.read_governance()?, height, [&batch])?;
         verify_shielded_action_batch_id(&genesis, &batch)?;
     }
+    let _store_lease = store.transactional_store_lease()?;
     let commit_lock = store.lock_ordered_commit()?;
     recover_ordered_commit_journal_locked(&store, &commit_lock)?;
     let mut shielded = store.read_shielded()?;

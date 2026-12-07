@@ -23,6 +23,7 @@ fn stage<T>(target: &Path, run: impl FnOnce(&Path) -> io::Result<T>) -> io::Resu
 
 pub fn export_checkpoint(data: &Path, dest: &Path) -> io::Result<ChainTipState> {
     let store = NodeStore::try_new(data)?;
+    let _store_lease = store.transactional_store_lease()?;
     let _lock = store.lock_ordered_commit()?;
     let genesis = store.read_genesis()?;
     if genesis.ledger_engine_activation_height != Some(1) {
