@@ -58,7 +58,7 @@ flowchart LR
 
 ## Recovery Path
 
-What exists today (updated 2026-10-22):
+What exists today (updated 2026-12-07):
 
 - **Validator keys.** A compromised or lost validator key is replaced through a
   governed validator-registry update. The replacement is another ML-DSA-65 key;
@@ -66,35 +66,44 @@ What exists today (updated 2026-10-22):
   ([validator emergency key rotation](../runbooks/validator-emergency-key-rotation.md)).
   On the devnet, Cobalt ratified such a rotation for validator 5 at height 924
   ([Cobalt adversarial results](../governance/cobalt-adversarial-verification-results.md)).
-- **Account keys.** No account key-rotation transaction exists. An address binds
-  its ML-DSA public key on first spend, and later spends must use that key. If a
-  key may be compromised but still works, sweep the funds to a fresh address. The
+- **Account keys on `postfiat-wan-devnet-2`.** On the live controlled devnet,
+  no account key-rotation transaction is active. An address binds its ML-DSA
+  public key on first spend, and later spends must use that key. If a key may
+  be compromised but still works, sweep the funds to a fresh address. The
   protocol cannot recover a lost key
   ([account key rotation boundary](../specs/account-key-rotation-boundary.md)).
-- **SLH-DSA.** No SLH-DSA (FIPS 205) key, genesis commitment, verifier or
-  activation path exists in the code.
+- **Multi-scheme PQ root accounts and SLH-DSA (FIPS 205) in source.**
+  `main` vendors FIPS 205 (`third_party/fips205`) and implements SLH-DSA-SHA2
+  verification (`slh-sha2` / `experimental-slh` in `crates/crypto_provider`)
+  plus multi-scheme PQ root accounts and compact validator certificates behind
+  the `new-devnet-accounts` feature across `crypto_provider`, `types`,
+  `execution`, `ordering_fast`, `storage`, `rpc_sdk`, `wallet_wasm`, and
+  `node`. This path targets the fresh-genesis PQ testnet and is **not** active
+  on `postfiat-wan-devnet-2`.
 
 ```mermaid
 flowchart TD
-  subgraph Today[Implemented today]
+  subgraph Today[Active on devnet-2]
     Lost[Validator key compromised or lost]
     Update[Governed validator-registry update<br/>current-registry ML-DSA authorizations]
     NewKey[Replacement ML-DSA-65 key active<br/>old-key votes rejected]
     Lost --> Update --> NewKey
   end
 
-  subgraph Proposed[Proposed, not implemented]
-    Monitor[ML-DSA break or credible emergency]
-    Emergency[Governed emergency path<br/>freeze affected authorization class]
-    SLH[Activate SLH-DSA recovery keys<br/>committed at genesis]
-    Rotate[Rotate validator and account authority<br/>old ML-DSA path rejected or constrained]
-    Monitor -.-> Emergency -.-> SLH -.-> Rotate
+  subgraph Source[In source behind new-devnet-accounts / slh-sha2]
+    Root[PQ root account & multi-scheme binding<br/>ML-DSA-65 + FIPS 205 SLH-DSA]
+    Compact[Compact validator certificates<br/>for fresh PQ testnet genesis]
+    Root --> Compact
+  end
+
+  subgraph Proposed[Proposed, not yet implemented]
+    Emergency[Governed emergency scheme freeze &<br/>full live recovery ceremony]
+    Compact -.-> Emergency
   end
 ```
 
-The proposed SLH-DSA fallback needs a complete FIPS 205 key commitment,
-verification, governance activation, migration and recovery ceremony, with its
-own tests, before it can be described as available
+Full live emergency-cutover activation requires deploying a fresh genesis or
+governed activation with end-to-end recovery rehearsal evidence
 ([cryptography inventory](../status/OPEN-SOURCE-CRYPTOGRAPHY-INVENTORY-20260716.md)).
 
 ## Sources

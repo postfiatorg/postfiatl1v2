@@ -8,6 +8,7 @@ site_dir: site
 use_directory_urls: true
 exclude_docs: |
   archive/**
+  deferred-plans/**
   examples/**
   references/**
   handoffs/README.md
@@ -35,6 +36,7 @@ exclude_docs: |
   !status/chain-state-current.md
   !status/testnet-path.md
   !status/release-gate-inventory.md
+  !status/code-quality-baseline.md
   !status/demo-readiness-20261001.md
   !status/A666-PFUSDC-PRIVATE-SWAP-CURRENT-STATE-20260730.md
   ai-handoff.md
@@ -42,6 +44,7 @@ exclude_docs: |
   navcoin-sp1-verifier.md
   whip-harness.md
   whitepaper1_update.md
+  whitepaper_legacy.md
   governance/*/**
   governance/*.json
   governance/ai_governance_red_team_plan.md
@@ -49,7 +52,6 @@ exclude_docs: |
   governance/cobalt-canonical-mode.md
   governance/cobalt-controlled-testnet-plan.md
   governance/full-cobalt-shipping-plan.md
-not_in_nav: |
   governance/deterministic-governance-agent-bounded-*.md
   governance/deterministic-governance-agent-gate-*.md
   governance/deterministic-governance-agent-governance-queue-handoff.md
@@ -69,6 +71,12 @@ not_in_nav: |
   governance/validator-evidence-public-url-domain-gate.md
   governance/validator-evidence-qwen-*.md
   governance/validator-evidence-source-authorization.md
+  business/arc-audit-scope-20260902.md
+  business/arc-grant-claim-classification-20260902.md
+  business/pfusdc-arc-grant-proposal-20260828-v3.md
+  business/pfusdc-on-arc-20260902.md
+  evidence/arc-mvp-20260828/**
+  evidence/pq-private-payments-m*/**
 
 theme:
   name: material
@@ -302,6 +310,7 @@ nav:
       - Reviews: review/README.md
       - Postmortems: postmortems/README.md
       - Status Log: status/README.md
+      - Code Quality Baseline: status/code-quality-baseline.md
 
 plugins:
   - search

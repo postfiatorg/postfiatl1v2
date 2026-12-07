@@ -22,3 +22,6 @@ serde_json = { workspace = true }
 
 [dev-dependencies]
 postfiat-crypto-provider = { path = "../crypto_provider", features = ["admission-work-counts"] }
+
+[lints]
+workspace = true

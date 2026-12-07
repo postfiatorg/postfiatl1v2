@@ -9,3 +9,6 @@ publish = false
 postfiat-execution = { path = "../../crates/execution" }
 postfiat-types = { path = "../../crates/types" }
 serde_json.workspace = true
+
+[lints]
+workspace = true

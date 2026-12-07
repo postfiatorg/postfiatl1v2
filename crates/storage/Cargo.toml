@@ -25,3 +25,6 @@ ledger-engine = ["dep:postfiat-state-engine"]
 admission-work-counts = []
 block-work-counts = []
 test-ledger-faults = []
+
+[lints]
+workspace = true

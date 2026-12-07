@@ -30,3 +30,6 @@ solana-epoch-schedule = "=3.4.0"
 [dev-dependencies]
 postfiat-state-engine = { path = "../state_engine" }
 proptest = "1"
+
+[lints]
+workspace = true

@@ -29,3 +29,6 @@ tempfile = "3"
 postfiat-types = { path = "../types", features = ["test-second-release"] }
 pfusdc-sol-ingress-program = { path = "../../programs/pfusdc-sol-ingress" }
 serde_json = { workspace = true }
+
+[lints]
+workspace = true
