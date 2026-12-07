@@ -355,6 +355,15 @@ pub struct Genesis {
     pub root_account_hash: Option<crate::root_accounts::ChainHash>,
     #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_window_blocks: Option<std::num::NonZeroU64>,
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_verification_units: Option<std::num::NonZeroU32>,
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_governance: Option<root_accounts::GovernanceRoster>,
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validator_profile: Option<crate::validator_profile::ValidatorGenesis>,
     pub chain_id: String,
     pub protocol_version: u32,
@@ -520,6 +529,9 @@ impl Genesis {
             heartbeat_block_activation_height: None,
             block_clock_activation_height: None,
             root_account_hash: None,
+            account_window_blocks: None,
+            account_verification_units: None,
+            account_governance: None,
             validator_profile: None,
             late_vote_window_ms: None,
             ledger_engine_activation_height: None,
@@ -550,6 +562,9 @@ impl Genesis {
             heartbeat_block_activation_height: None,
             block_clock_activation_height: None,
             root_account_hash: None,
+            account_window_blocks: None,
+            account_verification_units: None,
+            account_governance: None,
             validator_profile: None,
             late_vote_window_ms: None,
             ledger_engine_activation_height: None,
@@ -589,7 +604,12 @@ impl Genesis {
 
     pub fn validate(&self) -> Result<(), String> {
         #[cfg(not(feature = "new-devnet-accounts"))]
-        if self.root_account_hash.is_some() || self.validator_profile.is_some() {
+        if self.root_account_hash.is_some()
+            || self.validator_profile.is_some()
+            || self.account_governance.is_some()
+            || self.account_window_blocks.is_some()
+            || self.account_verification_units.is_some()
+        {
             return Err("root accounts require the new-devnet-accounts feature".into());
         }
         #[cfg(feature = "new-devnet-accounts")]
@@ -597,6 +617,26 @@ impl Genesis {
             (Some(_), Some(profile)) => profile.validate(self)?,
             (None, None) => {}
             _ => return Err("root-key genesis requires a validator profile".into()),
+        }
+        if self.root_account_hash.is_some() && self.account_governance.is_none() {
+            return Err("root accounts require an independent governance roster at genesis".into());
+        }
+        if let Some(roster) = &self.account_governance {
+            if self.root_account_hash.is_none() || self.replicated_state_v2_activation_height != Some(0) {
+                return Err("account governance requires root accounts and state commitment v2 at genesis".into());
+            }
+            if !root_accounts::governance_work_fits(usize::from(roster.threshold), self.account_verification_units) {
+                return Err("governance quorum exceeds genesis verification budget".into());
+            }
+            roster.validate()?;
+        }
+        if let Some(limit) = self.account_verification_units {
+            if self.root_account_hash.is_none() || u64::from(limit.get()) < 8 * root_accounts::ROOT_VERIFY_FEE {
+                return Err("account verification budget must fit both a ticket-funded and a paid account edit".into());
+            }
+        }
+        if self.account_window_blocks.is_some() && self.root_account_hash.is_none() {
+            return Err("account window requires the root account profile".into());
         }
         validate_chain_id(&self.chain_id)?;
         if self.protocol_version == 0 {
@@ -1311,7 +1351,7 @@ fn account_envelope_schemes(_algorithm: &str) -> postfiat_crypto_provider::Allow
 }
 
 fn account_operation_schemes(algorithm: &str, root_control: bool) -> postfiat_crypto_provider::AllowedSchemes {
-    let scheme = if root_control { root_accounts::ROOT } else { root_accounts::EVERYDAY };
+    let scheme = if root_control { root_accounts::ROOT } else { root_accounts::everyday_scheme(algorithm).unwrap_or(root_accounts::EVERYDAY) };
     if cfg!(feature = "new-devnet-accounts") && scheme.is_built() && algorithm == scheme.algorithm_id() {
         return postfiat_crypto_provider::AllowedSchemes::new(scheme, &[]).expect("scheme is built");
     }

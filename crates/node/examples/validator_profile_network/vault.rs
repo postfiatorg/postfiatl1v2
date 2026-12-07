@@ -59,6 +59,8 @@ pub(super) fn facts(arguments: &[String]) -> Result<Value> {
                 6,
             );
             let attestation = VaultBridgeWithdrawalExecutionAttestation {
+                observer_scheme: None,
+                account_grant: None,
                 attestor: (*attestor).into(),
                 observation_root: vault_bridge_withdrawal_execution_observation_root(&observation)?,
                 signature_hex: bytes_to_hex(&backup.sign(1, &observation.signing_bytes())?),

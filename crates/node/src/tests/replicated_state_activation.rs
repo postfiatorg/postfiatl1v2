@@ -13,8 +13,7 @@ fn copy_activation_test_dir(source: &Path, destination: &Path) {
         {
             copy_activation_test_dir(&source_path, &destination_path);
         } else {
-            std::fs::copy(&source_path, &destination_path)
-                .expect("copy activation seed entry");
+            std::fs::copy(&source_path, &destination_path).expect("copy activation seed entry");
         }
     }
 }
@@ -59,16 +58,24 @@ fn assert_transactional_logical_equivalence(
     expected: &postfiat_storage::TransactionalStore,
     observed: &postfiat_storage::TransactionalStore,
 ) {
-    let expected_meta = expected.meta().expect("read expected transactional metadata");
-    let observed_meta = observed.meta().expect("read observed transactional metadata");
+    let expected_meta = expected
+        .meta()
+        .expect("read expected transactional metadata");
+    let observed_meta = observed
+        .meta()
+        .expect("read observed transactional metadata");
     assert_eq!(
         expected_meta.chain_tip(CHAIN_TIP_SCHEMA.to_owned()),
         observed_meta.chain_tip(CHAIN_TIP_SCHEMA.to_owned()),
         "transactional tips differ"
     );
     assert_eq!(
-        expected.blocks_in_height_order().expect("export expected blocks"),
-        observed.blocks_in_height_order().expect("export observed blocks"),
+        expected
+            .blocks_in_height_order()
+            .expect("export expected blocks"),
+        observed
+            .blocks_in_height_order()
+            .expect("export observed blocks"),
         "canonical blocks differ"
     );
     assert_eq!(
@@ -90,8 +97,12 @@ fn assert_transactional_logical_equivalence(
         "canonical batch archives differ"
     );
     assert_eq!(
-        expected.ordered_batches().expect("export expected ordering"),
-        observed.ordered_batches().expect("export observed ordering"),
+        expected
+            .ordered_batches()
+            .expect("export expected ordering"),
+        observed
+            .ordered_batches()
+            .expect("export observed ordering"),
         "canonical ordered-batch entries differ"
     );
     assert_eq!(
@@ -144,10 +155,15 @@ pub(super) fn activation_test_journal<T: serde::Serialize>(
     receipts: &[Receipt],
     write_governance: bool,
 ) -> OrderedCommitDeltaJournal {
-    let shielded = store.read_shielded().expect("read activation shielded state");
+    let shielded = store
+        .read_shielded()
+        .expect("read activation shielded state");
     let bridge = store.read_bridge().expect("read activation bridge state");
     let tip = store.read_chain_tip().expect("read activation chain tip");
-    let block_height = tip.height.checked_add(1).expect("activation height overflow");
+    let block_height = tip
+        .height
+        .checked_add(1)
+        .expect("activation height overflow");
     let (proposed_ordered_batches, ordered_history) =
         proposed_ordered_state(store, genesis, batch_id, block_height)
             .expect("build activation ordered history");
@@ -295,9 +311,7 @@ fn assert_activation_journal_recovers_every_prefix(
         );
         if let Some(governance) = &journal.governance {
             assert_eq!(
-                store
-                    .read_governance()
-                    .expect("read recovered governance"),
+                store.read_governance().expect("read recovered governance"),
                 *governance
             );
         }
@@ -365,15 +379,9 @@ fn backend_equivalence_transfer_journal(
         .expect("read backend-equivalence ledger");
     let faucet = read_transfer_key_file(store.data_dir(), None)
         .expect("read backend-equivalence faucet key");
-    let transfer = build_signed_transfer(
-        genesis,
-        &ledger,
-        store.data_dir(),
-        None,
-        faucet.address,
-        1,
-    )
-    .expect("build backend-equivalence transfer");
+    let transfer =
+        build_signed_transfer(genesis, &ledger, store.data_dir(), None, faucet.address, 1)
+            .expect("build backend-equivalence transfer");
     let batch = postfiat_mempool_dag::build_transaction_batch(
         &mempool_batch_domain(genesis),
         vec![transfer],
@@ -423,12 +431,10 @@ fn ordered_commit_journal_disagreement_rejects_without_durable_mutation() {
     let genesis = store.read_genesis().expect("read journal genesis");
     let governance = store.read_governance().expect("read journal governance");
     let ledger = store.read_ledger().expect("read journal ledger");
-    let batch = postfiat_mempool_dag::build_transaction_batch(
-        &mempool_batch_domain(&genesis),
-        Vec::new(),
-    )
-    .expect("build journal-disagreement batch")
-    .batch;
+    let batch =
+        postfiat_mempool_dag::build_transaction_batch(&mempool_batch_domain(&genesis), Vec::new())
+            .expect("build journal-disagreement batch")
+            .batch;
     let mut journal = activation_test_journal(
         &store,
         &genesis,
@@ -459,9 +465,18 @@ fn ordered_commit_journal_disagreement_rejects_without_durable_mutation() {
             .contains("ordered commit delta journal batch `authenticated-but-conflicting-batch` does not match block batch"),
         "{error}"
     );
-    assert_eq!(store.read_chain_tip().expect("read rejected tip"), tip_before);
-    assert_eq!(store.read_blocks().expect("read rejected blocks"), blocks_before);
-    assert_eq!(store.read_ledger().expect("read rejected ledger"), ledger_before);
+    assert_eq!(
+        store.read_chain_tip().expect("read rejected tip"),
+        tip_before
+    );
+    assert_eq!(
+        store.read_blocks().expect("read rejected blocks"),
+        blocks_before
+    );
+    assert_eq!(
+        store.read_ledger().expect("read rejected ledger"),
+        ledger_before
+    );
     assert_eq!(
         store
             .read_ordered_commit_journal_raw()
@@ -511,11 +526,15 @@ fn replicated_state_v2_activation_journal_recovers_every_persist_prefix() {
         amendment_file: seed_dir.join("replicated-state-v2-amendment.json"),
     })
     .expect("ratify activation amendment fixture");
-    let amendment_batch =
-        build_governance_action_batch(&genesis, vec![amendment], Vec::new())
-            .expect("build activation amendment batch");
-    let amendment_receipts =
-        execute_governance_batch(&mut governance, Some(&mut ledger), None, &amendment_batch, 1);
+    let amendment_batch = build_governance_action_batch(&genesis, vec![amendment], Vec::new())
+        .expect("build activation amendment batch");
+    let amendment_receipts = execute_governance_batch(
+        &mut governance,
+        Some(&mut ledger),
+        None,
+        &amendment_batch,
+        1,
+    );
     assert_eq!(amendment_receipts.len(), 1);
     assert!(amendment_receipts[0].accepted, "{amendment_receipts:?}");
     let amendment_journal = activation_test_journal(
@@ -530,11 +549,7 @@ fn replicated_state_v2_activation_journal_recovers_every_persist_prefix() {
         true,
     );
     assert_eq!(amendment_journal.block.header.height, 1);
-    assert_activation_journal_recovers_every_prefix(
-        &seed_dir,
-        "amendment",
-        &amendment_journal,
-    );
+    assert_activation_journal_recovers_every_prefix(&seed_dir, "amendment", &amendment_journal);
     apply_activation_journal(&store, &amendment_journal);
 
     let ordered_before_activation = store
@@ -554,12 +569,10 @@ fn replicated_state_v2_activation_journal_recovers_every_persist_prefix() {
         "height 1 must replay the historical omitted-field root"
     );
 
-    let activation_batch = postfiat_mempool_dag::build_transaction_batch(
-        &mempool_batch_domain(&genesis),
-        Vec::new(),
-    )
-    .expect("build activation-height empty batch")
-    .batch;
+    let activation_batch =
+        postfiat_mempool_dag::build_transaction_batch(&mempool_batch_domain(&genesis), Vec::new())
+            .expect("build activation-height empty batch")
+            .batch;
     let activation_journal = activation_test_journal(
         &store,
         &genesis,
@@ -596,7 +609,10 @@ fn replicated_state_v2_activation_journal_recovers_every_persist_prefix() {
     );
     apply_activation_journal(&store, &activation_journal);
     assert_eq!(
-        store.read_chain_tip().expect("read activated chain tip").state_root,
+        store
+            .read_chain_tip()
+            .expect("read activated chain tip")
+            .state_root,
         activation_journal.block.header.state_root
     );
     verify_blocks(NodeOptions {
@@ -609,13 +625,13 @@ fn replicated_state_v2_activation_journal_recovers_every_persist_prefix() {
 #[test]
 fn ordered_history_v2_activation_journal_recovers_every_persist_prefix() {
     let seed_dir = unique_test_dir("postfiat-ordered-history-v2-activation-seed");
-    let mut genesis = Genesis::try_new_with_validator_count(
-        "postfiat-ordered-history-v2-activation",
-        1,
-    )
-    .expect("create ordered-history v2 genesis");
+    let mut genesis =
+        Genesis::try_new_with_validator_count("postfiat-ordered-history-v2-activation", 1)
+            .expect("create ordered-history v2 genesis");
     genesis.ordered_history_v2_activation_height = Some(1);
-    genesis.validate().expect("validate ordered-history v2 genesis");
+    genesis
+        .validate()
+        .expect("validate ordered-history v2 genesis");
     lifecycle_queries::init_with_genesis(
         seed_dir.clone(),
         "validator-0".to_string(),
@@ -635,12 +651,10 @@ fn ordered_history_v2_activation_journal_recovers_every_persist_prefix() {
     );
     let governance = store.read_governance().expect("read governance");
     let ledger = store.read_ledger().expect("read ledger");
-    let batch = postfiat_mempool_dag::build_transaction_batch(
-        &mempool_batch_domain(&genesis),
-        Vec::new(),
-    )
-    .expect("build ordered-history activation batch")
-    .batch;
+    let batch =
+        postfiat_mempool_dag::build_transaction_batch(&mempool_batch_domain(&genesis), Vec::new())
+            .expect("build ordered-history activation batch")
+            .batch;
     let journal = activation_test_journal(
         &store,
         &genesis,
@@ -693,8 +707,7 @@ fn ordered_history_v2_activation_journal_recovers_every_persist_prefix() {
         1
     );
     assert_eq!(
-        current_replicated_state_root(&store, &genesis)
-            .expect("read activated current state root"),
+        current_replicated_state_root(&store, &genesis).expect("read activated current state root"),
         journal.block.header.state_root
     );
     verify_blocks(NodeOptions {
@@ -722,12 +735,10 @@ fn ordered_history_v2_active_commit_uses_one_database_transaction_without_jsonl(
     let store = NodeStore::new(&data_dir);
     let governance = store.read_governance().expect("read governance");
     let ledger = store.read_ledger().expect("read ledger");
-    let batch = postfiat_mempool_dag::build_transaction_batch(
-        &mempool_batch_domain(&genesis),
-        Vec::new(),
-    )
-    .expect("build activation batch")
-    .batch;
+    let batch =
+        postfiat_mempool_dag::build_transaction_batch(&mempool_batch_domain(&genesis), Vec::new())
+            .expect("build activation batch")
+            .batch;
     let journal = activation_test_journal(
         &store,
         &genesis,
@@ -739,7 +750,8 @@ fn ordered_history_v2_active_commit_uses_one_database_transaction_without_jsonl(
         &[],
         false,
     );
-    let legacy_blocks_before = std::fs::read(data_dir.join(BLOCKS_FILE)).expect("read legacy blocks");
+    let legacy_blocks_before =
+        std::fs::read(data_dir.join(BLOCKS_FILE)).expect("read legacy blocks");
     let legacy_ordered_before =
         std::fs::read(data_dir.join(ORDERED_BATCHES_FILE)).expect("read legacy ordered batches");
     let transactional = store
@@ -774,8 +786,7 @@ fn ordered_history_v2_active_commit_uses_one_database_transaction_without_jsonl(
         "active commits must not rewrite the legacy block store"
     );
     assert_eq!(
-        std::fs::read(data_dir.join(ORDERED_BATCHES_FILE))
-            .expect("reread legacy ordered batches"),
+        std::fs::read(data_dir.join(ORDERED_BATCHES_FILE)).expect("reread legacy ordered batches"),
         legacy_ordered_before,
         "active commits must not rewrite the legacy ordered list"
     );
@@ -801,7 +812,14 @@ fn ordered_history_v2_active_commit_uses_one_database_transaction_without_jsonl(
     );
 
     assert_eq!(store.read_chain_tip().expect("read active tip").height, 1);
-    assert_eq!(store.read_blocks().expect("read active blocks").blocks.len(), 1);
+    assert_eq!(
+        store
+            .read_blocks()
+            .expect("read active blocks")
+            .blocks
+            .len(),
+        1
+    );
     assert_eq!(
         transactional
             .verify_logical_integrity()
@@ -851,11 +869,9 @@ fn ordered_history_v2_active_commit_uses_one_database_transaction_without_jsonl(
 fn active_storage_backends_apply_identical_commits_from_one_snapshot() {
     let seed_dir = unique_test_dir("postfiat-storage-backend-equivalence-seed");
     let snapshot_dir = unique_test_dir("postfiat-storage-backend-equivalence-snapshot");
-    let mut genesis = Genesis::try_new_with_validator_count(
-        "postfiat-storage-backend-equivalence",
-        1,
-    )
-    .expect("create backend-equivalence genesis");
+    let mut genesis =
+        Genesis::try_new_with_validator_count("postfiat-storage-backend-equivalence", 1)
+            .expect("create backend-equivalence genesis");
     genesis.ordered_history_v2_activation_height = Some(1);
     lifecycle_queries::init_with_genesis(
         seed_dir.clone(),
@@ -907,13 +923,9 @@ fn active_storage_backends_apply_identical_commits_from_one_snapshot() {
         assert_eq!(configured.finalized_height, 1);
 
         let store = NodeStore::new(&data_dir);
-        let (_, proposed_second) = proposed_ordered_state(
-            &store,
-            &genesis,
-            &second.ordered_batch_id,
-            2,
-        )
-        .expect("propose second comparison commitment");
+        let (_, proposed_second) =
+            proposed_ordered_state(&store, &genesis, &second.ordered_batch_id, 2)
+                .expect("propose second comparison commitment");
         proposed_commitments.push(proposed_second.expect("active commitment"));
         apply_activation_journal(&store, &second);
         let (_, proposed_third) =
@@ -1077,7 +1089,9 @@ fn ordered_history_v2_shadow_stays_exact_then_activation_stops_legacy_appends() 
 
     assert_eq!(store.read_chain_tip().expect("active tip").height, 2);
     assert_eq!(
-        store.read_ordered_batches().expect("active ordered batches"),
+        store
+            .read_ordered_batches()
+            .expect("active ordered batches"),
         vec!["shadow-batch-1".to_owned(), "active-batch-2".to_owned()]
     );
     assert_eq!(
@@ -1124,48 +1138,23 @@ fn ordered_history_v2_state_root_is_domain_bound_and_activation_gated() {
     let shielded = store.read_shielded().expect("read shielded state");
     let bridge = store.read_bridge().expect("read bridge state");
 
-    let first_root = replicated_state_root_v2(
-        &genesis,
-        &governance,
-        &ledger,
-        &first,
-        &shielded,
-        &bridge,
-    )
-    .expect("compute first ordered-history v2 root");
+    let first_root =
+        replicated_state_root_v2(&genesis, &governance, &ledger, &first, &shielded, &bridge)
+            .expect("compute first ordered-history v2 root");
     assert_eq!(
         first_root,
-        replicated_state_root_v2(
-            &genesis,
-            &governance,
-            &ledger,
-            &first,
-            &shielded,
-            &bridge,
-        )
-        .expect("recompute first ordered-history v2 root")
+        replicated_state_root_v2(&genesis, &governance, &ledger, &first, &shielded, &bridge,)
+            .expect("recompute first ordered-history v2 root")
     );
     assert_ne!(
         first_root,
-        replicated_state_root_v2(
-            &genesis,
-            &governance,
-            &ledger,
-            &second,
-            &shielded,
-            &bridge,
-        )
-        .expect("compute second ordered-history v2 root")
+        replicated_state_root_v2(&genesis, &governance, &ledger, &second, &shielded, &bridge,)
+            .expect("compute second ordered-history v2 root")
     );
-    assert!(replicated_state_root_v2(
-        &genesis,
-        &governance,
-        &ledger,
-        &empty,
-        &shielded,
-        &bridge,
-    )
-    .is_err());
+    assert!(
+        replicated_state_root_v2(&genesis, &governance, &ledger, &empty, &shielded, &bridge,)
+            .is_err()
+    );
 
     let wrong_domain = postfiat_storage::OrderedHistoryCommitment::genesis(
         "postfiat-wrong-domain",
@@ -1203,13 +1192,17 @@ fn transactional_verify_only_does_not_create_missing_source_or_target() {
     })
     .expect_err("verify-only must not create a missing source or target");
     assert!(
-        error
-            .to_string()
-            .contains("storage_integrity_key_missing"),
+        error.to_string().contains("storage_integrity_key_missing"),
         "{error}"
     );
-    assert!(!data_dir.exists(), "verify-only created the source directory");
-    assert!(!output_dir.exists(), "verify-only created the target directory");
+    assert!(
+        !data_dir.exists(),
+        "verify-only created the source directory"
+    );
+    assert!(
+        !output_dir.exists(),
+        "verify-only created the target directory"
+    );
 }
 
 #[test]
@@ -1227,12 +1220,10 @@ fn transactional_rebuild_replays_publishes_and_verifies_a_legacy_generation() {
     let genesis = store.read_genesis().expect("read rebuild genesis");
     let governance = store.read_governance().expect("read rebuild governance");
     let ledger = store.read_ledger().expect("read rebuild ledger");
-    let batch = postfiat_mempool_dag::build_transaction_batch(
-        &mempool_batch_domain(&genesis),
-        Vec::new(),
-    )
-    .expect("build rebuild source batch")
-    .batch;
+    let batch =
+        postfiat_mempool_dag::build_transaction_batch(&mempool_batch_domain(&genesis), Vec::new())
+            .expect("build rebuild source batch")
+            .batch;
     let journal = activation_test_journal(
         &store,
         &genesis,
@@ -1267,7 +1258,10 @@ fn transactional_rebuild_replays_publishes_and_verifies_a_legacy_generation() {
         source_before_missing_target,
         "missing-target refusal mutated the source directory"
     );
-    assert!(!output_dir.exists(), "verify-only created the missing target");
+    assert!(
+        !output_dir.exists(),
+        "verify-only created the missing target"
+    );
 
     let report = rebuild_transactional_storage(StorageMigrationOptions {
         data_dir: data_dir.clone(),
@@ -1280,11 +1274,9 @@ fn transactional_rebuild_replays_publishes_and_verifies_a_legacy_generation() {
     assert!(report.published);
     assert_eq!(report.source_tip, source_tip);
     assert_eq!(report.logical_store_report.finalized_height, 1);
-    assert!(
-        data_dir
-            .join(postfiat_storage::transactional::TRANSACTIONAL_GENERATION_POINTER_FILE)
-            .is_file()
-    );
+    assert!(data_dir
+        .join(postfiat_storage::transactional::TRANSACTIONAL_GENERATION_POINTER_FILE)
+        .is_file());
 
     let source_before_verify = snapshot_activation_test_tree(&data_dir);
     let output_before_verify = snapshot_activation_test_tree(&output_dir);
@@ -1332,7 +1324,8 @@ fn transactional_rebuild_replays_publishes_and_verifies_a_legacy_generation() {
         !chain_tip_path.exists(),
         "read-only verification recreated the chain-tip file"
     );
-    std::fs::write(&chain_tip_path, chain_tip_bytes).expect("restore chain tip after read-only test");
+    std::fs::write(&chain_tip_path, chain_tip_bytes)
+        .expect("restore chain tip after read-only test");
 
     store
         .write_ordered_commit_journal(&journal)
@@ -1406,15 +1399,12 @@ fn transactional_rebuild_replays_publishes_and_verifies_a_legacy_generation() {
         .contains("storage_migration_manifest_invalid"));
     std::fs::write(&manifest_path, &original_manifest).expect("restore migration manifest");
 
-    let pointer_path = data_dir.join(
-        postfiat_storage::transactional::TRANSACTIONAL_GENERATION_POINTER_FILE,
-    );
-    let database_path = output_dir.join(
-        postfiat_storage::transactional::TRANSACTIONAL_DATABASE_FILE,
-    );
+    let pointer_path =
+        data_dir.join(postfiat_storage::transactional::TRANSACTIONAL_GENERATION_POINTER_FILE);
+    let database_path =
+        output_dir.join(postfiat_storage::transactional::TRANSACTIONAL_DATABASE_FILE);
     let pointer_before = std::fs::read(&pointer_path).expect("read pointer before export tests");
-    let database_before =
-        std::fs::read(&database_path).expect("read database before export tests");
+    let database_before = std::fs::read(&database_path).expect("read database before export tests");
 
     std::fs::remove_file(&manifest_path).expect("remove migration manifest");
     let missing_manifest_error = rebuild_transactional_storage(StorageMigrationOptions {
@@ -1495,13 +1485,11 @@ fn transactional_rebuild_replays_publishes_and_verifies_a_legacy_generation() {
     let canonical_export =
         std::fs::read(&canonical_export_path).expect("read migration canonical export");
     assert_eq!(
-        report.canonical_export_file,
-        canonical_export_path,
+        report.canonical_export_file, canonical_export_path,
         "rebuild report did not identify the canonical export"
     );
     assert_eq!(
-        verified.canonical_export_receipt,
-        report.canonical_export_receipt,
+        verified.canonical_export_receipt, report.canonical_export_receipt,
         "verify-only did not reproduce the canonical export receipt"
     );
 
@@ -1630,7 +1618,11 @@ fn transactional_rebuild_replays_publishes_and_verifies_a_legacy_generation() {
     let pointer_error = NodeStore::new(&data_dir)
         .transactional_generation_pointer()
         .expect_err("tampered generation pointer must reject");
-    assert_eq!(pointer_error.kind(), io::ErrorKind::InvalidData, "{pointer_error}");
+    assert_eq!(
+        pointer_error.kind(),
+        io::ErrorKind::InvalidData,
+        "{pointer_error}"
+    );
 
     std::fs::remove_dir_all(data_dir).expect("remove rebuild source");
     std::fs::remove_dir_all(output_dir).expect("remove rebuild output");
@@ -1660,12 +1652,10 @@ fn transactional_migration_packet_root_is_shared_across_node_local_state() {
     let ledger = source_store
         .read_ledger()
         .expect("read shared migration root ledger");
-    let batch = postfiat_mempool_dag::build_transaction_batch(
-        &mempool_batch_domain(&genesis),
-        Vec::new(),
-    )
-    .expect("build shared migration root batch")
-    .batch;
+    let batch =
+        postfiat_mempool_dag::build_transaction_batch(&mempool_batch_domain(&genesis), Vec::new())
+            .expect("build shared migration root batch")
+            .batch;
     let journal = activation_test_journal(
         &source_store,
         &genesis,
@@ -1696,7 +1686,10 @@ fn transactional_migration_packet_root_is_shared_across_node_local_state() {
     let peer_tip = NodeStore::new(&peer_dir)
         .read_chain_tip()
         .expect("read shared migration root peer tip");
-    assert_eq!(peer_tip, source_tip, "peer did not preserve the certified tip");
+    assert_eq!(
+        peer_tip, source_tip,
+        "peer did not preserve the certified tip"
+    );
     let source_report = rebuild_transactional_storage(StorageMigrationOptions {
         data_dir: source_dir.clone(),
         output_dir: source_generation.clone(),
@@ -1736,13 +1729,11 @@ fn transactional_migration_packet_root_is_shared_across_node_local_state() {
         peer_manifest.node_state_root, source_manifest.node_state_root,
         "local node state must remain independently integrity-bound"
     );
-    let source_activation = create_storage_activation_template(
-        StorageActivationTemplateOptions {
-            data_dir: source_dir.clone(),
-            activation_height: 3,
-            record_file: source_dir.join("shared-root-activation.json"),
-        },
-    )
+    let source_activation = create_storage_activation_template(StorageActivationTemplateOptions {
+        data_dir: source_dir.clone(),
+        activation_height: 3,
+        record_file: source_dir.join("shared-root-activation.json"),
+    })
     .expect("create source activation from shared migration root");
     let peer_activation = create_storage_activation_template(StorageActivationTemplateOptions {
         data_dir: peer_dir.clone(),
@@ -1845,18 +1836,15 @@ fn transactional_verify_only_rejects_a_valid_but_stale_generation_without_mutati
     })
     .expect("build generation at first tip");
 
-    let pointer_path = data_dir.join(
-        postfiat_storage::transactional::TRANSACTIONAL_GENERATION_POINTER_FILE,
-    );
+    let pointer_path =
+        data_dir.join(postfiat_storage::transactional::TRANSACTIONAL_GENERATION_POINTER_FILE);
     let stale_pointer = std::fs::read(&pointer_path).expect("read valid stale pointer");
     std::fs::remove_file(&pointer_path).expect("temporarily detach transactional generation");
     let legacy_only = NodeStore::new(&data_dir);
-    let second_batch = postfiat_mempool_dag::build_transaction_batch(
-        &mempool_batch_domain(&genesis),
-        Vec::new(),
-    )
-    .expect("build second stale-generation batch")
-    .batch;
+    let second_batch =
+        postfiat_mempool_dag::build_transaction_batch(&mempool_batch_domain(&genesis), Vec::new())
+            .expect("build second stale-generation batch")
+            .batch;
     let second = activation_test_journal(
         &legacy_only,
         &genesis,
@@ -1880,7 +1868,9 @@ fn transactional_verify_only_rejects_a_valid_but_stale_generation_without_mutati
         .read_chain_tip()
         .expect("read current legacy source tip");
     assert_eq!(current_tip.height, 2);
-    let blocks_before = current.read_blocks().expect("read blocks before stale rejection");
+    let blocks_before = current
+        .read_blocks()
+        .expect("read blocks before stale rejection");
     drop(current);
     let source_before = snapshot_activation_test_tree(&data_dir);
     let target_before = snapshot_activation_test_tree(&output_dir);
@@ -1911,7 +1901,9 @@ fn transactional_verify_only_rejects_a_valid_but_stale_generation_without_mutati
     let current = NodeStore::try_new_read_only(&data_dir)
         .expect("reopen current legacy source read-only after verification");
     assert_eq!(
-        current.read_blocks().expect("read blocks after stale rejection"),
+        current
+            .read_blocks()
+            .expect("read blocks after stale rejection"),
         blocks_before
     );
     assert_eq!(
@@ -1989,14 +1981,13 @@ fn existing_chain_governance_schedule_switches_only_at_the_recorded_height() {
     })
     .expect("build activation migration generation");
     let activation_record_file = data_dir.join("storage-activation-record.json");
-    let activation_template = create_storage_activation_template(
-        StorageActivationTemplateOptions {
+    let activation_template =
+        create_storage_activation_template(StorageActivationTemplateOptions {
             data_dir: data_dir.clone(),
             activation_height: 3,
             record_file: activation_record_file.clone(),
-        },
-    )
-    .expect("create storage activation template");
+        })
+        .expect("create storage activation template");
     let activated_record_id = activation_template.record.activation_id.clone();
     let activation_amendment_file = data_dir.join("storage-activation-amendment.json");
     ratify_storage_activation(StorageActivationRatificationOptions {
@@ -2035,7 +2026,13 @@ fn existing_chain_governance_schedule_switches_only_at_the_recorded_height() {
         true,
     );
     apply_activation_journal(&store, &scheduling);
-    assert_eq!(store.read_chain_tip().expect("legacy scheduling tip").height, 2);
+    assert_eq!(
+        store
+            .read_chain_tip()
+            .expect("legacy scheduling tip")
+            .height,
+        2
+    );
     assert_eq!(
         store
             .transactional_store()
@@ -2048,12 +2045,10 @@ fn existing_chain_governance_schedule_switches_only_at_the_recorded_height() {
     let legacy_blocks_before_activation =
         std::fs::read(data_dir.join(BLOCKS_APPEND_FILE)).expect("read legacy blocks before switch");
 
-    let active_batch = postfiat_mempool_dag::build_transaction_batch(
-        &mempool_batch_domain(&genesis),
-        Vec::new(),
-    )
-    .expect("build first active batch")
-    .batch;
+    let active_batch =
+        postfiat_mempool_dag::build_transaction_batch(&mempool_batch_domain(&genesis), Vec::new())
+            .expect("build first active batch")
+            .batch;
     let active = activation_test_journal(
         &store,
         &genesis,
@@ -2067,7 +2062,13 @@ fn existing_chain_governance_schedule_switches_only_at_the_recorded_height() {
     );
     assert_eq!(active.height, 3);
     apply_activation_journal(&store, &active);
-    assert_eq!(store.read_chain_tip().expect("active transactional tip").height, 3);
+    assert_eq!(
+        store
+            .read_chain_tip()
+            .expect("active transactional tip")
+            .height,
+        3
+    );
     assert_eq!(
         std::fs::read(data_dir.join(BLOCKS_APPEND_FILE)).expect("read legacy blocks after switch"),
         legacy_blocks_before_activation,
@@ -2098,7 +2099,10 @@ fn existing_chain_governance_schedule_switches_only_at_the_recorded_height() {
     assert!(summary_path.is_file(), "no read summary before the prune");
     let prune = history_prune(prune_options).expect("prune active transactional history");
     assert_eq!(prune.checkpoint.pruned_up_to_height, 1);
-    assert!(!summary_path.exists(), "history-prune left the read summary");
+    assert!(
+        !summary_path.exists(),
+        "history-prune left the read summary"
+    );
     super::rpc_read_summary_commit_tests::assert_reads_fall_back_to_the_store(
         &data_dir,
         "after history-prune",
@@ -2107,7 +2111,10 @@ fn existing_chain_governance_schedule_switches_only_at_the_recorded_height() {
         .transactional_store()
         .expect("open pruned transactional generation");
     assert!(pruned_store.block(1).expect("read pruned height").is_none());
-    assert!(pruned_store.block(2).expect("read retained height").is_some());
+    assert!(pruned_store
+        .block(2)
+        .expect("read retained height")
+        .is_some());
     assert_eq!(
         pruned_store
             .meta()
@@ -2216,7 +2223,6 @@ fn existing_chain_governance_schedule_switches_only_at_the_recorded_height() {
 #[test]
 fn existing_chain_storage_activation_can_cancel_only_before_cutover() {
     let data_dir = unique_test_dir("postfiat-existing-chain-storage-cancellation");
-    let output_dir = unique_test_dir("postfiat-existing-chain-cancel-generation");
     init(InitOptions {
         data_dir: data_dir.clone(),
         chain_id: "postfiat-existing-chain-storage-cancellation".to_owned(),
@@ -2224,9 +2230,81 @@ fn existing_chain_storage_activation_can_cancel_only_before_cutover() {
         validator_count: 1,
     })
     .expect("initialize existing-chain cancellation source");
+    check_storage_cancellation(data_dir, |_, _, _, _, _| {});
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+fn guarded_storage_schedule_and_cancellation_replay() {
+    use postfiat_rpc_sdk::root_accounts::{Domain, GovernanceBackup};
+    use postfiat_types::root_accounts::{ChainHash, GovernanceRoster};
+
+    let data_dir = unique_test_dir("postfiat-guarded-storage-cancellation");
+    let faucet_path = unique_test_dir("postfiat-guarded-storage-test-faucet");
+    let signer = GovernanceBackup::generate().unwrap();
+    let mut genesis = Genesis::new_with_validator_count("guarded-storage-cancellation", 1);
+    genesis.root_account_hash = Some(ChainHash::Sha3_384);
+    genesis.account_governance = Some(GovernanceRoster {
+        members: vec![signer.member("member".into())],
+        threshold: 1,
+    });
+    let domain = Domain {
+        chain_id: genesis.chain_id.clone(),
+        chain_hash: ChainHash::Sha3_384,
+        genesis: hex_to_bytes(&genesis_hash(&genesis))
+            .unwrap()
+            .try_into()
+            .unwrap(),
+        protocol_version: genesis.protocol_version,
+    };
+    init_with_genesis_and_faucet(
+        data_dir.clone(),
+        "validator-0".into(),
+        genesis,
+        GenesisFaucetKeyTarget::WriteOutsideDataDir(faucet_path.clone()),
+    )
+    .unwrap();
+    std::fs::remove_file(faucet_path).unwrap();
+    check_storage_cancellation(data_dir, |genesis, governance, ledger, batch, height| {
+        batch.root_approval = Some(
+            serde_json::from_value(serde_json::json!({
+                "nonce": governance.account_governance_nonce + 1, "inclusion_height": height
+            }))
+            .unwrap(),
+        );
+        assert!(crate::execution_actions::verify_account_governance(
+            genesis, governance, batch, height
+        )
+        .is_err());
+        let mut trial = ledger.clone();
+        let mut trial_governance = governance.clone();
+        let refused = execute_governance_batch(
+            &mut trial_governance,
+            Some(&mut trial),
+            Some(genesis),
+            batch,
+            height,
+        );
+        assert_eq!(refused[0].code, "account_governance_refused");
+        assert_eq!(refused[0].fee_charged, 0);
+        assert_eq!(trial, *ledger);
+        assert_eq!(trial_governance, *governance);
+        signer.approve(&domain, batch, "member", 0).unwrap();
+        crate::execution_actions::verify_account_governance(genesis, governance, batch, height)
+            .unwrap();
+    });
+}
+
+fn check_storage_cancellation(
+    data_dir: PathBuf,
+    sign: impl Fn(&Genesis, &GovernanceState, &LedgerState, &mut GovernanceActionBatch, u64),
+) {
+    let output_dir = unique_test_dir("postfiat-existing-chain-cancel-generation");
     let store = NodeStore::new(&data_dir);
     let genesis = store.read_genesis().expect("read cancellation genesis");
-    let mut governance = store.read_governance().expect("read cancellation governance");
+    let mut governance = store
+        .read_governance()
+        .expect("read cancellation governance");
     let mut ledger = store.read_ledger().expect("read cancellation ledger");
 
     let seed_amendment = ratify_governance(RatifyGovernanceOptions {
@@ -2241,10 +2319,16 @@ fn existing_chain_storage_activation_can_cancel_only_before_cutover() {
         amendment_file: data_dir.join("cancellation-seed-amendment.json"),
     })
     .expect("ratify cancellation seed amendment");
-    let seed_batch = build_governance_action_batch(&genesis, vec![seed_amendment], Vec::new())
+    let mut seed_batch = build_governance_action_batch(&genesis, vec![seed_amendment], Vec::new())
         .expect("build cancellation seed batch");
-    let seed_receipts =
-        execute_governance_batch(&mut governance, Some(&mut ledger), None, &seed_batch, 1);
+    sign(&genesis, &governance, &ledger, &mut seed_batch, 1);
+    let seed_receipts = execute_governance_batch(
+        &mut governance,
+        Some(&mut ledger),
+        Some(&genesis),
+        &seed_batch,
+        1,
+    );
     assert!(seed_receipts[0].accepted, "{seed_receipts:?}");
     let seed = activation_test_journal(
         &store,
@@ -2259,7 +2343,9 @@ fn existing_chain_storage_activation_can_cancel_only_before_cutover() {
     );
     apply_activation_journal(&store, &seed);
 
-    let frozen_tip = store.read_chain_tip().expect("read cancellation frozen tip");
+    let frozen_tip = store
+        .read_chain_tip()
+        .expect("read cancellation frozen tip");
     rebuild_transactional_storage(StorageMigrationOptions {
         data_dir: data_dir.clone(),
         output_dir: output_dir.clone(),
@@ -2269,17 +2355,15 @@ fn existing_chain_storage_activation_can_cancel_only_before_cutover() {
     })
     .expect("build cancellation migration generation");
     let activation_record_file = data_dir.join("cancellable-storage-activation-record.json");
-    let activation_template = create_storage_activation_template(
-        StorageActivationTemplateOptions {
+    let activation_template =
+        create_storage_activation_template(StorageActivationTemplateOptions {
             data_dir: data_dir.clone(),
             activation_height: 4,
             record_file: activation_record_file.clone(),
-        },
-    )
-    .expect("create cancellable storage activation template");
+        })
+        .expect("create cancellable storage activation template");
     let activation_id = activation_template.record.activation_id.clone();
-    let activation_amendment_file =
-        data_dir.join("cancellable-storage-activation-amendment.json");
+    let activation_amendment_file = data_dir.join("cancellable-storage-activation-amendment.json");
     ratify_storage_activation(StorageActivationRatificationOptions {
         data_dir: data_dir.clone(),
         record_file: activation_record_file.clone(),
@@ -2288,17 +2372,18 @@ fn existing_chain_storage_activation_can_cancel_only_before_cutover() {
         amendment_file: activation_amendment_file.clone(),
     })
     .expect("authorize cancellable storage activation");
-    let activation_batch = create_storage_activation_batch(StorageActivationBatchOptions {
+    let mut activation_batch = create_storage_activation_batch(StorageActivationBatchOptions {
         data_dir: data_dir.clone(),
         record_file: activation_record_file,
         authorization_amendment_file: activation_amendment_file,
         batch_file: data_dir.join("cancellable-storage-activation-batch.json"),
     })
     .expect("create cancellable storage activation batch");
+    sign(&genesis, &governance, &ledger, &mut activation_batch, 2);
     let activation_receipts = execute_governance_batch(
         &mut governance,
         Some(&mut ledger),
-        None,
+        Some(&genesis),
         &activation_batch,
         2,
     );
@@ -2342,22 +2427,27 @@ fn existing_chain_storage_activation_can_cancel_only_before_cutover() {
         amendment_file: cancellation_amendment_file.clone(),
     })
     .expect("authorize storage cancellation");
-    let cancellation_batch = create_storage_cancellation_batch(StorageCancellationBatchOptions {
-        data_dir: data_dir.clone(),
-        record_file: cancellation_record_file,
-        authorization_amendment_file: cancellation_amendment_file,
-        batch_file: data_dir.join("storage-cancellation-batch.json"),
-    })
-    .expect("create authorized storage cancellation batch");
+    let mut cancellation_batch =
+        create_storage_cancellation_batch(StorageCancellationBatchOptions {
+            data_dir: data_dir.clone(),
+            record_file: cancellation_record_file,
+            authorization_amendment_file: cancellation_amendment_file,
+            batch_file: data_dir.join("storage-cancellation-batch.json"),
+        })
+        .expect("create authorized storage cancellation batch");
+    sign(&genesis, &governance, &ledger, &mut cancellation_batch, 3);
     let cancellation_receipts = execute_governance_batch(
         &mut governance,
         Some(&mut ledger),
-        None,
+        Some(&genesis),
         &cancellation_batch,
         3,
     );
     assert_eq!(cancellation_receipts.len(), 1);
-    assert!(cancellation_receipts[0].accepted, "{cancellation_receipts:?}");
+    assert!(
+        cancellation_receipts[0].accepted,
+        "{cancellation_receipts:?}"
+    );
     assert_eq!(
         cancellation_receipts[0].code,
         "storage_commitment_activation_cancelled"
@@ -2387,16 +2477,13 @@ fn existing_chain_storage_activation_can_cancel_only_before_cutover() {
         .transactional_storage_active()
         .expect("read cancelled activation status"));
 
-    let legacy_bytes_before_height_four =
-        std::fs::metadata(data_dir.join(BLOCKS_APPEND_FILE))
-            .expect("read pre-height-four legacy block metadata")
-            .len();
-    let former_activation_batch = postfiat_mempool_dag::build_transaction_batch(
-        &mempool_batch_domain(&genesis),
-        Vec::new(),
-    )
-    .expect("build former activation-height batch")
-    .batch;
+    let legacy_bytes_before_height_four = std::fs::metadata(data_dir.join(BLOCKS_APPEND_FILE))
+        .expect("read pre-height-four legacy block metadata")
+        .len();
+    let former_activation_batch =
+        postfiat_mempool_dag::build_transaction_batch(&mempool_batch_domain(&genesis), Vec::new())
+            .expect("build former activation-height batch")
+            .batch;
     let former_activation_journal = activation_test_journal(
         &store,
         &genesis,
@@ -2432,11 +2519,9 @@ fn existing_chain_storage_activation_can_cancel_only_before_cutover() {
 #[test]
 fn ambiguous_active_transactional_state_blocks_vote_without_mutation() {
     let data_dir = unique_test_dir("postfiat-active-storage-vote-block");
-    let mut genesis = Genesis::try_new_with_validator_count(
-        "postfiat-active-storage-vote-block",
-        1,
-    )
-    .expect("create active-storage vote-block genesis");
+    let mut genesis =
+        Genesis::try_new_with_validator_count("postfiat-active-storage-vote-block", 1)
+            .expect("create active-storage vote-block genesis");
     genesis.ordered_history_v2_activation_height = Some(1);
     genesis.consensus_v2_activation_height = Some(2);
     lifecycle_queries::init_with_genesis(
@@ -2448,12 +2533,10 @@ fn ambiguous_active_transactional_state_blocks_vote_without_mutation() {
     let store = NodeStore::new(&data_dir);
     let governance = store.read_governance().expect("read vote-block governance");
     let ledger = store.read_ledger().expect("read vote-block ledger");
-    let first_batch = postfiat_mempool_dag::build_transaction_batch(
-        &mempool_batch_domain(&genesis),
-        Vec::new(),
-    )
-    .expect("build vote-block activation batch")
-    .batch;
+    let first_batch =
+        postfiat_mempool_dag::build_transaction_batch(&mempool_batch_domain(&genesis), Vec::new())
+            .expect("build vote-block activation batch")
+            .batch;
     let first_journal = activation_test_journal(
         &store,
         &genesis,
@@ -2546,9 +2629,7 @@ fn ambiguous_active_transactional_state_blocks_vote_without_mutation() {
     );
     drop(sweep_store);
 
-    let database_path = data_dir.join(
-        postfiat_storage::transactional::TRANSACTIONAL_DATABASE_FILE,
-    );
+    let database_path = data_dir.join(postfiat_storage::transactional::TRANSACTIONAL_DATABASE_FILE);
     let mut corrupted = std::fs::read(&database_path).expect("read active database");
     let positions = corrupted
         .windows(first_batch.batch_id.len())
@@ -2587,11 +2668,14 @@ fn ambiguous_active_transactional_state_blocks_vote_without_mutation() {
                 .contains("storage_vote_blocked_ambiguous_local_state"),
         "{error}"
     );
-    assert!(!vote_file.exists(), "a vote was durably emitted from ambiguous storage");
+    assert!(
+        !vote_file.exists(),
+        "a vote was durably emitted from ambiguous storage"
+    );
 
     let verified_vote_file = data_dir.join("ambiguous-storage-verified.block-vote.json");
-    let verified_error = create_block_vote_for_verified_proposal(
-        BlockVoteForVerifiedProposalOptions {
+    let verified_error =
+        create_block_vote_for_verified_proposal(BlockVoteForVerifiedProposalOptions {
             data_dir: data_dir.clone(),
             verify_block_log: false,
             key_file: split_key_file.clone(),
@@ -2599,9 +2683,8 @@ fn ambiguous_active_transactional_state_blocks_vote_without_mutation() {
             proposal: proposal.clone(),
             block_height: Some(proposal.block_height),
             vote_file: verified_vote_file.clone(),
-        },
-    )
-    .expect_err("preverified proposal must not bypass the storage vote guard");
+        })
+        .expect_err("preverified proposal must not bypass the storage vote guard");
     assert!(
         verified_error
             .to_string()
@@ -2615,13 +2698,9 @@ fn ambiguous_active_transactional_state_blocks_vote_without_mutation() {
 
     let mut unsigned_proposal = proposal.clone();
     unsigned_proposal.signature = None;
-    let proposal_sign_error = sign_verified_block_proposal(
-        &data_dir,
-        unsigned_proposal,
-        &split_key_file,
-        "validator-0",
-    )
-    .expect_err("block proposal signing must not bypass the storage vote guard");
+    let proposal_sign_error =
+        sign_verified_block_proposal(&data_dir, unsigned_proposal, &split_key_file, "validator-0")
+            .expect_err("block proposal signing must not bypass the storage vote guard");
     assert!(
         proposal_sign_error
             .to_string()
@@ -2652,13 +2731,9 @@ fn ambiguous_active_transactional_state_blocks_vote_without_mutation() {
         "the timeout path emitted a vote from ambiguous storage"
     );
 
-    let consensus_error = create_consensus_v2_proposal_for_block(
-        &data_dir,
-        &proposal,
-        None,
-        &split_key_file,
-    )
-    .expect_err("consensus-v2 proposal signing must block on ambiguous storage");
+    let consensus_error =
+        create_consensus_v2_proposal_for_block(&data_dir, &proposal, None, &split_key_file)
+            .expect_err("consensus-v2 proposal signing must block on ambiguous storage");
     assert!(
         consensus_error
             .to_string()
@@ -2681,13 +2756,9 @@ fn ambiguous_active_transactional_state_blocks_vote_without_mutation() {
         "{prepare_error}"
     );
 
-    let precommit_error = create_consensus_v2_precommit_vote(
-        &data_dir,
-        &prepare_qc,
-        &split_key_file,
-        "validator-0",
-    )
-    .expect_err("consensus-v2 precommit voting must block on ambiguous storage");
+    let precommit_error =
+        create_consensus_v2_precommit_vote(&data_dir, &prepare_qc, &split_key_file, "validator-0")
+            .expect_err("consensus-v2 precommit voting must block on ambiguous storage");
     assert!(
         precommit_error
             .to_string()
@@ -2741,7 +2812,9 @@ fn ambiguous_active_transactional_state_blocks_vote_without_mutation() {
     .expect_err("repeated vote attempt from ambiguous storage must remain blocked");
     assert!(
         second_error.to_string().contains("storage_database_error")
-            || second_error.to_string().contains("storage_integrity_failure")
+            || second_error
+                .to_string()
+                .contains("storage_integrity_failure")
             || second_error
                 .to_string()
                 .contains("storage_vote_blocked_ambiguous_local_state"),
@@ -2848,7 +2921,8 @@ fn carried_over_genesis_and_raw_ledger_component_are_domain_bound() -> io::Resul
 
 #[cfg(not(feature = "keyed-ledger"))]
 #[test]
-fn validator_without_engine_rejects_engine_genesis_before_initialization_or_signing() -> io::Result<()> {
+fn validator_without_engine_rejects_engine_genesis_before_initialization_or_signing(
+) -> io::Result<()> {
     let fixture = unique_test_dir("ledger-engine-profile-refusal");
     std::fs::create_dir(&fixture)?;
     let store = NodeStore::new(&fixture);
@@ -2899,8 +2973,7 @@ fn engine_test_genesis() -> Genesis {
 #[test]
 fn keyed_root_profile_restart() -> io::Result<()> {
     use postfiat_rpc_sdk::root_accounts::{
-        cosign_owned_deposit, sign_control, sign_fastpay_guard, Domain, EverydayBackup, Operation,
-        RootBackup,
+        cosign_owned_deposit, sign_control, Domain, EverydayBackup, Operation, RootBackup,
     };
     use postfiat_types::root_accounts::{everyday_key_fingerprint, ChainHash};
 
@@ -2964,7 +3037,16 @@ fn keyed_root_profile_restart() -> io::Result<()> {
     };
     for signed in [
         sign_control(&root, &domain, Operation::Appoint(appointment), 1, 0, 1500).unwrap(),
-        sign_fastpay_guard(&root, &domain, 1, true, 0).unwrap(),
+        postfiat_rpc_sdk::root_accounts::sign_spending_guard(
+            &root,
+            &domain,
+            1,
+            2,
+            true,
+            Some(100_000),
+            0,
+        )
+        .unwrap(),
     ] {
         submit_signed_asset_transaction_json_to_mempool(SignedAssetTransactionJsonSubmitOptions {
             data_dir: data.into(),
@@ -3022,6 +3104,7 @@ fn keyed_root_profile_restart() -> io::Result<()> {
     let mut wrong = genesis.clone();
     wrong.root_account_hash = None;
     wrong.validator_profile = None;
+    wrong.account_governance = None;
     wrong.replicated_state_v2_activation_height = Some(1);
     wrong.validate().unwrap();
     let error = crate::keyed_ledger::runtime::parent(&store, &wrong).unwrap_err();
@@ -3046,6 +3129,7 @@ fn keyed_root_profile_restart() -> io::Result<()> {
     assert!(auth.epochs.last().unwrap().guard);
 
     let deposit = postfiat_types::OwnedDepositV1 {
+        everyday_intent: None,
         domain: postfiat_types::FastSwapChainDomainV1 {
             chain_id: genesis.chain_id.clone(),
             genesis_hash: postfiat_types::FastSwapOpaqueHashV1(domain.genesis),
@@ -3063,6 +3147,7 @@ fn keyed_root_profile_restart() -> io::Result<()> {
     };
     let mut wrap = postfiat_rpc_sdk::wallet_sign_owned_deposit(
         postfiat_rpc_sdk::WalletAccount::Appointed {
+            chain_hash: domain.chain_hash,
             backup: &key,
             owner: root.address,
             epoch: auth.epoch,
@@ -3074,11 +3159,14 @@ fn keyed_root_profile_restart() -> io::Result<()> {
     )
     .unwrap();
     let mut attempt = ledger.clone();
-    let refusal = postfiat_execution::fastlane_primary::execute_fastlane_primary_transaction(
-        &mut attempt,
-        &wrap,
-        tip.height + 1,
-    );
+    let compat = AssetExecutionCompatibility::strict().with_account_profile(&genesis);
+    let refusal =
+        postfiat_execution::fastlane_primary::execute_fastlane_primary_transaction_with_compatibility(
+            &mut attempt,
+            &wrap,
+            tip.height + 1,
+            compat,
+        );
     assert!(
         !refusal.accepted && refusal.code == "owned_deposit_rejected",
         "{refusal:?}"
@@ -3113,6 +3201,7 @@ fn keyed_root_profile_restart() -> io::Result<()> {
     })?;
     let signed = postfiat_rpc_sdk::wallet_sign_asset_transaction_from_fields(
         postfiat_rpc_sdk::WalletAccount::Appointed {
+            chain_hash: domain.chain_hash,
             backup: &key,
             owner: root.address,
             epoch: auth.epoch,
@@ -3171,32 +3260,66 @@ fn engine_genesis_and_certified_transfer() -> io::Result<()> {
     let ledger = store.read_ledger()?;
     assert_eq!(ledger.accounts.len(), 1);
     assert!(store.transactional_store()?.ledger()?.is_none());
-    crate::storage_vote_guard::require_unambiguous_storage_for_vote(dir.path(), 1, Some("genesis"))?;
+    crate::storage_vote_guard::require_unambiguous_storage_for_vote(
+        dir.path(),
+        1,
+        Some("genesis"),
+    )?;
     let journal = backend_equivalence_transfer_journal(&store, &genesis);
-    crate::storage_commit::apply_transactional_ordered_commit_delta(&store, &genesis, &journal, Some(1))?;
+    crate::storage_commit::apply_transactional_ordered_commit_delta(
+        &store,
+        &genesis,
+        &journal,
+        Some(1),
+    )?;
     assert_ne!(store.read_ledger()?, ledger);
     let tip = store.read_chain_tip()?;
     assert_eq!(tip.height, 1);
-    assert_eq!(tip.state_root, current_replicated_state_root(&store, &genesis)?);
-    crate::storage_vote_guard::require_unambiguous_storage_for_vote(dir.path(), 2, Some(&tip.block_hash))?;
+    assert_eq!(
+        tip.state_root,
+        current_replicated_state_root(&store, &genesis)?
+    );
+    crate::storage_vote_guard::require_unambiguous_storage_for_vote(
+        dir.path(),
+        2,
+        Some(&tip.block_hash),
+    )?;
     Ok(())
 }
 
 #[cfg(feature = "keyed-ledger")]
 #[test]
 fn engine_commit_crash_child() -> io::Result<()> {
-    let Some(dir) = std::env::var_os("POSTFIAT_TEST_ENGINE_CHILD_DIR") else { return Ok(()); };
+    let Some(dir) = std::env::var_os("POSTFIAT_TEST_ENGINE_CHILD_DIR") else {
+        return Ok(());
+    };
     let dir = PathBuf::from(dir);
     let genesis = engine_test_genesis();
     init_with_genesis(dir.clone(), "validator-0".into(), genesis.clone())?;
     let store = NodeStore::new(&dir);
     let journal = backend_equivalence_transfer_journal(&store, &genesis);
-    crate::storage_commit::apply_transactional_ordered_commit_delta(&store, &genesis, &journal, Some(1))?;
+    crate::storage_commit::apply_transactional_ordered_commit_delta(
+        &store,
+        &genesis,
+        &journal,
+        Some(1),
+    )?;
     crate::keyed_ledger::forget_test_parent(&dir)?;
     let journal = backend_equivalence_transfer_journal(&store, &genesis);
-    std::fs::write(dir.join("test-expectation.json"), serde_json::to_vec(&journal)?)?;
-    std::env::set_var("POSTFIAT_TEST_ENGINE_COMMIT_CUT", std::env::var("POSTFIAT_TEST_ENGINE_TARGET").unwrap());
-    crate::storage_commit::apply_transactional_ordered_commit_delta(&store, &genesis, &journal, Some(1))?;
+    std::fs::write(
+        dir.join("test-expectation.json"),
+        serde_json::to_vec(&journal)?,
+    )?;
+    std::env::set_var(
+        "POSTFIAT_TEST_ENGINE_COMMIT_CUT",
+        std::env::var("POSTFIAT_TEST_ENGINE_TARGET").unwrap(),
+    );
+    crate::storage_commit::apply_transactional_ordered_commit_delta(
+        &store,
+        &genesis,
+        &journal,
+        Some(1),
+    )?;
     Ok(())
 }
 
@@ -3214,11 +3337,21 @@ fn engine_commit_recovers_each_process_exit() -> io::Result<()> {
     for cut in 1..256 {
         let dir = tempfile::tempdir()?;
         let status = std::process::Command::new(&executable)
-            .args(["--exact", "tests::replicated_state_activation::engine_commit_crash_child", "--nocapture"])
+            .args([
+                "--exact",
+                "tests::replicated_state_activation::engine_commit_crash_child",
+                "--nocapture",
+            ])
             .env("POSTFIAT_TEST_ENGINE_CHILD_DIR", dir.path())
             .env("POSTFIAT_TEST_ENGINE_TARGET", cut.to_string())
             .output()?;
-        assert!(status.status.success() || std::os::unix::process::ExitStatusExt::signal(&status.status) == Some(libc::SIGKILL), "child {cut}: {}", String::from_utf8_lossy(&status.stderr));
+        assert!(
+            status.status.success()
+                || std::os::unix::process::ExitStatusExt::signal(&status.status)
+                    == Some(libc::SIGKILL),
+            "child {cut}: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
         if status.status.success() {
             // Simulate a torn final sector with the entire signed evidence body present.
             // The interpreter can validate the evidence before the WAL publishes the view.
@@ -3227,7 +3360,9 @@ fn engine_commit_recovers_each_process_exit() -> io::Result<()> {
             file.set_len(file.metadata()?.len() - 1)?;
             file.sync_all()?;
         }
-        let journal: OrderedCommitDeltaJournal = serde_json::from_reader(std::fs::File::open(dir.path().join("test-expectation.json"))?)?;
+        let journal: OrderedCommitDeltaJournal = serde_json::from_reader(std::fs::File::open(
+            dir.path().join("test-expectation.json"),
+        )?)?;
         let store = NodeStore::new(dir.path());
         // Redb repairs an interrupted write only on a writer handle.
         drop(store.transactional_store()?);
@@ -3239,20 +3374,43 @@ fn engine_commit_recovers_each_process_exit() -> io::Result<()> {
             assert!(reader.read_blocks().is_err());
         }
         drop(reader);
-        if pending { crate::keyed_ledger::runtime::verify_pending_redo_for_test(&store, &genesis)?; }
+        if pending {
+            crate::keyed_ledger::runtime::verify_pending_redo_for_test(&store, &genesis)?;
+        }
         crate::keyed_ledger::recover_before_service(dir.path())?;
         let tip = store.read_chain_tip()?;
-        crate::storage_vote_guard::require_unambiguous_storage_for_vote(dir.path(), tip.height+1, Some(&tip.block_hash))?;
+        crate::storage_vote_guard::require_unambiguous_storage_for_vote(
+            dir.path(),
+            tip.height + 1,
+            Some(&tip.block_hash),
+        )?;
         if tip.height == 1 {
-            crate::storage_commit::apply_transactional_ordered_commit_delta(&store, &genesis, &journal, Some(1))?;
+            crate::storage_commit::apply_transactional_ordered_commit_delta(
+                &store,
+                &genesis,
+                &journal,
+                Some(1),
+            )?;
         }
         assert_eq!(store.read_ledger()?, journal.ledger.unwrap());
-        assert_eq!(store.read_chain_tip()?.state_root, journal.block.header.state_root);
-        assert_eq!(store.transactional_store()?.block(2)?.unwrap(), journal.block);
-        assert_eq!(current_replicated_state_root(&store, &genesis)?, journal.block.header.state_root);
+        assert_eq!(
+            store.read_chain_tip()?.state_root,
+            journal.block.header.state_root
+        );
+        assert_eq!(
+            store.transactional_store()?.block(2)?.unwrap(),
+            journal.block
+        );
+        assert_eq!(
+            current_replicated_state_root(&store, &genesis)?,
+            journal.block.header.state_root
+        );
         if status.status.success() {
             assert!(cut > 3);
-            println!("Verified {} cross-store process-exit boundaries and a torn signed WAL record", cut-1);
+            println!(
+                "Verified {} cross-store process-exit boundaries and a torn signed WAL record",
+                cut - 1
+            );
             return Ok(());
         }
     }
@@ -3270,18 +3428,36 @@ fn engine_checkpoint_uses_pinned_committee_and_all_domains() -> io::Result<()> {
     init_with_genesis(data.clone(), "validator-0".into(), genesis.clone())?;
     let store = NodeStore::new(&data);
     let journal = backend_equivalence_transfer_journal(&store, &genesis);
-    crate::storage_commit::apply_transactional_ordered_commit_delta(&store, &genesis, &journal, Some(1))?;
+    crate::storage_commit::apply_transactional_ordered_commit_delta(
+        &store,
+        &genesis,
+        &journal,
+        Some(1),
+    )?;
     let snapshot = tmp.path().join("cut");
     let cut = crate::keyed_ledger::export_checkpoint(&data, &snapshot)?;
     let registry = data.join(VALIDATOR_REGISTRY_GENESIS_FILE);
-    let import = |dest: &Path, registry: &Path| crate::keyed_ledger::import_checkpoint(
-        dest, &snapshot, "receiver", &genesis_file, &data.join(FAUCET_ACCOUNT_FILE), registry, &cut.state_root);
+    let import = |dest: &Path, registry: &Path| {
+        crate::keyed_ledger::import_checkpoint(
+            dest,
+            &snapshot,
+            "receiver",
+            &genesis_file,
+            &data.join(FAUCET_ACCOUNT_FILE),
+            registry,
+            &cut.state_root,
+        )
+    };
     let dest = tmp.path().join("receiver");
     assert_eq!(import(&dest, &registry)?, cut);
     let receiver = NodeStore::new(&dest);
     assert_eq!(receiver.read_ledger()?, store.read_ledger()?);
     assert_eq!(receiver.read_receipts()?, store.read_receipts()?);
-    crate::storage_vote_guard::require_unambiguous_storage_for_vote(&dest, 2, Some(&cut.block_hash))?;
+    crate::storage_vote_guard::require_unambiguous_storage_for_vote(
+        &dest,
+        2,
+        Some(&cut.block_hash),
+    )?;
     let other = tmp.path().join("other");
     init_with_genesis(other.clone(), "other".into(), genesis)?;
     let reject = tmp.path().join("reject");
@@ -3304,7 +3480,12 @@ fn restart_recovery_restores_registry_mirror() -> io::Result<()> {
     init_with_genesis(dir.path().into(), "validator-0".into(), genesis.clone())?;
     let store = NodeStore::new(dir.path());
     let journal = backend_equivalence_transfer_journal(&store, &genesis);
-    crate::storage_commit::apply_transactional_ordered_commit_delta(&store, &genesis, &journal, Some(1))?;
+    crate::storage_commit::apply_transactional_ordered_commit_delta(
+        &store,
+        &genesis,
+        &journal,
+        Some(1),
+    )?;
     let path = dir.path().join(VALIDATOR_REGISTRY_FILE);
     let expected = read_validator_registry_file(&path)?;
     std::fs::remove_file(&path)?;
@@ -3322,7 +3503,15 @@ fn live_and_replay_execution_parity_checks_candidate_before_publication() -> io:
     let store = NodeStore::new(dir.path());
     let mut journal = backend_equivalence_transfer_journal(&store, &genesis);
     journal.ledger = Some(store.read_ledger()?);
-    assert!(crate::storage_commit::apply_transactional_ordered_commit_delta(&store, &genesis, &journal, Some(1)).is_err());
+    assert!(
+        crate::storage_commit::apply_transactional_ordered_commit_delta(
+            &store,
+            &genesis,
+            &journal,
+            Some(1)
+        )
+        .is_err()
+    );
     assert_eq!(store.read_chain_tip()?.height, 0);
     Ok(())
 }
@@ -3336,20 +3525,58 @@ fn live_and_replay_execution_parity_checks_domain_size_before_root() {
     let shielded = ShieldedState::empty();
     let mut bridge = BridgeState::empty();
     // Each NUL occupies six JSON bytes. Exercise the estimator with typed state only.
-    bridge.replay_cache.push("\0".repeat(postfiat_storage::MAX_STATE_FILE_BYTES as usize / 6 + 1));
-    let proposal = BlockProposalPlan { genesis: &genesis, governance: &governance,
-        ledger: &ledger, ordered_batches: &[], ordered_history: None, shielded: &shielded, bridge: &bridge,
-        block_height: 1, parent_hash: "genesis".into(), view: 0, batch_kind: BATCH_KIND_TRANSPARENT,
-        batch_id: "test", payload: &(), receipts: &[], fastpay_pre_state_effects: vec![] };
-    let commit = OrderedCommitPlan { genesis: &genesis, governance: &governance, ledger: &ledger,
-        ordered_batches: &[], ordered_history: None, shielded: &shielded, bridge: &bridge, block_height: 1,
-        parent_hash: "genesis".into(), batch_kind: BATCH_KIND_TRANSPARENT, batch_id: "test", payload: &(),
-        batch_receipts: &[], archived_payload_json: None, validator_keys: None, external_certificate: None,
-        external_validator_registry: None, external_certificate_preverified: false, historical_replay: None,
-        certificate_validators: &[], fastpay_pre_state_effects: &[] };
-    for result in [crate::block_state_work::proposal_root(&proposal), crate::block_state_work::commit_root(&commit, &[])] {
+    bridge
+        .replay_cache
+        .push("\0".repeat(postfiat_storage::MAX_STATE_FILE_BYTES as usize / 6 + 1));
+    let proposal = BlockProposalPlan {
+        genesis: &genesis,
+        governance: &governance,
+        ledger: &ledger,
+        ordered_batches: &[],
+        ordered_history: None,
+        shielded: &shielded,
+        bridge: &bridge,
+        block_height: 1,
+        parent_hash: "genesis".into(),
+        view: 0,
+        batch_kind: BATCH_KIND_TRANSPARENT,
+        batch_id: "test",
+        payload: &(),
+        receipts: &[],
+        fastpay_pre_state_effects: vec![],
+    };
+    let commit = OrderedCommitPlan {
+        genesis: &genesis,
+        governance: &governance,
+        ledger: &ledger,
+        ordered_batches: &[],
+        ordered_history: None,
+        shielded: &shielded,
+        bridge: &bridge,
+        block_height: 1,
+        parent_hash: "genesis".into(),
+        batch_kind: BATCH_KIND_TRANSPARENT,
+        batch_id: "test",
+        payload: &(),
+        batch_receipts: &[],
+        archived_payload_json: None,
+        validator_keys: None,
+        external_certificate: None,
+        external_validator_registry: None,
+        external_certificate_preverified: false,
+        historical_replay: None,
+        certificate_validators: &[],
+        fastpay_pre_state_effects: &[],
+    };
+    for result in [
+        crate::block_state_work::proposal_root(&proposal),
+        crate::block_state_work::commit_root(&commit, &[]),
+    ] {
         let error = result.unwrap_err();
-        assert!(error.to_string().contains("replicated bridge state"), "{error}");
+        assert!(
+            error.to_string().contains("replicated bridge state"),
+            "{error}"
+        );
     }
 }
 
@@ -3363,7 +3590,12 @@ fn checkpoint_format_reopens_only_the_certified_suffix() -> io::Result<()> {
     for height in 1..=2 {
         let journal = backend_equivalence_transfer_journal(&store, &genesis);
         let heights = crate::keyed_ledger::trace_executions(|| {
-            crate::storage_commit::apply_transactional_ordered_commit_delta(&store, &genesis, &journal, Some(1))?;
+            crate::storage_commit::apply_transactional_ordered_commit_delta(
+                &store,
+                &genesis,
+                &journal,
+                Some(1),
+            )?;
             Ok(())
         })?;
         assert_eq!(heights, vec![height], "live and replay execution parity");
@@ -3388,17 +3620,28 @@ fn background_checkpoint() -> io::Result<()> {
     let barrier = std::fs::File::open(engine.join("archive"))?;
     barrier.lock()?;
     let journal = backend_equivalence_transfer_journal(&store, &genesis);
-    crate::storage_commit::apply_transactional_ordered_commit_delta(&store, &genesis, &journal, Some(1))?;
+    crate::storage_commit::apply_transactional_ordered_commit_delta(
+        &store,
+        &genesis,
+        &journal,
+        Some(1),
+    )?;
     assert_eq!(store.read_chain_tip()?.height, 1);
     assert_eq!(std::fs::read(engine.join("CURRENT"))?, original);
     drop(barrier);
     crate::keyed_ledger::recover_before_service(dir.path())?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while std::fs::read(engine.join("CURRENT"))? == original {
-        assert!(std::time::Instant::now() < deadline, "background checkpoint");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "background checkpoint"
+        );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    assert_eq!(store.read_chain_tip()?.state_root, journal.block.header.state_root);
+    assert_eq!(
+        store.read_chain_tip()?.state_root,
+        journal.block.header.state_root
+    );
     Ok(())
 }
 
@@ -3412,7 +3655,12 @@ fn background_checkpoint_bg_race() -> io::Result<()> {
     let archive = std::fs::File::open(dir.path().join("ledger-engine/archive"))?;
     archive.lock()?;
     let apply = |journal: &OrderedCommitDeltaJournal| {
-        crate::storage_commit::apply_transactional_ordered_commit_delta(&store, &genesis, journal, Some(1))
+        crate::storage_commit::apply_transactional_ordered_commit_delta(
+            &store,
+            &genesis,
+            journal,
+            Some(1),
+        )
     };
     apply(&backend_equivalence_transfer_journal(&store, &genesis))?;
     drop(archive);
@@ -3445,7 +3693,12 @@ fn background_checkpoint_after_restart_recovery() -> io::Result<()> {
         let store = NodeStore::new(dir.path());
         let apply = || {
             let journal = backend_equivalence_transfer_journal(&store, &genesis);
-            crate::storage_commit::apply_transactional_ordered_commit_delta(&store, &genesis, &journal, Some(1))
+            crate::storage_commit::apply_transactional_ordered_commit_delta(
+                &store,
+                &genesis,
+                &journal,
+                Some(1),
+            )
         };
         apply()?;
         let base = crate::keyed_ledger::export_checkpoint(dir.path(), &dir.path().join("first"))?;
@@ -3458,11 +3711,17 @@ fn background_checkpoint_after_restart_recovery() -> io::Result<()> {
         }
         apply()?;
         apply()?;
-        crate::keyed_ledger::FULL_RESTORES.lock().unwrap().insert(base.block_hash.clone(), 0);
+        crate::keyed_ledger::FULL_RESTORES
+            .lock()
+            .unwrap()
+            .insert(base.block_hash.clone(), 0);
         drop(barrier);
         let cut = crate::keyed_ledger::export_checkpoint(dir.path(), &dir.path().join("second"))?;
         assert_eq!(cut.height, 4);
-        let restores = crate::keyed_ledger::FULL_RESTORES.lock().unwrap().remove(&base.block_hash);
+        let restores = crate::keyed_ledger::FULL_RESTORES
+            .lock()
+            .unwrap()
+            .remove(&base.block_hash);
         assert_eq!(restores, Some(0), "background checkpoint");
     }
     Ok(())
@@ -3473,23 +3732,48 @@ fn background_checkpoint_after_restart_recovery() -> io::Result<()> {
 fn background_checkpoint_restart_recovery() -> io::Result<()> {
     use std::os::unix::process::ExitStatusExt;
     for stage in [
-        "segment switch", "checkpoint staging create", "archive rename", "pack sync",
-        "generation rename", "anchor chunk", "anchor manifest", "pointer temp create",
-        "pointer sync", "pointer close", "pointer rename", "retired unlink",
+        "segment switch",
+        "checkpoint staging create",
+        "archive rename",
+        "pack sync",
+        "generation rename",
+        "anchor chunk",
+        "anchor manifest",
+        "pointer temp create",
+        "pointer sync",
+        "pointer close",
+        "pointer rename",
+        "retired unlink",
     ] {
         let dir = tempfile::tempdir()?;
         let output = std::process::Command::new(std::env::current_exe()?)
-            .args(["--exact", "tests::replicated_state_activation::background_checkpoint_child"])
+            .args([
+                "--exact",
+                "tests::replicated_state_activation::background_checkpoint_child",
+            ])
             .env("POSTFIAT_TEST_ENGINE_CHILD_DIR", dir.path())
             .env("POSTFIAT_TEST_CHECKPOINT_TARGET", stage)
             .output()?;
-        assert_eq!(output.status.signal(), Some(libc::SIGKILL), "{stage}: {}", String::from_utf8_lossy(&output.stdout));
+        assert_eq!(
+            output.status.signal(),
+            Some(libc::SIGKILL),
+            "{stage}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
         let store = NodeStore::new(dir.path());
         crate::keyed_ledger::recover_before_service(dir.path())?;
         let tip = store.read_chain_tip()?;
         assert_eq!(tip.height, 1, "{stage}");
-        assert_eq!(tip.state_root, std::fs::read_to_string(dir.path().join("expected-root"))?, "{stage}");
-        crate::storage_vote_guard::require_unambiguous_storage_for_vote(dir.path(), 2, Some(&tip.block_hash))?;
+        assert_eq!(
+            tip.state_root,
+            std::fs::read_to_string(dir.path().join("expected-root"))?,
+            "{stage}"
+        );
+        crate::storage_vote_guard::require_unambiguous_storage_for_vote(
+            dir.path(),
+            2,
+            Some(&tip.block_hash),
+        )?;
         crate::keyed_ledger::forget_test_parent(dir.path())?;
     }
     Ok(())
@@ -3498,15 +3782,25 @@ fn background_checkpoint_restart_recovery() -> io::Result<()> {
 #[cfg(feature = "keyed-ledger")]
 #[test]
 fn background_checkpoint_child() -> io::Result<()> {
-    let Some(dir) = std::env::var_os("POSTFIAT_TEST_ENGINE_CHILD_DIR") else {return Ok(());};
+    let Some(dir) = std::env::var_os("POSTFIAT_TEST_ENGINE_CHILD_DIR") else {
+        return Ok(());
+    };
     let dir = PathBuf::from(dir);
     let genesis = engine_test_genesis();
     init_with_genesis(dir.clone(), "validator-0".into(), genesis.clone())?;
     let store = NodeStore::new(&dir);
     let journal = backend_equivalence_transfer_journal(&store, &genesis);
     std::fs::write(dir.join("expected-root"), &journal.block.header.state_root)?;
-    std::env::set_var("POSTFIAT_TEST_CHECKPOINT_STAGE", std::env::var("POSTFIAT_TEST_CHECKPOINT_TARGET").unwrap());
-    crate::storage_commit::apply_transactional_ordered_commit_delta(&store, &genesis, &journal, Some(1))?;
+    std::env::set_var(
+        "POSTFIAT_TEST_CHECKPOINT_STAGE",
+        std::env::var("POSTFIAT_TEST_CHECKPOINT_TARGET").unwrap(),
+    );
+    crate::storage_commit::apply_transactional_ordered_commit_delta(
+        &store,
+        &genesis,
+        &journal,
+        Some(1),
+    )?;
     crate::keyed_ledger::forget_test_parent(&dir)
 }
 
@@ -3518,7 +3812,12 @@ fn checkpoint_format_publication() -> io::Result<()> {
     init_with_genesis(dir.path().into(), "validator-0".into(), genesis.clone())?;
     let store = NodeStore::new(dir.path());
     let journal = backend_equivalence_transfer_journal(&store, &genesis);
-    crate::storage_commit::apply_transactional_ordered_commit_delta(&store, &genesis, &journal, Some(1))?;
+    crate::storage_commit::apply_transactional_ordered_commit_delta(
+        &store,
+        &genesis,
+        &journal,
+        Some(1),
+    )?;
     crate::keyed_ledger::forget_test_parent(dir.path())?;
     drop(store);
     let reader = NodeStore::try_new_read_only(dir.path())?;
@@ -3527,21 +3826,37 @@ fn checkpoint_format_publication() -> io::Result<()> {
     let original = std::fs::read(&pointer)?;
     std::fs::write(&pointer, &original[..1])?;
     let served = [
-        ("service", crate::keyed_ledger::check_service_publication(dir.path()).is_ok()),
-        ("tip", reader.read_chain_tip().is_ok()), ("blocks", reader.read_blocks().is_ok()),
-        ("governance", reader.read_governance().is_ok()), ("bridge", reader.read_bridge().is_ok()),
-        ("shielded", reader.read_shielded().is_ok()), ("ledger", reader.read_ledger().is_ok()),
+        (
+            "service",
+            crate::keyed_ledger::check_service_publication(dir.path()).is_ok(),
+        ),
+        ("tip", reader.read_chain_tip().is_ok()),
+        ("blocks", reader.read_blocks().is_ok()),
+        ("governance", reader.read_governance().is_ok()),
+        ("bridge", reader.read_bridge().is_ok()),
+        ("shielded", reader.read_shielded().is_ok()),
+        ("ledger", reader.read_ledger().is_ok()),
     ];
-    assert!(served.iter().all(|(_, ok)| !ok), "checkpoint format: {served:?}");
+    assert!(
+        served.iter().all(|(_, ok)| !ok),
+        "checkpoint format: {served:?}"
+    );
     std::fs::write(&pointer, &original)?;
     assert_eq!(reader.read_chain_tip()?.height, 1);
     let engine = dir.path().join("ledger-engine");
-    let rows = engine.join("gen").join(bytes_to_hex(&original)).join("rows");
+    let rows = engine
+        .join("gen")
+        .join(bytes_to_hex(&original))
+        .join("rows");
     let wal = engine.join("wal/0000000000000002");
     for component in [rows, wal] {
         let bytes = std::fs::read(&component)?;
         let mut incomplete = bytes.clone();
-        if let Some(byte) = incomplete.last_mut() { *byte ^= 1; } else { incomplete.push(1); }
+        if let Some(byte) = incomplete.last_mut() {
+            *byte ^= 1;
+        } else {
+            incomplete.push(1);
+        }
         std::fs::write(&component, incomplete)?;
         assert!(reader.read_chain_tip().is_err());
         assert!(reader.read_ledger().is_err());

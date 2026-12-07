@@ -41,6 +41,31 @@ pub fn validate_fast_asset_control_with_accounts(
     finalized_height: u64,
     certified: bool,
 ) -> Result<PreparedFastSwapV1, FastAssetControlError> {
+    let first_effective_height = if accounts.is_some_and(|l| l.everyday_key_owners.is_some()) {
+        finalized_height
+            .checked_add(1)
+            .ok_or(FastAssetControlError::Expired)?
+    } else {
+        finalized_height
+    };
+    validate_fast_asset_control_at_height(
+        state,
+        accounts,
+        signed,
+        finalized_height,
+        first_effective_height,
+        certified,
+    )
+}
+
+pub fn validate_fast_asset_control_at_height(
+    state: &FastLaneStateV1,
+    accounts: Option<&postfiat_types::LedgerState>,
+    signed: &SignedFastAssetControlCommandV1,
+    finalized_height: u64,
+    first_effective_height: u64,
+    certified: bool,
+) -> Result<PreparedFastSwapV1, FastAssetControlError> {
     let root_accounts = accounts.filter(|l| l.everyday_key_owners.is_some());
     let bytes = signed
         .command
@@ -53,7 +78,7 @@ pub fn validate_fast_asset_control_with_accounts(
         return Err(FastAssetControlError::Expired);
     }
     if let Some(ledger) = root_accounts {
-        if !crate::fastswap::verify_lane_authority(
+        if !crate::fastswap::verify_object_authority(
             ledger,
             &signed.command.issuer_address,
             &signed.algorithm_id,
@@ -61,6 +86,7 @@ pub fn validate_fast_asset_control_with_accounts(
             FASTLANE_ASSET_CONTROL_CONTEXT_V1,
             &bytes,
             &signed.signature,
+            Some(first_effective_height),
             certified,
         ) {
             return Err(FastAssetControlError::InvalidAuthorization);

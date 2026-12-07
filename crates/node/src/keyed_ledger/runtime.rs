@@ -1105,6 +1105,12 @@ mod tests {
             vault_bridge_route_profiles: _,
             storage_commitment_activations: _,
             storage_commitment_cancellations: _,
+            everyday_retirement_height: _,
+            account_parameters: _,
+            scheduled_lane_control: _,
+            account_governance_roster: _,
+            scheduled_account_roster: _,
+            account_governance_nonce: _,
             amendments: _,
         } = &domains.governance;
         let ValidatorRegistry { validators: _ } = &domains.registry;

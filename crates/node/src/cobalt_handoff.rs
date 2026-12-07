@@ -129,7 +129,9 @@ pub(super) fn verify_governance_authority_batch(
     batch: &GovernanceActionBatch,
     proposal_slot: u64,
 ) -> io::Result<GovernanceAuthorityBatchKind> {
-    if genesis.validator_profile.is_some() || batch.profile_approval.is_some() {
+    if (genesis.validator_profile.is_some() && batch.root_approval.is_none())
+        || batch.profile_approval.is_some()
+    {
         postfiat_types::validator_profile::verify_batch_approval(
             genesis,
             &genesis_hash(genesis),
@@ -992,7 +994,8 @@ fn verify_registry_signature(
 }
 
 pub(super) fn governance_batch_action_count(batch: &GovernanceActionBatch) -> usize {
-    batch.amendments.len()
+    batch.account_policy_action_count()
+        + batch.amendments.len()
         + usize::from(batch.validator_change.is_some())
         + batch.validator_registry_updates.len()
         + batch.cobalt_authority_transitions.len()

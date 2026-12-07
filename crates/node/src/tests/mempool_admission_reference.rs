@@ -94,6 +94,7 @@ fn sign_deposit(
 ) -> FastLanePrimaryTransactionV1 {
     let public_key = hex_to_bytes(&key.public_key_hex).unwrap();
     let deposit = FastLaneDepositV1 {
+        everyday_intent: None,
         domain: domain.clone(),
         source_address: key.address.clone(),
         source_pubkey: public_key.clone(),

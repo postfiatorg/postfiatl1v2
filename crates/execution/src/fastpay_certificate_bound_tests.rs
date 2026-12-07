@@ -325,10 +325,12 @@ fn fresh_fastpay_orders_and_recovery_requests_follow_the_address_after_rotation(
 
     let old = signature::keygen_from_seed(EVERYDAY, &[101; 32]).unwrap();
     let replacement = signature::keygen_from_seed(EVERYDAY, &[102; 32]).unwrap();
-    let owner = RootAddress([44; 32]).to_string();
+    let owner = RootAddress::derive(ChainHash::Sha3_384, &[0xaa; 64]).to_string();
     let old_hex = bytes_to_hex(&old.public_key);
     let mut account = Account::new(&owner, 100, Some(old_hex.clone()));
     account.root_authority = Some(RootAuthority {
+        root_sequence: None,
+        spending: Default::default(),
         epochs: Vec::new(),
         free_edit: true,
         protection_fees: 0,
@@ -488,8 +490,8 @@ mod certified_epoch_tests {
     fn exercise(path: &str) {
         let old = signature::keygen_from_seed(EVERYDAY, &[31; 32]).unwrap();
         let next = signature::keygen_from_seed(EVERYDAY, &[32; 32]).unwrap();
-        let owner = RootAddress([7; 32]).to_string();
-        let recipient = RootAddress([8; 32]).to_string();
+        let owner = RootAddress::derive(ChainHash::Sha3_384, &[0x12; 64]).to_string();
+        let recipient = RootAddress::derive(ChainHash::Sha3_384, &[0x13; 64]).to_string();
         let public = bytes_to_hex(&old.public_key);
         let key = |guard, epoch, hex: &str, from, end| EverydayEpoch {
             epoch,
@@ -502,6 +504,8 @@ mod certified_epoch_tests {
         let account = |epoch, hex: &str, epochs| {
             let mut a = Account::new(&owner, 100, Some(hex.into()));
             a.root_authority = Some(RootAuthority {
+                root_sequence: None,
+                spending: Default::default(),
                 root_public_key_hex: "12".repeat(64),
                 everyday_scheme: EVERYDAY.algorithm_id().into(),
                 epoch,
@@ -578,6 +582,7 @@ mod certified_epoch_tests {
                 vec![key(false, 1, &receiver_hex, 90, None)],
             );
             receiver_account.address.clone_from(&recipient);
+            receiver_account.root_authority.as_mut().unwrap().root_public_key_hex = "13".repeat(64);
             ledger.accounts.push(receiver_account);
             crate::tests::initialize_appointment_index(&mut ledger);
             let mut transfer = OwnedTransferOrderV3 {

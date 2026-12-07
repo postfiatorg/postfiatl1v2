@@ -154,6 +154,7 @@ fn build_batches(options: &Options) -> Result<BatchBuildReport, Box<dyn Error>> 
         genesis_hash: genesis_hash.clone(),
         protocol_version: genesis.protocol_version,
         root_accounts: genesis.root_account_hash.is_some(),
+        account_verification_units: genesis.account_verification_units,
     };
     fs::create_dir(&options.output_dir)?;
 

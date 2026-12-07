@@ -3921,6 +3921,7 @@ mod tests {
             format!("tx-{index}"),
             SignedTransfer {
                 unsigned: UnsignedTransfer {
+                    everyday_intent: None,
                     chain_id: "postfiat-local".to_string(),
                     genesis_hash: "a".repeat(96),
                     protocol_version: 1,

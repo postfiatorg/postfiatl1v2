@@ -104,6 +104,22 @@ mod owned_objects {
         .expect("owned objects request");
     }
 
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn inventory_rpc_accepts_the_exact_everyday_public_key_width() {
+        let request = owned_objects_request("account-inventory", OwnedObjectsParams {
+            owner_public_key_hex: "ab".repeat(postfiat_types::root_accounts::EVERYDAY.public_key_len()),
+            asset: None, limit: None, cursor: None, omit_owner_keys: true,
+            include_inventory_revision: false,
+        });
+        validate_request(&request, None, Some(RpcRequestKind::OwnedObjects)).unwrap();
+        let successor = request.clone().with_param_value("owner_public_key_hex",
+            string_value("ab".repeat(postfiat_types::root_accounts::SUCCESSOR.public_key_len())));
+        validate_request(&successor, None, Some(RpcRequestKind::OwnedObjects)).unwrap();
+        let invalid = request.with_param_value("owner_public_key_hex", string_value("ab".repeat(2593)));
+        assert!(validate_request(&invalid, None, Some(RpcRequestKind::OwnedObjects)).is_err());
+    }
+
     #[test]
     fn builds_and_validates_owned_objects_request_with_optional_params() {
         let request = owned_objects_request(

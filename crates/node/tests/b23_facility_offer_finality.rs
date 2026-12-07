@@ -364,6 +364,8 @@ impl Server {
         assert!(quote.ok, "quote: {:?}", quote.error);
         let q = quote.result.unwrap();
         let unsigned = UnsignedOfferTransaction {
+            everyday_intent: None,
+            root_business: None,
             chain_id: q["chain_id"].as_str().unwrap().into(),
             genesis_hash: q["genesis_hash"].as_str().unwrap().into(),
             protocol_version: q["protocol_version"].as_u64().unwrap() as u32,

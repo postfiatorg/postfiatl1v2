@@ -9,6 +9,16 @@ pub fn register(
 ) -> Result<(SignatureKeyPair, Vec<ValidatorKeys>), Box<dyn std::error::Error>> {
     g.consensus_v2_activation_height = Some(1);
     g.compact_vote_activation_height = Some(1);
+    if g.root_account_hash.is_some() && g.account_governance.is_none() {
+        let account_gov = keygen(postfiat_types::root_accounts::ROOT)?;
+        g.account_governance = Some(postfiat_types::root_accounts::GovernanceRoster {
+            members: vec![postfiat_types::root_accounts::GovernanceMember {
+                id: "account-governor-0".into(),
+                public_key_hex: bytes_to_hex(&account_gov.public_key),
+            }],
+            threshold: 1,
+        });
+    }
     let gov = keygen(EMERGENCY)?;
     let mut profile = ValidatorGenesis {
         nonce_hex: bytes_to_hex(&gov.public_key[..32]),

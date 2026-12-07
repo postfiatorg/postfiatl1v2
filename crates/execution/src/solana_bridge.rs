@@ -913,6 +913,8 @@ mod tests {
         };
         let transaction = SignedAssetTransaction {
             unsigned: postfiat_types::UnsignedAssetTransaction {
+                everyday_intent: None,
+                root_business: None,
                 chain_id: genesis.chain_id.clone(),
                 genesis_hash: genesis_hash(genesis),
                 protocol_version: genesis.protocol_version,
@@ -2138,6 +2140,8 @@ mod tests {
                 root_public_key_hex: bytes_to_hex(&root_kp.public_key),
                 everyday_scheme: EVERYDAY.algorithm_id().into(),
                 epoch: 1,
+                root_sequence: None,
+                spending: Default::default(),
             });
             (address, everyday, account)
         };
@@ -2154,6 +2158,8 @@ mod tests {
                 let mut fee = MIN_TRANSFER_FEE;
                 for _ in 0..8 {
                     let unsigned = UnsignedAssetTransaction {
+                        everyday_intent: None,
+                        root_business: None,
                         chain_id: genesis.chain_id.clone(),
                         genesis_hash: genesis_hash(genesis),
                         protocol_version: genesis.protocol_version,

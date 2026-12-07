@@ -60,6 +60,7 @@ fn main() -> Result<()> {
             let hash = postfiat_execution::genesis_hash(&genesis);
             let signed = if action == "payment" {
                 let unsigned = UnsignedPaymentV2 {
+                    everyday_intent: None,
                     chain_id: genesis.chain_id.clone(),
                     genesis_hash: hash,
                     protocol_version: genesis.protocol_version,
@@ -86,6 +87,8 @@ fn main() -> Result<()> {
             } else {
                 let operation: NftTransactionOperation = read(&root.join("operation.json"))?;
                 let unsigned = UnsignedNftTransaction {
+                    everyday_intent: None,
+                    root_business: None,
                     chain_id: genesis.chain_id.clone(),
                     genesis_hash: hash,
                     protocol_version: genesis.protocol_version,
@@ -141,6 +144,7 @@ fn main() -> Result<()> {
             let public = hex_to_bytes(&key.public_key_hex)?;
             let ledger = store.read_ledger()?;
             let deposit = OwnedDepositV1 {
+                everyday_intent: None,
                 domain: FastSwapChainDomainV1 {
                     chain_id: genesis.chain_id.clone(),
                     genesis_hash: FastSwapOpaqueHashV1(
@@ -189,6 +193,7 @@ fn main() -> Result<()> {
             let batch = postfiat_mempool_dag::build_heartbeat_batch(
                 &postfiat_mempool_dag::MempoolBatchDomain {
                     root_accounts: genesis.root_account_hash.is_some(),
+                    account_verification_units: None,
                     chain_id: genesis.chain_id.clone(),
                     genesis_hash: postfiat_execution::genesis_hash(&genesis),
                     protocol_version: genesis.protocol_version,

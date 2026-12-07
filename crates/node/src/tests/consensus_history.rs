@@ -1203,6 +1203,7 @@ fn private_material_reads_reject_group_readable_files() {
 fn dummy_mempool_entry(from: &str, sequence: u64) -> MempoolEntry {
     let transfer = SignedTransfer {
         unsigned: UnsignedTransfer {
+            everyday_intent: None,
             chain_id: "postfiat-local".to_string(),
             genesis_hash: "a".repeat(96),
             protocol_version: 1,
@@ -4534,7 +4535,7 @@ fn governance_suspend_activates_non_contiguous_validator_list_for_next_block() {
         validators: previous_validators.clone(),
         support: previous_validators.clone(),
         activation_height: 1,
-        previous_registry_root: previous_root,
+        previous_registry_root: previous_root.clone(),
         new_registry_root: new_root.clone(),
         previous_validators: previous_validators.clone(),
         new_validators: new_validators.clone(),
@@ -4592,6 +4593,11 @@ fn governance_suspend_activates_non_contiguous_validator_list_for_next_block() {
     assert_eq!(governance.active_validator_count, 2);
     assert_eq!(governance.active_validators, new_validators);
     let blocks = store.read_blocks().expect("blocks");
+    let transition = &blocks.blocks[0].header;
+    assert_eq!(transition.height, 1);
+    assert_eq!(transition.certificate.validators, previous_validators);
+    assert_eq!(transition.certificate.registry_root, previous_root);
+    assert_eq!(blocks.blocks[1].header.height, 2);
     let latest = blocks.blocks.last().expect("latest block");
     assert_eq!(latest.header.certificate.validators, new_validators);
     assert_eq!(latest.header.certificate.registry_root, new_root);

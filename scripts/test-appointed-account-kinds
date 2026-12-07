@@ -5,13 +5,14 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 TYPES = ROOT / "crates/types/src"
 source = "\n".join(path.read_text() for path in TYPES.rglob("*.rs"))
 kinds = set(re.findall(r'pub const \w*TRANSACTION_KIND\w*:\s*&str\s*=\s*"([^"]+)"', source))
 variants = source.split("pub enum AssetTransactionOperation {", 1)[1].split("\n}", 1)[0]
-controls = {"appoint_everyday_key", "replace_everyday_key", "set_fastpay_guard"}
+controls = {"recover_owned_object_v1", "root_native_payment", "appoint_everyday_key", "replace_everyday_key", "set_fastpay_guard"}
 assets = set(re.findall(r'#\[serde\(rename = "([^"]+)"\)\]', variants)) - controls
 rows = {kind: {} for kind in kinds | assets}
 # Each exception records a concrete rejection after account authentication.
@@ -25,6 +26,24 @@ checks = [
     ("postfiat-node", {}, ["solana_proofs_from_an_appointed_everyday_key"]),
     ("postfiat-node", {}, ["six_member_fastpay_certificate_survives_root_key_replacement"]),
 ]
+guarded = bool(os.environ.get("PFT_TEST_GUARDED_ASSET_ROLES"))
+fixture_directory = tempfile.TemporaryDirectory(prefix="pft-signed-pairs-") if guarded else None
+if fixture_directory:
+    for _, env, _ in checks:
+        env["PFT_TEST_AUTHORITY_FIXTURES"] = fixture_directory.name
+    checks.append(("postfiat-node", {}, ["account_wallets_settle_mixed_mode_fastswap_and_both_fees"]))
+    issuer_fixtures = tempfile.TemporaryDirectory(prefix="pft-issuer-controls-")
+    issuer_env = {"PFT_TEST_FASTLANE_FIXTURES": issuer_fixtures.name}
+    checks.append(("postfiat-execution", issuer_env, ["guarded_fastlane_deposit_and_first_retired_block_use_the_root_sequence"]))
+    checks.append(("postfiat-node", issuer_env, ["guarded_fastlane_issuer_admission"]))
+    wallet_src = "\n".join(p.read_text() for p in (ROOT / "crates/wallet_wasm/src").rglob("*.rs"))
+    wallet_kinds = set(re.findall(r'pub const \w*TRANSACTION_KIND\w*:\s*&str\s*=\s*"([^"]+)"', wallet_src))
+    unassigned = sorted(wallet_kinds - (kinds | assets))
+    checks.append(("postfiat-node", {
+        "PFT_TEST_AUTHORITY_FIXTURES": fixture_directory.name,
+        "PFT_TEST_UNASSIGNED_BUILDERS": ",".join(unassigned),
+    }, ["guarded_asset_fixture_admission"]))
+role_pairs = {}
 failed = False
 for package, extra, filters in checks:
     env = os.environ.copy()
@@ -32,13 +51,28 @@ for package, extra, filters in checks:
         env.pop(variable, None)
     env.update(extra)
     # Rust's test output writes test names and diagnostics on separate streams.
+    target = ["--bin", "postfiat-node"] if filters == ["account_wallets_settle_mixed_mode_fastswap_and_both_fees"] else ["--lib"]
+    if filters == ["guarded_fastlane_deposit_and_first_retired_block_use_the_root_sequence"]:
+        target = ["--test", "root_profile_fastlane"]
     cmd = ["cargo", "test", "--locked", "--release", "-p", package, "--features",
-           "new-devnet-accounts", "--lib", *filters, "--", "--nocapture"]
+           "new-devnet-accounts", *target, *filters, "--", "--nocapture"]
+    if filters in (["guarded_asset_fixture_admission"], ["guarded_fastlane_issuer_admission"]):
+        cmd.append("--ignored")
     result = subprocess.run(cmd, cwd=ROOT, env=env, text=True, capture_output=True)
+    if filters and not re.search(r"test result: ok\. [1-9][0-9]* passed", result.stdout):
+        failed = True
+        print(f"No passing test for {package} {filters}", file=sys.stderr)
     if result.returncode:
         failed = True
         print(result.stdout + result.stderr, file=sys.stderr)
     for line in result.stderr.splitlines():
+        if line.startswith(("PROFILE_ADMISSION\t", "PROFILE_FUNDED_GUARD\t", "PROFILE_FEE_PAIR\t", "PROFILE_UNASSIGNED\t", "PROFILE_FASTLANE_ISSUER\t")):
+            print(line)
+        pair = re.search(r"PROFILE_ROLE_PAIR\t([^\t]+)\t([^\t]+)\t([^\t]+)\t(true|false)", line)
+        if pair:
+            kind, day, root, accepted = pair.groups()
+            if kind not in role_pairs or accepted == "true":
+                role_pairs[kind] = (day, root, accepted)
         match = re.search(r"PROFILE_(?:RECEIPT|PROBE)\t([^\t]+)\t(true|false)\t([^\t]+)\t(.+)", line)
         if match:
             kind, accepted, code, message = match.groups()
@@ -54,5 +88,19 @@ for kind, receipts in sorted(rows.items()):
     else:
         failed = True
         print(f"{kind}\tUNVERIFIED\t{receipts or 'no execution receipt'}")
+if os.environ.get("PFT_TEST_GUARDED_ASSET_ROLES"):
+    objects = {"escrow_create", "escrow_finish", "escrow_cancel", "offer_create", "offer_cancel",
+               "offer_prune_ineligible", "nft_mint", "nft_transfer", "nft_burn"}
+    for kind in sorted(assets | objects):
+        if kind in role_pairs:
+            day, root, accepted = role_pairs[kind]
+            failed |= accepted != "true"
+            print(f"guard-role\t{kind}\tdaily={day}\tdual={root}\taccepted={accepted}")
+        else:
+            failed = True
+            print(f"guard-role\t{kind}\tno successful ordinary fixture replayed")
 print(f"{len(kinds)} kind constants, {len(assets)} ordinary asset variants")
+if fixture_directory:
+    fixture_directory.cleanup()
+    issuer_fixtures.cleanup()
 sys.exit(int(failed))

@@ -163,6 +163,7 @@ fn bridge_pause_resume_and_empty_heartbeat_match_after_engine_reload() -> io::Re
     genesis.heartbeat_block_activation_height = Some(1);
     let domain = postfiat_mempool_dag::MempoolBatchDomain {
         root_accounts: genesis.root_account_hash.is_some(),
+        account_verification_units: genesis.account_verification_units,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(&genesis),
         protocol_version: genesis.protocol_version,
@@ -227,7 +228,7 @@ fn bridge_pause_resume_and_empty_heartbeat_match_after_engine_reload() -> io::Re
             ));
         }
         crate::mempool_proposals::require_heartbeat_batch_allowed(&genesis, &heartbeat, 4)?;
-        let heartbeat_receipts = execute_transparent_batch_with_orchard(
+        let heartbeat_receipts = crate::execution_actions::execute_transparent_batch_with_orchard(
             &genesis,
             &governance,
             &mut ledger,

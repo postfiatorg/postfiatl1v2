@@ -30,9 +30,13 @@ pub fn wallet_sign_atomic_swap_from_quote_with_fee_limit<'a>(
             "atomic swap quote does not match its request: {error}"
         ))
     })?;
-    let unsigned = quote.unsigned_transaction.clone();
+    let mut unsigned = quote.unsigned_transaction.clone();
     let owner_0_backup = owner_0_backup.into();
     let owner_1_backup = owner_1_backup.into();
+    unsigned.leg_0.everyday_intent =
+        owner_0_backup.everyday_intent(unsigned.leg_0.everyday_intent)?;
+    unsigned.leg_1.everyday_intent =
+        owner_1_backup.everyday_intent(unsigned.leg_1.everyday_intent)?;
     let key_0 = owner_0_backup.key(
         &unsigned.chain_id,
         &unsigned.genesis_hash,
@@ -81,12 +85,14 @@ pub fn wallet_sign_atomic_swap_from_quote_with_fee_limit<'a>(
     )?;
     let signed = postfiat_types::SignedAtomicSwapTransaction {
         authorization_0: postfiat_types::AtomicSwapAuthorization {
+            everyday_approval: None,
             owner: owner_0,
             algorithm_id: key_0.scheme.algorithm_id().to_string(),
             public_key_hex: crypto_bytes_to_hex(&key_0.public_key),
             signature_hex: crypto_bytes_to_hex(&signature_0),
         },
         authorization_1: postfiat_types::AtomicSwapAuthorization {
+            everyday_approval: None,
             owner: owner_1,
             algorithm_id: key_1.scheme.algorithm_id().to_string(),
             public_key_hex: crypto_bytes_to_hex(&key_1.public_key),

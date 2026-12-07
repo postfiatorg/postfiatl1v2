@@ -2372,6 +2372,7 @@ fn write_heartbeat_batch(data_dir: &Path, height: u64, batch_file: &Path) -> Res
         genesis_hash: postfiat_execution::genesis_hash(&genesis),
         protocol_version: genesis.protocol_version,
         root_accounts: genesis.root_account_hash.is_some(),
+        account_verification_units: genesis.account_verification_units,
     };
     let batch = postfiat_mempool_dag::build_heartbeat_batch(&domain, height)
         .map_err(|error| format!("validator loop heartbeat batch failed: {error}"))?
@@ -3414,6 +3415,7 @@ mod admission_route_tests {
             ));
             let sign = |sequence| {
                 let unsigned = UnsignedTransfer {
+                    everyday_intent: None,
                     chain_id: genesis.chain_id.clone(),
                     genesis_hash: postfiat_execution::genesis_hash(&genesis),
                     protocol_version: genesis.protocol_version,

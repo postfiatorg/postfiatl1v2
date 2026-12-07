@@ -235,6 +235,12 @@
         assert_eq!(taker_receipt.offer_fills[0].maker_offer_id, maker_offer_id);
         assert_eq!(taker_receipt.offer_fills[0].maker_sends_amount, 40);
         assert_eq!(taker_receipt.offer_fills[0].taker_sends_amount, 80);
+        if root_fixture_enabled() {
+            let maker_auth = ledger.account(&maker).unwrap().root_authority.as_ref().unwrap();
+            let taker_auth = ledger.account(&taker).unwrap().root_authority.as_ref().unwrap();
+            assert_eq!(maker_auth.spending.used, u128::from(maker_fee) + u128::from(OFFER_OBJECT_RESERVE));
+            assert_eq!(taker_auth.spending.used, u128::from(taker_fee) + 80);
+        }
         assert_eq!(
             taker_receipt.offer_fills[0].terminal_maker_state.as_deref(),
             Some(OFFER_STATE_FILLED)
@@ -1004,6 +1010,7 @@
         let mut fee = MIN_TRANSFER_FEE;
         for _ in 0..8 {
             let unsigned = UnsignedTransfer {
+                everyday_intent: None,
                 chain_id: genesis.chain_id.clone(),
                 genesis_hash: genesis_hash(genesis),
                 protocol_version: genesis.protocol_version,
@@ -1059,6 +1066,7 @@
             let from = fixture_address(&pair.public_key);
             let funded = LedgerState::new(vec![fixture_account(from.clone(), 1_000, None)]);
             let unsigned = UnsignedTransfer {
+                everyday_intent: None,
                 chain_id: genesis.chain_id.clone(),
                 genesis_hash: genesis_hash(&genesis),
                 protocol_version: genesis.protocol_version,
@@ -2875,6 +2883,7 @@
             (
                 &holder_key,
                 AssetTransactionOperation::AssetBurn(AssetBurnOperation {
+                    orchard_delivery: None,
                     owner: holder.clone(),
                     issuer: issuer.clone(),
                     asset_id: solana_exit::SERIES.into(),
@@ -2884,6 +2893,7 @@
             (
                 &issuer_key,
                 AssetTransactionOperation::AssetClawback(AssetClawbackOperation {
+                    owned_inputs: Vec::new(),
                     owner: holder.clone(),
                     issuer: issuer.clone(),
                     asset_id: solana_exit::SERIES.into(),

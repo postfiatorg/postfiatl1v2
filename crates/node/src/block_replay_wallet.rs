@@ -201,7 +201,17 @@ pub(super) fn verify_blocks_from_store(
     // replayed with (decision D5): recorded below, block by block.
     let mut attendance_committees = crate::block_clock::Committees::replayed();
     let mut block_archive_keys = HashSet::new();
-    for (index, block) in blocks.blocks.iter().enumerate() {
+    let mut verify_certificate = |index: usize,
+                                  block: &BlockRecord,
+                                  parent: Option<&GovernanceState>|
+     -> io::Result<()> {
+        // A hash-governed batch may depend on a fee payer, issued custody or an
+        // installed committee. Its accepted state is available after full block replay.
+        if let Some(parent) = parent {
+            if index > 0 && blocks.blocks[index - 1].header.batch_kind == "governance" {
+                certificate_governance.clone_from(parent);
+            }
+        }
         block_archive_keys.insert((
             block.header.batch_kind.clone(),
             block.header.batch_id.clone(),
@@ -373,15 +383,35 @@ pub(super) fn verify_blocks_from_store(
             }
         }
         verify_archived_payload(&genesis, block, archive_entry)?;
-        update_governance_for_certificate_replay(
-            &mut certificate_governance,
-            &certificate_validator_registry,
-            &genesis,
-            block,
-            archive_entry,
-        )?;
+        if parent.is_none() {
+            update_governance_for_certificate_replay(
+                &mut certificate_governance,
+                &certificate_validator_registry,
+                &genesis,
+                block,
+                archive_entry,
+            )?;
+        }
         parent_hash = block.header.block_hash.clone();
-    }
+        Ok(())
+    };
+    let selected_replay_root = if genesis.root_account_hash.is_some() {
+        Some(verify_replayed_blocks_observing(
+            &store,
+            &genesis,
+            &blocks,
+            &archive,
+            &receipts,
+            policy,
+            &mut |_, _| {},
+            &mut |i, b, state| verify_certificate(i, b, Some(state)),
+        )?)
+    } else {
+        for (index, block) in blocks.blocks.iter().enumerate() {
+            verify_certificate(index, block, None)?;
+        }
+        None
+    };
 
     for (batch_kind, batch_id) in archive_keys {
         if !block_archive_keys.contains(&(batch_kind.clone(), batch_id.clone())) {
@@ -416,8 +446,10 @@ pub(super) fn verify_blocks_from_store(
         }
     }
 
-    let replay_state_root =
-        verify_replayed_blocks(&store, &genesis, &blocks, &archive, &receipts, policy)?;
+    let replay_state_root = match selected_replay_root {
+        Some(root) => root,
+        None => verify_replayed_blocks(&store, &genesis, &blocks, &archive, &receipts, policy)?,
+    };
 
     if let Some(tip) = blocks.blocks.last() {
         if tip.header.state_root != current_state_root && replay_state_root != current_state_root {
@@ -583,14 +615,32 @@ pub(super) fn verify_archived_payload(
             ),
         ));
     }
+    let direct = if genesis.root_account_hash.is_some() {
+        block.fastpay_pre_state_effects.len()
+    } else {
+        0
+    };
     match block.header.batch_kind.as_str() {
         "transparent" => {
             let batch: TransactionBatch = parse_archived_payload(block, archive_entry)?;
+            crate::account_block_budget::check_batch(
+                genesis,
+                &batch,
+                &block.fastpay_pre_state_effects,
+            )?;
             verify_archived_transparent_batch_id(genesis, block, &batch)?;
-            verify_archived_payload_receipt_count(block, batch.transaction_count() as u64)
+            verify_archived_payload_receipt_count(
+                block,
+                (batch.transaction_count() + direct) as u64,
+            )
         }
         "governance" => {
             let batch: GovernanceActionBatch = parse_archived_payload(block, archive_entry)?;
+            crate::account_block_budget::check_batch(
+                genesis,
+                &batch,
+                &block.fastpay_pre_state_effects,
+            )?;
             if genesis.ledger_engine_activation_height.is_some() {
                 verify_governance_action_batch_id(genesis, &batch)?;
                 verify_archived_payload_id(block, &batch.batch_id)?;
@@ -610,20 +660,32 @@ pub(super) fn verify_archived_payload(
                     + batch.governance_agent_dry_runs.len()
                     + batch.fastswap_bootstraps.len()
                     + batch.fastpay_recovery_bootstraps.len()
-                    + batch.vault_bridge_route_profile_activations.len()) as u64,
+                    + batch.vault_bridge_route_profile_activations.len()
+                    + batch.account_policy_action_count()
+                    + direct) as u64,
             )
         }
         "shielded" => {
             let batch: ShieldedActionBatch = parse_archived_payload(block, archive_entry)?;
+            crate::account_block_budget::check_batch(
+                genesis,
+                &batch,
+                &block.fastpay_pre_state_effects,
+            )?;
             verify_shielded_action_batch_id(genesis, &batch)?;
             verify_archived_payload_id(block, &batch.batch_id)?;
-            verify_archived_payload_receipt_count(block, batch.actions.len() as u64)
+            verify_archived_payload_receipt_count(block, (batch.actions.len() + direct) as u64)
         }
         "bridge" => {
             let batch: BridgeActionBatch = parse_archived_payload(block, archive_entry)?;
+            crate::account_block_budget::check_batch(
+                genesis,
+                &batch,
+                &block.fastpay_pre_state_effects,
+            )?;
             verify_bridge_action_batch_id(genesis, &batch)?;
             verify_archived_payload_id(block, &batch.batch_id)?;
-            verify_archived_payload_receipt_count(block, batch.actions.len() as u64)
+            verify_archived_payload_receipt_count(block, (batch.actions.len() + direct) as u64)
         }
         other => Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -2284,6 +2346,29 @@ pub(super) fn verify_replayed_blocks_with_exports(
     policy: RegistryReplayPolicy<'_>,
     on_exports: &mut dyn FnMut(u64, Vec<postfiat_types::ExternalLaneExportPacket>),
 ) -> io::Result<String> {
+    verify_replayed_blocks_observing(
+        store,
+        genesis,
+        blocks,
+        archive,
+        persisted_receipts,
+        policy,
+        on_exports,
+        &mut |_, _, _| Ok(()),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_replayed_blocks_observing(
+    store: &NodeStore,
+    genesis: &Genesis,
+    blocks: &BlockLog,
+    archive: &BatchArchive,
+    persisted_receipts: &[Receipt],
+    policy: RegistryReplayPolicy<'_>,
+    on_exports: &mut dyn FnMut(u64, Vec<postfiat_types::ExternalLaneExportPacket>),
+    before_block: &mut dyn FnMut(usize, &BlockRecord, &GovernanceState) -> io::Result<()>,
+) -> io::Result<String> {
     let mut persisted_receipts_by_id = BTreeMap::<&str, Vec<&Receipt>>::new();
     for receipt in persisted_receipts {
         persisted_receipts_by_id
@@ -2374,7 +2459,8 @@ pub(super) fn verify_replayed_blocks_with_exports(
     let mut keyed_probe = crate::keyed_ledger_replay::Probe::start(genesis, &mut ledger)?;
     let mut replay_state_root;
 
-    for block in &blocks.blocks {
+    for (index, block) in blocks.blocks.iter().enumerate() {
+        before_block(index, block, &governance)?;
         validate_fastpay_pre_state_effects(&block.fastpay_pre_state_effects)?;
         validate_fastpay_anchor_height(
             &ledger,
@@ -2389,91 +2475,93 @@ pub(super) fn verify_replayed_blocks_with_exports(
                 ));
             }
         }
-        #[cfg(all(test, feature = "keyed-ledger"))]
-        if let Some(probe) = keyed_probe
-            .as_mut()
-            .filter(|_| crate::keyed_ledger_replay::reversed())
-        {
-            ledger = probe.reload_parent()?;
-        }
-        #[cfg(all(test, feature = "keyed-ledger"))]
-        let alternate =
-            if let Some(probe) = keyed_probe.as_ref().filter(|_| block.header.height == 254) {
-                let mut reverse = block.fastpay_pre_state_effects.clone();
-                reverse.reverse();
-                Some(probe.restored_effects(
-                    &shielded,
-                    &reverse,
-                    governance.fastpay_fee_v1_activation_height(),
-                )?)
+        if genesis.root_account_hash.is_none() {
+            #[cfg(all(test, feature = "keyed-ledger"))]
+            if let Some(probe) = keyed_probe
+                .as_mut()
+                .filter(|_| crate::keyed_ledger_replay::reversed())
+            {
+                ledger = probe.reload_parent()?;
+            }
+            #[cfg(all(test, feature = "keyed-ledger"))]
+            let alternate =
+                if let Some(probe) = keyed_probe.as_ref().filter(|_| block.header.height == 254) {
+                    let mut reverse = block.fastpay_pre_state_effects.clone();
+                    reverse.reverse();
+                    Some(probe.restored_effects(
+                        &shielded,
+                        &reverse,
+                        governance.fastpay_fee_v1_activation_height(),
+                    )?)
+                } else {
+                    None
+                };
+            let effects = &block.fastpay_pre_state_effects;
+            #[cfg(all(test, feature = "keyed-ledger"))]
+            let reverse;
+            #[cfg(all(test, feature = "keyed-ledger"))]
+            let effects = if crate::keyed_ledger_replay::reversed() && effects.len() > 1 {
+                reverse = effects.iter().rev().cloned().collect::<Vec<_>>();
+                &reverse
             } else {
-                None
+                effects
             };
-        let effects = &block.fastpay_pre_state_effects;
-        #[cfg(all(test, feature = "keyed-ledger"))]
-        let reverse;
-        #[cfg(all(test, feature = "keyed-ledger"))]
-        let effects = if crate::keyed_ledger_replay::reversed() && effects.len() > 1 {
-            reverse = effects.iter().rev().cloned().collect::<Vec<_>>();
-            &reverse
-        } else {
-            effects
-        };
-        #[cfg(all(test, feature = "keyed-ledger"))]
-        let mut applications = Vec::new();
-        replay_fastpay_effects_observed(
-            &mut ledger,
-            &shielded,
-            effects,
-            governance.fastpay_fee_v1_activation_height(),
-            |_effect| {
-                #[cfg(all(test, feature = "keyed-ledger"))]
-                if keyed_probe.is_some() {
-                    applications.push(_effect.lock_id.clone());
-                }
-            },
-        )
-        .map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!(
-                    "block {} FastPay pre-state replay failed: {error}",
-                    block.header.height
-                ),
+            #[cfg(all(test, feature = "keyed-ledger"))]
+            let mut applications = Vec::new();
+            replay_fastpay_effects_observed(
+                &mut ledger,
+                &shielded,
+                effects,
+                governance.fastpay_fee_v1_activation_height(),
+                |_effect| {
+                    #[cfg(all(test, feature = "keyed-ledger"))]
+                    if keyed_probe.is_some() {
+                        applications.push(_effect.lock_id.clone());
+                    }
+                },
             )
-        })?;
-        #[cfg(all(test, feature = "keyed-ledger"))]
-        if keyed_probe.is_some() {
-            assert_eq!(applications.len(), effects.len());
-            if block.header.height == 254 {
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "block {} FastPay pre-state replay failed: {error}",
+                        block.header.height
+                    ),
+                )
+            })?;
+            #[cfg(all(test, feature = "keyed-ledger"))]
+            if keyed_probe.is_some() {
+                assert_eq!(applications.len(), effects.len());
+                if block.header.height == 254 {
+                    println!(
+                        "LEDGER_EXEC_254 reversed={} supplied={:?} applied={applications:?}",
+                        crate::keyed_ledger_replay::reversed(),
+                        effects.iter().map(|e| &e.lock_id).collect::<Vec<_>>()
+                    );
+                }
+                crate::keyed_ledger_replay::compare_effect_order(block.header.height, applications);
+            }
+            #[cfg(all(test, feature = "keyed-ledger"))]
+            if let Some(other) = alternate {
+                let left = postfiat_types::keyed_ledger::entries(&other)?;
+                let right = postfiat_types::keyed_ledger::entries(&ledger)?;
+                assert!(
+                    left == right,
+                    "FastPay arrival-order entries at {}",
+                    block.header.height
+                );
+                assert_eq!(
+                    postfiat_state_engine::bare_root(left)?,
+                    postfiat_state_engine::bare_root(right)?,
+                    "FastPay arrival-order root at {}",
+                    block.header.height
+                );
                 println!(
-                    "LEDGER_EXEC_254 reversed={} supplied={:?} applied={applications:?}",
-                    crate::keyed_ledger_replay::reversed(),
-                    effects.iter().map(|e| &e.lock_id).collect::<Vec<_>>()
+                    "LEDGER_REORDER {} {}",
+                    block.header.height,
+                    block.fastpay_pre_state_effects.len()
                 );
             }
-            crate::keyed_ledger_replay::compare_effect_order(block.header.height, applications);
-        }
-        #[cfg(all(test, feature = "keyed-ledger"))]
-        if let Some(other) = alternate {
-            let left = postfiat_types::keyed_ledger::entries(&other)?;
-            let right = postfiat_types::keyed_ledger::entries(&ledger)?;
-            assert!(
-                left == right,
-                "FastPay arrival-order entries at {}",
-                block.header.height
-            );
-            assert_eq!(
-                postfiat_state_engine::bare_root(left)?,
-                postfiat_state_engine::bare_root(right)?,
-                "FastPay arrival-order root at {}",
-                block.header.height
-            );
-            println!(
-                "LEDGER_REORDER {} {}",
-                block.header.height,
-                block.fastpay_pre_state_effects.len()
-            );
         }
         let native_supply_before = native_pft_live_total(&ledger, &shielded)?;
         if ordered_batches.contains(&block.header.batch_id) {
@@ -3278,7 +3366,6 @@ fn execute_engine_pre_state_effects(
     *ledger = parent;
     Ok(supplied.to_vec())
 }
-
 pub(super) fn validate_fastpay_anchor_height(
     ledger: &LedgerState,
     effects: &[postfiat_types::FastPayVersionFenceV1],
@@ -3286,6 +3373,19 @@ pub(super) fn validate_fastpay_anchor_height(
 ) -> io::Result<()> {
     if ledger.everyday_key_owners.is_none() {
         return Ok(());
+    }
+    if effects.len() > 1 {
+        let created = crate::account_block_budget::provisional_object_ids(ledger, effects)?;
+        if effects
+            .iter()
+            .flat_map(|effect| &effect.inputs)
+            .any(|input| created.contains(&input.id))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "FastPay input must already exist in the certified parent",
+            ));
+        }
     }
     for fence in effects {
         let certificate = fence.certificate.as_ref().ok_or_else(|| {
@@ -3333,6 +3433,19 @@ pub(super) fn fastpay_block_effects(
         .filter(|f| local_locks.contains(&f.lock_id))
         .filter(|f| validate_fastpay_anchor_height(&next, std::slice::from_ref(*f), height).is_ok())
         .collect();
+    // A retained journal may include later operations on provisional outputs.
+    // Only the original parent's versions can enter this block.
+    let parent_versions: BTreeSet<_> = next
+        .owned_objects
+        .iter()
+        .map(|o| (&o.id, o.version))
+        .collect();
+    eligible.retain(|effect| {
+        effect
+            .inputs
+            .iter()
+            .all(|i| parent_versions.contains(&(&i.id, i.version)))
+    });
     let mut kept = Vec::new();
     while let Some(index) = next_replayable_fastpay_effect_index(&next, &eligible) {
         let effect = eligible.remove(index);
@@ -3574,6 +3687,9 @@ pub(crate) fn scan_native_pft_supply(
     // Deliberately exhaustive. A new ledger or shielded-state field fails the
     // build until it is classified as native custody or explicitly non-native.
     let LedgerState {
+        scheduled_lane_control: _,
+        account_parameters: _,
+        everyday_retirement_height: _,
         everyday_key_owners: _,
         accounts,
         asset_definitions: _,
@@ -3948,27 +4064,22 @@ pub(super) fn execute_block_payload(
         "transparent" => {
             let batch: TransactionBatch = parse_archived_payload(block, archive_entry)?;
             verify_archived_transparent_batch_id(genesis, block, &batch)?;
-            let orchard_balances = state
-                .shielded
-                .orchard
-                .as_ref()
-                .map(|pool| pool.asset_orchard_balances.as_slice())
-                .unwrap_or_default();
             if !historical {
                 let compatibility = asset_execution_compatibility_for_genesis_and_governance(
                     genesis,
                     state.governance,
                 );
                 ensure_atomic_swap_batch_allowed(&batch, block.header.height, compatibility)?;
-                return Ok(execute_transparent_batch_with_orchard(
+                return crate::execution_actions::execute_transparent_batch_with_limits(
                     genesis,
                     state.governance,
                     state.ledger,
                     &batch,
                     block.header.height,
                     compatibility,
-                    orchard_balances,
-                ));
+                    state.shielded,
+                    &block.fastpay_pre_state_effects,
+                );
             }
             let receipts = execute_transparent_batch_for_archive_replay(
                 genesis,
@@ -3976,7 +4087,7 @@ pub(super) fn execute_block_payload(
                 &batch,
                 block,
                 state.governance,
-                orchard_balances,
+                state.shielded,
             )?;
             replay_legacy_wan_devnet_nav_profile_ids(genesis, block, state.ledger, &batch)?;
             Ok(receipts)
@@ -4046,17 +4157,16 @@ pub(super) fn execute_block_payload(
                     block.header.height,
                 )?;
             }
-            Ok(
-                crate::execution_actions::execute_governance_batch_with_replay(
-                    state.governance,
-                    Some(state.ledger),
-                    Some(genesis),
-                    &batch,
-                    block.header.height,
-                    historical,
-                    state.shielded.asset_orchard_balances(),
-                    Some(state.validator_registry),
-                ),
+            crate::account_direct::governance(
+                genesis,
+                state.ledger,
+                state.shielded,
+                state.governance,
+                &batch,
+                Some(state.validator_registry),
+                &block.fastpay_pre_state_effects,
+                block.header.height,
+                historical,
             )
         }
         "shielded" => {
@@ -4082,38 +4192,37 @@ pub(super) fn execute_block_payload(
             } else {
                 asset_execution_compatibility_for_genesis_and_governance(genesis, state.governance)
             };
-            let receipts = execute_shielded_batch(
+            let check_atomic = !historical
+                || (postfiat_types::pq_rehearsal_domain(&genesis.chain_id, &genesis_hash(genesis))
+                    && state
+                        .governance
+                        .pq_fee_schedule_in_force(block.header.height));
+            crate::execution_actions::execute_ordered_shielded_block(
                 genesis,
                 state.ledger,
                 state.shielded,
                 &batch,
                 block.header.height,
                 compatibility,
-                state.governance.orchard_pool_paused,
-                state.governance.shielded_atomic_batch_activation_height(),
-                &state.governance,
+                state.governance,
                 historical,
-            );
-            if !historical
-                || postfiat_types::pq_rehearsal_domain(&genesis.chain_id, &genesis_hash(genesis))
-                    && state
-                        .governance
-                        .pq_fee_schedule_in_force(block.header.height)
-            {
-                ensure_atomic_shielded_batch_accepted(&batch, &receipts)?;
-            }
-            pq_payment_fixture::ensure_valid(&batch, &receipts)?;
-            Ok(receipts)
+                check_atomic,
+                &block.fastpay_pre_state_effects,
+            )
         }
         "bridge" => {
             let batch: BridgeActionBatch = parse_archived_payload(block, archive_entry)?;
-            Ok(execute_bridge_batch(
+            crate::account_direct::bridge(
                 genesis,
+                state.ledger,
+                state.shielded,
                 state.bridge,
+                state.governance,
                 &batch,
-                state.governance.bridge_witness_epoch,
                 state.validator_registry,
-            ))
+                &block.fastpay_pre_state_effects,
+                block.header.height,
+            )
         }
         other => Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -4258,6 +4367,7 @@ pub fn wallet_sign_transfer_appointed(
 ) -> io::Result<SignedTransfer> {
     let backup = read_everyday_backup(&options.key_file)?;
     let wallet = postfiat_rpc_sdk::WalletAccount::Appointed {
+        chain_hash: postfiat_types::root_accounts::ChainHash::Sha3_384,
         backup: &backup,
         owner,
         epoch,
@@ -4288,6 +4398,7 @@ pub fn wallet_sign_asset_transaction_appointed(
 ) -> io::Result<SignedAssetTransaction> {
     let backup = read_everyday_backup(&options.key_file)?;
     let wallet = postfiat_rpc_sdk::WalletAccount::Appointed {
+        chain_hash: postfiat_types::root_accounts::ChainHash::Sha3_384,
         backup: &backup,
         owner,
         epoch,
@@ -4318,6 +4429,7 @@ pub fn wallet_sign_escrow_transaction_appointed(
 ) -> io::Result<SignedEscrowTransaction> {
     let backup = read_everyday_backup(&options.key_file)?;
     let wallet = postfiat_rpc_sdk::WalletAccount::Appointed {
+        chain_hash: postfiat_types::root_accounts::ChainHash::Sha3_384,
         backup: &backup,
         owner,
         epoch,
@@ -4348,6 +4460,7 @@ pub fn wallet_sign_offer_transaction_appointed(
 ) -> io::Result<SignedOfferTransaction> {
     let backup = read_everyday_backup(&options.key_file)?;
     let wallet = postfiat_rpc_sdk::WalletAccount::Appointed {
+        chain_hash: postfiat_types::root_accounts::ChainHash::Sha3_384,
         backup: &backup,
         owner,
         epoch,
@@ -4394,6 +4507,7 @@ pub fn wallet_sign_transfer(options: WalletSignTransferOptions) -> io::Result<Si
     let private_key =
         Zeroizing::new(hex_to_bytes(&key_file.private_key_hex).map_err(invalid_data)?);
     let unsigned = UnsignedTransfer {
+        everyday_intent: None,
         chain_id: options.chain_id,
         genesis_hash: options.genesis_hash,
         protocol_version: options.protocol_version,
@@ -4466,6 +4580,8 @@ pub fn wallet_sign_asset_transaction(
     let private_key =
         Zeroizing::new(hex_to_bytes(&key_file.private_key_hex).map_err(invalid_data)?);
     let unsigned = UnsignedAssetTransaction {
+        everyday_intent: None,
+        root_business: None,
         chain_id: options.chain_id,
         genesis_hash: options.genesis_hash,
         protocol_version: options.protocol_version,
@@ -4537,6 +4653,8 @@ pub fn wallet_sign_escrow_transaction(
     let private_key =
         Zeroizing::new(hex_to_bytes(&key_file.private_key_hex).map_err(invalid_data)?);
     let unsigned = UnsignedEscrowTransaction {
+        everyday_intent: None,
+        root_business: None,
         chain_id: options.chain_id,
         genesis_hash: options.genesis_hash,
         protocol_version: options.protocol_version,
@@ -4608,6 +4726,8 @@ pub fn wallet_sign_offer_transaction(
     let private_key =
         Zeroizing::new(hex_to_bytes(&key_file.private_key_hex).map_err(invalid_data)?);
     let unsigned = UnsignedOfferTransaction {
+        everyday_intent: None,
+        root_business: None,
         chain_id: options.chain_id,
         genesis_hash: options.genesis_hash,
         protocol_version: options.protocol_version,
@@ -4675,6 +4795,7 @@ pub fn wallet_test_vector(options: WalletTestVectorOptions) -> io::Result<Wallet
     let mut signed_transfer = None;
     for _ in 0..8 {
         let unsigned = UnsignedTransfer {
+            everyday_intent: None,
             chain_id: genesis.chain_id.clone(),
             genesis_hash: genesis_hash_hex.clone(),
             protocol_version: genesis.protocol_version,

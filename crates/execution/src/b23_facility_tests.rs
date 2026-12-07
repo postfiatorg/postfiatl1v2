@@ -218,6 +218,8 @@ fn signed_asset_transaction(
 ) -> SignedAssetTransaction {
     let public_key_hex = fixture_public(key_pair);
     let unsigned = UnsignedAssetTransaction {
+        everyday_intent: None,
+        root_business: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
@@ -276,6 +278,8 @@ fn signed_offer_transaction(
 ) -> SignedOfferTransaction {
     let public_key_hex = fixture_public(key_pair);
     let unsigned = UnsignedOfferTransaction {
+        everyday_intent: None,
+        root_business: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,

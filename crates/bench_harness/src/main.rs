@@ -247,6 +247,7 @@ fn bench_ordering(iterations: usize) -> Result<BenchReport, Box<dyn Error>> {
         genesis_hash: genesis_hash_hex.clone(),
         protocol_version: genesis.protocol_version,
         root_accounts: genesis.root_account_hash.is_some(),
+        account_verification_units: genesis.account_verification_units,
     };
     let start = Instant::now();
     for index in 0..iterations {
@@ -439,6 +440,7 @@ fn bridge_witness_signature_seed(message: &[u8]) -> [u8; 32] {
 fn dummy_transfer(genesis: &Genesis, genesis_hash_hex: &str, sequence: u64) -> SignedTransfer {
     SignedTransfer {
         unsigned: UnsignedTransfer {
+            everyday_intent: None,
             chain_id: genesis.chain_id.clone(),
             genesis_hash: genesis_hash_hex.to_string(),
             protocol_version: genesis.protocol_version,
@@ -469,6 +471,7 @@ fn signed_transfer(
     let mut fee = MIN_TRANSFER_FEE;
     for _ in 0..8 {
         let unsigned = UnsignedTransfer {
+            everyday_intent: None,
             chain_id: genesis.chain_id.clone(),
             genesis_hash: genesis_hash(genesis),
             protocol_version: genesis.protocol_version,

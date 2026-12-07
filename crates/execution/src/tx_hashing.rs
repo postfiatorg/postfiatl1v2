@@ -1,4 +1,8 @@
 pub fn transfer_tx_id(transfer: &SignedTransfer) -> String {
+    #[cfg(feature = "new-devnet-accounts")]
+    if let Some(id) = transfer.unsigned.everyday_intent.unwrap_or_default().id(
+        &transfer.unsigned.from, &transfer.algorithm_id, &transfer.unsigned.signing_bytes(),
+    ) { return bytes_to_hex(&id); }
     let mut bytes = transfer.unsigned.signing_bytes();
     bytes.extend_from_slice(b"algorithm=");
     bytes.extend_from_slice(transfer.algorithm_id.as_bytes());
@@ -11,6 +15,10 @@ pub fn transfer_tx_id(transfer: &SignedTransfer) -> String {
 }
 
 pub fn payment_v2_tx_id(payment: &SignedPaymentV2) -> String {
+    #[cfg(feature = "new-devnet-accounts")]
+    if let Some(id) = payment.unsigned.everyday_intent.unwrap_or_default().id(
+        &payment.unsigned.from, &payment.algorithm_id, &payment.unsigned.signing_bytes(),
+    ) { return bytes_to_hex(&id); }
     hash_hex(
         "postfiat.payment_v2.tx_id.v1",
         &payment.tx_id_preimage_bytes(),
@@ -18,6 +26,9 @@ pub fn payment_v2_tx_id(payment: &SignedPaymentV2) -> String {
 }
 
 pub fn asset_transaction_tx_id(transaction: &SignedAssetTransaction) -> String {
+    if let Some(intent) = transaction.account_intent() { return intent.id; }
+    #[cfg(feature = "new-devnet-accounts")]
+    if let Some(id) = transaction.everyday_tx_id() { return id; }
     hash_hex(
         "postfiat.asset_transaction.tx_id.v1",
         &transaction.tx_id_preimage_bytes(),
@@ -25,6 +36,9 @@ pub fn asset_transaction_tx_id(transaction: &SignedAssetTransaction) -> String {
 }
 
 pub fn atomic_swap_transaction_tx_id(transaction: &SignedAtomicSwapTransaction) -> String {
+    if let Some(intent) = transaction.account_intent() { return intent.id; }
+    #[cfg(feature = "new-devnet-accounts")]
+    if let Some(id) = transaction.everyday_tx_id() { return id; }
     hash_hex(
         postfiat_types::ATOMIC_SWAP_TRANSACTION_TX_ID_DOMAIN,
         &transaction.tx_id_preimage_bytes(),
@@ -32,6 +46,9 @@ pub fn atomic_swap_transaction_tx_id(transaction: &SignedAtomicSwapTransaction) 
 }
 
 pub fn escrow_transaction_tx_id(transaction: &SignedEscrowTransaction) -> String {
+    if let Some(intent) = transaction.account_intent() { return intent.id; }
+    #[cfg(feature = "new-devnet-accounts")]
+    if let Some(id) = transaction.everyday_tx_id() { return id; }
     hash_hex(
         "postfiat.escrow_transaction.tx_id.v1",
         &transaction.tx_id_preimage_bytes(),
@@ -39,6 +56,9 @@ pub fn escrow_transaction_tx_id(transaction: &SignedEscrowTransaction) -> String
 }
 
 pub fn nft_transaction_tx_id(transaction: &SignedNftTransaction) -> String {
+    if let Some(intent) = transaction.account_intent() { return intent.id; }
+    #[cfg(feature = "new-devnet-accounts")]
+    if let Some(id) = transaction.everyday_tx_id() { return id; }
     hash_hex(
         "postfiat.nft_transaction.tx_id.v1",
         &transaction.tx_id_preimage_bytes(),
@@ -46,6 +66,9 @@ pub fn nft_transaction_tx_id(transaction: &SignedNftTransaction) -> String {
 }
 
 pub fn offer_transaction_tx_id(transaction: &SignedOfferTransaction) -> String {
+    if let Some(intent) = transaction.account_intent() { return intent.id; }
+    #[cfg(feature = "new-devnet-accounts")]
+    if let Some(id) = transaction.everyday_tx_id() { return id; }
     hash_hex(
         "postfiat.offer_transaction.tx_id.v1",
         &transaction.tx_id_preimage_bytes(),

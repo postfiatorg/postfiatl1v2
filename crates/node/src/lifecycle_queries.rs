@@ -748,6 +748,8 @@ pub(super) fn root_faucet_account(
     })?;
     let mut account = Account::new(RootAddress::derive(hash, root).to_string(), balance, None);
     account.root_authority = Some(postfiat_types::RootAuthority {
+        root_sequence: None,
+        spending: Default::default(),
         epochs: Vec::new(),
         free_edit: false,
         protection_fees: 0,
@@ -2293,10 +2295,26 @@ pub fn block_proposer_for_status(
     }
     let store = NodeStore::new(options.data_dir);
     let governance = store.read_governance()?;
-    let validators = if governance.validator_changes.is_empty() {
-        active_validator_ids(&governance)?
+    let (validators, active_validator_count) = if !governance.validator_changes.is_empty() {
+        let validators = active_validator_ids_for_block(store.data_dir(), options.block_height)?;
+        let count = u32::try_from(validators.len()).map_err(invalid_data)?;
+        (validators, count)
+    } else if cfg!(feature = "new-devnet-accounts")
+        && !governance.validator_registry_updates.is_empty()
+        && store.read_genesis()?.root_account_hash.is_some()
+    {
+        let registry =
+            read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
+        let validators =
+            crate::block_clock::committee_at(&governance, &registry, options.block_height)?
+                .validators;
+        let count = u32::try_from(validators.len()).map_err(invalid_data)?;
+        (validators, count)
     } else {
-        active_validator_ids_for_block(store.data_dir(), options.block_height)?
+        (
+            active_validator_ids(&governance)?,
+            governance.active_validator_count,
+        )
     };
     let proposer =
         leader_for_view(&validators, options.block_height, options.view).map_err(invalid_data)?;
@@ -2308,7 +2326,7 @@ pub fn block_proposer_for_status(
         local_node_id: status_report.node_id.clone(),
         block_height: options.block_height,
         view: options.view,
-        active_validator_count: u32::try_from(validators.len()).map_err(invalid_data)?,
+        active_validator_count,
         local_is_proposer: status_report.node_id == proposer,
         proposer,
     })
@@ -2493,6 +2511,23 @@ pub fn metrics(options: NodeOptions) -> io::Result<NodeMetrics> {
     })
 }
 
+pub(super) fn quoted_account_scheme(
+    genesis: &Genesis,
+    sender: &postfiat_types::Account,
+    root: bool,
+) -> postfiat_crypto_provider::signature::SignatureScheme {
+    if !root && genesis.root_account_hash.is_some() {
+        if let Some(scheme) = sender
+            .root_authority
+            .as_ref()
+            .and_then(|a| postfiat_types::root_accounts::everyday_scheme(&a.everyday_scheme))
+        {
+            return scheme;
+        }
+    }
+    genesis.account_signature_scheme(root)
+}
+
 pub fn transfer_fee_quote(options: TransferFeeQuoteOptions) -> io::Result<TransferFeeQuoteReport> {
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
@@ -2568,6 +2603,7 @@ pub fn transfer_fee_quote(options: TransferFeeQuoteOptions) -> io::Result<Transf
             if memos.is_empty() {
                 let signed = quote_signed_transfer(
                     &genesis,
+                    quoted_account_scheme(&genesis, sender, false),
                     options.from.clone(),
                     options.to.clone(),
                     options.amount,
@@ -2584,6 +2620,7 @@ pub fn transfer_fee_quote(options: TransferFeeQuoteOptions) -> io::Result<Transf
             } else {
                 let signed = quote_signed_payment_v2(
                     &genesis,
+                    quoted_account_scheme(&genesis, sender, false),
                     options.from.clone(),
                     options.to.clone(),
                     options.amount,
@@ -2761,16 +2798,31 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
                 "root_profile_inactive",
             ));
         }
+        let edits;
+        let pending: &MempoolState = if operation.is_key_edit() {
+            edits = {
+                let mut snapshot = (*mempool.state).clone();
+                snapshot
+                    .pending_asset_transactions
+                    .retain(|e| e.transaction.unsigned.operation.is_key_edit());
+                snapshot
+            };
+            &edits
+        } else {
+            &mempool
+        };
         let (overlay, active) = crate::mempool_proposals::protective_control_view(
             &genesis,
             &ledger,
-            &mempool.pending_asset_transactions,
+            &pending.pending_asset_transactions,
             block_height,
             asset_execution_compatibility,
         );
-        if mempool.pending_asset_transactions.iter().any(|entry| {
-            entry.transaction.unsigned.source == options.source && active.contains(&entry.tx_id)
-        }) {
+        if operation.is_key_edit()
+            && pending.pending_asset_transactions.iter().any(|entry| {
+                entry.transaction.unsigned.source == options.source && active.contains(&entry.tx_id)
+            })
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "account already has a pending root control",
@@ -2837,7 +2889,7 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
         None if operation.is_root_control() => sender
             .root_authority
             .as_ref()
-            .map_or(0, |a| a.epoch)
+            .map_or(0, |a| a.root_sequence())
             .checked_add(1)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "root sequence overflow"))?,
         None => mempool.next_sequence(&options.source, base_sequence.unwrap_or(sender.sequence))?,
@@ -2846,8 +2898,9 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
 
     let mut fee = MIN_TRANSFER_FEE;
     let (base_asset_fee, state_expansion_fee, minimum_fee, weight_bytes) = loop {
-        let signed = quote_signed_asset_transaction(
+        let signed = crate::storage_commit::quote_asset_for_scheme(
             &genesis,
+            quoted_account_scheme(&genesis, sender, operation.is_root_control()),
             options.source.clone(),
             fee,
             sequence,
@@ -2873,20 +2926,13 @@ pub fn asset_fee_quote(options: AssetFeeQuoteOptions) -> io::Result<AssetFeeQuot
     };
 
     let root_control = operation.is_root_control();
-    let prepaid = operation.can_use_prepaid_edit()
+    let prepaid = operation.can_use_prepaid_edit(sender)
         && sender
             .root_authority
             .as_ref()
             .is_some_and(|authority| authority.free_edit);
     let minimum_fee = if prepaid { 0 } else { minimum_fee };
-    let spendable_fee = operation
-        .spendable_fee(sender, minimum_fee)
-        .map_err(|code| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("{code}: replacement requires {minimum_fee} protected atoms"),
-            )
-        })?;
+    let spendable_fee = operation.spendable_fee(sender, minimum_fee);
     let sender_balance_after_fee = sender.balance.checked_sub(spendable_fee);
     let sender_meets_reserve_after_fee = (root_control && spendable_fee == 0)
         || sender_balance_after_fee.is_some_and(|balance| {
@@ -4553,21 +4599,29 @@ pub fn owned_objects(options: OwnedObjectsOptions) -> io::Result<OwnedObjectsRep
         })
     };
     #[cfg(feature = "new-devnet-accounts")]
-    if postfiat_types::root_accounts::is_everyday_public_key_len(owner_public_key.len()) {
-        let genesis = NodeStore::try_new(&options.data_dir)?.read_genesis()?;
-        if genesis.root_account_hash.is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "everyday object key requires root accounts",
-            ));
+    {
+        use postfiat_types::root_accounts::{everyday_scheme_for_key_width, object_key::ObjectKey};
+        let descriptor = ObjectKey::decode(&owner_public_key);
+        let key = descriptor
+            .as_ref()
+            .map(|object| (object.scheme, object.public_key))
+            .or_else(|| {
+                everyday_scheme_for_key_width(owner_public_key.len())
+                    .map(|s| (s, owner_public_key.as_slice()))
+            });
+        if let Some((scheme, public)) = key {
+            let genesis = NodeStore::try_new(&options.data_dir)?.read_genesis()?;
+            if genesis.root_account_hash.is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "profile object key requires root accounts",
+                ));
+            }
+            postfiat_crypto_provider::signature::validate_public_key(scheme, public)
+                .map_err(invalid_data)?;
+        } else {
+            legacy_key()?;
         }
-        postfiat_crypto_provider::signature::validate_public_key(
-            postfiat_types::root_accounts::EVERYDAY,
-            &owner_public_key,
-        )
-        .map_err(invalid_data)?;
-    } else {
-        legacy_key()?;
     }
     #[cfg(not(feature = "new-devnet-accounts"))]
     legacy_key()?;
@@ -4599,7 +4653,9 @@ pub fn owned_objects(options: OwnedObjectsOptions) -> io::Result<OwnedObjectsRep
     recover_ordered_commit_journal_locked(&store, &commit_lock)?;
     let genesis = store.read_genesis()?;
     if genesis.root_account_hash.is_some()
-        && owner_public_key.len() != postfiat_types::root_accounts::EVERYDAY.public_key_len()
+        && postfiat_types::root_accounts::everyday_scheme_for_key_width(owner_public_key.len())
+            .is_none()
+        && postfiat_types::root_accounts::object_key::ObjectKey::decode(&owner_public_key).is_none()
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -5053,17 +5109,9 @@ pub fn fastpay_fee_quote(options: FastPayFeeQuoteOptions) -> io::Result<FastPayF
     } else {
         (0, 0, 0, 0, 0)
     };
-    let owner_current_object_count = match options.owner_pubkey_hex.as_deref() {
-        Some(pubkey_hex) => {
-            let matches_owner = postfiat_execution::owned_object_filter(&ledger, pubkey_hex);
-            ledger
-                .owned_objects
-                .iter()
-                .filter(|object| matches_owner(object))
-                .count() as u64
-        }
-        None => 0,
-    };
+    let owner_current_object_count = options.owner_pubkey_hex.as_deref().map_or(0, |key| {
+        postfiat_execution::owned_object_count_for_quota(&ledger, key) as u64
+    });
     let global_current_object_count = ledger.owned_objects.len() as u64;
     Ok(FastPayFeeQuoteReport {
         schema: "postfiat-fastpay-fee-quote-v1".to_string(),
@@ -5859,7 +5907,11 @@ pub(super) fn validate_owner_public_key_hex(value: &str) -> io::Result<()> {
     let expected_len = ML_DSA_65_PUBLIC_KEY_BYTES * 2;
     if value.len() != expected_len
         && !(value.len().is_multiple_of(2)
-            && postfiat_types::root_accounts::is_everyday_public_key_len(value.len() / 2))
+            && (postfiat_types::root_accounts::everyday_scheme_for_key_width(value.len() / 2)
+                .is_some()
+                || postfiat_types::root_accounts::object_key::ObjectKey::encoded_width(
+                    value.len() / 2,
+                )))
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

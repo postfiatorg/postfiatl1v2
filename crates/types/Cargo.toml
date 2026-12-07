@@ -12,7 +12,7 @@ path = "src/lib.rs"
 
 [features]
 keyed-ledger = ["serde/rc", "imbl/serde"]
-new-devnet-accounts = ["postfiat-crypto-provider/new-devnet-accounts"]
+new-devnet-accounts = ["postfiat-crypto-provider/new-devnet-accounts", "serde_json/arbitrary_precision"]
 # Lets tests set the second Solana exit release height per thread.
 test-second-release = []
 

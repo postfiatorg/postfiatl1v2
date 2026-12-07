@@ -5686,6 +5686,7 @@ fn committed_engine_heartbeat(
     }
     let domain = postfiat_mempool_dag::MempoolBatchDomain {
         root_accounts: genesis.root_account_hash.is_some(),
+        account_verification_units: genesis.account_verification_units,
         chain_id: certification.chain_id.clone(),
         genesis_hash: certification.genesis_hash.clone(),
         protocol_version: certification.protocol_version,

@@ -31,6 +31,44 @@ pub(super) fn amendment(genesis: &Genesis, height: u32) -> GovernanceAmendment {
     a
 }
 
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+fn legacy_pq_proofs_keep_their_genesis_in_admission_execution_and_replay() {
+    let genesis = Genesis {
+        root_account_hash: Some(postfiat_types::root_accounts::ChainHash::Sha3_384),
+        account_governance: Some(postfiat_types::root_accounts::GovernanceRoster {
+            members: vec![postfiat_rpc_sdk::root_accounts::GovernanceBackup::generate().unwrap().member("governor".into())],
+            threshold: 1,
+        }),
+        ..Genesis::new("root-accounts")
+    };
+    let mut governance = GovernanceState::new(6);
+    governance.apply(amendment(&genesis, 1));
+    let rules = asset_execution_compatibility_for_genesis_and_governance(&genesis, &governance);
+    let initial = LedgerState::new(vec![Account::new("funded", 10_000, None)]);
+    let pool = ShieldedState::empty();
+    for name in ["pft-shield", "pft-pay", "pft-exit"] {
+        let batch = ShieldedActionBatch::new_atomic(name, vec![ShieldedAction::PqPaymentV1(payment(name))]);
+        assert!(consensus_artifacts::check_pq_block(&genesis, &governance, 2, [&batch].into_iter())
+            .unwrap_err().to_string().contains("pq_settlement_inactive"));
+        for archive in [false, true] {
+            let mut accounts = initial.clone();
+            let mut notes = pool.clone();
+            let receipts = crate::execution_actions::execute_shielded_batch(
+                &genesis, &mut accounts, &mut notes, &batch, 2, rules, false, Some(1), &governance, archive);
+            assert_eq!(receipts.len(), 1);
+            assert_eq!(receipts[0].code, "pq_settlement_inactive");
+            assert_eq!((receipts[0].fee_charged, receipts[0].fee_burned), (0, 0));
+            assert_eq!((accounts, notes), (initial.clone(), pool.clone()));
+        }
+    }
+    let hop = ShieldedActionBatch::new("legacy-hop", vec![ShieldedAction::PqFixtureHop { payment_hex: String::new() }]);
+    assert!(pq_payment_fixture::check_batch_domain(&genesis, &hop).unwrap_err().to_string().contains("pq_fixture_wrong_genesis"));
+    let mut notes = pool.clone();
+    assert_eq!(pq_payment_fixture::apply(&genesis_hash(&genesis), &mut notes, ""), Err("pq_fixture_wrong_genesis"));
+    assert_eq!(notes, pool);
+}
+
 #[test]
 fn candidate_height_and_limits_cover_every_batch_and_non_atomic_attempt() {
     let dir = unique_test_dir("pq-activation");

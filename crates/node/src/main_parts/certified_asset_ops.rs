@@ -335,6 +335,8 @@ fn certified_asset_op_source(
         postfiat_types::AssetTransactionOperation::IssuedPayment(operation) => Ok(&operation.from),
         postfiat_types::AssetTransactionOperation::IssuedPaymentV2(operation) => Ok(&operation.from),
         postfiat_types::AssetTransactionOperation::FundProtection(op) => Ok(&op.funder),
+        postfiat_types::AssetTransactionOperation::RootPayment(op) => Ok(&op.account),
+        postfiat_types::AssetTransactionOperation::RecoverOwnedObject(op) => Ok(&op.account),
         postfiat_types::AssetTransactionOperation::SetFastPayGuard(op) => Ok(&op.account),
         postfiat_types::AssetTransactionOperation::AppointEverydayKey(op)
         | postfiat_types::AssetTransactionOperation::ReplaceEverydayKey(op) => Ok(&op.account),

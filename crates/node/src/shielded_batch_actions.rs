@@ -1626,29 +1626,16 @@ pub fn apply_shielded_batch_with_replay(
         replay_block_file.as_deref(),
         &options.batch_file,
     )?;
-    let fastpay_pre_state_effects = match certificate_material.external_certificate.as_ref() {
-        Some(certificate) => reconcile_certified_fastpay_pre_state_effects(
-            &store,
-            &mut ledger,
-            &shielded,
-            &certificate.fastpay_pre_state_effects,
-        )?,
-        None => crate::block_replay_wallet::select_local_fastpay_effects(&store, &mut ledger, &shielded)?,
-    };
-    let receipts = execute_shielded_batch(
-        &genesis,
-        &mut ledger,
-        &mut shielded,
-        &batch,
-        block_height,
+    let supplied_effects = certificate_material.external_certificate.as_ref()
+        .map(|certificate| certificate.fastpay_pre_state_effects.as_slice());
+    let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
+        &store, &genesis, &mut ledger, &shielded, &batch, supplied_effects, true,
+    )?;
+    let receipts = crate::execution_actions::execute_ordered_shielded_block(
+        &genesis, &mut ledger, &mut shielded, &batch, block_height,
         asset_execution_compatibility_for_genesis_and_governance(&genesis, &governance),
-        governance.orchard_pool_paused,
-        governance.shielded_atomic_batch_activation_height(),
-        &governance,
-        historical_replay.is_some() && genesis.ledger_engine_activation_height.is_none(),
-    );
-    pq_payment_fixture::ensure_valid(&batch, &receipts)?;
-    ensure_atomic_shielded_batch_accepted(&batch, &receipts)?;
+        &governance, historical_replay.is_some() && genesis.ledger_engine_activation_height.is_none(), true, &fastpay_pre_state_effects,
+    )?;
     let consensus_proposal = build_block_proposal_from_state(BlockProposalPlan {
         genesis: &genesis,
         governance: &governance,

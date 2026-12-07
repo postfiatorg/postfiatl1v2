@@ -226,6 +226,7 @@ fn fuzz_transaction_codec(iterations: usize) -> Result<FuzzTargetReport, Box<dyn
     let key_pair = ml_dsa_65_keygen()?;
     let genesis = Genesis::new("postfiat-fuzz");
     let unsigned = UnsignedTransfer {
+        everyday_intent: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(&genesis),
         protocol_version: genesis.protocol_version,
@@ -482,6 +483,7 @@ fn fuzz_fastswap_auxiliary_codecs(iterations: usize) -> Result<FuzzTargetReport,
         terminal_tombstone: None,
     };
     let deposit = FastLaneDepositV1 {
+        everyday_intent: None,
         domain: signed.intent.domain.chain.clone(),
         source_address: signed.intent.party_0.owner_address.clone(),
         source_pubkey: signed.intent.party_0.owner_pubkey.clone(),
@@ -545,6 +547,7 @@ fn fuzz_fastswap_auxiliary_codecs(iterations: usize) -> Result<FuzzTargetReport,
         signature: vec![43; 64],
     };
     let mut holder_permit = FastHolderPermitV1 {
+        recovery_address: None,
         permit_id: FastHolderPermitIdV1::ZERO,
         asset_id: signed.intent.party_0.offered_asset_id,
         owner_pubkey: signed.intent.party_1.owner_pubkey.clone(),
@@ -713,6 +716,7 @@ fn signed_fuzz_fastswap() -> Result<SignedFastSwapIntentV1, Box<dyn Error>> {
         fee_burn_pft: 1,
     };
     let intent = FastSwapIntentV1 {
+        owner_authorities: None,
         domain: FastSwapCommitteeDomainV1 {
             chain: FastSwapChainDomainV1 {
                 chain_id: "postfiat-fuzz-fastswap".to_owned(),
@@ -781,6 +785,8 @@ fn signed_fuzz_atomic_swap() -> Result<SignedAtomicSwapTransaction, Box<dyn Erro
         expires_at_height: 100,
         swap_nonce: repeated_hex('2'),
         leg_0: AtomicSwapLeg {
+            everyday_intent: None,
+            root_authority: None,
             owner: owner_0.clone(),
             recipient: owner_1.clone(),
             issuer: address_from_public_key(&issuer_0_key.public_key),
@@ -790,6 +796,8 @@ fn signed_fuzz_atomic_swap() -> Result<SignedAtomicSwapTransaction, Box<dyn Erro
             fee: 1_000,
         },
         leg_1: AtomicSwapLeg {
+            everyday_intent: None,
+            root_authority: None,
             owner: owner_1.clone(),
             recipient: owner_0.clone(),
             issuer: address_from_public_key(&issuer_1_key.public_key),
@@ -805,12 +813,14 @@ fn signed_fuzz_atomic_swap() -> Result<SignedAtomicSwapTransaction, Box<dyn Erro
     let transaction = SignedAtomicSwapTransaction {
         unsigned,
         authorization_0: AtomicSwapAuthorization {
+            everyday_approval: None,
             owner: owner_0,
             algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
             public_key_hex: bytes_to_hex(&owner_0_key.public_key),
             signature_hex: bytes_to_hex(&signature_0),
         },
         authorization_1: AtomicSwapAuthorization {
+            everyday_approval: None,
             owner: owner_1,
             algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
             public_key_hex: bytes_to_hex(&owner_1_key.public_key),
@@ -915,6 +925,7 @@ fn signed_fuzz_transfer(
 ) -> Result<SignedTransfer, Box<dyn Error>> {
     let public_key_hex = bytes_to_hex(&key_pair.public_key);
     let unsigned = UnsignedTransfer {
+        everyday_intent: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,

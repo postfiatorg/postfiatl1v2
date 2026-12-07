@@ -368,6 +368,8 @@ fn atomic_node_fixture() -> AtomicNodeFixture {
         expires_at_height: 100,
         swap_nonce: "22".repeat(48),
         leg_0: AtomicSwapLeg {
+            everyday_intent: None,
+            root_authority: None,
             owner: owner_0.clone(),
             recipient: owner_1.clone(),
             issuer: asset_0.issuer.clone(),
@@ -377,6 +379,8 @@ fn atomic_node_fixture() -> AtomicNodeFixture {
             fee: 1_000,
         },
         leg_1: AtomicSwapLeg {
+            everyday_intent: None,
+            root_authority: None,
             owner: owner_1.clone(),
             recipient: owner_0.clone(),
             issuer: asset_1.issuer.clone(),
@@ -388,12 +392,14 @@ fn atomic_node_fixture() -> AtomicNodeFixture {
     };
     let mut transaction = SignedAtomicSwapTransaction {
         authorization_0: AtomicSwapAuthorization {
+            everyday_approval: None,
             owner: owner_0,
             algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
             public_key_hex: bytes_to_hex(&owner_0_key.public_key),
             signature_hex: String::new(),
         },
         authorization_1: AtomicSwapAuthorization {
+            everyday_approval: None,
             owner: owner_1,
             algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
             public_key_hex: bytes_to_hex(&owner_1_key.public_key),
@@ -593,7 +599,7 @@ fn atomic_swap_archive_replay_rejects_preactivation_without_mutation() {
         &batch,
         &block,
         &governance,
-        &[],
+        &crate::ShieldedState::empty(),
     )
     .expect_err("preactivation archive swap replayed");
     assert!(error.to_string().contains("atomic_swap_not_active"));
@@ -608,7 +614,7 @@ fn atomic_swap_archive_replay_rejects_preactivation_without_mutation() {
         &batch,
         &block,
         &active_governance,
-        &[],
+        &crate::ShieldedState::empty(),
     )
     .expect("active archive swap failed");
     assert_eq!(receipts.len(), 1);
@@ -1449,7 +1455,7 @@ fn atomic_swap_account_index_emits_two_plain_balance_rows_without_trustline_fiel
     };
     let receipt_map = receipt_by_tx_id(&receipts, &BlockLog { blocks: vec![block.clone()] })
         .expect("receipt map");
-    let rows = account_tx_rows_for_block(None, &block, &archive, &receipt_map)
+    let rows = account_tx_rows_for_block(false, None, &block, &archive, &receipt_map)
         .expect("atomic account rows");
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].transaction_kind, ATOMIC_SWAP_TRANSACTION_KIND);
@@ -1822,6 +1828,8 @@ fn atomic_swap_delta_journal_recovery_never_exposes_a_half_swap() {
         expires_at_height: 100,
         swap_nonce: "22".repeat(48),
         leg_0: AtomicSwapLeg {
+            everyday_intent: None,
+            root_authority: None,
             owner: owner_0_file.address.clone(),
             recipient: owner_1_file.address.clone(),
             issuer: asset_0.issuer.clone(),
@@ -1831,6 +1839,8 @@ fn atomic_swap_delta_journal_recovery_never_exposes_a_half_swap() {
             fee: 10_000,
         },
         leg_1: AtomicSwapLeg {
+            everyday_intent: None,
+            root_authority: None,
             owner: owner_1_file.address.clone(),
             recipient: owner_0_file.address.clone(),
             issuer: asset_1.issuer.clone(),
@@ -1843,6 +1853,7 @@ fn atomic_swap_delta_journal_recovery_never_exposes_a_half_swap() {
     let signing_bytes = unsigned.signing_bytes();
     let transaction = SignedAtomicSwapTransaction {
         authorization_0: AtomicSwapAuthorization {
+            everyday_approval: None,
             owner: owner_0_file.address.clone(),
             algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
             public_key_hex: owner_0_file.public_key_hex.clone(),
@@ -1852,6 +1863,7 @@ fn atomic_swap_delta_journal_recovery_never_exposes_a_half_swap() {
             ),
         },
         authorization_1: AtomicSwapAuthorization {
+            everyday_approval: None,
             owner: owner_1_file.address.clone(),
             algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
             public_key_hex: owner_1_file.public_key_hex.clone(),

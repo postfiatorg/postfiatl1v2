@@ -146,6 +146,7 @@ fn resident_profile_round_certifies_and_delivers_on_keyed_stores() {
         genesis_hash: postfiat_execution::genesis_hash(&genesis),
         protocol_version: genesis.protocol_version,
         root_accounts: true,
+        account_verification_units: genesis.account_verification_units,
     };
     let batch = postfiat_mempool_dag::build_heartbeat_batch(&domain, 1)
         .unwrap()

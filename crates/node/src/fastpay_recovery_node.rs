@@ -669,6 +669,8 @@ struct FastPaySpeculativeEffectV1 {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prior_unwrap_account: Option<postfiat_types::Account>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    prior_issued_line: Option<postfiat_types::TrustLine>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     retained_tip: Option<FastPaySpeculativeTipV1>,
 }
 
@@ -2455,6 +2457,27 @@ fn reserve_fastpay_vote_capacity(
         .map_err(|e| fastpay_invalid_data(format!("FastPay settlement capacity: {e:?}")))
 }
 
+fn check_direct_account_capacity(
+    store: &NodeStore,
+    state: &LoadedFastPayState,
+    signature_hex_len: usize,
+    votes: usize,
+    inputs: &[postfiat_types::OwnedObjectRef],
+) -> io::Result<()> {
+    if state.genesis.root_account_hash.is_some() {
+        let pending = fastpay_pre_state_effects_for_next_block(store, &state.ledger)?;
+        let units = crate::account_block_budget::owner_and_votes(signature_hex_len, votes);
+        crate::account_block_budget::check_direct_capacity(&state.genesis, &pending, units)?;
+        let created = crate::account_block_budget::provisional_object_ids(&state.ledger, &pending)?;
+        if inputs.iter().any(|input| created.contains(&input.id)) {
+            return Err(fastpay_invalid_data(
+                "FastPay input is waiting for its first certified block",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn ensure_fastpay_unanchored_count(pending: usize) -> io::Result<()> {
     if pending >= postfiat_types::MAX_FASTPAY_PRE_STATE_EFFECTS_PER_BLOCK {
         return Err(io::Error::new(
@@ -2531,6 +2554,13 @@ pub fn owned_sign_v3_typed(
         &state.ledger,
         signed.order.recovery.committee_epoch,
         &signed.order.domain.registry_id,
+    )?;
+    check_direct_account_capacity(
+        &store,
+        &state,
+        signed.owner_signature_hex.len(),
+        committee.quorum,
+        &signed.order.inputs,
     )?;
     if height < committee.valid_from_height
         || height > committee.new_orders_through_height
@@ -2622,6 +2652,13 @@ pub fn owned_unwrap_sign_v3(
         &state.ledger,
         signed.order.recovery.committee_epoch,
         &signed.order.domain.registry_id,
+    )?;
+    check_direct_account_capacity(
+        &store,
+        &state,
+        signed.owner_signature_hex.len(),
+        committee.quorum,
+        &signed.order.inputs,
     )?;
     if height < committee.valid_from_height
         || height > committee.new_orders_through_height
@@ -2952,6 +2989,20 @@ fn rollback_fastpay_speculative_effect(
         ));
     }
 
+    let issued = match certificate {
+        postfiat_types::FastPayCertificateV1::Transfer(c) => {
+            c.order.outputs.iter().any(|o| o.asset != "PFT")
+        }
+        postfiat_types::FastPayCertificateV1::Unwrap(c) => c.order.asset != "PFT",
+    };
+    if issued && ledger.everyday_key_owners.is_some() {
+        return rollback_issued_fastpay_effect(ledger, record, certificate);
+    }
+    if record.prior_issued_line.is_some() {
+        return Err(fastpay_invalid_data(
+            "unexpected issued trustline in FastPay journal",
+        ));
+    }
     let mut scratch = LedgerState::empty();
     if ledger.everyday_key_owners.is_some() {
         // Invert the journal using the same account authority as the forward
@@ -2973,20 +3024,13 @@ fn rollback_fastpay_speculative_effect(
                     "FastPay transfer rollback unexpectedly contains account state",
                 ));
             }
-            let order = postfiat_types::OwnedTransferOrder {
-                domain: certificate.order.domain.clone(),
-                inputs: certificate.order.inputs.clone(),
-                outputs: certificate.order.outputs.clone(),
-                fee: certificate.order.fee,
-                nonce: certificate.order.nonce,
-                memos: certificate.order.memos.clone(),
-            };
-            let outcome = postfiat_execution::apply_fastpay_transfer_outputs(
+            let outcome = postfiat_execution::apply_fastpay_transfer_v3_outputs(
                 &mut scratch,
-                &order,
+                &certificate.order,
                 &certificate.owner_pubkey_hex,
                 false,
                 true,
+                None,
             )
             .map_err(|error| {
                 fastpay_invalid_data(format!("FastPay transfer rollback model: {error:?}"))
@@ -3014,22 +3058,13 @@ fn rollback_fastpay_speculative_effect(
             if let Some(account) = &record.prior_unwrap_account {
                 scratch.accounts.push(account.clone());
             }
-            let order = postfiat_types::OwnedUnwrapOrder {
-                domain: certificate.order.domain.clone(),
-                inputs: certificate.order.inputs.clone(),
-                to_address: certificate.order.to_address.clone(),
-                amount: certificate.order.amount,
-                asset: certificate.order.asset.clone(),
-                fee: certificate.order.fee,
-                nonce: certificate.order.nonce,
-                memos: certificate.order.memos.clone(),
-            };
-            let outcome = postfiat_execution::apply_fastpay_unwrap_outputs(
+            let outcome = postfiat_execution::apply_fastpay_unwrap_v3_outputs(
                 &mut scratch,
-                &order,
+                &certificate.order,
                 &certificate.owner_pubkey_hex,
                 false,
                 true,
+                None,
             )
             .map_err(|error| {
                 fastpay_invalid_data(format!("FastPay unwrap rollback model: {error:?}"))
@@ -3065,6 +3100,108 @@ fn rollback_fastpay_speculative_effect(
     }
     restore_fastpay_swap_removed_inputs(&mut ledger.owned_objects, &record.prior_objects)?;
     ledger.fastpay_version_fences.pop();
+    Ok(())
+}
+
+/// Rebuild the complete prior inventory, then replay both currencies before installing it.
+fn rollback_issued_fastpay_effect(
+    ledger: &mut LedgerState,
+    record: &FastPaySpeculativeEffectV1,
+    certificate: &postfiat_types::FastPayCertificateV1,
+) -> io::Result<()> {
+    use postfiat_types::FastPayCertificateV1;
+    let mut prior = ledger.clone();
+    let created = match certificate {
+        FastPayCertificateV1::Transfer(c) => {
+            if record.prior_unwrap_account.is_some() || record.prior_issued_line.is_some() {
+                return Err(fastpay_invalid_data(
+                    "account state in issued FastPay transfer journal",
+                ));
+            }
+            c.order.outputs.len()
+        }
+        FastPayCertificateV1::Unwrap(c) => {
+            let order = &c.order;
+            if ledger.account(&order.to_address) != record.prior_unwrap_account.as_ref() {
+                return Err(fastpay_invalid_data(
+                    "native account changed in issued FastPay unwrap",
+                ));
+            }
+            let matches_line = |line: &postfiat_types::TrustLine| {
+                line.account == order.to_address && line.asset_id == order.asset
+            };
+            if let Some(line) = &record.prior_issued_line {
+                if !matches_line(line) {
+                    return Err(fastpay_invalid_data(
+                        "FastPay prior trustline does not match the order",
+                    ));
+                }
+                let existing = prior
+                    .trustlines
+                    .iter_mut()
+                    .find(|row| matches_line(row))
+                    .ok_or_else(|| {
+                        fastpay_invalid_data("FastPay issued recipient trustline missing")
+                    })?;
+                *existing = line.clone();
+            } else {
+                prior.trustlines.retain(|row| !matches_line(row));
+            }
+            let principal = record
+                .prior_objects
+                .iter()
+                .filter(|i| i.object.asset == order.asset)
+                .try_fold(0u64, |sum, i| sum.checked_add(i.object.value))
+                .ok_or_else(|| fastpay_invalid_data("FastPay issued input overflow"))?;
+            usize::from(principal > order.amount)
+        }
+    };
+    let retained = prior
+        .owned_objects
+        .len()
+        .checked_sub(created)
+        .ok_or_else(|| fastpay_invalid_data("FastPay issued rollback outputs missing"))?;
+    prior.owned_objects.truncate(retained);
+    restore_fastpay_swap_removed_inputs(&mut prior.owned_objects, &record.prior_objects)?;
+    prior.fastpay_version_fences.pop();
+    let mut replay = prior.clone();
+    let height = Some(
+        record
+            .retained_tip
+            .as_ref()
+            .map_or(record.fence.decided_at_height, |tip| tip.height)
+            .saturating_add(1),
+    );
+    let result = match certificate {
+        FastPayCertificateV1::Transfer(c) => postfiat_execution::apply_fastpay_transfer_v3_outputs(
+            &mut replay,
+            &c.order,
+            &c.owner_pubkey_hex,
+            false,
+            true,
+            height,
+        )
+        .map(|_| ()),
+        FastPayCertificateV1::Unwrap(c) => postfiat_execution::apply_fastpay_unwrap_v3_outputs(
+            &mut replay,
+            &c.order,
+            &c.owner_pubkey_hex,
+            false,
+            true,
+            height,
+        )
+        .map(|_| ()),
+    };
+    result.map_err(|error| {
+        fastpay_invalid_data(format!("FastPay issued rollback replay: {error:?}"))
+    })?;
+    replay.fastpay_version_fences.push(record.fence.clone());
+    if replay != *ledger {
+        return Err(fastpay_invalid_data(
+            "FastPay issued rollback replay differs from recorded ledger",
+        ));
+    }
+    *ledger = prior;
     Ok(())
 }
 
@@ -3256,6 +3393,13 @@ pub(super) fn owned_apply_v3_with_result(
         (response, None)
     } else {
         ensure_fastpay_unanchored_count(state.pending_unanchored_count)?;
+        check_direct_account_capacity(
+            &store,
+            &state,
+            certificate.owner_signature_hex.len(),
+            certificate.votes.len(),
+            &certificate.order.inputs,
+        )?;
         let validator_pks = committee.validator_public_keys();
         let context = postfiat_execution::FastPayRecoveryVerificationContext {
             validator_public_keys: &validator_pks,
@@ -3297,6 +3441,7 @@ pub(super) fn owned_apply_v3_with_result(
                 fence: fence.clone(),
                 prior_objects,
                 prior_unwrap_account: None,
+                prior_issued_line: None,
                 retained_tip: None,
             },
             state.cache_key.as_ref(),
@@ -3399,6 +3544,13 @@ pub(super) fn owned_unwrap_apply_v3_with_result(
         (response, None)
     } else {
         ensure_fastpay_unanchored_count(state.pending_unanchored_count)?;
+        check_direct_account_capacity(
+            &store,
+            &state,
+            certificate.owner_signature_hex.len(),
+            certificate.votes.len(),
+            &certificate.order.inputs,
+        )?;
         let validator_pks = committee.validator_public_keys();
         let context = postfiat_execution::FastPayRecoveryVerificationContext {
             validator_public_keys: &validator_pks,
@@ -3411,6 +3563,9 @@ pub(super) fn owned_unwrap_apply_v3_with_result(
         let prior_objects_opt =
             prior_objects_for_fastpay_inputs(&next_ledger, &certificate.order.inputs).ok();
         let prior_unwrap_account = next_ledger.account(&certificate.order.to_address).cloned();
+        let prior_issued_line = next_ledger
+            .trustline_for_account_asset(&certificate.order.to_address, &certificate.order.asset)
+            .cloned();
         let effect = postfiat_execution::apply_owned_unwrap_certificate_v3_with_fee_v1(
             &mut next_ledger,
             &certificate,
@@ -3441,6 +3596,7 @@ pub(super) fn owned_unwrap_apply_v3_with_result(
                 fence: fence.clone(),
                 prior_objects,
                 prior_unwrap_account,
+                prior_issued_line,
                 retained_tip: None,
             },
             state.cache_key.as_ref(),
@@ -3897,6 +4053,7 @@ mod burn5_recovery_tests {
                 fence,
                 prior_objects: prior_objects_for_fastpay_inputs(&ledger, &inputs).unwrap(),
                 prior_unwrap_account: None,
+                prior_issued_line: None,
                 retained_tip: None,
             };
             let original = ledger.clone();

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise three release binaries built with --features new-devnet-accounts."""
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -37,7 +38,7 @@ def round_trip(binaries, directory):
         response = node("rpc", "--request-file", "request")
         write("response", response)
         run("postfiat-rpc-sdk", "validate-response", "--input", "response",
-            "--require-ok", "--request-file", "request")
+            "--require-ok", "--request-file", "request", "--root-accounts")
         return response["result"]
 
     def commit(label):
@@ -47,7 +48,8 @@ def round_trip(binaries, directory):
         assert len(receipts) == 1 and receipts[0]["accepted"], label
         print(f"{label} accepted")
 
-    write("genesis", {"chain_id": "postfiat-local", "protocol_version": 1,
+    wallet("governance-key", "local-governor", "fixture-governor", "governor-public")
+    write("genesis", {"account_governance": {"members": [read("governor-public")], "threshold": 1}, "chain_id": "postfiat-local", "protocol_version": 1,
                       "validator_count": 1, "native_supply_atoms": 1000000000,
                       "replicated_state_v2_activation_height": 0, "root_account_hash": "SHA3-384"})
     node("init", "--genesis-file", "genesis", "--faucet-key-output", directory / "fixture-root")
@@ -62,10 +64,18 @@ def round_trip(binaries, directory):
         signed_file = f"signed-{epoch}"
         wallet("consent", *domain, owner, epoch, key, consent_file)
         operation = {"operation": action + "_everyday_key", **read(consent_file)}
+        if epoch == 0:
+            operation["initial_limit"] = 10_000
         quote = rpc("asset_fee_quote", {"source": owner, "operation_json": json.dumps(operation)})
         assert quote["sequence"] == epoch + 1 and (quote["minimum_fee"] == 0) == (epoch == 1)
         counters = [epoch + 1, epoch] if epoch else []
-        wallet(action, *domain, "fixture-root", consent_file, *counters, quote["minimum_fee"], signed_file)
+        wallet(action, *domain, "fixture-root", consent_file, *counters, quote["minimum_fee"], signed_file,
+               *([operation["initial_limit"]] if epoch == 0 else []))
+        if epoch == 0:
+            edited = read(signed_file)
+            edited["unsigned"]["initial_limit"] += 1
+            run("postfiat-node", "mempool-submit-signed-asset-transaction", "--data-dir", "chain",
+                "--signed-asset-transaction-json", json.dumps(edited), rejected=True, reason="bad_signature")
         rpc("mempool_submit_signed_asset_transaction", {"signed_asset_transaction_json": (directory / signed_file).read_text()})
         commit(action)
 
@@ -86,13 +96,16 @@ def round_trip(binaries, directory):
     assert node_transfer["unsigned"] == read("current-transfer")["unsigned"]
     rpc("mempool_submit_signed_transfer", {"signed_transfer_json": json.dumps(node_transfer)})
     commit("transfer")
+    def meter():
+        return rpc("account", {"address": owner})["root_authority"]["spending"]
+
+    gross = 1000 + quote["minimum_fee"]
+    assert meter() == {"limit": 10_000, "window": 0, "used": gross}
     wallet("everyday", "fixture-everyday-2", "public-2")
     wallet("consent", *domain, owner, 2, "fixture-everyday-2", "paid-consent")
     wallet("replace", *domain, "fixture-root", "paid-consent", 3, 2, 400, "paid-replacement")
     paid = (directory / "paid-replacement").read_text()
-    run("postfiat-node", "mempool-submit-signed-asset-transaction", "--data-dir", "chain",
-        "--signed-asset-transaction-json", paid, rejected=True, reason="insufficient_protection_fees")
-    funding = {"operation": "fund_protection", "funder": owner, "recipient": owner, "amount": 400}
+    funding = {"operation": "fund_protection", "funder": owner, "recipient": owner, "amount": 200}
     quote = rpc("asset_fee_quote", {"source": owner, "operation_json": json.dumps(funding)})
     write("unsigned-funding", {"chain_id": domain[0], "genesis_hash": domain[1],
                                "protocol_version": int(domain[2]), "address_namespace": "postfiat.address.v1",
@@ -107,11 +120,246 @@ def round_trip(binaries, directory):
     commit("fund_protection")
     rpc("mempool_submit_signed_asset_transaction", {"signed_asset_transaction_json": paid})
     commit("paid replacement")
+    gross += 200 + quote["minimum_fee"]
+    assert meter() == {"limit": 10_000, "window": 0, "used": gross}
+    wallet("payment-limit", *domain, "fixture-root", 3, 0, 1000, "guard", 4)
+    rpc("mempool_submit_signed_asset_transaction", {"signed_asset_transaction_json": (directory / "guard").read_text()})
+    tx = {"chain_id": domain[0], "genesis_hash": domain[1], "protocol_version": int(domain[2]),
+          "address_namespace": "postfiat.address.v1", "transaction_kind": "asset_create",
+          "operation": "asset_create", "issuer": owner, "code": "TEST", "version": 1, "precision": 6,
+          "signature_algorithm_id": "ML-DSA-87", "source": owner, "sequence": 3, "fee": 2000}
+    write("ordinary-create", tx)
+    wallet("sign", "asset", "fixture-everyday-2", 4, "ordinary-create", "day-only")
+    run("postfiat-node", "mempool-submit-signed-asset-transaction", "--data-dir", "chain",
+        "--signed-asset-transaction-json", (directory / "day-only").read_text(), rejected=True)
+    tx["sequence"] = 5
+    write("root-create", tx)
+    wallet("approve-business", "fixture-everyday-2", 4, "root-create", "create-approval")
+    wallet("cosign-business", "fixture-root", "create-approval", "dual-create")
+    rpc("mempool_submit_signed_asset_transaction", {"signed_asset_transaction_json": (directory / "dual-create").read_text()})
+    commit("tighten guard")
+    assert meter() == {"limit": 0, "window": 0, "used": gross}
+    commit("dual asset creation")
+    assert meter() == {"limit": 0, "window": 0, "used": gross}
     replay = node("verify-blocks")
-    assert replay["verified"] and replay["block_count"] == 5
+    assert replay["verified"] and replay["block_count"] == 7
     account = rpc("account", {"address": destination})
     assert account["balance"] == 1000
-    print("Replayed five blocks and verified destination balance of 1000 atoms")
+    print("Replayed seven blocks and verified destination balance of 1000 atoms")
+
+    # A bridge simulation has a separate witness and moves bridge-local value.
+    before = rpc("account", {"address": owner})
+    def bridge(kind, name, *arguments, accepted=True):
+        path = name + ".bridge"
+        node("bridge-batch-" + kind, "--domain-id", "example", "--batch-file", path, *arguments)
+        node("propose-batch", "--batch-kind", "bridge", "--batch-file", path, "--proposal-file", name + ".proposal")
+        receipt, = node("apply-bridge-batch", "--batch-file", path)
+        assert receipt["accepted"] == accepted and receipt.get("fee_charged", 0) == 0, receipt["code"]
+        assert rpc("account", {"address": owner}) == before
+        print(name, receipt["code"])
+    bridge("domain", "create-domain", "--inbound-cap", 1000, "--outbound-cap", 1000)
+    move = ["--from", owner, "--to", destination, "--asset-id", "PFT", "--amount", 20]
+    bridge("transfer", "witnessed-transfer", *move, "--witness-id", "first")
+    bridge("pause", "pause-domain")
+    bridge("transfer", "paused-transfer", *move, "--witness-id", "second", accepted=False)
+    replay = node("verify-blocks")
+    assert replay["verified"] and replay["block_count"] == 11
+    print("Replayed four bridge blocks without spending the guarded account or its allowance.")
+
+    holder_display = wallet("create", *domain, "holder-root").strip()
+    holder = holder_display.lower()
+    wallet("everyday", "holder-day", "holder-public")
+    wallet("approve-payment", *domain, "fixture-everyday-2", read("fixture-root")["address"], 4, 6, holder_display, 100_000, 2000, "fund-holder-approval")
+    wallet("cosign-payment", *domain, "fixture-root", "fund-holder-approval", "fund-holder")
+    def submit_asset(path):
+        rpc("mempool_submit_signed_asset_transaction", {"signed_asset_transaction_json": (directory / path).read_text()})
+        commit(path)
+    submit_asset("fund-holder")
+    wallet("consent", *domain, holder, 0, "holder-day", "holder-consent")
+    wallet("appoint", *domain, "holder-root", "holder-consent", 1000, "holder-appointment", 0)
+    submit_asset("holder-appointment")
+    asset = node("issuer-assets", "--issuer", owner)["assets"][0]["asset_id"]
+    def dual_operation(actor, day, root, epoch, sequence, name, fields):
+        write(name + ".unsigned", {"chain_id": domain[0], "genesis_hash": domain[1], "protocol_version": int(domain[2]),
+              "address_namespace": "postfiat.address.v1", "transaction_kind": fields["operation"],
+              "signature_algorithm_id": "ML-DSA-87", "source": actor, "sequence": sequence, "fee": 2000, **fields})
+        wallet("approve-business", day, epoch, name + ".unsigned", name + ".approval")
+        wallet("cosign-business", root, name + ".approval", name)
+        submit_asset(name)
+    dual_operation(holder, "holder-day", "holder-root", 1, 2, "holder-line",
+                   {"operation": "trust_set", "issuer": owner, "asset_id": asset, "account": holder, "limit": 1000, "reserve_paid": 10})
+    dual_operation(owner, "fixture-everyday-2", "fixture-root", 4, 7, "issued-funding",
+                   {"operation": "issued_payment", "from": owner, "to": holder, "issuer": owner, "asset_id": asset, "amount": 80})
+    node("asset-orchard-ingress-create", "--key-file", "holder-day", "--asset-id", asset, "--amount", 20,
+         "--ingress-file", "holder.ingress", "--note-file", directory / "holder.note")
+    wallet("orchard-burn-intent", "holder.ingress", 3, 2000, "holder.burn")
+    wallet("approve-business", "holder-day", 1, "holder.burn", "holder-burn.approval")
+    wallet("cosign-business", "holder-root", "holder-burn.approval", "holder-burn.signed")
+    wallet("assemble-orchard-ingress", "holder.ingress", "holder-burn.signed", "holder.dual")
+    def simulate_ingress(source, name):
+        node("shield-batch-asset-orchard-ingress", "--ingress-file", source, "--batch-file", name)
+        return node("shield-batch-simulate", "--batch-file", name)
+    before_holder = rpc("account", {"address": holder})
+    ordinary = simulate_ingress("holder.ingress", "holder-ordinary.batch")
+    assert not ordinary["all_accepted"] and ordinary["rejection_left_state_unchanged"], ordinary["receipts"]
+    run("postfiat-node", "mempool-submit-signed-asset-transaction", "--data-dir", "chain",
+        "--signed-asset-transaction-json", (directory / "holder-burn.signed").read_text(),
+        rejected=True, reason="orchard_delivery_mismatch")
+    altered = read("holder.dual")
+    encrypted = altered["payload"]["encrypted_output"]
+    altered["payload"]["encrypted_output"] = encrypted[:-2] + ("00" if encrypted[-2:] != "00" else "01")
+    write("holder-altered.ingress", altered)
+    changed = simulate_ingress("holder-altered.ingress", "holder-altered.batch")
+    assert not changed["all_accepted"] and changed["rejection_left_state_unchanged"], changed["receipts"]
+    assert before_holder == rpc("account", {"address": holder})
+    expected = simulate_ingress("holder.dual", "holder-dual.batch")
+    assert expected["all_accepted"], expected["receipts"]
+    oversized = read("holder-dual.batch")
+    oversized["actions"] *= 32  # Each dual burn requires 129 verification units.
+    write("holder-over-budget.batch", oversized)
+    run("postfiat-node", "propose-batch", "--data-dir", "chain", "--batch-kind", "shielded",
+        "--batch-file", "holder-over-budget.batch", "--proposal-file", "over-budget.proposal",
+        rejected=True, reason="exceeds the account verification budget")
+    assert before_holder == rpc("account", {"address": holder})
+    node("propose-batch", "--batch-kind", "shielded", "--batch-file", "holder-dual.batch", "--proposal-file", "holder-dual.proposal")
+    receipt, = node("apply-shield-batch", "--batch-file", "holder-dual.batch")
+    assert receipt["accepted"], receipt
+    after = rpc("account", {"address": holder})
+    assert before_holder["balance"] - after["balance"] == 2000
+    replay = node("verify-blocks")
+    assert replay["verified"] and replay["block_count"] == 16
+    print("Replayed guarded Orchard funding. The signed burn delivered 20 issued atoms and charged 2000 native atoms.")
+
+    # A note holder can exit to a fixed account without changing its account counters.
+    note = directory / "holder.note"
+    run("postfiat-node", "asset-orchard-egress-create", "--data-dir", "chain", "--note-file", note,
+        "--to", holder, "--amount", 21, "--egress-file", "wrong-amount.egress", rejected=True, reason="whole-note")
+    node("asset-orchard-egress-create", "--note-file", note, "--to", holder, "--amount", 20, "--egress-file", "holder.egress")
+    node("shield-batch-asset-orchard-egress", "--egress-file", "holder.egress", "--batch-file", "holder-egress.batch")
+    assert node("shield-batch-simulate", "--batch-file", "holder-egress.batch")["all_accepted"]
+    node("asset-orchard-private-egress-create", "--note-file", note, "--to", holder,
+         "--policy-id", "local-policy", "--disclosure-hash", "34" * 48, "--egress-file", "holder-private.egress")
+    node("shield-batch-asset-orchard-private-egress", "--egress-file", "holder-private.egress", "--batch-file", "holder-private.batch")
+    private = node("shield-batch-simulate", "--batch-file", "holder-private.batch")
+    assert private["all_accepted"], private["receipts"]
+    node("propose-batch", "--batch-kind", "shielded", "--batch-file", "holder-private.batch", "--proposal-file", "private.proposal")
+    receipt, = node("apply-shield-batch", "--batch-file", "holder-private.batch")
+    assert receipt["accepted"] and receipt.get("fee_charged", 0) == 0, receipt
+    spent = node("shield-batch-simulate", "--batch-file", "holder-egress.batch")
+    assert not spent["all_accepted"] and spent["rejection_left_state_unchanged"], spent["receipts"]
+    assert after == rpc("account", {"address": holder})
+    replay = node("verify-blocks")
+    assert replay["verified"] and replay["block_count"] == 17
+    print("Both note exit modes verified. A private proof spent the note once without a native fee or account signature.")
+
+    for height, family, fields in (
+        (18, "escrow", {"recipient": owner, "asset_id": "PFT", "amount": 50, "condition": "unlock",
+                        "finish_after": 20, "cancel_after": 50}),
+        (19, "offer", {"taker_gets_asset_id": asset, "taker_gets_amount": 5,
+                       "taker_pays_asset_id": "PFT", "taker_pays_amount": 50, "expiration_height": 50}),
+    ):
+        operation = {"operation": family + "_create", "owner": holder, **fields}
+        quote = rpc(family + "_fee_quote", {"source": holder, "operation_json": json.dumps(operation)})
+        authority = rpc("account", {"address": holder})["root_authority"]
+        sequence = authority.get("root_sequence", authority["epoch"]) + 1
+        write(family + ".unsigned", {"chain_id": domain[0], "genesis_hash": domain[1],
+              "protocol_version": int(domain[2]), "address_namespace": "postfiat.address.v1",
+              "transaction_kind": operation["operation"], "signature_algorithm_id": "ML-DSA-87",
+              "source": holder, "sequence": sequence, "fee": max(2000, quote["minimum_fee"]), **operation})
+        wallet("approve-object", family, "holder-day", 1, family + ".unsigned", family + ".approval")
+        wallet("cosign-object", family, "holder-root", family + ".approval", family + ".signed")
+        rpc("mempool_submit_signed_" + family + "_transaction",
+            {"signed_" + family + "_transaction_json": (directory / (family + ".signed")).read_text()})
+        commit(operation["operation"])
+        node("account-tx-index-build")
+        row, = node("account-tx", "--address", holder, "--from-height", height, "--to-height", height)["rows"]
+        object_id = hashlib.sha3_384(b"\x0e" + f"postfiat.{family}.v2".encode() + bytes.fromhex(row["tx_id"])).hexdigest()
+        assert row[family + "_id"] == object_id
+        assert node(family + "-info", "--" + family + "-id", object_id)["found"]
+    assert node("verify-blocks")["block_count"] == 19
+    print("Account history returned both created object IDs. Each resolved to the committed object.")
+
+    def governance_fee(label, height, fee):
+        payer = rpc("account", {"address": holder})
+        sequence = payer["sequence"] + 1
+        epoch = payer["root_authority"]["epoch"]
+        wallet("governance-policy", *domain, 1, height, height + 1, "-", label + ".policy")
+        wallet("governance-relay-fee", *domain, "holder-day", holder, epoch, sequence, fee,
+               label + ".policy", label + ".fee")
+        wallet("governance-sign", *domain, "fixture-governor", "local-governor", 0,
+               label + ".fee", label + ".signed")
+        return payer
+
+    before = governance_fee("zero-allowance", 20, 500)
+    run("postfiat-node", "propose-batch", "--data-dir", "chain", "--batch-kind", "governance",
+        "--batch-file", "zero-allowance.signed", "--proposal-file", "zero.proposal",
+        rejected=True, reason="guard_limit_exceeded")
+    assert rpc("account", {"address": holder}) == before
+    authority = before["root_authority"]
+    wallet("payment-limit", *domain, "holder-root", authority["epoch"], 500, 2000, "relay-allowance",
+           authority.get("root_sequence", authority["epoch"]) + 1)
+    submit_asset("relay-allowance")
+    before = governance_fee("permitted-relay", 21, 500)
+    governance_fee("underpriced", 21, 5)
+    run("postfiat-node", "propose-batch", "--data-dir", "chain", "--batch-kind", "governance",
+        "--batch-file", "underpriced.signed", "--proposal-file", "underpriced.proposal",
+        rejected=True, reason="below signed size and verification minimum")
+    assert rpc("account", {"address": holder}) == before
+    unsigned_fee = read("permitted-relay.signed")
+    fee_terms = unsigned_fee["root_approval"]["relay_fee"]
+    witness = fee_terms["signature_hex"]
+    fee_terms["signature_hex"] = ("1" if witness[0] == "0" else "0") + witness[1:]
+    write("unapproved.relay", unsigned_fee)
+    run("postfiat-node", "propose-batch", "--data-dir", "chain", "--batch-kind", "governance",
+        "--batch-file", "unapproved.relay", "--proposal-file", "unapproved.proposal",
+        rejected=True, reason="invalid governance relay fee signature")
+    assert rpc("account", {"address": holder}) == before
+    changed = read("permitted-relay.signed")
+    changed["root_approval"]["relay_fee"]["fee"] -= 1
+    write("changed.relay", changed)
+    run("postfiat-node", "apply-governance-batch", "--data-dir", "chain",
+        "--batch-file", "changed.relay", rejected=True)
+    assert rpc("account", {"address": holder}) == before
+    node("propose-batch", "--batch-kind", "governance", "--batch-file", "permitted-relay.signed",
+         "--proposal-file", "fee.proposal")
+    receipt, = node("apply-governance-batch", "--batch-file", "permitted-relay.signed")
+    after = rpc("account", {"address": holder})
+    assert receipt["accepted"] and receipt["fee_charged"] == receipt["fee_burned"] == 500
+    assert after["sequence"] == before["sequence"] + 1 and after["balance"] == before["balance"] - 500
+    assert after["root_authority"]["spending"]["used"] == before["root_authority"]["spending"]["used"] + 500
+    run("postfiat-node", "apply-governance-batch", "--data-dir", "chain", "--batch-file",
+        "permitted-relay.signed", rejected=True)
+    assert rpc("account", {"address": holder}) == after
+    replay = node("verify-blocks")
+    assert replay["verified"] and replay["block_count"] == 21
+    print("The governance fee payer authorized 500 atoms. The node burned them once and replayed all 21 blocks.")
+
+    # On the first retired block a root relay advances only the root counter.
+    write("same-roster", read("genesis")["account_governance"])
+    wallet("governance-policy", *domain, 2, 22, "-", "same-roster", "roster.policy", 23, "-")
+    authority = after["root_authority"]
+    epoch = authority["epoch"]
+    root_sequence = authority.get("root_sequence", epoch) + 1
+    for command, key, sequence, name in (
+            ("governance-relay-fee", "holder-day", after["sequence"] + 1, "retired-payer"),
+            ("governance-recover-fee", "holder-root", root_sequence, "root-payer")):
+        wallet(command, *domain, key, holder, epoch, sequence, 1000, "roster.policy", name + ".fee")
+        wallet("governance-sign", *domain, "fixture-governor", "local-governor", 0, name + ".fee", name + ".signed")
+    run("postfiat-node", "propose-batch", "--data-dir", "chain", "--batch-kind", "governance",
+        "--batch-file", "retired-payer.signed", "--proposal-file", "retired.proposal",
+        rejected=True, reason="governance relay suite retired")
+    assert rpc("account", {"address": holder}) == after
+    node("propose-batch", "--batch-kind", "governance", "--batch-file", "root-payer.signed",
+         "--proposal-file", "root-payer.proposal")
+    receipt, = node("apply-governance-batch", "--batch-file", "root-payer.signed")
+    assert receipt["accepted"] and receipt["fee_charged"] == receipt["fee_burned"] == 1000
+    assert 2 * 128 < receipt["minimum_fee"] <= 1000
+    recovered = rpc("account", {"address": holder})
+    assert recovered["balance"] == after["balance"] - 1000 and recovered["sequence"] == after["sequence"]
+    assert recovered["root_authority"]["root_sequence"] == root_sequence
+    assert recovered["root_authority"]["spending"] == after["root_authority"]["spending"]
+    assert node("verify-blocks")["block_count"] == 22
+    print("Replayed the first retired height with a root-paid governance relay and an unchanged everyday meter.")
 
 
 if __name__ == "__main__":

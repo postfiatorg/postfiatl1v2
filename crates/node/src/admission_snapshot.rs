@@ -57,7 +57,7 @@ fn ordinary_pending(state: &MempoolState) -> MempoolState {
     let mut ordinary = state.clone();
     ordinary
         .pending_asset_transactions
-        .retain(|e| !e.transaction.unsigned.operation.is_root_control());
+        .retain(|e| !e.transaction.unsigned.uses_root_authority());
     ordinary
 }
 
@@ -85,6 +85,7 @@ struct EscrowPrefix {
 struct SenderPending {
     count: u64,
     sequences: HashSet<u64>,
+    root_sequences: HashSet<u64>,
     max_sequence: u64,
     swap: bool,
 }
@@ -100,9 +101,13 @@ impl AdmissionSnapshot {
     fn new(path: &Path, state: Arc<MempoolState>, file: AdmissionMempoolFile) -> Self {
         let mut senders = HashMap::<String, SenderPending>::new();
         let mut ids = HashSet::new();
-        let mut add = |sender: &str, sequence, swap, count| {
+        let mut add = |sender: &str, sequence, swap, count, root| {
             let item = senders.entry(sender.to_owned()).or_default();
             item.count += count;
+            if root {
+                item.root_sequences.insert(sequence);
+                return;
+            }
             item.sequences.insert(sequence);
             item.max_sequence = item.max_sequence.max(sequence);
             item.swap |= swap;
@@ -114,6 +119,7 @@ impl AdmissionSnapshot {
                 e.transfer.unsigned.sequence,
                 false,
                 1,
+                false,
             );
         }
         for e in &state.pending_payment_v2 {
@@ -123,6 +129,7 @@ impl AdmissionSnapshot {
                 e.payment.unsigned.sequence,
                 false,
                 1,
+                false,
             );
         }
         macro_rules! source_family {
@@ -134,20 +141,21 @@ impl AdmissionSnapshot {
                         e.transaction.unsigned.sequence,
                         false,
                         1,
+                        e.transaction.unsigned.root_business.is_some(),
                     );
                 }
             };
         }
         for e in &state.pending_asset_transactions {
             ids.insert(e.tx_id.clone());
-            if !e.transaction.unsigned.operation.is_root_control() {
-                add(
-                    &e.transaction.unsigned.source,
-                    e.transaction.unsigned.sequence,
-                    false,
-                    1,
-                );
-            }
+            let root = e.transaction.unsigned.uses_root_authority();
+            add(
+                &e.transaction.unsigned.source,
+                e.transaction.unsigned.sequence,
+                false,
+                u64::from(!e.transaction.unsigned.operation.is_key_edit()),
+                root,
+            );
         }
         source_family!(&state.pending_escrow_transactions);
         source_family!(&state.pending_nft_transactions);
@@ -156,8 +164,14 @@ impl AdmissionSnapshot {
             ids.insert(e.tx_id.clone());
             let a = &e.transaction.unsigned.leg_0;
             let b = &e.transaction.unsigned.leg_1;
-            add(&a.owner, a.sequence, true, 1);
-            add(&b.owner, b.sequence, true, u64::from(a.owner != b.owner));
+            add(&a.owner, a.sequence, true, 1, a.root_authority.is_some());
+            add(
+                &b.owner,
+                b.sequence,
+                true,
+                u64::from(a.owner != b.owner),
+                b.root_authority.is_some(),
+            );
         }
         for e in &state.pending_fastlane_primary {
             ids.insert(e.tx_id.clone());
@@ -167,12 +181,14 @@ impl AdmissionSnapshot {
                     signed.deposit.sequence,
                     false,
                     1,
+                    signed.algorithm_id == postfiat_types::root_accounts::ROOT.algorithm_id(),
                 ),
                 postfiat_types::FastLanePrimaryOperationV1::OwnedDeposit { signed } => add(
                     &signed.deposit.source_address,
                     signed.deposit.sequence,
                     false,
                     1,
+                    signed.algorithm_id == postfiat_types::root_accounts::ROOT.algorithm_id(),
                 ),
                 _ => {}
             }
@@ -196,7 +212,7 @@ impl AdmissionSnapshot {
     pub fn next_sequence(&self, sender: &str, committed: u64) -> io::Result<u64> {
         self.senders
             .get(sender)
-            .map_or(committed, |s| s.max_sequence)
+            .map_or(committed, |s| s.max_sequence.max(committed))
             .checked_add(1)
             .ok_or_else(|| {
                 io::Error::new(
@@ -268,6 +284,15 @@ impl AdmissionSnapshot {
             .get(sender)
             .is_some_and(|s| s.sequences.contains(&sequence))
     }
+    pub fn has_account_sequence(&self, sender: &str, sequence: u64, root: bool) -> bool {
+        if root {
+            return self
+                .senders
+                .get(sender)
+                .is_some_and(|s| s.root_sequences.contains(&sequence));
+        }
+        self.has_sender_sequence(sender, sequence)
+    }
     pub fn limit_refusal(&self, sender: &str) -> Option<(io::ErrorKind, &'static str, String)> {
         crate::mempool_proposals::admission_limit_refusal(
             self.ordinary_count,
@@ -332,7 +357,7 @@ impl AdmissionSnapshot {
                     for control in self
                         .pending_asset_transactions
                         .iter()
-                        .filter(|e| e.transaction.unsigned.operation.is_root_control())
+                        .filter(|e| e.transaction.unsigned.uses_root_authority())
                     {
                         crate::mempool_pending_view::run_entries(
                             std::slice::from_ref(control),

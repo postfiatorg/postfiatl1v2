@@ -136,8 +136,13 @@ fn tx_finality_from_store(
         };
 
     let proof_id = tx_finality_proof_id(&genesis, &receipt, receipt_index, &block)?;
-    let transaction_rows =
-        tx_finality_transaction_rows(&store, &block, &tx_id, |block| history.receipts_of(block));
+    let transaction_rows = tx_finality_transaction_rows(
+        &store,
+        genesis.root_account_hash.is_some(),
+        &block,
+        &tx_id,
+        |block| history.receipts_of(block),
+    );
     Ok(TxFinalityReport {
         schema: "postfiat-tx-finality-v1".to_string(),
         proof_id,
@@ -461,6 +466,7 @@ fn keyed_finality_history(store: &NodeStore, tx_id: &str) -> io::Result<Option<F
 /// pruned payload) leaves the list empty instead of failing the lookup.
 fn tx_finality_transaction_rows(
     store: &NodeStore,
+    account_profile: bool,
     block: &BlockRecord,
     tx_id: &str,
     receipts_of: impl FnOnce(&BlockRecord) -> io::Result<HashMap<String, Receipt>>,
@@ -481,9 +487,15 @@ fn tx_finality_transaction_rows(
     let Ok(ledger) = fastpay_index_ledger(store, block) else {
         return Vec::new();
     };
-    account_tx_rows_for_archived_block(ledger.as_ref(), block, &archive_entry, &receipt_by_tx)
-        .map(|rows| rows.into_iter().filter(|row| row.tx_id == tx_id).collect())
-        .unwrap_or_default()
+    account_tx_rows_for_archived_block(
+        account_profile,
+        ledger.as_ref(),
+        block,
+        &archive_entry,
+        &receipt_by_tx,
+    )
+    .map(|rows| rows.into_iter().filter(|row| row.tx_id == tx_id).collect())
+    .unwrap_or_default()
 }
 
 fn read_archived_batch_for_block(
@@ -744,6 +756,7 @@ fn account_tx_scan(
         }
         archive_lookup_count = archive_lookup_count.saturating_add(1);
         let matching = account_tx_rows_for_block(
+            genesis.root_account_hash.is_some(),
             fastpay_index_ledger(store, block)?.as_ref(),
             block,
             &archive,
@@ -899,6 +912,7 @@ fn account_tx_indexes_batch_kind(batch_kind: &str) -> bool {
 /// The `account_tx` rows of one block. The disk index, the index rebuild, the
 /// archive scan and `tx` all build rows through this function.
 fn account_tx_rows_for_block(
+    account_profile: bool,
     ledger: Option<&LedgerState>,
     block: &BlockRecord,
     archive: &BatchArchive,
@@ -916,7 +930,13 @@ fn account_tx_rows_for_block(
                     ),
                 )
             })?;
-        account_tx_rows_for_archived_block(ledger, block, archive_entry, receipt_by_tx)?
+        account_tx_rows_for_archived_block(
+            account_profile,
+            ledger,
+            block,
+            archive_entry,
+            receipt_by_tx,
+        )?
     } else {
         account_tx_rows_for_fastpay_effects(ledger, block)?
     };
@@ -925,17 +945,21 @@ fn account_tx_rows_for_block(
 }
 
 fn account_tx_rows_for_archived_block(
+    account_profile: bool,
     ledger: Option<&LedgerState>,
     block: &BlockRecord,
     archive_entry: &BatchArchiveEntry,
     receipt_by_tx: &HashMap<&str, &Receipt>,
 ) -> io::Result<Vec<AccountTxRow>> {
     let mut rows = match block.header.batch_kind.as_str() {
-        BATCH_KIND_TRANSPARENT => {
-            account_tx_rows_for_transparent_batch(block, archive_entry, receipt_by_tx)?
-        }
+        BATCH_KIND_TRANSPARENT => account_tx_rows_for_transparent_batch(
+            account_profile,
+            block,
+            archive_entry,
+            receipt_by_tx,
+        )?,
         BATCH_KIND_SHIELDED => {
-            account_tx_rows_for_shielded_batch(block, archive_entry, receipt_by_tx)?
+            account_tx_rows_for_shielded_batch(account_profile, block, archive_entry, receipt_by_tx)?
         }
         _ => Vec::new(),
     };
@@ -1047,6 +1071,21 @@ fn account_tx_rows_for_fastpay_effects(
 ) -> io::Result<Vec<AccountTxRow>> {
     let mut rows = Vec::new();
     for (effect_index, effect) in block.fastpay_pre_state_effects.iter().enumerate() {
+        let effect_index = match &effect.decision {
+            postfiat_types::FastPayRecoveryDecisionV1::Confirmed { order_digest, .. }
+                if effect
+                    .certificate
+                    .as_ref()
+                    .is_some_and(|c| c.recovery().owner_key_epoch.is_some()) =>
+            {
+                block
+                    .receipt_ids
+                    .iter()
+                    .position(|id| id == order_digest)
+                    .unwrap_or(effect_index)
+            }
+            _ => effect_index,
+        };
         rows.extend(account_tx_rows_for_fastpay_effect(
             ledger,
             block,
@@ -1238,11 +1277,16 @@ struct ShieldedWithdrawalCredit {
 /// `asset_orchard_private_egress_v1`. `transaction_index` is the action index,
 /// which is also the action's receipt index in the block.
 fn account_tx_rows_for_shielded_batch(
+    account_profile: bool,
     block: &BlockRecord,
     archive_entry: &BatchArchiveEntry,
     receipt_by_tx: &HashMap<&str, &Receipt>,
 ) -> io::Result<Vec<AccountTxRow>> {
     let batch: ShieldedBatchActionsView = parse_archived_payload(block, archive_entry)?;
+    let direct: BTreeSet<&str> = block.fastpay_pre_state_effects.iter().filter_map(|effect| match &effect.decision {
+        postfiat_types::FastPayRecoveryDecisionV1::Confirmed {order_digest,..} if account_profile => Some(order_digest.as_str()), _=>None
+    }).collect();
+    let positions = block.receipt_ids.iter().enumerate().filter(|(_,id)|!direct.contains(id.as_str())).collect::<Vec<_>>();
     let mut rows = Vec::new();
     for (action_index, action) in batch.actions.iter().enumerate() {
         let pq = action.get("kind").and_then(|k| k.as_str()) == Some("pq_payment_v1");
@@ -1250,7 +1294,7 @@ fn account_tx_rows_for_shielded_batch(
         if withdrawal.is_none() && !pq {
             continue;
         }
-        let tx_id = block.receipt_ids.get(action_index).ok_or_else(|| {
+        let (receipt_index, tx_id) = positions.get(action_index).copied().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -1266,7 +1310,7 @@ fn account_tx_rows_for_shielded_batch(
                 block_height: block.header.height,
                 batch_kind: block.header.batch_kind.clone(),
                 batch_id: block.header.batch_id.clone(),
-                transaction_index: action_index as u64,
+                transaction_index: receipt_index as u64,
                 transaction_kind: kind.to_owned(),
                 from_address: from,
                 to_address: to,
@@ -1445,19 +1489,43 @@ fn account_tx_key_is_clean(value: &str) -> bool {
 }
 
 fn is_lower_hex_of_len(value: &str, len: usize) -> bool {
-    value.len() == len && value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    value.len() == len
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn account_tx_rows_for_transparent_batch(
+    account_profile: bool,
     block: &BlockRecord,
     archive_entry: &BatchArchiveEntry,
     receipt_by_tx: &HashMap<&str, &Receipt>,
 ) -> io::Result<Vec<AccountTxRow>> {
     let batch: TransactionBatch = parse_archived_payload(block, archive_entry)?;
+    let positions = account_profile.then(|| {
+        block
+            .receipt_ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| (id.as_str(), index))
+            .collect::<HashMap<_, _>>()
+    });
+    let receipt_position = |payload_index: usize, id: &str| -> io::Result<usize> {
+        match &positions {
+            None => Ok(payload_index),
+            Some(index) => index.get(id).copied().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("missing ordered receipt for {id}"),
+                )
+            }),
+        }
+    };
     let mut rows = Vec::new();
     for (transaction_index, transfer) in batch.transactions.iter().enumerate() {
         let unsigned = &transfer.unsigned;
         let expected_tx_id = transfer_tx_id(transfer);
+        let transaction_index = receipt_position(transaction_index, &expected_tx_id)?;
         let tx_id = block.receipt_ids.get(transaction_index).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1517,6 +1585,7 @@ fn account_tx_rows_for_transparent_batch(
         let transaction_index = batch.transactions.len().saturating_add(payment_index);
         let unsigned = &payment.unsigned;
         let expected_tx_id = payment_v2_tx_id(payment);
+        let transaction_index = receipt_position(transaction_index, &expected_tx_id)?;
         let tx_id = block.receipt_ids.get(transaction_index).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1580,6 +1649,7 @@ fn account_tx_rows_for_transparent_batch(
             .saturating_add(asset_index);
         let unsigned = &transaction.unsigned;
         let expected_tx_id = asset_transaction_tx_id(transaction);
+        let transaction_index = receipt_position(transaction_index, &expected_tx_id)?;
         let tx_id = block.receipt_ids.get(transaction_index).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1651,6 +1721,10 @@ fn account_tx_rows_for_transparent_batch(
                 Some(operation.issuer.clone()),
                 None,
                 None,
+            ),
+            AssetTransactionOperation::RecoverOwnedObject(op) => (op.account.clone(), op.account.clone(), op.amount, None, None, None, None),
+            AssetTransactionOperation::RootPayment(op) => (
+                op.account.clone(), op.recipient.clone(), op.amount, None, None, None, None,
             ),
             AssetTransactionOperation::SetFastPayGuard(op) => (
                 unsigned.source.clone(),
@@ -2219,6 +2293,7 @@ fn account_tx_rows_for_transparent_batch(
             .saturating_add(batch.asset_transactions.len())
             .saturating_add(swap_index);
         let expected_tx_id = atomic_swap_transaction_tx_id(transaction);
+        let transaction_index = receipt_position(transaction_index, &expected_tx_id)?;
         let tx_id = block.receipt_ids.get(transaction_index).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -2290,6 +2365,7 @@ fn account_tx_rows_for_transparent_batch(
             .saturating_add(escrow_index);
         let unsigned = &transaction.unsigned;
         let expected_tx_id = escrow_transaction_tx_id(transaction);
+        let transaction_index = receipt_position(transaction_index, &expected_tx_id)?;
         let tx_id = block.receipt_ids.get(transaction_index).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -2311,11 +2387,12 @@ fn account_tx_rows_for_transparent_batch(
         let (from_address, to_address, amount, asset_id, escrow_id, condition_hash) =
             match &unsigned.operation {
                 EscrowTransactionOperation::EscrowCreate(operation) => {
-                    let escrow_id = postfiat_types::escrow_id(
-                        &unsigned.chain_id,
-                        &operation.owner,
-                        unsigned.sequence,
-                    )
+                    let escrow_id = match transaction.account_intent() {
+                        Some(intent) => intent.object_id(b"postfiat.escrow.v2"),
+                        None => postfiat_types::escrow_id(
+                            &unsigned.chain_id, &operation.owner, unsigned.sequence,
+                        ),
+                    }
                     .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
                     let condition_hash = if operation.condition.is_empty() {
                         None
@@ -2409,6 +2486,7 @@ fn account_tx_rows_for_transparent_batch(
             .saturating_add(nft_index);
         let unsigned = &transaction.unsigned;
         let expected_tx_id = nft_transaction_tx_id(transaction);
+        let transaction_index = receipt_position(transaction_index, &expected_tx_id)?;
         let tx_id = block.receipt_ids.get(transaction_index).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -2524,6 +2602,7 @@ fn account_tx_rows_for_transparent_batch(
             .saturating_add(offer_index);
         let unsigned = &transaction.unsigned;
         let expected_tx_id = offer_transaction_tx_id(transaction);
+        let transaction_index = receipt_position(transaction_index, &expected_tx_id)?;
         let tx_id = block.receipt_ids.get(transaction_index).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -2544,9 +2623,13 @@ fn account_tx_rows_for_transparent_batch(
         }
         let (from_address, to_address, amount, asset_id, offer_id, tx_role) = match &unsigned.operation {
             OfferTransactionOperation::OfferCreate(operation) => {
-                let offer_id =
-                    postfiat_types::offer_id(&unsigned.chain_id, &operation.owner, unsigned.sequence)
-                        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                let offer_id = match transaction.account_intent() {
+                    Some(intent) => intent.object_id(b"postfiat.offer.v2"),
+                    None => postfiat_types::offer_id(
+                        &unsigned.chain_id, &operation.owner, unsigned.sequence,
+                    ),
+                }
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
                 let asset_id =
                     if operation.taker_gets_asset_id != postfiat_execution::NATIVE_PFT_ESCROW_ASSET_ID
                     {

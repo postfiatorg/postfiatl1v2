@@ -445,7 +445,7 @@ impl RpcRequest {
                     (METHOD_MEMPOOL_SUBMIT_SIGNED_ASSET_TRANSACTION | "mempool_submit_signed_asset_transaction_finality", "signed_asset_transaction_json")) {
                 MAX_PROFILE_COMMITTEE_FRAME_BYTES
             } else if committee_payload { MAX_PROFILE_COMMITTEE_PARAM_BYTES }
-                else { profile_param_limit(&self.method, key, root_accounts) };
+                else { profile_param_limit(&self.method, key, value, root_accounts) };
             validate_param_value(max_bytes, key, value)?;
         }
         Ok(())
@@ -2806,7 +2806,9 @@ fn validate_protocol_string_len(field: &'static str, value: &str) -> Result<(), 
 }
 
 fn max_rpc_param_string_bytes(method: &str, key: &str) -> usize {
-    if key == "operation_json" {
+    if cfg!(feature = "new-devnet-accounts") && method == "owned_objects" && key == "owner_public_key_hex" {
+        postfiat_types::root_accounts::object_key::max_descriptor_bytes() * 2
+    } else if key == "operation_json" {
         MAX_RPC_ASSET_OPERATION_JSON_BYTES
     } else if key == "signed_asset_transaction_json" {
         MAX_RPC_SIGNED_ASSET_TRANSACTION_JSON_BYTES
@@ -2892,7 +2894,44 @@ fn contains_key_material_marker(value: &str) -> bool {
     .any(|marker| value.contains(marker))
 }
 
-fn profile_param_limit(method: &str, key: &str, root_accounts: bool) -> usize {
+/// Extra space in a selected-profile envelope belongs to complete hash witnesses.
+fn signed_account_param_limit(key: &str, value: &str) -> Option<usize> {
+    let base = match key {
+        "signed_asset_transaction_json" => MAX_RPC_SIGNED_ASSET_TRANSACTION_JSON_BYTES,
+        "signed_escrow_transaction_json" | "signed_offer_transaction_json"
+        | "signed_nft_transaction_json" | "signed_atomic_swap_transaction_json" => MAX_RPC_SIGNED_TRANSFER_JSON_BYTES,
+        _ => return None,
+    };
+    let width = 2 * postfiat_types::root_accounts::ROOT.signature_len();
+    let swap = key == "signed_atomic_swap_transaction_json";
+    if value.len() <= base || value.len() > base + width * if swap { 4 } else { 2 } {
+        return Some(base);
+    }
+    let Ok(tx) = serde_json::from_str::<Value>(value) else { return Some(base); };
+    let witness = |signature: &Value| {
+        usize::from(signature.as_str().is_some_and(|s| s.len() == width && s.bytes().all(|b| b.is_ascii_hexdigit()))) * width
+    };
+    let root = postfiat_types::root_accounts::ROOT.algorithm_id();
+    let extra = if swap {
+        [("leg_0", "authorization_0"), ("leg_1", "authorization_1")].iter().map(|&(leg, slot)| {
+            let auth = &tx[slot];
+            if tx["unsigned"][leg]["root_authority"].is_object() && auth["algorithm_id"].as_str() == Some(root) {
+                witness(&auth["signature_hex"]) + witness(&auth["everyday_approval"])
+            } else { 0 }
+        }).sum()
+    } else if tx["unsigned"]["root_business"].is_object() && tx["algorithm_id"].as_str() == Some(root) {
+        witness(&tx["signature_hex"]) + witness(&tx["unsigned"]["root_business"]["everyday_approval"])
+    } else { 0 };
+    Some(base + extra)
+}
+
+fn profile_param_limit(method: &str, key: &str, value: &Value, root_accounts: bool) -> usize {
+    if let Some(limit) = (cfg!(feature = "new-devnet-accounts") && root_accounts)
+        .then(|| value.as_str().and_then(|s| signed_account_param_limit(key, s)))
+        .flatten()
+    {
+        return limit;
+    }
     if root_accounts && matches!(key, "order_json" | "cert_json" | "order_json_gzip_base64" | "fastlane_primary_json") {
         MAX_RPC_FASTLANE_PRIMARY_JSON_BYTES
     } else if cfg!(feature = "new-devnet-accounts") && root_accounts && matches!(
@@ -2900,7 +2939,7 @@ fn profile_param_limit(method: &str, key: &str, root_accounts: bool) -> usize {
         (METHOD_OWNED_OBJECTS, "owner_public_key_hex") | (METHOD_FASTSWAP_OBJECTS, "owner_pubkey")
             | ("fastpay_fee_quote", "owner_pubkey_hex")
     ) {
-        postfiat_types::root_accounts::EVERYDAY.public_key_len() * 2
+        postfiat_types::root_accounts::object_key::max_descriptor_bytes() * 2
     } else {
         max_rpc_param_string_bytes(method, key)
     }
@@ -3892,7 +3931,7 @@ fn validate_mempool_submit_signed_asset_transaction_request_params(
 ) -> Result<(), RpcRequestValidationError> {
     let params = request_params(params)?;
     require_only_params(params, &["signed_asset_transaction_json"])?;
-    string_param(params, "signed_asset_transaction_json")?;
+    nonempty_string_param(params, "signed_asset_transaction_json")?;
     Ok(())
 }
 
@@ -3901,7 +3940,7 @@ fn validate_mempool_submit_signed_escrow_transaction_request_params(
 ) -> Result<(), RpcRequestValidationError> {
     let params = request_params(params)?;
     require_only_params(params, &["signed_escrow_transaction_json"])?;
-    string_param(params, "signed_escrow_transaction_json")?;
+    nonempty_string_param(params, "signed_escrow_transaction_json")?;
     Ok(())
 }
 
@@ -3910,7 +3949,7 @@ fn validate_mempool_submit_signed_nft_transaction_request_params(
 ) -> Result<(), RpcRequestValidationError> {
     let params = request_params(params)?;
     require_only_params(params, &["signed_nft_transaction_json"])?;
-    string_param(params, "signed_nft_transaction_json")?;
+    nonempty_string_param(params, "signed_nft_transaction_json")?;
     Ok(())
 }
 
@@ -3919,7 +3958,7 @@ fn validate_mempool_submit_signed_offer_transaction_request_params(
 ) -> Result<(), RpcRequestValidationError> {
     let params = request_params(params)?;
     require_only_params(params, &["signed_offer_transaction_json"])?;
-    string_param(params, "signed_offer_transaction_json")?;
+    nonempty_string_param(params, "signed_offer_transaction_json")?;
     Ok(())
 }
 
@@ -4766,9 +4805,8 @@ fn validate_market_ops_status_request_params(
 }
 
 fn owned_key_hex_width(received: usize) -> usize {
-    let everyday = postfiat_types::root_accounts::EVERYDAY.public_key_len() * 2;
-    if cfg!(feature = "new-devnet-accounts") && received == everyday {
-        everyday
+    if received.is_multiple_of(2) && (postfiat_types::root_accounts::everyday_scheme_for_key_width(received / 2).is_some() || postfiat_types::root_accounts::object_key::ObjectKey::encoded_width(received / 2)) {
+        received
     } else {
         OWNED_OWNER_PUBLIC_KEY_HEX_LEN
     }

@@ -41,6 +41,7 @@ fn sign_atomic_swap(
     SignedAtomicSwapTransaction {
         unsigned,
         authorization_0: AtomicSwapAuthorization {
+            everyday_approval: None,
             owner: owner_0,
             algorithm_id: fixture_algorithm().into(),
             public_key_hex: fixture_public(owner_0_key),
@@ -50,6 +51,7 @@ fn sign_atomic_swap(
             ),
         },
         authorization_1: AtomicSwapAuthorization {
+            everyday_approval: None,
             owner: owner_1,
             algorithm_id: fixture_algorithm().into(),
             public_key_hex: fixture_public(owner_1_key),
@@ -224,6 +226,8 @@ fn atomic_execution_fixture() -> AtomicExecutionFixture {
             expires_at_height: 100,
             swap_nonce: "33".repeat(48),
             leg_0: AtomicSwapLeg {
+                everyday_intent: None,
+                root_authority: None,
                 owner: owner_0.clone(),
                 recipient: owner_1.clone(),
                 issuer: asset_0.issuer.clone(),
@@ -233,6 +237,8 @@ fn atomic_execution_fixture() -> AtomicExecutionFixture {
                 fee: fee_0,
             },
             leg_1: AtomicSwapLeg {
+                everyday_intent: None,
+                root_authority: None,
                 owner: owner_1.clone(),
                 recipient: owner_0.clone(),
                 issuer: asset_1.issuer.clone(),
@@ -554,6 +560,7 @@ fn fastswap_prefunded_effects_match_w6_asset_deltas_for_the_same_trade() {
         fee_burn_pft: 1,
     };
     let intent = postfiat_types::FastSwapIntentV1 {
+        owner_authorities: None,
         domain: domain.clone(),
         policy_hash: policy.policy_hash,
         rfq_hash: FastSwapRfqHashV1([43; 48]),
@@ -1131,4 +1138,96 @@ fn atomic_swap_requires_current_exact_price_nav_envelope_without_mutation() {
     assert_eq!(receipt.code, "wrong_market_envelope");
     assert!(receipt.message.contains("has no finalized market-ops envelope"));
     assert_eq!(absent_exact_ledger, before);
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+fn swap_owners_choose_independent_spending_authorities() {
+    use postfiat_crypto_provider::signature;
+    use postfiat_types::{RootBusinessAuthorization, SwapRootAuthority};
+    use postfiat_types::root_accounts::{EVERYDAY, ROOT};
+    if !root_fixture_enabled() { return; }
+    let fixture = atomic_execution_fixture();
+    let ordinary = &fixture.transaction;
+    let keys = [&fixture.owner_0_key, &fixture.owner_1_key];
+    for modes in [
+        [Some(SwapRootAuthority::Dual { epoch: 1 }), None],
+        [None, Some(SwapRootAuthority::Dual { epoch: 1 })],
+        [Some(SwapRootAuthority::Dual { epoch: 1 }); 2],
+        [Some(SwapRootAuthority::Recovery { epoch: 1 }); 2],
+    ] {
+        let mut ledger = fixture.ledger.clone();
+        let mut tx = ordinary.clone();
+        if matches!(modes[0], Some(SwapRootAuthority::Recovery { .. })) {
+            ledger.everyday_retirement_height = Some(10);
+        }
+        for (i, leg) in [&mut tx.unsigned.leg_0, &mut tx.unsigned.leg_1].into_iter().enumerate() {
+            if let Some(mode) = modes[i] {
+                let auth = ledger.account_mut(&leg.owner).unwrap().root_authority.as_mut().unwrap();
+                auth.epochs.last_mut().unwrap().guard = true;
+                auth.spending.limit = Some(0);
+                leg.sequence = auth.root_sequence() + 1;
+                leg.root_authority = Some(mode);
+            }
+            leg.fee = 2500;
+        }
+        let body = tx.unsigned.signing_bytes();
+        for (i, auth) in [&mut tx.authorization_0, &mut tx.authorization_1].into_iter().enumerate() {
+            let actor = appointed_fixture::actor(&keys[i].public_key);
+            match modes[i] {
+                Some(mode) => {
+                    auth.algorithm_id = ROOT.algorithm_id().into();
+                    auth.public_key_hex = actor.root_public.clone();
+                    let root = signature::root_key_from_seeds(&actor.root_seeds);
+                    auth.signature_hex = bytes_to_hex(&signature::sign(ROOT, &root.private_key, TX_SIGNATURE_CONTEXT, &body).unwrap());
+                    if let SwapRootAuthority::Dual { epoch } = mode {
+                        auth.everyday_approval = Some(bytes_to_hex(&signature::sign(EVERYDAY, &actor.everyday.private_key,
+                            b"postfiat.account.business.approval.v1", &RootBusinessAuthorization::approval_bytes(body.clone(), epoch)).unwrap()));
+                    }
+                }
+                None => auth.signature_hex = bytes_to_hex(&fixture_sign(keys[i],&body).unwrap()),
+            }
+        }
+        assert_eq!(tx.unsigned.wholly_root_authorized(), modes.iter().all(Option::is_some));
+        let id = atomic_swap_transaction_tx_id(&tx);
+        let mut changed_witness = tx.clone();
+        changed_witness.authorization_0.signature_hex.replace_range(..2,
+            if tx.authorization_0.signature_hex.starts_with("00") { "01" } else { "00" });
+        assert_eq!(atomic_swap_transaction_tx_id(&changed_witness), id);
+        let original_state = ledger.clone();
+        assert!(!execute_active_atomic_swap(&fixture.genesis, &mut ledger, &changed_witness, 10).accepted);
+        assert_eq!(ledger, original_state);
+        let mut changed_terms = tx.clone();
+        changed_terms.unsigned.leg_0.fee += 1;
+        assert_ne!(atomic_swap_transaction_tx_id(&changed_terms), id);
+        let before = ledger.clone();
+        let rules = AssetExecutionCompatibility::strict().with_rejected_tx_fee_activation_height(Some(1));
+        let failure = || Receipt::rejected(atomic_swap_transaction_tx_id(&tx), "insufficient_funds", "cannot settle");
+        let rejected = execute_active_atomic_swap(&fixture.genesis, &mut ledger, ordinary, 10);
+        assert!(!rejected.accepted);
+        assert_eq!(crate::claim_rejected_atomic_swap_fee(&fixture.genesis,&mut ledger,ordinary,failure(),10,rules).fee_charged,0);
+        assert_eq!(ledger,before);
+        let mut fees = before.clone();
+        assert_eq!(crate::claim_rejected_atomic_swap_fee(&fixture.genesis,&mut fees,&tx,failure(),10,rules).fee_charged,5000);
+        let good = execute_active_atomic_swap(&fixture.genesis, &mut ledger, &tx, 10);
+        assert!(good.accepted,"{} {}",good.code,good.message);
+        for (i, leg) in [&tx.unsigned.leg_0,&tx.unsigned.leg_1].into_iter().enumerate() {
+            let account = ledger.account(&leg.owner).unwrap();
+            let auth = account.root_authority.as_ref().unwrap();
+            if modes[i].is_some() {
+                assert_eq!(auth.root_sequence(),leg.sequence);
+                assert_eq!(account.sequence,before.account(&leg.owner).unwrap().sequence);
+                assert_eq!(auth.spending.used,0);
+            } else {
+                assert_eq!(account.sequence,leg.sequence);
+                assert_eq!(auth.spending.used,u128::from(leg.fee));
+            }
+        }
+        if matches!(modes, [Some(SwapRootAuthority::Dual { .. }), None]) {
+            if let Some(dir) = std::env::var_os("PFT_TEST_AUTHORITY_FIXTURES") {
+                let file = std::fs::File::create(std::path::Path::new(&dir).join("atomic_swap.json")).unwrap();
+                serde_json::to_writer(file,&(&fixture.genesis,&before,10,ordinary,&tx)).unwrap();
+            }
+        }
+    }
 }

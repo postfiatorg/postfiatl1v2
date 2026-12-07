@@ -42,6 +42,8 @@ fn signed_offer_prune(
     let address = address_from_public_key(&key.public_key);
     let public_key_hex = bytes_to_hex(&key.public_key);
     let unsigned = UnsignedOfferTransaction {
+        everyday_intent: None,
+        root_business: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
@@ -233,6 +235,8 @@ fn review_nft_tx(
     operation: NftTransactionOperation,
 ) -> SignedNftTransaction {
     let unsigned = UnsignedNftTransaction {
+        everyday_intent: None,
+        root_business: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
@@ -493,6 +497,8 @@ fn mempool_admission_uses_the_block_rules_after_train_a_activation() {
         )
         .expect("escrow");
         let unsigned = postfiat_types::UnsignedEscrowTransaction {
+            everyday_intent: None,
+            root_business: None,
             chain_id: genesis.chain_id.clone(),
             genesis_hash: genesis_hash(&genesis),
             protocol_version: genesis.protocol_version,

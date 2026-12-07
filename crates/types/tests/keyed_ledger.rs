@@ -191,7 +191,7 @@ fn semantic_value(l: &LedgerState) -> serde_json::Value {
 proptest! {
     #[test]
     fn round_trip_every_namespace(
-        multiplicity in prop::collection::vec(0..4usize, 56),
+        multiplicity in prop::collection::vec(0..4usize, 59),
         map_key in ".{0,12}",
     ) {
         // Each seed row is a typed, synthetic storage value. Consensus validity
@@ -199,11 +199,38 @@ proptest! {
         let mut doc: serde_json::Value = serde_json::from_str(include_str!("fixtures/all_ledger_fields.json")).unwrap();
         let object = doc.as_object_mut().unwrap();
         #[cfg(feature = "new-devnet-accounts")]
-        object.insert("everyday_key_owners".into(), serde_json::json!({"k":{"owner":"owner","epoch":1}}));
+        {
+            object.insert("everyday_key_owners".into(), serde_json::json!({"k":{"owner":"owner","epoch":1}}));
+            object.insert("everyday_retirement_height".into(), serde_json::json!(42));
+            object.insert("account_parameters".into(), serde_json::json!({
+                "nonce": 1,
+                "successor": {"scheme": "SLH-DSA-SHAKE-256s", "effective_height": 42}
+            }));
+            object.insert("scheduled_lane_control".into(), serde_json::to_value(postfiat_types::root_accounts::ScheduledLaneControl {
+                governance_nonce: 2,
+                effective_height: 50,
+                committee: postfiat_types::FastSwapCommitteeDomainV1 {
+                    chain: postfiat_types::FastSwapChainDomainV1 {
+                        chain_id: "pftl-test".into(),
+                        genesis_hash: postfiat_types::FastSwapOpaqueHashV1([0x00; 48]),
+                        protocol_version: 2,
+                    },
+                    fastswap_schema_version: 2,
+                    committee_epoch: 1,
+                    committee_root: postfiat_types::FastSwapCommitteeRootV1([0x11; 48]),
+                    validator_count: 6,
+                    quorum: 5,
+                },
+                action_digest: postfiat_types::FastSwapOpaqueHashV1([0x22; 48]),
+            }).unwrap());
+        }
         let full: LedgerState = serde_json::from_value(serde_json::Value::Object(object.clone())).unwrap();
         let full_rows = entries(&full).unwrap();
         let fields: Vec<_> = postfiat_types::keyed_ledger::FIELDS.iter()
-            .filter(|(_, field, _)| *field != "everyday_key_owners" || cfg!(feature = "new-devnet-accounts"))
+            .filter(|(_, field, kind)| {
+                (*field != "everyday_key_owners" && *kind != "root_scalar")
+                    || cfg!(feature = "new-devnet-accounts")
+            })
             .collect();
         let order = postfiat_types::keyed_ledger::ORDER_FIELDS;
         let known: std::collections::BTreeSet<_> = fields.iter().map(|x| x.0)
@@ -660,6 +687,8 @@ fn root_account_row_is_profile_bound() {
         root_public_key_hex: "01".into(),
         everyday_scheme: String::new(),
         epoch: 0,
+        root_sequence: None,
+        spending: Default::default(),
     });
     let mut ledger = LedgerState::new(vec![account]);
     let mirror = Mirror::new(&mut ledger).unwrap();
@@ -720,6 +749,105 @@ fn appointment_changes_preserve_absent_empty_and_populated_states() {
     ledger.everyday_key_owners = None;
     assert_eq!(mirror.advance(&mut ledger).unwrap().len(), 3);
     assert!(mirror.rows().is_empty());
+}
+
+#[test]
+fn root_account_policy_scalar_tags_round_trip_and_refuse_without_feature() {
+    use postfiat_types::root_accounts::{
+        EverydaySuccessor, ScheduledAccountParameters, ScheduledLaneControl, SUCCESSOR,
+    };
+    use postfiat_types::{
+        FastSwapChainDomainV1, FastSwapCommitteeDomainV1, FastSwapCommitteeRootV1,
+        FastSwapOpaqueHashV1,
+    };
+    let mut ledger = LedgerState::empty();
+    let empty_rows = entries(&ledger).unwrap();
+    assert!(empty_rows.is_empty());
+
+    let params = ScheduledAccountParameters {
+        nonce: 3,
+        successor: EverydaySuccessor {
+            scheme: SUCCESSOR.algorithm_id().into(),
+            effective_height: 99,
+        },
+    };
+    let lane = ScheduledLaneControl {
+        governance_nonce: 4,
+        effective_height: 120,
+        committee: FastSwapCommitteeDomainV1 {
+            chain: FastSwapChainDomainV1 {
+                chain_id: "pftl-root".into(),
+                genesis_hash: FastSwapOpaqueHashV1([0x11; 48]),
+                protocol_version: 2,
+            },
+            fastswap_schema_version: postfiat_types::FASTSWAP_SCHEMA_VERSION_ML_DSA_87,
+            committee_epoch: 1,
+            committee_root: FastSwapCommitteeRootV1([0x22; 48]),
+            validator_count: 6,
+            quorum: 5,
+        },
+        action_digest: FastSwapOpaqueHashV1([0x33; 48]),
+    };
+
+    if cfg!(feature = "new-devnet-accounts") {
+        let mut mirror = Mirror::new(&mut ledger).unwrap();
+        ledger.everyday_retirement_height = Some(99);
+        ledger.account_parameters = Some(params.clone());
+        ledger.scheduled_lane_control = Some(lane.clone());
+        let delta = mirror.advance(&mut ledger).unwrap();
+        assert_eq!(delta.len(), 3);
+        assert!(mirror.rows().contains_key(&vec![57]));
+        assert!(mirror.rows().contains_key(&vec![58]));
+        assert!(mirror.rows().contains_key(&vec![59]));
+        assert_eq!(mirror.rows(), &entries(&ledger).unwrap());
+        assert_eq!(decode(mirror.rows()).unwrap(), ledger);
+
+        // Non-empty suffix or non-canonical JSON must be refused.
+        for tag in [57u8, 58, 59] {
+            let mut bad_suffix = mirror.rows().clone();
+            bad_suffix.insert(vec![tag, 0], mirror.rows()[&vec![tag]].clone());
+            assert!(decode(&bad_suffix).is_err(), "tag {tag} accepted suffix");
+
+            let mut padded = mirror.rows().clone();
+            let mut noncanon = vec![b' '];
+            noncanon.extend_from_slice(&mirror.rows()[&vec![tag]]);
+            padded.insert(vec![tag], noncanon);
+            assert!(
+                decode(&padded).is_err(),
+                "tag {tag} accepted noncanonical JSON"
+            );
+        }
+
+        // Clearing back to None removes all three rows cleanly.
+        ledger.everyday_retirement_height = None;
+        ledger.account_parameters = None;
+        ledger.scheduled_lane_control = None;
+        assert_eq!(mirror.advance(&mut ledger).unwrap().len(), 3);
+        assert!(mirror.rows().is_empty());
+    } else {
+        // Default profile: encoding populated root-scalar fields or decoding tags 57/58/59 refuses.
+        ledger.everyday_retirement_height = Some(99);
+        assert!(entries(&ledger).is_err());
+        ledger.everyday_retirement_height = None;
+        ledger.account_parameters = Some(params.clone());
+        assert!(entries(&ledger).is_err());
+        ledger.account_parameters = None;
+        ledger.scheduled_lane_control = Some(lane.clone());
+        assert!(entries(&ledger).is_err());
+
+        for (tag, bytes) in [
+            (57u8, serde_json::to_vec(&99u64).unwrap()),
+            (58u8, serde_json::to_vec(&params).unwrap()),
+            (59u8, serde_json::to_vec(&lane).unwrap()),
+        ] {
+            let mut rows = empty_rows.clone();
+            rows.insert(vec![tag], bytes);
+            assert!(
+                decode(&rows).is_err(),
+                "default profile must refuse tag {tag}"
+            );
+        }
+    }
 }
 
 #[test]
