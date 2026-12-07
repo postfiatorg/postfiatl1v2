@@ -42,6 +42,9 @@ path = "docs/specs/consensus-compact-vote-v1.md"
 path = "docs/specs/block-and-vote-format-v1.md"
 
 [[docs]]
+path = "docs/specs/validator-set-size-v1.md"
+
+[[docs]]
 path = "docs/status/vote-bloat-work-state.md"
 
 [[docs]]
