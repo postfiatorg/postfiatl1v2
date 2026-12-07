@@ -2479,7 +2479,7 @@ mod frame_limit_tests {
                 let (mut stream, _) = listener.accept().unwrap();
                 let _request = read_transport_line(&stream, "request").unwrap();
                 let reply = success_response("blocks", &payload, Vec::new()).unwrap();
-                write_rpc_serve_response(&mut stream, reply, true);
+                write_rpc_serve_response(&mut stream, reply, transport_frame_limit_for_profile(true));
             });
             let options = RpcCatchUpOptions {
                 data_dir: dir.clone(),
