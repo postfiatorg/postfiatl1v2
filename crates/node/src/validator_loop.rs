@@ -2262,7 +2262,8 @@ fn send_timeout_vote(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) -> Re
             // sidecar (e.g., after a crash between commit and sidecar write),
             // reconcile the sidecar immediately so the next tick advances height.
             if error_text.contains("storage_vote_blocked_ambiguous_local_state") {
-                if let Err(reconcile_error) = read_tip_height_authoritative(&runtime.config.data_dir)
+                if let Err(reconcile_error) =
+                    read_tip_height_authoritative(&runtime.config.data_dir)
                 {
                     runtime.event(
                         "sidecar_reconcile_failed",
