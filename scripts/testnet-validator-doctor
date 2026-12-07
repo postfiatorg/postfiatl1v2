@@ -389,16 +389,29 @@ def registry_records(registry: dict[str, Any] | None) -> list[dict[str, Any]]:
     return [record for record in records if isinstance(record, dict)]
 
 
-def latest_block(data_dir: Path) -> dict[str, Any]:
-    path = data_dir / "blocks.json"
-    if not path.is_file():
-        return {"available": False, "reason": "missing"}
-    try:
-        parsed = load_json(path)
-    except Exception as error:
-        return {"available": False, "reason": f"invalid_json: {error}"}
-    blocks = parsed.get("blocks") if isinstance(parsed, dict) else parsed
-    if not isinstance(blocks, list) or not blocks:
+def latest_block(
+    node: str,
+    data_dir: Path,
+    *,
+    log_prefix: Path,
+    timeout_seconds: float,
+) -> dict[str, Any]:
+    # Ask the node rather than read blocks.json: that file ends with a
+    # `pftmac1:` integrity line, new blocks go to blocks.append.jsonl, and
+    # transactional storage keeps blocks in neither file.
+    run, reply = run_json_command(
+        [node, "rpc", "--data-dir", str(data_dir), "--method", "blocks", "--limit", "1"],
+        log_prefix=log_prefix,
+        timeout_seconds=timeout_seconds,
+    )
+    if reply is None:
+        return {"available": False, "reason": f"rpc_blocks_failed: {run.get('error')}"}
+    if reply.get("ok") is not True:
+        return {"available": False, "reason": f"rpc_blocks_error: {reply.get('error')}"}
+    blocks = reply.get("result")
+    if not isinstance(blocks, list):
+        return {"available": False, "reason": "rpc_blocks_result_not_a_list"}
+    if not blocks:
         return {
             "available": True,
             "height": 0,
@@ -422,8 +435,11 @@ def latest_block(data_dir: Path) -> dict[str, Any]:
     return {
         "available": True,
         "height": header.get("height", block.get("height")),
-        "block_id": header.get("block_id", block.get("block_id", block.get("id"))),
-        "certificate_id": certificate.get("certificate_id", block.get("certificate_id")),
+        # A BlockRecord header names them block_hash and certificate_id.
+        "block_id": header.get("block_id", header.get("block_hash", block.get("block_id", block.get("id")))),
+        "certificate_id": certificate.get(
+            "certificate_id", header.get("certificate_id", block.get("certificate_id"))
+        ),
         "certificate_vote_count": len(signatures) if isinstance(signatures, list) else None,
     }
 
@@ -689,7 +705,12 @@ def collect_validator(
     if account_index_subset["ready"] is not True:
         summary["warnings"].append("account_tx_index_not_ready")
     summary["account_tx_index"] = account_index_subset
-    summary["latest_committed_block"] = latest_block(data_dir)
+    summary["latest_committed_block"] = latest_block(
+        node,
+        data_dir,
+        log_prefix=validator_log_dir / "rpc-blocks",
+        timeout_seconds=command_timeout,
+    )
 
     registry = None
     registry_path = data_dir / "validator_registry.json"
