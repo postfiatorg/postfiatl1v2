@@ -237,7 +237,7 @@ pub fn verify_payment_finality_with_pins(
             "payment verification requires complete history from genesis",
         ));
     }
-    let validators = active_validator_ids(&GovernanceState::new(genesis.validator_count))?;
+    let validators = active_validator_ids(&genesis.initial_governance())?;
     let registry = read_validator_registry_replay_base(&store)?;
     if registry.validators.len() != validators.len()
         || validator_registry_root(&registry, &validators)? != genesis_registry_root
@@ -2767,6 +2767,32 @@ pub fn create_block_vote(options: BlockVoteOptions) -> io::Result<BlockVoteFile>
     Ok(create_block_vote_with_timings(options)?.vote)
 }
 
+/// Re-execute a profile proposal and reserve its local vote lock before a V2 signature.
+pub fn validate_profile_vote_target(
+    data_dir: &Path,
+    validator: &str,
+    batch: &Path,
+    proposal: &Path,
+    timeout: Option<&Path>,
+    height: u64,
+) -> io::Result<BlockVoteTargetTimingReport> {
+    let store = NodeStore::try_new(data_dir)?;
+    let genesis = store.read_genesis()?;
+    if genesis.validator_profile.is_none() {
+        return Err(invalid_data("expected a validator profile"));
+    }
+    let checked = block_vote_target_with_timings(
+        &store,
+        &genesis,
+        Some(batch),
+        Some(proposal),
+        timeout,
+        Some(height),
+    )?;
+    reserve_profile_vote_target(&store, &genesis, &checked.target, validator)?;
+    Ok(checked.timings)
+}
+
 pub fn create_block_vote_with_timings(
     options: BlockVoteOptions,
 ) -> io::Result<BlockVoteWithTimingsReport> {
@@ -2846,10 +2872,26 @@ pub fn create_block_vote_for_verified_proposal(
     }
     let store = NodeStore::new(&options.data_dir);
     let genesis = store.read_genesis()?;
-    let proposal = options.proposal;
-    validate_block_proposal_file(&proposal, &genesis)?;
-    verify_block_proposal_signature_if_present(&store, &proposal)?;
-    if let Some(block_height) = options.block_height {
+    let target =
+        verified_proposal_vote_target(&store, &genesis, &options.proposal, options.block_height)?;
+    create_block_vote_for_target(
+        &store,
+        &genesis,
+        target,
+        &options.key_file,
+        options.validator_id.as_deref(),
+        &options.vote_file,
+    )
+}
+fn verified_proposal_vote_target(
+    store: &NodeStore,
+    genesis: &Genesis,
+    proposal: &BlockProposalFile,
+    height: Option<u64>,
+) -> io::Result<BlockVoteTarget> {
+    validate_block_proposal_file(proposal, genesis)?;
+    verify_block_proposal_signature_if_present(store, proposal)?;
+    if let Some(block_height) = height {
         if proposal.block_height != block_height {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -2861,31 +2903,59 @@ pub fn create_block_vote_for_verified_proposal(
         }
     }
     let governance =
-        governance_with_due_validator_registry_activations(&store, &genesis, proposal.block_height)?;
-    validate_bridge_exit_root_activation(&proposal, &genesis, &governance)?;
-    validate_external_lane_export_root_activation(&proposal, &genesis, &governance)?;
+        governance_with_due_validator_registry_activations(store, genesis, proposal.block_height)?;
+    validate_bridge_exit_root_activation(proposal, genesis, &governance)?;
+    validate_external_lane_export_root_activation(proposal, genesis, &governance)?;
     crate::block_clock::validate_proposal_block_clock(
-        &store,
-        &genesis,
-        &proposal,
+        store,
+        genesis,
+        proposal,
         Some(crate::block_clock::unix_now_ms()),
     )?;
     let validators = active_validator_ids(&governance)?;
-    let proposal_hash = block_proposal_hash(&proposal)?;
-    let target = BlockVoteTarget {
-        evidence: OwnedBlockEvidence::from_proposal(&proposal),
+    let proposal_hash = block_proposal_hash(proposal)?;
+    Ok(BlockVoteTarget {
+        evidence: OwnedBlockEvidence::from_proposal(proposal),
         validators,
         block_hash: None,
         proposal_hash: Some(proposal_hash),
-    };
-    create_block_vote_for_target(
-        &store,
-        &genesis,
-        target,
-        &options.key_file,
-        options.validator_id.as_deref(),
-        &options.vote_file,
-    )
+    })
+}
+
+pub fn reserve_profile_proposal_vote(
+    dir: &Path,
+    validator: &str,
+    proposal: &BlockProposalFile,
+    height: u64,
+) -> io::Result<()> {
+    let store = NodeStore::try_new(dir)?;
+    let genesis = store.read_genesis()?;
+    if genesis.validator_profile.is_none() {
+        return Err(invalid_data("expected a validator profile"));
+    }
+    let target = verified_proposal_vote_target(&store, &genesis, proposal, Some(height))?;
+    reserve_profile_vote_target(&store, &genesis, &target, validator)
+}
+
+fn reserve_profile_vote_target(
+    store: &NodeStore,
+    genesis: &Genesis,
+    target: &BlockVoteTarget,
+    validator: &str,
+) -> io::Result<()> {
+    let height = target.evidence.height;
+    let (validators, _) = consensus_artifacts::committee_for_vote_height(store, genesis, height)?;
+    if validators != target.validators || !validators.iter().any(|member| member == validator) {
+        return Err(invalid_data(
+            "validator or proposal committee differs from the governing epoch",
+        ));
+    }
+    storage_vote_guard::require_unambiguous_storage_for_vote(
+        store.data_dir(),
+        height,
+        Some(&target.evidence.parent_hash),
+    )?;
+    reserve_block_proposal_vote_lock(store, genesis, target, validator).map(|_| ())
 }
 
 pub fn read_block_vote_for_verified_proposal(
@@ -3382,6 +3452,18 @@ pub fn reconstruct_block_certificate_from_archive(
         &block.header.batch_id,
         &payload_json,
     )?;
+    if genesis.validator_profile.is_some() {
+        let commit = block.header.consensus_v2_commit.as_ref().ok_or_else(|| invalid_data("profile archive requires finality commit"))?;
+        let expected = crate::consensus_v2_finality::finality_payload_commitment(&genesis, &payload_hash, &block.receipt_ids, &block.fastpay_pre_state_effects)?;
+        if commit.proposal.block.payload_hash != expected
+            || commit.proposal.block.bridge_exit_root != block.header.bridge_exit_root
+            || commit.proposal.block.pftl_uniswap_receipt_root != block.header.pftl_uniswap_receipt_root
+            || commit.proposal.block.external_lane_export_root != block.header.external_lane_export_root
+            || commit.proposal.block.time_and_late_votes_root != optional_time_and_late_votes_root(block.header.block_time_ms, &block.header.late_votes)
+        {
+            return Err(invalid_data("profile archive differs from signed block contents"));
+        }
+    }
     let evidence = BlockEvidence::from_block(&block);
     let proposal_hash = block_proposal_hash_from_evidence(&genesis, &evidence, &payload_hash)?;
     let certificate_file = BlockCertificateFile {
@@ -3552,6 +3634,39 @@ pub fn create_block_timeout_vote(
     )?;
     write_block_timeout_vote_file(&options.vote_file, &vote)?;
     Ok(vote)
+}
+
+impl BlockTimeoutCertificateFile {
+    /// Rebuild the local file header solely from the signed profile timeout.
+    /// The normal timeout verifier checks its domain, votes and carried QCs.
+    pub fn from_profile_timeout(
+        timeout: postfiat_types::ConsensusV2TimeoutCertificate,
+        prior_qcs: Vec<postfiat_types::ConsensusV2QuorumCertificate>,
+    ) -> Self {
+        Self {
+            schema: BLOCK_TIMEOUT_CERTIFICATE_FILE_SCHEMA.into(),
+            chain_id: timeout.domain.chain_id.clone(),
+            genesis_hash: timeout.domain.genesis_hash.clone(),
+            protocol_version: timeout.domain.protocol_version,
+            block_height: timeout.round.height,
+            view: timeout.round.view,
+            hotstuff_certificate_id: String::new(),
+            certificate_id: timeout.certificate_id.clone(),
+            certificate: BlockTimeoutCertificate {
+                validators: timeout.validators.clone(),
+                quorum: timeout.quorum,
+                registry_root: timeout.domain.committee_root.clone(),
+                high_qc_id: timeout
+                    .high_qc
+                    .as_ref()
+                    .map(|qc| qc.certificate_id.clone())
+                    .unwrap_or_default(),
+                votes: Vec::new(),
+            },
+            consensus_v2_certificate: Some(timeout),
+            consensus_v2_high_qcs: prior_qcs,
+        }
+    }
 }
 
 pub fn aggregate_block_timeout_certificate(
@@ -3773,7 +3888,14 @@ pub fn aggregate_block_timeout_certificate(
     } else {
         None
     };
-    let certificate_file = BlockTimeoutCertificateFile {
+    let certificate_file = if genesis.validator_profile.is_some() {
+        BlockTimeoutCertificateFile::from_profile_timeout(
+            consensus_v2_certificate
+                .ok_or_else(|| invalid_data("missing profile timeout certificate"))?,
+            consensus_v2_high_qcs,
+        )
+    } else {
+        BlockTimeoutCertificateFile {
         schema: BLOCK_TIMEOUT_CERTIFICATE_FILE_SCHEMA.to_string(),
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(&genesis),
@@ -3785,6 +3907,7 @@ pub fn aggregate_block_timeout_certificate(
         certificate,
         consensus_v2_certificate,
         consensus_v2_high_qcs,
+        }
     };
     verify_block_timeout_certificate_material(&genesis, &registry, &validators, &certificate_file)?;
     verify_consensus_v2_timeout_extension(&options.data_dir, &genesis, &certificate_file)?;
@@ -4034,6 +4157,17 @@ fn verify_consensus_v2_timeout_extension(
                 })?;
         let (domain, validators) =
             consensus_artifacts::vote_context_at(data_dir, genesis, certificate.block_height)?;
+        if genesis.validator_profile.is_some() {
+            let mut ids = std::collections::HashSet::new();
+            if certificate.consensus_v2_high_qcs.len() > validators.validators.len()
+                || certificate
+                    .consensus_v2_high_qcs
+                    .iter()
+                    .any(|qc| !ids.insert(&qc.certificate_id))
+            {
+                return Err(invalid_data("too many or repeated profile timeout QCs"));
+            }
+        }
         if genesis.compact_votes_at(certificate.block_height) {
             for qc in &certificate.consensus_v2_high_qcs {
                 if qc.round.height != certificate.block_height {
@@ -5636,12 +5770,8 @@ fn verify_block_proposal_signature_if_present(
     let message = block_proposal_signature_message(proposal)?;
     let public_key = hex_to_bytes(&signature.public_key_hex).map_err(invalid_data)?;
     let signature_bytes = hex_to_bytes(&signature.signature_hex).map_err(invalid_data)?;
-    if !ml_dsa_65_verify_with_context(
-        &public_key,
-        &message,
-        &signature_bytes,
-        BLOCK_PROPOSAL_SIGNATURE_CONTEXT,
-    ) {
+    let scheme = genesis.validator_scheme(&registry_record.algorithm_id).map_err(invalid_data)?;
+    if postfiat_crypto_provider::signature::verify(scheme, &public_key, BLOCK_PROPOSAL_SIGNATURE_CONTEXT, &message, &signature_bytes).is_err() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "block proposal signature mismatch",

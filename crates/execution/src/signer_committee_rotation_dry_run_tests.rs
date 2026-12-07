@@ -2,10 +2,6 @@
 // (docs/review/signer-committee-rotation-dry-run-20261005.md): six validators,
 // quorum 5, validator-5's key rotated from seed 6 to seed 16.
 
-fn dry_run_key(seed: u8) -> MlDsa65KeyPair {
-    ml_dsa_65_keygen_from_seed(&[seed; 32])
-}
-
 fn dry_run_ethereum_checkpoint(
     fixture: &BridgePolicyFixture,
     committee: &FastSwapCommitteeV1,
@@ -42,10 +38,12 @@ fn dry_run_ethereum_certificate(
                 validator_id: format!("validator-{index}"),
                 signature: Vec::new(),
             };
-            vote.signature = postfiat_crypto_provider::ml_dsa_65_sign_with_context(
-                &dry_run_key(*seed).private_key,
-                &vote.signing_bytes(checkpoint).expect("vote bytes"),
+            let key = bridge_policy_member_key(*seed);
+            vote.signature = postfiat_crypto_provider::signature::sign(
+                key.scheme,
+                &key.private_key,
                 postfiat_types::ETHEREUM_CHECKPOINT_VOTE_CONTEXT_V1,
+                &vote.signing_bytes(checkpoint).expect("vote bytes"),
             )
             .expect("sign Ethereum checkpoint vote");
             vote
@@ -78,10 +76,12 @@ fn dry_run_fastlane_certificate(
                 validator_id: format!("validator-{index}"),
                 signature: Vec::new(),
             };
-            vote.signature = postfiat_crypto_provider::ml_dsa_65_sign_with_context(
-                &dry_run_key(*seed).private_key,
-                &vote.signing_bytes().expect("vote bytes"),
+            let key = bridge_policy_member_key(*seed);
+            vote.signature = postfiat_crypto_provider::signature::sign(
+                key.scheme,
+                &key.private_key,
                 postfiat_types::FASTLANE_CHECKPOINT_CONTEXT_V1,
+                &vote.signing_bytes().expect("vote bytes"),
             )
             .expect("sign FastLane checkpoint vote");
             vote
@@ -105,10 +105,12 @@ fn dry_run_control_certificate(
                 validator_id: format!("validator-{index}"),
                 signature: Vec::new(),
             };
-            vote.signature = postfiat_crypto_provider::ml_dsa_65_sign_with_context(
-                &dry_run_key(*seed).private_key,
-                &vote.signing_bytes().expect("vote bytes"),
+            let key = bridge_policy_member_key(*seed);
+            vote.signature = postfiat_crypto_provider::signature::sign(
+                key.scheme,
+                &key.private_key,
                 postfiat_types::FASTLANE_CONTROL_CONTEXT_V1,
+                &vote.signing_bytes().expect("vote bytes"),
             )
             .expect("sign control vote");
             vote

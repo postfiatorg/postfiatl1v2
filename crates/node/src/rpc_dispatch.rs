@@ -2899,6 +2899,13 @@ pub(super) fn rpc_fee_alias(data_dir: PathBuf) -> Result<serde_json::Value, Stri
 }
 
 pub(super) fn rpc_validators_alias(data_dir: PathBuf) -> Result<serde_json::Value, String> {
+    #[cfg(feature = "new-devnet-accounts")]
+    if let Some(registry) =
+        postfiat_node::next_profile_vote_registry(&data_dir).map_err(|e| e.to_string())?
+    {
+        return Ok(registry);
+    }
+
     let status_report = status(NodeOptions {
         data_dir: data_dir.clone(),
     })
@@ -2985,27 +2992,24 @@ pub(super) fn rpc_manifests_alias(data_dir: PathBuf) -> Result<serde_json::Value
 }
 
 fn run_rpc_request_file(flags: &[String], request_file: &str) -> Result<(), String> {
-    // Both profile checks must use the same bounded request read. The request's
-    // data_dir overrides the command-line fallback when dispatch builds the flags below.
-    let request = postfiat_rpc_sdk::read_request_file_for_profile(
-        request_file,
-        cfg!(feature = "new-devnet-accounts"),
-    )
+    let request = postfiat_rpc_sdk::read_request_file_for_profiles(request_file, |request| {
+        let dir = request
+            .params
+            .get("data_dir")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| flag_value(flags, "--data-dir"))
+            .unwrap_or(DEFAULT_DATA_DIR);
+        NodeStore::try_new_read_only(dir)
+            .and_then(|store| store.read_genesis())
+            .map(|g| (g.root_account_hash.is_some(), g.validator_profile.is_some()))
+            .unwrap_or_default()
+    })
     .map_err(|error| format!("rpc request read failed: {error}"))?;
+
     let params = request
         .params
         .as_object()
         .ok_or("rpc request params must be an object")?;
-    let data_dir = params
-        .get("data_dir")
-        .map(serde_json::Value::as_str)
-        .unwrap_or_else(|| flag_value(flags, "--data-dir"));
-    let root_accounts = data_dir
-        .and_then(|path| NodeStore::new(Path::new(path)).read_genesis().ok())
-        .is_some_and(|genesis| genesis.root_account_hash.is_some());
-    request
-        .validate_protocol_for_profile(root_accounts)
-        .map_err(|error| format!("rpc request read failed: {error}"))?;
     let mut rpc_flags = vec![
         "--id".to_string(),
         request.id,

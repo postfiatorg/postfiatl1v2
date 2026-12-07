@@ -46,7 +46,7 @@ macro_rules! text_ids {
     }
 }
 text_ids! {
-    Account => address [|self| Some(self.balance.into())], AssetDefinition => asset_id,
+    AssetDefinition => asset_id,
     Escrow => escrow_id [|self| Some(if self.state == ESCROW_STATE_OPEN && self.asset_id == NATIVE_PFT_ASSET { self.amount.into() } else { 0 })], NftDefinition => nft_id, Offer => offer_id [|self| Some(u128::from(self.reserve_paid) + if self.state == OFFER_STATE_OPEN && self.taker_gets_asset_id == NATIVE_PFT_ASSET { u128::from(self.taker_gets_amount_remaining) } else { 0 })], NavTrackedAsset => asset_id,
     NavReservePacket => packet_id [|self| Some(self.challenge_bond.into())], NavRedemption => redemption_id, NavProofProfile => profile_id,
     YoloTargetRegistrationV1 => registration_id, YoloTargetReceiptV1 => registration_id,
@@ -54,6 +54,21 @@ text_ids! {
     VaultBridgeAllocation => allocation_id, VaultBridgeRedemption => redemption_id,
     PftlUniswapConsensusReceipt => receipt_hash,
     ExternalLaneState => lane_id [|self| { self.validate().ok()?; Some(self.remainder_atoms().ok()?.into()) }],
+}
+
+impl LedgerRecord for Account {
+    fn identity(&self) -> io::Result<Vec<u8>> {
+        Ok(self.address.as_bytes().to_vec())
+    }
+
+    fn native_atoms(&self) -> Option<u128> {
+        let balance = u128::from(self.balance);
+        #[cfg(feature = "new-devnet-accounts")]
+        if let Some(authority) = &self.root_authority {
+            return balance.checked_add(u128::from(authority.protection_fees));
+        }
+        Some(balance)
+    }
 }
 
 impl LedgerRecord for PftlUniswapConsensusRouteState {

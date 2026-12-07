@@ -76,9 +76,10 @@ impl Domains {
     }
 
     pub fn genesis(genesis: &Genesis, registry: ValidatorRegistry) -> io::Result<Self> {
-        validate_validator_registry_for_count(&registry, genesis.validator_count)?;
+        let governance = genesis.initial_governance();
+        validate_validator_registry_for_validators(&registry, &active_validator_ids(&governance)?)?;
         Ok(Self {
-            governance: GovernanceState::new(genesis.validator_count),
+            governance,
             shielded: pq_payment_fixture::genesis_shielded_state(genesis)?,
             bridge: BridgeState::empty(),
             history: OrderedHistoryCommitment::genesis(
@@ -206,7 +207,7 @@ pub(super) fn execute(
         post.registry = registry;
     }
     let (committee, registry) = if genesis.compact_votes_at(height) {
-        consensus_artifacts::vote_registry_at(&post.governance, &post.registry, height)?
+        consensus_artifacts::vote_registry_at(genesis, &post.governance, &post.registry, height)?
     } else {
         (
             active_validator_ids(&post.governance)?,

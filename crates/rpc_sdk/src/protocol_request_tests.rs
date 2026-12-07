@@ -477,6 +477,70 @@
     }
 
     #[test]
+    fn committee_rpc_payloads_use_bounded_selected_profile_frames() {
+        let intent = "a".repeat(MAX_RPC_SIGNED_TRANSFER_JSON_BYTES + 1);
+        let rpc = fastswap_preview_request("profile-size", &intent);
+        assert!(rpc.validate_protocol().is_err());
+        assert_eq!(rpc.validate_with_validator_profile(true).is_ok(), cfg!(feature = "new-devnet-accounts"));
+        assert!(fastswap_preview_request("cap", "a".repeat(MAX_PROFILE_COMMITTEE_PARAM_BYTES + 1))
+            .validate_with_validator_profile(true).is_err());
+        assert!(RpcRequest::empty("ordinary", "status").with_param("signed_intent_json", intent)
+            .unwrap().validate_with_validator_profile(true).is_err());
+    }
+
+    #[test]
+    fn private_submission_keeps_its_action_bound_on_both_profiles() {
+        assert!(is_large_profile_submission("private_action_submit"));
+        assert!(!is_large_profile_submission("private_action_receipt"));
+        for size in [150_000, postfiat_types::pq_payment::REQUEST_LIMIT + 1] {
+            let request = RpcRequest::new(
+                "private",
+                "private_action_submit",
+                serde_json::json!({"action_json": "x".repeat(size)}),
+            );
+            for profile in [false, true] {
+                assert_eq!(
+                    request.validate_with_validator_profile(profile).is_ok(),
+                    size == 150_000
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn profile_submission_limits_cover_checkpoint_and_proof_payloads() {
+        for bytes in [112_000, 232_000, 2 * 1024 * 1024 + 1024] {
+            let rpc = mempool_submit_signed_asset_transaction_json_request("profile", "x".repeat(bytes));
+            assert!(is_large_profile_submission(&rpc.method));
+            rpc.validate_with_validator_profile(true).unwrap();
+        }
+        assert!(!is_large_profile_submission("mempool_submit_signed_payment_v2"));
+    }
+
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn profile_quote_and_orchard_bounds_include_the_encoded_payload() {
+        let quote = asset_fee_quote_request("quote", "fixture", "x".repeat(600_000), None);
+        quote.validate_with_validator_profile(true).unwrap();
+        assert!(quote.validate_protocol().is_err());
+        let path = std::env::temp_dir().join(format!("postfiat-profile-quote-{}.json", std::process::id()));
+        fs::write(&path, serde_json::to_vec(&quote).unwrap()).unwrap();
+        assert!(read_request_file(&path).is_err());
+        assert_eq!(read_request_file_for_profiles(&path, |_| (false, true)).unwrap(), quote);
+        fs::remove_file(path).unwrap();
+
+        let mut action: Value = serde_json::from_str(&valid_asset_orchard_swap_json()).unwrap();
+        action["proof"] = json!("ab".repeat(MAX_RPC_ASSET_ORCHARD_PROOF_BYTES));
+        let request = shield_batch_swap_json_request("proof", action.to_string());
+        request.validate_with_validator_profile(true).unwrap();
+        validate_request(&request, None, Some(RpcRequestKind::ShieldBatchSwap)).unwrap();
+        action["proof"] = json!("ab".repeat(MAX_RPC_ASSET_ORCHARD_PROOF_BYTES + 1));
+        let request = shield_batch_swap_json_request("proof", action.to_string());
+        assert!(validate_request(&request, None, Some(RpcRequestKind::ShieldBatchSwap)).is_err());
+    }
+
+    #[test]
     fn atomic_swap_request_validation_rejects_oversize_json() {
         let oversized = mempool_submit_signed_atomic_swap_transaction_json_request(
             "atomic-oversize",

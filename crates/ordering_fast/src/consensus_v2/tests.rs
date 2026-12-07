@@ -1108,3 +1108,74 @@ fn compact_view_change_preserves_the_signed_high_qc() {
     wire["signature"] = serde_json::to_value(empty_signature(&validators.validators[0])).unwrap();
     assert!(serde_json::from_value::<ConsensusV2Proposal>(wire).is_err());
 }
+
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+fn profile_compact_quorum_uses_tagged_votes_from_the_selected_roster() {
+    use postfiat_crypto_provider::signature::{keygen_from_seed, sign};
+    let scheme = SignatureScheme::MlDsa87;
+    let keys: Vec<_> = (1..=6)
+        .map(|i| keygen_from_seed(scheme, &[i; 32]).unwrap())
+        .collect();
+    let members: Vec<_> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| ConsensusV2Validator {
+            validator_id: format!("v{i}"),
+            public_key_hex: bytes_to_hex(&key.public_key),
+        })
+        .collect();
+    assert!(ConsensusV2ValidatorSet::try_new(members.clone()).is_err());
+    assert!(ConsensusV2ValidatorSet::for_profile(
+        members.clone(),
+        SignatureScheme::MlDsa65,
+        [1; 48]
+    )
+    .is_err());
+    let set = ConsensusV2ValidatorSet::for_profile(members, scheme, [1; 48]).unwrap();
+    let domain = domain(&set);
+    let round = ConsensusV2Round { height: 1, view: 0 };
+    for phase in [ConsensusV2Phase::Prepare, ConsensusV2Phase::Precommit] {
+        let votes: Vec<_> = set
+            .validators
+            .iter()
+            .zip(&keys)
+            .take(set.quorum)
+            .map(|(member, key)| {
+                let mut signature = empty_signature(member);
+                signature.algorithm_id = scheme.algorithm_id().into();
+                let mut vote = ConsensusV2Vote {
+                    schema: CONSENSUS_V2_VOTE_SCHEMA.into(),
+                    domain: domain.clone(),
+                    round,
+                    phase,
+                    block: None,
+                    validator: member.validator_id.clone(),
+                    signature,
+                };
+                let message = consensus_v2_vote_signing_bytes(&vote).unwrap();
+                assert_eq!(message.last(), Some(&2));
+                vote.signature.signature_hex = bytes_to_hex(
+                    &sign(
+                        scheme,
+                        &key.private_key,
+                        CONSENSUS_V2_VOTE_CONTEXT,
+                        &message,
+                    )
+                    .unwrap(),
+                );
+                vote
+            })
+            .collect();
+        let mut wrong = votes[0].clone();
+        wrong.signature.algorithm_id = SignatureScheme::MlDsa65.algorithm_id().into();
+        assert!(verify_consensus_v2_vote(&domain, &set, &wrong).is_err());
+        let qc = certify_consensus_v2_votes(&domain, &set, round, phase, None, votes).unwrap();
+        verify_consensus_v2_qc(&domain, &set, &qc).unwrap();
+        let CertificateVotes::Compact { vote_set } = &qc.votes else {
+            panic!("expected compact QC")
+        };
+        assert!(vote_set.votes.iter().all(|v| v.scheme == scheme));
+        assert_eq!(vote_set.encode().unwrap().len(), 23214);
+    }
+}

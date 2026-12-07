@@ -383,6 +383,35 @@ pub fn sign_everyday_transaction(
         }};
     }
     match family {
+        "fastpay-deposit" => {
+            let deposit: OwnedDepositV1 =
+                serde_json::from_slice(input).map_err(|e| e.to_string())?;
+            if epoch == 0
+                || !RootAddress::is_canonical(&deposit.source_address)
+                || deposit.source_pubkey != key.public_key
+            {
+                return Err("FastPay deposit must use the appointed source key".into());
+            }
+            let message = deposit
+                .signing_bytes()
+                .map_err(|e| format!("invalid FastPay deposit: {e:?}"))?;
+            let ctx = postfiat_types::root_accounts::everyday_lane_context(
+                OWNED_DEPOSIT_CONTEXT_V1,
+                epoch,
+            );
+            let signature = signature::sign(EVERYDAY, &key.private_key, &ctx, &message)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_vec(&FastLanePrimaryTransactionV1 {
+                operation: FastLanePrimaryOperationV1::OwnedDeposit {
+                    signed: SignedOwnedDepositV1 {
+                        deposit,
+                        algorithm_id: EVERYDAY.algorithm_id().into(),
+                        signature,
+                    },
+                },
+            })
+            .map_err(|e| e.to_string())
+        }
         "fastpay-transfer" | "fastpay-cancel-transfer" => fastpay_order!(
             OwnedTransferOrderV3,
             SignedOwnedTransferOrderV3,

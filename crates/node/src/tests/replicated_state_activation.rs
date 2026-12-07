@@ -2908,7 +2908,22 @@ fn keyed_root_profile_restart() -> io::Result<()> {
     let data = dir.path();
     let mut genesis = engine_test_genesis();
     genesis.root_account_hash = Some(ChainHash::Sha3_384);
+    genesis.replicated_state_v2_activation_height = Some(0);
+    let (_, members) = super::fastpay_account_epoch::registrations::register(&mut genesis).unwrap();
     init_with_genesis(data.into(), "validator-0".into(), genesis.clone())?;
+    let vote_key = &members[0].0;
+    let key_file = data.join(VALIDATOR_KEYS_FILE);
+    write_validator_key_file(
+        &key_file,
+        &ValidatorKeyFile {
+            validators: vec![ValidatorKeyRecord {
+                node_id: "validator-0".into(),
+                algorithm_id: vote_key.scheme.algorithm_id().into(),
+                public_key_hex: bytes_to_hex(&vote_key.public_key),
+                private_key_hex: bytes_to_hex(&vote_key.private_key),
+            }],
+        },
+    )?;
     let domain = Domain {
         chain_id: genesis.chain_id.clone(),
         chain_hash: ChainHash::Sha3_384,
@@ -2930,10 +2945,18 @@ fn keyed_root_profile_restart() -> io::Result<()> {
             batch_file: batch_file.clone(),
             max_transactions: 1,
         })?;
+        let certificate =
+            super::genesis_external_lane_tests::release_path::signed_batch_certificate(
+                data,
+                &batch_file,
+                "keyed-root",
+                BATCH_KIND_TRANSPARENT,
+                &key_file,
+            );
         let receipts = apply_batch(ApplyBatchOptions {
             data_dir: data.into(),
             batch_file,
-            certificate_file: None,
+            certificate_file: Some(certificate),
         })?;
         assert_eq!(receipts.len(), 1);
         assert!(receipts[0].accepted, "{receipts:?}");
@@ -2998,6 +3021,9 @@ fn keyed_root_profile_restart() -> io::Result<()> {
     let store = NodeStore::new(data);
     let mut wrong = genesis.clone();
     wrong.root_account_hash = None;
+    wrong.validator_profile = None;
+    wrong.replicated_state_v2_activation_height = Some(1);
+    wrong.validate().unwrap();
     let error = crate::keyed_ledger::runtime::parent(&store, &wrong).unwrap_err();
     assert!(
         error.to_string().contains("genesis account profile"),
@@ -3072,6 +3098,58 @@ fn keyed_root_profile_restart() -> io::Result<()> {
         Some(owner.as_str())
     );
     assert_eq!(store.read_chain_tip()?.height, 3);
+
+    // Moving live PFT into the protected fee reserve burns only the quoted fee.
+    let operation = AssetTransactionOperation::FundProtection(postfiat_types::FundProtection {
+        funder: owner.clone(),
+        recipient: owner.clone(),
+        amount: 10_000,
+    });
+    let quote = asset_fee_quote(AssetFeeQuoteOptions {
+        data_dir: data.into(),
+        source: owner.clone(),
+        operation_json: serde_json::to_string(&operation)?,
+        sequence: None,
+    })?;
+    let signed = postfiat_rpc_sdk::wallet_sign_asset_transaction_from_fields(
+        postfiat_rpc_sdk::WalletAccount::Appointed {
+            backup: &key,
+            owner: root.address,
+            epoch: auth.epoch,
+            chain_id: &genesis.chain_id,
+            genesis_hash: &genesis_hash(&genesis),
+            protocol_version: genesis.protocol_version,
+        },
+        postfiat_rpc_sdk::WalletSignAssetTransactionFields {
+            chain_id: genesis.chain_id.clone(),
+            genesis_hash: genesis_hash(&genesis),
+            protocol_version: genesis.protocol_version,
+            source: owner.clone(),
+            fee: quote.minimum_fee,
+            sequence: quote.sequence,
+            operation,
+        },
+    )
+    .unwrap();
+    submit_signed_asset_transaction_json_to_mempool(SignedAssetTransactionJsonSubmitOptions {
+        data_dir: data.into(),
+        signed_asset_transaction_json: serde_json::to_string(&signed)?,
+    })?;
+    commit()?;
+    let mut funded = store.read_ledger()?;
+    let account = funded.account(&owner).unwrap();
+    let prior = after.account(&owner).unwrap();
+    assert_eq!(account.balance, prior.balance - 10_000 - quote.minimum_fee);
+    assert_eq!(
+        account.root_authority.as_ref().unwrap().protection_fees,
+        prior.root_authority.as_ref().unwrap().protection_fees + 10_000
+    );
+    let _mirror = postfiat_types::keyed_ledger::Mirror::new(&mut funded)?;
+    crate::audit_engine_native_supply(&funded, &store.read_shielded()?)?;
+    let replay = verify_blocks(NodeOptions { data_dir: data.into() })?;
+    assert!(replay.verified);
+    assert_eq!(replay.block_count, 4);
+    assert_eq!(replay.state_root, store.read_chain_tip()?.state_root);
     Ok(())
 }
 

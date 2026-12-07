@@ -236,6 +236,28 @@ pub const MAX_RPC_ASSET_OPERATION_JSON_BYTES: usize = 96 * 1024;
 /// Signed asset envelopes add ML-DSA material to the proof-bearing operation.
 pub const MAX_RPC_SIGNED_ASSET_TRANSACTION_JSON_BYTES: usize = 128 * 1024;
 pub const MAX_RPC_FASTPAY_JSON_BYTES: usize = 64 * 1024;
+/// A profile catch-up request carries two committee certificates and the signed intent.
+pub const MAX_PROFILE_COMMITTEE_PARAM_BYTES: usize = 1024 * 1024;
+pub const MAX_PROFILE_COMMITTEE_FRAME_BYTES: usize = 4 * MAX_PROFILE_COMMITTEE_PARAM_BYTES;
+
+/// Escaped transaction text plus envelope fields, checked again after decoding.
+pub const FASTPAY_RPC_JSON_FRAME_LIMIT: usize = 2 * MAX_RPC_FASTLANE_PRIMARY_JSON_BYTES + 4096;
+
+pub fn is_fastpay_rpc_method(method: &str) -> bool {
+    method.starts_with("owned_") || method.starts_with("fastpay_")
+        || matches!(method, METHOD_MEMPOOL_SUBMIT_FASTLANE_PRIMARY | METHOD_MEMPOOL_SUBMIT_FASTLANE_PRIMARY_FINALITY)
+}
+
+pub fn is_committee_rpc_method(method: &str) -> bool {
+    method.starts_with("fastswap_") || method.starts_with("fastlane_asset_control_")
+        || method == "fastlane_exit"
+}
+/// Fee quotes and submissions may carry a checkpoint certificate or a shielded proof.
+pub fn is_large_profile_submission(method: &str) -> bool {
+    matches!(method, METHOD_ASSET_FEE_QUOTE | METHOD_MEMPOOL_SUBMIT_SIGNED_ASSET_TRANSACTION
+        | "mempool_submit_signed_asset_transaction_finality" | METHOD_SHIELD_BATCH_SWAP | "shield_batch_finality"
+        | "private_action_submit")
+}
 pub const MAX_RPC_ORCHARD_ACTION_JSON_BYTES: usize = 48 * 1024;
 pub const MAX_RPC_ORCHARD_DEPOSIT_JSON_BYTES: usize = 48 * 1024;
 pub const MAX_RPC_SHIELDED_SWAP_JSON_BYTES: usize = 8 * 1024 * 1024;
@@ -381,10 +403,18 @@ impl RpcRequest {
     }
 
     pub fn validate_protocol(&self) -> Result<(), RpcProtocolError> {
-        self.validate_protocol_for_profile(false)
+        self.validate_for_profiles(false, false)
     }
 
     pub fn validate_protocol_for_profile(&self, root_accounts: bool) -> Result<(), RpcProtocolError> {
+        self.validate_for_profiles(root_accounts, false)
+    }
+
+    pub fn validate_with_validator_profile(&self, selected: bool) -> Result<(), RpcProtocolError> {
+        self.validate_for_profiles(false, selected)
+    }
+
+    pub fn validate_for_profiles(&self, root_accounts: bool, selected: bool) -> Result<(), RpcProtocolError> {
         validate_common_fields(&self.version, &self.id)?;
         if self.method.trim().is_empty() {
             return Err(RpcProtocolError::EmptyMethod);
@@ -404,7 +434,19 @@ impl RpcRequest {
                     max_bytes: MAX_RPC_PARAM_NAME_BYTES,
                 });
             }
-            validate_param_value(&self.method, key, value, root_accounts)?;
+            let committee_payload = cfg!(feature = "new-devnet-accounts")
+                && selected && is_committee_rpc_method(&self.method)
+                && matches!(key.as_str(), "signed_intent_json" | "lock_qc_json" | "decision_qc_json"
+                    | "precommit_qc_json" | "proposal_json" | "signed_command_json" | "signed_exit_json"
+                    | "order_json" | "cert_json" | "order_json_gzip_base64");
+            let max_bytes = if cfg!(feature = "new-devnet-accounts") && selected
+                && matches!((self.method.as_str(), key.as_str()),
+                    (METHOD_ASSET_FEE_QUOTE, "operation_json") |
+                    (METHOD_MEMPOOL_SUBMIT_SIGNED_ASSET_TRANSACTION | "mempool_submit_signed_asset_transaction_finality", "signed_asset_transaction_json")) {
+                MAX_PROFILE_COMMITTEE_FRAME_BYTES
+            } else if committee_payload { MAX_PROFILE_COMMITTEE_PARAM_BYTES }
+                else { profile_param_limit(&self.method, key, root_accounts) };
+            validate_param_value(max_bytes, key, value)?;
         }
         Ok(())
     }
@@ -1971,9 +2013,14 @@ pub fn read_request_file(path: impl AsRef<Path>) -> io::Result<RpcRequest> {
 }
 
 pub fn read_request_file_for_profile(path: impl AsRef<Path>, root_accounts: bool) -> io::Result<RpcRequest> {
+    read_request_file_for_profiles(path, |_| (root_accounts, false))
+}
+
+pub fn read_request_file_for_profiles(path: impl AsRef<Path>, profiles: impl FnOnce(&RpcRequest) -> (bool, bool)) -> io::Result<RpcRequest> {
     let raw = read_bounded_text_file(path.as_ref(), "rpc request", MAX_RPC_REQUEST_BYTES)?;
     let request = request_from_json(&raw).map_err(invalid_json)?;
-    request.validate_protocol_for_profile(root_accounts).map_err(invalid_protocol_data)?;
+    let (root, validator) = profiles(&request);
+    request.validate_for_profiles(root, validator).map_err(invalid_protocol_data)?;
     Ok(request)
 }
 
@@ -2845,21 +2892,23 @@ fn contains_key_material_marker(value: &str) -> bool {
     .any(|marker| value.contains(marker))
 }
 
-fn validate_param_value(method: &str, key: &str, value: &Value, root_accounts: bool) -> Result<(), RpcProtocolError> {
+fn profile_param_limit(method: &str, key: &str, root_accounts: bool) -> usize {
+    if root_accounts && matches!(key, "order_json" | "cert_json" | "order_json_gzip_base64" | "fastlane_primary_json") {
+        MAX_RPC_FASTLANE_PRIMARY_JSON_BYTES
+    } else if cfg!(feature = "new-devnet-accounts") && root_accounts && matches!(
+        (method, key),
+        (METHOD_OWNED_OBJECTS, "owner_public_key_hex") | (METHOD_FASTSWAP_OBJECTS, "owner_pubkey")
+            | ("fastpay_fee_quote", "owner_pubkey_hex")
+    ) {
+        postfiat_types::root_accounts::EVERYDAY.public_key_len() * 2
+    } else {
+        max_rpc_param_string_bytes(method, key)
+    }
+}
+
+fn validate_param_value(max_bytes: usize, key: &str, value: &Value) -> Result<(), RpcProtocolError> {
     match value {
         Value::String(value) => {
-            let max_bytes = if root_accounts && matches!(key, "order_json" | "cert_json" | "order_json_gzip_base64" | "fastlane_primary_json") {
-                MAX_RPC_FASTLANE_PRIMARY_JSON_BYTES
-            } else if cfg!(feature = "new-devnet-accounts") && root_accounts && matches!(
-                (method, key),
-                (METHOD_OWNED_OBJECTS, "owner_public_key_hex")
-                    | (METHOD_FASTSWAP_OBJECTS, "owner_pubkey")
-                    | ("fastpay_fee_quote", "owner_pubkey_hex")
-            ) {
-                postfiat_types::root_accounts::EVERYDAY.public_key_len() * 2
-            } else {
-                max_rpc_param_string_bytes(method, key)
-            };
             if value.len() > max_bytes {
                 return Err(RpcProtocolError::ParamStringTooLong {
                     key: key.to_string(),
@@ -2870,7 +2919,7 @@ fn validate_param_value(method: &str, key: &str, value: &Value, root_accounts: b
         }
         Value::Array(values) => {
             for value in values {
-                validate_param_value(method, key, value, root_accounts)?;
+                validate_param_value(max_bytes, key, value)?;
             }
             Ok(())
         }

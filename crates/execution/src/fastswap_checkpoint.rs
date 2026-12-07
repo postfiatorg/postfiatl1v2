@@ -1,5 +1,5 @@
 use crate::fastswap_bridge::{verify_fastlane_solvency, FastLaneBridgeError};
-use postfiat_crypto_provider::{hash_bytes, ml_dsa_65_verify_with_context};
+use postfiat_crypto_provider::hash_bytes;
 use postfiat_types::{
     FastAssetIdV1, FastLaneCheckpointCertificateV1, FastLaneCheckpointIdV1, FastLaneCheckpointV1,
     FastLaneReserveBalanceV1, FastLaneStateV1, FastSwapCommitteeV1, FastSwapLocalStatusV1,
@@ -173,7 +173,7 @@ pub fn verify_fastlane_checkpoint_certificate(
             .iter()
             .find(|validator| validator.validator_id == vote.validator_id)
             .ok_or(FastLaneCheckpointError::UnknownValidator)?;
-        if !ml_dsa_65_verify_with_context(
+        if !committee.verify_member_signature(
             &validator.public_key,
             &vote
                 .signing_bytes()

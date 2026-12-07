@@ -15,6 +15,9 @@ const HELP: &str = "postfiat-root-account create CHAIN GENESIS_HEX VERSION ROOT_
 postfiat-root-account sign-transfer EVERYDAY_BACKUP KEY_EPOCH UNSIGNED_JSON SIGNED_JSON
 postfiat-root-account sign FAMILY EVERYDAY_BACKUP KEY_EPOCH UNSIGNED_JSON OUTPUT_JSON
 Families: transfer, payment, asset, escrow, nft, offer, swap-leg-0, swap-leg-1, fastpay-transfer, fastpay-unwrap, fastpay-cancel-transfer and fastpay-cancel-unwrap.
+postfiat-root-account fastpay-recovery-filing COMMITTEE_JSON COLLECTED_TRANSACTION_JSON OUTPUT_JSON
+postfiat-root-account fastpay-transfer-lock UNSIGNED_ORDER LOCKED_ORDER
+postfiat-root-account fastpay-unwrap-lock UNSIGNED_ORDER LOCKED_ORDER
 postfiat-root-account wrap-cosign CHAIN GENESIS_HEX VERSION ROOT_BACKUP KEY_EPOCH SIGNED_DEPOSIT OUTPUT_JSON
 postfiat-root-account export-root-public CHAIN GENESIS_HEX VERSION ROOT_BACKUP PUBLIC_ACCOUNT_FILE
 postfiat-root-account everyday EVERYDAY_BACKUP PUBLIC_KEY_FILE
@@ -161,6 +164,45 @@ fn run(args: &[String]) -> Result<(), String> {
             create_file(
                 output,
                 &serde_json::to_vec(&account).map_err(|_| "cannot encode public account")?,
+            )
+        }
+        ["fastpay-recovery-filing", committee, collected, output] => {
+            let committee = serde_json::from_slice(&bounded_read(committee, 128 * 1024)?)
+                .map_err(|e| format!("invalid committee: {e}"))?;
+            let collected: postfiat_types::FastLanePrimaryTransactionV1 =
+                serde_json::from_slice(&bounded_read(collected, 256 * 1024)?)
+                    .map_err(|e| format!("invalid collected transaction: {e}"))?;
+            let filing =
+                postfiat_rpc_sdk::build_fastpay_recovery_filing(&committee, collected.operation)?;
+            create_file(
+                output,
+                &serde_json::to_vec(&filing).map_err(|e| e.to_string())?,
+            )
+        }
+        ["fastpay-transfer-lock", input, output] => {
+            let mut order: postfiat_types::OwnedTransferOrderV3 =
+                serde_json::from_slice(&bounded_read(input, 128 * 1024)?)
+                    .map_err(|_| "invalid unsigned FastPay transfer")?;
+            if !order.recovery.lock_id.is_empty() {
+                return Err("expected a fresh order without a lock ID".into());
+            }
+            order.recovery.lock_id = postfiat_types::fastpay_transfer_lock_id_v1(&order);
+            create_file(
+                output,
+                &serde_json::to_vec(&order).map_err(|_| "cannot encode FastPay transfer")?,
+            )
+        }
+        ["fastpay-unwrap-lock", input, output] => {
+            let mut order: postfiat_types::OwnedUnwrapOrderV3 =
+                serde_json::from_slice(&bounded_read(input, 128 * 1024)?)
+                    .map_err(|_| "invalid unsigned FastPay unwrap")?;
+            if !order.recovery.lock_id.is_empty() {
+                return Err("expected a fresh order without a lock ID".into());
+            }
+            order.recovery.lock_id = postfiat_types::fastpay_unwrap_lock_id_v1(&order);
+            create_file(
+                output,
+                &serde_json::to_vec(&order).map_err(|_| "cannot encode FastPay unwrap")?,
             )
         }
         ["wrap-cosign", chain, gen, ver, path, epoch, input, output] => {

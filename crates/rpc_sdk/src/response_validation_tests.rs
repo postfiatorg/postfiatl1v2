@@ -5722,3 +5722,26 @@
         assert!(!format!("{backup:?}").contains(&backup.master_seed_hex));
         assert!(!format!("{key:?}").contains(&format!("{:?}", &key.private_key[..])));
     }
+
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn validators_v2_binds_the_public_record_to_its_voting_slot() {
+        use postfiat_types::validator_profile::{ACTIVE, EMERGENCY};
+        for scheme in [ACTIVE, EMERGENCY] {
+            let active = "ab".repeat(ACTIVE.public_key_len());
+            let emergency = "cd".repeat(EMERGENCY.public_key_len());
+            let public = if scheme == ACTIVE { &active } else { &emergency };
+            let mut result = json!({
+                "schema": "postfiat-validators-v2", "epoch": 1, "vote_scheme": scheme.algorithm_id(),
+                "chain_id": "local", "genesis_hash": "a".repeat(96), "protocol_version": 1,
+                "validator_count": 1, "registry_root": "b".repeat(96), "committee_root": "c".repeat(96),
+                "source_file": "validator_registry.json",
+                "validators": [{"node_id": "validator-0", "algorithm_id": scheme.algorithm_id(), "public_key_hex": public}],
+                "bindings": [{"validator_id": "validator-0", "vote_key": active, "emergency_key": emergency,
+                    "link_key": "ef".repeat(EMERGENCY.public_key_len())}]
+            });
+            validate_validators_result(&result).unwrap();
+            result["schema"] = "postfiat-validators-v1".into();
+            assert!(validate_validators_result(&result).is_err());
+        }
+    }
