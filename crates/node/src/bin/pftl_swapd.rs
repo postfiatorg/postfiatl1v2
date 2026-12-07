@@ -322,6 +322,13 @@ extern "C" fn pftl_swapd_signal_handler(_: libc::c_int) {
     DAEMON_SHUTDOWN.store(true, Ordering::Release);
 }
 
+#[cfg_attr(
+    unix,
+    expect(
+        clippy::fn_to_numeric_cast_any,
+        reason = "POSIX libc::signal requires casting extern C fn pointer to sighandler_t"
+    )
+)]
 fn install_signal_handlers() -> io::Result<()> {
     #[cfg(unix)]
     unsafe {

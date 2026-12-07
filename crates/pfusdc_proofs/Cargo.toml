@@ -20,3 +20,6 @@ postfiat-consensus-cobalt = { path = "../consensus_cobalt" }
 postfiat-ordering-fast = { path = "../ordering_fast" }
 postfiat-types = { path = "../types" }
 serde_json = { workspace = true }
+
+[lints]
+workspace = true

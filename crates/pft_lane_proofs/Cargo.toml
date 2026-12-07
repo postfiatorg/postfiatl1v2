@@ -21,3 +21,6 @@ postfiat-types = { path = "../types" }
 
 [dev-dependencies]
 serde_cbor = { workspace = true }
+
+[lints]
+workspace = true

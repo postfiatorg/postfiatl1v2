@@ -19,3 +19,6 @@ postfiat-mempool-dag = { path = "../mempool_dag" }
 postfiat-types = { path = "../types" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+[lints]
+workspace = true

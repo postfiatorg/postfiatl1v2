@@ -36,3 +36,6 @@ postfiat-bridge = { path = "../bridge" }
 name = "postfiat-root-account"
 path = "src/bin/root_account.rs"
 required-features = ["new-devnet-accounts"]
+
+[lints]
+workspace = true
