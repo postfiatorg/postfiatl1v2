@@ -545,14 +545,27 @@ fn keccak_hex(bytes: &[u8]) -> String {
 }
 
 impl Genesis {
+    /// This genesis's hash, `postfiat.genesis.v1` over its JSON, after it
+    /// validates. The proof statements compare a witness genesis with the
+    /// signed genesis hash through this one function.
+    pub fn validated_hash(&self) -> Result<String, String> {
+        self.validate()?;
+        Ok(hash_hex_domain(
+            "postfiat.genesis.v1",
+            self.to_json()
+                .map_err(|error| format!("encode genesis: {error}"))?
+                .as_bytes(),
+        ))
+    }
+
     /// The verifier pins of lane `lane_id`, from this genesis only: its chain
-    /// id, its hash (`postfiat.genesis.v1` over its JSON) and the lane's
-    /// policy. Fails closed on an invalid genesis or an unknown lane.
+    /// id, its hash ([`Self::validated_hash`]) and the lane's policy. Fails
+    /// closed on an invalid genesis or an unknown lane.
     pub fn external_lane_verifier_pins(
         &self,
         lane_id: &str,
     ) -> Result<ExternalLaneVerifierPinsV1, String> {
-        self.validate()?;
+        let genesis_hash = self.validated_hash()?;
         let lane = self
             .external_lanes
             .as_deref()
@@ -562,12 +575,6 @@ impl Genesis {
             .ok_or_else(|| format!("genesis has no external lane `{lane_id}`"))?;
         let route_profile = lane.route_profile(&self.chain_id)?;
         let route_profile_hash = route_profile.profile_hash()?;
-        let genesis_hash = hash_hex_domain(
-            "postfiat.genesis.v1",
-            self.to_json()
-                .map_err(|error| format!("encode genesis: {error}"))?
-                .as_bytes(),
-        );
         Ok(ExternalLaneVerifierPinsV1 {
             lane_id: lane.id.clone(),
             pftl_chain_id: self.chain_id.clone(),

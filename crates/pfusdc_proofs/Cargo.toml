@@ -13,6 +13,8 @@ path = "src/lib.rs"
 [features]
 mldsa-guest-acceleration = ["postfiat-crypto-provider/mldsa-guest-acceleration"]
 mldsa-cycle-tracking = ["postfiat-crypto-provider/sp1-cycle-tracking"]
+# Signed consensus-v2 blocks for the tests of the crates built on this one.
+test-support = []
 
 [dependencies]
 postfiat-crypto-provider = { path = "../crypto_provider" }

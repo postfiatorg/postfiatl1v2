@@ -3,216 +3,21 @@ use postfiat_consensus_cobalt::{
     ValidatorRegistryUpdateRequest, VALIDATOR_REGISTRY_OP_ROTATE_KEY,
 };
 use postfiat_crypto_provider::{
-    bytes_to_hex, ml_dsa_65_keygen_from_seed, ml_dsa_65_sign_with_context, MlDsa65KeyPair,
+    bytes_to_hex, ml_dsa_65_keygen_from_seed, ml_dsa_65_sign_with_context,
 };
 use postfiat_ordering_fast::{
-    certify_consensus_v2_votes, consensus_v2_block_ref,
-    consensus_v2_block_ref_with_bridge_exit_root, consensus_v2_domain,
-    consensus_v2_proposal_signing_bytes, consensus_v2_vote_signing_bytes, leader_for_view,
-    ConsensusV2Validator, ConsensusV2ValidatorSet, CONSENSUS_V2_PROPOSAL_CONTEXT,
-    CONSENSUS_V2_VOTE_CONTEXT,
+    certify_consensus_v2_votes, consensus_v2_block_ref_with_bridge_exit_root, consensus_v2_domain,
+    ConsensusV2Validator, ConsensusV2ValidatorSet,
 };
 use postfiat_types::*;
 
+use super::test_support::*;
 use super::{
     registry_root, registry_update_authorization_signing_bytes, verify_checkpoint_witness_v1,
     verify_egress_witness_v1, verify_pftl_finality_segment, RegistryAuthorizationEpoch,
     VerifiedPftlFinalityV1,
 };
 use RegistryAuthorizationEpoch::{ActivatedBelowProposal, BlockDomainEpoch};
-
-fn committee() -> (ConsensusV2ValidatorSet, Vec<MlDsa65KeyPair>) {
-    let keys = (0..6)
-        .map(|index| ml_dsa_65_keygen_from_seed(&[index as u8 + 1; 32]))
-        .collect::<Vec<_>>();
-    let validators = keys
-        .iter()
-        .enumerate()
-        .map(|(index, key)| ConsensusV2Validator {
-            validator_id: format!("validator-{index}"),
-            public_key_hex: bytes_to_hex(&key.public_key),
-        })
-        .collect();
-    (
-        ConsensusV2ValidatorSet::try_new(validators).expect("committee"),
-        keys,
-    )
-}
-
-fn empty_signature(validator: &ConsensusV2Validator) -> ConsensusV2Signature {
-    ConsensusV2Signature {
-        algorithm_id: postfiat_crypto_provider::ML_DSA_65_ALGORITHM.to_string(),
-        signer: validator.validator_id.clone(),
-        public_key_hex: validator.public_key_hex.clone(),
-        signature_hex: "00".to_string(),
-    }
-}
-
-fn signed_proposal(
-    domain: &ConsensusV2Domain,
-    validators: &ConsensusV2ValidatorSet,
-    keys: &[MlDsa65KeyPair],
-    round: ConsensusV2Round,
-    block: ConsensusV2BlockRef,
-) -> ConsensusV2Proposal {
-    let proposer =
-        leader_for_view(&validators.validator_ids(), round.height, round.view).expect("leader");
-    let index = validators
-        .validators
-        .iter()
-        .position(|validator| validator.validator_id == proposer)
-        .expect("proposer index");
-    let mut proposal = ConsensusV2Proposal {
-        schema: CONSENSUS_V2_PROPOSAL_SCHEMA.to_string(),
-        domain: domain.clone(),
-        round,
-        block,
-        valid_qc: None,
-        timeout_certificate_id: None,
-        proposer,
-        signature: empty_signature(&validators.validators[index]).into(),
-    };
-    let message = consensus_v2_proposal_signing_bytes(&proposal).expect("proposal bytes");
-    proposal.signature.legacy_mut().unwrap().signature_hex = bytes_to_hex(
-        &ml_dsa_65_sign_with_context(
-            &keys[index].private_key,
-            &message,
-            CONSENSUS_V2_PROPOSAL_CONTEXT,
-        )
-        .expect("proposal signature"),
-    );
-    proposal
-}
-
-fn signed_votes(
-    domain: &ConsensusV2Domain,
-    validators: &ConsensusV2ValidatorSet,
-    keys: &[MlDsa65KeyPair],
-    round: ConsensusV2Round,
-    phase: ConsensusV2Phase,
-    block: &ConsensusV2BlockRef,
-) -> Vec<ConsensusV2Vote> {
-    validators
-        .validators
-        .iter()
-        .zip(keys)
-        .take(validators.quorum)
-        .map(|(validator, key)| {
-            let mut vote = ConsensusV2Vote {
-                schema: CONSENSUS_V2_VOTE_SCHEMA.to_string(),
-                domain: domain.clone(),
-                round,
-                phase,
-                block: Some(block.clone()),
-                validator: validator.validator_id.clone(),
-                signature: empty_signature(validator),
-            };
-            let message = consensus_v2_vote_signing_bytes(&vote).expect("vote bytes");
-            vote.signature.signature_hex = bytes_to_hex(
-                &ml_dsa_65_sign_with_context(&key.private_key, &message, CONSENSUS_V2_VOTE_CONTEXT)
-                    .expect("vote signature"),
-            );
-            vote
-        })
-        .collect()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn signed_block_record(
-    domain: &ConsensusV2Domain,
-    validators: &ConsensusV2ValidatorSet,
-    keys: &[MlDsa65KeyPair],
-    height: u64,
-    parent: String,
-    payload_hash: String,
-    state_root: String,
-    bridge_exit_root: Option<String>,
-    batch_kind: &str,
-    batch_id: String,
-    receipt_ids: Vec<String>,
-) -> BlockRecord {
-    let block_ref = match bridge_exit_root.clone() {
-        Some(root) => consensus_v2_block_ref_with_bridge_exit_root(
-            domain,
-            height,
-            parent,
-            payload_hash,
-            state_root,
-            root,
-        ),
-        None => consensus_v2_block_ref(domain, height, parent, payload_hash, state_root),
-    }
-    .expect("block ref");
-    let round = ConsensusV2Round { height, view: 0 };
-    let proposal = signed_proposal(domain, validators, keys, round, block_ref.clone());
-    let prepare_qc = certify_consensus_v2_votes(
-        domain,
-        validators,
-        round,
-        ConsensusV2Phase::Prepare,
-        Some(block_ref.clone()),
-        signed_votes(
-            domain,
-            validators,
-            keys,
-            round,
-            ConsensusV2Phase::Prepare,
-            &block_ref,
-        ),
-    )
-    .expect("prepare QC");
-    let precommit_qc = certify_consensus_v2_votes(
-        domain,
-        validators,
-        round,
-        ConsensusV2Phase::Precommit,
-        Some(block_ref.clone()),
-        signed_votes(
-            domain,
-            validators,
-            keys,
-            round,
-            ConsensusV2Phase::Precommit,
-            &block_ref,
-        ),
-    )
-    .expect("precommit QC");
-    BlockRecord {
-        header: BlockHeader {
-            height,
-            view: 0,
-            parent_hash: block_ref.parent_block_id.clone(),
-            proposer: proposal.proposer.clone(),
-            batch_kind: batch_kind.to_string(),
-            batch_id,
-            state_root: block_ref.state_root.clone(),
-            bridge_exit_root,
-            pftl_uniswap_receipt_root: None,
-            external_lane_export_root: None,
-            block_time_ms: None,
-            late_votes: Vec::new(),
-            receipt_count: receipt_ids.len() as u64,
-            certificate_id: "dd".repeat(48),
-            certificate: BlockCertificate {
-                validators: Vec::new(),
-                quorum: 0,
-                registry_root: String::new(),
-                votes: Vec::new().into(),
-            },
-            consensus_v2_commit: Some(ConsensusV2Commit {
-                schema: CONSENSUS_V2_COMMIT_SCHEMA.to_string(),
-                proposal,
-                prior_qcs: Vec::new(),
-                timeout_certificate: None,
-                prepare_qc,
-                precommit_qc,
-            }),
-            block_hash: block_ref.block_id,
-        },
-        receipt_ids,
-        fastpay_pre_state_effects: Vec::new(),
-    }
-}
 
 fn route_profile() -> VaultBridgeRouteProfileRecordV1 {
     let profile = VaultBridgeRouteProfileV1 {
@@ -255,8 +60,9 @@ fn route_profile() -> VaultBridgeRouteProfileRecordV1 {
 
 fn fixture() -> PfUsdcEgressProofWitnessV1 {
     let chain_id = "postfiat-tier4-test".to_string();
-    let genesis_hash = "ab".repeat(48);
     let protocol_version = 2;
+    let genesis = test_genesis(&chain_id, protocol_version, None);
+    let genesis_hash = genesis.validated_hash().expect("genesis hash");
     let committee_epoch = 7;
     let (validators, keys) = committee();
     let domain = consensus_v2_domain(
@@ -399,6 +205,7 @@ fn fixture() -> PfUsdcEgressProofWitnessV1 {
         schema: PFUSDC_EGRESS_PROOF_WITNESS_SCHEMA_V1.to_string(),
         chain_id,
         genesis_hash,
+        genesis,
         protocol_version,
         bridge_exit_root_activation_height: 1,
         prior_checkpoint_block_id: block_ref.parent_block_id,
@@ -543,6 +350,7 @@ fn checkpoint_only_proof_advances_without_a_withdrawal() {
         schema: PFUSDC_CHECKPOINT_PROOF_WITNESS_SCHEMA_V1.to_string(),
         chain_id: egress.chain_id,
         genesis_hash: egress.genesis_hash,
+        genesis: egress.genesis,
         protocol_version: egress.protocol_version,
         prior_checkpoint_block_id: egress.prior_checkpoint_block_id,
         finality_ancestry: egress.finality_ancestry,
@@ -1123,4 +931,135 @@ fn certify_rehearsal_burn_for_local_solana() {
         serde_json::from_slice(&std::fs::read(dir.join("local-witness.json")).unwrap()).unwrap();
     assert_eq!(witness.block.header.batch_kind, "transparent");
     verify_egress_witness_v1(&witness).unwrap();
+}
+
+/// The fixture's exit block at height `target` after an ancestry from height
+/// 2, on a chain whose genesis activates compact votes at `activation`. Block
+/// `h` is certified compact when `compact(h)`.
+fn egress_across_activation(
+    activation: Option<u64>,
+    target: u64,
+    compact: &dyn Fn(u64) -> bool,
+) -> PfUsdcEgressProofWitnessV1 {
+    let mut witness = fixture();
+    witness.genesis.compact_vote_activation_height = activation;
+    witness.genesis_hash = witness.genesis.validated_hash().expect("genesis hash");
+    let segment = signed_segment(
+        &witness.chain_id,
+        &witness.genesis_hash,
+        witness.protocol_version,
+        2..=target,
+        compact,
+    );
+    let (validators, keys) = committee();
+    let domain = consensus_v2_domain(
+        witness.chain_id.clone(),
+        witness.genesis_hash.clone(),
+        witness.protocol_version,
+        segment.committee_epoch,
+        &validators,
+    );
+    let payload_hash = witness
+        .block
+        .header
+        .consensus_v2_commit
+        .as_ref()
+        .expect("exit commit")
+        .proposal
+        .block
+        .payload_hash
+        .clone();
+    witness.block = signed_block_record(
+        &domain,
+        &signing_form(&validators, target, compact(target)),
+        &keys,
+        target,
+        segment.target.header.parent_hash.clone(),
+        payload_hash,
+        witness.block.header.state_root.clone(),
+        witness.block.header.bridge_exit_root.clone(),
+        &witness.block.header.batch_kind,
+        witness.block.header.batch_id.clone(),
+        witness.block.receipt_ids.clone(),
+    );
+    witness.prior_checkpoint_block_id = segment.prior_checkpoint_block_id;
+    witness.finality_ancestry = segment.ancestry;
+    witness.committee_epoch = segment.committee_epoch;
+    witness.committee = segment.committee;
+    witness
+}
+
+fn checkpoint_of(egress: PfUsdcEgressProofWitnessV1) -> PfUsdcCheckpointProofWitnessV1 {
+    PfUsdcCheckpointProofWitnessV1 {
+        schema: PFUSDC_CHECKPOINT_PROOF_WITNESS_SCHEMA_V1.to_string(),
+        chain_id: egress.chain_id,
+        genesis_hash: egress.genesis_hash,
+        genesis: egress.genesis,
+        protocol_version: egress.protocol_version,
+        prior_checkpoint_block_id: egress.prior_checkpoint_block_id,
+        finality_ancestry: egress.finality_ancestry,
+        block: egress.block,
+        committee_epoch: egress.committee_epoch,
+        committee: egress.committee,
+    }
+}
+
+#[test]
+fn egress_takes_the_certificate_form_from_the_genesis_activation_height() {
+    assert_compact_boundary(|target, compact| {
+        verify_egress_witness_v1(&egress_across_activation(
+            Some(COMPACT_FROM),
+            target,
+            compact,
+        ))
+        .map(|_| ())
+    });
+}
+
+#[test]
+fn checkpoint_takes_the_certificate_form_from_the_genesis_activation_height() {
+    assert_compact_boundary(|target, compact| {
+        verify_checkpoint_witness_v1(&checkpoint_of(egress_across_activation(
+            Some(COMPACT_FROM),
+            target,
+            compact,
+        )))
+        .map(|_| ())
+    });
+}
+
+#[test]
+fn chain_without_an_activation_height_keeps_legacy_certificates() {
+    assert_legacy_only(|target, compact| {
+        verify_egress_witness_v1(&egress_across_activation(None, target, compact)).map(|_| ())
+    });
+    assert_legacy_only(|target, compact| {
+        verify_checkpoint_witness_v1(&checkpoint_of(egress_across_activation(
+            None, target, compact,
+        )))
+        .map(|_| ())
+    });
+}
+
+/// The genesis must hash to the signed genesis hash. A different genesis, or
+/// the real one with another activation height, is refused by that check
+/// before any certificate is read.
+#[test]
+fn a_genesis_other_than_the_signed_one_is_refused() {
+    const REFUSED: &str = "witness genesis is not the genesis the finality check proved";
+    let real = egress_across_activation(Some(COMPACT_FROM), COMPACT_FROM + 1, &chain_forms);
+    verify_egress_witness_v1(&real).expect("the signed genesis");
+    let mut other = real.clone();
+    other.genesis.validator_count += 1;
+    let mut moved = real.clone();
+    moved.genesis.compact_vote_activation_height = Some(COMPACT_FROM + 1);
+    let mut absent = real.clone();
+    absent.genesis.compact_vote_activation_height = None;
+    for witness in [other, moved, absent] {
+        assert_eq!(verify_egress_witness_v1(&witness).unwrap_err(), REFUSED);
+        assert_eq!(
+            verify_checkpoint_witness_v1(&checkpoint_of(witness)).unwrap_err(),
+            REFUSED
+        );
+    }
 }

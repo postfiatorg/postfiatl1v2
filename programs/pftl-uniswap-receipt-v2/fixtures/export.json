@@ -379,6 +379,14 @@
         "governance_payload_json": "[]"
       }
     ],
+    "genesis": {
+      "chain_id": "export-qualification",
+      "consensus_v2_activation_height": 1,
+      "native_supply_atoms": 1000000000,
+      "protocol_version": 1,
+      "replicated_state_v2_activation_height": 0,
+      "validator_count": 1
+    },
     "genesis_hash": "abababababababababababababababababababababababababababababababababababababababababababababababab",
     "mint_packet": {
       "deadline_seconds": 4000000000,

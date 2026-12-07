@@ -21,3 +21,6 @@ postfiat-types = { path = "../types" }
 serde = { workspace = true }
 sha3 = { workspace = true }
 serde_json.workspace = true
+
+[dev-dependencies]
+postfiat-pfusdc-proofs = { path = "../pfusdc_proofs", features = ["test-support"] }
