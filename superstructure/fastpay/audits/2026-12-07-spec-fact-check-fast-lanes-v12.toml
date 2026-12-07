@@ -1,0 +1,28 @@
+component = "fastpay"
+method = "spec-fact-check"
+date = "2026-12-07"
+title = "FastPay and FastSwap v1.2 (Option D 7/7/16 & PR #572 storage errata)"
+reviewed_commit = "fc4d9698a6b027e41ad618110bf6cc296d693cca"
+reviewer = "Gemini (rv-fast-lanes-v12)"
+reviewer_kind = "model"
+independent = true
+independence_note = "Claude Fable 5.2 authored the v1.2 errata. Gemini independently verified every constant, symbol, byte formula, measurement, Slice 2 storage figure, and all 118 markdown links against merged public/main 1d01597dc (PR #568) and f3eba7dcd (PR #572); 1 minor 16 B cancel-attestation framing prose discrepancy (477 B -> 493 B = 477 B signed + 16 B framing) was fixed prior to merge."
+brief_sha256 = "not recorded"
+started = "2026-12-07T10:37:37Z"
+finished = "2026-12-07T10:46:33Z"
+result = "passed"
+closed_by = ["fc4d9698a6b027e41ad618110bf6cc296d693cca"]
+notes = "Synchronizes docs/specs/fast-lanes-v1.md (sha256 e846695df33ed375dea7bb0913e6cfe42f5a62708aa03269d1be4e883a38e349) with merged public/main 1d01597dc."
+
+[scope]
+paths = ["docs/specs/fast-lanes-v1.md"]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 0
+should-fix = 1
+nit = 0
