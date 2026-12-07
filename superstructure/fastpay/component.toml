@@ -152,3 +152,6 @@ url = "https://postfiat.org/blog/sub-second-post-quantum-fastpay-x402/"
 
 [[posts]]
 url = "https://postfiat.org/docs/fastpay/"
+
+[assurance]
+required = ["spec-fact-check"]

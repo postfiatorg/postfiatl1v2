@@ -107,3 +107,6 @@ source = "no source yet"
 good = 1000
 bad = 5000
 max_age_seconds = 3600
+
+[assurance]
+required = ["spec-fact-check"]
