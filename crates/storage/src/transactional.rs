@@ -1102,7 +1102,8 @@ impl TransactionalStore {
         publication: &postfiat_state_engine::Publication,
     ) -> StorageResult<()> {
         let tx = self.begin_durable_write()?;
-        if tx.open_table(META)
+        if tx
+            .open_table(META)
             .map_err(database_error)?
             .get(ENGINE_PENDING)
             .map_err(database_error)?
@@ -5470,10 +5471,13 @@ mod tests {
             let engine = node_dir.0.join("ledger-engine");
             fs::create_dir(&engine).unwrap();
             let direct = node.open_transactional_store().unwrap().meta().unwrap_err();
-            let maintenance = verify_existing_generation(&node_dir.0, &genesis.chain_id, &hash)
-                .unwrap_err();
+            let maintenance =
+                verify_existing_generation(&node_dir.0, &genesis.chain_id, &hash).unwrap_err();
             for error in [direct.to_string(), maintenance.to_string()] {
-                assert!(error.contains("checkpoint format requires restart recovery"), "{error}");
+                assert!(
+                    error.contains("checkpoint format requires restart recovery"),
+                    "{error}"
+                );
             }
             fs::remove_dir(engine).unwrap();
         }
