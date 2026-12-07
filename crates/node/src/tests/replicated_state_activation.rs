@@ -3235,7 +3235,9 @@ fn keyed_root_profile_restart() -> io::Result<()> {
     );
     let _mirror = postfiat_types::keyed_ledger::Mirror::new(&mut funded)?;
     crate::audit_engine_native_supply(&funded, &store.read_shielded()?)?;
-    let replay = verify_blocks(NodeOptions { data_dir: data.into() })?;
+    let replay = verify_blocks(NodeOptions {
+        data_dir: data.into(),
+    })?;
     assert!(replay.verified);
     assert_eq!(replay.block_count, 4);
     assert_eq!(replay.state_root, store.read_chain_tip()?.state_root);
@@ -3864,4 +3866,71 @@ fn checkpoint_format_publication() -> io::Result<()> {
         assert_eq!(reader.read_chain_tip()?.height, 1);
     }
     Ok(())
+}
+
+#[cfg(feature = "keyed-ledger")]
+#[test]
+fn keyed_ledger_read_parent_skips_cut_and_sync_fallback_advances_current() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let genesis = engine_test_genesis();
+    init_with_genesis(dir.path().into(), "validator-0".into(), genesis.clone())?;
+    let store = NodeStore::new(dir.path());
+    let apply = || {
+        let journal = backend_equivalence_transfer_journal(&store, &genesis);
+        crate::storage_commit::apply_transactional_ordered_commit_delta(
+            &store,
+            &genesis,
+            &journal,
+            Some(1),
+        )
+    };
+    let initial_current = std::fs::read(dir.path().join("ledger-engine/CURRENT"))?;
+    // Hold the archive lock across heights 1..=3 so background cuts cannot
+    // install `CURRENT`, simulating sibling-process `PARKED` starvation.
+    let barrier = std::fs::File::open(dir.path().join("ledger-engine/archive"))?;
+    barrier.lock()?;
+    apply()?;
+    assert_eq!(
+        crate::keyed_ledger::runtime::installed_height_for_test(&store, &genesis)?,
+        0
+    );
+    drop(barrier);
+    // Read-only `parent` must NOT spawn a background checkpoint thread.
+    crate::keyed_ledger::runtime::parent(&store, &genesis)?;
+    assert!(!crate::keyed_ledger::runtime::has_active_cut_for_test(
+        dir.path()
+    )?);
+    assert_eq!(
+        std::fs::read(dir.path().join("ledger-engine/CURRENT"))?,
+        initial_current
+    );
+
+    let barrier = std::fs::File::open(dir.path().join("ledger-engine/archive"))?;
+    barrier.lock()?;
+    apply()?;
+    apply()?;
+    // Height 4 while `archive` is locked exercises `sync_fallback`'s
+    // `WouldBlock` path: the ordered commit still succeeds and defers install.
+    apply()?;
+    assert_eq!(
+        crate::keyed_ledger::runtime::installed_height_for_test(&store, &genesis)?,
+        0
+    );
+    drop(barrier);
+
+    // At height 5 with `installed == 0`, `commit_parent` takes the synchronous
+    // fallback and installs `CURRENT` immediately under the commit lease.
+    apply()?;
+    assert!(!crate::keyed_ledger::runtime::has_active_cut_for_test(
+        dir.path()
+    )?);
+    assert_eq!(
+        crate::keyed_ledger::runtime::installed_height_for_test(&store, &genesis)?,
+        5
+    );
+    assert_ne!(
+        std::fs::read(dir.path().join("ledger-engine/CURRENT"))?,
+        initial_current
+    );
+    crate::keyed_ledger::forget_test_parent(dir.path())
 }
