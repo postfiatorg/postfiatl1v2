@@ -471,7 +471,7 @@ fn root_fastpay_maximum_responses_at_the_profile_bound_and_first_illegal_order()
             &public[0].1
         ));
         let mut revealed = base.clone();
-        let receipt = execute_fastlane_primary_transaction(&mut revealed, &reveal_tx, 7);
+        let receipt = execute_on(&genesis, &mut revealed, &reveal_tx, 7);
         assert!(
             receipt.accepted && receipt.code == "fastpay_recovery_certificate_revealed",
             "{receipt:?}"
@@ -541,7 +541,7 @@ fn root_fastpay_maximum_responses_at_the_profile_bound_and_first_illegal_order()
             expected_ids
         );
         assert!(expanded_cancel.canonical_bytes().is_err());
-        let receipt = execute_fastlane_primary_transaction(&mut base.clone(), &cancel_tx, 9);
+        let receipt = execute_on(&genesis, &mut base.clone(), &cancel_tx, 9);
         assert!(
             receipt.accepted && receipt.code == "fastpay_recovery_cancelled",
             "{receipt:?}"
