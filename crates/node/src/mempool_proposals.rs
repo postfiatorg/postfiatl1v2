@@ -1001,6 +1001,15 @@ pub fn admit_fastlane_primary_to_mempool(
         #[cfg(test)]
         crate::mempool_pending_view::test_support::count_precheck_refusal();
     })?;
+    if let Some(refused) = owned_deposit_fence_limit_refusal(&before, &transaction) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "FastLane primary admission rejected `{}`: {}",
+                refused.code, refused.message
+            ),
+        ));
+    }
     let mut dry_run_ledger = (*before).clone();
     let receipt = admission_exec::fastlane_primary(
         &genesis,
@@ -3891,13 +3900,16 @@ pub fn prune_unexecutable_mempool_entries(data_dir: &Path) -> io::Result<usize> 
         if is_tx_committed(&store, transactional, &mut legacy_committed, &entry.tx_id)? {
             continue;
         }
-        let receipt = execute_fastlane_primary_for_chain_with_compatibility(
-            &genesis,
-            &mut dry_run_ledger,
-            &entry.transaction,
-            block_height,
-            asset_execution_compatibility,
-        );
+        let receipt = owned_deposit_fence_limit_refusal(&dry_run_ledger, &entry.transaction)
+            .unwrap_or_else(|| {
+                execute_fastlane_primary_for_chain_with_compatibility(
+                    &genesis,
+                    &mut dry_run_ledger,
+                    &entry.transaction,
+                    block_height,
+                    asset_execution_compatibility,
+                )
+            });
         if receipt.accepted {
             kept_fastlane.push(entry);
         }
@@ -4376,13 +4388,16 @@ fn create_mempool_batch_with_max_bytes_inner(
             remaining_fastlane_primary.push(entry);
             continue;
         }
-        let receipt = execute_fastlane_primary_for_chain_with_compatibility(
-            &genesis,
-            &mut dry_run_ledger,
-            &entry.transaction,
-            block_height,
-            asset_execution_compatibility,
-        );
+        let receipt = owned_deposit_fence_limit_refusal(&dry_run_ledger, &entry.transaction)
+            .unwrap_or_else(|| {
+                execute_fastlane_primary_for_chain_with_compatibility(
+                    &genesis,
+                    &mut dry_run_ledger,
+                    &entry.transaction,
+                    block_height,
+                    asset_execution_compatibility,
+                )
+            });
         if receipt.accepted {
             selected_tx_ids.insert(entry.tx_id);
             fastlane_primary_transactions.push(entry.transaction);
