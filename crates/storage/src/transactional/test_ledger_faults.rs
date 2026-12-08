@@ -1,4 +1,4 @@
-//! Deterministic store faults for the node's synthetic signing tests.
+//! Deterministic store faults and pause points for tests.
 use super::*;
 
 #[derive(Clone, Copy)]
@@ -65,5 +65,34 @@ pub fn checkpoint_boundary(stage: &str) {
         assert!(std::env::var_os("POSTFIAT_TEST_ENGINE_CHILD_DIR").is_some());
         unsafe { libc::raise(libc::SIGKILL) };
         unreachable!();
+    }
+}
+
+#[cfg(feature = "ledger-engine")]
+thread_local! {
+    static BARRIER_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run once when this thread next asks for the checkpoint barrier for reading.
+#[cfg(feature = "ledger-engine")]
+pub fn before_checkpoint_barrier_read(run: impl FnOnce() + 'static) {
+    BARRIER_READ.with(|slot| *slot.borrow_mut() = Some(Box::new(run)));
+}
+
+#[cfg(feature = "ledger-engine")]
+pub(super) fn checkpoint_barrier_read() {
+    if let Some(run) = BARRIER_READ.take() {
+        run();
+    }
+}
+
+impl TransactionalStore {
+    /// Whether another thread holds the decoded block-read cache.
+    pub fn block_reads_held(&self) -> bool {
+        matches!(
+            self.block_reads.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        )
     }
 }
