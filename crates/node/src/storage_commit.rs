@@ -2786,6 +2786,15 @@ pub(super) fn write_ordered_commit_with_journal_timed_locked(
     let stage_start = std::time::Instant::now();
     store.write_ordered_commit_journal(&journal)?;
     timings.write_journal_ms = apply_batch_elapsed_ms(stage_start);
+    // Debug builds only: `POSTFIAT_TEST_EXIT_AFTER_ORDERED_COMMIT_JOURNAL_AT_HEIGHT=<h>`
+    // ends the process with the journal of height `h` written and not applied,
+    // as a crash there would, so process tests can start on a pending journal.
+    #[cfg(debug_assertions)]
+    if std::env::var("POSTFIAT_TEST_EXIT_AFTER_ORDERED_COMMIT_JOURNAL_AT_HEIGHT")
+        .is_ok_and(|target| target.parse() == Ok(journal.height))
+    {
+        std::process::exit(86);
+    }
 
     apply_ordered_commit_delta_journal_timed(store, &journal, &mut timings)?;
 
@@ -3117,6 +3126,11 @@ pub(super) fn receipts_for_block(
 }
 
 pub(super) fn recover_ordered_commit_journal(store: &NodeStore) -> io::Result<()> {
+    // Without a journal there is nothing to replay, so do not open the redb writer.
+    // The locked function re-reads the journal under the commit lock.
+    if store.read_ordered_commit_journal_raw()?.is_none() {
+        return Ok(());
+    }
     // Lease before commit lock: replaying a journal opens the redb writer.
     let _store_lease = store.transactional_store_lease()?;
     let commit_lock = store.lock_ordered_commit()?;

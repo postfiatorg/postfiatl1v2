@@ -2611,11 +2611,21 @@ pub(crate) mod lock_order {
     }
 
     /// Removes its directory from this thread's held set when the lock drops.
+    /// The held set is per thread, so the lock must drop on the thread that
+    /// took it; a move to another thread panics at the drop.
     #[derive(Debug)]
-    pub(crate) struct HeldCommitLock(PathBuf);
+    pub(crate) struct HeldCommitLock(PathBuf, std::thread::ThreadId);
 
     impl Drop for HeldCommitLock {
         fn drop(&mut self) {
+            if !std::thread::panicking() {
+                assert_eq!(
+                    std::thread::current().id(),
+                    self.1,
+                    "`.ordered-commit.lock` of `{}` dropped on another thread than the one that took it",
+                    self.0.display()
+                );
+            }
             HELD.with(|held| {
                 let mut held = held.borrow_mut();
                 if let Some(index) = held.iter().rposition(|dir| *dir == self.0) {
@@ -2631,7 +2641,7 @@ pub(crate) mod lock_order {
     ) -> StorageMutationLock {
         let dir = key(data_dir);
         HELD.with(|held| held.borrow_mut().push(dir.clone()));
-        lock.commit_lock_dir = Some(HeldCommitLock(dir));
+        lock.commit_lock_dir = Some(HeldCommitLock(dir, std::thread::current().id()));
         lock
     }
 
@@ -2642,6 +2652,11 @@ pub(crate) mod lock_order {
 
     /// Panics when this thread holds `data_dir`'s commit lock while it opens
     /// a writer lease that no caller in this process holds yet.
+    ///
+    /// The rule is "an open that can wait on the other process", not "this
+    /// thread holds the lease": when any thread of this process already holds
+    /// the shared handle, the open reuses it without waiting, so the check
+    /// does not fire even if this thread itself took no lease first.
     pub(crate) fn assert_lease_before_commit_lock(data_dir: &Path) {
         assert!(
             !holds_commit_lock(data_dir),

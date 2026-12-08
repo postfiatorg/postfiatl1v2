@@ -96,6 +96,24 @@ fn same_process_close_pending(database_path: &Path) -> bool {
     .unwrap_or(false)
 }
 
+/// Whether this process already holds a live writable handle on the
+/// database in `data_dir`, so a lookup reuses it instead of opening one.
+#[cfg(debug_assertions)]
+pub(super) fn shared_store_is_open(data_dir: &Path) -> bool {
+    let Ok(canonical_dir) = fs::canonicalize(data_dir) else {
+        return false;
+    };
+    let path = canonical_dir.join(TRANSACTIONAL_DATABASE_FILE);
+    SHARED_STORES
+        .get()
+        .and_then(|stores| stores.lock().ok())
+        .is_some_and(|stores| {
+            stores
+                .get(&path)
+                .is_some_and(|store| store.strong_count() > 0)
+        })
+}
+
 /// Acquire the process-shared transactional store under the bounded writer
 /// lease.
 ///
@@ -122,24 +140,6 @@ fn same_process_close_pending(database_path: &Path) -> bool {
 /// The devnet is operator-driven: blocks exist only during explicit certified
 /// rounds and rounds are serialized by proposer election, so contention
 /// windows are short and bounded.
-/// Whether this process already holds a live writable handle on the
-/// database in `data_dir`, so a lookup reuses it instead of opening one.
-#[cfg(debug_assertions)]
-pub(super) fn shared_store_is_open(data_dir: &Path) -> bool {
-    let Ok(canonical_dir) = fs::canonicalize(data_dir) else {
-        return false;
-    };
-    let path = canonical_dir.join(TRANSACTIONAL_DATABASE_FILE);
-    SHARED_STORES
-        .get()
-        .and_then(|stores| stores.lock().ok())
-        .is_some_and(|stores| {
-            stores
-                .get(&path)
-                .is_some_and(|store| store.strong_count() > 0)
-        })
-}
-
 pub(super) fn shared_transactional_store(
     data_dir: &Path,
     integrity_key: IntegrityKey,
