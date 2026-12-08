@@ -8,11 +8,12 @@ It has its own key. The pfUSDC egress program (`programs/pfusdc-egress`) binds a
 
 `elf/pft-lane-export-program` and `program-info.json` are the program's identity:
 
-- ELF sha256: `575d0f26dd09d7b2132ec7771f9fd2a15916574c866fc26cfe98d180346f2b18`
-- Verifying key: `0x00e25e84d9b24b061d088478234f9d62c344dcdb99ae4fe54e2ef0dd6cafcb23`
+- ELF sha256: `24e763ead7f5a49e1b014b9093779126a097de82c1a53a01b6db5ba22592f640`
+- Verifying key: `0x008b482342887e828979bbee9304f78a8a5be025827c903cc0ffe74d42bfb768`
 
 `releases.json` records how they were produced, the latest release last:
 
+- **Bridge transition refresh (`64ac92884`, #608):** `pft-lane-export-identity` runs [48076934928](https://github.com/postfiatorg/postfiatl1v2/actions/runs/48076934928) and [48076955620](https://github.com/postfiatorg/postfiatl1v2/actions/runs/48076955620) (both `workflow_dispatch`) at `64ac92884`, the branch of #608 with main `4b82ac966` merged in. The guest's own statement did not change. The identity moved because #608 changes `crates/pfusdc_proofs`, which the guest links through `pft_lane_proofs`: a committee transition payload with any top-level key beyond the one registry update and the action lists is now refused. Both hosted builds produced the same ELF and key.
 - **Bridge proof refresh (`737c9433b`, #586):** `pft-lane-export-identity` runs [48023164178](https://github.com/postfiatorg/postfiatl1v2/actions/runs/48023164178) and [48023179906](https://github.com/postfiatorg/postfiatl1v2/actions/runs/48023179906) (both `workflow_dispatch`) at `737c9433b`, the branch of #586 with main `81c0a4587` merged in. The guest's own statement did not change. The identity moved because #586 changes `crates/pfusdc_proofs`, which the guest links through `pft_lane_proofs`: the bridge proofs now take the compact vote activation height from the authenticated genesis, and `Genesis::validated_hash` is shared with the lane export pins. Both hosted builds produced the same ELF and key.
 - **Main refresh (`999cfb821`):** `pft-lane-export-identity` runs [48012258410](https://github.com/postfiatorg/postfiatl1v2/actions/runs/48012258410) and [48012312884](https://github.com/postfiatorg/postfiatl1v2/actions/runs/48012312884) (both `workflow_dispatch`) at `999cfb821`. The guest's own statement did not change. The identity moved because merges after the last record changed crates the guest links, first seen on the push run for `911b06d22` (#567, `crates/types`). Both hosted builds produced the same ELF and key.
 

@@ -507,6 +507,38 @@
       "program_vkey": "0x00e25e84d9b24b061d088478234f9d62c344dcdb99ae4fe54e2ef0dd6cafcb23",
       "cargo_lock_sha256": "e90ea58df8a52b27ae86bb0b24be89159922e7f7026659ac4620330965654a04",
       "expected": "programs/pft-lane-export/program-info.json"
+    },
+    {
+      "id": "pft-lane-export-v1-20261208-3",
+      "build_mode": "docker",
+      "build_command": "cargo prove build --docker --tag v6.3.1 --locked --workspace-directory <checkout> --output-directory elf",
+      "source_commit": "64ac928840cf5e86fa4a592f4c20e09768d9c7ce",
+      "workflow": ".github/workflows/pft-lane-export-identity.yml",
+      "reason": "#608 refuses committee transition payloads with keys beyond the one registry update in crates/pfusdc_proofs, which the guest links",
+      "runs": [
+        {
+          "run_id": 48076934928,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "64ac928840cf5e86fa4a592f4c20e09768d9c7ce",
+          "artifact_id": 16176402445,
+          "artifact_digest": "sha256:43e2f871a8767080f44bbd86d005a80172e29351ac6ffc7509f0d76184780844"
+        },
+        {
+          "run_id": 48076955620,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "64ac928840cf5e86fa4a592f4c20e09768d9c7ce",
+          "artifact_id": 16177405269,
+          "artifact_digest": "sha256:499fbd0498e78c734afec616a5beaae9f6ccc8103a85c368f9fe40b2f060a550"
+        }
+      ],
+      "elf_sha256": "24e763ead7f5a49e1b014b9093779126a097de82c1a53a01b6db5ba22592f640",
+      "program_vkey": "0x008b482342887e828979bbee9304f78a8a5be025827c903cc0ffe74d42bfb768",
+      "cargo_lock_sha256": "e90ea58df8a52b27ae86bb0b24be89159922e7f7026659ac4620330965654a04",
+      "expected": "programs/pft-lane-export/program-info.json"
     }
   ]
 }

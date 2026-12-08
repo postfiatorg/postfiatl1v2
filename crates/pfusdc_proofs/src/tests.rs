@@ -623,6 +623,16 @@ fn hand_signed_rotation(
     damaged: Option<usize>,
     extra_action: bool,
 ) -> PfUsdcEgressProofWitnessV1 {
+    hand_signed_rotation_with_key(authorization_epoch, damaged, extra_action, None)
+}
+
+/// [`hand_signed_rotation`] whose signed payload text also carries `extra_key`.
+fn hand_signed_rotation_with_key(
+    authorization_epoch: u64,
+    damaged: Option<usize>,
+    extra_action: bool,
+    extra_key: Option<(&str, serde_json::Value)>,
+) -> PfUsdcEgressProofWitnessV1 {
     let mut witness = fixture();
     let (old_set, old_keys) = committee();
     let mut new_keys = (0..6)
@@ -746,7 +756,17 @@ fn hand_signed_rotation(
             reason: "hand-signed test".to_string(),
         }];
     }
-    let payload_json = serde_json::to_string(&batch).expect("governance payload");
+    let payload_json = match extra_key {
+        None => serde_json::to_string(&batch).expect("governance payload"),
+        Some((key, value)) => {
+            let mut payload = serde_json::to_value(&batch).expect("governance payload");
+            payload
+                .as_object_mut()
+                .expect("payload object")
+                .insert(key.to_string(), value);
+            serde_json::to_string(&payload).expect("governance payload")
+        }
+    };
     let payload_preimage = serde_json::to_vec(&(
         witness.chain_id.as_str(),
         witness.genesis_hash.as_str(),
@@ -929,6 +949,95 @@ fn chain_rule_refuses_a_transition_block_with_another_action() {
     );
     verify_segment(&hand_signed_rotation(7, None, true), BlockDomainEpoch)
         .expect("the first guests' rule does not read the later action lists");
+}
+
+/// A signed transition whose payload text carries `key` beside the one
+/// registry update is refused under both rules, with or without the
+/// `new-devnet-accounts` fields in the build.
+fn assert_transition_refuses_extra_key(key: &str, value: serde_json::Value) {
+    for (authorization_epoch, rule) in [(6, ActivatedBelowProposal), (7, BlockDomainEpoch)] {
+        let witness = hand_signed_rotation_with_key(
+            authorization_epoch,
+            None,
+            false,
+            Some((key, value.clone())),
+        );
+        assert!(witness.finality_ancestry[0]
+            .governance_payload_json
+            .contains(&format!("\"{key}\"")));
+        assert_eq!(
+            verify_segment(&witness, rule).unwrap_err(),
+            "committee transition block must contain exactly one registry update",
+            "{key} under {rule:?}"
+        );
+    }
+}
+
+#[test]
+fn transition_block_refuses_a_root_approval() {
+    let approval = root_accounts::GovernanceApproval {
+        lane_control: None,
+        relay_fee: None,
+        successor: None,
+        cancel_parameter_nonce: None,
+        nonce: 1,
+        inclusion_height: 9,
+        next_roster: None,
+        roster_effective_height: None,
+        cancel_roster_nonce: None,
+        retire_everyday_at: Some(20),
+        witnesses: Vec::new(),
+    };
+    assert_transition_refuses_extra_key(
+        "root_approval",
+        serde_json::to_value(approval).expect("root approval"),
+    );
+}
+
+#[test]
+fn transition_block_refuses_a_validator_change() {
+    let change = validator_profile::ValidatorChange {
+        nonce: 1,
+        first_effective: 12,
+        previous_roster: "aa".repeat(48),
+        change: validator_profile::Change::Remove {
+            validator_id: "validator-5".to_string(),
+        },
+        replacement_proof: None,
+        fallback_approval: None,
+        governance: vec![validator_profile::Approval {
+            position: 0,
+            signature: "bb".repeat(32),
+        }],
+    };
+    assert_transition_refuses_extra_key(
+        "validator_change",
+        serde_json::to_value(change).expect("validator change"),
+    );
+}
+
+#[test]
+fn transition_block_refuses_a_profile_approval() {
+    let approval = validator_profile::GovernanceBatchApproval {
+        nonce: 1,
+        inclusion_height: 9,
+        signatures: vec![validator_profile::Approval {
+            position: 0,
+            signature: "cc".repeat(32),
+        }],
+    };
+    assert_transition_refuses_extra_key(
+        "profile_approval",
+        serde_json::to_value(approval).expect("profile approval"),
+    );
+}
+
+#[test]
+fn transition_block_refuses_an_unknown_key() {
+    assert_transition_refuses_extra_key(
+        "future_action",
+        serde_json::json!([{ "action_id": "tier4-future", "height": 9 }]),
+    );
 }
 
 /// Verify the certified block exported by the normal L1 execution path.

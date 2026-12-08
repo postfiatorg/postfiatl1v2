@@ -576,6 +576,22 @@ fn verify_finalized_block(
     Ok(committed)
 }
 
+/// The payload keys a committee transition may carry: the batch id, the one
+/// registry update and the action lists the checks below require empty (or,
+/// under the first guests' rule, do not read).
+const COMMITTEE_TRANSITION_PAYLOAD_KEYS: &[&str] = &[
+    "batch_id",
+    "validator_registry_updates",
+    "amendments",
+    "cobalt_authority_transitions",
+    "governance_agent_dry_runs",
+    "fastswap_bootstraps",
+    "fastpay_recovery_bootstraps",
+    "vault_bridge_route_profile_activations",
+    "storage_commitment_activations",
+    "storage_commitment_cancellations",
+];
+
 fn verify_committee_transition(
     chain_id: &str,
     genesis_hash: &str,
@@ -596,6 +612,14 @@ fn verify_committee_transition(
     }
     let batch: GovernanceActionBatch = serde_json::from_str(&step.governance_payload_json)
         .map_err(|error| format!("invalid committee transition governance payload: {error}"))?;
+    // Read the signed text itself: builds without `new-devnet-accounts` skip
+    // some batch fields, and the typed checks below cannot see what they skip.
+    let payload_keys: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&step.governance_payload_json)
+            .map_err(|error| format!("invalid committee transition governance payload: {error}"))?;
+    let only_known_keys = payload_keys
+        .keys()
+        .all(|key| COMMITTEE_TRANSITION_PAYLOAD_KEYS.contains(&key.as_str()));
     // The later action lists arrived after the first guests. Under the chain's
     // rule a transition block holds the one registry update and nothing else.
     let only_registry_update = match authorization_epoch {
@@ -607,6 +631,7 @@ fn verify_committee_transition(
         }
     };
     if batch.batch_id != step.block.header.batch_id
+        || !only_known_keys
         || batch.validator_registry_updates.len() != 1
         || !only_registry_update
         || !batch.amendments.is_empty()
