@@ -74,6 +74,9 @@ path = "docs/research/fastpay-committee-size/2026-12-07-validators-per-fastpay-c
 [[docs]]
 path = "docs/research/validator-round-time/2026-12-07-root-key-profile-round-time.md"
 
+[[docs]]
+path = "docs/research/validator-round-time/2026-12-08-six-validators-on-six-machines.md"
+
 [[proofs]]
 package = "formal/lean/consensus-v2"
 covers = "crates/ordering_fast/src/consensus_v2.rs (hand-written Consensus v2 model; does not model crates/consensus_cobalt)"

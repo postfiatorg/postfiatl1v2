@@ -66,6 +66,7 @@ Keep a record short. The full data stays in its packet or pull request.
 | FastPay committee size | [What a FastPay recovery filing holds, and a format that fits 25 validators, 7 and 8 December 2026](fastpay-committee-size/2026-12-07-recovery-filing-size.md) | fastpay |
 | Validator round time | [Round time of the root-key validator profile and where it goes, 7 December 2026](validator-round-time/2026-12-07-root-key-profile-round-time.md) | consensus, networking |
 | Validator round time | [The ML-KEM-1024 link handshake between validators, 7 December 2026](validator-round-time/2026-12-07-ml-kem-1024-link-handshake.md) | networking |
+| Validator round time | [Six validators on their own loop, on separate machines, 8 December 2026](validator-round-time/2026-12-08-six-validators-on-six-machines.md) | consensus, networking |
 
 ## On the map
 
