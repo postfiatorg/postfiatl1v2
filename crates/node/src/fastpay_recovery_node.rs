@@ -3419,11 +3419,9 @@ pub fn owned_apply_v3_typed(
 
 pub(super) fn owned_apply_v3_with_result(
     options: NodeOptions,
-    mut certificate: postfiat_types::OwnedTransferCertificateV3,
+    certificate: postfiat_types::OwnedTransferCertificateV3,
     validator_id: &str,
 ) -> io::Result<LocalApply<FastPayApplyOutcomeV3, postfiat_execution::OwnedTransferOutcome>> {
-    // Store one canonical vote order whatever order the client sent.
-    certificate.canonicalize_votes();
     let certificate_digest = postfiat_execution::fastpay_transfer_certificate_digest_v3(
         &certificate,
     )
@@ -3571,10 +3569,9 @@ pub fn owned_unwrap_apply_v3(
 
 pub(super) fn owned_unwrap_apply_v3_with_result(
     options: NodeOptions,
-    mut certificate: postfiat_types::OwnedUnwrapCertificateV3,
+    certificate: postfiat_types::OwnedUnwrapCertificateV3,
     validator_id: &str,
 ) -> io::Result<LocalApply<String, postfiat_execution::OwnedUnwrapOutcome>> {
-    certificate.canonicalize_votes();
     let certificate_digest = postfiat_execution::fastpay_unwrap_certificate_digest_v3(&certificate)
         .map_err(|error| {
             fastpay_invalid_data(format!("FastPay v3 certificate digest: {error:?}"))
