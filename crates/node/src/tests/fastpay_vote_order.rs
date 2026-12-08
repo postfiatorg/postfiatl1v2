@@ -888,3 +888,63 @@ fn fastpay_bridge_block_with_held_fastpay_keeps_the_ledger_legacy_json() -> io::
     }
     forget_parents(&[&proposer, &fresh])
 }
+
+/// Forwarded signing: the designated proposer holds the requester's payments
+/// in another vote order and rebuilds the requested proposal exactly from the
+/// requester's effects. Its own effects, or a re-signed effect, do not match.
+#[test]
+fn fastpay_vote_order_forwarded_rebuild_uses_the_requested_effects() -> io::Result<()> {
+    let fixture = fixture()?;
+    let requester = fixture.dir.clone();
+    let proposer = fixture._tmp.path().join("proposer");
+    super::fastpay_payment_safety::copy_fastpay_node_dir(&requester, &proposer);
+    let mut pair = [sorted_votes(fixture.reversed.clone()), fixture.other.clone()];
+    pair.sort_by(|a, b| a.order.recovery.lock_id.cmp(&b.order.recovery.lock_id));
+    for certificate in &pair {
+        apply(&requester, certificate)?;
+        apply(&proposer, &reversed_votes(certificate.clone()))?;
+    }
+    let batch_file = transfer_batch(&requester, "forwarded")?;
+    let tip = NodeStore::new(&requester).read_chain_tip()?;
+    let parent = RequiredBlockParent {
+        height: tip.height,
+        block_hash: tip.block_hash.clone(),
+        state_root: tip.state_root.clone(),
+    };
+    let options = |dir: &Path| BatchProposalOptions {
+        data_dir: dir.to_path_buf(),
+        verify_block_log: false,
+        batch_kind: Some(BATCH_KIND_TRANSPARENT.into()),
+        batch_file: batch_file.clone(),
+        proposal_file: dir.join("forwarded.proposal.json"),
+        view: Some(0),
+        timeout_certificate_file: None,
+        key_file: None,
+        validator_id: None,
+    };
+    let expected = propose_batch_with_required_parent_with_timings(options(&requester), &parent)?.proposal;
+    assert_eq!(expected.fastpay_pre_state_effects.len(), 2);
+    let effects = expected.fastpay_pre_state_effects.clone();
+    let rebuilt = propose_batch_with_required_parent_and_effects_with_timings(
+        options(&proposer),
+        &parent,
+        &effects,
+    )?
+    .proposal;
+    assert_eq!(rebuilt, expected);
+    // The old route rebuilt with the proposer's own vote order.
+    let local = propose_batch_with_required_parent_with_timings(options(&proposer), &parent)?.proposal;
+    assert_ne!(local, expected);
+    let mut resigned = effects.clone();
+    let signature = &mut transfer_votes(&mut resigned[0])[0].signature_hex;
+    let last = if signature.ends_with('0') { "1" } else { "0" };
+    signature.replace_range(signature.len() - 1.., last);
+    let error = propose_batch_with_required_parent_and_effects_with_timings(
+        options(&proposer),
+        &parent,
+        &resigned,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains(OMITTED), "{error}");
+    forget_parents(&[&requester, &proposer])
+}

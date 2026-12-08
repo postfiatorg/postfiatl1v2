@@ -4809,6 +4809,78 @@ pub fn check_operator_batch_submission(
     Ok(())
 }
 
+/// A node does not originate a fresh block with an owned deposit its own
+/// ledger has no FastPay fence room for. A reproposal the verified timeout
+/// certificate requires is exempt; votes, execution and replay never check.
+fn decline_fresh_proposal_at_fence_limit(
+    store: &NodeStore,
+    proposal: &BlockProposalFile,
+    batch_file: &Path,
+    timeout_certificate_file: Option<&Path>,
+    supplied_fastpay_effects: Option<&[postfiat_types::FastPayVersionFenceV1]>,
+) -> io::Result<()> {
+    if proposal.batch_kind != BATCH_KIND_TRANSPARENT {
+        return Ok(());
+    }
+    let batch = read_batch_file(batch_file)?;
+    let is_deposit = |tx: &postfiat_types::FastLanePrimaryTransactionV1| {
+        matches!(
+            tx.operation,
+            postfiat_types::FastLanePrimaryOperationV1::OwnedDeposit { .. }
+        )
+    };
+    if !batch.fastlane_primary_transactions.iter().any(is_deposit) {
+        return Ok(());
+    }
+    if let Some(path) = timeout_certificate_file {
+        let certificate = crate::read_block_timeout_certificate_file(path)?;
+        if let Some(v2) = certificate
+            .consensus_v2_certificate
+            .as_ref()
+            .filter(|v2| v2.high_qc.is_some())
+        {
+            if crate::consensus_v2_required_reproposal(store.data_dir(), proposal, Some(v2))?
+                .is_none()
+            {
+                return Ok(());
+            }
+        }
+    }
+    let genesis = store.read_genesis()?;
+    let governance = store.read_governance()?;
+    let mut ledger = read_fastpay_ledger(store)?;
+    crate::account_block_budget::block_effects(
+        store,
+        &genesis,
+        &mut ledger,
+        &store.read_shielded()?,
+        &batch,
+        supplied_fastpay_effects,
+        false,
+    )?;
+    let compatibility =
+        asset_execution_compatibility_for_genesis_and_governance(&genesis, &governance);
+    for tx in &batch.fastlane_primary_transactions {
+        if let Some(refused) = owned_deposit_fence_limit_refusal(&ledger, tx) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "fresh proposal declined `{}`: {}",
+                    refused.code, refused.message
+                ),
+            ));
+        }
+        execute_fastlane_primary_for_chain_with_compatibility(
+            &genesis,
+            &mut ledger,
+            tx,
+            proposal.block_height,
+            compatibility,
+        );
+    }
+    Ok(())
+}
+
 pub fn propose_batch(options: BatchProposalOptions) -> io::Result<BlockProposalFile> {
     Ok(propose_batch_with_timings(options)?.proposal)
 }
@@ -4816,19 +4888,35 @@ pub fn propose_batch(options: BatchProposalOptions) -> io::Result<BlockProposalF
 pub fn propose_batch_with_timings(
     options: BatchProposalOptions,
 ) -> io::Result<BatchProposalWithTimingsReport> {
-    propose_batch_with_optional_required_parent(options, None)
+    propose_batch_with_optional_required_parent(options, None, None)
 }
 
 pub fn propose_batch_with_required_parent_with_timings(
     options: BatchProposalOptions,
     required_parent: &RequiredBlockParent,
 ) -> io::Result<BatchProposalWithTimingsReport> {
-    propose_batch_with_optional_required_parent(options, Some(required_parent))
+    propose_batch_with_optional_required_parent(options, Some(required_parent), None)
+}
+
+/// Rebuilds a requested proposal with the requester's FastPay effects. They
+/// pass the same check as a proposal vote: a locally held effect may differ
+/// only in vote order.
+pub fn propose_batch_with_required_parent_and_effects_with_timings(
+    options: BatchProposalOptions,
+    required_parent: &RequiredBlockParent,
+    fastpay_pre_state_effects: &[postfiat_types::FastPayVersionFenceV1],
+) -> io::Result<BatchProposalWithTimingsReport> {
+    propose_batch_with_optional_required_parent(
+        options,
+        Some(required_parent),
+        Some(fastpay_pre_state_effects),
+    )
 }
 
 fn propose_batch_with_optional_required_parent(
     options: BatchProposalOptions,
     required_parent: Option<&RequiredBlockParent>,
+    supplied_fastpay_effects: Option<&[postfiat_types::FastPayVersionFenceV1]>,
 ) -> io::Result<BatchProposalWithTimingsReport> {
     let total_start = std::time::Instant::now();
     let mut timings = BatchProposalTimingReport {
@@ -4888,7 +4976,7 @@ fn propose_batch_with_optional_required_parent(
         batch_kind,
         &options.batch_file,
         options.view,
-        None,
+        supplied_fastpay_effects,
     )?;
     timings.ordered_proposal_ms = node_timing_elapsed_ms(stage_start);
     if let Some(required_parent) = required_parent {
@@ -4938,6 +5026,14 @@ fn propose_batch_with_optional_required_parent(
         &store.read_genesis()?,
         &mut proposal,
         options.timeout_certificate_file.as_deref(),
+    )?;
+
+    decline_fresh_proposal_at_fence_limit(
+        &store,
+        &proposal,
+        &options.batch_file,
+        options.timeout_certificate_file.as_deref(),
+        supplied_fastpay_effects,
     )?;
 
     if let Some(key_file) = options.key_file.as_ref() {

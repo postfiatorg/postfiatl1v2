@@ -1225,11 +1225,6 @@ fn fastpay_health_counts_only_active_validators_as_eligible_signers() {
     );
 }
 
-/// At the FastPay fence limit no money can leave the owned lane. Admission
-/// refuses an owned deposit there (one fence below, it is admitted), and an
-/// honest proposer leaves a deposit admitted earlier out of its block. Block
-/// execution does not check the limit: a block that carries the deposit
-/// applies it, as before the rule.
 /// A chain one fence below the FastPay fence limit with one owned deposit
 /// admitted, then moved to the limit.
 fn chain_with_deposit_queued_at_the_fence_limit(
@@ -1264,6 +1259,11 @@ fn chain_with_deposit_queued_at_the_fence_limit(
     (chain, admitted, at)
 }
 
+/// At the FastPay fence limit no money can leave the owned lane. Admission
+/// refuses an owned deposit there (one fence below, it is admitted), and an
+/// honest proposer leaves a deposit admitted earlier out of its block. Block
+/// execution does not check the limit: a block that carries the deposit
+/// applies it, as before the rule.
 #[test]
 fn fastpay_owned_deposit_refused_at_the_fence_limit() {
     let (mut chain, admitted, at) = chain_with_deposit_queued_at_the_fence_limit("fence-limit");
@@ -1319,4 +1319,52 @@ fn fastpay_owned_deposit_queued_at_the_fence_limit_is_dropped_without_receipt() 
     assert_eq!(chain.store.read_chain_tip().unwrap().receipt_count, receipts_before);
     let receipts = chain.store.read_receipts().unwrap_or_default();
     assert!(receipts.iter().all(|r| r.tx_id != tx_id), "no receipt");
+}
+
+/// A batch written below the limit still carries the deposit. Once the limit
+/// is reached the node declines to originate a fresh proposal from it, signed
+/// or not, while a vote's rebuild of the same batch still succeeds.
+#[test]
+fn fastpay_fresh_proposal_with_a_deposit_at_the_fence_limit_is_declined() {
+    let (chain, admitted, at) = chain_with_deposit_queued_at_the_fence_limit("fence-limit-propose");
+    let mut below = at.clone();
+    below.fastpay_version_fences.pop();
+    chain.store.write_ledger(&below).unwrap();
+    let batch_file = chain.root.join("fence-limit-propose-batch.json");
+    create_mempool_batch(MempoolBatchOptions {
+        data_dir: chain.dir.clone(),
+        batch_file: batch_file.clone(),
+        max_transactions: 8,
+    })
+    .unwrap();
+    assert_eq!(read_batch_file(&batch_file).unwrap().fastlane_primary_transactions, vec![admitted]);
+    let propose = |key_file: Option<PathBuf>| {
+        propose_batch(BatchProposalOptions {
+            data_dir: chain.dir.clone(),
+            verify_block_log: false,
+            batch_kind: Some(BATCH_KIND_TRANSPARENT.into()),
+            batch_file: batch_file.clone(),
+            proposal_file: chain.root.join("fence-limit-propose.proposal.json"),
+            view: Some(0),
+            timeout_certificate_file: None,
+            key_file,
+            validator_id: None,
+        })
+    };
+    propose(None).expect("below the limit");
+    chain.store.write_ledger(&at).unwrap();
+    for key_file in [None, Some(chain.dir.join(VALIDATOR_KEYS_FILE))] {
+        let error = propose(key_file).unwrap_err().to_string();
+        assert!(error.contains("fresh proposal declined"), "{error}");
+        assert!(error.contains("owned_deposit_fastpay_fence_limit"), "{error}");
+    }
+    let store = NodeStore::new(&chain.dir);
+    crate::mempool_proposals::build_ordered_batch_proposal_with_timings(
+        &store,
+        BATCH_KIND_TRANSPARENT,
+        &batch_file,
+        Some(0),
+        None,
+    )
+    .expect("a vote rebuilds the block");
 }
