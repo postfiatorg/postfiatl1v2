@@ -740,3 +740,76 @@ fn certified_membership_changes_verify_and_catch_up() {
     assert_invalid_roster(&corrupt);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn profile_proposer_after_a_removal_is_never_the_removed_validator() {
+    let root = unique_test_dir("profile-removed-proposer");
+    let dir = root.join("validator-0");
+    let mut genesis = Genesis::new_with_validator_count("profile-removed-proposer", 4);
+    genesis.root_account_hash = Some(ChainHash::Sha3_384);
+    registrations::register(&mut genesis).unwrap();
+    fs::create_dir_all(&root).unwrap();
+    let faucet = root.join("faucet-public.json");
+    let faucet_key = keygen(postfiat_types::root_accounts::ROOT).unwrap();
+    let account = serde_json::json!({"public_key_hex": bytes_to_hex(&faucet_key.public_key)});
+    fs::write(&faucet, serde_json::to_vec(&account).unwrap()).unwrap();
+    init_with_genesis_and_faucet(
+        dir.clone(),
+        "validator-0".into(),
+        genesis.clone(),
+        GenesisFaucetKeyTarget::PublicAccountFile(faucet),
+    )
+    .unwrap();
+    // validator-2 leaves the roster from height 3. The journal row is what a
+    // committed removal leaves; the proposer reads only the roster it yields.
+    let store = NodeStore::new(&dir);
+    let mut governance = store.read_governance().unwrap();
+    let before = genesis
+        .validator_profile
+        .as_ref()
+        .unwrap()
+        .epoch_at(&[], 2)
+        .unwrap();
+    governance.validator_changes.push(ValidatorChange {
+        nonce: 1,
+        first_effective: 3,
+        previous_roster: bytes_to_hex(&before.digest(ChainHash::Sha3_384).unwrap()),
+        change: Change::Remove {
+            validator_id: "validator-2".into(),
+        },
+        replacement_proof: None,
+        fallback_approval: None,
+        governance: vec![],
+    });
+    store.write_governance(&governance).unwrap();
+    let local = status(NodeOptions {
+        data_dir: dir.clone(),
+    })
+    .unwrap();
+    let proposer = |block_height, view| {
+        block_proposer_for_status(
+            BlockProposerOptions {
+                data_dir: dir.clone(),
+                block_height,
+                view,
+            },
+            local.clone(),
+        )
+        .unwrap()
+        .proposer
+    };
+    assert!(
+        (0..4).any(|view| proposer(2, view) == "validator-2"),
+        "validator-2 proposes before its removal"
+    );
+    for height in 3..=10 {
+        for view in 0..8 {
+            assert_ne!(
+                proposer(height, view),
+                "validator-2",
+                "height {height} view {view}"
+            );
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
+}

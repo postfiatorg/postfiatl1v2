@@ -350,3 +350,262 @@ fn legacy_roster_actions_are_outside_profile_council_authority() {
         );
     }
 }
+
+struct OneValidator {
+    g: Genesis,
+    domain: String,
+    profile: ValidatorGenesis,
+    gov: SignatureKeyPair,
+    emergency: SignatureKeyPair,
+}
+
+/// `count` registered validators with one council key, as in
+/// `registrations_rotation_and_retirement_follow_effective_heights`.
+fn registered(count: u32) -> OneValidator {
+    let gov = keygen(EMERGENCY).unwrap();
+    let mut g = Genesis::new_with_validator_count("validator-profile-refusals", count);
+    g.root_account_hash = Some(ChainHash::Sha3_384);
+    g.consensus_v2_activation_height = Some(1);
+    g.compact_vote_activation_height = Some(1);
+    let mut profile = ValidatorGenesis {
+        nonce_hex: "ab".repeat(32),
+        validators: vec![],
+        governance: vec![ProfileGovernanceKey {
+            member_id: "council-0".into(),
+            public_key: bytes_to_hex(&gov.public_key),
+        }],
+        governance_threshold: 1,
+    };
+    let mut keys = vec![];
+    for i in 0..count {
+        let (active, emergency, link) = (
+            keygen(ACTIVE).unwrap(),
+            keygen(EMERGENCY).unwrap(),
+            keygen(EMERGENCY).unwrap(),
+        );
+        profile.validators.push(ValidatorRegistration {
+            binding: ValidatorBinding {
+                validator_id: format!("validator-{i}"),
+                vote_key: bytes_to_hex(&active.public_key),
+                emergency_key: bytes_to_hex(&emergency.public_key),
+                link_key: bytes_to_hex(&link.public_key),
+            },
+            vote_proof: String::new(),
+            emergency_proof: String::new(),
+            link_proof: String::new(),
+        });
+        keys.push((active, emergency, link));
+    }
+    let d0 = profile.descriptor_digest(&g).unwrap();
+    for (m, (active, emergency, link)) in profile.validators.iter_mut().zip(&keys) {
+        for (slot, key) in [(0, active), (2, emergency), (3, link)] {
+            let msg =
+                ValidatorGenesis::registration_message(&g.chain_id, &d0, &m.binding, slot).unwrap();
+            let sig = proof(key, REGISTRATION_CONTEXT, &msg);
+            match slot {
+                0 => m.vote_proof = sig,
+                2 => m.emergency_proof = sig,
+                _ => m.link_proof = sig,
+            }
+        }
+    }
+    g.validator_profile = Some(profile.clone());
+    let domain =
+        postfiat_crypto_provider::hash_hex("postfiat.genesis.v1", g.to_json().unwrap().as_bytes());
+    let emergency = keys.swap_remove(0).1;
+    OneValidator {
+        g,
+        domain,
+        profile,
+        gov,
+        emergency,
+    }
+}
+
+impl OneValidator {
+    fn digest(&self, epoch: &ValidatorEpoch) -> String {
+        bytes_to_hex(&epoch.digest(ChainHash::Sha3_384).unwrap())
+    }
+
+    fn change(
+        &self,
+        nonce: u64,
+        first_effective: u64,
+        roster: &ValidatorEpoch,
+        change: Change,
+    ) -> ValidatorChange {
+        let mut change = ValidatorChange {
+            nonce,
+            first_effective,
+            previous_roster: self.digest(roster),
+            change,
+            replacement_proof: None,
+            fallback_approval: None,
+            governance: vec![],
+        };
+        self.authorize(&mut change);
+        change
+    }
+
+    /// A valid council approval, so only the check under test can refuse.
+    fn authorize(&self, change: &mut ValidatorChange) {
+        change.governance = vec![Approval {
+            position: 0,
+            signature: proof(
+                &self.gov,
+                GOVERNANCE_CONTEXT,
+                &change.approval_message(&self.domain, "council-0").unwrap(),
+            ),
+        }];
+    }
+
+    /// validator-0 rotates its vote key at height 4 (nonce 1).
+    fn rotation(&self) -> ValidatorChange {
+        let next = keygen(ACTIVE).unwrap();
+        let initial = self.profile.epoch_at(&[], 1).unwrap();
+        let mut rotation = self.change(
+            1,
+            4,
+            &initial,
+            Change::Rotate {
+                validator_id: "validator-0".into(),
+                new_vote_key: bytes_to_hex(&next.public_key),
+            },
+        );
+        let body = rotation.signing_body(&self.domain).unwrap();
+        rotation.replacement_proof = Some(proof(
+            &next,
+            REGISTRATION_CONTEXT,
+            &[body.as_slice(), &[0]].concat(),
+        ));
+        rotation.fallback_approval = Some(proof(
+            &self.emergency,
+            REGISTRATION_CONTEXT,
+            &[body.as_slice(), &[2]].concat(),
+        ));
+        self.authorize(&mut rotation);
+        rotation
+    }
+
+    fn retire(
+        &self,
+        nonce: u64,
+        first_effective: u64,
+        roster: &ValidatorEpoch,
+        cancel: Option<u64>,
+    ) -> ValidatorChange {
+        let readiness = roster_digest(ChainHash::Sha3_384, EMERGENCY, &roster.members).unwrap();
+        self.change(
+            nonce,
+            first_effective,
+            roster,
+            Change::Retire {
+                readiness_digest: bytes_to_hex(&readiness),
+                cancel_rotation_nonce: cancel,
+            },
+        )
+    }
+}
+
+#[test]
+fn a_second_change_while_one_is_pending_is_refused() {
+    let fx = registered(2);
+    let rotation = fx.rotation();
+    rotation.check(&fx.g, &fx.domain, &[], 2).unwrap();
+    let initial = fx.profile.epoch_at(&[], 3).unwrap();
+    let removal = fx.change(
+        2,
+        6,
+        &initial,
+        Change::Remove {
+            validator_id: "validator-1".into(),
+        },
+    );
+    assert_eq!(
+        removal
+            .check(&fx.g, &fx.domain, &[rotation], 3)
+            .unwrap_err(),
+        "validator change conflicts with pending schedule"
+    );
+}
+
+#[test]
+fn a_vote_switch_not_after_a_pending_rotation_is_refused() {
+    let fx = registered(1);
+    let rotation = fx.rotation();
+    let journal = [rotation.clone()];
+    // The roster the switch would follow once the rotation has applied.
+    let rotated = fx.profile.epoch_at(&journal, 4).unwrap();
+    let switch = fx.retire(2, 4, &rotated, None);
+    assert_eq!(
+        switch.check(&fx.g, &fx.domain, &journal, 3).unwrap_err(),
+        "vote switch conflicts with a pending rotation"
+    );
+    fx.retire(2, 5, &rotated, None)
+        .check(&fx.g, &fx.domain, &journal, 3)
+        .unwrap();
+}
+
+#[test]
+fn a_vote_switch_cannot_postpone_a_pending_switch() {
+    let fx = registered(1);
+    let rotation = fx.rotation();
+    let rotated = fx
+        .profile
+        .epoch_at(std::slice::from_ref(&rotation), 4)
+        .unwrap();
+    let pending = fx.retire(2, 6, &rotated, None);
+    let journal = [rotation, pending];
+    let later = fx.retire(3, 7, &rotated, None);
+    assert_eq!(
+        later.check(&fx.g, &fx.domain, &journal, 4).unwrap_err(),
+        "vote switch cannot postpone the pending activation"
+    );
+}
+
+#[test]
+fn removing_a_validator_that_is_not_a_member_is_refused() {
+    let fx = registered(1);
+    let initial = fx.profile.epoch_at(&[], 2).unwrap();
+    let removal = fx.change(
+        1,
+        4,
+        &initial,
+        Change::Remove {
+            validator_id: "validator-9".into(),
+        },
+    );
+    assert_eq!(
+        removal.check(&fx.g, &fx.domain, &[], 2).unwrap_err(),
+        "validator is not on the roster"
+    );
+}
+
+#[test]
+fn a_council_approved_cancellation_of_another_nonce_is_refused() {
+    let fx = registered(1);
+    let rotation = fx.rotation();
+    let initial = fx.profile.epoch_at(&[], 3).unwrap();
+    // Approved by the council and otherwise valid: only the nonce is wrong.
+    let cancel = fx.retire(2, 4, &initial, Some(99));
+    assert_eq!(
+        cancel
+            .check(&fx.g, &fx.domain, std::slice::from_ref(&rotation), 3)
+            .unwrap_err(),
+        "vote switch cancellation does not name the pending rotation"
+    );
+    fx.retire(2, 4, &initial, Some(rotation.nonce))
+        .check(&fx.g, &fx.domain, &[rotation], 3)
+        .unwrap();
+}
+
+#[test]
+fn a_genesis_above_the_validator_cap_is_refused() {
+    let seven = registered(7);
+    seven.profile.validate(&seven.g).unwrap();
+    let eight = registered(8);
+    assert_eq!(
+        eight.profile.validate(&eight.g).unwrap_err(),
+        "genesis exceeds the active validator cap of 7"
+    );
+}
