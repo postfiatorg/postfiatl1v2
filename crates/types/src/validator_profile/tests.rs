@@ -15,6 +15,15 @@ fn registrations_rotation_and_retirement_follow_effective_heights() {
     g.root_account_hash = Some(ChainHash::Sha3_384);
     g.consensus_v2_activation_height = Some(1);
     g.compact_vote_activation_height = Some(1);
+    // Root accounts need an independent governance roster at genesis.
+    let account_gov = keygen(crate::root_accounts::ROOT).unwrap();
+    g.account_governance = Some(crate::root_accounts::GovernanceRoster {
+        members: vec![crate::root_accounts::GovernanceMember {
+            id: "account-governor-0".into(),
+            public_key_hex: bytes_to_hex(&account_gov.public_key),
+        }],
+        threshold: 1,
+    });
     assert!(g.validate().is_err());
     let binding = ValidatorBinding {
         validator_id: "validator-0".into(),
