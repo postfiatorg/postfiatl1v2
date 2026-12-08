@@ -29,9 +29,11 @@ owner key and domain from the ledger and naming recipients by a 48 B digest fits
   `crates/types/src/fastpay_recovery_types.rs:1217`). The 131,072 B limit is the
   canonical encoder itself (`FASTSWAP_MAX_INTENT_BYTES`,
   `crates/types/src/fastswap_types.rs:14`, checked at `:2071`). Execution requires each
-  attestation's domain, epoch, lock ID and inputs to equal the order's
-  (`crates/execution/src/owned_transfer_recovery.rs:1670-1680`), so those copies carry
-  nothing the receiver does not already have. The quorum is `n − ⌊(n−1)/3⌋`
+  attestation's lock ID and inputs to equal the order's, and its domain and epoch to
+  equal those of the relevant committee
+  (`crates/execution/src/owned_transfer_recovery.rs:1670-1680`). Corrected on 8 December
+  2026: the domain and epoch may differ from the order's after a committee rotation, so
+  they are not always copies of what the receiver already has (see below). The quorum is `n − ⌊(n−1)/3⌋`
   (`fastpay_recovery_types.rs:253-255`).
 - Computed: the size formulas below and the three formats A, B and C. Formats A, B
   and C are not built; their sizes are arithmetic from the field sizes of the
@@ -126,11 +128,121 @@ and this script give every number in the table.
   computed.
 - B assumes every packed field is lower-case hex when it is signed; no such check was
   found for output keys and input IDs, so B may need a rule at signing or a flag per
-  field.
+  field. Corrected on 8 December 2026: the owner key, the owner signature and the
+  votes are not guaranteed lower-case either, and the built codec uses a flag per
+  field (see below).
 - The JSON body on the RPC (capped at 262,144 B) must also carry the binary form.
 - Unwrap filings, block limits for several large filings in one block, and the FastPay
-  RPC v2 frames were not sized.
+  RPC v2 frames were not sized. (On 8 December unwrap filings were measured and the
+  RPC v2 frames computed; see below.)
 - No run on separate machines; the sizes do not depend on the network.
+
+## 8 December 2026: the compact filing built
+
+The codec is commit `59bd8d710` on branch `fastpay-compact-recovery-filing`
+(`crates/types/src/fastpay_compact_filing.rs`); PR_CODE at HEAD_CODE (draft) wires it as
+tags 9 and 10, takes the transaction ID over the compact bytes, carries them as base64
+in JSON and raises the root-key profile caps to 25 validators and 64 inputs. It
+changes nothing that is signed.
+
+**Reversibility.** Today's code does not guarantee lower-case hex for the owner key and
+signature (`hex_to_bytes` accepts upper case, `crates/crypto_provider/src/lib.rs:268-288`),
+the recipient keys (no check found on the V3 path), the input IDs (only equality with a
+ledger object ID) or the votes. A vote that fails to decode or verify is skipped, not
+refused (`crates/execution/src/owned_transfer_recovery.rs:396-402`), so an accepted reveal
+may carry extra votes with any text. The codec therefore packs a field only when it is
+lower-case hex of the expected length, writes other lower-case even-length hex with a
+length, and carries anything else as text. Rebuilt values (the order lock ID; each
+attestation's lock ID and inputs, from the order; its domain and epoch, from one shared
+header) have an explicit fallback when they differ. The decoder refuses an explicit form
+where the rebuilt one gives the same value, so each filing has one encoding. The codec
+encodes every filing whose tag 6/7 bytes exist and gives back the identical struct; it
+does not rely on execution accepting the filing.
+
+**Tests** (all pass; `postfiat-types` 7 passed, 0 failed, with and without
+`new-devnet-accounts`):
+
+| Test | Cases | Result |
+| --- | --- | --- |
+| `compact_filing_round_trips_real_builder_filings` (`postfiat-rpc-sdk`) | 72 filings from the real builder with ML-DSA-87 keys: n 1, 4, 7; 1, 16, 64 inputs; transfer and unwrap; fixture and longest strings | struct, tag 6/7 bytes and every signed string equal; every signature verifies after expansion; re-encoding equal |
+| `compact_reveal_round_trips_generated_filings` | 4,000 | ok |
+| `compact_cancel_round_trips_generated_filings` | 10,000 | ok |
+| `compact_generated_filings_cover_every_text_shape` | 3,000 reveals and 3,000 cancels: 2,805 and 729 representable with the root feature (338 cancels without), 1,864 with non-hex text | ok |
+| `compact_decoding_refuses_trailing_short_and_unknown_forms` | trailing byte, every prefix, unknown tag, kind or flag, over-cap length | ok |
+| `compact_decoding_refuses_non_minimal_forms` | each non-minimal form | ok |
+| `compact_decoding_refuses_explicit_attestation_forms` | explicit attestation or header equal to the rebuilt one | ok |
+| `compact_mutations_decode_only_to_their_own_encoding` | 4,000 × 8 mutations | ok |
+
+**Sizes**, reveal / cancel in bytes, with q = 21 at 30 and 31. Today's form is measured
+at 7 validators or fewer where the encoder accepts it and the compact form at 1, 4 and 7; every other number is
+computed, from formulas that reproduce the measured values exactly. The planned form is
+the compact encoding of `fast-lanes-v1.md` Section 6.3; the index form names each
+voter by a 1 B committee index; the ledger form also takes the owner key and domain
+from state. 117,964 B is 131,072 B with 10 % spare.
+
+Longest strings, 16 inputs:
+
+| Form | 7 | 16 (computed) | 22 (computed) | 25 (computed) | 30 / 31 (computed) | Largest n ≤ 131,072 / ≤ 117,964 (computed) |
+| --- | --- | --- | --- | --- | --- | --- |
+| Today | 108,195 / 120,312 | 165,345 / 191,844 | 203,445 / 239,532 | 222,495 / 263,376 | 260,595 / 311,064 | 7 / 5 |
+| Planned (computed) | 85,060 / 85,192 | 114,448 / 114,580 | 134,040 / 134,172 | 143,836 / 143,968 | 163,428 / 163,560 | 20 / 16 |
+| Compact | 55,054 / 55,069 | 84,358 / 84,379 | 103,894 / 103,919 | 113,662 / 113,689 | 133,198 / 133,229 | 29 / 25 |
+| Compact + index (computed) | 53,779 / 53,794 | 81,553 / 81,574 | 100,069 / 100,094 | 109,327 / 109,354 | 127,843 / 127,874 | 31 / 26 |
+| + ledger (computed) | 50,951 / 50,966 | 78,725 / 78,746 | 97,241 / 97,266 | 106,499 / 106,526 | 125,015 / 125,046 | 32 / 28 |
+
+Longest strings, 64 inputs:
+
+| Form | 7 | 16 (computed) | 22 (computed) | 25 (computed) | 30 / 31 (computed) | Largest n ≤ 131,072 / ≤ 117,964 (computed) |
+| --- | --- | --- | --- | --- | --- | --- |
+| Today | 113,571 / 152,568 (computed: the encoder refuses it) | 170,721 / 256,356 | 208,821 / 325,548 | 227,871 / 360,144 | 265,971 / 429,336 | 4 / 2 |
+| Planned (computed) | 90,436 / 90,568 | 119,824 / 119,956 | 139,416 / 139,548 | 149,212 / 149,344 | 168,804 / 168,936 | 19 / 14 |
+| Compact | 57,790 / 57,805 | 87,094 / 87,115 | 106,630 / 106,655 | 116,398 / 116,425 | 135,934 / 135,965 | 28 / 25 |
+| Compact + index (computed) | 56,515 / 56,530 | 84,289 / 84,310 | 102,805 / 102,830 | 112,063 / 112,090 | 130,579 / 130,610 | 31 / 26 |
+| + ledger (computed) | 53,687 / 53,702 | 81,461 / 81,482 | 99,977 / 100,002 | 109,235 / 109,262 | 127,751 / 127,782 | 31 / 26 |
+
+Fixture strings (10 B IDs), largest n ≤ 131,072 / ≤ 117,964 (computed):
+
+| Form | 16 inputs | 64 inputs |
+| --- | --- | --- |
+| Today | 8 / 7 | 4 / 4 |
+| Planned | 22 / 17 | 20 / 16 |
+| Compact | 31 / 28 | 31 / 26 |
+| Compact + index | 31 / 28 | 31 / 26 |
+| + ledger | 32 / 28 | 31 / 28 |
+
+The 8 recipient keys take 20.7 KB of every transfer and are signed. Self-contained
+validator IDs cost 255 B per vote with the longest IDs, 3 validators of capacity at 64
+inputs (28 against 31 with an index) and nothing with short IDs.
+
+**Found besides size** (read at `main` `81c0a4587`; time from the measured ML-DSA-87
+check of 255.8 µs):
+
+- Without the change of transaction ID that PR_CODE makes, the tag 6/7 bytes hashed for
+  it are capped at 131,072 B and would refuse a filing at admission from about 10 to 16
+  validators (computed).
+- The 64 fast payment effects per block have a count cap and no byte cap; in the worst
+  case they fill the 4 MiB block frame at any size.
+- The RPC v2 vote count is a literal 16 outside the root profile, and RPC v2 refuses
+  validator IDs over 128 B, while the profile allows 255.
+- Not binding at 25: verification units (a reveal 36, a cancel 770 of 3,072 per batch),
+  fees, time (a worst-case block about 0.7 s against deadlines of 15 s or more,
+  computed), the signer guard (per input), the committee rules (only the quorum and a
+  minimum of 4), consensus L4, L5 and L6.
+- The committee equals the validator set; nothing checks that again when the set
+  changes before the next committee epoch.
+- A block after a view change (L12 of `validator-set-size-v1.md`) is estimated to fill
+  its frame near 27 (computed).
+
+**Three ways to 30** (computed; the compact cancel at 30 is 135,965 B with the longest
+strings):
+
+- Outputs that name a 48 B digest instead of the 2,592 B key: a new order version,
+  115,613 B at 30 and 31, within the 10 % spare; it changes what owners sign, the lock
+  preimage, the owned-object model and the wallets, about 3 to 4 engineer-weeks.
+- A higher request limit, at least 151,072 B: fits 30 with spare, but the limit is
+  shared with FastSwap intents and the transaction-ID encoder.
+- A 1 B committee index: 130,610 B at 30, under 131,072 B without the spare, so only
+  together with one of the two above.
 
 ## Links
 
