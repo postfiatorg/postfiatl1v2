@@ -8,11 +8,12 @@ It has its own key. The pfUSDC egress program (`programs/pfusdc-egress`) binds a
 
 `elf/pft-lane-export-program` and `program-info.json` are the program's identity:
 
-- ELF sha256: `36e83387bc96640dc2eeb84847fff3cf468ad5f30cc595310d7745525d4b9446`
-- Verifying key: `0x009a5d67624d8e6b1cac8aac230591e55f2d8486e33f339730340a325933bfb1`
+- ELF sha256: `575d0f26dd09d7b2132ec7771f9fd2a15916574c866fc26cfe98d180346f2b18`
+- Verifying key: `0x00e25e84d9b24b061d088478234f9d62c344dcdb99ae4fe54e2ef0dd6cafcb23`
 
 `releases.json` records how they were produced, the latest release last:
 
+- **Bridge proof refresh (`737c9433b`, #586):** `pft-lane-export-identity` runs [48023164178](https://github.com/postfiatorg/postfiatl1v2/actions/runs/48023164178) and [48023179906](https://github.com/postfiatorg/postfiatl1v2/actions/runs/48023179906) (both `workflow_dispatch`) at `737c9433b`, the branch of #586 with main `81c0a4587` merged in. The guest's own statement did not change. The identity moved because #586 changes `crates/pfusdc_proofs`, which the guest links through `pft_lane_proofs`: the bridge proofs now take the compact vote activation height from the authenticated genesis, and `Genesis::validated_hash` is shared with the lane export pins. Both hosted builds produced the same ELF and key.
 - **Main refresh (`999cfb821`):** `pft-lane-export-identity` runs [48012258410](https://github.com/postfiatorg/postfiatl1v2/actions/runs/48012258410) and [48012312884](https://github.com/postfiatorg/postfiatl1v2/actions/runs/48012312884) (both `workflow_dispatch`) at `999cfb821`. The guest's own statement did not change. The identity moved because merges after the last record changed crates the guest links, first seen on the push run for `911b06d22` (#567, `crates/types`). Both hosted builds produced the same ELF and key.
 
 - **Main refresh (`1d01597dc`):** `pft-lane-export-identity` runs [47800595647](https://github.com/postfiatorg/postfiatl1v2/actions/runs/47800595647) (`push`) and [47803252821](https://github.com/postfiatorg/postfiatl1v2/actions/runs/47803252821) (`workflow_dispatch`) at `1d01597dc`. The guest's statement changed: #547 passes the genesis `compact_vote_activation_height` to the finality check (`verify_pftl_finality_segment_at` in `crates/pft_lane_proofs`), so the guest accepts compact certificates from that height. Linked crate merges #556, #571, #565 and #568 moved the ELF again; #565 also patches `imbl-sized-chunks` to `third_party/imbl-sized-chunks` in the guest's `Cargo.toml`. All four clean-tree builds agreed byte-for-byte. No proof has been generated and no verifier pins any lane export key.

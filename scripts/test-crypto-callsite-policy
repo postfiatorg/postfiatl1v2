@@ -58,6 +58,8 @@ EXPECTED = {
         "crates/node/src/cobalt_handoff_rehearsal.rs": 1,
         "crates/node/src/governance_agent_parts/implementation_guarded_apply.rs": 1,
         "crates/node/src/storage_commit.rs": 1,
+        # pfUSDC proof test support derives fixed test committees; compiled only for tests or the test-support feature.
+        "crates/pfusdc_proofs/src/test_support.rs": 1,
     },
 }
 
