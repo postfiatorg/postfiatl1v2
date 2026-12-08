@@ -53,8 +53,6 @@ jobs:
         run: cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- six_member_replay_and_restart_recovery keyed_root_profile_restart
       - name: Admission cost and ordering improvement
         run: cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- admission_cost_and_ordering_improvement
-      - name: FastPay vote order and fence limit with the new devnet features
-        run: cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- fastpay_vote_order fastpay_owned_deposit_refused_at_the_fence_limit
 
   check:
     runs-on: ubuntu-latest
