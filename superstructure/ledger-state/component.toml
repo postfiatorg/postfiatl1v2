@@ -23,3 +23,6 @@ path = "docs/specs/ledger-rows-and-execution-v1.md"
 
 [[docs]]
 path = "docs/status/new-chain-work-state.md"
+
+[[docs]]
+path = "docs/research/ledger-growth/2026-12-04-block-work-grows-with-the-ledger.md"
