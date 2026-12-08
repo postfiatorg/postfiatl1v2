@@ -25,6 +25,10 @@ use std::{
 
 const READY_TIMEOUT: Duration = Duration::from_secs(90);
 
+/// One network at a time: parallel tests could pick the same free ports
+/// between probing and binding them.
+static ONE_NETWORK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct Service {
     label: String,
     child: Child,
@@ -33,6 +37,7 @@ struct Service {
 }
 
 struct Net {
+    _one_network: std::sync::MutexGuard<'static, ()>,
     _root: tempfile::TempDir,
     dir: PathBuf,
     genesis: Genesis,
@@ -59,6 +64,9 @@ impl Drop for Net {
 
 impl Net {
     fn new(count: usize) -> Self {
+        let one_network = ONE_NETWORK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().to_path_buf();
         let mut genesis = Genesis::new_with_validator_count("cold-start-same-dir", count as u32);
@@ -132,6 +140,7 @@ impl Net {
         }
         fs::create_dir_all(dir.join("logs")).unwrap();
         Self {
+            _one_network: one_network,
             _root: root,
             dir,
             genesis,

@@ -277,27 +277,36 @@ fn recover_before_service_obeys_redb_before_commit_lock_order() -> io::Result<()
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()?;
-    let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let mut child_held_redb_before_commit_lock = false;
-    while std::time::Instant::now() < wait_deadline {
-        match postfiat_storage::transactional::with_writer_lease_deadline(
-            std::time::Duration::from_millis(25),
-            || store.transactional_store_lease(),
-        ) {
-            Err(err)
-                if err.kind() == io::ErrorKind::WouldBlock
-                    && err.to_string().contains("storage_writer_busy") =>
-            {
-                child_held_redb_before_commit_lock = true;
-                break;
-            }
-            Ok(lease) => {
-                drop(lease);
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Err(err) => return Err(err),
-        }
-    }
+    // The probe stands in for another process, so it runs on a thread that
+    // does not hold the commit lock (debug builds refuse opening the lease
+    // on the holding thread).
+    let child_held_redb_before_commit_lock = std::thread::scope(|scope| {
+        scope
+            .spawn(|| -> io::Result<bool> {
+                let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while std::time::Instant::now() < wait_deadline {
+                    match postfiat_storage::transactional::with_writer_lease_deadline(
+                        std::time::Duration::from_millis(25),
+                        || store.transactional_store_lease(),
+                    ) {
+                        Err(err)
+                            if err.kind() == io::ErrorKind::WouldBlock
+                                && err.to_string().contains("storage_writer_busy") =>
+                        {
+                            return Ok(true);
+                        }
+                        Ok(lease) => {
+                            drop(lease);
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+                Ok(false)
+            })
+            .join()
+            .expect("lease probe thread")
+    })?;
     drop(commit_lock);
     let out = child.wait_with_output()?;
     assert!(
