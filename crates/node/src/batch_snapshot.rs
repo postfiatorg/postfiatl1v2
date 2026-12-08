@@ -1152,6 +1152,7 @@ pub fn apply_bridge_batch_with_replay(
         .external_certificate
         .as_ref()
         .map(|certificate| certificate.fastpay_pre_state_effects.as_slice());
+    let fences_before = ledger.fastpay_version_fences.len();
     let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
         &store,
         &genesis,
@@ -1161,6 +1162,11 @@ pub fn apply_bridge_batch_with_replay(
         supplied_effects,
         true,
     )?;
+    // The bridge batch itself never touches the ledger. FastPay changes it
+    // only by anchoring effects (with their settlement) or by a rollback,
+    // which removes fences; otherwise the stored ledger stays as it is.
+    let fastpay_changed = !fastpay_pre_state_effects.is_empty()
+        || ledger.fastpay_version_fences.len() != fences_before;
 
     let bridge_registry = if genesis.ledger_engine_activation_height.is_some() {
         due_activations
@@ -1237,8 +1243,8 @@ pub fn apply_bridge_batch_with_replay(
         &store,
         &commit_lock,
         OrderedCommitWrite {
-            // Like the other writers: the block's FastPay effects live in the ledger.
-            ledger: Some(ledger),
+            ledger: (genesis.ledger_engine_activation_height.is_some() || fastpay_changed)
+                .then_some(ledger),
             governance: due_activations.governance_changed.then_some(governance),
             shielded: None,
             bridge: Some(bridge),
