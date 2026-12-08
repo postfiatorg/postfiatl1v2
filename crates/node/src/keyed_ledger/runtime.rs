@@ -762,6 +762,22 @@ pub(crate) fn installed_height_for_test(store: &NodeStore, genesis: &Genesis) ->
     with_runtime(store, genesis, |runtime| Ok(runtime.db.installed_height()))
 }
 
+/// Whether the durable redb publication row is the engine's current publication.
+#[cfg(test)]
+pub(crate) fn publication_is_durable_for_test(
+    store: &NodeStore,
+    genesis: &Genesis,
+) -> io::Result<bool> {
+    with_runtime(store, genesis, |runtime| {
+        let publication = runtime.db.publication()?;
+        store
+            .transactional_store()?
+            .read_snapshot()
+            .and_then(|snapshot| snapshot.matches_publication(&publication))
+            .map_err(io::Error::other)
+    })
+}
+
 #[cfg(test)]
 pub(crate) fn has_active_cut_for_test(path: &Path) -> io::Result<bool> {
     let path = std::fs::canonicalize(path)?;

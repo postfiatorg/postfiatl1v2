@@ -39,7 +39,7 @@ mod generation;
 #[cfg(target_os = "linux")]
 mod idle_reads;
 mod lease;
-#[cfg(feature = "test-ledger-faults")]
+#[cfg(any(test, feature = "test-ledger-faults"))]
 pub mod test_ledger_faults;
 
 pub use canonical_export::CanonicalExportReceiptV1;
@@ -1003,8 +1003,15 @@ impl TransactionalStore {
 
     fn published_read(&self) -> StorageResult<ReadTransaction> {
         #[cfg(feature = "ledger-engine")]
-        let _barrier = self.checkpoint_publication.read().map_err(database_error)?;
+        let _barrier = self.read_checkpoint_publication()?;
         self.published_read_in_barrier()
+    }
+
+    #[cfg(feature = "ledger-engine")]
+    fn read_checkpoint_publication(&self) -> StorageResult<std::sync::RwLockReadGuard<'_, ()>> {
+        #[cfg(any(test, feature = "test-ledger-faults"))]
+        test_ledger_faults::checkpoint_barrier_read();
+        self.checkpoint_publication.read().map_err(database_error)
     }
 
     /// The caller holds the checkpoint barrier for reading when the engine
@@ -7790,48 +7797,88 @@ mod tests {
     }
 
     /// A cached fence read starts while a checkpoint install holds the barrier
-    /// and then commits, as a non-pending install does. Both must finish.
+    /// and then commits, as a non-pending install does. The reader must ask
+    /// for the barrier before it takes `block_reads`, so both finish.
     #[cfg(feature = "ledger-engine")]
     #[test]
     fn cached_fence_read_and_committing_checkpoint_install_both_finish() {
         use std::sync::mpsc::channel;
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
         let (_dir, store) = committed_one_block("checkpoint-reader-lock-order");
         let store = Arc::new(store);
-        store.unanchored_block_fences(&[]).expect("warm the cache");
+        let fence = confirmed_consensusless_fastpay_effect();
+        let fences = vec![fence.clone()];
+        assert_eq!(store.unanchored_block_fences(&fences).unwrap(), fences);
+        let key = fastpay_anchor_key(&fence.lock_id).unwrap();
         let (done, finished) = channel();
         let installer = Arc::clone(&store);
+        let (install_key, anchored) = (key.clone(), fence.clone());
+        let reader_fences = fences.clone();
         std::thread::spawn(move || {
             let (read_done, read) = channel();
+            let (paused, at_barrier) = channel();
+            let (release, released) = channel::<()>();
             let reader = Arc::clone(&installer);
             let installed = installer.with_checkpoint_publication(|| {
                 std::thread::spawn(move || {
-                    let _ = read_done.send(reader.unanchored_block_fences(&[]).is_ok());
+                    test_ledger_faults::before_checkpoint_barrier_read(move || {
+                        let _ = paused.send(());
+                        let _ = released.recv();
+                    });
+                    let _ = read_done.send(reader.unanchored_block_fences(&reader_fences));
                 });
-                // Give the reader the chance to take the cache lock first.
-                let deadline = Instant::now() + Duration::from_secs(1);
-                while Instant::now() < deadline
-                    && !matches!(
-                        installer.block_reads.try_lock(),
-                        Err(std::sync::TryLockError::WouldBlock)
-                    )
-                {
-                    std::thread::sleep(Duration::from_millis(1));
+                at_barrier
+                    .recv_timeout(Duration::from_secs(10))
+                    .map_err(|_| io::Error::other("the reader never asked for the barrier"))?;
+                // With the cache taken first, this commit would wait on the reader.
+                let free = !installer.block_reads_held();
+                drop(release);
+                if !free {
+                    return Ok(false);
                 }
-                let tx = installer
-                    .begin_durable_write()
-                    .map_err(|e| io::Error::other(e.to_string()))?;
+                // Anchor the fence, so the reader's answer tells the snapshots apart.
+                let tx = installer.begin_durable_write().map_err(io::Error::other)?;
+                insert_authenticated(
+                    &mut tx.open_table(HISTORY_INDEXES).map_err(io::Error::other)?,
+                    HISTORY_INDEXES_TABLE,
+                    &install_key,
+                    &fastpay_index::anchor_bytes(&anchored, 1, 0, false)
+                        .map_err(io::Error::other)?,
+                    MAX_RECORD_BYTES,
+                    &installer.integrity_key,
+                    &installer.counters,
+                )
+                .map_err(io::Error::other)?;
                 installer
                     .commit_durable_write(tx)
-                    .map_err(|e| io::Error::other(e.to_string()))
+                    .map_err(io::Error::other)?;
+                Ok(true)
             });
-            let _ = done.send((installed.is_ok(), read.recv().unwrap_or(false)));
+            let _ = done.send((installed.map_err(|e| e.to_string()), read.recv().ok()));
         });
         let (installed, read) = finished
             .recv_timeout(Duration::from_secs(10))
             .expect("the reader and the checkpoint install wait on each other");
-        assert!(installed && read);
-        // The reader opened its snapshot after the install invalidated the cache.
-        assert!(store.block_reads.lock().unwrap().is_some());
+        assert!(
+            installed.unwrap(),
+            "the reader held block_reads before it asked for the checkpoint barrier"
+        );
+        // The reader saw the anchor that the install committed.
+        assert_eq!(read.expect("the reader finished").unwrap(), []);
+        // Drop the row behind the cache's back: only a cache entry for the
+        // post-install snapshot still answers that the fence is anchored.
+        let tx = store.begin_durable_write().unwrap();
+        tx.open_table(HISTORY_INDEXES)
+            .unwrap()
+            .remove(key.as_slice())
+            .unwrap();
+        tx.commit().unwrap();
+        assert!(store
+            .read_snapshot()
+            .unwrap()
+            .anchor_at(&fence.lock_id)
+            .unwrap()
+            .is_none());
+        assert_eq!(store.unanchored_block_fences(&fences).unwrap(), []);
     }
 }

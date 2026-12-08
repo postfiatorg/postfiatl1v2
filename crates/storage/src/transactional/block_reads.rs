@@ -21,7 +21,7 @@ impl TransactionalStore {
         // Barrier, then cache: a checkpoint install commits, and so takes the
         // cache, while it holds the barrier. The snapshot is opened under both.
         #[cfg(feature = "ledger-engine")]
-        let barrier = self.checkpoint_publication.read().map_err(database_error)?;
+        let barrier = self.read_checkpoint_publication()?;
         let mut guard = self.block_reads.lock().unwrap_or_else(|e| e.into_inner());
         let snapshot = self.snapshot_from(self.published_read_in_barrier()?)?;
         #[cfg(feature = "ledger-engine")]
