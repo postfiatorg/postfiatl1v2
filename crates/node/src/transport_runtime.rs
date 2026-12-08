@@ -2493,7 +2493,8 @@ fn handle_transport_validator_connection(
             let (reply, channel) = match accepted {
                 Ok(accepted) => accepted,
                 Err(error) => {
-                    record_cached_transport_refusal(
+                    // The hello's own error is returned even if recording fails.
+                    let _ = record_cached_transport_refusal(
                         None,
                         None,
                         &topology,
@@ -2502,7 +2503,7 @@ fn handle_transport_validator_connection(
                         connection_index,
                         &kind,
                         error.clone(),
-                    )?;
+                    );
                     return Err(error);
                 }
             };

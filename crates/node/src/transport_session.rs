@@ -136,9 +136,17 @@ fn unix_ms_now() -> u64 {
 /// never be admitted again, whatever the scheduling of threads or a backward
 /// step of the clock. The watermark follows real hello times, not the
 /// responder's clock: a forward step of that clock refuses hellos only while
-/// the clock is wrong.
+/// the clock is wrong. A watermark more than the window ahead of the clock
+/// cannot come from a correct clock, so a clock correction larger than the
+/// window resets the memory like a restart does, with the same bound: a
+/// still-valid copy can be accepted once more, for one reply signature and no
+/// session for the sender.
+///
+/// `in_flight` holds ids between the early check and admission, so copies
+/// arriving together cost one verification; every exit path releases the id.
 struct Seen {
     ids: HashSet<String>,
+    in_flight: HashSet<String>,
     expiry: BTreeSet<(u64, String)>,
     /// Per peer: credit in nanoseconds and the monotonic time it was counted.
     buckets: HashMap<String, (u64, Instant)>,
@@ -151,6 +159,7 @@ impl Seen {
     fn new(max: usize) -> Self {
         Self {
             ids: HashSet::new(),
+            in_flight: HashSet::new(),
             expiry: BTreeSet::new(),
             buckets: HashMap::new(),
             pruned_through_ms: 0,
@@ -166,6 +175,11 @@ impl Seen {
     /// Drops expired ids, raising the watermark, and buckets that are full
     /// again.
     fn forget_expired(&mut self, now_ms: u64, mono: Instant) {
+        if self.pruned_through_ms > now_ms.saturating_add(HELLO_MAX_SKEW_MS) {
+            self.ids.clear();
+            self.expiry.clear();
+            self.pruned_through_ms = 0;
+        }
         while let Some(first) = self.expiry.first().filter(|(at, _)| *at < now_ms).cloned() {
             self.pruned_through_ms = self.pruned_through_ms.max(first.0);
             self.expiry.remove(&first);
@@ -194,6 +208,16 @@ impl Seen {
             ));
         }
         if self.ids.contains(id) {
+            return Err("validator session hello replayed".into());
+        }
+        Ok(())
+    }
+
+    /// The early check: also refuses a copy of a hello still being verified,
+    /// and marks this one as in flight until its `InFlight` is dropped.
+    fn begin(&mut self, id: &str, sent_ms: u64, now_ms: u64, mono: Instant) -> Result<(), String> {
+        self.refuse_seen(id, sent_ms, now_ms, mono)?;
+        if !self.in_flight.insert(id.to_owned()) {
             return Err("validator session hello replayed".into());
         }
         Ok(())
@@ -230,6 +254,18 @@ impl Seen {
         self.expiry
             .insert((sent_ms.saturating_add(HELLO_MAX_SKEW_MS), id.to_owned()));
         Ok(())
+    }
+}
+
+/// Releases a hello's in-flight mark on every exit from `accept_at`.
+struct InFlight<'a> {
+    seen: &'a Mutex<Seen>,
+    id: &'a str,
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        lock(self.seen).in_flight.remove(self.id);
     }
 }
 
@@ -371,7 +407,7 @@ pub(super) fn accept(
     local: &str,
     line: &str,
 ) -> Result<(Handshake, Session), String> {
-    accept_at(dir, topology, local, line, unix_ms_now(), Instant::now())
+    accept_at(dir, topology, local, line, unix_ms_now(), Instant::now)
 }
 
 /// Everything before the signature check is cheap: size, schema, the time
@@ -380,14 +416,19 @@ pub(super) fn accept(
 ///
 /// The first arrival of a hello wins: a copy delivered before the genuine one
 /// takes its place, the genuine one is refused as replayed, and the initiator
-/// retries with a new hello.
+/// retries with a new hello. The same holds for a copy that arrives while the
+/// first is still being verified: it is refused as replayed without its own
+/// verification, and if the first fails, a later copy is checked again.
+///
+/// `mono` is read under the lock, so the allowance sees monotonic time in the
+/// order the lock is taken.
 fn accept_at(
     dir: &Path,
     topology: &NetworkTopology,
     local: &str,
     line: &str,
     now_ms: u64,
-    mono: Instant,
+    mono: impl Fn() -> Instant,
 ) -> Result<(Handshake, Session), String> {
     if line.len() > MAX_HANDSHAKE_BYTES {
         return Err("validator session hello exceeds limit".into());
@@ -422,18 +463,32 @@ fn accept_at(
         Some(fresh),
     )?;
     let seen = seen_hellos(dir);
-    lock(&seen).refuse_seen(&frame.message_id, fresh.sent_unix_ms, now_ms, mono)?;
+    {
+        let mut state = lock(&seen);
+        let mono = mono();
+        state.begin(&frame.message_id, fresh.sent_unix_ms, now_ms, mono)?;
+    }
+    let flight = InFlight {
+        seen: &seen,
+        id: &frame.message_id,
+    };
     let link = super::transport_protocol::current_session_link(dir, topology, &hello.from)?;
     #[cfg(test)]
     WORK.with(|w| w.set((w.get().0 + 1, w.get().1)));
     validate_transport_envelope_auth(Some(&hello.auth), dir, topology, &frame)?;
-    lock(&seen).admit(
-        &hello.from,
-        &frame.message_id,
-        fresh.sent_unix_ms,
-        now_ms,
-        mono,
-    )?;
+    let admitted = {
+        let mut state = lock(&seen);
+        let mono = mono();
+        state.admit(
+            &hello.from,
+            &frame.message_id,
+            fresh.sent_unix_ms,
+            now_ms,
+            mono,
+        )
+    };
+    drop(flight);
+    admitted?;
     let material = STANDARD
         .decode(&hello.material)
         .map_err(|e| e.to_string())?;
@@ -645,7 +700,7 @@ mod tests {
     }
 
     fn respond(dir: &Path, topology: &NetworkTopology, line: &str, now: u64) -> Result<(), String> {
-        accept_at(dir, topology, "validator-1", line, now, mono_at(now)).map(|_| ())
+        accept_at(dir, topology, "validator-1", line, now, || mono_at(now)).map(|_| ())
     }
 
     #[test]
@@ -727,7 +782,7 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_prune_cannot_readmit_a_copy() {
+    fn admit_after_a_prune_cannot_readmit_a_copy() {
         let mut seen = Seen::new(HELLO_SEEN_MAX);
         let (t, m) = (1_000_000, Instant::now());
         seen.admit("validator-0", "h", t, t, m).unwrap();
@@ -778,6 +833,63 @@ mod tests {
             .admit("validator-0", "h", t, corrected, m + ms(2))
             .unwrap_err();
         assert!(error.contains("outside the window"), "{error}");
+    }
+
+    #[test]
+    fn clock_correction_larger_than_the_window_resets_the_memory() {
+        let mut seen = Seen::new(HELLO_SEEN_MAX);
+        let (t, m) = (1_000_000, Instant::now());
+        // The clock, and the peer's, are an hour ahead: a hello signed at that
+        // time is admitted and then pruned against the wrong clock.
+        let wrong = t + 3_600_000;
+        seen.admit("validator-0", "w", wrong, wrong, m).unwrap();
+        let later = wrong + HELLO_MAX_SKEW_MS + 1;
+        seen.refuse_seen("other", later, later, m).unwrap();
+        assert_eq!(seen.pruned_through_ms, wrong + HELLO_MAX_SKEW_MS);
+        // Corrected: a new genuine hello is accepted at once.
+        let corrected = t + 5_000;
+        seen.admit("validator-0", "new", corrected, corrected, m + ms(1))
+            .unwrap();
+        assert_eq!(seen.pruned_through_ms, 0, "reset like a restart");
+    }
+
+    #[test]
+    fn copy_of_a_hello_in_flight_is_refused_before_verification() {
+        let (root, topology) = net("hello-in-flight");
+        let dir = root.path();
+        let now = unix_ms_now();
+        let line = hello_line(dir, &topology, fresh(now, 40));
+        let hello: Handshake = serde_json::from_str(&line).unwrap();
+        let id = handshake_frame(
+            &topology,
+            "validator-0",
+            "validator-1",
+            HELLO,
+            "",
+            &hello.material,
+            hello.fresh.as_ref(),
+        )
+        .unwrap()
+        .message_id;
+        let seen = seen_hellos(dir);
+        // The first copy is held between the early check and admission.
+        lock(&seen).begin(&id, now, now, mono_at(now)).unwrap();
+        let first = InFlight { seen: &seen, id: &id };
+        take_work();
+        let error = respond(dir, &topology, &line, now).unwrap_err();
+        assert!(error.contains("replayed"), "{error}");
+        assert_eq!(take_work(), (0, 0), "the second copy is not verified");
+        // The first fails verification and releases the id.
+        drop(first);
+        assert!(lock(&seen).in_flight.is_empty());
+        // A copy with a broken signature releases it too.
+        let mut broken: serde_json::Value = serde_json::from_str(&line).unwrap();
+        broken["auth"]["signature_hex"] = "00".into();
+        respond(dir, &topology, &broken.to_string(), now).unwrap_err();
+        assert!(lock(&seen).in_flight.is_empty() && lock(&seen).ids.is_empty());
+        respond(dir, &topology, &line, now).unwrap();
+        assert_eq!(take_work(), (2, 1));
+        assert!(lock(&seen).in_flight.is_empty());
     }
 
     #[test]
@@ -910,7 +1022,7 @@ mod tests {
             |line| {
                 hello = line.to_owned();
                 let (answer, session) =
-                    accept_at(dir, &topology, "validator-1", line, now, mono_at(now))?;
+                    accept_at(dir, &topology, "validator-1", line, now, || mono_at(now))?;
                 responder = Some(session);
                 reply = serde_json::to_string(&answer).unwrap();
                 Ok(reply.clone())
