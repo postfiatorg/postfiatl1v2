@@ -2776,6 +2776,9 @@ fn verify_mempool_with_prefix(
             postfiat_types::FastLanePrimaryOperationV1::FastPayRecoveryReveal { .. }
             | postfiat_types::FastLanePrimaryOperationV1::FastPayRecoveryDecision { .. } => {}
         }
+        // Block execution, not proposer selection: the fence limit refusal is
+        // an admission rule, and a queued deposit at the limit must not make
+        // unrelated admissions that verify the whole mempool fail.
         let receipt = execute_fastlane_primary_for_chain_with_compatibility(
             genesis,
             &mut dry_run_ledger,

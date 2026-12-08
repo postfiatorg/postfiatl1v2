@@ -1230,9 +1230,12 @@ fn fastpay_health_counts_only_active_validators_as_eligible_signers() {
 /// honest proposer leaves a deposit admitted earlier out of its block. Block
 /// execution does not check the limit: a block that carries the deposit
 /// applies it, as before the rule.
-#[test]
-fn fastpay_owned_deposit_refused_at_the_fence_limit() {
-    let mut chain = Chain::new("fence-limit", 4, 1000);
+/// A chain one fence below the FastPay fence limit with one owned deposit
+/// admitted, then moved to the limit.
+fn chain_with_deposit_queued_at_the_fence_limit(
+    label: &str,
+) -> (Chain, postfiat_types::FastLanePrimaryTransactionV1, crate::LedgerState) {
+    let mut chain = Chain::new(label, 4, 1000);
     chain.deposit(100);
     let fence = |n: usize| postfiat_types::FastPayVersionFenceV1 {
         schema: postfiat_types::FASTPAY_VERSION_FENCE_SCHEMA_V1.into(),
@@ -1258,6 +1261,12 @@ fn fastpay_owned_deposit_refused_at_the_fence_limit() {
     at.fastpay_version_fences.push(fence(pad));
     assert_eq!(at.fastpay_version_fences.len(), postfiat_types::MAX_FASTPAY_VERSION_FENCES);
     chain.store.write_ledger(&at).unwrap();
+    (chain, admitted, at)
+}
+
+#[test]
+fn fastpay_owned_deposit_refused_at_the_fence_limit() {
+    let (mut chain, admitted, at) = chain_with_deposit_queued_at_the_fence_limit("fence-limit");
     let refused = chain.deposit_transaction(5);
     let error = admit_fastlane_primary_to_mempool(&chain.dir, refused).unwrap_err();
     chain.sequence -= 1;
@@ -1285,4 +1294,29 @@ fn fastpay_owned_deposit_refused_at_the_fence_limit() {
     assert!(receipt.accepted, "{receipt:?}");
     assert_eq!(receipt.code, postfiat_execution::fastlane_primary::OWNED_DEPOSIT_APPLIED);
     assert_ne!(executed, at);
+}
+
+/// A deposit admitted below the limit and still queued when the limit is
+/// reached is left out of the block and dropped from the mempool, with no
+/// receipt.
+#[test]
+fn fastpay_owned_deposit_queued_at_the_fence_limit_is_dropped_without_receipt() {
+    let (chain, admitted, _) = chain_with_deposit_queued_at_the_fence_limit("fence-limit-drop");
+    let tx_id = bytes_to_hex(&admitted.tx_id().unwrap().0);
+    let pending = |chain: &Chain| -> Vec<String> {
+        chain.store.read_mempool().unwrap().pending_fastlane_primary.into_iter().map(|e| e.tx_id).collect()
+    };
+    assert_eq!(pending(&chain), vec![tx_id.clone()]);
+    let receipts_before = chain.store.read_chain_tip().unwrap().receipt_count;
+    let error = create_mempool_batch(MempoolBatchOptions {
+        data_dir: chain.dir.clone(),
+        batch_file: chain.root.join("fence-limit-drop-batch.json"),
+        max_transactions: 8,
+    })
+    .unwrap_err();
+    assert!(error.to_string().contains("no valid pending transactions"), "{error}");
+    assert!(pending(&chain).is_empty(), "dropped from the mempool");
+    assert_eq!(chain.store.read_chain_tip().unwrap().receipt_count, receipts_before);
+    let receipts = chain.store.read_receipts().unwrap_or_default();
+    assert!(receipts.iter().all(|r| r.tx_id != tx_id), "no receipt");
 }

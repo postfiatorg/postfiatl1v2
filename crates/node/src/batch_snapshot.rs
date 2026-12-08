@@ -1162,11 +1162,14 @@ pub fn apply_bridge_batch_with_replay(
         supplied_effects,
         true,
     )?;
-    // The bridge batch itself never touches the ledger. FastPay changes it
-    // only by anchoring effects (with their settlement) or by a rollback,
-    // which removes fences; otherwise the stored ledger stays as it is.
-    let fastpay_changed = !fastpay_pre_state_effects.is_empty()
-        || ledger.fastpay_version_fences.len() != fences_before;
+    // The bridge batch itself never touches the ledger, and without FastPay
+    // effects or a rollback the stored ledger stays as it is. Otherwise write
+    // it only when it differs from the stored parent; effects this node
+    // already holds can leave it unchanged.
+    let fastpay_changed = (!fastpay_pre_state_effects.is_empty()
+        || ledger.fastpay_version_fences.len() != fences_before)
+        && genesis.ledger_engine_activation_height.is_none()
+        && *store.read_block_ledger()? != ledger;
 
     let bridge_registry = if genesis.ledger_engine_activation_height.is_some() {
         due_activations

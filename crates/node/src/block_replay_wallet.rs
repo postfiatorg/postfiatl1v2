@@ -3466,6 +3466,18 @@ fn project_fastpay_block_effects(
     Ok(kept)
 }
 
+/// Whether some local effect differs from a supplied one only in vote order.
+pub(super) fn fastpay_effects_only_reordered(
+    local: &[postfiat_types::FastPayVersionFenceV1],
+    supplied: &[postfiat_types::FastPayVersionFenceV1],
+) -> bool {
+    local.iter().any(|local| {
+        supplied
+            .iter()
+            .any(|effect| effect != local && effect.eq_ignoring_vote_order(local))
+    })
+}
+
 pub(super) fn reconcile_fastpay_pre_state_effects(
     store: &NodeStore,
     ledger: &mut LedgerState,
@@ -3482,11 +3494,14 @@ pub(super) fn reconcile_fastpay_pre_state_effects(
     }
     // A local effect the block carries only in another vote order is undone
     // with the whole local suffix, then the block's copies replay as on a
-    // fresh peer. The parent is kept only for that rare case.
+    // fresh peer. Every other case keeps the projection as before. The parent
+    // is kept only when an unanchored effect could be such a reordered copy.
     let unanchored = fastpay_pre_state_effects_for_next_block(store, ledger)?;
-    let inexact = unanchored.iter().any(|effect| !supplied.contains(effect));
-    let parent = (inexact && ledger.everyday_key_owners.is_some()).then(|| ledger.clone());
+    let parent = (ledger.everyday_key_owners.is_some()
+        && fastpay_effects_only_reordered(&unanchored, supplied))
+    .then(|| ledger.clone());
     let local = project_fastpay_block_effects(store, ledger, shielded, unanchored.clone())?;
+    let reordered = fastpay_effects_only_reordered(&local, supplied);
     for expected in &local {
         if !supplied
             .iter()
@@ -3506,7 +3521,7 @@ pub(super) fn reconcile_fastpay_pre_state_effects(
     {
         return execute_engine_pre_state_effects(store, ledger, shielded, supplied);
     }
-    if inexact {
+    if reordered {
         if let Some(parent) = parent {
             *ledger = parent;
         }

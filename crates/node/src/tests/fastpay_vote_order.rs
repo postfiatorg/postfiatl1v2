@@ -200,6 +200,9 @@ struct Fixture {
     reversed_unwrap: OwnedUnwrapCertificateV3,
     /// Independent payment of a second object, votes in validator order.
     other: OwnedTransferCertificateV3,
+    committee: FastPayRecoveryCommitteeV1,
+    keys: ValidatorKeyFile,
+    owner: postfiat_crypto_provider::MlDsa65KeyPair,
 }
 
 fn fixture() -> io::Result<Fixture> {
@@ -259,6 +262,9 @@ fn fixture_with(transactional: bool) -> io::Result<Fixture> {
         reversed,
         reversed_unwrap,
         other,
+        committee,
+        keys,
+        owner,
     })
 }
 
@@ -832,4 +838,59 @@ fn fastpay_replay_keeps_an_unsorted_block_fence_verbatim() -> io::Result<()> {
     #[cfg(feature = "keyed-ledger")]
     assert_eq!(format!("{:?}", crate::keyed_ledger::full_root(&ledger)?), proposer_full_root);
     forget_parents(&[&fresh, &proposer])
+}
+
+/// Only a local effect the block carries in another vote order enters the
+/// rollback and replay path. A local effect the everyday-key projection
+/// dropped (absent from the block) or a different certificate does not.
+#[test]
+fn fastpay_vote_order_rollback_only_for_a_reordered_effect() -> io::Result<()> {
+    let fixture = fixture()?;
+    let (ledger, [local, reordered, fewer, _]) = local_and_variants(&fixture)?;
+    apply(&fixture.dir, &fixture.other)?;
+    let dropped = crate::fastpay_recovery_node::read_fastpay_ledger(&fixture.store)?
+        .fastpay_fence(&fixture.other.order.recovery.lock_id)
+        .unwrap()
+        .clone();
+    let only_reordered = crate::block_replay_wallet::fastpay_effects_only_reordered;
+    let unanchored = [local.clone(), dropped];
+    // Projection drop: the block holds exactly the kept effect.
+    assert!(!only_reordered(&unanchored, std::slice::from_ref(&local)));
+    assert!(!only_reordered(std::slice::from_ref(&local), std::slice::from_ref(&local)));
+    assert!(!only_reordered(&unanchored, std::slice::from_ref(&fewer)));
+    assert!(only_reordered(&unanchored, std::slice::from_ref(&reordered)));
+    assert_eq!(ledger.fastpay_version_fences.len(), 1);
+    forget_parents(&[&fixture.dir])
+}
+
+/// A bridge block whose FastPay effects the node already holds byte for byte
+/// leaves its stored ledger alone; a fresh peer applies and stores them.
+#[cfg(not(feature = "keyed-ledger"))]
+#[test]
+fn fastpay_bridge_block_with_held_fastpay_keeps_the_ledger_legacy_json() -> io::Result<()> {
+    let fixture = fixture_with(false)?;
+    let proposer = fixture.dir.clone();
+    let fresh = fixture._tmp.path().join("fresh");
+    super::fastpay_payment_safety::copy_fastpay_node_dir(&proposer, &fresh);
+    apply(&proposer, &fixture.other)?;
+    let batch_file = bridge_batch(&proposer, "held-fastpay")?;
+    let (effects, certificate_file) = certify_block(&proposer, &batch_file, BATCH_KIND_BRIDGE)?;
+    assert_eq!(effects.len(), 1);
+    let ledger_file = proposer.join(LEDGER_FILE);
+    let stamp = |path: &Path| std::fs::metadata(path).and_then(|m| Ok((m.len(), m.modified()?)));
+    let before = stamp(&ledger_file)?;
+    for dir in [&proposer, &fresh] {
+        apply_block(dir, &batch_file, Some(&certificate_file), true)?;
+    }
+    assert_eq!(stamp(&ledger_file)?, before, "ledger file rewritten");
+    let store = NodeStore::new(&fresh);
+    assert_eq!(store.read_ledger()?.fastpay_fence(&effects[0].lock_id), Some(&effects[0]));
+    assert_eq!(
+        replicated_root(&store, &fixture.genesis)?,
+        replicated_root(&fixture.store, &fixture.genesis)?
+    );
+    for dir in [&proposer, &fresh] {
+        verify_state(NodeOptions { data_dir: dir.clone() })?;
+    }
+    forget_parents(&[&proposer, &fresh])
 }
