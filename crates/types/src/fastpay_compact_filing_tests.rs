@@ -1,0 +1,675 @@
+use super::*;
+use crate::{fastpay_transfer_lock_preimage_v1, fastpay_unwrap_lock_preimage_v1};
+use proptest::prelude::*;
+
+/// Small deterministic generator; proptest supplies the seed.
+struct Gen(u64);
+
+impl Gen {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, bound: u64) -> u64 {
+        self.next() % bound
+    }
+    fn chance(&mut self, percent: u64) -> bool {
+        self.below(100) < percent
+    }
+    fn raw(&mut self, length: usize) -> Vec<u8> {
+        (0..length).map(|_| self.next() as u8).collect()
+    }
+    fn lower(&mut self, bytes: usize) -> String {
+        lower_hex(&self.raw(bytes))
+    }
+    /// Every shape of text today's acceptance lets through somewhere.
+    fn hexish(&mut self, expected: Option<usize>) -> String {
+        let size = expected.unwrap_or_else(|| self.below(40) as usize);
+        match self.below(9) {
+            0..=2 => self.lower(size),
+            3 => {
+                let size = self.below(40) as usize;
+                self.lower(size)
+            }
+            4 => self.lower(size).to_uppercase(),
+            5 => {
+                let mut value = self.lower(size.max(1)).into_bytes();
+                let at = self.below(value.len() as u64) as usize;
+                value[at] = b'A' + (self.below(6) as u8);
+                String::from_utf8(value).unwrap()
+            }
+            6 => {
+                let mut value = self.lower(size.max(1));
+                value.pop();
+                value
+            }
+            7 => self.text(),
+            _ => String::new(),
+        }
+    }
+    /// Without the root profile feature a signature above 8,192 hex
+    /// characters is refused, so half are short.
+    fn attestation_signature(&mut self) -> String {
+        match self.below(10) {
+            0..=4 => self.lower(signature_bytes()),
+            5..=8 => {
+                let size = 1 + self.below(64) as usize;
+                self.lower(size)
+            }
+            _ => self.hexish(Some(signature_bytes())),
+        }
+    }
+    fn text(&mut self) -> String {
+        const POOL: &[&str] = &[
+            "",
+            "PFT",
+            "héllo-✓",
+            "0x12",
+            "zz",
+            "ab cd",
+            "ABCDEF",
+            "abc",
+            "00",
+        ];
+        if self.chance(50) {
+            POOL[self.below(POOL.len() as u64) as usize].to_string()
+        } else {
+            (0..self.below(20))
+                .map(|_| char::from(32 + self.below(95) as u8))
+                .collect()
+        }
+    }
+    fn validator_id(&mut self) -> String {
+        match self.below(12) {
+            0 => "v".repeat(255),
+            1 => "w".repeat(256),
+            2 => "x".repeat(300),
+            3 => "välidator-ü".to_string(),
+            4 => String::new(),
+            _ => format!("validator-{}", self.below(40)),
+        }
+    }
+    fn constant(&mut self, constant: &str) -> String {
+        if self.chance(90) {
+            constant.to_string()
+        } else {
+            self.text()
+        }
+    }
+    fn domain(&mut self) -> OwnedCertificateDomain {
+        OwnedCertificateDomain {
+            schema: self.constant(OWNED_CERTIFICATE_DOMAIN_SCHEMA_V3),
+            chain_id: self.text(),
+            genesis_hash: self.hexish(Some(48)),
+            protocol_version: self.next() as u32,
+            registry_id: self.hexish(Some(48)),
+        }
+    }
+    fn inputs(&mut self) -> Vec<OwnedObjectRef> {
+        let count = if self.chance(5) {
+            0
+        } else {
+            1 + self.below(20)
+        };
+        (0..count)
+            .map(|_| OwnedObjectRef {
+                id: self.hexish(Some(48)),
+                version: self.next(),
+            })
+            .collect()
+    }
+    fn memos(&mut self) -> Vec<PaymentMemo> {
+        (0..self.below(4))
+            .map(|_| PaymentMemo {
+                memo_type: self.hexish(None),
+                memo_format: self.hexish(None),
+                memo_data: self.hexish(None),
+            })
+            .collect()
+    }
+    fn recovery(&mut self) -> FastPayOrderRecoveryV1 {
+        FastPayOrderRecoveryV1 {
+            owner_key_epoch: if self.chance(70) {
+                Some(self.next())
+            } else {
+                None
+            },
+            schema: self.constant(FASTPAY_ORDER_RECOVERY_SCHEMA_V1),
+            committee_epoch: self.below(4),
+            lock_id: String::new(),
+            valid_from_height: self.next(),
+            expires_at_height: self.next(),
+            recovery_closes_at_height: self.next(),
+        }
+    }
+    fn lock_id(&mut self, computed: String) -> String {
+        match self.below(10) {
+            0 => self.lower(48),
+            1 => self.hexish(Some(48)),
+            _ => computed,
+        }
+    }
+    fn signed_order(&mut self) -> FastPaySignedOrderV1 {
+        let owner_pubkey_hex = self.hexish(Some(key_bytes()));
+        let owner_signature_hex = self.hexish(Some(signature_bytes()));
+        if self.chance(60) {
+            let mut order = OwnedTransferOrderV3 {
+                domain: self.domain(),
+                recovery: self.recovery(),
+                inputs: self.inputs(),
+                outputs: (0..self.below(4))
+                    .map(|_| OwnedOutputSpec {
+                        owner_pubkey_hex: self.hexish(Some(key_bytes())),
+                        value: self.next(),
+                        asset: self.text(),
+                    })
+                    .collect(),
+                fee: self.next(),
+                nonce: self.next(),
+                memos: self.memos(),
+            };
+            order.recovery.lock_id = self.lock_id(fastpay_transfer_lock_id_v1(&order));
+            FastPaySignedOrderV1::Transfer(SignedOwnedTransferOrderV3 {
+                order,
+                owner_pubkey_hex,
+                owner_signature_hex,
+            })
+        } else {
+            let mut order = OwnedUnwrapOrderV3 {
+                domain: self.domain(),
+                recovery: self.recovery(),
+                inputs: self.inputs(),
+                to_address: self.text(),
+                amount: self.next(),
+                asset: self.text(),
+                fee: self.next(),
+                nonce: self.next(),
+                memos: self.memos(),
+            };
+            order.recovery.lock_id = self.lock_id(fastpay_unwrap_lock_id_v1(&order));
+            FastPaySignedOrderV1::Unwrap(SignedOwnedUnwrapOrderV3 {
+                order,
+                owner_pubkey_hex,
+                owner_signature_hex,
+            })
+        }
+    }
+    fn voters(&mut self) -> Vec<String> {
+        let mut ids: Vec<_> = (0..1 + self.below(8))
+            .map(|_| self.validator_id())
+            .collect();
+        if self.chance(95) {
+            ids.sort();
+            ids.dedup();
+        }
+        ids
+    }
+    fn reveal(&mut self) -> FastLanePrimaryTransactionV1 {
+        let votes: Vec<_> = self
+            .voters()
+            .into_iter()
+            .map(|id| (id, self.hexish(Some(signature_bytes()))))
+            .collect();
+        let certificate = match self.signed_order() {
+            FastPaySignedOrderV1::Transfer(s) => {
+                FastPayCertificateV1::Transfer(OwnedTransferCertificateV3 {
+                    order: s.order,
+                    owner_pubkey_hex: s.owner_pubkey_hex,
+                    owner_signature_hex: s.owner_signature_hex,
+                    votes: votes
+                        .into_iter()
+                        .map(|(validator_id, signature_hex)| OwnedTransferVote {
+                            validator_id,
+                            signature_hex,
+                        })
+                        .collect(),
+                })
+            }
+            FastPaySignedOrderV1::Unwrap(s) => {
+                FastPayCertificateV1::Unwrap(OwnedUnwrapCertificateV3 {
+                    order: s.order,
+                    owner_pubkey_hex: s.owner_pubkey_hex,
+                    owner_signature_hex: s.owner_signature_hex,
+                    votes: votes
+                        .into_iter()
+                        .map(|(validator_id, signature_hex)| OwnedUnwrapVote {
+                            validator_id,
+                            signature_hex,
+                        })
+                        .collect(),
+                })
+            }
+        };
+        FastLanePrimaryTransactionV1 {
+            operation: FastLanePrimaryOperationV1::FastPayRecoveryReveal { certificate },
+        }
+    }
+    fn cancel(&mut self) -> FastLanePrimaryTransactionV1 {
+        let signed_order = self.signed_order();
+        let mut header_domain = if self.chance(50) {
+            signed_order.domain().clone()
+        } else {
+            self.domain()
+        };
+        if self.chance(90) {
+            header_domain.schema = OWNED_CERTIFICATE_DOMAIN_SCHEMA_V3.to_string();
+        }
+        let header_epoch = if self.chance(50) {
+            signed_order.recovery().committee_epoch
+        } else {
+            self.below(4)
+        };
+        let count = if self.chance(10) {
+            0
+        } else {
+            self.voters().len()
+        };
+        let cancel_attestations = (0..count)
+            .map(|_| FastPayCancelAttestationV1 {
+                schema: if self.chance(97) {
+                    FASTPAY_CANCEL_ATTESTATION_SCHEMA_V1.to_string()
+                } else {
+                    self.text()
+                },
+                domain: if self.chance(85) {
+                    header_domain.clone()
+                } else {
+                    self.domain()
+                },
+                committee_epoch: if self.chance(85) {
+                    header_epoch
+                } else {
+                    self.below(4)
+                },
+                lock_id: if self.chance(85) {
+                    signed_order.recovery().lock_id.clone()
+                } else {
+                    self.lower(48)
+                },
+                inputs: if self.chance(85) {
+                    signed_order.inputs().to_vec()
+                } else {
+                    self.inputs()
+                },
+                validator_id: self.validator_id(),
+                signature_hex: self.attestation_signature(),
+            })
+            .collect();
+        FastLanePrimaryTransactionV1 {
+            operation: FastLanePrimaryOperationV1::FastPayRecoveryDecision {
+                request: FastPayRecoveryDecisionRequestV1 {
+                    schema: if self.chance(98) {
+                        FASTPAY_RECOVERY_DECISION_REQUEST_SCHEMA_V1.to_string()
+                    } else {
+                        self.text()
+                    },
+                    submitted_at_height: self.below(8),
+                    signed_order,
+                    cancel_attestations,
+                },
+            },
+        }
+    }
+}
+
+/// Inner tag 6/7 bytes and every signed string derived from a filing.
+fn signed_strings(transaction: &FastLanePrimaryTransactionV1) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let order = match &transaction.operation {
+        FastLanePrimaryOperationV1::FastPayRecoveryReveal { certificate } => {
+            out.push(certificate.canonical_bytes().unwrap());
+            match certificate {
+                FastPayCertificateV1::Transfer(c) => {
+                    FastPaySignedOrderV1::Transfer(SignedOwnedTransferOrderV3 {
+                        order: c.order.clone(),
+                        owner_pubkey_hex: c.owner_pubkey_hex.clone(),
+                        owner_signature_hex: c.owner_signature_hex.clone(),
+                    })
+                }
+                FastPayCertificateV1::Unwrap(c) => {
+                    FastPaySignedOrderV1::Unwrap(SignedOwnedUnwrapOrderV3 {
+                        order: c.order.clone(),
+                        owner_pubkey_hex: c.owner_pubkey_hex.clone(),
+                        owner_signature_hex: c.owner_signature_hex.clone(),
+                    })
+                }
+            }
+        }
+        FastLanePrimaryOperationV1::FastPayRecoveryDecision { request } => {
+            out.push(request.canonical_bytes().unwrap());
+            for attestation in &request.cancel_attestations {
+                out.push(attestation.signing_bytes().unwrap());
+            }
+            request.signed_order.clone()
+        }
+        _ => unreachable!(),
+    };
+    out.push(order.canonical_bytes().unwrap());
+    // Owner and vote signing bytes are the lock preimage followed by the lock id.
+    match &order {
+        FastPaySignedOrderV1::Transfer(s) => out.push(fastpay_transfer_lock_preimage_v1(&s.order)),
+        FastPaySignedOrderV1::Unwrap(s) => out.push(fastpay_unwrap_lock_preimage_v1(&s.order)),
+    }
+    out.push(order.recovery().lock_id.as_bytes().to_vec());
+    out
+}
+
+fn inner_ok(transaction: &FastLanePrimaryTransactionV1) -> bool {
+    match &transaction.operation {
+        FastLanePrimaryOperationV1::FastPayRecoveryReveal { certificate } => {
+            certificate.canonical_bytes().is_ok()
+        }
+        FastLanePrimaryOperationV1::FastPayRecoveryDecision { request } => {
+            request.canonical_bytes().is_ok()
+        }
+        _ => false,
+    }
+}
+
+/// Returns whether the filing was representable.
+fn check_round_trip(original: &FastLanePrimaryTransactionV1) -> bool {
+    let encoded = encode_compact_fastpay_filing(original);
+    // The compact form refuses exactly the filings tag 6/7 cannot encode.
+    assert_eq!(encoded.is_ok(), inner_ok(original), "{encoded:?}");
+    let Ok(encoded) = encoded else { return false };
+    let decoded = decode_compact_fastpay_filing(&encoded).expect("decode");
+    assert_eq!(&decoded, original);
+    assert_eq!(
+        decoded.canonical_bytes().ok(),
+        original.canonical_bytes().ok()
+    );
+    assert_eq!(signed_strings(&decoded), signed_strings(original));
+    assert_eq!(encode_compact_fastpay_filing(&decoded).unwrap(), encoded);
+    true
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(4_000))]
+
+    #[test]
+    fn compact_reveal_round_trips_generated_filings(seed in 1u64..) {
+        let mut generator = Gen(seed);
+        check_round_trip(&generator.reveal());
+    }
+
+
+    /// Any mutated buffer that still decodes re-encodes to itself, so a
+    /// filing has exactly one compact encoding.
+    #[test]
+    fn compact_mutations_decode_only_to_their_own_encoding(seed in 1u64..) {
+        let mut generator = Gen(seed);
+        let filing = if generator.chance(50) { generator.reveal() } else { generator.cancel() };
+        let Ok(encoded) = encode_compact_fastpay_filing(&filing) else { return Ok(()) };
+        for _ in 0..8 {
+            let mut mutated = encoded.clone();
+            let at = generator.below(mutated.len() as u64) as usize;
+            match generator.below(3) {
+                0 => mutated[at] ^= 1 << generator.below(8),
+                1 => mutated[at] = generator.below(4) as u8,
+                _ => mutated.truncate(at),
+            }
+            if let Ok(decoded) = decode_compact_fastpay_filing(&mutated) {
+                prop_assert_eq!(encode_compact_fastpay_filing(&decoded).unwrap(), mutated);
+            }
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(10_000))]
+
+    #[test]
+    fn compact_cancel_round_trips_generated_filings(seed in 1u64..) {
+        let mut generator = Gen(seed);
+        check_round_trip(&generator.cancel());
+    }
+}
+
+/// Counts the representable share of generated filings, so the property
+/// tests above are not vacuous.
+#[test]
+fn compact_generated_filings_cover_every_text_shape() {
+    let (mut reveals, mut cancels, mut odd_text) = (0, 0, 0);
+    for seed in 1..=3_000u64 {
+        let mut generator = Gen(seed);
+        let reveal = generator.reveal();
+        let cancel = generator.cancel();
+        if check_round_trip(&reveal) {
+            reveals += 1;
+            let FastLanePrimaryOperationV1::FastPayRecoveryReveal { certificate } =
+                &reveal.operation
+            else {
+                unreachable!()
+            };
+            let (signature, genesis) = match certificate {
+                FastPayCertificateV1::Transfer(c) => {
+                    (&c.owner_signature_hex, &c.order.domain.genesis_hash)
+                }
+                FastPayCertificateV1::Unwrap(c) => {
+                    (&c.owner_signature_hex, &c.order.domain.genesis_hash)
+                }
+            };
+            if !is_lower_hex(signature) || !is_lower_hex(genesis) {
+                odd_text += 1;
+            }
+        }
+        if check_round_trip(&cancel) {
+            cancels += 1;
+        }
+    }
+    println!("compact generated filings: {reveals} reveals, {cancels} cancels representable of 3000 each; {odd_text} with non-hex text");
+    assert!(reveals > 1_500 && cancels > 250 && odd_text > 300);
+}
+
+fn sample() -> (FastLanePrimaryTransactionV1, Vec<u8>) {
+    for seed in 1.. {
+        let mut generator = Gen(seed);
+        let filing = generator.cancel();
+        let FastLanePrimaryOperationV1::FastPayRecoveryDecision { request } = &filing.operation
+        else {
+            unreachable!()
+        };
+        let lock_rebuilt = match &request.signed_order {
+            FastPaySignedOrderV1::Transfer(s) => {
+                s.order.recovery.lock_id == fastpay_transfer_lock_id_v1(&s.order)
+            }
+            FastPaySignedOrderV1::Unwrap(s) => {
+                s.order.recovery.lock_id == fastpay_unwrap_lock_id_v1(&s.order)
+            }
+        };
+        if request.cancel_attestations.len() >= 2
+            && request.signed_order.recovery().owner_key_epoch.is_some()
+            && lock_rebuilt
+        {
+            if let Ok(encoded) = encode_compact_fastpay_filing(&filing) {
+                return (filing, encoded);
+            }
+        }
+    }
+    unreachable!()
+}
+
+#[test]
+fn compact_decoding_refuses_trailing_short_and_unknown_forms() {
+    let (_, encoded) = sample();
+    let mut trailing = encoded.clone();
+    trailing.push(0);
+    assert_eq!(
+        decode_compact_fastpay_filing(&trailing),
+        Err(bad("trailing bytes"))
+    );
+    for length in 0..encoded.len() {
+        assert!(
+            decode_compact_fastpay_filing(&encoded[..length]).is_err(),
+            "prefix {length}"
+        );
+    }
+    let mut tag = encoded.clone();
+    tag[MAGIC.len()] = 6;
+    assert_eq!(
+        decode_compact_fastpay_filing(&tag),
+        Err(bad("compact primary tag"))
+    );
+    // Byte after tag + height is the order kind.
+    let mut kind = encoded.clone();
+    kind[MAGIC.len() + 9] = 3;
+    assert_eq!(
+        decode_compact_fastpay_filing(&kind),
+        Err(bad("compact order kind"))
+    );
+    // Domain schema flag follows the kind.
+    let mut flag = encoded.clone();
+    flag[MAGIC.len() + 10] = 2;
+    assert_eq!(
+        decode_compact_fastpay_filing(&flag),
+        Err(bad("compact flag"))
+    );
+    let mut big = encoded;
+    big.resize(FASTSWAP_MAX_INTENT_BYTES + 1, 0);
+    assert!(matches!(
+        decode_compact_fastpay_filing(&big),
+        Err(FastSwapCodecError::LengthExceeded(_))
+    ));
+}
+
+#[test]
+fn compact_decoding_refuses_non_minimal_forms() {
+    let read = |bytes: &[u8]| -> Result<String> {
+        let mut reader = Reader { bytes, offset: 0 };
+        reader.hex(Some(2))
+    };
+    assert_eq!(read(&[HEX_EXPECTED, 0xab, 0xcd]), Ok("abcd".into()));
+    assert_eq!(
+        read(&[HEX_PACKED, 0, 0, 0, 2, 0xab, 0xcd]),
+        Err(bad("compact hex length"))
+    );
+    assert_eq!(read(&[HEX_PACKED, 0, 0, 0, 1, 0xab]), Ok("ab".into()));
+    assert_eq!(
+        read(&[HEX_TEXT, 0, 0, 0, 2, b'a', b'b']),
+        Err(bad("compact hex text"))
+    );
+    assert_eq!(read(&[HEX_TEXT, 0, 0, 0, 0]), Err(bad("compact hex text")));
+    assert_eq!(read(&[HEX_TEXT, 0, 0, 0, 2, b'A', b'B']), Ok("AB".into()));
+    assert_eq!(read(&[3]), Err(bad("compact hex form")));
+    let mut reader = Reader {
+        bytes: &[0, 0, 0, 0, 1, b'v'],
+        offset: 0,
+    };
+    assert_eq!(
+        reader.validator_id(),
+        Err(bad("compact validator id length"))
+    );
+    let mut reader = Reader {
+        bytes: &[1, 0, 0, 0, 3, b'a', b'b', b'c'],
+        offset: 0,
+    };
+    assert_eq!(reader.constant("abc"), Err(bad("compact constant")));
+
+    // A lock id written out although it equals the rebuilt one is refused.
+    let (filing, encoded) = sample();
+    let FastLanePrimaryOperationV1::FastPayRecoveryDecision { request } = &filing.operation else {
+        unreachable!()
+    };
+    let recovery = request.signed_order.recovery();
+    let mut probe = Writer(encoded[..MAGIC.len() + 10].to_vec());
+    probe.domain(request.signed_order.domain()).unwrap();
+    probe.u8(1);
+    probe.u64(recovery.owner_key_epoch.unwrap());
+    probe
+        .constant(&recovery.schema, FASTPAY_ORDER_RECOVERY_SCHEMA_V1)
+        .unwrap();
+    probe.u64(recovery.committee_epoch);
+    let lock_at = probe.0.len();
+    assert_eq!(&encoded[..lock_at], &probe.0[..]);
+    assert_eq!(encoded[lock_at], 0, "sample lock id is rebuilt");
+    let mut explicit = encoded[..lock_at].to_vec();
+    explicit.extend_from_slice(&[1, HEX_EXPECTED]);
+    explicit.extend_from_slice(&unhex(&recovery.lock_id));
+    explicit.extend_from_slice(&encoded[lock_at + 1..]);
+    assert_eq!(
+        decode_compact_fastpay_filing(&explicit),
+        Err(bad("compact lock id"))
+    );
+}
+
+#[test]
+fn compact_decoding_refuses_explicit_attestation_forms() {
+    let (filing, _) = sample();
+    let FastLanePrimaryOperationV1::FastPayRecoveryDecision { request } = &filing.operation else {
+        unreachable!()
+    };
+    let order_part = {
+        let mut writer = Writer::default();
+        writer.signed_order(&request.signed_order).unwrap();
+        writer.0
+    };
+    let mut header = MAGIC.to_vec();
+    header.push(FASTLANE_PRIMARY_COMPACT_DECISION_TAG);
+    header.extend_from_slice(&request.submitted_at_height.to_be_bytes());
+    header.extend_from_slice(&order_part);
+    let attestation = FastPayCancelAttestationV1 {
+        schema: FASTPAY_CANCEL_ATTESTATION_SCHEMA_V1.into(),
+        domain: request.signed_order.domain().clone(),
+        committee_epoch: request.signed_order.recovery().committee_epoch,
+        lock_id: request.signed_order.recovery().lock_id.clone(),
+        inputs: request.signed_order.inputs().to_vec(),
+        validator_id: "v".into(),
+        signature_hex: "ab".into(),
+    };
+    let tail = |writer: &mut Writer| {
+        writer.validator_id("v").unwrap();
+        writer.hex("ab", Some(signature_bytes())).unwrap();
+    };
+    // Compact form decodes when the order domain is valid for attestations.
+    let mut compact = Writer(header.clone());
+    compact.u16(1).unwrap();
+    compact.u8(0);
+    compact.u8(0);
+    compact.u8(0);
+    tail(&mut compact);
+    let mut explicit = Writer(header.clone());
+    explicit.u16(1).unwrap();
+    explicit.u8(0);
+    explicit.u8(0);
+    explicit.u8(1);
+    explicit.domain(&attestation.domain).unwrap();
+    explicit.u64(attestation.committee_epoch);
+    explicit
+        .hex(&attestation.lock_id, Some(HASH_BYTES))
+        .unwrap();
+    explicit.inputs(&attestation.inputs).unwrap();
+    tail(&mut explicit);
+    assert_eq!(
+        decode_compact_fastpay_filing(&explicit.0),
+        Err(bad("compact attestation form"))
+    );
+    let mut header_domain = Writer(header.clone());
+    header_domain.u16(1).unwrap();
+    header_domain.u8(1);
+    header_domain.domain(&attestation.domain).unwrap();
+    header_domain.u8(0);
+    header_domain.u8(0);
+    tail(&mut header_domain);
+    assert_eq!(
+        decode_compact_fastpay_filing(&header_domain.0),
+        Err(bad("compact attestation domain"))
+    );
+    let mut header_epoch = Writer(header);
+    header_epoch.u16(1).unwrap();
+    header_epoch.u8(0);
+    header_epoch.u8(1);
+    header_epoch.u64(attestation.committee_epoch);
+    header_epoch.u8(0);
+    tail(&mut header_epoch);
+    assert_eq!(
+        decode_compact_fastpay_filing(&header_epoch.0),
+        Err(bad("compact attestation epoch"))
+    );
+    let decoded = decode_compact_fastpay_filing(&compact.0);
+    assert!(
+        decoded.is_ok() || decoded == Err(bad("FastPay recovery decision")),
+        "{decoded:?}"
+    );
+}
