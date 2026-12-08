@@ -511,6 +511,8 @@ impl Runtime {
         } = self.capture(store)?.build(store)?;
         let writer = store.transactional_store()?;
         writer.with_checkpoint_publication(|| {
+            #[cfg(test)]
+            checkpoint_race_test::inside_install();
             if let Some(built) = built {
                 self.db.finish_checkpoint(built)?;
             }
@@ -912,6 +914,19 @@ pub(crate) mod checkpoint_race_test {
 
     thread_local! {
         static CUT: std::cell::RefCell<Option<(CapturedCut, Arc<CutJob>)>> = const { std::cell::RefCell::new(None) };
+        static INSTALL: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Run once inside the next synchronous install on this thread, with the
+    /// checkpoint barrier held and before the install commits.
+    pub(crate) fn during_install(run: impl FnOnce() + 'static) {
+        INSTALL.with(|slot| *slot.borrow_mut() = Some(Box::new(run)));
+    }
+
+    pub(super) fn inside_install() {
+        if let Some(run) = INSTALL.take() {
+            run();
+        }
     }
 
     pub(crate) fn capture(store: &NodeStore, genesis: &Genesis) -> io::Result<()> {

@@ -1004,6 +1004,13 @@ impl TransactionalStore {
     fn published_read(&self) -> StorageResult<ReadTransaction> {
         #[cfg(feature = "ledger-engine")]
         let _barrier = self.checkpoint_publication.read().map_err(database_error)?;
+        self.published_read_in_barrier()
+    }
+
+    /// The caller holds the checkpoint barrier for reading when the engine
+    /// profile is on. Take the barrier before `block_reads`: an install holds
+    /// the barrier while its commit takes `block_reads`.
+    fn published_read_in_barrier(&self) -> StorageResult<ReadTransaction> {
         let transaction = self.database.begin_read().map_err(database_error)?;
         if Self::engine_pending(&transaction)? {
             return Err(StorageError::new(
@@ -7780,5 +7787,51 @@ mod tests {
         assert!(!summary.exists(), "the summary was not unlinked");
         first.expect_err("a removal whose flush fails is an error");
         retry.expect_err("a retry that finds no summary must still flush");
+    }
+
+    /// A cached fence read starts while a checkpoint install holds the barrier
+    /// and then commits, as a non-pending install does. Both must finish.
+    #[cfg(feature = "ledger-engine")]
+    #[test]
+    fn cached_fence_read_and_committing_checkpoint_install_both_finish() {
+        use std::sync::mpsc::channel;
+        use std::time::{Duration, Instant};
+        let (_dir, store) = committed_one_block("checkpoint-reader-lock-order");
+        let store = Arc::new(store);
+        store.unanchored_block_fences(&[]).expect("warm the cache");
+        let (done, finished) = channel();
+        let installer = Arc::clone(&store);
+        std::thread::spawn(move || {
+            let (read_done, read) = channel();
+            let reader = Arc::clone(&installer);
+            let installed = installer.with_checkpoint_publication(|| {
+                std::thread::spawn(move || {
+                    let _ = read_done.send(reader.unanchored_block_fences(&[]).is_ok());
+                });
+                // Give the reader the chance to take the cache lock first.
+                let deadline = Instant::now() + Duration::from_secs(1);
+                while Instant::now() < deadline
+                    && !matches!(
+                        installer.block_reads.try_lock(),
+                        Err(std::sync::TryLockError::WouldBlock)
+                    )
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let tx = installer
+                    .begin_durable_write()
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+                installer
+                    .commit_durable_write(tx)
+                    .map_err(|e| io::Error::other(e.to_string()))
+            });
+            let _ = done.send((installed.is_ok(), read.recv().unwrap_or(false)));
+        });
+        let (installed, read) = finished
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the reader and the checkpoint install wait on each other");
+        assert!(installed && read);
+        // The reader opened its snapshot after the install invalidated the cache.
+        assert!(store.block_reads.lock().unwrap().is_some());
     }
 }

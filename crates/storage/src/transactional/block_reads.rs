@@ -18,8 +18,14 @@ impl TransactionalStore {
         &self,
         read: impl FnOnce(&TransactionalReadSnapshot, &mut BlockReads) -> StorageResult<T>,
     ) -> StorageResult<T> {
+        // Barrier, then cache: a checkpoint install commits, and so takes the
+        // cache, while it holds the barrier. The snapshot is opened under both.
+        #[cfg(feature = "ledger-engine")]
+        let barrier = self.checkpoint_publication.read().map_err(database_error)?;
         let mut guard = self.block_reads.lock().unwrap_or_else(|e| e.into_inner());
-        let snapshot = self.read_snapshot()?;
+        let snapshot = self.snapshot_from(self.published_read_in_barrier()?)?;
+        #[cfg(feature = "ledger-engine")]
+        drop(barrier);
         let state = match guard.as_mut() {
             Some(state) if state.meta == *snapshot.meta() => state,
             _ => guard.insert(BlockReads {

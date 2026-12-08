@@ -3685,6 +3685,66 @@ fn background_checkpoint_bg_race() -> io::Result<()> {
     crate::keyed_ledger::forget_test_parent(dir.path())
 }
 
+/// A block commit installs a fallen-behind checkpoint synchronously while a
+/// fence read on the shared handle has started. Both must finish.
+#[cfg(feature = "keyed-ledger")]
+#[test]
+fn block_commit_checkpoint_install_and_fence_read_both_finish() -> io::Result<()> {
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+    let dir = tempfile::tempdir()?;
+    let genesis = engine_test_genesis();
+    init_with_genesis(dir.path().into(), "validator-0".into(), genesis.clone())?;
+    let path = dir.path().to_owned();
+    let (done, finished) = channel();
+    std::thread::spawn(move || {
+        let run = || -> io::Result<(u64, bool)> {
+            let store = NodeStore::new(&path);
+            let apply = || {
+                let journal = backend_equivalence_transfer_journal(&store, &genesis);
+                crate::storage_commit::apply_transactional_ordered_commit_delta(
+                    &store,
+                    &genesis,
+                    &journal,
+                    Some(1),
+                )
+            };
+            // Hold the archive so no cut lands before the fallback height.
+            let archive = std::fs::File::open(path.join("ledger-engine/archive"))?;
+            archive.lock()?;
+            for _ in 0..3 {
+                apply()?;
+            }
+            drop(archive);
+            let (read_done, read) = channel();
+            let reader = store.clone();
+            crate::keyed_ledger::runtime::checkpoint_race_test::during_install(move || {
+                std::thread::spawn(move || {
+                    let fences = reader
+                        .transactional_store()
+                        .and_then(|db| db.unanchored_block_fences(&[]));
+                    let _ = read_done.send(fences.is_ok());
+                });
+                // Let the reader reach the barrier before the install commits.
+                std::thread::sleep(Duration::from_millis(300));
+            });
+            apply()?;
+            let read = read
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| io::Error::other("the install hook did not run"))?;
+            Ok((store.read_chain_tip()?.height, read))
+        };
+        let _ = done.send(run().map_err(|e| e.to_string()));
+    });
+    let (height, read) = finished
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the block commit and the fence read wait on each other")
+        .map_err(io::Error::other)?;
+    assert_eq!(height, 4);
+    assert!(read);
+    crate::keyed_ledger::forget_test_parent(dir.path())
+}
+
 #[cfg(feature = "keyed-ledger")]
 #[test]
 fn background_checkpoint_after_restart_recovery() -> io::Result<()> {
