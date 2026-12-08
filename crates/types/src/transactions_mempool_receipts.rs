@@ -1,5 +1,8 @@
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnsignedTransfer {
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub everyday_intent: Option<crate::root_accounts::EverydayIntent>,
     pub chain_id: String,
     pub genesis_hash: String,
     pub protocol_version: u32,
@@ -32,7 +35,7 @@ impl UnsignedTransfer {
     }
 
     pub fn signing_bytes(&self) -> Vec<u8> {
-        format!(
+        let mut out = format!(
             "postfiat.transfer.v1\nchain_id={}\ngenesis_hash={}\nprotocol_version={}\naddress_namespace={}\ntransaction_kind={}\nsignature_algorithm_id={}\nfrom={}\nto={}\namount={}\nfee={}\nsequence={}\n",
             self.chain_id,
             self.genesis_hash,
@@ -46,7 +49,9 @@ impl UnsignedTransfer {
             self.fee,
             self.sequence
         )
-        .into_bytes()
+        .into_bytes();
+        if let Some(intent) = self.everyday_intent { intent.append_signed(&mut out); }
+        out
     }
 }
 
@@ -127,8 +132,29 @@ impl PaymentMemo {
     }
 }
 
+fn validate_native_payment_memos(memos: &[PaymentMemo]) -> Result<(), String> {
+    if memos.len() > MAX_PAYMENT_MEMOS {
+        return Err(format!(
+            "payment memos must not exceed {MAX_PAYMENT_MEMOS} entries"
+        ));
+    }
+    for memo in memos {
+        memo.validate()?;
+    }
+    let memo_bytes = memos.iter().map(PaymentMemo::byte_len).sum::<usize>();
+    if memo_bytes > MAX_PAYMENT_MEMO_TOTAL_BYTES {
+        return Err(format!(
+            "payment memo bytes must not exceed {MAX_PAYMENT_MEMO_TOTAL_BYTES}"
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnsignedPaymentV2 {
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub everyday_intent: Option<crate::root_accounts::EverydayIntent>,
     pub chain_id: String,
     pub genesis_hash: String,
     pub protocol_version: u32,
@@ -174,21 +200,7 @@ impl UnsignedPaymentV2 {
         if self.amount == 0 {
             return Err("payment amount must be nonzero".to_string());
         }
-        if self.memos.len() > MAX_PAYMENT_MEMOS {
-            return Err(format!(
-                "payment memos must not exceed {MAX_PAYMENT_MEMOS} entries"
-            ));
-        }
-        for memo in &self.memos {
-            memo.validate()?;
-        }
-        let memo_bytes = self.memo_bytes();
-        if memo_bytes > MAX_PAYMENT_MEMO_TOTAL_BYTES {
-            return Err(format!(
-                "payment memo bytes must not exceed {MAX_PAYMENT_MEMO_TOTAL_BYTES}"
-            ));
-        }
-        Ok(())
+        validate_native_payment_memos(&self.memos)
     }
 
     pub fn signing_bytes(&self) -> Vec<u8> {
@@ -222,6 +234,7 @@ impl UnsignedPaymentV2 {
                 .as_bytes(),
             );
         }
+        if let Some(intent) = self.everyday_intent { intent.append_signed(&mut out); }
         out
     }
 }
@@ -535,6 +548,9 @@ impl AccountSetOperation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssetBurnOperation {
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchard_delivery: Option<String>,
     pub owner: String,
     pub issuer: String,
     pub asset_id: String,
@@ -543,6 +559,9 @@ pub struct AssetBurnOperation {
 
 impl AssetBurnOperation {
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(digest) = &self.orchard_delivery {
+            validate_lower_hex_len("asset_burn.orchard_delivery", digest, 96)?;
+        }
         validate_text_field("asset_burn.owner", &self.owner)?;
         validate_text_field("asset_burn.issuer", &self.issuer)?;
         validate_lower_hex_len(
@@ -557,11 +576,16 @@ impl AssetBurnOperation {
     }
 
     fn signing_bytes(&self) -> Vec<u8> {
-        format!(
+        let mut bytes = format!(
             "owner={}\nissuer={}\nasset_id={}\namount={}\n",
             self.owner, self.issuer, self.asset_id, self.amount
         )
-        .into_bytes()
+        .into_bytes();
+        if let Some(delivery) = &self.orchard_delivery {
+            bytes.extend_from_slice(b"postfiat.account.orchard-delivery.v1\0");
+            bytes.extend_from_slice(delivery.as_bytes());
+        }
+        bytes
     }
 }
 
@@ -584,6 +608,10 @@ pub struct AssetClawbackOperation {
     /// When true, also sweep `owner`'s aggregated `(asset_id, owner)` bridge hold.
     #[serde(default, skip_serializing_if = "is_false_bool")]
     pub include_bridge_hold: bool,
+    /// Exact outstanding versions covered by the issuing account's instruction.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    pub owned_inputs: Vec<OwnedObjectRef>,
 }
 
 impl AssetClawbackOperation {
@@ -605,6 +633,7 @@ impl AssetClawbackOperation {
             .offer_ids
             .len()
             .saturating_add(self.escrow_ids.len())
+            .saturating_add(self.owned_inputs.len())
             .saturating_add(usize::from(self.include_bridge_hold));
         if target_count > MAX_CLAWBACK_LOCKED_TARGETS {
             return Err(format!(
@@ -623,6 +652,13 @@ impl AssetClawbackOperation {
             validate_lower_hex_len("asset_clawback.escrow_id", escrow_id, ESCROW_ID_HEX_LEN)?;
             if !seen_escrows.insert(escrow_id.as_str()) {
                 return Err(format!("duplicate asset_clawback escrow_id `{escrow_id}`"));
+            }
+        }
+        let mut seen_owned = BTreeSet::new();
+        for input in &self.owned_inputs {
+            validate_lower_hex_len("asset_clawback.owned_input", &input.id, 64)?;
+            if input.version == 0 || !seen_owned.insert(&input.id) {
+                return Err("invalid or repeated asset_clawback owned version".into());
             }
         }
         Ok(())
@@ -646,6 +682,9 @@ impl AssetClawbackOperation {
         }
         if self.include_bridge_hold {
             bytes.extend_from_slice(b"include_bridge_hold=true\n");
+        }
+        for input in &self.owned_inputs {
+            bytes.extend_from_slice(format!("owned_input={}:{}\n", input.id, input.version).as_bytes());
         }
         bytes
     }
@@ -2366,6 +2405,11 @@ pub struct VaultBridgeRedeemSettleOperation {
 }
 
 impl VaultBridgeRedeemSettleOperation {
+    pub fn account_observer_work(&self) -> u64 {
+        self.withdrawal_observations.iter().map(|a| a.account_grant.as_ref().map_or(if a.observer_scheme.is_some() { root_accounts::ROOT_VERIFY_FEE } else { 1 }, |g|
+            root_accounts::ROOT_VERIFY_FEE + root_accounts::approval_work(g.authority.everyday_approval.as_deref()))).sum()
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         self.validate_for_signer("")
     }
@@ -2400,7 +2444,7 @@ impl VaultBridgeRedeemSettleOperation {
         }
         let mut attestors = BTreeSet::new();
         for attestation in &self.withdrawal_observations {
-            if algorithm == root_accounts::EVERYDAY.algorithm_id() {
+            if root_accounts::everyday_scheme(algorithm).is_some() {
                 if !root_accounts::RootAddress::is_canonical(&attestation.attestor) {
                     return Err("withdrawal attestor requires a root account address".into());
                 }
@@ -2438,6 +2482,15 @@ impl VaultBridgeRedeemSettleOperation {
                 )
                 .as_bytes(),
             );
+            if let Some(scheme) = &attestation.observer_scheme {
+                bytes.extend_from_slice(b"withdrawal.observer.scheme.v1\0");
+                bytes.extend_from_slice(scheme.as_bytes());
+            }
+            if let Some(grant) = &attestation.account_grant {
+                bytes.extend_from_slice(b"withdrawal.observer.grant.v1\0");
+                bytes.extend_from_slice(&grant.expires_at_height.to_be_bytes());
+                grant.authority.append_witness(&mut bytes);
+            }
             attestation.observation.append_signing_bytes(
                 &mut bytes,
                 &format!("withdrawal_observation[{index}].observation"),
@@ -3915,6 +3968,10 @@ fn append_external_event_proof_commitment(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EverydayKeyAppointment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub everyday_scheme: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_limit: Option<u64>,
     pub account: String,
     pub epoch: u64,
     pub consent_signature_base64: String,
@@ -3922,24 +3979,32 @@ pub struct EverydayKeyAppointment {
     pub everyday_public_key_base64: String,
 }
 impl EverydayKeyAppointment {
+    pub fn scheme(&self) -> Result<postfiat_crypto_provider::signature::SignatureScheme, String> {
+        match self.everyday_scheme.as_deref() {
+            None => Ok(root_accounts::EVERYDAY),
+            Some(id) if id == root_accounts::SUCCESSOR.algorithm_id() && root_accounts::SUCCESSOR.is_built() => Ok(root_accounts::SUCCESSOR),
+            _ => Err("unknown everyday appointment scheme".into()),
+        }
+    }
+
     pub fn consent_bytes(&self, chain: &str, genesis: &str, protocol: u32) -> Vec<u8> {
         // Separate fields even if a caller supplies arbitrary domain strings.
         serde_json::to_vec(&(chain, genesis, protocol, &self.account, self.epoch,
-            root_accounts::EVERYDAY.algorithm_id(), &self.everyday_public_key_base64)).expect("tuple of scalars")
+            self.everyday_scheme.as_deref().unwrap_or(root_accounts::EVERYDAY.algorithm_id()), &self.everyday_public_key_base64)).expect("tuple of scalars")
     }
 
     pub fn verify_consent(&self, chain: &str, genesis: &str, protocol: u32) -> Result<(), String> {
         use base64::{engine::general_purpose::STANDARD, Engine};
-        let len = root_accounts::EVERYDAY.signature_len();
+        let len = self.scheme()?.signature_len();
         if self.consent_signature_base64.len() != len.div_ceil(3) * 4 { return Err("invalid appointment consent width".into()); }
         let signature = STANDARD.decode(&self.consent_signature_base64).map_err(|_| "invalid consent encoding")?;
-        postfiat_crypto_provider::signature::verify(root_accounts::EVERYDAY, &self.everyday_key()?, root_accounts::CONSENT_CONTEXT,
+        postfiat_crypto_provider::signature::verify(self.scheme()?, &self.everyday_key()?, root_accounts::CONSENT_CONTEXT,
             &self.consent_bytes(chain, genesis, protocol), &signature).map_err(|_| "invalid appointment consent".into())
     }
 
     pub fn everyday_key(&self) -> Result<Vec<u8>, String> {
         use base64::{engine::general_purpose::STANDARD, Engine};
-        let len = root_accounts::EVERYDAY.public_key_len();
+        let len = self.scheme()?.public_key_len();
         if self.everyday_public_key_base64.len() != len.div_ceil(3) * 4 {
             return Err("invalid everyday key length".into());
         }
@@ -3949,22 +4014,78 @@ impl EverydayKeyAppointment {
         Ok(key)
     }
     fn validate(&self) -> Result<(), String> {
+        if self.epoch != 0 && self.initial_limit.is_some() {
+            return Err("only first appointment can select a spending limit".into());
+        }
         validate_text_field("appointment.account", &self.account)?;
-        if self.consent_signature_base64.len() != root_accounts::EVERYDAY.signature_len().div_ceil(3) * 4 {
+        if self.consent_signature_base64.len() != self.scheme()?.signature_len().div_ceil(3) * 4 {
             return Err("invalid appointment consent width".into());
         }
         self.everyday_key().map(|_| ())
     }
     fn signing_bytes(&self) -> Vec<u8> {
-        format!("account={}\nepoch={}\neveryday_public_key_base64={}\nconsent_signature_base64={}\n", self.account, self.epoch, self.everyday_public_key_base64, self.consent_signature_base64).into_bytes()
+        let mut bytes = format!("account={}\nepoch={}\neveryday_public_key_base64={}\nconsent_signature_base64={}\n", self.account, self.epoch, self.everyday_public_key_base64, self.consent_signature_base64).into_bytes();
+        if let Some(limit) = self.initial_limit { bytes.extend_from_slice(&limit.to_be_bytes()); }
+        if let Some(scheme) = &self.everyday_scheme {
+            bytes.extend_from_slice(&(scheme.len() as u32).to_be_bytes());
+            bytes.extend_from_slice(scheme.as_bytes());
+        }
+        bytes
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RootPayment {
+    pub account: String,
+    pub epoch: u64,
+    pub recipient: String,
+    pub amount: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memos: Vec<PaymentMemo>,
+    /// Absent for a direct root recovery after everyday scheme retirement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub everyday_approval: Option<String>,
+}
+
+impl RootPayment {
+    pub fn approval_bytes(&self, chain: &str, digest: &str, version: u32, sequence: u64, fee: u64) -> Vec<u8> {
+        let mut bytes = serde_json::to_vec(&(chain, digest, version, "root_native_payment", 2u8, &self.account,
+            self.epoch, sequence, fee, &self.recipient, self.amount)).expect("scalar payment fields");
+        if !self.memos.is_empty() {
+            bytes.extend(serde_json::to_vec(&self.memos).expect("payment memos"));
+        }
+        bytes
+    }
+}
+
+/// Unwrap a single retired, address-bound native object to the same owner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoverOwnedObject {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebind_descriptor: Option<String>,
+    pub account: String,
+    pub epoch: u64,
+    pub input: OwnedObjectRef,
+    pub asset: String,
+    pub amount: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FastPayGuardEdit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
     pub account: String,
     pub epoch: u64,
     pub enabled: bool,
+}
+
+impl FastPayGuardEdit {
+    /// The original on/off form selects a zero everyday allowance when enabled.
+    pub fn spending_limit(&self) -> Option<u64> {
+        self.enabled.then_some(self.limit.unwrap_or(0))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3977,6 +4098,10 @@ pub struct FundProtection {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "operation")]
 pub enum AssetTransactionOperation {
+    #[serde(rename = "root_native_payment")]
+    RootPayment(RootPayment),
+    #[serde(rename = "recover_owned_object_v1")]
+    RecoverOwnedObject(RecoverOwnedObject),
     #[serde(rename = "fund_protection")]
     FundProtection(FundProtection),
     #[serde(rename = "appoint_everyday_key")]
@@ -4137,6 +4262,9 @@ impl<'de> Deserialize<'de> for AssetTransactionOperation {
             #[cfg(feature = "new-devnet-accounts")]
             "appoint_everyday_key" => decode_operation!(EverydayKeyAppointment, AppointEverydayKey),
             #[cfg(feature = "new-devnet-accounts")]
+            #[cfg(feature = "new-devnet-accounts")]
+            "recover_owned_object_v1" if cfg!(feature = "new-devnet-accounts") => decode_operation!(RecoverOwnedObject, RecoverOwnedObject),
+            "root_native_payment" => decode_operation!(RootPayment, RootPayment),
             "set_fastpay_guard" => decode_operation!(FastPayGuardEdit, SetFastPayGuard),
             #[cfg(feature = "new-devnet-accounts")]
             "replace_everyday_key" => decode_operation!(EverydayKeyAppointment, ReplaceEverydayKey),
@@ -4315,37 +4443,40 @@ impl AssetTransactionOperation {
     pub fn root_control_epoch(&self) -> Option<u64> {
         match self {
             Self::AppointEverydayKey(op) | Self::ReplaceEverydayKey(op) => Some(op.epoch),
+            Self::RecoverOwnedObject(op) => Some(op.epoch),
+            Self::RootPayment(op) => Some(op.epoch),
             Self::SetFastPayGuard(op) => Some(op.epoch),
             _ => None,
         }
+    }
+
+    pub fn is_key_edit(&self) -> bool {
+        matches!(self, Self::AppointEverydayKey(_) | Self::ReplaceEverydayKey(_) | Self::SetFastPayGuard(_))
     }
 
     pub fn is_root_control(&self) -> bool {
         self.root_control_epoch().is_some()
     }
 
-    pub fn can_use_prepaid_edit(&self) -> bool {
-        matches!(
-            self,
-            Self::ReplaceEverydayKey(_)
-                | Self::SetFastPayGuard(FastPayGuardEdit { enabled: true, .. })
-        )
+    pub fn can_use_prepaid_edit(&self, source: &Account) -> bool {
+        let Some(auth) = &source.root_authority else { return false; };
+        match self {
+            Self::ReplaceEverydayKey(_) => true,
+            Self::SetFastPayGuard(edit) if edit.enabled => {
+                !auth.epochs.last().is_some_and(|row| row.guard)
+                    || edit.spending_limit().is_some_and(|limit| auth.spending.limit.is_some_and(|old| limit < old))
+            }
+            _ => false,
+        }
     }
 
-    /// After appointment, a root edit can only consume funds the everyday signer cannot spend.
-    pub fn spendable_fee(&self, source: &Account, fee: u64) -> Result<u64, &'static str> {
-        if matches!(self, Self::ReplaceEverydayKey(_) | Self::SetFastPayGuard(_)) {
-            if fee
-                > source
-                    .root_authority
-                    .as_ref()
-                    .map_or(0, |auth| auth.protection_fees)
-            {
-                return Err("insufficient_protection_fees");
-            }
-            return Ok(0);
+    /// A protective edit uses its ear-marked fees before the spendable balance.
+    pub fn spendable_fee(&self, source: &Account, fee: u64) -> u64 {
+        if self.can_use_prepaid_edit(source) {
+            fee.saturating_sub(source.root_authority.as_ref().map_or(0, |auth| auth.protection_fees))
+        } else {
+            fee
         }
-        Ok(fee)
     }
 
     pub fn transaction_kind(&self) -> &'static str {
@@ -4359,6 +4490,8 @@ impl AssetTransactionOperation {
             Self::FundProtection(_) => "fund_protection",
             Self::AppointEverydayKey(_) => "appoint_everyday_key",
             Self::ReplaceEverydayKey(_) => "replace_everyday_key",
+            Self::RecoverOwnedObject(_) => "recover_owned_object_v1",
+            Self::RootPayment(_) => "root_native_payment",
             Self::SetFastPayGuard(_) => "set_fastpay_guard",
             Self::AccountSet(_) => ACCOUNT_SET_TRANSACTION_KIND,
             Self::AssetBurn(_) => ASSET_BURN_TRANSACTION_KIND,
@@ -4449,7 +4582,37 @@ impl AssetTransactionOperation {
             Self::IssuedPayment(operation) => operation.validate(),
             Self::IssuedPaymentV2(operation) => operation.validate(),
             Self::AppointEverydayKey(op) | Self::ReplaceEverydayKey(op) => op.validate(),
-            Self::SetFastPayGuard(op) => validate_text_field("guard.account", &op.account),
+            Self::RecoverOwnedObject(op) => {
+                if !root_accounts::RootAddress::is_canonical(&op.account) || op.epoch == 0 || op.amount == 0 || op.input.version == 0 {
+                    return Err("invalid object recovery terms".into());
+                }
+                if op.asset != "PFT" { validate_lower_hex_len("recover_owned_object.asset", &op.asset, ISSUED_ASSET_ID_HEX_LEN)?; }
+                if let Some(encoded) = &op.rebind_descriptor {
+                    let bytes = postfiat_crypto_provider::hex_to_bytes(encoded).map_err(|_| "invalid replacement descriptor")?;
+                    let object = root_accounts::object_key::ObjectKey::decode(&bytes).ok_or("invalid replacement descriptor")?;
+                    if object.owner.to_string() != op.account || postfiat_crypto_provider::bytes_to_hex(&bytes) != *encoded {
+                        return Err("replacement descriptor must name the recovery owner".into());
+                    }
+                }
+                validate_lower_hex_len("recover_owned_object.input.id", &op.input.id,64)
+            }
+            Self::RootPayment(op) => {
+                if !root_accounts::RootAddress::is_canonical(&op.account)
+                    || !root_accounts::RootAddress::is_canonical(&op.recipient) || op.amount == 0 {
+                    return Err("root payment requires canonical addresses and a positive amount".into());
+                }
+                validate_native_payment_memos(&op.memos)?;
+                if let Some(sig) = &op.everyday_approval {
+                    validate_everyday_approval("payment.everyday_approval", sig)?;
+                }
+                Ok(())
+            }
+            Self::SetFastPayGuard(op) => {
+                if !op.enabled && op.limit.is_some() {
+                    return Err("a disabled guard cannot specify a limit".into());
+                }
+                validate_text_field("guard.account", &op.account)
+            }
             Self::FundProtection(op) => {
                 if !root_accounts::RootAddress::is_canonical(&op.funder) || !root_accounts::RootAddress::is_canonical(&op.recipient) || op.amount == 0 {
                     return Err("fund_protection requires a root recipient and a positive amount".into());
@@ -4529,6 +4692,8 @@ impl AssetTransactionOperation {
             Self::IssuedPayment(operation) => operation.from == source,
             Self::IssuedPaymentV2(operation) => operation.from == source,
             Self::AppointEverydayKey(op) | Self::ReplaceEverydayKey(op) => op.account == source,
+            Self::RecoverOwnedObject(op) => op.account == source,
+            Self::RootPayment(op) => op.account == source,
             Self::SetFastPayGuard(op) => op.account == source,
             Self::FundProtection(op) => op.funder == source,
             Self::AccountSet(operation) => operation.account == source,
@@ -4615,9 +4780,14 @@ impl AssetTransactionOperation {
             Self::AppointEverydayKey(op) | Self::ReplaceEverydayKey(op) => {
                 bytes.extend(op.signing_bytes())
             }
-            Self::SetFastPayGuard(op) => bytes.extend(
-                serde_json::to_vec(&(&op.account, op.epoch, op.enabled)).expect("scalar tuple"),
-            ),
+            Self::RecoverOwnedObject(op) => bytes.extend(serde_json::to_vec(op).expect("scalar object terms")),
+            Self::RootPayment(op) => bytes.extend(serde_json::to_vec(op).expect("scalar payment fields")),
+            Self::SetFastPayGuard(op) => {
+                bytes.extend(serde_json::to_vec(&(&op.account, op.epoch, op.enabled)).expect("scalar tuple"));
+                if let Some(limit) = op.limit {
+                    bytes.extend(limit.to_be_bytes());
+                }
+            }
             Self::FundProtection(op) => bytes.extend(
                 format!(
                     "funder={}\nrecipient={}\namount={}\n",
@@ -4774,7 +4944,54 @@ impl AssetTransactionOperation {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RootBusinessAuthorization {
+    pub epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub everyday_approval: Option<String>,
+}
+
+impl RootBusinessAuthorization {
+    pub fn approval_bytes(mut body: Vec<u8>, epoch: u64) -> Vec<u8> {
+        body.extend_from_slice(b"postfiat.account.business.approval.v1\0");
+        body.push(2);
+        body.extend_from_slice(&epoch.to_be_bytes());
+        body
+    }
+
+    fn append_mode(&self, body: &mut Vec<u8>) {
+        body.extend_from_slice(b"postfiat.account.business.root.v1\0");
+        body.push(if self.everyday_approval.is_some() { 2 } else { 3 });
+        body.extend_from_slice(&self.epoch.to_be_bytes());
+    }
+
+    fn append_witness(&self, body: &mut Vec<u8>) {
+        self.append_mode(body);
+        if let Some(signature) = &self.everyday_approval {
+            body.extend_from_slice(signature.as_bytes());
+        }
+    }
+
+    fn validate(&self, scheme: &str, source: &str) -> Result<(), String> {
+        if !cfg!(feature = "new-devnet-accounts") || scheme != root_accounts::ROOT.algorithm_id()
+            || !root_accounts::RootAddress::is_canonical(source) {
+            return Err("business authorization requires a root account business operation".into());
+        }
+        if let Some(sig) = &self.everyday_approval {
+            validate_everyday_approval("asset.everyday_approval", sig)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnsignedAssetTransaction {
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub everyday_intent: Option<crate::root_accounts::EverydayIntent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    pub root_business: Option<RootBusinessAuthorization>,
     pub chain_id: String,
     pub genesis_hash: String,
     pub protocol_version: u32,
@@ -4789,6 +5006,16 @@ pub struct UnsignedAssetTransaction {
 }
 
 impl UnsignedAssetTransaction {
+    pub fn root_epoch(&self) -> Option<u64> {
+        self.root_business.as_ref().map(|auth| auth.epoch).or_else(|| self.operation.root_control_epoch())
+    }
+
+    pub fn uses_root_authority(&self) -> bool { self.root_epoch().is_some() }
+
+    pub fn business_approval_bytes(&self, epoch: u64) -> Vec<u8> {
+        RootBusinessAuthorization::approval_bytes(self.business_signing_bytes(), epoch)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         self.validate_with_legacy_vault_bridge_consume_supply_operator(false)
     }
@@ -4801,6 +5028,12 @@ impl UnsignedAssetTransaction {
     }
 
     fn validate_for_signer(&self, allow_legacy_vault_bridge_consume_supply_operator: bool, algorithm: &str) -> Result<(), String> {
+        if let Some(auth) = &self.root_business {
+            if self.operation.is_root_control() {
+                return Err("business authorization requires a root account business operation".into());
+            }
+            auth.validate(&self.signature_algorithm_id, &self.source)?;
+        }
         validate_text_field("asset_tx.chain_id", &self.chain_id)?;
         validate_lower_hex_len("asset_tx.genesis_hash", &self.genesis_hash, 96)?;
         if self.protocol_version == 0 {
@@ -4819,7 +5052,8 @@ impl UnsignedAssetTransaction {
             &self.signature_algorithm_id,
         )?;
         validate_text_field("asset_tx.source", &self.source)?;
-        self.operation.validate_for_signer(algorithm)?;
+        let role_algorithm = if self.root_business.is_some() { root_accounts::EVERYDAY.algorithm_id() } else { algorithm };
+        self.operation.validate_for_signer(role_algorithm)?;
         let source_matches = if allow_legacy_vault_bridge_consume_supply_operator {
             self.operation
                 .source_matches_with_legacy_vault_bridge_consume_supply_operator(&self.source, true)
@@ -4833,6 +5067,14 @@ impl UnsignedAssetTransaction {
     }
 
     pub fn signing_bytes(&self) -> Vec<u8> {
+        let mut out = self.business_signing_bytes();
+        if let Some(auth) = &self.root_business {
+            auth.append_witness(&mut out);
+        }
+        out
+    }
+
+    fn business_signing_bytes(&self) -> Vec<u8> {
         let mut out = format!(
             "postfiat.asset_transaction.v1\nchain_id={}\ngenesis_hash={}\nprotocol_version={}\naddress_namespace={}\ntransaction_kind={}\nsignature_algorithm_id={}\nsource={}\nfee={}\nsequence={}\n",
             self.chain_id,
@@ -4847,6 +5089,7 @@ impl UnsignedAssetTransaction {
         )
         .into_bytes();
         out.extend_from_slice(&self.operation.signing_bytes());
+        if let Some(intent) = self.everyday_intent { intent.append_signed(&mut out); }
         out
     }
 }
@@ -4860,6 +5103,51 @@ pub struct SignedAssetTransaction {
 }
 
 impl SignedAssetTransaction {
+    pub fn everyday_tx_id(&self) -> Option<String> {
+        if !cfg!(feature = "new-devnet-accounts") || root_accounts::everyday_scheme(&self.algorithm_id).is_none() { return None; }
+        let mut unsigned = self.unsigned.clone();
+        if let AssetTransactionOperation::VaultBridgeRedeemSettle(op) = &mut unsigned.operation {
+            for attestation in &mut op.withdrawal_observations {
+                attestation.signature_hex.clear();
+                if let Some(day) = attestation.account_grant.as_mut().and_then(|g| g.authority.everyday_approval.as_mut()) { day.clear(); }
+            }
+        }
+        self.unsigned.everyday_intent.unwrap_or_default().id(&self.unsigned.source, &self.algorithm_id,
+            &unsigned.signing_bytes()).map(|id| bytes_to_hex(&id))
+    }
+
+    pub fn account_intent(&self) -> Option<root_accounts::AccountIntent> {
+        if !self.unsigned.uses_root_authority() {
+            return None;
+        }
+        root_accounts::AccountIntent::from_root(&self.unsigned.source, &self.public_key_hex, || {
+            if let Some(mode) = &self.unsigned.root_business {
+                let mut unsigned = self.unsigned.clone();
+                if let AssetTransactionOperation::VaultBridgeRedeemSettle(settle) = &mut unsigned.operation {
+                    for a in &mut settle.withdrawal_observations {
+                        a.signature_hex.clear();
+                        if let Some(day) = a.account_grant.as_mut().and_then(|g| g.authority.everyday_approval.as_mut()) { day.clear(); }
+                    }
+                }
+                let mut body = unsigned.business_signing_bytes();
+                mode.append_mode(&mut body);
+                return body;
+            }
+            let mut unsigned = self.unsigned.clone();
+            match &mut unsigned.operation {
+                AssetTransactionOperation::AppointEverydayKey(key)
+                | AssetTransactionOperation::ReplaceEverydayKey(key) => key.consent_signature_base64.clear(),
+                AssetTransactionOperation::RootPayment(pay) => {
+                    if let Some(witness) = &mut pay.everyday_approval {
+                        witness.clear();
+                    }
+                }
+                _ => {}
+            }
+            unsigned.business_signing_bytes()
+        })
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         self.validate_with_legacy_vault_bridge_consume_supply_operator(false)
     }
@@ -4868,7 +5156,7 @@ impl SignedAssetTransaction {
         &self,
         allow_legacy_vault_bridge_consume_supply_operator: bool,
     ) -> Result<(), String> {
-        self.validate_for_account_schemes(allow_legacy_vault_bridge_consume_supply_operator, &account_operation_schemes(&self.algorithm_id, self.unsigned.operation.is_root_control()))
+        self.validate_for_account_schemes(allow_legacy_vault_bridge_consume_supply_operator, &account_operation_schemes(&self.algorithm_id, self.unsigned.uses_root_authority()))
     }
 
     pub fn validate_for_account_schemes(&self, allow_legacy_vault_bridge_consume_supply_operator: bool, allowed: &postfiat_crypto_provider::AllowedSchemes) -> Result<(), String> {
@@ -4900,8 +5188,28 @@ impl SignedAssetTransaction {
     }
 }
 
+/// The mode and epoch of each owner are covered by both signatures on the swap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SwapRootAuthority {
+    Dual { epoch: u64 },
+    Recovery { epoch: u64 },
+}
+
+impl SwapRootAuthority {
+    pub fn epoch(self) -> u64 {
+        match self { Self::Dual { epoch } | Self::Recovery { epoch } => epoch }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AtomicSwapLeg {
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub everyday_intent: Option<crate::root_accounts::EverydayIntent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    pub root_authority: Option<SwapRootAuthority>,
     pub owner: String,
     pub recipient: String,
     pub issuer: String,
@@ -4913,6 +5221,9 @@ pub struct AtomicSwapLeg {
 
 impl AtomicSwapLeg {
     fn validate(&self, field: &str, algorithm: &str) -> Result<(), String> {
+        if self.root_authority.is_some() && (!cfg!(feature = "new-devnet-accounts") || root_accounts::everyday_scheme(algorithm).is_none()) {
+            return Err(format!("{field} root authority requires an appointed-account swap"));
+        }
         validate_signer_address(algorithm, &format!("{field}.owner"), &self.owner)?;
         validate_signer_address(algorithm, &format!("{field}.recipient"), &self.recipient)?;
         validate_signer_address(algorithm, &format!("{field}.issuer"), &self.issuer)?;
@@ -4933,7 +5244,7 @@ impl AtomicSwapLeg {
     }
 
     fn signing_bytes(&self) -> Vec<u8> {
-        format!(
+        let mut bytes = format!(
             "owner={}\nrecipient={}\nissuer={}\nasset_id={}\namount={}\nsequence={}\nfee={}\n",
             self.owner,
             self.recipient,
@@ -4943,7 +5254,14 @@ impl AtomicSwapLeg {
             self.sequence,
             self.fee
         )
-        .into_bytes()
+        .into_bytes();
+        if let Some(intent) = self.everyday_intent { intent.append_signed(&mut bytes); }
+        if let Some(role) = self.root_authority {
+            bytes.extend_from_slice(b"swap-account-mode\0");
+            bytes.push(match role { SwapRootAuthority::Dual { .. } => 2, SwapRootAuthority::Recovery { .. } => 3 });
+            bytes.extend_from_slice(&role.epoch().to_be_bytes());
+        }
+        bytes
     }
 }
 
@@ -4964,6 +5282,10 @@ pub struct UnsignedAtomicSwapTransaction {
 }
 
 impl UnsignedAtomicSwapTransaction {
+    pub fn wholly_root_authorized(&self) -> bool {
+        self.leg_0.root_authority.is_some() && self.leg_1.root_authority.is_some()
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         self.validate_for_signer(&self.signature_algorithm_id)
     }
@@ -5030,6 +5352,9 @@ impl UnsignedAtomicSwapTransaction {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AtomicSwapAuthorization {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    pub everyday_approval: Option<String>,
     pub owner: String,
     pub algorithm_id: String,
     pub public_key_hex: String,
@@ -5052,7 +5377,15 @@ impl AtomicSwapAuthorization {
         )
     }
 
+    pub fn root_business(&self, leg: &AtomicSwapLeg) -> Option<RootBusinessAuthorization> {
+        leg.root_authority.map(|role| RootBusinessAuthorization { epoch: role.epoch(), everyday_approval: self.everyday_approval.clone() })
+    }
+
     fn append_tx_id_preimage_bytes(&self, bytes: &mut Vec<u8>) {
+        if let Some(extra) = &self.everyday_approval {
+            bytes.extend_from_slice(b"swap-everyday-approval\0");
+            bytes.extend_from_slice(extra.as_bytes());
+        }
         bytes.extend_from_slice(b"algorithm=");
         bytes.extend_from_slice(self.algorithm_id.as_bytes());
         bytes.extend_from_slice(b"\npublic_key=");
@@ -5071,29 +5404,49 @@ pub struct SignedAtomicSwapTransaction {
 }
 
 impl SignedAtomicSwapTransaction {
+    pub fn everyday_tx_id(&self) -> Option<String> {
+        let leg = &self.unsigned.leg_0;
+        leg.everyday_intent.unwrap_or_default().id(&leg.owner, &self.authorization_0.algorithm_id,
+            &self.unsigned.signing_bytes()).map(|id| bytes_to_hex(&id))
+    }
+
+    pub fn account_intent(&self) -> Option<root_accounts::AccountIntent> {
+        [(&self.unsigned.leg_0,&self.authorization_0),(&self.unsigned.leg_1,&self.authorization_1)]
+            .into_iter().find_map(|(leg, auth)| {
+                leg.root_authority?;
+                root_accounts::AccountIntent::from_root(&leg.owner,&auth.public_key_hex,|| self.unsigned.signing_bytes())
+            })
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         self.validate_with_allowed_schemes(&account_envelope_schemes(&self.unsigned.signature_algorithm_id))
     }
 
     pub fn validate_with_allowed_schemes(&self, allowed: &postfiat_crypto_provider::AllowedSchemes) -> Result<(), String> {
         self.unsigned.validate_for_signer(allowed.default_scheme().algorithm_id())?;
-        self.authorization_0
-            .validate("atomic_swap.authorization_0", allowed)?;
-        self.authorization_1
-            .validate("atomic_swap.authorization_1", allowed)?;
-        if self.authorization_0.owner != self.unsigned.leg_0.owner {
-            return Err("atomic_swap.authorization_0 owner must match leg_0 owner".to_string());
-        }
-        if self.authorization_1.owner != self.unsigned.leg_1.owner {
-            return Err("atomic_swap.authorization_1 owner must match leg_1 owner".to_string());
-        }
-        if self.authorization_0.algorithm_id != self.unsigned.signature_algorithm_id
-            || self.authorization_1.algorithm_id != self.unsigned.signature_algorithm_id
-        {
-            return Err(
-                "atomic_swap authorization algorithms must match signature_algorithm_id"
-                    .to_string(),
-            );
+        for (field, leg, auth) in [
+            ("atomic_swap.authorization_0", &self.unsigned.leg_0, &self.authorization_0),
+            ("atomic_swap.authorization_1", &self.unsigned.leg_1, &self.authorization_1),
+        ] {
+            if auth.owner != leg.owner {
+                return Err(format!("{field} owner must match its leg owner"));
+            }
+            if let Some(mode) = leg.root_authority {
+                if auth.algorithm_id != root_accounts::ROOT.algorithm_id()
+                    || matches!(mode, SwapRootAuthority::Dual { .. }) != auth.everyday_approval.is_some() {
+                    return Err(format!("{field} does not match signed root mode"));
+                }
+                let role = auth.root_business(leg).expect("signed root mode");
+                role.validate(&auth.algorithm_id, &leg.owner)?;
+                let root = account_operation_schemes(&auth.algorithm_id, true);
+                validate_lower_hex_len("swap root public key", &auth.public_key_hex, 2 * root.default_scheme().public_key_len())?;
+                validate_lower_hex_len("swap root signature", &auth.signature_hex, 2 * root.default_scheme().signature_len())?;
+            } else {
+                if auth.algorithm_id != self.unsigned.signature_algorithm_id || auth.everyday_approval.is_some() {
+                    return Err("atomic_swap authorization algorithms must match signature_algorithm_id".into());
+                }
+                auth.validate(field, allowed)?;
+            }
         }
         Ok(())
     }
@@ -5279,6 +5632,12 @@ impl EscrowTransactionOperation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnsignedEscrowTransaction {
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub everyday_intent: Option<crate::root_accounts::EverydayIntent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    pub root_business: Option<RootBusinessAuthorization>,
     pub chain_id: String,
     pub genesis_hash: String,
     pub protocol_version: u32,
@@ -5294,6 +5653,9 @@ pub struct UnsignedEscrowTransaction {
 
 impl UnsignedEscrowTransaction {
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(auth) = &self.root_business {
+            auth.validate(&self.signature_algorithm_id, &self.source)?;
+        }
         validate_text_field("escrow_tx.chain_id", &self.chain_id)?;
         validate_lower_hex_len("escrow_tx.genesis_hash", &self.genesis_hash, 96)?;
         if self.protocol_version == 0 {
@@ -5320,6 +5682,14 @@ impl UnsignedEscrowTransaction {
     }
 
     pub fn signing_bytes(&self) -> Vec<u8> {
+        let mut bytes = self.business_signing_bytes();
+        if let Some(auth) = &self.root_business {
+            auth.append_witness(&mut bytes);
+        }
+        bytes
+    }
+
+    pub fn business_signing_bytes(&self) -> Vec<u8> {
         let mut out = format!(
             "postfiat.escrow_transaction.v1\nchain_id={}\ngenesis_hash={}\nprotocol_version={}\naddress_namespace={}\ntransaction_kind={}\nsignature_algorithm_id={}\nsource={}\nfee={}\nsequence={}\n",
             self.chain_id,
@@ -5334,6 +5704,7 @@ impl UnsignedEscrowTransaction {
         )
         .into_bytes();
         out.extend_from_slice(&self.operation.signing_bytes());
+        if let Some(intent) = self.everyday_intent { intent.append_signed(&mut out); }
         out
     }
 }
@@ -5347,8 +5718,23 @@ pub struct SignedEscrowTransaction {
 }
 
 impl SignedEscrowTransaction {
+    pub fn everyday_tx_id(&self) -> Option<String> {
+        if !cfg!(feature = "new-devnet-accounts") || root_accounts::everyday_scheme(&self.algorithm_id).is_none() { return None; }
+        self.unsigned.everyday_intent.unwrap_or_default().id(&self.unsigned.source, &self.algorithm_id,
+            &self.unsigned.signing_bytes()).map(|id| bytes_to_hex(&id))
+    }
+
+    pub fn account_intent(&self) -> Option<root_accounts::AccountIntent> {
+        let mode = self.unsigned.root_business.as_ref()?;
+        root_accounts::AccountIntent::from_root(&self.unsigned.source, &self.public_key_hex, || {
+            let mut body = self.unsigned.business_signing_bytes();
+            mode.append_mode(&mut body);
+            body
+        })
+    }
+
     pub fn validate(&self) -> Result<(), String> {
-        self.validate_with_allowed_schemes(&account_envelope_schemes(&self.algorithm_id))
+        self.validate_with_allowed_schemes(&account_operation_schemes(&self.algorithm_id, self.unsigned.root_business.is_some()))
     }
 
     pub fn validate_with_allowed_schemes(&self, allowed: &postfiat_crypto_provider::AllowedSchemes) -> Result<(), String> {
@@ -5581,6 +5967,12 @@ impl NftTransactionOperation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnsignedNftTransaction {
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub everyday_intent: Option<crate::root_accounts::EverydayIntent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    pub root_business: Option<RootBusinessAuthorization>,
     pub chain_id: String,
     pub genesis_hash: String,
     pub protocol_version: u32,
@@ -5596,6 +5988,9 @@ pub struct UnsignedNftTransaction {
 
 impl UnsignedNftTransaction {
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(auth) = &self.root_business {
+            auth.validate(&self.signature_algorithm_id, &self.source)?;
+        }
         validate_text_field("nft_tx.chain_id", &self.chain_id)?;
         validate_lower_hex_len("nft_tx.genesis_hash", &self.genesis_hash, 96)?;
         if self.protocol_version == 0 {
@@ -5622,6 +6017,14 @@ impl UnsignedNftTransaction {
     }
 
     pub fn signing_bytes(&self) -> Vec<u8> {
+        let mut bytes = self.business_signing_bytes();
+        if let Some(auth) = &self.root_business {
+            auth.append_witness(&mut bytes);
+        }
+        bytes
+    }
+
+    pub fn business_signing_bytes(&self) -> Vec<u8> {
         let mut out = format!(
             "postfiat.nft_transaction.v1\nchain_id={}\ngenesis_hash={}\nprotocol_version={}\naddress_namespace={}\ntransaction_kind={}\nsignature_algorithm_id={}\nsource={}\nfee={}\nsequence={}\n",
             self.chain_id,
@@ -5636,6 +6039,7 @@ impl UnsignedNftTransaction {
         )
         .into_bytes();
         out.extend_from_slice(&self.operation.signing_bytes());
+        if let Some(intent) = self.everyday_intent { intent.append_signed(&mut out); }
         out
     }
 }
@@ -5649,8 +6053,23 @@ pub struct SignedNftTransaction {
 }
 
 impl SignedNftTransaction {
+    pub fn everyday_tx_id(&self) -> Option<String> {
+        if !cfg!(feature = "new-devnet-accounts") || root_accounts::everyday_scheme(&self.algorithm_id).is_none() { return None; }
+        self.unsigned.everyday_intent.unwrap_or_default().id(&self.unsigned.source, &self.algorithm_id,
+            &self.unsigned.signing_bytes()).map(|id| bytes_to_hex(&id))
+    }
+
+    pub fn account_intent(&self) -> Option<root_accounts::AccountIntent> {
+        let mode = self.unsigned.root_business.as_ref()?;
+        root_accounts::AccountIntent::from_root(&self.unsigned.source, &self.public_key_hex, || {
+            let mut body = self.unsigned.business_signing_bytes();
+            mode.append_mode(&mut body);
+            body
+        })
+    }
+
     pub fn validate(&self) -> Result<(), String> {
-        self.validate_with_allowed_schemes(&account_envelope_schemes(&self.algorithm_id))
+        self.validate_with_allowed_schemes(&account_operation_schemes(&self.algorithm_id, self.unsigned.root_business.is_some()))
     }
 
     pub fn validate_with_allowed_schemes(&self, allowed: &postfiat_crypto_provider::AllowedSchemes) -> Result<(), String> {
@@ -5840,6 +6259,12 @@ impl OfferTransactionOperation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnsignedOfferTransaction {
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub everyday_intent: Option<crate::root_accounts::EverydayIntent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(not(feature = "new-devnet-accounts"), serde(skip))]
+    pub root_business: Option<RootBusinessAuthorization>,
     pub chain_id: String,
     pub genesis_hash: String,
     pub protocol_version: u32,
@@ -5855,6 +6280,9 @@ pub struct UnsignedOfferTransaction {
 
 impl UnsignedOfferTransaction {
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(auth) = &self.root_business {
+            auth.validate(&self.signature_algorithm_id, &self.source)?;
+        }
         validate_text_field("offer_tx.chain_id", &self.chain_id)?;
         validate_lower_hex_len("offer_tx.genesis_hash", &self.genesis_hash, 96)?;
         if self.protocol_version == 0 {
@@ -5881,6 +6309,14 @@ impl UnsignedOfferTransaction {
     }
 
     pub fn signing_bytes(&self) -> Vec<u8> {
+        let mut bytes = self.business_signing_bytes();
+        if let Some(auth) = &self.root_business {
+            auth.append_witness(&mut bytes);
+        }
+        bytes
+    }
+
+    pub fn business_signing_bytes(&self) -> Vec<u8> {
         let mut out = format!(
             "postfiat.offer_transaction.v1\nchain_id={}\ngenesis_hash={}\nprotocol_version={}\naddress_namespace={}\ntransaction_kind={}\nsignature_algorithm_id={}\nsource={}\nfee={}\nsequence={}\n",
             self.chain_id,
@@ -5895,6 +6331,7 @@ impl UnsignedOfferTransaction {
         )
         .into_bytes();
         out.extend_from_slice(&self.operation.signing_bytes());
+        if let Some(intent) = self.everyday_intent { intent.append_signed(&mut out); }
         out
     }
 }
@@ -5908,8 +6345,23 @@ pub struct SignedOfferTransaction {
 }
 
 impl SignedOfferTransaction {
+    pub fn everyday_tx_id(&self) -> Option<String> {
+        if !cfg!(feature = "new-devnet-accounts") || root_accounts::everyday_scheme(&self.algorithm_id).is_none() { return None; }
+        self.unsigned.everyday_intent.unwrap_or_default().id(&self.unsigned.source, &self.algorithm_id,
+            &self.unsigned.signing_bytes()).map(|id| bytes_to_hex(&id))
+    }
+
+    pub fn account_intent(&self) -> Option<root_accounts::AccountIntent> {
+        let mode = self.unsigned.root_business.as_ref()?;
+        root_accounts::AccountIntent::from_root(&self.unsigned.source, &self.public_key_hex, || {
+            let mut body = self.unsigned.business_signing_bytes();
+            mode.append_mode(&mut body);
+            body
+        })
+    }
+
     pub fn validate(&self) -> Result<(), String> {
-        self.validate_with_allowed_schemes(&account_envelope_schemes(&self.algorithm_id))
+        self.validate_with_allowed_schemes(&account_operation_schemes(&self.algorithm_id, self.unsigned.root_business.is_some()))
     }
 
     pub fn validate_with_allowed_schemes(&self, allowed: &postfiat_crypto_provider::AllowedSchemes) -> Result<(), String> {
@@ -6319,7 +6771,7 @@ impl MempoolState {
     }
 
     pub fn ordinary_count(&self) -> usize {
-        self.len() - self.pending_asset_transactions.iter().filter(|entry| entry.transaction.unsigned.operation.is_root_control()).count()
+        self.len() - self.pending_asset_transactions.iter().filter(|entry| entry.transaction.unsigned.operation.is_key_edit()).count()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -6339,7 +6791,7 @@ impl MempoolState {
         }) || self.pending_payment_v2.iter().any(|entry| {
             entry.payment.unsigned.from == from && entry.payment.unsigned.sequence == sequence
         }) || self.pending_asset_transactions.iter().any(|entry| {
-            !entry.transaction.unsigned.operation.is_root_control() && entry.transaction.unsigned.source == from
+            !entry.transaction.unsigned.uses_root_authority() && entry.transaction.unsigned.source == from
                 && entry.transaction.unsigned.sequence == sequence
         }) || self.pending_atomic_swaps.iter().any(|entry| {
             (entry.transaction.unsigned.leg_0.owner == from

@@ -1218,6 +1218,7 @@ pub fn vault_bridge_route(options: VaultBridgeRouteOptions) -> io::Result<VaultB
             tip,
         )
     } else {
+        let _store_lease = store.transactional_store_lease()?;
         let _lock = store.lock_ordered_commit()?;
         if store.read_ordered_commit_journal_raw()?.is_some() {
             return Err(io::Error::new(

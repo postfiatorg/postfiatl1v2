@@ -46,7 +46,8 @@ pub const VALIDATOR_SIGNER_RESPONSE_SCHEMA: &str = "postfiat.validator_signer.re
 /// the worst case.
 pub const VALIDATOR_SIGNER_MAX_REQUEST_BYTES: usize = 1024 * 1024;
 pub const VALIDATOR_SIGNER_MAX_RESPONSE_BYTES: usize = 64 * 1024;
-pub const VALIDATOR_SIGNER_DEFAULT_DEADLINE_MS: u64 = 5_000;
+pub const VALIDATOR_SIGNER_DEFAULT_DEADLINE_MS: u64 = 15_000;
+pub const VALIDATOR_SIGNER_MAX_CLIENT_DEADLINE_MS: u64 = 120_000;
 const VALIDATOR_SIGNER_MAX_CONNECTIONS: usize = 32;
 /// The socket's mode after bind. On Linux a connect to a Unix stream socket
 /// needs write permission on the socket file, so the serving user reaches it
@@ -1608,13 +1609,25 @@ impl Drop for SocketSignerRegistration {
     }
 }
 
-fn next_signer_registry(data_dir: &Path) -> io::Result<ValidatorRegistry> {
+struct ExpectedSignerIdentity {
+    registry_record: ValidatorRegistryRecord,
+    profile_link_key: Option<String>,
+}
+
+fn next_signer_identity(data_dir: &Path, node_id: &str) -> io::Result<ExpectedSignerIdentity> {
     let registry = read_validator_registry_file(&data_dir.join(VALIDATOR_REGISTRY_FILE))?;
     #[cfg(feature = "new-devnet-accounts")]
     if data_dir.join(postfiat_storage::GENESIS_FILE).try_exists()? {
-        let store = NodeStore::try_new_read_only(data_dir)?;
-        let genesis = store.read_genesis()?;
-        if genesis.validator_profile.is_some() {
+        let genesis = NodeStore::try_new_read_only(data_dir)?.read_genesis()?;
+        if let Some(profile) = &genesis.validator_profile {
+            // Use a live store with the bounded transactional writer lease rather
+            // than `try_new_read_only`: read-only redb opens fail immediately on
+            // sibling-process contention during concurrent startup and readiness.
+            // Resolve vote/proposal and profile link keys from the same single
+            // epoch snapshot so a concurrent rotation cannot split them.
+            let store = NodeStore::try_new(data_dir)?;
+            let _store_lease = store.transactional_store_lease()?;
+            let governance = store.read_governance()?;
             let next_height =
                 read_chain_tip_or_reconstruct_for_genesis_read_only(&store, &genesis)?
                     .height
@@ -1622,14 +1635,122 @@ fn next_signer_registry(data_dir: &Path) -> io::Result<ValidatorRegistry> {
                     .ok_or_else(|| invalid_data("block height overflow"))?;
             let (_, next) = consensus_artifacts::vote_registry_at(
                 &genesis,
-                &store.read_governance()?,
+                &governance,
                 &registry,
                 next_height,
             )?;
-            return Ok(next);
+            let registry_record = validator_registry_record(&next, node_id)?.clone();
+            let link_key = profile
+                .epoch_at(&governance.validator_changes, next_height)
+                .map_err(invalid_data)?
+                .members
+                .into_iter()
+                .find(|member| member.validator_id == node_id)
+                .map(|member| member.link_key)
+                .ok_or_else(|| {
+                    signer_error(
+                        io::ErrorKind::InvalidData,
+                        "validator_signer_key_mismatch",
+                        format!(
+                            "validator `{node_id}` is not registered in the active validator profile"
+                        ),
+                    )
+                })?;
+            return Ok(ExpectedSignerIdentity {
+                registry_record,
+                profile_link_key: Some(link_key),
+            });
         }
     }
-    Ok(registry)
+    Ok(ExpectedSignerIdentity {
+        registry_record: validator_registry_record(&registry, node_id)?.clone(),
+        profile_link_key: None,
+    })
+}
+
+fn description_holds_link_key(
+    description: &ValidatorSignerDescription,
+    registered_link_key: &str,
+    node_id: &str,
+) -> io::Result<()> {
+    #[cfg(not(feature = "new-devnet-accounts"))]
+    {
+        let _ = (description, registered_link_key, node_id);
+        Ok(())
+    }
+    #[cfg(feature = "new-devnet-accounts")]
+    {
+        let held = select_public_key(&description.link_keys, Some(node_id)).map_err(|_| {
+            signer_error(
+                io::ErrorKind::InvalidData,
+                "validator_signer_link_key_missing",
+                format!(
+                    "the signer holds no Link key for `{node_id}` (start validator-signer-serve with --link-key-file)"
+                ),
+            )
+        })?;
+        if held.algorithm_id != postfiat_types::validator_profile::EMERGENCY.algorithm_id()
+            || held.public_key_hex != registered_link_key
+        {
+            return Err(signer_error(
+                io::ErrorKind::InvalidData,
+                "validator_signer_key_mismatch",
+                format!(
+                    "the signer's Link key for `{node_id}` is not the registered profile link key"
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Whether a signer that described itself as `description` holds the active
+/// validator-profile link key recorded in `data_dir` for `node_id`.
+/// On non-profile chains this is a no-op.
+pub fn validator_signer_holds_registered_link_key(
+    description: &ValidatorSignerDescription,
+    data_dir: &Path,
+    node_id: &str,
+) -> io::Result<()> {
+    let expected = next_signer_identity(data_dir, node_id)?;
+    if let Some(link_key) = expected.profile_link_key.as_deref() {
+        description_holds_link_key(description, link_key, node_id)?;
+    }
+    Ok(())
+}
+
+/// Atomically verifies from a single epoch snapshot that `description` holds
+/// the registered vote, proposal, and (on validator-profile chains) link keys
+/// for `node_id`.
+pub fn validator_signer_holds_registered_profile_keys(
+    description: &ValidatorSignerDescription,
+    data_dir: &Path,
+    node_id: &str,
+) -> io::Result<()> {
+    let expected = next_signer_identity(data_dir, node_id)?;
+    description_holds_key(description, &expected.registry_record, node_id)?;
+    if let Some(link_key) = expected.profile_link_key.as_deref() {
+        description_holds_link_key(description, link_key, node_id)?;
+    }
+    Ok(())
+}
+
+/// The readiness form of [`validator_signer_holds_registered_profile_keys`]:
+/// `Ok(false)` when any required role key (vote, proposal, or profile link)
+/// does not match the active epoch snapshot, and an error only when the
+/// registry/profile state cannot be read or does not record `node_id`.
+pub fn validator_signer_profile_keys_match_registry(
+    description: &ValidatorSignerDescription,
+    data_dir: &Path,
+    node_id: &str,
+) -> io::Result<bool> {
+    let expected = next_signer_identity(data_dir, node_id)?;
+    let vote_ok = description_holds_key(description, &expected.registry_record, node_id).is_ok();
+    let link_ok = match expected.profile_link_key.as_deref() {
+        Some(link_key) => description_holds_link_key(description, link_key, node_id).is_ok(),
+        None => true,
+    };
+    Ok(vote_ok && link_ok)
 }
 
 /// Whether a signer that described itself as `description` holds, for both
@@ -1640,12 +1761,8 @@ pub fn validator_signer_holds_registered_key(
     data_dir: &Path,
     node_id: &str,
 ) -> io::Result<()> {
-    let registry = next_signer_registry(data_dir)?;
-    description_holds_key(
-        description,
-        validator_registry_record(&registry, node_id)?,
-        node_id,
-    )
+    let expected = next_signer_identity(data_dir, node_id)?;
+    description_holds_key(description, &expected.registry_record, node_id)
 }
 
 /// The readiness form of [`validator_signer_holds_registered_key`]:
@@ -1657,9 +1774,8 @@ pub fn validator_signer_key_matches_registry(
     data_dir: &Path,
     node_id: &str,
 ) -> io::Result<bool> {
-    let registry = next_signer_registry(data_dir)?;
-    let registered = validator_registry_record(&registry, node_id)?;
-    Ok(description_holds_key(description, registered, node_id).is_ok())
+    let expected = next_signer_identity(data_dir, node_id)?;
+    Ok(description_holds_key(description, &expected.registry_record, node_id).is_ok())
 }
 
 /// Whether `description` holds, for both roles, exactly `registered`.
@@ -1794,6 +1910,21 @@ pub fn refuse_validator_signer_behind(
     Ok(())
 }
 
+/// Per-request client deadline when talking to a validator signer over its
+/// Unix socket: `POSTFIAT_VALIDATOR_SIGNER_DEADLINE_MS`,
+/// [`VALIDATOR_SIGNER_DEFAULT_DEADLINE_MS`] (15 s) by default, bounded to
+/// [`VALIDATOR_SIGNER_MAX_CLIENT_DEADLINE_MS`] (120 s).
+pub fn validator_signer_client_deadline() -> Duration {
+    std::env::var("POSTFIAT_VALIDATOR_SIGNER_DEADLINE_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .map_or(
+            Duration::from_millis(VALIDATOR_SIGNER_DEFAULT_DEADLINE_MS),
+            |ms| Duration::from_millis(ms.min(VALIDATOR_SIGNER_MAX_CLIENT_DEADLINE_MS)),
+        )
+}
+
 /// How long `register_validator_signer_socket` keeps trying to reach a
 /// signer that is not answering yet (starting, or restarting):
 /// `POSTFIAT_VALIDATOR_SIGNER_PATIENCE_MS`, 60 s by default.
@@ -1839,7 +1970,7 @@ pub fn register_validator_signer_socket(
             Err(error) => return Err(error),
         }
     };
-    validator_signer_holds_registered_key(signer.description(), data_dir, node_id)?;
+    validator_signer_holds_registered_profile_keys(signer.description(), data_dir, node_id)?;
     refuse_validator_signer_behind(
         signer.description(),
         node_recorded_signed_height(data_dir, node_id)?,
@@ -2984,6 +3115,122 @@ mod validator_signer_tests {
             !state_dir.exists(),
             "failed import must not create guard state"
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(feature = "new-devnet-accounts")]
+    #[test]
+    fn validator_signer_holds_registered_link_key_enforces_profile_link_key() {
+        mod validator_registrations {
+            include!("../../types/test_support/validator_registrations.rs");
+        }
+
+        let root = temp_root("profile-link-key");
+        let data_dir = root.join("node");
+        let mut genesis = Genesis::new_with_validator_count("profile-link-test", 4);
+        genesis.root_account_hash = Some(postfiat_types::root_accounts::ChainHash::Sha3_384);
+        let (gov, account_gov, keys) =
+            validator_registrations::register_with_account_governor(&mut genesis)
+                .expect("register profile");
+        let account_gov = account_gov.expect("root-account genesis returns account governor key");
+        assert_eq!(
+            genesis
+                .account_governance
+                .as_ref()
+                .expect("account governance")
+                .members[0]
+                .public_key_hex,
+            bytes_to_hex(&account_gov.public_key)
+        );
+        assert_eq!(
+            genesis
+                .validator_profile
+                .as_ref()
+                .expect("validator profile")
+                .governance[0]
+                .public_key,
+            bytes_to_hex(&gov.public_key)
+        );
+        crate::init_with_genesis(data_dir.clone(), "validator-0".to_string(), genesis.clone())
+            .expect("init profile node");
+
+        let (active, _, link) = &keys[0];
+        let base_description = |link_keys: Vec<ValidatorPublicKey>| ValidatorSignerDescription {
+            uid: current_euid(),
+            pid: std::process::id(),
+            vote_keys: vec![ValidatorPublicKey {
+                node_id: "validator-0".to_string(),
+                algorithm_id: active.scheme.algorithm_id().to_string(),
+                public_key_hex: bytes_to_hex(&active.public_key),
+            }],
+            proposal_keys: vec![ValidatorPublicKey {
+                node_id: "validator-0".to_string(),
+                algorithm_id: active.scheme.algorithm_id().to_string(),
+                public_key_hex: bytes_to_hex(&active.public_key),
+            }],
+            committee_keys: vec![],
+            link_keys,
+            durable_double_sign_protection: true,
+            fastpay_entries: 0,
+            highest_signed_height: None,
+        };
+
+        let missing = validator_signer_holds_registered_profile_keys(
+            &base_description(vec![]),
+            &data_dir,
+            "validator-0",
+        )
+        .expect_err("profile chain must reject signer without link key");
+        assert!(
+            missing
+                .to_string()
+                .starts_with("validator_signer_link_key_missing"),
+            "{missing}"
+        );
+        assert!(
+            !validator_signer_profile_keys_match_registry(
+                &base_description(vec![]),
+                &data_dir,
+                "validator-0",
+            )
+            .expect("readiness check readable"),
+            "readiness must report false when profile link key is missing"
+        );
+
+        let wrong_desc = base_description(vec![ValidatorPublicKey {
+            node_id: "validator-0".to_string(),
+            algorithm_id: keys[1].2.scheme.algorithm_id().to_string(),
+            public_key_hex: bytes_to_hex(&keys[1].2.public_key),
+        }]);
+        let wrong_link =
+            validator_signer_holds_registered_profile_keys(&wrong_desc, &data_dir, "validator-0")
+                .expect_err("profile chain must reject mismatched link key");
+        assert!(
+            wrong_link
+                .to_string()
+                .starts_with("validator_signer_key_mismatch"),
+            "{wrong_link}"
+        );
+        assert!(
+            !validator_signer_profile_keys_match_registry(&wrong_desc, &data_dir, "validator-0")
+                .expect("readiness check readable"),
+            "readiness must report false when profile link key mismatches"
+        );
+
+        let valid_desc = base_description(vec![ValidatorPublicKey {
+            node_id: "validator-0".to_string(),
+            algorithm_id: link.scheme.algorithm_id().to_string(),
+            public_key_hex: bytes_to_hex(&link.public_key),
+        }]);
+        validator_signer_holds_registered_profile_keys(&valid_desc, &data_dir, "validator-0")
+            .expect("profile chain accepts registered vote, proposal, and link keys");
+        assert!(
+            validator_signer_profile_keys_match_registry(&valid_desc, &data_dir, "validator-0")
+                .expect("readiness check readable"),
+            "readiness must report true when vote, proposal, and profile link keys match"
+        );
+        validator_signer_holds_registered_link_key(&valid_desc, &data_dir, "validator-0")
+            .expect("standalone link key check accepts registered link key");
         let _ = std::fs::remove_dir_all(root);
     }
 }

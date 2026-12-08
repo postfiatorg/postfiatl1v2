@@ -24,3 +24,6 @@ serde_json.workspace = true
 
 [dev-dependencies]
 postfiat-pfusdc-proofs = { path = "../pfusdc_proofs", features = ["test-support"] }
+
+[lints]
+workspace = true

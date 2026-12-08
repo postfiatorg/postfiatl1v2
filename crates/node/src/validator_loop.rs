@@ -2249,14 +2249,32 @@ fn send_timeout_vote(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) -> Re
     }) {
         Ok(vote) => vote,
         Err(error) => {
+            let error_text = error.to_string();
             runtime.event(
                 "timeout_vote_failed",
                 serde_json::json!({
                     "height": state.height,
                     "view": state.view,
-                    "error": error.to_string(),
+                    "error": error_text,
                 }),
             );
+            // If the local tip moved ahead of a stale `chain_tip_generation.v1`
+            // sidecar (e.g., after a crash between commit and sidecar write),
+            // reconcile the sidecar immediately so the next tick advances height.
+            if error_text.contains("storage_vote_blocked_ambiguous_local_state") {
+                if let Err(reconcile_error) =
+                    read_tip_height_authoritative(&runtime.config.data_dir)
+                {
+                    runtime.event(
+                        "sidecar_reconcile_failed",
+                        serde_json::json!({
+                            "height": state.height,
+                            "view": state.view,
+                            "error": reconcile_error,
+                        }),
+                    );
+                }
+            }
             return Ok(());
         }
     };
@@ -2372,6 +2390,7 @@ fn write_heartbeat_batch(data_dir: &Path, height: u64, batch_file: &Path) -> Res
         genesis_hash: postfiat_execution::genesis_hash(&genesis),
         protocol_version: genesis.protocol_version,
         root_accounts: genesis.root_account_hash.is_some(),
+        account_verification_units: genesis.account_verification_units,
     };
     let batch = postfiat_mempool_dag::build_heartbeat_batch(&domain, height)
         .map_err(|error| format!("validator loop heartbeat batch failed: {error}"))?
@@ -3414,6 +3433,7 @@ mod admission_route_tests {
             ));
             let sign = |sequence| {
                 let unsigned = UnsignedTransfer {
+                    everyday_intent: None,
                     chain_id: genesis.chain_id.clone(),
                     genesis_hash: postfiat_execution::genesis_hash(&genesis),
                     protocol_version: genesis.protocol_version,

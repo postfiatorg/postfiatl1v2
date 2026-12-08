@@ -4,11 +4,38 @@ use postfiat_crypto_provider::{
 };
 use postfiat_types::{validator_profile::*, Genesis};
 pub type ValidatorKeys = (SignatureKeyPair, SignatureKeyPair, SignatureKeyPair);
+#[allow(dead_code)]
+pub type RegisteredProfileKeys = (
+    SignatureKeyPair,
+    Option<SignatureKeyPair>,
+    Vec<ValidatorKeys>,
+);
+#[allow(dead_code)]
 pub fn register(
     g: &mut Genesis,
 ) -> Result<(SignatureKeyPair, Vec<ValidatorKeys>), Box<dyn std::error::Error>> {
+    let (gov, _, keys) = register_with_account_governor(g)?;
+    Ok((gov, keys))
+}
+
+#[allow(dead_code)]
+pub fn register_with_account_governor(
+    g: &mut Genesis,
+) -> Result<RegisteredProfileKeys, Box<dyn std::error::Error>> {
     g.consensus_v2_activation_height = Some(1);
     g.compact_vote_activation_height = Some(1);
+    let mut account_gov_key = None;
+    if g.root_account_hash.is_some() && g.account_governance.is_none() {
+        let account_gov = keygen(postfiat_types::root_accounts::ROOT)?;
+        g.account_governance = Some(postfiat_types::root_accounts::GovernanceRoster {
+            members: vec![postfiat_types::root_accounts::GovernanceMember {
+                id: "account-governor-0".into(),
+                public_key_hex: bytes_to_hex(&account_gov.public_key),
+            }],
+            threshold: 1,
+        });
+        account_gov_key = Some(account_gov);
+    }
     let gov = keygen(EMERGENCY)?;
     let mut profile = ValidatorGenesis {
         nonce_hex: bytes_to_hex(&gov.public_key[..32]),
@@ -60,5 +87,5 @@ pub fn register(
     }
     g.validator_profile = Some(profile);
     g.validate()?;
-    Ok((gov, keys))
+    Ok((gov, account_gov_key, keys))
 }

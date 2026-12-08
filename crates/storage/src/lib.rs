@@ -1,3 +1,6 @@
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+#![cfg_attr(not(test), deny(clippy::expect_used))]
+
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -495,10 +498,12 @@ impl NodeStore {
 
     #[cfg(feature = "ledger-engine")]
     pub fn ledger_engine_seal_key(&self) -> [u8; 32] {
-        self.integrity_key
-            .mac(b"postfiat.ledger-engine.local-seal.v1", b"")[..32]
-            .try_into()
-            .unwrap()
+        let mac = self
+            .integrity_key
+            .mac(b"postfiat.ledger-engine.local-seal.v1", b"");
+        let mut key = [0_u8; 32];
+        key.copy_from_slice(&mac[..32]);
+        key
     }
 
     #[cfg(feature = "ledger-engine")]
@@ -1151,7 +1156,7 @@ impl NodeStore {
             self.verify_jsonl_prefix_against_tail(&path, &tail)?;
         }
         enforce_serialized_size("JSONL append file", tail.byte_offset, MAX_JSONL_FILE_BYTES)?;
-        let envelope = self.jsonl_envelope(&tail.chain, payload);
+        let envelope = self.jsonl_envelope(&tail.chain, payload)?;
         let envelope_json = serde_json::to_string(&envelope).map_err(invalid_data)?;
         let new_len = tail
             .byte_offset
@@ -1194,23 +1199,22 @@ impl NodeStore {
         MAX_JSONL_RECORD_BYTES
     }
 
-    fn jsonl_envelope(&self, chain: &str, payload: Vec<u8>) -> JsonlEnvelope {
+    fn jsonl_envelope(&self, chain: &str, payload: Vec<u8>) -> io::Result<JsonlEnvelope> {
         // The MAC covers the canonical payload (round-tripped through
         // `serde_json::Value`) so verification does not depend on the struct
         // field order of whatever type was appended.
-        let record: serde_json::Value =
-            serde_json::from_slice(&payload).expect("payload is valid JSON");
-        let canonical = serde_json::to_vec(&record).expect("value is valid JSON");
+        let record: serde_json::Value = serde_json::from_slice(&payload).map_err(invalid_data)?;
+        let canonical = serde_json::to_vec(&record).map_err(invalid_data)?;
         let mut mac_input = Vec::with_capacity(chain.len() + 1 + canonical.len());
         mac_input.extend_from_slice(chain.as_bytes());
         mac_input.push(0);
         mac_input.extend_from_slice(&canonical);
-        JsonlEnvelope {
+        Ok(JsonlEnvelope {
             pftmac: JSONL_ENVELOPE_KIND.to_owned(),
             chain: chain.to_owned(),
             record,
             mac: to_hex(&self.jsonl_mac(&mac_input)),
-        }
+        })
     }
 
     /// Verify the keyed chain of an append file and return the accepted
@@ -1525,7 +1529,7 @@ impl NodeStore {
             let mut rewrite_chain = JSONL_CHAIN_GENESIS.to_owned();
             let mut rewrite_previous_chain = JSONL_CHAIN_GENESIS.to_owned();
             for payload in &raw_lines {
-                let envelope = self.jsonl_envelope(&rewrite_chain, payload.clone());
+                let envelope = self.jsonl_envelope(&rewrite_chain, payload.clone())?;
                 rewrite_previous_chain = rewrite_chain;
                 rewrite_chain = envelope.mac.clone();
                 body.extend_from_slice(
@@ -3402,7 +3406,9 @@ mod tests {
                     "tesSUCCESS",
                 ))
                 .expect("serialize receipt");
-                let envelope = store.jsonl_envelope(&chain, payload);
+                let envelope = store
+                    .jsonl_envelope(&chain, payload)
+                    .expect("build jsonl envelope");
                 previous_chain = std::mem::replace(&mut chain, envelope.mac.clone());
                 body.extend_from_slice(
                     serde_json::to_string(&envelope)
@@ -3541,7 +3547,9 @@ mod tests {
         .expect("parse checkpoint");
         let payload = serde_json::to_vec(&sample_receipt("tx-crash-2", "tesSUCCESS"))
             .expect("serialize receipt");
-        let envelope = store.jsonl_envelope(&head.chain, payload);
+        let envelope = store
+            .jsonl_envelope(&head.chain, payload)
+            .expect("build jsonl envelope");
         let mut file = OpenOptions::new()
             .append(true)
             .open(&path)
@@ -3921,6 +3929,7 @@ mod tests {
             format!("tx-{index}"),
             SignedTransfer {
                 unsigned: UnsignedTransfer {
+                    everyday_intent: None,
                     chain_id: "postfiat-local".to_string(),
                     genesis_hash: "a".repeat(96),
                     protocol_version: 1,

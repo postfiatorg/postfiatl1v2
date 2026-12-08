@@ -939,6 +939,7 @@ pub(super) fn build_signed_transfer_for_key(
     let mut fee = postfiat_execution::MIN_TRANSFER_FEE;
     for _ in 0..8 {
         let unsigned = UnsignedTransfer {
+            everyday_intent: None,
             chain_id: genesis.chain_id.clone(),
             genesis_hash: genesis_hash(genesis),
             protocol_version: genesis.protocol_version,
@@ -976,14 +977,15 @@ pub(super) fn build_signed_transfer_for_key(
 
 pub(super) fn quote_signed_transfer(
     genesis: &Genesis,
+    scheme: postfiat_crypto_provider::signature::SignatureScheme,
     from: String,
     to: String,
     amount: u64,
     fee: u64,
     sequence: u64,
 ) -> io::Result<SignedTransfer> {
-    let scheme = genesis.account_signature_scheme(false);
     let unsigned = UnsignedTransfer {
+        everyday_intent: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
@@ -1023,8 +1025,10 @@ pub(super) fn payment_v2_quote_memos(
     Ok(vec![memo])
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn quote_signed_payment_v2(
     genesis: &Genesis,
+    scheme: postfiat_crypto_provider::signature::SignatureScheme,
     from: String,
     to: String,
     amount: u64,
@@ -1032,8 +1036,8 @@ pub(super) fn quote_signed_payment_v2(
     sequence: u64,
     memos: Vec<PaymentMemo>,
 ) -> io::Result<SignedPaymentV2> {
-    let scheme = genesis.account_signature_scheme(false);
     let unsigned = UnsignedPaymentV2 {
+        everyday_intent: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
@@ -1066,8 +1070,21 @@ pub(super) fn quote_signed_asset_transaction(
     operation: AssetTransactionOperation,
 ) -> io::Result<SignedAssetTransaction> {
     let scheme = genesis.account_signature_scheme(operation.is_root_control());
+    quote_asset_for_scheme(genesis, scheme, source, fee, sequence, operation)
+}
+
+pub(super) fn quote_asset_for_scheme(
+    genesis: &Genesis,
+    scheme: postfiat_crypto_provider::signature::SignatureScheme,
+    source: String,
+    fee: u64,
+    sequence: u64,
+    operation: AssetTransactionOperation,
+) -> io::Result<SignedAssetTransaction> {
     let transaction_kind = operation.transaction_kind().to_string();
     let unsigned = UnsignedAssetTransaction {
+        everyday_intent: None,
+        root_business: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
@@ -1100,6 +1117,8 @@ pub(super) fn quote_signed_escrow_transaction(
     let scheme = genesis.account_signature_scheme(false);
     let transaction_kind = operation.transaction_kind().to_string();
     let unsigned = UnsignedEscrowTransaction {
+        everyday_intent: None,
+        root_business: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
@@ -1132,6 +1151,8 @@ pub(super) fn quote_signed_nft_transaction(
     let scheme = genesis.account_signature_scheme(false);
     let transaction_kind = operation.transaction_kind().to_string();
     let unsigned = UnsignedNftTransaction {
+        everyday_intent: None,
+        root_business: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
@@ -1164,6 +1185,8 @@ pub(super) fn quote_signed_offer_transaction(
     let scheme = genesis.account_signature_scheme(false);
     let transaction_kind = operation.transaction_kind().to_string();
     let unsigned = UnsignedOfferTransaction {
+        everyday_intent: None,
+        root_business: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
@@ -1224,7 +1247,7 @@ pub(super) fn next_pending_sender_sequence(
                 .pending_asset_transactions
                 .iter()
                 .filter_map(|entry| {
-                    (!entry.transaction.unsigned.operation.is_root_control()
+                    (!entry.transaction.unsigned.uses_root_authority()
                         && entry.transaction.unsigned.source == sender)
                         .then_some(entry.transaction.unsigned.sequence)
                 }),
@@ -2922,7 +2945,7 @@ pub(super) fn apply_transactional_ordered_commit_delta(
         crate::keyed_ledger::runtime::crash_boundary();
         #[cfg(test)]
         crate::keyed_ledger::runtime::checkpoint_race_test::after_domains(store)?;
-        let ledger = crate::keyed_ledger::runtime::parent(store, genesis)?;
+        let ledger = crate::keyed_ledger::runtime::commit_parent(store, genesis)?;
         #[cfg(test)]
         crate::keyed_ledger::runtime::crash_boundary();
         let meta = transactional.meta()?;
@@ -2932,6 +2955,13 @@ pub(super) fn apply_transactional_ordered_commit_delta(
             meta.finalized_height,
             &ledger,
         )?;
+        let db_path = transactional.database_path().to_path_buf();
+        drop(transactional);
+        let _ = crate::fastpay_recovery_node::write_chain_tip_generation_sidecar(
+            store.data_dir(),
+            &meta,
+            &db_path,
+        );
         crate::fastpay_recovery_node::invalidate_fastpay_ledger_cache(store.data_dir());
         return Ok(outcome);
     }

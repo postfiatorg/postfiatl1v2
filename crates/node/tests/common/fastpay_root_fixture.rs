@@ -9,8 +9,8 @@ use postfiat_node::{
     SignedTransferJsonSubmitOptions, TransferFeeQuoteOptions,
 };
 use postfiat_rpc_sdk::root_accounts::{
-    sign_control, sign_everyday_transaction, sign_fastpay_guard, Domain, EverydayBackup, Operation,
-    RootBackup,
+    sign_control, sign_everyday_transaction, sign_spending_guard, Domain, EverydayBackup,
+    Operation, RootBackup,
 };
 use postfiat_storage::NodeStore;
 use postfiat_types::{
@@ -208,6 +208,7 @@ pub fn sign_ordinary_transfer(
     .unwrap();
     postfiat_rpc_sdk::wallet_sign_transfer_from_fields(
         postfiat_rpc_sdk::WalletAccount::Appointed {
+            chain_hash: ChainHash::Sha3_384,
             backup: key,
             owner: root.address,
             epoch: 2,
@@ -296,7 +297,10 @@ pub fn setup_seeded_root_chain(
             1,
             sign_control(&root, &domain, Operation::Appoint(appointment), 1, 0, 1500),
         ),
-        (2, sign_fastpay_guard(&root, &domain, 1, true, 0)),
+        (
+            2,
+            sign_spending_guard(&root, &domain, 1, 2, true, Some(100_000), 0),
+        ),
     ] {
         let tx = serde_json::from_slice(&control.unwrap()).unwrap();
         let receipt =

@@ -69,6 +69,8 @@ fn domain(genesis: &Genesis) -> PrivateActionDomain {
 fn burn(genesis: &Genesis) -> SignedAssetTransaction {
     SignedAssetTransaction {
         unsigned: UnsignedAssetTransaction {
+            everyday_intent: None,
+            root_business: None,
             chain_id: genesis.chain_id.clone(),
             genesis_hash: genesis_hash(genesis),
             protocol_version: genesis.protocol_version,
@@ -79,6 +81,7 @@ fn burn(genesis: &Genesis) -> SignedAssetTransaction {
             fee: 10,
             sequence: 7,
             operation: AssetTransactionOperation::AssetBurn(AssetBurnOperation {
+                orchard_delivery: None,
                 owner: WALLET.to_string(),
                 issuer: PFUSDC_ISSUER.to_string(),
                 asset_id: PFUSDC_ASSET_ID.to_string(),

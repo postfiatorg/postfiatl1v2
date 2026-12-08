@@ -3,9 +3,10 @@
 
   scripts/block-byte-account STORE [--height H] [--batch-archive PATH] [--json]
 
-STORE is a data or snapshot folder (its blocks.json or blocks.append.jsonl is
-read), one of those files, or a file holding one BlockRecord. The block is the
-one at --height, or the last one.
+STORE is a data or snapshot folder (its blocks.json and blocks.append.jsonl are
+read and merged as the node reads them; the batch archive the same way), one of
+those files, or a file holding one BlockRecord. The block is the one at
+--height, or the last one.
 
 A block record is JSON (`BlockRecord`, crates/types/src/core_chain.rs). Each
 part is counted as serde_json writes it (compact, fields in stored order), so
@@ -33,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -71,17 +73,78 @@ def flatten(obj: dict):
     return rows
 
 
+def read_state_json(path: Path):
+    """A whole-file state document. In a data folder it ends with a keyed
+    integrity line, `pftmac1:<96 hex>` (crates/storage/src/integrity.rs); the
+    line is dropped, not checked (same rule as read_node_json in
+    python/postfiat_rpc/cobalt.py)."""
+    text = path.read_text()
+    framed = text[:-1] if text.endswith("\n") else text
+    if "\npftmac1:" in framed:
+        framed, trailer = framed.rsplit("\n", 1)
+        if re.fullmatch(r"pftmac1:[0-9a-f]{96}", trailer) is None:
+            raise SystemExit(f"{path}: malformed integrity trailer")
+    return json.loads(framed)
+
+
+def read_jsonl_records(path: Path):
+    """The records of an append log. Authenticated logs wrap each one:
+    {"pftmac":..,"chain":..,"record":{..},"mac":..} (JsonlEnvelope,
+    crates/storage/src/lib.rs); legacy lines are the record itself."""
+    records = []
+    for line in path.read_text().splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        if isinstance(row, dict) and {"pftmac", "chain", "record", "mac"} <= row.keys():
+            row = row["record"]
+        records.append(row)
+    return records
+
+
+def merge_appended_block(blocks: list, block: dict) -> None:
+    """As merge_appended_block in crates/storage/src/lib.rs: an appended block
+    at a height already in blocks.json must equal it; otherwise it must extend
+    the tip by one."""
+    height = block["header"]["height"]
+    existing = next((b for b in blocks if b["header"]["height"] == height), None)
+    if existing is not None:
+        if existing == block:
+            return
+        raise SystemExit(f"appended block height {height} conflicts with materialized block")
+    if blocks and height != blocks[-1]["header"]["height"] + 1:
+        raise SystemExit(f"appended block height {height} does not extend materialized tip "
+                         f"{blocks[-1]['header']['height']}")
+    blocks.append(block)
+
+
+def merge_appended_archive_entry(batches: list, entry: dict) -> None:
+    """As merge_appended_archive_entry in crates/storage/src/lib.rs, keyed by
+    batch kind and batch id."""
+    key = (entry.get("batch_kind"), entry.get("batch_id"))
+    existing = next((b for b in batches if (b.get("batch_kind"), b.get("batch_id")) == key), None)
+    if existing is not None:
+        if existing == entry:
+            return
+        raise SystemExit(f"appended archive entry `{entry.get('batch_id')}` conflicts with materialized archive")
+    batches.append(entry)
+
+
 def load_blocks(path: Path):
     if path.is_dir():
-        for name in ("blocks.append.jsonl", "blocks.json"):
-            if (path / name).is_file():
-                return load_blocks(path / name)
-        raise SystemExit(f"no blocks.json or blocks.append.jsonl in {path}")
+        # As NodeStore::read_blocks: blocks.json, then the blocks.append.jsonl
+        # records merged onto it. Either file may be missing.
+        materialized, appended = path / "blocks.json", path / "blocks.append.jsonl"
+        if not materialized.is_file() and not appended.is_file():
+            raise SystemExit(f"no blocks.json or blocks.append.jsonl in {path}")
+        blocks = load_blocks(materialized) if materialized.is_file() else []
+        if appended.is_file():
+            for block in read_jsonl_records(appended):
+                merge_appended_block(blocks, block)
+        return blocks
     if path.suffix == ".jsonl":
-        # Authenticated logs wrap each record: {"pftmac":..,"chain":..,"record":{..}}.
-        rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
-        return [row.get("record", row) if "header" not in row else row for row in rows]
-    data = json.loads(path.read_text())
+        return read_jsonl_records(path)
+    data = read_state_json(path)
     if isinstance(data, dict) and "blocks" in data:
         return data["blocks"]
     if isinstance(data, dict) and "header" in data:
@@ -89,15 +152,25 @@ def load_blocks(path: Path):
     raise SystemExit(f"{path}: not a block log or a block record")
 
 
+def load_batches(path: Path):
+    if path.is_dir():
+        # As NodeStore::read_batch_archive: batch_archive.json, then the
+        # batch_archive.append.jsonl records merged onto it.
+        materialized, appended = path / "batch_archive.json", path / "batch_archive.append.jsonl"
+        batches = load_batches(materialized) if materialized.is_file() else []
+        if appended.is_file():
+            for entry in read_jsonl_records(appended):
+                merge_appended_archive_entry(batches, entry)
+        return batches
+    if path.suffix == ".jsonl":
+        return read_jsonl_records(path)
+    return read_state_json(path).get("batches", [])
+
+
 def find_batch(archive: Path | None, batch_id: str):
-    if archive is None or not archive.is_file():
+    if archive is None or not archive.exists():
         return None
-    if archive.suffix == ".jsonl":
-        rows = [json.loads(line) for line in archive.read_text().splitlines() if line.strip()]
-        batches = [row.get("record", row) for row in rows]
-    else:
-        batches = json.loads(archive.read_text()).get("batches", [])
-    return next((b for b in batches if b.get("batch_id") == batch_id), None)
+    return next((b for b in load_batches(archive) if b.get("batch_id") == batch_id), None)
 
 
 def hex_bytes(text: str) -> int:
@@ -281,13 +354,11 @@ def main(argv=None) -> int:
         block = next((b for b in blocks if b["header"]["height"] == args.height), None)
         if block is None:
             raise SystemExit(f"no block at height {args.height}")
+    # By default the store's folder: its batch_archive.json and
+    # batch_archive.append.jsonl, merged.
     archive = args.batch_archive
     if archive is None:
-        folder = args.store if args.store.is_dir() else args.store.parent
-        for name in ("batch_archive.append.jsonl", "batch_archive.json"):
-            if (folder / name).is_file():
-                archive = folder / name
-                break
+        archive = args.store if args.store.is_dir() else args.store.parent
     report = account(block, find_batch(archive, block["header"]["batch_id"]))
     if args.json:
         json.dump(report, sys.stdout, indent=2)

@@ -338,10 +338,8 @@ pub fn fastswap_control_vote_sign(
             Key::File(key_record.clone())
         }
         (None, Some(socket)) => {
-            let signer = crate::SocketSigner::connect(
-                socket,
-                std::time::Duration::from_millis(crate::VALIDATOR_SIGNER_DEFAULT_DEADLINE_MS),
-            )?;
+            let signer =
+                crate::SocketSigner::connect(socket, crate::validator_signer_client_deadline())?;
             let described = crate::ValidatorSigner::validator_key(
                 &signer,
                 FASTLANE_CONTROL_CONTEXT_V1,

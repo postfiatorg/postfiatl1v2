@@ -110,12 +110,14 @@ fn atomic_swap_quote_placeholder(
     let placeholder_signature = "00".repeat(scheme.signature_len());
     SignedAtomicSwapTransaction {
         authorization_0: AtomicSwapAuthorization {
+            everyday_approval: None,
             owner: unsigned.leg_0.owner.clone(),
             algorithm_id: scheme.algorithm_id().to_string(),
             public_key_hex: placeholder_public_key.clone(),
             signature_hex: placeholder_signature.clone(),
         },
         authorization_1: AtomicSwapAuthorization {
+            everyday_approval: None,
             owner: unsigned.leg_1.owner.clone(),
             algorithm_id: scheme.algorithm_id().to_string(),
             public_key_hex: placeholder_public_key,
@@ -235,6 +237,11 @@ pub fn atomic_swap_fee_quote(
         io::Error::new(io::ErrorKind::InvalidInput, "leg_1 owner sequence overflow")
     })?;
 
+    let intent = |account: &postfiat_types::Account| {
+        let chain_hash = genesis.root_account_hash?;
+        let epoch = account.root_authority.as_ref()?.epoch;
+        Some(postfiat_types::root_accounts::EverydayIntent { chain_hash, epoch })
+    };
     let unsigned = UnsignedAtomicSwapTransaction {
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(&genesis),
@@ -250,6 +257,8 @@ pub fn atomic_swap_fee_quote(
         expires_at_height: options.expires_at_height,
         swap_nonce: options.swap_nonce,
         leg_0: AtomicSwapLeg {
+            everyday_intent: intent(owner_0),
+            root_authority: None,
             owner: options.leg_0.owner,
             recipient: options.leg_0.recipient,
             issuer: options.leg_0.issuer,
@@ -259,6 +268,8 @@ pub fn atomic_swap_fee_quote(
             fee: MIN_TRANSFER_FEE,
         },
         leg_1: AtomicSwapLeg {
+            everyday_intent: intent(owner_1),
+            root_authority: None,
             owner: options.leg_1.owner,
             recipient: options.leg_1.recipient,
             issuer: options.leg_1.issuer,
@@ -371,7 +382,19 @@ pub fn atomic_swap_fee_quote(
 pub fn submit_signed_atomic_swap_transaction_json_to_mempool(
     options: SignedAtomicSwapTransactionJsonSubmitOptions,
 ) -> io::Result<MempoolAtomicSwapEntry> {
-    if options.signed_atomic_swap_transaction_json.len() > MAX_SIGNED_TRANSFER_JSON_BYTES {
+    let size = options.signed_atomic_swap_transaction_json.len();
+    let root_extra = if cfg!(feature = "new-devnet-accounts") {
+        4 * postfiat_types::root_accounts::ROOT.signature_len()
+    } else {
+        0
+    };
+    if size > MAX_SIGNED_TRANSFER_JSON_BYTES + root_extra
+        || (size > MAX_SIGNED_TRANSFER_JSON_BYTES
+            && NodeStore::new(&options.data_dir)
+                .read_genesis()?
+                .root_account_hash
+                .is_none())
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
@@ -381,6 +404,12 @@ pub fn submit_signed_atomic_swap_transaction_json_to_mempool(
     }
     let signed: SignedAtomicSwapTransaction =
         serde_json::from_str(&options.signed_atomic_swap_transaction_json).map_err(invalid_data)?;
+    if size > crate::mempool_proposals::swap_json_byte_limit(&signed) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "swap JSON exceeds its signer byte allowance",
+        ));
+    }
     admit_signed_atomic_swap_to_mempool(&options.data_dir, signed)
 }
 

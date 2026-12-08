@@ -117,7 +117,12 @@ impl Bucket {
         )
     }
     fn contents(&self) -> Result<Vec<u8>> {
-        let len = usize::from(self.slots.last().unwrap().end);
+        let len = usize::from(
+            self.slots
+                .last()
+                .ok_or_else(|| bad("empty packed bucket"))?
+                .end,
+        );
         let mut bytes = vec![0; len];
         self.file.read_exact_at(&mut bytes, self.base)?;
         Ok(bytes)
@@ -277,13 +282,15 @@ impl PackIndex {
                 .roots
                 .into_par_iter()
                 .chunks(2)
-                .map(|mut pair| {
-                    let right = pair.pop().unwrap();
-                    Tree::pair(pair.pop().unwrap(), right)
+                .map(|pair| {
+                    let mut iter = pair.into_iter();
+                    let left = iter.next().ok_or_else(|| bad("empty pack shard pair"))?;
+                    let right = iter.next().ok_or_else(|| bad("odd pack shard pair"))?;
+                    Ok(Tree::pair(left, right))
                 })
-                .collect();
+                .collect::<Result<Vec<_>>>()?;
         }
-        Ok(self.roots.pop().unwrap())
+        self.roots.pop().ok_or_else(|| bad("empty pack index"))
     }
 }
 #[derive(Clone, Default)]

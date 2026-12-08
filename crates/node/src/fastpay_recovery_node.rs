@@ -236,8 +236,8 @@ pub fn reconcile_transactional_tip_sidecar(data_dir: &std::path::Path) -> io::Re
     if !needs_refresh {
         return Ok(Some(height));
     }
-    let _commit_lock = store.lock_ordered_commit()?;
     let _lease = store.transactional_store_lease()?;
+    let _commit_lock = store.lock_ordered_commit()?;
     if !store.transactional_storage_active()? {
         return Ok(None);
     }
@@ -363,6 +363,7 @@ fn hydrate_fastpay_state_from_snapshot_sidecar(
     sidecar: &ChainTipGenerationSidecarV1,
     key: &FastPayLedgerCacheKey,
     take_ownership: bool,
+    outer_lease_held: bool,
 ) -> io::Result<Option<LoadedFastPayState>> {
     let Some(mut snapshot) = read_fastpay_ledger_snapshot_sidecar(data_dir, sidecar) else {
         return Ok(None);
@@ -451,8 +452,10 @@ fn hydrate_fastpay_state_from_snapshot_sidecar(
     }
     update_fastpay_rpc_metrics(|m| {
         m.ledger_cache_hit = Some(false);
-        m.redb_opened = Some(false);
-        m.redb_lease_wait_ms = Some(0.0);
+        if !outer_lease_held {
+            m.redb_opened = Some(false);
+            m.redb_lease_wait_ms = Some(0.0);
+        }
     });
     Ok(Some(LoadedFastPayState {
         height: key.height,
@@ -668,6 +671,8 @@ struct FastPaySpeculativeEffectV1 {
     prior_objects: Vec<FastPayPriorObjectV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prior_unwrap_account: Option<postfiat_types::Account>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prior_issued_line: Option<postfiat_types::TrustLine>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retained_tip: Option<FastPaySpeculativeTipV1>,
 }
@@ -1234,7 +1239,159 @@ fn store_cached_fastpay_state(state: CachedFastPayState) {
     cache.push(state);
 }
 
-fn load_fastpay_state(store: &NodeStore, take_ownership: bool) -> io::Result<LoadedFastPayState> {
+struct FastPayOperationGuard {
+    // Field drop order is declaration order: release `.ordered-commit.lock`
+    // before the transactional redb lease (LIFO relative to canonical order).
+    _mutation_lock: StorageMutationLock,
+    _store_lease: Option<std::sync::Arc<postfiat_storage::transactional::TransactionalStore>>,
+}
+
+fn try_load_fastpay_state_cached(
+    store: &NodeStore,
+    take_ownership: bool,
+    outer_lease_held: bool,
+) -> io::Result<Option<LoadedFastPayState>> {
+    // Hot path: check the <256 B tip-generation sidecar + stat(db_path) +
+    // O(1) WAL head hash without opening redb or acquiring a writer lease.
+    let Some(sidecar) = read_chain_tip_generation_sidecar(store.data_dir()) else {
+        return Ok(None);
+    };
+    let active = sidecar
+        .scheduled_activation_height
+        .is_some_and(|activation| sidecar.finalized_height >= activation);
+    if !active {
+        return Ok(None);
+    }
+    let Ok(db_identity) = fastpay_db_identity(&sidecar.db_path) else {
+        return Ok(None);
+    };
+    // Match on canonical path + inode rather than byte length because redb
+    // shrinks/expands unused trailing pages on open/close without changing state.
+    let db_matches = db_identity.path == sidecar.db_path && {
+        #[cfg(unix)]
+        {
+            db_identity.ino == sidecar.db_ino
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    };
+    if !db_matches {
+        return Ok(None);
+    }
+    let journal_bytes_hash = fastpay_speculative_journal_hash(store.data_dir())?;
+    let key = FastPayLedgerCacheKey {
+        data_dir: canonical_fastpay_cache_dir(store.data_dir()),
+        generation: sidecar.generation.clone(),
+        height: sidecar.finalized_height,
+        block_hash: sidecar.finalized_block_hash.clone(),
+        state_root: sidecar.finalized_state_root.clone(),
+        ordered_history_accumulator: sidecar.ordered_history_accumulator.clone(),
+        db_identity,
+        journal_bytes_hash,
+    };
+    let hit = if take_ownership {
+        take_cached_fastpay_state(&key)
+    } else {
+        peek_cached_fastpay_state(&key)
+    };
+    if let Some(cached) = hit {
+        #[cfg(test)]
+        FASTPAY_LEDGER_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        update_fastpay_rpc_metrics(|m| {
+            m.ledger_cache_hit = Some(true);
+            if !outer_lease_held {
+                m.redb_opened = Some(false);
+                m.redb_lease_wait_ms = Some(0.0);
+            }
+        });
+        return Ok(Some(LoadedFastPayState {
+            height: cached.key.height,
+            cache_key: Some(cached.key),
+            ledger: cached.ledger,
+            genesis: cached.genesis,
+            pending_unanchored_count: cached.pending_unanchored_count,
+            fee_v1_active: cached.fee_v1_active,
+        }));
+    }
+    hydrate_fastpay_state_from_snapshot_sidecar(
+        store.data_dir(),
+        &sidecar,
+        &key,
+        take_ownership,
+        outer_lease_held,
+    )
+}
+
+fn lock_and_load_fastpay_state(
+    store: &NodeStore,
+    take_ownership: bool,
+) -> io::Result<(FastPayOperationGuard, LoadedFastPayState)> {
+    #[cfg(feature = "keyed-ledger")]
+    let uses_keyed_ledger = store
+        .read_genesis()?
+        .ledger_engine_activation_height
+        .is_some();
+    #[cfg(not(feature = "keyed-ledger"))]
+    let uses_keyed_ledger = false;
+
+    let transactional_mode = store.storage_backend_mode()?.is_transactional();
+    if !uses_keyed_ledger && transactional_mode {
+        let mutation_lock = store.lock_ordered_commit()?;
+        if let Some(cached) = try_load_fastpay_state_cached(store, take_ownership, false)? {
+            return Ok((
+                FastPayOperationGuard {
+                    _mutation_lock: mutation_lock,
+                    _store_lease: None,
+                },
+                cached,
+            ));
+        }
+        // Cache miss: drop `.ordered-commit.lock` before acquiring the redb
+        // writer lease so we never invert lock order with `status()` or commits.
+        drop(mutation_lock);
+    }
+
+    let lease_start = std::time::Instant::now();
+    let store_lease = if uses_keyed_ledger {
+        // Keyed-ledger always requires the transactional store; surface any
+        // open error directly before taking `.ordered-commit.lock`.
+        Some(store.transactional_store()?)
+    } else if transactional_mode {
+        match store.transactional_store_lease()? {
+            Some(lease) => Some(lease),
+            None if store.transactional_storage_configured()? => Some(store.transactional_store()?),
+            None => None,
+        }
+    } else {
+        None
+    };
+    let lease_wait_ms = lease_start.elapsed().as_secs_f64() * 1000.0;
+    if store_lease.is_some() {
+        #[cfg(test)]
+        FASTPAY_REDB_OPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        update_fastpay_rpc_metrics(|m| {
+            m.redb_lease_wait_ms = Some(lease_wait_ms);
+            m.redb_opened = Some(true);
+        });
+    }
+    let mutation_lock = store.lock_ordered_commit()?;
+    let state = load_fastpay_state(store, take_ownership, store_lease.as_ref())?;
+    Ok((
+        FastPayOperationGuard {
+            _mutation_lock: mutation_lock,
+            _store_lease: store_lease,
+        },
+        state,
+    ))
+}
+
+fn load_fastpay_state(
+    store: &NodeStore,
+    take_ownership: bool,
+    outer_lease: Option<&std::sync::Arc<postfiat_storage::transactional::TransactionalStore>>,
+) -> io::Result<LoadedFastPayState> {
     #[cfg(feature = "keyed-ledger")]
     if store
         .read_genesis()?
@@ -1260,170 +1417,100 @@ fn load_fastpay_state(store: &NodeStore, take_ownership: bool) -> io::Result<Loa
         });
     }
     if store.storage_backend_mode()?.is_transactional() {
-        // Hot path: check the <256 B tip-generation sidecar + stat(db_path) +
-        // O(1) WAL head hash without opening redb or acquiring a writer lease.
-        if let Some(sidecar) = read_chain_tip_generation_sidecar(store.data_dir()) {
-            let active = sidecar
-                .scheduled_activation_height
-                .is_some_and(|activation| sidecar.finalized_height >= activation);
-            if active {
-                if let Ok(db_identity) = fastpay_db_identity(&sidecar.db_path) {
-                    // Match on canonical path + inode rather than byte length because redb
-                    // shrinks/expands unused trailing pages on open/close without changing state.
-                    let db_matches = db_identity.path == sidecar.db_path && {
-                        #[cfg(unix)]
-                        {
-                            db_identity.ino == sidecar.db_ino
-                        }
-                        #[cfg(not(unix))]
-                        {
-                            true
-                        }
-                    };
-                    if db_matches {
-                        let journal_bytes_hash =
-                            fastpay_speculative_journal_hash(store.data_dir())?;
-                        let key = FastPayLedgerCacheKey {
-                            data_dir: canonical_fastpay_cache_dir(store.data_dir()),
-                            generation: sidecar.generation.clone(),
-                            height: sidecar.finalized_height,
-                            block_hash: sidecar.finalized_block_hash.clone(),
-                            state_root: sidecar.finalized_state_root.clone(),
-                            ordered_history_accumulator: sidecar
-                                .ordered_history_accumulator
-                                .clone(),
-                            db_identity,
-                            journal_bytes_hash,
-                        };
-                        let hit = if take_ownership {
-                            take_cached_fastpay_state(&key)
-                        } else {
-                            peek_cached_fastpay_state(&key)
-                        };
-                        if let Some(cached) = hit {
-                            #[cfg(test)]
-                            FASTPAY_LEDGER_CACHE_HITS
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            update_fastpay_rpc_metrics(|m| {
-                                m.ledger_cache_hit = Some(true);
-                                m.redb_opened = Some(false);
-                                m.redb_lease_wait_ms = Some(0.0);
-                            });
-                            return Ok(LoadedFastPayState {
-                                height: cached.key.height,
-                                cache_key: Some(cached.key),
-                                ledger: cached.ledger,
-                                genesis: cached.genesis,
-                                pending_unanchored_count: cached.pending_unanchored_count,
-                                fee_v1_active: cached.fee_v1_active,
-                            });
-                        }
-                        if let Some(hydrated) = hydrate_fastpay_state_from_snapshot_sidecar(
-                            store.data_dir(),
-                            &sidecar,
-                            &key,
-                            take_ownership,
-                        )? {
-                            return Ok(hydrated);
-                        }
-                    }
-                }
-            }
+        if let Some(cached) =
+            try_load_fastpay_state_cached(store, take_ownership, outer_lease.is_some())?
+        {
+            return Ok(cached);
         }
 
-        // Cold miss or sidecar stale/missing: open redb once under bounded lease,
-        // reconcile sidecar, and warm the in-process ledger cache.
-        let lease_start = std::time::Instant::now();
-        let _db_lease = store.transactional_store_lease()?;
-        let lease_wait_ms = lease_start.elapsed().as_secs_f64() * 1000.0;
-        #[cfg(test)]
-        FASTPAY_REDB_OPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        update_fastpay_rpc_metrics(|m| {
-            m.redb_lease_wait_ms = Some(lease_wait_ms);
-            m.redb_opened = Some(true);
-        });
-
-        if store.transactional_storage_active()? {
-            let transactional = store.transactional_store()?;
+        // Cold miss or sidecar stale/missing: only access redb through the
+        // `outer_lease` acquired before `.ordered-commit.lock`, never opening
+        // a new redb writer lease while holding `.ordered-commit.lock`.
+        if let Some(transactional) = outer_lease {
             let meta = transactional.meta()?;
-            let db_identity = fastpay_db_identity(transactional.database_path())?;
-            let _ = write_chain_tip_generation_sidecar(
-                store.data_dir(),
-                &meta,
-                transactional.database_path(),
-            );
-            let journal_bytes_hash = fastpay_speculative_journal_hash(store.data_dir())?;
-            let key = FastPayLedgerCacheKey {
-                data_dir: canonical_fastpay_cache_dir(store.data_dir()),
-                generation: meta.generation.clone(),
-                height: meta.finalized_height,
-                block_hash: meta.finalized_block_hash.clone(),
-                state_root: meta.finalized_state_root.clone(),
-                ordered_history_accumulator: meta.ordered_history_accumulator.clone(),
-                db_identity,
-                journal_bytes_hash,
-            };
-            let hit = if take_ownership {
-                take_cached_fastpay_state(&key)
-            } else {
-                peek_cached_fastpay_state(&key)
-            };
-            if let Some(cached) = hit {
-                #[cfg(test)]
-                FASTPAY_LEDGER_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                update_fastpay_rpc_metrics(|m| {
-                    m.ledger_cache_hit = Some(true);
-                });
-                return Ok(LoadedFastPayState {
-                    height: cached.key.height,
-                    cache_key: Some(cached.key),
-                    ledger: cached.ledger,
-                    genesis: cached.genesis,
-                    pending_unanchored_count: cached.pending_unanchored_count,
-                    fee_v1_active: cached.fee_v1_active,
-                });
-            }
+            if meta
+                .scheduled_activation_height
+                .is_some_and(|activation| meta.finalized_height >= activation)
+            {
+                let db_identity = fastpay_db_identity(transactional.database_path())?;
+                let _ = write_chain_tip_generation_sidecar(
+                    store.data_dir(),
+                    &meta,
+                    transactional.database_path(),
+                );
+                let journal_bytes_hash = fastpay_speculative_journal_hash(store.data_dir())?;
+                let key = FastPayLedgerCacheKey {
+                    data_dir: canonical_fastpay_cache_dir(store.data_dir()),
+                    generation: meta.generation.clone(),
+                    height: meta.finalized_height,
+                    block_hash: meta.finalized_block_hash.clone(),
+                    state_root: meta.finalized_state_root.clone(),
+                    ordered_history_accumulator: meta.ordered_history_accumulator.clone(),
+                    db_identity,
+                    journal_bytes_hash,
+                };
+                let hit = if take_ownership {
+                    take_cached_fastpay_state(&key)
+                } else {
+                    peek_cached_fastpay_state(&key)
+                };
+                if let Some(cached) = hit {
+                    #[cfg(test)]
+                    FASTPAY_LEDGER_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    update_fastpay_rpc_metrics(|m| {
+                        m.ledger_cache_hit = Some(true);
+                    });
+                    return Ok(LoadedFastPayState {
+                        height: cached.key.height,
+                        cache_key: Some(cached.key),
+                        ledger: cached.ledger,
+                        genesis: cached.genesis,
+                        pending_unanchored_count: cached.pending_unanchored_count,
+                        fee_v1_active: cached.fee_v1_active,
+                    });
+                }
 
-            let base_ledger = store.read_ledger()?;
-            let genesis = store.read_genesis()?;
-            let fee_v1_activation = store.read_governance()?.fastpay_fee_v1_activation_height();
-            let base_pending_unanchored_count =
-                fastpay_pre_state_effects_for_next_block(store, &base_ledger)?.len();
-            let _ = write_fastpay_ledger_snapshot_sidecar(
-                store.data_dir(),
-                &meta,
-                SidecarLedger::Decoded(&base_ledger),
-                &genesis,
-                fee_v1_activation,
-                base_pending_unanchored_count,
-            );
-            let _ = write_chain_tip_generation_sidecar(
-                store.data_dir(),
-                &meta,
-                transactional.database_path(),
-            );
-            let ledger = std::sync::Arc::new(read_fastpay_ledger(store)?);
-            let pending_unanchored_count =
-                fastpay_pre_state_effects_for_next_block(store, &ledger)?.len();
-            let fee_v1_active = fee_v1_activation
-                .is_some_and(|activation| activation > 0 && key.height >= activation);
-            if !take_ownership {
-                store_cached_fastpay_state(CachedFastPayState {
-                    key: key.clone(),
-                    ledger: std::sync::Arc::clone(&ledger),
-                    genesis: genesis.clone(),
+                let base_ledger = store.read_ledger()?;
+                let genesis = store.read_genesis()?;
+                let fee_v1_activation = store.read_governance()?.fastpay_fee_v1_activation_height();
+                let base_pending_unanchored_count =
+                    fastpay_pre_state_effects_for_next_block(store, &base_ledger)?.len();
+                let _ = write_fastpay_ledger_snapshot_sidecar(
+                    store.data_dir(),
+                    &meta,
+                    SidecarLedger::Decoded(&base_ledger),
+                    &genesis,
+                    fee_v1_activation,
+                    base_pending_unanchored_count,
+                );
+                let _ = write_chain_tip_generation_sidecar(
+                    store.data_dir(),
+                    &meta,
+                    transactional.database_path(),
+                );
+                let ledger = std::sync::Arc::new(read_fastpay_ledger(store)?);
+                let pending_unanchored_count =
+                    fastpay_pre_state_effects_for_next_block(store, &ledger)?.len();
+                let fee_v1_active = fee_v1_activation
+                    .is_some_and(|activation| activation > 0 && key.height >= activation);
+                if !take_ownership {
+                    store_cached_fastpay_state(CachedFastPayState {
+                        key: key.clone(),
+                        ledger: std::sync::Arc::clone(&ledger),
+                        genesis: genesis.clone(),
+                        pending_unanchored_count,
+                        fee_v1_active,
+                    });
+                }
+                return Ok(LoadedFastPayState {
+                    height: key.height,
+                    cache_key: Some(key),
+                    ledger,
+                    genesis,
                     pending_unanchored_count,
                     fee_v1_active,
                 });
             }
-            return Ok(LoadedFastPayState {
-                height: key.height,
-                cache_key: Some(key),
-                ledger,
-                genesis,
-                pending_unanchored_count,
-                fee_v1_active,
-            });
         }
     }
 
@@ -2362,6 +2449,7 @@ fn fastpay_domain_for_committee(
 
 pub fn owned_recovery_capabilities_v3(options: NodeOptions) -> io::Result<String> {
     let store = NodeStore::new(&options.data_dir);
+    let _store_lease = store.transactional_store_lease()?;
     let read_lock = store.lock_ordered_commit()?;
     let report = owned_recovery_capabilities_v3_locked(&store, &read_lock)?;
     serde_json::to_string(&report).map_err(invalid_data)
@@ -2455,6 +2543,27 @@ fn reserve_fastpay_vote_capacity(
         .map_err(|e| fastpay_invalid_data(format!("FastPay settlement capacity: {e:?}")))
 }
 
+fn check_direct_account_capacity(
+    store: &NodeStore,
+    state: &LoadedFastPayState,
+    signature_hex_len: usize,
+    votes: usize,
+    inputs: &[postfiat_types::OwnedObjectRef],
+) -> io::Result<()> {
+    if state.genesis.root_account_hash.is_some() {
+        let pending = fastpay_pre_state_effects_for_next_block(store, &state.ledger)?;
+        let units = crate::account_block_budget::owner_and_votes(signature_hex_len, votes);
+        crate::account_block_budget::check_direct_capacity(&state.genesis, &pending, units)?;
+        let created = crate::account_block_budget::provisional_object_ids(&state.ledger, &pending)?;
+        if inputs.iter().any(|input| created.contains(&input.id)) {
+            return Err(fastpay_invalid_data(
+                "FastPay input is waiting for its first certified block",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn ensure_fastpay_unanchored_count(pending: usize) -> io::Result<()> {
     if pending >= postfiat_types::MAX_FASTPAY_PRE_STATE_EFFECTS_PER_BLOCK {
         return Err(io::Error::new(
@@ -2517,8 +2626,7 @@ pub fn owned_sign_v3_typed(
 ) -> io::Result<postfiat_types::OwnedTransferVote> {
     begin_fastpay_rpc_metrics();
     let store = NodeStore::new(&options.data_dir);
-    let _mutation_lock = store.lock_ordered_commit()?;
-    let state = load_fastpay_state(&store, false)?;
+    let (_guard, state) = lock_and_load_fastpay_state(&store, false)?;
     ensure_fastpay_unanchored_count(state.pending_unanchored_count)?;
     let height = state.height;
     check_fastpay_signing_height(
@@ -2531,6 +2639,13 @@ pub fn owned_sign_v3_typed(
         &state.ledger,
         signed.order.recovery.committee_epoch,
         &signed.order.domain.registry_id,
+    )?;
+    check_direct_account_capacity(
+        &store,
+        &state,
+        signed.owner_signature_hex.len(),
+        committee.quorum,
+        &signed.order.inputs,
     )?;
     if height < committee.valid_from_height
         || height > committee.new_orders_through_height
@@ -2609,8 +2724,7 @@ pub fn owned_unwrap_sign_v3(
         })?;
     begin_fastpay_rpc_metrics();
     let store = NodeStore::new(&options.data_dir);
-    let _mutation_lock = store.lock_ordered_commit()?;
-    let state = load_fastpay_state(&store, false)?;
+    let (_guard, state) = lock_and_load_fastpay_state(&store, false)?;
     let height = state.height;
     check_fastpay_signing_height(
         &store,
@@ -2622,6 +2736,13 @@ pub fn owned_unwrap_sign_v3(
         &state.ledger,
         signed.order.recovery.committee_epoch,
         &signed.order.domain.registry_id,
+    )?;
+    check_direct_account_capacity(
+        &store,
+        &state,
+        signed.owner_signature_hex.len(),
+        committee.quorum,
+        &signed.order.inputs,
     )?;
     if height < committee.valid_from_height
         || height > committee.new_orders_through_height
@@ -2716,8 +2837,7 @@ pub fn owned_cancel_attest_v3_typed(
 ) -> io::Result<postfiat_types::FastPayCancelAttestationV1> {
     begin_fastpay_rpc_metrics();
     let store = NodeStore::new(&options.data_dir);
-    let _mutation_lock = store.lock_ordered_commit()?;
-    let state = load_fastpay_state(&store, false)?;
+    let (_guard, state) = lock_and_load_fastpay_state(&store, false)?;
     let height = state.height;
     check_fastpay_signing_height(
         &store,
@@ -2952,6 +3072,20 @@ fn rollback_fastpay_speculative_effect(
         ));
     }
 
+    let issued = match certificate {
+        postfiat_types::FastPayCertificateV1::Transfer(c) => {
+            c.order.outputs.iter().any(|o| o.asset != "PFT")
+        }
+        postfiat_types::FastPayCertificateV1::Unwrap(c) => c.order.asset != "PFT",
+    };
+    if issued && ledger.everyday_key_owners.is_some() {
+        return rollback_issued_fastpay_effect(ledger, record, certificate);
+    }
+    if record.prior_issued_line.is_some() {
+        return Err(fastpay_invalid_data(
+            "unexpected issued trustline in FastPay journal",
+        ));
+    }
     let mut scratch = LedgerState::empty();
     if ledger.everyday_key_owners.is_some() {
         // Invert the journal using the same account authority as the forward
@@ -2973,20 +3107,13 @@ fn rollback_fastpay_speculative_effect(
                     "FastPay transfer rollback unexpectedly contains account state",
                 ));
             }
-            let order = postfiat_types::OwnedTransferOrder {
-                domain: certificate.order.domain.clone(),
-                inputs: certificate.order.inputs.clone(),
-                outputs: certificate.order.outputs.clone(),
-                fee: certificate.order.fee,
-                nonce: certificate.order.nonce,
-                memos: certificate.order.memos.clone(),
-            };
-            let outcome = postfiat_execution::apply_fastpay_transfer_outputs(
+            let outcome = postfiat_execution::apply_fastpay_transfer_v3_outputs(
                 &mut scratch,
-                &order,
+                &certificate.order,
                 &certificate.owner_pubkey_hex,
                 false,
                 true,
+                None,
             )
             .map_err(|error| {
                 fastpay_invalid_data(format!("FastPay transfer rollback model: {error:?}"))
@@ -3014,22 +3141,13 @@ fn rollback_fastpay_speculative_effect(
             if let Some(account) = &record.prior_unwrap_account {
                 scratch.accounts.push(account.clone());
             }
-            let order = postfiat_types::OwnedUnwrapOrder {
-                domain: certificate.order.domain.clone(),
-                inputs: certificate.order.inputs.clone(),
-                to_address: certificate.order.to_address.clone(),
-                amount: certificate.order.amount,
-                asset: certificate.order.asset.clone(),
-                fee: certificate.order.fee,
-                nonce: certificate.order.nonce,
-                memos: certificate.order.memos.clone(),
-            };
-            let outcome = postfiat_execution::apply_fastpay_unwrap_outputs(
+            let outcome = postfiat_execution::apply_fastpay_unwrap_v3_outputs(
                 &mut scratch,
-                &order,
+                &certificate.order,
                 &certificate.owner_pubkey_hex,
                 false,
                 true,
+                None,
             )
             .map_err(|error| {
                 fastpay_invalid_data(format!("FastPay unwrap rollback model: {error:?}"))
@@ -3065,6 +3183,108 @@ fn rollback_fastpay_speculative_effect(
     }
     restore_fastpay_swap_removed_inputs(&mut ledger.owned_objects, &record.prior_objects)?;
     ledger.fastpay_version_fences.pop();
+    Ok(())
+}
+
+/// Rebuild the complete prior inventory, then replay both currencies before installing it.
+fn rollback_issued_fastpay_effect(
+    ledger: &mut LedgerState,
+    record: &FastPaySpeculativeEffectV1,
+    certificate: &postfiat_types::FastPayCertificateV1,
+) -> io::Result<()> {
+    use postfiat_types::FastPayCertificateV1;
+    let mut prior = ledger.clone();
+    let created = match certificate {
+        FastPayCertificateV1::Transfer(c) => {
+            if record.prior_unwrap_account.is_some() || record.prior_issued_line.is_some() {
+                return Err(fastpay_invalid_data(
+                    "account state in issued FastPay transfer journal",
+                ));
+            }
+            c.order.outputs.len()
+        }
+        FastPayCertificateV1::Unwrap(c) => {
+            let order = &c.order;
+            if ledger.account(&order.to_address) != record.prior_unwrap_account.as_ref() {
+                return Err(fastpay_invalid_data(
+                    "native account changed in issued FastPay unwrap",
+                ));
+            }
+            let matches_line = |line: &postfiat_types::TrustLine| {
+                line.account == order.to_address && line.asset_id == order.asset
+            };
+            if let Some(line) = &record.prior_issued_line {
+                if !matches_line(line) {
+                    return Err(fastpay_invalid_data(
+                        "FastPay prior trustline does not match the order",
+                    ));
+                }
+                let existing = prior
+                    .trustlines
+                    .iter_mut()
+                    .find(|row| matches_line(row))
+                    .ok_or_else(|| {
+                        fastpay_invalid_data("FastPay issued recipient trustline missing")
+                    })?;
+                *existing = line.clone();
+            } else {
+                prior.trustlines.retain(|row| !matches_line(row));
+            }
+            let principal = record
+                .prior_objects
+                .iter()
+                .filter(|i| i.object.asset == order.asset)
+                .try_fold(0u64, |sum, i| sum.checked_add(i.object.value))
+                .ok_or_else(|| fastpay_invalid_data("FastPay issued input overflow"))?;
+            usize::from(principal > order.amount)
+        }
+    };
+    let retained = prior
+        .owned_objects
+        .len()
+        .checked_sub(created)
+        .ok_or_else(|| fastpay_invalid_data("FastPay issued rollback outputs missing"))?;
+    prior.owned_objects.truncate(retained);
+    restore_fastpay_swap_removed_inputs(&mut prior.owned_objects, &record.prior_objects)?;
+    prior.fastpay_version_fences.pop();
+    let mut replay = prior.clone();
+    let height = Some(
+        record
+            .retained_tip
+            .as_ref()
+            .map_or(record.fence.decided_at_height, |tip| tip.height)
+            .saturating_add(1),
+    );
+    let result = match certificate {
+        FastPayCertificateV1::Transfer(c) => postfiat_execution::apply_fastpay_transfer_v3_outputs(
+            &mut replay,
+            &c.order,
+            &c.owner_pubkey_hex,
+            false,
+            true,
+            height,
+        )
+        .map(|_| ()),
+        FastPayCertificateV1::Unwrap(c) => postfiat_execution::apply_fastpay_unwrap_v3_outputs(
+            &mut replay,
+            &c.order,
+            &c.owner_pubkey_hex,
+            false,
+            true,
+            height,
+        )
+        .map(|_| ()),
+    };
+    result.map_err(|error| {
+        fastpay_invalid_data(format!("FastPay issued rollback replay: {error:?}"))
+    })?;
+    replay.fastpay_version_fences.push(record.fence.clone());
+    if replay != *ledger {
+        return Err(fastpay_invalid_data(
+            "FastPay issued rollback replay differs from recorded ledger",
+        ));
+    }
+    *ledger = prior;
     Ok(())
 }
 
@@ -3206,8 +3426,7 @@ pub(super) fn owned_apply_v3_with_result(
     .map_err(|error| fastpay_invalid_data(format!("FastPay v3 certificate digest: {error:?}")))?;
     begin_fastpay_rpc_metrics();
     let store = NodeStore::new(&options.data_dir);
-    let _mutation_lock = store.lock_ordered_commit()?;
-    let state = load_fastpay_state(&store, true)?;
+    let (_guard, state) = lock_and_load_fastpay_state(&store, true)?;
     let height = state.height;
     check_fastpay_signing_height(&store, &state.genesis, &state.ledger, height)?;
     let committee = fastpay_recovery_committee(
@@ -3256,6 +3475,13 @@ pub(super) fn owned_apply_v3_with_result(
         (response, None)
     } else {
         ensure_fastpay_unanchored_count(state.pending_unanchored_count)?;
+        check_direct_account_capacity(
+            &store,
+            &state,
+            certificate.owner_signature_hex.len(),
+            certificate.votes.len(),
+            &certificate.order.inputs,
+        )?;
         let validator_pks = committee.validator_public_keys();
         let context = postfiat_execution::FastPayRecoveryVerificationContext {
             validator_public_keys: &validator_pks,
@@ -3297,6 +3523,7 @@ pub(super) fn owned_apply_v3_with_result(
                 fence: fence.clone(),
                 prior_objects,
                 prior_unwrap_account: None,
+                prior_issued_line: None,
                 retained_tip: None,
             },
             state.cache_key.as_ref(),
@@ -3349,8 +3576,7 @@ pub(super) fn owned_unwrap_apply_v3_with_result(
         })?;
     begin_fastpay_rpc_metrics();
     let store = NodeStore::new(&options.data_dir);
-    let _mutation_lock = store.lock_ordered_commit()?;
-    let state = load_fastpay_state(&store, true)?;
+    let (_guard, state) = lock_and_load_fastpay_state(&store, true)?;
     let height = state.height;
     check_fastpay_signing_height(&store, &state.genesis, &state.ledger, height)?;
     let committee = fastpay_recovery_committee(
@@ -3399,6 +3625,13 @@ pub(super) fn owned_unwrap_apply_v3_with_result(
         (response, None)
     } else {
         ensure_fastpay_unanchored_count(state.pending_unanchored_count)?;
+        check_direct_account_capacity(
+            &store,
+            &state,
+            certificate.owner_signature_hex.len(),
+            certificate.votes.len(),
+            &certificate.order.inputs,
+        )?;
         let validator_pks = committee.validator_public_keys();
         let context = postfiat_execution::FastPayRecoveryVerificationContext {
             validator_public_keys: &validator_pks,
@@ -3411,6 +3644,9 @@ pub(super) fn owned_unwrap_apply_v3_with_result(
         let prior_objects_opt =
             prior_objects_for_fastpay_inputs(&next_ledger, &certificate.order.inputs).ok();
         let prior_unwrap_account = next_ledger.account(&certificate.order.to_address).cloned();
+        let prior_issued_line = next_ledger
+            .trustline_for_account_asset(&certificate.order.to_address, &certificate.order.asset)
+            .cloned();
         let effect = postfiat_execution::apply_owned_unwrap_certificate_v3_with_fee_v1(
             &mut next_ledger,
             &certificate,
@@ -3441,6 +3677,7 @@ pub(super) fn owned_unwrap_apply_v3_with_result(
                 fence: fence.clone(),
                 prior_objects,
                 prior_unwrap_account,
+                prior_issued_line,
                 retained_tip: None,
             },
             state.cache_key.as_ref(),
@@ -3677,6 +3914,7 @@ pub fn owned_fence_status_v3(
         )
     })?;
     let store = NodeStore::new(&options.data_dir);
+    let _store_lease = store.transactional_store_lease()?;
     let commit_lock = store.lock_ordered_commit()?;
     let genesis = store.read_genesis()?;
     let tip = read_chain_tip_or_reconstruct_for_genesis_read_only(&store, &genesis)?;
@@ -3897,6 +4135,7 @@ mod burn5_recovery_tests {
                 fence,
                 prior_objects: prior_objects_for_fastpay_inputs(&ledger, &inputs).unwrap(),
                 prior_unwrap_account: None,
+                prior_issued_line: None,
                 retained_tip: None,
             };
             let original = ledger.clone();

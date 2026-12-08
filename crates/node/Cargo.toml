@@ -117,3 +117,6 @@ required-features = ["new-devnet-accounts"]
 name = "engine-network-fixture"
 path = "../../benchmarks/ledger-engine/network-fixture.rs"
 required-features = ["keyed-ledger"]
+
+[lints]
+workspace = true

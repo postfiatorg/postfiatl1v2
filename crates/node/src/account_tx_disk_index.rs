@@ -214,6 +214,7 @@ fn catch_up_account_tx_disk_index(
         let shards_dir = account_tx_account_shards_dir(store.data_dir());
         for block in &block_log.blocks[extension_start..] {
             let rows = account_tx_rows_for_block(
+                genesis.root_account_hash.is_some(),
                 fastpay_index_ledger(store, block)?.as_ref(),
                 block,
                 archive,
@@ -248,6 +249,7 @@ fn rebuild_account_tx_disk_index(
             continue;
         }
         let rows = account_tx_rows_for_block(
+            genesis.root_account_hash.is_some(),
             fastpay_index_ledger(store, block)?.as_ref(),
             block,
             archive,
@@ -359,7 +361,7 @@ pub(crate) fn append_account_tx_index_after_commit(
     if !meta_path.exists() && !account_tx_index_path(data_dir).exists() {
         return Ok(AccountTxIndexAppend::NotIndexed);
     }
-    let rows = account_tx_rows_for_committed_block(store, block, archive_entry, receipts)?;
+    let rows = account_tx_rows_for_committed_block(store, genesis, block, archive_entry, receipts)?;
     let mut disk_index = match read_account_tx_disk_index_file(&meta_path) {
         Ok(index) => index,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -398,6 +400,7 @@ pub(crate) fn append_account_tx_index_after_commit(
 /// archive entry and receipts (never the full history).
 fn account_tx_rows_for_committed_block(
     store: &NodeStore,
+    genesis: &Genesis,
     block: &BlockRecord,
     archive_entry: &BatchArchiveEntry,
     receipts: &[Receipt],
@@ -423,6 +426,7 @@ fn account_tx_rows_for_committed_block(
     };
     let receipt_by_tx = receipt_by_tx_id(receipts, &block_log)?;
     account_tx_rows_for_archived_block(
+        genesis.root_account_hash.is_some(),
         fastpay_index_ledger(store, block)?.as_ref(),
         block,
         archive_entry,

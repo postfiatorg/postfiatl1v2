@@ -36,8 +36,8 @@ use crate::fastswap_bridge::{
     asset_definition_hash, execute_fastlane_deposit_with_compatibility, FastLaneBridgeError,
 };
 use crate::fastswap_control::{
-    execute_fastlane_control_with_compatibility, register_fastlane_asset_rule,
-    register_fastlane_holder_permit, register_fastswap_committee,
+    execute_control_with_issuer, register_fastlane_asset_rule, register_fastlane_holder_permit,
+    register_fastswap_committee,
 };
 use crate::{
     credit_issued_asset_from_shielded_pool_with_compatibility, ensure_owned_object_capacity_v2,
@@ -98,6 +98,8 @@ fn sign_asset_tx(
     operation: AssetTransactionOperation,
 ) -> SignedAssetTransaction {
     let unsigned = UnsignedAssetTransaction {
+        everyday_intent: None,
+        root_business: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
@@ -128,6 +130,8 @@ fn sign_escrow_tx(
     operation: EscrowTransactionOperation,
 ) -> SignedEscrowTransaction {
     let unsigned = UnsignedEscrowTransaction {
+        everyday_intent: None,
+        root_business: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
@@ -158,6 +162,8 @@ fn sign_nft_tx(
     operation: NftTransactionOperation,
 ) -> SignedNftTransaction {
     let unsigned = UnsignedNftTransaction {
+        everyday_intent: None,
+        root_business: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
@@ -187,6 +193,8 @@ fn sign_offer_tx(
     operation: OfferTransactionOperation,
 ) -> SignedOfferTransaction {
     let unsigned = UnsignedOfferTransaction {
+        everyday_intent: None,
+        root_business: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
@@ -590,6 +598,7 @@ fn pillar8_m1_closes_issued_payment_and_shielded_bypasses_and_preserves_return_o
         50_000,
         ASSET_BURN_TRANSACTION_KIND,
         AssetTransactionOperation::AssetBurn(AssetBurnOperation {
+            orchard_delivery: None,
             owner: alice.address.clone(),
             asset_id: gated_id.clone(),
             issuer: issuer.address.clone(),
@@ -1074,6 +1083,7 @@ fn pillar8_m1_dex_anti_poisoning_prune_and_bounded_clawback() {
         50_000,
         ASSET_CLAWBACK_TRANSACTION_KIND,
         AssetTransactionOperation::AssetClawback(AssetClawbackOperation {
+            owned_inputs: Vec::new(),
             issuer: issuer.address.clone(),
             owner: bad_maker.address.clone(),
             asset_id: gated_id.clone(),
@@ -1104,6 +1114,7 @@ fn pillar8_m1_dex_anti_poisoning_prune_and_bounded_clawback() {
         50_000,
         ASSET_CLAWBACK_TRANSACTION_KIND,
         AssetTransactionOperation::AssetClawback(AssetClawbackOperation {
+            owned_inputs: Vec::new(),
             issuer: issuer.address.clone(),
             owner: bad_maker.address.clone(),
             asset_id: gated_id.clone(),
@@ -1127,6 +1138,76 @@ fn pillar8_m1_dex_anti_poisoning_prune_and_bounded_clawback() {
         .is_none());
     assert_eq!(ledger.offer(&bad_offer_3).unwrap().state, "canceled");
     assert_eq!(ledger.escrow(&bad_escrow).unwrap().state, "canceled");
+
+    if genesis.root_account_hash.is_some() {
+        let id = "01".repeat(32);
+        ledger
+            .everyday_key_owners
+            .get_or_insert_with(Default::default);
+        let compat = compat.with_account_profile(&genesis);
+        ledger.owned_objects.push(postfiat_types::OwnedObject {
+            id: id.clone(),
+            version: 1,
+            owner_address: Some(bad_maker.address.clone()),
+            owner_pubkey_hex: bad_maker.public_key_hex.clone(),
+            value: 91,
+            asset: gated_id.clone(),
+        });
+        let supply = issued_asset_supply(&ledger, &gated_id).unwrap();
+        let sweep = |state: &mut LedgerState, owner: &str, version, amount| {
+            let transaction = sign_asset_tx(
+                &genesis,
+                &issuer,
+                state.account(&issuer.address).unwrap().sequence + 1,
+                50_000,
+                ASSET_CLAWBACK_TRANSACTION_KIND,
+                AssetTransactionOperation::AssetClawback(AssetClawbackOperation {
+                    owner: owner.into(),
+                    issuer: issuer.address.clone(),
+                    asset_id: gated_id.clone(),
+                    amount,
+                    offer_ids: vec![],
+                    escrow_ids: vec![],
+                    include_bridge_hold: false,
+                    owned_inputs: vec![postfiat_types::OwnedObjectRef {
+                        id: id.clone(),
+                        version,
+                    }],
+                }),
+            );
+            execute_asset_transaction_with_compatibility(&genesis, state, &transaction, 12, compat)
+        };
+        let before = ledger.clone();
+        for (owner, version, amount) in [
+            (&good_maker.address, 1, 5),
+            (&bad_maker.address, 2, 5),
+            (&bad_maker.address, 1, 92),
+        ] {
+            assert!(!sweep(&mut ledger, owner, version, amount).accepted);
+            assert_eq!(ledger, before);
+        }
+        let accepted = sweep(&mut ledger, &bad_maker.address, 1, 31);
+        assert!(accepted.accepted, "{accepted:?}");
+        let object = ledger
+            .owned_objects
+            .iter()
+            .find(|object| object.id == id)
+            .unwrap();
+        assert_eq!((object.version, object.value), (2, 60));
+        assert_eq!(
+            issued_asset_supply(&ledger, &gated_id).unwrap(),
+            supply - 31
+        );
+        let remaining = ledger.clone();
+        assert!(!sweep(&mut ledger, &bad_maker.address, 1, 60).accepted);
+        assert_eq!(ledger, remaining);
+        assert!(sweep(&mut ledger, &bad_maker.address, 2, 60).accepted);
+        assert!(ledger.owned_objects.iter().all(|object| object.id != id));
+        assert_eq!(
+            issued_asset_supply(&ledger, &gated_id).unwrap(),
+            supply - 91
+        );
+    }
 
     // Check offer_prune_ineligible rejects > MAX_OFFER_PRUNE_BATCH.
     let p_seq = ledger.account(&pruner.address).unwrap().sequence + 1;
@@ -1281,7 +1362,8 @@ fn fastlane_permit_fixture(revoked_at_height: u64) -> FastLanePermitFixture {
         asset_definition_hash: asset_definition_hash(&def)
             .unwrap_or(FastAssetDefinitionHashV1::ZERO),
         issuer_address: issuer.address.clone(),
-        issuer_control_pubkey: issuer.keypair.public_key.clone(),
+        issuer_control_pubkey: postfiat_crypto_provider::hex_to_bytes(&issuer.public_key_hex)
+            .unwrap(),
         fast_lane_enabled: true,
         requires_authorization: true,
         freeze_enabled: true,
@@ -1292,6 +1374,10 @@ fn fastlane_permit_fixture(revoked_at_height: u64) -> FastLanePermitFixture {
     register_fastlane_asset_rule(&mut ledger, rule.clone()).unwrap();
 
     let mut permit = FastHolderPermitV1 {
+        recovery_address: genesis
+            .root_account_hash
+            .as_ref()
+            .map(|_| holder.address.clone()),
         permit_id: postfiat_types::FastHolderPermitIdV1([0; 48]),
         asset_id: fast_asset_id,
         owner_pubkey: postfiat_crypto_provider::hex_to_bytes(&holder.public_key_hex).unwrap(),
@@ -1332,6 +1418,7 @@ fn fastlane_permit_fixture(revoked_at_height: u64) -> FastLanePermitFixture {
     let cert = FastLaneControlCertificateV1 { action, votes };
     // Deposit referencing the revoked permit MUST fail with HolderPermitInvalid!
     let deposit = postfiat_types::FastLaneDepositV1 {
+        everyday_intent: None,
         domain: chain_domain.clone(),
         source_address: holder.address.clone(),
         source_pubkey: postfiat_crypto_provider::hex_to_bytes(&holder.public_key_hex).unwrap(),
@@ -1378,7 +1465,29 @@ fn pillar8_m1_fastlane_revoke_holder_permit_blocks_deposit() {
         rule,
         signed_deposit,
     } = fastlane_permit_fixture(5);
-    execute_fastlane_control_with_compatibility(&mut ledger, &cert, 5, compat).unwrap();
+    let approval = ledger.everyday_key_owners.as_ref().map(|_| {
+        let issuer = test_key(30);
+        let instruction = postfiat_types::FastLaneIssuerInstruction {
+            committee: cert.votes[0].committee.clone(),
+            action: cert.action.clone(),
+            issuer: issuer.address,
+            public_key: postfiat_crypto_provider::hex_to_bytes(&issuer.public_key_hex).unwrap(),
+            authority: postfiat_types::FastSwapOwnerAuthority::Everyday { epoch: 1 },
+            inclusion_height: 5,
+        };
+        let signature = crate::tests::fixture_context_sign(
+            &issuer.keypair,
+            postfiat_types::FASTLANE_ISSUER_INSTRUCTION_CONTEXT,
+            &instruction.signing_bytes().unwrap(),
+            true,
+        );
+        postfiat_types::SignedFastLaneIssuerInstruction {
+            instruction,
+            algorithm_id: fixture_algorithm().into(),
+            signature,
+        }
+    });
+    execute_control_with_issuer(&mut ledger, &cert, 5, compat, approval.as_ref()).unwrap();
     assert_eq!(
         ledger
             .revoked_fast_lane_holder_permits
@@ -1525,6 +1634,7 @@ fn fastlane_deposit_checks_the_destination_through_the_asset_gate() {
         1,
     );
     let deposit = postfiat_types::FastLaneDepositV1 {
+        everyday_intent: None,
         domain: chain_domain.clone(),
         source_address: source.address.clone(),
         source_pubkey: postfiat_crypto_provider::hex_to_bytes(&source.public_key_hex).unwrap(),
@@ -1773,6 +1883,56 @@ fn pillar4_keyed_nft_migration_tombstones_issuer_burn_and_spam_guard() {
         execute_nft_transaction_with_compatibility(&genesis, &mut ledger, &spam_mint, 11, compat);
     assert!(!r.accepted);
     assert_eq!(r.code, "nft_unsolicited_permanent_lock_forbidden");
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+fn independent_object_keys_share_the_registered_accounts_quota() {
+    if !crate::tests::root_fixture_enabled() {
+        return;
+    }
+    use postfiat_types::root_accounts::{object_key::ObjectKey, EVERYDAY};
+    let owner = test_key(50);
+    let separate = test_key(52);
+    let descriptor = ObjectKey::encode(
+        owner.address.parse().unwrap(),
+        EVERYDAY,
+        &postfiat_crypto_provider::hex_to_bytes(&separate.public_key_hex).unwrap(),
+    )
+    .unwrap();
+    let descriptor = bytes_to_hex(&descriptor);
+    let mut ledger = LedgerState::new(vec![funded_account(&owner, 10_000)]);
+    crate::tests::initialize_appointment_index(&mut ledger);
+    let cap = MAX_OWNED_OBJECTS_PER_ACCOUNT_SOFT_CAP;
+    for i in 0..cap {
+        ledger.owned_objects.push(OwnedObject {
+            id: format!("obj-{i:05}"),
+            owner_address: Some(owner.address.clone()),
+            owner_pubkey_hex: if i == 0 {
+                descriptor.clone()
+            } else {
+                owner.public_key_hex.clone()
+            },
+            asset: OWNED_NATIVE_ASSET.into(),
+            value: 1,
+            version: 1,
+        });
+    }
+    for key in [&descriptor, &owner.public_key_hex] {
+        assert_eq!(crate::owned_object_count_for_quota(&ledger, key), cap);
+        ensure_owned_object_capacity_v2(&ledger, key, 1, &[&descriptor]).unwrap();
+        assert!(matches!(ensure_owned_object_capacity_v2(
+            &ledger, key, 1, &[&descriptor, &owner.public_key_hex]
+        ), Err(OwnedTransferError::AccountOwnedObjectCapExceeded { current, .. }) if current == cap));
+    }
+    assert_eq!(
+        ledger
+            .owned_objects
+            .iter()
+            .filter(|o| crate::owned_object_filter(&ledger, &descriptor)(o))
+            .count(),
+        1
+    );
 }
 
 #[test]

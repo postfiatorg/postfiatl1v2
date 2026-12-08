@@ -9,6 +9,7 @@ outside the repository under `~/repos/postfiat-archive/postfiatl1v2/`.
 | Script | Description |
 | --- | --- |
 | `check` | Runs Rust formatting, workspace compilation, and shell syntax checks for retained scripts. |
+| `lint-debt-report` | Measures per-crate Rust code-quality and lint debt (`--json`, `--with-clippy` for `too_many_lines`, `unwrap_used`, `expect_used`, `missing_docs`). |
 | `node-init` | Initializes a single local `postfiat-node` data directory. |
 | `node-run` | Runs a single local node from `DATA_DIR`. |
 | `node-status` | Prints status for a single local node. |

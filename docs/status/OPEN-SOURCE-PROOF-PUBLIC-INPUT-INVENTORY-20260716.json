@@ -102,7 +102,7 @@
     "programs/pfeth-eth-mainnet-ingress/src/main.rs": "67782df70bad2a243115c401088d274874cda3e5fa8a96b85a9577546df71469",
     "programs/pfusdc-egress/src/main.rs": "c1cfd019f37a70d7862226f17659e72730bdae4c861f920dd93aba181ad67945",
     "crates/types/src/pfusdc_tier4_types.rs": "c15c961086468d7048010f19b3f757e11fd74c0d2ce1360410a248730afb0c36",
-    "crates/execution/src/nav_vault_asset_execution.rs": "3810853481ec33250c36642866bf4acb101a51385b49af05ba5ec6c0f1d16b9d",
+    "crates/execution/src/nav_vault_asset_execution.rs": "38b7b36cc18d46be4bbdd9e362a1859f616e5e28d2531e6cd810f276bd32cd82",
     "tools/eth-l1-mainnet-fast-lane-p0/src/main.rs": "68996601ff8caf96364400c077af4be9a1b8f74dadb5f7fe88624efdf5a68229",
     "crates/ethereum-contracts/src/WETHBridgeVaultL1.sol": "7d6a25df0f73e832ea15d2743f110974648323fc574ff78e74f548a7d25eeb12",
     "crates/ethereum-contracts/src/PFTLFinalityVerifierV1.sol": "8e0139eeb4cb41030234c34293099bd8722d2ca53998b5be3b42906dafe60da7",
@@ -115,11 +115,11 @@
     "programs/pfusdc-eth-mainnet-ingress/Cargo.lock": "06d5e683afcf1f0b708dacab9e43ce5a8ffac1b46dcc1ce82c933a65053c0082",
     "crates/types/src/b23_ingress_anchor.rs": "d4a5c7626fb04f8bcdd39941753b9d4279e311277eb8739eb24d27599899aac4",
     "crates/types/src/b23_ingress_legacy.rs": "e81b9b41cd905b55f19de6b19bd241925ddb75553ba2d889104bfc05dc06aec3",
-    "crates/types/src/account_owned_asset_types.rs": "046e59841c5bce275b450f91dcbe09cb563e7d20b8a3aa3196d3f788ee71bda7",
-    "crates/types/src/market_nav_asset_types.rs": "95fe6522db6ae35755e421f7c5ff2406bffda0f19c92c8a9d0d916ff56e01825",
+    "crates/types/src/account_owned_asset_types.rs": "6a1aa795cf010733982da570b5a23bcb160e4549309d52ef6db95488482d274d",
+    "crates/types/src/market_nav_asset_types.rs": "81a4261f7671dd7281cec7d4c0ed25648cd107ed293cf80792d174dc22d46b46",
     "crates/ethereum-contracts/src/ERC20BridgeVaultL1.sol": "0ccced8deed6a10d1ec631c7b78cfa14dcf5b5490cf50a9ca4bfcd1cdc6aa08a",
     "crates/execution/src/vault_bridge_profile_resolution.rs": "8ffdb016183c6afce588c08625b00071bab0c231506d1065787a963c9962ae16",
-    "crates/node/src/execution_actions.rs": "b10059bcb8c73d84ddd18ae50f2ec4d3db8d319a278956b4e58736a0337275ab"
+    "crates/node/src/execution_actions.rs": "10e25b90694170630b386af21b0da14c721689f1216040e1e16cf120726ca0b6"
   },
   "systems": [
     {

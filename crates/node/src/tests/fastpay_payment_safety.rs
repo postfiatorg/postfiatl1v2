@@ -152,6 +152,7 @@ pub(super) fn signed_owned_deposit_for_test(
     nonce: [u8; 32],
 ) -> postfiat_types::FastLanePrimaryTransactionV1 {
     let deposit = postfiat_types::OwnedDepositV1 {
+        everyday_intent: None,
         domain: postfiat_types::FastSwapChainDomainV1 {
             chain_id: genesis.chain_id.clone(),
             genesis_hash: postfiat_types::FastSwapOpaqueHashV1(
@@ -429,6 +430,7 @@ fn signed_account_deposit_enters_fastpay_through_ordered_batch_and_replays() {
         .expect("source account")
         .balance;
     let deposit = postfiat_types::OwnedDepositV1 {
+        everyday_intent: None,
         domain: postfiat_types::FastSwapChainDomainV1 {
             chain_id: genesis.chain_id.clone(),
             genesis_hash: postfiat_types::FastSwapOpaqueHashV1(genesis_hash_bytes),
@@ -549,6 +551,7 @@ fn signed_account_deposit_wrong_chain_domain_rejects_without_mempool_or_ledger_m
     let source_private_key = postfiat_crypto_provider::hex_to_bytes(&source.private_key_hex)
         .expect("source private key");
     let deposit = postfiat_types::OwnedDepositV1 {
+        everyday_intent: None,
         domain: postfiat_types::FastSwapChainDomainV1 {
             chain_id: "wrong-chain".to_string(),
             genesis_hash: postfiat_types::FastSwapOpaqueHashV1([72; 48]),

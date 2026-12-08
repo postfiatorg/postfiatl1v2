@@ -54,6 +54,21 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/postfiatorg/postfiatl1v2"
 
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+rest_pat_in_fully_bound_structs = "warn"
+lossy_float_literal = "warn"
+float_cmp_const = "warn"
+fn_to_numeric_cast_any = "warn"
+mem_forget = "warn"
+rc_mutex = "warn"
+exit = "allow"
+
 [workspace.dependencies]
 base64 = "0.22"
 fips204 = { path = "third_party/fips204", version = "=0.4.6" }

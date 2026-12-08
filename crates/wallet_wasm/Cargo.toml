@@ -35,3 +35,6 @@ zeroize = { workspace = true }
 postfiat-node = { path = "../node" }
 postfiat-storage = { path = "../storage" }
 tempfile = "3"
+
+[lints]
+workspace = true

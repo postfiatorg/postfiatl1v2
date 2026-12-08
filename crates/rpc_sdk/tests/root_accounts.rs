@@ -184,6 +184,7 @@ fn offline_cli_emits_verifiable_controls_and_restores_public_key() {
     let previous: postfiat_rpc_sdk::root_accounts::EverydayBackup =
         serde_json::from_slice(&read("online-a")).unwrap();
     let unsigned = postfiat_types::UnsignedTransfer {
+        everyday_intent: None,
         chain_id: chain.chain_id.clone(),
         genesis_hash: genesis,
         protocol_version: chain.protocol_version,
@@ -241,9 +242,70 @@ fn offline_cli_emits_verifiable_controls_and_restores_public_key() {
     );
     let tx = serde_json::from_slice(&read("signed.json")).unwrap();
     assert!(postfiat_execution::execute_transfer(&chain, &mut ledger, &tx).accepted);
+    // The flagged account pays itself. Its spend counter and meter must survive both
+    // a memo-bearing root payment and a fee-only failure on the same starting ledger.
+    let address = id.to_string();
+    let display = id.checksummed();
+    let rules = postfiat_execution::AssetExecutionCompatibility::strict()
+        .with_require_memo_activation_height(Some(1))
+        .with_rejected_tx_fee_activation_height(Some(1));
+    std::fs::write(files.path().join("memos"), br#"[{"memo_data":"ab"}]"#).unwrap();
+    for (name, memo_file, expected) in [
+        ("with-memo", Some("memos"), "accepted"),
+        ("without-memo", None, "tec_destination_memo_required"),
+    ] {
+        let approval = format!("{name}.approval");
+        let mut args = vec![
+            "approve-payment",
+            "pftl-test-1",
+            &unsigned.genesis_hash,
+            "2",
+            "online-b",
+            &display,
+            "2",
+            "3",
+            &display,
+            "25",
+            "1000",
+            &approval,
+        ];
+        args.extend(memo_file);
+        assert!(cli(&args).status.success());
+        assert!(cli(&[
+            "cosign-payment",
+            "pftl-test-1",
+            &unsigned.genesis_hash,
+            "2",
+            "root.json",
+            &approval,
+            name
+        ])
+        .status
+        .success());
+        let tx: SignedAssetTransaction = serde_json::from_slice(&read(name)).unwrap();
+        let mut trial = ledger.clone();
+        let receipt = postfiat_execution::execute_asset_transaction_with_compatibility(
+            &chain, &mut trial, &tx, 3, rules,
+        );
+        let receipt = postfiat_execution::claim_rejected_asset_transaction_fee(
+            &chain, &mut trial, &tx, receipt, 3, rules,
+        );
+        assert_eq!(receipt.code, expected);
+        let payer = trial.account(&address).unwrap();
+        let before = ledger.account(&address).unwrap();
+        assert_eq!(payer.balance, before.balance - 1000);
+        assert_eq!(payer.sequence, before.sequence);
+        let authority = payer.root_authority.as_ref().unwrap();
+        assert_eq!(authority.root_sequence(), 3);
+        assert_eq!(
+            authority.spending,
+            before.root_authority.as_ref().unwrap().spending
+        );
+    }
 
     let daily_pk = daily.restore().unwrap().public_key;
     let deposit = postfiat_types::OwnedDepositV1 {
+        everyday_intent: None,
         domain: postfiat_types::FastSwapChainDomainV1 {
             chain_id: chain.chain_id.clone(),
             genesis_hash: postfiat_types::FastSwapOpaqueHashV1(
@@ -266,6 +328,7 @@ fn offline_cli_emits_verifiable_controls_and_restores_public_key() {
     };
     let deposit_tx = postfiat_rpc_sdk::wallet_sign_owned_deposit(
         postfiat_rpc_sdk::WalletAccount::Appointed {
+            chain_hash: ChainHash::Sha3_384,
             backup: &daily,
             owner: id,
             epoch: 2,

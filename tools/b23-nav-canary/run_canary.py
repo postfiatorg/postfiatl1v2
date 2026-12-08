@@ -14,7 +14,7 @@ import os
 import shutil
 import sys
 
-HELPERS=Path(__file__).resolve().parents[2]/'.scratch-deposit'
+HELPERS=Path(__file__).resolve().parents[2]/'ops' / 'b23' / 'helpers'
 sys.path.insert(0,str(HELPERS))
 import pftl
 import facility as f

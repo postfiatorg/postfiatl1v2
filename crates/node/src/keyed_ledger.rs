@@ -226,8 +226,12 @@ pub fn recover_before_service(data_dir: &std::path::Path) -> io::Result<()> {
     let store = postfiat_storage::NodeStore::try_new(data_dir)?;
     let genesis = store.read_genesis()?;
     if genesis.ledger_engine_activation_height.is_some() {
+        // Canonical lock order: acquire the transactional redb lease before
+        // `.ordered-commit.lock` so concurrent `status()` / service startup
+        // cannot invert with this recovery path and deadlock on writer_busy.
+        let _store_lease = store.transactional_store_lease()?;
         let _lock = store.lock_ordered_commit()?;
-        runtime::parent(&store, &genesis)?;
+        runtime::commit_parent(&store, &genesis)?;
         let bytes = store
             .transactional_store()?
             .current_state_raw("validator_registry")?

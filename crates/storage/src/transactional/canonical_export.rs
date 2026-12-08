@@ -445,7 +445,14 @@ fn verify_canonical_export_file(path: &Path) -> StorageResult<CanonicalExportRec
     // The footer is the last line. Read it from the tail first, as the
     // whole-file reader did before it looked at any record.
     let tail_length = length.min(CANONICAL_EXPORT_TAIL_BYTES);
-    let mut tail = vec![0_u8; usize::try_from(tail_length).expect("tail fits in memory")];
+    let tail_len = usize::try_from(tail_length).map_err(|_| {
+        export_error(
+            StorageErrorCode::SizeLimit,
+            "storage_canonical_export_size_limit",
+            "export tail exceeds addressable memory",
+        )
+    })?;
+    let mut tail = vec![0_u8; tail_len];
     file.seek(SeekFrom::Start(length - tail_length))
         .and_then(|_| file.read_exact(&mut tail))
         .map_err(export_read_error)?;
@@ -474,8 +481,13 @@ fn verify_canonical_export_file(path: &Path) -> StorageResult<CanonicalExportRec
             ));
         }
     };
-    let footer_line = &tail[usize::try_from(footer_start - (length - tail_length))
-        .expect("footer offset is inside the tail")..tail.len() - 1];
+    let footer_offset = usize::try_from(footer_start - (length - tail_length)).map_err(|_| {
+        export_integrity_failure(
+            StorageErrorCode::CorruptRecord,
+            "footer offset exceeds tail bounds",
+        )
+    })?;
+    let footer_line = &tail[footer_offset..tail.len() - 1];
     let footer: CanonicalExportFooterV1 = serde_json::from_slice(footer_line)
         .map_err(|error| export_integrity_failure(StorageErrorCode::CorruptRecord, error))?;
     if footer.schema != CANONICAL_EXPORT_FOOTER_SCHEMA {

@@ -473,6 +473,8 @@ fn profile_checkpoint_submission(n: u32) {
             ),
         );
         let unsigned = UnsignedAssetTransaction {
+            everyday_intent: None,
+            root_business: None,
             chain_id: genesis.chain_id.clone(),
             genesis_hash: hash.clone(),
             protocol_version: genesis.protocol_version,
@@ -566,6 +568,7 @@ fn certified_membership_changes_verify_and_catch_up() {
         genesis_hash: genesis_hash(&genesis),
         protocol_version: genesis.protocol_version,
         root_accounts: true,
+        account_verification_units: genesis.account_verification_units,
     };
     let joining = (
         keygen(ACTIVE).unwrap(),

@@ -3306,6 +3306,7 @@
             .sort_by(|left, right| left.validator_id.cmp(&right.validator_id));
         committee.domain.committee_root = committee.computed_root().expect("committee root");
         let payload = postfiat_types::FastSwapGovernanceBootstrapPayloadV1 {
+            issuer_approvals: Vec::new(),
             committee: committee.clone(),
             asset_rules: vec![postfiat_types::FastAssetRuleV1 {
                 asset_id: postfiat_types::FastAssetIdV1::native_pft(),

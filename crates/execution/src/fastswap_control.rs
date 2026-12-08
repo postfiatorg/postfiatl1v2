@@ -18,6 +18,8 @@ pub enum FastSwapControlError {
     MissingFinalCheckpoint,
     NotDrained,
     InvalidRule,
+    InvalidIssuerInstruction,
+    InvalidGovernanceSchedule,
     RuleConflict,
     InvalidHolderPermit,
     HolderPermitConflict,
@@ -97,8 +99,26 @@ pub fn execute_fastswap_governance_bootstrap(
 
     let mut next = ledger.clone();
     register_fastswap_committee(&mut next, bootstrap.payload.committee.clone(), None)?;
+    let mut approvals = bootstrap.payload.issuer_approvals.iter();
     for rule in &bootstrap.payload.asset_rules {
+        let action = FastLaneControlActionV1::RegisterAssetRule { rule: rule.clone() };
+        let approval =
+            if next.everyday_key_owners.is_some() && rule.asset_id != FastAssetIdV1::native_pft() {
+                approvals.next()
+            } else {
+                None
+            };
+        verify_issuer_instruction(
+            &next,
+            &bootstrap.payload.committee.domain,
+            &action,
+            approval,
+            finalized_height,
+        )?;
         register_fastlane_asset_rule(&mut next, rule.clone())?;
+    }
+    if approvals.next().is_some() {
+        return Err(FastSwapControlError::InvalidIssuerInstruction);
     }
     for policy in &bootstrap.payload.policies {
         register_fastswap_policy(&mut next, policy.clone())?;
@@ -170,17 +190,125 @@ pub fn execute_fastlane_control_with_compatibility(
     finalized_height: u64,
     compatibility: crate::AssetExecutionCompatibility,
 ) -> Result<(), FastSwapControlError> {
+    execute_control_with_issuer(ledger, certificate, finalized_height, compatibility, None)
+}
+
+fn control_issuer<'a>(
+    ledger: &'a LedgerState,
+    action: &FastLaneControlActionV1,
+) -> Result<Option<&'a str>, FastSwapControlError> {
+    let id = match action {
+        FastLaneControlActionV1::RegisterAssetRule { rule }
+            if rule.asset_id != FastAssetIdV1::native_pft() =>
+        {
+            rule.asset_id
+        }
+        FastLaneControlActionV1::RegisterHolderPermit { permit } => permit.asset_id,
+        FastLaneControlActionV1::RevokeHolderPermit { permit_id, .. } => {
+            ledger
+                .fast_lane_holder_permits
+                .iter()
+                .find(|p| p.permit_id == *permit_id)
+                .ok_or(FastSwapControlError::InvalidHolderPermit)?
+                .asset_id
+        }
+        _ => return Ok(None),
+    };
+    ledger
+        .asset_definition(&postfiat_crypto_provider::bytes_to_hex(&id.0))
+        .map(|asset| Some(asset.issuer.as_str()))
+        .ok_or(FastSwapControlError::InvalidRule)
+}
+
+fn verify_issuer_instruction(
+    ledger: &LedgerState,
+    committee: &postfiat_types::FastSwapCommitteeDomainV1,
+    action: &FastLaneControlActionV1,
+    approval: Option<&postfiat_types::SignedFastLaneIssuerInstruction>,
+    finalized_height: u64,
+) -> Result<(), FastSwapControlError> {
+    if ledger.everyday_key_owners.is_some() {
+        let issuer = control_issuer(ledger, action)?;
+        match (issuer, approval) {
+            (Some(issuer), Some(signed)) => {
+                use postfiat_types::{
+                    root_accounts::{deposit::DepositWitness, ROOT},
+                    FastSwapOwnerAuthority as Mode,
+                };
+                let instruction = &signed.instruction;
+                let epoch = ledger
+                    .account(issuer)
+                    .and_then(|a| a.root_authority.as_ref())
+                    .map(|row| row.epoch)
+                    .ok_or(FastSwapControlError::InvalidIssuerInstruction)?;
+                let mode_matches = match instruction.authority {
+                    Mode::Everyday { .. } => {
+                        postfiat_types::root_accounts::everyday_scheme(&signed.algorithm_id)
+                            .is_some()
+                    }
+                    Mode::Dual { .. } | Mode::Recovery { .. } => {
+                        signed.algorithm_id == ROOT.algorithm_id()
+                            && DepositWitness::decode_object(&signed.signature).is_ok_and(|w| {
+                                w.epoch == epoch
+                                    && w.everyday.is_some()
+                                        == matches!(instruction.authority, Mode::Dual { .. })
+                            })
+                    }
+                };
+                if !mode_matches
+                    || instruction.issuer != issuer
+                    || &instruction.committee != committee
+                    || instruction.inclusion_height != finalized_height
+                    || instruction.authority.epoch() != epoch
+                    || &instruction.action != action
+                {
+                    return Err(FastSwapControlError::InvalidIssuerInstruction);
+                }
+                let bytes = instruction
+                    .signing_bytes()
+                    .map_err(|_| FastSwapControlError::InvalidIssuerInstruction)?;
+                if !crate::fastswap::verify_object_authority(
+                    ledger,
+                    issuer,
+                    &signed.algorithm_id,
+                    &instruction.public_key,
+                    postfiat_types::FASTLANE_ISSUER_INSTRUCTION_CONTEXT,
+                    &bytes,
+                    &signed.signature,
+                    Some(finalized_height),
+                    false,
+                ) {
+                    return Err(FastSwapControlError::InvalidIssuerInstruction);
+                }
+            }
+            (None, None) => {}
+            _ => return Err(FastSwapControlError::InvalidIssuerInstruction),
+        }
+    } else if approval.is_some() {
+        return Err(FastSwapControlError::InvalidIssuerInstruction);
+    }
+    Ok(())
+}
+
+pub(crate) fn execute_control_with_issuer(
+    ledger: &mut LedgerState,
+    certificate: &FastLaneControlCertificateV1,
+    finalized_height: u64,
+    compatibility: crate::AssetExecutionCompatibility,
+    approval: Option<&postfiat_types::SignedFastLaneIssuerInstruction>,
+) -> Result<(), FastSwapControlError> {
     audit_ledger_fixture!(
         ledger,
         &crate::engine_fixture_audit::operation_label(
             "fastlane.control",
             serde_json::to_value(&certificate.action).unwrap()
         ),
-        execute_fastlane_control_with_compatibility(
+        execute_control_with_issuer(
             ledger,
             certificate,
             finalized_height,
-            compatibility
+            compatibility,
+            approval
         )
     );
     if matches!(
@@ -195,13 +323,50 @@ pub fn execute_fastlane_control_with_compatibility(
         .last()
         .cloned()
         .ok_or(FastSwapControlError::InvalidControlCertificate)?;
+    verify_issuer_instruction(
+        ledger,
+        &active.domain,
+        &certificate.action,
+        approval,
+        finalized_height,
+    )?;
+    let scheduled =
+        ledger.everyday_key_owners.is_some() && certificate.action.requires_governance_schedule();
+    if scheduled {
+        let digest = certificate
+            .action
+            .digest()
+            .map_err(|_| FastSwapControlError::InvalidControlCertificate)?;
+        if ledger.scheduled_lane_control.as_ref().is_none_or(|row| {
+            row.effective_height != finalized_height
+                || row.committee != active.domain
+                || row.action_digest != digest
+        }) {
+            return Err(FastSwapControlError::InvalidGovernanceSchedule);
+        }
+    }
     verify_fastlane_control_certificate(&active, certificate)?;
     let mut next = ledger.clone();
+    if scheduled {
+        next.scheduled_lane_control = None;
+    }
     match &certificate.action {
         FastLaneControlActionV1::RegisterAssetRule { rule } => {
             register_fastlane_asset_rule(&mut next, rule.clone())?;
         }
         FastLaneControlActionV1::RegisterHolderPermit { permit } => {
+            if let Some(owner) = &permit.recovery_address {
+                let current = next
+                    .account(owner)
+                    .and_then(|account| account.root_authority.as_ref())
+                    .and_then(|auth| {
+                        postfiat_types::root_accounts::everyday_scheme(&auth.everyday_scheme)
+                    });
+                if !current.is_some_and(|scheme| next.allows_appointment(scheme, finalized_height))
+                {
+                    return Err(FastSwapControlError::InvalidHolderPermit);
+                }
+            }
             register_fastlane_holder_permit(&mut next, permit.clone())?;
         }
         FastLaneControlActionV1::RegisterPolicy { policy } => {
@@ -340,6 +505,25 @@ pub fn register_fastlane_holder_permit(
         } else {
             Err(FastSwapControlError::HolderPermitConflict)
         };
+    }
+    match (&ledger.everyday_key_owners, &permit.recovery_address) {
+        (Some(index), Some(owner)) => {
+            let fingerprint =
+                postfiat_types::root_accounts::everyday_key_fingerprint(&permit.owner_pubkey);
+            let owner_key = postfiat_crypto_provider::bytes_to_hex(&permit.owner_pubkey);
+            if index
+                .get(&fingerprint)
+                .is_none_or(|row| &row.owner != owner)
+                || ledger
+                    .account(owner)
+                    .and_then(|account| account.public_key_hex.as_deref())
+                    != Some(owner_key.as_str())
+            {
+                return Err(FastSwapControlError::InvalidHolderPermit);
+            }
+        }
+        (None, None) => {}
+        _ => return Err(FastSwapControlError::InvalidHolderPermit),
     }
     ledger.fast_lane_holder_permits.push(permit);
     ledger
@@ -662,6 +846,7 @@ mod tests {
         register_fastlane_asset_rule(&mut ledger, privileged).expect("privileged rule");
 
         let mut permit = FastHolderPermitV1 {
+            recovery_address: None,
             permit_id: FastHolderPermitIdV1::ZERO,
             asset_id,
             owner_pubkey: keys[5].public_key.clone(),
@@ -670,6 +855,64 @@ mod tests {
             consensus_receipt_digest: FastSwapOpaqueHashV1([81; 48]),
         };
         permit.permit_id = permit.computed_id().expect("permit id");
+        #[cfg(feature = "new-devnet-accounts")]
+        {
+            use postfiat_types::root_accounts::{everyday_key_fingerprint, KeyAppointment};
+            let owner = format!("pf{}", "11".repeat(32));
+            let other = format!("pf{}", "12".repeat(32));
+            let mut selected = ledger.clone();
+            let actual = postfiat_crypto_provider::signature::keygen_from_seed(
+                postfiat_types::root_accounts::EVERYDAY,
+                &[70; 32],
+            )
+            .unwrap();
+            selected.ensure_account(&owner).public_key_hex =
+                Some(postfiat_crypto_provider::bytes_to_hex(&actual.public_key));
+            selected.everyday_key_owners = Some(
+                [(
+                    everyday_key_fingerprint(&actual.public_key),
+                    KeyAppointment {
+                        owner: owner.clone(),
+                        epoch: 1,
+                    },
+                )]
+                .into_iter()
+                .collect(),
+            );
+            let mut named = permit.clone();
+            named.owner_pubkey = actual.public_key;
+            named.recovery_address = Some(owner.clone());
+            named.permit_id = named.computed_id().unwrap();
+            let mut swapped = named.clone();
+            swapped.recovery_address = Some(other.clone());
+            assert_ne!(swapped.computed_id().unwrap(), named.permit_id);
+            let previous = selected.clone();
+            assert!(register_fastlane_holder_permit(&mut selected, swapped.clone()).is_err());
+            swapped.permit_id = swapped.computed_id().unwrap();
+            assert!(register_fastlane_holder_permit(&mut selected, swapped).is_err());
+            assert_eq!(previous, selected);
+            assert!(register_fastlane_holder_permit(&mut ledger.clone(), named.clone()).is_err());
+            register_fastlane_holder_permit(&mut selected, named.clone()).unwrap();
+            selected.ensure_account(&owner).public_key_hex = Some("42".repeat(64));
+            assert!(crate::fastswap::permit_owner_matches(
+                Some(&selected),
+                &named,
+                &[0; 64],
+                &owner
+            ));
+            assert!(!crate::fastswap::permit_owner_matches(
+                Some(&selected),
+                &named,
+                &[0; 64],
+                &other
+            ));
+            assert!(!crate::fastswap::permit_owner_matches(
+                None,
+                &named,
+                &named.owner_pubkey,
+                &owner
+            ));
+        }
         let permit_action = FastLaneControlActionV1::RegisterHolderPermit {
             permit: permit.clone(),
         };
@@ -831,6 +1074,7 @@ mod tests {
             valid_through_height: 100,
         };
         let payload = FastSwapGovernanceBootstrapPayloadV1 {
+            issuer_approvals: Vec::new(),
             committee: committee.clone(),
             asset_rules: vec![rule.clone()],
             policies: Vec::new(),

@@ -2172,9 +2172,9 @@ fn write_verified_fastpay_apply_v3(flags: &[String]) -> Result<(), String> {
             let certificate: postfiat_types::OwnedTransferCertificateV3 =
                 serde_json::from_slice(&certificate_raw).map_err(|error| error.to_string())?;
             serde_json::json!({
-                "created_objects": postfiat_execution::owned_transfer_output_objects(
-                    &certificate.owner_pubkey_hex, certificate.order.nonce, &certificate.order.outputs,
-                ),
+                "created_objects": postfiat_execution::owned_transfer_outputs_for_account(
+                    owner_account.as_ref(), &certificate.owner_pubkey_hex, &postfiat_execution::transfer_v3_semantic_order(&certificate.order), Some(&certificate.order.recovery.lock_id),
+                ).map_err(|error| format!("FastPay output derivation failed: {error:?}"))?,
             })
         }
         "unwrap" => {
@@ -3198,6 +3198,7 @@ fn print_usage() {
   postfiat-rpc-sdk wallet-sign-owned-unwrap-v3 --backup-file PATH --order-file PATH --capabilities-file PATH --output PATH
   postfiat-rpc-sdk wallet-verify-fastpay-apply-v3 --operation transfer|unwrap --certificate-file PATH --apply-response-file PATH --capabilities-file PATH [--committee-file PATH] [--validators-file PATH] [--genesis-file PATH --owner-account-file FINALIZED_ACCOUNT_JSON] --output PATH
 
+Use --root-accounts when creating or validating requests for a genesis that selects root accounts.
 Supported request methods: {core_request_methods}.
 FastSwap methods: {fastswap_request_methods}.
 Supported request kinds: {kind_methods}.
@@ -3284,6 +3285,8 @@ mod atomic_swap_cli_tests {
                 expires_at_height: 99,
                 swap_nonce: "dd".repeat(48),
                 leg_0: postfiat_types::AtomicSwapLeg {
+                    everyday_intent: None,
+                    root_authority: None,
                     owner: owner_0.clone(),
                     recipient: owner_1.clone(),
                     issuer: format!("pf{}", "03".repeat(20)),
@@ -3293,6 +3296,8 @@ mod atomic_swap_cli_tests {
                     fee: 22,
                 },
                 leg_1: postfiat_types::AtomicSwapLeg {
+                    everyday_intent: None,
+                    root_authority: None,
                     owner: owner_1.clone(),
                     recipient: owner_0.clone(),
                     issuer: format!("pf{}", "04".repeat(20)),
@@ -3303,12 +3308,14 @@ mod atomic_swap_cli_tests {
                 },
             },
             authorization_0: postfiat_types::AtomicSwapAuthorization {
+                everyday_approval: None,
                 owner: owner_0,
                 algorithm_id: postfiat_crypto_provider::ML_DSA_65_ALGORITHM.to_string(),
                 public_key_hex: "aa".to_string(),
                 signature_hex: "bb".to_string(),
             },
             authorization_1: postfiat_types::AtomicSwapAuthorization {
+                everyday_approval: None,
                 owner: owner_1,
                 algorithm_id: postfiat_crypto_provider::ML_DSA_65_ALGORITHM.to_string(),
                 public_key_hex: "cc".to_string(),
@@ -3465,6 +3472,8 @@ mod atomic_swap_cli_tests {
             expires_at_height: 99,
             swap_nonce: "dd".repeat(48),
             leg_0: postfiat_types::AtomicSwapLeg {
+                everyday_intent: None,
+                root_authority: None,
                 owner: owner_0.address.clone(),
                 recipient: owner_1.address.clone(),
                 issuer: format!("pf{}", "33".repeat(20)),
@@ -3474,6 +3483,8 @@ mod atomic_swap_cli_tests {
                 fee: 22,
             },
             leg_1: postfiat_types::AtomicSwapLeg {
+                everyday_intent: None,
+                root_authority: None,
                 owner: owner_1.address.clone(),
                 recipient: owner_0.address.clone(),
                 issuer: format!("pf{}", "44".repeat(20)),

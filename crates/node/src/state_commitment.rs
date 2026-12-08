@@ -966,7 +966,10 @@ fn validate_issued_supply_custody_inventory(
     // Deliberately exhaustive. Any new replicated field must be classified as
     // live issued custody or explicit non-custody before this code compiles.
     let LedgerState {
+        everyday_retirement_height: _,
+        account_parameters: _,
         everyday_key_owners: _,
+        scheduled_lane_control: _,
         accounts: _,
         asset_definitions,
         trustlines,
@@ -1137,7 +1140,17 @@ fn validate_issued_supply_custody_inventory(
                 ),
             ));
         }
-        if object.asset != postfiat_execution::OWNED_NATIVE_ASSET {
+        if object.asset != postfiat_execution::OWNED_NATIVE_ASSET
+            && !(cfg!(feature = "new-devnet-accounts")
+                && ledger.everyday_key_owners.is_some()
+                && known(&object.asset)
+                && object.value != 0
+                && object.version != 0
+                && object
+                    .owner_address
+                    .as_deref()
+                    .is_some_and(postfiat_types::root_accounts::RootAddress::is_canonical))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -1323,6 +1336,66 @@ pub(super) struct LegacyJsonShieldedState<'a> {
 }
 
 pub(super) fn append_governance_state(bytes: &mut Vec<u8>, governance: &GovernanceState) {
+    if let Some(schedule) = &governance.scheduled_lane_control {
+        append_canonical_str(
+            bytes,
+            "governance.fastlane_control_schedule",
+            &serde_json::to_string(schedule).expect("typed lane schedule"),
+        );
+    }
+    if let Some(p) = &governance.account_parameters {
+        append_canonical_u64(bytes, "governance.successor.nonce", p.nonce);
+        append_canonical_u64(
+            bytes,
+            "governance.successor.effective_height",
+            p.successor.effective_height,
+        );
+        append_canonical_str(bytes, "governance.successor.scheme", &p.successor.scheme);
+    }
+    if let Some(height) = governance.everyday_retirement_height {
+        append_canonical_u64(bytes, "governance.everyday.retirement", height);
+    }
+    if governance.account_governance_nonce != 0 {
+        append_canonical_u64(
+            bytes,
+            "governance.account.nonce",
+            governance.account_governance_nonce,
+        );
+    }
+    if let Some(roster) = &governance.account_governance_roster {
+        append_canonical_u32(
+            bytes,
+            "governance.account.threshold",
+            u32::from(roster.threshold),
+        );
+        append_canonical_usize(bytes, "governance.account.members", roster.members.len());
+        for member in &roster.members {
+            append_canonical_str(bytes, "governance.account.member", &member.id);
+            append_canonical_str(bytes, "governance.account.key", &member.public_key_hex);
+        }
+    }
+    if let Some(row) = &governance.scheduled_account_roster {
+        append_canonical_u64(bytes, "governance.account.pending.nonce", row.nonce);
+        append_canonical_u64(bytes, "governance.account.pending.height", row.height);
+        append_canonical_u32(
+            bytes,
+            "governance.account.pending.threshold",
+            u32::from(row.roster.threshold),
+        );
+        append_canonical_usize(
+            bytes,
+            "governance.account.pending.members",
+            row.roster.members.len(),
+        );
+        for member in &row.roster.members {
+            append_canonical_str(bytes, "governance.account.pending.member", &member.id);
+            append_canonical_str(
+                bytes,
+                "governance.account.pending.key",
+                &member.public_key_hex,
+            );
+        }
+    }
     if governance.profile_governance_nonce != 0 {
         append_canonical_bytes_commitment(
             bytes,
@@ -1335,7 +1408,6 @@ pub(super) fn append_governance_state(bytes: &mut Vec<u8>, governance: &Governan
             serde_json::to_vec(&governance.validator_changes).expect("validator changes serialize");
         append_canonical_bytes_commitment(bytes, "validator_changes.v2", &history);
     }
-
     assert_governance_state_commitment_inventory_complete(governance);
     append_canonical_u32(
         bytes,
@@ -1509,6 +1581,25 @@ pub(super) fn append_ledger_state(
     pre_age_release_campaign_commitments: bool,
 ) -> io::Result<()> {
     assert_ledger_state_commitment_inventory_complete(ledger);
+    if let Some(schedule) = &ledger.scheduled_lane_control {
+        append_canonical_str(
+            bytes,
+            "ledger.fastlane_control_schedule",
+            &serde_json::to_string(schedule).map_err(invalid_data)?,
+        );
+    }
+    if let Some(p) = &ledger.account_parameters {
+        append_canonical_u64(bytes, "ledger.successor.nonce", p.nonce);
+        append_canonical_u64(
+            bytes,
+            "ledger.successor.effective_height",
+            p.successor.effective_height,
+        );
+        append_canonical_str(bytes, "ledger.successor.scheme", &p.successor.scheme);
+    }
+    if let Some(height) = ledger.everyday_retirement_height {
+        append_canonical_u64(bytes, "ledger.everyday.retirement", height);
+    }
     if let Some(owners) = &ledger.everyday_key_owners {
         append_canonical_usize(bytes, "ledger.everyday_key_count", owners.len());
         for (fingerprint, owner) in owners {
@@ -2187,7 +2278,10 @@ pub(super) fn append_ledger_state(
 // build until its state-root commitment and regression are added here.
 fn assert_ledger_state_commitment_inventory_complete(ledger: &LedgerState) {
     let LedgerState {
+        everyday_retirement_height: _,
+        account_parameters: _,
         everyday_key_owners: _,
+        scheduled_lane_control: _,
         accounts: _,
         asset_definitions: _,
         trustlines: _,
@@ -2249,6 +2343,9 @@ fn assert_ledger_state_commitment_inventory_complete(ledger: &LedgerState) {
 // reviewed. Nested canonical encoders retain their own field-level tests.
 fn assert_genesis_commitment_inventory_complete(genesis: &Genesis) {
     let Genesis {
+        account_window_blocks: _,
+        account_verification_units: _,
+        account_governance: _,
         root_account_hash: _, // Committed by genesis_hash.
         validator_profile: _, // Keys and registration witnesses are committed by genesis_hash.
         chain_id: _,
@@ -2287,6 +2384,12 @@ fn assert_genesis_commitment_inventory_complete(genesis: &Genesis) {
 
 fn assert_governance_state_commitment_inventory_complete(governance: &GovernanceState) {
     let GovernanceState {
+        everyday_retirement_height: _,
+        account_parameters: _,
+        scheduled_lane_control: _,
+        account_governance_nonce: _,
+        account_governance_roster: _,
+        scheduled_account_roster: _,
         active_validator_count: _,
         active_validators: _,
         crypto_policy_version: _,
@@ -2489,6 +2592,16 @@ pub(super) fn append_account(bytes: &mut Vec<u8>, prefix: &str, account: &Accoun
             &authority.everyday_scheme,
         );
         append_canonical_u64(bytes, &format!("{prefix}.key_epoch"), authority.epoch);
+        if let Some(seq) = authority.root_sequence {
+            append_canonical_u64(bytes, "account.root_sequence", seq);
+        }
+        if let Some(limit) = authority.spending.limit {
+            append_canonical_u64(bytes, "account.spending.limit", limit);
+        }
+        if authority.spending.window != 0 || authority.spending.used != 0 {
+            append_canonical_u64(bytes, "account.spending.window", authority.spending.window);
+            append_canonical_u128(bytes, "account.spending.used", authority.spending.used);
+        }
         append_canonical_usize(bytes, "account.epoch_count", authority.epochs.len());
         for row in &authority.epochs {
             append_canonical_u64(bytes, "account.epoch", row.epoch);
@@ -2585,7 +2698,26 @@ pub(super) fn append_trustline(bytes: &mut Vec<u8>, prefix: &str, trustline: &Tr
     );
 }
 
+fn append_creation_intent(
+    bytes: &mut Vec<u8>,
+    prefix: &str,
+    intent: Option<&postfiat_types::root_accounts::AccountIntent>,
+) {
+    if let Some(intent) = intent {
+        append_canonical_u8(
+            bytes,
+            &format!("{prefix}.creation_hash"),
+            match intent.chain_hash {
+                postfiat_types::root_accounts::ChainHash::Sha3_384 => 1,
+                postfiat_types::root_accounts::ChainHash::Sha384 => 2,
+            },
+        );
+        append_canonical_str(bytes, &format!("{prefix}.creation_intent"), &intent.id);
+    }
+}
+
 pub(super) fn append_escrow(bytes: &mut Vec<u8>, prefix: &str, escrow: &Escrow) {
+    append_creation_intent(bytes, prefix, escrow.creation_intent.as_ref());
     append_canonical_str(bytes, &format!("{prefix}.escrow_id"), &escrow.escrow_id);
     append_canonical_str(bytes, &format!("{prefix}.owner"), &escrow.owner);
     append_canonical_u64(
@@ -2647,6 +2779,7 @@ pub(super) fn append_nft(bytes: &mut Vec<u8>, prefix: &str, nft: &NftDefinition)
 }
 
 pub(super) fn append_offer(bytes: &mut Vec<u8>, prefix: &str, offer: &Offer) {
+    append_creation_intent(bytes, prefix, offer.creation_intent.as_ref());
     append_canonical_str(bytes, &format!("{prefix}.offer_id"), &offer.offer_id);
     append_canonical_str(bytes, &format!("{prefix}.owner"), &offer.owner);
     append_canonical_u64(
@@ -3756,6 +3889,7 @@ pub(super) fn append_vault_bridge_redemption(
     redemption: &VaultBridgeRedemption,
     legacy_domainless_withdrawal_packet: bool,
 ) {
+    append_creation_intent(bytes, prefix, redemption.creation_intent.as_ref());
     append_canonical_str(
         bytes,
         &format!("{prefix}.redemption_id"),
@@ -4989,6 +5123,7 @@ pub(super) fn append_owned_object(bytes: &mut Vec<u8>, prefix: &str, object: &Ow
 }
 
 pub(super) fn append_nav_redemption(bytes: &mut Vec<u8>, prefix: &str, redemption: &NavRedemption) {
+    append_creation_intent(bytes, prefix, redemption.creation_intent.as_ref());
     append_canonical_str(
         bytes,
         &format!("{prefix}.redemption_id"),

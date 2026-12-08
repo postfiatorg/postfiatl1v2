@@ -233,6 +233,15 @@ fn signer_committee_rotation_dry_run_six_validators() {
         committee: epoch2.clone(),
         final_checkpoint: final_certificate.clone(),
     };
+    if fixture.ledger.everyday_key_owners.is_some() {
+        fixture.ledger.scheduled_lane_control =
+            Some(postfiat_types::root_accounts::ScheduledLaneControl {
+                governance_nonce: 1,
+                effective_height: 10,
+                committee: epoch1.domain.clone(),
+                action_digest: activate.digest().expect("activate digest"),
+            });
+    }
     // Activation before the final checkpoint is anchored is refused.
     let mut unanchored = fixture.ledger.clone();
     let not_anchored = crate::fastswap_control::execute_fastlane_control(

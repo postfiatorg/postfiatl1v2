@@ -1,0 +1,4 @@
+# Repository-wide formatting settings for rustfmt.
+# Matches Rust 2021 defaults and enforces the 100-column line width standard.
+edition = "2021"
+max_width = 100

@@ -975,6 +975,7 @@ fn prepare_fastpay(seed: &Path, keys: &Path, objects: usize) -> FastPayFixture {
     let owner_pubkey_hex = postfiat_crypto_provider::bytes_to_hex(&owner.public_key);
     for index in 0..objects {
         let deposit = postfiat_types::OwnedDepositV1 {
+            everyday_intent: None,
             domain: postfiat_types::FastSwapChainDomainV1 {
                 chain_id: genesis.chain_id.clone(),
                 genesis_hash: postfiat_types::FastSwapOpaqueHashV1(

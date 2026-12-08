@@ -1,3 +1,7 @@
+fn successor_verification_fee(algorithm: &str) -> u64 {
+    if algorithm == postfiat_types::root_accounts::SUCCESSOR.algorithm_id() { postfiat_types::root_accounts::ROOT_VERIFY_FEE } else { 0 }
+}
+
 pub fn required_account_reserve(address: &str) -> u64 {
     if address == FEE_COLLECTOR_ADDRESS {
         0
@@ -21,7 +25,7 @@ pub fn minimum_transfer_fee(transfer: &SignedTransfer) -> u64 {
     let byte_fee = u64::try_from(quanta)
         .unwrap_or(u64::MAX)
         .saturating_mul(TRANSFER_FEE_PER_QUANTUM);
-    MIN_TRANSFER_FEE.max(byte_fee)
+    MIN_TRANSFER_FEE.max(byte_fee).saturating_add(successor_verification_fee(&transfer.algorithm_id))
 }
 
 pub fn transfer_state_expansion_fee(ledger: &LedgerState, transfer: &SignedTransfer) -> u64 {
@@ -47,7 +51,7 @@ pub fn minimum_payment_v2_fee(payment: &SignedPaymentV2) -> u64 {
     let byte_fee = u64::try_from(quanta)
         .unwrap_or(u64::MAX)
         .saturating_mul(TRANSFER_FEE_PER_QUANTUM);
-    MIN_TRANSFER_FEE.max(byte_fee)
+    MIN_TRANSFER_FEE.max(byte_fee).saturating_add(successor_verification_fee(&payment.algorithm_id))
 }
 
 pub fn payment_v2_state_expansion_fee(ledger: &LedgerState, payment: &SignedPaymentV2) -> u64 {
@@ -73,18 +77,25 @@ pub fn minimum_asset_transaction_fee(transaction: &SignedAssetTransaction) -> u6
     let byte_fee = u64::try_from(quanta)
         .unwrap_or(u64::MAX)
         .saturating_mul(TRANSFER_FEE_PER_QUANTUM);
-    let verify_charge = match transaction.unsigned.operation {
+    let verify_charge = if let Some(auth) = &transaction.unsigned.root_business {
+        postfiat_types::root_accounts::ROOT_VERIFY_FEE + postfiat_types::root_accounts::approval_work(auth.everyday_approval.as_deref())
+    } else { match transaction.unsigned.operation {
         // First appointment also prepays a future protective edit.
         AssetTransactionOperation::AppointEverydayKey(_) => {
             2 * postfiat_types::root_accounts::ROOT_VERIFY_FEE
         }
-        AssetTransactionOperation::ReplaceEverydayKey(_)
-        | AssetTransactionOperation::SetFastPayGuard(_) => {
+        AssetTransactionOperation::RootPayment(ref op) => postfiat_types::root_accounts::ROOT_VERIFY_FEE + postfiat_types::root_accounts::approval_work(op.everyday_approval.as_deref()),
+        AssetTransactionOperation::ReplaceEverydayKey(ref op) => postfiat_types::root_accounts::ROOT_VERIFY_FEE + op.everyday_scheme.as_deref().map_or(0, successor_verification_fee),
+        AssetTransactionOperation::SetFastPayGuard(_) => {
             postfiat_types::root_accounts::ROOT_VERIFY_FEE
         }
+        _ => successor_verification_fee(&transaction.algorithm_id),
+    }};
+    let observer_work = match &transaction.unsigned.operation {
+        AssetTransactionOperation::VaultBridgeRedeemSettle(op) if op.withdrawal_observations.iter().any(|a| a.account_grant.is_some()) => op.account_observer_work(),
         _ => 0,
     };
-    MIN_TRANSFER_FEE.max(byte_fee).saturating_add(verify_charge)
+    MIN_TRANSFER_FEE.max(byte_fee).saturating_add(verify_charge).saturating_add(observer_work)
 }
 
 pub fn asset_transaction_state_expansion_fee(
@@ -92,6 +103,7 @@ pub fn asset_transaction_state_expansion_fee(
     transaction: &SignedAssetTransaction,
 ) -> u64 {
     match &transaction.unsigned.operation {
+        AssetTransactionOperation::RootPayment(op) if ledger.account(&op.recipient).is_none() => TRANSFER_ACCOUNT_CREATION_FEE,
         AssetTransactionOperation::AssetCreate(operation) => {
             let asset_id = match postfiat_types::issued_asset_id(
                 &transaction.unsigned.chain_id,
@@ -266,7 +278,13 @@ pub fn minimum_atomic_swap_leg_fee_for_ledger(
     transaction: &SignedAtomicSwapTransaction,
     leg: &AtomicSwapLeg,
 ) -> u64 {
-    minimum_atomic_swap_fee(transaction)
+    let witness = if leg.owner == transaction.unsigned.leg_0.owner { &transaction.authorization_0 } else { &transaction.authorization_1 };
+    let verification = match leg.root_authority {
+        Some(postfiat_types::SwapRootAuthority::Dual { .. }) => postfiat_types::root_accounts::ROOT_VERIFY_FEE + postfiat_types::root_accounts::approval_work(witness.everyday_approval.as_deref()),
+        Some(postfiat_types::SwapRootAuthority::Recovery { .. }) => postfiat_types::root_accounts::ROOT_VERIFY_FEE,
+        None => successor_verification_fee(&witness.algorithm_id),
+    };
+    minimum_atomic_swap_fee(transaction).saturating_add(verification)
         .saturating_add(atomic_swap_leg_state_expansion_fee(ledger, leg))
 }
 
@@ -279,7 +297,9 @@ pub fn minimum_escrow_transaction_fee(transaction: &SignedEscrowTransaction) -> 
     let byte_fee = u64::try_from(quanta)
         .unwrap_or(u64::MAX)
         .saturating_mul(TRANSFER_FEE_PER_QUANTUM);
-    MIN_TRANSFER_FEE.max(byte_fee)
+    let verify_fee = transaction.unsigned.root_business.as_ref().map_or_else(|| successor_verification_fee(&transaction.algorithm_id), |auth|
+        postfiat_types::root_accounts::ROOT_VERIFY_FEE + postfiat_types::root_accounts::approval_work(auth.everyday_approval.as_deref()));
+    MIN_TRANSFER_FEE.max(byte_fee).saturating_add(verify_fee)
 }
 
 pub fn escrow_transaction_state_expansion_fee(
@@ -288,14 +308,11 @@ pub fn escrow_transaction_state_expansion_fee(
 ) -> u64 {
     match &transaction.unsigned.operation {
         EscrowTransactionOperation::EscrowCreate(operation) => {
-            let escrow_id = match escrow_id(
-                &transaction.unsigned.chain_id,
-                &operation.owner,
-                transaction.unsigned.sequence,
-            ) {
-                Ok(escrow_id) => escrow_id,
-                Err(_) => return 0,
+            let object = match transaction.account_intent() {
+                Some(intent) => intent.object_id(b"postfiat.escrow.v2"),
+                None => escrow_id(&transaction.unsigned.chain_id, &operation.owner, transaction.unsigned.sequence),
             };
+            let Ok(escrow_id) = object else { return 0; };
             if ledger.escrow(&escrow_id).is_none() {
                 ESCROW_STATE_EXPANSION_FEE
             } else {
@@ -323,7 +340,9 @@ pub fn minimum_nft_transaction_fee(transaction: &SignedNftTransaction) -> u64 {
     let byte_fee = u64::try_from(quanta)
         .unwrap_or(u64::MAX)
         .saturating_mul(TRANSFER_FEE_PER_QUANTUM);
-    MIN_TRANSFER_FEE.max(byte_fee)
+    let verify_fee = transaction.unsigned.root_business.as_ref().map_or_else(|| successor_verification_fee(&transaction.algorithm_id), |auth|
+        postfiat_types::root_accounts::ROOT_VERIFY_FEE + postfiat_types::root_accounts::approval_work(auth.everyday_approval.as_deref()));
+    MIN_TRANSFER_FEE.max(byte_fee).saturating_add(verify_fee)
 }
 
 pub fn nft_transaction_state_expansion_fee(
@@ -368,7 +387,9 @@ pub fn minimum_offer_transaction_fee(transaction: &SignedOfferTransaction) -> u6
     let byte_fee = u64::try_from(quanta)
         .unwrap_or(u64::MAX)
         .saturating_mul(TRANSFER_FEE_PER_QUANTUM);
-    MIN_TRANSFER_FEE.max(byte_fee)
+    let verify_fee = transaction.unsigned.root_business.as_ref().map_or_else(|| successor_verification_fee(&transaction.algorithm_id), |auth|
+        postfiat_types::root_accounts::ROOT_VERIFY_FEE + postfiat_types::root_accounts::approval_work(auth.everyday_approval.as_deref()));
+    MIN_TRANSFER_FEE.max(byte_fee).saturating_add(verify_fee)
 }
 
 pub fn offer_transaction_state_expansion_fee(
@@ -607,11 +628,11 @@ fn apply_offer_operation(
                     "offer expiration_height must be greater than current block height".to_string(),
                 ));
             }
-            let offer_id = offer_id(
-                &genesis.chain_id,
-                &operation.owner,
-                transaction.unsigned.sequence,
-            )
+            let intent = transaction.account_intent();
+            let offer_id = match &intent {
+                Some(intent) => intent.object_id(b"postfiat.offer.v2"),
+                None => offer_id(&genesis.chain_id, &operation.owner, transaction.unsigned.sequence),
+            }
             .map_err(|error| ("bad_offer_id", error))?;
             if ledger.offer(&offer_id).is_some() {
                 return Err((
@@ -743,6 +764,8 @@ fn apply_offer_operation(
                     operation.expiration_height,
                 )
                 .map_err(|error| ("bad_offer", error))?;
+                offer.creation_intent = intent;
+                offer.offer_id.clone_from(&offer_id);
                 offer.original_taker_gets_amount = operation.taker_gets_amount;
                 offer.original_taker_pays_amount = operation.taker_pays_amount;
                 offer.reserve_paid = OFFER_OBJECT_RESERVE;

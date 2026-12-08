@@ -86,19 +86,47 @@ fn main() -> Result<()> {
     g.heartbeat_block_activation_height = Some(1);
     g.atomic_swap_activation_height = Some(1);
     let mode = std::env::args().nth(2);
+    let keyed_testnet = mode.as_deref() == Some("--keyed-testnet");
+    if keyed_testnet {
+        if let Some(chain_id) = std::env::args().nth(3) {
+            g.chain_id = chain_id;
+        }
+        g.ledger_engine_activation_height = Some(1);
+        g.ledger_engine_row_version = Some(1);
+        g.ordered_history_v2_activation_height = Some(1);
+        g.replicated_state_v2_activation_height = Some(0);
+        g.governance_bft_quorum_v1_activation_height = Some(1);
+        g.consensus_v2_timeout_qc_merge_activation_height = Some(1);
+        g.fastpay_recovery_v2_activation_height = Some(1);
+        g.block_clock_activation_height = Some(1);
+        g.orchard_ingress_binding_v1_activation_height = Some(1);
+        g.bridge_verification_activation_height = Some(1);
+        g.orchard_aware_bridge_claim_activation_height = Some(1);
+        g.pfusdc_source_series_activation_height = Some(1);
+        g.native_supply_atoms = Some(100_000_000_000_000_000);
+    }
     let short_lane = mode.as_deref() == Some("--external-lane");
     let full_workload = mode.as_deref() == Some("--external-lane-extended-ml");
     let lane_committee = match mode.as_deref() {
-        None => None,
+        None | Some("--keyed-testnet") => None,
         Some("--external-lane" | "--external-lane-extended" | "--external-lane-extended-ml") => Some(lane::configure(dir, &mut g)?),
         Some(_) => {
             return Err(
-                "expected --external-lane, --external-lane-extended or --external-lane-extended-ml after the output directory"
+                "expected --keyed-testnet, --external-lane, --external-lane-extended or --external-lane-extended-ml after the output directory"
                     .into(),
             )
         }
     };
-    let (gov, keys) = validator_registrations::register(&mut g)?;
+    let (gov, account_gov, keys) = validator_registrations::register_with_account_governor(&mut g)?;
+    signer_file(dir, "council-0-governance.json", "council-0", &gov)?;
+    if let Some(account_gov) = &account_gov {
+        signer_file(
+            dir,
+            "account-governor-0-governance.json",
+            "account-governor-0",
+            account_gov,
+        )?;
+    }
     let profile = g.validator_profile.as_ref().ok_or("missing profile")?;
     for (m, (active, emergency, link)) in profile.validators.iter().zip(&keys) {
         let id = &m.binding.validator_id;
@@ -109,6 +137,7 @@ fn main() -> Result<()> {
     write(dir, "genesis.json", &g)?;
     let chain = postfiat_execution::genesis_hash(&g);
     let domain = postfiat_mempool_dag::MempoolBatchDomain {
+        account_verification_units: None,
         chain_id: g.chain_id.clone(),
         genesis_hash: chain.clone(),
         protocol_version: g.protocol_version,

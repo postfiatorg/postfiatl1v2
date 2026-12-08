@@ -347,6 +347,7 @@ fn fixture(
         nonce[..8].copy_from_slice(&u64::try_from(index).expect("swap index").to_be_bytes());
         nonce[31] = 8;
         let intent = FastSwapIntentV1 {
+            owner_authorities: None,
             domain: committee.domain.clone(),
             policy_hash,
             rfq_hash: FastSwapRfqHashV1([7; 48]),
@@ -558,6 +559,7 @@ fn profiled_fastswap_six_process_quorum_replication_and_restart() {
     let accounts = [0, 1].map(|i| {
         let binding = bindings[i];
         WalletAccount::Appointed {
+            chain_hash: genesis.root_account_hash.unwrap(),
             backup: &backups[i],
             chain_id: &genesis.chain_id,
             genesis_hash: &genesis_hash,

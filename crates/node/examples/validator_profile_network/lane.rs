@@ -78,6 +78,7 @@ pub(super) fn bootstrap(
         .map(|v| v.validator_id.clone())
         .collect();
     let payload = FastSwapGovernanceBootstrapPayloadV1 {
+        issuer_approvals: vec![],
         committee,
         asset_rules: vec![],
         policies: vec![],

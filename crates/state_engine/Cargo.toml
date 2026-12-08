@@ -28,3 +28,6 @@ work-counts = []
 name = "growth"
 path = "examples/growth/main.rs"
 required-features = ["work-counts"]
+
+[lints]
+workspace = true

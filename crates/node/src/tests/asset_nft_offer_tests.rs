@@ -190,6 +190,7 @@
             ASSET_BURN_TRANSACTION_KIND,
             2,
             AssetTransactionOperation::AssetBurn(AssetBurnOperation {
+                orchard_delivery: None,
                 owner: recipient.clone(),
                 issuer: faucet_key.address.clone(),
                 asset_id: asset_id.clone(),
@@ -1536,6 +1537,7 @@
 
         let clawback_operation = AssetTransactionOperation::AssetClawback(
             AssetClawbackOperation {
+                owned_inputs: Vec::new(),
                 owner: holder.clone(),
                 issuer: faucet_key.address.clone(),
                 asset_id: asset_id.clone(),

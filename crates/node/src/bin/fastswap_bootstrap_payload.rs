@@ -426,6 +426,7 @@ fn build_payload(options: &Options) -> Result<BuiltPayload, String> {
     }
 
     let payload = FastSwapGovernanceBootstrapPayloadV1 {
+        issuer_approvals: Vec::new(),
         committee,
         asset_rules: rules,
         policies: vec![policy],

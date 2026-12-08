@@ -2245,11 +2245,42 @@ pub(super) fn verify_development_pq_payments(
     Ok(())
 }
 
+/// Charge transparent account signatures embedded in a shielded batch before proof verification.
+pub(super) fn shielded_account_work(batch: &ShieldedActionBatch) -> u64 {
+    use postfiat_types::root_accounts::{approval_work, everyday_work, ROOT, ROOT_VERIFY_FEE};
+    fn orchard_burn_work(tx: &postfiat_types::SignedAssetTransaction) -> u64 {
+        if tx.algorithm_id == ROOT.algorithm_id() {
+            ROOT_VERIFY_FEE
+                + approval_work(
+                    tx.unsigned
+                        .root_business
+                        .as_ref()
+                        .and_then(|auth| auth.everyday_approval.as_deref()),
+                )
+        } else {
+            everyday_work(&tx.algorithm_id)
+        }
+    }
+    batch
+        .actions
+        .iter()
+        .map(|action| match action {
+            ShieldedAction::OrchardDepositV1(p) => everyday_work(&p.funding_transfer.algorithm_id),
+            ShieldedAction::AssetOrchardIngressV1(p) => orchard_burn_work(&p.burn_transaction),
+            ShieldedAction::AssetOrchardIngressV2(p) => orchard_burn_work(&p.burn_transaction),
+            _ => 0,
+        })
+        .sum()
+}
+
 pub fn verify_shielded_action_batch_id(
     genesis: &Genesis,
     batch: &ShieldedActionBatch,
 ) -> io::Result<()> {
     pq_payment_fixture::check_batch_domain(genesis, batch)?;
+    if genesis.root_account_hash.is_some() {
+        crate::account_block_budget::check_total(genesis, 0, shielded_account_work(batch))?;
+    }
     verify_development_pq_payments(genesis, batch)?;
     if batch.atomic
         && (batch.actions.is_empty() || batch.actions.len() > atomic_action_limit(&batch.actions))
@@ -2475,6 +2506,7 @@ pub fn build_governance_action_batch_with_fastswap_bootstraps(
         ),
     )?;
     Ok(GovernanceActionBatch {
+        root_approval: None,
         validator_change: None,
         profile_approval: None,
         batch_id,
@@ -2735,6 +2767,26 @@ pub fn build_storage_commitment_cancellation_batch(
     Ok(batch)
 }
 
+fn verify_account_policy_batch_id(
+    genesis: &Genesis,
+    batch: &GovernanceActionBatch,
+) -> io::Result<()> {
+    let expected = genesis
+        .root_account_hash
+        .zip(batch.root_approval.as_ref())
+        .and_then(|(hash, approval)| {
+            let digest = hex_to_bytes(&genesis_hash(genesis)).ok()?.try_into().ok()?;
+            postfiat_types::root_accounts::account_policy_batch_id(hash, &digest, approval).ok()
+        });
+    if expected.as_ref() == Some(&batch.batch_id) {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "governance batch has no recognized actions",
+    ))
+}
+
 pub fn validator_change_batch_id(
     genesis: &Genesis,
     batch: &GovernanceActionBatch,
@@ -2896,6 +2948,9 @@ pub fn verify_governance_action_batch_id(
         && batch.storage_commitment_activations.is_empty()
         && batch.storage_commitment_cancellations.is_empty()
     {
+        if batch.root_approval.is_some() {
+            return verify_account_policy_batch_id(genesis, batch);
+        }
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "governance batch has no actions",
@@ -3167,6 +3222,9 @@ pub(super) fn verify_archived_governance_action_batch_id(
         && batch.storage_commitment_activations.is_empty()
         && batch.storage_commitment_cancellations.is_empty()
     {
+        if batch.root_approval.is_some() {
+            return verify_account_policy_batch_id(genesis, batch);
+        }
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "governance batch has no actions",
@@ -3459,6 +3517,7 @@ pub(super) fn mempool_batch_domain(genesis: &Genesis) -> MempoolBatchDomain {
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
         root_accounts: genesis.root_account_hash.is_some(),
+        account_verification_units: genesis.account_verification_units,
     }
 }
 
@@ -3890,6 +3949,11 @@ pub(super) fn verify_signed_governance_batch(
     proposal_slot: u64,
 ) -> io::Result<()> {
     if let Some(change) = &batch.validator_change {
+        if batch.root_approval.is_some() {
+            return Err(invalid_data(
+                "validator change cannot carry account root approval",
+            ));
+        }
         verify_validator_change_id(genesis, batch)?;
         return change
             .check_with_nonce(
@@ -3901,6 +3965,25 @@ pub(super) fn verify_signed_governance_batch(
             )
             .map_err(invalid_data);
     }
+    if batch.profile_approval.is_none() || batch.root_approval.is_some() {
+        crate::execution_actions::verify_account_governance(
+            genesis,
+            governance,
+            batch,
+            proposal_slot,
+        )
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    }
+    verify_governance_action_authorizations(genesis, governance, registry, batch, proposal_slot)
+}
+
+pub(super) fn verify_governance_action_authorizations(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+    registry: &ValidatorRegistry,
+    batch: &GovernanceActionBatch,
+    proposal_slot: u64,
+) -> io::Result<()> {
     for amendment in &batch.amendments {
         if let Some((_, message)) =
             crate::execution_actions::pq_governance_domain_rejection(amendment, Some(genesis))

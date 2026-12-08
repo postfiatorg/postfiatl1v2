@@ -246,7 +246,13 @@ impl SignedPftlSwapIntentV1 {
         if genesis.root_account_hash.is_none() {
             return self.verify();
         }
-        let scheme = genesis.account_signature_scheme(false);
+        let scheme = postfiat_types::root_accounts::everyday_scheme(&self.algorithm_id)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "unsupported swap principal scheme",
+                )
+            })?;
         if self.schema != PFTL_SWAP_SIGNED_INTENT_SCHEMA_V1
             || self.algorithm_id != scheme.algorithm_id()
             || self.intent.chain_id != genesis.chain_id
@@ -264,15 +270,21 @@ impl SignedPftlSwapIntentV1 {
         let ledger = store.read_ledger()?;
         let public = hex_to_bytes(&self.public_key_hex).map_err(invalid_data)?;
         let signature = hex_to_bytes(&self.signature_hex).map_err(invalid_data)?;
-        if !postfiat_execution::verify_lane_account(
-            &ledger,
-            &self.intent.principal,
-            &self.algorithm_id,
-            &public,
-            PFTL_SWAP_INTENT_SIGNATURE_CONTEXT_V1,
-            &self.intent.signing_bytes()?,
-            &signature,
-        ) {
+        let height = crate::next_block_height_from_chain_tip(&store, &genesis)?;
+        if !ledger.allows_appointment(scheme, height)
+            || ledger
+                .account(&self.intent.principal)
+                .is_some_and(|a| a.spending_guard_enabled())
+            || !postfiat_execution::verify_lane_account(
+                &ledger,
+                &self.intent.principal,
+                &self.algorithm_id,
+                &public,
+                PFTL_SWAP_INTENT_SIGNATURE_CONTEXT_V1,
+                &self.intent.signing_bytes()?,
+                &signature,
+            )
+        {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "invalid appointed swap principal",
@@ -339,7 +351,7 @@ pub fn sign_pftl_swap_intent_with_appointment(
     backup: &postfiat_rpc_sdk::root_accounts::EverydayBackup,
     intent: PftlSwapIntentV1,
 ) -> io::Result<SignedPftlSwapIntentV1> {
-    use postfiat_types::root_accounts::{everyday_lane_context, EVERYDAY};
+    use postfiat_types::root_accounts::everyday_lane_context;
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis()?;
     let key = backup
@@ -351,14 +363,20 @@ pub fn sign_pftl_swap_intent_with_appointment(
         .account(&intent.principal)
         .filter(|a| a.public_key_hex.as_ref() == Some(&public_key_hex))
         .and_then(|a| a.root_authority.as_ref())
-        .filter(|a| a.epoch > 0 && a.everyday_scheme == EVERYDAY.algorithm_id())
+        .filter(|a| a.epoch > 0 && a.everyday_scheme == key.scheme.algorithm_id())
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "wallet key is not the appointed PFTL principal",
             )
         })?;
-    if genesis.root_account_hash.is_none()
+    if !ledger.allows_appointment(
+        key.scheme,
+        crate::next_block_height_from_chain_tip(&store, &genesis)?,
+    ) || ledger
+        .account(&intent.principal)
+        .is_some_and(|a| a.spending_guard_enabled())
+        || genesis.root_account_hash.is_none()
         || intent.chain_id != genesis.chain_id
         || intent.genesis_hash != genesis_hash(&genesis)
         || intent.protocol_version != genesis.protocol_version
@@ -369,7 +387,7 @@ pub fn sign_pftl_swap_intent_with_appointment(
         ));
     }
     let signature = postfiat_crypto_provider::signature::sign(
-        EVERYDAY,
+        key.scheme,
         &key.private_key,
         &everyday_lane_context(PFTL_SWAP_INTENT_SIGNATURE_CONTEXT_V1, account.epoch),
         &intent.signing_bytes()?,
@@ -378,7 +396,7 @@ pub fn sign_pftl_swap_intent_with_appointment(
     Ok(SignedPftlSwapIntentV1 {
         schema: PFTL_SWAP_SIGNED_INTENT_SCHEMA_V1.into(),
         intent,
-        algorithm_id: EVERYDAY.algorithm_id().into(),
+        algorithm_id: key.scheme.algorithm_id().into(),
         public_key_hex,
         signature_hex: bytes_to_hex(&signature),
     })

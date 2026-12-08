@@ -999,7 +999,7 @@ mod root_profile_fastpay_tests {
     use postfiat_crypto_provider::{bytes_to_hex, hex_to_bytes, signature};
     use postfiat_execution::{
         execute_fastpay_recovery_decision_v2,
-        fastlane_primary::execute_fastlane_primary_transaction, genesis_hash,
+        fastlane_primary::execute_fastlane_primary_transaction_with_compatibility, genesis_hash,
         owned_deposit_object_id, owned_transfer_v3_signing_bytes, owned_unwrap_v3_signing_bytes,
         record_fastpay_recovery_reveal_v2, validate_owned_transfer_v3_admission,
         validate_owned_unwrap_v3_admission, FastPayRecoveryVerificationContext, OwnedTransferError,
@@ -1097,6 +1097,7 @@ mod root_profile_fastpay_tests {
     ) -> FastLanePrimaryTransactionV1 {
         let source_pk = source_key.restore().unwrap().public_key;
         let deposit = OwnedDepositV1 {
+            everyday_intent: None,
             domain: FastSwapChainDomainV1 {
                 chain_id: genesis.chain_id.clone(),
                 genesis_hash: FastSwapOpaqueHashV1(domain.genesis),
@@ -1114,6 +1115,7 @@ mod root_profile_fastpay_tests {
         };
         postfiat_rpc_sdk::wallet_sign_owned_deposit(
             postfiat_rpc_sdk::WalletAccount::Appointed {
+                chain_hash: domain.chain_hash,
                 backup: source_key,
                 owner: source.address,
                 epoch,
@@ -1153,6 +1155,8 @@ mod root_profile_fastpay_tests {
             .push(Account::new(root_addr.to_string(), 100_000, None));
         let sign_root_control = |operation: AssetTransactionOperation, sequence: u64, fee: u64| {
             let unsigned = UnsignedAssetTransaction {
+                everyday_intent: None,
+                root_business: None,
                 chain_id: domain.chain_id.clone(),
                 genesis_hash: bytes_to_hex(&domain.genesis),
                 protocol_version: domain.protocol_version,
@@ -1196,6 +1200,7 @@ mod root_profile_fastpay_tests {
                         account: root_addr.to_string(),
                         epoch: 1,
                         enabled: true,
+                        limit: None,
                     }),
                     2,
                     0,
@@ -1583,6 +1588,12 @@ mod root_profile_fastpay_tests {
         let guarded_pk = guarded_key.restore().unwrap().public_key;
         let unguarded_pk = unguarded_key.restore().unwrap().public_key;
 
+        let compat = postfiat_execution::AssetExecutionCompatibility::strict()
+            .with_account_profile(&genesis);
+        let run_deposit = |ledger: &mut LedgerState, tx: &FastLanePrimaryTransactionV1| {
+            execute_fastlane_primary_transaction_with_compatibility(ledger, tx, height, compat)
+        };
+
         // 1. Everyday-only deposit from guarded source: rejected, ledger unchanged.
         let everyday_only = build_owned_deposit_tx(
             &genesis,
@@ -1595,7 +1606,7 @@ mod root_profile_fastpay_tests {
             [1; 32],
         );
         let mut l1 = base.clone();
-        let r1 = execute_fastlane_primary_transaction(&mut l1, &everyday_only, height);
+        let r1 = run_deposit(&mut l1, &everyday_only);
         assert!(
             !r1.accepted && r1.code == "owned_deposit_rejected",
             "{r1:?}"
@@ -1608,14 +1619,29 @@ mod root_profile_fastpay_tests {
             unreachable!()
         };
         cosign_owned_deposit(&guarded_root, &domain, 2, signed).unwrap();
+        let root_only_sig = signed.signature[EVERYDAY.signature_len()..].to_vec();
         let mut l2 = base.clone();
-        let r2 = execute_fastlane_primary_transaction(&mut l2, &approved, height);
+        let r2 = run_deposit(&mut l2, &approved);
         assert!(r2.accepted && r2.code == "owned_deposit_applied", "{r2:?}");
         assert_eq!(l2.owned_objects.len(), 1);
         assert_eq!(
             l2.owned_objects[0].owner_address.as_deref(),
             Some(guarded_root.address.to_string().as_str())
         );
+
+        // 2b. Root-only deposit from guarded source (carrying the matching root signature alone): rejected, ledger unchanged.
+        let mut root_only = everyday_only.clone();
+        if let FastLanePrimaryOperationV1::OwnedDeposit { ref mut signed } = root_only.operation {
+            signed.algorithm_id = ROOT.algorithm_id().into();
+            signed.signature = root_only_sig;
+        }
+        let mut l2b = base.clone();
+        let r2b = run_deposit(&mut l2b, &root_only);
+        assert!(
+            !r2b.accepted && r2b.code == "owned_deposit_rejected",
+            "{r2b:?}"
+        );
+        assert_eq!(l2b, base);
 
         // 3. Unguarded source with a root tail: rejected, ledger unchanged.
         let mut unguarded_with_tail = build_owned_deposit_tx(
@@ -1635,7 +1661,7 @@ mod root_profile_fastpay_tests {
         };
         cosign_owned_deposit(&unguarded_root, &domain, 1, signed).unwrap();
         let mut l3 = base.clone();
-        let r3 = execute_fastlane_primary_transaction(&mut l3, &unguarded_with_tail, height);
+        let r3 = run_deposit(&mut l3, &unguarded_with_tail);
         assert!(
             !r3.accepted && r3.code == "owned_deposit_rejected",
             "{r3:?}"
@@ -1660,7 +1686,7 @@ mod root_profile_fastpay_tests {
             signed.signature.extend_from_slice(&tail);
         }
         let mut l4a = base.clone();
-        let r4a = execute_fastlane_primary_transaction(&mut l4a, &wrong_root, height);
+        let r4a = run_deposit(&mut l4a, &wrong_root);
         assert!(
             !r4a.accepted && r4a.code == "owned_deposit_rejected",
             "{r4a:?}"
@@ -1695,7 +1721,7 @@ mod root_profile_fastpay_tests {
             signed.signature.extend_from_slice(&epoch1_tail);
         }
         let mut l4b = base.clone();
-        let r4b = execute_fastlane_primary_transaction(&mut l4b, &wrong_epoch, height);
+        let r4b = run_deposit(&mut l4b, &wrong_epoch);
         assert!(
             !r4b.accepted && r4b.code == "owned_deposit_rejected",
             "{r4b:?}"
@@ -1731,7 +1757,7 @@ mod root_profile_fastpay_tests {
             signed.signature.extend_from_slice(&other_tail);
         }
         let mut l4c = base.clone();
-        let r4c = execute_fastlane_primary_transaction(&mut l4c, &wrong_nonce, height);
+        let r4c = run_deposit(&mut l4c, &wrong_nonce);
         assert!(
             !r4c.accepted && r4c.code == "owned_deposit_rejected",
             "{r4c:?}"
@@ -1747,7 +1773,7 @@ mod root_profile_fastpay_tests {
             .retired_schemes
             .insert(ROOT.algorithm_id().into(), height + 1);
         let before_l5 = l5_retired.clone();
-        let r5 = execute_fastlane_primary_transaction(&mut l5_retired, &approved, height);
+        let r5 = run_deposit(&mut l5_retired, &approved);
         assert!(
             !r5.accepted && r5.code == "owned_deposit_rejected",
             "{r5:?}"
@@ -1761,7 +1787,7 @@ mod root_profile_fastpay_tests {
             .unwrap()
             .retired_schemes
             .insert(ROOT.algorithm_id().into(), height + 2);
-        let r5_ok = execute_fastlane_primary_transaction(&mut l5_ok, &approved, height);
+        let r5_ok = run_deposit(&mut l5_ok, &approved);
         assert!(
             r5_ok.accepted && r5_ok.code == "owned_deposit_applied",
             "{r5_ok:?}"
@@ -1779,7 +1805,7 @@ mod root_profile_fastpay_tests {
             [3; 32],
         );
         let mut l6 = base;
-        let r6 = execute_fastlane_primary_transaction(&mut l6, &dest_guarded_only, height);
+        let r6 = run_deposit(&mut l6, &dest_guarded_only);
         assert!(r6.accepted && r6.code == "owned_deposit_applied", "{r6:?}");
         assert_eq!(l6.owned_objects.len(), 1);
         assert_eq!(
@@ -2314,6 +2340,7 @@ mod root_profile_fastpay_tests {
             .sequence;
         let public = key.restore().unwrap().public_key;
         let deposit_inner = OwnedDepositV1 {
+            everyday_intent: None,
             domain: FastSwapChainDomainV1 {
                 chain_id: genesis.chain_id.clone(),
                 genesis_hash: FastSwapOpaqueHashV1(domain.genesis),
@@ -2329,12 +2356,9 @@ mod root_profile_fastpay_tests {
             valid_through_height: 12,
             nonce: [17; 32],
         };
-        let object = OwnedObjectRef {
-            id: owned_deposit_object_id(&deposit_inner).unwrap(),
-            version: 1,
-        };
         let mut deposit = postfiat_rpc_sdk::wallet_sign_owned_deposit(
             postfiat_rpc_sdk::WalletAccount::Appointed {
+                chain_hash: domain.chain_hash,
                 backup: &key,
                 owner: root.address,
                 epoch: 2,
@@ -2349,6 +2373,10 @@ mod root_profile_fastpay_tests {
             unreachable!()
         };
         cosign_owned_deposit(&root, &domain, 2, signed).unwrap();
+        let object = OwnedObjectRef {
+            id: owned_deposit_object_id(&signed.deposit).unwrap(),
+            version: 1,
+        };
 
         let recovery = build_signed_reveal(
             &key,

@@ -251,6 +251,7 @@ fn transfer_fee_quote_runs_only_the_entries_before_a_plain_transfer() {
     };
     let faucet_quote = memo_quote(&faucet.address);
     let unsigned = UnsignedPaymentV2 {
+        everyday_intent: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(&genesis),
         protocol_version: genesis.protocol_version,

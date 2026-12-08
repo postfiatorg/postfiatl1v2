@@ -64,7 +64,16 @@ pub fn validate_fastlane_exit_with_accounts(
     accounts: Option<&LedgerState>,
     signed: &SignedFastLaneExitIntentV1,
 ) -> Result<FastLaneExitEffectsV1, FastLaneBridgeError> {
-    validate_fastlane_exit_authorization(state, accounts, signed)?;
+    validate_fastlane_exit_at_height(state, accounts, signed, None)
+}
+
+pub fn validate_fastlane_exit_at_height(
+    state: &FastLaneStateV1,
+    accounts: Option<&LedgerState>,
+    signed: &SignedFastLaneExitIntentV1,
+    first_effective_height: Option<u64>,
+) -> Result<FastLaneExitEffectsV1, FastLaneBridgeError> {
+    check_exit_authorization(state, accounts, signed, None, first_effective_height)?;
     let intent = &signed.intent;
     let mut total = 0_u64;
     for key in &intent.inputs {
@@ -145,7 +154,7 @@ pub fn validate_fastlane_exit_authorization(
     accounts: Option<&LedgerState>,
     signed: &SignedFastLaneExitIntentV1,
 ) -> Result<(), FastLaneBridgeError> {
-    check_exit_authorization(state, accounts, signed, None)
+    check_exit_authorization(state, accounts, signed, None, None)
 }
 
 /// Reissue a vote for the exact exit already recorded in the validator store.
@@ -163,7 +172,7 @@ pub fn validate_applied_fastlane_exit(
     {
         return Err(FastLaneBridgeError::ExitClaimMismatch);
     }
-    check_exit_authorization(state, accounts, signed, Some(effects))
+    check_exit_authorization(state, accounts, signed, Some(effects), None)
 }
 
 fn check_exit_authorization(
@@ -171,6 +180,7 @@ fn check_exit_authorization(
     accounts: Option<&LedgerState>,
     signed: &SignedFastLaneExitIntentV1,
     applied: Option<&FastLaneExitEffectsV1>,
+    height: Option<u64>,
 ) -> Result<(), FastLaneBridgeError> {
     let intent = &signed.intent;
     if intent.committee != state.committee
@@ -192,7 +202,7 @@ fn check_exit_authorization(
                 }
                 None => inputs_name_owner(state, intent.inputs.iter(), &intent.owner_address),
             }
-            || !crate::fastswap::verify_lane_authority(
+            || !crate::fastswap::verify_object_authority(
                 ledger,
                 &intent.owner_address,
                 &signed.algorithm_id,
@@ -200,6 +210,7 @@ fn check_exit_authorization(
                 FASTLANE_EXIT_CONTEXT_V1,
                 &canonical,
                 &signed.signature,
+                height,
                 applied.is_some(),
             )
         {
@@ -484,24 +495,65 @@ pub fn execute_fastlane_deposit_with_compatibility(
     let root_accounts_active =
         compatibility.root_accounts_active || ledger.everyday_key_owners.is_some();
     let deposit = &signed.deposit;
+    if !crate::everyday_intent_matches(
+        deposit.everyday_intent,
+        compatibility.deposit_account_hash,
+        ledger,
+        &deposit.source_address,
+        &signed.algorithm_id,
+    ) {
+        return Err(FastLaneBridgeError::InvalidSignature);
+    }
+
     if &deposit.domain != expected_domain {
         return Err(FastLaneBridgeError::DomainMismatch);
     }
     if deposit.amount_atoms == 0 || deposit.fee_pft == 0 {
         return Err(FastLaneBridgeError::ZeroAmount);
     }
+    let root_debit = if signed.algorithm_id == postfiat_types::root_accounts::ROOT.algorithm_id() {
+        let hash = compatibility
+            .deposit_account_hash
+            .filter(|_| cfg!(feature = "new-devnet-accounts"))
+            .ok_or(FastLaneBridgeError::InvalidSignature)?;
+        Some(
+            crate::deposit_authority::VerifiedDeposit::verify(
+                hash,
+                ledger,
+                &deposit.source_address,
+                &deposit.source_pubkey,
+                &deposit
+                    .signing_bytes()
+                    .map_err(|_| FastLaneBridgeError::Codec)?,
+                &signed.signature,
+                finalized_height,
+                deposit.sequence,
+                deposit.fee_pft,
+            )
+            .ok_or(FastLaneBridgeError::InvalidSignature)?,
+        )
+    } else {
+        None
+    };
     if root_accounts_active {
-        if !crate::verify_lane_account(
-            ledger,
-            &deposit.source_address,
-            &signed.algorithm_id,
-            &deposit.source_pubkey,
-            FASTLANE_DEPOSIT_CONTEXT_V1,
-            &deposit
-                .signing_bytes()
-                .map_err(|_| FastLaneBridgeError::Codec)?,
-            &signed.signature,
-        ) {
+        if root_debit.is_none()
+            && (!postfiat_types::root_accounts::everyday_scheme(&signed.algorithm_id)
+                .is_some_and(|s| ledger.allows_appointment(s, finalized_height))
+                || ledger
+                    .account(&deposit.source_address)
+                    .is_some_and(|a| a.spending_guard_enabled())
+                || !crate::verify_lane_account(
+                    ledger,
+                    &deposit.source_address,
+                    &signed.algorithm_id,
+                    &deposit.source_pubkey,
+                    FASTLANE_DEPOSIT_CONTEXT_V1,
+                    &deposit
+                        .signing_bytes()
+                        .map_err(|_| FastLaneBridgeError::Codec)?,
+                    &signed.signature,
+                ))
+        {
             return Err(FastLaneBridgeError::InvalidSignature);
         }
     } else {
@@ -556,7 +608,7 @@ pub fn execute_fastlane_deposit_with_compatibility(
                 || permit.asset_id != deposit.asset_id
                 || !crate::fastswap::permit_owner_matches(
                     Some(ledger),
-                    &permit.owner_pubkey,
+                    permit,
                     &deposit.destination_owner_pubkey,
                     owner_address.as_deref().unwrap_or(""),
                 )
@@ -596,9 +648,14 @@ pub fn execute_fastlane_deposit_with_compatibility(
             return Err(FastLaneBridgeError::TrustlineUnauthorized);
         }
     }
-    let deposit_id = deposit
-        .deposit_id()
-        .map_err(|_| FastLaneBridgeError::Codec)?;
+    let deposit_id = match &root_debit {
+        Some(verified) => {
+            postfiat_types::FastSwapDepositIdV1(verified.object_id(b"postfiat.fastlane-deposit.v2"))
+        }
+        None => deposit
+            .deposit_id()
+            .map_err(|_| FastLaneBridgeError::Codec)?,
+    };
     if ledger
         .fast_lane_deposit_receipts
         .iter()
@@ -612,13 +669,14 @@ pub fn execute_fastlane_deposit_with_compatibility(
         .account_position(&deposit.source_address)
         .ok_or(FastLaneBridgeError::AccountMissing)?;
     let account = &next.accounts[account_index];
-    if account.sequence.checked_add(1) != Some(deposit.sequence) {
+    if root_debit.is_none() && account.sequence.checked_add(1) != Some(deposit.sequence) {
         return Err(FastLaneBridgeError::InvalidSequence);
     }
-    if account
-        .public_key_hex
-        .as_ref()
-        .is_some_and(|value| value != &bytes_to_hex(&deposit.source_pubkey))
+    if root_debit.is_none()
+        && account
+            .public_key_hex
+            .as_ref()
+            .is_some_and(|value| value != &bytes_to_hex(&deposit.source_pubkey))
     {
         return Err(FastLaneBridgeError::SourceKeyMismatch);
     }
@@ -632,7 +690,9 @@ pub fn execute_fastlane_deposit_with_compatibility(
             .balance
             .checked_sub(debit)
             .ok_or(FastLaneBridgeError::InsufficientBalance)?;
-        account.sequence = deposit.sequence;
+        if root_debit.is_none() {
+            account.sequence = deposit.sequence;
+        }
     } else {
         let asset_id_hex = bytes_to_hex(&deposit.asset_id.0);
         let definition = next
@@ -668,7 +728,37 @@ pub fn execute_fastlane_deposit_with_compatibility(
             .balance
             .checked_sub(deposit.fee_pft)
             .ok_or(FastLaneBridgeError::InsufficientBalance)?;
-        account.sequence = deposit.sequence;
+        if root_debit.is_none() {
+            account.sequence = deposit.sequence;
+        }
+    }
+    if root_accounts_active {
+        let account = &mut next.accounts[account_index];
+        if account.balance < crate::ACCOUNT_RESERVE {
+            return Err(FastLaneBridgeError::InsufficientBalance);
+        }
+        if let Some(verified) = root_debit {
+            verified.commit(account, finalized_height, deposit.sequence);
+        } else {
+            let auth = account
+                .root_authority
+                .as_mut()
+                .ok_or(FastLaneBridgeError::SourceKeyMismatch)?;
+            let native = u128::from(deposit.fee_pft)
+                + if deposit.asset_id == FastAssetIdV1::native_pft() {
+                    u128::from(deposit.amount_atoms)
+                } else {
+                    0
+                };
+            auth.spending = auth
+                .spending
+                .after_debit(
+                    finalized_height,
+                    compatibility.account_window_blocks,
+                    native,
+                )
+                .map_err(|_| FastLaneBridgeError::InsufficientBalance)?;
+        }
     }
     add_reserve(
         &mut next.fast_lane_reserves,
@@ -1004,6 +1094,7 @@ mod tests {
             vec![line],
         );
         let mut permit = FastHolderPermitV1 {
+            recovery_address: None,
             permit_id: FastHolderPermitIdV1::ZERO,
             asset_id,
             owner_pubkey: owner.public_key.clone(),
@@ -1013,6 +1104,7 @@ mod tests {
         };
         permit.permit_id = permit.computed_id().expect("permit id");
         let deposit = postfiat_types::FastLaneDepositV1 {
+            everyday_intent: None,
             domain: domain(),
             source_address: owner_address,
             source_pubkey: owner.public_key.clone(),
@@ -1105,6 +1197,7 @@ mod tests {
         }]);
         let before = ledger.clone();
         let deposit = postfiat_types::FastLaneDepositV1 {
+            everyday_intent: None,
             domain: domain(),
             source_address: address,
             source_pubkey: owner.public_key,
@@ -1224,6 +1317,8 @@ mod tests {
                 let a = root_ledger.account_mut(&root).unwrap();
                 a.public_key_hex = Some(bytes_to_hex(&signer.public_key));
                 a.root_authority = Some(postfiat_types::RootAuthority {
+                    root_sequence: None,
+                    spending: Default::default(),
                     epochs: Vec::new(),
                     free_edit: false,
                     protection_fees: 0,
@@ -1373,6 +1468,8 @@ mod tests {
         );
         let mut account = Account::new(&owner, 100, Some(bytes_to_hex(&current.public_key)));
         account.root_authority = Some(postfiat_types::RootAuthority {
+            root_sequence: None,
+            spending: Default::default(),
             epochs: Vec::new(),
             free_edit: false,
             protection_fees: 0,

@@ -50,6 +50,7 @@ fn recipient_format_signed_transfer(
     sequence: u64,
 ) -> SignedTransfer {
     let unsigned = UnsignedTransfer {
+        everyday_intent: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
@@ -80,6 +81,7 @@ fn recipient_format_signed_payment_v2(
     sequence: u64,
 ) -> SignedPaymentV2 {
     let unsigned = UnsignedPaymentV2 {
+        everyday_intent: None,
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(genesis),
         protocol_version: genesis.protocol_version,
@@ -149,7 +151,10 @@ fn mempool_admission_rejects_malformed_recipients_without_governance_activation(
             "pfpaymentv2recipient0000000000000001".to_string(),
             "invalid_recipient_address",
         ),
-        (format!("PF{}", &valid_recipient[2..]), "invalid_recipient_address"),
+        (
+            format!("PF{}", &valid_recipient[2..]),
+            "invalid_recipient_address",
+        ),
         (
             recipient_format_wrong_checksum(&valid_recipient),
             "invalid_recipient_checksum",
@@ -169,7 +174,10 @@ fn mempool_admission_rejects_malformed_recipients_without_governance_activation(
         .expect_err("malformed transfer recipient admitted");
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{to}");
         let message = error.to_string();
-        assert!(message.starts_with(&format!("{expected_code}: transfer.to")), "{message}");
+        assert!(
+            message.starts_with(&format!("{expected_code}: transfer.to")),
+            "{message}"
+        );
         assert_eq!(recipient_address_error_code(&message), Some(*expected_code));
 
         let payment =
@@ -189,8 +197,13 @@ fn mempool_admission_rejects_malformed_recipients_without_governance_activation(
     assert!(mempool.pending.is_empty());
     assert!(mempool.pending_payment_v2.is_empty());
 
-    let valid =
-        recipient_format_signed_transfer(&genesis, &key_file, &valid_recipient, fee, quote.sequence);
+    let valid = recipient_format_signed_transfer(
+        &genesis,
+        &key_file,
+        &valid_recipient,
+        fee,
+        quote.sequence,
+    );
     let admitted = submit_signed_transfer_json_to_mempool(SignedTransferJsonSubmitOptions {
         data_dir: data_dir.clone(),
         signed_transfer_json: serde_json::to_string(&valid).expect("transfer json"),
@@ -211,10 +224,11 @@ fn recipient_format_activation_amendment_is_scheduled_once_and_never_retroactive
         .expect("non-future activation accepted");
         assert_eq!(code, "invalid_recipient_format_v2_activation_height");
     }
-    assert!(
-        governance_amendment_lifecycle_rejection(&recipient_format_amendment(101), block_height)
-            .is_none()
-    );
+    assert!(governance_amendment_lifecycle_rejection(
+        &recipient_format_amendment(101),
+        block_height
+    )
+    .is_none());
 
     let mut governance = GovernanceState::new(1);
     assert_eq!(
@@ -226,7 +240,10 @@ fn recipient_format_activation_amendment_is_scheduled_once_and_never_retroactive
     );
     governance.apply(recipient_format_amendment(500));
     governance.apply(recipient_format_amendment(900));
-    assert_eq!(governance.recipient_format_v2_activation_height(), Some(500));
+    assert_eq!(
+        governance.recipient_format_v2_activation_height(),
+        Some(500)
+    );
     assert_eq!(
         governance_amendment_current_value(
             &governance,
@@ -276,7 +293,8 @@ fn recipient_format_rule_gates_live_execution_and_archive_replay_identically() {
         recipient_format_signed_transfer(&genesis, &sender_key_file, malformed, fee, 1);
     let malformed_payment =
         recipient_format_signed_payment_v2(&genesis, &sender_key_file, malformed, fee, 3);
-    let valid_transfer = recipient_format_signed_transfer(&genesis, &sender_key_file, &valid, fee, 2);
+    let valid_transfer =
+        recipient_format_signed_transfer(&genesis, &sender_key_file, &valid, fee, 2);
     let mut batch = TransactionBatch::new(
         "recipient-format-batch",
         vec![malformed_transfer.clone(), valid_transfer.clone()],
@@ -319,7 +337,7 @@ fn recipient_format_rule_gates_live_execution_and_archive_replay_identically() {
             &batch,
             &block,
             governance,
-            &[],
+            &crate::ShieldedState::empty(),
         )
         .expect("archive replay");
         (receipts, replay_ledger)
@@ -327,7 +345,10 @@ fn recipient_format_rule_gates_live_execution_and_archive_replay_identically() {
 
     // Without the amendment the rule never applies, at any height.
     let (legacy_receipts, legacy_ledger) = run_live(&legacy_governance, activation + 1_000);
-    assert!(legacy_receipts.iter().all(|receipt| receipt.accepted), "{legacy_receipts:?}");
+    assert!(
+        legacy_receipts.iter().all(|receipt| receipt.accepted),
+        "{legacy_receipts:?}"
+    );
     assert!(legacy_ledger.account(malformed).is_some());
     assert_eq!(
         run_replay(&legacy_governance, activation + 1_000),
@@ -351,9 +372,15 @@ fn recipient_format_rule_gates_live_execution_and_archive_replay_identically() {
     assert_eq!(active_receipts[2].code, "invalid_recipient_address");
     // The valid transfer was signed with sequence 2, so it now fails on
     // sequence: the rejected transfer did not consume sequence 1.
-    assert_eq!(active_receipts[1].code, "bad_sequence", "{active_receipts:?}");
+    assert_eq!(
+        active_receipts[1].code, "bad_sequence",
+        "{active_receipts:?}"
+    );
     assert!(active_ledger.account(malformed).is_none());
-    assert_eq!(active_ledger, ledger, "rejections must not mutate the ledger");
+    assert_eq!(
+        active_ledger, ledger,
+        "rejections must not mutate the ledger"
+    );
     assert_eq!(
         run_replay(&scheduled_governance, activation),
         (active_receipts, active_ledger)
@@ -421,9 +448,45 @@ fn orchard_deposit_funding_transfer_stays_on_plain_execute_transfer() {
         let mut accounts = ledger.clone();
         let mut shielded = ShieldedState::empty();
         let before = shielded.clone();
-        let receipt = crate::execution_actions::execute_orchard_deposit_shielded_action(&root_genesis, &mut accounts, &mut shielded, "launch", 0,
-            &OrchardDepositActionPayload { action_json: String::new(), funding_transfer: funding.clone(), amount: 64, fee: 0, policy_id: String::new(), disclosure_hash: String::new() });
+        let receipt = crate::execution_actions::execute_orchard_deposit_shielded_action(
+            &root_genesis,
+            &mut accounts,
+            &mut shielded,
+            "launch",
+            0,
+            &OrchardDepositActionPayload {
+                action_json: String::new(),
+                funding_transfer: funding.clone(),
+                amount: 64,
+                fee: 0,
+                policy_id: String::new(),
+                disclosure_hash: String::new(),
+            },
+        );
         assert_eq!(receipt.code, "orchard_private_pool_disabled_at_launch");
+        assert_eq!((receipt.fee_charged, receipt.fee_burned), (0, 0));
+        let dir = unique_test_dir("native-orchard-launch");
+        let store = NodeStore::new(&dir);
+        let governor = postfiat_rpc_sdk::root_accounts::GovernanceBackup::generate().unwrap();
+        root_genesis.account_governance = Some(postfiat_types::root_accounts::GovernanceRoster {
+            members: vec![governor.member("governor".into())],
+            threshold: 1,
+        });
+        let _ = crate::tests::fastpay_account_epoch::registrations::register(&mut root_genesis)
+            .unwrap();
+        store
+            .init(&root_genesis, &NodeState::initialized("fixture"))
+            .unwrap();
+        let output = dir.join("deposit.batch");
+        let err = create_orchard_deposit_action_batch(OrchardDepositActionBatchOptions {
+            data_dir: dir.clone(),
+            deposit_file: dir.join("unopened.input"),
+            batch_file: output.clone(),
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!output.exists());
+        fs::remove_dir_all(dir).unwrap();
         assert!(receipt.message.contains("private pool launch setting"));
         assert_eq!(accounts, ledger);
         assert_eq!(shielded, before);

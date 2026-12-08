@@ -87,6 +87,8 @@ mod private_action_six_validator_tests {
         let mut fee = 1;
         for _ in 0..8 {
             let unsigned = UnsignedAssetTransaction {
+                everyday_intent: None,
+                root_business: None,
                 chain_id: genesis.chain_id.clone(),
                 genesis_hash: postfiat_execution::genesis_hash(genesis),
                 protocol_version: genesis.protocol_version,
@@ -494,6 +496,7 @@ mod private_action_six_validator_tests {
             genesis_hash: postfiat_execution::genesis_hash(&genesis),
             protocol_version: genesis.protocol_version,
             root_accounts: genesis.root_account_hash.is_some(),
+            account_verification_units: genesis.account_verification_units,
         };
         let setup = postfiat_mempool_dag::build_mixed_transaction_batch_with_assets(
             &domain,

@@ -185,6 +185,46 @@ trait Scalar: Serialize + DeserializeOwned {}
 impl Scalar for u64 {}
 impl Scalar for crate::FastPayRecoveryPolicyV1 {}
 impl Scalar for crate::SolanaRouteState {}
+impl Scalar for crate::root_accounts::ScheduledAccountParameters {}
+impl Scalar for crate::root_accounts::ScheduledLaneControl {}
+
+fn root_scalar_all<T: Scalar>(value: &Option<T>, tag: u8, out: &mut Rows) -> io::Result<()> {
+    if let Some(v) = value {
+        if !cfg!(feature = "new-devnet-accounts") {
+            return Err(bad("root account rows require new-devnet-accounts"));
+        }
+        out.insert(vec![tag], encode(v)?);
+    }
+    Ok(())
+}
+
+fn root_scalar_restore<T: Scalar>(
+    slot: &mut Option<T>,
+    suffix: &[u8],
+    value: &[u8],
+) -> io::Result<()> {
+    if !cfg!(feature = "new-devnet-accounts") {
+        return Err(bad("root account rows require new-devnet-accounts"));
+    }
+    if !suffix.is_empty() {
+        return Err(bad("invalid ledger option key"));
+    }
+    *slot = Some(read(value)?);
+    Ok(())
+}
+
+fn root_scalar_changes<T: Scalar>(
+    value: &Option<T>,
+    tag: u8,
+    mirror: &Mirror,
+    out: &mut Changes,
+) -> io::Result<()> {
+    if value.is_some() && !cfg!(feature = "new-devnet-accounts") {
+        return Err(bad("root account rows require new-devnet-accounts"));
+    }
+    mirror.compare(vec![tag], value.as_ref().map(encode).transpose()?, out);
+    Ok(())
+}
 
 impl<T: Scalar> Field for Option<T> {
     fn all(&self, tag: u8, out: &mut Rows) -> io::Result<()> {
@@ -378,19 +418,22 @@ impl Mirror {
 macro_rules! schema {
     (
         certificates { $($meta:literal => $owner:ident,)* }
+        root_scalar { $($rtag:literal => $rfield:ident,)* }
         $($kind:ident { $($tag:literal => $field:ident,)* })*
     ) => {
         pub const FIELDS: &[(u8, &str, &str)] = &[
             (certificates::BODY, "fastpay_certificate", "certificate"),
             $(($meta, stringify!($owner), "certified vector"),)*
+            $(($rtag, stringify!($rfield), "root_scalar"),)*
             $($(($tag, stringify!($field), stringify!($kind)),)*)*
         ];
 
         pub fn entries(ledger: &LedgerState) -> io::Result<Rows> {
             // No rest pattern: a new LedgerState field breaks this build.
-            let LedgerState { $($owner,)* $($($field,)*)* } = ledger;
+            let LedgerState { $($owner,)* $($rfield,)* $($($field,)*)* } = ledger;
             let mut rows = Rows::new();
             $($($field.all($tag, &mut rows)?;)*)*
+            $(root_scalar_all($rfield, $rtag, &mut rows)?;)*
             $($owner.all($meta, &mut rows)?;)*
             order::all(ledger,&mut rows)?;
             Ok(rows)
@@ -405,6 +448,7 @@ macro_rules! schema {
                     $(
                         $meta => certificates::restore(&mut ledger.$owner, suffix, v, rows)?,
                     )*
+                    $($rtag => root_scalar_restore(&mut ledger.$rfield, suffix, v)?,)*
                     $($($tag => ledger.$field.restore(suffix, v)?,)*)*
                     certificates::BODY => {}
                     tag if order::is_order_tag(tag) => {}
@@ -426,6 +470,7 @@ macro_rules! schema {
         fn changes(ledger: &LedgerState, mirror: &Mirror) -> io::Result<Changes> {
             let mut delta = Changes::new();
             $($(ledger.$field.changes($tag, mirror, &mut delta)?;)*)*
+            $(root_scalar_changes(&ledger.$rfield, $rtag, mirror, &mut delta)?;)*
             $(ledger.$owner.changes($meta, mirror, &mut delta)?;)*
             certificates::remove_unreferenced(ledger, mirror, &mut delta)?;
             order::changes(ledger,mirror,&mut delta)?;
@@ -446,6 +491,11 @@ schema! {
     certificates {
         30 => fastpay_recovery_reveals,
         31 => fastpay_version_fences,
+    }
+    root_scalar {
+        57 => everyday_retirement_height,
+        58 => account_parameters,
+        59 => scheduled_lane_control,
     }
     vector {
         1 => accounts,

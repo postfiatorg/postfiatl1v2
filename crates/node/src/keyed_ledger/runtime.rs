@@ -446,11 +446,29 @@ impl Runtime {
     fn schedule_cut(&mut self, store: &NodeStore, path: &Path) -> io::Result<()> {
         let height = self.domains.history.count;
         let installed = self.db.installed_height();
+        let target = (height / 256 * 256).max(1);
         if height == 0
             || self.active_cut().is_some()
             || store.require_engine_writer().is_err()
-            || (!self.needs_restart_anchor && installed >= (height / 256 * 256).max(1))
+            || (!self.needs_restart_anchor && installed >= target)
         {
+            return Ok(());
+        }
+        // When a sibling process (such as `rpc-serve` or a `postfiat-node rpc`
+        // child) opens the engine while a background cut is in flight, `PARKED`
+        // invalidates that cut before `finish_checkpoint` can run. Fall back to
+        // a synchronous cut once the WAL falls behind so `CURRENT` always
+        // advances and restart replay stays bounded.
+        let sync_fallback = (installed == 0 && height >= 4)
+            || (installed < target && height.saturating_sub(target) >= 64)
+            || (self.needs_restart_anchor && height.saturating_sub(installed) >= 4);
+        if sync_fallback {
+            if let Err(e) = self.install_cut(store) {
+                if e.kind() != io::ErrorKind::WouldBlock {
+                    eprintln!("synchronous checkpoint fallback: {e}");
+                    self.check_publication_on_open = true;
+                }
+            }
             return Ok(());
         }
         let capture = match self.capture(store) {
@@ -676,6 +694,15 @@ fn with_runtime<T>(
     genesis: &Genesis,
     run: impl FnOnce(&mut Runtime) -> io::Result<T>,
 ) -> io::Result<T> {
+    with_runtime_inner(store, genesis, false, run)
+}
+
+fn with_runtime_inner<T>(
+    store: &NodeStore,
+    genesis: &Genesis,
+    allow_cut: bool,
+    run: impl FnOnce(&mut Runtime) -> io::Result<T>,
+) -> io::Result<T> {
     // All callers acquire redb before the engine. The lease lasts through
     // catch-up, which also uses redb to authenticate the receipt occurrences.
     let _redb = store.transactional_store()?;
@@ -705,13 +732,19 @@ fn with_runtime<T>(
         }
         runtime.catch_up(store)?;
         let result = run(runtime)?;
-        runtime.schedule_cut(store, &path)?;
+        if allow_cut {
+            runtime.schedule_cut(store, &path)?;
+        }
         Ok(result)
     })
 }
 
 pub fn parent(store: &NodeStore, genesis: &Genesis) -> io::Result<Arc<LedgerState>> {
-    with_runtime(store, genesis, |runtime| Ok(runtime.ledger.clone()))
+    with_runtime_inner(store, genesis, false, |runtime| Ok(runtime.ledger.clone()))
+}
+
+pub(crate) fn commit_parent(store: &NodeStore, genesis: &Genesis) -> io::Result<Arc<LedgerState>> {
+    with_runtime_inner(store, genesis, true, |runtime| Ok(runtime.ledger.clone()))
 }
 
 #[cfg(test)]
@@ -720,6 +753,22 @@ pub(crate) fn durable_view(
     genesis: &Genesis,
 ) -> io::Result<postfiat_state_engine::View> {
     with_runtime(store, genesis, |runtime| runtime.db.view())
+}
+
+#[cfg(test)]
+pub(crate) fn installed_height_for_test(store: &NodeStore, genesis: &Genesis) -> io::Result<u64> {
+    with_runtime(store, genesis, |runtime| Ok(runtime.db.installed_height()))
+}
+
+#[cfg(test)]
+pub(crate) fn has_active_cut_for_test(path: &Path) -> io::Result<bool> {
+    let path = std::fs::canonicalize(path)?;
+    Ok(STORES
+        .lock()
+        .unwrap()
+        .get(&path)
+        .and_then(Runtime::active_cut)
+        .is_some())
 }
 
 pub(crate) fn prepare_commit(
@@ -1105,6 +1154,12 @@ mod tests {
             vault_bridge_route_profiles: _,
             storage_commitment_activations: _,
             storage_commitment_cancellations: _,
+            everyday_retirement_height: _,
+            account_parameters: _,
+            scheduled_lane_control: _,
+            account_governance_roster: _,
+            scheduled_account_roster: _,
+            account_governance_nonce: _,
             amendments: _,
         } = &domains.governance;
         let ValidatorRegistry { validators: _ } = &domains.registry;

@@ -129,6 +129,25 @@ The gate list and history are in the completed
 [storage milestone](../plans/completed/storage-scaling-milestone.md) and the
 [Storage Scaling Fix specification](storage-scaling-fix-spec.md).
 
+## Keyed state engine (`crates/state_engine`)
+
+Alongside transactional `redb`, `main` includes the standalone keyed state
+engine (`crates/state_engine`, integrated into `crates/storage` under the
+`ledger-engine` feature and into `crates/node` under `keyed-ledger`):
+
+- **Authenticated key/value state:** Every row is authenticated with a local
+  32-byte seal key and folded into a deterministic SHA3-384 Merkle tree
+  (wrapped SBK1 root).
+- **WAL segments and `PFCHK3` checkpoints:** Blocks append to synced WAL
+  segments (`submit(height, id, evidence)`), and background workers compact
+  closed segments into immutable `archive/` evidence plus path-ordered `PFCHK3`
+  checkpoints without blocking active writes.
+- **Rollback detection and recovery:** Supports optional failure-independent
+  witnesses for rollback checks, full reopen verification from pinned genesis
+  or an authenticated anchor, and local checkpoint export/import.
+- See `crates/state_engine/README.md` and `crates/storage/README.md` in the
+  repository for operational APIs and growth qualification commands.
+
 ## FastPay hot-path sidecars and commit-time WAL pruning
 
 Because `redb` enforces single-writer access and opening the database file on

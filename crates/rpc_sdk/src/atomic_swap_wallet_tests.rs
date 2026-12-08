@@ -18,6 +18,8 @@ fn wallet_dual_signs_exact_atomic_quote_without_exposing_a_balance_row_operation
         expires_at_height: 99,
         swap_nonce: "dd".repeat(48),
         leg_0: postfiat_types::AtomicSwapLeg {
+            everyday_intent: None,
+            root_authority: None,
             owner: owner_0.address.clone(),
             recipient: owner_1.address.clone(),
             issuer: format!("pf{}", "33".repeat(20)),
@@ -27,6 +29,8 @@ fn wallet_dual_signs_exact_atomic_quote_without_exposing_a_balance_row_operation
             fee: 22,
         },
         leg_1: postfiat_types::AtomicSwapLeg {
+            everyday_intent: None,
+            root_authority: None,
             owner: owner_1.address.clone(),
             recipient: owner_0.address.clone(),
             issuer: format!("pf{}", "44".repeat(20)),
@@ -106,6 +110,7 @@ fn wallet_dual_signs_exact_atomic_quote_without_exposing_a_balance_row_operation
         let genesis = "aa".repeat(48);
         let owners = [RootAddress([1; 32]), RootAddress([2; 32])];
         let signers = [0,1].map(|i| WalletAccount::Appointed {
+            chain_hash: postfiat_types::root_accounts::ChainHash::Sha3_384,
             backup: &backups[i], owner: owners[i], chain_id: "postfiat-local", genesis_hash: &genesis,
             protocol_version: 1, epoch: i as u64 + 2,
         });
@@ -124,6 +129,10 @@ fn wallet_dual_signs_exact_atomic_quote_without_exposing_a_balance_row_operation
         rooted.leg_0.owner.clone_from(&tx.leg_0.owner);
         rooted.leg_1.owner.clone_from(&tx.leg_1.owner);
         let signed = wallet_sign_atomic_swap_from_quote(signers[0], signers[1], &request, &rooted).unwrap();
+        let second = wallet_sign_atomic_swap_from_quote(signers[0], signers[1], &request, &rooted).unwrap();
+        assert_ne!(signed.authorization_0.signature_hex, second.authorization_0.signature_hex);
+        assert_ne!(signed.authorization_1.signature_hex, second.authorization_1.signature_hex);
+        assert_eq!(atomic_swap_transaction_tx_id(&signed), atomic_swap_transaction_tx_id(&second));
         for (i, auth) in [&signed.authorization_0, &signed.authorization_1].into_iter().enumerate() {
             postfiat_crypto_provider::signature::verify(EVERYDAY, &postfiat_crypto_provider::hex_to_bytes(&auth.public_key_hex).unwrap(),
                 &everyday_context(i as u64 + 2), &signed.unsigned.signing_bytes(), &postfiat_crypto_provider::hex_to_bytes(&auth.signature_hex).unwrap()).unwrap();

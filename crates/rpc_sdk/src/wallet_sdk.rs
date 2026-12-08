@@ -34,6 +34,7 @@ pub enum WalletAccount<'a> {
     Legacy(&'a WalletBackupFile),
     #[cfg(feature = "new-devnet-accounts")]
     Appointed {
+        chain_hash: postfiat_types::root_accounts::ChainHash,
         backup: &'a crate::root_accounts::EverydayBackup,
         chain_id: &'a str,
         genesis_hash: &'a str,
@@ -50,6 +51,31 @@ impl<'a> From<&'a WalletBackupFile> for WalletAccount<'a> {
 }
 
 impl WalletAccount<'_> {
+    pub(super) fn everyday_intent(
+        self,
+        supplied: Option<postfiat_types::root_accounts::EverydayIntent>,
+    ) -> Result<Option<postfiat_types::root_accounts::EverydayIntent>, WalletSdkError> {
+        #[cfg(feature = "new-devnet-accounts")]
+        if let Self::Appointed {
+            epoch, chain_hash, ..
+        } = self
+        {
+            let intent = postfiat_types::root_accounts::EverydayIntent { epoch, chain_hash };
+            if supplied.is_some_and(|value| value != intent) {
+                return Err(WalletSdkError::new(
+                    "intent epoch differs from the active appointment",
+                ));
+            }
+            return Ok(Some(intent));
+        }
+        if supplied.is_some() {
+            return Err(WalletSdkError::new(
+                "everyday intent requires an appointed account",
+            ));
+        }
+        Ok(None)
+    }
+
     pub(super) fn key(
         self,
         chain: &str,
@@ -336,6 +362,7 @@ pub fn wallet_sign_transfer_from_fields_with_fee_limit<'a>(
     let from = backup.address(&key_pair.public_key);
     let public_key_hex = crypto_bytes_to_hex(&key_pair.public_key);
     let unsigned = UnsignedTransfer {
+        everyday_intent: backup.everyday_intent(None)?,
         chain_id: fields.chain_id,
         genesis_hash: fields.genesis_hash,
         protocol_version: fields.protocol_version,
@@ -401,6 +428,7 @@ pub fn wallet_sign_payment_v2_from_fields_with_fee_limit<'a>(
     let from = backup.address(&key_pair.public_key);
     let public_key_hex = crypto_bytes_to_hex(&key_pair.public_key);
     let unsigned = UnsignedPaymentV2 {
+        everyday_intent: backup.everyday_intent(None)?,
         chain_id: fields.chain_id,
         genesis_hash: fields.genesis_hash,
         protocol_version: fields.protocol_version,
@@ -528,6 +556,8 @@ pub fn wallet_sign_asset_transaction_from_fields_with_fee_limit<'a>(
     }
     let public_key_hex = crypto_bytes_to_hex(&key_pair.public_key);
     let unsigned = UnsignedAssetTransaction {
+        everyday_intent: backup.everyday_intent(None)?,
+        root_business: None,
         chain_id: fields.chain_id,
         genesis_hash: fields.genesis_hash,
         protocol_version: fields.protocol_version,
@@ -656,6 +686,8 @@ pub fn wallet_sign_escrow_transaction_from_fields_with_fee_limit<'a>(
     }
     let public_key_hex = crypto_bytes_to_hex(&key_pair.public_key);
     let unsigned = UnsignedEscrowTransaction {
+        everyday_intent: backup.everyday_intent(None)?,
+        root_business: None,
         chain_id: fields.chain_id,
         genesis_hash: fields.genesis_hash,
         protocol_version: fields.protocol_version,
@@ -784,6 +816,8 @@ pub fn wallet_sign_nft_transaction_from_fields_with_fee_limit<'a>(
     }
     let public_key_hex = crypto_bytes_to_hex(&key_pair.public_key);
     let unsigned = UnsignedNftTransaction {
+        everyday_intent: backup.everyday_intent(None)?,
+        root_business: None,
         chain_id: fields.chain_id,
         genesis_hash: fields.genesis_hash,
         protocol_version: fields.protocol_version,
@@ -1357,6 +1391,8 @@ pub fn wallet_sign_offer_transaction_from_fields_with_fee_limit<'a>(
     }
     let public_key_hex = crypto_bytes_to_hex(&key_pair.public_key);
     let unsigned = UnsignedOfferTransaction {
+        everyday_intent: backup.everyday_intent(None)?,
+        root_business: None,
         chain_id: fields.chain_id,
         genesis_hash: fields.genesis_hash,
         protocol_version: fields.protocol_version,
