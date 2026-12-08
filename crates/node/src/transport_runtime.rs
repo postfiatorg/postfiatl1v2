@@ -897,6 +897,22 @@ fn transport_batch_send(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Debug builds only: `POSTFIAT_TEST_LOCAL_APPLY_BUSY_AT_HEIGHT=<h>` fails
+/// the local apply of a certified block at height `h` the way a held writer
+/// lease does, so process tests can reach the failure deterministically.
+fn local_apply_test_fault(height: u64) -> Result<(), String> {
+    #[cfg(debug_assertions)]
+    if std::env::var("POSTFIAT_TEST_LOCAL_APPLY_BUSY_AT_HEIGHT")
+        .is_ok_and(|target| target.parse() == Ok(height))
+    {
+        return Err(format!(
+            "storage_writer_busy: injected local apply fault at height {height}"
+        ));
+    }
+    let _ = height;
+    Ok(())
+}
+
 pub(super) fn transport_batch_send_with_retries(
     data_dir: PathBuf,
     topology_file: PathBuf,
@@ -7090,14 +7106,44 @@ pub(super) fn transport_peer_certified_batch_round(
     let mut local_apply_breakdown = None;
     if options.local_apply_before_certified_send {
         let local_apply_start = Instant::now();
-        let apply_result = apply_transport_batch_with_verified_certificate_with_timings(
-            &options.data_dir,
-            &certification.batch_kind,
-            options.batch_file.clone(),
-            certificate_file.clone(),
-            verified_certificate.clone(),
-        )
-        .map_err(|error| format!("peer certified batch round local apply failed: {error}"))?;
+        let apply_result = local_apply_test_fault(certification.block_height)
+            .and_then(|()| {
+                apply_transport_batch_with_verified_certificate_with_timings(
+                    &options.data_dir,
+                    &certification.batch_kind,
+                    options.batch_file.clone(),
+                    certificate_file.clone(),
+                    verified_certificate.clone(),
+                )
+            })
+            .map_err(|error| {
+                // The block is certified: the peers voted for it and none has
+                // it yet. Deliver it before failing, so that they apply it and
+                // this node takes it back by catch-up; returning here held the
+                // only copy and stranded the height.
+                let delivered = certified_send_targets
+                    .iter()
+                    .filter(|target| {
+                        transport_batch_send_with_retries(
+                            options.data_dir.clone(),
+                            options.topology_file.clone(),
+                            (*target).clone(),
+                            Some(certification.batch_kind.clone()),
+                            options.batch_file.clone(),
+                            Some(certificate_file.clone()),
+                            options.timeout_ms,
+                            options.send_retries,
+                            options.retry_backoff_ms,
+                        )
+                        .is_ok()
+                    })
+                    .count();
+                format!(
+                    "peer certified batch round local apply failed: {error}; certified block {} delivered to {delivered} of {} peers",
+                    certification.block_height,
+                    certified_send_targets.len()
+                )
+            })?;
         local_apply_ms = monotonic_elapsed_ms(local_apply_start);
         local_apply_breakdown = apply_result.local_apply_breakdown;
 

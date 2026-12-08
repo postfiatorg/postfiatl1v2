@@ -12,7 +12,7 @@ mod registrations {
     include!("../../types/test_support/validator_registrations.rs");
 }
 
-use local_chain::{command_json, free_base_port, node_bin, path, rpc_status};
+use local_chain::{free_base_port, node_bin, path, rpc_status};
 use postfiat_crypto_provider::{bytes_to_hex, signature::keygen};
 use postfiat_types::{root_accounts, Genesis};
 use std::{
@@ -45,6 +45,15 @@ struct Net {
 impl Drop for Net {
     fn drop(&mut self) {
         self.stop();
+        if std::thread::panicking() {
+            for log in fs::read_dir(self.dir.join("logs"))
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                eprintln!("== {}: {}", log.path().display(), tail(&log.path()));
+            }
+        }
     }
 }
 
@@ -280,6 +289,19 @@ impl Net {
     }
 
     fn certify(&self, height: u64) {
+        let output = self.round(height).output().unwrap();
+        assert!(
+            output.status.success(),
+            "round {height}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["round_ok"], true, "round {height}: {result}");
+    }
+
+    /// The certified round for `height` from its view-0 proposer, applied
+    /// locally before it is sent, as `rpc-serve` finality and the scripts run it.
+    fn round(&self, height: u64) -> Command {
         let domain = postfiat_mempool_dag::MempoolBatchDomain {
             chain_id: self.genesis.chain_id.clone(),
             genesis_hash: postfiat_execution::genesis_hash(&self.genesis),
@@ -293,7 +315,8 @@ impl Net {
         let file = self.dir.join(format!("heartbeat-{height}.json"));
         fs::write(&file, serde_json::to_vec(&batch).unwrap()).unwrap();
         let proposer = self.data(height as usize % self.count);
-        let result = command_json(&[
+        let mut command = Command::new(node_bin());
+        command.args([
             "transport-peer-certified-batch-round",
             "--data-dir",
             &path(&proposer),
@@ -312,14 +335,33 @@ impl Net {
             "--timeout-ms",
             "60000",
         ]);
-        assert_eq!(result["round_ok"], true, "round {height}: {result}");
+        command
+    }
+
+    /// Waits until every validator's read server reports `height` with one
+    /// tip hash.
+    fn wait_equal_tips(&self, height: u64, timeout: Duration) -> Vec<(u64, String)> {
+        let started = Instant::now();
+        loop {
+            let tips = (0..self.count)
+                .map(|i| self.status_height(i))
+                .collect::<Vec<_>>();
+            if tips.iter().all(|tip| tip == &tips[0] && tip.0 == height)
+                || started.elapsed() > timeout
+            {
+                return tips;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 }
 
 fn tail(log: &Path) -> String {
     let text = fs::read_to_string(log).unwrap_or_default();
     text.lines()
-        .filter(|line| !line.starts_with("  postfiat-node") && !line.is_empty())
+        .filter(|line| {
+            !line.starts_with("  postfiat-node") && !line.is_empty() && !line.starts_with("INFO")
+        })
         .take(3)
         .collect::<Vec<_>>()
         .join(" | ")
@@ -351,16 +393,7 @@ fn six_validators_cold_start_with_zero_wait_reach_height_three() {
     for height in 1..=3 {
         net.certify(height);
     }
-    let started = Instant::now();
-    let tips = loop {
-        let tips = (0..6).map(|i| net.status_height(i)).collect::<Vec<_>>();
-        if tips.iter().all(|tip| tip == &tips[0] && tip.0 == 3)
-            || started.elapsed() > Duration::from_secs(30)
-        {
-            break tips;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    };
+    let tips = net.wait_equal_tips(3, Duration::from_secs(30));
     assert!(
         tips.iter().all(|tip| tip == &tips[0] && tip.0 == 3),
         "tips differ: {tips:?}"
@@ -377,4 +410,42 @@ fn six_validators_cold_start_with_zero_wait_reach_height_three() {
     assert!(stored
         .iter()
         .all(|tip| tip == &stored[0] && tip.height == 3));
+}
+
+/// The proposer's local apply of the certified block at height 1 fails with
+/// `storage_writer_busy` (debug-build fault hook in the round). The round
+/// still delivers the certified block to its peers; after a restart of every
+/// service the proposer has taken it back by catch-up and all three
+/// validators hold the same tip at height 1.
+#[cfg(debug_assertions)]
+#[test]
+fn certified_block_survives_a_busy_local_apply_at_height_one() {
+    let mut net = Net::new(3);
+    net.start(1, &[0, 1, 2]);
+    net.wait_ready();
+    let output = net
+        .round(1)
+        .env("POSTFIAT_TEST_LOCAL_APPLY_BUSY_AT_HEIGHT", "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "the injected fault must fail the round"
+    );
+    assert!(
+        stderr.contains("storage_writer_busy: injected local apply fault at height 1")
+            && stderr.contains("certified block 1 delivered to 2 of 2 peers"),
+        "{stderr}"
+    );
+    net.stop();
+    net.start(2, &[0, 1, 2]);
+    net.wait_ready();
+    let tips = net.wait_equal_tips(1, Duration::from_secs(90));
+    assert!(
+        tips.iter().all(|tip| tip == &tips[0] && tip.0 == 1),
+        "height 1 not on every validator after the restart: {tips:?}"
+    );
+    net.assert_alive();
+    net.stop();
 }

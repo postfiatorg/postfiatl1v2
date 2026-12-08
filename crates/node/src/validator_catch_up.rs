@@ -38,6 +38,10 @@ pub(super) const TRANSPORT_CATCH_UP_READ_TOPIC: &str = "catch_up_read_request";
 const VALIDATOR_CATCH_UP_TIMEOUT_MAX_MS: u64 = 60_000;
 /// Passes over the peers per trigger while blocks are still being applied.
 const VALIDATOR_CATCH_UP_MAX_PASSES: usize = 1_024;
+/// Passes whose reads all failed are retried this many times in a row,
+/// this far apart, before the worker waits for the next request.
+const VALIDATOR_CATCH_UP_FAILED_RETRIES: u32 = 30;
+const VALIDATOR_CATCH_UP_FAILED_RETRY_DELAY: Duration = Duration::from_secs(2);
 /// How long a validator waits before pulling a block it lacks: a proposer may
 /// start the next block while the last is still on its way to a slow peer.
 pub(super) const VALIDATOR_CATCH_UP_GRACE_MS: u64 = 1_500;
@@ -1127,6 +1131,7 @@ impl ValidatorCatchUpWorker {
                     thread_stop.load(Ordering::Acquire)
                         || thread_signal.generation.load(Ordering::Acquire) != generation
                 };
+                let mut failed_retries = 0;
                 loop {
                     {
                         let mut pending = thread_signal
@@ -1190,8 +1195,22 @@ impl ValidatorCatchUpWorker {
                                     );
                                 }
                                 if pass.applied_blocks == 0 {
+                                    // On a zero-wait start the peers may not
+                                    // listen yet: a pass whose reads failed is
+                                    // tried again, a bounded number of times,
+                                    // instead of waiting for the next block.
+                                    if pass.errors.is_empty() {
+                                        failed_retries = 0;
+                                    } else if failed_retries < VALIDATOR_CATCH_UP_FAILED_RETRIES {
+                                        failed_retries += 1;
+                                        schedule_validator_catch_up(
+                                            &data_dir,
+                                            VALIDATOR_CATCH_UP_FAILED_RETRY_DELAY,
+                                        );
+                                    }
                                     break;
                                 }
+                                failed_retries = 0;
                             }
                             Err(error) => {
                                 eprintln!("validator catch-up `{local_node_id}` failed: {error}");
