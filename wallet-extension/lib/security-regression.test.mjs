@@ -77,3 +77,12 @@ test('extension creates only strengthened vaults and retains legacy read compati
     /Unsupported encrypted vault KDF parameters/,
   );
 });
+
+test('the wallet API exposes the compact recovery encoder only when the loaded WASM has it', async () => {
+  const { walletApi } = await import('./reviewed-signing.js');
+  const pin = { chain_id: 'fixture', genesis_hash: 'ab'.repeat(48), protocol_version: 1 };
+  const oldWasm = { wallet_build_fastpay_recovery_filing: () => 'old' };
+  assert.equal(walletApi(oldWasm, pin).wallet_compact_fastpay_recovery_filing, undefined);
+  const newWasm = { ...oldWasm, wallet_compact_fastpay_recovery_filing(json) { return `compact:${json}`; } };
+  assert.equal(walletApi(newWasm, pin).wallet_compact_fastpay_recovery_filing('{}'), 'compact:{}');
+});
