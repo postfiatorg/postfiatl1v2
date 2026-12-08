@@ -3044,9 +3044,9 @@ fn verify_replayed_blocks_observing(
 /// activation height and the FastPay profile rules of the anchoring block's
 /// height (genesis `fastpay_compact_recovery_activation_height`).
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct FastPayFenceRules {
-    pub(crate) fee_v1_activation_height: Option<u64>,
-    pub(crate) profile: postfiat_types::FastPayProfileRules,
+pub struct FastPayFenceRules {
+    pub fee_v1_activation_height: Option<u64>,
+    pub profile: postfiat_types::FastPayProfileRules,
 }
 
 impl FastPayFenceRules {

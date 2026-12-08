@@ -1796,38 +1796,35 @@ pub(super) fn write_block_proposal_file(
     atomic_write(path, format!("{json}\n"))
 }
 
-/// A root-key profile proposal (signed with the profile vote suite) may be
-/// as large as a profile block: 64 of the largest FastPay effects at 25
-/// validators and 64 inputs are about 16.5 MB pretty. Every other proposal
-/// keeps the 8 MiB local file limit.
-/// `profile_chain`: the genesis has a validator profile (as the storage
-/// JSONL limit requires); otherwise the 8 MiB limit applies to every file.
+/// A stored proposal or block record. The limit comes from the trusted
+/// genesis before the file is read: on a profile chain
+/// (`genesis.validator_profile`) the profile block limit (64 MiB; 64 of the
+/// largest FastPay effects at 25 validators and 64 inputs are about 16.5 MB
+/// pretty), whatever suite signed the file; elsewhere the 8 MiB local limit.
 pub(super) fn read_block_proposal_file(
     path: &Path,
     profile_chain: bool,
 ) -> io::Result<BlockProposalFile> {
-    read_certificate_json(path, "block proposal", |file: &BlockProposalFile| {
-        profile_chain
-            && file.signature.as_ref().is_some_and(|signature| {
-                signature.algorithm_id == postfiat_types::validator_profile::ACTIVE.algorithm_id()
-            })
-    })
+    read_chain_sized_json(path, "block proposal", profile_chain)
 }
 
-/// A stored block record, with the profile limit for a root-key profile block
-/// (certified with profile precommit votes), as for certificate files.
 pub(super) fn read_block_record_file(
     path: &Path,
     label: &str,
     profile_chain: bool,
 ) -> io::Result<BlockRecord> {
-    read_certificate_json(path, label, |block: &BlockRecord| {
-        profile_chain
-            && matches!(
-                block.header.certificate.votes,
-                postfiat_types::CertificateVotes::Precommit { .. }
-            )
-    })
+    read_chain_sized_json(path, label, profile_chain)
+}
+
+fn read_chain_sized_json<T: DeserializeOwned>(
+    path: &Path,
+    label: &str,
+    profile_chain: bool,
+) -> io::Result<T> {
+    if !profile_chain {
+        return read_json_file(path, label);
+    }
+    read_certificate_json(path, label, |_: &T| true)
 }
 
 #[allow(dead_code)]
@@ -3765,4 +3762,50 @@ pub(super) struct OwnedBlockEvidence {
     pub(super) time_and_late_votes_root: Option<String>,
     pub(super) receipt_ids: Vec<String>,
     pub(super) fastpay_pre_state_effects: Vec<postfiat_types::FastPayVersionFenceV1>,
+}
+
+#[cfg(test)]
+mod profile_reader_tests {
+    use super::*;
+
+    /// Read2 F5: a proposal above 8 MiB is read with the profile limit only
+    /// on a profile chain, whatever suite signed it (here the emergency
+    /// suite, as after a roster switch); elsewhere the 8 MiB local file
+    /// limit refuses it.
+    #[test]
+    fn large_profile_proposal_needs_a_profile_genesis() {
+        let dir =
+            std::env::temp_dir().join(format!("postfiat-proposal-reader-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("proposal.json");
+        let receipt_ids = vec!["ab".repeat(48); 9 * 1024 * 1024 / 96];
+        let proposal = serde_json::json!({
+            "schema": "postfiat-block-proposal-v1",
+            "chain_id": "c",
+            "genesis_hash": "00",
+            "protocol_version": 1,
+            "block_height": 1,
+            "parent_hash": "00",
+            "batch_kind": "transparent",
+            "batch_id": "b",
+            "payload_hash": "00",
+            "state_root": "00",
+            "receipt_count": receipt_ids.len(),
+            "receipt_ids": receipt_ids,
+            "signature": {
+                "signer": "v",
+                "algorithm_id": postfiat_types::validator_profile::EMERGENCY.algorithm_id(),
+                "public_key_hex": "00",
+                "signature_hex": "00",
+            },
+        });
+        std::fs::write(&path, serde_json::to_vec(&proposal).unwrap()).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() > MAX_LOCAL_JSON_FILE_BYTES);
+        assert!(read_block_proposal_file(&path, false).is_err());
+        assert_eq!(
+            read_block_proposal_file(&path, true).is_ok(),
+            cfg!(feature = "new-devnet-accounts")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

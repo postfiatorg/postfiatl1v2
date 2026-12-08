@@ -4072,6 +4072,13 @@ pub(crate) fn fastpay_local_signer_eligible_for_test(
     fastpay_local_signer_eligible(data_dir, committee, validator_id)
 }
 
+/// The FastPay signer endpoints judge an order by the rules of the next
+/// block, as mempool admission and execution do: an order signed at tip
+/// `h` settles at `h + 1` at the earliest.
+fn next_block_height(tip: u64) -> u64 {
+    tip.saturating_add(1)
+}
+
 #[cfg(test)]
 mod burn5_recovery_tests {
     use super::*;
@@ -4205,11 +4212,4 @@ mod burn5_recovery_tests {
             assert_eq!(ledger, original);
         }
     }
-}
-
-/// The FastPay signer endpoints judge an order by the rules of the next
-/// block, as mempool admission and execution do: an order signed at tip
-/// `h` settles at `h + 1` at the earliest.
-fn next_block_height(tip: u64) -> u64 {
-    tip.saturating_add(1)
 }
