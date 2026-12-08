@@ -1134,3 +1134,178 @@ fn root_fastpay_old_and_compact_filings_execute_alike_and_malformed_compact_is_r
 }
 
 struct FastPayCompactRecoveryRevealBytes(Vec<u8>);
+
+/// One anchored fast payment effect of the largest size at `n` validators and
+/// `k` inputs, with real ML-DSA-87 owner and vote signatures built through the
+/// real builder: 255-byte validator ids, 128-byte chain id, 96-byte assets,
+/// 8 outputs and 4 memos of 512 B.
+fn largest_effect(n: usize, k: usize) -> FastPayVersionFenceV1 {
+    let genesis = Genesis::new_with_validator_count("c".repeat(128), n as u32);
+    let mut members = make_committee_members(n);
+    for (i, (id, _)) in members.iter_mut().enumerate() {
+        *id = format!("{}{i:02}", "v".repeat(253));
+    }
+    let committee = build_committee(&genesis, &members, 1, 50);
+    let key = EverydayBackup::generate().unwrap();
+    let recipients: Vec<_> = (0..8)
+        .map(|_| {
+            bytes_to_hex(
+                &EverydayBackup::generate()
+                    .unwrap()
+                    .restore()
+                    .unwrap()
+                    .public_key,
+            )
+        })
+        .collect();
+    let inputs: Vec<_> = (0..k)
+        .map(|i| OwnedObjectRef {
+            id: format!("{i:096x}"),
+            version: 1,
+        })
+        .collect();
+    let collected = build_signed_reveal(
+        &key,
+        &committee,
+        &members,
+        inputs.clone(),
+        &recipients,
+        &"a".repeat(96),
+        max_memos(),
+        4,
+        6,
+        9,
+        n,
+    );
+    let filing = build_fastpay_recovery_filing(&committee, collected.operation).unwrap();
+    let FastLanePrimaryOperationV1::FastPayRecoveryReveal { certificate } =
+        filing.expanded().unwrap().into_owned().operation
+    else {
+        unreachable!()
+    };
+    let FastPayCertificateV1::Transfer(cert) = &certificate else {
+        unreachable!()
+    };
+    assert_eq!(cert.votes.len(), committee.quorum);
+    FastPayVersionFenceV1 {
+        schema: FASTPAY_VERSION_FENCE_SCHEMA_V1.into(),
+        operation: FastPayOperationKindV1::Transfer,
+        origin: FastPayFenceOriginV1::Consensusless,
+        committee_epoch: committee.committee_epoch,
+        registry_root: committee.registry_root.clone(),
+        lock_id: cert.order.recovery.lock_id.clone(),
+        inputs: inputs.clone(),
+        decision: FastPayRecoveryDecisionV1::Confirmed {
+            order_digest: postfiat_execution::fastpay_transfer_order_digest_v3(&cert.order),
+            certificate_digest: postfiat_execution::fastpay_transfer_certificate_digest_v3(cert)
+                .unwrap(),
+        },
+        certificate: Some(certificate.clone()),
+        decided_at_height: 7,
+        next_versions: inputs
+            .iter()
+            .map(|input| OwnedObjectRef {
+                id: input.id.clone(),
+                version: input.version + 1,
+            })
+            .collect(),
+    }
+}
+
+/// `MAX_LOCAL_JSON_FILE_BYTES` (crates/node/src/lifecycle_queries.rs), the
+/// reader of proposal and block record files on every profile.
+const LOCAL_JSON_FILE_BYTES: usize = 8 * 1024 * 1024;
+const LOCAL_JSON_MARGIN_BYTES: usize = LOCAL_JSON_FILE_BYTES / 10 * 9;
+
+#[test]
+fn root_fastpay_largest_block_of_anchored_effects_against_block_limits() {
+    let root = unique_root();
+    fs::create_dir_all(&root).unwrap();
+    // A real certified block, its proposal and its certificate file.
+    let (dir, ..) = setup_seeded_root_chain(&root, "block", 4, &make_committee_members(4), 1);
+    let block = serde_json::to_value(
+        NodeStore::new(&dir)
+            .read_blocks()
+            .unwrap()
+            .blocks
+            .last()
+            .unwrap(),
+    )
+    .unwrap();
+    let read = |name: &str| -> serde_json::Value {
+        serde_json::from_slice(&fs::read(dir.join(name)).unwrap()).unwrap()
+    };
+    let (proposal, certificate) = (read("test-proposal.json"), read("test-certificate.json"));
+    let count = MAX_FASTPAY_PRE_STATE_EFFECTS_PER_BLOCK;
+    for (n, k) in [
+        (7, 16),
+        (FASTPAY_PROFILE_COMMITTEE_CEILING, FASTPAY_PROFILE_INPUT_CAP),
+    ] {
+        let effect = largest_effect(n, k);
+        let one = serde_json::to_vec(&effect).unwrap().len();
+        let effect_value = serde_json::to_value(&effect).unwrap();
+        let with_count = |value: &serde_json::Value, effects: usize, pretty: bool| {
+            let mut value = value.clone();
+            value["fastpay_pre_state_effects"] =
+                serde_json::Value::Array(vec![effect_value.clone(); effects]);
+            if pretty {
+                // As written by `write_block_proposal_file` and the catch-up
+                // block file: pretty JSON and a final newline.
+                serde_json::to_string_pretty(&value).unwrap().len() + 1
+            } else {
+                serde_json::to_string(&value).unwrap().len()
+            }
+        };
+        let (block_json, proposal_json, certificate_json) = (
+            with_count(&block, count, false),
+            with_count(&proposal, count, false),
+            with_count(&certificate, count, false),
+        );
+        let (proposal_file, block_file) = (
+            with_count(&proposal, count, true),
+            with_count(&block, count, true),
+        );
+        // The largest effect count whose pretty proposal and block files keep
+        // 10 percent spare under the 8 MiB local JSON reader.
+        let fitting = |value: &serde_json::Value| {
+            (0..=count)
+                .rev()
+                .find(|&effects| with_count(value, effects, true) <= LOCAL_JSON_MARGIN_BYTES)
+                .unwrap()
+        };
+        println!(
+            "n={n} q={} k={k} effects={count} one_effect_json={one} block_json={block_json} \
+             proposal_json={proposal_json} certificate_file_json={certificate_json} \
+             block_plus_certificate={} proposal_file_pretty={proposal_file} \
+             block_file_pretty={block_file} effects_fitting_local_reader_proposal={} \
+             effects_fitting_local_reader_block={}",
+            n - (n - 1) / 3,
+            block_json + certificate_json,
+            fitting(&proposal),
+            fitting(&block),
+        );
+        // Root-key profile limits that hold with 10 percent spare: the stored
+        // block row and certificate file (64 MiB), the transport frame with a
+        // full fresh batch, and a one-block catch-up answer (128 MiB).
+        use postfiat_types::validator_profile::{MAX_PROFILE_BLOCK_BYTES, MAX_PROFILE_FRAME_BYTES};
+        let (block_margin, frame_margin) = (
+            MAX_PROFILE_BLOCK_BYTES / 10 * 9,
+            MAX_PROFILE_FRAME_BYTES / 10 * 9,
+        );
+        assert!(block_json <= block_margin && certificate_json <= block_margin);
+        assert!(proposal_json + postfiat_node::MAX_VALIDATOR_LOOP_BLOCK_BYTES <= frame_margin);
+        assert!(block_json + certificate_json <= frame_margin);
+        // The default profile's transport frame is already passed.
+        assert!(proposal_json as u64 > postfiat_node::MAX_NODE_TRANSPORT_FRAME_BYTES);
+        // The binding limit on both profiles: a validator rereads its stored
+        // proposal, and catch-up and historical import read block files,
+        // through the 8 MiB local JSON reader. 64 full effects do not fit it;
+        // this pins the finding until the window carries a byte budget.
+        // (At main's 7 validators and 16 inputs they still do, within 4 %.)
+        if n == FASTPAY_PROFILE_COMMITTEE_CEILING {
+            assert!(proposal_file > LOCAL_JSON_FILE_BYTES && block_file > LOCAL_JSON_FILE_BYTES);
+            assert!(fitting(&proposal) < count && fitting(&block) < count);
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
+}
