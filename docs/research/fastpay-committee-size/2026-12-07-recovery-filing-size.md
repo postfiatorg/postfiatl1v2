@@ -145,14 +145,15 @@ and this script give every number in the table.
 ## 8 December 2026: the compact filing built
 
 The codec is commit `59bd8d710` on branch `fastpay-compact-recovery-filing`
-(`crates/types/src/fastpay_compact_filing.rs`); [#604](https://github.com/postfiatorg/postfiatl1v2/pull/604) at HEAD_CODE (draft, not merged) wires it as
+(`crates/types/src/fastpay_compact_filing.rs`); [#604](https://github.com/postfiatorg/postfiatl1v2/pull/604) at `d9745d766` (draft, not merged) wires it as
 tags 9 and 10, takes the transaction ID over the compact bytes, carries them as base64
 in JSON and raises the root-key profile caps to 25 validators and 64 inputs. It
-changes nothing that is signed. Being added to #604: the compact filing and both caps
-switch on at a genesis activation height, as the compact vote format does. A chain
-without it keeps today's rules exactly (7 validators, 16 inputs, hex-text filings only),
-so an existing chain replays unchanged. Compact filings are refused outside the root-key
-profile.
+changes nothing that is signed. Decided for #604 and not built yet: the compact filing
+and both caps are to switch on at a genesis activation height, as the compact vote format
+does. A chain without it will keep today's rules exactly (7 validators, 16 inputs,
+hex-text filings only), so an existing chain replays unchanged, and compact filings will
+be refused outside the root-key profile. At `d9745d766` the caps apply with no
+activation height.
 
 **Reversibility.** Today's code does not guarantee lower-case hex for the owner key and
 signature (`hex_to_bytes` accepts upper case, `crates/crypto_provider/src/lib.rs:268-288`),
@@ -170,7 +171,7 @@ form is within 131,072 B, and gives back the identical struct; it
 does not rely on execution accepting the filing.
 
 **Tests** (all pass; `postfiat-types` 7 passed, 0 failed, with and without
-`new-devnet-accounts`, at `59bd8d710`; 8 passed with `new-devnet-accounts` at HEAD_CODE,
+`new-devnet-accounts`, at `59bd8d710`; 8 passed with `new-devnet-accounts` at `d9745d766`,
 with the variants test added there):
 
 | Test | Cases | Result |
@@ -183,10 +184,10 @@ with the variants test added there):
 | `compact_decoding_refuses_non_minimal_forms` | each non-minimal form | ok |
 | `compact_decoding_refuses_explicit_attestation_forms` | explicit attestation or header equal to the rebuilt one | ok |
 | `compact_mutations_decode_only_to_their_own_encoding` | 4,000 × 8 mutations | ok |
-| `compact_variants_carry_base64_and_take_their_id_from_the_compact_bytes` (HEAD_CODE) | base64 JSON form; the ID taken over the compact bytes differs from the tag 6/7 ID | ok |
-| `root_fastpay_long_validator_ids_encode_with_a_valid_distinct_quorum` (`postfiat-node`, HEAD_CODE) | 25 real ML-DSA-87 members, 255 B IDs, 128 B chain ID, 96 B assets, 64 inputs, through the real builder; encodes only | sizes at 25 measured, each asserted against its margin except the apply-full frame |
-| `root_fastpay_maximum_responses_at_the_profile_bound_and_first_illegal_order` (HEAD_CODE) | a real 25-validator chain, fixture strings, 64 inputs: reveal and cancel executed; 65 inputs refused | ok |
-| `root_fastpay_admission_install_and_committee_ceiling` (HEAD_CODE) | a 26th validator at genesis and admission, a 26-member committee | refused |
+| `compact_variants_carry_base64_and_take_their_id_from_the_compact_bytes` (`d9745d766`) | base64 JSON form; the ID taken over the compact bytes differs from the tag 6/7 ID | ok |
+| `root_fastpay_long_validator_ids_encode_with_a_valid_distinct_quorum` (`postfiat-node`, `d9745d766`) | 25 real ML-DSA-87 members, 255 B IDs, 128 B chain ID, 96 B assets, 64 inputs, through the real builder; encodes only | sizes at 25 measured, each asserted against its margin except the apply-full frame |
+| `root_fastpay_maximum_responses_at_the_profile_bound_and_first_illegal_order` (`d9745d766`) | a real 25-validator chain, fixture strings, 64 inputs: reveal and cancel executed; 65 inputs refused | ok |
+| `root_fastpay_admission_install_and_committee_ceiling` (`d9745d766`) | a 26th validator at genesis and admission, a 26-member committee | refused |
 
 **Sizes**, reveal / cancel in bytes, with q = 21 at 30 and 31. Today's form is measured
 at 7 validators or fewer where the encoder accepts it, the compact form at 1, 4 and 7
@@ -236,13 +237,15 @@ check of 255.8 µs):
 - Without the change of transaction ID that #604 makes, the tag 6/7 bytes hashed for
   it are capped at 131,072 B and would refuse a filing at admission from about 10 to 16
   validators (computed).
-- The 64 fast payment effects per block have a count cap and no byte cap. Measured on the
-  #604 branch (`root_fastpay_largest_block_of_anchored_effects_against_block_limits`):
+- The 64 fast payment effects per block have a count cap and no byte cap. Measured by a test
+  for #604 that is not pushed yet
+  (`root_fastpay_largest_block_of_anchored_effects_against_block_limits`):
   64 of the largest effects at 25 and 64 make a 16,463,796 B proposal file and a
   16,509,751 B block file, about twice the 8,388,608 B local JSON reader for those files;
   29 fit with 10 % spare. At 7 and 16 they are 7,538,036 B and 7,583,991 B (9.6 % spare).
   Outside the root-key profile the 4 MiB frame already refuses the proposal at 7 and 16
-  (7,261,388 B).
+  (7,261,388 B). A larger reader limit on the root-key profile is decided for #604 and
+  not built yet.
 - The RPC v2 vote count is a literal 16 outside the root profile. RPC v2 refuses a
   requester ID over 128 B; the votes in its frames carry the committee's IDs of up to
   255 B. The apply-full frame measured 120,070 B at 25, 64 inputs and the longest
