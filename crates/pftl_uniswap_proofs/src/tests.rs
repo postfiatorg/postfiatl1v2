@@ -112,6 +112,7 @@ mod export_v2 {
                 schema: PFTL_UNISWAP_CHECKPOINT_PROOF_WITNESS_SCHEMA_V1.into(),
                 chain_id: witness.chain_id.clone(),
                 genesis_hash: witness.genesis_hash.clone(),
+                genesis: witness.genesis.clone(),
                 protocol_version: witness.protocol_version,
                 prior_checkpoint_block_id: witness.prior_checkpoint_block_id.clone(),
                 finality_ancestry: witness.finality_ancestry.clone(),
@@ -123,6 +124,161 @@ mod export_v2 {
         let cp = checkpoint.verify().unwrap();
         assert_eq!(cp.len(), 12 * 32);
         assert_eq!(&cp[9 * 32..], &encoded[37 * 32..40 * 32]);
+    }
+
+    /// Signs every block of `input` and of `extra` again under the hash of the
+    /// witness genesis by `validator-0` (seed `[1; 32]`), keeping each block's
+    /// height, parent, batch, state root and receipt root. A block at or above
+    /// the genesis's compact vote activation height is signed in the compact
+    /// form, every other one in the legacy form. Returns `extra` re-signed.
+    fn resign_export(input: &mut ExportProofInput, extra: &[BlockRecord]) -> Vec<BlockRecord> {
+        use postfiat_pfusdc_proofs::test_support::{
+            committee_records, seeded_committee, signed_archived_block, signing_form,
+        };
+        let ExportProofInput::Receipt {
+            witness,
+            target_payload_json,
+            ..
+        } = input
+        else {
+            unreachable!()
+        };
+        let (validators, keys) = seeded_committee(1);
+        assert_eq!(committee_records(&validators), witness.committee);
+        witness.genesis_hash = witness.genesis.validated_hash().unwrap();
+        let (chain_id, genesis_hash, protocol, compact_from) = (
+            witness.chain_id.clone(),
+            witness.genesis_hash.clone(),
+            witness.protocol_version,
+            witness.genesis.compact_vote_activation_height,
+        );
+        // Each template's old block ID gives way to its new one.
+        let mut renamed = std::collections::BTreeMap::new();
+        renamed.insert(
+            witness.prior_checkpoint_block_id.clone(),
+            witness.prior_checkpoint_block_id.clone(),
+        );
+        let mut sign = |template: &BlockRecord, epoch: u64, payload: &str| {
+            let header = &template.header;
+            let compact = compact_from.is_some_and(|from| header.height >= from);
+            let block = signed_archived_block(
+                &chain_id,
+                &genesis_hash,
+                protocol,
+                epoch,
+                &signing_form(&validators, header.height, compact),
+                &keys,
+                header.height,
+                renamed[&header.parent_hash].clone(),
+                header.state_root.clone(),
+                header.pftl_uniswap_receipt_root.clone(),
+                &header.batch_kind,
+                header.batch_id.clone(),
+                payload,
+            );
+            renamed.insert(header.block_hash.clone(), block.header.block_hash.clone());
+            block
+        };
+        for step in &mut witness.finality_ancestry {
+            step.block = sign(
+                &step.block,
+                step.committee_epoch,
+                &step.governance_payload_json,
+            );
+        }
+        witness.block = sign(&witness.block, witness.committee_epoch, target_payload_json);
+        extra
+            .iter()
+            .map(|block| sign(block, witness.committee_epoch, target_payload_json))
+            .collect()
+    }
+
+    /// `export.json`, `later-block.json` and `gap-block.json` are a hand-built
+    /// synthetic export: one validator, `validator-0` with the ML-DSA-65 key of
+    /// seed `[1; 32]`, on the chain of the genesis in `export.json`. With
+    /// `PFTL_EXPORT_V2_SYNTHETIC_FIXTURE_DIR` set, this test signs every block
+    /// of the committed files again ([`resign_export`]) and writes the three
+    /// files and the guest's public values (`navcoin-export-values.bin`) into
+    /// that directory. Signatures are hedged, so the JSON differs per run. The
+    /// public values do not.
+    #[test]
+    fn writes_the_synthetic_export_fixtures_when_requested() {
+        let Ok(dir) = std::env::var("PFTL_EXPORT_V2_SYNTHETIC_FIXTURE_DIR") else {
+            return;
+        };
+        let dir = std::path::Path::new(&dir);
+        let later: BlockRecord = serde_json::from_str(include_str!(
+            "../../../programs/pftl-uniswap-receipt-v2/fixtures/later-block.json"
+        ))
+        .unwrap();
+        let gap: BlockRecord = serde_json::from_str(include_str!(
+            "../../../programs/pftl-uniswap-receipt-v2/fixtures/gap-block.json"
+        ))
+        .unwrap();
+        let mut input = receipt();
+        let [later, gap] =
+            <[BlockRecord; 2]>::try_from(resign_export(&mut input, &[later, gap])).unwrap();
+        let values = input.verify().expect("the re-signed export");
+        let pretty =
+            |value: serde_json::Value| serde_json::to_string_pretty(&value).unwrap() + "\n";
+        std::fs::create_dir_all(dir).unwrap();
+        for (name, json) in [
+            ("export.json", pretty(serde_json::to_value(&input).unwrap())),
+            (
+                "later-block.json",
+                pretty(serde_json::to_value(&later).unwrap()),
+            ),
+            (
+                "gap-block.json",
+                pretty(serde_json::to_value(&gap).unwrap()),
+            ),
+        ] {
+            std::fs::write(dir.join(name), json).unwrap();
+        }
+        std::fs::write(dir.join("navcoin-export-values.bin"), values).unwrap();
+    }
+
+    /// `export.json` on a chain whose genesis activates compact votes at the
+    /// first block of the segment, every block signed again in the compact
+    /// form: each receipt entry point accepts it through to the export values.
+    #[test]
+    fn compact_vote_export_verifies_in_full() {
+        let mut input = receipt();
+        let ExportProofInput::Receipt { witness, .. } = &mut input else {
+            unreachable!()
+        };
+        let first = witness.finality_ancestry[0].block.header.height;
+        assert!(witness.genesis.compact_vote_activation_height.is_none());
+        witness.genesis.compact_vote_activation_height = Some(first);
+        resign_export(&mut input, &[]);
+        let ExportProofInput::Receipt { witness, .. } = &input else {
+            unreachable!()
+        };
+        for block in witness
+            .finality_ancestry
+            .iter()
+            .map(|step| &step.block)
+            .chain([&witness.block])
+        {
+            let commit = block.header.consensus_v2_commit.as_ref().unwrap();
+            assert!(
+                matches!(
+                    commit.proposal.signature,
+                    postfiat_types::ProposalSignature::Compact { .. }
+                ),
+                "block {} is signed in the compact form",
+                block.header.height
+            );
+        }
+        let values = input.verify().expect("the compact-vote export");
+        // Another genesis hash and other block IDs: the same layout, other values.
+        assert_eq!(
+            values.len(),
+            include_bytes!("../../ethereum-contracts/test/fixtures/navcoin-export-values.bin")
+                .len()
+        );
+        verify_pftl_uniswap_receipt_witness_v2(witness).expect("receipt witness v2");
+        verify_pftl_uniswap_receipt_witness_v1(witness).expect("receipt witness v1");
     }
 
     #[test]
@@ -177,7 +333,15 @@ mod export_v2 {
             unreachable!()
         };
         witness.finality_ancestry[0].committee[0].node_id = "untrusted-member".into();
-        assert!(input.verify().is_err());
+        // The witness carries the signed genesis, so the refusal is the ancestry's.
+        assert_eq!(
+            witness.genesis.validated_hash().unwrap(),
+            witness.genesis_hash
+        );
+        assert_eq!(
+            input.verify().unwrap_err(),
+            "invalid consensus-v2 ancestry finality: consensus v2 QC schema or domain mismatch"
+        );
     }
 
     #[test]
@@ -382,6 +546,7 @@ mod export_v2 {
             schema: export.schema.clone(),
             chain_id: crossing.chain_id.clone(),
             genesis_hash: crossing.genesis_hash.clone(),
+            genesis: crossing.genesis.clone(),
             protocol_version: crossing.protocol_version,
             prior_checkpoint_block_id: crossing.prior_checkpoint_block_id.clone(),
             finality_ancestry: crossing.finality_ancestry.clone(),
@@ -564,5 +729,172 @@ mod export_v2 {
         // From the activation block, the new committee's first block verifies.
         let values = delayed_update_after().verify().unwrap();
         assert_eq!(values.len(), 12 * 32);
+    }
+}
+
+/// The finality check of every entry point takes the certificate form from
+/// the genesis whose hash the chain signed.
+mod compact_votes {
+    use super::*;
+    use crate::v2::ExportProofInput;
+    use postfiat_pfusdc_proofs::test_support::*;
+
+    const CHAIN: &str = "postfiat-pftl-uniswap-compact-test";
+    const PROTOCOL: u32 = 1;
+    const REFUSED: &str = "witness genesis is not the genesis the finality check proved";
+    /// The receipt paths stop after finality: these blocks hold no export.
+    const PAST_FINALITY: &str = "finalized block has no PFTL-Uniswap receipt root";
+
+    fn checkpoint(
+        activation: Option<u64>,
+        target: u64,
+        compact: &dyn Fn(u64) -> bool,
+    ) -> PftlUniswapCheckpointProofWitnessV1 {
+        let genesis = test_genesis(CHAIN, PROTOCOL, activation);
+        let genesis_hash = genesis.validated_hash().expect("genesis hash");
+        let segment = signed_segment(CHAIN, &genesis_hash, PROTOCOL, 2..=target, compact);
+        PftlUniswapCheckpointProofWitnessV1 {
+            schema: PFTL_UNISWAP_CHECKPOINT_PROOF_WITNESS_SCHEMA_V1.into(),
+            chain_id: CHAIN.into(),
+            genesis_hash,
+            genesis,
+            protocol_version: PROTOCOL,
+            prior_checkpoint_block_id: segment.prior_checkpoint_block_id,
+            finality_ancestry: segment.ancestry,
+            block: segment.target,
+            committee_epoch: segment.committee_epoch,
+            committee: segment.committee,
+        }
+    }
+
+    /// The checkpoint's segment with the export fields of `export.json`.
+    fn receipt(
+        checkpoint: PftlUniswapCheckpointProofWitnessV1,
+    ) -> PftlUniswapReceiptProofWitnessV1 {
+        let ExportProofInput::Receipt {
+            witness: export, ..
+        } = serde_json::from_str(include_str!(
+            "../../../programs/pftl-uniswap-receipt-v2/fixtures/export.json"
+        ))
+        .unwrap()
+        else {
+            unreachable!()
+        };
+        PftlUniswapReceiptProofWitnessV1 {
+            schema: PFTL_UNISWAP_RECEIPT_PROOF_WITNESS_SCHEMA_V1.into(),
+            chain_id: checkpoint.chain_id,
+            genesis_hash: checkpoint.genesis_hash,
+            genesis: checkpoint.genesis,
+            protocol_version: checkpoint.protocol_version,
+            prior_checkpoint_block_id: checkpoint.prior_checkpoint_block_id,
+            finality_ancestry: checkpoint.finality_ancestry,
+            block: checkpoint.block,
+            committee_epoch: checkpoint.committee_epoch,
+            committee: checkpoint.committee,
+            receipt: export.receipt,
+            receipt_merkle_proof: export.receipt_merkle_proof,
+            route_state_after: export.route_state_after,
+            mint_packet: export.mint_packet,
+        }
+    }
+
+    fn past_finality<T>(result: Result<T, String>) -> Result<(), String> {
+        match result {
+            Err(error) if error == PAST_FINALITY => Ok(()),
+            Err(error) => Err(error),
+            Ok(_) => Err("a receipt without a receipt root verified".into()),
+        }
+    }
+
+    fn v2_checkpoint(witness: PftlUniswapCheckpointProofWitnessV1) -> ExportProofInput {
+        ExportProofInput::Checkpoint {
+            target_payload_json: "[]".into(),
+            witness: Box::new(witness),
+        }
+    }
+
+    fn v2_receipt(witness: PftlUniswapReceiptProofWitnessV1) -> ExportProofInput {
+        ExportProofInput::Receipt {
+            target_payload_json: "[]".into(),
+            witness: Box::new(witness),
+            base_route_config_digest: "ab".repeat(48),
+        }
+    }
+
+    /// One entry point on the segment up to a target height, in the given forms.
+    type Verify = dyn Fn(u64, &dyn Fn(u64) -> bool) -> Result<(), String>;
+
+    /// Each entry point on segments built by `checkpoint(activation, ..)`.
+    fn each_entry_point(activation: Option<u64>, assert: fn(&Verify)) {
+        assert(&move |target, compact| {
+            verify_pftl_uniswap_checkpoint_witness_v1(&checkpoint(activation, target, compact))
+                .map(|_| ())
+        });
+        assert(&move |target, compact| {
+            v2_checkpoint(checkpoint(activation, target, compact))
+                .verify()
+                .map(|_| ())
+        });
+        assert(&move |target, compact| {
+            past_finality(verify_pftl_uniswap_receipt_witness_v1(&receipt(
+                checkpoint(activation, target, compact),
+            )))
+        });
+        assert(&move |target, compact| {
+            past_finality(verify_pftl_uniswap_receipt_witness_v2(&receipt(
+                checkpoint(activation, target, compact),
+            )))
+        });
+        assert(&move |target, compact| {
+            past_finality(v2_receipt(receipt(checkpoint(activation, target, compact))).verify())
+        });
+    }
+
+    #[test]
+    fn every_entry_point_takes_the_certificate_form_from_the_genesis_activation_height() {
+        each_entry_point(Some(COMPACT_FROM), |verify| {
+            assert_compact_boundary(verify, TARGET_FORM_REFUSAL, ANCESTRY_FORM_REFUSAL)
+        });
+    }
+
+    #[test]
+    fn chain_without_an_activation_height_keeps_legacy_certificates() {
+        each_entry_point(None, |verify| {
+            assert_legacy_only(verify, TARGET_FORM_REFUSAL, ANCESTRY_FORM_REFUSAL)
+        });
+    }
+
+    /// A different genesis, or the signed one with another activation height,
+    /// is refused by the genesis hash check before any certificate is read.
+    #[test]
+    fn a_genesis_other_than_the_signed_one_is_refused() {
+        let real = checkpoint(Some(COMPACT_FROM), COMPACT_FROM + 1, &chain_forms);
+        verify_pftl_uniswap_checkpoint_witness_v1(&real).expect("the signed genesis");
+        let mut other = real.clone();
+        other.genesis.validator_count += 1;
+        let mut moved = real.clone();
+        moved.genesis.compact_vote_activation_height = Some(COMPACT_FROM + 1);
+        let mut absent = real.clone();
+        absent.genesis.compact_vote_activation_height = None;
+        for witness in [other, moved, absent] {
+            assert_eq!(
+                verify_pftl_uniswap_checkpoint_witness_v1(&witness).unwrap_err(),
+                REFUSED
+            );
+            assert_eq!(
+                v2_checkpoint(witness.clone()).verify().unwrap_err(),
+                REFUSED
+            );
+            let receipt = receipt(witness);
+            assert_eq!(
+                verify_pftl_uniswap_receipt_witness_v1(&receipt).unwrap_err(),
+                REFUSED
+            );
+            assert_eq!(
+                verify_pftl_uniswap_receipt_witness_v2(&receipt).unwrap_err(),
+                REFUSED
+            );
+            assert_eq!(v2_receipt(receipt).verify().unwrap_err(), REFUSED);
+        }
     }
 }
