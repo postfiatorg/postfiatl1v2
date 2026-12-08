@@ -1556,3 +1556,71 @@ fn root_fastpay_anchored_effect_follows_the_anchoring_height() {
     }
     fs::remove_dir_all(root).unwrap();
 }
+
+/// Read2 F2: the signer endpoints take the rules of the next block. At tip
+/// a-1 (activation a = tip + 1) a 17-input order is signed; with a = tip + 2
+/// it is still refused.
+#[test]
+fn root_fastpay_signer_uses_the_next_block_height() {
+    use postfiat_node::owned_sign_v3_typed;
+    let root = unique_root();
+    fs::create_dir_all(&root).unwrap();
+    let probe = root.join("probe");
+    fs::create_dir_all(&probe).unwrap();
+    let (probe_dir, ..) =
+        setup_seeded_root_chain_with(&probe, "tip", 4, &make_committee_members(4), 17, None);
+    let tip = NodeStore::new(&probe_dir).read_chain_tip().unwrap().height;
+    for (activation, signs) in [(tip + 1, true), (tip + 2, false)] {
+        let name = format!("signer-{activation}");
+        let (dir, genesis, _, _, key, _, inputs, _) = setup_seeded_root_chain_with(
+            &root,
+            &name,
+            4,
+            &make_committee_members(4),
+            17,
+            Some(activation),
+        );
+        assert_eq!(NodeStore::new(&dir).read_chain_tip().unwrap().height, tip);
+        let members = registered_members(&dir);
+        let committee = build_committee(&genesis, &members, 1, 50);
+        let store = NodeStore::new(&dir);
+        let mut base = store.read_ledger().unwrap();
+        base.fastpay_recovery_committees = postfiat_types::ledger_vec(vec![committee.clone()]);
+        store.write_ledger(&base).unwrap();
+        let reveal = build_signed_reveal(
+            &key,
+            &committee,
+            &members,
+            inputs,
+            &[],
+            "PFT",
+            vec![],
+            4,
+            6,
+            9,
+            1,
+        );
+        let FastLanePrimaryOperationV1::FastPayRecoveryReveal {
+            certificate: FastPayCertificateV1::Transfer(cert),
+        } = reveal.operation
+        else {
+            unreachable!()
+        };
+        let signed = SignedOwnedTransferOrderV3 {
+            order: cert.order.clone(),
+            owner_signature_hex: cert.owner_signature_hex.clone(),
+            owner_pubkey_hex: cert.owner_pubkey_hex.clone(),
+        };
+        let options = NodeOptions {
+            data_dir: dir.clone(),
+        };
+        let result = owned_sign_v3_typed(options, signed, &members[0].0);
+        if signs {
+            assert!(result.is_ok(), "{activation}: {:?}", result.err());
+        } else {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("resource limit exceeded"), "{error}");
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
+}
