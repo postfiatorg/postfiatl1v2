@@ -5,8 +5,7 @@
 
 use postfiat_crypto_provider::{bytes_to_hex, hex_to_bytes};
 use postfiat_rpc_sdk::root_accounts::{
-    sign_control, sign_everyday_transaction_for_hash, Domain, EverydayBackup, Operation,
-    RootBackup,
+    sign_control, sign_everyday_transaction_for_hash, Domain, EverydayBackup, Operation, RootBackup,
 };
 use postfiat_rpc_sdk::TransferFeeQuoteSummary;
 use postfiat_types::root_accounts::{ChainHash, RootAddress, EVERYDAY};
@@ -211,9 +210,14 @@ pub fn root_wallet_sign_transfer(
     };
     let input = serde_json::to_vec(&unsigned)
         .map_err(|e| JsValue::from_str(&format!("unsigned transfer encode: {e}")))?;
-    let signed_bytes =
-        sign_everyday_transaction_for_hash(&everyday, key_epoch, "transfer", &input, ChainHash::Sha3_384)
-            .map_err(|e| JsValue::from_str(&format!("everyday transfer sign: {e}")))?;
+    let signed_bytes = sign_everyday_transaction_for_hash(
+        &everyday,
+        key_epoch,
+        "transfer",
+        &input,
+        ChainHash::Sha3_384,
+    )
+    .map_err(|e| JsValue::from_str(&format!("everyday transfer sign: {e}")))?;
     let signed: SignedTransfer = serde_json::from_slice(&signed_bytes)
         .map_err(|e| JsValue::from_str(&format!("signed transfer decode: {e}")))?;
     to_json_js_value(&signed)
@@ -248,9 +252,14 @@ pub fn root_wallet_sign_transfer_fields(
     };
     let input = serde_json::to_vec(&unsigned)
         .map_err(|e| JsValue::from_str(&format!("unsigned transfer encode: {e}")))?;
-    let signed_bytes =
-        sign_everyday_transaction_for_hash(&everyday, key_epoch, "transfer", &input, ChainHash::Sha3_384)
-            .map_err(|e| JsValue::from_str(&format!("everyday transfer sign: {e}")))?;
+    let signed_bytes = sign_everyday_transaction_for_hash(
+        &everyday,
+        key_epoch,
+        "transfer",
+        &input,
+        ChainHash::Sha3_384,
+    )
+    .map_err(|e| JsValue::from_str(&format!("everyday transfer sign: {e}")))?;
     let signed: SignedTransfer = serde_json::from_slice(&signed_bytes)
         .map_err(|e| JsValue::from_str(&format!("signed transfer decode: {e}")))?;
     to_json_js_value(&signed)
@@ -286,9 +295,14 @@ pub fn root_wallet_sign_payment_v2(
     };
     let input = serde_json::to_vec(&unsigned)
         .map_err(|e| JsValue::from_str(&format!("unsigned payment encode: {e}")))?;
-    let signed_bytes =
-        sign_everyday_transaction_for_hash(&everyday, key_epoch, "payment", &input, ChainHash::Sha3_384)
-            .map_err(|e| JsValue::from_str(&format!("everyday payment sign: {e}")))?;
+    let signed_bytes = sign_everyday_transaction_for_hash(
+        &everyday,
+        key_epoch,
+        "payment",
+        &input,
+        ChainHash::Sha3_384,
+    )
+    .map_err(|e| JsValue::from_str(&format!("everyday payment sign: {e}")))?;
     let signed: SignedPaymentV2 = serde_json::from_slice(&signed_bytes)
         .map_err(|e| JsValue::from_str(&format!("signed payment decode: {e}")))?;
     to_json_js_value(&signed)
@@ -323,9 +337,14 @@ pub fn root_wallet_sign_asset_fields(
     };
     let input = serde_json::to_vec(&unsigned)
         .map_err(|e| JsValue::from_str(&format!("unsigned asset encode: {e}")))?;
-    let signed_bytes =
-        sign_everyday_transaction_for_hash(&everyday, key_epoch, "asset", &input, ChainHash::Sha3_384)
-            .map_err(|e| JsValue::from_str(&format!("everyday asset sign: {e}")))?;
+    let signed_bytes = sign_everyday_transaction_for_hash(
+        &everyday,
+        key_epoch,
+        "asset",
+        &input,
+        ChainHash::Sha3_384,
+    )
+    .map_err(|e| JsValue::from_str(&format!("everyday asset sign: {e}")))?;
     let signed: SignedAssetTransaction = serde_json::from_slice(&signed_bytes)
         .map_err(|e| JsValue::from_str(&format!("signed asset decode: {e}")))?;
     to_json_js_value(&signed)
@@ -360,9 +379,14 @@ pub fn root_wallet_sign_offer_fields(
     };
     let input = serde_json::to_vec(&unsigned)
         .map_err(|e| JsValue::from_str(&format!("unsigned offer encode: {e}")))?;
-    let signed_bytes =
-        sign_everyday_transaction_for_hash(&everyday, key_epoch, "offer", &input, ChainHash::Sha3_384)
-            .map_err(|e| JsValue::from_str(&format!("everyday offer sign: {e}")))?;
+    let signed_bytes = sign_everyday_transaction_for_hash(
+        &everyday,
+        key_epoch,
+        "offer",
+        &input,
+        ChainHash::Sha3_384,
+    )
+    .map_err(|e| JsValue::from_str(&format!("everyday offer sign: {e}")))?;
     let signed: SignedOfferTransaction = serde_json::from_slice(&signed_bytes)
         .map_err(|e| JsValue::from_str(&format!("signed offer decode: {e}")))?;
     to_json_js_value(&signed)
