@@ -1,0 +1,28 @@
+component = "whitepaper"
+method = "spec-fact-check"
+date = "2026-12-07"
+title = "Post Fiat Whitepaper alignment with frozen public/main (999cfb821)"
+reviewed_commit = "9600ef8a987c551dd9a21c09e42c93e2a5ef8f6c"
+reviewer = "Codex (gpt-6.2-astra)"
+reviewer_kind = "model"
+independent = true
+independence_note = "Gemini authored the whitepaper update against frozen public/main 999cfb8218d44376be2cfd4036a4b66e70db5f46 (PR #597, commit d2ba88475). OpenAI Codex (gpt-6.2-astra) independently fact-checked every cryptographic size, protocol constant, math derivation, FastPay/FastSwap distinction, verification-unit budget, Lean 4 scope, and claim boundary across 7 rounds until 0 blockers, 0 should-fix, and 0 nits remained (Result: passed)."
+brief_sha256 = "not recorded"
+started = "2026-12-07T23:25:00Z"
+finished = "2026-12-08T00:02:38Z"
+result = "passed"
+closed_by = ["9600ef8a987c551dd9a21c09e42c93e2a5ef8f6c"]
+notes = "Audits docs/whitepaper.md (sha256 afee819ee8afb3d2f925bbad695262620277fdb58aa424ee5b933445a20fdacc) synced with PR #597 against frozen public/main 999cfb821. Local docs gates and 79/79 pinned GitHub blob targets verified via git cat-file -e."
+
+[scope]
+paths = ["docs/whitepaper.md", "docs/assets/raw/whitepaper.md.txt"]
+
+[findings.open]
+blocker = 0
+should-fix = 0
+nit = 0
+
+[findings.closed]
+blocker = 4
+should-fix = 14
+nit = 5
