@@ -2509,3 +2509,178 @@ mod frame_limit_tests {
         check(true);
     }
 }
+
+#[cfg(test)]
+mod schema_read_tests {
+    use super::*;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    /// Counts the bytes this thread allocates while `ALLOCATED` is armed.
+    struct CountingAllocator;
+
+    thread_local! {
+        static ALLOCATED: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    unsafe impl GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let _ = ALLOCATED.try_with(|count| {
+                if let Some(bytes) = count.get() {
+                    count.set(Some(bytes.saturating_add(layout.size())));
+                }
+            });
+            // SAFETY: forwarded unchanged to the system allocator.
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            // SAFETY: `ptr` came from `System.alloc` with this layout.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static COUNTING_ALLOCATOR: CountingAllocator = CountingAllocator;
+
+    fn allocated_during<T>(run: impl FnOnce() -> T) -> (T, usize) {
+        ALLOCATED.with(|count| count.set(Some(0)));
+        let value = run();
+        let bytes = ALLOCATED.with(|count| count.replace(None)).unwrap_or(0);
+        (value, bytes)
+    }
+
+    #[test]
+    fn transport_schema_read_skips_large_fields_without_allocating_them() {
+        // About 2 MiB of small numbers: a `serde_json::Value` tree of it takes
+        // 32 bytes per element, over 30 MiB.
+        let numbers = "0,".repeat(1 << 20);
+        for line in [
+            format!(r#"{{"schema":"kind","payload":[{numbers}0]}}"#),
+            format!(
+                r#"{{"payload":[{numbers}0],"nested":{{"a":[[1],{{"b":2}}]}},"schema":"kind"}}"#
+            ),
+            format!(r#"[{numbers}0]"#),
+        ] {
+            let (schema, bytes) = allocated_during(|| transport_envelope_schema(&line));
+            assert!(bytes < 4096, "schema read allocated {bytes} bytes");
+            if line.starts_with('[') {
+                assert_eq!(
+                    schema.unwrap_err(),
+                    "transport envelope is missing string schema"
+                );
+            } else {
+                assert_eq!(schema.unwrap(), "kind");
+            }
+        }
+        let proposal = format!(
+            r#"{{"receipt_ids":[{}""],"block_height":7,"view":1,"batch_kind":"k"}}"#,
+            "\"\",".repeat(1 << 20)
+        );
+        let (fields, bytes) = allocated_during(|| {
+            json_top_level_fields(&proposal, ["block_height", "view", "batch_kind"])
+        });
+        assert!(bytes < 4096, "field read allocated {bytes} bytes");
+        assert_eq!(
+            fields.unwrap(),
+            [
+                JsonScalar::U64(7),
+                JsonScalar::U64(1),
+                JsonScalar::Str("k".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn transport_schema_read_every_request_kind() {
+        #[cfg(not(feature = "new-devnet-accounts"))]
+        let hello: Option<&str> = None;
+        #[cfg(feature = "new-devnet-accounts")]
+        let hello = Some(transport_session::HELLO);
+        let kinds = [
+            TRANSPORT_BATCH_SCHEMA,
+            TRANSPORT_BLOCK_VOTE_REQUEST_SCHEMA,
+            TRANSPORT_BLOCK_PROPOSAL_REQUEST_SCHEMA,
+            TRANSPORT_HEALTH_REQUEST_SCHEMA,
+            TRANSPORT_BLOCK_CLOCK_FIELDS_REQUEST_SCHEMA,
+            TRANSPORT_LATE_VOTE_RELAY_SCHEMA,
+            TRANSPORT_CATCH_UP_READ_REQUEST_SCHEMA,
+            "postfiat-validator-loop-tx-share-v1",
+            "postfiat-validator-loop-timeout-v1",
+            "postfiat-transport-validator-serve-rejection-v1",
+        ];
+        assert!(kinds[7..9]
+            .iter()
+            .all(|kind| crate::validator_loop::is_validator_loop_schema(kind)));
+        for kind in kinds.into_iter().chain(hello) {
+            let envelope = serde_json::json!({
+                "schema": kind,
+                "topology_id": "t",
+                "frame": { "message_id": "m", "from": "a", "to": "b", "topic": "x",
+                           "payload_hash": "h", "payload_len": 3 },
+                "auth": { "schema": "nested-not-read", "signature": [1, 2, 3] },
+                "payload_json": "{\"schema\":\"inner\"}",
+                "late_votes": [{ "block_height": 1 }],
+            });
+            // `json!` sorts keys, so `schema` is not first here.
+            assert_eq!(
+                transport_envelope_schema(&envelope.to_string()).unwrap(),
+                kind
+            );
+            let first =
+                format!(r#"{{"schema":"{kind}","frame":{{"topic":"x"}},"n":[1.5,-2,null,true]}}"#);
+            assert_eq!(transport_envelope_schema(&first).unwrap(), kind);
+        }
+        let escaped = r#"{"sch\u0065ma":"a\u002db"}"#;
+        assert_eq!(transport_envelope_schema(escaped).unwrap(), "a-b");
+        let repeated = r#"{"schema":"first","schema":"last"}"#;
+        assert_eq!(transport_envelope_schema(repeated).unwrap(), "last");
+    }
+
+    #[test]
+    fn transport_schema_read_refusals_keep_their_messages() {
+        let missing = "transport envelope is missing string schema";
+        for line in [
+            r#"{"frame":{"schema":"nested"}}"#,
+            r#"{"schema":7}"#,
+            r#"{"schema":null}"#,
+            r#"{"schema":["kind"]}"#,
+            r#"{"schema":{"schema":"kind"}}"#,
+            r#""schema""#,
+            "7",
+            "[]",
+        ] {
+            assert_eq!(
+                transport_envelope_schema(line).unwrap_err(),
+                missing,
+                "{line}"
+            );
+        }
+        assert_eq!(
+            transport_envelope_schema("  ").unwrap_err(),
+            "transport envelope was empty"
+        );
+        assert_eq!(
+            transport_envelope_schema(r#"{"schema":" "}"#).unwrap_err(),
+            "transport envelope schema is empty"
+        );
+        let long = format!(r#"{{"schema":"{}"}}"#, "a".repeat(TRANSPORT_KIND_BYTES + 1));
+        assert_eq!(
+            transport_envelope_schema(&long).unwrap_err(),
+            "transport envelope schema exceeds length limit"
+        );
+        for line in [
+            "not json",
+            r#"{"schema":"kind""#,
+            r#"{"schema":"kind"} trailing"#,
+            r#"{"schema":"kind","n":[1,}"#,
+            r#"{"schema":"kind","s":"\x"}"#,
+        ] {
+            let expected = serde_json::from_str::<serde_json::Value>(line).unwrap_err();
+            assert_eq!(
+                transport_envelope_schema(line).unwrap_err(),
+                format!("transport envelope parse failed: {expected}"),
+                "{line}"
+            );
+        }
+    }
+}

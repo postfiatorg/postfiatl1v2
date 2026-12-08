@@ -1147,23 +1147,166 @@ pub(super) fn transport_validator_rejection(
     })
 }
 
+/// Reads only the `schema` field of a transport line, without building a JSON
+/// tree (`json_top_level_fields`). Messages match the earlier full
+/// `serde_json::Value` read: a line that is not one JSON value is a parse
+/// failure; one that is not an object, has no `schema` or a schema that is not
+/// a string is missing a string schema.
 pub(super) fn transport_envelope_schema(line: &str) -> Result<String, String> {
     if line.trim().is_empty() {
         return Err("transport envelope was empty".to_string());
     }
-    let value = serde_json::from_str::<serde_json::Value>(line)
+    let [schema] = json_top_level_fields(line, ["schema"])
         .map_err(|error| format!("transport envelope parse failed: {error}"))?;
-    let schema = value
-        .get("schema")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| "transport envelope is missing string schema".to_string())?;
+    let JsonScalar::Str(schema) = schema else {
+        return Err("transport envelope is missing string schema".to_string());
+    };
     if schema.trim().is_empty() {
         return Err("transport envelope schema is empty".to_string());
     }
     if schema.len() > TRANSPORT_KIND_BYTES {
         return Err("transport envelope schema exceeds length limit".to_string());
     }
-    Ok(schema.to_string())
+    Ok(schema)
+}
+
+/// A top-level field read by `json_top_level_fields`: a string, an unsigned
+/// integer (what `Value::as_u64` accepts), or anything else, including absent.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum JsonScalar {
+    Str(String),
+    U64(u64),
+    Other,
+}
+
+/// Reads the named fields of a top-level JSON object and checks the whole text
+/// is one valid JSON value. Every other value is skipped with `IgnoredAny`, so
+/// memory stays about the text's own size and no `serde_json::Value` tree is
+/// built. A repeated key keeps its last value, as `serde_json::Value` does; a
+/// text that is not an object yields `Other` for every field.
+pub(super) fn json_top_level_fields<const N: usize>(
+    text: &str,
+    names: [&str; N],
+) -> Result<[JsonScalar; N], serde_json::Error> {
+    use serde::de::DeserializeSeed as _;
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    let fields = TopLevelFields(names).deserialize(&mut deserializer)?;
+    deserializer.end()?;
+    Ok(fields)
+}
+
+struct TopLevelFields<'a, const N: usize>([&'a str; N]);
+
+impl<'de, const N: usize> serde::de::DeserializeSeed<'de> for TopLevelFields<'_, N> {
+    type Value = [JsonScalar; N];
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+/// Implements the non-object visits of a skipping visitor: scalars give
+/// `$other`, sequences are drained without storing their elements.
+macro_rules! skip_non_object_visits {
+    ($value:ty, $other:expr) => {
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<$value, E> {
+            Ok($other)
+        }
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<$value, E> {
+            Ok($other)
+        }
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<$value, E> {
+            Ok($other)
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<$value, E> {
+            Ok($other)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<$value, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok($other)
+        }
+    };
+}
+
+impl<'de, const N: usize> serde::de::Visitor<'de> for TopLevelFields<'_, N> {
+    type Value = [JsonScalar; N];
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("a JSON value")
+    }
+    skip_non_object_visits!([JsonScalar; N], std::array::from_fn(|_| JsonScalar::Other));
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(std::array::from_fn(|_| JsonScalar::Other))
+    }
+    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(std::array::from_fn(|_| JsonScalar::Other))
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut fields = std::array::from_fn(|_| JsonScalar::Other);
+        while let Some(index) = map.next_key_seed(FieldIndex(&self.0))? {
+            match index {
+                Some(index) => fields[index] = map.next_value::<JsonScalar>()?,
+                None => {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(fields)
+    }
+}
+
+/// An object key, compared with the wanted names without being stored.
+struct FieldIndex<'a, 'b>(&'a [&'b str]);
+
+impl<'de> serde::de::DeserializeSeed<'de> for FieldIndex<'_, '_> {
+    type Value = Option<usize>;
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl serde::de::Visitor<'_> for FieldIndex<'_, '_> {
+    type Value = Option<usize>;
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("an object key")
+    }
+    fn visit_str<E: serde::de::Error>(self, key: &str) -> Result<Option<usize>, E> {
+        Ok(self.0.iter().position(|name| *name == key))
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for JsonScalar {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ScalarVisitor;
+        impl<'de> serde::de::Visitor<'de> for ScalarVisitor {
+            type Value = JsonScalar;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a JSON value")
+            }
+            skip_non_object_visits!(JsonScalar, JsonScalar::Other);
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<JsonScalar, E> {
+                Ok(JsonScalar::U64(value))
+            }
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<JsonScalar, E> {
+                Ok(JsonScalar::Str(value.to_owned()))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<JsonScalar, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(JsonScalar::Other)
+            }
+        }
+        deserializer.deserialize_any(ScalarVisitor)
+    }
 }
 
 pub(super) fn parse_transport_hello(line: &str) -> Result<TransportHello, String> {
@@ -1492,10 +1635,10 @@ pub(super) fn validate_transport_batch_envelope(
             transport_text(&envelope.frame.from, TRANSPORT_KIND_BYTES)
         ));
     }
-    serde_json::from_str::<serde_json::Value>(&envelope.payload_json)
+    serde_json::from_str::<serde::de::IgnoredAny>(&envelope.payload_json)
         .map_err(|error| format!("transport batch payload is not valid JSON: {error}"))?;
     if let Some(certificate_json) = envelope.certificate_json.as_ref() {
-        serde_json::from_str::<serde_json::Value>(certificate_json)
+        serde_json::from_str::<serde::de::IgnoredAny>(certificate_json)
             .map_err(|error| format!("transport batch certificate is not valid JSON: {error}"))?;
     }
     let domain = network_domain_from_topology(topology);
@@ -1637,19 +1780,32 @@ pub(super) fn validate_transport_block_vote_request(
             transport_text(&envelope.batch_kind, TRANSPORT_KIND_BYTES)
         ));
     }
-    serde_json::from_str::<serde_json::Value>(&envelope.batch_json).map_err(|error| {
+    // Checked before the signature: read without building a JSON tree.
+    serde_json::from_str::<serde::de::IgnoredAny>(&envelope.batch_json).map_err(|error| {
         format!("transport block vote request batch is not valid JSON: {error}")
     })?;
-    let proposal =
-        serde_json::from_str::<serde_json::Value>(&envelope.proposal_json).map_err(|error| {
-            format!("transport block vote request proposal is not valid JSON: {error}")
-        })?;
+    let [proposal_height, proposal_view, proposal_kind] = json_top_level_fields(
+        &envelope.proposal_json,
+        ["block_height", "view", "batch_kind"],
+    )
+    .map_err(|error| format!("transport block vote request proposal is not valid JSON: {error}"))?;
     if let Some(timeout_certificate_json) = envelope.timeout_certificate_json.as_ref() {
-        serde_json::from_str::<serde_json::Value>(timeout_certificate_json).map_err(|error| {
-            format!("transport block vote request timeout certificate is not valid JSON: {error}")
-        })?;
+        serde_json::from_str::<serde::de::IgnoredAny>(timeout_certificate_json).map_err(
+            |error| {
+                format!(
+                    "transport block vote request timeout certificate is not valid JSON: {error}"
+                )
+            },
+        )?;
     }
-    let (proposal_height, proposal_view) = proposal_height_view(&proposal)?;
+    let JsonScalar::U64(proposal_height) = proposal_height else {
+        return Err(
+            "transport block vote request proposal is missing numeric block_height".to_string(),
+        );
+    };
+    let JsonScalar::U64(proposal_view) = proposal_view else {
+        return Err("transport block vote request proposal is missing numeric view".to_string());
+    };
     if proposal_height != envelope.block_height {
         return Err(format!(
             "transport block vote request proposal height {proposal_height} does not match envelope height {}",
@@ -1662,12 +1818,11 @@ pub(super) fn validate_transport_block_vote_request(
             envelope.view
         ));
     }
-    let proposal_kind = proposal
-        .get("batch_kind")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| {
-            "transport block vote request proposal is missing string batch_kind".to_string()
-        })?;
+    let JsonScalar::Str(proposal_kind) = proposal_kind else {
+        return Err(
+            "transport block vote request proposal is missing string batch_kind".to_string(),
+        );
+    };
     if proposal_kind != envelope.batch_kind {
         return Err(format!(
             "transport block vote request proposal batch kind `{proposal_kind}` does not match envelope kind `{}`",
@@ -1743,15 +1898,17 @@ pub(super) fn validate_transport_block_proposal_request(
             transport_text(&envelope.batch_kind, TRANSPORT_KIND_BYTES)
         ));
     }
-    serde_json::from_str::<serde_json::Value>(&envelope.batch_json).map_err(|error| {
+    serde_json::from_str::<serde::de::IgnoredAny>(&envelope.batch_json).map_err(|error| {
         format!("transport block proposal request batch is not valid JSON: {error}")
     })?;
     if let Some(timeout_certificate_json) = envelope.timeout_certificate_json.as_ref() {
-        serde_json::from_str::<serde_json::Value>(timeout_certificate_json).map_err(|error| {
-            format!(
+        serde_json::from_str::<serde::de::IgnoredAny>(timeout_certificate_json).map_err(
+            |error| {
+                format!(
                 "transport block proposal request timeout certificate is not valid JSON: {error}"
             )
-        })?;
+            },
+        )?;
     }
     let expected = &envelope.expected_proposal;
     if expected.signature.is_some()
