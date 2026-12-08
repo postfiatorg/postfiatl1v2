@@ -414,18 +414,27 @@ impl TransportCatchUpSession {
 const TRANSPORT_VALIDATOR_REJECTION_SCHEMA: &str =
     "postfiat-transport-validator-serve-rejection-v1";
 
-/// The server writes a busy store as `storage_writer_busy: ...`.
+/// The server writes a busy store as `storage_writer_busy: ...`, or, when
+/// its handler could not take the writer lease (`hold_transactional_store`),
+/// as `transactional store lease failed: storage_writer_busy: ...`.
 fn is_store_busy(error: &str) -> bool {
-    error.starts_with("storage_writer_busy")
+    error
+        .strip_prefix("transactional store lease failed: ")
+        .unwrap_or(error)
+        .starts_with("storage_writer_busy")
 }
+
+/// The temporary refusals of a connection (at the connection cap, shutting
+/// down, no thread for it) all end their error with this.
+const CONNECTION_RETRY_LATER: &str = "connect again later";
 
 /// Prefix of a pass that failed on the local `status()`.
 const LOCAL_STATUS_FAILED: &str = "validator catch-up local status failed: ";
 
 #[derive(Debug, PartialEq, Eq)]
 enum CatchUpRejection {
-    /// The source's store was busy, or it refused the connection (at its
-    /// connection cap or shutting down); the same read may be sent again.
+    /// The source's store was busy, or it refused the connection for now (at
+    /// its connection cap, shutting down, no thread); the read may be sent again.
     Busy(String),
     Failed(String),
 }
@@ -458,7 +467,8 @@ fn catch_up_read_rejection(
             "transport catch-up read rejection does not answer the request".to_string(),
         ));
     }
-    let retryable = field("kind") == Some("connection") || is_store_busy(error);
+    let retryable = is_store_busy(error)
+        || (field("kind") == Some("connection") && error.contains(CONNECTION_RETRY_LATER));
     let error = format!(
         "transport catch-up read rejected by `{target}`: {}",
         transport_text(error, TRANSPORT_DETAIL_BYTES)
@@ -2127,15 +2137,38 @@ mod rejection_reply_tests {
             .replace(r#""kind":"catch_up_read_request""#, r#""kind":"connection""#)
             .replace(
                 "storage_writer_busy: engine restart recovery is pending",
-                "connection limit reached",
+                "transport validator service refused the connection: 8 connections open, the limit is 8; connect again later",
             );
         assert_eq!(
             catch_up_read_rejection(&reply, "validator-4", TOPOLOGY),
             Some(CatchUpRejection::Busy(
-                "transport catch-up read rejected by `validator-4`: connection limit reached"
+                "transport catch-up read rejected by `validator-4`: transport validator service refused the connection: 8 connections open, the limit is 8; connect again later"
                     .to_string()
             ))
         );
+        // A permanent refusal of the connection is not retried.
+        let permanent = reply.replace(
+            "transport validator service refused the connection: 8 connections open, the limit is 8; connect again later",
+            "transport validator service connection status failed: chain id mismatch",
+        );
+        assert!(matches!(
+            catch_up_read_rejection(&permanent, "validator-4", TOPOLOGY),
+            Some(CatchUpRejection::Failed(_))
+        ));
+    }
+
+    /// A peer whose catch-up handler could not take its writer lease answers
+    /// with a response-level error; the read retries it like a busy rejection.
+    #[test]
+    fn busy_lease_response_error_is_store_busy() {
+        assert!(is_store_busy(
+            "transactional store lease failed: storage_writer_busy: transactional database `/data/validator-4/postfiat-state-v1.redb` is held by another process; writer lease deadline exhausted"
+        ));
+        assert!(is_store_busy("storage_writer_busy: engine restart recovery is pending"));
+        assert!(!is_store_busy(
+            "transactional store lease failed: storage_integrity_failure: bad mac"
+        ));
+        assert!(!is_store_busy("catch-up read failed after storage_writer_busy"));
     }
 
     #[test]
