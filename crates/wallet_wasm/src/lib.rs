@@ -811,6 +811,28 @@ pub fn wallet_build_fastpay_recovery_filing(
     serde_json::to_string(&filing).map_err(parse)
 }
 
+/// The compact form of a FastPay recovery filing (a compact filing is
+/// returned unchanged). New filings are always submitted in this form.
+#[wasm_bindgen]
+pub fn wallet_compact_fastpay_recovery_filing(transaction_json: &str) -> Result<String, JsValue> {
+    let transaction: postfiat_types::FastLanePrimaryTransactionV1 =
+        serde_json::from_str(transaction_json)
+            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+    if !matches!(
+        transaction.operation,
+        postfiat_types::FastLanePrimaryOperationV1::FastPayRecoveryReveal { .. }
+            | postfiat_types::FastLanePrimaryOperationV1::FastPayRecoveryDecision { .. }
+            | postfiat_types::FastLanePrimaryOperationV1::FastPayCompactRecoveryReveal { .. }
+            | postfiat_types::FastLanePrimaryOperationV1::FastPayCompactRecoveryDecision { .. }
+    ) {
+        return Err(JsValue::from_str("expected a FastPay recovery filing"));
+    }
+    let compact = transaction.compacted().map_err(|error| {
+        JsValue::from_str(&format!("FastPay filing encoding failed: {error:?}"))
+    })?;
+    serde_json::to_string(&compact).map_err(|error| JsValue::from_str(&error.to_string()))
+}
+
 /// Canonical, domain-separated signing bytes for an owned-transfer order.
 /// Mirrors `postfiat_execution::owned_transfer_signing_bytes` exactly so that
 /// signatures are interoperable between WASM and the on-chain verifier.

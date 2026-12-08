@@ -1313,7 +1313,7 @@ test('recoverFastPay reveals a retained quorum certificate and gates on its acce
       return { ok: true, result: { status: 'open_or_unknown', lock_id: lockId } };
     },
     async submitFastlanePrimary(transactionJson) {
-      const transaction = JSON.parse(transactionJson);
+      const transaction = JSON.parse(transactionJson).compacted;
       assert.deepEqual(transaction, {
         operation: {
           kind: 'fast_pay_recovery_reveal',
@@ -1323,7 +1323,10 @@ test('recoverFastPay reveals a retained quorum certificate and gates on its acce
       return { ok: true, result: { tx_id: 'reveal-tx' } };
     },
   };
-  const builder = new TxBuilder(rpc, async () => ({ wallet_transaction_id: () => 'reveal-tx' }));
+  const builder = new TxBuilder(rpc, async () => ({
+    wallet_transaction_id: () => 'reveal-tx',
+    wallet_compact_fastpay_recovery_filing: json => JSON.stringify({ compacted: JSON.parse(json) }),
+  }));
   builder.pollReceipt = async txId => ({
     tx_id: txId,
     accepted: true,
@@ -1370,11 +1373,14 @@ test('recoverFastPay orders bounded cancellation for a partial lock and never ac
       return { ok: true, result: { status: 'open_or_unknown' } };
     },
     async submitFastlanePrimary(transactionJson) {
-      submitted = JSON.parse(transactionJson);
+      submitted = JSON.parse(transactionJson).compacted;
       return { ok: true, result: { tx_id: 'decision-tx' } };
     },
   };
-  const builder = new TxBuilder(rpc, async () => ({ wallet_transaction_id: () => 'decision-tx' }));
+  const builder = new TxBuilder(rpc, async () => ({
+    wallet_transaction_id: () => 'decision-tx',
+    wallet_compact_fastpay_recovery_filing: json => JSON.stringify({ compacted: JSON.parse(json) }),
+  }));
   builder.pollReceipt = async () => ({ accepted: null, code: 'unknown' });
   await assert.rejects(
     async () => builder.recoverFastPay({ signed_order: signedOrder }),
@@ -1434,16 +1440,17 @@ test('root recovery submits and identifies the SDK filing using the attesting ep
       return JSON.stringify(tx);
     },
     wallet_transaction_id(_kind, json) { assert.equal(json, submitted); return 'filing'; },
+    wallet_compact_fastpay_recovery_filing: json => JSON.stringify({ compacted: JSON.parse(json) }),
   };
   const builder = new TxBuilder(rpc, async () => wasm);
   builder.pollReceipt = async tx_id => ({ tx_id, accepted: true,
     code: height === 7 ? 'fastpay_recovery_certificate_revealed' : 'fastpay_recovery_cancelled' });
   assert.equal((await builder.recoverFastPay({ certificate })).status, 'certificate_revealed');
-  assert.equal(JSON.parse(submitted).operation.certificate.certificate.votes.length, 5);
+  assert.equal(JSON.parse(submitted).compacted.operation.certificate.certificate.votes.length, 5);
   // After both order windows have ended, epoch 2 is still the cancellation witness.
   height = 30;
   assert.equal((await builder.recoverFastPay({ certificate })).status, 'cancelled');
-  assert.equal(JSON.parse(submitted).operation.request.cancel_attestations.length, 5);
+  assert.equal(JSON.parse(submitted).compacted.operation.request.cancel_attestations.length, 5);
   assert.deepEqual(requests, validators.map(v => v.validator_id));
   assert.deepEqual(epochs, [1, 2]);
 });

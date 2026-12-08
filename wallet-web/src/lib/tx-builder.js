@@ -154,6 +154,19 @@ export class FastPayRecoveryPendingError extends Error {
   }
 }
 
+// Every new FastPay recovery filing travels in its compact form; the wallet
+// SDK returns a compact filing unchanged.
+function compactRecoveryFiling(wasm, filingJson, pending) {
+  if (typeof wasm.wallet_compact_fastpay_recovery_filing !== 'function') {
+    throw new FastPayRecoveryPendingError('Load a wallet build that files compact FastPay recovery', pending);
+  }
+  try {
+    return wasm.wallet_compact_fastpay_recovery_filing(filingJson);
+  } catch (error) {
+    throw new FastPayRecoveryPendingError(String(error), pending);
+  }
+}
+
 export class TxBuilder {
   constructor(rpcClient, wasmProvider) {
     this.rpc = rpcClient;
@@ -392,6 +405,7 @@ export class TxBuilder {
           throw new FastPayRecoveryPendingError(String(error), pending);
         }
       }
+      filingJson = compactRecoveryFiling(wasm, filingJson, pending);
       const submit = await this.rpc.submitFastlanePrimary(filingJson);
       if (!submit?.ok || !submit.result?.tx_id) {
         throw new FastPayRecoveryPendingError(
@@ -458,6 +472,7 @@ export class TxBuilder {
         throw new FastPayRecoveryPendingError(String(error), pending);
       }
     }
+    filingJson = compactRecoveryFiling(wasm, filingJson, pending);
     const submit = await this.rpc.submitFastlanePrimary(filingJson);
     if (!submit?.ok || !submit.result?.tx_id) {
       throw new FastPayRecoveryPendingError(

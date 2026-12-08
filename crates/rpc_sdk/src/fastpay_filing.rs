@@ -126,9 +126,9 @@ pub fn build_fastpay_recovery_filing(
         }
         _ => return Err("expected a FastPay reveal or cancellation".into()),
     }
-    let filing = FastLanePrimaryTransactionV1 { operation };
-    filing
-        .canonical_bytes()
-        .map_err(|error| format!("FastPay filing encoding failed: {error:?}"))?;
-    Ok(filing)
+    // New filings travel in the compact form; its bytes and the byte limit
+    // are those of the compact encoding (tags 9 and 10).
+    FastLanePrimaryTransactionV1 { operation }
+        .compacted()
+        .map_err(|error| format!("FastPay filing encoding failed: {error:?}"))
 }

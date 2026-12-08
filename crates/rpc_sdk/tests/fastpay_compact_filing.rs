@@ -380,6 +380,11 @@ fn compact_filing_round_trips_real_builder_filings() {
                         FastLanePrimaryOperationV1::FastPayRecoveryReveal { certificate },
                     );
                     let reveal = reveal.unwrap_or_else(|e| panic!("reveal n={n} k={k}: {e}"));
+                    assert!(matches!(
+                        reveal.operation,
+                        FastLanePrimaryOperationV1::FastPayCompactRecoveryReveal { .. }
+                    ));
+                    let reveal = reveal.expanded().unwrap().into_owned();
                     let (old_reveal, compact_reveal) = round_trip(&reveal, &committee, context);
                     let attestations: Vec<_> = members
                         .iter()
@@ -412,30 +417,17 @@ fn compact_filing_round_trips_real_builder_filings() {
                         signed_order: signed.clone(),
                         cancel_attestations: attestations.clone(),
                     };
-                    // Above the tag 7 byte cap the builder refuses; the quorum is then
-                    // selected here exactly as the builder would (first q valid, sorted order kept).
-                    let cancel = match build_fastpay_recovery_filing(
+                    // The builder now emits the compact form, which fits at every n and k here.
+                    let cancel = build_fastpay_recovery_filing(
                         &committee,
-                        FastLanePrimaryOperationV1::FastPayRecoveryDecision {
-                            request: request.clone(),
-                        },
-                    ) {
-                        Ok(filing) => filing,
-                        Err(error) => {
-                            assert!(error.contains("LengthExceeded"), "{error}");
-                            let mut chosen = attestations.clone();
-                            chosen.sort_by(|a, b| a.validator_id.cmp(&b.validator_id));
-                            chosen.truncate(committee.quorum);
-                            FastLanePrimaryTransactionV1 {
-                                operation: FastLanePrimaryOperationV1::FastPayRecoveryDecision {
-                                    request: FastPayRecoveryDecisionRequestV1 {
-                                        cancel_attestations: chosen,
-                                        ..request
-                                    },
-                                },
-                            }
-                        }
-                    };
+                        FastLanePrimaryOperationV1::FastPayRecoveryDecision { request },
+                    )
+                    .unwrap_or_else(|e| panic!("cancel n={n} k={k}: {e}"));
+                    assert!(matches!(
+                        cancel.operation,
+                        FastLanePrimaryOperationV1::FastPayCompactRecoveryDecision { .. }
+                    ));
+                    let cancel = cancel.expanded().unwrap().into_owned();
                     let (old_cancel, compact_cancel) = round_trip(&cancel, &committee, context);
                     filings += 2;
                     println!(

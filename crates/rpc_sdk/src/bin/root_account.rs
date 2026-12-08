@@ -11,6 +11,11 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+/// Collected responses of a ceiling-sized committee for one recovery filing:
+/// every member's vote or cancel attestation over an order at the input cap.
+const FASTPAY_COLLECTED_FILING_BYTES: usize =
+    2 * postfiat_rpc_sdk::MAX_PROFILE_COMMITTEE_PARAM_BYTES;
+
 const HELP: &str = "postfiat-root-account create CHAIN GENESIS_HEX VERSION ROOT_BACKUP [SHA3-384|SHA-384]
 postfiat-root-account verify-backup CHAIN GENESIS_HEX VERSION ROOT_BACKUP EXPECTED_ADDRESS
 postfiat-root-account sign-transfer EVERYDAY_BACKUP KEY_EPOCH UNSIGNED_JSON SIGNED_JSON
@@ -934,10 +939,15 @@ fn run(args: &[String]) -> Result<(), String> {
             )
         }
         ["fastpay-recovery-filing", committee, collected, output] => {
-            let committee = serde_json::from_slice(&bounded_read(committee, 128 * 1024)?)
-                .map_err(|e| format!("invalid committee: {e}"))?;
+            // A ceiling-sized committee and every member's response, before the
+            // builder keeps a quorum and compacts the filing.
+            let committee = serde_json::from_slice(&bounded_read(
+                committee,
+                postfiat_rpc_sdk::MAX_PROFILE_COMMITTEE_PARAM_BYTES,
+            )?)
+            .map_err(|e| format!("invalid committee: {e}"))?;
             let collected: postfiat_types::FastLanePrimaryTransactionV1 =
-                serde_json::from_slice(&bounded_read(collected, 256 * 1024)?)
+                serde_json::from_slice(&bounded_read(collected, FASTPAY_COLLECTED_FILING_BYTES)?)
                     .map_err(|e| format!("invalid collected transaction: {e}"))?;
             let filing =
                 postfiat_rpc_sdk::build_fastpay_recovery_filing(&committee, collected.operation)?;
