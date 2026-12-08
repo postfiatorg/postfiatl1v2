@@ -852,12 +852,16 @@ mod compact_votes {
 
     #[test]
     fn every_entry_point_takes_the_certificate_form_from_the_genesis_activation_height() {
-        each_entry_point(Some(COMPACT_FROM), |verify| assert_compact_boundary(verify));
+        each_entry_point(Some(COMPACT_FROM), |verify| {
+            assert_compact_boundary(verify, TARGET_FORM_REFUSAL, ANCESTRY_FORM_REFUSAL)
+        });
     }
 
     #[test]
     fn chain_without_an_activation_height_keeps_legacy_certificates() {
-        each_entry_point(None, |verify| assert_legacy_only(verify));
+        each_entry_point(None, |verify| {
+            assert_legacy_only(verify, TARGET_FORM_REFUSAL, ANCESTRY_FORM_REFUSAL)
+        });
     }
 
     /// A different genesis, or the signed one with another activation height,

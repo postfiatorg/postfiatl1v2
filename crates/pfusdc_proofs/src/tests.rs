@@ -1028,39 +1028,55 @@ fn checkpoint_of(egress: PfUsdcEgressProofWitnessV1) -> PfUsdcCheckpointProofWit
 
 #[test]
 fn egress_takes_the_certificate_form_from_the_genesis_activation_height() {
-    assert_compact_boundary(|target, compact| {
-        verify_egress_witness_v1(&egress_across_activation(
-            Some(COMPACT_FROM),
-            target,
-            compact,
-        ))
-        .map(|_| ())
-    });
+    assert_compact_boundary(
+        |target, compact| {
+            verify_egress_witness_v1(&egress_across_activation(
+                Some(COMPACT_FROM),
+                target,
+                compact,
+            ))
+            .map(|_| ())
+        },
+        TARGET_FORM_REFUSAL,
+        ANCESTRY_FORM_REFUSAL,
+    );
 }
 
 #[test]
 fn checkpoint_takes_the_certificate_form_from_the_genesis_activation_height() {
-    assert_compact_boundary(|target, compact| {
-        verify_checkpoint_witness_v1(&checkpoint_of(egress_across_activation(
-            Some(COMPACT_FROM),
-            target,
-            compact,
-        )))
-        .map(|_| ())
-    });
+    assert_compact_boundary(
+        |target, compact| {
+            verify_checkpoint_witness_v1(&checkpoint_of(egress_across_activation(
+                Some(COMPACT_FROM),
+                target,
+                compact,
+            )))
+            .map(|_| ())
+        },
+        TARGET_FORM_REFUSAL,
+        ANCESTRY_FORM_REFUSAL,
+    );
 }
 
 #[test]
 fn chain_without_an_activation_height_keeps_legacy_certificates() {
-    assert_legacy_only(|target, compact| {
-        verify_egress_witness_v1(&egress_across_activation(None, target, compact)).map(|_| ())
-    });
-    assert_legacy_only(|target, compact| {
-        verify_checkpoint_witness_v1(&checkpoint_of(egress_across_activation(
-            None, target, compact,
-        )))
-        .map(|_| ())
-    });
+    assert_legacy_only(
+        |target, compact| {
+            verify_egress_witness_v1(&egress_across_activation(None, target, compact)).map(|_| ())
+        },
+        TARGET_FORM_REFUSAL,
+        ANCESTRY_FORM_REFUSAL,
+    );
+    assert_legacy_only(
+        |target, compact| {
+            verify_checkpoint_witness_v1(&checkpoint_of(egress_across_activation(
+                None, target, compact,
+            )))
+            .map(|_| ())
+        },
+        TARGET_FORM_REFUSAL,
+        ANCESTRY_FORM_REFUSAL,
+    );
 }
 
 /// The genesis must hash to the signed genesis hash. A different genesis, or

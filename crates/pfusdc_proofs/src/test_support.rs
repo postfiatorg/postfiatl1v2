@@ -444,13 +444,30 @@ pub fn chain_forms(height: u64) -> bool {
     height >= COMPACT_FROM
 }
 
+/// The refusal of a target block whose proposal is in the wrong vote form:
+/// `ordering_fast::consensus_v2::verify_consensus_v2_proposal` wrapped by
+/// `verify_finalized_block`.
+pub const TARGET_FORM_REFUSAL: &str =
+    "invalid consensus-v2 finality: proposal format differs from activation height";
+
+/// The refusal of an ancestry block whose precommit QC is in the wrong vote
+/// form: `ordering_fast::consensus_v2::verify_consensus_v2_qc` wrapped by
+/// `verify_finalized_ancestry_block`.
+pub const ANCESTRY_FORM_REFUSAL: &str =
+    "invalid consensus-v2 ancestry finality: certificate format differs from activation height";
+
 /// `verify(target, compact)` checks a segment over heights 2 to `target` on a
 /// chain whose genesis activates compact votes at [`COMPACT_FROM`], with block
 /// `h` certified compact when `compact(h)`. The chain's own forms verify with
 /// the target before, at and up to two blocks after the activation height. A
 /// compact block before it, or a legacy block at or after it, in the ancestry
-/// or as the target, is refused on its format.
-pub fn assert_compact_boundary(verify: impl Fn(u64, &dyn Fn(u64) -> bool) -> Result<(), String>) {
+/// or as the target, is refused with exactly `target_refusal` or
+/// `ancestry_refusal`, the error the caller returns for that position.
+pub fn assert_compact_boundary(
+    verify: impl Fn(u64, &dyn Fn(u64) -> bool) -> Result<(), String>,
+    target_refusal: &str,
+    ancestry_refusal: &str,
+) {
     for target in [
         COMPACT_FROM - 1,
         COMPACT_FROM,
@@ -470,27 +487,34 @@ pub fn assert_compact_boundary(verify: impl Fn(u64, &dyn Fn(u64) -> bool) -> Res
     ] {
         let forms = |height: u64| chain_forms(height) != (height == wrong);
         let error = verify(target, &forms).expect_err("a block in the wrong form");
-        assert!(
-            error.contains("differs from activation height"),
-            "target {target}, wrong form at {wrong}: {error}"
-        );
+        let expected = if wrong == target {
+            target_refusal
+        } else {
+            ancestry_refusal
+        };
+        assert_eq!(error, expected, "target {target}, wrong form at {wrong}");
     }
 }
 
 /// On a chain whose genesis sets no activation height every block is legacy:
 /// the legacy forms verify at every height and a compact block, as the target
-/// or in the ancestry, is refused.
-pub fn assert_legacy_only(verify: impl Fn(u64, &dyn Fn(u64) -> bool) -> Result<(), String>) {
+/// or in the ancestry, is refused with exactly `target_refusal` or
+/// `ancestry_refusal`.
+pub fn assert_legacy_only(
+    verify: impl Fn(u64, &dyn Fn(u64) -> bool) -> Result<(), String>,
+    target_refusal: &str,
+    ancestry_refusal: &str,
+) {
     for target in [COMPACT_FROM - 1, COMPACT_FROM, COMPACT_FROM + 1] {
         verify(target, &|_| false)
             .unwrap_or_else(|error| panic!("legacy forms up to {target}: {error}"));
         let error = verify(target, &|height| height == target).expect_err("a compact block");
-        assert!(error.contains("differs from activation height"), "{error}");
+        assert_eq!(error, target_refusal, "compact target {target}");
         if target > COMPACT_FROM - 1 {
             // The segment starts at height 2: only these targets have an ancestry.
             let error = verify(target, &|height| height == target - 1)
                 .expect_err("a compact block in the ancestry");
-            assert!(error.contains("differs from activation height"), "{error}");
+            assert_eq!(error, ancestry_refusal, "target {target}, compact ancestry");
         }
     }
 }
