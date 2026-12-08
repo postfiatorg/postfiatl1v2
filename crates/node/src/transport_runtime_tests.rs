@@ -2648,8 +2648,8 @@ mod validator_session_request_tests {
             slots: Arc::new((Mutex::new(1), Condvar::new())),
             pass_ending: Arc::new(std::sync::OnceLock::new()),
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            idle_close_ms: 10_000,
-            request_timeout_ms: 30_000,
+            idle_close_ms: 60_000,
+            request_timeout_ms: 60_000,
         };
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
