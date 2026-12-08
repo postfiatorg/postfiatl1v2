@@ -4,10 +4,10 @@ use super::*;
 use aws_lc_rs::{aead, digest, hkdf, kem};
 use base64::engine::general_purpose::STANDARD;
 use std::{
-    time::Instant,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, Mutex},
+    time::Instant,
 };
 
 /// v2 signs the initiator's clock and a random value into the hello.
@@ -132,15 +132,19 @@ fn unix_ms_now() -> u64 {
 /// signature per restart and gives the sender no session.
 ///
 /// `pruned_through_ms` is the largest expiry actually pruned. Every hello
-/// whose expiry is at or below it is refused, so an id that was pruned can
-/// never be admitted again, whatever the scheduling of threads or a backward
-/// step of the clock. The watermark follows real hello times, not the
-/// responder's clock: a forward step of that clock refuses hellos only while
-/// the clock is wrong. A watermark more than the window ahead of the clock
-/// cannot come from a correct clock, so a clock correction larger than the
-/// window resets the memory like a restart does, with the same bound: a
-/// still-valid copy can be accepted once more, for one reply signature and no
-/// session for the sender.
+/// whose expiry is at or below it is refused, so a pruned id cannot be
+/// admitted again, whatever the scheduling of threads or a backward step of
+/// the clock of at most the window. The watermark follows real hello times,
+/// not the responder's clock. A peer's clock or signed time can be up to the
+/// window ahead, so after a forward step that is corrected without a reset,
+/// genuine hellos can be refused for up to one window.
+///
+/// A backward jump larger than the window (a correction of a clock that was
+/// far ahead, or a wrong clock) clears the watermark. Copies of hellos pruned
+/// before the jump can then be accepted once more inside the new window, like
+/// after a restart: one reply signature each, charged to the peer's
+/// allowance, and no session for the sender. Ids still remembered stay
+/// refused; they leave by expiry as usual.
 ///
 /// `in_flight` holds ids between the early check and admission, so copies
 /// arriving together cost one verification; every exit path releases the id.
@@ -176,8 +180,6 @@ impl Seen {
     /// again.
     fn forget_expired(&mut self, now_ms: u64, mono: Instant) {
         if self.pruned_through_ms > now_ms.saturating_add(HELLO_MAX_SKEW_MS) {
-            self.ids.clear();
-            self.expiry.clear();
             self.pruned_through_ms = 0;
         }
         while let Some(first) = self.expiry.first().filter(|(at, _)| *at < now_ms).cloned() {
@@ -407,7 +409,7 @@ pub(super) fn accept(
     local: &str,
     line: &str,
 ) -> Result<(Handshake, Session), String> {
-    accept_at(dir, topology, local, line, unix_ms_now(), Instant::now)
+    accept_at(dir, topology, local, line, unix_ms_now, Instant::now)
 }
 
 /// Everything before the signature check is cheap: size, schema, the time
@@ -420,14 +422,14 @@ pub(super) fn accept(
 /// first is still being verified: it is refused as replayed without its own
 /// verification, and if the first fails, a later copy is checked again.
 ///
-/// `mono` is read under the lock, so the allowance sees monotonic time in the
-/// order the lock is taken.
+/// `wall` and `mono` are read under the lock, so the memory and the allowance
+/// see time in the order the lock is taken, not a time read before a stall.
 fn accept_at(
     dir: &Path,
     topology: &NetworkTopology,
     local: &str,
     line: &str,
-    now_ms: u64,
+    wall: impl Fn() -> u64,
     mono: impl Fn() -> Instant,
 ) -> Result<(Handshake, Session), String> {
     if line.len() > MAX_HANDSHAKE_BYTES {
@@ -447,6 +449,7 @@ fn accept_at(
         .fresh
         .as_ref()
         .ok_or("validator session hello has no time and nonce")?;
+    let now_ms = wall();
     if now_ms.abs_diff(fresh.sent_unix_ms) > HELLO_MAX_SKEW_MS {
         return Err(outside_window(fresh.sent_unix_ms, now_ms));
     }
@@ -465,7 +468,7 @@ fn accept_at(
     let seen = seen_hellos(dir);
     {
         let mut state = lock(&seen);
-        let mono = mono();
+        let (now_ms, mono) = (wall(), mono());
         state.begin(&frame.message_id, fresh.sent_unix_ms, now_ms, mono)?;
     }
     let flight = InFlight {
@@ -478,7 +481,7 @@ fn accept_at(
     validate_transport_envelope_auth(Some(&hello.auth), dir, topology, &frame)?;
     let admitted = {
         let mut state = lock(&seen);
-        let mono = mono();
+        let (now_ms, mono) = (wall(), mono());
         state.admit(
             &hello.from,
             &frame.message_id,
@@ -691,7 +694,8 @@ mod tests {
     /// The monotonic clock moves with the injected wall time.
     fn mono_at(now: u64) -> Instant {
         static BASE: std::sync::OnceLock<(Instant, u64)> = std::sync::OnceLock::new();
-        let (base, t0) = BASE.get_or_init(|| (Instant::now(), unix_ms_now() - 10 * HELLO_MAX_SKEW_MS));
+        let (base, t0) =
+            BASE.get_or_init(|| (Instant::now(), unix_ms_now() - 10 * HELLO_MAX_SKEW_MS));
         *base + std::time::Duration::from_millis(now - t0)
     }
 
@@ -700,7 +704,7 @@ mod tests {
     }
 
     fn respond(dir: &Path, topology: &NetworkTopology, line: &str, now: u64) -> Result<(), String> {
-        accept_at(dir, topology, "validator-1", line, now, || mono_at(now)).map(|_| ())
+        accept_at(dir, topology, "validator-1", line, || now, || mono_at(now)).map(|_| ())
     }
 
     #[test]
@@ -778,7 +782,8 @@ mod tests {
         let error = seen.admit("validator-0", "next", t, t, m).unwrap_err();
         assert!(error.contains("per second"), "{error}");
         seen.admit("validator-1", "other", t, t, m).unwrap();
-        seen.admit("validator-0", "next", t, t, m + ms(500)).unwrap();
+        seen.admit("validator-0", "next", t, t, m + ms(500))
+            .unwrap();
     }
 
     #[test]
@@ -854,6 +859,67 @@ mod tests {
     }
 
     #[test]
+    fn backward_jump_larger_than_the_window_keeps_unexpired_ids() {
+        let mut seen = Seen::new(HELLO_SEEN_MAX);
+        let (t, m) = (1_000_000, Instant::now());
+        let wrong = t + 3_600_000;
+        seen.admit("validator-0", "a", wrong, wrong, m).unwrap();
+        // Later on the wrong clock: `a` is pruned, `h` is admitted.
+        let later = wrong + HELLO_MAX_SKEW_MS + 1;
+        seen.admit("validator-0", "h", later, later, m + ms(1))
+            .unwrap();
+        assert!(seen.pruned_through_ms > 0 && seen.ids.contains("h"));
+        // Corrected by more than the window: the watermark is cleared, `h`
+        // is still remembered and its copy is refused.
+        let corrected = t + 5_000;
+        let error = seen
+            .admit("validator-0", "h", later, corrected, m + ms(2))
+            .unwrap_err();
+        assert!(error.contains("replayed"), "{error}");
+        assert_eq!(seen.pruned_through_ms, 0);
+        seen.admit("validator-0", "new", corrected, corrected, m + ms(3))
+            .unwrap();
+    }
+
+    #[test]
+    fn stalled_admit_reads_a_fresh_clock() {
+        let (root, topology) = net("hello-stall");
+        let dir = root.path();
+        let t = unix_ms_now();
+        let line = hello_line(dir, &topology, fresh(t + HELLO_MAX_SKEW_MS, 41));
+        let seen = seen_hellos(dir);
+        let watermark = t + HELLO_MAX_SKEW_MS * 3 / 2;
+        let reads = std::cell::Cell::new(0);
+        // The first read is taken before a stall; meanwhile another thread,
+        // on the same correct clock, prunes through `watermark`.
+        let wall = || {
+            reads.set(reads.get() + 1);
+            if reads.get() > 1 {
+                return watermark + 2;
+            }
+            let mut state = lock(&seen);
+            let sent = t + HELLO_MAX_SKEW_MS / 2;
+            state
+                .admit("validator-2", "p", sent, sent, mono_at(sent))
+                .unwrap();
+            state
+                .refuse_seen("x", watermark + 1, watermark + 1, mono_at(watermark + 1))
+                .unwrap();
+            t
+        };
+        accept_at(dir, &topology, "validator-1", &line, wall, || {
+            mono_at(watermark + 2)
+        })
+        .unwrap();
+        assert_eq!(
+            lock(&seen).pruned_through_ms,
+            watermark,
+            "no reset with a correct clock"
+        );
+        assert_eq!(reads.get(), 3, "read under the lock in `begin` and `admit`");
+    }
+
+    #[test]
     fn copy_of_a_hello_in_flight_is_refused_before_verification() {
         let (root, topology) = net("hello-in-flight");
         let dir = root.path();
@@ -874,7 +940,10 @@ mod tests {
         let seen = seen_hellos(dir);
         // The first copy is held between the early check and admission.
         lock(&seen).begin(&id, now, now, mono_at(now)).unwrap();
-        let first = InFlight { seen: &seen, id: &id };
+        let first = InFlight {
+            seen: &seen,
+            id: &id,
+        };
         take_work();
         let error = respond(dir, &topology, &line, now).unwrap_err();
         assert!(error.contains("replayed"), "{error}");
@@ -941,7 +1010,11 @@ mod tests {
         for (i, (sent, accepted)) in cases.into_iter().enumerate() {
             let line = hello_line(dir, &topology, fresh(sent, 20 + i as u8));
             let result = respond(dir, &topology, &line, now);
-            assert_eq!(result.is_ok(), accepted, "sent {sent}, now {now}: {result:?}");
+            assert_eq!(
+                result.is_ok(),
+                accepted,
+                "sent {sent}, now {now}: {result:?}"
+            );
         }
     }
 
@@ -1022,7 +1095,7 @@ mod tests {
             |line| {
                 hello = line.to_owned();
                 let (answer, session) =
-                    accept_at(dir, &topology, "validator-1", line, now, || mono_at(now))?;
+                    accept_at(dir, &topology, "validator-1", line, || now, || mono_at(now))?;
                 responder = Some(session);
                 reply = serde_json::to_string(&answer).unwrap();
                 Ok(reply.clone())
