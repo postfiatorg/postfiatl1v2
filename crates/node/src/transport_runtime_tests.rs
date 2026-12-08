@@ -2806,11 +2806,9 @@ mod schema_read_tests {
         for depth in [126, 127, 128, 129] {
             inputs.push(format!(r#"{{"schema":"kind","x":{}}}"#, nested(depth)));
             inputs.push(format!(r#"{{"x":{},"schema":"kind"}}"#, nested(depth)));
+            inputs.push(format!(r#"{{"view":{}}}"#, nested(depth)));
+            inputs.push(nested(depth));
         }
-        inputs.push(format!(
-            "{{{}",
-            r#""schema":"kind","x":"#.to_owned() + &nested(127) + "}"
-        ));
         inputs
     }
 
@@ -2890,6 +2888,42 @@ mod schema_read_tests {
             assert_eq!(
                 json_top_level_fields(text, ["schema"]).unwrap(),
                 [JsonScalar::Other]
+            );
+        }
+        // With `arbitrary_precision` (on through `new-devnet-accounts`) the
+        // number marker key is interpreted by `Value` too: it refuses a
+        // non-number string and reads `"5"` as the number 5.
+        #[cfg(feature = "new-devnet-accounts")]
+        {
+            let top = r#"{"$serde_json::private::Number":"abc"}"#;
+            let view = r#"{"view":{"$serde_json::private::Number":"5"}}"#;
+            assert_eq!(transport_envelope_schema(top), missing);
+            assert_eq!(
+                value_envelope_schema(top),
+                Err(
+                    "transport envelope parse failed: invalid number at line 1 column 1"
+                        .to_string()
+                )
+            );
+            assert_eq!(transport_envelope_schema(view), missing);
+            assert_eq!(value_envelope_schema(view), missing);
+            for text in [top, view] {
+                assert!(
+                    serde_json::from_str::<StrictDiscard>(text).is_ok(),
+                    "{text}"
+                );
+            }
+            assert_eq!(
+                json_top_level_fields(top, ["schema"]).unwrap(),
+                [JsonScalar::Other]
+            );
+            assert_eq!(
+                json_top_level_fields(view, ["block_height", "view", "batch_kind"]).unwrap(),
+                [JsonScalar::Other, JsonScalar::Other, JsonScalar::Other]
+            );
+            assert_eq!(
+                value_proposal_fields(view).unwrap(),
+                [JsonScalar::Other, JsonScalar::U64(5), JsonScalar::Other]
             );
         }
     }

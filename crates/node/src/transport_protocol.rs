@@ -1287,9 +1287,9 @@ impl<'de, const N: usize> serde::de::Visitor<'de> for TopLevelFields<'_, N> {
 
 /// Any JSON value, validated and dropped. Unlike `serde::de::IgnoredAny`
 /// (serde_json's `ignore_value`), it goes through `deserialize_any`, so strings
-/// and keys are checked for lone surrogates, numbers get serde_json's own range
-/// check, nesting counts against the recursion limit and malformed sequences
-/// and maps fail with the same errors as a `serde_json::Value` read.
+/// and keys are checked for lone surrogates, numbers are parsed as a `Value`
+/// read parses them, nesting counts against the recursion limit and malformed
+/// sequences and maps fail with the same errors as a `serde_json::Value` read.
 pub(super) struct StrictDiscard;
 
 impl<'de> serde::Deserialize<'de> for StrictDiscard {
