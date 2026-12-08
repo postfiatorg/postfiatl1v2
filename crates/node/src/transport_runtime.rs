@@ -417,7 +417,7 @@ fn with_standalone_transport_request<T>(
     let line = read_standalone_transport_frame(stream, context, limit)?;
     let mut writer = standalone_transport_writer(stream)?;
     #[cfg(feature = "new-devnet-accounts")]
-    if transport_session::is_hello(&transport_envelope_schema(&line)?) {
+    if transport_envelope_schema(&line)? == transport_session::HELLO {
         let (reply, mut session) = transport_session::accept(dir, topology, local, &line)?;
         write_json_line(&mut writer, &reply)?;
         let encrypted = read_transport_line_with_limit(
@@ -2209,7 +2209,7 @@ fn transport_request_store_and_status(
         || crate::validator_loop::is_validator_loop_schema(kind);
     // The hello authenticates its own transcript and carries no service request.
     #[cfg(feature = "new-devnet-accounts")]
-    let skip_upfront_store_lease = skip_upfront_store_lease || transport_session::is_hello(kind);
+    let skip_upfront_store_lease = skip_upfront_store_lease || kind == transport_session::HELLO;
     if !skip_upfront_store_lease
         && !matches!(
             kind,
@@ -2484,7 +2484,7 @@ fn handle_transport_validator_connection(
             started: None,
         };
         #[cfg(feature = "new-devnet-accounts")]
-        if transport_session::is_hello(&kind) {
+        if kind == transport_session::HELLO {
             let (reply, channel) =
                 transport_session::accept(&data_dir, &topology, &local_status.node_id, &line)?;
             drop(store_lease);
@@ -5037,15 +5037,9 @@ fn profile_transport_exchange(
                 "validator session dial",
             )?;
             let session = transport_session::initiate(dir, topology, local, peer, |hello| {
-                transport_vote_exchange_on_stream(
-                    &mut stream,
-                    hello,
-                    timeout,
-                    deadline,
-                    transport_session::MAX_HANDSHAKE_BYTES as u64,
-                )
-                .map(|v| v.0)
-                .map_err(TransportVoteExchangeError::into_message)
+                transport_vote_exchange_on_stream(&mut stream, hello, timeout, deadline, 96 * 1024)
+                    .map(|v| v.0)
+                    .map_err(TransportVoteExchangeError::into_message)
             })?;
             (stream, session)
         }

@@ -187,7 +187,7 @@ fn resident_profile_round_certifies_and_delivers_on_keyed_stores() {
                 .map(|line| serde_json::from_str(line).unwrap())
                 .collect();
             let voted_in_session = events.iter().any(|hello| {
-                hello["kind"] == "postfiat-validator-session-mlkem1024-v2"
+                hello["kind"] == "postfiat-validator-session-mlkem1024-v1"
                     && hello["outcome"] == "accepted"
                     && events.iter().any(|vote| {
                         vote["connection_index"] == hello["connection_index"]
