@@ -200,9 +200,6 @@ struct Fixture {
     reversed_unwrap: OwnedUnwrapCertificateV3,
     /// Independent payment of a second object, votes in validator order.
     other: OwnedTransferCertificateV3,
-    committee: FastPayRecoveryCommitteeV1,
-    keys: ValidatorKeyFile,
-    owner: postfiat_crypto_provider::MlDsa65KeyPair,
 }
 
 fn fixture() -> io::Result<Fixture> {
@@ -262,9 +259,6 @@ fn fixture_with(transactional: bool) -> io::Result<Fixture> {
         reversed,
         reversed_unwrap,
         other,
-        committee,
-        keys,
-        owner,
     })
 }
 
