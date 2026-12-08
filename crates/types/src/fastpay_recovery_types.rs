@@ -1080,6 +1080,11 @@ pub struct OwnedTransferCertificateV3 {
 }
 
 impl OwnedTransferCertificateV3 {
+    /// Orders votes by validator, the order the certificate digest uses.
+    pub fn canonicalize_votes(&mut self) {
+        self.votes.sort_by(|a, b| a.validator_id.cmp(&b.validator_id));
+    }
+
     pub fn validate_commitment_shape(&self) -> Result<(), String> {
         validate_fastpay_certificate_voters(self.votes.iter().map(|vote| vote.validator_id.as_str()), self.order.recovery.owner_key_epoch.is_some())
     }
@@ -1118,6 +1123,11 @@ pub struct OwnedUnwrapCertificateV3 {
 }
 
 impl OwnedUnwrapCertificateV3 {
+    /// Orders votes by validator, the order the certificate digest uses.
+    pub fn canonicalize_votes(&mut self) {
+        self.votes.sort_by(|a, b| a.validator_id.cmp(&b.validator_id));
+    }
+
     pub fn validate_commitment_shape(&self) -> Result<(), String> {
         validate_fastpay_certificate_voters(self.votes.iter().map(|vote| vote.validator_id.as_str()), self.order.recovery.owner_key_epoch.is_some())
     }
@@ -1371,6 +1381,13 @@ impl FastPayCancelAttestationV1 {
 }
 
 impl FastPayCertificateV1 {
+    pub fn canonicalize_votes(&mut self) {
+        match self {
+            Self::Transfer(value) => value.canonicalize_votes(),
+            Self::Unwrap(value) => value.canonicalize_votes(),
+        }
+    }
+
     pub fn validate_commitment_shape(&self) -> Result<(), String> {
         match self {
             Self::Transfer(value) => value.validate_commitment_shape(),
@@ -1601,6 +1618,23 @@ pub struct FastPayVersionFenceV1 {
 }
 
 impl FastPayVersionFenceV1 {
+    pub fn canonicalize_votes(&mut self) {
+        if let Some(certificate) = self.certificate.as_mut() {
+            certificate.canonicalize_votes();
+        }
+    }
+
+    /// Equality that forgives only the order of certificate votes.
+    pub fn eq_ignoring_vote_order(&self, other: &Self) -> bool {
+        if self == other {
+            return true;
+        }
+        let (mut left, mut right) = (self.clone(), other.clone());
+        left.canonicalize_votes();
+        right.canonicalize_votes();
+        left == right
+    }
+
     pub fn validate_shape(&self) -> Result<(), String> {
         if self.schema != FASTPAY_VERSION_FENCE_SCHEMA_V1
             || self.committee_epoch == 0
@@ -1726,18 +1760,7 @@ fn fastpay_commit_certificate(
     // orders votes by validator. Normalize the commitment without rewriting state.
     certificate.validate_commitment_shape()?;
     let mut canonical = certificate.clone();
-    match &mut canonical {
-        FastPayCertificateV1::Transfer(value) => {
-            value
-                .votes
-                .sort_by(|a, b| a.validator_id.cmp(&b.validator_id));
-        }
-        FastPayCertificateV1::Unwrap(value) => {
-            value
-                .votes
-                .sort_by(|a, b| a.validator_id.cmp(&b.validator_id));
-        }
-    }
+    canonical.canonicalize_votes();
     // The strict encoder still rejects duplicate validators after sorting.
     let encoded = canonical.canonical_bytes()?;
     let length = u64::try_from(encoded.len())

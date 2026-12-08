@@ -3044,6 +3044,18 @@ pub(super) fn replay_confirmed_fastpay_fence(
         if existing == expected_fence {
             return Ok(());
         }
+        if existing.eq_ignoring_vote_order(expected_fence) {
+            // Same certified payment received with another vote order: adopt
+            // the anchored order so every node keeps byte-identical state.
+            if let Some(slot) = ledger
+                .fastpay_version_fences
+                .iter_mut()
+                .find(|fence| fence.lock_id == expected_fence.lock_id)
+            {
+                *slot = expected_fence.clone();
+            }
+            return Ok(());
+        }
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "FastPay replay fence conflicts with ordered state",
@@ -3473,7 +3485,10 @@ pub(super) fn reconcile_fastpay_pre_state_effects(
     }
     let local = fastpay_block_effects(store, ledger, shielded)?;
     for expected in &local {
-        if !supplied.iter().any(|effect| effect == expected) {
+        if !supplied
+            .iter()
+            .any(|effect| effect.eq_ignoring_vote_order(expected))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "block proposal omitted a locally durable unanchored FastPay effect",
@@ -3527,10 +3542,11 @@ pub(super) fn reconcile_certified_fastpay_pre_state_effects(
         return execute_engine_pre_state_effects(store, ledger, shielded, supplied);
     }
     let local = fastpay_pre_state_effects_for_next_block(store, ledger)?;
-    if local
-        .iter()
-        .any(|expected| !supplied.iter().any(|effect| effect == expected))
-    {
+    if local.iter().any(|expected| {
+        !supplied
+            .iter()
+            .any(|effect| effect.eq_ignoring_vote_order(expected))
+    }) {
         // A valid block certificate can omit a direct effect only when fewer
         // than q validators applied it: q durable applies and q block voters
         // intersect in honest validators that reject omission. Such a minority

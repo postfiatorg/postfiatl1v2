@@ -948,12 +948,14 @@ fn decode_fastpay_rpc_v2_body_for_scheme(
                     "apply_full_req missing signed_order".to_string(),
                 )
             })?;
-            FastPayRpcV2MethodPayload::OwnedApplyV3Full(OwnedTransferCertificateV3 {
+            let mut certificate = OwnedTransferCertificateV3 {
                 order: signed.order,
                 owner_pubkey_hex: signed.owner_pubkey_hex,
                 owner_signature_hex: signed.owner_signature_hex,
                 votes,
-            })
+            };
+            certificate.canonicalize_votes();
+            FastPayRpcV2MethodPayload::OwnedApplyV3Full(certificate)
         }
         other => {
             return Err(FastPayRpcV2DecodeError::Malformed(format!(
