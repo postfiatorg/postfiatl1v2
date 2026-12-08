@@ -10,6 +10,8 @@ mod b23_signing_tests;
 pub mod identity_signing;
 pub mod nft_signing;
 pub mod pillar78_builders;
+#[cfg(feature = "new-devnet-accounts")]
+pub mod root_account_signing;
 pub mod unified_kdf;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod w3_signing_tests;

@@ -174,10 +174,18 @@ impl EverydayBackup {
     }
 
     pub fn generate_for(id: &str) -> Result<Self> {
+        let seed = random_entropy()?;
+        Self::from_seed_for(id, &seed)
+    }
+
+    pub fn from_seed(seed: &[u8; 32]) -> Result<Self> {
+        Self::from_seed_for(EVERYDAY.algorithm_id(), seed)
+    }
+
+    pub fn from_seed_for(id: &str, seed: &[u8; 32]) -> Result<Self> {
         let scheme =
             postfiat_types::root_accounts::everyday_scheme(id).ok_or("unknown everyday scheme")?;
-        let seed = random_entropy()?;
-        let key = Self::derive(scheme, &seed)?;
+        let key = Self::derive(scheme, seed)?;
         Ok(Self {
             profile: if scheme == EVERYDAY { 1 } else { 2 },
             scheme: scheme.algorithm_id().into(),
@@ -349,15 +357,22 @@ fn sign_hash_witness(
     context: &[u8],
     message: &[u8],
 ) -> std::result::Result<Vec<u8>, signature::SignatureError> {
-    let started = std::time::Instant::now();
-    let result = signature::sign(ROOT, secret, context, message);
-    if std::env::var_os("POSTFIAT_ROOT_SIGN_TIMING").is_some() {
-        eprintln!(
-            "root_signature_microseconds={}",
-            started.elapsed().as_micros()
-        );
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let started = std::time::Instant::now();
+        let result = signature::sign(ROOT, secret, context, message);
+        if std::env::var_os("POSTFIAT_ROOT_SIGN_TIMING").is_some() {
+            eprintln!(
+                "root_signature_microseconds={}",
+                started.elapsed().as_micros()
+            );
+        }
+        result
     }
-    result
+    #[cfg(target_arch = "wasm32")]
+    {
+        signature::sign(ROOT, secret, context, message)
+    }
 }
 
 fn sign_root_operation(
