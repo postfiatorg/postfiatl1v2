@@ -78,6 +78,10 @@ jobs:
         run: |
           cargo test --locked -p postfiat-types --features keyed-ledger,test-second-release --test keyed_ledger
           cargo check --locked -p postfiat-node --features keyed-ledger --all-targets
+      - name: Keyed ledger lock order
+        run: |
+          cargo test --locked -p postfiat-storage --features ledger-engine,admission-work-counts,block-work-counts,test-ledger-faults --lib -- cached_fence_read_and_committing_checkpoint_install_both_finish
+          cargo test --locked -p postfiat-node --features keyed-ledger --lib -- block_commit_checkpoint_install_and_fence_read_both_finish
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets --features postfiat-state-engine/work-counts --locked -- -D warnings
 
