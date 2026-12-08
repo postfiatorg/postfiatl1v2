@@ -4817,7 +4817,6 @@ fn decline_fresh_proposal_at_fence_limit(
     proposal: &BlockProposalFile,
     batch_file: &Path,
     timeout_certificate_file: Option<&Path>,
-    supplied_fastpay_effects: Option<&[postfiat_types::FastPayVersionFenceV1]>,
 ) -> io::Result<()> {
     if proposal.batch_kind != BATCH_KIND_TRANSPARENT {
         return Ok(());
@@ -4855,7 +4854,8 @@ fn decline_fresh_proposal_at_fence_limit(
         &mut ledger,
         &store.read_shielded()?,
         &batch,
-        supplied_fastpay_effects,
+        // Model exactly the effects about to be signed.
+        Some(&proposal.fastpay_pre_state_effects),
         false,
     )?;
     let compatibility =
@@ -5033,7 +5033,6 @@ fn propose_batch_with_optional_required_parent(
         &proposal,
         &options.batch_file,
         options.timeout_certificate_file.as_deref(),
-        supplied_fastpay_effects,
     )?;
 
     if let Some(key_file) = options.key_file.as_ref() {
