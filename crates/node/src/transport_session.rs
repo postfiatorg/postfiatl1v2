@@ -775,4 +775,140 @@ mod tests {
         assert!(make(false, "different").open(&first, 100).is_err());
         assert!(make(false, "transcript").open(&second, 100).is_err());
     }
+
+    /// The hello `from` sends to `to`, captured before any reply.
+    fn hello_from(dir: &Path, topology: &NetworkTopology, from: &str, to: &str) -> String {
+        let mut line = None;
+        let result = initiate_with(dir, topology, from, to, fresh(unix_ms_now(), 8), |hello| {
+            line = Some(hello.to_owned());
+            Err("captured".into())
+        });
+        line.unwrap_or_else(|| panic!("no hello: {:?}", result.err()))
+    }
+
+    /// validator-0 initiates; validator-1's genuine reply is changed by
+    /// `change` before validator-0 reads it.
+    fn initiate_with_reply(
+        dir: &Path,
+        topology: &NetworkTopology,
+        change: impl FnOnce(&mut serde_json::Value),
+    ) -> Result<Session, String> {
+        let now = unix_ms_now();
+        initiate_with(
+            dir,
+            topology,
+            "validator-0",
+            "validator-1",
+            fresh(now, 9),
+            |line| {
+                let (reply, _) = accept_at(dir, topology, "validator-1", line, now)?;
+                let mut reply = serde_json::to_value(&reply).unwrap();
+                change(&mut reply);
+                Ok(reply.to_string())
+            },
+        )
+    }
+
+    #[test]
+    fn hello_from_the_responder_itself_is_refused() {
+        let (root, topology) = net("hello-self");
+        let line = hello_from(root.path(), &topology, "validator-1", "validator-1");
+        take_work();
+        assert_eq!(
+            respond(root.path(), &topology, &line, unix_ms_now()).unwrap_err(),
+            "invalid validator session hello"
+        );
+        assert_eq!(take_work(), (0, 0));
+    }
+
+    #[test]
+    fn oversized_hello_is_refused_before_it_is_parsed() {
+        let (root, topology) = net("hello-oversized");
+        let line = hello_from(root.path(), &topology, "validator-0", "validator-1");
+        // Trailing whitespace keeps the JSON valid: only the size refuses it.
+        let padded = format!("{line}{}", " ".repeat(MAX_HANDSHAKE_BYTES + 1 - line.len()));
+        take_work();
+        assert_eq!(
+            respond(root.path(), &topology, &padded, unix_ms_now()).unwrap_err(),
+            "validator session hello exceeds limit"
+        );
+        assert_eq!(take_work(), (0, 0));
+        let at_limit = format!("{line}{}", " ".repeat(MAX_HANDSHAKE_BYTES - line.len()));
+        respond(root.path(), &topology, &at_limit, unix_ms_now()).unwrap();
+    }
+
+    #[test]
+    fn reply_whose_signature_does_not_verify_is_refused() {
+        let (root, topology) = net("reply-signature");
+        let error = initiate_with_reply(root.path(), &topology, |reply| {
+            // Another well-formed ciphertext under the same signature.
+            let mut material = STANDARD
+                .decode(reply["material"].as_str().unwrap())
+                .unwrap();
+            material[0] ^= 1;
+            reply["material"] = STANDARD.encode(material).into();
+        })
+        .err()
+        .unwrap();
+        assert_eq!(error, "transport link signature mismatch");
+    }
+
+    #[test]
+    fn reply_from_another_sender_or_of_another_kind_is_refused() {
+        let (root, topology) = net("reply-sender");
+        type Change = fn(&mut serde_json::Value);
+        let rows: [(&str, Change); 3] = [
+            ("another sender", |reply| {
+                reply["from"] = "validator-9".into()
+            }),
+            ("another schema", |reply| reply["schema"] = HELLO.into()),
+            ("a hello's time and nonce", |reply| {
+                reply["fresh"] = serde_json::to_value(fresh(0, 1)).unwrap()
+            }),
+        ];
+        for (row, change) in rows {
+            let error = initiate_with_reply(root.path(), &topology, change).err();
+            assert_eq!(
+                error.as_deref(),
+                Some("unexpected validator session responder"),
+                "{row}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_peer_refuses_a_peer_outside_the_roster_and_a_changed_link() {
+        let (root, topology) = net("check-peer");
+        let link =
+            super::transport_protocol::current_session_link(root.path(), &topology, "validator-0")
+                .unwrap();
+        let session = |peer: &str, link: &str| {
+            Session::new(&[3; 32], "t", peer.into(), link.into(), false)
+                .unwrap()
+                .check_peer(root.path(), &topology)
+        };
+        session("validator-0", &link).unwrap();
+        assert_eq!(
+            session("validator-9", &link).unwrap_err(),
+            "transport signer is not a registered link identity"
+        );
+        let other =
+            super::transport_protocol::current_session_link(root.path(), &topology, "validator-1")
+                .unwrap();
+        assert_eq!(
+            session("validator-0", &other).unwrap_err(),
+            "peer link changed since session establishment"
+        );
+    }
+
+    #[test]
+    fn link_lookup_refuses_a_topology_of_another_genesis() {
+        let (root, mut topology) = net("link-domain");
+        topology.genesis_hash = "0".repeat(96);
+        assert_eq!(
+            super::transport_protocol::current_session_link(root.path(), &topology, "validator-0")
+                .unwrap_err(),
+            "transport domain differs from registered link domain"
+        );
+    }
 }

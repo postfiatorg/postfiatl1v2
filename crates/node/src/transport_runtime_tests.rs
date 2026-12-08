@@ -2509,3 +2509,193 @@ mod frame_limit_tests {
         check(true);
     }
 }
+
+#[cfg(all(test, feature = "new-devnet-accounts"))]
+mod validator_session_request_tests {
+    use super::*;
+
+    mod registrations {
+        include!("../../types/test_support/validator_registrations.rs");
+    }
+
+    const NOT_THE_SESSION: &str = "request differs from authenticated validator session";
+
+    #[test]
+    fn session_request_must_come_from_the_session_peer_to_this_node() {
+        let topology = NetworkTopology {
+            chain_id: "session-sender".into(),
+            genesis_hash: "a".repeat(96),
+            protocol_version: 1,
+            topology_id: "test".into(),
+            peers: vec![],
+        };
+        let frame = |from: &str, to: Option<&str>| {
+            frame_message(
+                &network_domain_from_topology(&topology),
+                from,
+                to.map(str::to_owned),
+                TRANSPORT_BATCH_TOPIC,
+                b"{}",
+            )
+            .unwrap()
+        };
+        let auth = TransportEnvelopeAuth {
+            schema: TRANSPORT_AUTH_SCHEMA.into(),
+            signer: "validator-0".into(),
+            algorithm_id: String::new(),
+            public_key_hex: String::new(),
+            signature_hex: String::new(),
+        };
+        let dir = Path::new("/nonexistent");
+        let check = |auth: Option<&TransportEnvelopeAuth>, frame: &FramedMessage| {
+            validate_transport_request_sender(
+                Some("validator-0"),
+                auth,
+                dir,
+                &topology,
+                frame,
+                "validator-1",
+            )
+        };
+        let session_frame = frame("validator-0", Some("validator-1"));
+        check(None, &session_frame).unwrap();
+        for (row, auth, frame) in [
+            (
+                "a signed envelope inside a session",
+                Some(&auth),
+                session_frame.clone(),
+            ),
+            (
+                "another sender",
+                None,
+                frame("validator-2", Some("validator-1")),
+            ),
+            (
+                "another recipient",
+                None,
+                frame("validator-0", Some("validator-2")),
+            ),
+            ("no recipient", None, frame("validator-0", None)),
+        ] {
+            assert_eq!(check(auth, &frame).unwrap_err(), NOT_THE_SESSION, "{row}");
+        }
+    }
+
+    /// A profile validator-1 serving one connection; validator-0's link key
+    /// is in the same data directory so the test can open a session.
+    #[test]
+    fn session_refuses_a_request_kind_other_than_votes_and_batches() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let mut genesis = postfiat_types::Genesis::new_with_validator_count("session-kinds", 2);
+        genesis.root_account_hash = Some(postfiat_types::root_accounts::ChainHash::Sha3_384);
+        let (_, members) = registrations::register(&mut genesis).unwrap();
+        let genesis_file = root.path().join("genesis.json");
+        fs::write(&genesis_file, serde_json::to_vec(&genesis).unwrap()).unwrap();
+        let faucet = root.path().join("faucet-public.json");
+        let account =
+            postfiat_crypto_provider::signature::keygen(postfiat_types::root_accounts::ROOT)
+                .unwrap();
+        fs::write(
+            &faucet,
+            serde_json::json!({"public_key_hex": bytes_to_hex(&account.public_key)}).to_string(),
+        )
+        .unwrap();
+        let topology_file = root.path().join("topology.json");
+        postfiat_node::write_topology_from_genesis_file(
+            postfiat_node::TopologyFromGenesisFileOptions {
+                genesis_file: genesis_file.clone(),
+                base_port: 1,
+                rpc_base_port: Some(101),
+                hosts: Some(vec!["127.0.0.1".into(); 2]),
+                output_file: topology_file.clone(),
+            },
+        )
+        .unwrap();
+        let topology = read_topology_file(&topology_file).unwrap();
+        let dir = root.path().join("validator-1");
+        postfiat_node::init_chain_from_genesis_file(
+            postfiat_node::InitFromGenesisFileOptions {
+                data_dir: dir.clone(),
+                node_id: "validator-1".into(),
+                genesis_file,
+            },
+            postfiat_node::GenesisFaucetKeyTarget::PublicAccountFile(faucet),
+        )
+        .unwrap();
+        let validators = members
+            .iter()
+            .enumerate()
+            .map(|(i, (_, _, link))| ValidatorKeyRecord {
+                node_id: format!("validator-{i}"),
+                algorithm_id: link.scheme.algorithm_id().into(),
+                public_key_hex: bytes_to_hex(&link.public_key),
+                private_key_hex: bytes_to_hex(&link.private_key),
+            })
+            .collect();
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.join("validator_link_keys.json"))
+            .unwrap();
+        serde_json::to_writer(file, &ValidatorKeyFile { validators }).unwrap();
+
+        let slots = TransportValidatorRequestSlots {
+            frame_slots: Arc::new((Mutex::new(1), Condvar::new())),
+            address_slots: Arc::new((Mutex::new(1), Condvar::new())),
+            address_frame_slots: Arc::new((Mutex::new(1), Condvar::new())),
+            slots: Arc::new((Mutex::new(1), Condvar::new())),
+            pass_ending: Arc::new(std::sync::OnceLock::new()),
+            shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            idle_close_ms: 10_000,
+            request_timeout_ms: 30_000,
+        };
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let served = thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                handle_transport_validator_connection(
+                    server,
+                    dir.clone(),
+                    dir.join(VALIDATOR_KEYS_FILE),
+                    dir.join("transport-votes"),
+                    topology.clone(),
+                    Arc::new(Mutex::new(None)),
+                    Arc::new(Mutex::new(TransportValidatorServeSharedState::default())),
+                    0,
+                    true,
+                    &slots,
+                )
+            });
+            let mut session = transport_session::initiate(
+                &dir,
+                &topology,
+                "validator-0",
+                "validator-1",
+                |hello| {
+                    writeln!(client, "{hello}").map_err(|e| e.to_string())?;
+                    read_transport_line(&client, "session reply")
+                },
+            )
+            .unwrap();
+            // Authenticated by the session, but of a kind a session never carries.
+            let health = serde_json::json!({"schema": TRANSPORT_HEALTH_REQUEST_SCHEMA}).to_string();
+            let sealed = session
+                .seal(health.as_bytes(), transport_frame_limit(&dir))
+                .unwrap();
+            writeln!(client, "{sealed}").unwrap();
+            let served = worker.join().unwrap();
+            drop(client);
+            served
+        });
+        assert_eq!(
+            served.unwrap_err(),
+            "unexpected validator vote session request"
+        );
+    }
+}
