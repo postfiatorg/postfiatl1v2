@@ -154,12 +154,11 @@ export class FastPayRecoveryPendingError extends Error {
   }
 }
 
-// Every new FastPay recovery filing travels in its compact form; the wallet
-// SDK returns a compact filing unchanged.
-function compactRecoveryFiling(wasm, filingJson, pending) {
-  if (typeof wasm.wallet_compact_fastpay_recovery_filing !== 'function') {
-    throw new FastPayRecoveryPendingError('Load a wallet build that files compact FastPay recovery', pending);
-  }
+// Root-profile recovery filings travel in their compact form when the loaded
+// WASM can encode it; every other filing keeps the tag 6/7 form, which stays
+// valid up to the old caps and on nodes that do not accept compact filings.
+export function compactRecoveryFiling(wasm, filingJson, pending, rootProfile) {
+  if (!rootProfile || typeof wasm.wallet_compact_fastpay_recovery_filing !== 'function') return filingJson;
   try {
     return wasm.wallet_compact_fastpay_recovery_filing(filingJson);
   } catch (error) {
@@ -405,7 +404,7 @@ export class TxBuilder {
           throw new FastPayRecoveryPendingError(String(error), pending);
         }
       }
-      filingJson = compactRecoveryFiling(wasm, filingJson, pending);
+      filingJson = compactRecoveryFiling(wasm, filingJson, pending, rootProfile);
       const submit = await this.rpc.submitFastlanePrimary(filingJson);
       if (!submit?.ok || !submit.result?.tx_id) {
         throw new FastPayRecoveryPendingError(
@@ -472,7 +471,7 @@ export class TxBuilder {
         throw new FastPayRecoveryPendingError(String(error), pending);
       }
     }
-    filingJson = compactRecoveryFiling(wasm, filingJson, pending);
+    filingJson = compactRecoveryFiling(wasm, filingJson, pending, rootProfile);
     const submit = await this.rpc.submitFastlanePrimary(filingJson);
     if (!submit?.ok || !submit.result?.tx_id) {
       throw new FastPayRecoveryPendingError(

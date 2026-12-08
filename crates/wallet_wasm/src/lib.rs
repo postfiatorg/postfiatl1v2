@@ -812,7 +812,7 @@ pub fn wallet_build_fastpay_recovery_filing(
 }
 
 /// The compact form of a FastPay recovery filing (a compact filing is
-/// returned unchanged). New filings are always submitted in this form.
+/// returned unchanged). Wallets submit this form only for root-profile orders.
 #[wasm_bindgen]
 pub fn wallet_compact_fastpay_recovery_filing(transaction_json: &str) -> Result<String, JsValue> {
     let transaction: postfiat_types::FastLanePrimaryTransactionV1 =

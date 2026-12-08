@@ -6,6 +6,7 @@ import hashlib
 import secrets
 import sys
 import subprocess
+import tempfile
 from pathlib import Path
 
 from .client import PostFiatRpcClient, RpcClientError
@@ -45,6 +46,25 @@ def object_recovery_address(public):
     if width is None or len(public) != offset + 32 + width:
         raise ValueError("invalid FastPay object-key suite or length")
     return "pf" + public[offset:offset + 32].hex()
+
+
+def write_recovery_filing(output, operation, recovery, committee):
+    """Write a recovery filing as a new file.
+
+    A root-profile order (its recovery names an owner key epoch) is filed in the
+    compact form, built and checked against the committee by the Rust signer;
+    any other order keeps the tag 6/7 form.
+    """
+    if recovery.get("owner_key_epoch") is None:
+        with output.open("x", encoding="utf-8") as stream:
+            json.dump({"operation": operation}, stream, separators=(",", ":"))
+        return
+    with tempfile.TemporaryDirectory(prefix="postfiat-recovery-filing-") as work:
+        committee_file, collected_file = Path(work, "committee.json"), Path(work, "collected.json")
+        committee_file.write_text(json.dumps(committee, separators=(",", ":")), encoding="utf-8")
+        collected_file.write_text(json.dumps({"operation": operation}, separators=(",", ":")), encoding="utf-8")
+        subprocess.run(["postfiat-root-account", "fastpay-recovery-filing", str(committee_file),
+                        str(collected_file), str(output)], capture_output=True, text=True, check=True)
 
 
 def prepare(args):
@@ -205,8 +225,7 @@ def settle_fastpay(args):
             "schema": "postfiat-fastpay-recovery-decision-request-v1", "submitted_at_height": height,
             "signed_order": tagged, "cancel_attestations": sorted(attestations, key=lambda row: row["validator_id"]),
         }}
-        with args.output.open("x", encoding="utf-8") as output:
-            json.dump({"operation": operation}, output, separators=(",", ":"))
+        write_recovery_filing(args.output, operation, order["order"]["recovery"], committee)
         print(json.dumps({"transaction_file": str(args.output), "attestations": len(attestations), "inclusion_height": height}))
         return 0
     prefix = "owned_unwrap" if args.family == "unwrap" else "owned"
@@ -230,7 +249,7 @@ def settle_fastpay(args):
 
 
 def prepare_recovery(args):
-    _, status, genesis = verified_chain(args.endpoint, args.genesis)
+    client, status, genesis = verified_chain(args.endpoint, args.genesis)
     record = json.loads(args.certificate.read_text(encoding="utf-8"))
     certificate = record.get("certificate", record)
     order = certificate["order"]
@@ -251,6 +270,12 @@ def prepare_recovery(args):
             raise ValueError("the certificate reveal window has closed")
         operation = {"kind": "fast_pay_recovery_reveal",
                      "certificate": {"operation": kind, "certificate": certificate}}
+        committee = None
+        if order["recovery"].get("owner_key_epoch") is not None:
+            committee = client.fastpay_recovery_committee(order["recovery"]["committee_epoch"]).get("committee")
+            if not committee:
+                raise ValueError("the order committee is unavailable")
+        write_recovery_filing(args.output, operation, order["recovery"], committee)
     else:
         if height < close:
             raise ValueError("the recorded decision height has not arrived")
@@ -259,8 +284,9 @@ def prepare_recovery(args):
             "schema": "postfiat-fastpay-recovery-decision-request-v1", "submitted_at_height": height,
             "signed_order": {"operation": kind, "signed_order": signed},
         }}
-    with args.output.open("x", encoding="utf-8") as output:
-        json.dump({"operation": operation}, output, separators=(",", ":"))
+        # The confirmation carries no witnesses, so its tag 7 form stays small.
+        with args.output.open("x", encoding="utf-8") as output:
+            json.dump({"operation": operation}, output, separators=(",", ":"))
     print(json.dumps({"transaction_file": str(args.output), "lock_id": order["recovery"]["lock_id"],
                       "inclusion_height": height}))
     return 0
