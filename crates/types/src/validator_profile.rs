@@ -232,7 +232,10 @@ impl ValidatorGenesis {
 
     fn check_proofs(&self, genesis: &Genesis) -> Result<(), String> {
         if self.validators.len() > crate::FASTPAY_LAUNCH_COMMITTEE_CAP {
-            return Err("genesis exceeds the active validator cap of 7".into());
+            return Err(format!(
+                "genesis exceeds the active validator cap of {}",
+                crate::FASTPAY_LAUNCH_COMMITTEE_CAP
+            ));
         }
         if self.validators.len() != genesis.validator_count as usize
             || genesis.replicated_state_v2_activation_height != Some(0)

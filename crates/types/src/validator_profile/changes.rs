@@ -62,7 +62,10 @@ impl ValidatorEpoch {
         match &change.change {
             Change::Admit { binding, .. } => {
                 if self.members.len() >= crate::FASTPAY_LAUNCH_COMMITTEE_CAP {
-                    return Err("admission exceeds the active validator cap of 7".into());
+                    return Err(format!(
+                        "admission exceeds the active validator cap of {}",
+                        crate::FASTPAY_LAUNCH_COMMITTEE_CAP
+                    ));
                 }
                 let index = self
                     .members

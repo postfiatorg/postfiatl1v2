@@ -2221,7 +2221,7 @@ pub fn execute_fastpay_recovery_governance_update_with_rules_v1(
     if ledger.everyday_key_owners.is_some()
         && bootstrap.payload.committee.validators.len() > postfiat_types::FASTPAY_LAUNCH_COMMITTEE_CAP
     {
-        return Err("FastPay committee exceeds the active validator cap of 7".into());
+        return Err(format!("FastPay committee exceeds the active validator cap of {}", postfiat_types::FASTPAY_LAUNCH_COMMITTEE_CAP));
     }
     bootstrap.validate_payload_binding_with_profile(ledger.everyday_key_owners.is_some())?;
     let expected = if ledger.everyday_key_owners.is_some() { postfiat_types::validator_profile::ACTIVE } else { postfiat_crypto_provider::SignatureScheme::MlDsa65 };

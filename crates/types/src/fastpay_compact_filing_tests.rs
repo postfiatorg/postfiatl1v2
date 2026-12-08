@@ -673,3 +673,64 @@ fn compact_decoding_refuses_explicit_attestation_forms() {
         "{decoded:?}"
     );
 }
+
+#[test]
+fn compact_variants_carry_base64_and_take_their_id_from_the_compact_bytes() {
+    let (filing, encoded) = sample();
+    let old_id = filing.tx_id().ok();
+    let compact = filing.compacted().unwrap();
+    let FastLanePrimaryOperationV1::FastPayCompactRecoveryDecision { compact: bytes } =
+        &compact.operation
+    else {
+        panic!("not compact")
+    };
+    assert_eq!(bytes, &encoded);
+    assert_eq!(compact.canonical_bytes().unwrap(), encoded);
+    assert_eq!(
+        compact.tx_id().unwrap().0,
+        crate::hash48(b"postfiat.fastlane.primary_transaction.v1", &encoded)
+    );
+    assert_ne!(compact.tx_id().ok(), old_id);
+    assert_eq!(compact.expanded().unwrap().as_ref(), &filing);
+    // The old form keeps its own id.
+    assert_eq!(filing.tx_id().ok(), old_id);
+    let json = serde_json::to_string(&compact).unwrap();
+    let text = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &encoded);
+    assert_eq!(
+        json,
+        format!(
+            r#"{{"operation":{{"kind":"fast_pay_compact_recovery_decision","compact":"{text}"}}}}"#
+        )
+    );
+    assert_eq!(
+        serde_json::from_str::<FastLanePrimaryTransactionV1>(&json).unwrap(),
+        compact
+    );
+    // Not exactly standard padded base64.
+    let unpadded = json.replace('=', "");
+    if unpadded != json {
+        assert!(serde_json::from_str::<FastLanePrimaryTransactionV1>(&unpadded).is_err());
+    }
+    let url = json.replace('+', "-").replace('/', "_");
+    if url != json {
+        assert!(serde_json::from_str::<FastLanePrimaryTransactionV1>(&url).is_err());
+    }
+    // The variant must match the compact tag, and malformed bytes have no id.
+    let swapped = FastLanePrimaryTransactionV1 {
+        operation: FastLanePrimaryOperationV1::FastPayCompactRecoveryReveal {
+            compact: encoded.clone(),
+        },
+    };
+    assert_eq!(
+        swapped.canonical_bytes(),
+        Err(FastSwapCodecError::NonCanonical("compact primary tag"))
+    );
+    let mut trailing = encoded;
+    trailing.push(0);
+    let malformed = FastLanePrimaryTransactionV1 {
+        operation: FastLanePrimaryOperationV1::FastPayCompactRecoveryDecision { compact: trailing },
+    };
+    assert!(malformed.tx_id().is_err() && malformed.expanded().is_err());
+    // Compacting twice is the identity.
+    assert_eq!(compact.compacted().unwrap(), compact);
+}

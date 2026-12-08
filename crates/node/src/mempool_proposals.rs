@@ -2765,7 +2765,11 @@ fn verify_mempool_with_prefix(
             postfiat_types::FastLanePrimaryOperationV1::Control { .. }
             | postfiat_types::FastLanePrimaryOperationV1::IssuerControl { .. } => {}
             postfiat_types::FastLanePrimaryOperationV1::FastPayRecoveryReveal { .. }
-            | postfiat_types::FastLanePrimaryOperationV1::FastPayRecoveryDecision { .. } => {}
+            | postfiat_types::FastLanePrimaryOperationV1::FastPayRecoveryDecision { .. }
+            | postfiat_types::FastLanePrimaryOperationV1::FastPayCompactRecoveryReveal { .. }
+            | postfiat_types::FastLanePrimaryOperationV1::FastPayCompactRecoveryDecision {
+                ..
+            } => {}
         }
         let receipt = execute_fastlane_primary_for_chain_with_compatibility(
             genesis,

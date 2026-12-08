@@ -455,6 +455,12 @@ fn account_verification_units(batch: &TransactionBatch) -> u64 {
         }
     };
     for tx in &batch.fastlane_primary_transactions {
+        // Compact FastPay filings cost what the filing they expand to costs.
+        // A malformed compact filing is refused by the encoding check.
+        let Ok(expanded) = tx.expanded() else {
+            continue;
+        };
+        let tx = expanded.as_ref();
         units += match &tx.operation {
             Lane::OwnedDeposit { signed } => {
                 owned_deposit_work(&signed.algorithm_id, &signed.signature)
@@ -497,6 +503,8 @@ fn account_verification_units(batch: &TransactionBatch) -> u64 {
                 direct_owner_work(owner.len())
                     + settlement.max(request.cancel_attestations.len() as u64)
             }
+            Lane::FastPayCompactRecoveryReveal { .. }
+            | Lane::FastPayCompactRecoveryDecision { .. } => 0,
         };
     }
     units.saturating_mul(2)
@@ -738,7 +746,11 @@ fn reference_for_batch_with_fastlane_primary(
         transaction.canonical_bytes().map_err(|error| {
             AvailabilityError::new(format!("invalid FastLane primary transaction: {error:?}"))
         })?;
-        let chain_matches = match &transaction.operation {
+        // A compact filing names its chain in the filing it expands to.
+        let expanded = transaction.expanded().map_err(|error| {
+            AvailabilityError::new(format!("invalid FastLane primary transaction: {error:?}"))
+        })?;
+        let chain_matches = match &expanded.operation {
             FastLanePrimaryOperationV1::Deposit { signed } => {
                 fastlane_chain_domain_matches(domain, &signed.deposit.domain)
             }
@@ -780,6 +792,8 @@ fn reference_for_batch_with_fastlane_primary(
                     && chain.genesis_hash == domain.genesis_hash
                     && chain.protocol_version == domain.protocol_version
             }
+            FastLanePrimaryOperationV1::FastPayCompactRecoveryReveal { .. }
+            | FastLanePrimaryOperationV1::FastPayCompactRecoveryDecision { .. } => false,
         };
         if !chain_matches {
             return Err(AvailabilityError::new(

@@ -53,12 +53,15 @@ pub const MAX_FASTPAY_PRE_STATE_EFFECTS_PER_BLOCK: usize = 64;
 pub const MAX_FASTPAY_RECOVERY_COMMITTEES: usize = 64;
 pub const MAX_FASTPAY_RECOVERY_VALIDATORS: usize = 128;
 /// The active validator set is the FastPay committee under the launch rules.
-pub const FASTPAY_LAUNCH_COMMITTEE_CAP: usize = 7;
-pub const FASTPAY_PROFILE_COMMITTEE_CEILING: usize = 7;
+pub const FASTPAY_LAUNCH_COMMITTEE_CAP: usize = 25;
+pub const FASTPAY_PROFILE_COMMITTEE_CEILING: usize = 25;
+/// Inputs of one root-profile FastPay order. With the committee ceiling this
+/// keeps every compact recovery filing within its byte limit.
+pub const FASTPAY_PROFILE_INPUT_CAP: usize = 64;
 
 pub fn fastpay_input_limit(root_profile: bool) -> usize {
     if root_profile {
-        16
+        FASTPAY_PROFILE_INPUT_CAP
     } else {
         MAX_OWNED_INPUTS_PER_TRANSFER
     }

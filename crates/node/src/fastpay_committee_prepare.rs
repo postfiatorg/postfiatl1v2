@@ -238,7 +238,10 @@ pub fn prepare_next_fastpay_committee(
     if inputs.ledger.everyday_key_owners.is_some()
         && inputs.active_validators.len() > postfiat_types::FASTPAY_LAUNCH_COMMITTEE_CAP
     {
-        return Err("FastPay committee exceeds the active validator cap of 7".into());
+        return Err(format!(
+            "FastPay committee exceeds the active validator cap of {}",
+            postfiat_types::FASTPAY_LAUNCH_COMMITTEE_CAP
+        ));
     }
     let mut active = inputs.active_validators.to_vec();
     active.sort();

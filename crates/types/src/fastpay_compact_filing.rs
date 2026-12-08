@@ -716,6 +716,38 @@ pub fn decode_compact_fastpay_filing(bytes: &[u8]) -> Result<FastLanePrimaryTran
     Ok(FastLanePrimaryTransactionV1 { operation })
 }
 
+/// Serde form of compact bytes: standard padded base64, the same engine as
+/// the compact consensus vote sets. Refuses any text that is not exactly the
+/// encoding of its bytes, and anything above the filing byte limit.
+pub mod base64_bytes {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+
+    pub fn serialize<S: serde::Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<u8>, D::Error> {
+        use serde::de::Error;
+        let text = <std::borrow::Cow<'de, str> as serde::Deserialize>::deserialize(deserializer)?;
+        if text.len() > crate::FASTSWAP_MAX_INTENT_BYTES.div_ceil(3) * 4 {
+            return Err(D::Error::custom(
+                "compact FastPay filing exceeds the byte limit",
+            ));
+        }
+        let bytes = STANDARD.decode(text.as_bytes()).map_err(|_| {
+            D::Error::custom("compact FastPay filing is not standard padded base64")
+        })?;
+        if STANDARD.encode(&bytes) != text {
+            return Err(D::Error::custom(
+                "compact FastPay filing is not standard padded base64",
+            ));
+        }
+        Ok(bytes)
+    }
+}
+
 #[cfg(test)]
 #[path = "fastpay_compact_filing_tests.rs"]
 mod tests;

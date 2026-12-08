@@ -851,7 +851,7 @@ fn decode_fastpay_rpc_v2_body_for_scheme(
     }
 
     let max_votes = if scheme == postfiat_types::root_accounts::EVERYDAY {
-        postfiat_types::FASTPAY_LAUNCH_COMMITTEE_CAP
+        postfiat_types::FASTPAY_PROFILE_COMMITTEE_CEILING
     } else {
         16
     };

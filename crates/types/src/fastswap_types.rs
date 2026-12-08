@@ -933,6 +933,18 @@ pub enum FastLanePrimaryOperationV1 {
     FastPayRecoveryDecision {
         request: FastPayRecoveryDecisionRequestV1,
     },
+    /// A reveal in the compact form of `fastpay_compact_filing` (tag 9). It
+    /// expands to exactly the `FastPayRecoveryReveal` it stands for.
+    FastPayCompactRecoveryReveal {
+        #[serde(with = "crate::fastpay_compact_filing::base64_bytes")]
+        compact: Vec<u8>,
+    },
+    /// A recovery decision in the compact form (tag 10). It expands to
+    /// exactly the `FastPayRecoveryDecision` it stands for.
+    FastPayCompactRecoveryDecision {
+        #[serde(with = "crate::fastpay_compact_filing::base64_bytes")]
+        compact: Vec<u8>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1139,8 +1151,56 @@ impl FastLanePrimaryTransactionV1 {
                     FastSwapCodecError::NonCanonical("FastPay recovery decision")
                 })?)?;
             }
+            // The compact bytes are their own canonical form (tags 9 and 10):
+            // valid only when they expand to a filing of the named kind.
+            FastLanePrimaryOperationV1::FastPayCompactRecoveryReveal { compact }
+            | FastLanePrimaryOperationV1::FastPayCompactRecoveryDecision { compact } => {
+                self.expanded()?;
+                return Ok(compact.clone());
+            }
         }
         Ok(encoder.finish())
+    }
+
+    /// The filing a compact FastPay operation stands for, decoded from its
+    /// compact bytes; every other operation as it is. Refuses malformed
+    /// compact bytes and a compact tag that does not match the variant.
+    pub fn expanded(&self) -> Result<std::borrow::Cow<'_, Self>, FastSwapCodecError> {
+        let (compact, tag) = match &self.operation {
+            FastLanePrimaryOperationV1::FastPayCompactRecoveryReveal { compact } => (
+                compact,
+                crate::fastpay_compact_filing::FASTLANE_PRIMARY_COMPACT_REVEAL_TAG,
+            ),
+            FastLanePrimaryOperationV1::FastPayCompactRecoveryDecision { compact } => (
+                compact,
+                crate::fastpay_compact_filing::FASTLANE_PRIMARY_COMPACT_DECISION_TAG,
+            ),
+            _ => return Ok(std::borrow::Cow::Borrowed(self)),
+        };
+        if compact.get(b"PFFASTLANEPRIMARY".len()) != Some(&tag) {
+            return Err(FastSwapCodecError::NonCanonical("compact primary tag"));
+        }
+        crate::fastpay_compact_filing::decode_compact_fastpay_filing(compact)
+            .map(std::borrow::Cow::Owned)
+    }
+
+    /// The compact form of a tag 6 or tag 7 FastPay filing; a compact
+    /// filing is returned unchanged.
+    pub fn compacted(&self) -> Result<Self, FastSwapCodecError> {
+        let encode = || crate::fastpay_compact_filing::encode_compact_fastpay_filing(self);
+        let operation = match &self.operation {
+            FastLanePrimaryOperationV1::FastPayRecoveryReveal { .. } => {
+                FastLanePrimaryOperationV1::FastPayCompactRecoveryReveal { compact: encode()? }
+            }
+            FastLanePrimaryOperationV1::FastPayRecoveryDecision { .. } => {
+                FastLanePrimaryOperationV1::FastPayCompactRecoveryDecision { compact: encode()? }
+            }
+            _ => {
+                self.canonical_bytes()?;
+                return Ok(self.clone());
+            }
+        };
+        Ok(Self { operation })
     }
 
     pub fn tx_id(&self) -> Result<FastSwapOpaqueHashV1, FastSwapCodecError> {

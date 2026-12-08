@@ -33,8 +33,12 @@ pub fn fastlane_primary_accepted_receipt_codes(
         FastLanePrimaryOperationV1::FastPayRecoveryReveal { .. } => {
             &[FASTPAY_RECOVERY_CERTIFICATE_REVEALED]
         }
-        FastLanePrimaryOperationV1::FastPayRecoveryDecision { .. } => {
+        FastLanePrimaryOperationV1::FastPayRecoveryDecision { .. }
+        | FastLanePrimaryOperationV1::FastPayCompactRecoveryDecision { .. } => {
             &[FASTPAY_RECOVERY_CONFIRMED, FASTPAY_RECOVERY_CANCELLED]
+        }
+        FastLanePrimaryOperationV1::FastPayCompactRecoveryReveal { .. } => {
+            &[FASTPAY_RECOVERY_CERTIFICATE_REVEALED]
         }
     }
 }
@@ -124,7 +128,19 @@ pub fn execute_fastlane_primary_transaction_with_compatibility(
             );
         }
     };
-    match &transaction.operation {
+    // A compact FastPay filing runs as the tag 6/7 filing it expands to; the
+    // id above is already computed over its compact bytes.
+    let expanded = match transaction.expanded() {
+        Ok(expanded) => expanded,
+        Err(error) => {
+            return Receipt::rejected(
+                tx_id,
+                "fastlane_bad_envelope",
+                format!("FastLane primary encoding failed: {error:?}"),
+            );
+        }
+    };
+    match &expanded.operation {
         FastLanePrimaryOperationV1::Deposit { signed } => {
             let Some(rule) = ledger.fast_lane_asset_rules.iter().find(|rule| {
                 rule.rule_hash().ok() == Some(signed.deposit.asset_rule_hash)
@@ -450,6 +466,12 @@ pub fn execute_fastlane_primary_transaction_with_compatibility(
                 ),
             }
         }
+        FastLanePrimaryOperationV1::FastPayCompactRecoveryReveal { .. }
+        | FastLanePrimaryOperationV1::FastPayCompactRecoveryDecision { .. } => Receipt::rejected(
+            tx_id,
+            "fastlane_bad_envelope",
+            "compact FastPay filing did not expand",
+        ),
     }
 }
 
