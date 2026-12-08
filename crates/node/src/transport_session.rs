@@ -132,19 +132,22 @@ fn unix_ms_now() -> u64 {
 /// signature per restart and gives the sender no session.
 ///
 /// `pruned_through_ms` is the largest expiry actually pruned. Every hello
-/// whose expiry is at or below it is refused, so a pruned id cannot be
-/// admitted again, whatever the scheduling of threads or a backward step of
-/// the clock of at most the window. The watermark follows real hello times,
-/// not the responder's clock. A peer's clock or signed time can be up to the
-/// window ahead, so after a forward step that is corrected without a reset,
-/// genuine hellos can be refused for up to one window.
+/// whose expiry is at or below it is refused. Whatever the scheduling of
+/// threads, a pruned id cannot be admitted again as long as the clock reads
+/// no more than the window below its largest earlier reading. The watermark
+/// follows real hello times, not the responder's clock. After a forward step
+/// that is corrected without a reset, the watermark can be up to the window
+/// ahead of the corrected clock, so hellos signed before the correction (a
+/// peer whose clock is behind, or delayed in transit) can be refused for up
+/// to one window.
 ///
-/// A backward jump larger than the window (a correction of a clock that was
-/// far ahead, or a wrong clock) clears the watermark. Copies of hellos pruned
-/// before the jump can then be accepted once more inside the new window, like
-/// after a restart: one reply signature each, charged to the peer's
-/// allowance, and no session for the sender. Ids still remembered stay
-/// refused; they leave by expiry as usual.
+/// If the watermark is more than the window ahead of the clock (only after a
+/// backward jump larger than the window, or several steps adding up to it),
+/// the watermark is cleared. Copies of hellos pruned before the jump can then
+/// be accepted once more inside the new window, like after a restart: one
+/// reply signature each, charged to the peer's allowance, and no session for
+/// the sender. Ids still remembered stay refused; they leave by expiry as
+/// usual.
 ///
 /// `in_flight` holds ids between the early check and admission, so copies
 /// arriving together cost one verification; every exit path releases the id.
@@ -280,7 +283,8 @@ fn refilled(credit: u64, last: Instant, mono: Instant, capacity: u64) -> u64 {
 
 fn outside_window(sent_ms: u64, now_ms: u64) -> String {
     format!(
-        "validator session hello sent at {sent_ms} ms is more than {HELLO_MAX_SKEW_MS} ms from this node's clock {now_ms} ms"
+        "validator session hello sent at {sent_ms} ms is more than \
+         {HELLO_MAX_SKEW_MS} ms from this node's clock {now_ms} ms"
     )
 }
 
@@ -422,8 +426,8 @@ pub(super) fn accept(
 /// first is still being verified: it is refused as replayed without its own
 /// verification, and if the first fails, a later copy is checked again.
 ///
-/// `wall` and `mono` are read under the lock, so the memory and the allowance
-/// see time in the order the lock is taken, not a time read before a stall.
+/// `wall` and `mono` are read under the lock for the memory and the
+/// allowance; the stateless skew check reads `wall` once before.
 fn accept_at(
     dir: &Path,
     topology: &NetworkTopology,
@@ -862,18 +866,21 @@ mod tests {
     fn backward_jump_larger_than_the_window_keeps_unexpired_ids() {
         let mut seen = Seen::new(HELLO_SEEN_MAX);
         let (t, m) = (1_000_000, Instant::now());
-        let wrong = t + 3_600_000;
+        let wrong = t + HELLO_MAX_SKEW_MS + 10_000;
         seen.admit("validator-0", "a", wrong, wrong, m).unwrap();
         // Later on the wrong clock: `a` is pruned, `h` is admitted.
         let later = wrong + HELLO_MAX_SKEW_MS + 1;
-        seen.admit("validator-0", "h", later, later, m + ms(1))
+        seen.admit("validator-0", "h", wrong + 1, later, m + ms(1))
             .unwrap();
         assert!(seen.pruned_through_ms > 0 && seen.ids.contains("h"));
-        // Corrected by more than the window: the watermark is cleared, `h`
-        // is still remembered and its copy is refused.
-        let corrected = t + 5_000;
+        // Corrected by between one and two windows: the watermark is
+        // cleared, `h` is still remembered and its copy, which would also
+        // pass the skew check, is refused.
+        let corrected = t + 15_000;
+        assert!(later - corrected > HELLO_MAX_SKEW_MS && later - corrected < 2 * HELLO_MAX_SKEW_MS);
+        assert!(wrong + 1 - corrected <= HELLO_MAX_SKEW_MS);
         let error = seen
-            .admit("validator-0", "h", later, corrected, m + ms(2))
+            .admit("validator-0", "h", wrong + 1, corrected, m + ms(2))
             .unwrap_err();
         assert!(error.contains("replayed"), "{error}");
         assert_eq!(seen.pruned_through_ms, 0);
@@ -1168,7 +1175,10 @@ mod tests {
         take_work();
         let error = respond(root.path(), &topology, &old.to_string(), now).unwrap_err();
         assert!(
-            error.contains("mlkem1024-v1` is not supported; this node accepts `postfiat-validator-session-mlkem1024-v2`"),
+            error.contains(
+                "mlkem1024-v1` is not supported; \
+                 this node accepts `postfiat-validator-session-mlkem1024-v2`"
+            ),
             "{error}"
         );
         assert_eq!(take_work(), (0, 0));
