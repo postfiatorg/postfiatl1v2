@@ -154,11 +154,21 @@ export class FastPayRecoveryPendingError extends Error {
   }
 }
 
-// Root-profile recovery filings travel in their compact form when the loaded
-// WASM can encode it; every other filing keeps the tag 6/7 form, which stays
-// valid up to the old caps and on nodes that do not accept compact filings.
-export function compactRecoveryFiling(wasm, filingJson, pending, rootProfile) {
-  if (!rootProfile || typeof wasm.wallet_compact_fastpay_recovery_filing !== 'function') return filingJson;
+// Whether the chain takes compact recovery filings at the next block: its
+// genesis `fastpay_compact_recovery_activation_height`, reported by node
+// status, is set and reached. Without it (or without a status) the tag 6/7
+// form is filed.
+export function compactFilingsActive(statusResult) {
+  const activation = statusResult?.fastpay_compact_recovery_activation_height;
+  const height = statusResult?.block_height;
+  return Number.isSafeInteger(activation) && Number.isSafeInteger(height) && height + 1 >= activation;
+}
+
+// Root-profile recovery filings travel in their compact form when the chain's
+// activation height is reached and the loaded WASM can encode it; every other
+// filing keeps the tag 6/7 form, which the chain takes before that height.
+export function compactRecoveryFiling(wasm, filingJson, pending, rootProfile, compactActive = false) {
+  if (!rootProfile || !compactActive || typeof wasm.wallet_compact_fastpay_recovery_filing !== 'function') return filingJson;
   try {
     return wasm.wallet_compact_fastpay_recovery_filing(filingJson);
   } catch (error) {
@@ -366,10 +376,12 @@ export class TxBuilder {
       throw new Error('FastPay recovery requires the locally retained signed order');
     }
     const rootProfile = recovery.owner_key_epoch != null;
-    const [chain, statusResponse] = await Promise.all([
+    const [chain, statusResponse, nodeStatus] = await Promise.all([
       rootProfile ? this.rpc.fastpayRecoveryCommittee(recovery.committee_epoch) : this.fastPayRecoveryCapabilities(),
       this.rpc.ownedRecoveryStatus(recovery.lock_id),
+      rootProfile && typeof this.rpc.status === 'function' ? this.rpc.status().catch(() => null) : null,
     ]);
+    const compactActive = compactFilingsActive(nodeStatus?.ok ? nodeStatus.result : null);
     const status = statusResponse?.ok ? statusResponse.result : null;
     if (status?.status === 'confirmed' || status?.status === 'cancelled') {
       return { status: status.status, recovery_status: status, receipt: null };
@@ -404,7 +416,7 @@ export class TxBuilder {
           throw new FastPayRecoveryPendingError(String(error), pending);
         }
       }
-      filingJson = compactRecoveryFiling(wasm, filingJson, pending, rootProfile);
+      filingJson = compactRecoveryFiling(wasm, filingJson, pending, rootProfile, compactActive);
       const submit = await this.rpc.submitFastlanePrimary(filingJson);
       if (!submit?.ok || !submit.result?.tx_id) {
         throw new FastPayRecoveryPendingError(
@@ -471,7 +483,7 @@ export class TxBuilder {
         throw new FastPayRecoveryPendingError(String(error), pending);
       }
     }
-    filingJson = compactRecoveryFiling(wasm, filingJson, pending, rootProfile);
+    filingJson = compactRecoveryFiling(wasm, filingJson, pending, rootProfile, compactActive);
     const submit = await this.rpc.submitFastlanePrimary(filingJson);
     if (!submit?.ok || !submit.result?.tx_id) {
       throw new FastPayRecoveryPendingError(

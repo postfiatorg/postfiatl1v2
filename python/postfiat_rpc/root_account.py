@@ -48,12 +48,21 @@ def object_recovery_address(public):
     return "pf" + public[offset:offset + 32].hex()
 
 
-def write_recovery_filing(output, operation, recovery, committee):
+def compact_filings_active(status):
+    """Whether the chain takes compact recovery filings at the next block: node
+    status reports the genesis fastpay_compact_recovery_activation_height and
+    the next block reaches it."""
+    activation = status.get("fastpay_compact_recovery_activation_height")
+    return isinstance(activation, int) and status["block_height"] + 1 >= activation
+
+
+def write_recovery_filing(output, operation, recovery, committee, status):
     """Write a recovery filing as a new file.
 
-    A root-profile order (its recovery names an owner key epoch) is filed in the
-    compact form, built and checked against the committee by the Rust signer;
-    any other order keeps the tag 6/7 form.
+    A root-profile order (its recovery names an owner key epoch) is built and
+    checked against the committee by the Rust signer: in the compact form once
+    the chain's activation height is reached, in the tag 6/7 form before it.
+    Any other order keeps the tag 6/7 form.
     """
     if recovery.get("owner_key_epoch") is None:
         with output.open("x", encoding="utf-8") as stream:
@@ -63,7 +72,8 @@ def write_recovery_filing(output, operation, recovery, committee):
         committee_file, collected_file = Path(work, "committee.json"), Path(work, "collected.json")
         committee_file.write_text(json.dumps(committee, separators=(",", ":")), encoding="utf-8")
         collected_file.write_text(json.dumps({"operation": operation}, separators=(",", ":")), encoding="utf-8")
-        subprocess.run(["postfiat-root-account", "fastpay-recovery-filing", str(committee_file),
+        form = [] if compact_filings_active(status) else ["--text-form"]
+        subprocess.run(["postfiat-root-account", "fastpay-recovery-filing", *form, str(committee_file),
                         str(collected_file), str(output)], capture_output=True, text=True, check=True)
 
 
@@ -206,7 +216,8 @@ def settle_fastpay(args):
     if set(voters) - peers.keys():
         raise ValueError("topology is missing committee members")
     if cancelling:
-        height = endpoint.status()["block_height"] + 1
+        chain_status = endpoint.status()
+        height = chain_status["block_height"] + 1
         if height < order["order"]["recovery"]["recovery_closes_at_height"]:
             raise ValueError("the signed order has not reached its decision height")
         tagged = {"operation": args.family, "signed_order": order}
@@ -225,7 +236,7 @@ def settle_fastpay(args):
             "schema": "postfiat-fastpay-recovery-decision-request-v1", "submitted_at_height": height,
             "signed_order": tagged, "cancel_attestations": sorted(attestations, key=lambda row: row["validator_id"]),
         }}
-        write_recovery_filing(args.output, operation, order["order"]["recovery"], committee)
+        write_recovery_filing(args.output, operation, order["order"]["recovery"], committee, chain_status)
         print(json.dumps({"transaction_file": str(args.output), "attestations": len(attestations), "inclusion_height": height}))
         return 0
     prefix = "owned_unwrap" if args.family == "unwrap" else "owned"
@@ -275,7 +286,7 @@ def prepare_recovery(args):
             committee = client.fastpay_recovery_committee(order["recovery"]["committee_epoch"]).get("committee")
             if not committee:
                 raise ValueError("the order committee is unavailable")
-        write_recovery_filing(args.output, operation, order["recovery"], committee)
+        write_recovery_filing(args.output, operation, order["recovery"], committee, status)
     else:
         if height < close:
             raise ValueError("the recorded decision height has not arrived")
@@ -284,9 +295,17 @@ def prepare_recovery(args):
             "schema": "postfiat-fastpay-recovery-decision-request-v1", "submitted_at_height": height,
             "signed_order": {"operation": kind, "signed_order": signed},
         }}
-        # The confirmation carries no witnesses, so its tag 7 form stays small.
-        with args.output.open("x", encoding="utf-8") as output:
-            json.dump({"operation": operation}, output, separators=(",", ":"))
+        # The confirmation carries no witnesses: tag 7, or from the chain's
+        # activation height its compact form (the only form taken there).
+        if order["recovery"].get("owner_key_epoch") is not None and compact_filings_active(status):
+            with tempfile.TemporaryDirectory(prefix="postfiat-recovery-filing-") as work:
+                text = Path(work, "confirm.json")
+                text.write_text(json.dumps({"operation": operation}, separators=(",", ":")), encoding="utf-8")
+                subprocess.run(["postfiat-root-account", "fastpay-compact-filing", str(text), str(args.output)],
+                               capture_output=True, text=True, check=True)
+        else:
+            with args.output.open("x", encoding="utf-8") as output:
+                json.dump({"operation": operation}, output, separators=(",", ":"))
     print(json.dumps({"transaction_file": str(args.output), "lock_id": order["recovery"]["lock_id"],
                       "inclusion_height": height}))
     return 0

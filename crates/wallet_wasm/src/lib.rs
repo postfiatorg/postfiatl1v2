@@ -795,7 +795,10 @@ pub fn wallet_verify_fastpay_apply_ack(
     Ok(true)
 }
 
-/// Verify collected witnesses and serialize the quorum filing before submission.
+/// Verify collected witnesses and serialize the quorum filing before
+/// submission, in the tag 6/7 form; the wallet compacts it with
+/// `wallet_compact_fastpay_recovery_filing` once the chain's compact recovery
+/// activation height is reached.
 #[cfg(feature = "new-devnet-accounts")]
 #[wasm_bindgen]
 pub fn wallet_build_fastpay_recovery_filing(
@@ -806,13 +809,18 @@ pub fn wallet_build_fastpay_recovery_filing(
     let committee = serde_json::from_str(committee_json).map_err(parse)?;
     let transaction: postfiat_types::FastLanePrimaryTransactionV1 =
         serde_json::from_str(transaction_json).map_err(parse)?;
-    let filing = postfiat_rpc_sdk::build_fastpay_recovery_filing(&committee, transaction.operation)
-        .map_err(|error| JsValue::from_str(&error))?;
+    let filing = postfiat_rpc_sdk::build_fastpay_recovery_filing_in_form(
+        &committee,
+        transaction.operation,
+        false,
+    )
+    .map_err(|error| JsValue::from_str(&error))?;
     serde_json::to_string(&filing).map_err(parse)
 }
 
 /// The compact form of a FastPay recovery filing (a compact filing is
-/// returned unchanged). Wallets submit this form only for root-profile orders.
+/// returned unchanged). Wallets submit this form only for root-profile orders
+/// on a chain whose `fastpay_compact_recovery_activation_height` is reached.
 #[wasm_bindgen]
 pub fn wallet_compact_fastpay_recovery_filing(transaction_json: &str) -> Result<String, JsValue> {
     let transaction: postfiat_types::FastLanePrimaryTransactionV1 =

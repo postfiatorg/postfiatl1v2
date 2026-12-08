@@ -3,7 +3,7 @@ import { CHAIN_ID, GENESIS_HASH, webWalletApi } from './utils.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { FastPayRecoveryPendingError, TxBuilder, buildTrustSetOperation, compactRecoveryFiling, encodePaymentMemoFields } from './tx-builder.js';
+import { FastPayRecoveryPendingError, TxBuilder, buildTrustSetOperation, compactFilingsActive, compactRecoveryFiling, encodePaymentMemoFields } from './tx-builder.js';
 import { OWNED_OBJECTS_MAX_RESTARTS, fetchOwnedObjectsSnapshot, parseRpcJson } from './rpc-client.js';
 
 const quote = {
@@ -1407,8 +1407,10 @@ test('a refused root reveal retains the pending recovery for retry', async () =>
     error instanceof FastPayRecoveryPendingError && error.recovery === pending && /under quorum/.test(error.message));
 });
 
-for (const compactWasm of [true, false]) {
-  test(`root recovery submits and identifies the SDK filing using the attesting epoch after rotation (${compactWasm ? 'compact' : 'old-form'} WASM)`, async () => {
+// activation: the chain's fastpay_compact_recovery_activation_height in
+// node status (null: absent). Compact only when set, reached and encodable.
+for (const [compactWasm, activation] of [[true, 1], [false, 1], [true, null], [true, 20]]) {
+  test(`root recovery submits and identifies the SDK filing using the attesting epoch after rotation (${compactWasm ? 'compact' : 'old-form'} WASM, activation ${activation})`, async () => {
     const validators = Array.from({ length: 7 }, (_, i) => ({ validator_id: `v${i}` }));
     const committee = epoch => ({ committee_epoch: epoch, valid_from_height: epoch === 1 ? 1 : 11,
       new_orders_through_height: epoch === 1 ? 10 : 20, validators, quorum: 5 });
@@ -1429,6 +1431,9 @@ for (const compactWasm of [true, false]) {
         return { ok: true, result: { validator_id: id } };
       },
       async submitFastlanePrimary(json) { submitted = json; return { ok: true, result: { tx_id: 'filing' } }; },
+      async status() {
+        return { ok: true, result: { block_height: height, fastpay_compact_recovery_activation_height: activation } };
+      },
     };
     const epochs = [];
     const wasm = {
@@ -1445,7 +1450,13 @@ for (const compactWasm of [true, false]) {
     };
     if (compactWasm) wasm.wallet_compact_fastpay_recovery_filing = json => JSON.stringify({ compacted: JSON.parse(json) });
     // Without the compact encoder the wallet files the tag 6/7 form instead of stopping recovery.
-    const filed = () => (compactWasm ? JSON.parse(submitted).compacted : JSON.parse(submitted));
+    // Before the activation height (or without one) the tag 6/7 form is filed.
+    const filed = () => {
+      const compact = compactWasm && activation != null && height + 1 >= activation;
+      const parsed = JSON.parse(submitted);
+      assert.equal('compacted' in parsed, compact);
+      return compact ? parsed.compacted : parsed;
+    };
     const builder = new TxBuilder(rpc, async () => wasm);
     builder.pollReceipt = async tx_id => ({ tx_id, accepted: true,
       code: height === 7 ? 'fastpay_recovery_certificate_revealed' : 'fastpay_recovery_cancelled' });
@@ -2584,12 +2595,25 @@ test('recovery filings are compacted only for the root profile and only by a WAS
   const compact = JSON.stringify({ operation: { kind: 'fast_pay_compact_recovery_reveal', compact: 'AA==' } });
   const newWasm = webWalletApi({ wallet_compact_fastpay_recovery_filing: () => compact });
   const oldWasm = webWalletApi({});
-  assert.equal(compactRecoveryFiling(newWasm, filing, {}, true), compact);
-  assert.equal(compactRecoveryFiling(newWasm, filing, {}, false), filing);
-  assert.equal(compactRecoveryFiling(oldWasm, filing, {}, true), filing);
-  assert.equal(compactRecoveryFiling(oldWasm, filing, {}, false), filing);
+  assert.equal(compactRecoveryFiling(newWasm, filing, {}, true, true), compact);
+  assert.equal(compactRecoveryFiling(newWasm, filing, {}, false, true), filing);
+  assert.equal(compactRecoveryFiling(oldWasm, filing, {}, true, true), filing);
+  assert.equal(compactRecoveryFiling(oldWasm, filing, {}, false, true), filing);
   const pending = { lock_id: 'lock' };
   const failing = webWalletApi({ wallet_compact_fastpay_recovery_filing() { throw new Error('bad filing'); } });
-  assert.throws(() => compactRecoveryFiling(failing, filing, pending, true),
+  assert.throws(() => compactRecoveryFiling(failing, filing, pending, true, true),
     error => error instanceof FastPayRecoveryPendingError && error.recovery === pending && /bad filing/.test(error.message));
 });
+
+test('compact recovery filings follow the chain activation height', () => {
+  assert.equal(compactFilingsActive(null), false);
+  assert.equal(compactFilingsActive({ block_height: 9 }), false);
+  assert.equal(compactFilingsActive({ block_height: 8, fastpay_compact_recovery_activation_height: 10 }), false);
+  assert.equal(compactFilingsActive({ block_height: 9, fastpay_compact_recovery_activation_height: 10 }), true);
+  assert.equal(compactFilingsActive({ block_height: 50, fastpay_compact_recovery_activation_height: 1 }), true);
+  const wasm = { wallet_compact_fastpay_recovery_filing: () => 'compact' };
+  assert.equal(compactRecoveryFiling(wasm, 'text', null, true, false), 'text');
+  assert.equal(compactRecoveryFiling(wasm, 'text', null, false, true), 'text');
+  assert.equal(compactRecoveryFiling(wasm, 'text', null, true, true), 'compact');
+});
+

@@ -963,6 +963,20 @@ fn run(args: &[String]) -> Result<(), String> {
                 &serde_json::to_vec(&filing).map_err(|e| e.to_string())?,
             )
         }
+        ["fastpay-compact-filing", input, output] => {
+            // A filing without witnesses (a confirmation), in the compact form
+            // a chain takes from its compact recovery activation height.
+            let filing: postfiat_types::FastLanePrimaryTransactionV1 =
+                serde_json::from_slice(&bounded_read(input, FASTPAY_COLLECTED_FILING_BYTES)?)
+                    .map_err(|e| format!("invalid filing: {e}"))?;
+            let compact = filing
+                .compacted()
+                .map_err(|e| format!("FastPay filing encoding failed: {e:?}"))?;
+            create_file(
+                output,
+                &serde_json::to_vec(&compact).map_err(|e| e.to_string())?,
+            )
+        }
         ["fastpay-transfer-lock", input, output] => {
             let mut order: postfiat_types::OwnedTransferOrderV3 =
                 serde_json::from_slice(&bounded_read(input, 128 * 1024)?)
