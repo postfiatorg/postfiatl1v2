@@ -6,6 +6,7 @@ import {WETHBridgeVaultL1} from "../src/WETHBridgeVaultL1.sol";
 
 interface WETHVaultVm {
     function load(address target, bytes32 slot) external view returns (bytes32);
+    function prank(address sender) external;
 }
 
 contract WETHVaultMockToken is IERC20BridgeTokenV2 {
@@ -56,6 +57,95 @@ contract WETHVaultFixedFinality is IPFTLFinalityVerifierV1 {
         returns (address, uint256, bytes32, bytes32, bytes32)
     {
         return (recipient, amountAtoms, withdrawalCommitment, burnCommitment, packetDigest);
+    }
+}
+
+// Supplies accepted withdrawal packets to exercise vault accounting, not finality verification.
+contract WETHVaultSequenceFinality is IPFTLFinalityVerifierV1 {
+    function verifyAndConsume(bytes calldata publicValues, bytes calldata)
+        external
+        pure
+        returns (address, uint256, bytes32, bytes32, bytes32)
+    {
+        (address recipient, uint256 atoms, uint256 sequence) = abi.decode(publicValues, (address, uint256, uint256));
+        return (
+            recipient,
+            atoms,
+            keccak256(abi.encode("withdrawal", sequence)),
+            keccak256(abi.encode("burn", sequence)),
+            keccak256(publicValues)
+        );
+    }
+}
+
+contract WETHBridgeVaultL1BackingTest {
+    address private constant ALICE = address(0xA11CE);
+    address private constant BOB = address(0xB0B);
+    uint256 private constant WEI_PER_ATOM = 1e9;
+    bytes32 private constant ROUTE = keccak256("ethereum-mainnet-weth-v1-route-binding");
+    WETHVaultVm private constant VM = WETHVaultVm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    WETHVaultMockToken private token;
+    WETHBridgeVaultL1 private vault;
+
+    function setUp() public {
+        token = new WETHVaultMockToken();
+        vault = new WETHBridgeVaultL1(token, new WETHVaultSequenceFinality(), address(token).codehash, address(this));
+    }
+
+    function testFuzz_StatefulBackingAfterEveryTransition(uint32 first, uint32 second, uint64 takeA, uint64 takeB)
+        public
+    {
+        uint256 alice = uint256(first) + 2;
+        uint256 bob = alice + uint256(second) + 1; // Always uneven and far below the uint64 cap.
+        uint256 alicePartial = 1 + uint256(takeA) % (alice - 1);
+        uint256 bobPartial = 1 + uint256(takeB) % (bob - 1);
+        uint256 topUp = 7;
+        _assertBacking(0);
+
+        _deposit(ALICE, alice, 1);
+        _assertBacking(alice);
+        _deposit(BOB, bob, 2);
+        _assertBacking(alice + bob);
+
+        _withdraw(ALICE, alicePartial, 1);
+        uint256 aliceRemaining = alice - alicePartial;
+        _assertBacking(aliceRemaining + bob);
+        _deposit(ALICE, topUp, 3);
+        aliceRemaining += topUp;
+        _assertBacking(aliceRemaining + bob);
+        _withdraw(BOB, bobPartial, 2);
+        uint256 bobRemaining = bob - bobPartial;
+        _assertBacking(aliceRemaining + bobRemaining);
+
+        _withdraw(ALICE, aliceRemaining, 3);
+        _assertBacking(bobRemaining);
+        _withdraw(BOB, bobRemaining, 4);
+        _assertBacking(0);
+        require(token.balanceOf(ALICE) == (alice + topUp) * WEI_PER_ATOM, "Alice did not recover all WETH");
+        require(token.balanceOf(BOB) == bob * WEI_PER_ATOM, "Bob did not recover all WETH");
+    }
+
+    function _deposit(address sender, uint256 atoms, uint256 nonce) private {
+        uint256 weiAmount = atoms * WEI_PER_ATOM;
+        token.mint(sender, weiAmount);
+        VM.prank(sender);
+        require(token.approve(address(vault), weiAmount), "approval failed");
+        VM.prank(sender);
+        vault.depositV2(atoms, "pf1pfethholder", bytes32(nonce), ROUTE);
+    }
+
+    function _withdraw(address recipient, uint256 atoms, uint256 sequence) private {
+        uint256 beforeBalance = token.balanceOf(recipient);
+        vault.withdrawWithProof(abi.encode(recipient, atoms, sequence), bytes(""));
+        require(token.balanceOf(recipient) == beforeBalance + atoms * WEI_PER_ATOM, "recipient WETH delta");
+    }
+
+    function _assertBacking(uint256 expectedOutstanding) private view {
+        // WethVaultState.Valid requires at least 10^9 WETH wei per pfETH atom.
+        // With no unsolicited transfers in this test, backing must be exact.
+        require(vault.totalObligations() == expectedOutstanding, "outstanding pfETH atoms");
+        require(token.balanceOf(address(vault)) == expectedOutstanding * WEI_PER_ATOM, "vault WETH backing");
     }
 }
 
