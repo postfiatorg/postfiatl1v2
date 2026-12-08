@@ -1,16 +1,21 @@
-# What a FastPay recovery filing holds, and a format that fits 16 validators, 7 December 2026
+# What a FastPay recovery filing holds, and a format that fits 25 validators, 7 and 8 December 2026
 
 **Question.** On the root-key validator profile the validator set is capped at 7
 because a FastPay recovery filing must fit in 131,072 B. What is in that filing, how
 does it grow with the number of validators, and which encoding lets 16 or more fit?
 
-**Answer.** The cancel filing at 5 of 7 signers is 117,682 B because every ML-DSA-87
+**Answer (7 December).** The cancel filing at 5 of 7 signers is 117,682 B because every ML-DSA-87
 signature and key is written as hex text and every cancel attestation repeats the
 domain, the lock ID and the whole input list; it passes 131,072 B at 8 validators with
 the longest allowed strings. Carrying the same signed bytes in binary with one shared
 attestation header fits 31 validators (16 with a margin of 1.5), and also taking the
 owner key and domain from the ledger and naming recipients by a 48 B digest fits 38
 (25 with that margin, at 16 inputs).
+
+**8 December.** The built compact form ([#604](https://github.com/postfiatorg/postfiatl1v2/pull/604), draft, not merged) fits 28
+validators at 64 inputs with the longest strings, and 25 with 10 % spare: measured at 25,
+computed above. The RPC v2 apply-full frame has 8.4 % spare at 25 (measured). See the
+last section.
 
 ## What was worked out
 
@@ -140,10 +145,14 @@ and this script give every number in the table.
 ## 8 December 2026: the compact filing built
 
 The codec is commit `59bd8d710` on branch `fastpay-compact-recovery-filing`
-(`crates/types/src/fastpay_compact_filing.rs`); PR_CODE at HEAD_CODE (draft) wires it as
+(`crates/types/src/fastpay_compact_filing.rs`); [#604](https://github.com/postfiatorg/postfiatl1v2/pull/604) at HEAD_CODE (draft, not merged) wires it as
 tags 9 and 10, takes the transaction ID over the compact bytes, carries them as base64
 in JSON and raises the root-key profile caps to 25 validators and 64 inputs. It
-changes nothing that is signed.
+changes nothing that is signed. Being added to #604: the compact filing and both caps
+switch on at a genesis activation height, as the compact vote format does. A chain
+without it keeps today's rules exactly (7 validators, 16 inputs, hex-text filings only),
+so an existing chain replays unchanged. Compact filings are refused outside the root-key
+profile.
 
 **Reversibility.** Today's code does not guarantee lower-case hex for the owner key and
 signature (`hex_to_bytes` accepts upper case, `crates/crypto_provider/src/lib.rs:268-288`),
@@ -156,11 +165,13 @@ length, and carries anything else as text. Rebuilt values (the order lock ID; ea
 attestation's lock ID and inputs, from the order; its domain and epoch, from one shared
 header) have an explicit fallback when they differ. The decoder refuses an explicit form
 where the rebuilt one gives the same value, so each filing has one encoding. The codec
-encodes every filing whose tag 6/7 bytes exist and gives back the identical struct; it
+encodes every filing whose inner certificate or request bytes exist and whose compact
+form is within 131,072 B, and gives back the identical struct; it
 does not rely on execution accepting the filing.
 
 **Tests** (all pass; `postfiat-types` 7 passed, 0 failed, with and without
-`new-devnet-accounts`):
+`new-devnet-accounts`, at `59bd8d710`; 8 passed with `new-devnet-accounts` at HEAD_CODE,
+with the variants test added there):
 
 | Test | Cases | Result |
 | --- | --- | --- |
@@ -172,9 +183,14 @@ does not rely on execution accepting the filing.
 | `compact_decoding_refuses_non_minimal_forms` | each non-minimal form | ok |
 | `compact_decoding_refuses_explicit_attestation_forms` | explicit attestation or header equal to the rebuilt one | ok |
 | `compact_mutations_decode_only_to_their_own_encoding` | 4,000 × 8 mutations | ok |
+| `compact_variants_carry_base64_and_take_their_id_from_the_compact_bytes` (HEAD_CODE) | base64 JSON form; the ID taken over the compact bytes differs from the tag 6/7 ID | ok |
+| `root_fastpay_long_validator_ids_encode_with_a_valid_distinct_quorum` (`postfiat-node`, HEAD_CODE) | 25 real ML-DSA-87 members, 255 B IDs, 128 B chain ID, 96 B assets, 64 inputs, through the real builder; encodes only | sizes at 25 measured, each asserted against its margin except the apply-full frame |
+| `root_fastpay_maximum_responses_at_the_profile_bound_and_first_illegal_order` (HEAD_CODE) | a real 25-validator chain, fixture strings, 64 inputs: reveal and cancel executed; 65 inputs refused | ok |
+| `root_fastpay_admission_install_and_committee_ceiling` (HEAD_CODE) | a 26th validator at genesis and admission, a 26-member committee | refused |
 
 **Sizes**, reveal / cancel in bytes, with q = 21 at 30 and 31. Today's form is measured
-at 7 validators or fewer where the encoder accepts it and the compact form at 1, 4 and 7; every other number is
+at 7 validators or fewer where the encoder accepts it, the compact form at 1, 4 and 7
+(printed by the round-trip test, not asserted) and at 25 with 64 inputs; every other number is
 computed, from formulas that reproduce the measured values exactly. The planned form is
 the compact encoding of `fast-lanes-v1.md` Section 6.3; the index form names each
 voter by a 1 B committee index; the ledger form also takes the owner key and domain
@@ -192,15 +208,15 @@ Longest strings, 16 inputs:
 
 Longest strings, 64 inputs:
 
-| Form | 7 | 16 (computed) | 22 (computed) | 25 (computed) | 30 / 31 (computed) | Largest n ≤ 131,072 / ≤ 117,964 (computed) |
+| Form | 7 | 16 (computed) | 22 (computed) | 25 (computed unless marked) | 30 / 31 (computed) | Largest n ≤ 131,072 / ≤ 117,964 (computed) |
 | --- | --- | --- | --- | --- | --- | --- |
 | Today | 113,571 / 152,568 (computed: the encoder refuses it) | 170,721 / 256,356 | 208,821 / 325,548 | 227,871 / 360,144 | 265,971 / 429,336 | 4 / 2 |
 | Planned (computed) | 90,436 / 90,568 | 119,824 / 119,956 | 139,416 / 139,548 | 149,212 / 149,344 | 168,804 / 168,936 | 19 / 14 |
-| Compact | 57,790 / 57,805 | 87,094 / 87,115 | 106,630 / 106,655 | 116,398 / 116,425 | 135,934 / 135,965 | 28 / 25 |
+| Compact | 57,790 / 57,805 | 87,094 / 87,115 | 106,630 / 106,655 | 116,398 / 116,425 (measured) | 135,934 / 135,965 | 28 / 25 |
 | Compact + index (computed) | 56,515 / 56,530 | 84,289 / 84,310 | 102,805 / 102,830 | 112,063 / 112,090 | 130,579 / 130,610 | 31 / 26 |
 | + ledger (computed) | 53,687 / 53,702 | 81,461 / 81,482 | 99,977 / 100,002 | 109,235 / 109,262 | 127,751 / 127,782 | 31 / 26 |
 
-Fixture strings (10 B IDs), largest n ≤ 131,072 / ≤ 117,964 (computed):
+Fixture strings (10 B IDs, 17 B chain ID, 3 B asset), largest n ≤ 131,072 / ≤ 117,964 (computed):
 
 | Form | 16 inputs | 64 inputs |
 | --- | --- | --- |
@@ -217,13 +233,23 @@ inputs (28 against 31 with an index) and nothing with short IDs.
 **Found besides size** (read at `main` `81c0a4587`; time from the measured ML-DSA-87
 check of 255.8 µs):
 
-- Without the change of transaction ID that PR_CODE makes, the tag 6/7 bytes hashed for
+- Without the change of transaction ID that #604 makes, the tag 6/7 bytes hashed for
   it are capped at 131,072 B and would refuse a filing at admission from about 10 to 16
   validators (computed).
-- The 64 fast payment effects per block have a count cap and no byte cap; in the worst
-  case they fill the 4 MiB block frame at any size.
-- The RPC v2 vote count is a literal 16 outside the root profile, and RPC v2 refuses
-  validator IDs over 128 B, while the profile allows 255.
+- The 64 fast payment effects per block have a count cap and no byte cap. Measured on the
+  #604 branch (`root_fastpay_largest_block_of_anchored_effects_against_block_limits`):
+  64 of the largest effects at 25 and 64 make a 16,463,796 B proposal file and a
+  16,509,751 B block file, about twice the 8,388,608 B local JSON reader for those files;
+  29 fit with 10 % spare. At 7 and 16 they are 7,538,036 B and 7,583,991 B (9.6 % spare).
+  Outside the root-key profile the 4 MiB frame already refuses the proposal at 7 and 16
+  (7,261,388 B).
+- The RPC v2 vote count is a literal 16 outside the root profile. RPC v2 refuses a
+  requester ID over 128 B; the votes in its frames carry the committee's IDs of up to
+  255 B. The apply-full frame measured 120,070 B at 25, 64 inputs and the longest
+  strings: 11,002 B under its 131,072 B limit, 8.4 % spare instead of 10 %. That limit
+  is a node setting for wallet-to-validator traffic and is not stored in blocks, so the
+  cap stays 25; carrying the frame's input IDs as raw bytes (about 3 KB at 64 inputs)
+  restores 10 %. The earlier computed 117,804 B assumed 128 B vote IDs.
 - Not binding at 25: verification units (a reveal 36, a cancel 770 of 3,072 per batch),
   fees, time (a worst-case block about 0.7 s against deadlines of 15 s or more,
   computed), the signer guard (per input), the committee rules (only the quorum and a
@@ -239,7 +265,7 @@ strings):
 - Outputs that name a 48 B digest instead of the 2,592 B key: a new order version,
   115,613 B at 30 and 31, within the 10 % spare; it changes what owners sign, the lock
   preimage, the owned-object model and the wallets, about 3 to 4 engineer-weeks.
-- A higher request limit, at least 151,072 B: fits 30 with spare, but the limit is
+- A higher request limit, at least 151,073 B: fits 30 with spare, but the limit is
   shared with FastSwap intents and the transaction-ID encoder.
 - A 1 B committee index: 130,610 B at 30, under 131,072 B without the spare, so only
   together with one of the two above.
