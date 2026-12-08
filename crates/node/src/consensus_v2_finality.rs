@@ -564,7 +564,13 @@ pub fn finality_payload_commitment(
     ))
 }
 
-fn proposal_payload_commitment(data_dir: &Path, block: &BlockProposalFile) -> io::Result<String> {
+/// The payload hash a consensus V2 block reference carries for `block`: on a
+/// chain with root accounts it also covers the receipts and FastPay evidence,
+/// so it is not `block.payload_hash`.
+pub fn proposal_payload_commitment(
+    data_dir: &Path,
+    block: &BlockProposalFile,
+) -> io::Result<String> {
     #[cfg(feature = "new-devnet-accounts")]
     {
         let genesis = postfiat_storage::NodeStore::new(data_dir).read_genesis()?;

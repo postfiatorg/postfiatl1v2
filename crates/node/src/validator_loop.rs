@@ -2364,9 +2364,13 @@ fn find_reproposal_batch(
         .find_map(|(proposal_file, batch_file)| {
             let proposal: BlockProposalFile =
                 serde_json::from_slice(&std::fs::read(&proposal_file).ok()?).ok()?;
+            // `payload_hash` is the prepare QC's: the payload commitment of the
+            // block reference, which on a root-account chain is not the
+            // proposal file's own payload hash.
             (proposal.block_height == height
-                && proposal.payload_hash == payload_hash
-                && batch_file.is_file())
+                && batch_file.is_file()
+                && postfiat_node::proposal_payload_commitment(&runtime.config.data_dir, &proposal)
+                    .is_ok_and(|commitment| commitment == payload_hash))
             .then_some((batch_file, proposal.batch_kind))
         })
 }

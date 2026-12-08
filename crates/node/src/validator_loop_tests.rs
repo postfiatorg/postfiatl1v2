@@ -3689,7 +3689,8 @@ fn prune_old_vote_request_artifacts_and_enter_height_keep_recent_and_inflight_fi
     })
     .expect("propose hb");
     h25_proposal.block_height = 25;
-    let h25_payload_hash = h25_proposal.payload_hash.clone();
+    let h25_payload_hash = postfiat_node::proposal_payload_commitment(&data_dir, &h25_proposal)
+        .expect("h25 payload commitment");
     let h25_proposal_json = serde_json::to_string_pretty(&h25_proposal).expect("serialize h25");
     let hb_batch_raw = std::fs::read_to_string(&hb_batch).expect("read hb batch");
 
