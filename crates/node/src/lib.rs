@@ -574,7 +574,7 @@ use execution_actions::{
     governance_amendment_lifecycle_rejection, governance_amendment_rollback_record,
     governance_amendment_rollback_record_id, governance_amendment_supersession_record,
     governance_amendment_supersession_record_id,
-    orchard_aware_bridge_claim_activation_height_for_chain, owned_deposit_fence_limit_refusal,
+    orchard_aware_bridge_claim_activation_height_for_chain,
     pfusdc_source_series_activation_height_for_chain, validate_governance_agent_dry_run_amendment,
     validate_governance_agent_dry_run_record, validate_vault_bridge_route_profile_against_ledger,
     verify_governance_amendment_activation_record, verify_governance_amendment_activation_records,

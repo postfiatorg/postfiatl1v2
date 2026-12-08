@@ -16,33 +16,6 @@ pub(super) fn execute_fastlane_primary_for_chain(
     )
 }
 
-/// Refuses an owned deposit once the ledger has no room for a new FastPay
-/// lock: every way out of the owned lane needs one, so the funds could not
-/// leave. Admission and block building apply this; block execution does not,
-/// so a block that carries such a deposit applies it on every node.
-pub(super) fn owned_deposit_fence_limit_refusal(
-    ledger: &LedgerState,
-    transaction: &postfiat_types::FastLanePrimaryTransactionV1,
-) -> Option<Receipt> {
-    if !matches!(
-        transaction.operation,
-        postfiat_types::FastLanePrimaryOperationV1::OwnedDeposit { .. }
-    ) || postfiat_execution::ensure_fastpay_new_lock_capacity(ledger).is_ok()
-    {
-        return None;
-    }
-    let tx_id = transaction
-        .tx_id()
-        .map(|id| bytes_to_hex(&id.0))
-        .unwrap_or_else(|_| "owned-deposit-invalid-id".to_string());
-    Some(Receipt::rejected(
-        tx_id,
-        postfiat_execution::fastlane_primary::OWNED_DEPOSIT_FASTPAY_FENCE_LIMIT,
-        "signed account-to-FastPay deposit refused: the FastPay fence limit is reached, \
-         so the funds could not leave the owned lane",
-    ))
-}
-
 pub(super) fn execute_fastlane_primary_for_chain_with_compatibility(
     genesis: &Genesis,
     ledger: &mut LedgerState,
