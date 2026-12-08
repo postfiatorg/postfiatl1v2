@@ -136,8 +136,10 @@ mempool_submit_fastlane_primary --fastlane-primary-file PATH` or `postfiat-rpc-s
 carries the operation's code: `fastlane_checkpoint_anchored` for an anchor,
 `fastlane_control_applied` for `StopPrepare` and `ActivateCommittee`,
 `owned_deposit_applied` for an owned deposit.
-An owned deposit refused at the FastPay fence limit (65,536 fences) carries
-`owned_deposit_fastpay_fence_limit`.
+At the FastPay fence limit (65,536 fences) the submit of an owned deposit is
+refused with `owned_deposit_fastpay_fence_limit`, and proposers leave pending
+owned deposits out of blocks. It is an admission rule: a block that carries
+such a deposit still applies it.
 
 ## Client recovery
 

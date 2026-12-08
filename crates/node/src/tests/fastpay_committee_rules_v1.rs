@@ -1225,8 +1225,11 @@ fn fastpay_health_counts_only_active_validators_as_eligible_signers() {
     );
 }
 
-/// At the FastPay fence limit no money can leave the owned lane, so owned
-/// deposits are refused there; one fence below the limit they still apply.
+/// At the FastPay fence limit no money can leave the owned lane. Admission
+/// refuses an owned deposit there (one fence below, it is admitted), and an
+/// honest proposer leaves a deposit admitted earlier out of its block. Block
+/// execution does not check the limit: a block that carries the deposit
+/// applies it, as before the rule.
 #[test]
 fn fastpay_owned_deposit_refused_at_the_fence_limit() {
     let mut chain = Chain::new("fence-limit", 4, 1000);
@@ -1247,28 +1250,39 @@ fn fastpay_owned_deposit_refused_at_the_fence_limit() {
     let mut below = chain.store.read_ledger().unwrap();
     let pad = postfiat_types::MAX_FASTPAY_VERSION_FENCES - 1 - below.fastpay_version_fences.len();
     below.fastpay_version_fences.extend((0..pad).map(fence));
+    chain.store.write_ledger(&below).unwrap();
+    let admitted = chain.deposit_transaction(5);
+    admit_fastlane_primary_to_mempool(&chain.dir, admitted.clone()).expect("admitted below the limit");
+
     let mut at = below.clone();
     at.fastpay_version_fences.push(fence(pad));
     assert_eq!(at.fastpay_version_fences.len(), postfiat_types::MAX_FASTPAY_VERSION_FENCES);
-    let transaction = chain.deposit_transaction(5);
+    chain.store.write_ledger(&at).unwrap();
+    let refused = chain.deposit_transaction(5);
+    let error = admit_fastlane_primary_to_mempool(&chain.dir, refused).unwrap_err();
+    chain.sequence -= 1;
+    let error = error.to_string();
+    assert!(error.contains("owned_deposit_fastpay_fence_limit"), "{error}");
+    assert!(error.contains("FastPay fence limit is reached"), "{error}");
+
+    // The deposit admitted below the limit was the only pending entry.
+    let error = create_mempool_batch(MempoolBatchOptions {
+        data_dir: chain.dir.clone(),
+        batch_file: chain.root.join("fence-limit-batch.json"),
+        max_transactions: 8,
+    })
+    .unwrap_err();
+    assert!(error.to_string().contains("no valid pending transactions"), "{error}");
+
     let height = chain.tip() + 1;
-    let accepted = postfiat_execution::fastlane_primary::execute_fastlane_primary_transaction(
-        &mut below,
-        &transaction,
+    let mut executed = at.clone();
+    let receipt = crate::execution_actions::execute_fastlane_primary_for_chain(
+        &chain.genesis,
+        &mut executed,
+        &admitted,
         height,
     );
-    assert!(accepted.accepted, "{accepted:?}");
-    let before = at.clone();
-    let refused = postfiat_execution::fastlane_primary::execute_fastlane_primary_transaction(
-        &mut at,
-        &transaction,
-        height,
-    );
-    assert!(!refused.accepted);
-    assert_eq!(
-        refused.code,
-        postfiat_execution::fastlane_primary::OWNED_DEPOSIT_FASTPAY_FENCE_LIMIT
-    );
-    assert!(refused.message.contains("FastPay fence limit"), "{}", refused.message);
-    assert_eq!(at, before);
+    assert!(receipt.accepted, "{receipt:?}");
+    assert_eq!(receipt.code, postfiat_execution::fastlane_primary::OWNED_DEPOSIT_APPLIED);
+    assert_ne!(executed, at);
 }
