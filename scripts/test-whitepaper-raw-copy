@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""Regression tests for scripts/check-whitepaper-raw-copy."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+CHECKER = Path(__file__).with_name("check-whitepaper-raw-copy")
+
+
+def run(repository: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(CHECKER), "--repository", str(repository)],
+        check=False,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+
+def write_fixture(
+    root: Path,
+    whitepaper: bytes,
+    raw_copy: bytes | None,
+    raw_path: str = "../assets/raw/whitepaper.md.txt",
+) -> None:
+    (root / "docs" / "assets" / "raw").mkdir(parents=True)
+    (root / "docs" / "assets" / "javascripts").mkdir(parents=True)
+    (root / "docs" / "whitepaper.md").write_bytes(whitepaper)
+    if raw_copy is not None:
+        (root / "docs" / "assets" / "raw" / "whitepaper.md.txt").write_bytes(raw_copy)
+    (root / "docs" / "assets" / "javascripts" / "copy-whitepaper-markdown.js").write_text(
+        f'const rawMarkdownPath = "{raw_path}";\n',
+        encoding="utf-8",
+    )
+
+
+def main() -> int:
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        write_fixture(root, b"# Whitepaper\n\nBody.\n", b"# Whitepaper\n\nBody.\n")
+        result = run(root)
+        if result.returncode != 0 or "passed" not in result.stdout:
+            raise SystemExit(f"matching fixture did not pass: {result.stdout} {result.stderr}")
+
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        write_fixture(root, b"# Whitepaper v2\n", b"# Whitepaper v1\n")
+        result = run(root)
+        if result.returncode == 0 or "differs from docs/whitepaper.md" not in result.stderr:
+            raise SystemExit(f"mismatched fixture did not fail closed: {result.stdout} {result.stderr}")
+
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        write_fixture(root, b"# Whitepaper\n", None)
+        result = run(root)
+        if result.returncode == 0 or "missing docs/assets/raw/whitepaper.md.txt" not in result.stderr:
+            raise SystemExit(f"missing-raw fixture did not fail closed: {result.stdout} {result.stderr}")
+
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        write_fixture(root, b"# Whitepaper\n", b"# Whitepaper\n", raw_path="../assets/raw/other.txt")
+        result = run(root)
+        if result.returncode == 0 or "rawMarkdownPath" not in result.stderr:
+            raise SystemExit(f"bad-js-path fixture did not fail closed: {result.stdout} {result.stderr}")
+
+    print("whitepaper raw-copy regression passed")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Verify that the Copy Markdown asset matches docs/whitepaper.md byte for byte."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import re
+import sys
+from pathlib import Path
+
+
+EXPECTED_RAW_PATH = "../assets/raw/whitepaper.md.txt"
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Fail closed if docs/assets/raw/whitepaper.md.txt differs from "
+            "docs/whitepaper.md or if copy-whitepaper-markdown.js points elsewhere."
+        )
+    )
+    parser.add_argument(
+        "--repository",
+        type=Path,
+        default=Path(__file__).resolve().parent.parent,
+        help="Repository root to check (defaults to this script's repository).",
+    )
+    return parser.parse_args()
+
+
+def main() -> int:
+    root = parse_args().repository.resolve()
+    whitepaper = root / "docs" / "whitepaper.md"
+    raw_copy = root / "docs" / "assets" / "raw" / "whitepaper.md.txt"
+    js_handler = root / "docs" / "assets" / "javascripts" / "copy-whitepaper-markdown.js"
+
+    for path in (whitepaper, raw_copy, js_handler):
+        if not path.is_file():
+            print(f"whitepaper raw-copy check failed: missing {path.relative_to(root)}", file=sys.stderr)
+            return 1
+
+    js_text = js_handler.read_text(encoding="utf-8")
+    match = re.search(r'rawMarkdownPath\s*=\s*"([^"]+)"', js_text)
+    if not match or match.group(1) != EXPECTED_RAW_PATH:
+        actual = match.group(1) if match else "<unset>"
+        print(
+            "whitepaper raw-copy check failed: "
+            f"docs/assets/javascripts/copy-whitepaper-markdown.js rawMarkdownPath is {actual!r}, "
+            f"expected {EXPECTED_RAW_PATH!r}",
+            file=sys.stderr,
+        )
+        return 1
+
+    whitepaper_bytes = whitepaper.read_bytes()
+    raw_bytes = raw_copy.read_bytes()
+    if whitepaper_bytes != raw_bytes:
+        print(
+            "whitepaper raw-copy check failed: docs/assets/raw/whitepaper.md.txt "
+            "differs from docs/whitepaper.md\n"
+            f"  docs/whitepaper.md:                {sha256_bytes(whitepaper_bytes)} ({len(whitepaper_bytes)} bytes)\n"
+            f"  docs/assets/raw/whitepaper.md.txt: {sha256_bytes(raw_bytes)} ({len(raw_bytes)} bytes)",
+            file=sys.stderr,
+        )
+        return 1
+
+    print(
+        "whitepaper raw-copy check passed "
+        f"({sha256_bytes(whitepaper_bytes)}, {len(whitepaper_bytes)} bytes)"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
