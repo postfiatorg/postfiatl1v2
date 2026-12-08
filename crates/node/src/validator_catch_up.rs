@@ -306,6 +306,7 @@ impl TransportCatchUpSession {
             )
         })?;
         let peer_address = socket_address(&peer.host, peer.p2p_port);
+        let mut last_busy = None;
         for attempt in 0..40u64 {
             if self.stop.load(Ordering::Acquire) {
                 return Err("transport catch-up stopped".to_string());
@@ -345,6 +346,17 @@ impl TransportCatchUpSession {
                 }
             };
             self.requests_sent.fetch_add(1, Ordering::Relaxed);
+            match catch_up_read_rejection(&line, &self.target, &self.topology.topology_id) {
+                // The service refused the request before reading (its store
+                // was busy): the connection is not reused, the read is retried.
+                Some(CatchUpRejection::Busy(error)) => {
+                    last_busy = Some(error);
+                    std::thread::sleep(Duration::from_millis((100 * (attempt + 1)).min(1_000)));
+                    continue;
+                }
+                Some(CatchUpRejection::Failed(error)) => return Err(error),
+                None => {}
+            }
             let response: TransportCatchUpReadResponse =
                 serde_json::from_str(&line).map_err(|error| {
                     format!(
@@ -382,15 +394,69 @@ impl TransportCatchUpSession {
                 .is_err_and(|error| error.starts_with(CATCH_UP_RATE_LIMITED))
             {
                 std::thread::sleep(Duration::from_millis((150 * (attempt + 1)).min(1_000)));
+            } else if outcome.as_ref().is_err_and(|error| is_store_busy(error)) {
+                last_busy = outcome.err();
+                std::thread::sleep(Duration::from_millis((100 * (attempt + 1)).min(1_000)));
             } else {
                 return outcome;
             }
         }
-        Err(format!(
-            "{CATCH_UP_RATE_LIMITED}: `{}` kept refusing",
-            self.target
-        ))
+        Err(last_busy
+            .unwrap_or_else(|| format!("{CATCH_UP_RATE_LIMITED}: `{}` kept refusing", self.target)))
     }
+}
+
+const TRANSPORT_VALIDATOR_REJECTION_SCHEMA: &str =
+    "postfiat-transport-validator-serve-rejection-v1";
+
+fn is_store_busy(error: &str) -> bool {
+    error.contains("storage_writer_busy")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CatchUpRejection {
+    /// The source's store was busy; the same read may be sent again.
+    Busy(String),
+    Failed(String),
+}
+
+/// A catch-up read that the source's transport service refused before the
+/// read ran comes back as its generic rejection envelope, not as a catch-up
+/// response. `None` when `line` is not such a rejection.
+fn catch_up_read_rejection(
+    line: &str,
+    target: &str,
+    topology_id: &str,
+) -> Option<CatchUpRejection> {
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    if value.get("schema").and_then(serde_json::Value::as_str)
+        != Some(TRANSPORT_VALIDATOR_REJECTION_SCHEMA)
+    {
+        return None;
+    }
+    let field = |name: &str| value.get(name).and_then(serde_json::Value::as_str);
+    let (Some(node_id), Some(topology), Some(error)) =
+        (field("node_id"), field("topology_id"), field("error"))
+    else {
+        return Some(CatchUpRejection::Failed(format!(
+            "transport catch-up read rejection from `{target}` is malformed: {}",
+            transport_text(line.trim(), TRANSPORT_DETAIL_BYTES)
+        )));
+    };
+    if node_id != target || topology != topology_id {
+        return Some(CatchUpRejection::Failed(
+            "transport catch-up read rejection does not answer the request".to_string(),
+        ));
+    }
+    let error = format!(
+        "transport catch-up read rejected by `{target}`: {}",
+        transport_text(error, TRANSPORT_DETAIL_BYTES)
+    );
+    Some(if is_store_busy(&error) {
+        CatchUpRejection::Busy(error)
+    } else {
+        CatchUpRejection::Failed(error)
+    })
 }
 
 /// The three reads `rpc_catch_up_with_audit` makes, answered from a peer
@@ -1967,6 +2033,57 @@ mod stranded_population_tests {
         assert!(
             !log.contains("validator-2") && !log.contains("validator-6"),
             "stranded log leaked unfiltered peers: {log}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod rejection_reply_tests {
+    use super::*;
+
+    /// The reply validator-4 sent validator-5 at 999cfb821 (runA, attempt 2),
+    /// with the hello state shortened to its fixed fields.
+    const BUSY_REPLY: &str = r#"{"schema":"postfiat-transport-validator-serve-rejection-v1","node_id":"validator-4","topology_id":"652f291095d34c531fbbcf74340275717b5c43de30d49326eb334eb64507d5e0e812c0da8c366890836113fbbb855ef1","connection_index":5,"kind":"catch_up_read_request","error":"storage_writer_busy: engine restart recovery is pending","state":{"schema":"postfiat-transport-hello-v1","topology_id":"652f291095d34c531fbbcf74340275717b5c43de30d49326eb334eb64507d5e0e812c0da8c366890836113fbbb855ef1","node_id":"validator-4","chain_id":"postfiat-rig-runA-2","genesis_hash":"eaf9666d087e78c8a8950778c05b4391e248e8fa406dcd034cc06572f062d33b33fc8878198e7c8960722458fc22bc47","protocol_version":1,"state_root":"7acd96b379f9e869bb7cd9d5fab2561f8f445673f39538fedf733bab60fdcbd50772582010352946964082b4aff14a5b","block_height":1}}"#;
+    const TOPOLOGY: &str = "652f291095d34c531fbbcf74340275717b5c43de30d49326eb334eb64507d5e0e812c0da8c366890836113fbbb855ef1";
+
+    #[test]
+    fn busy_rejection_is_reported_as_retryable_busy() {
+        assert_eq!(
+            catch_up_read_rejection(BUSY_REPLY, "validator-4", TOPOLOGY),
+            Some(CatchUpRejection::Busy(
+                "transport catch-up read rejected by `validator-4`: storage_writer_busy: engine restart recovery is pending"
+                    .to_string()
+            ))
+        );
+        // Before: the reply was parsed as a catch-up response.
+        let parsed = serde_json::from_str::<TransportCatchUpReadResponse>(BUSY_REPLY);
+        assert!(parsed
+            .unwrap_err()
+            .to_string()
+            .contains("missing field `from`"));
+    }
+
+    #[test]
+    fn other_rejections_carry_their_error_and_are_not_retried() {
+        let reply = BUSY_REPLY.replace(
+            "storage_writer_busy: engine restart recovery is pending",
+            "transport catch-up read signer is not an active validator",
+        );
+        assert_eq!(
+            catch_up_read_rejection(&reply, "validator-4", TOPOLOGY),
+            Some(CatchUpRejection::Failed(
+                "transport catch-up read rejected by `validator-4`: transport catch-up read signer is not an active validator"
+                    .to_string()
+            ))
+        );
+        assert!(matches!(
+            catch_up_read_rejection(BUSY_REPLY, "validator-3", TOPOLOGY),
+            Some(CatchUpRejection::Failed(error)) if error.contains("does not answer")
+        ));
+        let response = r#"{"schema":"x","topology_id":"t","from":"validator-4","request_message_id":"m","result":{}}"#;
+        assert_eq!(
+            catch_up_read_rejection(response, "validator-4", TOPOLOGY),
+            None
         );
     }
 }
