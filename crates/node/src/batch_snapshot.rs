@@ -1237,10 +1237,8 @@ pub fn apply_bridge_batch_with_replay(
         &store,
         &commit_lock,
         OrderedCommitWrite {
-            ledger: genesis
-                .ledger_engine_activation_height
-                .is_some()
-                .then_some(ledger),
+            // Like the other writers: the block's FastPay effects live in the ledger.
+            ledger: Some(ledger),
             governance: due_activations.governance_changed.then_some(governance),
             shielded: None,
             bridge: Some(bridge),
