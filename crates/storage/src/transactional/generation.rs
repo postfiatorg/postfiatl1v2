@@ -366,6 +366,12 @@ impl NodeStore {
                 self.integrity_key.clone(),
             )?)
         } else {
+            #[cfg(debug_assertions)]
+            if directory.join(TRANSACTIONAL_DATABASE_FILE).exists()
+                && !super::lease::shared_store_is_open(&directory)
+            {
+                crate::lock_order::assert_lease_before_commit_lock(&self.data_dir);
+            }
             shared_transactional_store(&directory, self.integrity_key.clone())?
         };
         #[cfg(feature = "ledger-engine")]

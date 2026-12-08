@@ -991,6 +991,8 @@ impl NodeStore {
         let lock = acquire_mutation_lock(&self.data_dir, ORDERED_COMMIT_MUTATION_LOCK_FILE)?;
         #[cfg(unix)]
         let lock = track_ordered_commit_owner(lock);
+        #[cfg(debug_assertions)]
+        let lock = lock_order::note_commit_lock(lock, &self.data_dir);
         Ok(lock)
     }
 
@@ -2569,6 +2571,8 @@ fn is_ordered_commit_held_by_current_thread(file: &File) -> bool {
 pub struct StorageMutationLock {
     #[cfg(unix)]
     ordered_commit_owner_key: Option<(u64, u64)>,
+    #[cfg(debug_assertions)]
+    commit_lock_dir: Option<lock_order::HeldCommitLock>,
     _file: File,
 }
 
@@ -2577,8 +2581,75 @@ impl StorageMutationLock {
         Self {
             #[cfg(unix)]
             ordered_commit_owner_key: None,
+            #[cfg(debug_assertions)]
+            commit_lock_dir: None,
             _file: file,
         }
+    }
+}
+
+/// Debug-build check of the canonical lock order: the redb writer lease
+/// (`NodeStore::transactional_store_lease`) before `.ordered-commit.lock`.
+///
+/// A thread that holds the commit lock of a data directory and then opens
+/// that directory's redb writer (rather than reusing a handle its process
+/// already holds) waits on the sibling service while the sibling waits on the
+/// commit lock; the loser fails with `storage_writer_busy` at the lease
+/// deadline. Debug builds panic at the open, so tests catch every such path.
+#[cfg(debug_assertions)]
+pub(crate) mod lock_order {
+    use super::StorageMutationLock;
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        static HELD: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn key(dir: &Path) -> PathBuf {
+        std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+    }
+
+    /// Removes its directory from this thread's held set when the lock drops.
+    #[derive(Debug)]
+    pub(crate) struct HeldCommitLock(PathBuf);
+
+    impl Drop for HeldCommitLock {
+        fn drop(&mut self) {
+            HELD.with(|held| {
+                let mut held = held.borrow_mut();
+                if let Some(index) = held.iter().rposition(|dir| *dir == self.0) {
+                    held.remove(index);
+                }
+            });
+        }
+    }
+
+    pub(crate) fn note_commit_lock(
+        mut lock: StorageMutationLock,
+        data_dir: &Path,
+    ) -> StorageMutationLock {
+        let dir = key(data_dir);
+        HELD.with(|held| held.borrow_mut().push(dir.clone()));
+        lock.commit_lock_dir = Some(HeldCommitLock(dir));
+        lock
+    }
+
+    pub(crate) fn holds_commit_lock(data_dir: &Path) -> bool {
+        let dir = key(data_dir);
+        HELD.with(|held| held.borrow().contains(&dir))
+    }
+
+    /// Panics when this thread holds `data_dir`'s commit lock while it opens
+    /// a writer lease that no caller in this process holds yet.
+    pub(crate) fn assert_lease_before_commit_lock(data_dir: &Path) {
+        assert!(
+            !holds_commit_lock(data_dir),
+            "lock order violation: opened the redb writer lease of `{}` while holding \
+             `.ordered-commit.lock`; take NodeStore::transactional_store_lease() before \
+             NodeStore::lock_ordered_commit()",
+            data_dir.display()
+        );
     }
 }
 

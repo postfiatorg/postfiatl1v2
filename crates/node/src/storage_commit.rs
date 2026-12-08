@@ -3117,6 +3117,8 @@ pub(super) fn receipts_for_block(
 }
 
 pub(super) fn recover_ordered_commit_journal(store: &NodeStore) -> io::Result<()> {
+    // Lease before commit lock: replaying a journal opens the redb writer.
+    let _store_lease = store.transactional_store_lease()?;
     let commit_lock = store.lock_ordered_commit()?;
     recover_ordered_commit_journal_locked(store, &commit_lock)
 }
