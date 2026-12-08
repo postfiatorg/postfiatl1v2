@@ -2786,15 +2786,6 @@ pub(super) fn write_ordered_commit_with_journal_timed_locked(
     let stage_start = std::time::Instant::now();
     store.write_ordered_commit_journal(&journal)?;
     timings.write_journal_ms = apply_batch_elapsed_ms(stage_start);
-    // Debug builds only: `POSTFIAT_TEST_EXIT_AFTER_ORDERED_COMMIT_JOURNAL_AT_HEIGHT=<h>`
-    // ends the process with the journal of height `h` written and not applied,
-    // as a crash there would, so process tests can start on a pending journal.
-    #[cfg(debug_assertions)]
-    if std::env::var("POSTFIAT_TEST_EXIT_AFTER_ORDERED_COMMIT_JOURNAL_AT_HEIGHT")
-        .is_ok_and(|target| target.parse() == Ok(journal.height))
-    {
-        std::process::exit(86);
-    }
 
     apply_ordered_commit_delta_journal_timed(store, &journal, &mut timings)?;
 

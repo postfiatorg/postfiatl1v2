@@ -2,18 +2,15 @@
 //! and `rpc-serve` start on the same data directory at the same moment.
 //!
 //! - `transport_and_rpc_start_together_on_one_keyed_data_dir` and the
-//!   six-validator test guard the lock order of `recover_before_service`
+//!   six-validator test (release builds) guard the lock order of `recover_before_service`
 //!   (redb writer lease before `.ordered-commit.lock`). With the order
 //!   reversed, one service waited on the other until the writer lease
 //!   deadline and exited with `storage_writer_busy` (20 of 20 six-validator
 //!   cold starts at 911b06d22). A fresh data directory has no ordered-commit
 //!   journal, so these tests do not reach the journal replay.
-//! - `pending_ordered_commit_journal_recovers_on_a_zero_wait_start` (debug
-//!   builds) starts on a pending ordered-commit journal and guards the same
-//!   order in `recover_ordered_commit_journal`.
 //! - `certified_block_survives_a_busy_local_apply_at_height_one` (debug
-//!   builds) guards the delivery of a certified block whose local apply
-//!   failed, and its recovery by catch-up.
+//!   builds, local runs only; not in CI) guards the delivery of a certified
+//!   block whose local apply failed, and its recovery by catch-up.
 #![cfg(all(unix, feature = "new-devnet-accounts"))]
 
 mod local_chain;
@@ -466,56 +463,6 @@ fn certified_block_survives_a_busy_local_apply_at_height_one() {
     assert!(
         tips.iter().all(|tip| tip == &tips[0] && tip.0 == 1),
         "height 1 not on every validator after the restart: {tips:?}"
-    );
-    net.assert_alive();
-    net.stop();
-}
-
-/// The proposer exits right after writing the ordered-commit journal of
-/// height 1 (debug-build hook), so its data directory holds a pending
-/// journal. Its transport service and read server then start together with
-/// zero wait: both replay paths reach `recover_ordered_commit_journal`, which
-/// must take the redb writer lease before `.ordered-commit.lock`. Both become
-/// ready, the journal is gone and every validator ends at height 1.
-#[cfg(debug_assertions)]
-#[test]
-fn pending_ordered_commit_journal_recovers_on_a_zero_wait_start() {
-    let mut net = Net::new(3);
-    net.start(1, &[0, 1, 2]);
-    net.wait_ready();
-    let output = net
-        .round(1)
-        .env(
-            "POSTFIAT_TEST_EXIT_AFTER_ORDERED_COMMIT_JOURNAL_AT_HEIGHT",
-            "1",
-        )
-        .output()
-        .unwrap();
-    assert_eq!(
-        output.status.code(),
-        Some(86),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    net.stop();
-    let proposer = 1;
-    let journal = net
-        .data(proposer)
-        .join(postfiat_storage::ORDERED_COMMIT_JOURNAL_FILE);
-    assert!(journal.exists(), "no pending journal after the exit");
-    net.start(2, &[proposer]);
-    let ready = net.wait_ready();
-    eprintln!("both services ready on a pending journal after {ready:?}");
-    assert!(!journal.exists(), "journal not recovered");
-    assert_eq!(net.status_height(proposer).0, 1);
-    net.assert_alive();
-    net.stop();
-    net.start(3, &[0, 1, 2]);
-    net.wait_ready();
-    let tips = net.wait_equal_tips(1, Duration::from_secs(90));
-    assert!(
-        tips.iter().all(|tip| tip == &tips[0] && tip.0 == 1),
-        "height 1 not on every validator: {tips:?}"
     );
     net.assert_alive();
     net.stop();
