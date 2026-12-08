@@ -1199,12 +1199,14 @@ pub(super) enum JsonScalar {
 /// is one valid JSON value. Every other value is skipped with `StrictDiscard`,
 /// which validates exactly as a `serde_json::Value` read does (same accept or
 /// refuse decision, same error text) without building a tree: this read keeps
-/// only the wanted fields and serde_json's scratch buffer. A repeated key keeps
+/// only the wanted fields and serde_json's scratch buffer, plus, under
+/// `arbitrary_precision`, one number literal at a time. A repeated key keeps
 /// its last value, as `serde_json::Value` does; a text that is not an object
-/// yields `Other` for every field. A literal serde_json private marker key
+/// yields `Other` for every field. For the serde_json private marker keys
 /// (`$serde_json::private::RawValue`, or `$serde_json::private::Number` under
-/// `arbitrary_precision`) is read here as an ordinary key, where `Value` would
-/// interpret it; no node writes one.
+/// `arbitrary_precision`), a literal marker key as the first key of an object
+/// is read as an ordinary key, so such an object can be accepted or read
+/// differently than by `Value`; no node writes one.
 ///
 /// Only this read and the pre-signature validity checks are bounded this way.
 /// The typed envelope parse that follows still builds structures larger than

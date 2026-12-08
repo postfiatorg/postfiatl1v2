@@ -2566,7 +2566,9 @@ mod schema_read_tests {
     fn track(delta: isize) {
         let _ = LIVE.try_with(|count| {
             if let Some((live, peak)) = count.get() {
-                let live = live.saturating_add(delta);
+                // Freeing memory allocated before arming must not push `live`
+                // below zero, or a later peak would be hidden.
+                let live = live.saturating_add(delta).max(0);
                 count.set(Some((live, peak.max(live))));
             }
         });
@@ -2855,6 +2857,108 @@ mod schema_read_tests {
                     .map_err(|error| error.to_string());
                 (strict != value)
                     .then(|| (text.chars().take(60).collect::<String>(), strict, value))
+            })
+            .collect();
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
+
+    /// The documented divergence: a literal serde_json marker key as the first
+    /// key is an ordinary key for the tree-free read, while `Value` interprets
+    /// it. Pins both results.
+    #[test]
+    fn transport_schema_read_marker_key_divergence_is_pinned() {
+        let number = r#"{"$serde_json::private::RawValue":5}"#;
+        let string = r#"{"$serde_json::private::RawValue":"{\"schema\":\"x\"}"}"#;
+        let missing = Err("transport envelope is missing string schema".to_string());
+        assert_eq!(transport_envelope_schema(number), missing);
+        assert_eq!(transport_envelope_schema(string), missing);
+        assert_eq!(
+            value_envelope_schema(number),
+            Err(
+                "transport envelope parse failed: invalid type: integer `5`, \
+                 expected raw value at line 1 column 35"
+                    .to_string()
+            )
+        );
+        assert_eq!(value_envelope_schema(string), Ok("x".to_string()));
+        // Both are accepted when skipped, where `Value` refuses the first.
+        for text in [number, string] {
+            assert!(
+                serde_json::from_str::<StrictDiscard>(text).is_ok(),
+                "{text}"
+            );
+            assert_eq!(
+                json_top_level_fields(text, ["schema"]).unwrap(),
+                [JsonScalar::Other]
+            );
+        }
+    }
+
+    /// The reads `proposal_height_view` and the batch kind check made on a
+    /// `serde_json::Value` before the tree-free read.
+    fn value_proposal_fields(text: &str) -> Result<[JsonScalar; 3], String> {
+        let value =
+            serde_json::from_str::<serde_json::Value>(text).map_err(|error| error.to_string())?;
+        Ok(["block_height", "view", "batch_kind"].map(|name| {
+            let field = value.get(name);
+            if let Some(number) = field.and_then(serde_json::Value::as_u64) {
+                JsonScalar::U64(number)
+            } else if let Some(text) = field.and_then(serde_json::Value::as_str) {
+                JsonScalar::Str(text.to_owned())
+            } else {
+                JsonScalar::Other
+            }
+        }))
+    }
+
+    #[test]
+    fn transport_schema_read_wanted_fields_match_value_reads() {
+        let mut inputs = oracle_inputs();
+        for value in [
+            "0",
+            "7",
+            "1.0",
+            "1e2",
+            "-0",
+            "-1",
+            "-9223372036854775808",
+            "18446744073709551615",
+            "18446744073709551616",
+            "1e400",
+            r#""7""#,
+            r#""""#,
+            r#""\u0037""#,
+            "null",
+            "true",
+            "[7]",
+            r#"{"block_height":7}"#,
+        ] {
+            inputs.push(format!(
+                r#"{{"block_height":{value},"view":{value},"batch_kind":{value}}}"#
+            ));
+            inputs.push(format!(r#"{{"x":[{value}],"view":{value}}}"#));
+        }
+        inputs.extend(
+            [
+                r#"{"block_height":1,"block_height":2,"view":3,"view":"v","batch_kind":"a","batch_kind":"b"}"#,
+                r#"{"batch_kind":"k"}"#,
+                r#"{}"#,
+                r#"{"p":{"block_height":7,"view":1,"batch_kind":"k"}}"#,
+                r#"{"p":[{"block_height":7}],"view":{"view":1},"batch_kind":{"batch_kind":"k"}}"#,
+                r#"{"block_height":7,"view":1,"batch_kind":"k","block_height":{}}"#,
+                r#"[{"block_height":7}]"#,
+                r#""block_height""#,
+                "7",
+            ]
+            .map(str::to_owned),
+        );
+        let mismatches: Vec<_> = inputs
+            .into_iter()
+            .filter_map(|text| {
+                let new = json_top_level_fields(&text, ["block_height", "view", "batch_kind"])
+                    .map_err(|error| error.to_string());
+                let old = value_proposal_fields(&text);
+                (new != old).then(|| (text.chars().take(80).collect::<String>(), new, old))
             })
             .collect();
         assert!(mismatches.is_empty(), "{mismatches:#?}");
