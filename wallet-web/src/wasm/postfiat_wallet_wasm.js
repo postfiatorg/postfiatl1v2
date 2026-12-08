@@ -485,7 +485,8 @@ export function wallet_build_train_a_nft_burn_payload(nft_id_hex, owner, issuer)
 
 /**
  * The compact form of a FastPay recovery filing (a compact filing is
- * returned unchanged). Wallets submit this form only for root-profile orders.
+ * returned unchanged). Wallets submit this form only for root-profile orders
+ * on a chain whose `fastpay_compact_recovery_activation_height` is reached.
  * @param {string} transaction_json
  * @returns {string}
  */

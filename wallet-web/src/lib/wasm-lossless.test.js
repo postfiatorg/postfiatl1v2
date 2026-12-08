@@ -371,11 +371,13 @@ test('withdrawal Confirm uses the immutable one-atom burn review through real WA
   await assert.rejects(send(reviewedQuote), /accepted receipt code/);
 });
 
-test('the checked-in WASM has the compact recovery encoder and the wallet uses it only for the root profile', () => {
+test('the checked-in WASM has the compact recovery encoder and the wallet uses it only for the root profile from the activation height', () => {
   assert.equal(typeof wasm.wallet_compact_fastpay_recovery_filing, 'function');
   const filing = JSON.stringify({ operation: { kind: 'fast_pay_recovery_reveal' } });
-  assert.equal(compactRecoveryFiling(wasm, filing, {}, false), filing);
+  assert.equal(compactRecoveryFiling(wasm, filing, {}, false, true), filing);
+  // Before the chain's activation height the filing is not compacted.
+  assert.equal(compactRecoveryFiling(wasm, filing, {}, true, false), filing);
   // A filing the encoder cannot read keeps the recovery pending instead of being submitted.
-  assert.throws(() => compactRecoveryFiling(wasm, filing, {}, true), FastPayRecoveryPendingError);
+  assert.throws(() => compactRecoveryFiling(wasm, filing, {}, true, true), FastPayRecoveryPendingError);
   assert.throws(() => wasm.wallet_compact_fastpay_recovery_filing('{"operation":{"kind":"owned_deposit"}}'));
 });
