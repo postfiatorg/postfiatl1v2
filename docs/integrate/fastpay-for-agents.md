@@ -50,6 +50,7 @@ feature. Build the root-profile wallet bundle with
    - Call `fastpay_recovery_committee` (no params = active epoch) and pin validator IDs, ML-DSA-65 public keys, `registry_root`, and quorum threshold (`2f+1`).
 2. **Fund (wrap) `PFT` into an owned object:**
    - Submit a source-signed consensus `OwnedDepositV1` via `mempool_submit_fastlane_primary` (or `postfiat_rpc.wrap_fastpay`) and verify receipt code `owned_deposit_applied`.
+   - A deposit is refused with `owned_deposit_fastpay_fence_limit` once the ledger holds the FastPay fence limit (65,536), because funds could no longer leave the owned lane.
    - Legacy `wrap_owned` and `unwrap_owned` RPCs are disabled.
 3. **Read owned objects completely:**
    - Call `owned_objects` with `owner_public_key_hex`, `limit: 2048`, `omit_owner_keys: true`.
