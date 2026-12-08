@@ -3697,7 +3697,12 @@ fn block_commit_checkpoint_install_and_fence_read_both_finish() -> io::Result<()
     if std::env::var_os(CHILD).is_some() {
         return block_commit_checkpoint_install_and_fence_read_child();
     }
-    let mut child = std::process::Command::new(std::env::current_exe()?)
+    // Re-exec the running image: cargo can replace the linked binary meanwhile.
+    #[cfg(target_os = "linux")]
+    let executable = PathBuf::from("/proc/self/exe");
+    #[cfg(not(target_os = "linux"))]
+    let executable = std::env::current_exe()?;
+    let mut child = std::process::Command::new(&executable)
         .args([
             "--exact",
             "tests::replicated_state_activation::block_commit_checkpoint_install_and_fence_read_both_finish",
@@ -3707,6 +3712,16 @@ fn block_commit_checkpoint_install_and_fence_read_both_finish() -> io::Result<()
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()?;
+    // Drain both pipes while waiting, so long output cannot block the child.
+    fn drain(mut pipe: impl io::Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = pipe.read_to_end(&mut bytes);
+            bytes
+        })
+    }
+    let stdout = drain(child.stdout.take().expect("piped stdout"));
+    let stderr = drain(child.stderr.take().expect("piped stderr"));
     let deadline = Instant::now() + Duration::from_secs(60);
     let status = loop {
         if let Some(status) = child.try_wait()? {
@@ -3719,12 +3734,13 @@ fn block_commit_checkpoint_install_and_fence_read_both_finish() -> io::Result<()
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    let output = child.wait_with_output()?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = stdout.join().expect("stdout reader");
+    let stderr = stderr.join().expect("stderr reader");
+    let stdout = String::from_utf8_lossy(&stdout);
     assert!(
         status.success() && stdout.contains("1 passed"),
         "{stdout}{}",
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&stderr)
     );
     Ok(())
 }
