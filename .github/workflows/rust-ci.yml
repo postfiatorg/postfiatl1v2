@@ -53,6 +53,12 @@ jobs:
         run: cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- six_member_replay_and_restart_recovery keyed_root_profile_restart
       - name: Admission cost and ordering improvement
         run: cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- admission_cost_and_ordering_improvement
+      - name: Validator profile refusals and session hello
+        run: |
+          cargo test --locked --release -p postfiat-node --features new-devnet-accounts --bin postfiat-node -- transport_session::tests:: transport_runtime::validator_session_request_tests::
+          cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- --exact consensus_artifacts::compact::tests::profile_certificate_refuses_a_reference_its_precommit_does_not_sign tests::genesis_external_lane_tests::release_path::profile_submissions::profile_proposer_after_a_removal_is_never_the_removed_validator
+          cargo test --locked --release -p postfiat-types --features new-devnet-accounts --lib -- validator_profile::tests::
+          cargo test --locked --release -p postfiat-ordering-fast --features new-devnet-accounts --lib -- consensus_v2::tests::profile_compact_quorum
 
   check:
     runs-on: ubuntu-latest
