@@ -1362,6 +1362,9 @@ pub struct PfUsdcCheckpointProofWitnessV1 {
     pub schema: String,
     pub chain_id: String,
     pub genesis_hash: String,
+    /// The chain's genesis: its hash must be `genesis_hash`. Its compact
+    /// vote activation height selects the certificate format.
+    pub genesis: Genesis,
     pub protocol_version: u32,
     pub prior_checkpoint_block_id: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1449,6 +1452,9 @@ pub struct PfUsdcEgressProofWitnessV1 {
     pub schema: String,
     pub chain_id: String,
     pub genesis_hash: String,
+    /// The chain's genesis: its hash must be `genesis_hash`. Its compact
+    /// vote activation height selects the certificate format.
+    pub genesis: Genesis,
     pub protocol_version: u32,
     pub bridge_exit_root_activation_height: u64,
     pub prior_checkpoint_block_id: String,
