@@ -3041,6 +3041,15 @@ fn run_rpc_serve_mempool_submit_fastlane_primary_finality_inner(
                 format!("FastLane primary JSON parse failed: {error}"),
             )
         })?;
+    // The bounded structural check (encoding, id, compact expansion) runs
+    // before the finality round is prepared, so a malformed filing costs no
+    // timeout-vote or signature work; admission repeats it.
+    transaction.tx_id().map_err(|error| {
+        (
+            "rpc_protocol_error".to_string(),
+            format!("FastLane primary encoding failed: {error:?}"),
+        )
+    })?;
     let _finality_guard = match context.finality_submit_lock.try_lock() {
         Ok(guard) => guard,
         Err(std::sync::TryLockError::WouldBlock) => {

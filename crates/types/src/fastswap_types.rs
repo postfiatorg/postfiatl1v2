@@ -1141,13 +1141,16 @@ impl FastLanePrimaryTransactionV1 {
             }
             FastLanePrimaryOperationV1::FastPayRecoveryReveal { certificate } => {
                 encoder.u8(6);
-                encoder.bytes(&certificate.canonical_bytes().map_err(|_| {
+                // Tags 6 and 7 keep the bounds of the rules before the
+                // compact recovery activation height, so their bytes and ids
+                // are exactly main's.
+                encoder.bytes(&certificate.canonical_bytes_for(crate::FastPayProfileRules::LEGACY).map_err(|_| {
                     FastSwapCodecError::NonCanonical("FastPay recovery certificate")
                 })?)?;
             }
             FastLanePrimaryOperationV1::FastPayRecoveryDecision { request } => {
                 encoder.u8(7);
-                encoder.bytes(&request.canonical_bytes().map_err(|_| {
+                encoder.bytes(&request.canonical_bytes_for(crate::FastPayProfileRules::LEGACY).map_err(|_| {
                     FastSwapCodecError::NonCanonical("FastPay recovery decision")
                 })?)?;
             }
@@ -1160,6 +1163,33 @@ impl FastLanePrimaryTransactionV1 {
             }
         }
         Ok(encoder.finish())
+    }
+
+    /// Whether this filing's form is accepted at a height with `rules`:
+    /// compact filings (tags 9 and 10) only on the root-key profile with
+    /// [`crate::FastPayProfileRules::compact_filings`]; there tags 6 and 7 are
+    /// refused, so one filing has one transaction id. Other operations pass.
+    pub fn check_fastpay_filing_form(
+        &self,
+        root_profile: bool,
+        rules: crate::FastPayProfileRules,
+    ) -> Result<(), &'static str> {
+        let compact_era = root_profile && rules.compact_filings();
+        match &self.operation {
+            FastLanePrimaryOperationV1::FastPayCompactRecoveryReveal { .. }
+            | FastLanePrimaryOperationV1::FastPayCompactRecoveryDecision { .. }
+                if !compact_era =>
+            {
+                Err("compact FastPay recovery filings are not active on this chain at this height")
+            }
+            FastLanePrimaryOperationV1::FastPayRecoveryReveal { .. }
+            | FastLanePrimaryOperationV1::FastPayRecoveryDecision { .. }
+                if compact_era =>
+            {
+                Err("FastPay recovery filings must be compact from the activation height")
+            }
+            _ => Ok(()),
+        }
     }
 
     /// The filing a compact FastPay operation stands for, decoded from its

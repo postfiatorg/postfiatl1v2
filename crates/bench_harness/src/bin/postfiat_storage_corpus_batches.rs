@@ -155,6 +155,8 @@ fn build_batches(options: &Options) -> Result<BatchBuildReport, Box<dyn Error>> 
         protocol_version: genesis.protocol_version,
         root_accounts: genesis.root_account_hash.is_some(),
         account_verification_units: genesis.account_verification_units,
+        fastpay_compact_filings: genesis.root_account_hash.is_some()
+            && genesis.fastpay_compact_recovery_activation_height.is_some(),
     };
     fs::create_dir(&options.output_dir)?;
 

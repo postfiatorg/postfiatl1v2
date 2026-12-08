@@ -114,6 +114,7 @@ fn assert_certificate_bound(unwrap: bool) {
         committee_epoch: 7,
         policy: &policy,
         quorum: FastPayRecoveryCommitteeV1::expected_quorum(public_keys.len()).unwrap(),
+        profile_rules: postfiat_types::FastPayProfileRules::LEGACY,
     };
     let apply = |ledger: &mut LedgerState, certificate: &FastPayCertificateV1| match certificate {
         FastPayCertificateV1::Transfer(value) => {
@@ -378,6 +379,7 @@ fn fresh_fastpay_orders_and_recovery_requests_follow_the_address_after_rotation(
         committee_epoch: 7,
         policy: &policy,
         quorum: 3,
+        profile_rules: postfiat_types::FastPayProfileRules::LEGACY,
     };
     for (key, epoch) in [(&old, 1), (&replacement, 2)] {
         let public = bytes_to_hex(&key.public_key);
@@ -555,6 +557,7 @@ mod certified_epoch_tests {
             committee_epoch: 7,
             policy: &policy,
             quorum: committee.quorum,
+            profile_rules: postfiat_types::FastPayProfileRules::LEGACY,
         };
         assert_eq!(committee.quorum, 5);
         let mut order = OwnedUnwrapOrderV3 {

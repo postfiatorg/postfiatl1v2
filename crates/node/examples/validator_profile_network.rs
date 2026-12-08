@@ -142,6 +142,7 @@ fn main() -> Result<()> {
         genesis_hash: chain.clone(),
         protocol_version: g.protocol_version,
         root_accounts: true,
+        fastpay_compact_filings: false,
     };
     for height in 1..=12 {
         let batch = postfiat_mempool_dag::build_heartbeat_batch(&domain, height)?.batch;

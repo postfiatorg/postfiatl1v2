@@ -626,7 +626,7 @@ pub fn apply_fastpay_transfer_outputs_at_height(
     certified: bool,
     height: Option<u64>,
 ) -> Result<OwnedTransferOutcome, OwnedTransferError> {
-    settle_transfer_with_origin(ledger, order, owner_pubkey_hex, cap_v2, certified, height, None)
+    settle_transfer_with_origin(ledger, order, owner_pubkey_hex, cap_v2, certified, height, None, postfiat_types::FastPayProfileRules::LEGACY)
 }
 
 pub fn apply_fastpay_transfer_v3_outputs(
@@ -636,6 +636,7 @@ pub fn apply_fastpay_transfer_v3_outputs(
     cap_v2: bool,
     certified: bool,
     height: Option<u64>,
+    rules: postfiat_types::FastPayProfileRules,
 ) -> Result<OwnedTransferOutcome, OwnedTransferError> {
     settle_transfer_with_origin(
         ledger,
@@ -645,6 +646,7 @@ pub fn apply_fastpay_transfer_v3_outputs(
         certified,
         height,
         Some(&order.recovery.lock_id),
+        rules,
     )
 }
 
@@ -656,9 +658,10 @@ fn settle_transfer_with_origin(
     certified: bool,
     height: Option<u64>,
     lock_id: Option<&str>,
+    rules: postfiat_types::FastPayProfileRules,
 ) -> Result<OwnedTransferOutcome, OwnedTransferError> {
     let (mut consume_indices, mut created) =
-        prepare_fastpay_transfer(ledger, order, owner_pubkey_hex, cap_v2, certified, height, lock_id)?;
+        prepare_fastpay_transfer(ledger, order, owner_pubkey_hex, cap_v2, certified, height, lock_id, rules)?;
 
     let input_owner = common_input_owner(ledger, &consume_indices);
     // Retire consumed inputs (descending so swap_remove keeps earlier indices valid).
@@ -855,7 +858,7 @@ fn prepare_owned_transfer_with_cap_v2(
     owner_pubkey_hex: &str,
     cap_v2: bool,
 ) -> Result<Vec<usize>, OwnedTransferError> {
-    prepare_fastpay_transfer(ledger, order, owner_pubkey_hex, cap_v2, false, None, None).map(|(inputs, _)| inputs)
+    prepare_fastpay_transfer(ledger, order, owner_pubkey_hex, cap_v2, false, None, None, postfiat_types::FastPayProfileRules::LEGACY).map(|(inputs, _)| inputs)
 }
 
 fn prepare_fastpay_transfer(
@@ -866,6 +869,7 @@ fn prepare_fastpay_transfer(
     certified: bool,
     height: Option<u64>,
     lock_id: Option<&str>,
+    rules: postfiat_types::FastPayProfileRules,
 ) -> Result<(Vec<usize>, Vec<postfiat_types::OwnedObject>), OwnedTransferError> {
     if order.inputs.is_empty() {
         return Err(OwnedTransferError::EmptyInputs);
@@ -873,7 +877,7 @@ fn prepare_fastpay_transfer(
     if order.outputs.is_empty() {
         return Err(OwnedTransferError::EmptyOutputs);
     }
-    if order.inputs.len() > postfiat_types::fastpay_input_limit(ledger.everyday_key_owners.is_some())
+    if order.inputs.len() > rules.input_limit(ledger.everyday_key_owners.is_some())
         || order.outputs.len() > postfiat_types::MAX_OWNED_OUTPUTS_PER_TRANSFER
     {
         return Err(OwnedTransferError::ResourceLimitExceeded);
@@ -1019,7 +1023,7 @@ pub fn apply_fastpay_unwrap_outputs_at_height(
     certified: bool,
     height: Option<u64>,
 ) -> Result<OwnedUnwrapOutcome, OwnedTransferError> {
-    settle_unwrap_with_origin(ledger, order, owner_pubkey_hex, cap_v2, certified, height, None)
+    settle_unwrap_with_origin(ledger, order, owner_pubkey_hex, cap_v2, certified, height, None, postfiat_types::FastPayProfileRules::LEGACY)
 }
 
 pub fn apply_fastpay_unwrap_v3_outputs(
@@ -1029,6 +1033,7 @@ pub fn apply_fastpay_unwrap_v3_outputs(
     cap_v2: bool,
     certified: bool,
     height: Option<u64>,
+    rules: postfiat_types::FastPayProfileRules,
 ) -> Result<OwnedUnwrapOutcome, OwnedTransferError> {
     settle_unwrap_with_origin(
         ledger,
@@ -1038,6 +1043,7 @@ pub fn apply_fastpay_unwrap_v3_outputs(
         certified,
         height,
         Some(&order.recovery.lock_id),
+        rules,
     )
 }
 
@@ -1049,17 +1055,18 @@ fn settle_unwrap_with_origin(
     certified: bool,
     height: Option<u64>,
     lock_id: Option<&str>,
+    rules: postfiat_types::FastPayProfileRules,
 ) -> Result<OwnedUnwrapOutcome, OwnedTransferError> {
     if order.asset != OWNED_NATIVE_ASSET {
         if !cfg!(feature = "new-devnet-accounts") || ledger.everyday_key_owners.is_none() || height.is_none() {
             return Err(OwnedTransferError::UnsupportedAsset);
         }
         let mut staged = ledger.clone();
-        let outcome = settle_fastpay_unwrap(&mut staged, order, owner_pubkey_hex, cap_v2, certified, height, lock_id)?;
+        let outcome = settle_fastpay_unwrap(&mut staged, order, owner_pubkey_hex, cap_v2, certified, height, lock_id, rules)?;
         *ledger = staged;
         return Ok(outcome);
     }
-    settle_fastpay_unwrap(ledger, order, owner_pubkey_hex, cap_v2, certified, height, lock_id)
+    settle_fastpay_unwrap(ledger, order, owner_pubkey_hex, cap_v2, certified, height, lock_id, rules)
 }
 
 fn unwrap_principal(amount: u64, asset: &str, fee: u64) -> Result<u64, OwnedTransferError> {
@@ -1070,9 +1077,10 @@ fn settle_fastpay_unwrap(
     ledger: &mut LedgerState, order: &postfiat_types::OwnedUnwrapOrder, owner_pubkey_hex: &str,
     cap_v2: bool, certified: bool, height: Option<u64>,
     lock_id: Option<&str>,
+    rules: postfiat_types::FastPayProfileRules,
 ) -> Result<OwnedUnwrapOutcome, OwnedTransferError> {
     let (mut consume_indices, input_value) =
-        prepare_fastpay_unwrap(ledger, order, owner_pubkey_hex, certified, height)?;
+        prepare_fastpay_unwrap(ledger, order, owner_pubkey_hex, certified, height, rules)?;
     let required = unwrap_principal(order.amount, &order.asset, order.fee)?;
     let change = input_value - required;
     if cap_v2 {
@@ -1153,7 +1161,7 @@ fn prepare_owned_unwrap(
     order: &postfiat_types::OwnedUnwrapOrder,
     owner_pubkey_hex: &str,
 ) -> Result<(Vec<usize>, u64), OwnedTransferError> {
-    prepare_fastpay_unwrap(ledger, order, owner_pubkey_hex, false, None)
+    prepare_fastpay_unwrap(ledger, order, owner_pubkey_hex, false, None, postfiat_types::FastPayProfileRules::LEGACY)
 }
 
 fn prepare_fastpay_unwrap(
@@ -1162,6 +1170,7 @@ fn prepare_fastpay_unwrap(
     owner_pubkey_hex: &str,
     certified: bool,
     height: Option<u64>,
+    rules: postfiat_types::FastPayProfileRules,
 ) -> Result<(Vec<usize>, u64), OwnedTransferError> {
     if order.inputs.is_empty() {
         return Err(OwnedTransferError::EmptyInputs);
@@ -1181,7 +1190,7 @@ fn prepare_fastpay_unwrap(
         let owner = fastpay_output_address(ledger, owner_pubkey_hex, certified).ok_or(OwnedTransferError::NotOwner)?;
         validate_owned_issued_movement(ledger, &order.asset, owner, &order.to_address, h)?;
     }
-    if order.inputs.len() > postfiat_types::fastpay_input_limit(ledger.everyday_key_owners.is_some()) {
+    if order.inputs.len() > rules.input_limit(ledger.everyday_key_owners.is_some()) {
         return Err(OwnedTransferError::ResourceLimitExceeded);
     }
     validate_owned_memos(&order.memos)?;

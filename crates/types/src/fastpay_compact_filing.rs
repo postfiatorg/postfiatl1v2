@@ -2,8 +2,19 @@
 //!
 //! The compact form only changes how a filing is carried. Decoding gives back
 //! the same `FastPayCertificateV1` or `FastPayRecoveryDecisionRequestV1` that
-//! tags 6 and 7 carry, so every signed byte string, the tag 6/7 canonical
-//! bytes and the transaction id are unchanged. Every text field that is
+//! tags 6 and 7 carry, so every signed byte string is unchanged. The
+//! transaction id is not: it is the hash of the compact bytes, so a compact
+//! filing and the tag 6/7 filing it expands to have different ids.
+//!
+//! The form exists only on the root-key profile (orders with an owner key
+//! epoch), from `fastpay_compact_recovery_activation_height`; which form a
+//! chain accepts at a height is
+//! `FastLanePrimaryTransactionV1::check_fastpay_filing_form`. The codec checks
+//! the root-key profile bounds of `FastPayProfileRules::COMPACT` (25 voters
+//! or attestations, 64 inputs) while reading, before any per-item
+//! allocation, and its shape rules do not depend on the build feature.
+//!
+//! Every text field that is
 //! normally hex is carried as raw bytes only when it is lower-case hex of even
 //! length; any other value is carried as text behind a flag. Values rebuilt
 //! from the order (lock id, attestation domain, epoch, lock id, inputs) carry
@@ -13,14 +24,37 @@
 use crate::{
     fastpay_transfer_lock_id_v1, fastpay_unwrap_lock_id_v1, validator_profile::ACTIVE,
     FastLanePrimaryOperationV1, FastLanePrimaryTransactionV1, FastPayCancelAttestationV1,
-    FastPayCertificateV1, FastPayOrderRecoveryV1, FastPayRecoveryDecisionRequestV1,
-    FastPaySignedOrderV1, FastSwapCodecError, OwnedCertificateDomain, OwnedObjectRef,
-    OwnedOutputSpec, OwnedTransferCertificateV3, OwnedTransferOrderV3, OwnedTransferVote,
-    OwnedUnwrapCertificateV3, OwnedUnwrapOrderV3, OwnedUnwrapVote, PaymentMemo,
-    SignedOwnedTransferOrderV3, SignedOwnedUnwrapOrderV3, FASTPAY_CANCEL_ATTESTATION_SCHEMA_V1,
-    FASTPAY_ORDER_RECOVERY_SCHEMA_V1, FASTPAY_RECOVERY_DECISION_REQUEST_SCHEMA_V1,
-    FASTSWAP_MAX_INTENT_BYTES, OWNED_CERTIFICATE_DOMAIN_SCHEMA_V3,
+    FastPayCertificateV1, FastPayOrderRecoveryV1, FastPayProfileRules,
+    FastPayRecoveryDecisionRequestV1, FastPaySignedOrderV1, FastSwapCodecError,
+    OwnedCertificateDomain, OwnedObjectRef, OwnedOutputSpec, OwnedTransferCertificateV3,
+    OwnedTransferOrderV3, OwnedTransferVote, OwnedUnwrapCertificateV3, OwnedUnwrapOrderV3,
+    OwnedUnwrapVote, PaymentMemo, SignedOwnedTransferOrderV3, SignedOwnedUnwrapOrderV3,
+    FASTPAY_CANCEL_ATTESTATION_SCHEMA_V1, FASTPAY_ORDER_RECOVERY_SCHEMA_V1,
+    FASTPAY_RECOVERY_DECISION_REQUEST_SCHEMA_V1, FASTSWAP_MAX_INTENT_BYTES,
+    MAX_OWNED_OUTPUTS_PER_TRANSFER, MAX_PAYMENT_MEMOS, OWNED_CERTIFICATE_DOMAIN_SCHEMA_V3,
 };
+
+/// Voters of a compact reveal and attestations of a compact cancel.
+const MAX_ITEMS: usize = crate::FASTPAY_COMPACT_COMMITTEE_CAP;
+/// Inputs of a compact order (and of each explicit attestation).
+const MAX_INPUTS: usize = crate::FASTPAY_COMPACT_INPUT_CAP;
+/// The fewest bytes one encoded vote or attestation can take (flag or id
+/// length, one id byte, a signature form and its shortest body).
+const MIN_ITEM_BYTES: usize = 4;
+
+/// Refuses a filing outside the root-key profile or above its bounds.
+fn check_compact_bounds(order: &FastPaySignedOrderV1, items: usize) -> Result<()> {
+    if order.recovery().owner_key_epoch.is_none() {
+        return Err(bad("compact filing outside the root-key profile"));
+    }
+    if order.inputs().len() > MAX_INPUTS {
+        return Err(bad("compact input count"));
+    }
+    if items > MAX_ITEMS {
+        return Err(bad("compact item count"));
+    }
+    Ok(())
+}
 
 /// Primary operation tag of a compact reveal (expands to tag 6).
 pub const FASTLANE_PRIMARY_COMPACT_REVEAL_TAG: u8 = 9;
@@ -302,8 +336,22 @@ pub fn encode_compact_fastpay_filing(
     match &transaction.operation {
         FastLanePrimaryOperationV1::FastPayRecoveryReveal { certificate } => {
             certificate
-                .canonical_bytes()
+                .canonical_bytes_for(FastPayProfileRules::COMPACT)
                 .map_err(|_| bad("FastPay recovery certificate"))?;
+            let order = match certificate {
+                FastPayCertificateV1::Transfer(c) => {
+                    (c.order.recovery.owner_key_epoch, c.order.inputs.len())
+                }
+                FastPayCertificateV1::Unwrap(c) => {
+                    (c.order.recovery.owner_key_epoch, c.order.inputs.len())
+                }
+            };
+            if order.0.is_none() {
+                return Err(bad("compact filing outside the root-key profile"));
+            }
+            if order.1 > MAX_INPUTS {
+                return Err(bad("compact input count"));
+            }
             writer.u8(FASTLANE_PRIMARY_COMPACT_REVEAL_TAG);
             match certificate {
                 FastPayCertificateV1::Transfer(c) => {
@@ -338,8 +386,16 @@ pub fn encode_compact_fastpay_filing(
         }
         FastLanePrimaryOperationV1::FastPayRecoveryDecision { request } => {
             request
-                .canonical_bytes()
+                .canonical_bytes_compact()
                 .map_err(|_| bad("FastPay recovery decision"))?;
+            check_compact_bounds(&request.signed_order, request.cancel_attestations.len())?;
+            if request
+                .cancel_attestations
+                .iter()
+                .any(|a| a.inputs.len() > MAX_INPUTS)
+            {
+                return Err(bad("compact input count"));
+            }
             writer.u8(FASTLANE_PRIMARY_COMPACT_DECISION_TAG);
             writer.u64(request.submitted_at_height);
             writer.signed_order(&request.signed_order)?;
@@ -350,6 +406,9 @@ pub fn encode_compact_fastpay_filing(
     if writer.0.len() > FASTSWAP_MAX_INTENT_BYTES {
         return Err(FastSwapCodecError::LengthExceeded("canonical bytes"));
     }
+    // Only bytes the reader accepts (its bounds on outputs and memos too)
+    // are written.
+    decode_compact_fastpay_filing(&writer.0)?;
     Ok(writer.0)
 }
 
@@ -380,6 +439,16 @@ impl<'a> Reader<'a> {
             1 => Ok(true),
             _ => Err(bad("compact flag")),
         }
+    }
+    /// A count read before its items, refused above `max` and above what
+    /// the remaining bytes could hold, so nothing is allocated for it.
+    fn count(&mut self, max: usize, min_item_bytes: usize, what: &'static str) -> Result<usize> {
+        let count = self.u16()?;
+        let remaining = self.bytes.len() - self.offset;
+        if count > max || count.saturating_mul(min_item_bytes) > remaining {
+            return Err(bad(what));
+        }
+        Ok(count)
     }
     fn u16(&mut self) -> Result<usize> {
         Ok(usize::from(u16::from_be_bytes(
@@ -462,7 +531,8 @@ impl<'a> Reader<'a> {
         })
     }
     fn inputs(&mut self) -> Result<Vec<OwnedObjectRef>> {
-        (0..self.u16()?)
+        // One hex form byte and eight version bytes at the least.
+        (0..self.count(MAX_INPUTS, 9, "compact input count")?)
             .map(|_| {
                 Ok(OwnedObjectRef {
                     id: self.hex(Some(HASH_BYTES))?,
@@ -473,11 +543,11 @@ impl<'a> Reader<'a> {
     }
     /// Returns the recovery block and the explicit lock id, if any.
     fn recovery(&mut self) -> Result<(FastPayOrderRecoveryV1, Option<String>)> {
-        let owner_key_epoch = if self.flag()? {
-            Some(self.u64()?)
-        } else {
-            None
-        };
+        // The compact form exists only on the root-key profile.
+        if !self.flag()? {
+            return Err(bad("compact filing outside the root-key profile"));
+        }
+        let owner_key_epoch = Some(self.u64()?);
         let schema = self.constant(FASTPAY_ORDER_RECOVERY_SCHEMA_V1)?;
         let committee_epoch = self.u64()?;
         let lock_id = if self.flag()? {
@@ -499,7 +569,7 @@ impl<'a> Reader<'a> {
         ))
     }
     fn memos(&mut self) -> Result<Vec<PaymentMemo>> {
-        (0..self.u16()?)
+        (0..self.count(MAX_PAYMENT_MEMOS, 3, "compact memo count")?)
             .map(|_| {
                 Ok(PaymentMemo {
                     memo_type: self.hex(None)?,
@@ -530,15 +600,16 @@ impl<'a> Reader<'a> {
                 }
             };
         if kind == KIND_TRANSFER {
-            let outputs = (0..self.u16()?)
-                .map(|_| {
-                    Ok(OwnedOutputSpec {
-                        owner_pubkey_hex: self.hex(Some(key_bytes()))?,
-                        value: self.u64()?,
-                        asset: self.text()?,
+            let outputs =
+                (0..self.count(MAX_OWNED_OUTPUTS_PER_TRANSFER, 10, "compact output count")?)
+                    .map(|_| {
+                        Ok(OwnedOutputSpec {
+                            owner_pubkey_hex: self.hex(Some(key_bytes()))?,
+                            value: self.u64()?,
+                            asset: self.text()?,
+                        })
                     })
-                })
-                .collect::<Result<Vec<_>>>()?;
+                    .collect::<Result<Vec<_>>>()?;
             let mut order = OwnedTransferOrderV3 {
                 domain,
                 recovery,
@@ -577,7 +648,7 @@ impl<'a> Reader<'a> {
         }
     }
     fn votes(&mut self) -> Result<Vec<(String, String)>> {
-        (0..self.u16()?)
+        (0..self.count(MAX_ITEMS, MIN_ITEM_BYTES, "compact vote count")?)
             .map(|_| Ok((self.validator_id()?, self.hex(Some(signature_bytes()))?)))
             .collect()
     }
@@ -585,7 +656,7 @@ impl<'a> Reader<'a> {
         &mut self,
         order: &FastPaySignedOrderV1,
     ) -> Result<Vec<FastPayCancelAttestationV1>> {
-        let count = self.u16()?;
+        let count = self.count(MAX_ITEMS, MIN_ITEM_BYTES, "compact attestation count")?;
         if count == 0 {
             return Ok(Vec::new());
         }
@@ -616,6 +687,14 @@ impl<'a> Reader<'a> {
             validator_id: String::new(),
             signature_hex: String::new(),
         };
+        // The shared fields are checked once, before they are copied into
+        // each attestation; the counts above bound the copies.
+        FastPayCancelAttestationV1 {
+            validator_id: "header".into(),
+            ..header.clone()
+        }
+        .validate_signing_shape()
+        .map_err(|_| bad("compact attestation header"))?;
         let mut attestations = Vec::with_capacity(count);
         for index in 0..count {
             let mut attestation = header.clone();
@@ -689,7 +768,7 @@ pub fn decode_compact_fastpay_filing(bytes: &[u8]) -> Result<FastLanePrimaryTran
                 }
             };
             certificate
-                .canonical_bytes()
+                .canonical_bytes_for(FastPayProfileRules::COMPACT)
                 .map_err(|_| bad("FastPay recovery certificate"))?;
             FastLanePrimaryOperationV1::FastPayRecoveryReveal { certificate }
         }
@@ -704,8 +783,9 @@ pub fn decode_compact_fastpay_filing(bytes: &[u8]) -> Result<FastLanePrimaryTran
                 cancel_attestations,
             };
             request
-                .canonical_bytes()
+                .canonical_bytes_compact()
                 .map_err(|_| bad("FastPay recovery decision"))?;
+            check_compact_bounds(&request.signed_order, request.cancel_attestations.len())?;
             FastLanePrimaryOperationV1::FastPayRecoveryDecision { request }
         }
         _ => return Err(bad("compact primary tag")),

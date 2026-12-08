@@ -985,6 +985,12 @@ pub fn admit_fastlane_primary_to_mempool(
         }
     }
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
+    transaction
+        .check_fastpay_filing_form(
+            genesis.root_account_hash.is_some(),
+            genesis.fastpay_profile_rules_at(block_height),
+        )
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let compatibility = asset_execution_compatibility_from_store(&store)?;
     let execution = PendingExecution {
         genesis: &genesis,
@@ -5523,6 +5529,7 @@ mod burn5_tests {
             protocol_version: 1,
             root_accounts: false,
             account_verification_units: None,
+            fastpay_compact_filings: false,
         };
         let heartbeat = postfiat_mempool_dag::build_heartbeat_batch(&domain, 5)
             .expect("heartbeat")
@@ -5963,6 +5970,7 @@ mod mempool_batch_tests {
             protocol_version: 1,
             root_accounts: false,
             account_verification_units: None,
+            fastpay_compact_filings: false,
         };
         let mut tracker = CompactBatchPayloadTracker::new(&domain).expect("tracker");
 

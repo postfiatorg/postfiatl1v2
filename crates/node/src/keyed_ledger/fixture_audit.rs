@@ -167,6 +167,8 @@ fn bridge_pause_resume_and_empty_heartbeat_match_after_engine_reload() -> io::Re
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(&genesis),
         protocol_version: genesis.protocol_version,
+        fastpay_compact_filings: genesis.root_account_hash.is_some()
+            && genesis.fastpay_compact_recovery_activation_height.is_some(),
     };
     let heartbeat = postfiat_mempool_dag::build_heartbeat_batch(&domain, 4)
         .unwrap()

@@ -47,10 +47,14 @@ fn select_quorum<T>(
     ))
 }
 
+/// A new filing may choose its spelling: a collected signature is written in
+/// lower case, so an upper-case vote that decodes and verifies counts, as it
+/// does at execution. An existing filing is never rewritten.
+fn lower_case(signature: &mut String) {
+    signature.make_ascii_lowercase();
+}
+
 fn vote_verifies(public: &str, sig: &str, context: &[u8], message: &[u8]) -> bool {
-    if sig.bytes().any(|b| b.is_ascii_uppercase()) {
-        return false;
-    }
     let (Ok(public), Ok(sig)) = (hex_to_bytes(public), hex_to_bytes(sig)) else {
         return false;
     };
@@ -59,9 +63,22 @@ fn vote_verifies(public: &str, sig: &str, context: &[u8], message: &[u8]) -> boo
 
 /// Supply the order committee for a reveal and the attesting committee for a cancel.
 /// Confirmation of an already revealed order needs no witnesses and uses the original decision.
+/// Returns the compact form (tags 9 and 10), which a chain accepts only from
+/// its `fastpay_compact_recovery_activation_height`; before it, use
+/// [`build_fastpay_recovery_filing_in_form`] with `compact = false`.
 pub fn build_fastpay_recovery_filing(
     committee: &FastPayRecoveryCommitteeV1,
+    operation: FastLanePrimaryOperationV1,
+) -> Result<FastLanePrimaryTransactionV1, String> {
+    build_fastpay_recovery_filing_in_form(committee, operation, true)
+}
+
+/// As [`build_fastpay_recovery_filing`]; `compact = false` returns the tag 6/7
+/// filing for a chain before its activation height (or without one).
+pub fn build_fastpay_recovery_filing_in_form(
+    committee: &FastPayRecoveryCommitteeV1,
     mut operation: FastLanePrimaryOperationV1,
+    compact: bool,
 ) -> Result<FastLanePrimaryTransactionV1, String> {
     committee.validate()?;
     if committee.scheme()? != ACTIVE {
@@ -78,6 +95,9 @@ pub fn build_fastpay_recovery_filing(
             }
             match certificate {
                 FastPayCertificateV1::Transfer(cert) => {
+                    cert.votes
+                        .iter_mut()
+                        .for_each(|v| lower_case(&mut v.signature_hex));
                     let bytes = owned_transfer_v3_signing_bytes(&cert.order);
                     cert.votes = select_quorum(
                         committee,
@@ -89,6 +109,9 @@ pub fn build_fastpay_recovery_filing(
                     )?;
                 }
                 FastPayCertificateV1::Unwrap(cert) => {
+                    cert.votes
+                        .iter_mut()
+                        .for_each(|v| lower_case(&mut v.signature_hex));
                     let bytes = owned_unwrap_v3_signing_bytes(&cert.order);
                     cert.votes = select_quorum(
                         committee,
@@ -110,6 +133,10 @@ pub fn build_fastpay_recovery_filing(
             {
                 return Err("cancel does not match the root-profile chain".into());
             }
+            request
+                .cancel_attestations
+                .iter_mut()
+                .for_each(|a| lower_case(&mut a.signature_hex));
             request.cancel_attestations = select_quorum(
                 committee,
                 std::mem::take(&mut request.cancel_attestations),
@@ -126,9 +153,13 @@ pub fn build_fastpay_recovery_filing(
         }
         _ => return Err("expected a FastPay reveal or cancellation".into()),
     }
-    // New filings travel in the compact form; its bytes and the byte limit
-    // are those of the compact encoding (tags 9 and 10).
-    FastLanePrimaryTransactionV1 { operation }
-        .compacted()
-        .map_err(|error| format!("FastPay filing encoding failed: {error:?}"))
+    // The compact form's bytes and byte limit are those of the compact
+    // encoding (tags 9 and 10); the text form's are those of tags 6 and 7.
+    let filing = FastLanePrimaryTransactionV1 { operation };
+    if compact {
+        filing.compacted()
+    } else {
+        filing.canonical_bytes().map(|_| filing)
+    }
+    .map_err(|error| format!("FastPay filing encoding failed: {error:?}"))
 }

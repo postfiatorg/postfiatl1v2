@@ -844,14 +844,19 @@ fn decode_fastpay_rpc_v2_body_for_scheme(
         }
     }
 
-    if validator_id.is_empty() || validator_id.len() > 128 {
+    if validator_id.is_empty()
+        || validator_id.len() > postfiat_types::validator_profile::MAX_VALIDATOR_ID_BYTES
+    {
         return Err(FastPayRpcV2DecodeError::Malformed(
             "invalid validator_id".to_string(),
         ));
     }
 
+    // A frame has no chain height: it is bounded by the largest committee
+    // any height allows (25 on the root-key profile). The node then checks
+    // the votes against the rules of its height when it handles the request.
     let max_votes = if scheme == postfiat_types::root_accounts::EVERYDAY {
-        postfiat_types::FASTPAY_PROFILE_COMMITTEE_CEILING
+        postfiat_types::FastPayProfileRules::COMPACT.committee_cap()
     } else {
         16
     };
@@ -1468,7 +1473,8 @@ mod tests {
                 },
             }
         };
-        for signers in [5, 6, 7] {
+        let cap = postfiat_types::FASTPAY_COMPACT_COMMITTEE_CAP;
+        for signers in [5, cap - 1, cap] {
             let request = request_with_votes(signers);
             let frame = encode_fastpay_rpc_v2_request_frame(&request).unwrap();
             assert_eq!(
@@ -1476,11 +1482,42 @@ mod tests {
                 Ok(request)
             );
         }
-        let frame = encode_fastpay_rpc_v2_request_frame(&request_with_votes(8)).unwrap();
+        let frame = encode_fastpay_rpc_v2_request_frame(&request_with_votes(cap + 1)).unwrap();
         assert_eq!(
             decode_fastpay_rpc_v2_frame_for_scheme(&frame, scheme),
             Err(FastPayRpcV2DecodeError::Malformed(
                 "too many votes in apply_fast_req".into()
+            ))
+        );
+    }
+
+    /// R6: the requesting validator id takes the registry's bound, 255 bytes.
+    #[test]
+    fn requester_id_takes_the_registry_bound() {
+        let scheme = postfiat_types::root_accounts::EVERYDAY;
+        let request = |length| FastPayRpcV2Request {
+            request_id: 1,
+            validator_id: "v".repeat(length),
+            payload: FastPayRpcV2MethodPayload::OwnedApplyV3Fast {
+                lock_id: "00".repeat(48),
+                votes: vec![OwnedTransferVote {
+                    validator_id: "validator-0".into(),
+                    signature_hex: "00".repeat(scheme.signature_len()),
+                }],
+            },
+        };
+        let bound = postfiat_types::validator_profile::MAX_VALIDATOR_ID_BYTES;
+        assert_eq!(bound, 255);
+        let frame = encode_fastpay_rpc_v2_request_frame(&request(bound)).unwrap();
+        assert_eq!(
+            decode_fastpay_rpc_v2_frame_for_scheme(&frame, scheme),
+            Ok(request(bound))
+        );
+        let frame = encode_fastpay_rpc_v2_request_frame(&request(bound + 1)).unwrap();
+        assert_eq!(
+            decode_fastpay_rpc_v2_frame_for_scheme(&frame, scheme),
+            Err(FastPayRpcV2DecodeError::Malformed(
+                "invalid validator_id".into()
             ))
         );
     }

@@ -1,6 +1,10 @@
 //! Genesis validator registrations for the root-key chain profile.
 mod changes;
 use crate::{compact_vote::compact_scheme_tag, root_accounts::ChainHash, Genesis};
+/// Longest registered validator id, in bytes; FastPay RPC v2 addresses a
+/// member by this id, so it takes the same bound.
+pub const MAX_VALIDATOR_ID_BYTES: usize = 255;
+
 pub use changes::*;
 use postfiat_crypto_provider::{bytes_to_hex, hex_to_bytes, signature, SignatureScheme};
 use serde::{Deserialize, Serialize};
@@ -54,7 +58,7 @@ impl ValidatorBinding {
     }
 
     fn memberspec(&self) -> Result<Vec<u8>, String> {
-        if self.validator_id.is_empty() || self.validator_id.len() > 255 {
+        if self.validator_id.is_empty() || self.validator_id.len() > MAX_VALIDATOR_ID_BYTES {
             return Err("invalid validator id length".into());
         }
         let mut out = vec![];
@@ -231,11 +235,11 @@ impl ValidatorGenesis {
     }
 
     fn check_proofs(&self, genesis: &Genesis) -> Result<(), String> {
-        if self.validators.len() > crate::FASTPAY_LAUNCH_COMMITTEE_CAP {
-            return Err(format!(
-                "genesis exceeds the active validator cap of {}",
-                crate::FASTPAY_LAUNCH_COMMITTEE_CAP
-            ));
+        // The genesis set serves from block 1, so it takes the rules of
+        // height 1: 25 only when the compact recovery activates at 1.
+        let cap = genesis.fastpay_profile_rules_at(1).committee_cap();
+        if self.validators.len() > cap {
+            return Err(format!("genesis exceeds the active validator cap of {cap}"));
         }
         if self.validators.len() != genesis.validator_count as usize
             || genesis.replicated_state_v2_activation_height != Some(0)

@@ -356,13 +356,49 @@ fn signed_strings(transaction: &FastLanePrimaryTransactionV1) -> Vec<Vec<u8>> {
     out
 }
 
+/// What the compact form accepts: a root-key profile filing within the
+/// bounds of `FastPayProfileRules::COMPACT` whose tag 6/7 inner bytes exist.
 fn inner_ok(transaction: &FastLanePrimaryTransactionV1) -> bool {
+    let order_ok = |order: &FastPaySignedOrderV1| {
+        let (outputs, memos) = match order {
+            FastPaySignedOrderV1::Transfer(s) => (s.order.outputs.len(), s.order.memos.len()),
+            FastPaySignedOrderV1::Unwrap(s) => (0, s.order.memos.len()),
+        };
+        order.recovery().owner_key_epoch.is_some()
+            && order.inputs().len() <= crate::FASTPAY_COMPACT_INPUT_CAP
+            && outputs <= MAX_OWNED_OUTPUTS_PER_TRANSFER
+            && memos <= MAX_PAYMENT_MEMOS
+    };
     match &transaction.operation {
         FastLanePrimaryOperationV1::FastPayRecoveryReveal { certificate } => {
-            certificate.canonical_bytes().is_ok()
+            let order = match certificate {
+                FastPayCertificateV1::Transfer(c) => {
+                    FastPaySignedOrderV1::Transfer(SignedOwnedTransferOrderV3 {
+                        order: c.order.clone(),
+                        owner_pubkey_hex: String::new(),
+                        owner_signature_hex: String::new(),
+                    })
+                }
+                FastPayCertificateV1::Unwrap(c) => {
+                    FastPaySignedOrderV1::Unwrap(SignedOwnedUnwrapOrderV3 {
+                        order: c.order.clone(),
+                        owner_pubkey_hex: String::new(),
+                        owner_signature_hex: String::new(),
+                    })
+                }
+            };
+            order_ok(&order)
+                && certificate
+                    .canonical_bytes_for(FastPayProfileRules::COMPACT)
+                    .is_ok()
         }
         FastLanePrimaryOperationV1::FastPayRecoveryDecision { request } => {
-            request.canonical_bytes().is_ok()
+            order_ok(&request.signed_order)
+                && request
+                    .cancel_attestations
+                    .iter()
+                    .all(|a| a.inputs.len() <= crate::FASTPAY_COMPACT_INPUT_CAP)
+                && request.canonical_bytes_compact().is_ok()
         }
         _ => false,
     }
@@ -733,4 +769,222 @@ fn compact_variants_carry_base64_and_take_their_id_from_the_compact_bytes() {
     assert!(malformed.tx_id().is_err() && malformed.expanded().is_err());
     // Compacting twice is the identity.
     assert_eq!(compact.compacted().unwrap(), compact);
+}
+
+/// A valid compact reveal with at least two votes, its bytes, and the offset
+/// of its vote section (the last section of a reveal).
+fn sample_reveal() -> (FastLanePrimaryTransactionV1, Vec<u8>, usize) {
+    for seed in 1.. {
+        let filing = Gen(seed).reveal();
+        let FastLanePrimaryOperationV1::FastPayRecoveryReveal { certificate } = &filing.operation
+        else {
+            unreachable!()
+        };
+        if certificate.vote_count() < 2 {
+            continue;
+        }
+        if let Ok(encoded) = encode_compact_fastpay_filing(&filing) {
+            let mut reader = Reader {
+                bytes: &encoded,
+                offset: MAGIC.len() + 1,
+            };
+            reader.signed_order().unwrap();
+            let offset = reader.offset;
+            return (filing, encoded, offset);
+        }
+    }
+    unreachable!()
+}
+
+fn votes_of(filing: &FastLanePrimaryTransactionV1) -> Vec<(String, String)> {
+    let FastLanePrimaryOperationV1::FastPayRecoveryReveal { certificate } = &filing.operation
+    else {
+        unreachable!()
+    };
+    match certificate {
+        FastPayCertificateV1::Transfer(c) => c
+            .votes
+            .iter()
+            .map(|v| (v.validator_id.clone(), v.signature_hex.clone()))
+            .collect(),
+        FastPayCertificateV1::Unwrap(c) => c
+            .votes
+            .iter()
+            .map(|v| (v.validator_id.clone(), v.signature_hex.clone()))
+            .collect(),
+    }
+}
+
+fn with_votes(encoded: &[u8], offset: usize, votes: &[(String, String)]) -> Vec<u8> {
+    let mut writer = Writer(encoded[..offset].to_vec());
+    writer
+        .votes(votes.iter().map(|(id, sig)| (id.as_str(), sig.as_str())))
+        .unwrap();
+    writer.0
+}
+
+/// R3: a count above the ceiling, or above what the remaining bytes could
+/// hold, is refused when it is read: the buffer ends right after the count,
+/// so any per-item read would have failed with `UnexpectedEnd` instead.
+#[test]
+fn compact_counts_are_refused_when_read_before_any_item() {
+    let (_, encoded, offset) = sample_reveal();
+    for count in [26usize, 65_535] {
+        let mut bytes = encoded[..offset].to_vec();
+        bytes.extend_from_slice(&(count as u16).to_be_bytes());
+        assert_eq!(
+            decode_compact_fastpay_filing(&bytes),
+            Err(bad("compact vote count"))
+        );
+    }
+    // Within the ceiling but more than the remaining bytes could carry.
+    let mut bytes = encoded[..offset].to_vec();
+    bytes.extend_from_slice(&3u16.to_be_bytes());
+    bytes.extend_from_slice(&[0; 11]);
+    assert_eq!(
+        decode_compact_fastpay_filing(&bytes),
+        Err(bad("compact vote count"))
+    );
+    // The same for the attestations of a cancel.
+    let (_, cancel) = sample();
+    let mut reader = Reader {
+        bytes: &cancel,
+        offset: MAGIC.len() + 1,
+    };
+    reader.u64().unwrap();
+    reader.signed_order().unwrap();
+    for count in [26usize, 65_535] {
+        let mut bytes = cancel[..reader.offset].to_vec();
+        bytes.extend_from_slice(&(count as u16).to_be_bytes());
+        assert_eq!(
+            decode_compact_fastpay_filing(&bytes),
+            Err(bad("compact attestation count"))
+        );
+    }
+    // And for inputs (65 > 64) at the order's input count.
+    let mut probe = Reader {
+        bytes: &[0, 65],
+        offset: 0,
+    };
+    assert_eq!(probe.inputs(), Err(bad("compact input count")));
+}
+
+/// F5: a compact reveal that decodes but whose certificate is invalid is
+/// refused: unsorted or duplicate voters, no voters, more than the ceiling.
+#[test]
+fn compact_reveal_with_an_invalid_expanded_certificate_is_refused() {
+    let (filing, encoded, offset) = sample_reveal();
+    let votes = votes_of(&filing);
+    assert_eq!(
+        decode_compact_fastpay_filing(&with_votes(&encoded, offset, &votes)).unwrap(),
+        filing
+    );
+    let certificate = Err(bad("FastPay recovery certificate"));
+    let mut unsorted = votes.clone();
+    unsorted.reverse();
+    assert_eq!(
+        decode_compact_fastpay_filing(&with_votes(&encoded, offset, &unsorted)),
+        certificate
+    );
+    let duplicate = vec![votes[0].clone(), votes[0].clone()];
+    assert_eq!(
+        decode_compact_fastpay_filing(&with_votes(&encoded, offset, &duplicate)),
+        certificate
+    );
+    assert_eq!(
+        decode_compact_fastpay_filing(&with_votes(&encoded, offset, &[])),
+        certificate
+    );
+    let many: Vec<_> = (0..26)
+        .map(|i| (format!("v{i:02}"), "00".to_string()))
+        .collect();
+    assert_eq!(
+        decode_compact_fastpay_filing(&with_votes(&encoded, offset, &many)),
+        Err(bad("compact vote count"))
+    );
+    let ceiling: Vec<_> = many[..25].to_vec();
+    assert!(decode_compact_fastpay_filing(&with_votes(&encoded, offset, &ceiling)).is_ok());
+}
+
+/// F5: invalid UTF-8 in text and in validator ids, and the memo hex flag.
+#[test]
+fn compact_text_ids_and_memo_hex_forms_are_checked() {
+    let mut text = Reader {
+        bytes: &[0, 0, 0, 2, 0xff, 0xfe],
+        offset: 0,
+    };
+    assert_eq!(text.text(), Err(bad("compact text")));
+    let mut id = Reader {
+        bytes: &[2, 0xff, 0xfe],
+        offset: 0,
+    };
+    assert_eq!(id.validator_id(), Err(bad("compact text")));
+    // A memo field has no fixed length, so the raw-without-length form is
+    // refused, raw lower-case hex is packed, and lower-case hex as text is
+    // not a minimal form.
+    let mut expected = Reader {
+        bytes: &[HEX_EXPECTED, 0xab],
+        offset: 0,
+    };
+    assert_eq!(expected.hex(None), Err(bad("compact hex form")));
+    let mut packed = Reader {
+        bytes: &[HEX_PACKED, 0, 0, 0, 1, 0xab],
+        offset: 0,
+    };
+    assert_eq!(packed.hex(None).unwrap(), "ab");
+    let mut as_text = Reader {
+        bytes: &[HEX_TEXT, 0, 0, 0, 2, b'a', b'b'],
+        offset: 0,
+    };
+    assert_eq!(as_text.hex(None), Err(bad("compact hex text")));
+    let mut upper = Reader {
+        bytes: &[HEX_TEXT, 0, 0, 0, 2, b'A', b'B'],
+        offset: 0,
+    };
+    assert_eq!(upper.hex(None).unwrap(), "AB");
+    let mut unknown = Reader {
+        bytes: &[3],
+        offset: 0,
+    };
+    assert_eq!(unknown.hex(None), Err(bad("compact hex form")));
+}
+
+/// F3/decision 4: the compact form exists only on the root-key profile.
+#[test]
+fn compact_form_is_refused_outside_the_root_key_profile() {
+    let (filing, encoded, _) = sample_reveal();
+    let mut default_profile = filing.clone();
+    if let FastLanePrimaryOperationV1::FastPayRecoveryReveal { certificate } =
+        &mut default_profile.operation
+    {
+        match certificate {
+            FastPayCertificateV1::Transfer(c) => c.order.recovery.owner_key_epoch = None,
+            FastPayCertificateV1::Unwrap(c) => c.order.recovery.owner_key_epoch = None,
+        }
+    }
+    assert!(encode_compact_fastpay_filing(&default_profile).is_err());
+    // The owner key epoch flag is the first byte of the recovery block.
+    let mut reader = Reader {
+        bytes: &encoded,
+        offset: MAGIC.len() + 2,
+    };
+    reader.domain().unwrap();
+    let mut cleared = encoded.clone();
+    cleared[reader.offset] = 0;
+    assert_eq!(
+        decode_compact_fastpay_filing(&cleared),
+        Err(bad("compact filing outside the root-key profile"))
+    );
+    let rules = FastPayProfileRules::COMPACT;
+    let compact = filing.compacted().unwrap();
+    assert!(compact.check_fastpay_filing_form(false, rules).is_err());
+    assert!(compact
+        .check_fastpay_filing_form(true, FastPayProfileRules::LEGACY)
+        .is_err());
+    assert!(compact.check_fastpay_filing_form(true, rules).is_ok());
+    assert!(filing.check_fastpay_filing_form(true, rules).is_err());
+    assert!(filing.check_fastpay_filing_form(false, rules).is_ok());
+    assert!(filing
+        .check_fastpay_filing_form(true, FastPayProfileRules::LEGACY)
+        .is_ok());
 }

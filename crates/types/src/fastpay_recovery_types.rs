@@ -52,27 +52,93 @@ pub const MAX_FASTPAY_VERSION_FENCES: usize = 65_536;
 pub const MAX_FASTPAY_PRE_STATE_EFFECTS_PER_BLOCK: usize = 64;
 pub const MAX_FASTPAY_RECOVERY_COMMITTEES: usize = 64;
 pub const MAX_FASTPAY_RECOVERY_VALIDATORS: usize = 128;
-/// The active validator set is the FastPay committee under the launch rules.
-pub const FASTPAY_LAUNCH_COMMITTEE_CAP: usize = 25;
-pub const FASTPAY_PROFILE_COMMITTEE_CEILING: usize = 25;
-/// Inputs of one root-profile FastPay order. With the committee ceiling this
-/// keeps every compact recovery filing within its byte limit.
-pub const FASTPAY_PROFILE_INPUT_CAP: usize = 64;
+/// The active validator set is the FastPay committee under the launch rules:
+/// the root-key profile cap before the compact recovery activation height.
+pub const FASTPAY_LAUNCH_COMMITTEE_CAP: usize = 7;
+pub const FASTPAY_PROFILE_COMMITTEE_CEILING: usize = 7;
+/// Inputs of one root-profile FastPay order before the activation height.
+pub const FASTPAY_PROFILE_INPUT_CAP: usize = 16;
+/// Root-profile validator cap from `fastpay_compact_recovery_activation_height`.
+pub const FASTPAY_COMPACT_COMMITTEE_CAP: usize = 25;
+/// Root-profile inputs of one order from the activation height. With the
+/// committee cap this keeps every compact recovery filing within its limit.
+pub const FASTPAY_COMPACT_INPUT_CAP: usize = 64;
 
-pub fn fastpay_input_limit(root_profile: bool) -> usize {
-    if root_profile {
-        FASTPAY_PROFILE_INPUT_CAP
-    } else {
-        MAX_OWNED_INPUTS_PER_TRANSFER
+/// The FastPay caps and filing forms of the root-key profile at one height,
+/// from `Genesis::fastpay_profile_rules_at` (or [`FastPayProfileRules::at`]
+/// with the genesis activation height). Every cap check and every filing
+/// check takes its rule from here, so all validators agree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FastPayProfileRules {
+    compact: bool,
+}
+
+impl FastPayProfileRules {
+    /// The rules of every chain without the activation height: 7 validators,
+    /// 16 inputs, filings in tags 6 and 7 only.
+    pub const LEGACY: Self = Self { compact: false };
+    /// From the activation height (root-key profile): 25 validators, 64
+    /// inputs, filings in tags 9 and 10 only.
+    pub const COMPACT: Self = Self { compact: true };
+
+    pub fn at(activation_height: Option<u64>, height: u64) -> Self {
+        Self {
+            compact: activation_height.is_some_and(|a| a > 0 && height >= a),
+        }
+    }
+
+    /// Compact filings (tags 9 and 10) are accepted, and tags 6 and 7 are
+    /// refused, on the root-key profile.
+    pub fn compact_filings(self) -> bool {
+        self.compact
+    }
+
+    /// Root-profile cap on active validators, FastPay committee members,
+    /// voters per certificate and attestations per decision.
+    pub fn committee_cap(self) -> usize {
+        if self.compact {
+            FASTPAY_COMPACT_COMMITTEE_CAP
+        } else {
+            FASTPAY_LAUNCH_COMMITTEE_CAP
+        }
+    }
+
+    pub fn input_cap(self) -> usize {
+        if self.compact {
+            FASTPAY_COMPACT_INPUT_CAP
+        } else {
+            FASTPAY_PROFILE_INPUT_CAP
+        }
+    }
+
+    pub fn input_limit(self, root_profile: bool) -> usize {
+        if root_profile {
+            self.input_cap()
+        } else {
+            MAX_OWNED_INPUTS_PER_TRANSFER
+        }
+    }
+
+    pub fn voter_limit(self, root_profile: bool) -> usize {
+        if root_profile {
+            self.committee_cap()
+        } else {
+            MAX_FASTPAY_RECOVERY_VALIDATORS
+        }
     }
 }
 
+/// Input cap of the rules before the activation height.
+pub fn fastpay_input_limit(root_profile: bool) -> usize {
+    FastPayProfileRules::LEGACY.input_limit(root_profile)
+}
+
+/// Shape bound of stored and committed FastPay data: the largest any height
+/// allows. Nothing above the bound of its height is ever stored, because
+/// every entry point checks that bound first (with the same error), so on a
+/// chain without the activation height this accepts exactly what 7 did.
 fn fastpay_voter_limit(root_profile: bool) -> usize {
-    if root_profile {
-        FASTPAY_PROFILE_COMMITTEE_CEILING
-    } else {
-        MAX_FASTPAY_RECOVERY_VALIDATORS
-    }
+    FastPayProfileRules::COMPACT.voter_limit(root_profile)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1084,7 +1150,12 @@ pub struct OwnedTransferCertificateV3 {
 
 impl OwnedTransferCertificateV3 {
     pub fn validate_commitment_shape(&self) -> Result<(), String> {
-        validate_fastpay_certificate_voters(self.votes.iter().map(|vote| vote.validator_id.as_str()), self.order.recovery.owner_key_epoch.is_some())
+        self.validate_commitment_shape_for(FastPayProfileRules::COMPACT)
+    }
+
+    /// The shape under the voter bound of `rules`.
+    pub fn validate_commitment_shape_for(&self, rules: FastPayProfileRules) -> Result<(), String> {
+        validate_fastpay_certificate_voters(self.votes.iter().map(|vote| vote.validator_id.as_str()), rules.voter_limit(self.order.recovery.owner_key_epoch.is_some()))
     }
 }
 
@@ -1122,16 +1193,21 @@ pub struct OwnedUnwrapCertificateV3 {
 
 impl OwnedUnwrapCertificateV3 {
     pub fn validate_commitment_shape(&self) -> Result<(), String> {
-        validate_fastpay_certificate_voters(self.votes.iter().map(|vote| vote.validator_id.as_str()), self.order.recovery.owner_key_epoch.is_some())
+        self.validate_commitment_shape_for(FastPayProfileRules::COMPACT)
+    }
+
+    /// The shape under the voter bound of `rules`.
+    pub fn validate_commitment_shape_for(&self, rules: FastPayProfileRules) -> Result<(), String> {
+        validate_fastpay_certificate_voters(self.votes.iter().map(|vote| vote.validator_id.as_str()), rules.voter_limit(self.order.recovery.owner_key_epoch.is_some()))
     }
 }
 
 /// Shared by admission and V2 commitments; arrival order is not a shape constraint.
 fn validate_fastpay_certificate_voters<'a>(
     voters: impl ExactSizeIterator<Item = &'a str>,
-    root_profile: bool,
+    voter_limit: usize,
 ) -> Result<(), String> {
-    if voters.len() > fastpay_voter_limit(root_profile) {
+    if voters.len() > voter_limit {
         return Err("FastPay retained certificate exceeds the validator bound".to_string());
     }
     if voters.len() == 0 {
@@ -1230,15 +1306,27 @@ pub struct FastPayRecoveryDecisionRequestV1 {
 
 impl FastPayRecoveryDecisionRequestV1 {
     pub fn validate_shape(&self) -> Result<(), String> {
+        self.validate_shape_for(FastPayProfileRules::COMPACT)
+    }
+
+    /// The shape under the attestation bound of `rules`.
+    pub fn validate_shape_for(&self, rules: FastPayProfileRules) -> Result<(), String> {
+        self.shape_check(rules, cfg!(feature = "new-devnet-accounts"))
+    }
+
+    /// `profile_signatures`: an attestation may carry the exact ML-DSA-87
+    /// signature width. The compact form (root-key profile only) always
+    /// passes `true`, so what it accepts does not depend on the build.
+    fn shape_check(&self, rules: FastPayProfileRules, profile_signatures: bool) -> Result<(), String> {
         if self.schema != FASTPAY_RECOVERY_DECISION_REQUEST_SCHEMA_V1
             || self.submitted_at_height == 0
             || self.signed_order.inputs().is_empty()
-            || self.cancel_attestations.len() > fastpay_voter_limit(self.signed_order.recovery().owner_key_epoch.is_some())
+            || self.cancel_attestations.len() > rules.voter_limit(self.signed_order.recovery().owner_key_epoch.is_some())
         {
             return Err("FastPay recovery decision request shape is invalid".to_string());
         }
         for attestation in &self.cancel_attestations {
-            attestation.validate_shape()?;
+            attestation.shape_check(profile_signatures)?;
         }
         validate_lower_hex_len(
             "fastpay_recovery_decision.lock_id",
@@ -1248,7 +1336,25 @@ impl FastPayRecoveryDecisionRequestV1 {
     }
 
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, String> {
-        self.validate_shape()?;
+        self.canonical_bytes_for(FastPayProfileRules::COMPACT)
+    }
+
+    /// The canonical bytes under the attestation bound of `rules`: a tag 7
+    /// filing uses [`FastPayProfileRules::LEGACY`], so its bytes and id are
+    /// main's.
+    pub fn canonical_bytes_for(&self, rules: FastPayProfileRules) -> Result<Vec<u8>, String> {
+        self.validate_shape_for(rules)?;
+        self.encode_canonical()
+    }
+
+    /// The canonical bytes as the compact form checks them: root-key profile
+    /// bounds and signature widths, independent of the build feature.
+    pub(crate) fn canonical_bytes_compact(&self) -> Result<Vec<u8>, String> {
+        self.shape_check(FastPayProfileRules::COMPACT, true)?;
+        self.encode_canonical()
+    }
+
+    fn encode_canonical(&self) -> Result<Vec<u8>, String> {
         let mut bytes = b"postfiat.fastpay.recovery-decision-request.v1\0".to_vec();
         fastpay_commit_text(&mut bytes, &self.schema);
         bytes.extend_from_slice(&self.submitted_at_height.to_be_bytes());
@@ -1313,9 +1419,9 @@ pub struct FastPayCancelAttestationV1 {
 
 // The registered committee selects the suite at verification. Only the
 // exact ML-DSA-87 signature width extends the legacy decoder bound.
-fn fastpay_signature_hex_bound(signature: &str) -> usize {
+fn fastpay_signature_hex_bound(signature: &str, profile_signatures: bool) -> usize {
     let profile_width = crate::validator_profile::ACTIVE.signature_len() * 2;
-    if cfg!(feature = "new-devnet-accounts") && signature.len() == profile_width {
+    if profile_signatures && signature.len() == profile_width {
         profile_width
     } else {
         MAX_TRANSFER_SIGNATURE_HEX_LEN
@@ -1338,6 +1444,10 @@ impl FastPayCancelAttestationV1 {
     }
 
     pub fn validate_shape(&self) -> Result<(), String> {
+        self.shape_check(cfg!(feature = "new-devnet-accounts"))
+    }
+
+    fn shape_check(&self, profile_signatures: bool) -> Result<(), String> {
         self.validate_signing_shape()?;
         if self.signature_hex.is_empty() {
             return Err("FastPay cancel attestation signature is empty".to_string());
@@ -1345,7 +1455,7 @@ impl FastPayCancelAttestationV1 {
         validate_lower_hex_max(
             "cancel_attestation.signature_hex",
             &self.signature_hex,
-            fastpay_signature_hex_bound(&self.signature_hex),
+            fastpay_signature_hex_bound(&self.signature_hex, profile_signatures),
         )
     }
 
@@ -1375,9 +1485,20 @@ impl FastPayCancelAttestationV1 {
 
 impl FastPayCertificateV1 {
     pub fn validate_commitment_shape(&self) -> Result<(), String> {
+        self.validate_commitment_shape_for(FastPayProfileRules::COMPACT)
+    }
+
+    pub fn validate_commitment_shape_for(&self, rules: FastPayProfileRules) -> Result<(), String> {
         match self {
-            Self::Transfer(value) => value.validate_commitment_shape(),
-            Self::Unwrap(value) => value.validate_commitment_shape(),
+            Self::Transfer(value) => value.validate_commitment_shape_for(rules),
+            Self::Unwrap(value) => value.validate_commitment_shape_for(rules),
+        }
+    }
+
+    pub fn vote_count(&self) -> usize {
+        match self {
+            Self::Transfer(value) => value.votes.len(),
+            Self::Unwrap(value) => value.votes.len(),
         }
     }
 
@@ -1410,7 +1531,13 @@ impl FastPayCertificateV1 {
     }
 
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, String> {
-        self.validate_commitment_shape()?;
+        self.canonical_bytes_for(FastPayProfileRules::COMPACT)
+    }
+
+    /// The canonical bytes under the voter bound of `rules`: a tag 6 filing
+    /// uses [`FastPayProfileRules::LEGACY`], so its bytes and id are main's.
+    pub fn canonical_bytes_for(&self, rules: FastPayProfileRules) -> Result<Vec<u8>, String> {
+        self.validate_commitment_shape_for(rules)?;
         let mut bytes = b"postfiat.fastpay.certificate-envelope.v1\0".to_vec();
         let (signed_order, votes) = match self {
             Self::Transfer(certificate) => (
@@ -1501,7 +1628,7 @@ impl FastPayApplyAckV1 {
         validate_lower_hex_max(
             "fastpay_ack.signature_hex",
             &self.signature_hex,
-            fastpay_signature_hex_bound(&self.signature_hex),
+            fastpay_signature_hex_bound(&self.signature_hex, cfg!(feature = "new-devnet-accounts")),
         )
     }
 }
@@ -1943,7 +2070,7 @@ impl FastPayFenceStatusV2 {
         validate_lower_hex_max(
             "fence_status.signature_hex",
             &self.signature_hex,
-            fastpay_signature_hex_bound(&self.signature_hex),
+            fastpay_signature_hex_bound(&self.signature_hex, cfg!(feature = "new-devnet-accounts")),
         )
     }
 

@@ -2669,6 +2669,7 @@ pub fn owned_sign_v3_typed(
         &policy,
         height,
         state.fee_v1_active,
+        state.genesis.fastpay_profile_rules_at(height),
     )
     .map_err(|error| {
         io::Error::new(
@@ -2766,6 +2767,7 @@ pub fn owned_unwrap_sign_v3(
         &policy,
         height,
         state.fee_v1_active,
+        state.genesis.fastpay_profile_rules_at(height),
     )
     .map_err(|error| {
         io::Error::new(
@@ -2860,6 +2862,7 @@ pub fn owned_cancel_attest_v3_typed(
         order_committee.committee_epoch,
         &policy,
         height,
+        state.genesis.fastpay_profile_rules_at(height),
     )
     .map_err(|error| {
         io::Error::new(
@@ -3114,6 +3117,9 @@ fn rollback_fastpay_speculative_effect(
                 false,
                 true,
                 None,
+                // Re-derives an effect this node already accepted under the cap of
+                // its height; the cap only gates admission, so the largest applies.
+                postfiat_types::FastPayProfileRules::COMPACT,
             )
             .map_err(|error| {
                 fastpay_invalid_data(format!("FastPay transfer rollback model: {error:?}"))
@@ -3148,6 +3154,9 @@ fn rollback_fastpay_speculative_effect(
                 false,
                 true,
                 None,
+                // Re-derives an effect this node already accepted under the cap of
+                // its height; the cap only gates admission, so the largest applies.
+                postfiat_types::FastPayProfileRules::COMPACT,
             )
             .map_err(|error| {
                 fastpay_invalid_data(format!("FastPay unwrap rollback model: {error:?}"))
@@ -3263,6 +3272,9 @@ fn rollback_issued_fastpay_effect(
             false,
             true,
             height,
+            // Re-derives an effect this node already accepted under the cap of
+            // its height; the cap only gates admission, so the largest applies.
+            postfiat_types::FastPayProfileRules::COMPACT,
         )
         .map(|_| ()),
         FastPayCertificateV1::Unwrap(c) => postfiat_execution::apply_fastpay_unwrap_v3_outputs(
@@ -3272,6 +3284,9 @@ fn rollback_issued_fastpay_effect(
             false,
             true,
             height,
+            // Re-derives an effect this node already accepted under the cap of
+            // its height; the cap only gates admission, so the largest applies.
+            postfiat_types::FastPayProfileRules::COMPACT,
         )
         .map(|_| ()),
     };
@@ -3489,6 +3504,7 @@ pub(super) fn owned_apply_v3_with_result(
             committee_epoch: committee.committee_epoch,
             policy: &policy,
             quorum: committee.quorum,
+            profile_rules: state.genesis.fastpay_profile_rules_at(height),
         };
         let mut next_ledger = std::sync::Arc::unwrap_or_clone(state.ledger);
         let prior_objects_opt =
@@ -3639,6 +3655,7 @@ pub(super) fn owned_unwrap_apply_v3_with_result(
             committee_epoch: committee.committee_epoch,
             policy: &policy,
             quorum: committee.quorum,
+            profile_rules: state.genesis.fastpay_profile_rules_at(height),
         };
         let mut next_ledger = std::sync::Arc::unwrap_or_clone(state.ledger);
         let prior_objects_opt =

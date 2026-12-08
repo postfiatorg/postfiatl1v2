@@ -899,6 +899,10 @@ pub struct AssetExecutionCompatibility {
     /// FastPay recovery v2 (`fastpay_recovery_v2_activation_height`, genesis
     /// first, else governance). `None` keeps the historical recovery rules.
     pub fastpay_recovery_v2_activation_height: Option<u64>,
+    /// Genesis `fastpay_compact_recovery_activation_height` (root-key
+    /// profile only), set by `with_account_profile`. `None` keeps the caps
+    /// of 7 and 16 and the tag 6/7 filings.
+    pub fastpay_compact_recovery_activation_height: Option<u64>,
 }
 
 /// Which external-lane inputs of an [`AssetExecutionCompatibility`] came
@@ -928,7 +932,19 @@ impl AssetExecutionCompatibility {
         self.root_accounts_active = genesis.root_account_hash.is_some();
         self.deposit_account_hash = genesis.root_account_hash;
         self.account_window_blocks = genesis.account_window_blocks.map_or(100, |w| w.get());
+        self.fastpay_compact_recovery_activation_height = genesis
+            .root_account_hash
+            .and(genesis.fastpay_compact_recovery_activation_height);
         self
+    }
+
+    /// The FastPay profile rules at `block_height`; the same rule as
+    /// `Genesis::fastpay_profile_rules_at`.
+    pub fn fastpay_profile_rules(&self, block_height: u64) -> postfiat_types::FastPayProfileRules {
+        postfiat_types::FastPayProfileRules::at(
+            self.fastpay_compact_recovery_activation_height,
+            block_height,
+        )
     }
 
     pub const fn with_external_lane_committees(
@@ -994,6 +1010,7 @@ impl AssetExecutionCompatibility {
             asset_orchard_sound_circuits_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
+            fastpay_compact_recovery_activation_height: None,
         }
     }
 
@@ -1037,6 +1054,7 @@ impl AssetExecutionCompatibility {
             asset_orchard_sound_circuits_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
+            fastpay_compact_recovery_activation_height: None,
         }
     }
 
@@ -1080,6 +1098,7 @@ impl AssetExecutionCompatibility {
             asset_orchard_sound_circuits_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
+            fastpay_compact_recovery_activation_height: None,
         }
     }
 
@@ -1123,6 +1142,7 @@ impl AssetExecutionCompatibility {
             asset_orchard_sound_circuits_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
+            fastpay_compact_recovery_activation_height: None,
         }
     }
 
@@ -1166,6 +1186,7 @@ impl AssetExecutionCompatibility {
             asset_orchard_sound_circuits_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
+            fastpay_compact_recovery_activation_height: None,
         }
     }
 

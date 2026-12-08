@@ -128,6 +128,15 @@ pub fn execute_fastlane_primary_transaction_with_compatibility(
             );
         }
     };
+    // Which recovery filing form this height accepts (root-key profile:
+    // tags 9 and 10 from the activation height, tags 6 and 7 before it;
+    // elsewhere tags 6 and 7 only), before any decoding of a compact filing.
+    if let Err(error) = transaction.check_fastpay_filing_form(
+        ledger.everyday_key_owners.is_some(),
+        compatibility.fastpay_profile_rules(finalized_height),
+    ) {
+        return Receipt::rejected(tx_id, "fastpay_recovery_filing_form_inactive", error);
+    }
     // A compact FastPay filing runs as the tag 6/7 filing it expands to; the
     // id above is already computed over its compact bytes.
     let expanded = match transaction.expanded() {
@@ -348,6 +357,7 @@ pub fn execute_fastlane_primary_transaction_with_compatibility(
                 committee_epoch: committee.committee_epoch,
                 policy: &policy,
                 quorum: committee.quorum,
+                profile_rules: compatibility.fastpay_profile_rules(finalized_height),
             };
             let recorded = if ledger.everyday_key_owners.is_some()
                 || compatibility.fastpay_recovery_v2_active(finalized_height)
@@ -409,6 +419,7 @@ pub fn execute_fastlane_primary_transaction_with_compatibility(
                 committee_epoch: committee.committee_epoch,
                 policy: &policy,
                 quorum: committee.quorum,
+                profile_rules: compatibility.fastpay_profile_rules(finalized_height),
             };
             let fence_count = prospective.fastpay_version_fences.len();
             let decided = if recovery_v2 {

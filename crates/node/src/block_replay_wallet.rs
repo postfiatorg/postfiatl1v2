@@ -3089,6 +3089,11 @@ pub(super) fn replay_confirmed_fastpay_fence(
         committee_epoch: committee.committee_epoch,
         policy: &policy,
         quorum: committee.quorum,
+        // A replayed fence was certified by a quorum whose signers applied
+        // the cap of its height (signer guard, direct admission); no chain
+        // without the activation height ever accepted one above 7 voters or
+        // 16 inputs. Replay therefore takes the largest bound.
+        profile_rules: postfiat_types::FastPayProfileRules::COMPACT,
     };
     let supply_before = native_pft_live_total(ledger, shielded)?;
     let fee_v1_active = fastpay_fee_v1_activation_height

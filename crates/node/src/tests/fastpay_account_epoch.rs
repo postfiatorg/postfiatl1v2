@@ -283,6 +283,7 @@ fn exercise_epoch(transactional: bool, deposit_only: bool) {
         let mut scratch = (*NodeStore::new(&first).read_block_ledger().unwrap()).clone();
         postfiat_execution::apply_fastpay_unwrap_v3_outputs(
             &mut scratch, order, &signed.owner_pubkey_hex, false, true, Some(tip + 1),
+            postfiat_types::FastPayProfileRules::LEGACY,
         ).unwrap().change_object.unwrap().id
     };
     let canonical = change_id(&signed.order);

@@ -4399,6 +4399,7 @@ fn cancel_attestation_and_vote_lock_each_other_out() {
             committee_epoch: 1,
             policy: &policy,
             quorum: committee.quorum,
+            profile_rules: postfiat_types::FastPayProfileRules::LEGACY,
         },
         120,
     )

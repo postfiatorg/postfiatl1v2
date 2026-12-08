@@ -2373,6 +2373,8 @@ fn assert_genesis_commitment_inventory_complete(genesis: &Genesis) {
         // Committed through the genesis hash; an execution gate only.
         fastpay_recovery_v2_activation_height: _,
         // Committed through the genesis hash; an execution gate only.
+        fastpay_compact_recovery_activation_height: _,
+        // Committed through the genesis hash; an execution gate only.
         orchard_ingress_binding_v1_activation_height: _,
         // Committed through the genesis hash.
         heartbeat_block_activation_height: _,

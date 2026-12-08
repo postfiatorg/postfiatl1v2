@@ -2391,6 +2391,8 @@ fn write_heartbeat_batch(data_dir: &Path, height: u64, batch_file: &Path) -> Res
         protocol_version: genesis.protocol_version,
         root_accounts: genesis.root_account_hash.is_some(),
         account_verification_units: genesis.account_verification_units,
+        fastpay_compact_filings: genesis.root_account_hash.is_some()
+            && genesis.fastpay_compact_recovery_activation_height.is_some(),
     };
     let batch = postfiat_mempool_dag::build_heartbeat_batch(&domain, height)
         .map_err(|error| format!("validator loop heartbeat batch failed: {error}"))?

@@ -24,6 +24,11 @@ pub struct MempoolBatchDomain {
     pub chain_id: String,
     pub genesis_hash: String,
     pub protocol_version: u32,
+    /// The genesis sets `fastpay_compact_recovery_activation_height` on the
+    /// root-key profile. Without it a batch carrying a compact FastPay filing
+    /// (tags 9 and 10) is refused, as before the compact form existed; with
+    /// it, the height rule is applied at execution (a batch has no height).
+    pub fastpay_compact_filings: bool,
 }
 
 impl MempoolBatchDomain {
@@ -743,6 +748,17 @@ fn reference_for_batch_with_fastlane_primary(
         validate_offer_transaction_domain(domain, transaction, index)?;
     }
     for transaction in &batch.fastlane_primary_transactions {
+        if !domain.fastpay_compact_filings
+            && matches!(
+                transaction.operation,
+                FastLanePrimaryOperationV1::FastPayCompactRecoveryReveal { .. }
+                    | FastLanePrimaryOperationV1::FastPayCompactRecoveryDecision { .. }
+            )
+        {
+            return Err(AvailabilityError::new(
+                "compact FastPay recovery filings are not active on this chain",
+            ));
+        }
         transaction.canonical_bytes().map_err(|error| {
             AvailabilityError::new(format!("invalid FastLane primary transaction: {error:?}"))
         })?;
@@ -1650,6 +1666,7 @@ mod tests {
             protocol_version: 1,
             root_accounts: false,
             account_verification_units: None,
+            fastpay_compact_filings: false,
         }
     }
 

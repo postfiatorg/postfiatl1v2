@@ -597,6 +597,10 @@ impl SignerGuard {
                 .get(&format!("term|{key}|{lock_id}"))
                 .is_some_and(|terminal| terminal == "cancelled")
         };
+        // The guard has no chain height: the node checks the inputs against
+        // the rules of its height (order admission, cancel attestation
+        // request) before it asks the guard, so the guard keeps the largest
+        // bound any height allows.
         match claim {
             Claim::Order {
                 inputs,
@@ -606,7 +610,7 @@ impl SignerGuard {
             } => {
                 if inputs.is_empty()
                     || inputs.len()
-                        > postfiat_types::fastpay_input_limit(
+                        > postfiat_types::FastPayProfileRules::COMPACT.input_limit(
                             public.algorithm_id
                                 == postfiat_types::validator_profile::ACTIVE.algorithm_id(),
                         )
@@ -737,7 +741,7 @@ impl SignerGuard {
                 }
                 if inputs.is_empty()
                     || inputs.len()
-                        > postfiat_types::fastpay_input_limit(
+                        > postfiat_types::FastPayProfileRules::COMPACT.input_limit(
                             public.algorithm_id
                                 == postfiat_types::validator_profile::ACTIVE.algorithm_id(),
                         )

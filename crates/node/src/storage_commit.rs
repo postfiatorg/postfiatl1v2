@@ -1796,8 +1796,27 @@ pub(super) fn write_block_proposal_file(
     atomic_write(path, format!("{json}\n"))
 }
 
+/// A root-key profile proposal (signed with the profile vote suite) may be
+/// as large as a profile block: 64 of the largest FastPay effects at 25
+/// validators and 64 inputs are about 16.5 MB pretty. Every other proposal
+/// keeps the 8 MiB local file limit.
 pub(super) fn read_block_proposal_file(path: &Path) -> io::Result<BlockProposalFile> {
-    read_json_file(path, "block proposal")
+    read_certificate_json(path, "block proposal", |file: &BlockProposalFile| {
+        file.signature.as_ref().is_some_and(|signature| {
+            signature.algorithm_id == postfiat_types::validator_profile::ACTIVE.algorithm_id()
+        })
+    })
+}
+
+/// A stored block record, with the profile limit for a root-key profile block
+/// (certified with profile precommit votes), as for certificate files.
+pub(super) fn read_block_record_file(path: &Path, label: &str) -> io::Result<BlockRecord> {
+    read_certificate_json(path, label, |block: &BlockRecord| {
+        matches!(
+            block.header.certificate.votes,
+            postfiat_types::CertificateVotes::Precommit { .. }
+        )
+    })
 }
 
 #[allow(dead_code)]
@@ -1981,7 +2000,7 @@ pub(super) struct HistoricalBlockReplay {
 }
 
 pub(crate) fn historical_block_replay_from_file(path: &Path) -> io::Result<HistoricalBlockReplay> {
-    let block: BlockRecord = read_json_file(path, "historical replay block record")?;
+    let block = read_block_record_file(path, "historical replay block record")?;
     Ok(HistoricalBlockReplay {
         block: block.clone(),
         view: block.header.view,

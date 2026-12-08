@@ -33,14 +33,23 @@ fn unique_root() -> PathBuf {
     ))
 }
 
+/// Without the activation height the caps are main's 7; with it set to 1 they
+/// are 25 at genesis, admission, committee size and committee install.
 #[test]
 fn root_fastpay_admission_install_and_committee_ceiling() {
+    admission_install_and_committee_ceiling(None, FASTPAY_LAUNCH_COMMITTEE_CAP);
+    admission_install_and_committee_ceiling(Some(1), FASTPAY_COMPACT_COMMITTEE_CAP);
+}
+
+fn admission_install_and_committee_ceiling(activation: Option<u64>, n: usize) {
     use postfiat_types::validator_profile::*;
-    const N: usize = FASTPAY_LAUNCH_COMMITTEE_CAP;
+    #[allow(non_snake_case)]
+    let N = n;
     let cap_message = format!("cap of {N}");
     // One past the cap is refused at genesis.
     let mut oversized_genesis = Genesis::new_with_validator_count("launch-cap", N as u32 + 1);
     oversized_genesis.root_account_hash = Some(ChainHash::Sha3_384);
+    oversized_genesis.fastpay_compact_recovery_activation_height = activation;
     let refused = match registrations::register(&mut oversized_genesis) {
         Err(error) => error.to_string(),
         Ok(_) => oversized_genesis
@@ -53,6 +62,7 @@ fn root_fastpay_admission_install_and_committee_ceiling() {
     assert!(refused.contains(&cap_message), "{refused}");
     let mut genesis = Genesis::new_with_validator_count("launch-cap", N as u32);
     genesis.root_account_hash = Some(ChainHash::Sha3_384);
+    genesis.fastpay_compact_recovery_activation_height = activation;
     let (council, _) = registrations::register(&mut genesis).unwrap();
     let profile = genesis.validator_profile.as_ref().unwrap();
     let hash = genesis_hash(&genesis);
@@ -142,11 +152,18 @@ fn root_fastpay_admission_install_and_committee_ceiling() {
         )
     };
     let committee = build(roster.clone()).unwrap();
-    assert_eq!((committee.validators.len(), committee.quorum), (N, 17));
+    assert_eq!(
+        (committee.validators.len(), committee.quorum),
+        (N, N * 2 / 3 + 1)
+    );
     let eighth = (format!("validator-{N}"), bytes_to_hex(&v.public_key));
     let mut oversized = roster.clone();
     oversized.push(eighth.clone());
-    assert!(build(oversized).unwrap_err().contains("committee size"));
+    // The committee record's own shape bound is the largest any height
+    // allows; below it the install cap of the height refuses (below).
+    if N == FASTPAY_COMPACT_COMMITTEE_CAP {
+        assert!(build(oversized).unwrap_err().contains("committee size"));
+    }
     let mut ids: Vec<_> = roster.iter().map(|r| r.0.clone()).collect();
     ids.sort();
     let payload = FastPayRecoveryGovernancePayloadV1 {
@@ -195,10 +212,12 @@ fn root_fastpay_admission_install_and_committee_ceiling() {
             algorithm_id: ACTIVE.algorithm_id().into(),
         });
     assert!(
-        postfiat_execution::execute_fastpay_recovery_governance_update_v1(
+        postfiat_execution::execute_fastpay_recovery_governance_update_with_profile_rules_v1(
             &mut ledger,
             &batch.fastpay_recovery_bootstraps[0],
-            1
+            1,
+            false,
+            genesis.fastpay_profile_rules_at(1),
         )
         .unwrap_err()
         .contains(&cap_message)
@@ -278,13 +297,20 @@ fn compact_parts(
 #[test]
 fn root_fastpay_maximum_responses_at_the_profile_bound_and_first_illegal_order() {
     use postfiat_node::{owned_apply_v3_typed, owned_sign_v3_typed, FastPayApplyOutcomeV3};
-    const N: usize = FASTPAY_PROFILE_COMMITTEE_CEILING;
-    const K: usize = FASTPAY_PROFILE_INPUT_CAP;
+    const N: usize = FASTPAY_COMPACT_COMMITTEE_CAP;
+    const K: usize = FASTPAY_COMPACT_INPUT_CAP;
     let started = std::time::Instant::now();
     let root = unique_root();
     fs::create_dir_all(&root).unwrap();
     let (dir, genesis, chain_domain, faucet, key, _, inputs, receiver) =
-        setup_seeded_root_chain(&root, "size", N as u32, &make_committee_members(N), K + 1);
+        setup_seeded_root_chain_with(
+            &root,
+            "size",
+            N as u32,
+            &make_committee_members(N),
+            K + 1,
+            Some(1),
+        );
     let members = registered_members(&dir);
     let committee = build_committee(&genesis, &members, 1, 50);
     let quorum = committee.quorum;
@@ -327,6 +353,7 @@ fn root_fastpay_maximum_responses_at_the_profile_bound_and_first_illegal_order()
         committee_epoch: 1,
         policy: base.fastpay_recovery_policy.as_ref().unwrap(),
         quorum,
+        profile_rules: FastPayProfileRules::COMPACT,
     };
     let options = || NodeOptions {
         data_dir: dir.clone(),
@@ -569,8 +596,8 @@ fn root_fastpay_maximum_responses_at_the_profile_bound_and_first_illegal_order()
 
 #[test]
 fn root_fastpay_long_validator_ids_encode_with_a_valid_distinct_quorum() {
-    const N: usize = FASTPAY_PROFILE_COMMITTEE_CEILING;
-    const K: usize = FASTPAY_PROFILE_INPUT_CAP;
+    const N: usize = FASTPAY_COMPACT_COMMITTEE_CAP;
+    const K: usize = FASTPAY_COMPACT_INPUT_CAP;
     let genesis = Genesis::new_with_validator_count("c".repeat(128), N as u32);
     let mut members = make_committee_members(N);
     for (i, (id, _)) in members.iter_mut().enumerate() {
@@ -676,12 +703,15 @@ fn root_fastpay_long_validator_ids_encode_with_a_valid_distinct_quorum() {
         unreachable!()
     };
     assert_eq!(selected.votes.len(), quorum);
-    // The RPC v2 frame caps the requesting validator id at 128 bytes; votes
-    // keep the committee's 255-byte ids.
+    // The request addresses a real member by its 255-byte registered id (the
+    // registry's bound); votes keep the committee's 255-byte ids too.
+    let requester = members[0].0.clone();
+    assert_eq!(requester.len(), 255);
+    let selected_votes = selected.votes.clone();
     let frame = |payload| {
         let req = FastPayRpcV2Request {
             request_id: 1,
-            validator_id: "w".repeat(128),
+            validator_id: requester.clone(),
             payload,
         };
         let bytes = encode_fastpay_rpc_v2_request_frame(&req).unwrap();
@@ -726,6 +756,15 @@ fn root_fastpay_long_validator_ids_encode_with_a_valid_distinct_quorum() {
     upper.signature_hex.make_ascii_uppercase();
     with_uppercase.votes.push(upper);
     assert_eq!(make_reveal(with_uppercase).unwrap(), reveal);
+    // R5: exactly a quorum, the deciding vote spelled in upper case. It
+    // decodes and verifies, so the builder counts it (as execution does) and
+    // writes it in lower case: the same filing as from the lower-case votes.
+    let mut deciding = cert.clone();
+    deciding.votes = selected_votes;
+    deciding.votes[quorum - 1]
+        .signature_hex
+        .make_ascii_uppercase();
+    assert_eq!(make_reveal(deciding).unwrap(), reveal);
 
     // All but one valid reply still yield the same filing with shuffled, repeated and bad replies.
     cert.votes.pop();
@@ -953,8 +992,10 @@ fn root_fastpay_old_and_compact_filings_execute_alike_and_malformed_compact_is_r
     use sha3::Digest;
     let root = unique_root();
     fs::create_dir_all(&root).unwrap();
+    // The compact form is active from block 1 on this chain; the old forms
+    // are executed under the rules without the activation height.
     let (dir, genesis, _, faucet, key, _, inputs, receiver) =
-        setup_seeded_root_chain(&root, "forms", 4, &make_committee_members(4), 16);
+        setup_seeded_root_chain_with(&root, "forms", 4, &make_committee_members(4), 16, Some(1));
     let members = registered_members(&dir);
     let committee = build_committee(&genesis, &members, 1, 50);
     let store = NodeStore::new(&dir);
@@ -1042,8 +1083,7 @@ fn root_fastpay_old_and_compact_filings_execute_alike_and_malformed_compact_is_r
         assert_ne!(old.tx_id().unwrap(), compact.tx_id().unwrap());
         let (mut via_old, mut via_compact) = (base.clone(), base.clone());
         let old_receipt = execute_fastlane_primary_transaction(&mut via_old, old, height);
-        let compact_receipt =
-            execute_fastlane_primary_transaction(&mut via_compact, compact, height);
+        let compact_receipt = execute_on(&genesis, &mut via_compact, compact, height);
         assert!(
             old_receipt.accepted && old_receipt.code == code,
             "{old_receipt:?}"
@@ -1059,13 +1099,19 @@ fn root_fastpay_old_and_compact_filings_execute_alike_and_malformed_compact_is_r
     let advanced = root.join("advanced");
     copy_dir_recursive(&dir, &advanced);
     advance_to(&advanced, &genesis, &faucet, &key, &receiver, 6);
-    for (name, filing) in [("old", &old_reveal), ("compact", &compact_reveal)] {
-        let copy = root.join(format!("admit-{name}"));
-        copy_dir_recursive(&advanced, &copy);
-        let entry =
-            postfiat_node::admit_fastlane_primary_to_mempool(&copy, filing.clone()).unwrap();
-        assert_eq!(entry.tx_id, bytes_to_hex(&filing.tx_id().unwrap().0));
-    }
+    let copy = root.join("admit-compact");
+    copy_dir_recursive(&advanced, &copy);
+    let entry =
+        postfiat_node::admit_fastlane_primary_to_mempool(&copy, compact_reveal.clone()).unwrap();
+    assert_eq!(
+        entry.tx_id,
+        bytes_to_hex(&compact_reveal.tx_id().unwrap().0)
+    );
+    // From the activation height the old form is refused: one filing, one id.
+    let error = postfiat_node::admit_fastlane_primary_to_mempool(&advanced, old_reveal.clone())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("must be compact"), "{error}");
 
     // (d) Malformed compact filings are refused at admission by their
     // encoding, before any signature check; a well-formed one with a bad
@@ -1098,7 +1144,7 @@ fn root_fastpay_old_and_compact_filings_execute_alike_and_malformed_compact_is_r
             error.contains("FastLane primary encoding failed"),
             "{error}"
         );
-        let receipt = execute_fastlane_primary_transaction(&mut base.clone(), &filing, 7);
+        let receipt = execute_on(&genesis, &mut base.clone(), &filing, 7);
         assert_eq!(receipt.code, "fastlane_bad_envelope", "{receipt:?}");
     }
     let swapped = FastLanePrimaryTransactionV1 {
@@ -1134,6 +1180,128 @@ fn root_fastpay_old_and_compact_filings_execute_alike_and_malformed_compact_is_r
 }
 
 struct FastPayCompactRecoveryRevealBytes(Vec<u8>);
+
+/// Executes as a node does: with the genesis account profile, so with the
+/// genesis compact recovery activation height.
+fn execute_on(
+    genesis: &Genesis,
+    ledger: &mut LedgerState,
+    transaction: &FastLanePrimaryTransactionV1,
+    height: u64,
+) -> Receipt {
+    postfiat_execution::fastlane_primary::execute_fastlane_primary_transaction_with_compatibility(
+        ledger,
+        transaction,
+        height,
+        postfiat_execution::AssetExecutionCompatibility::strict().with_account_profile(genesis),
+    )
+}
+
+/// F1: without `fastpay_compact_recovery_activation_height` a root-key chain
+/// keeps main's rules: a 17-input reveal is refused for its inputs, compact
+/// filings are refused at admission and execution, and the old filings run
+/// unchanged. With the height at 8 the same filings switch at 8: before it the
+/// old rules, from it compact only, with 64 inputs.
+#[test]
+fn root_fastpay_activation_height_keeps_old_rules_and_switches_forms() {
+    let root = unique_root();
+    fs::create_dir_all(&root).unwrap();
+    for activation in [None, Some(8)] {
+        let name = format!("activation-{activation:?}");
+        let (dir, genesis, _, _, key, _, inputs, _) = setup_seeded_root_chain_with(
+            &root,
+            &name,
+            4,
+            &make_committee_members(4),
+            17,
+            activation,
+        );
+        assert_eq!(inputs.len(), 17);
+        let members = registered_members(&dir);
+        let committee = build_committee(&genesis, &members, 1, 50);
+        let store = NodeStore::new(&dir);
+        let mut base = store.read_ledger().unwrap();
+        base.fastpay_recovery_committees = postfiat_types::ledger_vec(vec![committee.clone()]);
+        store.write_ledger(&base).unwrap();
+        let reveal = |inputs: Vec<OwnedObjectRef>| {
+            build_signed_reveal(
+                &key,
+                &committee,
+                &members,
+                inputs,
+                &[],
+                "PFT",
+                vec![],
+                4,
+                6,
+                9,
+                members.len(),
+            )
+        };
+        let old17 = reveal(inputs.clone());
+        let old16 = reveal(inputs[..16].to_vec());
+        let (compact17, compact16) = (old17.compacted().unwrap(), old16.compacted().unwrap());
+        let run = |filing: &FastLanePrimaryTransactionV1, height| {
+            let mut ledger = base.clone();
+            let receipt = execute_on(&genesis, &mut ledger, filing, height);
+            (receipt, ledger)
+        };
+        let refused = |filing: &FastLanePrimaryTransactionV1, height, code: &str, text: &str| {
+            let (receipt, ledger) = run(filing, height);
+            assert!(!receipt.accepted && receipt.code == code, "{receipt:?}");
+            assert!(receipt.message.contains(text), "{receipt:?}");
+            assert_eq!(ledger, base);
+        };
+        let accepted = |filing: &FastLanePrimaryTransactionV1, height| {
+            let (receipt, ledger) = run(filing, height);
+            assert!(receipt.accepted, "{receipt:?}");
+            assert_ne!(ledger, base);
+            ledger
+        };
+        let inactive = "fastpay_recovery_filing_form_inactive";
+        // Before the height (or always, without it): main's rules.
+        let before = accepted(&old16, 7);
+        refused(
+            &old17,
+            7,
+            "fastpay_recovery_reveal_rejected",
+            "ResourceLimitExceeded",
+        );
+        refused(&compact16, 7, inactive, "not active");
+        refused(&compact17, 7, inactive, "not active");
+        let admission = postfiat_node::admit_fastlane_primary_to_mempool(&dir, compact16.clone())
+            .unwrap_err()
+            .to_string();
+        assert!(admission.contains("not active"), "{admission}");
+        match activation {
+            None => {
+                // Without the height nothing changes at any later height.
+                assert_eq!(accepted(&old16, 8), run(&old16, 8).1);
+                refused(
+                    &old17,
+                    8,
+                    "fastpay_recovery_reveal_rejected",
+                    "ResourceLimitExceeded",
+                );
+                refused(&compact17, 8, inactive, "not active");
+                assert_eq!(before, run(&old16, 7).1);
+            }
+            Some(_) => {
+                // From the height: compact only, with the raised input cap.
+                accepted(&compact17, 8);
+                let compact = accepted(&compact16, 8);
+                refused(&old16, 8, inactive, "must be compact");
+                // The compact filing reaches the state the old one reaches
+                // under the old rules (the reveal records the same certificate).
+                let mut old_at_8 = base.clone();
+                let receipt = execute_fastlane_primary_transaction(&mut old_at_8, &old16, 8);
+                assert!(receipt.accepted, "{receipt:?}");
+                assert_eq!(compact, old_at_8);
+            }
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
+}
 
 /// One anchored fast payment effect of the largest size at `n` validators and
 /// `k` inputs, with real ML-DSA-87 owner and vote signatures built through the
@@ -1239,7 +1407,7 @@ fn root_fastpay_largest_block_of_anchored_effects_against_block_limits() {
     let count = MAX_FASTPAY_PRE_STATE_EFFECTS_PER_BLOCK;
     for (n, k) in [
         (7, 16),
-        (FASTPAY_PROFILE_COMMITTEE_CEILING, FASTPAY_PROFILE_INPUT_CAP),
+        (FASTPAY_COMPACT_COMMITTEE_CAP, FASTPAY_COMPACT_INPUT_CAP),
     ] {
         let effect = largest_effect(n, k);
         let one = serde_json::to_vec(&effect).unwrap().len();
@@ -1297,14 +1465,15 @@ fn root_fastpay_largest_block_of_anchored_effects_against_block_limits() {
         assert!(block_json + certificate_json <= frame_margin);
         // The default profile's transport frame is already passed.
         assert!(proposal_json as u64 > postfiat_node::MAX_NODE_TRANSPORT_FRAME_BYTES);
-        // The binding limit on both profiles: a validator rereads its stored
-        // proposal, and catch-up and historical import read block files,
-        // through the 8 MiB local JSON reader. 64 full effects do not fit it;
-        // this pins the finding until the window carries a byte budget.
-        // (At main's 7 validators and 16 inputs they still do, within 4 %.)
-        if n == FASTPAY_PROFILE_COMMITTEE_CEILING {
-            assert!(proposal_file > LOCAL_JSON_FILE_BYTES && block_file > LOCAL_JSON_FILE_BYTES);
-            assert!(fitting(&proposal) < count && fitting(&block) < count);
+        // A validator rereads its stored proposal, and catch-up and
+        // historical replay read block files. On the root-key profile those
+        // readers take the profile block limit (64 MiB, as certificate files
+        // do), so 64 of the largest effects fit with 10 percent spare at
+        // 25/64 too. The default profile keeps the 8 MiB reader; at main's
+        // 7/16 the files are within it (printed above).
+        assert!(proposal_file <= block_margin && block_file <= block_margin);
+        if n == 7 {
+            assert!(proposal_file <= LOCAL_JSON_FILE_BYTES && block_file <= LOCAL_JSON_FILE_BYTES);
         }
     }
     fs::remove_dir_all(root).unwrap();

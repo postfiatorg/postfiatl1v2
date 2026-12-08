@@ -2138,6 +2138,9 @@ fn write_verified_fastpay_apply_v3(flags: &[String]) -> Result<(), String> {
         committee_epoch: capabilities.committee_epoch,
         policy: &capabilities.policy,
         quorum: capabilities.quorum,
+        // A client check without a chain height: the largest bound; the
+        // node applies the bound of its height.
+        profile_rules: postfiat_types::FastPayProfileRules::COMPACT,
     };
     let verified_votes = match operation {
         "transfer" => {
