@@ -14,7 +14,7 @@ Six validators of the new chain ran by themselves for one hour on six machines i
 | 3 | Bridge proofs refuse a validator set change that carries more than the registry update ([#608](https://github.com/postfiatorg/postfiatl1v2/pull/608)) | `pfusdc-bridge`; Network P0s, bloat | open draft; written and tested, not read by a second reader yet | us: two reads, lane export identity, merge |
 | 4 | Main's lane export identity recorded at `999cfb821` ([#599](https://github.com/postfiatorg/postfiatl1v2/pull/599)); `serde_json` raised on the map's branch ([#600](https://github.com/postfiatorg/postfiatl1v2/pull/600)) | `bridge-core`; #600 no part | both merged; the identity check on main green | nothing |
 | 5 | Compact recovery filing, 25 validators and 64 inputs ([#604](https://github.com/postfiatorg/postfiatl1v2/pull/604)); the spec and records in [#607](https://github.com/postfiatorg/postfiatl1v2/pull/607), [#573](https://github.com/postfiatorg/postfiatl1v2/pull/573), [#585](https://github.com/postfiatorg/postfiatl1v2/pull/585) | #604: `execution-and-state`, `validator-service`, `wallet`, `mempool-and-ordering`; #607: `fastpay`; #573: `consensus`; Network P0s, performance; The new chain | open drafts; #604's first version read by two readers; the switch-on height decided, not built yet | us: switch-on height, block readers, second reads, merge |
-| 6 | Vote order, deposits at the fence limit, bridge blocks that change the ledger ([#601](https://github.com/postfiatorg/postfiatl1v2/pull/601)) | `execution-and-state`, `validator-service` (the FastPay code in the node); The new chain | open draft; first version read twice; a simpler vote order approach started, not pushed | us: finish, two reads, merge; you: one question below |
+| 6 | Vote order, deposits at the fence limit, bridge blocks that change the ledger ([#601](https://github.com/postfiatorg/postfiatl1v2/pull/601)) | `execution-and-state`, `validator-service` (the FastPay code in the node); The new chain | open draft; first version read twice; a simpler vote order approach started, not pushed | us: finish, two reads, merge |
 | 7 | Keyed ledger: block read lock and checkpoint barrier in one order ([#602](https://github.com/postfiatorg/postfiatl1v2/pull/602)) | `execution-and-state`, `validator-service` (the keyed ledger); The new chain | open draft, read twice; checks running | us: merge when green |
 | 8 | Validator link: hello accepted once ([#603](https://github.com/postfiatorg/postfiatl1v2/pull/603)); first line read without a JSON tree ([#605](https://github.com/postfiatorg/postfiatl1v2/pull/605)); the refusal tests offered on #568 ([#606](https://github.com/postfiatorg/postfiatl1v2/pull/606)) | `networking`, `validator-service`; Network P0s; The new chain | open drafts, in review | us: the open review points, merge |
 | 9 | Why validators failed on a cold start | `validator-service`; The new chain | cause proven and measured; test and guard written, not pushed | us: finish, open the pull request, two reads, merge |
@@ -90,15 +90,15 @@ The lane export program needs nothing: its identity is recorded in the pull requ
 
 **The spec and the records**, open drafts against `superstructure/manifests`: [#607](https://github.com/postfiatorg/postfiatl1v2/pull/607) (`fast-lanes-v1.md` section 6.3 for the compact filing; `fastpay`), [#573](https://github.com/postfiatorg/postfiatl1v2/pull/573) (the validator set size spec at 25, with review 6229122195's wording fixed; `consensus`) and [#585](https://github.com/postfiatorg/postfiatl1v2/pull/585) (the research record, now with the measured sizes). Each was read once and corrected; the corrections are not read again yet, and #573 is not scored. #573 and #585 now carry #600, so their `rust-supply-chain` failure is gone at the base.
 
-### 4. `execution-and-state` and `validator-service`, the FastPay code and the keyed ledger in the node: The new chain; the current network's release
+### 4. `execution-and-state` and `validator-service`, the FastPay code and the keyed ledger in the node: The new chain
 
 **[#601](https://github.com/postfiatorg/postfiatl1v2/pull/601)**, open draft. `Task:` none yet.
 
 - Vote order: a node refused a block proposal that carried a fast payment it already held with the same votes in another order, because the proposal checks compared fences byte for byte (`block_replay_wallet.rs`, and the copy in `account_block_budget.rs` from #567). It should accept the block and end with the same bytes as every other node.
 - Fence limit: once the ledger holds 65,536 fast payment fences no new lock fits, so money in the owned lane cannot move or leave, but deposits into the lane still went in. They should be refused (`owned_deposit_fastpay_fence_limit`).
-- Bridge blocks: a certified bridge block whose reconciliation changed the ledger did not save it on non-engine storage, and the node then failed the next block. It should save the ledger whenever fast payment effects or a rollback changed it. This one is older than this work.
+- Bridge blocks: a certified bridge block whose reconciliation changed the ledger did not save it on non-engine storage, and the node then failed the next block. It should save the ledger whenever fast payment effects or a rollback changed it.
 - Each fix has a test that fails on the old code and passes on the new. The first version was read by two readers; their reads asked for a simpler way to handle the vote order, which I started and have not pushed yet. Not merged today.
-- All three are also in the code of the current network's release (`v0.5.0-devnet2`); I showed the stuck node and the full lane on that code, not on the running program. The same repairs on top of that release are prepared on my side, not pushed and not to be installed: they get the final form of #601 first. Retiring old fences, so 65,536 is not a limit for the whole life of a chain, is written down as options, not built.
+- Retiring old fences, so 65,536 is not a limit for the whole life of a chain, is written down as options, not built.
 
 **[#602](https://github.com/postfiatorg/postfiatl1v2/pull/602)**, open draft. `Task:` none yet.
 
@@ -138,7 +138,7 @@ Ours, in order:
 
 1. Merge #602 when its checks are green.
 2. #608: two reads, the lane export identity, the merge, so the bridge deploy can go ahead.
-3. #601: finish the simpler vote order handling, two reads, merge; then the branch on top of the current release, with the install steps, the reads before and after and the way back.
+3. #601: finish the simpler vote order handling, two reads, merge.
 4. #604: the switch-on height with a replay test, the block readers, the rest of the first read's findings; two second reads, the lane export identity, merge. Then #607 and #573 read again and #573 scored, and #585's second read.
 5. #603, #605 and #606: the open review points, then merge.
 6. The cold-start pull request: finish, push, two reads, merge.
@@ -156,7 +156,6 @@ Yours to decide:
 | What | First asked | What it blocks |
 |---|---|---|
 | Is 250 ms at the median still the target for one block, and what are the latency and jitter budgets of Network P0s? I need the target to judge today's 16 s round and the path down from it | 2026-12-03 | the pass marks for the measurements above |
-| Should the repairs of #601 also go onto the six validators of the current network? I would write the steps; all six would switch in one window | 2026-12-08 | the install on the current network |
 | Research as its own kind on the map, or `[[docs]]` entries as in #585? | 2026-12-07, #585 | merging #585 |
 
 Still open from the handoff of 7 December: #506 and the older drafts #403, #406, #409, #468 and #398 (carry or close), and the committee rule below an activation height above 1 (#547). The validator count question of 7 December is answered by #604: 7 stays the default, and 25 comes with the switch-on height, with the payment details packed.
@@ -174,8 +173,9 @@ Still open from the handoff of 7 December: #506 and the older drafts #403, #406,
 - The machine runs: blocks with payments, main's default heartbeat, larger machines, a validator going down and coming back, `verify-blocks` replays, and where exactly the time inside the two processes goes.
 - #604: sizes above 25 validators are computed; no run on separate machines and no long-running chain at 25; memory and time to parse a 16 MB block. On the default profile a block with 64 ML-DSA-87 effects is already over its 4 MiB frame; that is older and separate.
 - #586 and #608: no SP1 build of the egress and Uniswap programs, so their new keys are not known to us; they come from your release build. The proving cost of the added genesis hash is not measured. #608 is not read by a second reader; archived transition payloads were not scanned for other keys. The offline withdrawal rehearsal (`ops/withdraw/rehearsal.rs`) did not compile before #586 and needs an update.
-- #601 and #602: the full node suite run locally (CI runs it), a network of old and new validators together, a replay of an archived chain with the new build, and the current network's fence count.
+- #601 and #602: the full node suite run locally (CI runs it), a network of old and new validators together, and a replay of an archived chain with the new build.
 - #603, #605, #606: the full `transport_` suite on #603's last head, the workspace and Orchard suites, memory on a real 128 MiB line, and the cost of the typed parse that still runs before the signature.
+- The map parts: some of our pull request texts (#586, #601, #602, #604, #608) name older map parts, and this handoff uses the parts where the map itself places them.
 - The cold start: the lost certified block at height 1 and the 100 ms status-read deadline from your first test were not reproduced; my runs had empty blocks only. Locks other than the store's writer lease and the commit lock were not traced.
 
 ## On the map
