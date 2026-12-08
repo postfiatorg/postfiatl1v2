@@ -3119,15 +3119,22 @@ pub(super) fn receipts_for_block(
 pub(super) fn recover_ordered_commit_journal(store: &NodeStore) -> io::Result<()> {
     // Without a journal there is nothing to replay, so do not open the redb writer.
     // The locked function re-reads the journal under the commit lock.
-    if store.read_ordered_commit_journal_raw()?.is_none() {
+    let Some(raw) = store.read_ordered_commit_journal_raw()? else {
         return Ok(());
-    }
-    // Redb before commit lock: replaying a journal opens the redb writer, in
-    // a non-transactional mode too (`transactional_storage_configured`), where
-    // `transactional_store_lease` returns `None`. Held until the lock drops.
+    };
+    // A malformed journal fails here with its own error, before any open.
+    let schema: StoredOrderedCommitJournalSchema =
+        serde_json::from_str(&raw).map_err(invalid_data)?;
+    // Redb before commit lock, where the locked function opens it: the lease
+    // in a transactional mode, and for a delta journal the store that
+    // `transactional_storage_configured` opens in any mode, where the lease is
+    // `None`. Released after the lock.
     let _store_lease = match store.transactional_store_lease()? {
         Some(lease) => Some(lease),
-        None => store.configured_transactional_store()?,
+        None if schema.schema == "postfiat-ordered-commit-delta-journal-v1" => {
+            store.configured_transactional_store()?
+        }
+        None => None,
     };
     let commit_lock = store.lock_ordered_commit()?;
     recover_ordered_commit_journal_locked(store, &commit_lock)

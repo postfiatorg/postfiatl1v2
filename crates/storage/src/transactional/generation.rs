@@ -445,7 +445,11 @@ impl NodeStore {
     /// before `.ordered-commit.lock` by callers whose work under the lock
     /// asks `transactional_storage_configured` in a mode where
     /// [`Self::transactional_store_lease`] returns `None`.
+    /// `None` for a read-only store, as [`Self::transactional_store_lease`].
     pub fn configured_transactional_store(&self) -> io::Result<Option<Arc<TransactionalStore>>> {
+        if self.read_only {
+            return Ok(None);
+        }
         if let Some(store) = self.live_transactional_store() {
             return Ok(Some(store));
         }
