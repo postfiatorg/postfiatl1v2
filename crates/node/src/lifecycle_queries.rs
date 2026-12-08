@@ -2347,11 +2347,28 @@ pub fn metrics(options: NodeOptions) -> io::Result<NodeMetrics> {
     let mempool = store.read_mempool()?;
     let shielded = store.read_shielded()?;
     let bridge = store.read_bridge()?;
-    let burned_fee_total = receipts.iter().try_fold(0u64, |total, receipt| {
-        total
-            .checked_add(receipt.fee_burned)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "burned fee total overflow"))
-    })?;
+    // A history prune deletes the receipts of the pruned blocks; their burns
+    // are kept as the cumulative total in the history checkpoint.
+    let pruned_fee_burn_total = match read_history_checkpoint_state_optional(&store)? {
+        Some(checkpoint) => checkpoint.native_fee_burn_total.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "history checkpoint is missing cumulative native fee burn",
+            )
+        })?,
+        None => 0,
+    };
+    let burned_fee_total = receipts
+        .iter()
+        .try_fold(pruned_fee_burn_total, |total, receipt| {
+            total
+                .checked_add(u128::from(receipt.fee_burned))
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "burned fee total overflow")
+                })
+        })?;
+    let burned_fee_total = u64::try_from(burned_fee_total)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "burned fee total overflow"))?;
     let block_certificate_vote_count = blocks.blocks.iter().try_fold(0_u64, |total, block| {
         total
             .checked_add(block.header.certificate.votes.len() as u64)

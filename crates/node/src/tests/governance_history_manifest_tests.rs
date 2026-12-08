@@ -1275,6 +1275,88 @@
     }
 
     #[test]
+    fn metrics_burned_fee_total_keeps_pruned_burns_after_history_prune() {
+        let data_dir = unique_test_dir("postfiat-history-prune-burn-total-test");
+        init(InitOptions {
+            data_dir: data_dir.clone(),
+            chain_id: "postfiat-history-prune-burn-total".to_string(),
+            node_id: "validator-0".to_string(),
+            validator_count: 3,
+        })
+        .expect("init burn total test");
+        for index in 0..3 {
+            let batch_file = data_dir.join(format!("burn-total-transfer-{index}.batch.json"));
+            create_transfer_batch(BatchTransferOptions {
+                data_dir: data_dir.clone(),
+                key_file: None,
+                to: format!("pfhistoryburntotal{index}00000000000000000"),
+                amount: ACCOUNT_RESERVE + 15,
+                batch_file: batch_file.clone(),
+            })
+            .expect("create burn total batch");
+            let receipts = apply_batch(ApplyBatchOptions {
+                data_dir: data_dir.clone(),
+                batch_file,
+                certificate_file: None,
+            })
+            .expect("apply burn total batch");
+            assert!(receipts[0].accepted, "{receipts:?}");
+        }
+        let burned_fee_total = || {
+            metrics(NodeOptions {
+                data_dir: data_dir.clone(),
+            })
+            .expect("metrics")
+            .execution
+            .burned_fee_total
+        };
+        let before_prune = burned_fee_total();
+        assert!(before_prune > 0);
+
+        // Two prunes: heights 1-2, then height 3 (the last block).
+        for (from_height, up_to_height) in [(1, 2), (3, 3)] {
+            let proof_file = data_dir.join(format!("burn-total-handoff-{up_to_height}.json"));
+            create_history_archive_handoff(HistoryArchiveHandoffCreateOptions {
+                data_dir: data_dir.clone(),
+                from_height,
+                to_height: up_to_height,
+                archive_uri: None,
+                output_file: proof_file.clone(),
+                overwrite: false,
+            })
+            .expect("create burn total archive handoff");
+            let mut prune_options = HistoryOptions::with_defaults(data_dir.clone());
+            prune_options.retain_recent_blocks = 0;
+            prune_options.minimum_replay_window_blocks = 0;
+            prune_options.prune_up_to_height = Some(up_to_height);
+            prune_options.archive_handoff_file = Some(proof_file);
+            assert!(history_prune(prune_options).expect("history prune").pruned);
+
+            let checkpoint = read_history_checkpoint_state_optional(&NodeStore::new(&data_dir))
+                .expect("read history checkpoint")
+                .expect("checkpoint written");
+            assert_eq!(checkpoint.pruned_up_to_height, up_to_height);
+            // A prune burns nothing: the total must not drop when the
+            // receipts of the pruned blocks are deleted.
+            assert_eq!(
+                burned_fee_total(),
+                before_prune,
+                "after prune to {up_to_height}"
+            );
+        }
+        // Every receipt is pruned now; the checkpoint holds the whole burn.
+        let checkpoint = read_history_checkpoint_state_optional(&NodeStore::new(&data_dir))
+            .expect("read history checkpoint")
+            .expect("checkpoint written");
+        assert_eq!(
+            checkpoint.native_fee_burn_total,
+            Some(u128::from(before_prune))
+        );
+
+        fs::remove_dir_all(data_dir).expect("cleanup burn total test");
+    }
+
+    #[test]
     fn history_prune_recover_completes_pending_prune_after_checkpoint_write() {
         let data_dir = unique_test_dir("postfiat-history-prune-recover-test");
         init(InitOptions {
