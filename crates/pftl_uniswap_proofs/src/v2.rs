@@ -1,7 +1,6 @@
 //! Ethereum export proof. A verified segment starts with an authority which the
 //! contract must authenticate against its own checkpoint, including the epoch.
 use super::*;
-use postfiat_pfusdc_proofs::{verify_pftl_finality_segment, RegistryAuthorizationEpoch};
 use sha3::Sha3_384;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -234,15 +233,8 @@ impl ExportProofInput {
                 // The chain numbers a block's committee domain and the
                 // governance authorization of an update in that block one
                 // apart. This guest follows the chain.
-                let finalized = verify_pftl_finality_segment(
-                    &witness.chain_id,
-                    &witness.genesis_hash,
-                    witness.protocol_version,
-                    &witness.prior_checkpoint_block_id,
-                    &witness.finality_ancestry,
-                    &witness.block,
-                    witness.committee_epoch,
-                    &witness.committee,
+                let finalized = verify_checkpoint_finality(
+                    witness,
                     RegistryAuthorizationEpoch::ActivatedBelowProposal,
                 )?;
                 let root = keccak_hex48("committee", &finalized.committee_root)?;

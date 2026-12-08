@@ -5,6 +5,14 @@
     "schema": "postfiat-pftl-uniswap-checkpoint-proof-witness-v1",
     "chain_id": "postfiat-pftl-export-rotation-test",
     "genesis_hash": "3345a9566a0b66005f2fce6b40198821de2e75f9a2eb45c50e553a0f0dbc54e8cb4a68f44374890da972c3d65d21f3c3",
+    "genesis": {
+      "chain_id": "postfiat-pftl-export-rotation-test",
+      "protocol_version": 1,
+      "validator_count": 6,
+      "native_supply_atoms": 1000000000,
+      "replicated_state_v2_activation_height": 0,
+      "consensus_v2_activation_height": 2
+    },
     "protocol_version": 1,
     "prior_checkpoint_block_id": "576d9d402350ac6e460b2f7ce790521714c430c3aae037d747929051013886a00a82cb8b286c6ceb5979de010a3a29a9",
     "finality_ancestry": [

@@ -12,7 +12,7 @@ use postfiat_ordering_fast::{
 use postfiat_types::{
     pfusdc_egress_proof_nullifier_v1, vault_bridge_withdrawal_packet_evm_digest,
     vault_bridge_withdrawal_packet_hash, verify_bridge_exit_merkle_proof_v1, ConsensusV2BlockRef,
-    GovernanceActionBatch, PfUsdcCheckpointProofWitnessV1, PfUsdcCheckpointPublicValuesV1,
+    Genesis, GovernanceActionBatch, PfUsdcCheckpointProofWitnessV1, PfUsdcCheckpointPublicValuesV1,
     PfUsdcEgressFinalityStepV1, PfUsdcEgressProofWitnessV1, PfUsdcEgressPublicValuesV1,
     SignedGovernanceAuthorizationV2, ValidatorRegistryEntry, ValidatorRegistryUpdateRecord,
     BRIDGE_EXIT_ACCEPTED_RECEIPT_CODE, CONSENSUS_V2_COMMIT_SCHEMA,
@@ -40,7 +40,13 @@ pub fn verify_egress_witness_v1(
         .bridge_exit_root
         .as_ref()
         .ok_or_else(|| "withdrawal block has no bridge-exit root".to_string())?;
-    let segment = verify_pftl_finality_segment_v1(
+    let compact_vote_activation_height = authenticated_compact_vote_activation_height(
+        &witness.genesis,
+        &witness.chain_id,
+        &witness.genesis_hash,
+        witness.protocol_version,
+    )?;
+    let segment = verify_pftl_finality_segment_at(
         &witness.chain_id,
         &witness.genesis_hash,
         witness.protocol_version,
@@ -49,6 +55,8 @@ pub fn verify_egress_witness_v1(
         &witness.block,
         witness.committee_epoch,
         &witness.committee,
+        RegistryAuthorizationEpoch::BlockDomainEpoch,
+        compact_vote_activation_height,
     )?;
     let committed_block = segment.committed_block;
     let committee_root = segment.committee_root;
@@ -179,7 +187,13 @@ pub fn verify_checkpoint_witness_v1(
     if witness.schema != PFUSDC_CHECKPOINT_PROOF_WITNESS_SCHEMA_V1 {
         return Err("wrong pfUSDC checkpoint witness schema".to_string());
     }
-    let segment = verify_pftl_finality_segment_v1(
+    let compact_vote_activation_height = authenticated_compact_vote_activation_height(
+        &witness.genesis,
+        &witness.chain_id,
+        &witness.genesis_hash,
+        witness.protocol_version,
+    )?;
+    let segment = verify_pftl_finality_segment_at(
         &witness.chain_id,
         &witness.genesis_hash,
         witness.protocol_version,
@@ -188,6 +202,8 @@ pub fn verify_checkpoint_witness_v1(
         &witness.block,
         witness.committee_epoch,
         &witness.committee,
+        RegistryAuthorizationEpoch::BlockDomainEpoch,
+        compact_vote_activation_height,
     )?;
     let committed = segment.committed_block;
     let mut values = PfUsdcCheckpointPublicValuesV1 {
@@ -211,6 +227,24 @@ pub fn verify_checkpoint_witness_v1(
     values.seal()?;
     values.validate()?;
     Ok(values)
+}
+
+/// The compact vote activation height of `genesis`, once its hash
+/// ([`Genesis::validated_hash`]), chain id and protocol version are the ones
+/// the finality domain signs. The bridge proofs take the height from here only.
+pub fn authenticated_compact_vote_activation_height(
+    genesis: &Genesis,
+    chain_id: &str,
+    genesis_hash: &str,
+    protocol_version: u32,
+) -> Result<Option<u64>, String> {
+    if genesis.validated_hash()? != genesis_hash
+        || genesis.chain_id != chain_id
+        || genesis.protocol_version != protocol_version
+    {
+        return Err("witness genesis is not the genesis the finality check proved".to_string());
+    }
+    Ok(genesis.compact_vote_activation_height)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -788,5 +822,7 @@ fn registry_update_authorization_signing_bytes(
     .map_err(|error| format!("encode committee transition authorization: {error}"))
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 #[cfg(test)]
 mod tests;

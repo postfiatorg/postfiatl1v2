@@ -115,7 +115,7 @@ EXPECTED = {
     # Hash-pinned NAVCoin export guest public values (the SP1 CPU output on the
     # export fixture and on the two chain-recorded rotation checkpoints) and the
     # fork-qualification interface capture.
-    "crates/ethereum-contracts/test/fixtures/navcoin-export-values.bin": "49518fe6512643780ee3c003e868a36666c10e2d128a5aa208794a8235784726",
+    "crates/ethereum-contracts/test/fixtures/navcoin-export-values.bin": "9d503dcd153004c7d8f9bc458603dcc8b1660fd9cf42da9589e69140d00bd8b0",
     "crates/ethereum-contracts/test/fixtures/navcoin-rotation-values.bin": "24201839040a8d804ce8570a6175c54936f326243b3490e4ae013dbe1e7dd496",
     "crates/ethereum-contracts/test/fixtures/navcoin-rotation-child-values.bin": "2b324aaac9e3a68c61589658366aef6c5071d916096e1c32127bd74067852018",
     "docs/assets/navcoin-export-fork.png": "e74bac971bf81d6204471c8506c344bf029eb129d1f9d4d675d4cf578cdce442",
