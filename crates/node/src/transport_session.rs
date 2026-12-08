@@ -4,6 +4,7 @@ use super::*;
 use aws_lc_rs::{aead, digest, hkdf, kem};
 use base64::engine::general_purpose::STANDARD;
 use std::{
+    time::Instant,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -30,8 +31,11 @@ const HELLO_SEEN_MAX: usize = 65_536;
 /// Verified hellos each peer may open per second, and the burst. A session
 /// carries up to 4,096 requests and lives until 10 s idle, so a genuine
 /// peer needs far fewer; each one costs the responder an SLH signature.
-const HELLO_RATE_PER_SECOND: f64 = 2.0;
-const HELLO_RATE_BURST: f64 = 32.0;
+const HELLO_RATE_PER_SECOND: u64 = 2;
+const HELLO_RATE_BURST: u64 = 32;
+/// The allowance is kept as nanoseconds of monotonic time, so refill is exact
+/// integer arithmetic: one hello costs this much credit.
+const HELLO_COST_NS: u64 = 1_000_000_000 / HELLO_RATE_PER_SECOND;
 const HELLO_NONCE_HEX: usize = 64;
 
 pub(super) fn is_hello(schema: &str) -> bool {
@@ -122,11 +126,21 @@ fn unix_ms_now() -> u64 {
 }
 
 /// Verified hellos inside the window and each peer's hello allowance.
+///
+/// The memory is per responder process: a process that restarts within the
+/// window can accept a still-valid copy once more. That costs one reply
+/// signature per restart and gives the sender no session.
 struct Seen {
     ids: HashSet<String>,
     expiry: BTreeSet<(u64, String)>,
-    buckets: HashMap<String, (f64, u64)>,
+    /// Per peer: credit in nanoseconds and the monotonic time it was counted.
+    buckets: HashMap<String, (u64, Instant)>,
+    /// The largest wall time seen. Pruning and the window check use at least
+    /// this, so an id pruned by any thread, or before a backward clock step,
+    /// can never be admitted again.
+    high_water_ms: u64,
     max: usize,
+    burst: u64,
 }
 
 impl Seen {
@@ -135,19 +149,44 @@ impl Seen {
             ids: HashSet::new(),
             expiry: BTreeSet::new(),
             buckets: HashMap::new(),
+            high_water_ms: 0,
             max,
+            burst: HELLO_RATE_BURST,
         }
     }
 
-    fn forget_expired(&mut self, now_ms: u64) {
+    fn capacity_ns(&self) -> u64 {
+        self.burst.saturating_mul(HELLO_COST_NS)
+    }
+
+    /// Advances the high-water clock, drops expired ids and buckets that are
+    /// full again, and returns the effective time.
+    fn forget_expired(&mut self, now_ms: u64, mono: Instant) -> u64 {
+        self.high_water_ms = self.high_water_ms.max(now_ms);
+        let now_ms = self.high_water_ms;
         while let Some(first) = self.expiry.first().filter(|(at, _)| *at < now_ms).cloned() {
             self.expiry.remove(&first);
             self.ids.remove(&first.1);
         }
+        let capacity = self.capacity_ns();
+        self.buckets
+            .retain(|_, (credit, last)| refilled(*credit, *last, mono, capacity) < capacity);
+        now_ms
     }
 
-    fn refuse_seen(&mut self, id: &str, now_ms: u64) -> Result<(), String> {
-        self.forget_expired(now_ms);
+    /// Refuses a hello outside the window by the effective time, or one
+    /// already admitted.
+    fn refuse_seen(
+        &mut self,
+        id: &str,
+        sent_ms: u64,
+        now_ms: u64,
+        mono: Instant,
+    ) -> Result<(), String> {
+        let now_ms = self.forget_expired(now_ms, mono);
+        if sent_ms.saturating_add(HELLO_MAX_SKEW_MS) < now_ms {
+            return Err(outside_window(sent_ms, now_ms));
+        }
         if self.ids.contains(id) {
             return Err("validator session hello replayed".into());
         }
@@ -155,30 +194,50 @@ impl Seen {
     }
 
     /// Called only once the hello's signature has verified.
-    fn admit(&mut self, peer: &str, id: &str, sent_ms: u64, now_ms: u64) -> Result<(), String> {
-        self.refuse_seen(id, now_ms)?;
+    fn admit(
+        &mut self,
+        peer: &str,
+        id: &str,
+        sent_ms: u64,
+        now_ms: u64,
+        mono: Instant,
+    ) -> Result<(), String> {
+        self.refuse_seen(id, sent_ms, now_ms, mono)?;
         if self.ids.len() >= self.max {
             return Err("validator session hello memory is full; retry later".into());
         }
-        let (tokens, last) = self
+        let capacity = self.capacity_ns();
+        let (credit, last) = self
             .buckets
             .entry(peer.to_owned())
-            .or_insert((HELLO_RATE_BURST, now_ms));
-        let elapsed = now_ms.saturating_sub(*last) as f64 / 1_000.0;
-        *tokens = (*tokens + elapsed * HELLO_RATE_PER_SECOND).min(HELLO_RATE_BURST);
-        *last = (*last).max(now_ms);
-        if *tokens < 1.0 {
+            .or_insert((capacity, mono));
+        *credit = refilled(*credit, *last, mono, capacity);
+        *last = (*last).max(mono);
+        if *credit < HELLO_COST_NS {
             return Err(format!(
                 "validator session hellos from `{}` exceed {HELLO_RATE_PER_SECOND} per second",
                 transport_text(peer, TRANSPORT_KIND_BYTES)
             ));
         }
-        *tokens -= 1.0;
+        *credit -= HELLO_COST_NS;
         self.ids.insert(id.to_owned());
         self.expiry
             .insert((sent_ms.saturating_add(HELLO_MAX_SKEW_MS), id.to_owned()));
         Ok(())
     }
+}
+
+fn refilled(credit: u64, last: Instant, mono: Instant, capacity: u64) -> u64 {
+    let elapsed = mono.saturating_duration_since(last).as_nanos();
+    u64::try_from(u128::from(credit).saturating_add(elapsed))
+        .unwrap_or(u64::MAX)
+        .min(capacity)
+}
+
+fn outside_window(sent_ms: u64, now_ms: u64) -> String {
+    format!(
+        "validator session hello sent at {sent_ms} ms is more than {HELLO_MAX_SKEW_MS} ms from this node's clock {now_ms} ms"
+    )
 }
 
 fn seen_hellos(dir: &Path) -> Arc<Mutex<Seen>> {
@@ -306,18 +365,23 @@ pub(super) fn accept(
     local: &str,
     line: &str,
 ) -> Result<(Handshake, Session), String> {
-    accept_at(dir, topology, local, line, unix_ms_now())
+    accept_at(dir, topology, local, line, unix_ms_now(), Instant::now())
 }
 
 /// Everything before the signature check is cheap: size, schema, the time
 /// window and the seen-hello memory. Only a verified hello is remembered and
 /// counted against its peer, before the responder signs its reply.
+///
+/// The first arrival of a hello wins: a copy delivered before the genuine one
+/// takes its place, the genuine one is refused as replayed, and the initiator
+/// retries with a new hello.
 fn accept_at(
     dir: &Path,
     topology: &NetworkTopology,
     local: &str,
     line: &str,
     now_ms: u64,
+    mono: Instant,
 ) -> Result<(Handshake, Session), String> {
     if line.len() > MAX_HANDSHAKE_BYTES {
         return Err("validator session hello exceeds limit".into());
@@ -337,10 +401,7 @@ fn accept_at(
         .as_ref()
         .ok_or("validator session hello has no time and nonce")?;
     if now_ms.abs_diff(fresh.sent_unix_ms) > HELLO_MAX_SKEW_MS {
-        return Err(format!(
-            "validator session hello sent at {} ms is more than {HELLO_MAX_SKEW_MS} ms from this node's clock {now_ms} ms",
-            fresh.sent_unix_ms
-        ));
+        return Err(outside_window(fresh.sent_unix_ms, now_ms));
     }
     if fresh.nonce.len() != HELLO_NONCE_HEX || !fresh.nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("validator session hello has an invalid nonce".into());
@@ -355,12 +416,18 @@ fn accept_at(
         Some(fresh),
     )?;
     let seen = seen_hellos(dir);
-    lock(&seen).refuse_seen(&frame.message_id, now_ms)?;
+    lock(&seen).refuse_seen(&frame.message_id, fresh.sent_unix_ms, now_ms, mono)?;
     let link = super::transport_protocol::current_session_link(dir, topology, &hello.from)?;
     #[cfg(test)]
     WORK.with(|w| w.set((w.get().0 + 1, w.get().1)));
     validate_transport_envelope_auth(Some(&hello.auth), dir, topology, &frame)?;
-    lock(&seen).admit(&hello.from, &frame.message_id, fresh.sent_unix_ms, now_ms)?;
+    lock(&seen).admit(
+        &hello.from,
+        &frame.message_id,
+        fresh.sent_unix_ms,
+        now_ms,
+        mono,
+    )?;
     let material = STANDARD
         .decode(&hello.material)
         .map_err(|e| e.to_string())?;
@@ -488,7 +555,6 @@ mod tests {
     /// One data directory holds both validators' link keys: validator-0
     /// initiates, validator-1 responds. The SLH keys are made once.
     fn net(name: &str) -> (tempfile::TempDir, NetworkTopology) {
-        use std::os::unix::fs::OpenOptionsExt;
         static KEYS: std::sync::OnceLock<(postfiat_types::Genesis, ValidatorKeyFile)> =
             std::sync::OnceLock::new();
         let (genesis, keys) = KEYS.get_or_init(|| {
@@ -513,10 +579,14 @@ mod tests {
         store
             .write_governance(&genesis.initial_governance())
             .unwrap();
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options
             .open(root.path().join("validator_link_keys.json"))
             .unwrap();
         serde_json::to_writer(file, keys).unwrap();
@@ -557,8 +627,19 @@ mod tests {
         WORK.with(|w| w.replace((0, 0)))
     }
 
+    /// The monotonic clock moves with the injected wall time.
+    fn mono_at(now: u64) -> Instant {
+        static BASE: std::sync::OnceLock<(Instant, u64)> = std::sync::OnceLock::new();
+        let (base, t0) = BASE.get_or_init(|| (Instant::now(), unix_ms_now() - 10 * HELLO_MAX_SKEW_MS));
+        *base + std::time::Duration::from_millis(now - t0)
+    }
+
+    fn ms(n: u64) -> std::time::Duration {
+        std::time::Duration::from_millis(n)
+    }
+
     fn respond(dir: &Path, topology: &NetworkTopology, line: &str, now: u64) -> Result<(), String> {
-        accept_at(dir, topology, "validator-1", line, now).map(|_| ())
+        accept_at(dir, topology, "validator-1", line, now, mono_at(now)).map(|_| ())
     }
 
     #[test]
@@ -603,35 +684,153 @@ mod tests {
     #[test]
     fn seen_hellos_are_bounded_and_expire_with_the_window() {
         let mut seen = Seen::new(2);
-        let t = 1_000_000;
-        seen.admit("validator-0", "a", t, t).unwrap();
-        seen.admit("validator-0", "b", t + 10, t).unwrap();
-        let error = seen.admit("validator-0", "c", t, t).unwrap_err();
+        let (t, m) = (1_000_000, Instant::now());
+        seen.admit("validator-0", "a", t, t, m).unwrap();
+        seen.admit("validator-0", "b", t + 10, t, m).unwrap();
+        let error = seen.admit("validator-0", "c", t, t, m).unwrap_err();
         assert!(error.contains("full"), "{error}");
-        assert!(seen.refuse_seen("a", t + HELLO_MAX_SKEW_MS).is_err());
-        seen.refuse_seen("a", t + HELLO_MAX_SKEW_MS + 1).unwrap();
+        let error = seen
+            .refuse_seen("a", t, t + HELLO_MAX_SKEW_MS, m)
+            .unwrap_err();
+        assert!(error.contains("replayed"), "{error}");
+        let later = t + HELLO_MAX_SKEW_MS + 1;
+        seen.refuse_seen("x", later, later, m).unwrap();
         assert_eq!(seen.ids.len(), 1, "only the entry past its window left");
-        seen.refuse_seen("b", t + HELLO_MAX_SKEW_MS + 11).unwrap();
+        let later = t + HELLO_MAX_SKEW_MS + 11;
+        seen.refuse_seen("x", later, later, m).unwrap();
         assert!(seen.ids.is_empty() && seen.expiry.is_empty());
-        seen.admit("validator-0", "c", t + 20, t + 20).unwrap();
+        seen.admit("validator-0", "c", later, later, m).unwrap();
     }
 
     #[test]
     fn per_peer_hello_rate_counts_admitted_hellos_only() {
         let mut seen = Seen::new(HELLO_SEEN_MAX);
-        let t = 1_000_000;
-        for i in 0..HELLO_RATE_BURST as u32 {
-            seen.admit("validator-0", &i.to_string(), t, t).unwrap();
+        let (t, m) = (1_000_000, Instant::now());
+        for i in 0..HELLO_RATE_BURST {
+            seen.admit("validator-0", &i.to_string(), t, t, m).unwrap();
         }
         // A replayed id is refused before it reaches the allowance.
         assert!(seen
-            .admit("validator-0", "0", t, t)
+            .admit("validator-0", "0", t, t, m)
             .unwrap_err()
             .contains("replayed"));
-        let error = seen.admit("validator-0", "next", t, t).unwrap_err();
+        let error = seen.admit("validator-0", "next", t, t, m).unwrap_err();
         assert!(error.contains("per second"), "{error}");
-        seen.admit("validator-1", "other", t, t).unwrap();
-        seen.admit("validator-0", "next", t, t + 500).unwrap();
+        seen.admit("validator-1", "other", t, t, m).unwrap();
+        seen.admit("validator-0", "next", t, t, m + ms(500)).unwrap();
+    }
+
+    #[test]
+    fn concurrent_prune_cannot_readmit_a_copy() {
+        let mut seen = Seen::new(HELLO_SEEN_MAX);
+        let (t, m) = (1_000_000, Instant::now());
+        seen.admit("validator-0", "h", t, t, m).unwrap();
+        // One thread, its clock past the window of `h`, prunes it while another
+        // thread that read its clock at the last moment of the window is still
+        // verifying a copy of `h`.
+        let past = t + HELLO_MAX_SKEW_MS + 1;
+        seen.refuse_seen("other", past, past, m).unwrap();
+        assert!(seen.ids.is_empty(), "`h` was pruned");
+        let error = seen
+            .admit("validator-0", "h", t, t + HELLO_MAX_SKEW_MS, m)
+            .unwrap_err();
+        assert!(error.contains("from this node's clock"), "{error}");
+        assert!(seen.ids.is_empty());
+    }
+
+    #[test]
+    fn backward_clock_step_cannot_reopen_a_pruned_hello() {
+        let mut seen = Seen::new(HELLO_SEEN_MAX);
+        let (t, m) = (1_000_000, Instant::now());
+        seen.admit("validator-0", "h", t, t, m).unwrap();
+        let past = t + HELLO_MAX_SKEW_MS + 1;
+        seen.refuse_seen("other", past, past, m).unwrap();
+        // The wall clock steps back to inside the window of `h`.
+        let stepped = t + 1_000;
+        let error = seen.refuse_seen("h", t, stepped, m).unwrap_err();
+        assert!(error.contains("from this node's clock"), "{error}");
+        let error = seen
+            .admit("validator-0", "h", t, stepped, m + ms(1))
+            .unwrap_err();
+        assert!(error.contains("from this node's clock"), "{error}");
+    }
+
+    #[test]
+    fn refill_from_short_intervals_is_exact() {
+        let mut seen = Seen::new(HELLO_SEEN_MAX);
+        seen.burst = 1;
+        let (t, m) = (1_000_000, Instant::now());
+        seen.admit("validator-0", "0", t, t, m).unwrap();
+        // Ten steps of 50 ms make exactly one hello at 2 per second; as f64
+        // tokens of 0.1 each they sum to 0.999...
+        for i in 1..10 {
+            let error = seen
+                .admit("validator-0", &i.to_string(), t, t, m + ms(50 * i))
+                .unwrap_err();
+            assert!(error.contains("per second"), "{error}");
+        }
+        seen.admit("validator-0", "10", t, t, m + ms(500)).unwrap();
+    }
+
+    #[test]
+    fn buckets_full_again_are_dropped() {
+        let mut seen = Seen::new(HELLO_SEEN_MAX);
+        let (t, m) = (1_000_000, Instant::now());
+        seen.admit("validator-0", "a", t, t, m).unwrap();
+        seen.admit("validator-1", "b", t, t, m + ms(400)).unwrap();
+        seen.refuse_seen("x", t, t, m + ms(499)).unwrap();
+        assert_eq!(seen.buckets.len(), 2, "neither bucket is full yet");
+        seen.refuse_seen("x", t, t, m + ms(500)).unwrap();
+        assert_eq!(
+            seen.buckets.keys().collect::<Vec<_>>(),
+            ["validator-1"],
+            "a full bucket holds nothing"
+        );
+        seen.refuse_seen("x", t, t, m + ms(900)).unwrap();
+        assert!(seen.buckets.is_empty());
+    }
+
+    #[test]
+    fn window_edges_are_inclusive_for_a_first_hello() {
+        let (root, topology) = net("hello-edges");
+        let dir = root.path();
+        let now = unix_ms_now();
+        let cases = [
+            (now - HELLO_MAX_SKEW_MS, true),
+            (now + HELLO_MAX_SKEW_MS, true),
+            (now - HELLO_MAX_SKEW_MS - 1, false),
+            (now + HELLO_MAX_SKEW_MS + 1, false),
+        ];
+        for (i, (sent, accepted)) in cases.into_iter().enumerate() {
+            let line = hello_line(dir, &topology, fresh(sent, 20 + i as u8));
+            let result = respond(dir, &topology, &line, now);
+            assert_eq!(result.is_ok(), accepted, "sent {sent}, now {now}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn per_peer_limit_verifies_but_does_not_sign_beyond_the_burst() {
+        let (root, topology) = net("hello-limit");
+        let dir = root.path();
+        let now = unix_ms_now();
+        lock(&seen_hellos(dir)).burst = 2;
+        let lines: Vec<_> = (0..3)
+            .map(|i| hello_line(dir, &topology, fresh(now, 30 + i)))
+            .collect();
+        for line in &lines[..2] {
+            take_work();
+            respond(dir, &topology, line, now).unwrap();
+            assert_eq!(take_work(), (1, 1));
+        }
+        take_work();
+        let error = respond(dir, &topology, &lines[2], now).unwrap_err();
+        assert!(error.contains("per second"), "{error}");
+        assert_eq!(take_work(), (1, 0), "verified, not answered");
+        let later = now + 1_000 / HELLO_RATE_PER_SECOND;
+        let next = hello_line(dir, &topology, fresh(later, 33));
+        take_work();
+        respond(dir, &topology, &next, later).unwrap();
+        assert_eq!(take_work(), (1, 1), "accepted after the refill time");
     }
 
     #[test]
@@ -659,8 +858,12 @@ mod tests {
                 .contains("replayed"));
         }
         assert_eq!(take_work(), (1, 1));
-        let tokens = lock(&seen_hellos(dir)).buckets["validator-0"].0;
-        assert_eq!(tokens, HELLO_RATE_BURST - 1.0, "copies are not counted");
+        let credit = lock(&seen_hellos(dir)).buckets["validator-0"].0;
+        assert_eq!(
+            credit,
+            (HELLO_RATE_BURST - 1) * HELLO_COST_NS,
+            "copies are not counted"
+        );
         let next = hello_line(dir, &topology, fresh(now, 4));
         respond(dir, &topology, &next, now).unwrap();
     }
@@ -681,7 +884,8 @@ mod tests {
             fresh(now, 5),
             |line| {
                 hello = line.to_owned();
-                let (answer, session) = accept_at(dir, &topology, "validator-1", line, now)?;
+                let (answer, session) =
+                    accept_at(dir, &topology, "validator-1", line, now, mono_at(now))?;
                 responder = Some(session);
                 reply = serde_json::to_string(&answer).unwrap();
                 Ok(reply.clone())

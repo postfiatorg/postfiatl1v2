@@ -2485,9 +2485,27 @@ fn handle_transport_validator_connection(
         };
         #[cfg(feature = "new-devnet-accounts")]
         if transport_session::is_hello(&kind) {
-            let (reply, channel) =
-                transport_session::accept(&data_dir, &topology, &local_status.node_id, &line)?;
+            let accepted =
+                transport_session::accept(&data_dir, &topology, &local_status.node_id, &line);
             drop(store_lease);
+            // A refused hello is recorded like other refused requests; the
+            // initiator gets nothing new, only the closed connection.
+            let (reply, channel) = match accepted {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    record_cached_transport_refusal(
+                        None,
+                        None,
+                        &topology,
+                        &shared_state,
+                        &event_writer,
+                        connection_index,
+                        &kind,
+                        error.clone(),
+                    )?;
+                    return Err(error);
+                }
+            };
             write_json_line(&mut { socket }, &reply)?;
             let mut events = event_writer
                 .lock()
