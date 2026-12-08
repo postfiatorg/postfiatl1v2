@@ -38,8 +38,9 @@ pub(super) const TRANSPORT_CATCH_UP_READ_TOPIC: &str = "catch_up_read_request";
 const VALIDATOR_CATCH_UP_TIMEOUT_MAX_MS: u64 = 60_000;
 /// Passes over the peers per trigger while blocks are still being applied.
 const VALIDATOR_CATCH_UP_MAX_PASSES: usize = 1_024;
-/// Passes whose reads all failed are retried this many times in a row,
-/// this far apart, before the worker waits for the next request.
+/// Passes in which no read succeeded (or that failed on a busy local store)
+/// are retried this many times in a row, this far apart, before the worker
+/// waits for the next request. Each new request restarts the count.
 const VALIDATOR_CATCH_UP_FAILED_RETRIES: u32 = 30;
 const VALIDATOR_CATCH_UP_FAILED_RETRY_DELAY: Duration = Duration::from_secs(2);
 /// How long a validator waits before pulling a block it lacks: a proposer may
@@ -413,13 +414,18 @@ impl TransportCatchUpSession {
 const TRANSPORT_VALIDATOR_REJECTION_SCHEMA: &str =
     "postfiat-transport-validator-serve-rejection-v1";
 
+/// The server writes a busy store as `storage_writer_busy: ...`.
 fn is_store_busy(error: &str) -> bool {
-    error.contains("storage_writer_busy")
+    error.starts_with("storage_writer_busy")
 }
+
+/// Prefix of a pass that failed on the local `status()`.
+const LOCAL_STATUS_FAILED: &str = "validator catch-up local status failed: ";
 
 #[derive(Debug, PartialEq, Eq)]
 enum CatchUpRejection {
-    /// The source's store was busy; the same read may be sent again.
+    /// The source's store was busy, or it refused the connection (at its
+    /// connection cap or shutting down); the same read may be sent again.
     Busy(String),
     Failed(String),
 }
@@ -452,11 +458,12 @@ fn catch_up_read_rejection(
             "transport catch-up read rejection does not answer the request".to_string(),
         ));
     }
+    let retryable = field("kind") == Some("connection") || is_store_busy(error);
     let error = format!(
         "transport catch-up read rejected by `{target}`: {}",
         transport_text(error, TRANSPORT_DETAIL_BYTES)
     );
-    Some(if is_store_busy(&error) {
+    Some(if retryable {
         CatchUpRejection::Busy(error)
     } else {
         CatchUpRejection::Failed(error)
@@ -957,6 +964,9 @@ pub(super) fn serve_transport_catch_up_read_for_review(
 struct CatchUpPending {
     requested: bool,
     not_before: Option<Instant>,
+    /// A request from outside the worker (a block, a vote, a start) is
+    /// pending; it restarts the failed-pass retry count.
+    external: bool,
 }
 
 #[derive(Default)]
@@ -987,6 +997,10 @@ fn validator_catch_up_signal(data_dir: &Path) -> Arc<ValidatorCatchUpSignal> {
 }
 
 fn schedule_validator_catch_up(data_dir: &Path, delay: Duration) {
+    schedule_catch_up_pass(data_dir, delay, true);
+}
+
+fn schedule_catch_up_pass(data_dir: &Path, delay: Duration, external: bool) {
     let signal = validator_catch_up_signal(data_dir);
     let due = Instant::now() + delay;
     let mut pending = signal
@@ -998,6 +1012,7 @@ fn schedule_validator_catch_up(data_dir: &Path, delay: Duration) {
         _ => due,
     });
     pending.requested = true;
+    pending.external |= external;
     drop(pending);
     signal.wake.notify_all();
 }
@@ -1132,6 +1147,16 @@ impl ValidatorCatchUpWorker {
                         || thread_signal.generation.load(Ordering::Acquire) != generation
                 };
                 let mut failed_retries = 0;
+                let retry_failed_pass = |failed_retries: &mut u32| {
+                    if *failed_retries < VALIDATOR_CATCH_UP_FAILED_RETRIES {
+                        *failed_retries += 1;
+                        schedule_catch_up_pass(
+                            &data_dir,
+                            VALIDATOR_CATCH_UP_FAILED_RETRY_DELAY,
+                            false,
+                        );
+                    }
+                };
                 loop {
                     {
                         let mut pending = thread_signal
@@ -1162,6 +1187,9 @@ impl ValidatorCatchUpWorker {
                         }
                         pending.requested = false;
                         pending.not_before = None;
+                        if std::mem::take(&mut pending.external) {
+                            failed_retries = 0;
+                        }
                         // Set in_progress while still holding `pending` so
                         // `validator_catch_up_state` never sees a gap between
                         // `pending.requested == false` and `in_progress == true`.
@@ -1194,26 +1222,31 @@ impl ValidatorCatchUpWorker {
                                         pass.errors.join("; ")
                                     );
                                 }
+                                if pass.answered_peers > 0 {
+                                    failed_retries = 0;
+                                }
                                 if pass.applied_blocks == 0 {
                                     // On a zero-wait start the peers may not
-                                    // listen yet: a pass whose reads failed is
-                                    // tried again, a bounded number of times,
-                                    // instead of waiting for the next block.
-                                    if pass.errors.is_empty() {
-                                        failed_retries = 0;
-                                    } else if failed_retries < VALIDATOR_CATCH_UP_FAILED_RETRIES {
-                                        failed_retries += 1;
-                                        schedule_validator_catch_up(
-                                            &data_dir,
-                                            VALIDATOR_CATCH_UP_FAILED_RETRY_DELAY,
-                                        );
+                                    // listen yet: a pass in which no read
+                                    // succeeded is tried again, a bounded
+                                    // number of times, instead of waiting for
+                                    // the next block.
+                                    if pass.answered_peers == 0 && !pass.errors.is_empty() {
+                                        retry_failed_pass(&mut failed_retries);
                                     }
                                     break;
                                 }
-                                failed_retries = 0;
                             }
                             Err(error) => {
                                 eprintln!("validator catch-up `{local_node_id}` failed: {error}");
+                                // A zero-wait start can find the local store
+                                // busy (the read server holds it): retry.
+                                if error
+                                    .strip_prefix(LOCAL_STATUS_FAILED)
+                                    .is_some_and(is_store_busy)
+                                {
+                                    retry_failed_pass(&mut failed_retries);
+                                }
                                 break;
                             }
                         }
@@ -1244,6 +1277,8 @@ impl Drop for ValidatorCatchUpWorker {
 pub(super) struct ValidatorCatchUpPass {
     pub(super) applied_blocks: u64,
     pub(super) errors: Vec<String>,
+    /// Peers that answered a read (a pruned-history reply counts).
+    pub(super) answered_peers: usize,
     pub(super) connections_opened: u64,
     pub(super) requests_sent: u64,
     #[cfg(test)]
@@ -1266,7 +1301,7 @@ fn validator_pull_catch_up_pass(
     let local_template = status(NodeOptions {
         data_dir: data_dir.to_path_buf(),
     })
-    .map_err(|error| format!("validator catch-up local status failed: {error}"))?;
+    .map_err(|error| format!("{LOCAL_STATUS_FAILED}{error}"))?;
     let mut seen_peers = BTreeSet::new();
     let peers = topology
         .peers
@@ -1304,6 +1339,7 @@ fn validator_pull_catch_up_pass(
     let mut pruned = Vec::new();
     let mut non_pruned_error_peers = BTreeSet::new();
     let mut peer_heights = BTreeMap::<String, u64>::new();
+    let mut answered = BTreeSet::new();
     let mut next = signal.rotation.fetch_add(1, Ordering::Relaxed) as usize;
     while done.len() < peers.len() {
         if stop.load(Ordering::Acquire) {
@@ -1336,6 +1372,7 @@ fn validator_pull_catch_up_pass(
         let _ = std::fs::remove_dir_all(&work_dir);
         match result {
             Ok(report) => {
+                answered.insert(peer.clone());
                 let applied = report
                     .get("applied_count")
                     .and_then(serde_json::Value::as_u64)
@@ -1354,6 +1391,7 @@ fn validator_pull_catch_up_pass(
             }
             Err(error) => {
                 if error.contains(CATCH_UP_HISTORY_PRUNED) {
+                    answered.insert(peer.clone());
                     pruned.push(peer.clone());
                     if let Some(tip) = error
                         .rsplit_once("tip_height=")
@@ -1372,6 +1410,7 @@ fn validator_pull_catch_up_pass(
             }
         }
     }
+    pass.answered_peers = answered.len();
     for session in sessions.values() {
         pass.connections_opened += session.connections_opened.load(Ordering::Relaxed);
         pass.requests_sent += session.requests_sent.load(Ordering::Relaxed);
@@ -2083,6 +2122,23 @@ mod rejection_reply_tests {
     }
 
     #[test]
+    fn connection_rejection_is_retryable_busy() {
+        let reply = BUSY_REPLY
+            .replace(r#""kind":"catch_up_read_request""#, r#""kind":"connection""#)
+            .replace(
+                "storage_writer_busy: engine restart recovery is pending",
+                "connection limit reached",
+            );
+        assert_eq!(
+            catch_up_read_rejection(&reply, "validator-4", TOPOLOGY),
+            Some(CatchUpRejection::Busy(
+                "transport catch-up read rejected by `validator-4`: connection limit reached"
+                    .to_string()
+            ))
+        );
+    }
+
+    #[test]
     fn other_rejections_carry_their_error_and_are_not_retried() {
         let reply = BUSY_REPLY.replace(
             "storage_writer_busy: engine restart recovery is pending",
@@ -2098,6 +2154,15 @@ mod rejection_reply_tests {
         assert!(matches!(
             catch_up_read_rejection(BUSY_REPLY, "validator-3", TOPOLOGY),
             Some(CatchUpRejection::Failed(error)) if error.contains("does not answer")
+        ));
+        // Busy is the error's prefix, not a word anywhere in it.
+        let reply = BUSY_REPLY.replace(
+            "storage_writer_busy: engine restart recovery is pending",
+            "catch-up read failed after storage_writer_busy",
+        );
+        assert!(matches!(
+            catch_up_read_rejection(&reply, "validator-4", TOPOLOGY),
+            Some(CatchUpRejection::Failed(_))
         ));
         let response = r#"{"schema":"x","topology_id":"t","from":"validator-4","request_message_id":"m","result":{}}"#;
         assert_eq!(
