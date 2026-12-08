@@ -101,14 +101,14 @@
     "programs/pfusdc-eth-mainnet-ingress/src/lib.rs": "7c09192feb37e9975a8902fa01f4c3f606690259b598e194768304452f076406",
     "programs/pfeth-eth-mainnet-ingress/src/main.rs": "67782df70bad2a243115c401088d274874cda3e5fa8a96b85a9577546df71469",
     "programs/pfusdc-egress/src/main.rs": "c1cfd019f37a70d7862226f17659e72730bdae4c861f920dd93aba181ad67945",
-    "crates/types/src/pfusdc_tier4_types.rs": "3160d5b33ad4a8684158f3f25ab2c5eb33d28228ba2e68036657290834360bae",
+    "crates/types/src/pfusdc_tier4_types.rs": "c15c961086468d7048010f19b3f757e11fd74c0d2ce1360410a248730afb0c36",
     "crates/execution/src/nav_vault_asset_execution.rs": "38b7b36cc18d46be4bbdd9e362a1859f616e5e28d2531e6cd810f276bd32cd82",
     "tools/eth-l1-mainnet-fast-lane-p0/src/main.rs": "68996601ff8caf96364400c077af4be9a1b8f74dadb5f7fe88624efdf5a68229",
     "crates/ethereum-contracts/src/WETHBridgeVaultL1.sol": "7d6a25df0f73e832ea15d2743f110974648323fc574ff78e74f548a7d25eeb12",
     "crates/ethereum-contracts/src/PFTLFinalityVerifierV1.sol": "8e0139eeb4cb41030234c34293099bd8722d2ca53998b5be3b42906dafe60da7",
     "crates/pft_lane_proofs/src/lib.rs": "de212851a3c6ee33d7c7ed8e966184a553aa4e8e628d29a75d7285aaf6f83286",
     "crates/types/src/external_lane_export_proof_types.rs": "8cadf889856f3224317837a90ed481574e9a499ee8365d34bfa8cc6d8b32407a",
-    "crates/types/src/external_lane_egress_types.rs": "fcfe3758c93f8c62bc673249bb2246df9d147d367ab34bd1daa6656221912274",
+    "crates/types/src/external_lane_egress_types.rs": "161aee4edd3db26e44132276d8e6d9f3b390198119ecc43b79c5dc3ec4c89f07",
     "programs/pft-lane-export/src/main.rs": "40f142081eab3add4bc0aa3f015d27f1e1af41494c543689d3d8fa06b71a8214",
     "programs/pfusdc-eth-mainnet-ingress/src/main.rs": "11d327304e54bc01f5412a04231fddf10ab1d84aa2ecb649c0148e11919dde53",
     "programs/pfusdc-eth-mainnet-ingress/Cargo.toml": "29533a05e9f47acf6f1241cefbafe7823a4201e24f6c93c73ca4db5e31dd9f29",
@@ -1313,8 +1313,8 @@
       "name": "PFT lane export egress",
       "status": "Committed guest identity comes from two matching builds of the withdrawal source that selects the vote format from the authenticated genesis. No proof or verifier with that identity is recorded here.",
       "proof_system_id": "sp1-pft-lane-export-v1",
-      "program_vkey": "0x009a5d67624d8e6b1cac8aac230591e55f2d8486e33f339730340a325933bfb1",
-      "elf_sha256": "36e83387bc96640dc2eeb84847fff3cf468ad5f30cc595310d7745525d4b9446",
+      "program_vkey": "0x00e25e84d9b24b061d088478234f9d62c344dcdb99ae4fe54e2ef0dd6cafcb23",
+      "elf_sha256": "575d0f26dd09d7b2132ec7771f9fd2a15916574c866fc26cfe98d180346f2b18",
       "program": "programs/pft-lane-export",
       "withdrawal_public_values_schema": "postfiat.pfusdc.egress_public_values.v1",
       "checkpoint_public_values_schema": "postfiat.pfusdc.checkpoint_public_values.v1",
@@ -1714,6 +1714,14 @@
     "branch": "feat/sig-validators",
     "sources": {
       "crates/node/src/execution_actions.rs": "PR #568 adds validator-profile governance dispatch and replay handling, and forwards the profile to simulated bridge transfers. Ethereum mainnet pfUSDC ingress logic is unchanged."
+    }
+  },
+  "bridge_proof_compact_vote_source_refresh": {
+    "date": "2026-12-07",
+    "branch": "fix/bridge-proofs-compact-vote-height",
+    "sources": {
+      "crates/types/src/external_lane_egress_types.rs": "PR #586 moves the genesis hash of external_lane_verifier_pins into Genesis::validated_hash, shared with the pfUSDC and Uniswap proofs, through one private hash helper; the pins keep their order of checks and their values.",
+      "crates/types/src/pfusdc_tier4_types.rs": "PR #586 adds the required genesis to the pfUSDC egress and checkpoint witnesses, so those proofs take the compact vote activation height from a genesis that hashes to the committed genesis hash. No public-value layout changed. Ethereum mainnet pfUSDC ingress logic is unchanged."
     }
   }
 }
