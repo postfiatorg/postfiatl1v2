@@ -1555,3 +1555,71 @@ fn profile_compact_quorum_uses_tagged_votes_from_the_selected_roster() {
         assert_eq!(vote_set.encode().unwrap().len(), 23214);
     }
 }
+
+#[cfg(feature = "new-devnet-accounts")]
+#[test]
+fn profile_compact_quorum_refuses_a_vote_tagged_with_another_scheme() {
+    use postfiat_crypto_provider::signature::{keygen_from_seed, sign};
+    let scheme = SignatureScheme::MlDsa87;
+    let keys: Vec<_> = (1..=6)
+        .map(|i| keygen_from_seed(scheme, &[i; 32]).unwrap())
+        .collect();
+    let members = keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| ConsensusV2Validator {
+            validator_id: format!("v{i}"),
+            public_key_hex: bytes_to_hex(&key.public_key),
+        })
+        .collect();
+    let set = ConsensusV2ValidatorSet::for_profile(members, scheme, [1; 48]).unwrap();
+    let domain = domain(&set);
+    let round = ConsensusV2Round { height: 1, view: 0 };
+    let phase = ConsensusV2Phase::Prepare;
+    let votes: Vec<_> = set
+        .validators
+        .iter()
+        .zip(&keys)
+        .take(set.quorum)
+        .map(|(member, key)| {
+            let mut vote = ConsensusV2Vote {
+                schema: CONSENSUS_V2_VOTE_SCHEMA.into(),
+                domain: domain.clone(),
+                round,
+                phase,
+                block: None,
+                validator: member.validator_id.clone(),
+                signature: empty_signature(member),
+            };
+            vote.signature.algorithm_id = scheme.algorithm_id().into();
+            let message = consensus_v2_vote_signing_bytes(&vote).unwrap();
+            vote.signature.signature_hex = bytes_to_hex(
+                &sign(
+                    scheme,
+                    &key.private_key,
+                    CONSENSUS_V2_VOTE_CONTEXT,
+                    &message,
+                )
+                .unwrap(),
+            );
+            vote
+        })
+        .collect();
+    let qc = certify_consensus_v2_votes(&domain, &set, round, phase, None, votes).unwrap();
+    verify_consensus_v2_qc(&domain, &set, &qc).unwrap();
+    // A well-formed vote of another scheme: its tag and signature length
+    // agree, so only the tag check against the committee's scheme refuses it
+    // (the per-vote algorithm check would refuse it later, with its own text).
+    let mut tagged = qc.clone();
+    let CertificateVotes::Compact { vote_set } = &mut tagged.votes else {
+        panic!("expected compact QC")
+    };
+    vote_set.votes[0].scheme = SignatureScheme::MlDsa65;
+    vote_set.votes[0].signature = vec![0; SignatureScheme::MlDsa65.signature_len()];
+    assert_eq!(
+        verify_consensus_v2_qc(&domain, &set, &tagged)
+            .unwrap_err()
+            .to_string(),
+        "compact signature scheme differs from committee"
+    );
+}
