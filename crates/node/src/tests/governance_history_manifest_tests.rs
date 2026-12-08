@@ -1357,6 +1357,119 @@
     }
 
     #[test]
+    fn metrics_burned_fee_total_counts_each_burn_once_while_prune_is_pending() {
+        let data_dir = unique_test_dir("postfiat-history-prune-pending-burn-total-test");
+        init(InitOptions {
+            data_dir: data_dir.clone(),
+            chain_id: "postfiat-history-prune-pending-burn-total".to_string(),
+            node_id: "validator-0".to_string(),
+            validator_count: 3,
+        })
+        .expect("init pending burn total test");
+        for index in 0..3 {
+            let batch_file = data_dir.join(format!("pending-burn-transfer-{index}.batch.json"));
+            create_transfer_batch(BatchTransferOptions {
+                data_dir: data_dir.clone(),
+                key_file: None,
+                to: format!("pfhistorypendingburn{index}000000000000000"),
+                amount: ACCOUNT_RESERVE + 15,
+                batch_file: batch_file.clone(),
+            })
+            .expect("create pending burn batch");
+            let receipts = apply_batch(ApplyBatchOptions {
+                data_dir: data_dir.clone(),
+                batch_file,
+                certificate_file: None,
+            })
+            .expect("apply pending burn batch");
+            assert!(receipts[0].accepted, "{receipts:?}");
+        }
+        let burned_fee_total = || {
+            metrics(NodeOptions {
+                data_dir: data_dir.clone(),
+            })
+            .expect("metrics")
+            .execution
+            .burned_fee_total
+        };
+        let before_prune = burned_fee_total();
+        assert!(before_prune > 0);
+
+        let proof_file = data_dir.join("pending-burn-handoff.json");
+        create_history_archive_handoff(HistoryArchiveHandoffCreateOptions {
+            data_dir: data_dir.clone(),
+            from_height: 1,
+            to_height: 2,
+            archive_uri: None,
+            output_file: proof_file.clone(),
+            overwrite: false,
+        })
+        .expect("create pending burn archive handoff");
+        let mut options = HistoryOptions::with_defaults(data_dir.clone());
+        options.retain_recent_blocks = 0;
+        options.minimum_replay_window_blocks = 0;
+        options.prune_up_to_height = Some(2);
+        options.archive_handoff_file = Some(proof_file.clone());
+        let plan = history_prune_plan(options).expect("history prune plan");
+        assert!(plan.prune_allowed);
+
+        // The JSON-store prune steps before its receipts write (history.rs
+        // `history_prune`): pending marker, checkpoint, blocks, batch archive.
+        // A metrics read between the blocks write and the receipts write, or
+        // after a prune stopped there, sees the new checkpoint and old receipts.
+        let store = NodeStore::new(&data_dir);
+        let proof: HistoryArchiveHandoffProof =
+            read_json_file(&proof_file, "history archive handoff proof").expect("read proof");
+        let checkpoint =
+            build_history_checkpoint_state(&store, 2, &proof).expect("build checkpoint");
+        let artifacts = build_history_prune_artifacts(
+            &plan,
+            checkpoint,
+            store.read_blocks().expect("read blocks"),
+            store.read_batch_archive().expect("read archive"),
+            store.read_receipts().expect("read receipts"),
+        )
+        .expect("build prune artifacts");
+        let pruned_burn = artifacts
+            .pending
+            .checkpoint
+            .native_fee_burn_total
+            .expect("checkpoint burn total");
+        assert!(pruned_burn > 0 && pruned_burn < u128::from(before_prune));
+        write_history_prune_pending_file(&store, &artifacts.pending).expect("write pending");
+        write_history_checkpoint_state_file(
+            &store.data_dir().join(HISTORY_CHECKPOINT_FILE),
+            &artifacts.pending.checkpoint,
+        )
+        .expect("write checkpoint");
+        store
+            .write_blocks(&artifacts.remaining_blocks)
+            .expect("write blocks");
+        store
+            .write_batch_archive(&artifacts.remaining_archive)
+            .expect("write archive");
+        assert_eq!(
+            store.read_receipts().expect("read receipts").len(),
+            3,
+            "the pruned receipts are still on disk"
+        );
+        assert_eq!(
+            burned_fee_total(),
+            before_prune,
+            "checkpoint written, receipts not yet replaced"
+        );
+
+        history_prune_recover(NodeOptions {
+            data_dir: data_dir.clone(),
+        })
+        .expect("recover pending prune");
+        assert_eq!(store.read_receipts().expect("read receipts").len(), 1);
+        assert_eq!(burned_fee_total(), before_prune, "after recovery");
+
+        fs::remove_dir_all(data_dir).expect("cleanup pending burn total test");
+    }
+
+    #[test]
     fn history_prune_recover_completes_pending_prune_after_checkpoint_write() {
         let data_dir = unique_test_dir("postfiat-history-prune-recover-test");
         init(InitOptions {
