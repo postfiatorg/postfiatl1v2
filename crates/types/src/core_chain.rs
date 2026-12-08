@@ -967,6 +967,10 @@ pub struct StatusReport {
     /// Once active, readers use this genesis height for historical artifacts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compact_vote_activation_height: Option<u64>,
+    /// Genesis `fastpay_compact_recovery_activation_height` on the root-key
+    /// profile: wallets file compact recovery filings from this height.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fastpay_compact_recovery_activation_height: Option<u64>,
     pub mempool_pending: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage: Option<StorageStatusReportV1>,

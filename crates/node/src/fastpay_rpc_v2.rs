@@ -1476,13 +1476,15 @@ mod tests {
         let cap = postfiat_types::FASTPAY_COMPACT_COMMITTEE_CAP;
         for signers in [5, cap - 1, cap] {
             let request = request_with_votes(signers);
-            let frame = encode_fastpay_rpc_v2_request_frame(&request).unwrap();
+            let frame = encode_fastpay_rpc_v2_request_frame_for_scheme(&request, scheme).unwrap();
             assert_eq!(
                 decode_fastpay_rpc_v2_frame_for_scheme(&frame, scheme),
                 Ok(request)
             );
         }
-        let frame = encode_fastpay_rpc_v2_request_frame(&request_with_votes(cap + 1)).unwrap();
+        let frame =
+            encode_fastpay_rpc_v2_request_frame_for_scheme(&request_with_votes(cap + 1), scheme)
+                .unwrap();
         assert_eq!(
             decode_fastpay_rpc_v2_frame_for_scheme(&frame, scheme),
             Err(FastPayRpcV2DecodeError::Malformed(
@@ -1508,12 +1510,14 @@ mod tests {
         };
         let bound = postfiat_types::validator_profile::MAX_VALIDATOR_ID_BYTES;
         assert_eq!(bound, 255);
-        let frame = encode_fastpay_rpc_v2_request_frame(&request(bound)).unwrap();
+        let frame =
+            encode_fastpay_rpc_v2_request_frame_for_scheme(&request(bound), scheme).unwrap();
         assert_eq!(
             decode_fastpay_rpc_v2_frame_for_scheme(&frame, scheme),
             Ok(request(bound))
         );
-        let frame = encode_fastpay_rpc_v2_request_frame(&request(bound + 1)).unwrap();
+        let frame =
+            encode_fastpay_rpc_v2_request_frame_for_scheme(&request(bound + 1), scheme).unwrap();
         assert_eq!(
             decode_fastpay_rpc_v2_frame_for_scheme(&frame, scheme),
             Err(FastPayRpcV2DecodeError::Malformed(

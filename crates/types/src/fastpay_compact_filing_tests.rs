@@ -338,7 +338,7 @@ fn signed_strings(transaction: &FastLanePrimaryTransactionV1) -> Vec<Vec<u8>> {
             }
         }
         FastLanePrimaryOperationV1::FastPayRecoveryDecision { request } => {
-            out.push(request.canonical_bytes().unwrap());
+            out.push(request.canonical_bytes_compact().unwrap());
             for attestation in &request.cancel_attestations {
                 out.push(attestation.signing_bytes().unwrap());
             }

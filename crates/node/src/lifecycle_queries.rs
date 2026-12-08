@@ -1842,6 +1842,9 @@ pub(super) fn status_report_from_parts(parts: StatusReportParts<'_>) -> StatusRe
             crate::block_clock::unix_now_ms(),
         ),
         compact_vote_activation_height: genesis.compact_vote_activation_height,
+        fastpay_compact_recovery_activation_height: genesis
+            .root_account_hash
+            .and(genesis.fastpay_compact_recovery_activation_height),
         late_vote_window_ms: postfiat_types::block_clock_active_at(genesis, block_height)
             .then(|| postfiat_types::late_vote_window_ms(genesis)),
         mempool_pending,

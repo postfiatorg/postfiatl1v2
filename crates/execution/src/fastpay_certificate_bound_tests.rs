@@ -451,7 +451,7 @@ fn fresh_fastpay_orders_and_recovery_requests_follow_the_address_after_rotation(
                     }
                 };
                 let cancel = validate_fastpay_cancel_attestation_request_v1(
-                    state, &signed, domain, 7, &policy, expired,
+                    state, &signed, domain, 7, &policy, expired, postfiat_types::FastPayProfileRules::LEGACY,
                 );
                 if active {
                     admission.unwrap();
@@ -760,7 +760,7 @@ mod certified_epoch_tests {
             scheduled.retired_schemes.insert(EVERYDAY.algorithm_id().into(), 113);
             let cancel = FastPaySignedOrderV1::Unwrap(signed.clone());
             for (tip, allowed) in [(111, true), (112, false), (113, false)] {
-                let result = validate_fastpay_cancel_attestation_request_v1(&ledger, &cancel, &domain, 7, &scheduled, tip);
+                let result = validate_fastpay_cancel_attestation_request_v1(&ledger, &cancel, &domain, 7, &scheduled, tip, postfiat_types::FastPayProfileRules::LEGACY);
                 assert_eq!(result.is_ok(), allowed, "cancel attestation at {tip}: {result:?}");
             }
             return;
@@ -810,7 +810,8 @@ mod certified_epoch_tests {
             &domain,
             7,
             &policy,
-            111
+            111,
+            postfiat_types::FastPayProfileRules::LEGACY,
         )
         .is_err());
         for decide in [
@@ -840,7 +841,7 @@ mod certified_epoch_tests {
             let mut cancel = FastPayRecoveryDecisionRequestV1 {
                 submitted_at_height: 200, signed_order: FastPaySignedOrderV1::Unwrap(witness), ..request
             };
-            validate_fastpay_cancel_attestation_request_v1(&ledger, &cancel.signed_order, &domain, 7, &policy, 200).unwrap();
+            validate_fastpay_cancel_attestation_request_v1(&ledger, &cancel.signed_order, &domain, 7, &policy, 200, postfiat_types::FastPayProfileRules::LEGACY).unwrap();
             for (id, validator) in keys.iter().take(committee.quorum) {
                 let mut attestation = FastPayCancelAttestationV1 {
                     schema: FASTPAY_CANCEL_ATTESTATION_SCHEMA_V1.into(), domain: domain.clone(),
