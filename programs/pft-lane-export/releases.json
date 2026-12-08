@@ -475,6 +475,38 @@
       "program_vkey": "0x009a5d67624d8e6b1cac8aac230591e55f2d8486e33f339730340a325933bfb1",
       "cargo_lock_sha256": "e90ea58df8a52b27ae86bb0b24be89159922e7f7026659ac4620330965654a04",
       "expected": "programs/pft-lane-export/program-info.json"
+    },
+    {
+      "id": "pft-lane-export-v1-20261208-2",
+      "build_mode": "docker",
+      "build_command": "cargo prove build --docker --tag v6.3.1 --locked --workspace-directory <checkout> --output-directory elf",
+      "source_commit": "737c9433b94c1068e09b441b63fa203bbdee86f4",
+      "workflow": ".github/workflows/pft-lane-export-identity.yml",
+      "reason": "#586 passes the genesis compact vote activation height to the finality checks of the pfUSDC and Uniswap proofs, through crates/pfusdc_proofs, which the guest links",
+      "runs": [
+        {
+          "run_id": 48023164178,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "737c9433b94c1068e09b441b63fa203bbdee86f4",
+          "artifact_id": 16150104832,
+          "artifact_digest": "sha256:9fc225f545bdd26c4c5020ef4c4cbc29c77f579b4cae814b0487b3208c5aa7a8"
+        },
+        {
+          "run_id": 48023179906,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "737c9433b94c1068e09b441b63fa203bbdee86f4",
+          "artifact_id": 16151447952,
+          "artifact_digest": "sha256:d88e5af86581afb895f20fc7481eb8d03ef65b9da7f307c16bac4094fa4c7c60"
+        }
+      ],
+      "elf_sha256": "575d0f26dd09d7b2132ec7771f9fd2a15916574c866fc26cfe98d180346f2b18",
+      "program_vkey": "0x00e25e84d9b24b061d088478234f9d62c344dcdb99ae4fe54e2ef0dd6cafcb23",
+      "cargo_lock_sha256": "e90ea58df8a52b27ae86bb0b24be89159922e7f7026659ac4620330965654a04",
+      "expected": "programs/pft-lane-export/program-info.json"
     }
   ]
 }

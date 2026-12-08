@@ -357,7 +357,10 @@ contract PFTLReceiptFinalityVerifierV2Test {
                 initialAuthority: keccak256(abi.encodePacked(uint64(1), startingRoot)),
                 baseRouteConfigCommitment: keccak256(repeated(0x10)),
                 pftlChainIdHash: keccak256("export-qualification"),
-                pftlGenesisHashCommitment: keccak256(repeated(0xab)),
+                // The hash of the genesis in programs/pftl-uniswap-receipt-v2/fixtures/export.json.
+                pftlGenesisHashCommitment: keccak256(
+                    hex"8920ee0368832d2250826ec19badd6648bf2ccb41f51af6ec1f172b34fc3929248262ce64ec067106fd31abee1a5ae72"
+                ),
                 pftlProtocolVersion: 1,
                 routeIdCommitment: keccak256("synthetic-export"),
                 nativeNavAssetIdCommitment: keccak256(repeated(0x31)),
