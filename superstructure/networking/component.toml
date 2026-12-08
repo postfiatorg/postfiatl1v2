@@ -22,6 +22,9 @@ path = "docs/research/validator-set-size/2026-12-04-16-25-35-validators-on-separ
 path = "docs/research/validator-round-time/2026-12-07-root-key-profile-round-time.md"
 
 [[docs]]
+path = "docs/research/validator-round-time/2026-12-08-six-validators-on-six-machines.md"
+
+[[docs]]
 path = "docs/research/validator-round-time/2026-12-07-ml-kem-1024-link-handshake.md"
 
 [[proofs]]
