@@ -1929,9 +1929,7 @@ fn retain_fastpay_speculative_effect(
         if prior == &effect {
             return Ok(true);
         }
-        // A record retained in another vote order (before canonical storage)
-        // is the same payment; only this older-tip refresh forgives it.
-        if prior.fence.eq_ignoring_vote_order(&effect.fence)
+        if prior.fence == effect.fence
             && prior
                 .retained_tip
                 .as_ref()
