@@ -1800,22 +1800,33 @@ pub(super) fn write_block_proposal_file(
 /// as large as a profile block: 64 of the largest FastPay effects at 25
 /// validators and 64 inputs are about 16.5 MB pretty. Every other proposal
 /// keeps the 8 MiB local file limit.
-pub(super) fn read_block_proposal_file(path: &Path) -> io::Result<BlockProposalFile> {
+/// `profile_chain`: the genesis has a validator profile (as the storage
+/// JSONL limit requires); otherwise the 8 MiB limit applies to every file.
+pub(super) fn read_block_proposal_file(
+    path: &Path,
+    profile_chain: bool,
+) -> io::Result<BlockProposalFile> {
     read_certificate_json(path, "block proposal", |file: &BlockProposalFile| {
-        file.signature.as_ref().is_some_and(|signature| {
-            signature.algorithm_id == postfiat_types::validator_profile::ACTIVE.algorithm_id()
-        })
+        profile_chain
+            && file.signature.as_ref().is_some_and(|signature| {
+                signature.algorithm_id == postfiat_types::validator_profile::ACTIVE.algorithm_id()
+            })
     })
 }
 
 /// A stored block record, with the profile limit for a root-key profile block
 /// (certified with profile precommit votes), as for certificate files.
-pub(super) fn read_block_record_file(path: &Path, label: &str) -> io::Result<BlockRecord> {
+pub(super) fn read_block_record_file(
+    path: &Path,
+    label: &str,
+    profile_chain: bool,
+) -> io::Result<BlockRecord> {
     read_certificate_json(path, label, |block: &BlockRecord| {
-        matches!(
-            block.header.certificate.votes,
-            postfiat_types::CertificateVotes::Precommit { .. }
-        )
+        profile_chain
+            && matches!(
+                block.header.certificate.votes,
+                postfiat_types::CertificateVotes::Precommit { .. }
+            )
     })
 }
 
@@ -1999,8 +2010,11 @@ pub(super) struct HistoricalBlockReplay {
     pub(super) receipt_ids: Vec<String>,
 }
 
-pub(crate) fn historical_block_replay_from_file(path: &Path) -> io::Result<HistoricalBlockReplay> {
-    let block = read_block_record_file(path, "historical replay block record")?;
+pub(crate) fn historical_block_replay_from_file(
+    path: &Path,
+    profile_chain: bool,
+) -> io::Result<HistoricalBlockReplay> {
+    let block = read_block_record_file(path, "historical replay block record", profile_chain)?;
     Ok(HistoricalBlockReplay {
         block: block.clone(),
         view: block.header.view,
@@ -2018,10 +2032,11 @@ pub(super) fn historical_replay_commit_inputs(
     certificate_material: &CommitCertificateMaterial,
     replay_block_file: Option<&Path>,
     batch_file: &Path,
+    profile_chain: bool,
 ) -> io::Result<(Option<HistoricalBlockReplay>, Option<Box<str>>)> {
     let historical_replay = if certificate_material.external_certificate.is_some() {
         replay_block_file
-            .map(historical_block_replay_from_file)
+            .map(|path| historical_block_replay_from_file(path, profile_chain))
             .transpose()?
     } else {
         None

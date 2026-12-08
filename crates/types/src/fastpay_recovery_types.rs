@@ -60,8 +60,10 @@ pub const FASTPAY_PROFILE_COMMITTEE_CEILING: usize = 7;
 pub const FASTPAY_PROFILE_INPUT_CAP: usize = 16;
 /// Root-profile validator cap from `fastpay_compact_recovery_activation_height`.
 pub const FASTPAY_COMPACT_COMMITTEE_CAP: usize = 25;
-/// Root-profile inputs of one order from the activation height. With the
-/// committee cap this keeps every compact recovery filing within its limit.
+/// Root-profile inputs of one order from the activation height. A quorum
+/// filing (17 of 25 votes) at 64 inputs fits the 131,072-byte filing limit;
+/// a reveal carrying all 25 votes at 64 inputs does not, and the text form
+/// refuses it too.
 pub const FASTPAY_COMPACT_INPUT_CAP: usize = 64;
 
 /// The FastPay caps and filing forms of the root-key profile at one height,

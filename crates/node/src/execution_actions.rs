@@ -298,7 +298,11 @@ pub(super) fn execute_transparent_batch_with_limits(
             &mut staged,
             shielded,
             &confirmations,
-            governance.fastpay_fee_v1_activation_height(),
+            crate::block_replay_wallet::FastPayFenceRules::at(
+                genesis,
+                governance.fastpay_fee_v1_activation_height(),
+                block_height,
+            ),
             block_height,
         )?);
         while inputs
@@ -5142,7 +5146,11 @@ pub(super) fn execute_ordered_shielded_block(
             &mut staged_ledger,
             &staged_pool,
             &group,
-            governance.fastpay_fee_v1_activation_height(),
+            crate::block_replay_wallet::FastPayFenceRules::at(
+                genesis,
+                governance.fastpay_fee_v1_activation_height(),
+                height,
+            ),
             height,
         )?);
         if !range.is_empty() {

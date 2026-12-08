@@ -429,7 +429,11 @@ fn hydrate_fastpay_state_from_snapshot_sidecar(
             &mut snapshot.ledger,
             &empty_shielded,
             &effects,
-            snapshot.fastpay_fee_v1_activation_height,
+            crate::block_replay_wallet::FastPayFenceRules::at(
+                &snapshot.genesis,
+                snapshot.fastpay_fee_v1_activation_height,
+                sidecar.finalized_height.saturating_add(1),
+            ),
         )?;
     }
     // Verify the finalized tip sidecar did not advance concurrently while reading WAL.
@@ -622,7 +626,11 @@ pub fn prewarm_fastpay_ledger_cache_from_sidecar(data_dir: &std::path::Path) -> 
             &mut snapshot.ledger,
             &empty_shielded,
             &effects,
-            snapshot.fastpay_fee_v1_activation_height,
+            crate::block_replay_wallet::FastPayFenceRules::at(
+                &snapshot.genesis,
+                snapshot.fastpay_fee_v1_activation_height,
+                sidecar.finalized_height.saturating_add(1),
+            ),
         )
         .is_err()
         {
@@ -1621,7 +1629,11 @@ fn read_shared_fastpay_ledger(store: &NodeStore) -> io::Result<std::sync::Arc<Le
             std::sync::Arc::make_mut(&mut ledger),
             &empty_shielded,
             &effects,
-            fastpay_fee_v1_activation,
+            crate::block_replay_wallet::FastPayFenceRules::at(
+                &store.read_genesis()?,
+                fastpay_fee_v1_activation,
+                tip.height.saturating_add(1),
+            ),
         )?;
         if store.read_chain_tip()? == tip {
             return Ok(ledger);
@@ -2669,7 +2681,9 @@ pub fn owned_sign_v3_typed(
         &policy,
         height,
         state.fee_v1_active,
-        state.genesis.fastpay_profile_rules_at(height),
+        state
+            .genesis
+            .fastpay_profile_rules_at(next_block_height(height)),
     )
     .map_err(|error| {
         io::Error::new(
@@ -2767,7 +2781,9 @@ pub fn owned_unwrap_sign_v3(
         &policy,
         height,
         state.fee_v1_active,
-        state.genesis.fastpay_profile_rules_at(height),
+        state
+            .genesis
+            .fastpay_profile_rules_at(next_block_height(height)),
     )
     .map_err(|error| {
         io::Error::new(
@@ -2862,7 +2878,9 @@ pub fn owned_cancel_attest_v3_typed(
         order_committee.committee_epoch,
         &policy,
         height,
-        state.genesis.fastpay_profile_rules_at(height),
+        state
+            .genesis
+            .fastpay_profile_rules_at(next_block_height(height)),
     )
     .map_err(|error| {
         io::Error::new(
@@ -3504,7 +3522,9 @@ pub(super) fn owned_apply_v3_with_result(
             committee_epoch: committee.committee_epoch,
             policy: &policy,
             quorum: committee.quorum,
-            profile_rules: state.genesis.fastpay_profile_rules_at(height),
+            profile_rules: state
+                .genesis
+                .fastpay_profile_rules_at(next_block_height(height)),
         };
         let mut next_ledger = std::sync::Arc::unwrap_or_clone(state.ledger);
         let prior_objects_opt =
@@ -3655,7 +3675,9 @@ pub(super) fn owned_unwrap_apply_v3_with_result(
             committee_epoch: committee.committee_epoch,
             policy: &policy,
             quorum: committee.quorum,
-            profile_rules: state.genesis.fastpay_profile_rules_at(height),
+            profile_rules: state
+                .genesis
+                .fastpay_profile_rules_at(next_block_height(height)),
         };
         let mut next_ledger = std::sync::Arc::unwrap_or_clone(state.ledger);
         let prior_objects_opt =
@@ -4183,4 +4205,11 @@ mod burn5_recovery_tests {
             assert_eq!(ledger, original);
         }
     }
+}
+
+/// The FastPay signer endpoints judge an order by the rules of the next
+/// block, as mempool admission and execution do: an order signed at tip
+/// `h` settles at `h + 1` at the earliest.
+fn next_block_height(tip: u64) -> u64 {
+    tip.saturating_add(1)
 }

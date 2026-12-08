@@ -245,7 +245,11 @@ pub(super) fn execute(
         &mut ledger,
         &post.shielded,
         &block.fastpay_pre_state_effects,
-        post.governance.fastpay_fee_v1_activation_height(),
+        replay::FastPayFenceRules::at(
+            genesis,
+            post.governance.fastpay_fee_v1_activation_height(),
+            block.header.height,
+        ),
     )?;
     let supply = native_pft_live_total(&ledger, &post.shielded)?;
     #[cfg(test)]

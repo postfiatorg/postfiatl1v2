@@ -929,6 +929,14 @@ pub fn admit_fastlane_primary_to_mempool(
 ) -> io::Result<MempoolFastLanePrimaryEntry> {
     let store = NodeStore::new(data_dir);
     let genesis = store.read_genesis()?;
+    // The cheap form check first: an inactive compact filing is refused
+    // before it is decoded.
+    transaction
+        .check_fastpay_filing_form(
+            genesis.root_account_hash.is_some(),
+            genesis.fastpay_profile_rules_at(next_block_height_from_chain_tip(&store, &genesis)?),
+        )
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     // Computing the ID encodes the transaction under the canonical byte limit.
     let tx_id = bytes_to_hex(
         &transaction
@@ -985,12 +993,6 @@ pub fn admit_fastlane_primary_to_mempool(
         }
     }
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
-    transaction
-        .check_fastpay_filing_form(
-            genesis.root_account_hash.is_some(),
-            genesis.fastpay_profile_rules_at(block_height),
-        )
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let compatibility = asset_execution_compatibility_from_store(&store)?;
     let execution = PendingExecution {
         genesis: &genesis,

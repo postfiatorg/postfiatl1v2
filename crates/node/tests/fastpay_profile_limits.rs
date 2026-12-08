@@ -1478,3 +1478,81 @@ fn root_fastpay_largest_block_of_anchored_effects_against_block_limits() {
     }
     fs::remove_dir_all(root).unwrap();
 }
+
+/// Read2 F1: a block-anchored pre-state effect is checked with the profile
+/// rules of its anchoring block's height (`FastPayFenceRules::at`, which
+/// takes `Genesis::fastpay_profile_rules_at`), and runs through the same
+/// `apply_owned_transfer_certificate_v3_with_fee_v1` as the fence replay.
+/// Without the field a quorum-signed 17-input certificate is refused at
+/// every height (main's 16); with the field at 8 it is refused when anchored
+/// at 7 and accepted when anchored at 8.
+#[test]
+fn root_fastpay_anchored_effect_follows_the_anchoring_height() {
+    let root = unique_root();
+    fs::create_dir_all(&root).unwrap();
+    for activation in [None, Some(8)] {
+        let name = format!("anchored-{activation:?}");
+        let (dir, genesis, _, _, key, _, inputs, _) = setup_seeded_root_chain_with(
+            &root,
+            &name,
+            4,
+            &make_committee_members(4),
+            17,
+            activation,
+        );
+        let members = registered_members(&dir);
+        let committee = build_committee(&genesis, &members, 1, 50);
+        let mut base = NodeStore::new(&dir).read_ledger().unwrap();
+        base.fastpay_recovery_committees = postfiat_types::ledger_vec(vec![committee.clone()]);
+        let reveal = build_signed_reveal(
+            &key,
+            &committee,
+            &members,
+            inputs,
+            &[],
+            "PFT",
+            vec![],
+            4,
+            6,
+            9,
+            members.len(),
+        );
+        let FastLanePrimaryOperationV1::FastPayRecoveryReveal {
+            certificate: FastPayCertificateV1::Transfer(certificate),
+        } = reveal.operation
+        else {
+            unreachable!()
+        };
+        assert_eq!(certificate.order.inputs.len(), 17);
+        let domain = committee.certificate_domain();
+        let public = committee.validator_public_keys();
+        let anchored = |anchor_height: u64| {
+            let context = FastPayRecoveryVerificationContext {
+                validator_public_keys: &public,
+                expected_domain: &domain,
+                committee_epoch: 1,
+                policy: base.fastpay_recovery_policy.as_ref().unwrap(),
+                quorum: committee.quorum,
+                profile_rules: genesis.fastpay_profile_rules_at(anchor_height),
+            };
+            postfiat_execution::apply_owned_transfer_certificate_v3_with_fee_v1(
+                &mut base.clone(),
+                &certificate,
+                context,
+                certificate.order.recovery.valid_from_height,
+                false,
+            )
+        };
+        for anchor in [7, 8, 100] {
+            let result = anchored(anchor);
+            match activation {
+                Some(a) if anchor >= a => assert!(result.is_ok(), "{anchor}: {result:?}"),
+                _ => assert!(
+                    matches!(result, Err(OwnedTransferError::ResourceLimitExceeded)),
+                    "{anchor}: {result:?}"
+                ),
+            }
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
+}

@@ -2225,7 +2225,7 @@ fn certify_batch_round_uses_split_keys_without_combined_file() {
     assert!(certificate_file.exists());
     assert!(vote_dir.join("validator-0.block_vote.json").exists());
     let signed_proposal =
-        read_block_proposal_file(&proposal_file).expect("read signed certified proposal");
+        read_block_proposal_file(&proposal_file, false).expect("read signed certified proposal");
     assert_eq!(
         signed_proposal
             .signature
