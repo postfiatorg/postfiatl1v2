@@ -896,7 +896,6 @@ fn transport_batch_send(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 /// Debug builds only: `POSTFIAT_TEST_LOCAL_APPLY_BUSY_AT_HEIGHT=<h>` fails
 /// the local apply of a certified block at height `h` the way a held writer
 /// lease does, so process tests can reach the failure deterministically.
@@ -913,6 +912,7 @@ fn local_apply_test_fault(height: u64) -> Result<(), String> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn transport_batch_send_with_retries(
     data_dir: PathBuf,
     topology_file: PathBuf,
@@ -7119,8 +7119,9 @@ pub(super) fn transport_peer_certified_batch_round(
             .map_err(|error| {
                 // The block is certified: the peers voted for it and none has
                 // it yet. Deliver it before failing, so that they apply it and
-                // this node takes it back by catch-up; returning here held the
-                // only copy and stranded the height.
+                // this node takes it back by catch-up. Otherwise the only
+                // other copy is the durable outbox job, which only the CLI
+                // resumes, and the height stays stranded until then.
                 let delivered = certified_send_targets
                     .iter()
                     .filter(|target| {
