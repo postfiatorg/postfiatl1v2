@@ -1224,3 +1224,51 @@ fn fastpay_health_counts_only_active_validators_as_eligible_signers() {
         ["validator-4", "validator-5"]
     );
 }
+
+/// At the FastPay fence limit no money can leave the owned lane, so owned
+/// deposits are refused there; one fence below the limit they still apply.
+#[test]
+fn fastpay_owned_deposit_refused_at_the_fence_limit() {
+    let mut chain = Chain::new("fence-limit", 4, 1000);
+    chain.deposit(100);
+    let fence = |n: usize| postfiat_types::FastPayVersionFenceV1 {
+        schema: postfiat_types::FASTPAY_VERSION_FENCE_SCHEMA_V1.into(),
+        operation: postfiat_types::FastPayOperationKindV1::Transfer,
+        origin: postfiat_types::FastPayFenceOriginV1::OrderedRecovery,
+        committee_epoch: 1,
+        registry_root: "11".repeat(48),
+        lock_id: format!("{n:096x}"),
+        inputs: vec![postfiat_types::OwnedObjectRef { id: format!("{n:064x}"), version: 1 }],
+        decision: postfiat_types::FastPayRecoveryDecisionV1::Cancelled,
+        certificate: None,
+        decided_at_height: 1,
+        next_versions: vec![postfiat_types::OwnedObjectRef { id: format!("{n:064x}"), version: 2 }],
+    };
+    let mut below = chain.store.read_ledger().unwrap();
+    let pad = postfiat_types::MAX_FASTPAY_VERSION_FENCES - 1 - below.fastpay_version_fences.len();
+    below.fastpay_version_fences.extend((0..pad).map(fence));
+    let mut at = below.clone();
+    at.fastpay_version_fences.push(fence(pad));
+    assert_eq!(at.fastpay_version_fences.len(), postfiat_types::MAX_FASTPAY_VERSION_FENCES);
+    let transaction = chain.deposit_transaction(5);
+    let height = chain.tip() + 1;
+    let accepted = postfiat_execution::fastlane_primary::execute_fastlane_primary_transaction(
+        &mut below,
+        &transaction,
+        height,
+    );
+    assert!(accepted.accepted, "{accepted:?}");
+    let before = at.clone();
+    let refused = postfiat_execution::fastlane_primary::execute_fastlane_primary_transaction(
+        &mut at,
+        &transaction,
+        height,
+    );
+    assert!(!refused.accepted);
+    assert_eq!(
+        refused.code,
+        postfiat_execution::fastlane_primary::OWNED_DEPOSIT_FASTPAY_FENCE_LIMIT
+    );
+    assert!(refused.message.contains("FastPay fence limit"), "{}", refused.message);
+    assert_eq!(at, before);
+}
