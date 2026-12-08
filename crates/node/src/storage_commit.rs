@@ -3122,8 +3122,13 @@ pub(super) fn recover_ordered_commit_journal(store: &NodeStore) -> io::Result<()
     if store.read_ordered_commit_journal_raw()?.is_none() {
         return Ok(());
     }
-    // Lease before commit lock: replaying a journal opens the redb writer.
-    let _store_lease = store.transactional_store_lease()?;
+    // Redb before commit lock: replaying a journal opens the redb writer, in
+    // a non-transactional mode too (`transactional_storage_configured`), where
+    // `transactional_store_lease` returns `None`. Held until the lock drops.
+    let _store_lease = match store.transactional_store_lease()? {
+        Some(lease) => Some(lease),
+        None => store.configured_transactional_store()?,
+    };
     let commit_lock = store.lock_ordered_commit()?;
     recover_ordered_commit_journal_locked(store, &commit_lock)
 }

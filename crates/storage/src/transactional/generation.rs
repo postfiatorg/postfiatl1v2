@@ -440,6 +440,22 @@ impl NodeStore {
             .flatten()
     }
 
+    /// The store [`Self::transactional_storage_configured`] opens, in any
+    /// backend mode, or `None` when the database file does not exist. Held
+    /// before `.ordered-commit.lock` by callers whose work under the lock
+    /// asks `transactional_storage_configured` in a mode where
+    /// [`Self::transactional_store_lease`] returns `None`.
+    pub fn configured_transactional_store(&self) -> io::Result<Option<Arc<TransactionalStore>>> {
+        if let Some(store) = self.live_transactional_store() {
+            return Ok(Some(store));
+        }
+        let directory = self.transactional_database_directory()?;
+        if !directory.join(TRANSACTIONAL_DATABASE_FILE).exists() {
+            return Ok(None);
+        }
+        Ok(Some(self.transactional_store()?))
+    }
+
     pub fn transactional_storage_configured(&self) -> io::Result<bool> {
         if let Some(store) = self.live_transactional_store() {
             store.meta()?;
