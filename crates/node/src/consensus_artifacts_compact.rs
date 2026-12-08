@@ -926,4 +926,125 @@ mod tests {
         };
         assert_refused_before_any_signature(&valid, &reasons, verify);
     }
+
+    const DIFFERS_FROM_PRECOMMIT: &str = "profile block differs from its signed precommit";
+
+    /// A profile block certificate made from its commit's precommit QC, as
+    /// `check_precommit_reference` expects it. Only the structure is checked
+    /// there; the QC's signatures are verified with the commit elsewhere.
+    fn profile_reference() -> (
+        Vec<String>,
+        ValidatorRegistry,
+        BlockCertificate,
+        postfiat_types::ConsensusV2Commit,
+    ) {
+        let block = CompactBlock::new();
+        let registry = block.registry();
+        let root = validator_registry_root(&registry, &block.validators).unwrap();
+        let vote_set = CompactVoteSet {
+            kind: CompactVoteSetKind::Precommit,
+            committee_root: hex_to_bytes(&root).unwrap().try_into().unwrap(),
+            committee_size: COMMITTEE_SIZE as u16,
+            votes: [0u16, 1, 3]
+                .into_iter()
+                .map(|signer_position| CompactVote {
+                    signer_position,
+                    scheme: SignatureScheme::MlDsa65,
+                    signature: vec![0; SignatureScheme::MlDsa65.signature_len()],
+                })
+                .collect(),
+        };
+        let domain = serde_json::json!({
+            "schema": "postfiat-consensus-domain-v2", "chain_id": block.genesis.chain_id,
+            "genesis_hash": "a".repeat(96), "protocol_version": 1, "committee_epoch": 1,
+            "committee_root": root,
+        });
+        let qc = serde_json::json!({
+            "schema": postfiat_types::CONSENSUS_V2_QC_SCHEMA, "domain": domain,
+            "round": {"height": BLOCK_HEIGHT, "view": 0}, "phase": "precommit",
+            "validators": block.validators, "quorum": QUORUM,
+            "vote_set": serde_json::to_value(CertificateVotes::<postfiat_types::ConsensusV2Vote>::Compact { vote_set }).unwrap()["vote_set"],
+            "certificate_id": "c".repeat(96),
+        });
+        let commit = serde_json::from_value(serde_json::json!({
+            "schema": postfiat_types::CONSENSUS_V2_COMMIT_SCHEMA,
+            "proposal": {
+                "schema": "postfiat-consensus-proposal-v2", "domain": domain,
+                "round": {"height": BLOCK_HEIGHT, "view": 0},
+                "block": {"height": BLOCK_HEIGHT, "block_id": "b".repeat(96),
+                    "parent_block_id": block.parent_hash, "payload_hash": "e".repeat(96),
+                    "state_root": block.state_root},
+                "proposer": "validator-3",
+                "signature": {"algorithm_id": "", "signer": "validator-3", "public_key_hex": "", "signature_hex": ""},
+            },
+            "prepare_qc": qc, "precommit_qc": qc,
+        }))
+        .unwrap();
+        let certificate = BlockCertificate {
+            validators: block.validators.clone(),
+            quorum: QUORUM,
+            registry_root: root,
+            votes: CertificateVotes::Precommit {
+                precommit: precommit_reference(&commit).unwrap(),
+            },
+        };
+        (block.validators, registry, certificate, commit)
+    }
+
+    #[test]
+    fn profile_certificate_refuses_a_reference_its_precommit_does_not_sign() {
+        let (validators, registry, certificate, commit) = profile_reference();
+        let id = commit.precommit_qc.certificate_id.clone();
+        let check = |certificate: &BlockCertificate,
+                     id: &str,
+                     commit: Option<&postfiat_types::ConsensusV2Commit>| {
+            check_precommit_reference(certificate, id, commit, &registry, &validators)
+                .map_err(|e| e.to_string())
+        };
+        check(&certificate, &id, Some(&commit)).unwrap();
+        assert_eq!(
+            check(&certificate, &id, None).unwrap_err(),
+            "profile block requires finality commit"
+        );
+        type Change =
+            fn(&mut BlockCertificate, &mut String, &mut postfiat_types::ConsensusV2Commit);
+        let rows: [(&str, Change); 7] = [
+            ("a reference to another block's precommit", |c, _, _| {
+                let CertificateVotes::Precommit { precommit } = &mut c.votes else {
+                    unreachable!()
+                };
+                precommit.certificate_id = "d".repeat(96);
+            }),
+            (
+                "a block certificate id other than its precommit's",
+                |_, id, _| *id = "d".repeat(96),
+            ),
+            ("a changed registry root", |c, _, _| {
+                c.registry_root = "0".repeat(96)
+            }),
+            ("a changed validator list", |c, _, _| {
+                c.validators[3] = "validator-9".into()
+            }),
+            ("a precommit signed by another roster", |_, _, commit| {
+                commit.precommit_qc.validators[3] = "validator-9".into()
+            }),
+            ("a quorum other than the roster's", |c, _, commit| {
+                c.quorum = QUORUM + 1;
+                commit.precommit_qc.quorum = QUORUM + 1;
+            }),
+            ("a quorum other than the precommit's", |_, _, commit| {
+                commit.precommit_qc.quorum = QUORUM + 1
+            }),
+        ];
+        for (row, change) in rows {
+            let (mut certificate, mut id, mut commit) =
+                (certificate.clone(), id.clone(), commit.clone());
+            change(&mut certificate, &mut id, &mut commit);
+            assert_eq!(
+                check(&certificate, &id, Some(&commit)).unwrap_err(),
+                DIFFERS_FROM_PRECOMMIT,
+                "{row}"
+            );
+        }
+    }
 }
