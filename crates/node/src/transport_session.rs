@@ -130,15 +130,19 @@ fn unix_ms_now() -> u64 {
 /// The memory is per responder process: a process that restarts within the
 /// window can accept a still-valid copy once more. That costs one reply
 /// signature per restart and gives the sender no session.
+///
+/// `pruned_through_ms` is the largest expiry actually pruned. Every hello
+/// whose expiry is at or below it is refused, so an id that was pruned can
+/// never be admitted again, whatever the scheduling of threads or a backward
+/// step of the clock. The watermark follows real hello times, not the
+/// responder's clock: a forward step of that clock refuses hellos only while
+/// the clock is wrong.
 struct Seen {
     ids: HashSet<String>,
     expiry: BTreeSet<(u64, String)>,
     /// Per peer: credit in nanoseconds and the monotonic time it was counted.
     buckets: HashMap<String, (u64, Instant)>,
-    /// The largest wall time seen. Pruning and the window check use at least
-    /// this, so an id pruned by any thread, or before a backward clock step,
-    /// can never be admitted again.
-    high_water_ms: u64,
+    pruned_through_ms: u64,
     max: usize,
     burst: u64,
 }
@@ -149,7 +153,7 @@ impl Seen {
             ids: HashSet::new(),
             expiry: BTreeSet::new(),
             buckets: HashMap::new(),
-            high_water_ms: 0,
+            pruned_through_ms: 0,
             max,
             burst: HELLO_RATE_BURST,
         }
@@ -159,23 +163,21 @@ impl Seen {
         self.burst.saturating_mul(HELLO_COST_NS)
     }
 
-    /// Advances the high-water clock, drops expired ids and buckets that are
-    /// full again, and returns the effective time.
-    fn forget_expired(&mut self, now_ms: u64, mono: Instant) -> u64 {
-        self.high_water_ms = self.high_water_ms.max(now_ms);
-        let now_ms = self.high_water_ms;
+    /// Drops expired ids, raising the watermark, and buckets that are full
+    /// again.
+    fn forget_expired(&mut self, now_ms: u64, mono: Instant) {
         while let Some(first) = self.expiry.first().filter(|(at, _)| *at < now_ms).cloned() {
+            self.pruned_through_ms = self.pruned_through_ms.max(first.0);
             self.expiry.remove(&first);
             self.ids.remove(&first.1);
         }
         let capacity = self.capacity_ns();
         self.buckets
             .retain(|_, (credit, last)| refilled(*credit, *last, mono, capacity) < capacity);
-        now_ms
     }
 
-    /// Refuses a hello outside the window by the effective time, or one
-    /// already admitted.
+    /// Refuses a hello whose window is already pruned, or one already
+    /// admitted.
     fn refuse_seen(
         &mut self,
         id: &str,
@@ -183,9 +185,13 @@ impl Seen {
         now_ms: u64,
         mono: Instant,
     ) -> Result<(), String> {
-        let now_ms = self.forget_expired(now_ms, mono);
-        if sent_ms.saturating_add(HELLO_MAX_SKEW_MS) < now_ms {
-            return Err(outside_window(sent_ms, now_ms));
+        self.forget_expired(now_ms, mono);
+        if sent_ms.saturating_add(HELLO_MAX_SKEW_MS) <= self.pruned_through_ms {
+            return Err(format!(
+                "validator session hello sent at {sent_ms} ms is outside the window: \
+                 this node has pruned hellos through {} ms",
+                self.pruned_through_ms
+            ));
         }
         if self.ids.contains(id) {
             return Err("validator session hello replayed".into());
@@ -734,7 +740,7 @@ mod tests {
         let error = seen
             .admit("validator-0", "h", t, t + HELLO_MAX_SKEW_MS, m)
             .unwrap_err();
-        assert!(error.contains("from this node's clock"), "{error}");
+        assert!(error.contains("outside the window"), "{error}");
         assert!(seen.ids.is_empty());
     }
 
@@ -748,11 +754,30 @@ mod tests {
         // The wall clock steps back to inside the window of `h`.
         let stepped = t + 1_000;
         let error = seen.refuse_seen("h", t, stepped, m).unwrap_err();
-        assert!(error.contains("from this node's clock"), "{error}");
+        assert!(error.contains("outside the window"), "{error}");
         let error = seen
             .admit("validator-0", "h", t, stepped, m + ms(1))
             .unwrap_err();
-        assert!(error.contains("from this node's clock"), "{error}");
+        assert!(error.contains("outside the window"), "{error}");
+    }
+
+    #[test]
+    fn forward_clock_step_then_correction_accepts_new_hellos() {
+        let mut seen = Seen::new(HELLO_SEEN_MAX);
+        let (t, m) = (1_000_000, Instant::now());
+        seen.admit("validator-0", "h", t, t, m).unwrap();
+        // The clock is an hour ahead: `h` is pruned.
+        let wrong = t + 3_600_000;
+        seen.refuse_seen("other", wrong, wrong, m).unwrap();
+        assert!(seen.ids.is_empty(), "`h` was pruned");
+        // Corrected: a new hello is accepted, the copy of `h` is not.
+        let corrected = t + 5_000;
+        seen.admit("validator-0", "new", corrected, corrected, m + ms(1))
+            .unwrap();
+        let error = seen
+            .admit("validator-0", "h", t, corrected, m + ms(2))
+            .unwrap_err();
+        assert!(error.contains("outside the window"), "{error}");
     }
 
     #[test]
