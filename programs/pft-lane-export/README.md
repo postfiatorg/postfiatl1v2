@@ -8,10 +8,12 @@ It has its own key. The pfUSDC egress program (`programs/pfusdc-egress`) binds a
 
 `elf/pft-lane-export-program` and `program-info.json` are the program's identity:
 
-- ELF sha256: `a4a8e0218ee866aff90d512d41c5d68154b5b7d5ecef06238c9c515dd689d434`
-- Verifying key: `0x0015bf5094c21c5b6d40e97af3a8affedcdb862ebbd35d70a055ae3c2259ef1f`
+- ELF sha256: `36e83387bc96640dc2eeb84847fff3cf468ad5f30cc595310d7745525d4b9446`
+- Verifying key: `0x009a5d67624d8e6b1cac8aac230591e55f2d8486e33f339730340a325933bfb1`
 
 `releases.json` records how they were produced, the latest release last:
+
+- **Main refresh (`999cfb821`):** `pft-lane-export-identity` runs [48012258410](https://github.com/postfiatorg/postfiatl1v2/actions/runs/48012258410) and [48012312884](https://github.com/postfiatorg/postfiatl1v2/actions/runs/48012312884) (both `workflow_dispatch`) at `999cfb821`. The guest's own statement did not change. The identity moved because merges after the last record changed crates the guest links, first seen on the push run for `911b06d22` (#567, `crates/types`). Both hosted builds produced the same ELF and key.
 
 - **Main refresh (`1d01597dc`):** `pft-lane-export-identity` runs [47800595647](https://github.com/postfiatorg/postfiatl1v2/actions/runs/47800595647) (`push`) and [47803252821](https://github.com/postfiatorg/postfiatl1v2/actions/runs/47803252821) (`workflow_dispatch`) at `1d01597dc`. The guest's statement changed: #547 passes the genesis `compact_vote_activation_height` to the finality check (`verify_pftl_finality_segment_at` in `crates/pft_lane_proofs`), so the guest accepts compact certificates from that height. Linked crate merges #556, #571, #565 and #568 moved the ELF again; #565 also patches `imbl-sized-chunks` to `third_party/imbl-sized-chunks` in the guest's `Cargo.toml`. All four clean-tree builds agreed byte-for-byte. No proof has been generated and no verifier pins any lane export key.
 
