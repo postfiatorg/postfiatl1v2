@@ -1008,12 +1008,18 @@ mod tests {
         );
         type Change =
             fn(&mut BlockCertificate, &mut String, &mut postfiat_types::ConsensusV2Commit);
-        let rows: [(&str, Change); 7] = [
+        let rows: [(&str, Change); 8] = [
             ("a reference to another block's precommit", |c, _, _| {
                 let CertificateVotes::Precommit { precommit } = &mut c.votes else {
                     unreachable!()
                 };
                 precommit.certificate_id = "d".repeat(96);
+            }),
+            ("a reference with other signer positions", |c, _, _| {
+                let CertificateVotes::Precommit { precommit } = &mut c.votes else {
+                    unreachable!()
+                };
+                precommit.signer_positions.reverse();
             }),
             (
                 "a block certificate id other than its precommit's",
