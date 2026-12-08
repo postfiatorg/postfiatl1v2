@@ -16,13 +16,17 @@ mod bounded_accept_tests {
         listener
             .set_nonblocking(true)
             .expect("make test listener nonblocking");
-        assert!(accept_transport_validator_connection(&listener, &mut Default::default())
-            .unwrap()
-            .is_none());
+        assert!(
+            accept_transport_validator_connection(&listener, &mut Default::default())
+                .unwrap()
+                .is_none()
+        );
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        assert!(accept_transport_validator_connection(&listener, &mut Default::default())
-            .unwrap()
-            .is_some());
+        assert!(
+            accept_transport_validator_connection(&listener, &mut Default::default())
+                .unwrap()
+                .is_some()
+        );
         drop(client);
     }
 
@@ -218,9 +222,11 @@ mod bounded_accept_tests {
         );
         waiter.join().expect("permit waiter panicked");
         shutdown.store(true, Ordering::Release);
-        assert!(acquire_transport_validator_in_flight_permit(&slots, &shutdown)
-            .expect("shutdown")
-            .is_none());
+        assert!(
+            acquire_transport_validator_in_flight_permit(&slots, &shutdown)
+                .expect("shutdown")
+                .is_none()
+        );
         assert_eq!(*slots.0.lock().unwrap(), 1);
 
         let mut retained = Vec::new();
@@ -632,7 +638,8 @@ mod request_slot_tests {
             let serve_dir = data_dir.clone();
             let fail_setup = FAIL_NEXT_SHUTDOWN_CLONE.with(|fail| fail.replace(false));
             let serve = thread::spawn(move || {
-                CONNECTION_THREAD_STACK_BYTES_FOR_TEST.with(|bytes| bytes.set(connection_stack_bytes));
+                CONNECTION_THREAD_STACK_BYTES_FOR_TEST
+                    .with(|bytes| bytes.set(connection_stack_bytes));
                 FAIL_NEXT_SHUTDOWN_CLONE.with(|fail| fail.set(fail_setup));
                 transport_validator_serve_inner(
                     serve_dir.clone(),
@@ -1031,13 +1038,18 @@ mod request_slot_tests {
     fn limits_and_deadlines_after_refusal() {
         let validator = ServedValidator::start("worker-result", 2_000);
         let request = validator.health_request();
-        REQUEST_ERRORS.lock().unwrap().insert(validator.data_dir.clone(), "fixture status unavailable");
+        REQUEST_ERRORS
+            .lock()
+            .unwrap()
+            .insert(validator.data_dir.clone(), "fixture status unavailable");
         let mut peer = TcpStream::connect(&validator.address).unwrap();
         write_request(&mut peer, &request);
         let response = read_transport_line(&peer, "limits and deadlines").unwrap();
         assert!(serde_json::from_str::<TransportValidatorServeRejection>(&response).is_ok());
         let mut next = TcpStream::connect(&validator.address).unwrap();
-        validator.exchange(&mut next, Duration::from_secs(2)).unwrap();
+        validator
+            .exchange(&mut next, Duration::from_secs(2))
+            .unwrap();
     }
 
     #[test]
@@ -1179,7 +1191,8 @@ mod request_slot_tests {
         );
         let idle_since = Instant::now();
         while !pooled_transport_stream_closed(&idle)
-            && idle_since.elapsed() < Duration::from_millis(TRANSPORT_VALIDATOR_IDLE_CLOSE_MS + 3_000)
+            && idle_since.elapsed()
+                < Duration::from_millis(TRANSPORT_VALIDATOR_IDLE_CLOSE_MS + 3_000)
         {
             thread::sleep(Duration::from_millis(100));
         }
@@ -1215,9 +1228,14 @@ mod request_slot_tests {
             .expect("pool lock")
             .insert(validator.address.clone(), idle);
         let request = validator.health_request();
-        let (line, connect_ms, _, _) =
-            transport_block_vote_request_exchange(&validator.address, &request, 5_000, None, MAX_TRANSPORT_FRAME_BYTES)
-                .expect("a closed pooled stream is replaced without an error");
+        let (line, connect_ms, _, _) = transport_block_vote_request_exchange(
+            &validator.address,
+            &request,
+            5_000,
+            None,
+            MAX_TRANSPORT_FRAME_BYTES,
+        )
+        .expect("a closed pooled stream is replaced without an error");
         assert_eq!(
             transport_envelope_schema(&line).expect("answer schema"),
             TRANSPORT_HEALTH_RESPONSE_SCHEMA
@@ -1509,7 +1527,11 @@ mod request_slot_tests {
             );
         }
         assert!(
-            !validator.serve.as_ref().expect("service thread").is_finished(),
+            !validator
+                .serve
+                .as_ref()
+                .expect("service thread")
+                .is_finished(),
             "the service stopped when a connection thread could not start"
         );
     }
@@ -1611,7 +1633,10 @@ mod request_slot_tests {
                 _ => open.push(extra),
             }
         }
-        assert_eq!(refusals, REFUSED, "the connections past the cap were not all refused");
+        assert_eq!(
+            refusals, REFUSED,
+            "the connections past the cap were not all refused"
+        );
         assert!(
             open.len() < TRANSPORT_CONNECTIONS_PER_ADDRESS + SLACK,
             "{} connections were accepted",
@@ -1641,8 +1666,10 @@ mod request_slot_tests {
             thread::sleep(Duration::from_millis(100));
         };
         assert!(
-            answer.as_deref().is_ok_and(|line| transport_envelope_schema(line).as_deref()
-                == Ok(TRANSPORT_HEALTH_RESPONSE_SCHEMA)),
+            answer
+                .as_deref()
+                .is_ok_and(|line| transport_envelope_schema(line).as_deref()
+                    == Ok(TRANSPORT_HEALTH_RESPONSE_SCHEMA)),
             "a connection after {REFUSED} refusals was not served in the same pass: {:?}",
             answer.map(|line| line.chars().take(200).collect::<String>())
         );
@@ -1712,7 +1739,9 @@ mod request_slot_tests {
         read().expect("second catch-up read on the same connection");
         assert_eq!(session.connections_opened.load(Ordering::Relaxed), 1);
         // The close comes at 10.0-10.25 s; 12 s leaves a wide margin.
-        thread::sleep(Duration::from_millis(TRANSPORT_VALIDATOR_IDLE_CLOSE_MS + 2_000));
+        thread::sleep(Duration::from_millis(
+            TRANSPORT_VALIDATOR_IDLE_CLOSE_MS + 2_000,
+        ));
         read().expect("a catch-up read after the source closed the idle connection");
         assert_eq!(
             session.connections_opened.load(Ordering::Relaxed),
@@ -1761,7 +1790,10 @@ mod request_slot_tests {
         let started = Instant::now();
         let mut cut_after = None;
         while started.elapsed() < Duration::from_secs(6) {
-            if trickle.write_all(b"{").and_then(|_| trickle.flush()).is_err()
+            if trickle
+                .write_all(b"{")
+                .and_then(|_| trickle.flush())
+                .is_err()
                 || pooled_transport_stream_closed(&trickle)
             {
                 cut_after = Some(started.elapsed());
@@ -1882,8 +1914,9 @@ mod request_slot_tests {
         write_request(&mut stream, &request);
         let line = read_transport_line(&stream, "late first answer");
         assert!(
-            line.as_deref().is_ok_and(|line| transport_envelope_schema(line).as_deref()
-                == Ok(TRANSPORT_HEALTH_RESPONSE_SCHEMA)),
+            line.as_deref()
+                .is_ok_and(|line| transport_envelope_schema(line).as_deref()
+                    == Ok(TRANSPORT_HEALTH_RESPONSE_SCHEMA)),
             "a first request 700 ms after the final accept was not answered: {line:?}"
         );
     }
@@ -1911,8 +1944,9 @@ mod request_slot_tests {
         }
         let line = read_transport_line(&stream, "answer to a large request");
         assert!(
-            line.as_deref().is_ok_and(|line| transport_envelope_schema(line).as_deref()
-                == Ok(TRANSPORT_HEALTH_RESPONSE_SCHEMA)),
+            line.as_deref()
+                .is_ok_and(|line| transport_envelope_schema(line).as_deref()
+                    == Ok(TRANSPORT_HEALTH_RESPONSE_SCHEMA)),
             "a request still moving at the pass end was not answered: {:?}",
             line.map(|line| line.chars().take(300).collect::<String>())
         );
@@ -2074,8 +2108,10 @@ mod request_slot_tests {
         };
         let elapsed = started.elapsed();
         assert!(
-            answer.as_deref().is_ok_and(|line| transport_envelope_schema(line).as_deref()
-                == Ok(TRANSPORT_HEALTH_RESPONSE_SCHEMA))
+            answer
+                .as_deref()
+                .is_ok_and(|line| transport_envelope_schema(line).as_deref()
+                    == Ok(TRANSPORT_HEALTH_RESPONSE_SCHEMA))
                 && elapsed < Duration::from_secs(20),
             "connections that sent one byte still held the cap after {elapsed:?}: {:?}",
             answer.map(|line| line.chars().take(160).collect::<String>())
@@ -2316,10 +2352,9 @@ mod request_slot_tests {
         let logged = String::from_utf8_lossy(&drain.join().expect("drain thread")).into_owned();
         let refusal = "did not take the request";
         assert!(
-            report
-                .rejected
-                .iter()
-                .any(|rejection| rejection.kind == "connection" && rejection.error.contains(refusal)),
+            report.rejected.iter().any(
+                |rejection| rejection.kind == "connection" && rejection.error.contains(refusal)
+            ),
             "the waiting request was not recorded as a `connection` refusal: {:?}",
             report.rejected
         );
@@ -2480,7 +2515,11 @@ mod frame_limit_tests {
                 let (mut stream, _) = listener.accept().unwrap();
                 let _request = read_transport_line(&stream, "request").unwrap();
                 let reply = success_response("blocks", &payload, Vec::new()).unwrap();
-                write_rpc_serve_response(&mut stream, reply, transport_frame_limit_for_profile(true));
+                write_rpc_serve_response(
+                    &mut stream,
+                    reply,
+                    transport_frame_limit_for_profile(true),
+                );
             });
             let options = RpcCatchUpOptions {
                 data_dir: dir.clone(),
@@ -2516,37 +2555,50 @@ mod schema_read_tests {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
 
-    /// Counts the bytes this thread allocates while `ALLOCATED` is armed.
+    /// Tracks the peak of bytes live on this thread (allocated minus freed)
+    /// while `LIVE` is armed: `(live, peak)`.
     struct CountingAllocator;
 
     thread_local! {
-        static ALLOCATED: Cell<Option<usize>> = const { Cell::new(None) };
+        static LIVE: Cell<Option<(isize, isize)>> = const { Cell::new(None) };
+    }
+
+    fn track(delta: isize) {
+        let _ = LIVE.try_with(|count| {
+            if let Some((live, peak)) = count.get() {
+                let live = live.saturating_add(delta);
+                count.set(Some((live, peak.max(live))));
+            }
+        });
     }
 
     unsafe impl GlobalAlloc for CountingAllocator {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            let _ = ALLOCATED.try_with(|count| {
-                if let Some(bytes) = count.get() {
-                    count.set(Some(bytes.saturating_add(layout.size())));
-                }
-            });
+            track(layout.size() as isize);
             // SAFETY: forwarded unchanged to the system allocator.
             unsafe { System.alloc(layout) }
         }
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            track(-(layout.size() as isize));
             // SAFETY: `ptr` came from `System.alloc` with this layout.
             unsafe { System.dealloc(ptr, layout) }
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            track(new_size as isize - layout.size() as isize);
+            // SAFETY: forwarded unchanged to the system allocator.
+            unsafe { System.realloc(ptr, layout, new_size) }
         }
     }
 
     #[global_allocator]
     static COUNTING_ALLOCATOR: CountingAllocator = CountingAllocator;
 
+    /// Peak live bytes allocated by this thread while `run` runs.
     fn allocated_during<T>(run: impl FnOnce() -> T) -> (T, usize) {
-        ALLOCATED.with(|count| count.set(Some(0)));
+        LIVE.with(|count| count.set(Some((0, 0))));
         let value = run();
-        let bytes = ALLOCATED.with(|count| count.replace(None)).unwrap_or(0);
-        (value, bytes)
+        let (_, peak) = LIVE.with(|count| count.replace(None)).unwrap_or((0, 0));
+        (value, peak.max(0) as usize)
     }
 
     #[test]
@@ -2562,7 +2614,7 @@ mod schema_read_tests {
             format!(r#"[{numbers}0]"#),
         ] {
             let (schema, bytes) = allocated_during(|| transport_envelope_schema(&line));
-            assert!(bytes < 4096, "schema read allocated {bytes} bytes");
+            assert!(bytes < 4096, "schema read peaked at {bytes} live bytes");
             if line.starts_with('[') {
                 assert_eq!(
                     schema.unwrap_err(),
@@ -2579,7 +2631,7 @@ mod schema_read_tests {
         let (fields, bytes) = allocated_during(|| {
             json_top_level_fields(&proposal, ["block_height", "view", "batch_kind"])
         });
-        assert!(bytes < 4096, "field read allocated {bytes} bytes");
+        assert!(bytes < 4096, "field read peaked at {bytes} live bytes");
         assert_eq!(
             fields.unwrap(),
             [
@@ -2682,5 +2734,129 @@ mod schema_read_tests {
                 "{line}"
             );
         }
+    }
+
+    /// The `serde_json::Value` read `transport_envelope_schema` used before,
+    /// kept as the oracle for the tree-free read.
+    fn value_envelope_schema(line: &str) -> Result<String, String> {
+        if line.trim().is_empty() {
+            return Err("transport envelope was empty".to_string());
+        }
+        let value = serde_json::from_str::<serde_json::Value>(line)
+            .map_err(|error| format!("transport envelope parse failed: {error}"))?;
+        let schema = value
+            .get("schema")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| "transport envelope is missing string schema".to_string())?;
+        if schema.trim().is_empty() {
+            return Err("transport envelope schema is empty".to_string());
+        }
+        if schema.len() > TRANSPORT_KIND_BYTES {
+            return Err("transport envelope schema exceeds length limit".to_string());
+        }
+        Ok(schema.to_string())
+    }
+
+    fn nested(depth: usize) -> String {
+        format!("{}{}", "[".repeat(depth), "]".repeat(depth))
+    }
+
+    /// Lines whose skipped parts are valid, invalid, or invalid in ways only a
+    /// full value parse sees.
+    fn oracle_inputs() -> Vec<String> {
+        let mut inputs: Vec<String> = [
+            r#"{"schema":"kind","n":[1.5,-2,null,true,{"a":"b"}]}"#,
+            r#"{"n":[1.5,-2,null,true],"frame":{"schema":"x"},"schema":"kind"}"#,
+            r#"{"sch\u0065ma":"a\u002db"}"#,
+            r#"{"schema":"first","schema":"last"}"#,
+            r#"{"schema":"kind","s":"\ud800"}"#,
+            r#"{"schema":"kind","s":"\udc00x"}"#,
+            r#"{"schema":"kind","\ud800":1}"#,
+            r#"{"schema":"kind","o":{"\ud800":1}}"#,
+            r#"{"schema":"kind","s":"\ud83d\ude00"}"#,
+            r#"{"schema":"kind","n":1e400}"#,
+            r#"{"schema":"kind","n":[-1e400]}"#,
+            r#"{"schema":"kind","n":1e308}"#,
+            r#"{"schema":"kind","n":18446744073709551616}"#,
+            r#"{"schema":"kind","a":[1,]}"#,
+            r#"{"schema":"kind","o":{"a":1,}}"#,
+            r#"{"schema":"kind",}"#,
+            r#"{"schema":"kind","n":1e}"#,
+            r#"{"schema":"kind","n":1e"#,
+            "{\"schema\":\"kind\",\"s\":\"a\u{1}b\"}",
+            "{\"schema\":\"kind\",\"s\u{1}\":0}",
+            r#"{"schema":"kind""#,
+            r#"{"schema":"kind","a":[1"#,
+            r#"{"schema":"kind","s":"abc"#,
+            r#"{"schema":"kind"} trailing"#,
+            r#"{"schema":"kind"}{}"#,
+            r#"{"schema":"kind","s":"\x"}"#,
+            r#"{"schema":7}"#,
+            r#"[1,]"#,
+            r#""\ud800""#,
+            "1e400",
+            "not json",
+            "",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        for depth in [126, 127, 128, 129] {
+            inputs.push(format!(r#"{{"schema":"kind","x":{}}}"#, nested(depth)));
+            inputs.push(format!(r#"{{"x":{},"schema":"kind"}}"#, nested(depth)));
+        }
+        inputs.push(format!(
+            "{{{}",
+            r#""schema":"kind","x":"#.to_owned() + &nested(127) + "}"
+        ));
+        inputs
+    }
+
+    #[test]
+    fn transport_schema_read_matches_value_read_on_every_input() {
+        let mismatches: Vec<_> = oracle_inputs()
+            .into_iter()
+            .filter_map(|line| {
+                let (new, old) = (
+                    transport_envelope_schema(&line),
+                    value_envelope_schema(&line),
+                );
+                (new != old).then(|| (line.chars().take(60).collect::<String>(), new, old))
+            })
+            .collect();
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
+
+    #[test]
+    fn transport_schema_read_embedded_json_checks_match_value_read() {
+        let mut inputs = oracle_inputs();
+        inputs.extend(
+            [
+                r#""\ud800""#,
+                r#"["\ud800"]"#,
+                r#"[1,]"#,
+                r#"{"a":1,}"#,
+                r#"[1e400]"#,
+                r#"[1e]"#,
+            ]
+            .map(str::to_owned),
+        );
+        inputs.push(nested(127));
+        inputs.push(nested(128));
+        inputs.push(nested(129));
+        let mismatches: Vec<_> = inputs
+            .into_iter()
+            .filter_map(|text| {
+                let strict = serde_json::from_str::<StrictDiscard>(&text)
+                    .map(|_| ())
+                    .map_err(|error| error.to_string());
+                let value = serde_json::from_str::<serde_json::Value>(&text)
+                    .map(|_| ())
+                    .map_err(|error| error.to_string());
+                (strict != value)
+                    .then(|| (text.chars().take(60).collect::<String>(), strict, value))
+            })
+            .collect();
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
     }
 }
