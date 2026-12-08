@@ -332,3 +332,180 @@ fn fastpay_block_state_root_ignores_local_vote_order() -> io::Result<()> {
     crate::keyed_ledger::forget_test_parent(&fixture.dir)?;
     Ok(())
 }
+
+fn wal_crc32c(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFF_u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0x82F6_3B78 & (crc & 1).wrapping_neg());
+        }
+    }
+    !crc
+}
+
+/// Rewrite the speculative WAL (12-byte header, CBOR effect) with reversed votes.
+fn reverse_journal_votes(dir: &Path) -> io::Result<bool> {
+    use serde_cbor::Value;
+    let path = dir.join(crate::lifecycle_queries::FASTPAY_SPECULATIVE_WAL_FILE);
+    if !path.exists() {
+        return Ok(false);
+    }
+    fn field<'a>(value: &'a mut Value, key: &str) -> &'a mut Value {
+        let Value::Map(map) = value else {
+            panic!("CBOR map expected")
+        };
+        map.get_mut(&Value::Text(key.into())).expect(key)
+    }
+    let bytes = std::fs::read(&path)?;
+    let (mut offset, mut out) = (0, Vec::new());
+    while offset < bytes.len() {
+        let len = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().unwrap()) as usize;
+        let mut effect: Value = serde_cbor::from_slice(&bytes[offset + 12..offset + 12 + len])
+            .map_err(io::Error::other)?;
+        let certificate = field(field(field(&mut effect, "fence"), "certificate"), "certificate");
+        let Value::Array(votes) = field(certificate, "votes") else {
+            panic!("votes array expected")
+        };
+        votes.reverse();
+        let payload = serde_cbor::to_vec(&effect).map_err(io::Error::other)?;
+        out.extend_from_slice(&bytes[offset..offset + 4]);
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&wal_crc32c(&payload).to_le_bytes());
+        out.extend_from_slice(&payload);
+        offset += 12 + len;
+    }
+    std::fs::write(&path, out)?;
+    Ok(true)
+}
+
+/// A node that held the payment with another vote order adopts the block's
+/// copy, keeps it across a restart and agrees with the proposer's state root.
+#[test]
+fn fastpay_fence_adopted_in_another_vote_order_survives_restart() -> io::Result<()> {
+    let fixture = fixture()?;
+    owned_apply_v3_typed(
+        NodeOptions { data_dir: fixture.dir.clone() },
+        fixture.reversed.clone(),
+        "validator-0",
+    )?;
+    let proposer = fixture.dir.clone();
+    let holder = fixture._tmp.path().join("holder");
+    super::fastpay_payment_safety::copy_fastpay_node_dir(&proposer, &holder);
+    // The holder stored the arrival order (as before canonical storage).
+    assert!(reverse_journal_votes(&holder)?, "speculative journal file");
+    let holder_store = NodeStore::new(&holder);
+    if !holder_store.transactional_storage_active()? {
+        let mut ledger = holder_store.read_ledger()?;
+        transfer_votes(ledger.fastpay_version_fences.last_mut().unwrap()).reverse();
+        holder_store.write_ledger(&ledger)?;
+    }
+    let held = crate::fastpay_recovery_node::read_fastpay_ledger(&holder_store)?;
+    let mut held_fence = held.fastpay_version_fences.last().unwrap().clone();
+    assert!(!is_sorted(transfer_votes(&mut held_fence)));
+
+    let faucet = read_transfer_key_file(&proposer, None)?;
+    let keys = read_validator_key_file(&proposer.join(VALIDATOR_KEYS_FILE))?;
+    let batch_file = proposer.join("anchor.batch.json");
+    create_transfer_batch(BatchTransferOptions {
+        data_dir: proposer.clone(),
+        key_file: None,
+        to: faucet.address.clone(),
+        amount: 1,
+        batch_file: batch_file.clone(),
+    })?;
+    let proposal_file = proposer.join("anchor.proposal.json");
+    let proposal = propose_batch(BatchProposalOptions {
+        data_dir: proposer.clone(),
+        verify_block_log: true,
+        batch_kind: Some(BATCH_KIND_TRANSPARENT.to_string()),
+        batch_file: batch_file.clone(),
+        proposal_file: proposal_file.clone(),
+        view: Some(0),
+        timeout_certificate_file: None,
+        key_file: None,
+        validator_id: None,
+    })?;
+    let mut block_fence = proposal.fastpay_pre_state_effects[0].clone();
+    assert!(is_sorted(transfer_votes(&mut block_fence)));
+    let mut vote_files = Vec::new();
+    for validator in keys.validators.iter().take(5) {
+        let vote_file = proposer.join(format!("{}.vote.json", validator.node_id));
+        create_block_vote(BlockVoteOptions {
+            data_dir: proposer.clone(),
+            verify_block_log: true,
+            key_file: proposer.join(VALIDATOR_KEYS_FILE),
+            validator_id: Some(validator.node_id.clone()),
+            batch_file: Some(batch_file.clone()),
+            proposal_file: Some(proposal_file.clone()),
+            timeout_certificate_file: None,
+            block_height: Some(proposal.block_height),
+            vote_file: vote_file.clone(),
+        })?;
+        vote_files.push(vote_file);
+    }
+    let certificate_file = proposer.join("anchor.certificate.json");
+    aggregate_verified_block_certificate(BlockCertificateOptions {
+        data_dir: proposer.clone(),
+        verify_block_log: true,
+        batch_file: Some(batch_file.clone()),
+        proposal_file: Some(proposal_file),
+        timeout_certificate_file: None,
+        block_height: Some(proposal.block_height),
+        vote_files,
+        certificate_file: certificate_file.clone(),
+    })?;
+    for dir in [&proposer, &holder] {
+        let receipts = apply_batch(ApplyBatchOptions {
+            data_dir: dir.clone(),
+            batch_file: batch_file.clone(),
+            certificate_file: Some(certificate_file.clone()),
+        })?;
+        assert!(receipts[0].accepted, "{receipts:?}");
+    }
+
+    // Restart: drop the cached parent and reopen the store.
+    #[cfg(feature = "keyed-ledger")]
+    crate::keyed_ledger::forget_test_parent(&holder)?;
+    let reopened = NodeStore::new(&holder);
+    let ledger = reopened.read_ledger()?;
+    assert_eq!(ledger.fastpay_fence(&block_fence.lock_id), Some(&block_fence));
+    assert_eq!(
+        crate::fastpay_recovery_node::read_fastpay_ledger(&reopened)?.fastpay_version_fences,
+        ledger.fastpay_version_fences
+    );
+    let root = |store: &NodeStore| -> io::Result<String> {
+        crate::lifecycle_queries::replicated_state_root_of_parts(
+            store,
+            &fixture.genesis,
+            &store.read_governance()?,
+            &store.read_ledger()?,
+            &store.read_shielded()?,
+            &store.read_bridge()?,
+        )
+    };
+    assert_eq!(root(&reopened)?, root(&fixture.store)?);
+    assert_eq!(reopened.read_chain_tip()?, fixture.store.read_chain_tip()?);
+
+    // The next block applies on the restarted node.
+    let next = holder.join("next.batch.json");
+    create_transfer_batch(BatchTransferOptions {
+        data_dir: holder.clone(),
+        key_file: None,
+        to: faucet.address,
+        amount: 1,
+        batch_file: next.clone(),
+    })?;
+    let receipts = apply_batch(ApplyBatchOptions {
+        data_dir: holder.clone(),
+        batch_file: next,
+        certificate_file: None,
+    })?;
+    assert!(receipts[0].accepted, "{receipts:?}");
+    #[cfg(feature = "keyed-ledger")]
+    {
+        crate::keyed_ledger::forget_test_parent(&holder)?;
+        crate::keyed_ledger::forget_test_parent(&proposer)?;
+    }
+    Ok(())
+}
