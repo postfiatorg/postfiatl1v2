@@ -50,7 +50,7 @@ fn select_quorum<T>(
 /// A new filing may choose its spelling: a collected signature is written in
 /// lower case, so an upper-case vote that decodes and verifies counts, as it
 /// does at execution. An existing filing is never rewritten.
-fn lower_case(signature: &mut String) {
+fn lower_case(signature: &mut str) {
     signature.make_ascii_lowercase();
 }
 

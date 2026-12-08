@@ -650,6 +650,7 @@ pub fn apply_fastpay_transfer_v3_outputs(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn settle_transfer_with_origin(
     ledger: &mut LedgerState,
     order: &postfiat_types::OwnedTransferOrder,
@@ -861,6 +862,7 @@ fn prepare_owned_transfer_with_cap_v2(
     prepare_fastpay_transfer(ledger, order, owner_pubkey_hex, cap_v2, false, None, None, postfiat_types::FastPayProfileRules::LEGACY).map(|(inputs, _)| inputs)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_fastpay_transfer(
     ledger: &LedgerState,
     order: &postfiat_types::OwnedTransferOrder,
@@ -1047,6 +1049,7 @@ pub fn apply_fastpay_unwrap_v3_outputs(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn settle_unwrap_with_origin(
     ledger: &mut LedgerState,
     order: &postfiat_types::OwnedUnwrapOrder,
@@ -1073,6 +1076,7 @@ fn unwrap_principal(amount: u64, asset: &str, fee: u64) -> Result<u64, OwnedTran
     if asset == OWNED_NATIVE_ASSET { amount.checked_add(fee).ok_or(OwnedTransferError::Overflow) } else { Ok(amount) }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn settle_fastpay_unwrap(
     ledger: &mut LedgerState, order: &postfiat_types::OwnedUnwrapOrder, owner_pubkey_hex: &str,
     cap_v2: bool, certified: bool, height: Option<u64>,
@@ -1164,6 +1168,7 @@ fn prepare_owned_unwrap(
     prepare_fastpay_unwrap(ledger, order, owner_pubkey_hex, false, None, postfiat_types::FastPayProfileRules::LEGACY)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_fastpay_unwrap(
     ledger: &LedgerState,
     order: &postfiat_types::OwnedUnwrapOrder,

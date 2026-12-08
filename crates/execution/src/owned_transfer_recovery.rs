@@ -473,6 +473,7 @@ pub fn validate_owned_transfer_v3_admission(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn validate_owned_transfer_v3_admission_with_fee_v1(
     ledger: &LedgerState,
     signed: &postfiat_types::SignedOwnedTransferOrderV3,
@@ -591,6 +592,7 @@ pub fn validate_owned_unwrap_v3_admission(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn validate_owned_unwrap_v3_admission_with_fee_v1(
     ledger: &LedgerState,
     signed: &postfiat_types::SignedOwnedUnwrapOrderV3,
