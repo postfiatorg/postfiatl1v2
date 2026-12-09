@@ -19,6 +19,9 @@ paths = []
 keywords = []
 
 [[docs]]
+path = "docs/research/comprehensive-research-request-report.md"
+
+[[docs]]
 path = "docs/status/OPEN-SOURCE-WHITEPAPER-CONFORMANCE-MATRIX-20260716.md"
 
 [[docs]]
