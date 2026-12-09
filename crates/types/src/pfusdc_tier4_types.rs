@@ -365,6 +365,41 @@ impl PfUsdcBeaconFinalityStateV1 {
 }
 
 /// Governance-pinned Arc light-client state for one route epoch.
+pub const MAX_PFUSDC_ARC_AUTHENTICATED_ROTATIONS: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PfUsdcArcValidatorRotationV1 {
+    pub block_height: u64,
+    pub block_hash: String,
+    pub validator_set_commitment_in: String,
+    pub validator_set_commitment_out: String,
+}
+
+impl PfUsdcArcValidatorRotationV1 {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.block_height == 0 {
+            return Err("pfUSDC Arc validator rotation has zero block height".to_string());
+        }
+        pfusdc_validate_hex_fields(&[
+            ("pfusdc_arc_rotation.block_hash", &self.block_hash, 64),
+            (
+                "pfusdc_arc_rotation.validator_set_commitment_in",
+                &self.validator_set_commitment_in,
+                64,
+            ),
+            (
+                "pfusdc_arc_rotation.validator_set_commitment_out",
+                &self.validator_set_commitment_out,
+                64,
+            ),
+        ])?;
+        if self.validator_set_commitment_in == self.validator_set_commitment_out {
+            return Err("pfUSDC Arc validator rotation must change validator set".to_string());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PfUsdcArcFinalityStateV1 {
     pub schema: String,
@@ -388,6 +423,13 @@ pub struct PfUsdcArcFinalityStateV1 {
     /// exactly as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_block_validator_set_commitment_in: Option<String>,
+    /// Bounded history of authenticated rotating blocks (`A -> B`) observed
+    /// under `vault_bridge_deposit_liveness_v1`, pinning exact `(block_height,
+    /// block_hash, in, out)` so a delayed second deposit from a rotating block
+    /// stays admissible even after a later `B -> B` block advances the head,
+    /// without allowing a retired validator set to forge arbitrary blocks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authenticated_rotations: Vec<PfUsdcArcValidatorRotationV1>,
 }
 
 impl PfUsdcArcFinalityStateV1 {
@@ -438,6 +480,17 @@ impl PfUsdcArcFinalityStateV1 {
                 commitment,
                 64,
             )])?;
+        }
+        if self.authenticated_rotations.len() > MAX_PFUSDC_ARC_AUTHENTICATED_ROTATIONS {
+            return Err("pfUSDC Arc finality state exceeds authenticated rotation limit".to_string());
+        }
+        let mut prev_height = 0_u64;
+        for rotation in &self.authenticated_rotations {
+            rotation.validate()?;
+            if rotation.block_height <= prev_height || rotation.block_height > self.latest_block_height {
+                return Err("pfUSDC Arc authenticated rotations must be strictly ordered and <= latest_block_height".to_string());
+            }
+            prev_height = rotation.block_height;
         }
         Ok(())
     }
@@ -517,6 +570,17 @@ impl PfUsdcArcFinalityStateV1 {
             if admit_settled_heights {
                 self.latest_block_validator_set_commitment_in =
                     Some(values.validator_set_commitment_in.clone());
+                if values.validator_set_commitment_in != values.validator_set_commitment_out {
+                    if self.authenticated_rotations.len() >= MAX_PFUSDC_ARC_AUTHENTICATED_ROTATIONS {
+                        self.authenticated_rotations.remove(0);
+                    }
+                    self.authenticated_rotations.push(PfUsdcArcValidatorRotationV1 {
+                        block_height: values.arc_block_height,
+                        block_hash: values.arc_block_hash.clone(),
+                        validator_set_commitment_in: values.validator_set_commitment_in.clone(),
+                        validator_set_commitment_out: values.validator_set_commitment_out.clone(),
+                    });
+                }
             }
             return self.validate();
         }
@@ -540,6 +604,21 @@ impl PfUsdcArcFinalityStateV1 {
                 return Err(
                     "pfUSDC Arc proof does not match the pinned block's validator-set transition"
                         .to_string(),
+                );
+            }
+            return Ok(());
+        }
+        if let Some(rotation) = self
+            .authenticated_rotations
+            .iter()
+            .find(|r| r.block_height == values.arc_block_height)
+        {
+            if values.arc_block_hash != rotation.block_hash
+                || values.validator_set_commitment_in != rotation.validator_set_commitment_in
+                || values.validator_set_commitment_out != rotation.validator_set_commitment_out
+            {
+                return Err(
+                    "pfUSDC Arc proof does not match the recorded rotating block".to_string(),
                 );
             }
             return Ok(());
@@ -587,6 +666,15 @@ impl PfUsdcArcFinalityStateV1 {
         pfusdc_append_hex(&mut out, 12, &self.validator_set_commitment)?;
         if let Some(commitment) = &self.latest_block_validator_set_commitment_in {
             pfusdc_append_hex(&mut out, 13, commitment)?;
+        }
+        if !self.authenticated_rotations.is_empty() {
+            pfusdc_append_u64(&mut out, 14, self.authenticated_rotations.len() as u64);
+            for rotation in &self.authenticated_rotations {
+                pfusdc_append_u64(&mut out, 15, rotation.block_height);
+                pfusdc_append_hex(&mut out, 16, &rotation.block_hash)?;
+                pfusdc_append_hex(&mut out, 17, &rotation.validator_set_commitment_in)?;
+                pfusdc_append_hex(&mut out, 18, &rotation.validator_set_commitment_out)?;
+            }
         }
         Ok(out)
     }

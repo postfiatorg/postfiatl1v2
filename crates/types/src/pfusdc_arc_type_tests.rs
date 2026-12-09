@@ -243,7 +243,8 @@ fn arc_finality_admits_every_deposit_of_a_block_that_rotates_the_validator_set()
     assert!(state.verify_and_admit(&older).is_err());
     assert_eq!(state, pinned);
 
-    // The next block is signed by B and replaces the recorded input set.
+    // The next block is signed by B and advances the pinned head, while the
+    // recorded rotation keeps delayed deposits from the A -> B block admissible.
     let mut next = second.clone();
     next.arc_block_height += 1;
     next.arc_block_hash = "f7".repeat(32);
@@ -254,7 +255,15 @@ fn arc_finality_admits_every_deposit_of_a_block_that_rotates_the_validator_set()
         state.latest_block_validator_set_commitment_in.as_deref(),
         Some(set_b.as_str())
     );
-    assert!(state.verify_and_admit(&second).is_err());
+    let after_next = state.clone();
+    state
+        .verify_and_admit(&second)
+        .expect("delayed deposit from the recorded A -> B rotating block stays admissible");
+    assert_eq!(state, after_next);
+    let mut wrong_hash_at_rotation = second.clone();
+    wrong_hash_at_rotation.arc_block_hash = "f8".repeat(32);
+    assert!(state.verify_and_admit(&wrong_hash_at_rotation).is_err());
+    assert!(state.verify_and_admit(&older).is_err());
 }
 
 #[test]
