@@ -1261,6 +1261,11 @@ pub(super) fn transport_validator_serve_inner(
         clear_transport_ready_file(ready_file, "transport validator service")?;
     }
     let event_writer = Arc::new(Mutex::new(event_writer));
+    #[cfg(feature = "new-devnet-accounts")]
+    validator_session_event_sinks()
+        .lock()
+        .map_err(|_| "validator session event sinks poisoned")?
+        .insert(data_dir.clone(), Arc::clone(&event_writer));
     // Pull catch-up runs beside the service and stops with it.
     let _catch_up_worker = ValidatorCatchUpWorker::start(
         data_dir.clone(),
@@ -1720,18 +1725,23 @@ struct TransportValidatorRequestSlots {
 /// connection still gets to send its first request unless it has sent nothing
 /// for `TRANSPORT_VALIDATOR_PASS_END_STALL_MS`. An idle or ending connection
 /// returns the error the read would have returned, so the caller closes it.
+/// A connection with an established validator session waits
+/// `TRANSPORT_VALIDATOR_SESSION_IDLE_CLOSE_MS` instead, so it outlives rounds.
 fn wait_for_transport_validator_request(
     stream: &TcpStream,
     request_slots: &TransportValidatorRequestSlots,
     first_request: bool,
+    session_open: bool,
 ) -> Result<(), String> {
     let stall = Duration::from_millis(TRANSPORT_VALIDATOR_PASS_END_STALL_MS);
-    let idle_close = Duration::from_millis(
+    let idle_close = Duration::from_millis(if session_open {
+        TRANSPORT_VALIDATOR_SESSION_IDLE_CLOSE_MS
+    } else {
         request_slots
             .idle_close_ms
             .min(request_slots.request_timeout_ms)
-            .max(1),
-    );
+            .max(1)
+    });
     let poll = Duration::from_millis(TRANSPORT_VALIDATOR_IDLE_POLL_MS).min(idle_close);
     stream
         .set_read_timeout(Some(poll))
@@ -2347,10 +2357,15 @@ fn handle_transport_validator_connection(
         if handled_request_count > 0 && request_slots.pass_ending.get().is_some() {
             break;
         }
+        #[cfg(feature = "new-devnet-accounts")]
+        let session_open = session.is_some();
+        #[cfg(not(feature = "new-devnet-accounts"))]
+        let session_open = false;
         let ready = wait_for_transport_validator_request(
             &stream,
             request_slots,
             handled_request_count == 0,
+            session_open,
         );
         if ready.is_err() {
             break;
@@ -2504,6 +2519,9 @@ fn handle_transport_validator_connection(
                 None,
                 None,
             )?;
+            if let Some(file) = events.as_mut() {
+                write_validator_session_event(file, &local_status.node_id, &channel.peer, false)?;
+            }
             session = Some(channel);
             continue;
         }
@@ -4995,6 +5013,58 @@ fn transport_exchange_with_read_timeout(
     Ok((line, transport_write_ms, transport_read_ms))
 }
 
+/// Where `transport-validator-serve` writes its events, by data directory, so
+/// the dialing side of the same node logs its session set-ups there too.
+#[cfg(feature = "new-devnet-accounts")]
+type SessionEventSinks = BTreeMap<PathBuf, Arc<Mutex<Option<std::fs::File>>>>;
+#[cfg(feature = "new-devnet-accounts")]
+fn validator_session_event_sinks() -> &'static Mutex<SessionEventSinks> {
+    static SINKS: OnceLock<Mutex<SessionEventSinks>> = OnceLock::new();
+    SINKS.get_or_init(Mutex::default)
+}
+
+/// One line per validator session set-up, on both sides, to count set-ups.
+#[cfg(feature = "new-devnet-accounts")]
+fn write_validator_session_event(
+    file: &mut std::fs::File,
+    node_id: &str,
+    peer: &str,
+    initiator: bool,
+) -> Result<(), String> {
+    let unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    write_event_log_line(
+        file,
+        &serde_json::json!({
+            "schema": "postfiat-validator-session-established-v1",
+            "node_id": node_id,
+            "peer": peer,
+            "role": if initiator { "initiator" } else { "responder" },
+            "unix_ms": unix_ms,
+        }),
+    )
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+type ValidatorSessionPool =
+    std::collections::HashMap<(PathBuf, String, String, String, String), ProfileSessionLink>;
+
+#[cfg(feature = "new-devnet-accounts")]
+struct ProfileSessionLink {
+    stream: TcpStream,
+    channel: transport_session::Session,
+    opened: Instant,
+    /// Requests sent on the session; the listener counts the hello as one.
+    requests: u64,
+}
+
+#[cfg(feature = "new-devnet-accounts")]
+fn validator_session_pool() -> &'static Mutex<ValidatorSessionPool> {
+    static POOL: OnceLock<Mutex<ValidatorSessionPool>> = OnceLock::new();
+    POOL.get_or_init(Mutex::default)
+}
+
 #[cfg(feature = "new-devnet-accounts")]
 #[allow(clippy::too_many_arguments)]
 fn profile_transport_exchange(
@@ -5009,12 +5079,39 @@ fn profile_transport_exchange(
     limit: u64,
     read_timeout: u64,
 ) -> Result<(String, f64, f64, f64), String> {
-    type Pool = std::collections::HashMap<
-        (PathBuf, String, String, String, String),
-        (TcpStream, transport_session::Session),
-    >;
-    static POOL: std::sync::OnceLock<Mutex<Pool>> = std::sync::OnceLock::new();
-    let pool = POOL.get_or_init(Mutex::default);
+    profile_transport_exchange_aged(
+        dir,
+        topology,
+        local,
+        peer,
+        address,
+        request,
+        (timeout, read_timeout),
+        deadline,
+        limit,
+        Duration::from_millis(TRANSPORT_VALIDATOR_SESSION_MAX_AGE_MS),
+    )
+}
+
+/// Sends one request on the pooled session to `peer`, opening one when none
+/// is usable. A kept session that the peer closed or reset before answering
+/// (an idle close, a restart) is replaced and the request sent once more on
+/// the fresh session; any other failure is returned without a resend.
+#[cfg(feature = "new-devnet-accounts")]
+#[allow(clippy::too_many_arguments)]
+fn profile_transport_exchange_aged(
+    dir: &Path,
+    topology: &NetworkTopology,
+    local: &str,
+    peer: &str,
+    address: &str,
+    request: &str,
+    (timeout, read_timeout): (u64, u64),
+    deadline: Option<Instant>,
+    limit: u64,
+    max_age: Duration,
+) -> Result<(String, f64, f64, f64), String> {
+    let pool = validator_session_pool();
     let id = (
         dir.to_path_buf(),
         topology.topology_id.clone(),
@@ -5025,43 +5122,87 @@ fn profile_transport_exchange(
     let cached = pool
         .lock()
         .map_err(|_| "validator session pool is poisoned")?
-        .remove(&id);
+        .remove(&id)
+        .filter(|link| {
+            link.opened.elapsed() < max_age
+                && link.requests < TRANSPORT_VALIDATOR_MAX_REQUESTS_PER_CONNECTION
+                && !pooled_transport_stream_closed(&link.stream)
+        });
     let start = Instant::now();
-    let (mut stream, mut channel) = match cached.filter(|(s, _)| !pooled_transport_stream_closed(s))
-    {
-        Some(pair) => pair,
+    let establish = || -> Result<ProfileSessionLink, String> {
+        let mut stream = connect_transport_stream(
+            address,
+            vote_request_step_timeout_ms(timeout, deadline)?,
+            "validator session dial",
+        )?;
+        let channel = transport_session::initiate(dir, topology, local, peer, |hello| {
+            transport_vote_exchange_on_stream(&mut stream, hello, timeout, deadline, 96 * 1024)
+                .map(|v| v.0)
+                .map_err(TransportVoteExchangeError::into_message)
+        })?;
+        let sink = validator_session_event_sinks()
+            .lock()
+            .map_err(|_| "validator session event sinks poisoned")?
+            .get(dir)
+            .cloned();
+        if let Some(sink) = sink {
+            if let Some(file) = sink
+                .lock()
+                .map_err(|_| "transport validator service event log lock poisoned")?
+                .as_mut()
+            {
+                write_validator_session_event(file, local, peer, true)?;
+            }
+        }
+        Ok(ProfileSessionLink {
+            stream,
+            channel,
+            opened: Instant::now(),
+            requests: 1,
+        })
+    };
+    let send = |link: &mut ProfileSessionLink| {
+        let failed = TransportVoteExchangeError::Failed;
+        link.channel.check_peer(dir, topology).map_err(failed)?;
+        let sealed = link
+            .channel
+            .seal(request.as_bytes(), limit)
+            .map_err(failed)?;
+        link.requests += 1;
+        let (reply, write_ms, read_ms) = transport_exchange_with_read_timeout(
+            &mut link.stream,
+            &sealed,
+            timeout,
+            read_timeout,
+            deadline,
+            transport_session::wire_limit(limit),
+        )?;
+        let result = link.channel.open(&reply, limit).map_err(failed)?;
+        Ok::<_, TransportVoteExchangeError>((result, write_ms, read_ms))
+    };
+    let (link, sent) = match cached {
+        Some(mut link) => match send(&mut link) {
+            Err(TransportVoteExchangeError::StaleStream(_)) => {
+                let mut fresh = establish()?;
+                let sent = send(&mut fresh);
+                (fresh, sent)
+            }
+            sent => (link, sent),
+        },
         None => {
-            let mut stream = connect_transport_stream(
-                address,
-                vote_request_step_timeout_ms(timeout, deadline)?,
-                "validator session dial",
-            )?;
-            let session = transport_session::initiate(dir, topology, local, peer, |hello| {
-                transport_vote_exchange_on_stream(&mut stream, hello, timeout, deadline, 96 * 1024)
-                    .map(|v| v.0)
-                    .map_err(TransportVoteExchangeError::into_message)
-            })?;
-            (stream, session)
+            let mut fresh = establish()?;
+            let sent = send(&mut fresh);
+            (fresh, sent)
         }
     };
-    channel.check_peer(dir, topology)?;
-    let connect_ms = monotonic_elapsed_ms(start);
-    let sealed = channel.seal(request.as_bytes(), limit)?;
-    let (reply, write_ms, read_ms) = transport_exchange_with_read_timeout(
-        &mut stream,
-        &sealed,
-        timeout,
-        read_timeout,
-        deadline,
-        transport_session::wire_limit(limit),
-    )
-    .map_err(TransportVoteExchangeError::into_message)?;
-    let result = channel.open(&reply, limit)?;
+    let (result, write_ms, read_ms) = sent.map_err(TransportVoteExchangeError::into_message)?;
+    // Dial, set-up and sealing: what the round spends before write and read.
+    let connect_ms = (monotonic_elapsed_ms(start) - write_ms - read_ms).max(0.0);
     let mut guard = pool
         .lock()
         .map_err(|_| "validator session pool is poisoned")?;
     if guard.len() < 128 {
-        guard.insert(id, (stream, channel));
+        guard.insert(id, link);
     }
     Ok((result, connect_ms, write_ms, read_ms))
 }

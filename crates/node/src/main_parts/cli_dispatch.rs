@@ -366,6 +366,14 @@ const TRANSPORT_VALIDATOR_MAX_OPEN_CONNECTIONS: usize = 256;
 /// request, `--timeout-ms` bounds the whole read from its first byte
 /// and the whole answer write from its first write call.
 const TRANSPORT_VALIDATOR_IDLE_CLOSE_MS: u64 = 60_000;
+/// A connection carrying an authenticated validator session waits this long
+/// for its next request: two hours, above the ~30 minutes between one
+/// dialer's uses at the 300 s heartbeat with six rotating proposers.
+const TRANSPORT_VALIDATOR_SESSION_IDLE_CLOSE_MS: u64 = 2 * 60 * 60 * 1_000;
+/// Sessions have no re-keying: the dialer replaces a session this old with a
+/// fresh ML-KEM exchange before its next request; below the listener's idle
+/// limit, so a live session is retired by its dialer, not cut by its peer.
+const TRANSPORT_VALIDATOR_SESSION_MAX_AGE_MS: u64 = 60 * 60 * 1_000;
 /// After a pass stops accepting, a request that moves no byte for this long
 /// (a new connection's first request, or one still arriving) is cut. A
 /// connection that has been answered reads no further request.
