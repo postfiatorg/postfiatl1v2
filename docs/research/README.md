@@ -1,3 +1,4 @@
+| Validator round time | [Validator links kept open across rounds, on six machines, 9 December 2026](validator-round-time/2026-12-09-validator-links-kept-open.md) | consensus, networking |
 # Research
 
 > **Internal engineering record.** Each file here records one result: what was
