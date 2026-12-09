@@ -4065,3 +4065,142 @@ fn keyed_ledger_read_parent_skips_cut_and_sync_fallback_advances_current() -> io
     );
     crate::keyed_ledger::forget_test_parent(dir.path())
 }
+
+/// Regression for the live stall: a validator applying blocks while sibling
+/// reads take the engine lease must keep the installed cut close to the tip,
+/// apply each block in flat time, and never re-serialize genesis per block.
+#[cfg(feature = "keyed-ledger")]
+#[test]
+fn keyed_ledger_apply_with_interleaved_reads_stays_bounded() -> io::Result<()> {
+    use crate::keyed_ledger::runtime::{
+        installed_height_for_test, parent, CUT_REPLAY_BOUND_BLOCKS,
+    };
+    use postfiat_execution::genesis_hash_serialization_count;
+    const BLOCKS: u64 = 48;
+    let dir = tempfile::tempdir()?;
+    let mut genesis = engine_test_genesis();
+    genesis.chain_id = "engine-live-stall-regression".into();
+    init_with_genesis(dir.path().into(), "validator-0".into(), genesis.clone())?;
+    let store = NodeStore::new(dir.path());
+    assert_eq!(
+        genesis_hash(&genesis),
+        postfiat_execution::genesis_hash_uncached(&genesis)
+    );
+
+    // The live genesis is about 800 KB because of its root-account validator
+    // profile. A genesis valid without that feature caps every field, so the
+    // chain below runs on a small genesis and the hashing cost is measured on
+    // a document of the live size: the 20 calls per block of 48 blocks.
+    let mut large = genesis.clone();
+    large.chain_id = format!("engine-live-stall-large-{}", "x".repeat(800_000));
+    let genesis_json_bytes = large.to_json().map_err(io::Error::other)?.len();
+    assert!(genesis_json_bytes >= 800_000);
+    let uncached = std::time::Instant::now();
+    let large_hash = postfiat_execution::genesis_hash_uncached(&large);
+    let uncached = uncached.elapsed();
+    let before = genesis_hash_serialization_count();
+    let cached = std::time::Instant::now();
+    for _ in 0..20 * BLOCKS {
+        assert_eq!(genesis_hash(&large), large_hash);
+    }
+    let cached = cached.elapsed() / (20 * BLOCKS as u32);
+    let large_serializations = genesis_hash_serialization_count() - before;
+    // A mutated large genesis must miss the memo and hash to its own value.
+    let mut mutated = large.clone();
+    mutated.chain_id.push('y');
+    assert_ne!(genesis_hash(&mutated), large_hash);
+    assert_eq!(
+        genesis_hash(&mutated),
+        postfiat_execution::genesis_hash_uncached(&mutated)
+    );
+    assert!(
+        large_serializations < 2 * BLOCKS,
+        "{large_serializations} serializations for {} calls",
+        20 * BLOCKS
+    );
+
+    let serializations = genesis_hash_serialization_count();
+    let mut apply_ms = Vec::new();
+    let mut max_lag = 0;
+    for height in 1..=BLOCKS {
+        // A status-style read before and after each apply.
+        assert_eq!(store.read_chain_tip()?.height, height - 1);
+        parent(&store, &genesis)?;
+        let journal = backend_equivalence_transfer_journal(&store, &genesis);
+        let start = std::time::Instant::now();
+        crate::storage_commit::apply_transactional_ordered_commit_delta(
+            &store,
+            &genesis,
+            &journal,
+            Some(1),
+        )?;
+        apply_ms.push(start.elapsed().as_secs_f64() * 1e3);
+        parent(&store, &genesis)?;
+        assert_eq!(store.read_chain_tip()?.height, height);
+        // Let a background cut land, as it does between live blocks.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while crate::keyed_ledger::runtime::has_active_cut_for_test(dir.path())? {
+            assert!(std::time::Instant::now() < deadline, "cut stuck at {height}");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let installed = installed_height_for_test(&store, &genesis)?;
+        let lag = height - installed;
+        max_lag = max_lag.max(lag);
+        // (a) the installed cut leaves zero early and stays in the window.
+        if height >= 5 {
+            assert!(installed > 0, "installed cut still at genesis at {height}");
+        }
+        assert!(
+            lag <= CUT_REPLAY_BOUND_BLOCKS,
+            "height {height} would replay {lag} blocks on reopen"
+        );
+    }
+    let serialized = genesis_hash_serialization_count() - serializations;
+
+    // A cold reopen (what a sibling read forces) replays only the bounded suffix.
+    crate::keyed_ledger::forget_test_parent(dir.path())?;
+    let reopen = std::time::Instant::now();
+    let replayed = crate::keyed_ledger::trace_executions(|| {
+        parent(&store, &genesis).map(|_| ())
+    })?;
+    let reopen = reopen.elapsed();
+    assert!(
+        replayed.len() as u64 <= CUT_REPLAY_BOUND_BLOCKS,
+        "cold reopen re-executed {replayed:?}"
+    );
+    assert!(!replayed.contains(&1), "cold reopen replayed from block 1");
+
+    // (b) flat apply time: the late window is not slower than the early one
+    // beyond noise. Medians of 12 blocks each; O(H) growth fails this.
+    let median = |window: &[f64]| {
+        let mut sorted = window.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        sorted[sorted.len() / 2]
+    };
+    let early = median(&apply_ms[4..16]);
+    let late = median(&apply_ms[BLOCKS as usize - 12..]);
+    eprintln!(
+        "LIVE_STALL_BENCH blocks={BLOCKS} genesis_json_bytes={genesis_json_bytes} \
+         uncached_genesis_hash_us={} cached_genesis_hash_us={} \
+         large_genesis_serializations_per_960_calls={large_serializations} early_median_apply_ms={early:.2} \
+         late_median_apply_ms={late:.2} max_apply_ms={:.2} max_installed_lag={max_lag} \
+         chain_genesis_serializations={serialized} cold_reopen_ms={:.2} cold_reopen_replayed={}",
+        uncached.as_micros(),
+        cached.as_micros(),
+        apply_ms.iter().copied().fold(0.0, f64::max),
+        reopen.as_secs_f64() * 1e3,
+        replayed.len(),
+    );
+    assert!(
+        late <= early * 3.0 + 25.0,
+        "apply time grew with height: early {early:.2} ms, late {late:.2} ms"
+    );
+    // (c) genesis is serialized a constant number of times, not per block.
+    // Other tests share the process-wide counter and memo, so allow slack far
+    // below the 20 per block (960 here) that the unfixed path performs.
+    assert!(
+        serialized < BLOCKS * 2,
+        "genesis serialized {serialized} times across {BLOCKS} blocks"
+    );
+    Ok(())
+}

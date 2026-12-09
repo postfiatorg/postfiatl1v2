@@ -100,6 +100,15 @@ struct Runtime {
     signed_tip: Option<(Hash, Hash, String)>,
 }
 
+/// A reopen replays and re-executes every block after the installed cut, and
+/// any sibling process that reads the ledger forces the validator to reopen.
+/// Cut every 32 blocks, and cut synchronously once a background cut is 8
+/// blocks late, so that replay never covers more than `CUT_REPLAY_BOUND_BLOCKS`.
+pub(crate) const CUT_INTERVAL_BLOCKS: u64 = 32;
+pub(crate) const CUT_SYNC_LAG_BLOCKS: u64 = 8;
+#[cfg(test)]
+pub(crate) const CUT_REPLAY_BOUND_BLOCKS: u64 = CUT_INTERVAL_BLOCKS + CUT_SYNC_LAG_BLOCKS;
+
 static STORES: LazyLock<Mutex<BTreeMap<PathBuf, Runtime>>> = LazyLock::new(Default::default);
 
 #[derive(Default)]
@@ -446,7 +455,7 @@ impl Runtime {
     fn schedule_cut(&mut self, store: &NodeStore, path: &Path) -> io::Result<()> {
         let height = self.domains.history.count;
         let installed = self.db.installed_height();
-        let target = (height / 256 * 256).max(1);
+        let target = (height / CUT_INTERVAL_BLOCKS * CUT_INTERVAL_BLOCKS).max(1);
         if height == 0
             || self.active_cut().is_some()
             || store.require_engine_writer().is_err()
@@ -460,7 +469,7 @@ impl Runtime {
         // a synchronous cut once the WAL falls behind so `CURRENT` always
         // advances and restart replay stays bounded.
         let sync_fallback = (installed == 0 && height >= 4)
-            || (installed < target && height.saturating_sub(target) >= 64)
+            || (installed < target && height.saturating_sub(target) >= CUT_SYNC_LAG_BLOCKS)
             || (self.needs_restart_anchor && height.saturating_sub(installed) >= 4);
         if sync_fallback {
             if let Err(e) = self.install_cut(store) {
@@ -536,7 +545,7 @@ impl Runtime {
         let (redb, pending) = writer.engine_recovery_snapshot()?;
         let meta = redb.meta();
         let genesis = &self.verifier.genesis;
-        if meta.genesis_hash != genesis_hash(genesis)
+        if meta.genesis_hash != self.verifier.genesis_hash
             || meta.chain_id != genesis.chain_id
             || meta.protocol_version != genesis.protocol_version
             || meta.scheduled_activation_height != Some(1)
