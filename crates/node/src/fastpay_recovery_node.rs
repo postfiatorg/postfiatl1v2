@@ -1337,22 +1337,9 @@ fn lock_and_load_fastpay_state(
     let uses_keyed_ledger = false;
 
     let transactional_mode = store.storage_backend_mode()?.is_transactional();
-    if !uses_keyed_ledger && transactional_mode {
-        let mutation_lock = store.lock_ordered_commit()?;
-        if let Some(cached) = try_load_fastpay_state_cached(store, take_ownership, false)? {
-            return Ok((
-                FastPayOperationGuard {
-                    _mutation_lock: mutation_lock,
-                    _store_lease: None,
-                },
-                cached,
-            ));
-        }
-        // Cache miss: drop `.ordered-commit.lock` before acquiring the redb
-        // writer lease so we never invert lock order with `status()` or commits.
-        drop(mutation_lock);
-    }
-
+    // Take the redb lease before `.ordered-commit.lock` even on a ledger cache
+    // hit: every caller checks its signer through the validator registry and
+    // governance under the guard, and those reads open redb.
     let lease_start = std::time::Instant::now();
     let store_lease = if uses_keyed_ledger {
         // Keyed-ledger always requires the transactional store; surface any

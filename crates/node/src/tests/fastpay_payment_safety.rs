@@ -3862,8 +3862,8 @@ fn fastpay_v3_w2_zero_redb_opens_torn_wal_tail_and_export_v1() {
             );
             assert_eq!(
                 metrics.redb_opened,
-                Some(false),
-                "warm owned_sign_v3 must not open redb on validator-{i}"
+                Some(true),
+                "warm owned_sign_v3 must take the redb lease before the commit lock on validator-{i}"
             );
             vote
         })
@@ -3892,8 +3892,8 @@ fn fastpay_v3_w2_zero_redb_opens_torn_wal_tail_and_export_v1() {
         );
         assert_eq!(
             metrics.redb_opened,
-            Some(false),
-            "warm owned_apply_v3 must not open redb on validator-{index}"
+            Some(true),
+            "warm owned_apply_v3 must take the redb lease before the commit lock on validator-{index}"
         );
         assert!(
             metrics.wal_fdatasync_ms.is_some(),
@@ -4253,10 +4253,10 @@ fn fastpay_v3_snapshot_sidecar_and_prewarmer_avoid_redb_on_cold_cache() {
         let metrics = crate::take_fastpay_rpc_metrics().expect("sign metrics");
         assert_eq!(
             metrics.redb_opened,
-            Some(false),
-            "post-block/cold owned_sign_v3 must not open redb on validator-{i}"
+            Some(true),
+            "post-block/cold owned_sign_v3 must take the redb lease before the commit lock on validator-{i}"
         );
-        assert_eq!(metrics.redb_lease_wait_ms, Some(0.0));
+        assert!(metrics.redb_lease_wait_ms.is_some());
         if i < 3 {
             assert_eq!(
                 metrics.ledger_cache_hit,
