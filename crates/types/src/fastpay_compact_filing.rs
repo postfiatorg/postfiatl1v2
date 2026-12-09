@@ -660,6 +660,9 @@ impl<'a> Reader<'a> {
         if count == 0 {
             return Ok(Vec::new());
         }
+        // Every bound the copies below depend on (the order's inputs, the
+        // attestation count) is checked before anything is allocated.
+        check_compact_bounds(order, count)?;
         let header_domain = if self.flag()? {
             let domain = self.domain()?;
             if &domain == order.domain() {
@@ -702,6 +705,11 @@ impl<'a> Reader<'a> {
                 attestation.domain = self.domain()?;
                 attestation.committee_epoch = self.u64()?;
                 attestation.lock_id = self.hex(Some(HASH_BYTES))?;
+                // A stated narrowing: an explicit attestation takes the
+                // compact input cap (64) too, even an extra one the decision
+                // does not use, whose text form (tag 7, before the activation
+                // height) carried more. It keeps this decoder bounded; no
+                // wallet builds such a filing.
                 attestation.inputs = self.inputs()?;
                 // The header is the first attestation's; an explicit form must
                 // be one the compact form cannot express.
@@ -767,9 +775,6 @@ pub fn decode_compact_fastpay_filing(bytes: &[u8]) -> Result<FastLanePrimaryTran
                     })
                 }
             };
-            certificate
-                .canonical_bytes_for(FastPayProfileRules::COMPACT)
-                .map_err(|_| bad("FastPay recovery certificate"))?;
             FastLanePrimaryOperationV1::FastPayRecoveryReveal { certificate }
         }
         FASTLANE_PRIMARY_COMPACT_DECISION_TAG => {
@@ -782,16 +787,28 @@ pub fn decode_compact_fastpay_filing(bytes: &[u8]) -> Result<FastLanePrimaryTran
                 signed_order,
                 cancel_attestations,
             };
-            request
-                .canonical_bytes_compact()
-                .map_err(|_| bad("FastPay recovery decision"))?;
             check_compact_bounds(&request.signed_order, request.cancel_attestations.len())?;
             FastLanePrimaryOperationV1::FastPayRecoveryDecision { request }
         }
         _ => return Err(bad("compact primary tag")),
     };
+    // Trailing bytes are refused before the tag 6/7 canonical bytes are
+    // expanded.
     if reader.offset != bytes.len() {
         return Err(bad("trailing bytes"));
+    }
+    #[cfg(test)]
+    tests::EXPANSIONS.with(|count| count.set(count.get() + 1));
+    match &operation {
+        FastLanePrimaryOperationV1::FastPayRecoveryReveal { certificate } => certificate
+            .canonical_bytes_for(FastPayProfileRules::COMPACT)
+            .map(drop)
+            .map_err(|_| bad("FastPay recovery certificate"))?,
+        FastLanePrimaryOperationV1::FastPayRecoveryDecision { request } => request
+            .canonical_bytes_compact()
+            .map(drop)
+            .map_err(|_| bad("FastPay recovery decision"))?,
+        _ => unreachable!("the match above builds only the two filings"),
     }
     Ok(FastLanePrimaryTransactionV1 { operation })
 }
@@ -819,6 +836,12 @@ pub mod base64_bytes {
         let bytes = STANDARD.decode(text.as_bytes()).map_err(|_| {
             D::Error::custom("compact FastPay filing is not standard padded base64")
         })?;
+        // The decoded length too: the text bound admits up to two more bytes.
+        if bytes.len() > crate::FASTSWAP_MAX_INTENT_BYTES {
+            return Err(D::Error::custom(
+                "compact FastPay filing exceeds the byte limit",
+            ));
+        }
         if STANDARD.encode(&bytes) != text {
             return Err(D::Error::custom(
                 "compact FastPay filing is not standard padded base64",

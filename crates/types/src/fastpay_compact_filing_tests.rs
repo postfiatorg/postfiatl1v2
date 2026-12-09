@@ -2,6 +2,11 @@ use super::*;
 use crate::{fastpay_transfer_lock_preimage_v1, fastpay_unwrap_lock_preimage_v1};
 use proptest::prelude::*;
 
+thread_local! {
+    /// Decodes that reached the tag 6/7 canonical expansion.
+    pub(super) static EXPANSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Small deterministic generator; proptest supplies the seed.
 struct Gen(u64);
 
@@ -358,6 +363,8 @@ fn signed_strings(transaction: &FastLanePrimaryTransactionV1) -> Vec<Vec<u8>> {
 
 /// What the compact form accepts: a root-key profile filing within the
 /// bounds of `FastPayProfileRules::COMPACT` whose tag 6/7 inner bytes exist.
+/// Every cancel attestation, an extra unused one too, takes the compact
+/// input cap, which the tag 7 form does not require.
 fn inner_ok(transaction: &FastLanePrimaryTransactionV1) -> bool {
     let order_ok = |order: &FastPaySignedOrderV1| {
         let (outputs, memos) = match order {
@@ -407,7 +414,9 @@ fn inner_ok(transaction: &FastLanePrimaryTransactionV1) -> bool {
 /// Returns whether the filing was representable.
 fn check_round_trip(original: &FastLanePrimaryTransactionV1) -> bool {
     let encoded = encode_compact_fastpay_filing(original);
-    // The compact form refuses exactly the filings tag 6/7 cannot encode.
+    // The compact form refuses the filings tag 6/7 cannot encode, and one
+    // more (a stated narrowing): an attestation above the compact input cap,
+    // which tag 7 encodes (`compact_form_refuses_an_attestation_above_the_input_cap`).
     assert_eq!(encoded.is_ok(), inner_ok(original), "{encoded:?}");
     let Ok(encoded) = encoded else { return false };
     let decoded = decode_compact_fastpay_filing(&encoded).expect("decode");
@@ -987,4 +996,72 @@ fn compact_form_is_refused_outside_the_root_key_profile() {
     assert!(filing
         .check_fastpay_filing_form(true, FastPayProfileRules::LEGACY)
         .is_ok());
+}
+
+/// P7: the decoded base64 length is bounded at deserialization: 131,072
+/// bytes parse, 131,073 (whose text passes the encoded-length bound) do not.
+#[test]
+fn compact_base64_bounds_the_decoded_length() {
+    let json = |length: usize| {
+        let text = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            vec![0u8; length],
+        );
+        format!(
+            r#"{{"operation":{{"kind":"fast_pay_compact_recovery_decision","compact":"{text}"}}}}"#
+        )
+    };
+    let cap = crate::FASTSWAP_MAX_INTENT_BYTES;
+    assert_eq!(cap, 131_072);
+    assert!(serde_json::from_str::<FastLanePrimaryTransactionV1>(&json(cap)).is_ok());
+    let error = serde_json::from_str::<FastLanePrimaryTransactionV1>(&json(cap + 1)).unwrap_err();
+    assert!(
+        error.to_string().contains("exceeds the byte limit"),
+        "{error}"
+    );
+}
+
+/// P7: trailing bytes are refused before the canonical expansion.
+#[test]
+fn compact_trailing_bytes_are_refused_before_expansion() {
+    let (filing, encoded) = sample();
+    let expansions = || EXPANSIONS.with(std::cell::Cell::get);
+    let before = expansions();
+    assert_eq!(decode_compact_fastpay_filing(&encoded).unwrap(), filing);
+    assert_eq!(expansions(), before + 1);
+    let mut trailing = encoded.clone();
+    trailing.push(0);
+    assert_eq!(
+        decode_compact_fastpay_filing(&trailing),
+        Err(bad("trailing bytes"))
+    );
+    assert_eq!(expansions(), before + 1, "expanded before refusing");
+}
+
+/// P8 (a stated narrowing): a decision whose extra, unused cancel
+/// attestation carries more than 64 inputs has no compact form, while its
+/// text form (tag 7, before the activation height) encodes.
+#[test]
+fn compact_form_refuses_an_attestation_above_the_input_cap() {
+    let (mut filing, _) = sample();
+    let FastLanePrimaryOperationV1::FastPayRecoveryDecision { request } = &mut filing.operation
+    else {
+        unreachable!()
+    };
+    let extra = request.cancel_attestations.last_mut().unwrap();
+    extra.inputs = (0..=crate::FASTPAY_COMPACT_INPUT_CAP as u64)
+        .map(|version| OwnedObjectRef {
+            id: "ab".repeat(48),
+            version,
+        })
+        .collect();
+    assert_eq!(extra.inputs.len(), 65);
+    assert!(filing.tx_id().is_ok(), "the text form encodes");
+    assert!(filing
+        .check_fastpay_filing_form(true, crate::FastPayProfileRules::LEGACY)
+        .is_ok());
+    assert_eq!(
+        encode_compact_fastpay_filing(&filing),
+        Err(bad("compact input count"))
+    );
 }
