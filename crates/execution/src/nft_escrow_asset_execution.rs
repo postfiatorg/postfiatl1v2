@@ -918,6 +918,8 @@ pub struct AssetExecutionCompatibility {
     /// Governance `vault_bridge_deposit_liveness_v1_activation_height`. `None`
     /// keeps the historical deposit-proposal rules.
     pub vault_bridge_deposit_liveness_v1_activation_height: Option<u64>,
+    pub pfusdc_arc_recovery_v1_activation_height: Option<u64>,
+    pub bridge_exit_root_activation_height: Option<u64>,
     /// Governance `orchard_ingress_binding_v1_activation_height`. `None` keeps
     /// historical ingress v2 and disclosed-egress rules for replay.
     pub orchard_ingress_binding_v1_activation_height: Option<u64>,
@@ -1026,6 +1028,8 @@ impl AssetExecutionCompatibility {
             dex_fill_budget_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
             vault_bridge_deposit_liveness_v1_activation_height: None,
+            pfusdc_arc_recovery_v1_activation_height: None,
+            bridge_exit_root_activation_height: None,
             orchard_ingress_binding_v1_activation_height: None,
             asset_orchard_sound_circuits_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
@@ -1072,6 +1076,8 @@ impl AssetExecutionCompatibility {
             dex_fill_budget_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
             vault_bridge_deposit_liveness_v1_activation_height: None,
+            pfusdc_arc_recovery_v1_activation_height: None,
+            bridge_exit_root_activation_height: None,
             orchard_ingress_binding_v1_activation_height: None,
             asset_orchard_sound_circuits_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
@@ -1118,6 +1124,8 @@ impl AssetExecutionCompatibility {
             dex_fill_budget_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
             vault_bridge_deposit_liveness_v1_activation_height: None,
+            pfusdc_arc_recovery_v1_activation_height: None,
+            bridge_exit_root_activation_height: None,
             orchard_ingress_binding_v1_activation_height: None,
             asset_orchard_sound_circuits_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
@@ -1164,6 +1172,8 @@ impl AssetExecutionCompatibility {
             dex_fill_budget_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
             vault_bridge_deposit_liveness_v1_activation_height: None,
+            pfusdc_arc_recovery_v1_activation_height: None,
+            bridge_exit_root_activation_height: None,
             orchard_ingress_binding_v1_activation_height: None,
             asset_orchard_sound_circuits_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
@@ -1210,6 +1220,8 @@ impl AssetExecutionCompatibility {
             dex_fill_budget_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
             vault_bridge_deposit_liveness_v1_activation_height: None,
+            pfusdc_arc_recovery_v1_activation_height: None,
+            bridge_exit_root_activation_height: None,
             orchard_ingress_binding_v1_activation_height: None,
             asset_orchard_sound_circuits_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
@@ -1426,6 +1438,15 @@ impl AssetExecutionCompatibility {
         self.vault_bridge_deposit_liveness_v1_activation_height = activation_height;
         self
     }
+    pub const fn with_pfusdc_arc_recovery_v1_activation_height(
+        mut self,
+        activation_height: Option<u64>,
+        bridge_exit_root_height: Option<u64>,
+    ) -> Self {
+        self.pfusdc_arc_recovery_v1_activation_height = activation_height;
+        self.bridge_exit_root_activation_height = bridge_exit_root_height;
+        self
+    }
 
     /// From this height a pfUSDC Arc deposit proof for the pinned Arc block or
     /// an older one is admitted under the pinned validator set, and an
@@ -1434,6 +1455,10 @@ impl AssetExecutionCompatibility {
     /// unchanged.
     pub fn vault_bridge_deposit_liveness_v1_active(&self, block_height: u64) -> bool {
         self.vault_bridge_deposit_liveness_v1_activation_height
+            .is_some_and(|a| a > 0 && block_height >= a)
+    }
+    pub fn pfusdc_arc_recovery_v1_active(&self, block_height: u64) -> bool {
+        self.pfusdc_arc_recovery_v1_activation_height
             .is_some_and(|a| a > 0 && block_height >= a)
     }
 
@@ -3816,6 +3841,9 @@ fn apply_asset_operation(
             });
             Ok(())
         }
+        AssetTransactionOperation::ArcHeaderSync(op) => apply_arc_header_sync(ledger, op, block_height, compatibility),
+        AssetTransactionOperation::ArcDepositCancel(op) => apply_arc_deposit_cancel(ledger, op, block_height,
+            compatibility, orchard_balances_for_bridge_claim(compatibility, block_height, orchard_balances)),
         AssetTransactionOperation::VaultBridgeDepositPropose(operation) => {
             if transaction.unsigned.transaction_kind != VAULT_BRIDGE_DEPOSIT_PROPOSE_TRANSACTION_KIND {
                 return Err((

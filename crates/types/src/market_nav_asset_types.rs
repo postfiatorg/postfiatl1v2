@@ -1337,7 +1337,7 @@ fn validate_vault_bridge_deposit_status(status: &str) -> Result<(), String> {
     match status {
         VAULT_BRIDGE_DEPOSIT_STATUS_PENDING
         | VAULT_BRIDGE_DEPOSIT_STATUS_CHALLENGED
-        | VAULT_BRIDGE_DEPOSIT_STATUS_FINALIZED => Ok(()),
+        | VAULT_BRIDGE_DEPOSIT_STATUS_FINALIZED | VAULT_BRIDGE_DEPOSIT_STATUS_CANCELLED => Ok(()),
         _ => Err(
             "vault_bridge_deposit.status must be pending, challenged, or finalized".to_string(),
         ),

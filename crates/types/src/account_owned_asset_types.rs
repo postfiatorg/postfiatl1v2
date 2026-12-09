@@ -1991,7 +1991,10 @@ impl VaultBridgeDepositRecord {
                     VAULT_BRIDGE_HEX_HASH_LEN,
                 )?;
             }
-            VAULT_BRIDGE_DEPOSIT_STATUS_FINALIZED => {
+            VAULT_BRIDGE_DEPOSIT_STATUS_CANCELLED | VAULT_BRIDGE_DEPOSIT_STATUS_FINALIZED => {
+                if self.status == VAULT_BRIDGE_DEPOSIT_STATUS_CANCELLED && self.source_proof_kind != NAV_PROFILE_VERIFIER_SP1_ARC_FINALITY_V1 {
+                    return Err("cancelled deposit requires authenticated Arc evidence".into());
+                }
                 if self.finalized_at_height == 0 {
                     return Err(
                         "finalized vault_bridge bridge deposit requires finalized_at_height"

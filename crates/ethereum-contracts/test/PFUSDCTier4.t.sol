@@ -269,6 +269,20 @@ contract PFUSDCTier4Test {
             address(this)
         );
         bytes32 vaultCodeHash = address(temporaryVault).codehash;
+        verifier = _verifier(vaultCodeHash);
+        vault = new ERC20BridgeVaultV2(
+            token,
+            IPFTLFinalityVerifierV1(address(verifier)),
+            address(token).codehash,
+            arbSys,
+            address(ingressAnchor),
+            address(this)
+        );
+        _assertEq(address(vault).codehash, vaultCodeHash, "vault code hash must be constructor-independent");
+        token.mint(address(vault), 1_000_000);
+    }
+
+    function _verifier(bytes32 vaultCodeHash) private returns (PFTLFinalityVerifierV1) {
         PFTLFinalityVerifierV1.Config memory config = PFTLFinalityVerifierV1.Config({
             sp1Verifier: sp1,
             programVKey: PROGRAM_VKEY,
@@ -288,17 +302,36 @@ contract PFUSDCTier4Test {
             initialFinalizedHeight: 10,
             initialCommitteeRootCommitment: keccak256(_h48(0x41))
         });
-        verifier = new PFTLFinalityVerifierV1(config);
-        vault = new ERC20BridgeVaultV2(
-            token,
-            IPFTLFinalityVerifierV1(address(verifier)),
-            address(token).codehash,
-            arbSys,
-            address(ingressAnchor),
-            address(this)
-        );
-        _assertEq(address(vault).codehash, vaultCodeHash, "vault code hash must be constructor-independent");
-        token.mint(address(vault), 1_000_000);
+        return new PFTLFinalityVerifierV1(config);
+    }
+
+    function testPermissionlessRefundChecksFinalityPaysOriginalDepositorOnlyOnce() public {
+        IArbSysPfUsdcV1 direct = IArbSysPfUsdcV1(address(0));
+        ERC20BridgeVaultV2 template = new ERC20BridgeVaultV2(token,
+            IPFTLFinalityVerifierV1(address(verifier)), address(token).codehash, direct, address(ingressAnchor), address(this));
+        PFTLFinalityVerifierV1 v = _verifier(address(template).codehash);
+        ERC20BridgeVaultV2 target = new ERC20BridgeVaultV2(token,
+            IPFTLFinalityVerifierV1(address(v)), address(token).codehash, direct, address(ingressAnchor), address(this));
+        bytes32 route = keccak256("refund-route");
+        token.mint(address(this), 42);
+        token.approve(address(target), 42);
+        bytes32 id = target.depositV2(42, "alice", bytes32(uint256(1)), route);
+        bytes memory checkpoint = _checkpointPublicValues(initialCheckpoint48, _h48(0x44), 11, _h48(0x41), bytes(""));
+        bytes memory values = abi.encodePacked("PFTL-ARC-REFUND-V1", route48, route, id, checkpoint);
+        Tier4MockOutbox caller = new Tier4MockOutbox();
+        bytes memory callData = abi.encodeCall(target.refundRejectedDeposit, (values, hex"4388a21c"));
+        sp1.setReject(true);
+        (bool ok,) = caller.relay(address(target), callData);
+        require(!ok && token.balanceOf(address(target)) == 42, "invalid proof paid");
+        sp1.setReject(false);
+        bytes memory wrong = abi.encodePacked("PFTL-ARC-REFUND-V1", route48, bytes32(uint256(1)), id, checkpoint);
+        (ok,) = caller.relay(address(target), abi.encodeCall(target.refundRejectedDeposit, (wrong, hex"4388a21c")));
+        require(!ok, "wrong route accepted");
+        target.setPaused(true);
+        (ok,) = caller.relay(address(target), callData);
+        require(ok && token.balanceOf(address(this)) == 42 && token.balanceOf(address(caller)) == 0, "wrong refund");
+        (ok,) = caller.relay(address(target), callData);
+        require(!ok && target.depositSeen(id), "refunded twice");
     }
 
     function testDepositEmitsCanonicalTier4SendAndRevertsAtomicallyWhenSendFails() public {

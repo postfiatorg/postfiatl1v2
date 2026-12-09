@@ -727,6 +727,7 @@ fn governed_vault_bridge_route_target(
                 require_active: true,
             }
         }
+        AssetTransactionOperation::ArcDepositCancel(op) => deposit_target(&op.asset_id, &op.evidence_root)?,
         AssetTransactionOperation::VaultBridgeDepositChallenge(operation) => {
             deposit_target(&operation.asset_id, &operation.evidence_root)?
         }
@@ -896,6 +897,10 @@ pub(super) fn asset_execution_compatibility_for_genesis_and_governance(
         .with_vault_bridge_deposit_liveness_v1_activation_height(
             governance.vault_bridge_deposit_liveness_v1_activation_height(),
         )
+        .with_pfusdc_arc_recovery_v1_activation_height(
+            governance.pfusdc_arc_recovery_v1_activation_height(),
+            governance.bridge_exit_root_activation_height(),
+        )
         .with_orchard_ingress_binding_v1_activation_height(
             postfiat_types::orchard_ingress_binding_v1_activation_height(genesis, governance),
         )
@@ -954,6 +959,10 @@ pub(super) fn asset_execution_compatibility_with_chain_activation(
         )
         .with_vault_bridge_deposit_liveness_v1_activation_height(
             governance.vault_bridge_deposit_liveness_v1_activation_height(),
+        )
+        .with_pfusdc_arc_recovery_v1_activation_height(
+            governance.pfusdc_arc_recovery_v1_activation_height(),
+            governance.bridge_exit_root_activation_height(),
         )
         .with_orchard_ingress_binding_v1_activation_height(
             postfiat_types::orchard_ingress_binding_v1_activation_height(genesis, governance),
@@ -3060,6 +3069,12 @@ fn execute_governance_actions(
                 }
             }
             if let Some(state) = activation.arc_finality_bootstrap.as_ref() {
+                if state.deposit_refunds_enabled && [
+                    governance.pfusdc_arc_recovery_v1_activation_height(),
+                    governance.bridge_exit_root_activation_height(),
+                ].iter().any(|h| h.is_none_or(|h| h == 0 || h > block_height)) {
+                    return Err("Arc refunds require active recovery and bridge exit root amendments".into());
+                }
                 if ledger
                     .arc_finality_state(&state.route_profile_hash, state.route_epoch)
                     .is_some()
@@ -3666,6 +3681,11 @@ pub(super) fn governance_amendment_lifecycle_rejection(
             "vault-bridge-deposit-liveness-v1",
         ),
         (
+            postfiat_types::GOVERNANCE_KIND_PFUSDC_ARC_RECOVERY_V1_ACTIVATION_HEIGHT,
+            "invalid_pfusdc_arc_recovery_v1_activation_height",
+            "pfusdc-arc-recovery-v1",
+        ),
+        (
             postfiat_types::GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT,
             "invalid_governance_bft_quorum_v1_activation_height",
             "governance-bft-quorum-v1",
@@ -3990,6 +4010,12 @@ pub(super) fn governance_amendment_current_value(governance: &GovernanceState, k
         postfiat_types::GOVERNANCE_KIND_VAULT_BRIDGE_DEPOSIT_LIVENESS_V1_ACTIVATION_HEIGHT => {
             governance
                 .vault_bridge_deposit_liveness_v1_activation_height()
+                .and_then(|height| u32::try_from(height).ok())
+                .unwrap_or(0)
+        }
+        postfiat_types::GOVERNANCE_KIND_PFUSDC_ARC_RECOVERY_V1_ACTIVATION_HEIGHT => {
+            governance
+                .pfusdc_arc_recovery_v1_activation_height()
                 .and_then(|height| u32::try_from(height).ok())
                 .unwrap_or(0)
         }
