@@ -22,9 +22,9 @@ use rustls::server::WebPkiClientVerifier;
 use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, TcpListener};
+use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -40,6 +40,12 @@ fn frame_limit(scheme: postfiat_crypto_provider::SignatureScheme) -> usize {
 }
 pub const MAX_FASTPAY_V2_CONCURRENT_CONNECTIONS: usize = 128;
 pub const FASTPAY_V2_IDLE_READ_TIMEOUT_SECS: u64 = 300;
+/// Concurrent connections one peer IP may hold, so a single address cannot
+/// occupy every global slot.
+pub const MAX_FASTPAY_V2_CONNS_PER_IP: usize = 16;
+/// Total time a peer gets to finish the TLS handshake before the long idle
+/// read timeout applies.
+pub const FASTPAY_V2_TLS_HANDSHAKE_TIMEOUT_SECS: u64 = 5;
 pub const DEFAULT_FASTPAY_V2_RATE_LIMIT_PER_SEC: f64 = 200.0;
 pub const DEFAULT_FASTPAY_V2_RATE_BURST: f64 = 400.0;
 
@@ -1046,6 +1052,140 @@ impl PerIpRateLimiter {
     }
 }
 
+/// Bounds concurrent FastPay v2 connections globally and per peer IP.
+struct ConnLimiter {
+    max_total: usize,
+    max_per_ip: usize,
+    state: Mutex<ConnLimiterState>,
+}
+
+#[derive(Default)]
+struct ConnLimiterState {
+    total: usize,
+    per_ip: HashMap<IpAddr, usize>,
+}
+
+impl ConnLimiter {
+    fn new(max_total: usize, max_per_ip: usize) -> Self {
+        Self {
+            max_total,
+            max_per_ip,
+            state: Mutex::new(ConnLimiterState::default()),
+        }
+    }
+
+    /// Takes one slot for `ip`, or returns `None` when the global or the
+    /// per-IP cap is reached. The slot is held until the guard is dropped.
+    fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<ConnGuard> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.total >= self.max_total {
+            return None;
+        }
+        let held = state.per_ip.entry(ip).or_insert(0);
+        if *held >= self.max_per_ip {
+            if *held == 0 {
+                state.per_ip.remove(&ip);
+            }
+            return None;
+        }
+        *held += 1;
+        state.total += 1;
+        Some(ConnGuard {
+            limiter: Arc::clone(self),
+            ip,
+        })
+    }
+
+    #[cfg(test)]
+    fn counts(&self, ip: IpAddr) -> (usize, usize) {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (state.total, state.per_ip.get(&ip).copied().unwrap_or(0))
+    }
+}
+
+/// One held connection slot; dropping it releases the slot, including when
+/// the connection thread fails to spawn or panics.
+struct ConnGuard {
+    limiter: Arc<ConnLimiter>,
+    ip: IpAddr,
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        let mut state = self
+            .limiter
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.total = state.total.saturating_sub(1);
+        if let Some(held) = state.per_ip.get_mut(&self.ip) {
+            *held = held.saturating_sub(1);
+            if *held == 0 {
+                state.per_ip.remove(&self.ip);
+            }
+        }
+    }
+}
+
+/// Drives the TLS handshake to completion within `timeout` overall. The
+/// deadline covers the whole handshake, so a peer that trickles bytes cannot
+/// extend it one read at a time.
+fn complete_tls_handshake_within(
+    conn: &mut ServerConnection,
+    tcp: &mut TcpStream,
+    timeout: Duration,
+) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    let arm = |tcp: &TcpStream| -> io::Result<()> {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out"))?;
+        tcp.set_read_timeout(Some(remaining))?;
+        tcp.set_write_timeout(Some(remaining))
+    };
+    loop {
+        while conn.wants_write() {
+            arm(tcp)?;
+            conn.write_tls(tcp)?;
+        }
+        if !conn.is_handshaking() {
+            return Ok(());
+        }
+        arm(tcp)?;
+        if conn.read_tls(tcp)? == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        if let Err(error) = conn.process_new_packets() {
+            // Best effort: let the peer see the alert before the close.
+            let _ = arm(tcp).and_then(|()| conn.write_tls(tcp).map(|_| ()));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, error));
+        }
+    }
+}
+
+/// Starts the thread serving one accepted connection. The slot guard moves
+/// into the thread closure, so a failed spawn drops it (and the socket) and
+/// frees the slot instead of leaking it or panicking the accept loop.
+fn spawn_conn_thread<F>(guard: ConnGuard, serve: F) -> io::Result<()>
+where
+    F: FnOnce() + Send + 'static,
+{
+    std::thread::Builder::new()
+        .name("fastpay-rpc-v2-conn".to_string())
+        .spawn(move || {
+            let _guard = guard;
+            serve();
+        })
+        .map(|_| ())
+}
+
 // ---------------------------------------------------------------------------
 // Direct TLS 1.3 TCP Listener
 // ---------------------------------------------------------------------------
@@ -1378,7 +1518,10 @@ pub fn spawn_fastpay_rpc_v2_tls_listener(
                 let _ = prewarm_fastpay_ledger_cache_from_sidecar(&prewarmer_data_dir);
             }
         });
-    let active_conns = Arc::new(AtomicUsize::new(0));
+    let conn_limiter = Arc::new(ConnLimiter::new(
+        MAX_FASTPAY_V2_CONCURRENT_CONNECTIONS,
+        MAX_FASTPAY_V2_CONNS_PER_IP,
+    ));
     let limiter = Arc::new(PerIpRateLimiter::new(
         DEFAULT_FASTPAY_V2_RATE_LIMIT_PER_SEC,
         DEFAULT_FASTPAY_V2_RATE_BURST,
@@ -1389,47 +1532,58 @@ pub fn spawn_fastpay_rpc_v2_tls_listener(
         .spawn(move || {
             while !stop_clone.load(Ordering::Relaxed) {
                 match listener.accept() {
-                    Ok((tcp_stream, peer_addr)) => {
-                        if active_conns.load(Ordering::Relaxed)
-                            >= MAX_FASTPAY_V2_CONCURRENT_CONNECTIONS
-                        {
+                    Ok((mut tcp_stream, peer_addr)) => {
+                        // Take the slot before any per-connection work; the
+                        // guard releases it on every path out of here.
+                        let Some(guard) = conn_limiter.try_acquire(peer_addr.ip()) else {
                             drop(tcp_stream);
                             continue;
-                        }
+                        };
+                        let _ = tcp_stream.set_nonblocking(false);
                         let _ = tcp_stream.set_nodelay(true);
+                        let handshake_timeout =
+                            Duration::from_secs(FASTPAY_V2_TLS_HANDSHAKE_TIMEOUT_SECS);
                         let idle_read_timeout = Some(Duration::from_millis(
                             cfg.timeout_ms.max(FASTPAY_V2_IDLE_READ_TIMEOUT_SECS * 1000),
                         ));
                         let write_timeout = Some(Duration::from_millis(cfg.timeout_ms.max(1000)));
-                        let _ = tcp_stream.set_read_timeout(idle_read_timeout);
-                        let _ = tcp_stream.set_write_timeout(write_timeout);
 
                         let tls_cfg = Arc::clone(&tls_config);
                         let data_dir = cfg.data_dir.clone();
                         let node_id = cfg.node_id.clone();
                         let event_log = event_log.clone();
                         let limiter = Arc::clone(&limiter);
-                        let active = Arc::clone(&active_conns);
-                        active.fetch_add(1, Ordering::Relaxed);
-                        let _ = std::thread::spawn(move || {
-                            struct ConnGuard(Arc<AtomicUsize>);
-                            impl Drop for ConnGuard {
-                                fn drop(&mut self) {
-                                    self.0.fetch_sub(1, Ordering::Relaxed);
-                                }
+                        // A failed spawn (thread exhaustion) drops the guard
+                        // and the socket; the accept loop keeps running.
+                        let _ = spawn_conn_thread(guard, move || {
+                            let Ok(mut conn) = ServerConnection::new(tls_cfg) else {
+                                return;
+                            };
+                            if complete_tls_handshake_within(
+                                &mut conn,
+                                &mut tcp_stream,
+                                handshake_timeout,
+                            )
+                            .is_err()
+                            {
+                                return;
                             }
-                            let _guard = ConnGuard(active);
-                            if let Ok(conn) = ServerConnection::new(tls_cfg) {
-                                let mut tls_stream = StreamOwned::new(conn, tcp_stream);
-                                handle_framed_stream(
-                                    &mut tls_stream,
-                                    peer_addr.ip(),
-                                    &data_dir,
-                                    &node_id,
-                                    event_log.as_deref(),
-                                    &limiter,
-                                );
+                            // Only an authenticated-handshake peer earns the
+                            // long idle timeout.
+                            if tcp_stream.set_read_timeout(idle_read_timeout).is_err()
+                                || tcp_stream.set_write_timeout(write_timeout).is_err()
+                            {
+                                return;
                             }
+                            let mut tls_stream = StreamOwned::new(conn, tcp_stream);
+                            handle_framed_stream(
+                                &mut tls_stream,
+                                peer_addr.ip(),
+                                &data_dir,
+                                &node_id,
+                                event_log.as_deref(),
+                                &limiter,
+                            );
                         });
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -1448,6 +1602,153 @@ pub fn spawn_fastpay_rpc_v2_tls_listener(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conn_limiter_caps_one_ip_without_starving_others() {
+        let limiter = Arc::new(ConnLimiter::new(
+            MAX_FASTPAY_V2_CONCURRENT_CONNECTIONS,
+            MAX_FASTPAY_V2_CONNS_PER_IP,
+        ));
+        let hog: IpAddr = "203.0.113.7".parse().unwrap();
+        let other: IpAddr = "203.0.113.8".parse().unwrap();
+        let mut held: Vec<ConnGuard> = (0..MAX_FASTPAY_V2_CONNS_PER_IP)
+            .map(|_| limiter.try_acquire(hog).expect("slot under per-IP cap"))
+            .collect();
+        assert!(limiter.try_acquire(hog).is_none(), "per-IP cap must refuse");
+        assert_eq!(
+            limiter.counts(hog),
+            (MAX_FASTPAY_V2_CONNS_PER_IP, MAX_FASTPAY_V2_CONNS_PER_IP),
+            "a refused acquire must not consume a slot"
+        );
+        let other_guard = limiter.try_acquire(other).expect("other IP is unaffected");
+        assert_eq!(limiter.counts(other), (MAX_FASTPAY_V2_CONNS_PER_IP + 1, 1));
+
+        // Releasing one slot lets the same IP connect again.
+        held.pop();
+        held.push(limiter.try_acquire(hog).expect("slot after release"));
+        assert!(limiter.try_acquire(hog).is_none());
+
+        drop(held);
+        drop(other_guard);
+        assert_eq!(limiter.counts(hog), (0, 0));
+        let state = limiter.state.lock().unwrap();
+        assert!(state.per_ip.is_empty(), "released IPs must not stay tracked");
+    }
+
+    #[test]
+    fn conn_limiter_enforces_global_cap_across_ips() {
+        let limiter = Arc::new(ConnLimiter::new(3, 2));
+        let ip = |last: u8| IpAddr::from([198, 51, 100, last]);
+        let _a = limiter.try_acquire(ip(1)).unwrap();
+        let _b = limiter.try_acquire(ip(1)).unwrap();
+        let c = limiter.try_acquire(ip(2)).unwrap();
+        assert!(limiter.try_acquire(ip(3)).is_none(), "global cap must refuse");
+        assert_eq!(limiter.counts(ip(3)), (3, 0));
+        assert!(limiter.state.lock().unwrap().per_ip.get(&ip(3)).is_none());
+        drop(c);
+        assert!(limiter.try_acquire(ip(3)).is_some());
+    }
+
+    #[test]
+    fn conn_guard_releases_slot_when_thread_exits_panics_or_never_runs() {
+        let limiter = Arc::new(ConnLimiter::new(4, 4));
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+
+        // Normal exit.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let guard = limiter.try_acquire(ip).unwrap();
+        assert_eq!(limiter.counts(ip), (1, 1));
+        spawn_conn_thread(guard, move || tx.send(()).unwrap()).expect("spawn");
+        rx.recv().unwrap();
+        wait_for_idle(&limiter, ip);
+
+        // Panic inside the connection thread.
+        let guard = limiter.try_acquire(ip).unwrap();
+        spawn_conn_thread(guard, || panic!("connection handler panic")).expect("spawn");
+        wait_for_idle(&limiter, ip);
+
+        // A spawn that fails drops the un-run closure, which owns the guard.
+        // Dropping an un-run closure is exactly that path.
+        let guard = limiter.try_acquire(ip).unwrap();
+        let never_run = move || {
+            let _guard = guard;
+        };
+        assert_eq!(limiter.counts(ip), (1, 1));
+        drop(never_run);
+        assert_eq!(limiter.counts(ip), (0, 0));
+    }
+
+    fn wait_for_idle(limiter: &ConnLimiter, ip: IpAddr) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while limiter.counts(ip) != (0, 0) {
+            assert!(Instant::now() < deadline, "connection slot leaked");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn tls_handshake_times_out_for_silent_and_trickling_peers() {
+        #[derive(Debug)]
+        struct NoCert;
+        impl rustls::server::ResolvesServerCert for NoCert {
+            fn resolve(
+                &self,
+                _hello: rustls::server::ClientHello<'_>,
+            ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+                None
+            }
+        }
+        let tls_cfg = Arc::new(
+            ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(NoCert)),
+        );
+        let timeout = Duration::from_millis(300);
+        for trickle in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut server, _) = listener.accept().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_client = Arc::clone(&stop);
+            let trickler = std::thread::spawn(move || {
+                // A TLS record header announcing a body that never completes,
+                // then one byte at a time: each read succeeds, the handshake
+                // never does.
+                if trickle {
+                    let _ = client.write_all(&[0x16, 0x03, 0x01, 0x40, 0x00]);
+                }
+                while !stop_client.load(Ordering::Relaxed) {
+                    if trickle && client.write_all(&[0]).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            });
+            let mut conn = ServerConnection::new(Arc::clone(&tls_cfg)).unwrap();
+            let started = Instant::now();
+            let error = complete_tls_handshake_within(&mut conn, &mut server, timeout)
+                .expect_err("handshake must not complete");
+            let elapsed = started.elapsed();
+            stop.store(true, Ordering::Relaxed);
+            trickler.join().unwrap();
+            assert!(
+                matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ),
+                "trickle={trickle}: unexpected error {error:?}"
+            );
+            assert!(
+                elapsed >= timeout - Duration::from_millis(50)
+                    && elapsed < timeout + Duration::from_secs(2),
+                "trickle={trickle}: handshake deadline not enforced, took {elapsed:?}"
+            );
+        }
+    }
 
     #[test]
     fn profile_fastpay_v2_round_trips_large_committees() {

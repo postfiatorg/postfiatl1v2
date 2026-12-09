@@ -1457,7 +1457,8 @@ fn prune_old_loop_artifacts(loop_dir: &Path, current_height: u64) {
 }
 
 /// Removes old vote-request artifacts under `<vote-dir>/requests/` whose
-/// proposal height falls below the retention window.
+/// proposal height falls below the retention window, and stale staging
+/// directories under `<vote-dir>/proposal-requests/`.
 ///
 /// Serve workers write `.batch.json` before `.proposal.json`, so fresh
 /// orphan files and unparseable `.proposal.json` files are left untouched.
@@ -1466,6 +1467,13 @@ fn prune_old_vote_request_artifacts(vote_dir: &Path, current_height: u64, profil
     struct ProposalHeightOnly {
         block_height: u64,
     }
+
+    // Proposal staging directories are removed by their owner when the request
+    // ends; this only sweeps what a killed process left behind.
+    crate::transport_runtime::prune_stale_transport_proposal_request_dirs(
+        vote_dir,
+        crate::transport_runtime::STALE_TRANSPORT_PROPOSAL_REQUEST_DIR_AGE,
+    );
 
     let keep_from = current_height.saturating_sub(VALIDATOR_LOOP_ARTIFACT_RETENTION_HEIGHTS);
     if keep_from == 0 {

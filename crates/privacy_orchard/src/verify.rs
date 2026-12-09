@@ -2063,8 +2063,19 @@ pub fn verify_serialized_orchard_action_with_built_key(
     action: &OrchardShieldedAction,
     domain: &OrchardAuthorizingDomain,
 ) -> Result<VerifiedOrchardBundle, OrchardVerificationError> {
-    let verifying_key = VerifyingKey::build();
-    verify_serialized_orchard_action(action, &verifying_key, domain)
+    verify_serialized_orchard_action(action, cached_orchard_verifying_key(), domain)
+}
+
+static ORCHARD_VERIFYING_KEY: std::sync::OnceLock<VerifyingKey> = std::sync::OnceLock::new();
+
+/// Process-wide native Orchard verifying key.
+///
+/// `VerifyingKey::build()` is a pure, infallible function of the fixed upstream Orchard
+/// circuit and takes seconds, so it is built once and shared by every verification instead
+/// of once per action. The cached key is the same value a fresh build returns, so
+/// accept/reject results are unchanged.
+pub fn cached_orchard_verifying_key() -> &'static VerifyingKey {
+    ORCHARD_VERIFYING_KEY.get_or_init(VerifyingKey::build)
 }
 
 pub fn orchard_build_output_action(
@@ -3591,6 +3602,58 @@ mod tests {
             sighash,
             orchard_authorizing_sighash(&other_domain, 0, &bundle).expect("other sighash")
         );
+    }
+
+    #[test]
+    fn built_key_verifier_reuses_one_cached_key_and_matches_a_fresh_build() {
+        let first = cached_orchard_verifying_key();
+        let repeat_start = std::time::Instant::now();
+        let second = cached_orchard_verifying_key();
+        let repeat_elapsed = repeat_start.elapsed();
+        assert!(
+            std::ptr::eq(first, second),
+            "repeat calls must return the same cached verifying key"
+        );
+        assert!(
+            repeat_elapsed < std::time::Duration::from_millis(100),
+            "repeat call rebuilt the verifying key: {repeat_elapsed:?}"
+        );
+
+        let fresh = VerifyingKey::build();
+        let proving_key = ProvingKey::build();
+        let domain = test_domain();
+        let bundle = generated_output_bundle(&proving_key, &domain);
+        let action = orchard_action_from_authorized_bundle("orchard-v1", 1, &bundle)
+            .expect("serialized action");
+
+        let mut proof_tampered = action.clone();
+        let mut proof_hex = action.proof.as_hex().to_string();
+        let flipped = if proof_hex.starts_with('0') { "1" } else { "0" };
+        proof_hex.replace_range(0..1, flipped);
+        proof_tampered.proof = OrchardProofBytes::parse_hex(proof_hex).expect("tampered proof");
+        let mut fee_tampered = action.clone();
+        fee_tampered.fee += 1;
+        let other_domain =
+            OrchardAuthorizingDomain::new("postfiat-test", "b".repeat(96), 1, "orchard-v1")
+                .expect("other domain");
+
+        let cases = [
+            ("valid", &action, &domain, true),
+            ("proof_tampered", &proof_tampered, &domain, false),
+            ("fee_tampered", &fee_tampered, &domain, false),
+            ("wrong_domain", &action, &other_domain, false),
+        ];
+        for (label, case_action, case_domain, expect_ok) in cases {
+            let with_fresh = verify_serialized_orchard_action(case_action, &fresh, case_domain);
+            // Twice through the cached path: the first and a repeat call must agree.
+            for _ in 0..2 {
+                let with_cached =
+                    verify_serialized_orchard_action_with_built_key(case_action, case_domain);
+                assert_eq!(with_cached, with_fresh, "{label}: cached key diverged");
+                assert_eq!(with_cached.is_ok(), expect_ok, "{label}: {with_cached:?}");
+            }
+        }
+        assert!(std::ptr::eq(first, cached_orchard_verifying_key()));
     }
 
     #[test]

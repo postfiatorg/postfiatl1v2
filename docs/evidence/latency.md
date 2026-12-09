@@ -26,3 +26,40 @@ controlled environment.
 These are controlled finality numbers. Public TPS claims need separate benchmark
 packets with workload, hardware, validator count, RPC posture, and measurement
 conditions attached.
+
+## Production soak
+
+Run on Linux with a Rust release build. The wrapper prints one SOAK JSON object
+to stdout, writes it atomically to the requested path, and sends per-height
+apply measurements and Cargo output to stderr.
+
+```bash
+scripts/run-prod-soak --output reports/soak.json
+scripts/run-prod-soak --full --output reports/soak-full.json
+PF_SOAK_BLOCKS=60 scripts/run-prod-soak --output reports/soak-smoke.json
+```
+
+The fast and full defaults are 120 and 1,000 blocks. `PF_SOAK_BLOCKS` overrides
+either. Four loopback validators use separate transactional stores and ML-DSA-65
+keys. Each block must finalize one signed faucet transfer with an accepted
+receipt. Halfway through, the harness kills one validator's RPC and transport
+processes. Three validators must finalize two more blocks while its store stays
+at the old height. Its restarted services must catch up from that store, agree
+on height, block hash and state root, and successfully propose another block.
+
+The p50 and p95 use nearest ranks of the certified proposers' `local_apply_ms`
+over every height. The slope is the least-squares change in those milliseconds
+per additional block of height. The early and late windows cover heights
+10–30 and 150–200 on runs of at least 200 blocks. Shorter runs report their
+actual window bounds, using up to the final 21 blocks for the late window.
+The RSS fields sum Linux resident memory in MiB across the four RPC and four
+transport processes after startup and after final convergence.
+
+The command exits nonzero on incomplete finality, failed recovery, or a
+measurement above `PF_SOAK_MAX_P95_MS` (default 500) or
+`PF_SOAK_MAX_SLOPE_MS_PER_BLOCK` (default 1). The JSON records the thresholds
+used. Supply the output file directly to the SOAK stage consumer.
+
+Local reference runs on the same release build include the
+[60-block smoke](../../benchmarks/prod-soak/smoke-60.json) and
+[200-block height comparison](../../benchmarks/prod-soak/height-200.json).

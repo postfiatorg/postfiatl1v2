@@ -3396,16 +3396,19 @@ pub fn offer_fee_quote(options: OfferFeeQuoteOptions) -> io::Result<OfferFeeQuot
             operation.clone(),
         )?;
         let base_offer_fee = minimum_offer_transaction_fee(&signed);
-        let match_fee = offer_transaction_match_fee(&quote_ledger, &signed, block_height);
-        let state_expansion_fee =
-            offer_transaction_state_expansion_fee(&quote_ledger, &signed, block_height);
-        let estimated_cross_count =
-            offer_transaction_estimated_cross_count(&quote_ledger, &signed, block_height);
-        let will_create_residual_offer =
-            offer_transaction_will_create_residual_offer(&quote_ledger, &signed, block_height);
-        let minimum_fee = base_offer_fee
-            .saturating_add(match_fee)
-            .saturating_add(state_expansion_fee);
+        let postfiat_execution::OfferFeeEstimate {
+            match_fee,
+            state_expansion_fee,
+            estimated_cross_count,
+            will_create_residual_offer,
+            minimum_fee,
+        } = postfiat_execution::offer_fee_estimate_with_compatibility(
+            &genesis,
+            &quote_ledger,
+            &signed,
+            block_height,
+            asset_execution_compatibility,
+        );
         if fee >= minimum_fee {
             break (
                 base_offer_fee,

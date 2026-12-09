@@ -272,6 +272,9 @@ pub const MAX_ESCROW_CONDITION_BYTES: usize = 128;
 pub const MAX_ESCROW_FULFILLMENT_BYTES: usize = 128;
 pub const MAX_DEX_CROSSES_PER_TRANSACTION: usize = 64;
 pub const MAX_DEX_INELIGIBLE_SKIPS_PER_TRANSACTION: usize = 64;
+/// Maximum price-ordered candidates evaluated for eligibility and integer fills per matcher pass.
+pub const MAX_DEX_OFFER_SCAN_PER_TRANSACTION: usize =
+    MAX_DEX_CROSSES_PER_TRANSACTION + MAX_DEX_INELIGIBLE_SKIPS_PER_TRANSACTION;
 pub const MAX_OFFER_PRUNE_BATCH: usize = 64;
 pub const MAX_CLAWBACK_LOCKED_TARGETS: usize = 64;
 pub const OFFER_OBJECT_RESERVE: u64 = 10;
@@ -424,6 +427,9 @@ pub struct Genesis {
     /// so existing genesis files and hashes are unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orchard_ingress_binding_v1_activation_height: Option<u64>,
+    /// Count completed DEX fills from this height. An absent field preserves legacy replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dex_fill_budget_v1_activation_height: Option<u64>,
     /// Height from which a transparent batch may be an empty heartbeat batch
     /// (`TransactionBatch::heartbeat_height`), so an idle chain still makes a
     /// block. Needs consensus v2 at that height. Absent on every existing
@@ -541,6 +547,7 @@ impl Genesis {
             fastpay_recovery_v2_activation_height: None,
             escrow_security_v2_activation_height: None,
             orchard_ingress_binding_v1_activation_height: None,
+            dex_fill_budget_v1_activation_height: None,
             heartbeat_block_activation_height: None,
             block_clock_activation_height: None,
             root_account_hash: None,
@@ -551,6 +558,16 @@ impl Genesis {
             late_vote_window_ms: None,
             ledger_engine_activation_height: None,
             ledger_engine_row_version: None,
+        }
+    }
+
+    /// Defaults for newly initialized chains. Historical genesis constructors also serve
+    /// pinned domains and fixtures, so keep their serialized form stable.
+    pub fn for_new_chain(chain_id: impl Into<String>, validator_count: u32) -> Self {
+        Self {
+            dex_fill_budget_v1_activation_height: Some(1),
+            escrow_security_v2_activation_height: Some(1),
+            ..Self::new_with_validator_count(chain_id, validator_count)
         }
     }
 
@@ -575,6 +592,7 @@ impl Genesis {
             fastpay_recovery_v2_activation_height: None,
             escrow_security_v2_activation_height: None,
             orchard_ingress_binding_v1_activation_height: None,
+            dex_fill_budget_v1_activation_height: None,
             heartbeat_block_activation_height: None,
             block_clock_activation_height: None,
             root_account_hash: None,
@@ -585,14 +603,6 @@ impl Genesis {
             late_vote_window_ms: None,
             ledger_engine_activation_height: None,
             ledger_engine_row_version: None,
-        }
-    }
-
-    /// Genesis for a newly initialized network, including its topology.
-    pub fn for_new_chain(chain_id: impl Into<String>, validator_count: u32) -> Self {
-        Self {
-            escrow_security_v2_activation_height: Some(1),
-            ..Self::new_with_validator_count(chain_id, validator_count)
         }
     }
 
@@ -703,6 +713,9 @@ impl Genesis {
             return Err(
                 "genesis governance_bft_quorum_v1_activation_height must be positive".to_string(),
             );
+        }
+        if self.dex_fill_budget_v1_activation_height == Some(0) {
+            return Err("genesis dex_fill_budget_v1_activation_height must be positive".to_string());
         }
         if self.fastpay_recovery_v2_activation_height == Some(0) {
             return Err("genesis fastpay_recovery_v2_activation_height must be positive".to_string());
