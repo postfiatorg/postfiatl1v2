@@ -161,3 +161,30 @@ url = "https://postfiat.org/docs/fastpay/"
 
 [assurance]
 required = ["spec-fact-check"]
+
+[[research]]
+title = "FastPay: High-Performance Byzantine Fault Tolerant Settlement"
+url = "https://arxiv.org/pdf/2003.11506"
+authors = "Mathieu Baudet, George Danezis, Alberto Sonnino"
+year = 2020
+kind = "paper"
+venue = "ACM AFT '20"
+note = "Original 1-RTT Byzantine consistent-broadcast settlement protocol for single-owner prefunded payments that Post Fiat's FastPay lane adapts."
+
+[[research]]
+title = "Sui Lutris: A Blockchain Combining Broadcast and Consensus"
+url = "https://arxiv.org/pdf/2310.18042"
+authors = "Sam Blackshear, George Danezis, Lefteris Kokoris-Kogias, Alberto Sonnino et al."
+year = 2023
+kind = "paper"
+venue = "arXiv:2310.18042"
+note = "Shows how a FastPay-style owned-object fast path coexists safely with ordered consensus checkpoints, epoch reconfiguration, and recovery."
+
+[[research]]
+title = "The Consensus Number of a Cryptocurrency"
+url = "https://arxiv.org/pdf/1906.05574"
+authors = "Rachid Guerraoui, Petr Kuznetsov, Matteo Monti, Matej Pavlovic, Dragos-Adrian Seredinschi"
+year = 2019
+kind = "paper"
+venue = "ACM PODC '19"
+note = "Proves that single-owner asset transfers require only consistent broadcast rather than full consensus total ordering."

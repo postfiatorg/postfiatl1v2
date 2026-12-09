@@ -233,3 +233,39 @@ expected_assets = []
 good = 1
 bad = 0
 max_age_seconds = 3600
+
+[[research]]
+title = "Provisions: Privacy-Preserving Proofs of Solvency for Bitcoin Exchanges"
+url = "https://eprint.iacr.org/2015/1008"
+authors = "Gaby G. Dagher, Benedikt Bunz, Joseph Bonneau, Jeremy Clark, Dan Boneh"
+year = 2015
+kind = "paper"
+venue = "ACM CCS '15 / ePrint 2015/1008"
+note = "Foundational cryptographic proof-of-reserves and liability-inclusion model separating asset attestation from solvency."
+
+[[research]]
+title = "DECO: Liberating Web Data Using Decentralized Oracles for TLS"
+url = "https://arxiv.org/pdf/1909.00938"
+authors = "Fan Zhang, Deepak Maram, Harjasleen Malvai, Steven Goldfeder, Ari Juels"
+year = 2020
+kind = "paper"
+venue = "ACM CCS '20"
+note = "Authenticated TLS oracle model for proving off-chain brokerage/custodian web responses without modifying legacy servers."
+
+[[research]]
+title = "Regulation (EU) 2022/858 — Pilot Regime for Market Infrastructures Based on DLT"
+url = "https://eur-lex.europa.eu/legal-content/EN/TXT/PDF/?uri=CELEX:32022R0858"
+authors = "European Parliament and Council"
+year = 2022
+kind = "standard"
+venue = "Official Journal of the EU"
+note = "Primary EU regulatory framework governing tokenized transferable securities and collective investment units."
+
+[[research]]
+title = "The High-Frequency Trading Arms Race: Frequent Batch Auctions as a Market Design Response"
+url = "https://academic.oup.com/qje/article/130/4/1547/2337651"
+authors = "Eric Budish, Peter Cramton, John Shim"
+year = 2015
+kind = "paper"
+venue = "Quarterly Journal of Economics"
+note = "Market-design basis for sealed uniform-price batch crossing of NAVCoin secondary flow."

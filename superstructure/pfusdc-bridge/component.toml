@@ -144,3 +144,30 @@ measurement = "All-time gross finalized vault deposits in pfUSDC as seen on the 
 source = "rpc:vault-deposits"
 informational = true
 max_age_seconds = 3600
+
+[[research]]
+title = "EIP-1186: RPC-Method to Get Merkle Proofs (eth_getProof)"
+url = "https://eips.ethereum.org/EIPS/eip-1186"
+authors = "Christoph Jentzsch, Simon Jentzsch"
+year = 2018
+kind = "spec"
+venue = "Ethereum Improvement Proposals"
+note = "Storage-proof primitive verifying Ethereum mainnet USDC vault deposits before crediting pfUSDC."
+
+[[research]]
+title = "Arbitrum Nitro: A Second-Generation Optimistic Rollup Whitepaper"
+url = "https://github.com/OffchainLabs/nitro/blob/master/docs/Nitro-whitepaper.pdf"
+authors = "Harry Kalodner, Steven Goldfeder, Xiaoqi Chen, S. Matthew Weinberg, Edward W. Felten et al."
+year = 2022
+kind = "paper"
+venue = "Offchain Labs"
+note = "Explains Arbitrum L1 assertion confirmation and fraud-proof challenge windows governing Arbitrum pfUSDC settlement."
+
+[[research]]
+title = "Ethereum Consensus Specifications: Altair Light Client Sync Protocol"
+url = "https://github.com/ethereum/consensus-specs/blob/master/specs/altair/light-client/sync-protocol.md"
+authors = "Ethereum Foundation Consensus Specs"
+year = 2024
+kind = "spec"
+venue = "Ethereum Specs"
+note = "Beacon-chain sync committee and Casper FFG finality proof rules used for trustless Ethereum ingress."

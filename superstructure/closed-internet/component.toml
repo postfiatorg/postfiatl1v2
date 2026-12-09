@@ -17,3 +17,39 @@ path = "docs/specs/closed-internet-v1.md"
 [code]
 paths = []
 keywords = ["pfnet", "closed-internet", "closed_internet"]
+
+[[research]]
+title = "WireGuard: Next Generation Kernel Network Tunnel"
+url = "https://www.wireguard.com/papers/wireguard.pdf"
+authors = "Jason A. Donenfeld"
+year = 2017
+kind = "paper"
+venue = "NDSS '17"
+note = "Minimalist cryptokey-routing overlay architecture informing PFNET/1 edge gateways."
+
+[[research]]
+title = "Post-Quantum WireGuard"
+url = "https://eprint.iacr.org/2020/379"
+authors = "Andreas Hulsing, Kai-Chun Ning, Peter Schwabe, Florian Weber, Philip R. Zimmermann"
+year = 2021
+kind = "paper"
+venue = "IEEE S&P '21 / ePrint 2020/379"
+note = "KEM-based post-quantum handshake replacing Diffie-Hellman in WireGuard-class tunnels."
+
+[[research]]
+title = "Rosenpass: Post-Quantum-Secure WireGuard Key Exchange"
+url = "https://rosenpass.eu/whitepaper.pdf"
+authors = "Karolin Varner, Benjamin Lipp, Lisa Schmidt, Franziskus Kiefer, Wanja Zaeske"
+year = 2023
+kind = "paper"
+venue = "Rosenpass Whitepaper"
+note = "Formally verified hybrid post-quantum key exchange for encrypted peer overlays."
+
+[[research]]
+title = "The Noise Protocol Framework"
+url = "https://noiseprotocol.org/noise.pdf"
+authors = "Trevor Perrin"
+year = 2018
+kind = "spec"
+venue = "Noise Protocol"
+note = "Cryptographic handshake state-machine patterns underlying modern peer-to-peer tunnels."

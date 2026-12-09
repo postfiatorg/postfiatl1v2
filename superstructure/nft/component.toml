@@ -23,3 +23,21 @@ paths = [
 
 [[docs]]
 path = "big_milestone/pillars/04-nft-system.md"
+
+[[research]]
+title = "XRPL XLS-20 Non-Fungible Token Architecture"
+url = "https://xrpl.org/docs/concepts/tokens/nfts"
+authors = "XRPL Foundation"
+year = 2024
+kind = "spec"
+venue = "XRPL Docs"
+note = "Protocol-native NFT minting, offers, and escrow model directly informing Post Fiat's native NFT and ZOZ migration design."
+
+[[research]]
+title = "EIP-721: Non-Fungible Token Standard"
+url = "https://eips.ethereum.org/EIPS/eip-721"
+authors = "William Entriken, Dieter Shirley, Jacob Evans, Nastassia Sachs"
+year = 2018
+kind = "spec"
+venue = "Ethereum Improvement Proposals"
+note = "Canonical baseline interface for unique on-chain asset ownership and metadata URI standards."

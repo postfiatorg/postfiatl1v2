@@ -29,3 +29,21 @@ source = "rpc:replica-delay"
 good = 599
 bad = 600
 max_age_seconds = 3600
+
+[[research]]
+title = "SLSA: Supply-chain Levels for Software Artifacts (v1.0)"
+url = "https://slsa.dev/spec/v1.0/"
+authors = "OpenSSF / SLSA Community"
+year = 2023
+kind = "standard"
+venue = "OpenSSF"
+note = "Supply-chain provenance and hermetic build verification standard for reproducible validator binaries and TEE enclave images."
+
+[[research]]
+title = "Reproducible Builds: Verifiable Paths from Source to Binary"
+url = "https://reproducible-builds.org/docs/"
+authors = "Reproducible Builds Project"
+year = 2024
+kind = "website"
+venue = "reproducible-builds.org"
+note = "Deterministic compilation practices required to pin validator releases and AWS Nitro Enclave PCR measurements."

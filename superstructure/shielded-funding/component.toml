@@ -88,3 +88,30 @@ path = "docs/specs/shielded-perp-venue-funding-implementation-20260904.md"
 
 [[docs]]
 path = "docs/specs/shielded-perp-venue-funding-privacy-hardening-20260905.md"
+
+[[research]]
+title = "Penumbra Protocol Specification: Shielded Pool & Batch Swaps"
+url = "https://protocol.penumbra.zone/"
+authors = "Penumbra Labs"
+year = 2024
+kind = "spec"
+venue = "Penumbra Protocol"
+note = "Reference architecture for private cross-chain funding, shielded swaps, and sealed batch execution."
+
+[[research]]
+title = "Hyperliquid HIP-3: Builder-Deployed Perpetuals"
+url = "https://hyperliquid.gitbook.io/hyperliquid-docs/hyperliquid-improvement-proposals-hips/hip-3-builder-deployed-perpetuals"
+authors = "Hyperliquid Labs"
+year = 2025
+kind = "spec"
+venue = "Hyperliquid Docs"
+note = "Perpetual venue margining and deployer-extensible market specification targeted by Post Fiat shielded funding."
+
+[[research]]
+title = "Privacy Pools Core Protocol (Association-Set ZK Compliance)"
+url = "https://github.com/0xbow-io/privacy-pools-core"
+authors = "Vitalik Buterin, Jacob Illum, Matthias Nadler, Fabian Schar, Ameen Soleimani / 0xbow"
+year = 2024
+kind = "spec"
+venue = "Privacy Pools"
+note = "Zero-knowledge association-set proofs enabling compliant private venue funding without exposing trading positions."

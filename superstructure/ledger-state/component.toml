@@ -26,3 +26,30 @@ path = "docs/status/new-chain-work-state.md"
 
 [[docs]]
 path = "docs/research/ledger-growth/2026-12-04-block-work-grows-with-the-ledger.md"
+
+[[research]]
+title = "QMDB: Quick Merkle Database"
+url = "https://arxiv.org/pdf/2501.05262"
+authors = "LayerZero Research"
+year = 2025
+kind = "paper"
+venue = "arXiv:2501.05262"
+note = "SSD-optimized authenticated Merkle key-value database design addressing O(ledger size) state-commit bottlenecks."
+
+[[research]]
+title = "RainBlock: Faster Transaction Processing in Public Blockchains"
+url = "https://www.usenix.org/system/files/atc21-ponnapalli.pdf"
+authors = "Soujanya Ponnapalli, Aashaka Shah, Souvik Banerjee, Dahlia Malkhi, Amy Tai, Vijay Chidambaram, Michael Wei"
+year = 2021
+kind = "paper"
+venue = "USENIX ATC '21"
+note = "Analyzes Merkle-state I/O amplification and decoupled storage/verification architectures."
+
+[[research]]
+title = "LMDB / Copy-on-Write B+Tree Storage Architecture"
+url = "https://www.symas.com/lmdb"
+authors = "Howard Chu / Symas"
+year = 2024
+kind = "website"
+venue = "Symas Technical Docs"
+note = "ACID copy-on-write B-tree storage model closely related to Rust's redb used by Post Fiat's keyed ledger engine."

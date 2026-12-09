@@ -24,3 +24,30 @@ url = "https://postfiat.org/blog/hands-on-lean-4-tutorial-for-blockchain-enginee
 [code]
 paths = ["formal"]
 keywords = []   # source files that name one of these belong to this component
+
+[[research]]
+title = "The Lean 4 Theorem Prover and Programming Language"
+url = "https://lean-lang.org/papers/lean4.pdf"
+authors = "Leonardo de Moura, Sebastian Ullrich"
+year = 2021
+kind = "paper"
+venue = "CADE-28"
+note = "Core proof assistant and dependent type theory used across all Post Fiat formal/lean verification packages."
+
+[[research]]
+title = "Verdi: A Framework for Implementing and Formally Verifying Distributed Systems"
+url = "https://homes.cs.washington.edu/~ztatlock/pubs/verdi-wilcox-pldi15.pdf"
+authors = "James R. Wilcox, Doug Woos, Pavel Panchekha, Zachary Tatlock, Xi Wang, Michael D. Ernst, Thomas Anderson"
+year = 2015
+kind = "paper"
+venue = "ACM PLDI '15"
+note = "Foundational methodology for machine-checked consensus safety proofs across network faults and node restarts."
+
+[[research]]
+title = "IronFleet: Proving Practical Distributed Systems Correct"
+url = "https://www.microsoft.com/en-us/research/publication/ironfleet-proving-practical-distributed-systems-correct/"
+authors = "Chris Hawblitzel, Jon Howell, Manos Kapritsos, Jacob R. Lorch, Bryan Parno, Michael L. Roberts, Srinath Setty, Brian Zill"
+year = 2015
+kind = "paper"
+venue = "ACM SOSP '15"
+note = "Reference methodology bridging abstract TLA-style safety/liveness models down to concrete state-machine code."

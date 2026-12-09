@@ -104,3 +104,30 @@ paths = [
     "crates/node/src/transport_runtime_tests.rs",
 ]
 keywords = []   # source files that name one of these belong to this component
+
+[[research]]
+title = "GossipSub: Attack-Resilient Message Propagation in the Filecoin and ETH2.0 Networks"
+url = "https://arxiv.org/pdf/2007.02754"
+authors = "Dimitris Vyzovitis, Yusef Napora, Dirk McCormick, David Dias, Yiannis Psaras"
+year = 2020
+kind = "paper"
+venue = "arXiv:2007.02754"
+note = "Peer scoring, mesh topology resilience, and eclipse/flood attack resistance for validator gossip layers."
+
+[[research]]
+title = "Kademlia: A Peer-to-Peer Information System Based on the XOR Metric"
+url = "https://pdos.csail.mit.edu/~petar/papers/maymounkov-kademlia-lncs.pdf"
+authors = "Petar Maymounkov, David Mazieres"
+year = 2002
+kind = "paper"
+venue = "IPTPS '02"
+note = "Canonical distributed peer-discovery topology baseline contrasted with deterministic validator mesh topologies."
+
+[[research]]
+title = "FIPS 203: Module-Lattice-Based Key-Encapsulation Mechanism Standard (ML-KEM)"
+url = "https://csrc.nist.gov/pubs/fips/203/final"
+authors = "National Institute of Standards and Technology (NIST)"
+year = 2024
+kind = "standard"
+venue = "NIST FIPS 203"
+note = "Post-quantum key encapsulation securing Post Fiat's persistent authenticated validator peer sessions."

@@ -127,3 +127,30 @@ url = "https://postfiat.org/pfusdc-trustless-bridge/"
 
 [[posts]]
 url = "https://postfiat.org/research/trustless-pftl-uniswap-bridges/"
+
+[[research]]
+title = "SoK: Communication Across Distributed Ledgers"
+url = "https://eprint.iacr.org/2019/1128"
+authors = "Alexei Zamyatin, Mustafa Al-Bassam, Dionysis Zindros, Eleftherios Kokoris-Kogias, Pedro Moreno-Sanchez, Aggelos Kiayias, William J. Knottenbelt"
+year = 2021
+kind = "paper"
+venue = "Financial Cryptography '21"
+note = "Formal impossibility bounds and security models for cross-chain state proofs and bridge conservation."
+
+[[research]]
+title = "zkBridge: Trustless Cross-chain Bridges Made Practical"
+url = "https://arxiv.org/pdf/2210.00264"
+authors = "Tiancheng Xie, Jiaheng Zhang, Zerui Cheng, Fan Zhang, Yupeng Zhang, Yongzheng Jia, Dan Boneh, Dawn Song"
+year = 2022
+kind = "paper"
+venue = "ACM CCS '22"
+note = "Zero-knowledge light-client bridge proof paradigm closely aligned with Post Fiat's SP1 zkVM bridge verification."
+
+[[research]]
+title = "EIP-1186: RPC-Method to Get Merkle Proofs (eth_getProof)"
+url = "https://eips.ethereum.org/EIPS/eip-1186"
+authors = "Christoph Jentzsch, Simon Jentzsch"
+year = 2018
+kind = "spec"
+venue = "Ethereum Improvement Proposals"
+note = "Standard storage-proof format verified by Post Fiat's SP1 EVM bridge guest programs."

@@ -111,3 +111,39 @@ kind = "fuzz harness"
 [[verification]]
 path = "crates/bench_harness"
 kind = "benchmark harness"
+
+[[research]]
+title = "Narwhal and Tusk: A DAG-based Mempool and Efficient BFT Consensus"
+url = "https://arxiv.org/pdf/2105.11827"
+authors = "George Danezis, Lefteris Kokoris-Kogias, Alberto Sonnino, Alexander Spiegelman"
+year = 2022
+kind = "paper"
+venue = "ACM EuroSys '22"
+note = "Separating data dissemination (certified mempool batches) from BFT ordering to eliminate proposer bandwidth bottlenecks."
+
+[[research]]
+title = "HotStuff: BFT Consensus with Linearity and Responsiveness"
+url = "https://arxiv.org/pdf/1803.05069"
+authors = "Maofan Yin, Dahlia Malkhi, Michael K. Reiter, Guy Golan Gueta, Ittai Abraham"
+year = 2019
+kind = "paper"
+venue = "ACM PODC '19"
+note = "Prepare/precommit locking and timeout-certificate view-change foundations for Consensus v2 ordering."
+
+[[research]]
+title = "The latest gossip on BFT consensus (Tendermint)"
+url = "https://arxiv.org/pdf/1807.04938"
+authors = "Ethan Buchman, Jae Kwon, Zarko Milosevic"
+year = 2018
+kind = "paper"
+venue = "arXiv:1807.04938"
+note = "Two-phase BFT locking, polka/precommit safety proofs, and rotating-leader pacemaker design."
+
+[[research]]
+title = "Bullshark: DAG BFT Protocols Made Practical"
+url = "https://arxiv.org/pdf/2201.05677"
+authors = "Alexander Spiegelman, Neil Giridharan, Alberto Sonnino, Lefteris Kokoris-Kogias"
+year = 2022
+kind = "paper"
+venue = "ACM CCS '22"
+note = "Partially synchronous DAG ordering benchmark relevant to mempool-DAG batch commitment evolution."

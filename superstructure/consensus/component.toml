@@ -185,3 +185,39 @@ measurement = "Percentage of validators on the latest indexed block whose accept
 source = "rpc:tip-signers"
 informational = true
 max_age_seconds = 3600
+
+[[research]]
+title = "Cobalt: BFT Governance in Open Networks"
+url = "https://arxiv.org/pdf/1802.07240"
+authors = "Ethan MacBrough"
+year = 2018
+kind = "paper"
+venue = "arXiv:1802.07240"
+note = "Direct academic basis for Post Fiat's Cobalt trust-graph governance, essential subsets, and asynchronous Byzantine agreement."
+
+[[research]]
+title = "Practical Byzantine Fault Tolerance (PBFT)"
+url = "https://www.usenix.org/conference/osdi-99/practical-byzantine-fault-tolerance"
+authors = "Miguel Castro, Barbara Liskov"
+year = 1999
+kind = "paper"
+venue = "USENIX OSDI '99"
+note = "Foundational partially synchronous BFT state-machine replication protocol establishing 3f+1 quorum intersection."
+
+[[research]]
+title = "HotStuff: BFT Consensus with Linearity and Responsiveness"
+url = "https://arxiv.org/pdf/1803.05069"
+authors = "Maofan Yin, Dahlia Malkhi, Michael K. Reiter, Guy Golan Gueta, Ittai Abraham"
+year = 2019
+kind = "paper"
+venue = "ACM PODC '19"
+note = "Linear view-change and quorum-certificate locking lineage informing Post Fiat's Consensus v2 design."
+
+[[research]]
+title = "The Stellar Consensus Protocol: A Federated Model for Internet-level Consensus"
+url = "https://www.stellar.org/papers/stellar-consensus-protocol.pdf"
+authors = "David Mazieres"
+year = 2015
+kind = "paper"
+venue = "Stanford / Stellar"
+note = "Canonical reference for Federated Byzantine Agreement and quorum-slice intersection properties compared with Cobalt."

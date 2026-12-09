@@ -74,3 +74,30 @@ keywords = ["pft_lane", "pft-lane"]   # source files that name one of these belo
 
 [[docs]]
 path = "docs/specs/pft-erc20-base-bridge-phase3-export-design-20261105.md"
+
+[[research]]
+title = "SoK: Communication Across Distributed Ledgers"
+url = "https://eprint.iacr.org/2019/1128"
+authors = "Alexei Zamyatin et al."
+year = 2021
+kind = "paper"
+venue = "Financial Cryptography '21"
+note = "Canonical supply-conservation and lock-and-mint security model for cross-chain native-to-ERC-20 lanes."
+
+[[research]]
+title = "OP Stack / Base Fault Proofs & L1 Settlement Architecture"
+url = "https://specs.optimism.io/"
+authors = "Optimism Collective"
+year = 2024
+kind = "spec"
+venue = "OP Stack Specs"
+note = "Settlement, L1 output-root posting, and finality specification for Base where ERC-20 PFT locks before release."
+
+[[research]]
+title = "EIP-20: Token Standard"
+url = "https://eips.ethereum.org/EIPS/eip-20"
+authors = "Fabian Vogelsteller, Vitalik Buterin"
+year = 2015
+kind = "spec"
+venue = "Ethereum Improvement Proposals"
+note = "ERC-20 interface governing the external Base PFT token representation."

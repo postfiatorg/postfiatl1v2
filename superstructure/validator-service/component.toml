@@ -103,3 +103,30 @@ detail = "lanes.wal, the systemd units and the release-manifest check have no Le
 [[verification]]
 path = "crates/bench_harness"
 kind = "benchmark harness"
+
+[[research]]
+title = "Accountable Safety in BFT Consensus (Forensic Support / Tendermint Accountability)"
+url = "https://arxiv.org/pdf/2009.04987"
+authors = "Peiyao Sheng, Gerui Wang, Kartik Nayak, Sreeram Kannan, Pramod Viswanath"
+year = 2021
+kind = "paper"
+venue = "ACM CCS '21"
+note = "Formalizes equivocation detection and accountable double-sign evidence underpinning isolated persist-before-sign validator signers."
+
+[[research]]
+title = "HotStuff: BFT Consensus with Linearity and Responsiveness"
+url = "https://arxiv.org/pdf/1803.05069"
+authors = "Maofan Yin, Dahlia Malkhi, Michael K. Reiter, Guy Golan Gueta, Ittai Abraham"
+year = 2019
+kind = "paper"
+venue = "ACM PODC '19"
+note = "View-change pacemaker and locked-QC safety invariants enforced by Post Fiat's validator block loop and isolated signer."
+
+[[research]]
+title = "Horcrux: Threshold Signing for Tendermint/CometBFT Validators"
+url = "https://github.com/strangelove-ventures/horcrux"
+authors = "Strangelove Ventures"
+year = 2024
+kind = "website"
+venue = "GitHub / CometBFT Ecosystem"
+note = "Production reference for process-isolated high-watermark double-sign protection and threshold validator key custody."

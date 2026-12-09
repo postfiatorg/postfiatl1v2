@@ -102,3 +102,39 @@ url = "https://postfiat.org/blog/orchard-halo2-vulnerability-response/"
 
 [[posts]]
 url = "https://postfiat.org/blog/orchard-privacy-research/"
+
+[[research]]
+title = "ZIP 224: Orchard Shielded Protocol"
+url = "https://zips.z.cash/zip-0224"
+authors = "Daira Hopwood, Jack Grigg, Sean Bowe, Kris Nuttycombe, Ying Tong Lai"
+year = 2022
+kind = "spec"
+venue = "Zcash Improvement Proposals"
+note = "Normative protocol specification for Orchard notes, Sinsemilla commitments, Poseidon nullifiers, and RedPallas spend authorization."
+
+[[research]]
+title = "ZIP 226: Transfer and Burn of Zcash Shielded Assets"
+url = "https://zips.z.cash/zip-0226"
+authors = "Pablo Kogan, Vive Arteaga, Daira-Emma Hopwood, Jack Grigg"
+year = 2023
+kind = "spec"
+venue = "Zcash Improvement Proposals"
+note = "Direct typed-asset multi-asset shielded pool comparator for Post Fiat's Asset-Orchard value-balance conservation."
+
+[[research]]
+title = "Recursive Proof Composition without a Trusted Setup (Halo)"
+url = "https://eprint.iacr.org/2019/1021"
+authors = "Sean Bowe, Jack Grigg, Daira Hopwood"
+year = 2019
+kind = "paper"
+venue = "IACR ePrint 2019/1021"
+note = "Inner-product argument and Pasta-curve foundation behind Halo 2 used by Asset-Orchard."
+
+[[research]]
+title = "Zerocash: Decentralized Anonymous Payments from Bitcoin"
+url = "https://eprint.iacr.org/2014/349"
+authors = "Eli Ben-Sasson, Alessandro Chiesa, Christina Garman, Matthew Green, Ian Miers, Eran Tromer, Madars Virza"
+year = 2014
+kind = "paper"
+venue = "IEEE S&P '14 / ePrint 2014/349"
+note = "Foundational note-commitment and nullifier-set shielded ledger construction."

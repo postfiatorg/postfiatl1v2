@@ -110,3 +110,39 @@ max_age_seconds = 3600
 
 [assurance]
 required = ["spec-fact-check"]
+
+[[research]]
+title = "FastPay: High-Performance Byzantine Fault Tolerant Settlement"
+url = "https://arxiv.org/pdf/2003.11506"
+authors = "Mathieu Baudet, George Danezis, Alberto Sonnino"
+year = 2020
+kind = "paper"
+venue = "ACM AFT '20"
+note = "Foundation for Post Fiat's quorum-certified fast-lane committee acknowledgements and version locking."
+
+[[research]]
+title = "Sui Lutris: A Blockchain Combining Broadcast and Consensus"
+url = "https://arxiv.org/pdf/2310.18042"
+authors = "Sam Blackshear, George Danezis, Lefteris Kokoris-Kogias, Alberto Sonnino et al."
+year = 2023
+kind = "paper"
+venue = "arXiv:2310.18042"
+note = "Reference design for combining fast-path quorum certificates with ordered-consensus recovery and epoch fencing."
+
+[[research]]
+title = "Atomic Cross-Chain Swaps"
+url = "https://arxiv.org/pdf/1801.09515"
+authors = "Maurice Herlihy"
+year = 2018
+kind = "paper"
+venue = "ACM PODC '18"
+note = "Formal game-theoretic model of multi-party atomic swap liveness, griefing, and timeout-safe escrow resolution."
+
+[[research]]
+title = "Mysticeti: Reaching the Latency Limits with Uncertified DAGs"
+url = "https://arxiv.org/pdf/2310.14821"
+authors = "Kushal Babel, George Danezis, Lefteris Kokoris-Kogias, Alberto Sonnino et al."
+year = 2023
+kind = "paper"
+venue = "arXiv:2310.14821"
+note = "Benchmarks fast-path owned-object settlement against sub-second DAG consensus for shared-object swaps."
