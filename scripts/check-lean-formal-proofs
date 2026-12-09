@@ -12,8 +12,8 @@ Per package:
   3. Source scan, outside comments and strings: no sorry, admit, axiom,
      native_decide, unsafe, implemented_by, extern, skipKernelTC, debug.*
      options, elab, macro, syntax, run_cmd, #eval, initialize, addDecl; and no
-     import from outside the package except Init. A reviewed [[allow]] entry in
-     the manifest can permit one token (or `import:<Module>`) in one file.
+     import from outside the package except Init (or Mathlib for PFSH02).
+     Gate 10 locks `allow = []` by default in every `lean-check.toml`.
   4. `lake build --wfail`, including modules the root does not import.
   5. Axiom audit of EVERY declaration in the package's modules: every theorem
      and every non-codegen declaration may use only propext, Classical.choice
@@ -30,17 +30,31 @@ Per package:
      every package-local definition, structure, inductive, constructor,
      recursor, or helper transitively referenced by those theorem types.
   8. Every executable listed in the manifest runs and exits 0.
+  9. Dedicated Mathlib CI support for `formal/lean/PFSH02/` via `--pfsh02`
+     (pinned `lake-manifest.json`, `--wfail`, strict axiom audit, `lean4checker`
+     kernel replay, and `formal/lean/PFSH02/lean-check.toml` fingerprints).
+ 10. Zero-allowlist lock (`allow = []` enforced by default) and `CODEOWNERS`
+     protection over `formal/lean/` and `scripts/check-lean-formal-proofs`.
+ 12. Modeled-source drift manifest (`[sources]` in `lean-check.toml`): compares
+     SHA-256 hashes of modeled Rust/Solidity/spec files against the working tree
+     (warn/report by default; fail with `--strict-sources`).
 
 What this does NOT check: that a model matches the Rust or Solidity code.
 
 Usage:
-  scripts/check-lean-formal-proofs              check every package
-  scripts/check-lean-formal-proofs --self-test  inject violations into temp copies
-                                                and assert that each one fails
+  scripts/check-lean-formal-proofs                  check every no-Mathlib package
+  scripts/check-lean-formal-proofs --pfsh02         check the Mathlib PFSH02 suite
+  scripts/check-lean-formal-proofs --check-sources  fast source-drift report (no Lean needed)
+  scripts/check-lean-formal-proofs --strict-sources fail on any [sources] drift
+  scripts/check-lean-formal-proofs --self-test      inject violations into temp copies
+                                                    and assert that each one fails
   scripts/check-lean-formal-proofs --print-theorems DIR
-                                                print the [theorems] and [definitions]
-                                                manifest tables for a package
-Needs lean and lake on PATH and LEAN4CHECKER (or lean4checker on PATH).
+                                                    print the [theorems] and [definitions]
+                                                    manifest tables for a package
+  scripts/check-lean-formal-proofs --print-sources DIR
+                                                    print current [sources] SHA-256s for DIR
+Needs lean and lake on PATH and LEAN4CHECKER (or lean4checker on PATH),
+except `--check-sources` and `--print-sources` which are pure Python.
 """
 
 from __future__ import annotations
@@ -71,15 +85,33 @@ COMPILER_IR_AXIOMS = {"lcProof", "lcUnreachable", "lcErased"}
 COMPILER_AUX = re.compile(r"\._(elambda|lambda|spec|closed|cstage\d*|boxed|rarg|redArg|unsafe_rec)(_\d+)?(\.|$)")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
-# Packages that are deliberately not checked. Keyed by path relative to the
-# formal/lean root ("." is the root itself). Printed on every run.
+# Packages that are not checked by the default Mathlib-free `lean-models` job.
+# Keyed by path relative to the formal/lean root ("." is the root itself).
 EXCLUDED = {
-    ".": "PFSH02 Mathlib package at the formal/lean root: needs a Mathlib download "
-    "and build, so it is not built in CI. See formal/lean/README.md.",
+    ".": "PFSH02 Mathlib package at the formal/lean root: checked by the dedicated "
+    "Mathlib CI job (`scripts/check-lean-formal-proofs --pfsh02`), not the Mathlib-free model job.",
 }
-# Files under formal/lean that belong to the excluded root package. Any other
+# Files under formal/lean that belong to the PFSH02 root package. Any other
 # .lean file or lakefile outside a checked package is an error.
 EXCLUDED_OWNS = ("lakefile.toml", "PFSH02.lean", "PFSH02/")
+PFSH02_MANIFEST_REL = Path("PFSH02") / MANIFEST_NAME
+PFSH02_ALLOWED_EXTERNAL_IMPORTS = {"Init", "Mathlib"}
+PFSH02_MATHLIB_REV = "v4.20.0"
+GIT_REV_RE = re.compile(r"^[0-9a-f]{40}$")
+
+# Tokens that may NEVER be allowlisted under any circumstances (Gate 10).
+NON_ALLOWABLE_TOKENS = frozenset({
+    "sorry",
+    "admit",
+    "axiom",
+    "native_decide",
+    "unsafe",
+    "implemented_by",
+    "extern",
+    "skipKernelTC",
+    "debug option",
+    "addDecl",
+})
 
 FORBIDDEN = {
     "sorry": re.compile(r"\bsorry"),  # also catches sorryAx
@@ -118,7 +150,7 @@ LAKEFILE_EXE_KEYS = {"name", "root"}
 LEAN4CHECKER_TAG = "v4.20.0"
 LEAN4CHECKER_COMMIT = "aeaca0f19e8ff3ab8e0c98a52985cba7dcfb2234"
 
-GATES = ("lakefile", "toolchain", "source_scan", "build", "axioms", "kernel_replay", "manifest", "executables")
+GATES = ("lakefile", "toolchain", "source_scan", "build", "axioms", "kernel_replay", "manifest", "executables", "sources")
 
 
 class CheckFailure(Exception):
@@ -216,6 +248,7 @@ class Manifest:
     definitions: dict[str, str]
     executables: list[str]
     allow: list[dict] = field(default_factory=list)
+    sources: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -243,26 +276,46 @@ def _validate_fingerprint_table(path: Path, section: str, table: object, allow_e
     return out
 
 
-def load_manifest(pkg: Path) -> Manifest:
-    path = pkg / MANIFEST_NAME
+def _validate_sources_table(path: Path, table: object) -> dict[str, str]:
+    sources = _validate_fingerprint_table(path, "sources", table, allow_empty=True)
+    for rel_str in sources:
+        rel = Path(rel_str)
+        if rel.is_absolute() or ".." in rel.parts or rel_str.startswith("\\"):
+            raise CheckFailure(
+                f"{path}: `[sources]` path {rel_str!r} must be a safe repository-relative path"
+            )
+    return sources
+
+
+def load_manifest(
+    pkg: Path,
+    *,
+    manifest_path: Path | None = None,
+    allow_exceptions: bool = False,
+) -> Manifest:
+    path = manifest_path if manifest_path is not None else (pkg / MANIFEST_NAME)
     if not path.exists():
+        hint_dir = path.parent.name if manifest_path is not None else pkg.name
         raise CheckFailure(
-            f"missing manifest {pkg.name}/{MANIFEST_NAME}: every package must pin its theorem and definition "
-            f"fingerprints there (scripts/check-lean-formal-proofs --print-theorems formal/lean/{pkg.name} prints them)"
+            f"missing manifest {hint_dir}/{MANIFEST_NAME}: every package must pin its theorem and definition "
+            f"fingerprints there (scripts/check-lean-formal-proofs --print-theorems formal/lean/{hint_dir} prints them)"
         )
     try:
         data = tomllib.loads(path.read_text())
     except tomllib.TOMLDecodeError as e:
         raise CheckFailure(f"{path}: invalid TOML: {e}")
-    unknown = sorted(set(data) - {"theorems", "definitions", "executables", "allow"})
+    unknown = sorted(set(data) - {"theorems", "definitions", "executables", "allow", "sources"})
     if unknown:
         raise CheckFailure(f"{path}: unknown manifest keys: {unknown}")
     theorems = _validate_fingerprint_table(path, "theorems", data.get("theorems"), allow_empty=False)
     definitions = _validate_fingerprint_table(path, "definitions", data.get("definitions"), allow_empty=True)
     executables = data.get("executables", [])
     allow = data.get("allow", [])
+    sources = _validate_sources_table(path, data["sources"]) if "sources" in data else {}
     if not isinstance(executables, list) or not all(isinstance(t, str) for t in executables):
         raise CheckFailure(f"{path}: `executables` must be a list of strings")
+    if not isinstance(allow, list):
+        raise CheckFailure(f"{path}: `allow` must be a list (locked to `allow = []` by Gate 10)")
     for entry in allow:
         ok = (
             isinstance(entry, dict)
@@ -274,7 +327,16 @@ def load_manifest(pkg: Path) -> Manifest:
             raise CheckFailure(
                 f"{path}: each [[allow]] needs file, token (a scan token or import:<Module>) and a non-empty reason"
             )
-    return Manifest(theorems, definitions, executables, allow)
+        if entry["token"] in NON_ALLOWABLE_TOKENS:
+            raise CheckFailure(
+                f"{path}: Gate 10 forbids allowlisting TCB-critical token `{entry['token']}`"
+            )
+    if allow and not allow_exceptions:
+        raise CheckFailure(
+            f"{path}: `allow` must be empty (`allow = []`); source-scan allowlist exceptions "
+            f"are locked by default (Gate 10)"
+        )
+    return Manifest(theorems, definitions, executables, allow, sources)
 
 
 def lean_sources(pkg: Path) -> list[Path]:
@@ -283,6 +345,20 @@ def lean_sources(pkg: Path) -> list[Path]:
         p for p in pkg.rglob("*.lean")
         if ".lake" not in p.relative_to(pkg).parts and p.relative_to(pkg) != Path("lakefile.lean")
     )
+
+
+def pfsh02_sources(root: Path) -> list[Path]:
+    """Every .lean file belonging to the root PFSH02 Mathlib package."""
+    files: list[Path] = []
+    root_mod = root / "PFSH02.lean"
+    if root_mod.exists():
+        files.append(root_mod)
+    pfsh_dir = root / "PFSH02"
+    if pfsh_dir.is_dir():
+        files.extend(sorted(pfsh_dir.rglob("*.lean")))
+    if not files:
+        raise CheckFailure(f"no PFSH02 .lean files found under {root}")
+    return files
 
 
 def module_name(pkg: Path, src: Path) -> str:
@@ -357,11 +433,79 @@ def check_lakefile(pkg: Path) -> None:
 IMPORT_LINE = re.compile(r"^\s*import\s+(.*)$")
 
 
-def check_sources(pkg: Path, manifest: Manifest) -> None:
+def check_pfsh02_lakefile(root: Path) -> None:
+    """PFSH02 uses a declarative lakefile.toml pinned strictly to Mathlib v4.20.0."""
+    if (root / "lakefile.lean").exists():
+        raise CheckFailure("formal/lean/lakefile.lean is executable Lake code; PFSH02 must use lakefile.toml")
+    path = root / "lakefile.toml"
+    if not path.exists():
+        raise CheckFailure(f"missing {path}")
+    try:
+        data = tomllib.loads(path.read_text())
+    except tomllib.TOMLDecodeError as e:
+        raise CheckFailure(f"{path}: invalid TOML: {e}")
+    problems = []
+    problems += [f"key `{k}` is not allowed" for k in sorted(set(data) - LAKEFILE_TOP_KEYS - {"require"})]
+
+    def flat(d, prefix=""):
+        for k, v in d.items():
+            if isinstance(v, dict):
+                yield from flat(v, f"{prefix}{k}.")
+            else:
+                yield f"{prefix}{k}"
+
+    for opt in flat(data.get("leanOptions", {})):
+        if opt not in LEAN_OPTIONS_ALLOWED and not opt.startswith("linter."):
+            problems.append(f"leanOptions option `{opt}` is not allowed")
+    for table, keys in (("lean_lib", LAKEFILE_LIB_KEYS), ("lean_exe", LAKEFILE_EXE_KEYS)):
+        for entry in data.get(table, []):
+            problems += [f"[[{table}]] key `{k}` is not allowed" for k in sorted(set(entry) - keys)]
+    requires = data.get("require", [])
+    if (
+        not isinstance(requires, list)
+        or len(requires) != 1
+        or requires[0].get("name") != "mathlib"
+        or requires[0].get("scope") != "leanprover-community"
+        or requires[0].get("rev") != PFSH02_MATHLIB_REV
+    ):
+        problems.append(
+            f"PFSH02 [[require]] must pin solely leanprover-community/mathlib at rev={PFSH02_MATHLIB_REV!r}"
+        )
+    manifest = root / "lake-manifest.json"
+    if not manifest.exists():
+        problems.append("missing formal/lean/lake-manifest.json pinning Mathlib revision")
+    else:
+        try:
+            mdata = json.loads(manifest.read_text())
+        except json.JSONDecodeError as e:
+            raise CheckFailure(f"{manifest}: invalid JSON: {e}")
+        pkgs = mdata.get("packages", [])
+        mathlib_entries = [p for p in pkgs if isinstance(p, dict) and p.get("name") == "mathlib"]
+        if (
+            len(mathlib_entries) != 1
+            or mathlib_entries[0].get("inputRev") != PFSH02_MATHLIB_REV
+            or not GIT_REV_RE.fullmatch(str(mathlib_entries[0].get("rev", "")))
+        ):
+            problems.append(
+                f"lake-manifest.json must pin mathlib with inputRev={PFSH02_MATHLIB_REV!r} and a 40-char git rev"
+            )
+    if problems:
+        raise CheckFailure("PFSH02 lakefile.toml policy:\n  " + "\n  ".join(problems))
+
+
+def check_sources(
+    pkg: Path,
+    manifest: Manifest,
+    *,
+    sources: list[Path] | None = None,
+    allowed_external_imports: set[str] | None = None,
+) -> None:
     allowed = {(a["file"], a["token"]) for a in manifest.allow}
-    own = set(package_modules(pkg))
+    src_files = sources if sources is not None else lean_sources(pkg)
+    own = {module_name(pkg, s) for s in src_files}
+    ext_imports = allowed_external_imports if allowed_external_imports is not None else ALLOWED_EXTERNAL_IMPORTS
     hits = []
-    for src in lean_sources(pkg):
+    for src in src_files:
         rel = str(src.relative_to(pkg))
         clean = strip_comments_and_strings(src.read_text())
         for lineno, line in enumerate(clean.splitlines(), 1):
@@ -372,7 +516,7 @@ def check_sources(pkg: Path, manifest: Manifest) -> None:
             if m:
                 for mod in m.group(1).split():
                     root = mod.split(".")[0]
-                    if mod in own or root in ALLOWED_EXTERNAL_IMPORTS:
+                    if mod in own or root in ext_imports:
                         continue
                     if (rel, f"import:{mod}") not in allowed:
                         hits.append(f"{rel}:{lineno}: `import {mod}` (outside the package; needs a reviewed allow entry)")
@@ -380,12 +524,20 @@ def check_sources(pkg: Path, manifest: Manifest) -> None:
         raise CheckFailure("forbidden tokens in package sources:\n  " + "\n  ".join(hits))
 
 
-def check_build(pkg: Path, use_wfail: bool = True) -> list[str]:
+def check_build(
+    pkg: Path,
+    use_wfail: bool = True,
+    *,
+    targets: list[str] | None = None,
+    sources: list[Path] | None = None,
+) -> list[str]:
     flags = ["--wfail"] if use_wfail else []
-    proc = run(["lake", "build", *flags], pkg)
+    build_cmd = ["lake", "build", *flags, *(targets or [])]
+    proc = run(build_cmd, pkg)
     if proc.returncode != 0:
-        fail_with_output(f"`lake build {' '.join(flags)}` failed", proc)
-    modules = package_modules(pkg)
+        fail_with_output(f"`{' '.join(build_cmd)}` failed", proc)
+    src_files = sources if sources is not None else lean_sources(pkg)
+    modules = [module_name(pkg, s) for s in src_files]
     olean_root = pkg / ".lake" / "build" / "lib" / "lean"
     for mod in modules:
         if not (olean_root / Path(*mod.split("."))).with_suffix(".olean").exists():
@@ -785,22 +937,71 @@ def find_lean4checker() -> str:
     return exe
 
 
-def kernel_replay(pkg: Path, modules: list[str]) -> None:
+def kernel_replay(pkg: Path, modules: list[str], *, per_module: bool = False) -> None:
     """Replay every declaration of every package module through the kernel again.
 
     This catches declarations that were added to the environment without kernel
     checking (for example via `debug.skipKernelTC`); `collectAxioms` cannot see
     those because it trusts the environment.
+
+    When `per_module=True` (used for Mathlib packages like PFSH02), modules are
+    replayed sequentially one at a time to avoid parallel Mathlib RAM spikes on
+    CI runners.
     """
     exe = find_lean4checker()
-    proc = run(["lake", "env", exe, "--verbose", *modules], pkg)
-    if proc.returncode != 0:
-        fail_with_output("lean4checker kernel replay failed", proc)
-    replayed = {ln.split()[-1] for ln in proc.stdout.splitlines() if ln.startswith("replaying ")}
+    replayed: set[str] = set()
+    batches = [[m] for m in modules] if per_module else [modules]
+    for batch in batches:
+        proc = run(["lake", "env", exe, "--verbose", *batch], pkg)
+        if proc.returncode != 0:
+            fail_with_output(f"lean4checker kernel replay failed on {batch}", proc)
+        replayed |= {ln.split()[-1] for ln in proc.stdout.splitlines() if ln.startswith("replaying ")}
     missing = sorted(set(modules) - replayed)
     if missing:
-        fail_with_output(f"lean4checker did not replay modules {missing}", proc)
+        raise CheckFailure(f"lean4checker did not replay modules {missing}")
     print(f"  kernel replay: lean4checker {LEAN4CHECKER_TAG} re-checked all {len(modules)} modules")
+
+
+def file_sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def check_source_drift(
+    pkg_label: str,
+    manifest: Manifest,
+    *,
+    repo_root: Path = REPO_ROOT,
+    strict: bool = False,
+) -> list[str]:
+    """Gate 12: compare `[sources]` SHA-256 hashes against repository files.
+
+    Returns a list of drift/missing descriptions. In default mode, prints a
+    warning and returns cleanly; with `strict=True`, raises CheckFailure.
+    """
+    if not manifest.sources:
+        print("  sources: none pinned")
+        return []
+    drifted: list[str] = []
+    for rel_str, expected in sorted(manifest.sources.items()):
+        target = repo_root / rel_str
+        if not target.is_file():
+            drifted.append(f"MISSING {rel_str} (pinned={expected[:12]}...)")
+            continue
+        actual = file_sha256(target)
+        if actual != expected:
+            drifted.append(f"DRIFTED {rel_str} (pinned={expected[:12]}... current={actual[:12]}...)")
+    total = len(manifest.sources)
+    if not drifted:
+        print(f"  sources: {total}/{total} modeled source file(s) match pinned SHA-256")
+        return []
+    print(f"  WARNING (Gate 12 source drift): {pkg_label}: {len(drifted)}/{total} modeled source file(s) drifted:")
+    for item in drifted:
+        print(f"    - {item}")
+    if strict:
+        raise CheckFailure(
+            f"modeled source drift detected in {pkg_label} (--strict-sources):\n  " + "\n  ".join(drifted)
+        )
+    return drifted
 
 
 def check_manifest(manifest: Manifest, found: AuditResult) -> None:
@@ -835,8 +1036,14 @@ def run_executables(pkg: Path, manifest: Manifest) -> None:
         print(f"  lake exe {exe}: exit 0 ({tail[0].strip()})")
 
 
-def check_package(pkg: Path, gates: tuple[str, ...] = GATES) -> tuple[int, int]:
-    """Run the gates on one package. Returns (theorem_count, definition_count)."""
+def check_package(
+    pkg: Path,
+    gates: tuple[str, ...] = GATES,
+    *,
+    strict_sources: bool = False,
+    repo_root: Path = REPO_ROOT,
+) -> tuple[int, int, list[str]]:
+    """Run the gates on one package. Returns (theorem_count, definition_count, drifted_sources)."""
     manifest = load_manifest(pkg)
     if "lakefile" in gates:
         check_lakefile(pkg)
@@ -845,8 +1052,7 @@ def check_package(pkg: Path, gates: tuple[str, ...] = GATES) -> tuple[int, int]:
         print(f"  toolchain: {check_toolchain(pkg)}")
     if "source_scan" in gates:
         check_sources(pkg, manifest)
-        print("  source scan: no forbidden tokens or outside imports"
-              + (f" ({len(manifest.allow)} allowlisted)" if manifest.allow else ""))
+        print("  source scan: no forbidden tokens or outside imports (allow = [], Gate 10)")
     modules = check_build(pkg, use_wfail="build" in gates)
     print(f"  lake build {'--wfail ' if 'build' in gates else ''}ok: {len(modules)} modules")
     found = (
@@ -861,7 +1067,15 @@ def check_package(pkg: Path, gates: tuple[str, ...] = GATES) -> tuple[int, int]:
         print(f"  manifest: exact match, {len(found.theorems)} theorems, {len(found.definitions)} definitions")
     if "executables" in gates:
         run_executables(pkg, manifest)
-    return len(found.theorems), len(found.definitions)
+    drifted: list[str] = []
+    if "sources" in gates:
+        drifted = check_source_drift(
+            f"formal/lean/{pkg.name}",
+            manifest,
+            repo_root=repo_root,
+            strict=strict_sources,
+        )
+    return len(found.theorems), len(found.definitions), drifted
 
 
 def owned_by_excluded_root(rel: Path) -> bool:
@@ -908,7 +1122,12 @@ def discover(root: Path) -> tuple[list[Path], list[str]]:
     return pkgs, excluded_lines
 
 
-def check_all(root: Path) -> int:
+def check_all(
+    root: Path,
+    *,
+    strict_sources: bool = False,
+    repo_root: Path = REPO_ROOT,
+) -> int:
     ensure_lean_on_path()
     pkgs, excluded_lines = discover(root)
     for line in excluded_lines:
@@ -916,22 +1135,133 @@ def check_all(root: Path) -> int:
     if not pkgs:
         raise CheckFailure(f"no Lean packages found under {root} (expected */lakefile.toml or */lakefile.lean)")
     check_layout(root, pkgs)
-    print(f"layout: every .lean file and lakefile belongs to one of {len(pkgs)} package(s) or the excluded root")
-    total_thm, total_def, failed = 0, 0, []
+    print(f"layout: every .lean file and lakefile belongs to one of {len(pkgs)} package(s) or the PFSH02 root")
+    total_thm, total_def, total_drift, failed = 0, 0, 0, []
     for pkg in pkgs:
         print(f"=== formal/lean/{pkg.name} ===")
         try:
-            n_thm, n_def = check_package(pkg)
+            n_thm, n_def, drifted = check_package(pkg, strict_sources=strict_sources, repo_root=repo_root)
             total_thm += n_thm
             total_def += n_def
+            total_drift += len(drifted)
         except CheckFailure as e:
             print(f"  FAILED: {e}")
             failed.append(f"[{pkg.name}] {e}")
     if failed:
         raise CheckFailure(f"{len(failed)} of {len(pkgs)} package(s) failed:\n" + "\n".join(failed))
+    drift_note = (
+        f" Gate 12 drift report: {total_drift} modeled source file(s) drifted (pass --strict-sources to fail)."
+        if total_drift
+        else " Gate 12: all pinned modeled source files match."
+    )
     print(f"PASS: {len(pkgs)} Lean model package(s) build with --wfail, are axiom-clean, and were "
           f"kernel-replayed by lean4checker {LEAN4CHECKER_TAG}; {total_thm} theorems and {total_def} "
-          f"definitions match their manifest fingerprints. This does not verify the Rust or Solidity code.")
+          f"definitions match their manifest fingerprints.{drift_note} This does not verify the Rust or Solidity code.")
+    return 0
+
+
+def check_pfsh02(
+    root: Path,
+    *,
+    strict_sources: bool = False,
+    repo_root: Path = REPO_ROOT,
+) -> int:
+    """Gate 9: verify the Mathlib-based PFSH02 package at formal/lean/."""
+    ensure_lean_on_path()
+    print("=== formal/lean/PFSH02 (Gate 9 Mathlib suite) ===")
+    manifest = load_manifest(root, manifest_path=root / PFSH02_MANIFEST_REL)
+    check_pfsh02_lakefile(root)
+    print(f"  lakefile: lakefile.toml pinned strictly to leanprover-community/mathlib {PFSH02_MATHLIB_REV}")
+    print(f"  toolchain: {check_toolchain(root)}")
+    srcs = pfsh02_sources(root)
+    check_sources(root, manifest, sources=srcs, allowed_external_imports=PFSH02_ALLOWED_EXTERNAL_IMPORTS)
+    print("  source scan: no forbidden tokens or disallowed imports (allow = [], Gate 10)")
+    modules = check_build(root, use_wfail=True, targets=["PFSH02"], sources=srcs)
+    print(f"  lake build --wfail PFSH02 ok: {len(modules)} modules")
+    found = audit_axioms(root, modules, check_axioms=True)
+    kernel_replay(root, modules, per_module=True)
+    check_manifest(manifest, found)
+    print(f"  manifest: exact match, {len(found.theorems)} theorems, {len(found.definitions)} definitions")
+    drifted = check_source_drift(
+        "formal/lean/PFSH02",
+        manifest,
+        repo_root=repo_root,
+        strict=strict_sources,
+    )
+    drift_note = (
+        f" Gate 12 drift report: {len(drifted)} modeled source file(s) drifted."
+        if drifted
+        else " Gate 12: all pinned modeled source files match."
+    )
+    print(f"PASS: formal/lean/PFSH02 builds with --wfail, is axiom-clean, and was kernel-replayed by "
+          f"lean4checker {LEAN4CHECKER_TAG}; {len(found.theorems)} theorems and {len(found.definitions)} "
+          f"definitions match formal/lean/PFSH02/lean-check.toml.{drift_note}")
+    return 0
+
+
+def check_sources_only(
+    root: Path,
+    *,
+    strict_sources: bool = False,
+    repo_root: Path = REPO_ROOT,
+) -> int:
+    """Fast pure-Python Gate 10 + Gate 12 check across all Lean suites (no Lean/Lake needed)."""
+    pkgs, _ = discover(root)
+    targets: list[tuple[str, Path, Path]] = [
+        (f"formal/lean/{p.name}", p, p / MANIFEST_NAME) for p in pkgs
+    ]
+    pfsh02_manifest = root / PFSH02_MANIFEST_REL
+    if pfsh02_manifest.exists():
+        targets.append(("formal/lean/PFSH02", root, pfsh02_manifest))
+    if not targets:
+        raise CheckFailure(f"no Lean manifests found under {root}")
+
+    summary_rows: list[tuple[str, int, int, list[str]]] = []
+    total_pinned = 0
+    total_drifted = 0
+    failed: list[str] = []
+    for label, pkg_dir, mpath in targets:
+        print(f"=== {label} ===")
+        manifest = load_manifest(pkg_dir, manifest_path=mpath)
+        print("  Gate 10: allow = [] locked")
+        total_pinned += len(manifest.sources)
+        try:
+            drifted = check_source_drift(label, manifest, repo_root=repo_root, strict=strict_sources)
+        except CheckFailure as e:
+            failed.append(str(e))
+            drifted = [ln.strip() for ln in str(e).splitlines()[1:]]
+        total_drifted += len(drifted)
+        summary_rows.append((label, len(manifest.sources), len(drifted), drifted))
+
+    step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if step_summary:
+        lines = [
+            "## Lean 4 Modeled-Source Drift Report (Gate 12)",
+            "",
+            "| Lean Suite | Pinned Files | Drifted / Missing | Status |",
+            "| --- | ---: | ---: | --- |",
+        ]
+        for label, n_pinned, n_drift, _ in summary_rows:
+            status = "DRIFT DETECTED" if n_drift else "MATCH"
+            lines.append(f"| `{label}` | {n_pinned} | {n_drift} | {status} |")
+        if total_drifted:
+            lines.extend(["", "### Drifted or Missing Modeled Files", ""])
+            for label, _, _, drifted in summary_rows:
+                for item in drifted:
+                    lines.append(f"- `{label}`: {item}")
+        lines.append("")
+        with open(step_summary, "a", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+
+    if failed:
+        raise CheckFailure("\n".join(failed))
+    if total_drifted:
+        print(
+            f"DRIFT REPORT (warn mode): {total_drifted}/{total_pinned} modeled source file(s) drifted "
+            f"across {len(targets)} suite(s). Run with --strict-sources to fail on drift."
+        )
+    else:
+        print(f"PASS: all {total_pinned} modeled source file(s) across {len(targets)} suite(s) match pinned SHA-256.")
     return 0
 
 
@@ -1032,7 +1362,8 @@ def self_test() -> int:
         )
 
     def allow(file: str, token: str):
-        return edit_manifest(lambda t: t + f'\n[[allow]]\nfile = "{file}"\ntoken = "{token}"\nreason = "self-test"\n')
+        entry = f'\n[[allow]]\nfile = "{file}"\ntoken = "{token}"\nreason = "self-test"\n'
+        return edit_manifest(lambda t: re.sub(r"^allow\s*=\s*\[\]\s*\n?", "", t, flags=re.MULTILINE) + entry)
 
     def write(rel: str, text: str, at_root: bool = False):
         def f(p: Path):
@@ -1095,8 +1426,15 @@ def self_test() -> int:
         ("macro -> source scan", append('macro "selftest_rfl" : tactic => `(tactic| rfl)'), GATES, "`macro`"),
         ("#eval -> source scan", append("#eval (1 : Nat)"), GATES, "`#eval`"),
         ("import Lean in a model module -> source scan", add_module("Meta", "import Lean\n"), GATES, "import Lean"),
-        ("allow-listed macro (reviewed entry) passes",
-         both(append('macro "selftest_rfl" : tactic => `(tactic| rfl)'), allow(rel_mod_s, "macro")), GATES, None),
+        ("Gate 10: non-empty [[allow]] entry (macro) -> allow=[] lock",
+         both(append('macro "selftest_rfl" : tactic => `(tactic| rfl)'), allow(rel_mod_s, "macro")),
+         GATES, "Gate 10"),
+        ("Gate 10: [[allow]] attempting to allow sorry -> TCB token rejected",
+         both(sorry_thm, allow(rel_mod_s, "sorry")),
+         GATES, "TCB-critical token `sorry`"),
+        ("Gate 10: [[allow]] attempting to allow axiom -> TCB token rejected",
+         both(axiom_thm, allow(rel_mod_s, "axiom")),
+         GATES, "TCB-critical token `axiom`"),
         ("reviewer bypass (elab + addDecl + debug.skipKernelTC, split names) -> source scan",
          bypass, GATES, "import Lean"),
         ("reviewer bypass, scan off -> audit (declaration without source position)",
@@ -1256,9 +1594,73 @@ def self_test() -> int:
             (fp_base / "SelfTestFP.lean").write_text(FP_FIXTURE_MODULE)
             fp_mods = check_build(fp_base)
             fp_found = audit_axioms(fp_base, fp_mods, quiet=True)
-            (fp_base / MANIFEST_NAME).write_text("executables = []\n\n" + format_manifest_tables(fp_found))
+            (fp_base / MANIFEST_NAME).write_text("allow = []\nexecutables = []\n\n" + format_manifest_tables(fp_found))
             for i, (label, mutate, gates, expect) in enumerate(fp_cases):
                 run_case(fp_base, Path(tmp) / f"fp{i}" / "lean", label, mutate, gates, expect)
+
+            # Gate 12: [sources] blob-hash drift detector self-tests
+            fake_repo = Path(tmp) / "fake-repo"
+            (fake_repo / "crates").mkdir(parents=True)
+            modeled_file = fake_repo / "crates" / "demo.rs"
+            modeled_file.write_text("pub fn demo() -> u64 { 42 }\n")
+            good_sha = file_sha256(modeled_file)
+            bad_sha = "f" * 64
+            src_cases = [
+                (
+                    "Gate 12: matching [sources] hash with --strict-sources passes",
+                    f'[sources]\n"crates/demo.rs" = "{good_sha}"\n',
+                    True,
+                    None,
+                ),
+                (
+                    "Gate 12: drifted [sources] hash in default warn mode passes",
+                    f'[sources]\n"crates/demo.rs" = "{bad_sha}"\n',
+                    False,
+                    None,
+                ),
+                (
+                    "Gate 12: drifted [sources] hash with --strict-sources -> source drift",
+                    f'[sources]\n"crates/demo.rs" = "{bad_sha}"\n',
+                    True,
+                    "modeled source drift detected",
+                ),
+                (
+                    "Gate 12: missing [sources] file with --strict-sources -> MISSING",
+                    f'[sources]\n"crates/does_not_exist.rs" = "{good_sha}"\n',
+                    True,
+                    "MISSING crates/does_not_exist.rs",
+                ),
+                (
+                    "Gate 12: path traversal in [sources] -> invalid path",
+                    f'[sources]\n"../escape.rs" = "{good_sha}"\n',
+                    False,
+                    "safe repository-relative path",
+                ),
+            ]
+            for j, (label, sources_toml, strict_mode, expect) in enumerate(src_cases):
+                case_root = Path(tmp) / f"src{j}" / "lean"
+                case_root.mkdir(parents=True)
+                pkg = case_root / fp_base.name
+                shutil.copytree(fp_base, pkg, symlinks=True)
+                mpath = pkg / MANIFEST_NAME
+                mpath.write_text(mpath.read_text() + "\n" + sources_toml)
+                try:
+                    with open(os.devnull, "w") as devnull:
+                        old = sys.stdout
+                        sys.stdout = devnull
+                        try:
+                            check_sources_only(case_root, strict_sources=strict_mode, repo_root=fake_repo)
+                        finally:
+                            sys.stdout = old
+                    ok, detail = expect is None, "checker passed"
+                except CheckFailure as e:
+                    ok = expect is not None and expect in str(e)
+                    lines = str(e).splitlines()
+                    idx = next((k for k, ln in enumerate(lines) if expect and expect in ln), 0)
+                    detail = " | ".join(ln.strip() for ln in lines[idx : idx + 2])
+                report(label, ok, detail)
+                shutil.rmtree(case_root.parent, ignore_errors=True)
+
             shutil.rmtree(fp_base.parent, ignore_errors=True)
 
             for i, (label, mutate, gates, expect) in enumerate(cases):
@@ -1276,18 +1678,57 @@ def self_test() -> int:
     return 0
 
 
+def _is_pfsh02_dir(pkg: Path) -> bool:
+    return pkg.name == "PFSH02" and (pkg.parent / "lakefile.toml").exists() and (pkg.parent / "PFSH02.lean").exists()
+
+
 def print_theorems(pkg: Path) -> int:
     ensure_lean_on_path()
-    modules = check_build(pkg)
-    found = audit_axioms(pkg, modules, quiet=True)
+    if _is_pfsh02_dir(pkg):
+        root = pkg.parent
+        srcs = pfsh02_sources(root)
+        modules = check_build(root, targets=["PFSH02"], sources=srcs)
+        found = audit_axioms(root, modules, quiet=True)
+    else:
+        modules = check_build(pkg)
+        found = audit_axioms(pkg, modules, quiet=True)
     print(format_manifest_tables(found), end="")
+    return 0
+
+
+def print_sources(pkg: Path, *, repo_root: Path = REPO_ROOT) -> int:
+    mpath = pkg / MANIFEST_NAME
+    if not mpath.exists():
+        raise CheckFailure(f"missing manifest {mpath}")
+    data = tomllib.loads(mpath.read_text())
+    sources = data.get("sources", {})
+    if not isinstance(sources, dict) or not sources:
+        raise CheckFailure(f"{mpath}: no `[sources]` entries defined")
+    print("[sources]")
+    for rel_str in sorted(sources):
+        target = repo_root / rel_str
+        if not target.is_file():
+            raise CheckFailure(f"modeled source file not found: {rel_str}")
+        print(f'{json.dumps(rel_str)} = "{file_sha256(target)}"')
     return 0
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--pfsh02", action="store_true", help="verify the Mathlib PFSH02 package (Gate 9)")
+    ap.add_argument(
+        "--check-sources",
+        action="store_true",
+        help="run lightweight Gate 10 + Gate 12 [sources] drift report without Lean/Lake",
+    )
+    ap.add_argument(
+        "--strict-sources",
+        action="store_true",
+        help="fail (exit 1) if any [sources] file has drifted or is missing (Gate 12)",
+    )
     ap.add_argument("--print-theorems", metavar="PACKAGE_DIR")
+    ap.add_argument("--print-sources", metavar="PACKAGE_DIR")
     ap.add_argument("--root", default=str(LEAN_ROOT), help=argparse.SUPPRESS)
     args = ap.parse_args()
     sys.stdout.reconfigure(line_buffering=True)
@@ -1296,7 +1737,13 @@ def main() -> int:
             return self_test()
         if args.print_theorems:
             return print_theorems(Path(args.print_theorems).resolve())
-        return check_all(Path(args.root).resolve())
+        if args.print_sources:
+            return print_sources(Path(args.print_sources).resolve())
+        if args.check_sources:
+            return check_sources_only(Path(args.root).resolve(), strict_sources=args.strict_sources)
+        if args.pfsh02:
+            return check_pfsh02(Path(args.root).resolve(), strict_sources=args.strict_sources)
+        return check_all(Path(args.root).resolve(), strict_sources=args.strict_sources)
     except CheckFailure as e:
         print(f"FAIL: {e}", file=sys.stderr)
         return 1

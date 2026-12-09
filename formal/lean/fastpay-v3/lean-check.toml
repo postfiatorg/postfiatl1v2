@@ -1,7 +1,12 @@
 # Manifest read by scripts/check-lean-formal-proofs (PR #369). Pins every theorem type
 # and every transitively referenced package-local definition in this package.
 # Refresh: scripts/check-lean-formal-proofs --print-theorems formal/lean/fastpay-v3
+allow = []
 executables = ["fastpay_v3_check"]
+
+# Gate 12: SHA-256 of modeled Rust source files at baseline commit 9aa76b4c1 (cade001b2 + PR #366).
+[sources]
+"crates/execution/src/owned_transfer_recovery.rs" = "dd92918ee7ca8622509d2f2c169cfc9386584a306d99f946f360bd786843d00c"
 
 [theorems]
 "FastPayV3.advanceObjectVersions_mono" = "747f2531a9c28a8badef64864edb78e332ec5699f471cd83d0a2ea27b500151b"

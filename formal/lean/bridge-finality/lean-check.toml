@@ -10,7 +10,18 @@
 #
 # The grouping below is documentation only. See README.md for what each group means.
 
+allow = []
 executables = ["bridge_finality_check"]
+
+# Gate 12: SHA-256 of modeled Rust/Solidity source files at baseline commit cade001b (PR #369).
+[sources]
+"crates/bridge/src/lib.rs" = "4780d546496a40679e519aa2141e1613b2e508df42bb06c6b78056f2c71ac010"
+"crates/ethereum-contracts/src/PFTLReceiptFinalityVerifierV2.sol" = "2e78b72c056af43e1e3b918578d22acb0690f5b75c979cede73eefd12f52b7f3"
+"crates/ethereum-contracts/src/PFTLUniswapPrimaryMarketV2.sol" = "516d880e1783b06f65332e981cf115babb2d13123da0eb9ed2d5774810b78298"
+"crates/execution/src/nav_vault_asset_execution.rs" = "9c44af5eb5ab483699d6b00627121f571fe00f470c97b592ff747139363dfad2"
+"crates/execution/src/pftl_uniswap_ethereum_verification.rs" = "36c96109727eabe8f2748c4a94297a45939529a5ae65e692de37efb19a7a6316"
+"crates/execution/src/solana_bridge.rs" = "80a479893941ce6f4ad6c69e7fb8177ac242e434f7da7fb5c27fb1a7ba1cde9c"
+"crates/types/src/solana_bridge.rs" = "8463ec7d70552185f907abe558cec8673ed29544d6638147c4867ed8c1d5a2d2"
 
 [theorems]
 # --- Results over every reachable state or trace (under the stated assumptions) ---

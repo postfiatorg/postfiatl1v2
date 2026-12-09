@@ -1,7 +1,12 @@
 # Manifest read by scripts/check-lean-formal-proofs. Pins every theorem type
 # and every transitively referenced package-local definition in this package.
 # Refresh: scripts/check-lean-formal-proofs --print-theorems formal/lean/consensus-v2
+allow = []
 executables = ["consensus_v2_check"]
+
+# Gate 12: SHA-256 of modeled Rust source files at baseline commit 0bbd1d07f (cade001b2 + PR #367).
+[sources]
+"crates/ordering_fast/src/consensus_v2.rs" = "1c2019ac805c371c4d354e32d471c842dc431f8d78b83829f4ee5b35ce7c6bc5"
 
 [theorems]
 "ConsensusV2.HonestStep.preserves" = "0661a200021d27f3b0b866772cda2eae64957918e9e5d3294eb8d00d6da994d9"
