@@ -156,19 +156,27 @@ export class FastPayRecoveryPendingError extends Error {
 
 // Whether the chain takes compact recovery filings at the next block: its
 // genesis `fastpay_compact_recovery_activation_height`, reported by node
-// status, is set and reached. Without it (or without a status) the tag 6/7
-// form is filed.
+// status, is set and reached. Only a successful status without the field
+// means the tag 6/7 form; a failed status keeps the recovery pending
+// (`recoverFastPay`).
 export function compactFilingsActive(statusResult) {
   const activation = statusResult?.fastpay_compact_recovery_activation_height;
   const height = statusResult?.block_height;
   return Number.isSafeInteger(activation) && Number.isSafeInteger(height) && height + 1 >= activation;
 }
 
-// Root-profile recovery filings travel in their compact form when the chain's
-// activation height is reached and the loaded WASM can encode it; every other
-// filing keeps the tag 6/7 form, which the chain takes before that height.
+// Root-profile recovery filings travel in their compact form once the chain's
+// activation height is reached; there the chain refuses the tag 6/7 form, so a
+// WASM without the encoder keeps the recovery pending. Every other filing
+// keeps the tag 6/7 form, which the chain takes before that height.
 export function compactRecoveryFiling(wasm, filingJson, pending, rootProfile, compactActive = false) {
-  if (!rootProfile || !compactActive || typeof wasm.wallet_compact_fastpay_recovery_filing !== 'function') return filingJson;
+  if (!rootProfile || !compactActive) return filingJson;
+  if (typeof wasm.wallet_compact_fastpay_recovery_filing !== 'function') {
+    throw new FastPayRecoveryPendingError(
+      'This chain takes only compact FastPay recovery filings; load a wallet that can encode them',
+      pending,
+    );
+  }
   try {
     return wasm.wallet_compact_fastpay_recovery_filing(filingJson);
   } catch (error) {
@@ -381,13 +389,24 @@ export class TxBuilder {
       this.rpc.ownedRecoveryStatus(recovery.lock_id),
       rootProfile && typeof this.rpc.status === 'function' ? this.rpc.status().catch(() => null) : null,
     ]);
-    const compactActive = compactFilingsActive(nodeStatus?.ok ? nodeStatus.result : null);
     const status = statusResponse?.ok ? statusResponse.result : null;
     if (status?.status === 'confirmed' || status?.status === 'cancelled') {
       return { status: status.status, recovery_status: status, receipt: null };
     }
     if (rootProfile && !chain?.ok) throw new FastPayRecoveryPendingError(rpcErrorMessage(chain), pending);
     const currentHeight = Number(rootProfile ? chain.result.height : chain.current_height);
+    // The filing form needs a successful node status; its activation height
+    // is compared with the same height the recovery deadlines use.
+    if (rootProfile && !nodeStatus?.ok) {
+      throw new FastPayRecoveryPendingError(
+        `Cannot read node status to choose the FastPay recovery filing form: ${rpcErrorMessage(nodeStatus)}`,
+        pending,
+      );
+    }
+    const compactActive = rootProfile && compactFilingsActive({
+      block_height: currentHeight,
+      fastpay_compact_recovery_activation_height: nodeStatus.result?.fastpay_compact_recovery_activation_height,
+    });
     if (currentHeight <= Number(recovery.expires_at_height)) {
       throw new FastPayRecoveryPendingError(
         `FastPay recovery opens after height ${recovery.expires_at_height}`,
