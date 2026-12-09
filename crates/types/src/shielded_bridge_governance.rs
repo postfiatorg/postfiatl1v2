@@ -73,6 +73,14 @@ pub const GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT: &str =
 /// or one whose live value is disabled. Unset keeps the historical rules.
 pub const GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT: &str =
     "navcoin_vault_safety_v1_activation_height";
+/// Vault-bridge deposit liveness gate (one-way, earliest committed height
+/// wins): from this height a pfUSDC Arc ingress proof for the pinned Arc block
+/// or an older one under the pinned validator set is admitted (so several
+/// deposits of one Arc block, and a late older deposit, can all be proposed),
+/// and an expired, unclaimed deposit record can be proposed again with the
+/// same evidence. Unset keeps the historical rules.
+pub const GOVERNANCE_KIND_VAULT_BRIDGE_DEPOSIT_LIVENESS_V1_ACTIVATION_HEIGHT: &str =
+    "vault_bridge_deposit_liveness_v1_activation_height";
 /// Asset-Orchard ingress commitment binding gate (one-way, earliest committed
 /// height wins): from this height `asset_orchard_ingress_v2` must carry a valid
 /// `commitment_opening` whose Sinsemilla commitment under the chain's pool
@@ -2002,6 +2010,13 @@ impl GovernanceState {
     /// Execution gate for Train A unified `asset_gate(...)` & bridge holds; one-way.
     pub fn asset_gate_v1_activation_height(&self) -> Option<u64> {
         self.earliest_amendment_value(GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT)
+    }
+
+    /// Execution gate for the vault-bridge deposit liveness rules; one-way.
+    pub fn vault_bridge_deposit_liveness_v1_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(
+            GOVERNANCE_KIND_VAULT_BRIDGE_DEPOSIT_LIVENESS_V1_ACTIVATION_HEIGHT,
+        )
     }
 
     /// Execution gate for the NAVCoin vault safety rules; one-way.

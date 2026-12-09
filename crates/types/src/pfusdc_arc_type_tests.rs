@@ -106,6 +106,114 @@ fn arc_finality_state_advances_once_and_rejects_replay_or_wrong_route() {
 }
 
 #[test]
+fn arc_finality_admits_same_block_and_older_deposits_without_moving_backwards() {
+    let first = corrected_arc_public_values();
+    let mut state = corrected_arc_bootstrap();
+    state.verify_and_admit(&first).expect("a newer block advances finality");
+    assert_eq!(state.latest_block_height, first.arc_block_height);
+    assert_eq!(state.latest_block_hash, first.arc_block_hash);
+    let pinned = state.clone();
+
+    // A second, distinct deposit of the same Arc block.
+    let mut same_block = first.clone();
+    same_block.deposit_id = "a1".repeat(32);
+    same_block.deposit_nonce = "a2".repeat(32);
+    assert!(
+        state.clone().verify_and_advance(&same_block).is_err(),
+        "the historical rule still refuses the pinned block"
+    );
+    state.verify_and_admit(&same_block).expect("same-block deposit is admitted");
+    assert_eq!(state, pinned, "a settled block does not move the pinned state");
+
+    // An older deposit that arrives after the newer block.
+    let mut older = first.clone();
+    older.deposit_id = "b1".repeat(32);
+    older.deposit_nonce = "b2".repeat(32);
+    older.arc_block_height -= 7;
+    older.arc_block_hash = "b3".repeat(32);
+    assert!(state.clone().verify_and_advance(&older).is_err());
+    state.verify_and_admit(&older).expect("older deposit under the pinned validator set");
+    assert_eq!(state, pinned, "the pinned height never decreases");
+
+    // A newer block still advances, and the height only grows.
+    let mut newer = first.clone();
+    newer.arc_block_height += 3;
+    newer.arc_block_hash = "c1".repeat(32);
+    state.verify_and_admit(&newer).expect("newer block");
+    assert_eq!(state.latest_block_height, first.arc_block_height + 3);
+    assert_eq!(state.latest_block_hash, newer.arc_block_hash);
+    state.verify_and_admit(&first).expect("the earlier block is now a settled one");
+    assert_eq!(state.latest_block_height, first.arc_block_height + 3);
+}
+
+#[test]
+fn arc_finality_refuses_settled_blocks_outside_the_pinned_validator_set() {
+    let first = corrected_arc_public_values();
+    let mut state = corrected_arc_bootstrap();
+    state.verify_and_admit(&first).expect("advance");
+    let pinned = state.clone();
+
+    // Signed by a validator set that is not the pinned one.
+    let mut foreign_set = first.clone();
+    foreign_set.arc_block_height -= 1;
+    foreign_set.arc_block_hash = "d1".repeat(32);
+    foreign_set.validator_set_commitment_in = "d2".repeat(32);
+    foreign_set.validator_set_commitment_out = "d2".repeat(32);
+    assert!(state.verify_and_admit(&foreign_set).is_err());
+
+    // A settled block must not rotate the validator set.
+    let mut rotating = first.clone();
+    rotating.arc_block_height -= 1;
+    rotating.arc_block_hash = "d3".repeat(32);
+    rotating.validator_set_commitment_out = "d4".repeat(32);
+    assert!(state.verify_and_admit(&rotating).is_err());
+    let mut rotating_same_height = first.clone();
+    rotating_same_height.validator_set_commitment_out = "d4".repeat(32);
+    assert!(state.verify_and_admit(&rotating_same_height).is_err());
+
+    // A different block at the pinned height conflicts with the pinned hash.
+    let mut conflicting = first.clone();
+    conflicting.arc_block_hash = "d5".repeat(32);
+    assert!(state.verify_and_admit(&conflicting).is_err());
+
+    // The wrong route is refused at any height.
+    let mut wrong_route = first.clone();
+    wrong_route.route_id = "00".repeat(32);
+    assert!(state.verify_and_admit(&wrong_route).is_err());
+    assert_eq!(state, pinned, "a refused proof never changes the pinned state");
+
+    // After a rotation the old set no longer signs admissible blocks.
+    let mut rotation = first.clone();
+    rotation.arc_block_height += 1;
+    rotation.arc_block_hash = "d6".repeat(32);
+    rotation.validator_set_commitment_out = "d7".repeat(32);
+    state.verify_and_admit(&rotation).expect("a newer block may rotate the set");
+    assert_eq!(state.validator_set_commitment, "d7".repeat(32));
+    assert!(
+        state.verify_and_admit(&first).is_err(),
+        "a block signed by the previous validator set is outside the active epoch"
+    );
+}
+
+#[test]
+fn vault_bridge_deposit_liveness_gate_is_one_way_and_earliest_wins() {
+    let kind = GOVERNANCE_KIND_VAULT_BRIDGE_DEPOSIT_LIVENESS_V1_ACTIVATION_HEIGHT;
+    let mut governance = GovernanceState::new(1);
+    assert_eq!(governance.vault_bridge_deposit_liveness_v1_activation_height(), None);
+    for (id, value) in [("first", 900_u32), ("later", 1_200), ("zero", 0)] {
+        let mut amendment = arc_route_amendment(&corrected_arc_profile());
+        amendment.amendment_id = id.to_string();
+        amendment.kind = kind.to_string();
+        amendment.value = value;
+        governance.amendments.push(amendment);
+        assert_eq!(
+            governance.vault_bridge_deposit_liveness_v1_activation_height(),
+            Some(900)
+        );
+    }
+}
+
+#[test]
 fn arc_route_activation_binds_profile_bootstrap_and_runtime_code() {
     let profile = corrected_arc_profile();
     let bootstrap = corrected_arc_bootstrap();

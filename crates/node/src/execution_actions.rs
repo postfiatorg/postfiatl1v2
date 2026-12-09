@@ -892,6 +892,9 @@ pub(super) fn asset_execution_compatibility_for_genesis_and_governance(
         .with_navcoin_vault_safety_v1_activation_height(
             governance.navcoin_vault_safety_v1_activation_height(),
         )
+        .with_vault_bridge_deposit_liveness_v1_activation_height(
+            governance.vault_bridge_deposit_liveness_v1_activation_height(),
+        )
         .with_orchard_ingress_binding_v1_activation_height(
             postfiat_types::orchard_ingress_binding_v1_activation_height(genesis, governance),
         )
@@ -943,6 +946,9 @@ pub(super) fn asset_execution_compatibility_with_chain_activation(
         .with_asset_gate_v1_activation_height(governance.asset_gate_v1_activation_height())
         .with_navcoin_vault_safety_v1_activation_height(
             governance.navcoin_vault_safety_v1_activation_height(),
+        )
+        .with_vault_bridge_deposit_liveness_v1_activation_height(
+            governance.vault_bridge_deposit_liveness_v1_activation_height(),
         )
         .with_orchard_ingress_binding_v1_activation_height(
             postfiat_types::orchard_ingress_binding_v1_activation_height(genesis, governance),
@@ -3642,6 +3648,11 @@ pub(super) fn governance_amendment_lifecycle_rejection(
             "navcoin-vault-safety-v1",
         ),
         (
+            postfiat_types::GOVERNANCE_KIND_VAULT_BRIDGE_DEPOSIT_LIVENESS_V1_ACTIVATION_HEIGHT,
+            "invalid_vault_bridge_deposit_liveness_v1_activation_height",
+            "vault-bridge-deposit-liveness-v1",
+        ),
+        (
             postfiat_types::GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT,
             "invalid_governance_bft_quorum_v1_activation_height",
             "governance-bft-quorum-v1",
@@ -3954,6 +3965,12 @@ pub(super) fn governance_amendment_current_value(governance: &GovernanceState, k
             .navcoin_vault_safety_v1_activation_height()
             .and_then(|height| u32::try_from(height).ok())
             .unwrap_or(0),
+        postfiat_types::GOVERNANCE_KIND_VAULT_BRIDGE_DEPOSIT_LIVENESS_V1_ACTIVATION_HEIGHT => {
+            governance
+                .vault_bridge_deposit_liveness_v1_activation_height()
+                .and_then(|height| u32::try_from(height).ok())
+                .unwrap_or(0)
+        }
         postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT => governance
             .orchard_ingress_binding_v1_activation_height()
             .and_then(|height| u32::try_from(height).ok())

@@ -425,9 +425,33 @@ impl PfUsdcArcFinalityStateV1 {
         ])
     }
 
+    /// Historical rule: every accepted proof must be for a strictly newer Arc
+    /// block. Kept for blocks before `vault_bridge_deposit_liveness_v1`, so
+    /// archived chains replay unchanged.
     pub fn verify_and_advance(
         &mut self,
         values: &PfUsdcArcIngressPublicValuesV1,
+    ) -> Result<(), String> {
+        self.verify_deposit_proof(values, false)
+    }
+
+    /// Rule from `vault_bridge_deposit_liveness_v1`: a proof for a newer Arc
+    /// block advances the pinned finality; a proof for the pinned block or an
+    /// older one is admitted without moving it, provided it is signed by the
+    /// pinned validator set and does not rotate that set. The pinned height
+    /// therefore never decreases. Replay protection is per `deposit_id` and is
+    /// enforced by the deposit ledger, not by this height.
+    pub fn verify_and_admit(
+        &mut self,
+        values: &PfUsdcArcIngressPublicValuesV1,
+    ) -> Result<(), String> {
+        self.verify_deposit_proof(values, true)
+    }
+
+    fn verify_deposit_proof(
+        &mut self,
+        values: &PfUsdcArcIngressPublicValuesV1,
+        admit_settled_heights: bool,
     ) -> Result<(), String> {
         self.validate()?;
         values.validate()?;
@@ -440,7 +464,27 @@ impl PfUsdcArcFinalityStateV1 {
             return Err("pfUSDC Arc proof does not match its pinned route state".to_string());
         }
         if values.arc_block_height <= self.latest_block_height {
-            return Err("pfUSDC Arc proof does not monotonically advance finality".to_string());
+            if !admit_settled_heights {
+                return Err("pfUSDC Arc proof does not monotonically advance finality".to_string());
+            }
+            // A settled block cannot change the validator set: the pinned
+            // commitment already reflects every rotation up to the pinned
+            // height.
+            if values.validator_set_commitment_out != self.validator_set_commitment {
+                return Err(
+                    "pfUSDC Arc proof for a settled block must not rotate the validator set"
+                        .to_string(),
+                );
+            }
+            if values.arc_block_height == self.latest_block_height
+                && values.arc_block_hash != self.latest_block_hash
+            {
+                return Err(
+                    "pfUSDC Arc proof conflicts with the pinned block at the same height"
+                        .to_string(),
+                );
+            }
+            return Ok(());
         }
         self.latest_block_height = values.arc_block_height;
         self.latest_block_hash = values.arc_block_hash.clone();

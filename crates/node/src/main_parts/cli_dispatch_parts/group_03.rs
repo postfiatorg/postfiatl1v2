@@ -2291,6 +2291,7 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
         | "ratify-nft-scaling-v1-activation-height"
         | "ratify-asset-gate-v1-activation-height"
         | "ratify-navcoin-vault-safety-v1-activation-height"
+        | "ratify-vault-bridge-deposit-liveness-v1-activation-height"
         | "ratify-orchard-ingress-binding-v1-activation-height"
         | "ratify-asset-orchard-sound-circuits-v1-activation-height"
         | "ratify-governance-bft-quorum-v1-activation-height"
@@ -2358,6 +2359,10 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                 "ratify-navcoin-vault-safety-v1-activation-height" => (
                     postfiat_types::GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT,
                     "--navcoin-vault-safety-v1-activation-height",
+                ),
+                "ratify-vault-bridge-deposit-liveness-v1-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_VAULT_BRIDGE_DEPOSIT_LIVENESS_V1_ACTIVATION_HEIGHT,
+                    "--vault-bridge-deposit-liveness-v1-activation-height",
                 ),
                 "ratify-orchard-ingress-binding-v1-activation-height" => (
                     postfiat_types::GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT,
