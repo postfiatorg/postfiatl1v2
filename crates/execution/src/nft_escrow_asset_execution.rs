@@ -347,6 +347,11 @@ fn apply_escrow_operation(
     compatibility: AssetExecutionCompatibility,
 ) -> Result<(), (&'static str, String)> {
     let gate_active = compatibility.asset_gate_v1_active(block_height);
+    let activation_height = genesis
+        .escrow_security_v2_activation_height
+        .or(compatibility.escrow_security_v2_activation_height);
+    let security_v2_at =
+        |height: u64| activation_height.is_some_and(|activation| height >= activation);
     match &transaction.unsigned.operation {
         EscrowTransactionOperation::EscrowCreate(operation) => {
             if transaction.unsigned.transaction_kind != ESCROW_CREATE_TRANSACTION_KIND {
@@ -354,6 +359,10 @@ fn apply_escrow_operation(
                     "wrong_transaction_kind",
                     "escrow_create transaction kind mismatch".to_string(),
                 ));
+            }
+            if security_v2_at(block_height) && !operation.condition.is_empty() {
+                postfiat_types::validate_escrow_condition_digest(&operation.condition)
+                    .map_err(|error| ("bad_escrow_condition", error))?;
             }
             let intent = transaction.account_intent();
             let escrow_id = match &intent {
@@ -443,11 +452,30 @@ fn apply_escrow_operation(
                     format!("escrow cannot finish before height {}", escrow.finish_after),
                 ));
             }
-            if !escrow.condition.is_empty() && operation.fulfillment != escrow.condition {
+            if security_v2_at(block_height)
+                && escrow.cancel_after != 0
+                && block_height >= escrow.cancel_after
+            {
                 return Err((
-                    "escrow_condition_unsatisfied",
-                    "escrow fulfillment does not satisfy condition".to_string(),
+                    "escrow_expired",
+                    format!("escrow expired at height {}", escrow.cancel_after),
                 ));
+            }
+            if !escrow.condition.is_empty() {
+                // The creation block fixes the condition format for the lifetime of the escrow.
+                let satisfied = if security_v2_at(escrow.created_height) {
+                    !operation.fulfillment.is_empty()
+                        && postfiat_types::escrow_condition_hash(&operation.fulfillment)
+                            .is_ok_and(|digest| digest == escrow.condition)
+                } else {
+                    operation.fulfillment == escrow.condition
+                };
+                if !satisfied {
+                    return Err((
+                        "escrow_condition_unsatisfied",
+                        "escrow fulfillment does not satisfy condition".to_string(),
+                    ));
+                }
             }
             if escrow.asset_id == NATIVE_PFT_ESCROW_ASSET_ID {
                 let recipient_base = ledger
@@ -900,6 +928,8 @@ pub struct AssetExecutionCompatibility {
     /// FastPay recovery v2 (`fastpay_recovery_v2_activation_height`, genesis
     /// first, else governance). `None` keeps the historical recovery rules.
     pub fastpay_recovery_v2_activation_height: Option<u64>,
+    /// Escrow v2 enforces hash conditions at creation and expiry at finish.
+    pub escrow_security_v2_activation_height: Option<u64>,
 }
 
 /// Which external-lane inputs of an [`AssetExecutionCompatibility`] came
@@ -996,6 +1026,7 @@ impl AssetExecutionCompatibility {
             asset_orchard_sound_circuits_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
+            escrow_security_v2_activation_height: None,
         }
     }
 
@@ -1040,6 +1071,7 @@ impl AssetExecutionCompatibility {
             asset_orchard_sound_circuits_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
+            escrow_security_v2_activation_height: None,
         }
     }
 
@@ -1084,6 +1116,7 @@ impl AssetExecutionCompatibility {
             asset_orchard_sound_circuits_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
+            escrow_security_v2_activation_height: None,
         }
     }
 
@@ -1128,6 +1161,7 @@ impl AssetExecutionCompatibility {
             asset_orchard_sound_circuits_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
+            escrow_security_v2_activation_height: None,
         }
     }
 
@@ -1172,6 +1206,7 @@ impl AssetExecutionCompatibility {
             asset_orchard_sound_circuits_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
+            escrow_security_v2_activation_height: None,
         }
     }
 
@@ -1471,6 +1506,14 @@ impl AssetExecutionCompatibility {
     pub fn fastpay_recovery_v2_active(&self, block_height: u64) -> bool {
         self.fastpay_recovery_v2_activation_height
             .is_some_and(|a| a > 0 && block_height >= a)
+    }
+
+    pub const fn with_escrow_security_v2_activation_height(
+        mut self,
+        activation_height: Option<u64>,
+    ) -> Self {
+        self.escrow_security_v2_activation_height = activation_height;
+        self
     }
 }
 
