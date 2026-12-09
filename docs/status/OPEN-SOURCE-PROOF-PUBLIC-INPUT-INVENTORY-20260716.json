@@ -119,7 +119,7 @@
     "crates/types/src/market_nav_asset_types.rs": "81a4261f7671dd7281cec7d4c0ed25648cd107ed293cf80792d174dc22d46b46",
     "crates/ethereum-contracts/src/ERC20BridgeVaultL1.sol": "0ccced8deed6a10d1ec631c7b78cfa14dcf5b5490cf50a9ca4bfcd1cdc6aa08a",
     "crates/execution/src/vault_bridge_profile_resolution.rs": "8ffdb016183c6afce588c08625b00071bab0c231506d1065787a963c9962ae16",
-    "crates/node/src/execution_actions.rs": "10e25b90694170630b386af21b0da14c721689f1216040e1e16cf120726ca0b6"
+    "crates/node/src/execution_actions.rs": "298c4435153ee097abcea9be91b7c5a187bde2d6aecbe97a93e013a69a3c3490"
   },
   "systems": [
     {
@@ -1722,6 +1722,13 @@
     "sources": {
       "crates/types/src/external_lane_egress_types.rs": "PR #586 moves the genesis hash of external_lane_verifier_pins into Genesis::validated_hash, shared with the pfUSDC and Uniswap proofs, through one private hash helper; the pins keep their order of checks and their values.",
       "crates/types/src/pfusdc_tier4_types.rs": "PR #586 adds the required genesis to the pfUSDC egress and checkpoint witnesses, so those proofs take the compact vote activation height from a genesis that hashes to the committed genesis hash. No public-value layout changed. Ethereum mainnet pfUSDC ingress logic is unchanged."
+    }
+  },
+  "fastpay_compact_recovery_source_refresh": {
+    "date": "2026-12-09",
+    "branch": "fastpay-compact-recovery-filing",
+    "sources": {
+      "crates/node/src/execution_actions.rs": "PR #604 changes three calls so that each passes the genesis FastPay profile rules (the compact recovery filing activation height): account_direct::settle in execute_transparent_batch_with_limits and in execute_ordered_shielded_block now take FastPayFenceRules::at(genesis, fee activation height, block height) instead of the fee activation height alone, and the FastPay recovery bootstrap in execute_governance_actions calls execute_fastpay_recovery_governance_update_with_profile_rules_v1 with the genesis profile rules at the block height. None of the three is on the Ethereum mainnet pfUSDC ingress path; the ingress route policy selection and proof public inputs are unchanged."
     }
   }
 }
