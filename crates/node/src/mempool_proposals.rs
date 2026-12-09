@@ -950,6 +950,23 @@ pub fn fastlane_primary_receipt_is_success(
             .contains(&receipt.code.as_str())
 }
 
+/// The FastPay filing form check at the next block height under the
+/// genesis rules: an inactive compact filing is refused before it is decoded
+/// (`tx_id` expands it). Every FastLane primary entry point runs it first.
+pub fn check_fastlane_primary_filing_form(
+    data_dir: &Path,
+    transaction: &postfiat_types::FastLanePrimaryTransactionV1,
+) -> io::Result<()> {
+    let store = NodeStore::new(data_dir);
+    let genesis = store.read_genesis()?;
+    transaction
+        .check_fastpay_filing_form(
+            genesis.root_account_hash.is_some(),
+            genesis.fastpay_profile_rules_at(next_block_height_from_chain_tip(&store, &genesis)?),
+        )
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+}
+
 pub fn admit_fastlane_primary_to_mempool(
     data_dir: &Path,
     transaction: postfiat_types::FastLanePrimaryTransactionV1,
@@ -958,12 +975,7 @@ pub fn admit_fastlane_primary_to_mempool(
     let genesis = store.read_genesis()?;
     // The cheap form check first: an inactive compact filing is refused
     // before it is decoded.
-    transaction
-        .check_fastpay_filing_form(
-            genesis.root_account_hash.is_some(),
-            genesis.fastpay_profile_rules_at(next_block_height_from_chain_tip(&store, &genesis)?),
-        )
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    check_fastlane_primary_filing_form(data_dir, &transaction)?;
     // Computing the ID encodes the transaction under the canonical byte limit.
     let tx_id = bytes_to_hex(
         &transaction

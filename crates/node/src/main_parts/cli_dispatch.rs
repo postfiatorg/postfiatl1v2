@@ -33,7 +33,7 @@ use postfiat_node::{
     account, account_assets, account_bridge_holds, account_escrows, account_lines, account_nfts,
     account_offers, account_tx, account_tx_index_status, active_validator_ids_for_block,
     asset_bridge_holds, fastpay_fee_quote,
-    admit_fastlane_primary_to_mempool, aggregate_block_certificate,
+    admit_fastlane_primary_to_mempool, aggregate_block_certificate, check_fastlane_primary_filing_form,
     aggregate_block_timeout_certificate, aggregate_prevalidated_verified_block_certificate,
     apply_amendment, apply_batch, apply_batch_with_expected_commit_identity, apply_batch_with_replay,
     apply_batch_with_verified_certificate_with_timings, apply_bridge_batch,

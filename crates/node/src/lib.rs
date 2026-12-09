@@ -376,10 +376,11 @@ use mempool_proposals::{
     ledger_after_executable_mempool, normalize_block_proposal_batch_kind, proposed_ordered_state,
 };
 pub use mempool_proposals::{
-    admit_fastlane_primary_to_mempool, check_operator_batch_submission, create_mempool_batch,
-    create_mempool_batch_with_max_bytes, create_mempool_batch_with_max_bytes_retaining_pending,
-    create_signed_asset_transaction_batch, create_transfer_batch,
-    fastlane_primary_receipt_is_success, mempool_state, prepare_finality_admission, propose_batch,
+    admit_fastlane_primary_to_mempool, check_fastlane_primary_filing_form,
+    check_operator_batch_submission, create_mempool_batch, create_mempool_batch_with_max_bytes,
+    create_mempool_batch_with_max_bytes_retaining_pending, create_signed_asset_transaction_batch,
+    create_transfer_batch, fastlane_primary_receipt_is_success, mempool_state,
+    prepare_finality_admission, propose_batch,
     propose_batch_with_required_parent_and_effects_with_timings,
     propose_batch_with_required_parent_with_timings, propose_batch_with_timings,
     prune_unexecutable_mempool_entries, recipient_address_error_code,

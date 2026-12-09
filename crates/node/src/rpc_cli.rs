@@ -3041,9 +3041,13 @@ fn run_rpc_serve_mempool_submit_fastlane_primary_finality_inner(
                 format!("FastLane primary JSON parse failed: {error}"),
             )
         })?;
-    // The bounded structural check (encoding, id, compact expansion) runs
-    // before the finality round is prepared, so a malformed filing costs no
-    // timeout-vote or signature work; admission repeats it.
+    // The cheap form check, then the bounded structural check (encoding,
+    // id, compact expansion), before the finality round is prepared, so a
+    // malformed filing costs no timeout-vote or signature work; admission
+    // repeats both.
+    check_fastlane_primary_filing_form(&context.data_dir, &transaction).map_err(|error| {
+        ("rpc_protocol_error".to_string(), error.to_string())
+    })?;
     transaction.tx_id().map_err(|error| {
         (
             "rpc_protocol_error".to_string(),
@@ -6421,6 +6425,45 @@ mod child_dispatch_limit_tests {
             rpc_profile: RpcServeProfile::Standard,
             max_replica_lag_blocks: DEFAULT_MAX_REPLICA_LAG_BLOCKS,
         }
+    }
+
+    /// A compact filing on a chain without the compact recovery activation
+    /// is refused by the form check before `tx_id` decodes it.
+    #[test]
+    fn finality_submit_refuses_an_inactive_compact_filing_before_decoding() {
+        let root = std::env::temp_dir()
+            .join(format!("postfiat-finality-form-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        postfiat_node::init(postfiat_node::InitOptions {
+            data_dir: root.clone(),
+            chain_id: "finality-form".to_string(),
+            node_id: "validator-0".to_string(),
+            validator_count: 4,
+        })
+        .expect("init");
+        let mut context = child_dispatch_test_context(8, 2);
+        context.data_dir = root.clone();
+        let transaction = postfiat_types::FastLanePrimaryTransactionV1 {
+            operation: postfiat_types::FastLanePrimaryOperationV1::FastPayCompactRecoveryReveal {
+                compact: vec![0xff; 3],
+            },
+        };
+        assert!(transaction.tx_id().is_err(), "the filing is malformed");
+        let request = RpcRequest {
+            version: "2.0".to_string(),
+            id: "1".to_string(),
+            method: "mempool_submit_fastlane_primary_finality".to_string(),
+            params: serde_json::json!({
+                "fastlane_primary_json": serde_json::to_string(&transaction).unwrap(),
+            }),
+        };
+        let (code, message) =
+            run_rpc_serve_mempool_submit_fastlane_primary_finality_inner(0, &request, &context)
+                .err()
+                .expect("refused");
+        assert_eq!(code, "rpc_protocol_error");
+        assert!(message.contains("not active"), "{message}");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     // N3 regression: the N+1-th concurrent child dispatch request from one

@@ -2603,7 +2603,10 @@ struct LoopSubmit {
     admit: LoopAdmit,
 }
 
-fn parse_loop_submit(request: &RpcRequest) -> Option<Result<LoopSubmit, (String, String)>> {
+fn parse_loop_submit(
+    request: &RpcRequest,
+    data_dir: &std::path::Path,
+) -> Option<Result<LoopSubmit, (String, String)>> {
     fn param<'a>(request: &'a RpcRequest, key: &str) -> Result<&'a str, (String, String)> {
         request
             .params
@@ -2720,6 +2723,9 @@ fn parse_loop_submit(request: &RpcRequest) -> Option<Result<LoopSubmit, (String,
             "mempool_submit_fastlane_primary_finality" => {
                 let json = param(request, "fastlane_primary_json")?.to_string();
                 let signed: postfiat_types::FastLanePrimaryTransactionV1 = parsed(&json)?;
+                // The form check before `tx_id`, which expands a compact filing.
+                postfiat_node::check_fastlane_primary_filing_form(data_dir, &signed)
+                    .map_err(|error| ("rpc_protocol_error".to_string(), error.to_string()))?;
                 let tx_id = postfiat_crypto_provider::bytes_to_hex(
                     &signed
                         .tx_id()
@@ -2852,7 +2858,7 @@ pub(crate) fn rpc_submit_via_validator_loop(
             "proxy timeout votes and nonzero view parameters are disabled while the validator block loop is active",
         ));
     }
-    let submit = match parse_loop_submit(request) {
+    let submit = match parse_loop_submit(request, &context.data_dir) {
         Some(Ok(submit)) => submit,
         Some(Err((code, message))) => {
             return Some(rpc_serve_error_response(&request.id, &code, &message))
