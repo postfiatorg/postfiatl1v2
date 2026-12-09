@@ -2059,21 +2059,25 @@ wss } = runtime;
 
     function sendWalletNotification(ws, subscription, snapshot, reason) {
         if (ws.readyState !== 1 || subscription.stopped) return;
-        ws.send(JSON.stringify({
-            version: 'postfiat-local-rpc-v1',
-            method: 'wallet_update',
-            params: {
-                subscription_id: subscription.id,
-                reason,
-                interval_ms: subscription.params.interval_ms,
-                snapshot,
-            },
-            events: [{
-                event_type: 'proxy_wallet_feed',
-                subject: subscription.id,
-                message: 'wallet snapshot changed',
-            }],
-        }));
+        try {
+            ws.send(JSON.stringify({
+                version: 'postfiat-local-rpc-v1',
+                method: 'wallet_update',
+                params: {
+                    subscription_id: subscription.id,
+                    reason,
+                    interval_ms: subscription.params.interval_ms,
+                    snapshot,
+                },
+                events: [{
+                    event_type: 'proxy_wallet_feed',
+                    subject: subscription.id,
+                    message: 'wallet snapshot changed',
+                }],
+            }));
+        } catch (_) {
+            // Socket closed concurrently while pushing a notification.
+        }
     }
 
     function startWalletSubscription(ws, request, subscriptions) {
