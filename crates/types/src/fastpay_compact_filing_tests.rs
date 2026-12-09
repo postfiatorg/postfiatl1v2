@@ -1014,7 +1014,9 @@ fn compact_base64_bounds_the_decoded_length() {
     let cap = crate::FASTSWAP_MAX_INTENT_BYTES;
     assert_eq!(cap, 131_072);
     assert!(serde_json::from_str::<FastLanePrimaryTransactionV1>(&json(cap)).is_ok());
-    let error = serde_json::from_str::<FastLanePrimaryTransactionV1>(&json(cap + 1)).unwrap_err();
+    let Err(error) = serde_json::from_str::<FastLanePrimaryTransactionV1>(&json(cap + 1)) else {
+        panic!("131,073 decoded bytes parsed");
+    };
     assert!(
         error.to_string().contains("exceeds the byte limit"),
         "{error}"
@@ -1043,7 +1045,19 @@ fn compact_trailing_bytes_are_refused_before_expansion() {
 /// text form (tag 7, before the activation height) encodes.
 #[test]
 fn compact_form_refuses_an_attestation_above_the_input_cap() {
-    let (mut filing, _) = sample();
+    // A generated decision whose text form encodes too.
+    let mut filing = (1..)
+        .map(|seed| Gen(seed).cancel())
+        .find(|filing| {
+            let FastLanePrimaryOperationV1::FastPayRecoveryDecision { request } = &filing.operation
+            else {
+                return false;
+            };
+            request.cancel_attestations.len() >= 2
+                && filing.tx_id().is_ok()
+                && encode_compact_fastpay_filing(filing).is_ok()
+        })
+        .unwrap();
     let FastLanePrimaryOperationV1::FastPayRecoveryDecision { request } = &mut filing.operation
     else {
         unreachable!()
