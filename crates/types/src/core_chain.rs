@@ -413,8 +413,8 @@ pub struct Genesis {
     /// sets `Some(1)`. Absent, so existing genesis files and hashes are unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fastpay_recovery_v2_activation_height: Option<u64>,
-    /// First block enforcing hash-preimage escrow conditions and the finish expiry.
-    /// Absent on legacy chains to preserve genesis hashes and receipt replay.
+    /// From this height, new escrows use hash conditions and all finishes enforce expiry.
+    /// When absent, governance can schedule activation on the existing chain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escrow_security_v2_activation_height: Option<u64>,
     /// Height from which Asset-Orchard ingress v2 requires a valid
@@ -479,6 +479,16 @@ pub fn fastpay_recovery_v2_activation_height(
     genesis
         .fastpay_recovery_v2_activation_height
         .or_else(|| governance.fastpay_recovery_v2_activation_height())
+}
+
+/// Genesis takes precedence over the earliest committed escrow security schedule.
+pub fn escrow_security_v2_activation_height(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+) -> Option<u64> {
+    genesis
+        .escrow_security_v2_activation_height
+        .or_else(|| governance.escrow_security_v2_activation_height())
 }
 
 /// The earliest of the genesis option and the governed height for

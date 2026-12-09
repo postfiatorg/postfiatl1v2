@@ -162,6 +162,56 @@ fn verify(c: &C, batch: &GovernanceActionBatch, slot: u64, gate: bool) -> io::Re
     )
 }
 
+#[test]
+fn escrow_security_v2_signed_schedule_on_legacy_genesis() {
+    let root = unique_test_dir("escrow-security-v2-governance");
+    let dir = root.join("validator-0");
+    let genesis = Genesis::new("escrow-security-legacy");
+    assert_eq!(genesis.escrow_security_v2_activation_height, None);
+    init_with_genesis(dir.clone(), "validator-0".into(), genesis.clone()).unwrap();
+    let chain = initialized_chain(root, dir, 1);
+    let kind = postfiat_types::GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT;
+    let (batch_file, slot) = signed_amendment_batch(&chain, kind, 10, 1, &[0], "schedule").unwrap();
+    let batch = read_governance_action_batch_file(&batch_file).unwrap();
+    for height in [10, 11] {
+        assert_eq!(
+            governance_amendment_lifecycle_rejection(&batch.amendments[0], height)
+                .unwrap()
+                .0,
+            "invalid_escrow_security_v2_activation_height"
+        );
+    }
+    assert!(slot < 10);
+    let receipts = apply_governance_batch(ApplyBatchOptions {
+        data_dir: chain.dir.clone(),
+        batch_file,
+        certificate_file: None,
+    })
+    .unwrap();
+    assert!(receipts[0].accepted, "{receipts:?}");
+    assert_eq!(
+        genesis_hash(&chain.store.read_genesis().unwrap()),
+        genesis_hash(&genesis)
+    );
+    let governance = chain.store.read_governance().unwrap();
+    for rules in [
+        asset_execution_compatibility_for_genesis_and_governance(&genesis, &governance),
+        asset_execution_compatibility_with_chain_activation(
+            AssetExecutionCompatibility::strict(),
+            &genesis,
+            &governance,
+        ),
+    ] {
+        assert_eq!(rules.escrow_security_v2_activation_height, Some(10));
+    }
+    let mut explicit = genesis;
+    explicit.escrow_security_v2_activation_height = Some(20);
+    assert_eq!(
+        postfiat_types::escrow_security_v2_activation_height(&explicit, &governance),
+        Some(20)
+    );
+}
+
 /// Every plain amendment kind the Cobalt validation accepts, in its order.
 fn plain_kinds() -> Vec<&'static str> {
     vec![
@@ -187,6 +237,7 @@ fn plain_kinds() -> Vec<&'static str> {
         postfiat_types::GOVERNANCE_KIND_GOVERNANCE_BFT_QUORUM_V1_ACTIVATION_HEIGHT,
         postfiat_types::GOVERNANCE_KIND_FASTPAY_COMMITTEE_RULES_V1_ACTIVATION_HEIGHT,
         postfiat_types::GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT,
+        postfiat_types::GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT,
         postfiat_types::GOVERNANCE_KIND_REPLICATED_STATE_V2_ACTIVATION_HEIGHT,
         postfiat_types::PQ_REHEARSAL_V1,
         postfiat_types::GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT,

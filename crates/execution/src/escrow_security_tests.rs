@@ -5,6 +5,7 @@ struct EscrowCase {
     owner_key: MlDsa65KeyPair,
     recipient_key: MlDsa65KeyPair,
     ledger: LedgerState,
+    compatibility: AssetExecutionCompatibility,
 }
 
 impl EscrowCase {
@@ -24,6 +25,7 @@ impl EscrowCase {
             owner_key,
             recipient_key,
             ledger,
+            compatibility: AssetExecutionCompatibility::strict(),
         }
     }
 
@@ -45,7 +47,13 @@ impl EscrowCase {
             1,
             EscrowTransactionOperation::EscrowCreate(operation),
         );
-        execute_escrow_transaction(&self.genesis, &mut self.ledger, &tx, height)
+        execute_escrow_transaction_with_compatibility(
+            &self.genesis,
+            &mut self.ledger,
+            &tx,
+            height,
+            self.compatibility,
+        )
     }
 
     fn finish(&mut self, height: u64, fulfillment: &str) -> Receipt {
@@ -64,7 +72,13 @@ impl EscrowCase {
             1,
             EscrowTransactionOperation::EscrowFinish(operation),
         );
-        execute_escrow_transaction(&self.genesis, &mut self.ledger, &tx, height)
+        execute_escrow_transaction_with_compatibility(
+            &self.genesis,
+            &mut self.ledger,
+            &tx,
+            height,
+            self.compatibility,
+        )
     }
 }
 
@@ -126,4 +140,35 @@ fn escrow_security_v2_preserves_unset_and_pre_activation_receipts() {
     let mut case = EscrowCase::new(Some(4));
     assert!(case.create(1, "", 4).accepted);
     assert_eq!(case.finish(4, "").code, "escrow_expired");
+}
+
+#[test]
+fn escrow_security_v2_governed_activation_preserves_open_plaintext_conditions() {
+    let mut legacy = EscrowCase::new(None);
+    assert!(legacy.create(9, "legacy secret", 0).accepted);
+    let rules =
+        AssetExecutionCompatibility::strict().with_escrow_security_v2_activation_height(Some(10));
+    legacy.compatibility = rules;
+    assert_eq!(
+        legacy.finish(11, "wrong").code,
+        "escrow_condition_unsatisfied"
+    );
+    assert!(legacy.finish(11, "legacy secret").accepted);
+    assert_eq!(legacy.ledger.escrows[0].state, ESCROW_STATE_FINISHED);
+
+    let mut new = EscrowCase::new(None);
+    new.compatibility = rules;
+    let digest = postfiat_types::escrow_condition_hash("new secret").unwrap();
+    assert_eq!(
+        new.create(10, "new secret", 13).code,
+        "bad_escrow_condition"
+    );
+    assert!(new.create(10, &digest, 13).accepted);
+    let locked = new.ledger.clone();
+    assert_eq!(new.finish(11, &digest).code, "escrow_condition_unsatisfied");
+    for height in [13, 14] {
+        assert_eq!(new.finish(height, "new secret").code, "escrow_expired");
+        assert_eq!(new.ledger, locked);
+    }
+    assert!(new.finish(12, "new secret").accepted);
 }
