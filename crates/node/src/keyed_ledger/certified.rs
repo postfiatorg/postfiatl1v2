@@ -605,6 +605,13 @@ impl Verifier {
         Ok(())
     }
     pub fn verify(&self, view: &View, bytes: &[u8]) -> io::Result<Block> {
+        // Replaying a block asks for the genesis hash many times; hash the
+        // genesis once per block here instead of at each of those calls.
+        postfiat_execution::with_genesis_hash_memo(&self.genesis, || {
+            self.verify_with_genesis_hash(view, bytes)
+        })
+    }
+    fn verify_with_genesis_hash(&self, view: &View, bytes: &[u8]) -> io::Result<Block> {
         let evidence: Evidence = serde_json::from_slice(bytes)?;
         let parent = self.domains(view.id())?;
         evidence.check_parent(&parent)?;

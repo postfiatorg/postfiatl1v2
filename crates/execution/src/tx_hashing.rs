@@ -75,7 +75,47 @@ pub fn offer_transaction_tx_id(transaction: &SignedOfferTransaction) -> String {
     )
 }
 
+std::thread_local! {
+    /// The genesis a `with_genesis_hash_memo` scope on this thread holds, and its hash.
+    static GENESIS_HASH_MEMO: std::cell::RefCell<Option<(*const Genesis, String)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with the hash of `genesis` remembered on this thread, so each
+/// `genesis_hash(genesis)` inside it on the same value is a lookup, not a
+/// serialization and hash of the whole genesis. The value is borrowed for the
+/// whole scope, so it cannot change or move while its address is the key; any
+/// other genesis is hashed as before. The earlier scope is restored on exit.
+pub fn with_genesis_hash_memo<R>(genesis: &Genesis, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<(*const Genesis, String)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let earlier = self.0.take();
+            GENESIS_HASH_MEMO.with(|memo| *memo.borrow_mut() = earlier);
+        }
+    }
+    let key = std::ptr::from_ref(genesis);
+    let held = GENESIS_HASH_MEMO.with(|memo| memo.borrow().clone());
+    let hash = match &held {
+        Some((ptr, hash)) if *ptr == key => hash.clone(),
+        _ => compute_genesis_hash(genesis),
+    };
+    let _restore = Restore(GENESIS_HASH_MEMO.with(|memo| memo.borrow_mut().replace((key, hash))));
+    f()
+}
+
 pub fn genesis_hash(genesis: &Genesis) -> String {
+    let key = std::ptr::from_ref(genesis);
+    let held = GENESIS_HASH_MEMO.with(|memo| {
+        memo.borrow()
+            .as_ref()
+            .filter(|(ptr, _)| *ptr == key)
+            .map(|(_, hash)| hash.clone())
+    });
+    held.unwrap_or_else(|| compute_genesis_hash(genesis))
+}
+
+fn compute_genesis_hash(genesis: &Genesis) -> String {
     let json = genesis.to_json().expect("genesis JSON serialization failed");
     hash_hex("postfiat.genesis.v1", json.as_bytes())
 }
