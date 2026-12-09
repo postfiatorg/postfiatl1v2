@@ -2233,6 +2233,160 @@
         assert_eq!(err.0, "duplicate_vault_bridge_deposit_id");
     }
 
+    fn vault_bridge_propose_with_liveness_gate(
+        ledger: &mut LedgerState,
+        operation: &VaultBridgeDepositProposeOperation,
+        block_height: u64,
+        activation_height: Option<u64>,
+    ) -> Result<(), (&'static str, String)> {
+        apply_vault_bridge_deposit_propose_with_genesis(
+            &Genesis::new("postfiat-execution-test"),
+            ledger,
+            operation,
+            block_height,
+            AssetExecutionCompatibility::strict()
+                .with_vault_bridge_deposit_liveness_v1_activation_height(activation_height),
+        )
+    }
+
+    #[test]
+    fn vault_bridge_expired_unclaimed_deposit_is_renewed_in_place_from_the_liveness_gate() {
+        let evidence = vault_bridge_evidence(1_000_000, "b6");
+        let (mut ledger, asset_id, policy_hash) =
+            vault_bridge_stage1_fixture(evidence.source_domain(), "42".repeat(48));
+        let first =
+            vault_bridge_stage1_propose_operation(asset_id.clone(), policy_hash.clone(), evidence.clone());
+        apply_vault_bridge_deposit_propose(&mut ledger, &first, 1).expect("first propose");
+        let expired_height = first.expires_at_height + 1;
+        let mut renewal = first.clone();
+        renewal.proposer = "stage1-renewer".to_string();
+        renewal.expires_at_height = 2_000;
+
+        // Historical rule: unset, or scheduled for a later height.
+        for activation in [None, Some(0), Some(expired_height + 1)] {
+            let before = ledger.clone();
+            let err = vault_bridge_propose_with_liveness_gate(
+                &mut ledger,
+                &renewal,
+                expired_height,
+                activation,
+            )
+            .expect_err("expired record still blocks its deposit_id before the gate");
+            assert_eq!(err.0, "duplicate_vault_bridge_deposit_id");
+            assert_eq!(ledger, before);
+        }
+
+        // A record that can still be claimed is an active duplicate.
+        let err = vault_bridge_propose_with_liveness_gate(&mut ledger, &renewal, 50, Some(2))
+            .expect_err("active duplicate");
+        assert_eq!(err.0, "duplicate_vault_bridge_deposit_id");
+
+        // The renewal must carry the recorded evidence. The deposit_id already
+        // commits the recipient and amount; the rest may not change either.
+        let mut changed = renewal.clone();
+        changed.evidence.block_hash = "66".repeat(32);
+        changed.evidence_root =
+            vault_bridge_deposit_evidence_root(&changed.evidence).expect("changed evidence root");
+        let before = ledger.clone();
+        let err =
+            vault_bridge_propose_with_liveness_gate(&mut ledger, &changed, expired_height, Some(2))
+                .expect_err("changed evidence under a used deposit_id");
+        assert_eq!(err.0, "duplicate_vault_bridge_deposit_id");
+        assert_eq!(ledger, before);
+
+        vault_bridge_propose_with_liveness_gate(&mut ledger, &renewal, expired_height, Some(2))
+            .expect("expired unclaimed deposit is renewed");
+        assert_eq!(ledger.vault_bridge_deposits.len(), 1, "replaced in place");
+        let record = ledger
+            .vault_bridge_deposit(&asset_id, &first.evidence_root)
+            .expect("renewed record keeps its identity");
+        assert_eq!(record.evidence, evidence);
+        assert_eq!(record.status, VAULT_BRIDGE_DEPOSIT_STATUS_PENDING);
+        assert_eq!(record.proposer, "stage1-renewer");
+        assert_eq!(record.submitted_at_height, expired_height);
+        assert_eq!(record.expires_at_height, 2_000);
+
+        // Renewed, it is an active record again.
+        let err = vault_bridge_propose_with_liveness_gate(
+            &mut ledger,
+            &renewal,
+            expired_height + 1,
+            Some(2),
+        )
+        .expect_err("renewed record blocks a second renewal");
+        assert_eq!(err.0, "duplicate_vault_bridge_deposit_id");
+    }
+
+    #[test]
+    fn vault_bridge_finalized_expired_or_snapshot_stale_deposit_is_renewable_but_challenged_is_not() {
+        let (mut ledger, asset_id, policy_hash, evidence, evidence_root) =
+            vault_bridge_stage2_fixture(1, 6);
+        let propose =
+            vault_bridge_stage1_propose_operation(asset_id.clone(), policy_hash, evidence.clone());
+        apply_vault_bridge_deposit_propose(&mut ledger, &propose, 1).expect("propose");
+        let observation = VaultBridgeDepositObservation::success_for_evidence(&evidence, 6);
+        let attest =
+            vault_bridge_stage2_attest_operation(asset_id.clone(), evidence_root.clone(), observation);
+        apply_vault_bridge_deposit_attest(&mut ledger, &attest, 2).expect("attest");
+        apply_vault_bridge_deposit_finalize(
+            &mut ledger,
+            &VaultBridgeDepositFinalizeOperation {
+                finalizer: "stage2-finalizer".to_string(),
+                asset_id: asset_id.clone(),
+                evidence_root: evidence_root.clone(),
+            },
+            3,
+        )
+        .expect("finalize");
+        assert_eq!(ledger.vault_bridge_deposits[0].status, VAULT_BRIDGE_DEPOSIT_STATUS_FINALIZED);
+        let max_snapshot_age = ledger.nav_proof_profiles[0].max_snapshot_age_blocks;
+        assert!(max_snapshot_age > 0 && 1 + max_snapshot_age < propose.expires_at_height);
+
+        // The claim path refuses a record older than the profile snapshot age
+        // even before `expires_at_height`, so that record is renewable too.
+        let snapshot_stale_height = 1 + max_snapshot_age + 1;
+        let mut renewal = propose.clone();
+        renewal.expires_at_height = 5_000;
+        let err = vault_bridge_propose_with_liveness_gate(
+            &mut ledger.clone(),
+            &renewal,
+            snapshot_stale_height - 1,
+            Some(2),
+        )
+        .expect_err("finalized record that is still claimable");
+        assert_eq!(err.0, "duplicate_vault_bridge_deposit_id");
+        for height in [snapshot_stale_height, propose.expires_at_height + 1] {
+            let mut renewed = ledger.clone();
+            vault_bridge_propose_with_liveness_gate(&mut renewed, &renewal, height, Some(2))
+                .expect("finalized, unclaimed, no longer claimable");
+            assert_eq!(renewed.vault_bridge_deposits.len(), 1);
+            let record = &renewed.vault_bridge_deposits[0];
+            assert_eq!(record.status, VAULT_BRIDGE_DEPOSIT_STATUS_PENDING);
+            assert_eq!(record.finalized_at_height, 0);
+            assert!(record.attestations.is_empty(), "a renewal is verified again");
+            assert_eq!(record.evidence, evidence);
+            assert_eq!(record.submitted_at_height, height);
+        }
+
+        let mut challenged = ledger.clone();
+        {
+            let record = &mut challenged.vault_bridge_deposits[0];
+            record.status = VAULT_BRIDGE_DEPOSIT_STATUS_CHALLENGED.to_string();
+            record.finalized_at_height = 0;
+            record.challenger = "stage2-challenger".to_string();
+            record.challenge_hash = "c7".repeat(48);
+            record.validate().expect("challenged record");
+        }
+        let err = vault_bridge_propose_with_liveness_gate(
+            &mut challenged,
+            &renewal,
+            propose.expires_at_height + 1,
+            Some(2),
+        )
+        .expect_err("a challenged record is not renewed");
+        assert_eq!(err.0, "duplicate_vault_bridge_deposit_id");
+    }
+
     #[test]
     fn vault_bridge_stage1_duplicate_receipt_rejected_without_mutation() {
         let (genesis, mut ledger, _, issuer, _, asset_id, _) =

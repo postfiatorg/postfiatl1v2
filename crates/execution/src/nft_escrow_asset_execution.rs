@@ -915,6 +915,9 @@ pub struct AssetExecutionCompatibility {
     /// Governance `navcoin_vault_safety_v1_activation_height`. `None` keeps
     /// the historical rounding and B23 mint rules for replay.
     pub navcoin_vault_safety_v1_activation_height: Option<u64>,
+    /// Governance `vault_bridge_deposit_liveness_v1_activation_height`. `None`
+    /// keeps the historical deposit-proposal rules.
+    pub vault_bridge_deposit_liveness_v1_activation_height: Option<u64>,
     /// Governance `orchard_ingress_binding_v1_activation_height`. `None` keeps
     /// historical ingress v2 and disclosed-egress rules for replay.
     pub orchard_ingress_binding_v1_activation_height: Option<u64>,
@@ -1022,6 +1025,7 @@ impl AssetExecutionCompatibility {
             asset_gate_v1_activation_height: None,
             dex_fill_budget_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
+            vault_bridge_deposit_liveness_v1_activation_height: None,
             orchard_ingress_binding_v1_activation_height: None,
             asset_orchard_sound_circuits_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
@@ -1067,6 +1071,7 @@ impl AssetExecutionCompatibility {
             asset_gate_v1_activation_height: None,
             dex_fill_budget_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
+            vault_bridge_deposit_liveness_v1_activation_height: None,
             orchard_ingress_binding_v1_activation_height: None,
             asset_orchard_sound_circuits_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
@@ -1112,6 +1117,7 @@ impl AssetExecutionCompatibility {
             asset_gate_v1_activation_height: None,
             dex_fill_budget_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
+            vault_bridge_deposit_liveness_v1_activation_height: None,
             orchard_ingress_binding_v1_activation_height: None,
             asset_orchard_sound_circuits_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
@@ -1157,6 +1163,7 @@ impl AssetExecutionCompatibility {
             asset_gate_v1_activation_height: None,
             dex_fill_budget_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
+            vault_bridge_deposit_liveness_v1_activation_height: None,
             orchard_ingress_binding_v1_activation_height: None,
             asset_orchard_sound_circuits_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
@@ -1202,6 +1209,7 @@ impl AssetExecutionCompatibility {
             asset_gate_v1_activation_height: None,
             dex_fill_budget_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
+            vault_bridge_deposit_liveness_v1_activation_height: None,
             orchard_ingress_binding_v1_activation_height: None,
             asset_orchard_sound_circuits_v1_activation_height: None,
             fastpay_committee_rules_v1_activation_height: None,
@@ -1408,6 +1416,24 @@ impl AssetExecutionCompatibility {
 
     pub fn asset_gate_v1_active(&self, block_height: u64) -> bool {
         self.asset_gate_v1_activation_height
+            .is_some_and(|a| a > 0 && block_height >= a)
+    }
+
+    pub const fn with_vault_bridge_deposit_liveness_v1_activation_height(
+        mut self,
+        activation_height: Option<u64>,
+    ) -> Self {
+        self.vault_bridge_deposit_liveness_v1_activation_height = activation_height;
+        self
+    }
+
+    /// From this height a pfUSDC Arc deposit proof for the pinned Arc block or
+    /// an older one is admitted under the pinned validator set, and an
+    /// expired, unclaimed deposit record can be proposed again. Before it, or
+    /// when unset, the historical rules apply so archived blocks replay
+    /// unchanged.
+    pub fn vault_bridge_deposit_liveness_v1_active(&self, block_height: u64) -> bool {
+        self.vault_bridge_deposit_liveness_v1_activation_height
             .is_some_and(|a| a > 0 && block_height >= a)
     }
 
@@ -3802,6 +3828,7 @@ fn apply_asset_operation(
                 ledger,
                 operation,
                 block_height,
+                compatibility,
             )
         }
         AssetTransactionOperation::VaultBridgeDepositChallenge(operation) => {

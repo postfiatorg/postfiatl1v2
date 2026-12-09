@@ -1333,7 +1333,9 @@ fn apply_vault_bridge_deposit_propose_with_genesis(
     ledger: &mut LedgerState,
     operation: &VaultBridgeDepositProposeOperation,
     block_height: u64,
+    compatibility: AssetExecutionCompatibility,
 ) -> Result<(), (&'static str, String)> {
+    let deposit_liveness_active = compatibility.vault_bridge_deposit_liveness_v1_active(block_height);
     let nav_asset = ledger
         .nav_asset(&operation.asset_id)
         .cloned()
@@ -1366,18 +1368,29 @@ fn apply_vault_bridge_deposit_propose_with_genesis(
                 .to_string(),
         ));
     }
-    if ledger.vault_bridge_deposits.iter().any(|record| {
-        record.asset_id == operation.asset_id
-            && record.evidence.deposit_id == operation.evidence.deposit_id
-    }) {
-        return Err((
-            "duplicate_vault_bridge_deposit_id",
-            "vault bridge asset bridge deposit deposit_id is already proposed".to_string(),
-        ));
+    // A `deposit_id` is single-use. From `vault_bridge_deposit_liveness_v1`
+    // the one exception is a record that expired before it was claimed: the
+    // same evidence may be proposed again and replaces that record in place.
+    let mut renewed_index = None;
+    for (index, record) in ledger.vault_bridge_deposits.iter().enumerate() {
+        if record.asset_id != operation.asset_id
+            || record.evidence.deposit_id != operation.evidence.deposit_id
+        {
+            continue;
+        }
+        if !deposit_liveness_active {
+            return Err((
+                "duplicate_vault_bridge_deposit_id",
+                "vault bridge asset bridge deposit deposit_id is already proposed".to_string(),
+            ));
+        }
+        ensure_vault_bridge_deposit_renewable(ledger, profile, record, operation, block_height)?;
+        renewed_index = Some(index);
     }
-    if ledger
-        .vault_bridge_deposit(&operation.asset_id, &operation.evidence_root)
-        .is_some()
+    if renewed_index.is_none()
+        && ledger
+            .vault_bridge_deposit(&operation.asset_id, &operation.evidence_root)
+            .is_some()
     {
         return Err((
             "duplicate_vault_bridge_deposit",
@@ -1513,10 +1526,51 @@ fn apply_vault_bridge_deposit_propose_with_genesis(
                         )
                     })?
                     .clone();
-                state
-                    .verify_and_advance(&values)
+                if deposit_liveness_active {
+                    // An Arc proof binds the route and the `deposit_id`, not
+                    // the NAV asset, and Arc records carry no source
+                    // nullifier. The deposit is therefore single-use across
+                    // every asset of the route; only the asset that holds the
+                    // record may renew it (handled above).
+                    if ledger.vault_bridge_deposits.iter().any(|record| {
+                        record.asset_id != operation.asset_id
+                            && record.evidence.deposit_id == operation.evidence.deposit_id
+                            && (record.policy_hash == operation.policy_hash
+                                || record.evidence.route_binding
+                                    == operation.evidence.route_binding
+                                || record.evidence.source_domain() == source_domain)
+                    }) {
+                        return Err((
+                            "duplicate_vault_bridge_deposit_id",
+                            "Arc deposit_id is already proposed for another asset of this route"
+                                .to_string(),
+                        ));
+                    }
+                }
+                // A renewal that resubmits the public values this record was
+                // admitted with was already checked against the validator set
+                // pinned at that time. That set may have rotated since, so the
+                // proof is only re-bound to the route and finality stays put.
+                let previously_admitted = renewed_index.is_some_and(|index| {
+                    let record = &ledger.vault_bridge_deposits[index];
+                    record.policy_hash == operation.policy_hash
+                        && record.source_proof_kind == operation.source_proof_kind
+                        && record.source_public_values_hash
+                            == operation.source_public_values_hash
+                });
+                if previously_admitted {
+                    state
+                        .verify_previously_admitted(&values)
+                        .map_err(|error| ("pfusdc_arc_finality_state_rejected", error))?;
+                } else {
+                    if deposit_liveness_active {
+                        state.verify_and_admit(&values)
+                    } else {
+                        state.verify_and_advance(&values)
+                    }
                     .map_err(|error| ("pfusdc_arc_finality_state_rejected", error))?;
-                advanced_arc_finality = Some(state);
+                    advanced_arc_finality = Some(state);
+                }
             }
             VerifiedIngressPublicValues::Ethereum(values) => {
                 let state = postfiat_types::PfUsdcBeaconFinalityStateV1::advance_for_deposit(
@@ -1540,7 +1594,10 @@ fn apply_vault_bridge_deposit_propose_with_genesis(
         && ledger
             .vault_bridge_deposits
             .iter()
-            .any(|record| record.source_nullifier == source_nullifier)
+            .enumerate()
+            .any(|(index, record)| {
+                record.source_nullifier == source_nullifier && Some(index) != renewed_index
+            })
     {
         return Err((
             "duplicate_vault_bridge_source_nullifier",
@@ -1608,7 +1665,63 @@ fn apply_vault_bridge_deposit_propose_with_genesis(
             ledger.fast_ingress_campaigns.push(campaign);
         }
     }
-    ledger.vault_bridge_deposits.push(record);
+    match renewed_index {
+        // Same asset and evidence root, so the row keeps its ledger identity.
+        Some(index) => ledger.vault_bridge_deposits[index] = record,
+        None => ledger.vault_bridge_deposits.push(record),
+    }
+    Ok(())
+}
+
+/// A deposit record may be proposed again only when all of these hold: the
+/// new proposal carries the same evidence (so recipient, amount and
+/// `deposit_id` are unchanged), the record is pending or finalized, it can no
+/// longer be claimed because it expired, and it was never claimed. Anything
+/// else is a duplicate.
+fn ensure_vault_bridge_deposit_renewable(
+    ledger: &LedgerState,
+    profile: &NavProofProfile,
+    record: &VaultBridgeDepositRecord,
+    operation: &VaultBridgeDepositProposeOperation,
+    block_height: u64,
+) -> Result<(), (&'static str, String)> {
+    let duplicate = |message: &str| Err(("duplicate_vault_bridge_deposit_id", message.to_string()));
+    if record.evidence_root != operation.evidence_root || record.evidence != operation.evidence {
+        return duplicate(
+            "vault bridge asset bridge deposit deposit_id is already proposed with different evidence",
+        );
+    }
+    // Bonded fast-ingress records follow the campaign lifecycle, and a
+    // challenged record was disputed; neither is renewed here.
+    if record.source_proof_kind == NAV_PROFILE_VERIFIER_SP1_ARBITRUM_BONDED_V1
+        || !matches!(
+            record.status.as_str(),
+            VAULT_BRIDGE_DEPOSIT_STATUS_PENDING | VAULT_BRIDGE_DEPOSIT_STATUS_FINALIZED
+        )
+    {
+        return duplicate("vault bridge asset bridge deposit deposit_id is not renewable");
+    }
+    // Mirrors the two staleness rules of the claim path.
+    let past_expiry = block_height > record.expires_at_height;
+    let past_snapshot_age = record.policy_hash == operation.policy_hash
+        && profile.max_snapshot_age_blocks > 0
+        && record
+            .submitted_at_height
+            .checked_add(profile.max_snapshot_age_blocks)
+            .is_some_and(|stale_height| block_height > stale_height);
+    if !past_expiry && !past_snapshot_age {
+        return duplicate("vault bridge asset bridge deposit deposit_id is already proposed");
+    }
+    // A claim leaves a supply allocation under this consumer id; allocations
+    // are retired, never removed, so this marks a claimed deposit for good.
+    let claim_consumer_id = format!("vault_bridge_deposit_claim:{}", record.evidence_root);
+    if ledger
+        .vault_bridge_allocations
+        .iter()
+        .any(|allocation| allocation.consumer_id == claim_consumer_id)
+    {
+        return duplicate("vault bridge asset bridge deposit deposit_id is already claimed");
+    }
     Ok(())
 }
 
@@ -1619,7 +1732,13 @@ fn apply_vault_bridge_deposit_propose(
     block_height: u64,
 ) -> Result<(), (&'static str, String)> {
     let genesis = Genesis::new("postfiat-execution-test");
-    apply_vault_bridge_deposit_propose_with_genesis(&genesis, ledger, operation, block_height)
+    apply_vault_bridge_deposit_propose_with_genesis(
+        &genesis,
+        ledger,
+        operation,
+        block_height,
+        AssetExecutionCompatibility::strict(),
+    )
 }
 
 fn ensure_vault_bridge_deposit_admission_hygiene(
