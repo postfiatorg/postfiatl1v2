@@ -225,7 +225,7 @@ pub struct Engine {
     // A held inode prevents reuse while a parked process can still reference it.
     writer_generation: Option<File>,
     // Length of every live WAL segment when this handle last parked.
-    parked_wal: Option<Vec<u64>>,
+    parked_wal: Option<Vec<(u64, i64, i64)>>,
     session: Arc<()>,
     view: View,
     genesis: Sum,
@@ -841,13 +841,17 @@ impl Engine {
             for worker in self.reclaim.drain(..) {
                 worker.join().map_err(|_| bad("index retirement failed"))?;
             }
+            use std::os::unix::fs::MetadataExt;
             if self.writer_generation.is_none() {
                 self.writer_generation = Some(File::create_new(self.dir.join("PARKED"))?);
             }
             self.parked_wal = Some(
                 self.segments
                     .iter()
-                    .map(|segment| Ok(segment.file.metadata()?.len()))
+                    .map(|segment| {
+                        let meta = segment.file.metadata()?;
+                        Ok((meta.len(), meta.mtime(), meta.mtime_nsec()))
+                    })
                     .collect::<Result<_>>()?,
             );
             Ok(())
@@ -923,12 +927,13 @@ impl Engine {
         if live != self.segments.len() || parked.len() != self.segments.len() {
             return Ok(false);
         }
-        for (segment, len) in self.segments.iter().zip(parked) {
+        for (segment, (len, mtime, mtime_nsec)) in self.segments.iter().zip(parked) {
             let held = segment.file.metadata()?;
             let named = fs::symlink_metadata(segment_path(&self.dir, segment.start))?;
             if !named.is_file()
                 || (named.dev(), named.ino()) != (held.dev(), held.ino())
                 || named.len() != *len
+                || (named.mtime(), named.mtime_nsec()) != (*mtime, *mtime_nsec)
             {
                 return Ok(false);
             }
