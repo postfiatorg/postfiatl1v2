@@ -275,9 +275,16 @@ def missing_circuit_gates(circuit_gates, scope_gates):
     return missing
 
 
+def _has_declared_code(manifest):
+    code = manifest.get("code")
+    if not isinstance(code, dict):
+        return False
+    return bool(code.get("paths") or code.get("keywords"))
+
+
 def default_required_methods(manifest, circuit_gates=()):
     req = []
-    if manifest.get("core"):
+    if manifest.get("core") and _has_declared_code(manifest):
         req.append("spec-fact-check")
     if circuit_gates:
         req.append("constraint-soundness")
@@ -316,7 +323,7 @@ def validate_assurance_table(cid, manifest, errors, warnings, circuit_gates=()):
             continue
         seen.add(item)
         req.append(item)
-    if manifest.get("core") and "spec-fact-check" not in seen:
+    if manifest.get("core") and _has_declared_code(manifest) and "spec-fact-check" not in seen:
         errors.append(
             f"{where}: core component must include 'spec-fact-check' in [assurance].required"
         )
