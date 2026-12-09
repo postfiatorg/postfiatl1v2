@@ -751,9 +751,24 @@ pub fn decode_fastpay_rpc_v2_frame(
     )
 }
 
+/// The frame under the legacy rules (those of every height without the
+/// compact recovery activation).
 pub fn decode_fastpay_rpc_v2_frame_for_scheme(
     frame: &[u8],
     scheme: postfiat_crypto_provider::SignatureScheme,
+) -> Result<FastPayRpcV2Request, FastPayRpcV2DecodeError> {
+    decode_fastpay_rpc_v2_frame_with_rules(
+        frame,
+        scheme,
+        postfiat_types::FastPayProfileRules::LEGACY,
+    )
+}
+
+/// The frame under the FastPay rules of the height it is handled at.
+pub fn decode_fastpay_rpc_v2_frame_with_rules(
+    frame: &[u8],
+    scheme: postfiat_crypto_provider::SignatureScheme,
+    rules: postfiat_types::FastPayProfileRules,
 ) -> Result<FastPayRpcV2Request, FastPayRpcV2DecodeError> {
     if frame.len() < 5 {
         return Err(FastPayRpcV2DecodeError::Malformed(
@@ -778,18 +793,23 @@ pub fn decode_fastpay_rpc_v2_frame_for_scheme(
             frame.len() - 5
         )));
     }
-    decode_fastpay_rpc_v2_body_for_scheme(&frame[5..], scheme)
+    decode_fastpay_rpc_v2_body_for_scheme(&frame[5..], scheme, rules)
 }
 
 pub fn decode_fastpay_rpc_v2_body(
     body: &[u8],
 ) -> Result<FastPayRpcV2Request, FastPayRpcV2DecodeError> {
-    decode_fastpay_rpc_v2_body_for_scheme(body, postfiat_crypto_provider::SignatureScheme::MlDsa65)
+    decode_fastpay_rpc_v2_body_for_scheme(
+        body,
+        postfiat_crypto_provider::SignatureScheme::MlDsa65,
+        postfiat_types::FastPayProfileRules::LEGACY,
+    )
 }
 
 fn decode_fastpay_rpc_v2_body_for_scheme(
     body: &[u8],
     scheme: postfiat_crypto_provider::SignatureScheme,
+    rules: postfiat_types::FastPayProfileRules,
 ) -> Result<FastPayRpcV2Request, FastPayRpcV2DecodeError> {
     let len = body.len();
     let limit = frame_limit(scheme);
@@ -844,19 +864,24 @@ fn decode_fastpay_rpc_v2_body_for_scheme(
         }
     }
 
-    if validator_id.is_empty()
-        || validator_id.len() > postfiat_types::validator_profile::MAX_VALIDATOR_ID_BYTES
-    {
+    // The registry's 255-byte id bound on the root-key profile from the
+    // compact recovery activation; 128 bytes otherwise.
+    let root_profile = scheme == postfiat_types::root_accounts::EVERYDAY;
+    let max_id = if root_profile && rules.compact_filings() {
+        postfiat_types::validator_profile::MAX_VALIDATOR_ID_BYTES
+    } else {
+        128
+    };
+    if validator_id.is_empty() || validator_id.len() > max_id {
         return Err(FastPayRpcV2DecodeError::Malformed(
             "invalid validator_id".to_string(),
         ));
     }
 
-    // A frame has no chain height: it is bounded by the largest committee
-    // any height allows (25 on the root-key profile). The node then checks
-    // the votes against the rules of its height when it handles the request.
-    let max_votes = if scheme == postfiat_types::root_accounts::EVERYDAY {
-        postfiat_types::FastPayProfileRules::COMPACT.committee_cap()
+    // The root-profile committee cap of the rules the listener holds: 7
+    // before the compact recovery activation, 25 from it.
+    let max_votes = if root_profile {
+        rules.committee_cap()
     } else {
         16
     };
@@ -1265,36 +1290,50 @@ fn handle_framed_stream<S: Read + Write>(
             continue;
         }
 
-        let (method_label, response) = match decode_fastpay_rpc_v2_body_for_scheme(&body, scheme) {
-            Ok(req) => {
-                let label = match &req.payload {
-                    FastPayRpcV2MethodPayload::OwnedSignV3(_) => "owned_sign_v3_v2",
-                    FastPayRpcV2MethodPayload::OwnedApplyV3Fast { .. } => "owned_apply_v3_fast_v2",
-                    FastPayRpcV2MethodPayload::OwnedApplyV3Full(_) => "owned_apply_v3_full_v2",
-                };
-                (label, dispatch_fastpay_rpc_v2_request(data_dir, req))
-            }
-            Err(FastPayRpcV2DecodeError::UnsupportedProtocolVersion(v)) => (
-                "invalid_v2",
-                FastPayRpcV2Response {
-                    request_id: 0,
-                    status: STATUS_UNSUPPORTED_PROTOCOL_VERSION,
-                    error_message: format!("UnsupportedProtocolVersion: {v}"),
-                    vote: None,
-                    apply_outcome: None,
-                },
-            ),
-            Err(error) => (
-                "invalid_v2",
-                FastPayRpcV2Response {
-                    request_id: 0,
-                    status: STATUS_INVALID_INPUT,
-                    error_message: error.to_string(),
-                    vote: None,
-                    apply_outcome: None,
-                },
-            ),
-        };
+        // The rules of the next block height; the legacy ones when the tip
+        // cannot be read.
+        let rules = crate::storage_commit::read_chain_tip_or_reconstruct_for_genesis_read_only(
+            &crate::NodeStore::new(data_dir),
+            &genesis,
+        )
+        .ok()
+        .and_then(|tip| tip.height.checked_add(1))
+        .map_or(postfiat_types::FastPayProfileRules::LEGACY, |height| {
+            genesis.fastpay_profile_rules_at(height)
+        });
+        let (method_label, response) =
+            match decode_fastpay_rpc_v2_body_for_scheme(&body, scheme, rules) {
+                Ok(req) => {
+                    let label = match &req.payload {
+                        FastPayRpcV2MethodPayload::OwnedSignV3(_) => "owned_sign_v3_v2",
+                        FastPayRpcV2MethodPayload::OwnedApplyV3Fast { .. } => {
+                            "owned_apply_v3_fast_v2"
+                        }
+                        FastPayRpcV2MethodPayload::OwnedApplyV3Full(_) => "owned_apply_v3_full_v2",
+                    };
+                    (label, dispatch_fastpay_rpc_v2_request(data_dir, req))
+                }
+                Err(FastPayRpcV2DecodeError::UnsupportedProtocolVersion(v)) => (
+                    "invalid_v2",
+                    FastPayRpcV2Response {
+                        request_id: 0,
+                        status: STATUS_UNSUPPORTED_PROTOCOL_VERSION,
+                        error_message: format!("UnsupportedProtocolVersion: {v}"),
+                        vote: None,
+                        apply_outcome: None,
+                    },
+                ),
+                Err(error) => (
+                    "invalid_v2",
+                    FastPayRpcV2Response {
+                        request_id: 0,
+                        status: STATUS_INVALID_INPUT,
+                        error_message: error.to_string(),
+                        vote: None,
+                        apply_outcome: None,
+                    },
+                ),
+            };
         let fp_metrics = take_fastpay_rpc_metrics();
         let handler_ms = started.elapsed().as_secs_f64() * 1000.0;
         if let Some(log_lock) = event_log {
@@ -1473,57 +1512,84 @@ mod tests {
                 },
             }
         };
-        let cap = postfiat_types::FASTPAY_COMPACT_COMMITTEE_CAP;
-        for signers in [5, cap - 1, cap] {
-            let request = request_with_votes(signers);
-            let frame = encode_fastpay_rpc_v2_request_frame_for_scheme(&request, scheme).unwrap();
+        // Root-key genesis without the activation field, and with it at 10.
+        let mut genesis = postfiat_types::Genesis::new("rpc-v2-votes");
+        genesis.root_account_hash = Some(postfiat_types::root_accounts::ChainHash::Sha3_384);
+        let legacy = genesis.fastpay_profile_rules_at(20);
+        genesis.fastpay_compact_recovery_activation_height = Some(10);
+        let below = genesis.fastpay_profile_rules_at(9);
+        let compact = genesis.fastpay_profile_rules_at(10);
+        for (rules, cap) in [(legacy, 7), (below, 7), (compact, 25)] {
+            for signers in [5, cap] {
+                let request = request_with_votes(signers);
+                let frame =
+                    encode_fastpay_rpc_v2_request_frame_for_scheme(&request, scheme).unwrap();
+                assert_eq!(
+                    decode_fastpay_rpc_v2_frame_with_rules(&frame, scheme, rules),
+                    Ok(request)
+                );
+            }
+            let frame = encode_fastpay_rpc_v2_request_frame_for_scheme(
+                &request_with_votes(cap + 1),
+                scheme,
+            )
+            .unwrap();
             assert_eq!(
-                decode_fastpay_rpc_v2_frame_for_scheme(&frame, scheme),
-                Ok(request)
+                decode_fastpay_rpc_v2_frame_with_rules(&frame, scheme, rules),
+                Err(FastPayRpcV2DecodeError::Malformed(
+                    "too many votes in apply_fast_req".into()
+                ))
             );
         }
-        let frame =
-            encode_fastpay_rpc_v2_request_frame_for_scheme(&request_with_votes(cap + 1), scheme)
-                .unwrap();
-        assert_eq!(
-            decode_fastpay_rpc_v2_frame_for_scheme(&frame, scheme),
-            Err(FastPayRpcV2DecodeError::Malformed(
-                "too many votes in apply_fast_req".into()
-            ))
-        );
     }
 
-    /// R6: the requesting validator id takes the registry's bound, 255 bytes.
+    /// R6: the requesting validator id takes the registry's 255-byte bound
+    /// on the root-key profile from the compact recovery activation; 128
+    /// bytes, main's bound, otherwise.
     #[test]
     fn requester_id_takes_the_registry_bound() {
-        let scheme = postfiat_types::root_accounts::EVERYDAY;
-        let request = |length| FastPayRpcV2Request {
-            request_id: 1,
-            validator_id: "v".repeat(length),
-            payload: FastPayRpcV2MethodPayload::OwnedApplyV3Fast {
-                lock_id: "00".repeat(48),
-                votes: vec![OwnedTransferVote {
-                    validator_id: "validator-0".into(),
-                    signature_hex: "00".repeat(scheme.signature_len()),
-                }],
-            },
-        };
-        let bound = postfiat_types::validator_profile::MAX_VALIDATOR_ID_BYTES;
-        assert_eq!(bound, 255);
-        let frame =
-            encode_fastpay_rpc_v2_request_frame_for_scheme(&request(bound), scheme).unwrap();
+        let request =
+            |scheme: postfiat_crypto_provider::SignatureScheme, length| FastPayRpcV2Request {
+                request_id: 1,
+                validator_id: "v".repeat(length),
+                payload: FastPayRpcV2MethodPayload::OwnedApplyV3Fast {
+                    lock_id: "00".repeat(48),
+                    votes: vec![OwnedTransferVote {
+                        validator_id: "validator-0".into(),
+                        signature_hex: "00".repeat(scheme.signature_len()),
+                    }],
+                },
+            };
+        use postfiat_types::FastPayProfileRules as Rules;
+        let root = postfiat_types::root_accounts::EVERYDAY;
+        let default = postfiat_crypto_provider::SignatureScheme::MlDsa65;
         assert_eq!(
-            decode_fastpay_rpc_v2_frame_for_scheme(&frame, scheme),
-            Ok(request(bound))
+            postfiat_types::validator_profile::MAX_VALIDATOR_ID_BYTES,
+            255
         );
-        let frame =
-            encode_fastpay_rpc_v2_request_frame_for_scheme(&request(bound + 1), scheme).unwrap();
-        assert_eq!(
-            decode_fastpay_rpc_v2_frame_for_scheme(&frame, scheme),
-            Err(FastPayRpcV2DecodeError::Malformed(
-                "invalid validator_id".into()
-            ))
-        );
+        for (scheme, rules, bound) in [
+            (default, Rules::LEGACY, 128),
+            (default, Rules::COMPACT, 128),
+            (root, Rules::LEGACY, 128),
+            (root, Rules::COMPACT, 255),
+        ] {
+            let frame =
+                encode_fastpay_rpc_v2_request_frame_for_scheme(&request(scheme, bound), scheme)
+                    .unwrap();
+            assert_eq!(
+                decode_fastpay_rpc_v2_frame_with_rules(&frame, scheme, rules),
+                Ok(request(scheme, bound))
+            );
+            let frame =
+                encode_fastpay_rpc_v2_request_frame_for_scheme(&request(scheme, bound + 1), scheme)
+                    .unwrap();
+            assert_eq!(
+                decode_fastpay_rpc_v2_frame_with_rules(&frame, scheme, rules),
+                Err(FastPayRpcV2DecodeError::Malformed(
+                    "invalid validator_id".into()
+                ))
+            );
+        }
     }
 
     #[test]
