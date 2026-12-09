@@ -2509,3 +2509,242 @@ mod frame_limit_tests {
         check(true);
     }
 }
+
+/// A validator session over rounds: the production dialer pool and set-up, the
+/// production listener wait, and a listener that echoes sealed requests.
+#[cfg(all(test, unix, feature = "new-devnet-accounts"))]
+mod validator_session_fixture {
+    use super::*;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    mod registrations {
+        include!("../../types/test_support/validator_registrations.rs");
+    }
+
+    pub(super) struct Fleet {
+        pub(super) dialer: PathBuf,
+        pub(super) topology: NetworkTopology,
+        pub(super) address: String,
+        pub(super) hellos: Arc<AtomicUsize>,
+    }
+
+    /// `idle_close_ms` stands for `TRANSPORT_VALIDATOR_IDLE_CLOSE_MS`; with
+    /// `cut_second_request` the listener reads the second request of its first
+    /// session and closes without an answer, as a peer that went away does.
+    pub(super) fn fleet(label: &str, idle_close_ms: u64, cut_second_request: bool) -> Fleet {
+        let root = std::env::temp_dir().join(format!(
+            "postfiat-session-{label}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut genesis = postfiat_types::Genesis::new_with_validator_count(label, 2);
+        genesis.root_account_hash = Some(postfiat_types::root_accounts::ChainHash::Sha3_384);
+        let (_, members) = registrations::register(&mut genesis).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer = |i: usize, port: u16| postfiat_network::PeerInfo {
+            node_id: format!("validator-{i}"),
+            host: "127.0.0.1".into(),
+            p2p_port: port,
+            rpc_port: port,
+            p2p_address: format!("127.0.0.1:{port}"),
+        };
+        let topology = NetworkTopology {
+            chain_id: genesis.chain_id.clone(),
+            genesis_hash: postfiat_execution::genesis_hash(&genesis),
+            protocol_version: genesis.protocol_version,
+            topology_id: label.into(),
+            peers: vec![peer(0, 9), peer(1, port)],
+        };
+        for (i, (_, _, link)) in members.into_iter().enumerate() {
+            let dir = root.join(format!("validator-{i}"));
+            fs::create_dir_all(&dir).unwrap();
+            NodeStore::new(&dir).write_genesis(&genesis).unwrap();
+            NodeStore::new(&dir)
+                .write_governance(&postfiat_types::GovernanceState::new(2))
+                .unwrap();
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(dir.join("validator_link_keys.json"))
+                .unwrap();
+            serde_json::to_writer(
+                file,
+                &ValidatorKeyFile {
+                    validators: vec![ValidatorKeyRecord {
+                        node_id: format!("validator-{i}"),
+                        algorithm_id: link.scheme.algorithm_id().into(),
+                        public_key_hex: bytes_to_hex(&link.public_key),
+                        private_key_hex: bytes_to_hex(&link.private_key),
+                    }],
+                },
+            )
+            .unwrap();
+        }
+        let hellos = Arc::new(AtomicUsize::new(0));
+        let served = (
+            root.join("validator-1"),
+            topology.clone(),
+            Arc::clone(&hellos),
+        );
+        thread::spawn(move || {
+            for (index, stream) in listener.incoming().enumerate() {
+                let (dir, topology, hellos) = served.clone();
+                let cut = cut_second_request && index == 0;
+                thread::spawn(move || {
+                    serve(
+                        stream.unwrap(),
+                        &dir,
+                        &topology,
+                        &hellos,
+                        idle_close_ms,
+                        cut,
+                    )
+                });
+            }
+        });
+        Fleet {
+            dialer: root.join("validator-0"),
+            topology,
+            address: format!("127.0.0.1:{port}"),
+            hellos,
+        }
+    }
+
+    fn serve(
+        mut stream: TcpStream,
+        dir: &Path,
+        topology: &NetworkTopology,
+        hellos: &AtomicUsize,
+        idle_close_ms: u64,
+        cut_second_request: bool,
+    ) {
+        let permits = || Arc::new((Mutex::new(1), Condvar::new()));
+        let slots = TransportValidatorRequestSlots {
+            frame_slots: permits(),
+            address_slots: permits(),
+            address_frame_slots: permits(),
+            slots: permits(),
+            pass_ending: Arc::new(OnceLock::new()),
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            idle_close_ms,
+            request_timeout_ms: 30_000,
+        };
+        let mut session: Option<transport_session::Session> = None;
+        let mut requests = 0;
+        loop {
+            if wait_for_transport_validator_request(
+                &stream,
+                &slots,
+                requests == 0,
+                session.is_some(),
+            )
+            .is_err()
+            {
+                return;
+            }
+            let Ok(line) =
+                read_transport_line_with_limit(&stream, "session test", None, None, 1 << 20)
+            else {
+                return;
+            };
+            requests += 1;
+            let Some(channel) = session.as_mut() else {
+                let (reply, channel) =
+                    transport_session::accept(dir, topology, "validator-1", &line).unwrap();
+                hellos.fetch_add(1, Ordering::SeqCst);
+                writeln!(stream, "{}", serde_json::to_string(&reply).unwrap()).unwrap();
+                session = Some(channel);
+                continue;
+            };
+            let request = channel.open(&line, 1 << 20).unwrap();
+            if cut_second_request && requests == 3 {
+                return;
+            }
+            let answer = channel
+                .seal(format!("echo {request}").as_bytes(), 1 << 20)
+                .unwrap();
+            writeln!(stream, "{answer}").unwrap();
+        }
+    }
+
+    pub(super) fn send(fleet: &Fleet, request: &str) -> Result<String, String> {
+        profile_transport_exchange(
+            &fleet.dialer,
+            &fleet.topology,
+            "validator-0",
+            "validator-1",
+            &fleet.address,
+            request,
+            10_000,
+            None,
+            1 << 20,
+            10_000,
+        )
+        .map(|reply| reply.0)
+    }
+
+    #[test]
+    fn a_closed_session_is_replaced_and_the_request_still_succeeds() {
+        let fleet = fleet("session-cut", 10_000, true);
+        assert_eq!(send(&fleet, "round 1").unwrap(), "echo round 1");
+        assert_eq!(send(&fleet, "round 2").unwrap(), "echo round 2");
+        assert_eq!(fleet.hellos.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[cfg(all(test, unix, feature = "new-devnet-accounts"))]
+mod validator_session_keep_open_tests {
+    use super::validator_session_fixture::{fleet, send};
+    use super::*;
+
+    /// Rounds spaced beyond the plain-connection idle limit (3 s here for the
+    /// 10 s constant; it must still cover the dialer signing its hello after
+    /// the connect) share one session.
+    #[test]
+    fn one_session_carries_rounds_beyond_the_idle_limit() {
+        let fleet = fleet("session-rounds", 3_000, false);
+        for round in 0..3 {
+            assert_eq!(
+                send(&fleet, &format!("round {round}")).unwrap(),
+                format!("echo round {round}")
+            );
+            thread::sleep(Duration::from_millis(3_500));
+        }
+        assert_eq!(fleet.hellos.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn the_session_lifetime_closes_and_reopens_the_session() {
+        let fleet = fleet("session-age", 10_000, false);
+        let send_aged = |request: &str| {
+            profile_transport_exchange_aged(
+                &fleet.dialer,
+                &fleet.topology,
+                "validator-0",
+                "validator-1",
+                &fleet.address,
+                request,
+                (10_000, 10_000),
+                None,
+                1 << 20,
+                Duration::from_millis(500),
+            )
+            .map(|reply| reply.0)
+        };
+        assert_eq!(send_aged("first").unwrap(), "echo first");
+        assert_eq!(send_aged("young").unwrap(), "echo young");
+        assert_eq!(fleet.hellos.load(Ordering::SeqCst), 1);
+        thread::sleep(Duration::from_millis(700));
+        assert_eq!(send_aged("old").unwrap(), "echo old");
+        assert_eq!(fleet.hellos.load(Ordering::SeqCst), 2);
+        assert!(TRANSPORT_VALIDATOR_SESSION_MAX_AGE_MS < TRANSPORT_VALIDATOR_SESSION_IDLE_CLOSE_MS);
+    }
+}
