@@ -2455,6 +2455,7 @@ pub(super) fn owned_recovery_capabilities_v3_locked(
     let height = fastpay_height(store)?;
     let committee = active_fastpay_recovery_committee(&ledger, height)?;
     let report = postfiat_types::FastPayRecoveryCapabilitiesV1 {
+        mint_version: ledger.fastpay_mint_version,
         schema: postfiat_types::FASTPAY_RECOVERY_CAPABILITIES_SCHEMA_V1.to_string(),
         domain: owned_certificate_domain_v3(store.data_dir())?,
         committee_epoch: committee.committee_epoch,
@@ -3076,6 +3077,7 @@ fn rollback_fastpay_speculative_effect(
         ));
     }
     let mut scratch = LedgerState::empty();
+    scratch.fastpay_mint_version = ledger.fastpay_mint_version;
     if ledger.everyday_key_owners.is_some() {
         // Invert the journal using the same account authority as the forward
         // execution. The legacy scratch ledger intentionally has no accounts.

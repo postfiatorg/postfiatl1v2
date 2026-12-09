@@ -416,6 +416,9 @@ pub struct Genesis {
     /// sets `Some(1)`. Absent, so existing genesis files and hashes are unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fastpay_recovery_v2_activation_height: Option<u64>,
+    /// Reclaim terminal FastPay obligations at and after this block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fastpay_pruning_v1_activation_height: Option<u64>,
     /// Height from which Asset-Orchard ingress v2 requires a valid
     /// `commitment_opening` and disclosed egress runs governed egress-policy
     /// checks (`GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT`).
@@ -482,6 +485,14 @@ pub fn fastpay_recovery_v2_activation_height(
         .fastpay_recovery_v2_activation_height
         .or_else(|| governance.fastpay_recovery_v2_activation_height())
 }
+pub fn fastpay_pruning_v1_activation_height(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+) -> Option<u64> {
+    genesis
+        .fastpay_pruning_v1_activation_height
+        .or_else(|| governance.fastpay_pruning_v1_activation_height())
+}
 
 /// The earliest of the genesis option and the governed height for
 /// `orchard_ingress_binding_v1`; one-way.
@@ -531,6 +542,7 @@ impl Genesis {
             consensus_v2_timeout_qc_merge_activation_height: None,
             governance_bft_quorum_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
+            fastpay_pruning_v1_activation_height: None,
             orchard_ingress_binding_v1_activation_height: None,
             dex_fill_budget_v1_activation_height: None,
             heartbeat_block_activation_height: None,
@@ -551,6 +563,7 @@ impl Genesis {
     pub fn for_new_chain(chain_id: impl Into<String>, validator_count: u32) -> Self {
         Self {
             dex_fill_budget_v1_activation_height: Some(1),
+            fastpay_pruning_v1_activation_height: Some(1),
             ..Self::new_with_validator_count(chain_id, validator_count)
         }
     }
@@ -574,6 +587,7 @@ impl Genesis {
             consensus_v2_timeout_qc_merge_activation_height: None,
             governance_bft_quorum_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
+            fastpay_pruning_v1_activation_height: None,
             orchard_ingress_binding_v1_activation_height: None,
             dex_fill_budget_v1_activation_height: None,
             heartbeat_block_activation_height: None,
@@ -702,6 +716,9 @@ impl Genesis {
         }
         if self.fastpay_recovery_v2_activation_height == Some(0) {
             return Err("genesis fastpay_recovery_v2_activation_height must be positive".to_string());
+        }
+        if self.fastpay_pruning_v1_activation_height == Some(0) {
+            return Err("genesis fastpay_pruning_v1_activation_height must be positive".to_string());
         }
         if self.orchard_ingress_binding_v1_activation_height == Some(0) {
             return Err(

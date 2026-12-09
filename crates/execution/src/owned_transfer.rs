@@ -683,7 +683,7 @@ fn settle_transfer_with_origin(
 
 fn owned_version_reserved(ledger: &LedgerState, input: &postfiat_types::OwnedObjectRef) -> bool {
     ledger.fastpay_recovery_reveals.iter().any(|row| row.certificate.inputs().contains(input))
-        || ledger.fastpay_version_fences.iter().any(|row| row.inputs.contains(input))
+        || ledger.fastpay_input_fenced(input)
 }
 
 /// Issued objects name their owner account so issuer and holder policies also apply in custody.
@@ -939,7 +939,10 @@ fn prepare_fastpay_transfer(
     }
     let asset = issued.or(asset).ok_or(OwnedTransferError::EmptyInputs)?;
     let account = fastpay_creation_account(ledger, owner_pubkey_hex, certified)?;
-    let created = owned_transfer_outputs_for_account(account, owner_pubkey_hex, order, lock_id)?;
+    let mut created = owned_transfer_outputs_for_account(account, owner_pubkey_hex, order, lock_id)?;
+    for object in &mut created {
+        object.version = ledger.fastpay_mint_version.unwrap_or(1);
+    }
     let mut output_ids = std::collections::BTreeSet::new();
     for (output, object) in order.outputs.iter().zip(&created) {
         if ledger.everyday_key_owners.is_some()
@@ -1115,7 +1118,7 @@ fn settle_fastpay_unwrap(
         Some(postfiat_types::OwnedObject {
             owner_address: common_input_owner(ledger, &consume_indices),
             id,
-            version: 1,
+            version: ledger.fastpay_mint_version.unwrap_or(1),
             owner_pubkey_hex: owner_pubkey_hex.to_string(),
             value: change,
             asset: order.asset.clone(),
@@ -1425,7 +1428,7 @@ pub fn wrap_to_owned(
     let obj = postfiat_types::OwnedObject {
         owner_address,
         id: object_id,
-        version: 1,
+        version: ledger.fastpay_mint_version.unwrap_or(1),
         owner_pubkey_hex,
         value: amount,
         asset,
@@ -1627,7 +1630,7 @@ fn apply_owned_deposit_for_profile(
     let object = postfiat_types::OwnedObject {
         owner_address,
         id: object_id,
-        version: 1,
+        version: ledger.fastpay_mint_version.unwrap_or(1),
         owner_pubkey_hex: owner_key,
         value: deposit.amount_atoms,
         asset: deposit.asset.clone(),

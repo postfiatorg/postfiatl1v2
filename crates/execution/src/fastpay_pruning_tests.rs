@@ -1,0 +1,199 @@
+mod fastpay_pruning {
+    use super::*;
+    use postfiat_types::{
+        fastpay_pruning_v1_activation_height, Genesis, GovernanceAmendment, OwnedObjectRef,
+        GOVERNANCE_KIND_FASTPAY_PRUNING_V1_ACTIVATION_HEIGHT, MAX_FASTPAY_RECOVERY_REVEALS,
+        MAX_FASTPAY_VERSION_FENCES,
+    };
+
+    #[test]
+    fn governed_activation_preserves_legacy_bytes_until_the_scheduled_block() {
+        let net = net(4);
+        let order = net.order(&net.bob, 1, 100, 110, 120);
+        let mut ledger = net.ledger.clone();
+        let reveal = reveal_tx(&net.certificate(&order, 0..3));
+        assert!(run(&mut ledger, &reveal, 111, pre()).accepted);
+        let decision = decision_tx(&net.signed(&order, &net.alice.0), 120, Vec::new());
+        assert!(run(&mut ledger, &decision, 120, pre()).accepted);
+        assert_eq!(ledger.fastpay_version_fences.len(), 1);
+        assert_eq!(ledger.fastpay_recovery_reveals.len(), 1);
+        let legacy_bytes = serde_json::to_vec(&ledger).unwrap();
+        assert!(!std::str::from_utf8(&legacy_bytes)
+            .unwrap()
+            .contains("fastpay_mint_version"));
+
+        let genesis: Genesis = serde_json::from_str(include_str!(
+            "../../node/testdata/wan-devnet-height-2-seed/genesis.json"
+        ))
+        .unwrap();
+        // Recorded in the archived WAN devnet chain tip.
+        let legacy_hash = "231b1cfb63439c23bdcc3f7ea2f7f3ce7a53f9abffef8f720f47421b575f16e7f2d9ad5e61298207be2e9ce08743f870";
+        let mut governance = genesis.initial_governance();
+        let unset = fastpay_pruning_v1_activation_height(&genesis, &governance);
+        assert_eq!(unset, None);
+        prune_finalized_fastpay_records(&mut ledger, unset, 122, &[]);
+        assert_eq!(serde_json::to_vec(&ledger).unwrap(), legacy_bytes);
+
+        governance.amendments.push(GovernanceAmendment {
+            kind: GOVERNANCE_KIND_FASTPAY_PRUNING_V1_ACTIVATION_HEIGHT.into(),
+            value: 122,
+            chain_id: genesis.chain_id.clone(),
+            genesis_hash: legacy_hash.into(),
+            protocol_version: genesis.protocol_version,
+            ..recovery_governance_update(policy(), net.committee.clone()).amendment
+        });
+        let governed = fastpay_pruning_v1_activation_height(&genesis, &governance);
+        assert_eq!(crate::genesis_hash(&genesis), legacy_hash);
+        assert_eq!(governed, Some(122));
+        prune_finalized_fastpay_records(&mut ledger, governed, 121, &[]);
+        assert_eq!(serde_json::to_vec(&ledger).unwrap(), legacy_bytes);
+
+        let mut replay: LedgerState = serde_json::from_slice(&legacy_bytes).unwrap();
+        for state in [&mut ledger, &mut replay] {
+            prune_finalized_fastpay_records(state, governed, 122, &[]);
+            assert!(state.fastpay_version_fences.is_empty());
+            assert!(state.fastpay_recovery_reveals.is_empty());
+            assert_eq!(state.fastpay_mint_version, Some(2));
+            assert_eq!(net.owner_of_output(state, &net.bob), 99);
+        }
+        assert_eq!(
+            serde_json::to_vec(&ledger).unwrap(),
+            serde_json::to_vec(&replay).unwrap()
+        );
+        let message = refused(&mut replay, &reveal, 123, pre());
+        assert!(message.contains("UnknownInput"), "{message}");
+    }
+
+    #[test]
+    fn pruned_direct_certificate_and_reveal_cannot_spend_a_reused_object_id() {
+        let net = net(4);
+        let order = net.order(&net.bob, 1, 100, 110, 120);
+        let cert = net.certificate(&order, 0..3);
+        let keys = net.committee.validator_public_keys();
+        let context = FastPayRecoveryVerificationContext {
+            validator_public_keys: &keys,
+            expected_domain: &order.domain,
+            committee_epoch: 7,
+            policy: &policy(),
+            quorum: net.committee.quorum,
+        };
+        let mut ledger = net.ledger.clone();
+        apply_owned_transfer_certificate_v3(&mut ledger, &cert, context, 101).unwrap();
+        let effects = ledger.fastpay_version_fences.clone();
+        prune_finalized_fastpay_records(&mut ledger, Some(1), 102, &effects);
+        assert_eq!(ledger.fastpay_version_fences, effects);
+        prune_finalized_fastpay_records(&mut ledger, Some(1), 103, &[]);
+        assert!(ledger.fastpay_version_fences.is_empty());
+
+        let before = ledger.clone();
+        assert_eq!(
+            apply_owned_transfer_certificate_v3(&mut ledger, &cert, context, 104),
+            Err(OwnedTransferError::UnknownInput)
+        );
+        assert_eq!(ledger, before);
+        // Fund an independent wrap with the same owner, value and object ID.
+        ledger.accounts.push(postfiat_types::Account {
+            root_authority: None,
+            address: "alice".into(),
+            balance: 100,
+            sequence: 0,
+            public_key_hex: None,
+            flags: 0,
+        });
+        let minted = crate::wrap_to_owned(
+            &mut ledger,
+            "alice",
+            net.alice.1.clone(),
+            100,
+            "PFT".into(),
+            OBJECT.into(),
+        )
+        .unwrap();
+        assert_eq!(minted.version, 2);
+        let before = ledger.clone();
+        assert_eq!(
+            apply_owned_transfer_certificate_v3(&mut ledger, &cert, context, 105),
+            Err(OwnedTransferError::VersionMismatch)
+        );
+        assert_eq!(ledger, before);
+        for compatibility in [pre(), post()] {
+            let message = refused(&mut ledger, &reveal_tx(&cert), 111, compatibility);
+            assert!(message.contains("VersionMismatch"), "{message}");
+        }
+        assert_eq!(net.owner_of_output(&ledger, &net.bob), 99);
+    }
+
+    #[test]
+    fn both_full_tables_release_capacity_for_successive_recoveries() {
+        let net = net(4);
+        let mut ledger = net.ledger.clone();
+        // Seed historical occupancy at the real limits without signing 65,536 orders.
+        let order = net.order(&net.bob, 0, 90, 91, 93);
+        let mut history = net.ledger.clone();
+        assert!(
+            run(
+                &mut history,
+                &reveal_tx(&net.certificate(&order, 0..3)),
+                92,
+                pre()
+            )
+            .accepted
+        );
+        let mut reveal = history.fastpay_recovery_reveals.pop().unwrap();
+        let cancel = decision_tx(&net.signed(&order, &net.alice.0), 93, Vec::new());
+        assert!(run(&mut history, &cancel, 93, pre()).accepted);
+        let mut fence = history.fastpay_version_fences.pop().unwrap();
+        // A cancelled version can still have a live successor with the same ID.
+        ledger.owned_objects[0].version = history.owned_objects[0].version;
+        assert_eq!(ledger.owned_objects[0].version, 2);
+        for index in 0..MAX_FASTPAY_VERSION_FENCES {
+            fence.lock_id = format!("{index:096x}");
+            if index > 0 {
+                fence.inputs[0].id = format!("spent-{index}");
+                fence.next_versions[0].id.clone_from(&fence.inputs[0].id);
+            }
+            ledger.fastpay_version_fences.push(fence.clone());
+            if index < MAX_FASTPAY_RECOVERY_REVEALS {
+                reveal.lock_id.clone_from(&fence.lock_id);
+                ledger.fastpay_recovery_reveals.push(reveal.clone());
+            }
+        }
+        assert_eq!(
+            ensure_fastpay_new_lock_capacity(&ledger),
+            Err(OwnedTransferError::ResourceLimitExceeded)
+        );
+        assert_eq!(
+            ledger.fastpay_recovery_reveals.len(),
+            MAX_FASTPAY_RECOVERY_REVEALS
+        );
+
+        for start in [100, 104, 108] {
+            prune_finalized_fastpay_records(&mut ledger, Some(100), start, &[]);
+            assert!(ledger.fastpay_version_fences.is_empty());
+            assert!(ledger.fastpay_recovery_reveals.is_empty());
+            assert_eq!(ensure_fastpay_new_lock_capacity(&ledger), Ok(()));
+            let input = &ledger.owned_objects[0];
+            let mut order = net.order(&net.alice.1, start, start, start + 1, start + 3);
+            order.inputs = vec![OwnedObjectRef {
+                id: input.id.clone(),
+                version: input.version,
+            }];
+            order.outputs[0].value = input.value - 1;
+            order.recovery.lock_id = postfiat_types::fastpay_transfer_lock_id_v1(&order);
+            let reveal = reveal_tx(&net.certificate(&order, 0..3));
+            assert!(run(&mut ledger, &reveal, start + 2, post()).accepted);
+            prune_finalized_fastpay_records(&mut ledger, Some(100), start + 2, &[]);
+            assert_eq!(ledger.fastpay_recovery_reveals.len(), 1);
+            let decision = decision_tx(&net.signed(&order, &net.alice.0), start + 3, Vec::new());
+            let receipt = run(&mut ledger, &decision, start + 3, post());
+            assert_eq!(receipt.code, "fastpay_recovery_confirmed", "{receipt:?}");
+            prune_finalized_fastpay_records(&mut ledger, Some(100), start + 3, &[]);
+            assert_eq!(ledger.fastpay_version_fences.len(), 1);
+            assert!(ledger.fastpay_recovery_reveals.is_empty());
+        }
+        prune_finalized_fastpay_records(&mut ledger, Some(100), 112, &[]);
+        assert!(ledger.fastpay_version_fences.is_empty());
+        assert_eq!(ledger.owned_objects.len(), 1);
+        assert_eq!(ledger.owned_objects[0].value, 97);
+    }
+}
