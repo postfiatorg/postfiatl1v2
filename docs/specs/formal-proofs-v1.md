@@ -1,351 +1,397 @@
 # Formal Proofs Specification v2 (Lean 4)
 
 **Component:** `formal-proofs` (`superstructure/formal-proofs/component.toml`)  
-**Status:** Normative v2 Target Architecture (Part I) paired with Verified As-Built Repository Baseline & Package Audit (Part II).  
-**Codebase Anchors:** `public/main` at `42cdd44e0` (2026-12-09; 5 checked packages including PFSH02 after PRs #620 and #624–#627) and `public/superstructure/manifests` at `09894edd2` (2026-12-09; 18 checked standalone packages and 27 component manifests, pending merge of PR #429 and synchronization with PRs #620 and #624–#627).
+**Layout:** Part I defines the normative v2 verification architecture, rules **V1–V15**, and milestone-gated rollout. Part II records the verified repository baseline and complete package audit.  
+**Verified Anchors:** `public/main` at `42cdd44e0` (2026-12-09) and `public/superstructure/manifests` at `09894edd2` (2026-12-09).
 
 ---
 
 ## Executive Summary
 
-Post Fiat's `formal-proofs` component governs the Lean 4 formal verification stack, its automated verification gates, its mechanical link to production Rust and Solidity implementations, and the assurance claims attached to protocol components.
+Post Fiat's `formal-proofs` component governs the Lean 4 proof packages, automated CI gates, code-to-model verification pipeline, and plain-language assurance claims attached to protocol components.
 
-A machine-checked theorem about a hand-written model is necessary for mathematical rigor, yet insufficient for production L1 security when running code diverges from the model. Earlier baseline audits documented four structural risks: hand-written models had no CI-enforced link to Rust or Solidity code (allowing 9 of 18 packages' modeled sources to drift on `main` while CI passed green), distributed-system models omitted crash-reboot persistence and cross-module composition, a known consensus view-stall fault (Fault 2) remained unbounded while seven other fixes lacked a genesis activation commitment, and neither branch protection nor PFSH02 CI verification was enforced across branches.
+A Lean theorem proves a property of a hand-written model, not of production Rust or Solidity code. Repository audits identified four structural gaps:
 
-This specification commits decisively to one normative architecture (Part I) and separates it cleanly from the current repository baseline (Part II):
+1. No CI check linked Lean models to running code, allowing 9 of 18 packages' modeled sources to drift on `main` while CI stayed green.
+2. Distributed-system models omitted crash-reboot persistence, timed network faults, and cross-module composition.
+3. One consensus view-stall fault (Fault 2) remained unbounded, and seven other audited fixes lacked genesis activation preconditions.
+4. GitHub branch protection was not enabled on `main` or `superstructure/manifests`.
 
-1. **Mandatory CI Differential Refinement Oracles:** Compile Lean 4 models to native executables (`lake exe`) and execute deterministic state-transition traces plus randomized property fuzzing (minimum 10,000 transition steps per core package per CI run) directly against Rust (`consensus-v2`, `fastpay-v3`, `navcoin-vault`, `execution-ledger`) and Foundry (`bridge-finality`). Any behavioral divergence fails CI. Upgrade modeled-source drift checking (`--strict-sources`) from warn-only to a merge blocker.
-2. **Shared Crash-Reboot & Network-Fault Semantics + Compositional Contracts:** Standardize a shared zero-dependency Lean operational library (`formal/lean/pf-network-semantics/`) modeling asynchronous packet reordering, duplication, drops, timeouts, and node crash-reboot persistence (`CRASH`, `REBOOT`, durable hook `H_rbt`). Compose safety invariants across the three highest-risk boundaries: NAVCoin reserve–route–mint enforcement, Consensus–SignerGuard–Execution non-equivocation, and Bridge Finality–Vault cross-chain supply conservation.
-3. **Block-One Genesis Activation & Bounded Partial-Synchrony Liveness:** Activate all audited safety fixes (Faults 1 and 4–9) at block one (`height = 1`) from genesis, including the code change enabling genesis activation for NAVCoin vault safety without a post-genesis governance amendment. Eliminate Fault 2 (prohibiting same-view precommit after timeout) and prove explicit partial-synchrony liveness and progress bounds under Global Stabilization Time (`GST`) and weak fairness for `consensus-v2`, `fastpay-v3`, and `fastswap-model`.
-4. **Pinned-Mathlib CI for PFSH02, Tightened Kernel Replay, & Enforced Branch Protection:** Decouple dependency policy from kernel soundness by verifying `PFSH02` in a dedicated required CI job against a commit-pinned `Mathlib` revision (`lake-manifest.json`), while keeping the 18 standalone protocol packages zero-dependency. Extend SHA-256 fingerprinting to executable-reachable definitions, disallow `linter.* = false`, run `lean4checker --fresh`, add a release-gate independent export checker, and enforce GitHub branch protection with required `CODEOWNERS` sign-off and a written four-point review checklist on both `main` and `superstructure/manifests`.
+Part I establishes one normative v2 architecture addressing these gaps across four milestone-gated phases, while Part II records verified repository reality separately:
+
+- **Single-Kernel Rust Refinement & Local EVM Verification (V10–V11):** Combine Tier 1 **Differential Conformance Oracles** and multi-node crash-before-fsync simulation across 11 safety-critical packages with Tier 2 **Code-Level Formal Verification**. For the five core Rust kernels, **Aeneas** translates pure safe Rust directly into Lean 4 so refinement proofs run inside the exact same Lean 4 kernel with zero manual spec-translation gap. For the five Solidity bridge contracts, locally pinned **Halmos** performs bounded symbolic EVM verification against shared canonical Spec-IR vectors with no proprietary cloud prover in the trusted base.
+- **Hardened Lean Kernel and Isolated Mathlib CI (V1–V9, V12–V13):** Keep standalone protocol packages zero-dependency while verifying `PFSH02` in a required CI job against a commit-pinned `Mathlib` revision with isolated cache builds and clean-container replay. Ban all 23 metaprogramming and syntax-spoofing tokens, require `linter.* = true` and heartbeat caps (including on `PFSH02`), fingerprint `Prop`-typed definitions and executable-reachable code, run `lean4checker --fresh`, and run pinned `nanoda_lib` export checking on every merge to `main`.
+- **Shared Operational Semantics, Composition, and Liveness Targets (Section 4):** Standardize `formal/lean/pf-network-semantics/` for parametric ghost-state erasure (`GhostVST`) and timed Byzantine crash-reboot semantics (`H_rbt`). Compose safety guarantees across NAVCoin solvency, Bridge–Vault supply conservation, and Consensus–Execution (linearizable writes plus finalized-height-certified reads), paired with explicit post-`GST` hop-count liveness targets.
+- **Milestone-Gated Rollout and Release Gate (V14–V15, Section 2.2):** Sequence delivery across Phases 0, 1 (Pre-Testnet), 2a (Mainnet Safety Gate), and 2b (Post-Mainnet Assurance Track), enforced before any release tag by `scripts/check-release-gate` against `formal/lean/release-gate.toml`.
 
 ---
 
 # Part I — Normative Verification Architecture (v2)
 
-## 1. Scope, Terminology, and Core Architectural Commitments
+## 1. Scope, Terminology, and Core Design Decisions
 
-### 1.1 Scope and Boundaries
+### 1.1 Scope Boundary
 
 This specification owns:
 
-- The structural, lexical, build, axiom, kernel-replay, fingerprinting, differential-oracle, and drift-gating rules every Lean 4 package must satisfy (Gates G1–G14).
-- The shared operational network, crash-reboot, trace-refinement, ghost-erasure, and cross-module composition standards for protocol models.
-- The CI workflows, branch protection rules, Trusted Computing Base (TCB) boundaries, and plain-language claim rules in `superstructure/*/component.toml`.
+- Verification rules **V1–V15**, the checker `scripts/check-lean-formal-proofs`, the release gate `scripts/check-release-gate`, CI workflows, and manifest claim validation in `scripts/check-superstructure`.
+- The two-tier code-to-model pipeline (Tier 1 conformance oracles and crash simulation; Tier 2 Aeneas Lean refinement for Rust and Halmos symbolic proofs for Solidity).
+- Shared Lean operational semantics, cross-module composition contracts, Trusted Computing Base (TCB) layers, and PR review procedures.
 
 Out of scope (owned by their respective component specifications):
 
-- Domain rules of individual consensus, execution, bridge, or privacy components.
-- The mathematical proof content of PFSH02/PFSH03 (`docs/security/peel-binius-shielded-pq-payments.md`).
-- Halo2/Orchard circuit soundness, SP1 zkVM guest soundness, and standalone Rust/Solidity unit-test suites unrelated to Lean differential refinement.
+- Protocol design and runtime code of consensus, FastPay, FastSwap, NAVCoin, execution, bridge contracts, and wallet proxy. Where Section 4.3 requires block-one activation of audited fixes and closure of Fault 2, those are **verification preconditions** that owning components (`consensus`, `fastpay`, `navcoin`) must implement before `formal-proofs` certifies genesis safety and liveness.
+- Mathematical proof content of PFSH02/PFSH03 (`docs/security/peel-binius-shielded-pq-payments.md`).
+- Halo2/Orchard circuit soundness and SP1 zkVM guest soundness (modeled as typed interface boundaries in Section 4.2).
 
 ### 1.2 Fixed Terminology
 
-- **Model:** A set of Lean 4 definitions and theorems specifying a protocol state machine, arithmetic kernel, or cryptographic security game.
-- **Theorem:** A proposition checked by the Lean 4 kernel under stated hypotheses and restricted to the three standard axioms (`propext`, `Classical.choice`, `Quot.sound`).
-- **Checked Package:** A directory `formal/lean/<name>/` (or `formal/lean/PFSH02/` under Gate G11) containing a valid `lakefile.toml`, `lean-toolchain`, `lean-check.toml`, and Lean sources that pass all applicable gates in one run.
-- **Differential Refinement Oracle:** A CI test harness that executes a compiled Lean 4 reference state machine (`lake exe`) alongside the production Rust or Solidity implementation over identical deterministic and randomized inputs and enforces observational refinement at every step.
-- **Assurance Status (`assured`):** A component in `superstructure/` is `assured` only when it declares at least one required assurance method, every required method passes freshness and review checks at `HEAD`, and no open non-required review holds a blocking finding.
+- **Model:** Hand-written Lean 4 definitions and theorems specifying a state machine, arithmetic kernel, or cryptographic security game.
+- **Theorem:** A proposition checked by the Lean 4 kernel depending solely on `{propext, Classical.choice, Quot.sound}`.
+- **Checked Package:** A directory `formal/lean/<name>/` (or `PFSH02` under V12) holding valid `lakefile.toml`, `lean-toolchain`, `lean-check.toml`, `README.md`, and Lean sources passing all applicable rules in one run.
+- **Differential Conformance Oracle:** A CI harness executing a compiled Lean binary (`lake exe`) alongside Rust or Solidity code on identical inputs. It provides bounded conformance testing, not a formal refinement proof.
+- **Code-Level Formal Verification:** Machine-checked Lean 4 refinement proofs over Aeneas-translated Rust kernels (unbounded over all inputs, verified inside the Lean 4 kernel) and Halmos symbolic EVM proofs over Solidity contracts (bounded by proved contract array caps).
+- **Assured Component (`assured`):** A component in `superstructure/` declaring at least one required assurance method where every required method passes freshness and review checks at `HEAD`, zero open reviews contain a finding with `severity ∈ {"critical", "high"}` and `status == "open"`, and no active release-gate waiver applies. Testnet assurance covers model-level verification; mainnet assurance requires code-level verification (Phase 2a).
 
-### 1.3 Committed Design Decisions and Rejected Alternatives
+### 1.3 Committed Architectural Choices and Rejected Alternatives
 
-Every architectural boundary below is normative. No option remains open for deferred ruling.
-
-| Domain | Normative v2 Commitment | Concrete Failure Modes Prevented | Rejected Alternative & Why Rejected |
+| Area | Normative Commitment | Failure Modes Prevented | Rejected Alternative & Rationale |
 | --- | --- | --- | --- |
-| **Model-to-Code Link** | Mandatory CI Differential Refinement Oracles (`lake exe` vs. Rust/Foundry, deterministic corpus + >= 10,000 randomized steps/package) plus blocking `--strict-sources` drift gating (G10, G12). | Silent code-to-model rot (9 of 18 packages drifted on `main` across PRs #530, #547, #554 while CI stayed green); serialization/overflow mismatches between Rust/Solidity and Lean; false public assurance claims. | *Full Lean-to-C/OCaml code extraction replacing Rust/Solidity (pure Verdi/IronFleet runtime)* — rejected because institutional L1 deployment requires EVM Solidity contracts, production Rust PQ crypto (`ML-DSA-87`, `SLH-DSA-SHA2-256s`), and SP1/Halo2 provers. *Manual periodic review only* — rejected because it already failed silently on 9 packages. |
-| **Crash-Reboot & Network Faults** | Shared zero-dependency Lean semantics library (`pf-network-semantics`) with explicit `DELIVER`, `DUPLICATE`, `DROP`, `TIMEOUT`, `CRASH`, `REBOOT`, and durable-state hook `H_rbt` (Section 4.1). | Honest-validator double-signing after crash-restart when consensus locks or `validator-signer-guard` high-water marks are lost across volatile/non-volatile storage boundaries; wire duplication or reordering breaking recovery. | *Idealized single-step / crash-free models* — rejected because Raft and BFT production failures routinely occur at crash-reboot persistence boundaries (Verdi Section 8.2). |
-| **Module Composition** | Formal compositional transfer/refinement lemmas across NAVCoin reserve–route–mint, Consensus–SignerGuard–Execution, and Bridge Finality–Vault boundaries (Section 4.2). | Boundary exploits where a mint handler never enforces a separately proved capacity bound (`navcoin-vault`), or a bridge vault releases assets without binding committee checkpoint heights. | *Siloed micro-models with prose boundary assumptions* — rejected because isolated proofs multiply audit cost without proving end-to-end solvency, non-equivocation, or supply conservation. |
-| **Activation & Liveness** | Block-one genesis activation (`height = 1`) for Faults 1 and 4–9 (including Rust genesis-config support for NAVCoin vault safety); fix Fault 2 (no post-timeout same-view precommit) and prove partial-synchrony liveness bounds under `GST` (Section 4.3). | Chain halt under Fault 1 on a network unable to ratify its own on-chain fix; adversarial view-stall griefing under unbounded Fault 2; split-redemption rounding extraction and rival-lock payment cancellation post-genesis. | *Post-genesis governance amendment activation* — rejected because a halted chain cannot ratify an amendment and pre-activation windows expose live capital. *Keeping Fault 2 unbounded* — rejected because institutional settlement L1s require bounded view-change latency. |
-| **PFSH02 & Mathlib** | Dedicated required CI job (`lean-pfsh02-mathlib`, G11) building `PFSH02` against a commit-pinned `lake-manifest.json` Mathlib revision, enforcing `--wfail`, three-axiom audit, `lean4checker --fresh`, and pinned fingerprints; 18 standalone packages remain zero-dependency. | Silent `sorry`, custom axiom injection, or build breakage inside the core PQ shielded payment proofs (`pq-privacy`) caused by hardcoded CI exclusion. | *Banning Mathlib globally and excluding PFSH02 from CI* — rejected because it conflates dependency minimization with kernel soundness (Lean 4's small trusted kernel verifies Mathlib-backed proofs identically). *Allowing Mathlib in all 18 standalone packages* — rejected because it bloats CI runtime and human audit surface unnecessarily. |
-| **Merge Governance** | Branch protection on `main` and `superstructure/manifests` requiring Lean, PFSH02, differential-oracle, strict-drift, and manifest jobs (with path-filter fallback aggregator), PR-only merges, `allow = []` default lock, and `CODEOWNERS` approval with written 4-point checklist (G13). | Single-PR silent weakening of a theorem statement alongside its digest; direct pushes bypassing CI (as happened in commit `3f241f392`); unreviewed `[[allow]]` tokens or disabled linters (`linter.* = false`). | *Advisory CI without branch protection* — rejected because optional checks and unreviewed digest refreshes invalidate the verification TCB for institutional custodians. |
+| **Model-to-Code Link** | Tier 1 conformance oracles and crash-fsync simulation across 11 packages (V10); Tier 2 **Aeneas -> Lean 4** refinement for 5 pure Rust kernels and locally pinned **Halmos** for 5 Solidity contracts (V11); blocking `--strict-sources` drift gate (V13). | Silent model drift while CI stays green; split-verifier translation gaps between separate proof assistants; unpinned cloud-prover dependencies. | *Full Lean-to-runtime extraction* — incompatible with EVM Solidity, production Rust PQ crypto, and SP1/Halo2 provers. *Separate Rust/Solidity verifier stack with remote cloud prover (Verus + Certora)* — reintroduces a manual Lean-to-Verus spec gap and puts a proprietary remote prover into the release gate. |
+| **Network & Crash Semantics** | Shared zero-dependency `formal/lean/pf-network-semantics/` housing `GhostVST` and timed Byzantine crash-reboot semantics (`clock`, `INPUT`, `T`, `H_rbt`, `BYZANTINE_SEND`). | Validator double-signing after crash-restart; ad-hoc Byzantine rules breaking composition; unsound deduplication under crashes. | *Crash-free models* — miss persistence bugs across restarts. *Generic Verdi `SeqNumVST` under Byzantine crashes* — unsound because volatile tables reset on crash and Byzantine senders equivocate sequence numbers. |
+| **Cross-Module Composition** | Formal contracts across NAVCoin reserve–route–mint, Bridge Finality–Vaults, and Consensus–SignerGuard–Execution (linearizable writes plus certified reads). | Mint handlers ignoring proved capacity bounds; vaults releasing funds without checkpoint height binding; overstated RPC read guarantees. | *Siloed micro-models* — leave boundary exploits unverified. *Claiming consensus-linearizable local RPC reads* — false for local-replica RPC nodes. |
+| **Liveness & Genesis Preconditions** | Block-one activation (`height = 1`) for Faults 1 and 4–9; Fault 2 closure (no same-view precommit after timeout); post-`GST` progress bounds in Phase 2b. | Chain halt under Fault 1 when a halted chain cannot ratify its own fix; adversarial view-stall griefing under unbounded Fault 2. | *Post-genesis governance activation* — leaves known exploits open after launch. *Unbounded stall tolerance* — incompatible with institutional settlement. |
+| **PFSH02 & Mathlib** | Dedicated required CI job (`lean-pfsh02-mathlib`, V12) with commit-pinned `Mathlib`, isolated cache builds, and clean-container `lean4checker` replay (`--fresh` nightly/on-merge). | Silent `sorry` or build rot in core PQ privacy proofs; untrusted `.olean` metaprograms running in the trusted verifier container. | *Global Mathlib ban excluding PFSH02* — conflates dependency count with kernel soundness. *Mathlib in all 18 standalone packages* — inflates CI time and audit surface. |
+| **Governance & Phasing** | Four milestone-gated phases (Section 2.2), branch protection, fallback aggregator, `allow = []` lock, unified `CODEOWNERS` over Lean + Tier 1 + Tier 2 harnesses (V14), and `release-gate.toml`. | Single-PR statement-plus-digest weakening; unreviewed harness edits; direct branch pushes; ad-hoc launch waivers. | *Advisory CI* — invalidates the TCB. *Bundling every research proof into one monolithic launch gate* — triggers launch-time bypasses. |
 
 ---
 
-## 2. Normative Verification Gates (G1–G14)
+## 2. Normative Verification Rules (V1–V15) and Milestone Rollout
 
-Every pull request and push targeting `main` or `superstructure/manifests` must satisfy Gates G1–G14. Gates G1–G12 are executed by `scripts/check-lean-formal-proofs` and CI workflows; Gate G13 is enforced by GitHub repository rulesets and `CODEOWNERS`; Gate G14 is enforced by `scripts/check-superstructure`.
+Normative v2 rules use identifiers **V1–V15** (distinct from legacy script labels in `scripts/check-lean-formal-proofs`, where script Gates 9, 10, and 12 correspond to V12, V5, and V13). Phase assignments for every rule are defined once in Section 2.2.
 
-For each standalone package, the checker executes G1 once globally, loads `lean-check.toml` (G2), and runs G3–G10 and G12 in order; the first failure stops that package while remaining packages still execute, and any single package failure exits non-zero (all-or-nothing).
+### 2.1 Verification Rules Matrix
 
-| Gate | Requirement | Normative Specification & Failure Condition | Automated Enforcement |
+For each standalone package, the checker validates V1 once globally, loads `lean-check.toml` (V2), and executes V3–V10 and V13 in order. The first failure stops that package while remaining packages continue; any failure exits non-zero.
+
+| Rule | Name | Normative Requirement | Enforcement |
 | --- | --- | --- | --- |
-| **G1** | **Package Layout** | Every `.lean` file and lakefile under `formal/lean/` must reside inside a top-level package `formal/lean/<name>/` holding `lakefile.toml` (no nested lakefiles, no loose `.lean` files), or belong to the dedicated Mathlib root package (`formal/lean/lakefile.toml`, `PFSH02.lean`, `PFSH02/`) verified under G11, or belong to the shared operational library `formal/lean/pf-network-semantics/`. Zero discovered packages fails. | `check_layout`, `discover`, `check_all` |
-| **G2** | **Manifest & README Schema** | Every checked package must contain `lakefile.toml`, `lean-toolchain`, `lean-check.toml`, and `README.md`. `lean-check.toml` must contain a non-empty `[theorems]` table, `[definitions]`, `[executable_definitions]` (required whenever `executables` is non-empty), `[sources]` (SHA-256 of every modeled implementation/spec file), `executables`, and `allow`. Unknown keys or malformed 64-hex SHA-256 digests fail. `README.md` must record modeled paths, base commit, assumptions, and explicit omissions. | `load_manifest`, `_validate_fingerprint_table`, `check_readme_metadata` |
-| **G3** | **Lakefile & Linter Enforcement** | `lakefile.lean` is forbidden (executable build script). For standalone packages, `[[require]]` is forbidden except an audited path dependency on the zero-dependency shared library `../pf-network-semantics` (whose own files pass G3–G8), and `lake-manifest.json` must list no external packages. Permitted `lakefile.toml` top-level keys are strictly `name`, `version`, `description`, `defaultTargets`, `lean_lib`, `lean_exe`, and `leanOptions`. Under `leanOptions`, only `warningAsError`, `autoImplicit`, `relaxedAutoImplicit`, `maxHeartbeats`, `maxRecDepth`, `synthInstance.maxHeartbeats`, and `linter.*` keys are permitted, and **every `linter.*` option value must be `true`** (`linter.* = false` is rejected; suppressing any linter warning requires an audited waiver in `lean-check.toml`). The checker docstring and enforcement code must remain identical. | `check_lakefile` |
-| **G4** | **Pinned Toolchain & Tool Integrity** | `lean --version` must match `lean-toolchain` (`leanprover/lean4:v4.20.0`). In CI, Lean is installed from `lean-4.20.0-linux.tar.zst` verified by `sha256sum -c formal/lean/lean-release.sha256`, and `lean4checker` is built from the commit-pinned tarball verified by `sha256sum -c formal/lean/lean4checker.sha256`. Local runs verify tool SHA-256 digests by default and must fail if `lean4checker.sha256` is missing unless the caller explicitly passes `--unsafe-local-tools` (never allowed in CI). | `check_toolchain`, `verify_tool_digests`, workflow install steps |
-| **G5** | **Source Scan & Zero-Allowlist Lock** | Outside comments and string literals, no `.lean` file may contain any of the 16 forbidden tokens: `sorry`, `admit`, `axiom`, `native_decide`, `unsafe`, `implemented_by`, `extern`, `skipKernelTC`, `debug.*`, `elab`, `macro`, `syntax`, `run_cmd` (including `run_elab`, `run_meta`, `run_tac`), `#eval`, `initialize`, `addDecl` (including `addAndCompile`). Standalone packages may import only `Init.*`, `PfNetworkSemantics.*`, and package-local modules. `allow = []` is locked by default (Gate 10). TCB-critical tokens (`sorry`, `admit`, `axiom`, `native_decide`, `unsafe`, `extern`, `implemented_by`, `skipKernelTC`, `addDecl`, `elab`) can never be allowlisted under any flag. Every one of the 16 tokens must have a dedicated negative self-test case in `--self-test`. | `check_sources`, `FORBIDDEN`, `TCB_NEVER_ALLOW`, `self_test` |
-| **G6** | **Warning-Free Build** | `lake build --wfail` must exit 0 for default targets and for every unimported package module built explicitly by name. | `check_build` |
-| **G7** | **Strict Three-Axiom Audit** | For every declaration in every module, Lean's compiled environment is audited via `AUDIT_TEMPLATE`. Every theorem and user-defined declaration may depend solely on `{propext, Classical.choice, Quot.sound}`. `sorryAx`, `Lean.ofReduceBool`, and user-declared axioms fail. Compiler-generated auxiliary declarations (`COMPILER_AUX`, no source position) may use internal LCNF axioms (`lcProof`, `lcUnreachable`, `lcErased`) only if no theorem or user definition depends on them and they trace to a source-positioned package ancestor or Lean-internal/macro-scoped name. | `audit_axioms`, `AUDIT_TEMPLATE` |
-| **G8** | **Fresh Kernel Replay & Release Export Verifier** | CI runs `lean4checker --fresh` on every module of every checked package, replaying both package declarations and `Init` declarations from compiled `.olean` files through the Lean kernel and verifying constructors and recursors match kernel-generated definitions. In addition, every testnet/mainnet release tag must pass an independent Lean 4 export-format reference checker (`lean4export` piped to a clean-room external typechecker such as `nanoda_lib`) so kernel trust does not rest on a single C++ implementation. | `kernel_replay` (`--fresh`), release-gate export workflow |
-| **G9** | **Theorem, Definition, & Executable Fingerprinting** | `[theorems]` pins the canonical SHA-256 of every user-written source-positioned non-projection theorem statement (alpha-invariant, universe-indexed, proof-body independent). `[definitions]` pins the canonical SHA-256 of every package-local declaration transitively referenced by those statements. `[executable_definitions]` pins the canonical SHA-256 of `main` and every package-local declaration transitively reachable from every binary in `executables`, preventing silent modification of differential oracle wrappers or harnesses. Exact set and digest equality is required. | `check_manifest`, `canonThmType`, `canonDecl` |
-| **G10** | **Mandatory CI Differential Refinement Oracles** | Every executable listed in `executables` runs via `lake exe` and must exit 0. For all five core packages (`consensus-v2`, `fastpay-v3`, `navcoin-vault`, `execution-ledger`, `bridge-finality`), CI must run the paired Rust or Foundry differential refinement oracle harness against the compiled Lean executable (Section 3), executing both the canonical fault-witness trace suite and >= 10,000 randomized property-fuzzing transition steps with zero unmapped divergences. | `run_executables`, `lean-differential-oracles` CI job |
-| **G11** | **Pinned-Mathlib PFSH02 CI Verification** | `formal/lean/PFSH02/` is verified in a dedicated required CI job (`lean-pfsh02-mathlib`, running `scripts/check-lean-formal-proofs --pfsh02`). Its `lakefile.toml` may require `mathlib` only when `formal/lean/lake-manifest.json` pins the exact git commit revision (`c211948581bde9846a99e32d97a03f0d5307c31e` for `v4.20.0`) and `lake-manifest.json` SHA-256 matches the committed pin. CI restores `.lake` via `actions/cache` and `lake exe cache get`, then enforces G4, G5 (permitting `import Mathlib.*` while keeping all 16 forbidden tokens banned and `allow = []`), G6 (`--wfail`), G7 (three-axiom audit), G8 (`lean4checker --fresh`), G9 (`formal/lean/PFSH02/lean-check.toml`), and G12 (`[sources]`). | `check_pfsh02`, `lean-pfsh02-mathlib` CI job |
-| **G12** | **Strict Modeled-Source Drift Gating** | Every checked package pins `[sources]` mapping each modeled Rust, Solidity, JavaScript, and specification file path to its SHA-256 hash at the verified revision. CI runs `scripts/check-lean-formal-proofs --strict-sources` on every PR and push. Any change to a modeled file fails CI until the author either (a) updates the Lean model, differential oracle, fingerprints, and `[sources]` hash together, or (b) records a `CODEOWNERS`-approved `model-proof` review verifying that the change does not alter modeled behavior and refreshes `[sources]`. | `check_sources_drift --strict-sources`, `lean-source-drift` CI job |
-| **G13** | **Branch Protection & Written PR Review Protocol** | GitHub rulesets on both `main` and `superstructure/manifests` require pull-request-only merges (zero direct pushes), required status checks (`Lean verification gate` aggregator covering `lean-models`, `lean-pfsh02-mathlib`, `lean-differential-oracles`, `lean-source-drift`, and `Component manifests are well formed`), and mandatory `CODEOWNERS` approval on `formal/lean/**`, `scripts/check-lean-formal-proofs`, `.github/workflows/lean-formal-verification.yml`, and any `lean-check.toml` edit. Every PR touching a theorem digest or `[sources]` must complete the four-point review checklist (Section 6.2). | GitHub branch rulesets, `.github/CODEOWNERS`, path-filter fallback aggregator job |
-| **G14** | **Superstructure Manifest & Assurance Integrity** | `scripts/check-superstructure` verifies every `[[proofs]]` attachment in `superstructure/*/component.toml`: package path exists, `proof_not_applicable` is mutually exclusive with `[[proofs]]`, every `rules_out` and `found` entry names at least one pinned theorem in that package's `lean-check.toml` (blocking positive claims on unchecked packages), and `not_covered` declares `checked_by` in `{tests, nobody}`. `scripts/test-check-superstructure.py` must include dedicated negative tests for R17/R18 attachment and claim errors. Core components require a passed, non-stale `model-proof` review record before claiming `assured`. | `scripts/check-superstructure`, `scripts/test-check-superstructure.py` |
+| **V1** | **Package Layout** | Every `.lean` file and lakefile under `formal/lean/` lives in `formal/lean/<name>/`, the Mathlib root (`formal/lean/lakefile.toml`, `lake-manifest.json`, `PFSH02.lean`, `PFSH02/`), or `formal/lean/pf-network-semantics/`. No nested lakefiles or loose `.lean` files. | `check_layout`, `discover` |
+| **V2** | **Manifest & README Schema** | Every checked package holds `lakefile.toml`, `lean-toolchain`, `lean-check.toml`, and `README.md`. `lean-check.toml` holds non-empty `[theorems]`, `[definitions]`, `[executable_definitions]` (if `executables` non-empty), `[sources]` (64-hex SHA-256 per file), `executables`, `allow = []`, and optional `[[linter_waiver]]`. | `load_manifest`, `check_readme_metadata` |
+| **V3** | **Lakefile, Linter, & Heartbeat Caps** | `lakefile.lean` is forbidden. Standalone packages forbid `[[require]]` except local `../pf-network-semantics` (zero external deps). Permitted `leanOptions`: `warningAsError`, `autoImplicit`, `relaxedAutoImplicit`, `maxHeartbeats` (<= 400,000), `maxRecDepth` (<= 2,048), `synthInstance.maxHeartbeats` (<= 40,000), and `linter.*` (value must be `true`). Inline `set_option linter.* false` and `set_option debug.*` are rejected. Per-file waivers use `[[linter_waiver]]` with `{file, linter, reason, reviewer}`. | `check_lakefile`, `check_sources` |
+| **V4** | **Pinned Toolchains & Digests** | `lean --version` matches `lean-toolchain` (`leanprover/lean4:v4.20.0`). CI checks SHA-256 pins for Lean (`lean-release.sha256`), `lean4checker` (`lean4checker.sha256`), `nanoda_lib` (`nanoda.sha256`), Charon/Aeneas (`aeneas.sha256`), and Halmos (`halmos.sha256`). Local runs verify Lean and `lean4checker` digests unless `--unsafe-local-tools` is passed (forbidden in CI). | `check_toolchain`, `verify_tool_digests` |
+| **V5** | **Source Scan & Zero-Allowlist Lock** | Outside comments and strings, 23 tokens are forbidden: `sorry`, `admit`, `axiom`, `native_decide`, `unsafe`, `implemented_by`, `extern`, `skipKernelTC`, `debug.*`, `elab`, `macro`, `macro_rules`, `syntax`, `notation`, `infix`, `infixl`, `infixr`, `prefix`, `postfix`, `run_cmd` (plus `run_elab`/`run_meta`/`run_tac`), `#eval`, `initialize`, `addDecl` (plus `addAndCompile`). Standalone packages import only `Init.*`, `PfNetworkSemantics.*`, and local modules. `allow = []` is permanently locked. All 23 tokens have negative `--self-test` cases. | `check_sources`, `FORBIDDEN`, `self_test` |
+| **V6** | **Warning-Free Build** | `lake build --wfail` exits 0 for default targets and every unimported package module built by name. | `check_build` |
+| **V7** | **Three-Axiom Audit** | Every theorem and user declaration may depend only on `{propext, Classical.choice, Quot.sound}`. `sorryAx`, `Lean.ofReduceBool`, and user axioms fail. Compiler auxiliaries and `deriving` instances without source positions must trace to a source-positioned ancestor or Lean-internal name; LCNF internal axioms (`lcProof`, `lcUnreachable`, `lcErased`) are forbidden in theorems and user `def`s. | `audit_axioms`, `AUDIT_TEMPLATE` |
+| **V8** | **Fresh Kernel Replay & Export Verifier** | CI runs `lean4checker --fresh` on every standalone package per PR (replaying package declarations and `Init`) and on `PFSH02` on merges to `main` and nightly (bounding PR latency over Mathlib). On every merge to `main` and every release tag, CI exports packages via `lean4export` and verifies them with pinned `nanoda_lib`. | `kernel_replay --fresh`, `lean-export-verify` |
+| **V9** | **Statement, Definition, & Executable Fingerprints** | `[theorems]` pins canonical SHA-256 digests of every user-written source-positioned non-projection declaration whose kernel type lives in `Prop` (covering `theorem`, `lemma`, and `Prop`-typed `def`). `[definitions]` pins every local declaration (including `deriving` instances) reached by `[theorems]`. `[executable_definitions]` pins `main` and every local declaration reachable from `executables`. | `check_manifest`, `canonThmType`, `canonDecl` |
+| **V10** | **Tier 1 Conformance Oracles & Crash Simulation** | Every listed executable exits 0 under `lake exe` using `Init` standard I/O. All 11 safety-critical packages (Section 3.1) run Rust or Foundry differential conformance oracles over deterministic 100%-transition-coverage suites plus seeded >= 10,000-step fuzzing (< 60s/pkg). Multi-node `sim-crash-fsync` checks write-ahead persistence on `consensus-v2`, `validator-signer-guard`, and `crates/state_engine`. | `run_executables`, `lean-differential-oracles`, `sim-crash-fsync` |
+| **V11** | **Tier 2 Code Refinement (Aeneas + Halmos)** | Five pure Rust kernels are translated mechanically via pinned **Aeneas** into Lean 4 and proved by refinement inside the Lean 4 kernel against the protocol models (Section 3.2). Five Solidity bridge contracts are verified locally via pinned **Halmos** symbolic EVM tests bound to `formal/spec-ir/`, with forbidden-assumption scans and V14 `CODEOWNERS` review. | `rust-aeneas-lean-refine`, `solidity-halmos-verify` |
+| **V12** | **Pinned-Mathlib PFSH02 CI** | The root Mathlib package (`formal/lean/lakefile.toml`, `PFSH02.lean`, `PFSH02/`, manifest `formal/lean/PFSH02/lean-check.toml`) runs in required CI job `lean-pfsh02-mathlib` with `formal/lean/lake-manifest.json` pinned to Mathlib commit `c211948581bde9846a99e32d97a03f0d5307c31e` (`v4.20.0`). Mathlib caches are SHA-256-verified or built from pinned git source in an isolated cache-builder job, with `lean4checker` running in a clean verification container. Enforces V3–V9 and V13 (`import Mathlib.*` allowed; 23 tokens banned; `allow = []`). | `check_pfsh02`, `lean-pfsh02-mathlib` |
+| **V13** | **Strict Modeled-Source Drift Gate** | CI runs `scripts/check-lean-formal-proofs --strict-sources`. Any edit to a `[sources]` file fails CI until the model, oracle, fingerprints, and `[sources]` hash update together, or a `CODEOWNERS`-approved `model-proof` review confirms non-behavioral edits and refreshes `[sources]`. | `check_sources_drift --strict-sources`, `lean-source-drift` |
+| **V14** | **Branch Protection, `CODEOWNERS`, & Release Gate** | GitHub rulesets on `main` and `superstructure/manifests` require PR-only merges, `Lean verification gate` aggregator (Section 2.3), `Component manifests are well formed`, and `CODEOWNERS` approval on `formal/lean/**`, checker/workflow scripts, `formal/spec-ir/**`, Tier 1 oracle/`α` harnesses, and Tier 2 Aeneas/Halmos files, with the four-point checklist (Section 6.2). Release workflow `.github/workflows/release-gate.yml` runs `scripts/check-release-gate` against `formal/lean/release-gate.toml`. | GitHub rulesets, `.github/CODEOWNERS`, `scripts/check-release-gate` |
+| **V15** | **Superstructure Manifest Integrity** | `scripts/check-superstructure` verifies `[[proofs]]` paths, mutual exclusion with `proof_not_applicable`, pinned-theorem existence for `rules_out` and `found` (blocking positive claims on unchecked packages), and `checked_by` in `{tests, nobody}` for `not_covered`. `test-check-superstructure.py` tests attachment and claim errors negatively. Core components require a passed, non-stale `model-proof` review (and zero active waivers) to claim `assured`. | `scripts/check-superstructure`, `scripts/test-check-superstructure.py` |
 
-### 2.1 Path-Filter Fallback Aggregator (Closing L2)
+### 2.2 Milestone-Gated Rollout, Sizing, and `release-gate.toml`
 
-GitHub skips path-filtered workflow jobs on PRs that do not touch listed paths, which would otherwise block required status checks or allow unverified merges across > 3,000-file diffs. Under G13, `.github/workflows/lean-formal-verification.yml` must use a single required aggregator job (`Lean verification gate`) that always runs:
+This table is the single authoritative phase mapping for V1–V15. Scope is sized honestly across four milestones so mainnet safety gates remain achievable without ad-hoc waivers:
 
-- If any file under `formal/lean/**`, `scripts/check-lean-formal-proofs`, the workflow, or any path listed in any package's `[sources]` table changed, the aggregator requires `lean-models`, `lean-pfsh02-mathlib`, `lean-differential-oracles`, and `lean-source-drift` to run and pass.
-- If a PR touches zero proof files and zero modeled `[sources]` files (verified deterministically by `git diff` against the merged `[sources]` index, without relying solely on GitHub's 3,000-file path filter), the aggregator runs `--strict-sources` as a fast sanity check (< 5 seconds) and passes.
+| Phase | Milestone, Sizing, & Owners | Rules & Deliverables Activated | Machine-Checked Exit Gate |
+| --- | --- | --- | --- |
+| **Phase 0: Governance Floor** | Immediate prerequisite (~2 weeks, 1 Verification Lead) | Unify 14 packages + manifests onto `main`; enable branch protection and fallback aggregator (V14); run compatibility dry-run and activate `linter.* = true` + heartbeat caps (V3), 23-token scan + full self-tests (V5), manifest negative tests (V15), and `--strict-sources` on synced packages (V13); add blog errata banners. | Branch protection active on `main` and `superstructure/manifests`; all 19 existing packages green in required CI; 23/23 token self-tests passing. |
+| **Phase 1: Pre-Testnet Gate** | Gates testnet tags (~1–2 months, 2 Formal Methods + 2 Protocol Engineers) | Activate `lean4checker --fresh` + pinned `nanoda_lib` (V4, V8), clean-container `PFSH02` (V12), `Prop`-`def` + `[executable_definitions]` + `deriving` audits (V2, V7, V9), `--strict-sources` on all 19 existing packages (V13), and `scripts/check-release-gate` (V14); ship 5 core Tier 1 oracles (V10); land Fault 2 closure and height-1 activation preconditions; model `crates/state_engine` and root-key custody (Section 4.4); publish core model-level `model-proof` reviews. | `scripts/check-release-gate --target testnet` exits 0 against `formal/lean/release-gate.toml`. |
+| **Phase 2a: Mainnet Safety Gate** | Gates mainnet genesis (~2–3 quarters, 4–6 Engineers across 3 tracks: Rust Aeneas, Solidity Halmos, Lean Semantics/Composition) | Ship `formal/lean/pf-network-semantics/` (20th directory) with `GhostVST`, `H_rbt` crash-reboot safety proofs for `consensus-v2` and `validator-signer-guard`, and multi-step trace upgrades (Sections 4.1, 4.4); ship Tier 2 Aeneas -> Lean 4 refinement proofs (5 Rust kernels) and Halmos symbolic proofs (5 Solidity contracts) with pinned tools and Spec-IR (V4, V11); ship remaining 6 Tier 1 boundary oracles + `sim-crash-fsync` (V10); ship NAVCoin solvency and Bridge–Vault supply-conservation compositions (Section 4.2); activate V13 across all 20 directories. | `scripts/check-release-gate --target mainnet` exits 0 against `formal/lean/release-gate.toml` with zero waivers on `non_waivable` gates. |
+| **Phase 2b: Post-Mainnet Track** | Quarterly upgrades post-mainnet (dedicated Formal Methods Team) | Ship Consensus–SignerGuard–Execution write linearizability and certified-read proofs (Section 4.2); ship timed `WorldStep` liveness proofs for `consensus-v2`, `fastpay-v3`, and `fastswap-model` (Section 4.3); ship authenticated durable deduplication matched in code; formalize validator-set epoch rotation and outbox compaction. | Incremental promotion of each completed theorem into required CI and `[post_mainnet]` entries. |
+
+**Retroactive Compatibility & Waiver Posture:** Before turning on V3 heartbeat caps and the 7 newly banned macro/notation tokens (`macro_rules`, `notation`, `infix`, `infixl`, `infixr`, `prefix`, `postfix`, expanding 16 baseline tokens to 23) in Phase 0, the Verification Lead runs `scripts/check-lean-formal-proofs --dry-run-v2` across all 19 existing packages and remediates or narrowly waives (`[[linter_waiver]]`) any legacy hit. In `release-gate.toml`, core safety gates are strictly `non_waivable`; only entries declared under `waivable_helpers` may receive an emergency waiver, and any active waiver automatically revokes `assured` status on the affected component in `scripts/check-superstructure`.
+
+**`formal/lean/release-gate.toml` Schema & Merge/Waiver Semantics:**
+- **`extends` semantics:** Array fields (`required_phases`, `non_waivable_ci_jobs`, `waivable_helpers`, `required_assured_components`, `required_compositions`) are set-unioned with the parent target; scalar fields override the parent.
+- **Waiver enforcement:** `scripts/check-release-gate` rejects any waiver targeting a `non_waivable` gate or composition. For eligible `waivable_helpers` entries, each `[[waivers]]` table must specify `{gate, reason, compensating_control, expires_block_height, approvers}` and fails unless (a) at least 2 distinct `approvers` appear in `.github/SECURITY_COUNCIL` and signed the waiver commit, (b) `compensating_control` is non-empty, (c) `current_chain_height < expires_block_height`, and (d) `scripts/check-superstructure` marks the affected component non-`assured` until cleared.
+
+```toml
+schema_version = 1
+
+[testnet]
+required_phases = ["phase_0", "phase_1"]
+non_waivable_ci_jobs = [
+  "Lean verification gate",
+  "PFSH02 Mathlib proofs build and are axiom-clean",
+  "Lean export verification (nanoda_lib)",
+  "Lean differential conformance oracles (core-5)",
+  "Component manifests are well formed",
+]
+waivable_helpers = []
+required_assured_components = ["consensus", "fastpay", "navcoin", "bridge-core", "execution-and-state"]
+
+[mainnet]
+extends = "testnet"
+required_phases = ["phase_2a"]
+non_waivable_ci_jobs = [
+  "Lean differential conformance oracles (all-11)",
+  "Multi-node crash-before-fsync simulation",
+  "Rust Aeneas-to-Lean refinement verification",
+  "Solidity Halmos symbolic verification",
+  "Consensus and signer-guard H_rbt crash-reboot safety",
+]
+required_compositions = ["navcoin_solvency", "bridge_vault_supply_conservation"]
+waivable_helpers = ["non_critical_ffi_helpers"]
+
+waivers = []
+```
+
+### 2.3 Path-Filter Fallback Aggregator
+
+GitHub path filters skip non-matching workflows and truncate diffs past GitHub's 300-file path-filter limit (and 3,000-file PR display limit). Under V14, `.github/workflows/lean-formal-verification.yml` exposes one always-on required status check (`Lean verification gate`):
+
+1. Compute `git diff --name-only <base>...HEAD` locally against `formal/lean/**`, `formal/spec-ir/**`, `scripts/check-lean-formal-proofs`, workflow files, Tier 1/Tier 2 harness paths, and the union of all `[sources]` paths.
+2. If any matching path changed, require all active phase jobs to pass.
+3. Otherwise, run `--strict-sources` (< 5 seconds) and pass cleanly.
 
 ---
 
-## 3. Closing the Formality Gap: Differential Refinement Oracles
+## 3. Two-Tier Implementation Verification Architecture
 
-Verdi (PLDI '15) and IronFleet (SOSP '15) establish that verifying a disconnected abstract model fails to prevent production regressions whenever implementation code diverges from the model. Because Post Fiat executes its L1 node in Rust and its Ethereum bridge contracts in Solidity rather than extracting an OCaml or Lean runtime, mechanical behavioral lockstep is enforced through **CI Differential Refinement Oracles** leveraging Lean 4's native C code generator (`lake exe`, Lean 4 Section 3).
+### 3.1 Tier 1: Differential Conformance Oracles and Crash Simulation (V10)
 
-### 3.1 Observational Refinement Contract
+Tier 1 runs in CI across **11 safety-critical packages** (the 9 modules in Section 4.2's compositions plus `fastpay-v3` and `fastswap-model`):
 
-For each of the five core packages, the differential oracle defines:
+1. **Pure Step Interface, `Init`-Only Oracle I/O, & Projection (`α`) Audit:** Production Rust crates expose a pure deterministic transition function `step_impl(σ, cmd)` separated from async networking and disk I/O. Compiled Lean `--oracle` executables parse line-oriented traces over stdin/stdout using Lean 4's `Init` library (`IO.getStdin`, `IO.getStdout`, `String`) with zero external dependencies (matching the existing `--differential` harness in `formal/lean/navcoin-vault/Main.lean`). Every serializer `α(σ)` and command mapper `β(cmd)` has an automated round-trip field-completeness test verifying no security-relevant concrete field is dropped.
+2. **Deterministic 100%-Coverage Corpus + Compact Kernel-Checked Witnesses:** Each oracle maintains a deterministic corpus covering **100% of modeled transition kinds and semantic error variants** so CI never flakes on random walks. Canonical fault-witness traces (Section 9) stay compact (<= 20 steps per witness, well inside V3's 400,000-heartbeat cap) and are proved via kernel `decide`/`rfl` theorems in Lean (TCB Layer 1); CI checks that both `lake exe` and `step_impl` match those kernel-verified vectors bit-for-bit.
+3. **Seeded Randomized Fuzzing & Performance Budget:** Each oracle runs >= 10,000 seeded randomized transition steps with failure-seed replay, threading state linearly in `--oracle` loops so Lean 4's Functional But In-Place (FBIP) runtime meets a **< 60-second CI wall-clock budget per package**.
+4. **Three-Class Arithmetic Width Mapping:** Where Lean uses unbounded `Nat` and Rust/Solidity use fixed-width integers (`u64`/`u128`/`uint256`), every arithmetic step falls in one of three explicit classes: exact match, checked intermediate overflow in code with Lean intermediate exceeding intermediate width, or checked result-width overflow in code with Lean result exceeding result width.
+5. **Multi-Node Crash-Before-Fsync Simulation (`sim-crash-fsync`):** A seeded multi-node deterministic simulator intercepts real storage and network shims for `consensus-v2`, `validator-signer-guard`, and `crates/state_engine`, injecting `CRASH`, `REBOOT`, `DROP`, `DUPLICATE`, and crash-between-`fsync`-and-`send` schedules to assert strict write-ahead `fsync`-before-send ordering.
 
-1. **Concrete-to-Abstract Projection (`α`):** A deterministic serializer translating concrete Rust or Solidity state `σ` and input command `cmd` into the canonical Lean model state `α(σ)` and command `β(cmd)` sent over newline-delimited JSON or structured stdin to `lake exe <pkg>_check --oracle`.
-2. **Step-Lockstep Assertion:** For every command `cmd` in a trace starting from an agreed initial state `σ₀`:
-   - Execute `res_impl = step_impl(σ, cmd)` in Rust (`cargo test`) or Solidity (`forge test` with FFI).
-   - Execute `res_model = step_model(α(σ), β(cmd))` in the compiled Lean 4 executable.
-   - Assert exact equivalence of:
-     - **Accept/Reject Outcome and Error Class:** Every rejected input must map to the identical semantic error variant (for example, `.versionFenced`, `.insufficientQuorum`, `.routePaused`, `.replayDetected`).
-     - **Post-State Projection:** On accepted steps, `α(σ') = s'` for all modeled state fields (balances, locks, fences, checkpoints, nullifiers, tip heights, quorum views, and reserve principals).
-     - **Externally Visible Outputs:** Emitted certificates, settlement payouts, floor/capacity values, and receipt acceptance booleans must match bit-for-bit.
-3. **Explicit Arithmetic Width Mapping:** Where Lean models use unbounded `Nat` and Rust/Solidity use fixed-width `u64`/`u128`/`uint256`, the oracle enforces a three-class partition (generalizing the existing NAVCoin arithmetic harness):
-   - *In-range exact match:* Both succeed with identical numeric result.
-   - *Intermediate overflow:* Implementation returns checked-overflow error and Lean's arbitrary-precision intermediate exceeds the implementation's intermediate width (for example, `> u128::MAX`).
-   - *Result-width overflow:* Implementation returns width-overflow error and Lean's result exceeds target width (for example, `> u64::MAX`).
-   No silent truncation, unchecked wrapping, or uncategorized mismatch is permitted.
+| Tier 1 Scope | Packages (11 Total) | Harness Locations |
+| --- | --- | --- |
+| **Core Protocol (5)** | `consensus-v2`, `fastpay-v3`, `navcoin-vault` (un-ignored arithmetic + full route/mint/reserve transitions), `execution-ledger` (against `crates/state_engine`), `bridge-finality` (Foundry FFI against deployed V2 + B24 contracts) | `crates/ordering_fast/tests/lean_consensus_v2_oracle.rs`, `crates/execution/tests/lean_{fastpay_v3,navcoin,execution_ledger}_oracle.rs`, `crates/ethereum-contracts/test/LeanBridgeFinalityOracle.t.sol` |
+| **Boundary Modules (6)** | `validator-signer-guard`, `navcoin-reserve-proofs`, `fastswap-model`, `pft-lock`, `pfusdc-vault`, `weth-vault` | Paired Rust `cargo test` harnesses (`lean_*_oracle.rs`) and Foundry FFI suites (`Lean{PftLock,PfUsdcVault,WethVault}Oracle.t.sol`) |
 
-### 3.2 Mandatory Core Package Oracle Matrix
+### 3.2 Tier 2: Single-Kernel Aeneas Refinement (Rust) & Local Halmos Verification (Solidity) (V11)
 
-Every core oracle below runs on every qualifying PR and push to `main` inside the required `lean-differential-oracles` CI job, executing both a **deterministic canonical trace corpus** (covering all 10 modeled faults in Section 9 plus boundary cases) and **randomized property-based trace fuzzing** (>= 10,000 transition steps per package per CI run, with deterministic CI seed logging and single-command failure replay).
+- **Rust Production Kernels — Aeneas -> Lean 4 Refinement (`rust-aeneas-lean-refine`):** Rather than maintaining a second proof assistant with hand-translated Rust specifications, pure safe-Rust transition kernels are extracted from Rust MIR via pinned `charon` and translated into pure functional Lean 4 via pinned `aeneas` (`aeneas.sha256`). Refinement theorems (`refines_rust_to_model`) are then proved **inside the exact same Lean 4.20.0 kernel** (subject to V5–V9, `lean4checker --fresh`, and `nanoda_lib`) for five kernels: (1) `consensus_v2` vote validation, quorum intersection, and `highestTimeoutQcFixed`; (2) `validator_signer_guard` non-equivocation and cross-phase monotonicity; (3) `navcoin_vault` floor, capacity ceiling, rounding, and mint-handler backing enforcement; (4) `owned_transfer_recovery` fixed recovery decision rules; and (5) `crates/state_engine` deterministic block-apply and balance-conservation kernel. This eliminates the manual Lean-to-Rust spec-translation seam while isolating Aeneas/Charon translation in TCB Layer 2.
+- **Solidity Bridge Contracts — Local Pinned Halmos (`solidity-halmos-verify`):** Because Solidity/EVM cannot be extracted via Aeneas, five EVM contracts (`VerifierV2`, B24 replacement verifier under `ops/b24-replacement/contracts`, `PFTLockV1`, `ERC20BridgeVaultV2`, `WETHBridgeVaultL1`) are verified locally in CI using open-source, SHA-256-pinned **Halmos** (`halmos.sha256`, zero proprietary cloud prover). Every Halmos loop bound (`--loop`) must equal or exceed an explicit contract array cap proved in the contract, and CI scans Halmos suites to forbid `vm.assume(false)` or vacuous assertions.
 
-| Package | Oracle Harness Target | Executable Mode | Modeled Scope Checked Against Production Code |
-| --- | --- | --- | --- |
-| `consensus-v2` | `crates/ordering_fast/tests/lean_consensus_v2_oracle.rs` | `lake exe consensus_v2_check --oracle` | Prepare/precommit/timeout transitions, merged timeout-QC selection (`highestTimeoutQcFixed`), Fault 1/2/3 traces, compact ML-DSA-87 vote sets and scheme-tag validation (`CompactVotes.lean`), and crash-reboot persistence hooks (`H_rbt`). |
-| `fastpay-v3` | `crates/execution/tests/lean_fastpay_v3_oracle.rs` | `lake exe fastpay_v3_check --oracle` | Owned transfer/unwrap certification, recovery reveal/decision rules (legacy v1 and fixed v2/v3), cross-lock cancellation refusal, multi-subset deduplication, compact recovery and Option D epochs/guards (`CompactRecovery.lean`), and fee conservation. |
-| `navcoin-vault` | `crates/execution/src/navcoin_vault_safety_tests.rs` (remove `#[ignore]`) + `crates/execution/tests/lean_navcoin_oracle.rs` | `lake exe navcoin_vault_check --oracle` | Full arithmetic sweep (16,075+ deterministic cases + randomized fuzzing) PLUS full route state machine: subscription, issuance, redemption, B23 live/paused gating, per-source reserve draws, Option D authority separation, and mint-handler backing-capacity enforcement. |
-| `execution-ledger` | `crates/execution/tests/lean_execution_ledger_oracle.rs` | `lake exe execution_ledger_check --oracle` | Plain PFT transfers, reserve floors, `tec_` fee claims, multi-step replay resistance, root-key/everyday-key replacement and vault-guard spending limits, tested directly against `crates/state_engine` persistent storage and state-root commits. |
-| `bridge-finality` | `crates/ethereum-contracts/test/LeanBridgeFinalityOracle.t.sol` (Foundry FFI) | `lake exe bridge_finality_check --oracle` | Deployed V2 receipt verifier (`#530` parent-height and authority binding, tip extension, receipt-to-mint/cancel consumption), B24 replacement contracts (`ops/b24-replacement/contracts`), export/refund mutual exclusion, and Solana deposit credit/cap bounds (`OptionDSolanaAndGenesis.lean`). |
+**Shared Spec-IR Manifest (`formal/spec-ir/<pkg>.toml`):** For cross-runtime Solidity/Rust constants, error codes, invariant expressions, and compact golden fault-witness vectors, one TOML manifest feeds Lean `decide`/`rfl` witnesses, Tier 1 oracles, and Halmos symbolic test assertions, governed under V14 `CODEOWNERS`:
+
+```toml
+package = "navcoin-vault"
+spec_version = 1
+
+[constants]
+unit_scale = 1000000000000000000
+par_bps = 10000
+
+[error_codes]
+route_paused = "pftl_uniswap_route_paused"
+insufficient_backing = "navcoin_backing_invariant_violated"
+
+[invariants]
+backing_preserved = "assets * unit_scale >= supply * nav_floor"
+
+[[golden_vectors]]
+id = "fault8_exact_room_one_atom"
+op = "capacity_ceil"
+args = [100000000, 999999999999999999, 100000000, 1000000000000000000]
+expected = ["ok", 100000000, 0, 0]
+```
 
 ### 3.3 Public Claims Parity Rule
 
-External documentation and blog posts may claim differential oracle coverage only for suites that exist on `main`, pass in the required `lean-differential-oracles` CI job, and appear in the table above. Discrepancies in the two 2026-11-30 published posts (Section 10) must be corrected or superseded by an explicit errata banner until all five CI suites above are live on `main`.
+External posts and documentation may claim oracle or code-verification coverage only for suites merged on `main` and passing in required CI. The six discrepancies in the 2026-11-30 posts (Section 10.1) require an explicit errata banner.
 
 ---
 
-## 4. Distributed Semantics, Composition, Liveness, and Trace Discipline
+## 4. Operational Semantics, Composition, Liveness, and Trace Discipline
 
-### 4.1 Shared Verdi-Style Crash-Reboot and Network-Fault Semantics (`pf-network-semantics`)
+### 4.1 Shared Operational Library (`formal/lean/pf-network-semantics/`)
 
-To close the distributed-system fault gap (Verdi Section 3, Figures 6–9), Post Fiat standardizes a zero-dependency shared Lean library at `formal/lean/pf-network-semantics/` (checked under G3–G8 with zero external dependencies) defining a unified small-step operational network and node-failure semantics:
+`formal/lean/pf-network-semantics/` (the 20th directory under `formal/lean/`) provides two reusable zero-dependency Lean modules:
+
+**1. Parametric Ghost-State Transformer (`GhostVST.lean`):** Separates model-only accounting fields (`locked` balances in `dex-orderbook`, `burned` totals in `execution-ledger`, ghost-ledger identity in `pfusdc-vault`) from concrete transition functions so concrete handlers cannot read ghost state by construction:
 
 ```lean
--- Normative interface contract for formal/lean/pf-network-semantics/
-structure DurableState (D : Type) where
-  fsynced : D
+structure GhostSystem (S G Cmd Out Pkt : Type) where
+  concreteStep : S -> Cmd -> (S × List Out × List Pkt)
+  ghostUpdate  : S -> G -> Cmd -> G
 
-structure NodeRuntime (V D : Type) where
-  volatile : V
-  durable  : DurableState D
-  crashed  : Bool
-
--- Small-step environment transitions over asynchronous packet multiset `net`:
---   DELIVER   : deliver any queued packet in arbitrary order; node updates (V, D) and emits packets
---   DUPLICATE : duplicate any packet currently in `net`
---   DROP      : drop any packet from `net`
---   TIMEOUT   : fire a local timer event on a non-crashed node
---   CRASH     : clear `volatile` state on node `i`, preserve `durable.fsynced`, set `crashed := true`
---   REBOOT    : reconstruct post-reboot state via explicit hook `H_rbt : D -> (V x D)`, set `crashed := false`
+def GhostSystem.step (sys : GhostSystem S G Cmd Out Pkt) (st : S × G) (c : Cmd) :
+    (S × G) × List Out × List Pkt :=
+  let (s', outs, pkts) := sys.concreteStep st.1 c
+  ((s', sys.ghostUpdate st.1 st.2 c), outs, pkts)
 ```
 
-Mandatory adoption targets:
+Because `concreteStep` takes only `S` and `Cmd`, projection `((s', _), outs, pkts) ↦ (s', outs, pkts)` is independent of `G` by construction across every wrapped package, preventing any future transition edit from reading ghost state.
 
-1. **`consensus-v2`:** Model validator consensus state with explicit durable fields (`locked_qc`, `highest_voted_round`, `last_signed_prepare`, `last_signed_precommit`, `last_signed_timeout`) persisted via `H_rbt` before any vote packet enters `net`. Prove that `bft_commit_agreement` and `HonestStep.preserves` hold across arbitrary interleaved `DELIVER`, `DUPLICATE`, `DROP`, `TIMEOUT`, `CRASH`, and `REBOOT(H_rbt)` traces.
-2. **`validator-signer-guard`:** Model the family high-water-mark table (<= 512 entries), configured minimum height floor, and poison bit inside `DurableState` with explicit write-ahead persistence before signature release, and extend the model to include the Rust cross-phase check. Prove `guard_no_double_sign_reachable` survives arbitrary `CRASH`/`REBOOT(H_rbt)` sequences.
-3. **`fastswap-model` and `wallet-proxy-safety`:** Model durable swap decision locks (with timer expiry) and durable certificate outbox records (including compaction rules) under `CRASH`/`REBOOT(H_rbt)` so restarts cannot replay or double-settle a committed swap or overwrite a pending certificate ID.
+**2. Timed Byzantine Crash-Reboot Semantics (`TimedNetwork.lean`):** Defines one canonical world state `(clock : Nat, nodes : NodeId -> NodeRuntime V D, net : List (TimedPacket Msg), B : NodeId -> Prop, T : List IOEvent)` with `|B| <= f`, where `TimedPacket` carries `(src, dst, payload, sent_at, deliver_by : Option Nat)` with `deliver_by = some (sent_at + Δ)` iff `sent_at >= GST` and `src, dst ∉ B` (and `none` otherwise). Its nine small-step transitions are:
 
-### 4.2 Compositional Cross-Module Verification Contracts
+| Rule | Precondition | State Effect |
+| --- | --- | --- |
+| `INPUT` | `¬(nodes i).crashed` | Applies client input to `(V, D)`, appends `IOEvent` to `T`, emits packets into `net`. |
+| `DELIVER` | `¬(nodes p.dst).crashed`, `p ∈ net` | Removes `p`, runs handler on `(V, D)`, appends outputs to `T`, emits packets into `net`. |
+| `DUPLICATE` | `p ∈ net` | Inserts a copy of `p` into `net`. |
+| `DROP` | `p ∈ net`, `p.deliver_by = none` | Removes `p` from `net` (permitted only pre-`GST` or for faulty endpoints). |
+| `TIMEOUT` | `¬(nodes i).crashed` | Fires local timer at `clock`, updates `(V, D)`, emits packets into `net`. |
+| `TICK` | `∀ p ∈ net, ¬(nodes p.dst).crashed -> p.deliver_by ≠ some clock` | Advances `clock := clock + 1` without deadlocking on crashed destinations. |
+| `BYZANTINE_SEND` | `B i` | Injects arbitrary packet signed by `i` with `deliver_by := none`. |
+| `CRASH` | `¬(nodes i).crashed` | Resets `volatile` on `i`, preserves `durable.fsynced`, sets `crashed := true`. |
+| `REBOOT` | `(nodes i).crashed` | Sets `(volatile, durable) := H_rbt durable.fsynced`, sets `crashed := false`. |
 
-Rather than maintaining 18 isolated micro-models, v2 mandates Verdi-style Verified System Transformer (VST) transfer lemmas (`holds(Φ, S, ↝₁) → holds(transfer(Φ), T(S), ↝₂)`) and IronFleet-style concise top-level system invariants across the three highest-risk protocol boundaries:
+Key design rules:
+- **Direct Byzantine Crash-Reboot Proofs:** Verdi's crash-free `SeqNum` transformer is unsound under crashes and Byzantine senders. Therefore, `consensus-v2` (persisting `locked_qc`, `highest_voted_round`, and last signed prepare/precommit/timeout via `H_rbt`) and `validator-signer-guard` (persisting the <= 512-entry family table, min-height floor, and poison bit with cross-phase checks) prove safety directly under these rules. `TimedNetwork` models atomic handler+persist steps; physical `fsync`-before-send ordering is verified at runtime by `sim-crash-fsync` (V10). Higher-level protocols needing deduplication (`fastswap-model`, `wallet-proxy-safety`) must use authenticated, crash-persisted, epoch-bounded deduplication keyed on `(src, epoch, seqnum, payload_hash)` stored in `DurableState` and mirrored 1-to-1 in code.
+- **Epoch Rotation & Compaction Transparency:** Validator-set epoch rotation (`validator registry height transitions`) and outbox compaction (`wallet-proxy-safety` 7-day / 1,024-record retention) remain explicitly flagged under `not_covered` in `component.toml` until formalized in Phase 2b.
 
-1. **NAVCoin Reserve–Route–Mint Composition (`navcoin-vault` + `navcoin-reserve-proofs`):**
-   - Compose the per-source reserve ledger (`SourceLedger`) directly into the `navcoin-vault` route transition state machine so every source redemption debits both route supply and the named source principal atomically.
-   - Require every modeled mint entrypoint (`subscribe`, `issue`, `b23Credit`) to invoke `computeBackingCapacityCeilWithUnitScale` and enforce the post-mint backing invariant as an explicit transition guard, proving top-level **End-to-End Solvency Conservation**: no reachable multi-step sequence of mint, redeem, reserve-overlay, and pause transitions can produce unbacked circulating supply.
-2. **Consensus–SignerGuard–Execution Composition (`consensus-v2` + `validator-signer-guard` + `execution-ledger`):**
-   - Discharge `consensus-v2`'s `HonestStep` non-equivocation hypotheses (`honest_prepare_unique`, `honest_precommit_unique`, `honest_timeout_unique`) as a formal refinement theorem from `validator-signer-guard`'s durable `guard_no_double_sign_reachable` (with cross-phase checks enabled).
-   - Compose finalized block commit sequences from `consensus-v2` into `execution-ledger` trace execution, proving **Deterministic Ledger Fork-Freedom**: no two honest validators can apply conflicting state roots at the same block height.
-3. **Bridge Finality–Vault Supply Composition (`bridge-finality` + `pft-lock` + `pfusdc-vault` + `weth-vault` + `navcoin-reserve-proofs`):**
-   - Replace the unconstrained `proofOk : Bool` abstraction in `pft-lock`, `pfusdc-vault`, and `weth-vault` and the unconstrained `depositProofOk` in `bridge-finality` (`solana_batch_cap_bound`) with a shared typed `VerifiedReceipt` contract whose public-value fields bind `(chainId, checkpointHeight, committeeHash, receiptId, nullifier, amount, recipient)` to `bridge-finality`'s V2/B24 verifier state.
-   - Compose `bridge-finality`'s canonical checkpoint ancestry (`v2_inductive_committee_ancestry_soundness` upgraded with `#530` parent-height and authority binding) with vault lock/release invariants to prove **Top-Level Cross-Chain Supply Conservation**: across all reachable joint L1 + Ethereum + Solana traces, minted wrapped supply never exceeds finalized locked/escrowed backing minus burned exits.
+### 4.2 Cross-Module Compositional Contracts
 
-### 4.3 Block-One Genesis Activation and Partial-Synchrony Liveness Bounds
+1. **NAVCoin Reserve–Route–Mint Solvency (`navcoin-vault` + `navcoin-reserve-proofs`):** Compose `SourceLedger` directly into the route state machine so source redemptions debit route supply and source principal atomically, and require every modeled mint entrypoint (`subscribe`, `issue`, `b23Credit`) to invoke `computeBackingCapacityCeilWithUnitScale` and enforce post-mint backing as a guard. Proves **End-to-End Solvency Conservation** across all reachable traces.
+2. **Bridge Finality–Vault Supply Conservation (`bridge-finality` + `pft-lock` + `pfusdc-vault` + `weth-vault` + `navcoin-reserve-proofs`):** Replace unconstrained `proofOk : Bool` in the three vaults and unconstrained `depositProofOk` in `bridge-finality` with a shared typed receipt contract bound to `bridge-finality`'s V2/B24 verifier state (including parent-height and authority binding):
 
-1. **Block-One Genesis Activation (Closing Old Choice C1):** All seven activation-gated safety fixes—Fault 1 (`consensus_v2_timeout_qc_merge_activation_height`), Faults 4–6 (`fastpay_recovery_v2_activation_height`), and Faults 7–9 (`navcoin_vault_safety_v1_activation_height`)—are mandated to activate at **block one (`height = 1`) from genesis** on all new devnets, testnets, and mainnet. For NAVCoin vault safety, this includes the required Rust genesis-configuration change in `crates/types/src/shielded_bridge_governance.rs` so height-1 activation takes effect at genesis without requiring a post-genesis governance amendment.
-2. **Elimination of Fault 2 (Closing Issue #375):** Keeping `bug2_timeout_then_precommit_stalls_next_view` unfixed is rejected. `consensus_v2.rs` and the `consensus-v2` Lean model must enforce that once a validator emits a timeout vote for view `v`, it transitions its local phase past precommit for view `v` and refuses to emit a same-view precommit vote, eliminating the next-view stall entirely.
-3. **End-to-End Partial-Synchrony Liveness & Progress Theorems (IronFleet DIV-2):** Under explicit partial-synchrony hypotheses—Global Stabilization Time (`GST`), bounded honest-to-honest network delay `Δ` after `GST`, weak fairness of `DELIVER` and `TIMEOUT` transitions, and `n >= 3f + 1` with at most `f` Byzantine validators—the following liveness theorems are mandatory:
-   - **`consensus-v2`:** Bounded view synchronization and commit progress after `GST`: once `t >= GST` and an honest leader holds the view, a new block commits within `O(Δ)` steps with zero unbounded view stalls.
-   - **`fastpay-v3`:** Bounded certification and recovery termination: every valid owned-object transfer submitted by an honest client either confirms within one honest-quorum round-trip (`2Δ`) or terminates deterministically via fixed recovery (`confirm` or `cancel`) within one bounded recovery window after expiry.
-   - **`fastswap-model`:** Bounded swap resolution: every initiated swap reaches either a confirmed effects certificate or a deterministic expiry-triggered safe abort within a proved upper bound on views/timers, preventing permanently frozen liquidity.
+```lean
+structure VerifiedReceipt where
+  chainId          : Nat
+  checkpointHeight : Nat
+  committeeHash    : Bytes32
+  receiptId        : Bytes32
+  proofNullifier   : Bytes32
+  amount           : Nat
+  recipient        : Bytes32
+  parentBound      : Bool
+```
 
-### 4.4 Multi-Step Trace Specifications and Formal Ghost-State Erasure
+   Proves **Cross-Chain Supply Conservation** across L1, Ethereum, and Solana traces.
+3. **Consensus–SignerGuard–Execution Write Linearizability & Certified Reads (`consensus-v2` + `validator-signer-guard` + `execution-ledger`):** Discharge `consensus-v2`'s `HonestStep` non-equivocation hypotheses from `validator-signer-guard`'s durable `guard_no_double_sign_reachable`, and compose finalized block commits with `execution-ledger` over external `ClientRequest`/`ClientResponse` traces `T`:
+   - *Writes:* Full Herlihy-Wing linearizability (sequential validity, no commit response before finalized block apply, real-time ordering across honest replicas).
+   - *Read-Only RPC Queries:* Explicitly separated from writes to match local-replica L1 RPC nodes—proving **finalized-height-certified monotonic reads** (every RPC read response is certified against a finalized checkpoint height `h` and monotonically non-decreasing per client session).
 
-1. **Multi-Step Inductive Trace Invariants & Trace-State Agreement (Verdi DIV-5):**
-   - Immediate-post-state-only theorems are prohibited for replay and conservation properties. `execution-ledger` (`transfer_rejects_replay`, `fee_claim_no_replay_with_original_code`), `dex-orderbook` (`cancelOffer_conserves_funds_and_blocks_reuse`), and `bridge-finality` (checkpoint-height preservation) must be proved inductively over arbitrary multi-step reachable traces (`ReachableTrace`).
-   - `execution-ledger` must expose a data-structure-independent I/O trace interpreter and prove Verdi-style `trace_state_agreement` and linearizability lemmas over externally observable client and RPC request-response traces. This ties internal state invariants directly to external execution semantics so `crates/state_engine` (and future storage refactors) can prove refinement against the identical specification without rewriting protocol theorems.
-2. **Formal Ghost-State Erasure / Indistinguishability (Verdi DIV-6):**
-   - Model-only auxiliary accounting fields—specifically `locked` balances in `dex-orderbook`, `burned` totals in `execution-ledger`, and ghost-ledger identities in `pfusdc-vault`—must be factored out of core transition states into a dedicated Verdi-style ghost transformer wrapper (`GhostWrapper State Ghost`).
-   - Each package using ghost state must prove a machine-checked **Ghost Erasure Simulation Lemma** showing that for every transition `step_ghost`, the concrete acceptance predicate and concrete post-state depend strictly on `State` and never read `Ghost`: `∀ s g₁ g₂ cmd, project (step_ghost (s, g₁) cmd) = project (step_ghost (s, g₂) cmd)`. This guarantees ghost state cannot silently strengthen preconditions or invalidate real-system safety.
+### 4.3 Liveness Verification Preconditions and Post-`GST` Progress Targets
 
-### 4.5 New-Devnet & Mainnet Core Coverage Mandate
+1. **Genesis Activation Precondition:** Owning components (`consensus`, `fastpay`, `navcoin`) must activate Faults 1 and 4–9 at **block one (`height = 1`) from genesis** (including the `navcoin` genesis-config change removing the governance-amendment requirement).
+2. **Fault 2 Closure Precondition:** `consensus` must prohibit emitting a same-view precommit after a local view timeout (closing Issue #375); `consensus-v2` verifies `bug2_timeout_then_precommit_stalls_next_view` is eliminated.
+3. **Target Post-`GST` Progress Bounds (Phase 2b Proof Obligations):** Under `TimedNetwork` (`n >= 3f + 1`, `|B| <= f`, weak fairness of `DELIVER`/`TIMEOUT`/`TICK`, and assuming honest nodes remain up after `GST`), pre-`GST` drops delay progress without violating safety; once `clock >= GST`, `DROP` is disabled for honest-to-honest traffic (`deliver_by = some (sent_at + Δ)`) and timeout-driven retransmission restarts view synchronization. Phase 2b targets three formal hop-count progress theorems:
+   - **`consensus-v2` (`4Δ` after honest leader enters view):** Rotating leaders reach an honest leader within at most `f + 1` view changes after `GST`; from that view's start, four sequential message hops (propose, prepare QC, precommit QC, commit) target a `4Δ` commit bound.
+   - **`fastpay-v3` (`2Δ` happy path; `T_reveal + 2Δ` recovery):** An uncontended transfer takes two hops (`2Δ`); after `expiry_height`, recovery targets completion within the reveal window plus two hops (`T_reveal + 2Δ`).
+   - **`fastswap-model` (`3Δ` happy path; `T_swap_expiry + 2Δ` abort):** Confirmed swaps target `3Δ`; stalled swaps fire the expiry timer at `T_swap_expiry`, followed by two hops to certify safe abort (`T_swap_expiry + 2Δ`).
 
-Before any testnet or mainnet genesis launch, the following core protocol surfaces must hold checked Lean packages, pinned `[sources]`, and passing differential refinement oracles:
+### 4.4 Multi-Step Trace Invariants and Core New-Chain Coverage
 
-1. **Persistent State Engine (`crates/state_engine`):** Refined against `execution-ledger`'s trace interpreter, covering key-value state roots, block-replay sync, and validator registry height transitions.
-2. **Compact Votes & Governed Scheme Switching:** `consensus-v2` (extended in PR #624 on `public/main`) and `fastswap-model` must model ML-DSA-87 compact vote sets, fallback hash-based keys, scheme tags, and governed scheme switching—replacing legacy ML-DSA-65 checks in `crates/ordering_fast/src/consensus_v2/compact.rs`.
-3. **Multi-Scheme Root-Key Accounts & Vault Guards:** `crypto-provider`, `execution-ledger`, and `fastpay-v3` (partially extended in PRs #625 and #627 on `public/main`) must cover `SLH-DSA-SHA2-256s` root keys, root-derived addresses, replaceable `ML-DSA-87` everyday keys, opt-in spending guards, and all active signing domain labels (closing the current 4-of-59 label gap in `crypto-provider`).
-4. **Branch Unification:** The 14 additional checked packages on `superstructure/manifests` must be merged onto `main` (resolving PR #429) and synchronized with Gates G9–G12 so one unified branch holds all 19 packages (18 standalone + PFSH02 + shared `pf-network-semantics`).
+- **Multi-Step Traces:** Immediate-post-state-only theorems for replay and conservation in `execution-ledger` (`transfer_rejects_replay`, `fee_claim_no_replay_with_original_code`), `dex-orderbook` (`cancelOffer_conserves_funds_and_blocks_reuse`), and `bridge-finality` (checkpoint-height preservation) are upgraded to inductive multi-step `ReachableTrace` proofs. Stateful boundary modules (`execution-ledger`, `navcoin-vault`, `bridge-finality`, `dex-orderbook`, and the three bridge vaults) expose external I/O trace specifications paired with `trace_state_agreement` so storage refactors preserve external specs.
+- **New-Chain Core Coverage:** `crates/state_engine` is modeled against `execution-ledger`'s trace interpreter and refined via Aeneas; `consensus-v2` and `fastswap-model` cover `ML-DSA-87` compact vote sets, fallback hash-based keys, and governed scheme switching; `crypto-provider`, `execution-ledger`, and `fastpay-v3` cover `SLH-DSA-SHA2-256s` root keys, replaceable `ML-DSA-87` everyday keys, opt-in spending guards (Option D authority model), and all 59 active signing domain labels.
 
 ---
 
-## 5. Trusted Computing Base (TCB) and Gate Defense-in-Depth
+## 5. Trusted Computing Base (TCB) and Defense-in-Depth
 
 ### 5.1 Three Explicit TCB Layers
 
-A clear TCB boundary prevents conflating mathematical proof soundness with runtime execution trust (Lean 4 Sections 3 and 5; Verdi Section 2.6):
-
-| TCB Layer | Components Trusted | What Depends on It | Mitigations Against Failure |
+| TCB Layer | Trusted Components | What Relies on This Layer | Mitigations |
 | --- | --- | --- | --- |
-| **1. Proof Kernel TCB** | Lean 4.20.0 kernel, `Init` standard library, `lean4checker` at commit `aeaca0f19e8ff3ab8e0c98a52985cba7dcfb2234`, `scripts/check-lean-formal-proofs`, GitHub CI runner, and human review of theorem statements/hypotheses. | Mathematical soundness of every checked theorem (`propext`, `Classical.choice`, `Quot.sound`). | SHA-256 archive pins (G4), `lean4checker --fresh` replaying `Init` (G8), release-gate independent export checker (`nanoda_lib`), banning `native_decide` so the compiler is never inside the Proof Kernel TCB. |
-| **2. Compiled Oracle TCB** | Lean 4 proof-erasure pass, LCNF/IR lowering, Lean-to-C code generator, `Init` C runtime primitives, host C compiler, and the Rust/Foundry differential test harness (`α` projection). | Execution fidelity of `lake exe` differential refinement oracles (G10). | Strictly isolated from Layer 1 (a compiler bug cannot forge a theorem); `[executable_definitions]` fingerprinting (G9) prevents silent harness tampering; `α` projection and deterministic corpus are `CODEOWNERS`-reviewed. |
-| **3. Network & IO Shim TCB** | Unverified Rust OS syscalls, TCP/TLS/libp2p wire framing, kernel disk `fsync` implementation, and Solidity EVM/SP1 zkVM verifier runtime outside modeled boundaries. | Mapping physical packets, clocks, and disk persistence onto `pf-network-semantics` (`DELIVER`, `DUPLICATE`, `DROP`, `TIMEOUT`, `CRASH`, `REBOOT`, `H_rbt`). | Explicitly bounded and enumerated per package; wire framing checked separately in `network-framing`; SP1 guest public-value contracts explicitly typed at the `bridge-finality` interface. |
+| **1. Proof Kernel TCB** | Lean 4.20.0 kernel, `Init`, pinned `lean4checker`, pinned `nanoda_lib`, `scripts/check-lean-formal-proofs`, clean CI verifier container, human statement review. | Mathematical soundness of every checked Lean theorem (including Aeneas Rust refinement proofs). | SHA-256 pins (V4), `lean4checker --fresh` + `nanoda_lib` on every merge to `main` (V8), `native_decide` banned, isolated Mathlib cache container (V12), 23-token syntax ban (V5). |
+| **2. Implementation-Link TCB** | Lean proof-erasure/C codegen, `α` projection, Charon/Aeneas Rust-to-Lean translator (`aeneas.sha256`), local Halmos SMT verifier (`halmos.sha256`), Spec-IR manifest. | Tier 1 fuzzing fidelity (V10) and Tier 2 Rust extraction / Solidity symbolic proofs (V11). | Isolated from Layer 1; compact golden fault witnesses proved by Lean kernel `decide`/`rfl`; `[executable_definitions]` fingerprinted (V9); `α` round-trip tests; zero remote cloud provers; Halmos assumption scans and `CODEOWNERS` review (V14). |
+| **3. Network & Storage Shim TCB** | Unverified Rust OS syscalls, TCP/TLS/libp2p wire framing, kernel `fsync`, EVM execution runtime, SP1 zkVM guest soundness outside `VerifiedReceipt`. | Mapping physical packets, clocks, and disk writes onto `TimedNetwork` (`H_rbt`) and `VerifiedReceipt`. | Bounded per package; write-ahead `fsync`-before-send checked by multi-node `sim-crash-fsync` (Section 3.1); wire framing checked in `network-framing`. |
 
-### 5.2 Defense-in-Depth: Overlapping Gates (`SNEAKY_MODULE` and `FP_FIXTURE_MODULE`)
+### 5.2 Defense-in-Depth Fixtures and Mathlib Canonicalization
 
-Gates G5, G7, G8, and G9 overlap deliberately so no single bypass compromises proof integrity:
-
-- **Environment-Hacking Defense (`SNEAKY_MODULE`):** The self-test fixture constructs a covert elaborator using `elab` and split strings (`debug.skipKernelTC`) to inject `theorem bad : False := True.intro` without kernel checking, then exposes `theorem everything_false : False := bad`.
-  - With all gates active, **G5 (source scan)** rejects it on `import Lean`, `elab`, and `addDecl`.
-  - With G5 disabled, **G7 (axiom audit)** rejects it because `bad` has no source position.
-  - With G5, G7, and G9 disabled, **G8 (`lean4checker --fresh`)** rejects it with `(kernel) declaration type mismatch`.
-- **Fingerprint Tampering Defense (`FP_FIXTURE_MODULE`):** Against `model_safe (s : ModelState) (h : s.limit = 0) : hop1 s = 1`, G9 rejects: weakening the conclusion (`: True := trivial`), adding a vacuous hypothesis (`_h : False`), mutating text after a `U+2028` Unicode line separator, modifying directly referenced `hop1`, modifying `ModelState.tag`, or modifying 2-hop transitive `hop2`, while permitting alpha-renaming of bound variables and proof-body refactoring. Under v2 G9, mutating any function reachable from `Main.lean` in `executables` is similarly rejected via `[executable_definitions]`.
-
-### 5.3 Fingerprinting and Source-Scan Semantics Under Mathlib (PFSH02)
-
-Because Mathlib relies heavily on tabled typeclass resolution (discrimination trees), hygienic macros, and custom notations (Lean 4 Sections 1–2):
-
-- **Canonical Digest Stability:** `AUDIT_TEMPLATE` hashes kernel-elaborated `Expr` terms after stripping binder names and metadata and indexing universe levels positionally. Synthesized typeclass instances appear explicitly in the kernel `Expr`, which guarantees that swapping a typeclass instance (for example, changing a metric or norm instance on a Hilbert space) changes the digest rather than silently altering theorem semantics. Because Mathlib upgrades can legitimately alter synthesized instance terms, Mathlib revisions are pinned by exact git commit in `formal/lean/lake-manifest.json` and upgraded only via the explicit upgrade workflow (Section 6.1).
-- **Source-Scan Policy for PFSH02:** Under `--pfsh02` (G11), external imports are restricted strictly to `Init.*`, `Mathlib.*`, and `PFSH02.*`. All 16 forbidden lexical tokens remain banned inside `formal/lean/PFSH02/**` (`allow = []`), while standard Mathlib notations imported from pre-verified `.olean` archives remain usable because G7 audits transitive axioms and G8 replays every declaration through `lean4checker --fresh`.
+- **Environment-Hacking Fixture (`SNEAKY_MODULE`, live in `--self-test`):** Uses `elab` and split strings (`debug.skipKernelTC`) to inject `theorem bad : False := True.intro`. Today, V5 rejects it on `import Lean`, `elab`, and `addDecl`; with V5 off, V7 rejects `bad` lacking a source position; with V5, V7, and V9 off, `lean4checker` (upgraded to `--fresh` in Phase 1) rejects it with `(kernel) declaration type mismatch`.
+- **Fingerprint Fixture (`FP_FIXTURE_MODULE`, live in `--self-test`):** Against `model_safe (s : ModelState) (h : s.limit = 0) : hop1 s = 1`, V9 today rejects conclusion weakening (`: True := trivial`), vacuous hypotheses (`_h : False`), mutations after `U+2028`, direct `hop1` edits, `ModelState.tag` edits, and 2-hop `hop2` edits, while permitting binder alpha-renaming and proof refactoring. Phase 1 V9 extends this fixture with negative tests for `Prop`-typed `def` edits and `Main.lean`-reachable edits (`[executable_definitions]`).
+- **Mathlib Typeclass Canonicalization (`PFSH02`, live on `public/main`):** `AUDIT_TEMPLATE` hashes kernel-elaborated `Expr` terms with binder names and metadata stripped and universe levels numbered positionally. Synthesized Mathlib typeclass instances appear explicitly in kernel `Expr`, so replacing a metric or norm instance changes the digest; Mathlib is pinned by commit in `formal/lean/lake-manifest.json` and upgraded only via Section 6.1.
 
 ---
 
 ## 6. Operational Procedures and Verification Commands
 
-### 6.1 Standard Workflows
+### 6.1 Adding a Package and Upgrading Toolchains
 
-**Adding a Checked Package:**
-1. Create `formal/lean/<name>/` with `lakefile.toml` (G3), `lean-toolchain` (`leanprover/lean4:v4.20.0`, G4), Lean modules, `Main.lean` (supporting `--oracle` for core packages), and `README.md` (recording modeled paths, base commit, assumptions, and omissions).
-2. Run `lake build --wfail` inside the package directory.
-3. Generate `[theorems]`, `[definitions]`, `[executable_definitions]`, and `[sources]` via `scripts/check-lean-formal-proofs --print-theorems formal/lean/<name>` and `--print-sources formal/lean/<name>`, save to `lean-check.toml` with `allow = []` and `executables = [...]`.
-4. Add the paired differential refinement oracle (for core packages) and `[[proofs]]` entry in `superstructure/<component>/component.toml` (G14).
-5. Run `scripts/check-lean-formal-proofs --strict-sources`, `scripts/check-lean-formal-proofs --self-test`, and `scripts/check-superstructure`.
+**Add a Checked Package:**
+1. Create `formal/lean/<name>/` with `lakefile.toml` (V3), `lean-toolchain` (`leanprover/lean4:v4.20.0`), Lean sources, `Main.lean` (`--oracle` for Tier 1 packages), and `README.md`.
+2. Run `lake build --wfail`.
+3. Generate `[theorems]`, `[definitions]`, `[executable_definitions]`, and `[sources]` via `scripts/check-lean-formal-proofs --print-theorems` and `--print-sources`, saving to `lean-check.toml` with `allow = []` and `executables = [...]`.
+4. Add any paired Tier 1 oracle / Tier 2 Aeneas or Halmos harness, Spec-IR manifest, and `[[proofs]]` entry in `superstructure/<component>/component.toml`.
+5. Run `scripts/check-lean-formal-proofs --strict-sources`, `--self-test`, and `scripts/check-superstructure`.
 
-**Upgrading Lean 4 or Mathlib:**
-1. Update `lean-toolchain` across all packages and root, `LEAN_VERSION` in `.github/workflows/lean-formal-verification.yml`, `formal/lean/lean-release.sha256`, `LEAN4CHECKER_TAG`/`LEAN4CHECKER_COMMIT` in `scripts/check-lean-formal-proofs`, and `formal/lean/lean4checker.sha256`.
-2. For `PFSH02`, update `formal/lean/lakefile.toml` and pin the matching Mathlib commit in `formal/lean/lake-manifest.json`.
-3. Rebuild all packages + `PFSH02`, refresh moved fingerprints preserving `executables` and `allow = []`, run the full differential oracle suite, and submit a single `CODEOWNERS`-reviewed upgrade PR executing an explicit upgrade verification CI run.
+**Upgrade Lean 4, Mathlib, Aeneas, or Halmos:**
+1. Update `lean-toolchain` across all packages and root, `LEAN_VERSION` in workflows, and SHA-256 pin files (`lean-release.sha256`, `lean4checker.sha256`, `nanoda.sha256`, `aeneas.sha256`, `halmos.sha256`).
+2. For Mathlib, update root `lakefile.toml` and pin the matching commit in `formal/lean/lake-manifest.json`.
+3. Rebuild all packages + `PFSH02`, refresh moved fingerprints preserving `executables` and `allow = []`, run all Tier 1 and Tier 2 suites, and submit one `CODEOWNERS`-reviewed PR.
 
-### 6.2 Mandatory Four-Point PR Review Checklist (G13 / R25)
+### 6.2 Mandatory Four-Point PR Review Checklist (V14)
 
-Every PR that modifies a theorem statement, a pinned digest, a `[sources]` entry, or a non-TCB `[[allow]]` waiver must include a signed PR checklist attested by a `CODEOWNERS` reviewer:
+Every PR modifying a theorem statement, pinned digest, `[sources]` hash, `[[linter_waiver]]`, Spec-IR manifest, Tier 1 oracle/`α` harness, or Tier 2 Aeneas/Halmos file requires `CODEOWNERS` sign-off attesting four checks:
 
-1. **Non-Weakening Check:** Verify no theorem conclusion was weakened and no unmeetable or circular precondition was added to a hypothesis.
-2. **Assumption Reality Check:** Verify every remaining model assumption matches the deployed protocol and network/storage TCB (Section 5.1).
-3. **Non-Vacuity Witness Check:** Verify every general theorem has a machine-checked concrete non-vacuity witness showing its hypotheses are simultaneously satisfiable.
-4. **Implementation Parity Check:** Verify the updated `[sources]` files match the Lean model semantics and pass the differential refinement oracle without unexplained overflow or error-class remappings.
+1. **Non-Weakening:** No conclusion was weakened and no unmeetable precondition or `vm.assume(false)` was added.
+2. **Assumption Reality:** Every remaining assumption matches deployed protocol behavior and TCB Layer 3 boundaries.
+3. **Non-Vacuity Witness:** Every newly added or modified general theorem carries a machine-checked concrete witness showing its hypotheses are simultaneously satisfiable (the 670 baseline theorems are audited incrementally under Phase 1).
+4. **Implementation Parity:** Updated `[sources]` files match Lean model semantics and pass active Tier 1 and Tier 2 checks with no unexplained overflow or error-class remappings.
 
-### 6.3 Reproducible Verification Commands
+### 6.3 Reproducible Verification Commands (Live Today vs. Target)
 
 Run from the repository root with Lean 4.20.0 and pinned `lean4checker` on `PATH` (or `LEAN4CHECKER` set):
 
 ```bash
-# Gates G1-G10: check every standalone package
+# Live today (both branches): check every standalone package
 scripts/check-lean-formal-proofs
 
-# Gate G11 (on public/main after PR #620): check Mathlib-backed PFSH02 suite
+# Live today (public/main): check Mathlib-backed PFSH02 suite
 scripts/check-lean-formal-proofs --pfsh02
 
-# Gate G12 (on public/main after PR #620): strict modeled-source drift check
+# Live today (public/main): strict modeled-source drift check
 scripts/check-lean-formal-proofs --strict-sources
 
-# Checker self-test suite (negative violation injection)
+# Live today (both branches): checker negative self-test suite
 scripts/check-lean-formal-proofs --self-test
 
-# Print canonical fingerprints for a package
+# Live today (both branches): print canonical fingerprints for a package
 scripts/check-lean-formal-proofs --print-theorems formal/lean/dex-orderbook
 
-# Gate G14 (on superstructure/manifests): verify component manifests and attachments
+# Live today (superstructure/manifests): verify component manifests and tests
 scripts/check-superstructure
 python3 scripts/test-check-superstructure.py
 
-# Existing NAVCoin arithmetic differential test (on superstructure/manifests; un-ignored under v2 G10)
+# Live today (superstructure/manifests; un-ignored in Phase 1): NAVCoin arithmetic test
 cargo test -p postfiat-execution --lib rust_and_lean_agree -- --ignored --nocapture
 
-# Inspect branch protection status (returns 404/unprotected until G13 is enabled)
+# Live today: inspect branch protection (returns 404/unprotected until Phase 0 enables V14)
 gh api repos/postfiatorg/postfiatl1v2/branches/main/protection
+
+# Target (Phase 1+): evaluate release-gate manifest before cutting testnet/mainnet tags
+scripts/check-release-gate --target testnet
 ```
 
 ---
 
 # Part II — Verified Repository Baseline & Complete Package Audit
 
-This part separates **verified repository reality today** from the normative v2 target in Part I. Every file path, commit hash, theorem count, and gap below was verified directly against `public/main` (`42cdd44e0`, 2026-12-09) and `public/superstructure/manifests` (`09894edd2`, 2026-12-09).
+This part records verified repository reality as of 2026-12-09 at `public/main` (`42cdd44e0`) and `public/superstructure/manifests` (`09894edd2`).
 
-## 7. Honest `On main today` vs. `superstructure/manifests` Baseline
+## 7. As-Built Repository Baseline vs. Normative v2 Target
 
-Between 2026-12-06 and 2026-12-09, five Lean pull requests landed on `public/main` (`#620`, `#624`, `#625`, `#626`, `#627`) that have not yet been merged into `public/superstructure/manifests`, while 14 standalone packages and `scripts/check-superstructure` remain on `public/superstructure/manifests` awaiting PR #429.
+Five Lean PRs landed on `public/main` on 2026-12-08 (`#620`, `#624`, `#625`, `#626`, `#627`) and are not yet merged into `public/superstructure/manifests`, while 14 standalone packages and `scripts/check-superstructure` remain on `public/superstructure/manifests` pending PR #429.
 
-### 7.1 Current Branch Divergence Summary
+### 7.1 Branch Divergence Summary
 
-| Dimension | `public/main` (`42cdd44e0`, 2026-12-09) | `public/superstructure/manifests` (`09894edd2`, 2026-12-09) | Normative v2 Target (Part I) |
+| Dimension | `public/main` (`42cdd44e0`) | `public/superstructure/manifests` (`09894edd2`) | v2 Target (Part I) |
 | --- | --- | --- | --- |
-| **Checked Standalone Packages** | 4 (`bridge-finality`, `consensus-v2`, `fastpay-v3`, `navcoin-vault`): 39 Lean files, 512 theorems, 1,675 defs (after PRs #624–#627). | 18 packages: 88 Lean files, 670 theorems, 1,810 defs (pre-#624–#627). | All 18 standalone packages + `PFSH02` + shared `pf-network-semantics` unified on `main`. |
-| **PFSH02 (Mathlib)** | **Implemented in CI (PR #620):** `--pfsh02` Gate 9 builds with pinned `lake-manifest.json` (`c211948581...`), audits axioms, runs `lean4checker`, and pins 112 theorems / 122 defs in `formal/lean/PFSH02/lean-check.toml`. | Excluded by `EXCLUDED` (`scripts/check-lean-formal-proofs`); no CI build or `lean-check.toml`. | Required branch-protected check (`lean-pfsh02-mathlib`, G11) with `--fresh`. |
-| **Allowlist Lock & Drift Gate** | **Partially implemented (PR #620):** Gate 10 locks `allow = []`; Gate 12 pins 35 `[sources]` hashes across 5 packages, but CI `lean-source-drift` runs warn-only `--check-sources`. | Neither Gate 10 nor Gate 12 exists yet. | Blocking `--strict-sources` in required CI (G12) + `allow = []` lock (G5). |
-| **Differential Oracles in CI** | **Not built.** Zero differential tests exist on `public/main`; all 4 executables test models against themselves. | One `#[ignore]`d arithmetic-only Rust–Lean test (`rust_and_lean_agree_on_floor_capacity_and_settlement`, 16,075 cases); not run in CI. | 5 required CI differential refinement oracles covering full state transitions + >= 10,000 fuzz steps (G10). |
-| **Branch Protection & `CODEOWNERS`** | `.github/CODEOWNERS` expanded in PR #620 to cover `/formal/lean/`, `lean-check.toml`, checker, and workflow; **GitHub branch protection still not enforced**. | No branch protection; direct commit `3f241f392` modified `formal/lean/navcoin-vault/README.md` without a PR. | Enforced GitHub rulesets, PR-only merges, required aggregator check, mandatory 4-point checklist (G13). |
-| **Crash-Reboot, Composition, Liveness, Trace/Ghost, Linter/Fresh** | **Not built.** `linter.*` values unchecked; `lean4checker` runs without `--fresh`; executable-only defs unpinned; Fault 2 unfixed; no shared `H_rbt` or cross-module theorems; `crates/state_engine` unmodeled. | Same gaps, plus `consensus-v2`, `fastpay-v3`, `bridge-finality`, `navcoin-vault` lack PRs #624–#627 Option D / compact-vote proofs. | Full compliance with Part I Gates G3, G8, G9 and Sections 4.1–4.5. |
+| **Standalone Packages** | 4 (`bridge-finality`, `consensus-v2`, `fastpay-v3`, `navcoin-vault`): 39 files, 512 theorems, 1,675 defs (post-#624–#627). | 18 packages: 88 files, 670 theorems, 1,810 defs (pre-#624–#627). | 18 standalone + `PFSH02` + `pf-network-semantics` (20 directories) unified on `main`. |
+| **PFSH02 (Mathlib)** | Live in CI (PR #620 script Gate 9): `--pfsh02` pins `lake-manifest.json` (`c211948581...`), audits axioms, runs `lean4checker`, pins 112 thms / 122 defs. | Excluded by `EXCLUDED`; no CI build or `lean-check.toml`. | Required branch-protected check (V12) with clean-container replay and V3 enforcement. |
+| **Allowlist & Drift Gate** | PR #620 script Gate 10 locks `allow = []`; Gate 12 pins 35 `[sources]` hashes, but CI runs warn-only `--check-sources`. | Neither script gate present. | Blocking `--strict-sources` (V13) + permanent `allow = []` + 23-token scan (V5). |
+| **Implementation Link (V10–V11)** | Zero differential oracles and zero code-refinement proofs; all 4 executables test models against themselves. | One `#[ignore]`d NAVCoin arithmetic Rust–Lean test (16,075 cases); not run in CI. | Tier 1 conformance oracles (11 pkgs) + crash-fsync sim; Tier 2 Aeneas Lean refinement + Halmos EVM proofs. |
+| **Branch Protection & `CODEOWNERS`** | `CODEOWNERS` expanded in PR #620; GitHub branch protection still not enforced. | No branch protection; direct commit `3f241f392` altered `navcoin-vault/README.md` without a PR. | Enforced rulesets, PR-only merges, fallback aggregator, unified `CODEOWNERS` (V14). |
+| **Semantics, Composition, Liveness, Replay** | Unbuilt: `linter.*` values unchecked, no `--fresh`, no `nanoda_lib`, executable defs unpinned, Fault 2 unfixed, no `H_rbt`/composition/liveness, `crates/state_engine` unmodeled. | Same gaps, plus missing PRs #624–#627 Option D / compact-vote proofs. | Delivered across Phases 0, 1, 2a, and 2b via `release-gate.toml`. |
 
-### 7.2 As-Built Limits (Until Part I Implementation Completes)
+### 7.2 Current-State Limits (Active Until Corresponding Phases Complete)
 
-Readers evaluating current repository artifacts before all Part I deliverables merge must account for these current-state limits:
-
-- **L1 (Code-to-Model Gap):** Until Gate G10 differential oracles and Gate G12 `--strict-sources` run in required CI, a green Lean run verifies only the hand-written model, not executing Rust or Solidity code. Prior to PRs #624–#627, 9 of 18 packages' modeled sources drifted on `main` after their base commits (`crypto-provider`: #481/#514/#515/#528; `wallet-proxy-safety`: #441/#482/#497/#505; `consensus-v2`: #367/#371/#547; `execution-ledger`: #481/#517; `bridge-finality`: #368/#530; `fastpay-v3`: #366/#365; `navcoin-reserve-proofs`: #530/#547; `navcoin-vault`: #368; `validator-signer-guard`: #547).
-- **L2 (Unenforced Merge Gates):** Until GitHub branch protection (G13) is turned on for `main` and `superstructure/manifests`, checks remain advisory and a single PR can alter a statement and digest together without required `CODEOWNERS` sign-off.
-- **L3 (Dated Devnet Observations):** Dated observations of `postfiat-wan-devnet-2` (2026-11-30 height 2059; 2026-12-02 height 2255) identified release `v0.5.0-devnet2` (`9f04bf2a2`, 2026-11-28), which contains PFSH02 sources (PFSH03 activated at height 1910 per the 2026-11-27 network record, building on the 2026-11-25 handoff `docs/status/handoff-2026-11-25.md:92`) and predates PRs #366–#368, the checker, and all 18 checked packages. Later devnet/testnet activations remain outside this static repository audit.
-- **L4 (Manifest Assurance vs. Green CI):** On `superstructure/manifests`, `scripts/check-superstructure` passes default mode with 0 errors, 49 gaps, and 0 of 27 components `assured` (while `--strict` exits 1). Plain-English `says` strings are name-checked against `lean-check.toml` keys only; semantic accuracy requires human review.
-- **L5 (Unreplayed `Init` & Local Tool Trust):** Until G4 and G8 upgrade `lean4checker` to `--fresh` and enforce local tool SHA-256 checks, `Init` is trusted via the Lean 4.20.0 tarball hash and local runs do not verify binary digests.
-- **L6 (Self-Test & Pending PR Hygiene):** On `superstructure/manifests`, 7 of 16 forbidden scan tokens lack dedicated single-token scan cases in `--self-test` (`syntax`, `run_cmd`, `initialize` appear in no case), and PRs #513 (append-only FastPay fence history) and #534 (one FastPay recovery trace comparison) ended `action_required` without a CI package result.
-
-### 7.3 Priority Closure Matrix (As-Built Findings -> Normative v2 Deliverables)
-
-| Priority | Baseline Finding | Normative v2 Closure |
-| --- | --- | --- |
-| **P0** | **F1 / F4 — Unbridged formality gap, silent drift across 9 packages, and missing advertised `--oracle` suites.** | Gate G10 (5 required CI differential refinement oracles + un-ignoring NAVCoin test), Gate G12 (`--strict-sources`), Section 3.3 public-claim parity. |
-| **P1** | **F2 / O3 / O6 — No branch protection, advisory CI, direct pushes, and no mandatory review checklist.** | Gate G13 (branch protection on `main` & `superstructure/manifests`, path-filter fallback aggregator, PR-only merges, `CODEOWNERS` + 4-point checklist). |
-| **P1** | **O1 & Fault 2 — Unscheduled genesis activation for Faults 1 and 4–9; Fault 2 kept unbounded; missing end-to-end liveness.** | Section 4.3 (block-one genesis activation including NAVCoin code change, Fault 2 fix closing #375, partial-synchrony `GST` liveness theorems). |
-| **P1** | **F3 / O2 — PFSH02 skipped on `superstructure/manifests` (fixed via Gate 9 on `public/main` in PR #620).** | Gate G11 (required `lean-pfsh02-mathlib` CI job with `--fresh` across unified branch). |
-| **P1** | **Omitted crash-reboot/network faults & siloed uncomposed micro-models.** | Section 4.1 (`pf-network-semantics` with `CRASH`/`REBOOT`/`H_rbt`) and Section 4.2 (3 cross-module composition contracts). |
-| **P2** | **F5 / F6 / F8 — 14 packages not on `main`; 0/27 components `assured`; missing R17/R18 negative tests; `crates/state_engine` & root-key accounts unmodeled.** | Section 4.4 (trace-state agreement for `state_engine`, ghost erasure), Section 4.5 (branch unification + multi-scheme custody proofs), Gate G14 (`model-proof` reviews + negative tests). |
-| **P3** | **F7 / F9 / F10 / F11 / F12 — Unchecked `linter.*` values, executable-only defs unpinned, unverified local tools, missing self-test token cases, no `--fresh` replay.** | Gates G3 (`linter.* = true`), G4 (local digest verification), G5 (all 16 token self-test cases + `allow = []`), G8 (`--fresh` + release export verifier), G9 (`[executable_definitions]`). |
+- **Code-to-Model Gap:** Until V10–V11 and `--strict-sources` run in required CI, a green Lean run checks only the model. Prior to PRs #624–#627, 9 of 18 packages' modeled sources changed on `main` after their model base commits (`crypto-provider`: #481/#514/#515/#528; `wallet-proxy-safety`: #441/#482/#497/#505; `consensus-v2`: #367/#371/#547; `execution-ledger`: #481/#517; `bridge-finality`: #368/#530; `fastpay-v3`: #366/#365; `navcoin-reserve-proofs`: #530/#547; `navcoin-vault`: #368; `validator-signer-guard`: #547). Separately, PR #554 introduced `crates/state_engine`, which has no Lean model yet.
+- **Advisory CI & Unprotected Branches:** Until GitHub rulesets (V14) are enabled on `main` and `superstructure/manifests`, checks are not merge-blocking and one PR can alter a statement and digest without required `CODEOWNERS` review.
+- **Dated Devnet Records:** Repository observations of `postfiat-wan-devnet-2` (2026-11-30 height 2059; 2026-12-02 height 2255) identified release `v0.5.0-devnet2` (`9f04bf2a2`, 2026-11-28), which contains PFSH02 sources (PFSH03 activated at height 1910 per the 2026-11-27 network record, following the 2026-11-25 local build handoff `docs/status/handoff-2026-11-25.md:92`) and predates PRs #366–#368, the checker, and all 18 checked packages. Later deployments remain unverified in this static audit.
+- **Manifest Green vs. Assured Status:** On `superstructure/manifests`, default `scripts/check-superstructure` exits 0 with 0 errors, 49 gaps, and 0 of 27 components `assured` (`--strict` exits 1). Manifest checks validate theorem names only, not semantic prose accuracy.
+- **Unreplayed `Init`, Local Tool Trust, and Self-Test Gaps:** Currently `lean4checker` omits `--fresh` (trusting `Init` via the Lean tarball hash), local runs skip binary digest verification, 7 of the 16 baseline forbidden tokens lack dedicated scan self-test cases (`syntax`, `run_cmd`, `initialize` appear in no case), and PRs #513 (append-only FastPay fence history) and #534 (one FastPay recovery trace test) ended `action_required` without CI results.
 
 ---
 
-## 8. Package Inventory and Complete Proof Coverage Matrix
+## 8. Package Inventory and Proof Coverage Matrix
 
-All 19 packages (18 standalone packages plus `PFSH02`) remain in scope. Table counts reconcile both branches honestly: the `manifests` columns reflect `public/superstructure/manifests` (`09894edd2`, matching CI run `47577907515`), and the `public/main` column reflects `42cdd44e0` after PRs #620 and #624–#627. "Attached to" lists `component` (`rules_out` / `found` / `not_covered` manifest entries).
+All 19 existing packages remain in scope, joined by `formal/lean/pf-network-semantics/` (20 directories total). Counts reconcile both branches: `manifests` columns reflect `09894edd2` (CI run `47577907515`); `public/main` reflects `42cdd44e0` (post-PRs #620/#624–#627). "Attached to" shows `component` (`rules_out` / `found` / `not_covered`).
 
-| Package | On `main` (`42cdd44e0`: files / thms / defs / sources) | On `manifests` (`09894edd2`: files / thms / defs) | Executable | Attached to (manifest claims) |
+| Package | `public/main` (`42cdd44e0`: files/thms/defs/sources) | `manifests` (`09894edd2`: files/thms/defs) | Executable | Attached to (manifest claims) |
 | --- | --- | --- | --- | --- |
 | `bridge-finality` | yes (6 / 98 / 539 / 15) | 5 / 59 / 377 | `bridge_finality_check` | `bridge-core` (6/1/8), `execution-and-state` (5/0/6), `solana-bridge` (4/0/7) |
 | `consensus-v2` | yes (12 / 183 / 382 / 3) | 11 / 136 / 229 | `consensus_v2_check` | `consensus` (5/2/5), `mempool-and-ordering` (6/2/4) |
@@ -367,111 +413,72 @@ All 19 packages (18 standalone packages plus `PFSH02`) remain in scope. Table co
 | `weth-vault` | pending #429 | 3 / 12 / 26 | `weth_vault_check` | `shielded-funding` (5/0/6) |
 | **Standalone Subtotal (18)** | **4 pkgs: 39 / 512 / 1,675 / 34** | **18 pkgs: 88 / 670 / 1,810** | **18** | **23 entries: 119 / 17 / 124** |
 | `PFSH02` (Mathlib root) | yes (10 / 112 / 122 / 1, Gate 9 CI) | 10 / ~112 (skipped) | none | `pq-privacy` (0/0/4) |
-| **Total (19 packages)** | **5 checked pkgs: 49 / 624 / 1,797 / 35** | **18 checked + 1 skipped: 98 files** | **18** | **24 entries** |
+| **Existing Total (19)** | **5 checked: 49 / 624 / 1,797 / 35** | **18 checked + 1 skipped: 98 files** | **18** | **24 entries** |
 
 ### 8.1 Core Protocol Packages on `public/main` (Plus `PFSH02`)
 
-Note: In every package summary below, each bullet states an independent machine-checked theorem under its own stated hypotheses, and code-to-model agreement requires the Gate G10 differential oracle (omitted from per-package repetition).
+Each bullet summarizes independent theorems under their stated hypotheses; implementation parity requires V10–V11.
 
-#### `bridge-finality`
-- **Scope & Headline:** Models Ethereum receipt verifiers V1/V2, export/refund lifecycle, Solana deposit bridge, and (on `public/main` via PR #626) `OptionDSolanaAndGenesis.lean` (PFSOLRC2 Option D recipients, #586 genesis binding, #608 transition exclusivity). Headline: `v2_inductive_committee_ancestry_soundness` (`BridgeFinality/VerifierV2.lean:855`).
-- **Proves / Rules Out (Baseline):**
-  - Under `cfg.valid`, `ProofSound`, and `V2Reachable`, every canonical checkpoint has an `AncestryChain` from the anchor and every accepted receipt satisfies `ValidAncestrySegment` (`v2_inductive_committee_ancestry_soundness`).
-  - No `V2Trace` accepts the same `receiptIdentifier` or `proofNullifier` twice (`v2_no_receipt_replay`, `v2_no_nullifier_replay`), and verifier tip height is monotone (`v2_tip_height_monotone`).
-  - Under `ProofSound` and `CheckpointHeightUnique`, one modeled step preserves already-positive checkpoint heights.
-  - Along any `JointTrace`, an export packet cannot transition between `destinationConsumed` and `sourceRefunded` (`l1_export_refund_mutual_exclusion`), and for `BFT_CHECKPOINT` routes with `allowUnverifiedReplay = false`, L1 spendable plus Ethereum wrapped supply never exceeds `initialPftlSupply` (`bft_route_cross_chain_supply_bound`).
-  - Under `HandoffProofSound` and `SolanaReachable`, credited deposit IDs stay pairwise distinct (`solana_no_duplicate_deposit_credit`), and `issuedSupply <= navCap` (`solana_batch_cap_bound`, where `depositProofOk` is currently unconstrained).
-  - Fault witness (`found`): Fault 10 (`v1_p0_01_forge_checkpoint_and_accept_unauthenticated_committee`, known and fixed before modeling).
-- **Current Omissions -> v2 Target:** Baseline `VerifierV2.lean` predates PR #530's parent-checkpoint height/authority binding and receipt-to-mint consumption, omits deployed `PFTLFinalityVerifierV1.sol` and `ops/b24-replacement/contracts`, omits runtime `block.chainid` and contract-code checks, and leaves `depositProofOk` unconstrained. v2 mandates aligning the model and Foundry oracle with deployed V2/B24 contracts, binding `depositProofOk`, upgrading single-step height preservation to multi-step reachability, and composing with the three vault packages (Sections 3.2, 4.2, 4.4).
-
-#### `consensus-v2`
-- **Scope & Headline:** Models prepare, precommit, and timeout rules of `crates/ordering_fast/src/consensus_v2.rs`, plus (on `public/main` via PR #624) `CompactVotes.lean` modeling compact consensus votes and BFT safety. Headline: `bft_commit_agreement` (`ConsensusV2/Safety.lean:539`).
-- **Proves / Rules Out (Baseline):**
-  - In a `SystemExecution` with `2q > n + f`, at most `f` faulty validators, and ordered honest steps, two authentic precommit QCs at one height cannot commit conflicting blocks (`bft_commit_agreement`).
-  - Along any `ValidValidatorTrace`, an honest validator signs at most one prepare, precommit, and timeout per round (`honest_prepare_unique`, `honest_precommit_unique`, `honest_timeout_unique`), and `HonestStep` preserves `SafetyInvariant` and `StateMonotone` (`HonestStep.preserves`).
-  - For `n >= 1`, two duplicate-free quorums of size >= `floor(2n/3) + 1` share at least one honest validator when faulty count <= `floor((n-1)/3)` (`bft_quorum_intersection_honest`).
-  - `highestTimeoutQcFixed` selects the top-ranked block with smallest `certId`, extends the legacy selector, succeeds on authentic prepare QCs, and is permutation-invariant (`highestTimeoutQcFixed_some_spec`, `highestTimeoutQcFixed_extends_strict`, `highestTimeoutQcFixed_ok_of_authentic_prepare_qcs`, `highestTimeoutQcFixed_perm`).
-  - Fault witnesses (`found`): Faults 1, 2, and 3 (Section 9).
-- **Current Omissions -> v2 Target:** Baseline omits end-to-end liveness, Fault 2 fix, networking, timers, crash-reboot persistence (`H_rbt`), validator-set changes, and composition with `validator-signer-guard` and `execution-ledger`. v2 closes all of these via `pf-network-semantics`, Fault 2 closure + `GST` liveness, cross-module composition, and the Rust differential oracle (Sections 3.2, 4.1–4.3).
-
-#### `fastpay-v3`
-- **Scope & Headline:** Models legacy and fixed FastPay recovery in `crates/execution/src/owned_transfer_recovery.rs`, plus (on `public/main` via PR #625) `CompactRecovery.lean` (compact recovery, Option D epochs/guards, fee floor). Headline: `certified_payment_cannot_be_cancelled` (`FastPayV3/Attestation.lean:177`).
-- **Proves / Rules Out (Baseline):**
-  - Under `2q > n + f`, <= `f` faulty validators, and the honest vote-and-attestation lock, a rival lock cannot cancel a certified payment (`certified_payment_cannot_be_cancelled`); two overlapping verified certificates must certify the same order and digest (`cross_lane_exclusivity_bft`).
-  - Fenced inputs reject subsequent transfer/unwrap certificates (`fenced_blocks_transfer_cert`, `fenced_blocks_unwrap_cert`); fixed traces preserve pairwise-disjoint fences (`no_conflicting_fences_for_ref`), and cancellation advances live object versions (`cancelled_fence_advances_version`).
-  - Fixed traces conserve total value with nondecreasing burned fees (`traceFixed_conserves`); given eligible ledger and table capacity, `fixed_recovery_confirm_liveness` proves the modeled reveal batch and confirm decision succeed.
-  - Fault witnesses (`found`): Faults 4, 5, and 6 (Section 9).
-- **Current Omissions -> v2 Target:** Baseline assumes rather than models the validator lock table, omits multi-committee rotation, transition from legacy to fixed rules, and network submission/delivery liveness. v2 mandates block-one activation of fixed rules, end-to-end recovery termination under `GST`, and the CI Rust differential oracle (Sections 3.2, 4.3).
-
-#### `navcoin-vault`
-- **Scope & Headline:** Models primary-market arithmetic, route transitions (PR #368), per-source reserve ledger (`superstructure/manifests` PR #478), and (on `public/main` via PR #627) `OptionDAndFeeSchedule.lean` (Option D authority separation and Pillar 07 NAVCoin fee proofs). Headline: `computeBackingCapacityCeil_preserves_invariant` (`NavcoinVault/MarketPolicy.lean:433`).
-- **Proves / Rules Out (Baseline):**
-  - Under `denom > 0` and `redeemMultiplierBps <= 10000 <= issueMultiplierBps`, split redemptions cannot extract rounding profit (`primary_split_redemption_fixed_with_floor_base_value`).
-  - `computeNavFloorWithUnitScale` satisfies the backing invariant (`computeNavFloor_satisfies_backing_invariant`); minting up to `computeBackingCapacityCeilWithUnitScale` preserves backing (`computeBackingCapacityCeil_preserves_invariant`).
-  - Modeled route transitions preserve validity (`steps_preserves_valid`); bridge transitions conserve `authorizedValidSupply` (`bridge_transitions_conserve_authorized_supply`); paused or non-live B23 credits are rejected (`b23_credit_v1_refuses_unless_live`, `not_live_b23_credit_v1_blocks_supply_mint`).
-  - On `superstructure/manifests`: paused routes refuse live-requiring actions (`paused_route_refuses_live_transitions`), four exit actions remain pause-independent (`exit_step_independent_of_liveness`), and `redeemSource` draws solely from the named source principal (`source_redeem_draws_only_on_named_source`).
-  - Fault witnesses (`found`): Faults 7, 8, and 9 (Section 9).
-- **Current Omissions -> v2 Target:** Baseline leaves `SourceLedger` uncomposed with the route model, no modeled mint handler enforces `computeBackingCapacityCeil`, and the single Rust–Lean differential test (`rust_and_lean_agree_on_floor_capacity_and_settlement`, 16,075 arithmetic cases) is `#[ignore]`d and absent from `public/main`. v2 mandates un-ignoring and expanding the oracle to full route/mint/reserve transitions, composing reserve–route–mint backing enforcement, and activating NAVCoin vault safety at block one from genesis (Sections 3.2, 4.2, 4.3).
-
-#### `PFSH02` (Root Mathlib Package)
-- **Scope & Status:** Ten Lean files (2,856 lines, 112 theorems, 122 pinned definitions on `public/main`) formalizing the post-quantum shielded payment security proofs (`docs/security/peel-binius-shielded-pq-payments.md`), covering PFSH02 compressed-oracle bounds and PFSH03 spend-authorization hybrids (`mode3_forge_dichotomy`, `pfsh03_spend_auth_dichotomy`, `theorem5_global_privacy`).
-- **Baseline vs. v2:** Checked in CI on `public/main` via Gate 9 (`scripts/check-lean-formal-proofs --pfsh02`, PR #620) against Mathlib `v4.20.0` pinned at commit `c211948581bde9846a99e32d97a03f0d5307c31e`, still excluded on `superstructure/manifests`. v2 promotes Gate 11 (`lean-pfsh02-mathlib` with `lean4checker --fresh`) to a required branch-protected check across all branches and updates PFSH03 commentary to align with `ML-DSA-87` / root-key spend authorization.
+- **`bridge-finality`** (`v2_inductive_committee_ancestry_soundness`, `BridgeFinality/VerifierV2.lean:855`; expanded on `public/main` via PR #626 `OptionDSolanaAndGenesis.lean` covering Solana Option D root/everyday recipients, #586 genesis binding, and #608 transition exclusivity):
+  - *Proves:* Canonical checkpoint ancestry from anchor under `cfg.valid`, `ProofSound`, `V2Reachable`; receipt and nullifier replay rejection (`v2_no_receipt_replay`, `v2_no_nullifier_replay`); monotone tip height (`v2_tip_height_monotone`); single-step positive checkpoint-height preservation under `CheckpointHeightUnique`; export/refund mutual exclusion (`l1_export_refund_mutual_exclusion`); `BFT_CHECKPOINT` cross-chain supply bound (`allowUnverifiedReplay = false`); Solana deposit-ID uniqueness (`solana_no_duplicate_deposit_credit`) and post-credit cap bound (`solana_batch_cap_bound`, where `depositProofOk` is currently unconstrained). Fault witness: Fault 10 (`PFTLReceiptFinalityVerifierV1.sol`, fixed before modeling).
+  - *Baseline Omissions -> v2 Target:* Baseline `VerifierV2.lean` lags PR #530 parent-height/authority binding and receipt-to-mint consumption, omits the separately deployed USDC finality verifier (`PFTLFinalityVerifierV1.sol`) and B24 replacement contracts (`ops/b24-replacement/contracts`), and omits `block.chainid` and contract-code checks. Addressed by V10 Foundry oracle, V11 Halmos proofs, multi-step height preservation, and Section 4.2 vault composition.
+- **`consensus-v2`** (`bft_commit_agreement`, `ConsensusV2/Safety.lean:539`; expanded on `public/main` via PR #624 `CompactVotes.lean` modeling compact consensus votes and BFT safety):
+  - *Proves:* No conflicting commits at one height in `SystemExecution` (`2q > n + f`, <= `f` faulty); unique prepare/precommit/timeout per honest round (`honest_prepare_unique`, `honest_precommit_unique`, `honest_timeout_unique`); `SafetyInvariant` and `StateMonotone` preservation (`HonestStep.preserves`); BFT quorum intersection (`bft_quorum_intersection_honest`); merged timeout-QC selection, extension, liveness on authentic prepare QCs, and permutation invariance (`highestTimeoutQcFixed_*`). Fault witnesses: Faults 1–3.
+  - *Baseline Omissions -> v2 Target:* Omits end-to-end liveness, Fault 2 fix, crash-reboot persistence (`H_rbt`), validator-set rotation, and composition with `validator-signer-guard` and `execution-ledger`. Addressed by V10–V11 (`sim-crash-fsync`, Aeneas refinement) and Section 4 (`TimedNetwork`, linearizability, `4Δ` post-`GST` liveness).
+- **`fastpay-v3`** (`certified_payment_cannot_be_cancelled`, `FastPayV3/Attestation.lean:177`; expanded on `public/main` via PR #625 `CompactRecovery.lean` modeling compact recovery, Option D authority epochs/guards, and fee floor):
+  - *Proves:* Rival locks cannot cancel certified payments (`certified_payment_cannot_be_cancelled`); overlapping verified certificates match order and digest (`cross_lane_exclusivity_bft`); fenced inputs block transfer/unwrap certs (`fenced_blocks_transfer_cert`, `fenced_blocks_unwrap_cert`); disjoint fences (`no_conflicting_fences_for_ref`) and version advance on cancellation (`cancelled_fence_advances_version`); value conservation with nondecreasing burned fees (`traceFixed_conserves`); local reveal-batch confirmation under eligible ledger/capacity (`fixed_recovery_confirm_liveness`). Fault witnesses: Faults 4–6.
+  - *Baseline Omissions -> v2 Target:* Assumes validator lock table, omits multi-committee rotation and network delivery liveness. Addressed by V10 oracle, V11 Aeneas refinement, and Section 4.3 `T_reveal + 2Δ` liveness target.
+- **`navcoin-vault`** (`computeBackingCapacityCeil_preserves_invariant`, `NavcoinVault/MarketPolicy.lean:433`; expanded on `manifests` via PR #478 per-source reserve ledger, and on `public/main` via PR #627 `OptionDAndFeeSchedule.lean` covering Option D authority separation and Pillar 07 NAVCoin fee schedules):
+  - *Proves:* No split-redemption rounding extraction under corrected floor base-value (`primary_split_redemption_fixed_with_floor_base_value`); NAV floor satisfies backing (`computeNavFloor_satisfies_backing_invariant`); minting within ceiling room preserves backing (`computeBackingCapacityCeil_preserves_invariant`); route validity (`steps_preserves_valid`); bridge authorized-supply conservation (`bridge_transitions_conserve_authorized_supply`); refusal of B23 facility credits (issuer-authorized reserve-backed mints) when paused or non-live (`b23_credit_v1_refuses_unless_live`, `not_live_b23_credit_v1_blocks_supply_mint`); plus on `manifests`, live-transition pause refusal (`paused_route_refuses_live_transitions`), pause-independent exits (`exit_step_independent_of_liveness`), and single-source redemption draws (`source_redeem_draws_only_on_named_source`). Fault witnesses: Faults 7–9.
+  - *Baseline Omissions -> v2 Target:* `SourceLedger` is uncomposed with routes, no modeled mint handler enforces `computeBackingCapacityCeil`, and the 16,075-case arithmetic Rust–Lean test is `#[ignore]`d and absent from `main`. Addressed by V10 full oracle, V11 Aeneas refinement, and Section 4.2 solvency composition.
+- **`PFSH02`** (Mathlib root, 10 files, 2,856 lines, 112 pinned theorems / 122 defs on `public/main`): Formalizes post-quantum shielded payment security games (`docs/security/peel-binius-shielded-pq-payments.md`), covering compressed-oracle bounds and PFSH03 spend-authorization hybrids (`mode3_forge_dichotomy`, `pfsh03_spend_auth_dichotomy`, `theorem5_global_privacy`). Verified in CI on `public/main` (PR #620 script Gate 9), still excluded on `superstructure/manifests`; upgraded to clean-container V12 with V3 enforcement.
 
 ### 8.2 Fourteen Standalone Packages on `superstructure/manifests` (Pending PR #429)
 
-None of the fourteen packages below currently carries a `found` entry (an empty `found` list records no modeled fault witness, not absence of implementation bugs).
+None currently carries a `found` entry (indicating no modeled fault witness, not absence of code defects).
 
-- **`crypto-provider`** (`crates/crypto_provider`; headline `preparedVerify_eq_reference`): Proves cached ML-DSA-65 verification matches `referenceVerify` on a sound <= 64-key cache, key preparation preserves cache bounds (`prepareKey_preserves_sound`), four modeled signing labels are pairwise distinct (`signature_contexts_pairwise_distinct`), and canonical `pf` address parsing rejects non-lowercase variants (`parseCanonicalAddress_rejects_noncanonical`). *Omissions -> v2:* Omits 55 of 59 signing labels, `ML-DSA-87`, and `SLH-DSA-SHA2-256s` root-key custody (Section 4.5).
-- **`debug-shielded-pool`** (`crates/privacy`; headline `spendNote_rejects_reuse_reachable`): Proves successful spends prevent reuse across reachable states, nullifier sets grow monotonically (`reachable_nullifiers_mono`), and accepted migrations preserve well-formedness while lowering unspent balance (`migrateNote_preserves_wf_and_drops_value`). Gate accepts five dev chain IDs (rejecting `postfiat-wan-devnet-2`). *Omissions -> v2:* Omits production Orchard pool accounting, per-asset separation, and partial-mint failure.
-- **`dex-orderbook`** (`crates/execution/src/fees_offer_planning.rs`; headline `fillOffer_preserves_wf_and_price`): Proves accepted fills preserve well-formedness, original quantity bounds, pre-fill remaining price ratio, and model-only maker balances; accepted cancellations conserve model-only `spendable + locked` and block an immediate subsequent fill or cancel (`cancelOffer_conserves_funds_and_blocks_reuse`). *Omissions -> v2:* Upgrade immediate-post-state cancellation check to multi-step reachable traces and factor model-only `locked` balance into a ghost-erasure wrapper (Section 4.4).
-- **`execution-ledger`** (`crates/execution`; headline `transfer_conserves_supply`): Proves plain PFT transfers conserve balances plus model-only burned fees, reject under-funded senders (`transfer_rejects_insufficient_funds`), preserve the 10-atom account reserve (historical fee collector at zero reserve), reject immediate transfer/fee-claim replay, and prevent double-claiming `tec_` fees (`fee_claim_tec_never_double_claimed`). *Omissions -> v2:* Upgrade immediate-post-state replay proofs to multi-step traces, prove ghost erasure for `burned`, specify a storage-independent trace interpreter for `crates/state_engine`, and add root-key/guard transitions + CI differential oracle (Sections 3.2, 4.4, 4.5).
-- **`fastswap-model`** (`crates/fastswap_model`; headline `fastswap_no_conflicting_effects_qcs`): Proves in a single-committee model (`n >= 4`, <= `faultTolerance n` Byzantine) that competing swaps cannot both obtain effects QCs, a swap cannot hold both confirm and cancel QCs (`fastswap_reachable_no_conflicting_decision_qcs`), and effects QCs require a confirm QC (`fastswap_effects_requires_confirm`). *Omissions -> v2:* Add crash-reboot persistence (`H_rbt`), bounded swap-completion/abort liveness under `GST`, compact vote schemes, and execution-crate parity (Sections 4.1, 4.3, 4.5).
-- **`identity-flags`** (`docs/specs/identity-flag-pipeline-spec-20261023.md`; headline `flag_requires_admissible_model_and_strict_profile_failure`): Proves `.flag` output requires a present packet, non-voided round, identical non-empty primary/secondary owner bytes, model class `.flag`, and `strictProfileNotMet = true`; proves divergent/missing/empty owner bytes and met strict profiles yield `.clear`; proves shadow mode and incumbents never trigger seat holds. *Omissions -> v2:* Models the written spec only; pipeline code and four-run replay remain outside scope until pipeline code is pinned in `[sources]`.
-- **`message-protocol`** (`docs/specs/message-protocol-v1.md` and `wallet-proxy`; headline `signingPreimage_injective`): Proves `validPointerFlags` enforces mutually exclusive private/public/sealed visibility bits, bounded signing preimages (< 2^32 lengths) are injective, and sealed wraps require an empty recipient-account field (`sealed_wrap_hides_recipient_account`). *Omissions -> v2:* Omits JavaScript recipient-entry size checks, wire encoding, encryption/signatures, and badge rules.
-- **`navcoin-reserve-proofs`** (`crates/nav_reserve_protocol`, `crates/pftl_uniswap_proofs`, `crates/ordering_fast`; headline `quorumThresholdNat_gt_two_thirds`): Proves `overlayTotal` nonzero/u64-fit iff characterization (`overlayTotal_eq_some_iff`), rejects excess overlay deductions (`packetProofNetAssets_refuses_excess`), refuses below-quorum vote counts (`qcVoteCountAccepted_below_quorum_refused`), enforces 1–64 committee and <= 64 ancestry bounds (`witnessBoundsOk_bounds`), and characterizes spread bounds (`10000 <= issue <= 10500`, `9500 <= redeem <= 10000`). *Omissions -> v2:* Compose with `navcoin-vault` and `bridge-finality` (Section 4.2) and bind SP1 receipt field equalities.
-- **`network-framing`** (`crates/network`; headline `verify_binds_domain_and_payload`): Under `EqualLenPayloadHashInjective`, proves verified frames bind domain and payload, `buildPeers` produces duplicate-free `(host, port)` assignments (`buildPeers_nodup_host_ports`), and `applyFaultPlan` delivers only input messages (`applyFaultPlan_no_fabrication`). *Omissions -> v2:* Explicitly bound SHA3-384 and TCP wire framing inside Layer 3 Shim TCB (Section 5.1).
-- **`pft-lock`** (`PFTLockV1.sol`; headline `releaseTokens_preserves_valid_and_marks_consumed`): Proves accepted `releaseTokens` preserves `LockState.Valid` (`totalReleased <= totalLocked`, `tokenBalance >= totalLocked - totalReleased`) and prevents commitment replay across reachable states (`releaseTokens_rejects_replay_reachable`). *Omissions -> v2:* Replace `proofOk : Bool` with typed `VerifiedReceipt` composed with `bridge-finality` (Section 4.2).
-- **`pfusdc-vault`** (`ERC20BridgeVaultV2.sol`; headline `depositV2_rejects_replay_reachable`): Proves deposit replay rejection across reachable states, paused deposit blocking (`paused_blocks_deposit`), and owner-only pause control (`setPaused_rejects_non_owner`). *Omissions -> v2:* Factor model-only ghost-ledger identity into a ghost-erasure wrapper (Section 4.4) and compose with `bridge-finality` to bind pfUSDC circulating supply to vault backing (Section 4.2).
-- **`validator-signer-guard`** (`crates/node/src/validator_signer_guard.rs`; headline `guard_no_double_sign_reachable`): Proves no conflicting digests are allowed for the same family/height/view across `GuardReachable` states, rejects below-floor heights, regressions, wrong domains, and poisoned states, bounds advance refill (8 steps/sec, cap 28,800), and bounds family-table size (<= 512). *Omissions -> v2:* Add Rust cross-phase checks, `CRASH`/`REBOOT(H_rbt)` durable persistence proofs, and compositional link to `consensus-v2` (Sections 4.1–4.2).
-- **`wallet-proxy-safety`** (`wallet-proxy/server.js`; headline `post_unclassified_requires_auth`): Proves unlisted POST paths and JSON-RPC methods require auth, non-loopback exposure requires tokens and allowed origins (`nonloopback_requires_tokens_and_origins`), local sessions require loopback host/remote plus `same-origin`, admission preserves validity (`admission_preserves_valid`), and outbox rejects conflicting pending certificate IDs (`enqueue_rejects_pending_conflict`). *Omissions -> v2:* Add outbox compaction and durable disk persistence under `H_rbt` (Section 4.1).
-- **`weth-vault`** (`WETHBridgeVaultL1.sol`; headline `depositAtoms_preserves_valid_and_marks_seen`): Proves accepted deposits and direct transfers preserve `WethVaultState.Valid` (`totalObligations <= u64::MAX`, `wethBalance >= totalObligations * 10^9` wei), paused states block deposits/withdrawals, and pause control is owner-only. *Omissions -> v2:* Replace `proofOk : Bool` with typed `VerifiedReceipt` composed with `bridge-finality` (Section 4.2).
+- **`crypto-provider`** (`crates/crypto_provider`; `preparedVerify_eq_reference`): Proves cached ML-DSA-65 verification equals `referenceVerify` on a sound <= 64-key cache, cache preservation, pairwise distinctness of 4 signing labels, and rejection of non-lowercase `pf` addresses. *v2 Target:* Cover remaining 55 of 59 labels, `ML-DSA-87`, and `SLH-DSA-SHA2-256s` root-key custody (Section 4.4).
+- **`debug-shielded-pool`** (`crates/privacy`; `spendNote_rejects_reuse_reachable`): Proves no note reuse after spend across reachable states, monotone nullifier sets, and well-formed migration lowering unspent balance. Gate accepts five dev chain IDs (rejecting `postfiat-wan-devnet-2`). *v2 Target:* Orchard pool accounting and per-asset separation remain out of scope unless attached separately.
+- **`dex-orderbook`** (`crates/execution/src/fees_offer_planning.rs`; `fillOffer_preserves_wf_and_price`): Proves accepted fills preserve well-formedness, original quantity bounds, pre-fill remaining price ratio, and model-only maker balances; cancellations conserve model-only `spendable + locked` and block immediate fill/cancel. *v2 Target:* Multi-step cancellation trace proof and `GhostVST` erasure for `locked`.
+- **`execution-ledger`** (`crates/execution`; `transfer_conserves_supply`): Proves plain PFT transfers conserve balances plus model-only burned fees, reject insufficient funds, preserve 10-atom reserves (historical fee collector at zero reserve), reject immediate transfer/fee-claim replay, and prevent double-claiming `tec_` fees. *v2 Target:* `crates/state_engine` trace model + V10 oracle, multi-step replay proofs, `GhostVST` erasure for `burned`, and V11 Aeneas block-apply refinement.
+- **`fastswap-model`** (`crates/fastswap_model`; `fastswap_no_conflicting_effects_qcs`): Proves in a single-committee model (`n >= 4`, <= `faultTolerance n` Byzantine) that competing swaps cannot both obtain effects QCs, no swap holds both confirm and cancel QCs, and effects QCs require a confirm QC. *v2 Target:* V10 differential oracle, durable crash-reboot proofs with authenticated deduplication matched in code, and `T_swap_expiry + 2Δ` liveness.
+- **`identity-flags`** (`docs/specs/identity-flag-pipeline-spec-20261023.md`; `flag_requires_admissible_model_and_strict_profile_failure`): Proves `.flag` requires present packet, non-voided round, identical non-empty primary/secondary owner bytes, model class `.flag`, and `strictProfileNotMet = true`; divergent/missing/empty owner bytes or met strict profile yield `.clear`; shadow mode and incumbents never trigger seat holds. *v2 Target:* Pin pipeline code in `[sources]` when code modeling begins.
+- **`message-protocol`** (`docs/specs/message-protocol-v1.md`, `wallet-proxy`; `signingPreimage_injective`): Proves `validPointerFlags` enforces mutually exclusive private/public/sealed bits, bounded signing preimages (< 2^32 lengths) are injective, and sealed wraps hide recipient accounts. *v2 Target:* Pin JS envelope validation paths in `[sources]`.
+- **`navcoin-reserve-proofs`** (`crates/nav_reserve_protocol`, `crates/pftl_uniswap_proofs`, `crates/ordering_fast`; `quorumThresholdNat_gt_two_thirds`): Proves `overlayTotal` nonzero/u64-fit iff characterization, rejects excess overlay deductions, refuses below-quorum vote counts, enforces 1–64 committee and <= 64 ancestry bounds, and bounds spreads (`10000 <= issue <= 10500`, `9500 <= redeem <= 10000`). *v2 Target:* V10 oracle and Section 4.2 composition with `navcoin-vault` and `bridge-finality`.
+- **`network-framing`** (`crates/network`; `verify_binds_domain_and_payload`): Under `EqualLenPayloadHashInjective`, proves verified frames bind domain and payload, `buildPeers` assigns duplicate-free `(host, port)` pairs, and `applyFaultPlan` fabricates no messages. *v2 Target:* Bound SHA3-384 and TCP wire encoding explicitly in TCB Layer 3.
+- **`pft-lock`** (`PFTLockV1.sol`; `releaseTokens_preserves_valid_and_marks_consumed`): Proves accepted `releaseTokens` preserves `LockState.Valid` (`totalReleased <= totalLocked`, `tokenBalance >= totalLocked - totalReleased`) and rejects commitment replay across reachable states. *v2 Target:* `VerifiedReceipt` composition, V10 Foundry oracle, and V11 Halmos proof.
+- **`pfusdc-vault`** (`ERC20BridgeVaultV2.sol`; `depositV2_rejects_replay_reachable`): Proves deposit replay rejection across reachable states, paused deposit blocking, and owner-only pause changes. *v2 Target:* `GhostVST` erasure for ghost-ledger identity, `VerifiedReceipt` composition, V10 Foundry oracle, and V11 Halmos proof.
+- **`validator-signer-guard`** (`crates/node/src/validator_signer_guard.rs`; `guard_no_double_sign_reachable`): Proves no conflicting digests for the same family/height/view across `GuardReachable` states, rejects below-floor heights, regressions, wrong domains, and poisoned states, bounds advance refill (8 steps/sec, cap 28,800), and caps family table at 512 entries. *v2 Target:* V10 Rust oracle + `sim-crash-fsync`, V11 Aeneas refinement, cross-phase checks, `H_rbt` crash-reboot proofs, and Consensus composition.
+- **`wallet-proxy-safety`** (`wallet-proxy/server.js`; `post_unclassified_requires_auth`): Proves unlisted POST paths and JSON-RPC methods require auth, non-loopback exposure requires tokens and allowed origins, local sessions require loopback host/remote + `same-origin`, admission preserves validity, and outbox rejects conflicting pending certificate IDs. *v2 Target:* Model outbox compaction and durable persistence under `H_rbt`.
+- **`weth-vault`** (`WETHBridgeVaultL1.sol`; `depositAtoms_preserves_valid_and_marks_seen`): Proves accepted deposits and direct transfers preserve `WethVaultState.Valid` (`totalObligations <= u64::MAX`, `wethBalance >= totalObligations * 10^9` wei), paused states block deposits/withdrawals, and pause control is owner-only. *v2 Target:* `VerifiedReceipt` composition, V10 Foundry oracle, and V11 Halmos proof.
 
 ---
 
-## 9. The Ten Modeled Fault Cases, Activation Schedule, and Worked Examples
+## 9. The Ten Modeled Fault Cases and Worked Quantitative Examples
 
 ### 9.1 Ten Modeled Fault Cases
 
-"In `v0.5.0-devnet2`" refers to release tag `9f04bf2a2` (2026-11-28, identified in the dated devnet observations). Fault 3 and Fault 10 were fixed before their Lean models existed; the remaining eight were modeled alongside or prior to PRs #366–#368.
+"Fix in `v0.5.0-devnet2`" refers to release tag `9f04bf2a2` (2026-11-28). Faults 3 and 10 were fixed before modeling; the remaining eight were modeled alongside or prior to PRs #366–#368.
 
-| # | Package | Modeled Fault | Witness Theorem | Implementation Fix & v2 Normative Schedule | In `v0.5.0-devnet2` | Rust / Foundry Regression Test |
+| # | Package | Modeled Fault | Witness Theorem | Fix & Verification Precondition | Fix in `v0.5.0-devnet2` | Regression Test |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | `consensus-v2` | Released `Strict` timeout selector stalls on split same-block subset QCs (all 5 quorums in 4-validator example fail) and is vote-order dependent. | `bug1_every_quorum_deadlocks_highestTimeoutQc`, `bug1_highestTimeoutQc_order_dependent` | PR #367 (`consensus_v2_timeout_qc_merge_activation_height`). **v2 Mandatory:** `height = 1` at genesis (matching SP1 guest `MergeSameBlock` from height 1). | Absent (G-H1 live risk on legacy chain) | `faulty_leader_with_two_subset_qcs_for_one_block_stalls_only_before_activation_n4` |
-| 2 | `consensus-v2` | Validator times out and still precommits in the same view, rejecting the next view's fresh proposal and stalling the next view without a general delay bound. | `bug2_timeout_then_precommit_stalls_next_view` | Baseline kept open (Issue #375). **v2 Mandatory:** Prohibit same-view precommit after local timeout and prove bounded post-`GST` progress (Section 4.3). | Behavior present | `timeout_then_same_view_precommit_costs_one_view_then_commits_n4` |
-| 3 | `consensus-v2` | Spent view-0 proposer slots (heights 1701, 1707) and next-view reproposal check-order defect blocking required reproposal. | `pre_fix_reproposal_burns_vote_lock` | Commits `eb0981e71`, `f684e216a` (2026-11-20), active unconditionally. | Fixed in release | `a_spent_view_is_reported_before_a_required_reproposal` |
-| 4 | `fastpay-v3` | Rival order cancels an already-certified payment without validator cancel attestations. | `live_cross_lock_cancellation_exploit`, `live_cross_lock_cancel_before_reveal_window` | PR #366 (`fastpay_recovery_v2_activation_height`). **v2 Mandatory:** `height = 1` at genesis. | Absent | `timing_attack_shadow_cancel_is_refused_after_activation`, `revealed_certificate_blocks_cross_lock_cancel` |
-| 5 | `fastpay-v3` | Two valid signer-subset certificates for one payment freeze recovery (`invalidRecovery`). | `live_multisubset_reveal_deadlock_6v`, `live_multisubset_reveal_deadlock_general` | PR #366 (`fastpay_recovery_v2_activation_height`). **v2 Mandatory:** `height = 1` at genesis. | Absent | `two_quorum_subsets_deadlock_before_activation_and_confirm_after` |
-| 6 | `fastpay-v3` | Duplicate reveal rejected when reveal table is at capacity before deduplication. | `live_capacity_check_before_dedup_bug` | PR #366 (`fastpay_recovery_v2_activation_height`). **v2 Mandatory:** `height = 1` at genesis. | Absent | `duplicate_reveal_at_full_table` |
-| 7 | `navcoin-vault` | Split 1-atom redemptions extract up to 1 extra settlement atom per redemption via ceiling rounding. | `primary_split_redemption_par_extracts_profit` | PR #368 (`navcoin_vault_safety_v1_activation_height`). **v2 Mandatory:** Code change enabling `height = 1` at genesis without governance amendment (Section 4.3). | Absent | `split_redemption_cannot_extract_rounding_atoms_after_activation` |
-| 8 | `navcoin-vault` | Floor-rounded published backing capacity overstates safe mint room by up to ~`unit_scale / nav_floor` atoms. | `computeBackingCapacity_floor_violates_invariant_default_scale` | PR #368 (`navcoin_vault_safety_v1_activation_height`) + v2 mint-handler composition (Section 4.2). **v2 Mandatory:** `height = 1` at genesis. | Absent | `compute_backing_capacity_never_violates_post_mint_invariant` |
-| 9 | `navcoin-vault` | Authorized issuer can execute B23 facility credit into a paused route. | `paused_b23_credit_mints_supply_counterexample` | PR #368 (`navcoin_vault_safety_v1_activation_height`). **v2 Mandatory:** `height = 1` at genesis. | Absent | `b23_mint_route_rule_follows_activation_height` |
-| 10 | `bridge-finality` | V1 Ethereum receipt verifier (`PFTLReceiptFinalityVerifierV1.sol`) accepts a receipt from an unauthenticated committee. | `v1_p0_01_forge_checkpoint_and_accept_unauthenticated_committee` | V2 contract (`5806f08ad`, 2026-11-11) + PR #530 hardening. **v2 Mandatory:** Deploy audited V2/B24 contracts and bind Foundry oracle (Section 3.2). | V2 source present (audit noted legacy deployed verifier) | `testRejectsMadeUpCommittee` (Foundry) |
+| 1 | `consensus-v2` | Released `Strict` timeout selector stalls on split same-block subset QCs (all 5 quorums in 4-validator example fail) and is vote-order dependent. | `bug1_every_quorum_deadlocks_highestTimeoutQc`, `bug1_highestTimeoutQc_order_dependent` | PR #367 (`consensus_v2_timeout_qc_merge_activation_height`). Precondition: `height = 1` at genesis (matching SP1 guest `MergeSameBlock`). | No (legacy halt risk) | `faulty_leader_with_two_subset_qcs_for_one_block_stalls_only_before_activation_n4` |
+| 2 | `consensus-v2` | Validator times out then still precommits in the same view, rejecting the next view's fresh proposal with no proved delay bound. | `bug2_timeout_then_precommit_stalls_next_view` | Baseline open (Issue #375). Precondition: prohibit same-view precommit after timeout; prove `4Δ` post-`GST` commit target. | No (stall present) | `timeout_then_same_view_precommit_costs_one_view_then_commits_n4` |
+| 3 | `consensus-v2` | Spent view-0 proposer slots (heights 1701, 1707) and next-view reproposal check-order defect blocking required reproposal. | `pre_fix_reproposal_burns_vote_lock` | Commits `eb0981e71`, `f684e216a` (2026-11-20), active unconditionally. | Yes | `a_spent_view_is_reported_before_a_required_reproposal` |
+| 4 | `fastpay-v3` | Rival order cancels an already-certified payment without validator cancel attestations. | `live_cross_lock_cancellation_exploit`, `live_cross_lock_cancel_before_reveal_window` | PR #366 (`fastpay_recovery_v2_activation_height`). Precondition: `height = 1` at genesis. | No | `timing_attack_shadow_cancel_is_refused_after_activation`, `revealed_certificate_blocks_cross_lock_cancel` |
+| 5 | `fastpay-v3` | Two valid signer-subset certificates for one payment freeze recovery (`invalidRecovery`). | `live_multisubset_reveal_deadlock_6v`, `live_multisubset_reveal_deadlock_general` | PR #366 (`fastpay_recovery_v2_activation_height`). Precondition: `height = 1` at genesis. | No | `two_quorum_subsets_deadlock_before_activation_and_confirm_after` |
+| 6 | `fastpay-v3` | Duplicate reveal rejected when reveal table is at capacity before deduplication. | `live_capacity_check_before_dedup_bug` | PR #366 (`fastpay_recovery_v2_activation_height`). Precondition: `height = 1` at genesis. | No | `duplicate_reveal_at_full_table` |
+| 7 | `navcoin-vault` | Split 1-atom redemptions extract up to 1 extra settlement atom per redemption via ceiling rounding. | `primary_split_redemption_par_extracts_profit` | PR #368 (`navcoin_vault_safety_v1_activation_height`). Precondition: genesis `height = 1` activation without governance amendment. | No | `split_redemption_cannot_extract_rounding_atoms_after_activation` |
+| 8 | `navcoin-vault` | Floor-rounded published backing capacity overstates safe mint room by up to ~`unit_scale / nav_floor` atoms. | `computeBackingCapacity_floor_violates_invariant_default_scale` | PR #368 + mint-handler backing composition. Precondition: `height = 1` at genesis. | No | `compute_backing_capacity_never_violates_post_mint_invariant` |
+| 9 | `navcoin-vault` | Authorized issuer executes B23 facility credit into a paused route. | `paused_b23_credit_mints_supply_counterexample` | PR #368 (`navcoin_vault_safety_v1_activation_height`). Precondition: `height = 1` at genesis. | No | `b23_mint_route_rule_follows_activation_height` |
+| 10 | `bridge-finality` | V1 Ethereum receipt verifier (`PFTLReceiptFinalityVerifierV1.sol`) accepts a receipt from an unauthenticated committee. | `v1_p0_01_forge_checkpoint_and_accept_unauthenticated_committee` | V2 contract (`5806f08ad`, 2026-11-11) + PR #530 hardening. Precondition: bind Foundry oracle to deployed V2/B24 contracts. | Yes (V2 source present; audit noted separate `PFTLFinalityVerifierV1.sol` deployed for USDC) | `testRejectsMadeUpCommittee` (Foundry) |
 
 ### 9.2 Worked Quantitative Examples
 
-**NAVCoin Published Mint Room (Fault 8):** Given assets `A = 100,000,000` (`usd_e8`), supply `S = 999,999,999,999,999,999` atoms, floor `F = 100,000,000`, and unit scale `U = 10^18`:
-- `capacity_legacy 100000000 999999999999999999 100000000 1000000000000000000` -> `ok 99999999 1 10000000000` (falsely publishes 10,000,000,000 atoms of room when exact safe room is 1 atom; minting 2 atoms breaks the backing invariant).
-- `capacity_ceil 100000000 999999999999999999 100000000 1000000000000000000` -> `ok 100000000 0 0` (conservatively preserves backing). Zero floor (`capacity_ceil 100000000 1000 0 1000000000000000000`) returns `err`.
-
-**NAVCoin Split-Redemption Rounding (Fault 7):** With NAV per unit `1,000,001`, denominator `1,000,000`, and par multipliers (`10,000` bps):
-- Subscribing 100 atoms (`base_ceil 100 1000001 1000000`) costs `101`.
-- Under the legacy rule (`base_ceil 1 1000001 1000000`), redeeming 1 atom pays `2` (100 single-atom redemptions extract `200` against `101` paid).
-- Under the corrected rule (`base_floor 1 1000001 1000000`), redeeming 1 atom pays `1` (100 single-atom redemptions pay `100 <= 101`).
-- Baseline arithmetic sweep (`rust_and_lean_agree_on_floor_capacity_and_settlement`, run locally 2026-12-06): **16,075 total cases** (2,005 NAV floor + 4,008 capacity + 6,054 settlement base value + 4,008 multiplier steps) = **14,488 exact matches + 769 intermediate `u128` overflows + 818 result-width refusals above `u64::MAX`** (with 1,470 of the 6,054 settlement cases exercising the legacy NAV alias scale).
-
-**Consensus v2 Quorum & Timeout Merge (Fault 1):** With `q = floor(2n/3) + 1` and `f = floor((n-1)/3)`, `n = 4` gives `q = 3, f = 1` and `n = 6` gives `q = 5, f = 1`; any two quorums intersect in >= `f + 1` validators (at least one honest). When four validators hold two subset prepare QCs `{0,1,2}` and `{0,1,3}` for one block, `consensus_v2_check` step 5 confirms all 5 quorum-sized lists (four 3-of-4 and one 4-of-4) fail under the legacy selector and resolve deterministically to `ref1` under `highestTimeoutQcFixed`.
-
-**FastPay v3 Multi-Subset Recovery (Faults 4–5):** With `n = 6, q = 5`, one payment admits 7 valid quorum signer sets (six 5-of-6 and one 6-of-6). `fastpay_v3_check` demonstrates that legacy rules store 2 reveals for one `lock_id` and abort with `.invalidRecovery`, whereas fixed rules collapse all 7 signer subsets into 1 reveal entry, reject rival-lock cancellation with `.insufficientQuorum 0 5`, and conserve total value (`600`) across the end-to-end trace as burned fees rise from `0` to `3`.
+- **NAVCoin Published Mint Room (Fault 8):** Output tuple is `(required_backing_usd_e8, room_usd_e8, room_atoms)`. With assets `A = 100,000,000` (`usd_e8`), supply `S = 999,999,999,999,999,999` atoms, floor `F = 100,000,000`, and unit scale `U = 10^18`: `capacity_legacy` returns `ok (99999999, 1, 10000000000)`—falsely publishing 10,000,000,000 atoms when exact safe room is 1 atom (minting 2 atoms breaks backing). By contrast, `capacity_ceil` returns `ok (100000000, 0, 0)`—rounding required backing up by 1 `usd_e8` unit so published room is conservatively `0` rather than risking an underbacked mint. Zero floor (`F = 0`) returns `err`.
+- **NAVCoin Split-Redemption Rounding (Fault 7):** With NAV per unit `1,000,001`, denominator `1,000,000`, and par multipliers (`10,000` bps): subscribing 100 atoms (`base_ceil`) costs `101`. Under legacy `base_ceil`, redeeming 1 atom pays `2` (100 redemptions extract `200 > 101`); under corrected `base_floor`, redeeming 1 atom pays `1` (100 redemptions pay `100 <= 101`). Local baseline sweep (`rust_and_lean_agree_on_floor_capacity_and_settlement`, 2026-12-06): **16,075 cases** (2,005 NAV floor + 4,008 capacity + 6,054 settlement base value + 4,008 multiplier steps) = **14,488 exact matches + 769 intermediate `u128` overflows + 818 result-width refusals above `u64::MAX`** (with 1,470 of the 6,054 settlement cases using the legacy NAV alias scale).
+- **Consensus v2 Quorum & Timeout Merge (Fault 1):** With `q = floor(2n/3) + 1` and `f = floor((n-1)/3)`, `n = 4` gives `q = 3, f = 1` and `n = 6` gives `q = 5, f = 1`; any two quorums intersect in >= `f + 1` validators (at least one honest). With four validators holding subset prepare QCs `{0,1,2}` and `{0,1,3}` for one block, `consensus_v2_check` step 5 confirms all 5 quorums fail under the legacy selector and resolve to `ref1` under `highestTimeoutQcFixed`.
+- **FastPay v3 Multi-Subset Recovery (Faults 4–5):** With `n = 6, q = 5`, one payment admits 7 quorum signer sets (six 5-of-6 and one 6-of-6). `fastpay_v3_check` shows legacy rules store 2 reveals for one `lock_id` and abort with `.invalidRecovery`, while fixed rules collapse all 7 subsets into 1 reveal entry, reject rival-lock cancellation with `.insufficientQuorum 0 5`, and conserve total value (`600`) as burned fees rise from `0` to `3`.
 
 ---
 
@@ -479,14 +486,14 @@ None of the fourteen packages below currently carries a `found` entry (an empty 
 
 ### 10.1 Audit of the 2026-11-30 Published Posts
 
-Two blog posts published on 2026-11-30—[Lean Verification on Post Fiat](https://postfiat.org/blog/lean-verification-on-post-fiat/) and [A Hands-On Lean 4 Tutorial for Blockchain Engineers](https://postfiat.org/blog/hands-on-lean-4-tutorial-for-blockchain-engineers/)—correctly describe Lean 4.20.0 zero-dependency compilation and the distinction between models and code, yet diverge from repository reality on six material points that must be corrected or superseded under Section 3.3:
+Two blog posts published on 2026-11-30—[Lean Verification on Post Fiat](https://postfiat.org/blog/lean-verification-on-post-fiat/) and [A Hands-On Lean 4 Tutorial for Blockchain Engineers](https://postfiat.org/blog/hands-on-lean-4-tutorial-for-blockchain-engineers/)—correctly describe Lean 4.20.0 zero-dependency compilation and the model-vs-code boundary, yet diverge from the repository on six points requiring an errata banner (Section 3.3):
 
 | Published Claim (2026-11-30) | Verified Repository Reality |
 | --- | --- |
-| Four `--oracle` suites (`lean_navcoin_oracle.rs`, `lean_consensus_v2_oracle.rs`, `lean_fastpay_v3_oracle.rs`, `LeanBridgeFinalityOracle.t.sol`) exist and pass with zero disagreements (repeated in tutorial). | None of the four files exists on `public/main` or `public/superstructure/manifests`; no `Main.lean` implements `--oracle` yet. Only one `#[ignore]`d NAVCoin arithmetic test exists on `superstructure/manifests`. Normative v2 Gate G10 mandates building and running all five suites in CI. |
-| CI disallows custom `leanOptions`. | `check_lakefile` allows six named options plus `linter.*` (and currently omits value validation, closed by v2 Gate G3). |
-| `lean-check.toml` pins theorem names only. | Since PR #426 (2026-12-01), it pins canonical SHA-256 digests of statements and reachable definitions (extended to executable definitions in v2 Gate G9). |
-| Theorem `systemExecution_4v_commit_witness` proves consensus non-vacuity. | That name does not exist; the pinned witnesses are `systemExecution_nonvacuous_commit_f0` and `systemExecution_nonvacuous_commit_f1`. |
+| Four `--oracle` suites (`lean_navcoin_oracle.rs`, `lean_consensus_v2_oracle.rs`, `lean_fastpay_v3_oracle.rs`, `LeanBridgeFinalityOracle.t.sol`) exist and pass with zero disagreements (repeated in tutorial). | None of the four files exists on `public/main` or `public/superstructure/manifests`; no `Main.lean` implements `--oracle` yet. Only one `#[ignore]`d NAVCoin arithmetic test exists on `superstructure/manifests`. V10 mandates building and running all core suites in CI. |
+| CI disallows custom `leanOptions`. | `check_lakefile` allows six named options plus `linter.*` (tightened to `linter.* = true` with heartbeat caps under V3). |
+| `lean-check.toml` pins theorem names only. | Since PR #426 (2026-12-01), it pins canonical SHA-256 digests of statements and reachable definitions (extended to `Prop`-`def`s and `[executable_definitions]` under V9). |
+| Theorem `systemExecution_4v_commit_witness` proves consensus non-vacuity. | That name does not exist; pinned witnesses are `systemExecution_nonvacuous_commit_f0` and `systemExecution_nonvacuous_commit_f1`. |
 | `ProofSound` includes checkpoint-height uniqueness. | Height uniqueness is a separate hypothesis (`CheckpointHeightUnique`) in `bridge-finality`. |
 | Checking an overlapping revealed certificate alone stops cancellation. | Cancelling an unrevealed conflicting order requires a quorum of validator attestations. |
 
@@ -500,5 +507,5 @@ Two blog posts published on 2026-11-30—[Lean Verification on Post Fiat](https:
 | 2026-11-28 | Release `v0.5.0-devnet2` cut (contains PFSH02; predates checker and PRs #366–#368). | `9f04bf2a2` |
 | 2026-11-30 – 12-02 | Checker, workflow, SHA-256 fingerprints (#426), `CODEOWNERS`, 4 `main` packages (#366–#368), and 14 `superstructure/manifests` packages (#429) added. | `816b6fa34`, `b1f5eb74d`, `52a15182a`, `ad33891d7` |
 | 2026-12-05 – 12-06 | PRs #530 (`VerifierV2`), #547 (compact votes), #554 (`crates/state_engine`), and #557 (workflow concurrency) land on `main`; Formal Proofs Spec v1 written and fact-checked across three revisions. | `6f5704560`, `f69d2a8cb`, `3e0eeaffd`, PR #563 |
-| 2026-12-08 | PR #620 lands Gate 9 (`PFSH02` Mathlib CI), Gate 10 (`allow = []` lock + expanded `CODEOWNERS`), and Gate 12 (`[sources]` drift warn); PRs #624–#627 add compact votes, compact recovery, Option D Solana/genesis, and NAVCoin Option D proofs on `public/main`. | `2d80c1a98`, `4ebc34000`, `fe2dd7efb`, `a731e5a67`, `b8f99db3d` |
-| 2026-12-09 | **Formal Proofs Specification v2:** Eliminates deferred founder option menus; commits decisively to CI differential refinement oracles, Verdi-style crash-reboot/network semantics, cross-module composition, block-one genesis activation, Fault 2 closure + `GST` liveness, strict drift/linter/fresh-replay gates, and branch protection; separates normative target (Part I) from verified as-built baseline (Part II). | This document (`docs/formal-proofs-v2-conformance`) |
+| 2026-12-08 | PR #620 lands script Gates 9 (`PFSH02` Mathlib CI), 10 (`allow = []` + expanded `CODEOWNERS`), and 12 (`[sources]` drift warn); PRs #624–#627 add compact votes, compact recovery, Option D Solana/genesis, and NAVCoin Option D proofs on `public/main`. | `2d80c1a98`, `4ebc34000`, `fe2dd7efb`, `a731e5a67`, `b8f99db3d` |
+| 2026-12-09 | **Formal Proofs Specification v2:** Establishes rules V1–V15 across four milestone-gated phases (0, 1, 2a, 2b) enforced by `scripts/check-release-gate` against `release-gate.toml`; pairs Tier 1 differential conformance oracles and crash-before-fsync simulation across 11 modules with Tier 2 single-kernel Aeneas -> Lean 4 refinement (5 Rust kernels) and locally pinned Halmos symbolic EVM verification (5 Solidity contracts, zero cloud prover); defines `formal/lean/pf-network-semantics/` (`GhostVST` and `TimedNetwork` with `H_rbt`), cross-module solvency/supply/linearizability contracts, hop-count post-`GST` liveness targets, 23-token macro-tower scan, clean-container `PFSH02`, and pinned `nanoda_lib` export checking. | This document (`docs/formal-proofs-v2-conformance`) |
