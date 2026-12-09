@@ -146,6 +146,29 @@ pub fn validate_state_file_value_size<T: Serialize + ?Sized>(
     validate_state_file_lengths(label, counter.bytes, counter.bytes, MAX_STATE_FILE_BYTES)
 }
 
+/// Room kept below [`MAX_STATE_FILE_BYTES`] for the growth of blocks that are
+/// already being built. A block carries at most 1 MiB of transaction payload.
+pub const STATE_GROWTH_HEADROOM_BYTES: u64 = 32 * 1024 * 1024;
+
+/// The exact size the whole-file bound of [`PreparedLedger`] is checked
+/// against: the legacy pretty encoding plus its integrity trailer. The value
+/// is counted, never allocated.
+pub fn ledger_state_file_bytes(ledger: &LedgerState) -> io::Result<u64> {
+    let mut counter = SerializedSizeCounter::default();
+    serde_json::to_writer_pretty(&mut counter, ledger).map_err(invalid_data)?;
+    Ok(counter
+        .bytes
+        .saturating_add((FILE_MAC_MARKER.len() + 2 * MAC_BYTES + 2) as u64))
+}
+
+/// Whether a ledger of `state_bytes` has entered the headroom below `limit`,
+/// where only transactions that do not grow the state may still be admitted.
+/// A ledger above the limit itself cannot be proposed at all, so the
+/// headroom is what keeps block production alive.
+pub fn state_growth_headroom_exhausted(state_bytes: u64, limit: u64) -> bool {
+    state_bytes > limit.saturating_sub(STATE_GROWTH_HEADROOM_BYTES.min(limit / 8))
+}
+
 #[derive(Debug, Clone)]
 pub struct NodeStore {
     data_dir: PathBuf,

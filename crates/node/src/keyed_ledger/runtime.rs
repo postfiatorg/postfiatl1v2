@@ -86,6 +86,21 @@ impl Redo {
     }
 }
 
+/// Bytes of engine state resident in the node: the mirror's byte image, the
+/// decoded ledger charged at the size of the rows it decodes from, and the
+/// encoded non-ledger domains. The engine adds its own index and its live
+/// reservations (staging, WAL records, reads, compaction).
+///
+/// This replaces a whole-process `VmRSS` sample, which also counted verifying
+/// keys, caches and network buffers and halted `submit`, `apply` and reopen
+/// once the process, not the engine, neared the limit.
+pub(super) fn host_state_bytes(mirror: &Mirror, domains: &Domains) -> io::Result<usize> {
+    Ok(mirror
+        .row_bytes()
+        .saturating_mul(2)
+        .saturating_add(domains.encoded_bytes()?))
+}
+
 struct Runtime {
     db: Engine,
     verifier: Arc<Verifier>,
@@ -413,7 +428,7 @@ impl Runtime {
             None if db.view()?.height() == 0 => (domains, None),
             None => return Err(invalid("missing published tip evidence")),
         };
-        Ok(Self {
+        let runtime = Self {
             db,
             verifier,
             ledger: Arc::new(ledger),
@@ -425,7 +440,17 @@ impl Runtime {
             check_publication_on_open: true,
             signed_tip,
             prepared: None,
-        })
+        };
+        runtime.account_state()?;
+        Ok(runtime)
+    }
+
+    /// Report the state this runtime holds for the engine, so that the
+    /// engine's memory budget follows engine-owned bytes and nothing else.
+    fn account_state(&self) -> io::Result<()> {
+        self.db
+            .set_host_state_bytes(host_state_bytes(&self.mirror, &self.domains)?);
+        Ok(())
     }
 
     fn capture(&mut self, store: &NodeStore) -> io::Result<CapturedCut> {
@@ -665,6 +690,7 @@ impl Runtime {
             self.signed_tip = Some((id, wrapped, evidence.block.header.state_root));
             self.domains = execution.domains;
             self.ledger = Arc::new(execution.ledger);
+            self.account_state()?;
         }
         for (agrees, field) in [
             (

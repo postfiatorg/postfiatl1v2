@@ -279,12 +279,20 @@ impl<T: Scalar> Field for LedgerOption<T> {
 pub struct Mirror {
     epoch: Arc<()>,
     rows: Rows,
+    // Key and value bytes of `rows`, maintained on every publish.
+    bytes: usize,
+}
+fn row_bytes(rows: &Rows) -> usize {
+    rows.iter()
+        .fold(0usize, |n, (k, v)| n.saturating_add(k.len() + v.len()))
 }
 impl Mirror {
     pub fn new(ledger: &mut LedgerState) -> io::Result<Self> {
+        let rows = entries(ledger)?;
         let mirror = Self {
             epoch: Arc::new(()),
-            rows: entries(ledger)?,
+            bytes: row_bytes(&rows),
+            rows,
         };
         arm(ledger, &mirror.epoch);
         Ok(mirror)
@@ -294,6 +302,7 @@ impl Mirror {
         let mut ledger = decode(&rows)?;
         let mirror = Self {
             epoch: Arc::new(()),
+            bytes: row_bytes(&rows),
             rows,
         };
         arm(&mut ledger, &mirror.epoch);
@@ -301,6 +310,12 @@ impl Mirror {
     }
     pub fn rows(&self) -> &Rows {
         &self.rows
+    }
+    /// Exact key and value bytes of the byte image, kept current without a
+    /// scan. `Rows` is a persistent map: a clone of this mirror shares every
+    /// unchanged row with it, so snapshots do not multiply these bytes.
+    pub fn row_bytes(&self) -> usize {
+        self.bytes
     }
     fn compare_namespace(&self, tag: u8, current: &Rows, out: &mut Changes) {
         for (k, _) in self
@@ -402,10 +417,15 @@ impl Mirror {
         for (k, v) in &delta {
             match v {
                 Some(bytes) => {
-                    self.rows.insert(k.clone(), bytes.clone());
+                    let added = k.len() + bytes.len();
+                    let old = self.rows.insert(k.clone(), bytes.clone());
+                    let freed = old.map_or(0, |old| k.len() + old.len());
+                    self.bytes = self.bytes.saturating_add(added).saturating_sub(freed);
                 }
                 None => {
-                    self.rows.remove(k);
+                    if let Some(old) = self.rows.remove(k) {
+                        self.bytes = self.bytes.saturating_sub(k.len() + old.len());
+                    }
                 }
             }
         }

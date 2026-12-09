@@ -91,6 +91,23 @@ impl Domains {
         })
     }
 
+    /// Size of the canonical encoding, counted without allocating it.
+    pub(super) fn encoded_bytes(&self) -> io::Result<usize> {
+        struct Count(usize);
+        impl io::Write for Count {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0 = self.0.saturating_add(bytes.len());
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut count = Count(0);
+        serde_json::to_writer(&mut count, &self.encoding_v1())?;
+        Ok(count.0)
+    }
+
     pub(super) fn digest(&self) -> io::Result<Hash> {
         digest(&hash_hex(
             "postfiat.ledger_engine.replay_inputs.v1",

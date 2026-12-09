@@ -4078,6 +4078,7 @@ fn create_mempool_batch_with_max_bytes_inner(
     let block_height = next_block_height_from_chain_tip(&store, &genesis)?;
     let asset_execution_compatibility = asset_execution_compatibility_from_store(&store)?;
     let read_tx_ids = mempool_state_tx_ids(&mempool);
+    let exhausted_state = crate::block_state_work::exhausted_state_file_bytes(&store, Some(&genesis))?;
     sort_mempool_families_by_sender_sequence(&mut mempool);
     let batch_domain = mempool_batch_domain(&genesis);
     let mut compact_payload = CompactBatchPayloadTracker::new(&batch_domain)?;
@@ -4597,6 +4598,37 @@ fn create_mempool_batch_with_max_bytes_inner(
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             "mempool has no valid pending transactions",
+        ));
+    }
+
+    if crate::block_state_work::batch_grows_exhausted_state(exhausted_state, &dry_run_ledger)? {
+        if selected_count >= 2 {
+            // Nothing has been removed from the queue. A smaller prefix may
+            // hold only transactions that release state.
+            return create_mempool_batch_with_max_bytes_inner(
+                MempoolBatchOptions {
+                    max_transactions: selected_count / 2,
+                    ..options
+                },
+                max_batch_bytes,
+                remove_selected,
+            );
+        }
+        // Drop the one transaction that grows the state, so that the next
+        // proposal reaches what is queued behind it. The caller builds an
+        // empty or heartbeat block for this height.
+        mempool.pending = remaining;
+        mempool.pending_payment_v2 = remaining_payments_v2;
+        mempool.pending_asset_transactions = remaining_asset_transactions;
+        mempool.pending_atomic_swaps = remaining_atomic_swaps;
+        mempool.pending_fastlane_primary = remaining_fastlane_primary;
+        mempool.pending_escrow_transactions = remaining_escrow_transactions;
+        mempool.pending_nft_transactions = remaining_nft_transactions;
+        mempool.pending_offer_transactions = remaining_offer_transactions;
+        remove_consumed_mempool_entries(&store, &read_tx_ids, &mempool, None)?;
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "ledger state is inside its growth headroom; dropped a state-growing transaction",
         ));
     }
 

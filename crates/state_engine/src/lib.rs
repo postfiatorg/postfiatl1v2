@@ -17,6 +17,7 @@ mod resources;
 mod store;
 mod tree;
 pub use api::*;
+pub use resources::MemoryUsage;
 pub use store::{BuiltCheckpoint, Checkpoint, Engine, Publication};
 pub type Tip = (u64, Hash);
 #[cfg(feature = "work-counts")]

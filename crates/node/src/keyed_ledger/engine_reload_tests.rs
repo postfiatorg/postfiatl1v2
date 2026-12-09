@@ -405,3 +405,107 @@ fn recover_before_service_obeys_redb_before_commit_lock_order() -> io::Result<()
     );
     Ok(())
 }
+
+/// The engine's budget follows the bytes the engine owns. Unrelated process
+/// memory cannot halt it, and runaway engine state still does.
+#[test]
+fn engine_reload_memory_budget_counts_engine_state_not_process_memory() -> io::Result<()> {
+    const BUDGET: usize = 32 << 20;
+    let limited = || {
+        Config::new(
+            Origin {
+                chain_id: b"T".to_vec(),
+                genesis_digest: [0; 48],
+                version: 1,
+                parent_id: [0; 48],
+                wrapped_root: wrap(b"T", &[0; 48], 1, &[0; 48])?,
+            },
+            Limits {
+                record: 4096,
+                stage: 65536,
+                resident: BUDGET,
+                leases: 8,
+                disk_reserve: 0,
+            },
+            &[0; 32],
+        )
+    };
+    // Resident memory the engine does not own, four times its whole
+    // budget, as a verifying key or a cache would be. Sampling `VmRSS`
+    // refused every reservation below from here on.
+    let mut unrelated = vec![0u8; 4 * BUDGET];
+    for page in unrelated.chunks_mut(4096) {
+        page[0] = 1;
+    }
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("engine");
+    let mut db = Engine::create(&dir, limited()?, std::iter::empty(), transition, None)?;
+    db.submit(1, [1; 48], &[1])?;
+
+    // The mirror's byte count is exact after decode, growth, replacement and
+    // deletion, with no rescan, and a snapshot shares the rows.
+    let exact = |mirror: &Mirror| -> usize {
+        mirror.rows().iter().map(|(k, v)| k.len() + v.len()).sum()
+    };
+    let (mut ledger, mut mirror) = restore_ledger(&db.view()?)?;
+    let decoded = mirror.row_bytes();
+    assert!(decoded > 0);
+    assert_eq!(decoded, exact(&mirror));
+    let snapshot = mirror.clone();
+    ledger.collected_private_fees.insert("fee".into(), 7);
+    mirror.advance(&mut ledger)?;
+    assert_eq!(mirror.row_bytes(), exact(&mirror));
+    assert_eq!(mirror.row_bytes(), decoded + "fee".len() + 1 + 1);
+    ledger.collected_private_fees.insert("fee".into(), 1_000_000);
+    mirror.advance(&mut ledger)?;
+    assert_eq!(mirror.row_bytes(), decoded + "fee".len() + 1 + 7);
+    ledger.collected_private_fees.remove("fee");
+    mirror.advance(&mut ledger)?;
+    assert_eq!(mirror.row_bytes(), decoded);
+    assert_eq!(snapshot.row_bytes(), decoded);
+    assert_eq!(mirror.rows(), snapshot.rows());
+
+    // What the runtime reports for this state is what the engine charges.
+    let records = crate::create_validator_key_record("validator-0".into())?;
+    let registry = crate::ValidatorRegistry {
+        validators: vec![crate::ValidatorRegistryRecord {
+            node_id: records.node_id,
+            public_key_hex: records.public_key_hex,
+            algorithm_id: records.algorithm_id,
+        }],
+    };
+    let domains = certified::Domains::genesis(&crate::Genesis::new("memory-budget"), registry)?;
+    assert_eq!(
+        domains.encoded_bytes()?,
+        serde_json::to_vec(&domains)?.len() + r#","applied_updates":[]"#.len()
+    );
+    let host = runtime::host_state_bytes(&mirror, &domains)?;
+    assert_eq!(host, 2 * decoded + domains.encoded_bytes()?);
+    db.set_host_state_bytes(host);
+    let usage = db.memory_usage();
+    assert_eq!((usage.host, usage.reserved, usage.limit), (host, 0, BUDGET));
+    assert_eq!(usage.index, db.view()?.rows() as usize * 160);
+    assert!(usage.total() < BUDGET);
+
+    // Submit, park, resume and reopen all work under that process memory.
+    db.submit(2, [2; 48], &[2])?;
+    db.park_writer()?;
+    assert!(db.resume_writer()?);
+    drop(db);
+    let mut db = Engine::open(&dir, limited()?, transition, None)?;
+    assert_eq!(db.memory_usage().host, 0, "a reopened engine starts unreported");
+    db.set_host_state_bytes(host);
+    db.submit(3, [3; 48], &[3])?;
+    assert_eq!(std::hint::black_box(&unrelated)[4096], 1);
+
+    // Runaway engine state is refused: the 64 KiB stage no longer fits.
+    db.set_host_state_bytes(BUDGET - 4096);
+    let error = db.submit(4, [4; 48], &[4]).unwrap_err();
+    assert_eq!(error.to_string(), "engine memory budget");
+    assert_eq!(db.view()?.height(), 3);
+    // The refusal ends when the state shrinks. Nothing was written.
+    db.set_host_state_bytes(host);
+    db.submit(4, [4; 48], &[4])?;
+    assert_eq!(db.view()?.height(), 4);
+    Ok(())
+}

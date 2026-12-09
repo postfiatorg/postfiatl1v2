@@ -264,3 +264,49 @@ fn compact_root_reads_match_rows_across_relative_offset_widths() {
         assert_eq!(snapshot.get(b"absent").unwrap(), None);
     }
 }
+
+#[test]
+fn memory_budget_counts_engine_state_and_ignores_process_memory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut db = Engine::create(
+        &tmp.path().join("s"),
+        limited(),
+        std::iter::empty(),
+        tape,
+        None,
+    )
+    .unwrap();
+    db.apply(b"ax").unwrap();
+    let idle = db.memory_usage();
+    assert_eq!(idle.limit, 256 << 20);
+    assert_eq!(idle.reserved, 0, "reservations end with their work");
+    assert_eq!(idle.host, 0);
+    assert_eq!(idle.index, db.view().unwrap().rows() as usize * 160);
+
+    // Unrelated process memory far above the whole budget. Touch every page
+    // so that it is resident, as a verifying key or a cache would be.
+    let mut unrelated = vec![0u8; 320 << 20];
+    for page in unrelated.chunks_mut(4096) {
+        page[0] = 1;
+    }
+    db.apply(b"bx").unwrap();
+    assert_eq!(db.view().unwrap().get(b"b").unwrap(), Some(vec![b'x']));
+    assert_eq!(db.memory_usage().total(), db.memory_usage().index);
+    assert_eq!(std::hint::black_box(&unrelated)[4096], 1);
+    drop(unrelated);
+
+    // Host state is engine-owned. Leaving less than the 8 MiB stage
+    // reservation halts the next block. Readers still fit.
+    db.set_host_state_bytes((256 << 20) - (64 << 20));
+    db.apply(b"cx").unwrap();
+    db.set_host_state_bytes((256 << 20) - (4 << 20));
+    assert_eq!(db.memory_usage().host, (256 << 20) - (4 << 20));
+    let error = db.apply(b"dx").unwrap_err();
+    assert_eq!(error.to_string(), "engine memory budget");
+    assert_eq!(db.view().unwrap().get(b"d").unwrap(), None);
+
+    // The halt is not sticky. It ends when the engine state shrinks.
+    db.set_host_state_bytes((256 << 20) - (64 << 20));
+    db.apply(b"dx").unwrap();
+    assert_eq!(db.view().unwrap().get(b"d").unwrap(), Some(vec![b'x']));
+}

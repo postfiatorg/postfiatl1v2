@@ -539,6 +539,7 @@ impl Engine {
             reclaim: vec![],
             retired,
         };
+        db.track_index();
         for (h, p) in names {
             if db.view.height.checked_add(1) != Some(h) {
                 return Err(bad("interior segment gap"));
@@ -581,6 +582,19 @@ impl Engine {
         }
         db.collect()?;
         Ok(db)
+    }
+    fn track_index(&self) {
+        self.view.config.set_index_rows(self.view.rows);
+    }
+    /// Engine-owned memory currently charged against [`Limits::resident`].
+    pub fn memory_usage(&self) -> MemoryUsage {
+        self.view.config.memory_usage()
+    }
+    /// Report the bytes of decoded state the host keeps resident for this
+    /// engine. They count against [`Limits::resident`] until replaced, so a
+    /// host whose state outgrows the budget fails its next reservation.
+    pub fn set_host_state_bytes(&self, bytes: usize) {
+        self.view.config.set_host_state_bytes(bytes);
     }
     /// Height of the installed checkpoint generation.
     pub fn installed_manifest(&self) -> [u8; 32] {
@@ -723,6 +737,7 @@ impl Engine {
                     self.segment_sums.entry(first).or_default().update(&record);
                     self.tip_record = Some(tip_record);
                     self.view = view;
+                    self.track_index();
                     self.tip_evidence = Some(e);
                     ancestry.observe(self.view.height, self.view.id)?;
                     pos += total;
@@ -1161,6 +1176,7 @@ impl Engine {
         self.tip_record = Some(tip_record);
         self.tip_evidence = Some(retained);
         self.view = next;
+        self.track_index();
         self.offset = end;
         self.stopped = false;
         Ok(tip)
@@ -1391,7 +1407,7 @@ fn merge_overlay(tree: &Tree, overlay: &Overlay, c: &Config) -> Result<Tree> {
     )?;
     let changes = changes.into_iter().collect::<Vec<_>>();
     // Reserve in small slabs before allocating branches. Once a slab is
-    // spent its resident branches are covered by the next RSS observation.
+    // spent its resident branches are covered by the per-row index charge.
     let slabs = (0..=rayon::current_num_threads())
         .map(|_| std::sync::Mutex::new((0usize, None)))
         .collect::<Vec<_>>();
