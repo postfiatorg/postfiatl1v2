@@ -2745,6 +2745,10 @@ mod validator_session_keep_open_tests {
         thread::sleep(Duration::from_millis(700));
         assert_eq!(send_aged("old").unwrap(), "echo old");
         assert_eq!(fleet.hellos.load(Ordering::SeqCst), 2);
-        assert!(TRANSPORT_VALIDATOR_SESSION_MAX_AGE_MS < TRANSPORT_VALIDATOR_SESSION_IDLE_CLOSE_MS);
+        const {
+            assert!(
+                TRANSPORT_VALIDATOR_SESSION_MAX_AGE_MS < TRANSPORT_VALIDATOR_SESSION_IDLE_CLOSE_MS
+            )
+        };
     }
 }
