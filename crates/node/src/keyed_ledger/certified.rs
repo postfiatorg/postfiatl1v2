@@ -387,6 +387,8 @@ impl Evidence {
 // execution in this process. It is rebuilt from genesis, including on import.
 pub(super) struct Verifier {
     pub genesis: Genesis,
+    /// Hash of `genesis`, computed once when the verifier is bound to it.
+    pub genesis_hash: String,
     replay_parent: Mutex<Option<ReplayParent>>,
     checkpoint_parent: Mutex<Option<ReplayParent>>,
     parents: Mutex<BTreeMap<Hash, u64>>,
@@ -418,6 +420,7 @@ impl ReplayParent {
 impl Verifier {
     pub fn new(genesis: Genesis, id: Hash, initial: Domains) -> io::Result<Self> {
         Ok(Self {
+            genesis_hash: genesis_hash(&genesis),
             genesis,
             replay_parent: Mutex::new(None),
             checkpoint_parent: Mutex::new(None),
@@ -432,6 +435,7 @@ impl Verifier {
     pub fn for_checkpoint(&self) -> Self {
         Self {
             genesis: self.genesis.clone(),
+            genesis_hash: self.genesis_hash.clone(),
             origin: self.origin.clone(),
             parents: Mutex::new(self.parents.lock().unwrap().clone()),
             base: Mutex::new(self.base.lock().unwrap().clone()),
