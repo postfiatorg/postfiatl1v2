@@ -1,10 +1,10 @@
-# Post Fiat Message Protocol Specification (Contract C1 v1 + Proposed v2 Hardening)
+# Post Fiat Message Protocol Specification (Contract C1 v1 Baseline & v2 Target Architecture)
 
 **Document Status:**
-- **Part I — Contract C1 v1 Baseline (On `main` today, commit `42cdd44e0`):** Frozen Phase 0 wire contract for `postfiat.message.v1`, `postfiat.nft.v1`, and `postfiat.governance.v1`. Implemented in `proto/`, `wallet-proxy/message-protocol.js` (`@noble/post-quantum` `0.7.1`), `python/postfiat_rpc/message_protocol.py`, `crates/wallet_wasm`, and [`scripts/test-message-protocol-vectors.py`](https://github.com/postfiatorg/postfiatl1v2/blob/main/scripts/test-message-protocol-vectors.py). Part I describes only what runs on `main` today.
-- **Part II — Proposed v2 Hardening (Pending founder ruling — not built):** Proposed cryptographic upgrade and founder decision brief addressing forward secrecy, post-compromise security, key rotation, sealed privacy, X-Wing interoperability, and multi-party groups against PQXDH (Rev 3), Double Ratchet (Rev 4 / SPQR), RFC 9420 (MLS), and `draft-connolly-cfrg-xwing-kem-11`. Nothing in Part II (including Phase 0 errata in Decision D6) is deployed, adopted, or binding until a founder ruling selects among Decisions D1–D6.
+- **Part I — Contract C1 v1 Legacy Baseline (Deployed on `main`, commit `42cdd44e0`):** Frozen wire contract for `postfiat.message.v1`, `postfiat.nft.v1`, and `postfiat.governance.v1`. Implemented in `proto/`, `wallet-proxy/message-protocol.js` (`@noble/post-quantum` `0.7.1`), `python/postfiat_rpc/message_protocol.py`, `crates/wallet_wasm`, and [`scripts/test-message-protocol-vectors.py`](https://github.com/postfiatorg/postfiatl1v2/blob/main/scripts/test-message-protocol-vectors.py). Part I describes strictly what runs on `main` today.
+- **Part II — v2 Target Cryptographic Architecture (Normative Design — Not Yet Built):** Unified cryptographic upgrade replacing static v1 encryption with forward secrecy, post-compromise security, weekly per-device key rotation, hardened sealed privacy, pinned X-Wing interoperability, 1:1 ratcheted sessions, and multi-party groups conforming to PQXDH (Rev 3), Double Ratchet (Rev 4 / SPQR), RFC 9420 (MLS), and `draft-connolly-cfrg-xwing-kem-11`. Part II is the normative engineering target and is not yet deployed on `main`.
 
-**Reading guide:** Founders and reviewers can read the **Executive Summary, Glossary, Threat Model, and Founder Decision Brief** as a standalone executive brief. Engineers maintaining shipped code follow **Part I**. Cryptographers and SDK leads evaluating the upgrade follow **Part II**.
+**Reading guide:** Reviewers seeking an executive overview can read the **Executive Summary, Glossary, Threat Model, and v2 Architecture Overview**. Engineers maintaining shipped v1 code follow **Part I**. Cryptographers and SDK leads building v2 follow **Part II**.
 
 ---
 
@@ -12,9 +12,13 @@
 
 On `main` today (`42cdd44e0`), Contract C1 v1 delivers deterministic protobuf3 framing, raw-byte post-quantum signing (ML-DSA-65 for legacy `pf<40-hex>` accounts and ML-DSA-87 for root-authority `pf<64-hex>` accounts via commit `bc441e38a`), and hybrid post-quantum encryption via X-Wing (`@noble/post-quantum` `0.7.1`). Commits `111727276` and `993111eb8` added content-key commitments, blinded sealed recipient tags, and a 64-recipient cap (`MAX_ENVELOPE_RECIPIENTS = 64`).
 
-One structural security gap remains on `main`. Every private and sealed envelope is pinned permanently to public IPFS and anchored on-chain via `pf.ptr` v5 memos, yet encrypted to one static X-Wing key derived from permanent `wallet_master_entropy` with no key rotation, no ratcheting, and no key deletion. A future leak of a recovery phrase, backup, or device retroactively decrypts that account's entire historical public IPFS archive and exposes all future messages. For regulated institutional desks subject to breach-containment and confidentiality audits, unbounded lifetime retroactive exposure from one static key creates a material compliance risk.
+One structural security gap remains on `main`. Every private and sealed envelope is pinned permanently to public IPFS and anchored on-chain via `pf.ptr` v5 memos, yet encrypted to one static X-Wing key derived from permanent `wallet_master_entropy` with no key rotation, no ratcheting, and no key deletion. A future leak of a recovery phrase, backup, or device retroactively decrypts that account's entire historical public IPFS archive and exposes all future messages.
 
-Proposed v2 stages upgrades into three independent priorities so the founder can match security investment to product demand. **Priority 1** fixes live v1 SDK defects, unifies ML-DSA-87 across all clients, moves one-shot anchored artifacts (rewards, x402 receipts, notifications) onto weekly-rotated per-device standard HPKE keys with 21-day key retention, and hardens sealed mode against forwarding attacks. **Priority 2** adds a PQXDH + ML-KEM Braid Triple Ratchet session layer (adapted from Signal) for interactive 1:1 private and ephemeral chats. **Priority 3** adds RFC 9420 PQ-MLS over an authenticated Delivery Service for recurring multi-party groups. An OFF-by-default **Archival Recovery Mode** supports compliance backup without weakening default forward secrecy.
+The v2 target architecture closes this gap with one cohesive, workload-partitioned cryptographic stack backed by a shared Rust core (`wallet_wasm`, Python `PyO3`, Node `N-API`, Apple `UniFFI`):
+- **One-shot anchored & small-fanout traffic** (`pf.reward.v1`, x402 receipts, notifications): RFC 9180 HPKE Base (`X-Wing` + FIPS 203 `ML-KEM-1024`), weekly per-device CSPRNG key rotation (7-day active / 21-day retention), unified ML-DSA-87 `signing_preimage_v2`, recipient-bound HPKE `info`, 16-wrap sealed cap, encrypted `SealedInnerPayload`, bucketed zero-padding, and `recipient_set_hash`.
+- **Interactive 1:1 confidential & ephemeral chat:** `ML-KEM-1024` PQXDH + `256 B` ML-KEM Braid Triple Ratchet (`suite 5`) with per-message forward secrecy, post-compromise healing, and a mandatory hard-gate prohibiting `POINTER_FLAG_EPHEMERAL` and `POINTER_FLAG_TOMBSTONE` on v1 or one-shot suites.
+- **Recurring multi-party encrypted groups (`>= 3` members):** RFC 9420 PQ-MLS (`suite 6`, cipher suites `0xF001` / `0xF002`) via OpenMLS + Authenticated Delivery Service + deterministic pre-Commit RBAC (`0xF004`) + `ExternalSender` M-of-N multisig governance.
+- **Compliance backup without weakening default forward secrecy:** An OFF-by-default **Opt-In Archival Recovery Mode** ([Section 10.6](#106-opt-in-archival-recovery-mode-preserving-default-forward-secrecy)) supports explicit local vaults or disclosed hardware-custodied archive dual-wraps.
 
 ### Plain-English Glossary
 
@@ -36,7 +40,7 @@ Proposed v2 stages upgrades into three independent priorities so the founder can
 
 ### Threat Model and Legacy Archive Reality
 
-Proposed v2 addresses five explicit adversary classes:
+The v2 target architecture defends against five explicit adversary classes:
 1. **Passive Harvest-Now-Decrypt-Later (HNDL) observer:** Records public IPFS ciphertexts and L1 `pf.ptr` memos indefinitely to decrypt later using a quantum computer or a leaked key.
 2. **Active quantum network adversary:** Intercepts, replays, or forges envelopes in transit using quantum attacks against classical curves.
 3. **Compromised endpoint or recovery seed:** Steals live device state or a 24-word recovery phrase at time `T`. Forward secrecy bounds past exposure; post-compromise security heals future turns against passive observers (stolen signing keys still require revocation and key rotation). **Legacy v1 archive reality:** v1 envelopes already pinned to public IPFS remain permanently decryptable if the old v1 wallet seed later leaks. Migrating to v2 protects newly sent messages; accounts with sensitive v1 history should rotate to a fresh L1 root seed.
@@ -45,60 +49,48 @@ Proposed v2 addresses five explicit adversary classes:
 
 ---
 
-## Founder Decision Brief (Proposed v2 — Pending Ruling)
+## v2 Architecture Overview and Design Rationale
 
-**Recommended staged path (pending founder ruling):**
-1. **Approve Priority 1 immediately (`D6A + D5A + D2A + D4A`, `14–20` eng-wks):** Repairs live v1 SDK defects and replaces permanent static wallet-seed encryption on all one-shot traffic (`pf.reward.v1`, x402 receipts, notifications).
-2. **Gate interactive messaging (`D1` / `D3`) on confidential-chat demand — choose Two-Stack vs. Three-Stack:** Until a forward-secret interactive stack ships, clients MUST hard-gate `POINTER_FLAG_EPHEMERAL` and `POINTER_FLAG_TOMBSTONE` off v1 and one-shot HPKE suites. When interactive confidential messaging launches, the founder chooses either the **Two-Stack path** (collapse 1:1 chats into **2-member PQ-MLS**, `D3A`, **`36–52` eng-wks total** including Priority 1 — one interactive stack and one audit surface) or the **Three-Stack path** (add dedicated **PQXDH + Triple Ratchet** for low-overhead 1:1 chat, `D1A + D3A`, **`56–82` eng-wks total** including Priority 1 and itemized formal verification). No option takes effect until a founder ruling records the selection.
+Every v2 architectural choice below is normative for the target protocol and is justified against the primary alternative it rejects:
 
-Effort ranges below are rough engineering-week estimates assuming a **shared Rust cryptographic core** compiled to WASM (`wallet_wasm`), Python (`PyO3`), Node (`N-API`), and Apple (`UniFFI`), including directory, relay, or Delivery Service work; native five-language rewrites would roughly double interactive phases.
+| Protocol Layer | Normative v2 Commitment | Rejected Alternative & Rationale |
+|---|---|---|
+| **One-Shot KEM & Wrap (`§8`)** | Pin `draft-connolly-cfrg-xwing-kem-11`, patch v1 SDK checks (`FIPS 203 §7.2`, JS lengths, Python `PyO3`), and use **RFC 9180 HPKE Base** (`suite 4` X-Wing + `suite 7` FIPS 203 `ML-KEM-1024`) | *Custom v1 HKDF + XChaCha wrap:* Custom wrap code omits ciphertext/recipient binding (`UKS`), duplicates RFC 9180, and fails FIPS 140-3 HSM requirements. |
+| **Signatures (`§4.1`, `§12.1`)** | Unify all five SDKs on root-authority **ML-DSA-87** (`bc441e38a`) and bind `signature_algorithm` + `sender_pubkey` inside `signing_preimage_v2` | *Keeping v1 preimage / ML-DSA-65 split:* Leaving `wallet-proxy` on ML-DSA-65 fragments verification; omitting algorithm ID weakens cross-algorithm binding hygiene. |
+| **One-Shot Key Lifecycle (`§9`)** | **CSPRNG per-device weekly keys** (`<= 8` devices, 7d active / 21d retention), `wallet-proxy` directory + Pillar 6 precedence, monotonic epochs, signed revocations | *Static wallet-seed keys or forward-ratcheted epoch root:* Static keys expose lifetime history; forward-ratcheted roots lack post-compromise healing if the chain root leaks. |
+| **Sealed Mode & Padding (`§12`)** | Recipient-bound HPKE `info`, **16-wrap sealed cap** (matching scan cap), random wrap order, encrypted `SealedInnerPayload`, bucketed zero-padding (`256 B..896 KiB`), stripped on-chain `pf.ptr` fields | *Plaintext outer header & 64-wrap sealed cap:* 64-wrap sends silently fail 16-wrap scanners; plaintext headers leak `thread_id`/`schema_name` on public IPFS; unpadded ciphertexts leak message sizes. |
+| **Interactive 1:1 Chat (`§10`)** | **`ML-KEM-1024` PQXDH + `256 B` ML-KEM Braid Triple Ratchet (`suite 5`)** + prekey relay + ProVerif/CryptoVerif verification gate; hard-gate `POINTER_FLAG_EPHEMERAL`/`TOMBSTONE` off v1/one-shot | *Unmodified `libsignal` or 2-member PQ-MLS:* `libsignal` requires Curve25519/XEdDSA deniable identity keys incompatible with L1 ML-DSA-87/SLH-DSA accounts; 2-member MLS adds Delivery Service Commit sequencing on every turn and `4,627 B` per-message signature overhead (vs. Triple Ratchet's `~336 B` off-chain header). |
+| **Multi-Party Groups (`§11`)** | **RFC 9420 PQ-MLS (`suite 6`, `0xF001`/`0xF002`)** via OpenMLS shared Rust core + Authenticated Delivery Service + pre-Commit RBAC (`0xF004`) + `ExternalSender` M-of-N multisig; one-shot `recipient_set_hash` for small-fanout notices | *Unchecked `O(N)` per-recipient fanout:* Static pairwise wraps lack cryptographic eviction, cannot scale beyond 8 eight-device private accounts (64 wraps), and expose unbounded history on compromise. |
 
-| Priority & Decision | Option A (Full Target) | Option B (Intermediate / Two-Stack) | Option C (Status Quo) | Effort (Eng-Wks: A / B) |
-|---|---|---|---|---|
-| **P1 · D6. X-Wing Pin, v1 Errata & HPKE** | Fix v1 bugs now (`draft-11`, FIPS 203 checks, JS decoder, Python `PyO3`, real vectors) + v2 HPKE Base with FIPS `ML-KEM-1024` suite | Fix v1 bugs now + deterministic wrap nonces in v2; keep custom wrap | Unpinned X-Wing, placeholder V5, unpatched JS decoder | 4–5 / 2–3 |
-| **P1 · D5. ML-DSA-87 Alignment & Preimage** | Bind algorithm and pubkey in `signing_preimage_v2`; unify all 5 SDKs on ML-DSA-87 | Keep v1 preimage; wire ML-DSA-87 (`bc441e38a`) in `wallet-proxy` JS | `wallet-proxy` stays ML-DSA-65 only | 2–3 / 1 |
-| **P1 · D2. Weekly Per-Device Key Rotation** | Random per-device weekly keys (`<= 8` devices, 7d/21d), directory API + Pillar 6 sync, revocations | Forward-ratcheted weekly keys + 7d expiry; defer revocation records | Static wallet-seed key, no rotation | 4–6 / 2–4 |
-| **P1 · D4. Sealed Privacy, UKS & Padding** | Recipient-bound HPKE, 16-wrap cap, random order, encrypted inner header, zero-padding, stripped memos | Recipient-bound HPKE, 16-wrap cap, zero-padding; plaintext outer header | Shipped v1 (64 vs. 16 mismatch, UKS, no padding) | 4–6 / 2–3 |
-| **P2 · D1. Interactive 1:1 Confidential Chat** | Dedicated PQXDH (`ML-KEM-1024`) + ML-KEM Braid Triple Ratchet + prekey relay + formal proof | **Two-Stack:** Run 1:1 chats as **2-member PQ-MLS** under `D3A` *(or non-confidential `D2` stopgap forbidding ephemeral chat)* | Static wallet-seed key for chat | 20–30 / 0 (uses D3A or D2) |
-| **P3 · D3. Multi-Party Groups (`>= 3`, or `>= 2` in Two-Stack)** | RFC 9420 PQ-MLS via OpenMLS shared core + Authenticated Delivery Service + pre-Commit RBAC | One-shot `recipient_set_hash` (up to 64 private / 16 sealed wraps) for non-sensitive notices only | Unchecked `O(N)` wraps | 22–32 / 1 |
+### Operational Trade-Offs and Hard Boundaries
 
-### Weighing the Options: Trade-Offs, Effort Breakdown and Operational Impact
+- **7-day offline window & device fanout:** A device offline longer than 7 days cannot receive new one-shot encryptions until it reconnects and publishes a fresh weekly binding. Isolating private keys per device (`<= 8` devices/account) avoids cross-device secret syncing, but divides one-shot wrap capacity: 64 private wraps cover 8 eight-device accounts, and 16 sealed wraps cover 2 eight-device accounts. For `pf.reward.v1` payouts when offline > 7 days or after device loss, Task Node retains its issuer-side payout record and re-wraps a fresh `RewardNotice` upon receiving a signed `RewardRewrapRequest` ([Section 12.7](#127-v2-protobuf3-and-mls-schema-definitions)); other one-shot producers queue undelivered notices until key refresh, while interactive 1:1 and group channels deliver asynchronously via prekeys and `KeyPackage`s.
+- **On-chain `pf.ptr` transparency:** Encrypting `SealedInnerPayload` hides sender and thread metadata on public IPFS, and zero-padding hides exact lengths (0 B to 384 KiB overhead). However, **an on-chain `pf.ptr` transaction still reveals the L1 sender account**; hiding the sender-to-chain link requires off-chain relay delivery without an on-chain anchor.
+- **Standards codepoint timing:** Both X-Wing (`draft-connolly-cfrg-xwing-kem-11`, provisional `0x647a`, expires March 2027) and HPKE `ML-KEM-1024` (`draft-ietf-hpke-pq-03`, provisional `0x0042`) track Internet-Draft HPKE codepoints. If `0x647a` is not IANA-finalized prior to mainnet freeze, institutional traffic defaults to FIPS 203 `ML-KEM-1024` (`suite 7`) under the IETF WG draft until permanent IANA registration locks; once locked on mainnet, a suite ID never mutates its `kem_id`.
+- **Forward secrecy vs. recovery phrases:** Consumed-key deletion is mathematically incompatible with stateless 24-word recovery-phrase history restore. Users or regulated desks needing archive recovery may enable **Opt-In Archival Recovery Mode** (OFF by default; [Section 10.6](#106-opt-in-archival-recovery-mode-preserving-default-forward-secrecy)) via an encrypted history vault or disclosed HSM dual-wrap.
 
-- **Priority 1 (`D6A` + `D5A` + `D2A` + `D4A` = `14–20` eng-wks; Option B = `7–11` eng-wks):**
-  - *Option A vs. Option B:* `D6A` (`2–3` wks Phase 0 errata + `2` wks HPKE Base & `ML-KEM-1024` suite), `D5A` (`1` wk JS parity + `1–2` wks `signing_preimage_v2`), `D2A` (`4–6` wks including 1–2 wks `wallet-proxy` key-directory API + Pillar 6 sync), and `D4A` (`4–6` wks) close live v1 defects cleanly in one wire version (`v2`). If explorers must index sealed `thread_id`/`schema_name` on IPFS, `D4B` still closes UKS and length leakage for half the effort. By contrast, `D2B`'s forward-ratcheted epoch root lacks post-compromise healing if leaked, making `D2A`'s independent CSPRNG keys stronger for ~2 extra weeks.
-  - *Directory & 7-day offline limits (`D2`):* A device offline longer than 7 days cannot receive new one-shot encryptions until it reconnects and publishes a fresh binding. Up to 8 devices per account avoids syncing private keys across devices, **but divides one-shot fanout**: 64 private wraps cover 8 eight-device accounts, and 16 sealed wraps cover 2 eight-device accounts. For `pf.reward.v1` payouts when offline > 7 days or after device loss, Task Node retains its issuer-side payout record and re-wraps a fresh `RewardNotice` upon receiving a signed `RewardRewrapRequest`; other one-shot producers queue notices until key refresh, while interactive chats deliver asynchronously via prekeys or MLS `KeyPackage`s.
-  - *Sealed privacy & standards timing (`D4`, `D6`):* Encrypting the inner header hides metadata on public IPFS, and zero-padding hides exact lengths (0 B to 384 KiB), but **an on-chain `pf.ptr` tx still reveals the L1 sender account**. Both X-Wing (`draft-connolly-cfrg-xwing-kem-11`, provisional `0x647a`, expires March 2027) and HPKE `ML-KEM-1024` (`draft-ietf-hpke-pq-03`, provisional `0x0042`) use Internet-Draft HPKE codepoints; if `0x647a` is unfinalized at mainnet freeze, institutional traffic defaults to FIPS 203 `ML-KEM-1024` (`suite 7`) under the IETF WG draft until permanent IANA registration locks (never mutating an already-locked suite ID).
-- **Choosing Two-Stack (`D1B` -> `D3A`) vs. Three-Stack (`D1A` + `D3A`) for Interactive Messaging:**
-  - *Why not embed `libsignal` directly?* Signal uses Curve25519/XEdDSA deniable identity keys rather than Post Fiat's ML-DSA-87 / SLH-DSA non-repudiable L1 accounts and protobuf3 envelopes, though Signal's Rust Braid SPQR design informs our Rust core.
-  - **Two-Stack (`D3A` for both 1:1 and groups, `22–32` eng-wks = `10–14` OpenMLS PQ provider & credentials + `6–10` DS + `6–8` bindings/tests):** Running 1:1 chats as 2-member PQ-MLS groups eliminates a whole cryptographic stack (saving `20–30` eng-wks and one formal-verification surface) while still supporting offline first-message initiation via MLS `KeyPackage` + `Welcome`. Trade-offs: every 1:1 epoch turn requires Delivery Service Commit sequencing, and every 1:1 message carries a `4,627 B` ML-DSA-87 inner signature (vs. `~336 B` total off-chain header under Triple Ratchet).
-  - **Three-Stack (add `D1A` PQXDH + Triple Ratchet, `20–30` eng-wks = `10–14` Rust core + `4–6` bindings + `4–6` prekey relay/tests + `2–4` formal ProVerif/CryptoVerif modeling):** Justified if high-frequency off-chain 1:1 chat needs `96.1%` smaller steady-state headers (`~336 B/msg`, `0 B` off-chain signature overhead) without DS sequencing per turn.
-  - *Forward secrecy vs. recovery:* Consumed-key deletion is mathematically incompatible with stateless 24-word recovery-phrase history restore. Users or regulated desks needing archive recovery may enable **Opt-In Archival Recovery Mode** (OFF by default; [Section 10.6](#106-opt-in-archival-recovery-mode-preserving-default-forward-secrecy)) via an encrypted history vault or disclosed HSM dual-wrap.
+### Rollout Phases (Dependency Order)
 
-### Sequenced Delivery Plan and Reconciled Totals
-
-Effort ranges reconcile identically across the Decision Table and delivery phases (**Two-Stack total `P1 + D3A = 36–52` eng-wks**; **Three-Stack total `P1 + D1A + D3A = 56–82` eng-wks**):
-
-1. **Phase 0 — Priority 1a: v1 Errata & ML-DSA-87 JS Parity (`3–4` eng-wks):** Pin `draft-connolly-cfrg-xwing-kem-11`, enforce FIPS 203 key checks, fix JS decoder length checks and `VISIBILITY_UNSPECIFIED` refusal, wire ML-DSA-87 in `wallet-proxy` (`D5B`, `1` wk), ship the constant-time Rust `PyO3` backend for Python, and add real Appendix C & D X-Wing + `cek_commitment` + sealed-tag CI vectors (`D6` errata, `2–3` wks).
-2. **Phase 1 — Priority 1b: One-Shot Hardening & Dual-Read v2 (`12–17` eng-wks):** Ship standard HPKE Base + FIPS `ML-KEM-1024` suite (`D6A` delta, `2` wks), `signing_preimage_v2` (`D5A` delta, `1–2` wks), weekly per-device keys + directory API + `MessageKeyBindingV2` + revocations (`D2A`, `4–6` wks), hardened sealed mode + zero-padding (`D4A`, `4–6` wks), and thread-membership hash (`D3B`, `1` wk). Run a 90-day dual-read migration (`Envelope.version` 1 & 2) before sunsetting v1 creation.
-3. **Phase 2 (Three-Stack only) — Priority 2: Interactive 1:1 Forward-Secret Sessions (`20–30` eng-wks):** Ship core `suite 5` PQXDH (`ML-KEM-1024`) + ML-KEM Braid Triple Ratchet + prekey relay + itemized ProVerif/CryptoVerif modeling (`D1A`). *(Skipped under Two-Stack, where 1:1 chats run on Phase 3 PQ-MLS.)*
-4. **Phase 3 — Priority 3: PQ-MLS Groups (`>= 3`, or `>= 2` under Two-Stack) (`21–31` eng-wks):** Ship PQ-MLS via OpenMLS shared core + custom PQ crypto-provider + authenticated Delivery Service (`D3A` delta after `D3B`'s `1` wk in Phase 1).
-
-**Calendar & external audit schedule:** With 2–3 engineers working in parallel, Priority 1 takes roughly **6–9 calendar weeks**, Two-Stack (`P1 + D3A`) takes **18–26 calendar weeks**, and Three-Stack (`P1 + D1A + D3A`) takes **28–40 calendar weeks**, paired with an **8–12 calendar-week phased external cryptographic audit** (Phase 1 HPKE/sealed audit followed by interactive PQ-MLS and/or PQXDH/Triple Ratchet formal verification).
+Rollout is strictly dependency-ordered across four sequential gates:
+1. **Phase 0 — v1 Errata & ML-DSA-87 JS Parity:** Pin `draft-connolly-cfrg-xwing-kem-11`, enforce FIPS 203 §7.2 key checks, patch JS `decodeRecipientWrap` length checks and `VISIBILITY_UNSPECIFIED` refusal, wire ML-DSA-87 (`bc441e38a`) in `wallet-proxy`, ship the constant-time Rust `PyO3` backend for Python, and add real Appendix C & D X-Wing + `cek_commitment` + sealed-tag CI vectors alongside V5.
+2. **Phase 1 — One-Shot v2 Hardening & 90-Day Dual-Read Migration:** Ship RFC 9180 HPKE Base (`suite 4` + FIPS `ML-KEM-1024` `suite 7`), `signing_preimage_v2`, weekly per-device CSPRNG keys + `wallet-proxy` directory API + Pillar 6 precedence + `MessageKeyBindingV2` + signed revocations, hardened sealed mode + zero-padding, `recipient_set_hash`, and the hard-gate refusing `POINTER_FLAG_EPHEMERAL`/`POINTER_FLAG_TOMBSTONE` on v1/one-shot suites. Run a 90-day dual-read migration (`Envelope.version` 1 & 2) before sunsetting v1 envelope creation.
+3. **Phase 2 — Interactive 1:1 Forward-Secret Sessions (`suite 5`):** Ship `ML-KEM-1024` PQXDH + `256 B` ML-KEM Braid Triple Ratchet + prekey relay across the shared Rust core and bindings, gated on ProVerif/CryptoVerif formal verification of Post Fiat's ML-DSA identity separation and Merkle prekey extensions.
+4. **Phase 3 — Multi-Party PQ-MLS Groups (`suite 6`):** Ship RFC 9420 PQ-MLS (`0xF001`/`0xF002`) via OpenMLS + custom PQ crypto-provider + Authenticated Delivery Service + pre-Commit RBAC (`0xF004`) + `ExternalSender` multisig governance, gated on external cryptographic audit.
 
 ---
 
-## Implementation Status Matrix: On `main` Today vs. Proposed v2
+## Implementation Status Matrix: On `main` Today vs. v2 Target
 
-| Capability | Status on `main` (`42cdd44e0`) | Repo Evidence | Proposed v2 Status |
+| Capability | Status on `main` (`42cdd44e0`) | Repo Evidence | v2 Target Status (Not Yet Built) |
 |---|---|---|---|
 | Protobuf3 schemas & v1 structural wire vectors | **Built & CI-gated** (V5 uses 32 B placeholder `xwing_ciphertext` and omits `cek_commitment`; unit tests cover `cek_commitment` & sealed tag) | `proto/postfiat/{message,nft,governance}/v1/*.proto`, `scripts/test-message-protocol-vectors.py` | Phase 0 adds real Appendix C & D X-Wing + `cek_commitment` + sealed-tag CI vectors; v2 adds GREASE/PQXDH/MLS vectors |
 | Lean 4 formal proofs (`pf.ptr` flags/targets, preimage injectivity, sealed empty account, badge rules) | **Built (model-level)** (omits crypto, protobuf wire encoding, JS decoder length & visibility checks) | `formal/lean/message-protocol` | Phase 0 patches JS `decodeRecipientWrap` length checks & `VISIBILITY_UNSPECIFIED` refusal |
-| ML-DSA-65 & root-authority ML-DSA-87 (`sender_key_epoch`) | **Built on `main`** (`bc441e38a`); `wallet-proxy/message-protocol.js` still defaults `sealEnvelope`/`openEnvelope` to ML-DSA-65 | `proto/postfiat/message/v1/message.proto`, `python/postfiat_rpc/message_protocol.py`, `crates/wallet_wasm/src/root_account_signing.rs` | Phase 0 wires ML-DSA-87 in `wallet-proxy`; v2 binds `signature_algorithm` & `sender_pubkey` into `signing_preimage_v2` |
-| Static X-Wing + `cek_commitment` + blinded `SEALED` tag + 64 cap / 16 scan | **Built on `main`** (`111727276`, `993111eb8`; `@noble/post-quantum` `0.7.1` in JS; pluggable callbacks in Python; seed/binding in `wallet_wasm`) | `wallet-proxy/message-protocol.js` (`MAX_ENVELOPE_RECIPIENTS = 64`, `DEFAULT_MAX_SEALED_SCAN_WRAPS = 16`), `python/postfiat_rpc/message_protocol.py` | Phase 0 pins `draft-11`, FIPS 203 §7.2 & Python `PyO3` backend; v2 adds HPKE Base, 16-wrap sealed cap, recipient-bound `info` |
-| Per-device weekly CSPRNG keys, 7d/21d lifecycle, revocations | **Not built** (`kem_seed_v1` omits `key_epoch`) | `crates/wallet_wasm/src/unified_kdf.rs:80`, `wallet-proxy/message-protocol.js:515` | **Proposed v2** ([Section 9](#9-epoch-key-lifecycle-multi-device-bindings-and-revocation-proposed-v2)) |
-| 1:1 FS & PCS (PQXDH `ML-KEM-1024` + ML-KEM Braid Triple Ratchet) | **Not built** | Static X-Wing only | **Proposed v2** ([Section 10](#10-forward-secrecy-and-post-compromise-security-11-sessions-pqxdh-triple-ratchet-proposed-v2)) |
-| Multi-party PQ-MLS (RFC 9420 TreeKEM + Authenticated DS) & thread-membership hash | **Not built** | Per-recipient wrapping only | **Proposed v2** ([Section 11](#11-multi-party-group-channels-pq-mls-and-treekem-proposed-v2)) |
-| Encrypted `SealedInnerPayload`, zero-padding, per-chunk KDF, replay cache | **Not built** | Plaintext `MessageHeader`, shared chunk CEK | **Proposed v2** ([Section 12](#12-hardened-visibility_sealed-padding-verification-and-v2-schemas-proposed-v2)) |
+| ML-DSA-65 & root-authority ML-DSA-87 (`sender_key_epoch`) | **Built on `main`** (`bc441e38a`); `wallet-proxy/message-protocol.js` still defaults `sealEnvelope`/`openEnvelope` to ML-DSA-65 | `proto/postfiat/message/v1/message.proto`, `python/postfiat_rpc/message_protocol.py`, `crates/wallet_wasm/src/root_account_signing.rs` | Phase 0 wires ML-DSA-87 in `wallet-proxy`; Phase 1 binds `signature_algorithm` & `sender_pubkey` into `signing_preimage_v2` |
+| Static X-Wing + `cek_commitment` + blinded `SEALED` tag + 64 cap / 16 scan | **Built on `main`** (`111727276`, `993111eb8`; `@noble/post-quantum` `0.7.1` in JS; pluggable callbacks in Python; seed/binding in `wallet_wasm`) | `wallet-proxy/message-protocol.js` (`MAX_ENVELOPE_RECIPIENTS = 64`, `DEFAULT_MAX_SEALED_SCAN_WRAPS = 16`), `python/postfiat_rpc/message_protocol.py` | Phase 0 pins `draft-11`, FIPS 203 §7.2 & Python `PyO3` backend; Phase 1 adds HPKE Base, 16-wrap sealed cap, recipient-bound `info` |
+| Per-device weekly CSPRNG keys, 7d/21d lifecycle, revocations | **Not built** (`kem_seed_v1` omits `key_epoch`) | `crates/wallet_wasm/src/unified_kdf.rs:80`, `wallet-proxy/message-protocol.js:515` | **Phase 1 target** ([Section 9](#9-epoch-key-lifecycle-multi-device-bindings-and-revocation-v2)) |
+| 1:1 FS & PCS (PQXDH `ML-KEM-1024` + `256 B` ML-KEM Braid Triple Ratchet) | **Not built** | Static X-Wing only | **Phase 2 target** ([Section 10](#10-forward-secrecy-and-post-compromise-security-11-sessions-pqxdh-triple-ratchet-v2)) |
+| Multi-party PQ-MLS (RFC 9420 TreeKEM + Authenticated DS) & thread-membership hash | **Not built** | Per-recipient wrapping only | **Phase 3 target** ([Section 11](#11-multi-party-group-channels-pq-mls-and-treekem-v2)) |
+| Encrypted `SealedInnerPayload`, zero-padding, per-chunk KDF, replay cache | **Not built** | Plaintext `MessageHeader`, shared chunk CEK | **Phase 1 target** ([Section 12](#12-hardened-visibility_sealed-padding-verification-and-v2-schemas-v2)) |
 
 ---
 
@@ -167,7 +159,7 @@ Readers handle unknown fields according to where the message is carried:
 | The outer `Envelope`, the `pf.ptr` v5 `Pointer` memo, and the x402 `PAYMENT-*` HTTP header messages | **Refused** | These bytes sit outside the envelope signature; an added field in the outer `Envelope` changes its CID while its signature still verifies. |
 | `MessageKeyBinding` | **Refused** | Its signature covers only the fields in `key_bind_preimage_v1` ([Section 4.3](#43-zero-balance-wallet-kem-key-bootstrap-v1-static-derivation)), so an unknown field would be unsigned. |
 
-1. **Enum zero means "not set":** The `0` value of every enum (`*_UNSPECIFIED`) means no value. Where this document or a `.proto` comment requires a single selected value (`Envelope.signature_algorithm`, `XWingEncryptionHeader.cipher_suite`, `MessageHeader.visibility`, `MessageHeader.body_encoding`, `Pointer.target`, and `FastPayPaymentRef.lane`), readers MUST refuse `0` and any unknown value. *(Known v1 JS SDK gap tracked in `formal/lean/message-protocol`: `wallet-proxy/message-protocol.js` treats non-public visibility loosely rather than refusing `VISIBILITY_UNSPECIFIED`; scheduled for Phase 0 under Decision D6.)*
+1. **Enum zero means "not set":** The `0` value of every enum (`*_UNSPECIFIED`) means no value. Where this document or a `.proto` comment requires a single selected value (`Envelope.signature_algorithm`, `XWingEncryptionHeader.cipher_suite`, `MessageHeader.visibility`, `MessageHeader.body_encoding`, `Pointer.target`, and `FastPayPaymentRef.lane`), readers MUST refuse `0` and any unknown value — with two explicit v2 exceptions where the outer envelope is intentionally unsigned (`VISIBILITY_SEALED` v2 outer envelopes authenticated by `SealedInnerPayload.inner_signature`, and off-chain steady-state Triple Ratchet turns authenticated by `AES-256-GCM-SIV` over `AAD_tr`), both of which MUST set `Envelope.signature_algorithm = 0` with empty `sender_pubkey` and `signature`. *(Known v1 JS SDK gap tracked in `formal/lean/message-protocol`: `wallet-proxy/message-protocol.js` treats non-public visibility loosely rather than refusing `VISIBILITY_UNSPECIFIED`; scheduled for Phase 0.)*
 2. **No reuse:** A field number or name, and an enum value number or name, once published in a v1 `.proto` file is NEVER reassigned, even after removal.
 3. **Removed fields are reserved:** A removed field's number and name are listed in a `reserved` statement in its message (a removed enum value in its enum) so `protoc` refuses reuse.
 4. **Size or meaning changes take a new field:** Changing a field's size, type, unit, or meaning NEVER reuses the field; it adds a new field with a new number and name. The sole pre-release exception was resizing FastPay `order_hash` and `certificate_digest` (`FastPayPaymentRef` fields 3–4, `X402PaymentSignature` field 7) from 32 to 48 bytes before launch; all SDKs refuse 32-byte values in those fields.
@@ -213,8 +205,8 @@ Clients compute `cid_bin` offline before pinning to IPFS so FastPay payouts and 
 |---:|---|---|
 | `0x01` | `POINTER_FLAG_PRIVATE` | Encrypted body; explorer may show verified badge and outer header metadata |
 | `0x02` | `POINTER_FLAG_PUBLIC` | Plaintext public body |
-| `0x04` | `POINTER_FLAG_EPHEMERAL` | Ephemeral UI hint *(no key deletion on `main`; forward-secret key deletion by compliant clients in Proposed v2)* |
-| `0x08` | `POINTER_FLAG_TOMBSTONE` | Tombstone UI hint *(ratchet advance and local purge in Proposed v2)* |
+| `0x04` | `POINTER_FLAG_EPHEMERAL` | Ephemeral UI hint *(no key deletion on `main`; in v2, confidential `PRIVATE`/`SEALED` ephemeral messages MUST use ratcheted or PQ-MLS suites, while `PUBLIC` ephemeral hints such as inline x402 `V2B` remain permitted)* |
+| `0x08` | `POINTER_FLAG_TOMBSTONE` | Tombstone UI hint *(in v2, confidential `PRIVATE`/`SEALED` tombstones MUST use ratcheted or PQ-MLS suites to trigger ratchet advance and local purge)* |
 | `0x10` | `POINTER_FLAG_MULTIPART` | Multi-chunk `Manifest` modifier |
 | `0x20` | `POINTER_FLAG_SEALED` | Encrypted body with empty `recipient_account` and blinded `recipient_key_id`; outer `MessageHeader` remains plaintext on `main` |
 
@@ -337,7 +329,7 @@ key_bind_preimage_v1 =
 
 Once a Pillar 6 on-chain identity is minted, its on-chain `message_key` overrides off-chain `MessageKeyBinding` lookups.
 
-> **Security Limitation on `main`:** Because `kem_seed_v1` omits `key_epoch` and derives from permanent `wallet_master_entropy`, v1 provides **zero forward secrecy** and **zero post-compromise security**, and deterministic v1 wallets cannot rotate keys for `key_epoch + 1`. Proposed v2 replaces `kem_seed_v1` with the lifecycle in [Sections 9–12](#9-epoch-key-lifecycle-multi-device-bindings-and-revocation-proposed-v2).
+> **Security Limitation on `main`:** Because `kem_seed_v1` omits `key_epoch` and derives from permanent `wallet_master_entropy`, v1 provides **zero forward secrecy** and **zero post-compromise security**, and deterministic v1 wallets cannot rotate keys for `key_epoch + 1`. v2 replaces `kem_seed_v1` with the lifecycle in [Sections 9–12](#9-epoch-key-lifecycle-multi-device-bindings-and-revocation-v2).
 
 ### 4.4 Multi-Chunk `Manifest` (Up to 16 MiB)
 
@@ -404,11 +396,11 @@ Before prompting any irreversible old-chain `NFTokenBurn`:
 
 ---
 
-# Part II: Proposed v2 Cryptographic Hardening Specification (Pending Founder Ruling — Not Built)
+# Part II: v2 Target Cryptographic Architecture (Normative Specification — Not Yet Built)
 
-> **Proposal Boundary:** Sections 8 through 14 specify the proposed Phase 0 errata and v2 design (`Envelope.version = 2`, `MessageHeader.protocol_version = 2`). None of these rules are deployed on `main` today, and none take effect until a founder ruling approves Decisions D1–D6.
+> **Implementation Boundary:** Sections 8 through 14 define the normative Phase 0 errata and v2 target architecture (`Envelope.version = 2`, `MessageHeader.protocol_version = 2`). None of these rules are deployed on `main` today (`42cdd44e0`); they govern the upcoming shared Rust core and SDK rollout.
 
-## 8. Pinned X-Wing Profile, RFC 9180 HPKE Base and HSM Packaging (Proposed v2 + Phase 0)
+## 8. Pinned X-Wing Profile, RFC 9180 HPKE Base and HSM Packaging (Phase 0 & v2)
 
 ### 8.1 Normative X-Wing Draft Pin (`draft-connolly-cfrg-xwing-kem-11`)
 
@@ -434,30 +426,22 @@ Because `wallet-proxy/message-protocol.js` on `main` already uses `@noble/post-q
 2. **Batch failure handling:** Both HPKE `DeserializeError` and `EncapError` map to the same batch-abort path. If any recipient key fails validation in a multi-recipient envelope, the sender MUST abort envelope creation and report the offending account/device rather than silently omitting a recipient.
 3. **Pre-slice length checks (Phase 0 & v2):** Before slicing `ct[0..1088]` and `ct[1088..1120]`, every decoder (including `wallet-proxy/message-protocol.js` `decodeRecipientWrap`) MUST enforce `len(ct) == 1,120`, `len(pk) == 1,216`, `len(sk) == 32`, `len(wrapped_cek) == 48`, and (in v1) `len(wrap_nonce) == 24`.
 
-### 8.4 RFC 9180 HPKE Base Mode, IANA Gate and Institutional HSM Packaging
+### 8.4 RFC 9180 HPKE Base Mode, Body AEAD Suites, IANA Gate and HSM Packaging
 
-1. **Hybrid one-shot suite (`CIPHER_SUITE_XWING_HPKE_BASE_V2 = 4`):** Uses RFC 9180 HPKE Base mode with X-Wing (provisional `kem_id = 0x647a` / `25722`), `HKDF-SHA256` (`0x0001`), and `ChaCha20Poly1305` (`0x0003`). **Pre-mainnet IANA gate:** Both `draft-connolly-cfrg-xwing-kem-11` (`0x647a`, Individual Informational I-D expiring March 2027) and `draft-ietf-hpke-pq-03` (`0x0042`, IETF WG draft) use provisional HPKE codepoints. Mainnet lock for suite `4` and `0xF001` requires verifying CFRG/IANA registration status; if `0x647a` is not finalized prior to mainnet freeze, institutional traffic defaults to FIPS 203 `ML-KEM-1024` (`suite 7`) under the IETF WG draft until permanent IANA registration completes. Once locked on mainnet, a suite ID never mutates its `kem_id`.
-2. **CNSA 2.0 / FIPS 140-3 HSM suite (`CIPHER_SUITE_MLKEM1024_HPKE_BASE_V2 = 7`):** Pure FIPS 203 `ML-KEM-1024` + `HKDF-SHA384` (`0x0002`) + `AES-256-GCM` (`0x0002`) HPKE Base mode (`1,568 B` pk / `1,568 B` ct, NIST Level 5, pinning `draft-ietf-hpke-pq-03` provisional `kem_id = 0x0042`). To compensate for standalone `ML-KEM-1024` lacking key/ciphertext binding, suite `7` binds `SHA-256(pk)` into `hpke_wrap_info_v2` and `SHA-256(ct)` into `hpke_wrap_aad_v2` ([Section 12.2](#122-closing-identity-misbinding-uks-and-hpke-sealopen-aad)).
-3. **ASN.1 / PKCS#8 HSM packaging:** Custodians importing or exporting X-Wing seeds outside protobuf use private-enterprise OID `1.3.6.1.4.1.62253.25722` (migrating if an RFC assigns a permanent OID). `AlgorithmIdentifier.parameters` MUST be absent (never ASN.1 `NULL`), raw key bytes MUST carry no extra `OCTET STRING` wrapping, `SubjectPublicKeyInfo` `BIT STRING` maps MSB-to-LSB with 0 unused bits, `CERT-KEY-USAGE` is `{keyEncipherment}`, and PKCS#8 `OneAsymmetricKey` pins `version = 0` (`v1`) carrying only the 32-byte seed with `publicKey` omitted.
+1. **Hybrid one-shot suite (`CIPHER_SUITE_XWING_HPKE_BASE_V2 = 4`):** Uses RFC 9180 HPKE Base mode with X-Wing (provisional `kem_id = 0x647a` / `25722`), `HKDF-SHA256` (`0x0001`), and `ChaCha20Poly1305` (`0x0003`) to wrap the 32-byte `CEK`, and encrypts `padded_body` with **`XChaCha20-Poly1305`** (24-byte nonce, `HKDF-SHA256` per-chunk KDF). **Pre-mainnet IANA gate:** Both `draft-connolly-cfrg-xwing-kem-11` (`0x647a`) and `draft-ietf-hpke-pq-03` (`0x0042`) use provisional Internet-Draft HPKE codepoints; before mainnet freeze, Post Fiat verifies IANA registration status and locks each suite ID permanently (a locked suite ID never mutates its `kem_id`; if `0x647a` remains unfinalized while FIPS 203 `ML-KEM-1024` stabilizes first, institutional traffic defaults to `suite 7`).
+2. **CNSA 2.0 / FIPS 140-3 HSM suite (`CIPHER_SUITE_MLKEM1024_HPKE_BASE_V2 = 7`):** Uses pure FIPS 203 `ML-KEM-1024` + `HKDF-SHA384` (`0x0002`) + `AES-256-GCM` (`0x0002`) HPKE Base mode (`1,568 B` pk / `1,568 B` ct, NIST Level 5, tracking `draft-ietf-hpke-pq-03` provisional `kem_id = 0x0042`) to wrap the 32-byte `CEK`, and encrypts `padded_body` with **`AES-256-GCM`** (12-byte nonce, `HKDF-SHA384` per-chunk KDF). To compensate for standalone `ML-KEM-1024` lacking key/ciphertext binding, suite `7` binds `SHA-256(pk)` into `hpke_wrap_info_v2` and `SHA-256(ct)` into `hpke_wrap_aad_v2` ([Section 12.2](#122-closing-identity-misbinding-uks-and-hpke-sealopen-aad)).
+3. **ASN.1 / PKCS#8 HSM packaging:** Custodians importing or exporting X-Wing seeds outside protobuf use the draft private-enterprise OID `1.3.6.1.4.1.62253.25722` (migrating if a permanent RFC OID is assigned). `AlgorithmIdentifier.parameters` MUST be absent (never ASN.1 `NULL`), raw key bytes MUST carry no extra `OCTET STRING` wrapping, `SubjectPublicKeyInfo` `BIT STRING` maps MSB-to-LSB with 0 unused bits, `CERT-KEY-USAGE` is `{keyEncipherment}`, and PKCS#8 `OneAsymmetricKey` pins `version = 0` (`v1`) carrying only the 32-byte seed with `publicKey` omitted.
 
-## 9. Epoch Key Lifecycle, Multi-Device Bindings and Revocation (Proposed v2)
+## 9. Epoch Key Lifecycle, Multi-Device Bindings and Revocation (v2)
 
-### 9.1 Per-Device Weekly Epoch Keys Decoupled from `wallet_master_entropy`
+### 9.1 Per-Device Weekly CSPRNG Epoch Keys Decoupled from `wallet_master_entropy`
 
 1. **Per-device isolation (`MAX_DEVICES_PER_ACCOUNT = 8`):** Each active device holds a 16-byte CSPRNG `device_id` and generates its own independent per-epoch KEM keypair. Private messaging keys never sync across devices. Senders wrap one-shot envelopes to all active non-expired `device_id` keys of each recipient within the 64-private / 16-sealed wrap caps.
-2. **Option A (CSPRNG Epoch Keys — Default):** Each `(device_id, key_epoch)` (`>= 1`) generates a fresh 32-byte seed `sk_epoch` from OS/hardware CSPRNG. Devices rotate every **7 days** (`ACTIVE_BINDING_LIFETIME_MS = 604,800,000`), retain `sk_epoch` for a **14-day post-expiry grace window** (`21 days` total), and then zeroize `sk_epoch`.
-3. **Option B (Forward-Ratcheted Epoch Root — Intermediate):** Each device seeds a mutable `epoch_chain_root_1` once at enrollment (never re-derived from `wallet_master_entropy` afterward):
-   ```text
-   kem_seed(e)            = HKDF-SHA256(ikm=epoch_chain_root_e, salt=chain_id_utf8,
-                              info="postfiat-l1-v2/message-key/v2\x00" || account_utf8 || "\x00" || device_id || u32_be(e), L=32)
-   epoch_chain_root_{e+1} = HKDF-SHA256(ikm=epoch_chain_root_e, salt=chain_id_utf8,
-                              info="postfiat-l1-v2/epoch-advance/v2\x00" || account_utf8 || "\x00" || device_id || u32_be(e + 1), L=32)
-   ```
-   Upon advancing to `e + 1`, the device zeroizes `epoch_chain_root_e` immediately and deletes `kem_seed(e)` after the 14-day grace window. *(Note: unlike Option A, compromising `epoch_chain_root_e` exposes future epochs `>= e`.)*
+2. **Independent CSPRNG weekly epoch keys with 48-hour overlap:** Each `(device_id, key_epoch)` (`>= 1`) MUST generate a fresh 32-byte seed `sk_epoch` directly from OS/hardware CSPRNG (never derived from `wallet_master_entropy` or a chained epoch root). Devices rotate every **7 days** (`ACTIVE_BINDING_LIFETIME_MS = 604,800,000`), MAY pre-publish `key_epoch + 1` up to **48 hours before `expires_at_unix_ms`** so brief offline windows near rollover do not interrupt delivery, retain `sk_epoch` for a **14-day post-expiry grace window** (`21 days` total), and then zeroize `sk_epoch`.
 
 ### 9.2 `MessageKeyBindingV2`: Expiry, Capabilities, Monotonic Epochs and Revocations
 
-Helper encoding: `canonical_u32_list(xs) = u32_be(len(xs)) || u32_be(xs[0]) || ... || u32_be(xs[n-1])` (sorted strictly ascending, deduplicated). `MessageKeyBindingV2` ([Section 12.7](#127-proposed-v2-protobuf3-schema-definitions-not-built-pending-ruling)) signs over:
+Helper encoding: `canonical_u32_list(xs) = u32_be(len(xs)) || u32_be(xs[0]) || ... || u32_be(xs[n-1])` (sorted strictly ascending, deduplicated). `MessageKeyBindingV2` ([Section 12.7](#127-v2-protobuf3-and-mls-schema-definitions)) signs over:
 
 ```text
 key_bind_preimage_v2 =
@@ -487,8 +471,8 @@ Mandatory rules:
 
 Before Pillar 6 on-chain identity minting, `MessageKeyBindingV2` and PQXDH prekey bundles traverse untrusted relays:
 1. **Disjoint multi-relay batches:** When uploading one-time prekey batches to multiple independent relays, a device MUST publish **strictly disjoint Merkle batches** (distinct `batch_epoch` and non-overlapping `(OPK_B, PQOPK_B)` keys) to each relay so two relays cannot dispense the same one-time key to different senders.
-2. **Anti-Sybil rate limits, global drain throttling and failover:** Relays gate prekey fetches with anti-Sybil controls (L1 account-existence/stake-weighted tiering or hashcash PoW, max 5 fetches/requester/hour, and a **per-target global drain cap of 25 bundle fetches/target-device/hour** across all requesters, preventing a 20-account Sybil cluster from draining a 500-key batch in under 20 hours) and dispense Merkle leaves in CSPRNG-randomized order. If one relay reports `PQOPK_B` exhaustion or fails handshake delivery, senders fail over to a secondary relay before falling back to `PQSPK_B`. Wallets independently audit inventory across all configured relays.
-3. **Cryptographic safety number & offline delegation:** Clients enforce Trust-On-First-Use (TOFU) pinning plus out-of-band fingerprint verification binding actual long-term public keys (the 64-byte SLH-DSA root public key for `pf<64-hex>` accounts, or the 1,952-byte ML-DSA-65 public key for legacy `pf<40-hex>` accounts):
+2. **Anti-Sybil rate limits, adaptive throttling and failover:** Relays gate prekey fetches with per-requester anti-Sybil controls (L1 account-existence/stake-weighted tiering or hashcash PoW plus 5 fetches/requester/hour) and dispense Merkle leaves in CSPRNG-randomized order. Under abnormal per-target fetch spikes, relays escalate PoW/stake difficulty for unauthenticated requesters rather than imposing a hard global cap that could block legitimate senders when `require_onetime_prekey == true`. If one relay reports `PQOPK_B` exhaustion or fails delivery, senders fail over to a secondary relay before falling back to `PQSPK_B`. Wallets independently audit inventory across all configured relays.
+3. **Cryptographic safety number & normative `SlhDelegationCert` verification:** Clients enforce Trust-On-First-Use (TOFU) pinning plus out-of-band fingerprint verification binding actual long-term public keys (the 64-byte SLH-DSA root public key for `pf<64-hex>` accounts, or the 1,952-byte ML-DSA-65 public key for legacy `pf<40-hex>` accounts):
    ```text
    id_commit(X)  = u32_be(len(account_X)) || account_X || SHA-256(root_identity_pubkey_X)
    safety_number = SHA-256(
@@ -498,22 +482,22 @@ Before Pillar 6 on-chain identity minting, `MessageKeyBindingV2` and PQXDH preke
     || max_bytes(id_commit(A), id_commit(B))
    )
    ```
-   Zero-balance `pf<64-hex>` accounts prior to Pillar 6 registration MAY attach `SlhDelegationCert` ([Section 12.7](#127-proposed-v2-protobuf3-schema-definitions-not-built-pending-ruling), `not_after - not_before <= 90 days`) inside `PrekeyBundleV2` and `PqxdhInitialHeader` so peers authenticate `IK_sig` to `root_identity_pubkey` offline in both directions.
+   Zero-balance `pf<64-hex>` accounts prior to Pillar 6 registration MAY attach `SlhDelegationCert` ([Section 12.7](#127-v2-protobuf3-and-mls-schema-definitions)) inside `PrekeyBundleV2` and `PqxdhInitialHeader`. Verifiers MUST enforce four checks on every `SlhDelegationCert`: (1) `derive_root_address(slh_root_pk) == account`; (2) `everyday_ml_dsa_87_pk == ik_sig_pub`; (3) `chain_id` and `sender_key_epoch` match the enclosing bundle or envelope; and (4) `not_before_unix_ms <= now <= not_after_unix_ms` with `not_after_unix_ms - not_before_unix_ms <= 90 days` and valid `SLH-DSA-SHA2-256s` signature over `slh_delegation_preimage_v2`.
 
-## 10. Forward-Secrecy and Post-Compromise-Security 1:1 Sessions: PQXDH + Triple Ratchet (Proposed v2)
+## 10. Forward-Secrecy and Post-Compromise-Security 1:1 Sessions: PQXDH + Triple Ratchet (v2)
 
 ### 10.1 Unified Traffic Partitioning
 
-| Workload | Examples | Proposed v2 Cipher Suite | Security & Scaling Properties |
+| Workload | Examples | v2 Cipher Suite | Security & Scaling Properties |
 |---|---|---|---|
-| **Interactive 1:1 private & ephemeral threads (`2` parties)** | `pf.message.text.v1` (`CONTENT_KIND_CHAT`), `POINTER_FLAG_EPHEMERAL`, institutional desk 1:1 | `CIPHER_SUITE_PQXDH_TRIPLE_RATCHET_V2` (`5`) *(or 2-member `CIPHER_SUITE_PQ_MLS_V2` under Two-Stack)* | Per-message FS + parallel classical & ML-KEM Braid SPQR PCS (`~336 B` steady-state header with 256 B Braid chunks) |
+| **Interactive 1:1 private & ephemeral threads (`2` parties)** | `pf.message.text.v1` (`CONTENT_KIND_CHAT`), `POINTER_FLAG_EPHEMERAL`, institutional desk 1:1 | `CIPHER_SUITE_PQXDH_TRIPLE_RATCHET_V2` (`5`) | Per-message FS + parallel classical & `256 B` ML-KEM Braid SPQR PCS (`~336 B` steady-state header) |
 | **Recurring multi-party encrypted channels (`>= 3` members)** | Validator committees, syndicate desks, private working groups | `CIPHER_SUITE_PQ_MLS_V2` (`6`) | Per-message FS + `O(log N)` TreeKEM PCS + Authenticated DS + pre-Commit RBAC |
 | **One-shot anchored & small-fanout artifacts (`1..64` PRIVATE, `1..16` SEALED)** | `pf.reward.v1`, `pf.x402.request.v1`, single-shot notifications | `CIPHER_SUITE_XWING_HPKE_BASE_V2` (`4`) or `CIPHER_SUITE_MLKEM1024_HPKE_BASE_V2` (`7`) | Per-device 7d active / 21d retention FS; zero-round-trip delivery |
 | **Public provenance & governance artifacts** | `pf.nft.metadata.v1`, `pf.nft.claim.v1`, `pf.governance.*` | `CIPHER_SUITE_NONE` (`1`) | Public integrity & non-repudiable ML-DSA-87 / ML-DSA-65 signing |
 
 ### 10.2 PQXDH Prekey Bundle (Pinned `ML-KEM-1024` and Bounded Merkle Batches)
 
-`CIPHER_SUITE_PQXDH_TRIPLE_RATCHET_V2` pins **`pqkem = ML-KEM-1024`** (`1,568 B` ek, `1,568 B` ct, NIST Level 5) exclusively. Every device publishes `PrekeyBundleV2` ([Section 12.7](#127-proposed-v2-protobuf3-schema-definitions-not-built-pending-ruling)):
+`CIPHER_SUITE_PQXDH_TRIPLE_RATCHET_V2` pins **`pqkem = ML-KEM-1024`** (`1,568 B` ek, `1,568 B` ct, NIST Level 5) exclusively. Every device publishes `PrekeyBundleV2` ([Section 12.7](#127-v2-protobuf3-and-mls-schema-definitions)):
 
 1. **64-bit truncated-hash key IDs:** Every `id_ik_dh`, `id_spk`, `id_pqspk`, `id_opk`, `id_pqopk`, and `pqopk-root` key ID is `u64_be(SHA-256(encoded_key_bytes)[0..8])` (providing negligible collision risk within a single device's prekey namespace).
 2. **Self-contained `IkDhBinding` and decoupled epoch retention:** `IkDhBinding` carries `(sender_device_id, sender_ik_dh_prekey_epoch, created_at_unix_ms, expires_at_unix_ms, signature_algorithm, ik_dh_pub, ik_dh_sig)` for offline verification. Rotated `IK_dh` keys (`<= 90d` active) MUST be retained for a **14-day grace window** (`104 days` total) before zeroization. Devices MUST retain historical `IK_sig_B` public keys by `sender_key_epoch` for at least **44 days** (covering the full 30d + 14d Merkle batch lifetime) and MUST re-sign active bundles upon `IK_sig_B` rotation so `AD_pqxdh` reconstructs cleanly.
@@ -538,7 +522,13 @@ Before Pillar 6 on-chain identity minting, `MessageKeyBindingV2` and PQXDH preke
 
 ### 10.3 PQXDH Handshake, Sender/Receiver Checklists, Wire Framing and Deferred Deletion
 
-1. **Sender-side `PrekeyBundleV2` verification checklist:** Before encapsulating, Alice MUST: (a) verify `IK_sig_B` against Pillar 6 on-chain `account.root_authority` (or `SlhDelegationCert` + TOFU safety number for zero-balance accounts); (b) enforce monotonic `(account, device_id) -> highest_seen_prekey_epoch`; (c) check local `PrekeyRevocationV2` records; (d) verify `expires_at_unix_ms` (`now <= expires`) and all ML-DSA prekey signatures over `prekey_sig_preimage`; (e) verify `opk_leaf_index < opk_batch_size` and the RFC 6962 §2.1.1 Merkle audit path when `pqpk_is_onetime == true`; and (f) run FIPS 203 §7.2 validation on `PQPK_B[0..1536]`.
+1. **Sender-side `PrekeyBundleV2` verification checklist:** Before encapsulating, Alice MUST:
+   - (a) Verify `IK_sig_B` against Pillar 6 on-chain `account.root_authority` (or verify `SlhDelegationCert` per [Section 9.3](#93-off-chain-relay-threat-model-and-cryptographic-safety-number) item 3 + TOFU safety number for zero-balance accounts).
+   - (b) Persist and enforce **three independent monotonic high-water marks** per `(account, device_id)`: `(highest_seen_ik_dh_prekey_epoch, highest_seen_prekey_epoch, highest_seen_batch_epoch)`.
+   - (c) Reject any bundle whose epochs fall at or below local `PrekeyRevocationV2` cutoffs (`sender_ik_dh_prekey_epoch <= revoked_through_ik_dh_prekey_epoch`, `prekey_epoch <= revoked_through_prekey_epoch`, or `batch_epoch <= revoked_through_batch_epoch`).
+   - (d) Verify all three `(created, expires)` windows against `now <= expires` AND their maximum TTL caps (`IK_dh <= 90d`, `SPK/PQSPK <= 7d`, `batch <= 30d`), and verify all ML-DSA prekey signatures over `prekey_sig_preimage`.
+   - (e) Verify `opk_leaf_index < opk_batch_size` and the RFC 6962 §2.1.1 Merkle audit path when `pqpk_is_onetime == true`.
+   - (f) Run FIPS 203 §7.2 validation on `PQPK_B[0..1536]`.
 2. **Encodings, hedged randomness & uniform X25519 check:** `EncodeEC(k) = 0x05 || k` (33 B) and `EncodeKEM(k) = 0x51 || k` (1,569 B); `DecodeEC`/`DecodeKEM` reject invalid prefixes or lengths. `ML-KEM-1024.Encaps` SHOULD hedge OS CSPRNG randomness with device entropy. All five SDKs MUST reject any X25519 output equal to `0x00^32`.
 3. **Hybrid shared secret & mandatory Alice zeroization:**
    ```text
@@ -559,19 +549,19 @@ Before Pillar 6 on-chain identity minting, `MessageKeyBindingV2` and PQXDH preke
            || SHA-256(IK_sig_A) || SHA-256(IK_sig_B)
            || EncodeEC(IK_dh_A) || EncodeEC(IK_dh_B) || EncodeKEM(PQPK_B)
    ```
-   - **In `VISIBILITY_PRIVATE` (`CIPHER_SUITE_PQXDH_TRIPLE_RATCHET_V2 = 5`):** `Envelope.encryption_header_bytes` encodes `EncryptionHeaderV2` ([Section 12.7](#127-proposed-v2-protobuf3-schema-definitions-not-built-pending-ruling)) carrying `cipher_suite = 5`, `pqxdh_initial_header` (message 1 and initial burst until reply), and `triple_ratchet_header`, covered by the outer ML-DSA signature (`signing_preimage_v2`).
+   - **In `VISIBILITY_PRIVATE` (`CIPHER_SUITE_PQXDH_TRIPLE_RATCHET_V2 = 5`):** `Envelope.encryption_header_bytes` encodes `EncryptionHeaderV2` ([Section 12.7](#127-v2-protobuf3-and-mls-schema-definitions)) carrying `cipher_suite = 5`, `pqxdh_initial_header` (message 1 and initial burst until reply), and `triple_ratchet_header`, covered by the outer ML-DSA signature (`signing_preimage_v2`).
    - **Deferred future work — `VISIBILITY_SEALED` 1:1 ratcheted chat (`CIPHER_SUITE_SEALED_PQXDH_V2 = 8` reserved):** Sealed 1:1 ratcheted sessions are **explicitly deferred** beyond Phase 2 and MUST NOT be implemented without Double Ratchet Rev 4 §4 Header Encryption (to hide `session_id` and turn cadence from untrusted relays) plus a dedicated ProVerif/CryptoVerif proof covering sealed composition. Until then, sealed traffic uses one-shot `suite 4`/`7` ([Section 12.3](#123-encrypted-inner-header-sign-then-encrypt-preimage-and-on-chain-pfptr-honesty)) or PQ-MLS (`suite 6`).
 5. **Receiver-side verification, session-first lookup, durable deferred commit & Bob zeroization:**
    - Alice prepends the identical `PqxdhInitialHeader` to every outgoing message until receiving Bob's first authenticated reply. If a malicious relay double-dispensed a one-time prekey, Bob silently drops the duplicate handshake (preventing prekey-consumption oracle leaks); Alice times out and fails over to a secondary relay to retry with a fresh bundle (never auto-downgrading to `PQSPK_B` when `require_onetime_prekey == true`).
-   - Bob indexes active sessions by `session_id = handshake_id = SHA-256(ik_dh_pub || ek_a_pub || ct_pq)`. On any message carrying `PqxdhInitialHeader`, Bob FIRST checks for an active session matching `handshake_id`; if found, Bob routes directly into that Triple Ratchet session.
-   - **Normative receiver-side verification checklist (new session):** Before accepting a new `PqxdhInitialHeader`, Bob MUST: (a) authenticate `IK_sig_A` against Pillar 6 `account.root_authority` (or verify the optional `SlhDelegationCert` carried in `PqxdhInitialHeader` + TOFU safety number for zero-balance initiators); (b) verify `IkDhBinding` (`ik_dh_sig` over `prekey_sig_preimage("postfiat-l1-v2/ik-dh/v2\x00", ...)`, `now <= expires_at_unix_ms`, `sender_device_id`, monotonic `sender_ik_dh_prekey_epoch`, and local `PrekeyRevocationV2` checks); (c) look up `id_ik_dh_b`, `id_spk_b`, and `id_pqpk_b` strictly in Bob's **local** prekey database (rejecting mismatches with `pqpk_is_onetime` and mixed `id_opk_b` states); and (d) if `PQSPK_B`, check his **crash-atomic on-disk 21-day replay cache** (`handshake_id`, purged only after `PQSPK_B` zeroization).
-   - **Deferred commit & mandatory Bob zeroization:** Bob commits session creation, `(OPK_B, PQOPK_B)` deletion, and durable `PQSPK_B` replay-cache insertion ONLY AFTER `AES-256-GCM-SIV` decryption, zero-padding validation, `pqxdh_ad_hash` verification, and ML-DSA verification all succeed. Immediately after deriving `(SK_ec, SK_scka)` — or immediately on any verification/decryption failure — Bob MUST zeroize `DH1..DH4`, `SS_PQ`, `KM`, and `SK`.
+   - Bob indexes active sessions by domain-separated `session_id = handshake_id = SHA-256("postfiat-l1-v2/handshake-id/v2\x00" || ik_dh_pub || ek_a_pub || ct_pq)`. On any message carrying `PqxdhInitialHeader`, Bob FIRST checks for an active session matching `handshake_id`; if found, Bob routes directly into that Triple Ratchet session.
+   - **Normative receiver-side verification checklist (new session):** Before accepting a new `PqxdhInitialHeader`, Bob MUST: (a) authenticate `IK_sig_A` against Pillar 6 `account.root_authority` (or verify `SlhDelegationCert` per [Section 9.3](#93-off-chain-relay-threat-model-and-cryptographic-safety-number) item 3 + TOFU safety number); (b) verify `IkDhBinding` (`ik_dh_sig` over `prekey_sig_preimage("postfiat-l1-v2/ik-dh/v2\x00", ...)`, `now <= expires_at_unix_ms <= created + 90d`, `sender_device_id`, monotonic `highest_seen_ik_dh_prekey_epoch`, and `sender_ik_dh_prekey_epoch > revoked_through_ik_dh_prekey_epoch`); (c) look up `id_ik_dh_b`, `id_spk_b`, and `id_pqpk_b` strictly in Bob's **local** prekey database (rejecting mismatches with `pqpk_is_onetime` and mixed `id_opk_b` states); and (d) if `PQSPK_B`, check his **crash-atomic on-disk 21-day replay cache** (`handshake_id`, purged only after `PQSPK_B` zeroization).
+   - **Deferred commit & mandatory Bob zeroization:** Bob commits session creation, `(OPK_B, PQOPK_B)` deletion, and durable `PQSPK_B` replay-cache insertion ONLY AFTER `AES-256-GCM-SIV` decryption, zero-padding validation, `pqxdh_ad_hash` verification, and ML-DSA verification all succeed. Immediately after deriving `(SK_ec, SK_scka)` — or immediately on any verification/decryption failure — Bob MUST zeroize `DH1..DH4`, `SS_PQ`, `ct_pq`, `KM`, and `SK`.
    - Bob's initial DH ratchet executes automatically inside `RatchetReceiveKey` on Alice's first message (no duplicate DH ratchet).
    - **Simultaneous initiation tie-breaker:** Order lexicographically by **`(canonical_account, device_id)`**. The smaller tuple assumes the `A2B` role (keeping the session it initiated) and the larger assumes the `B2A` role (switching to the session initiated by the smaller tuple). Discard and zeroize the losing session after draining at most **16** in-flight messages or **1** DH turn.
 
 ### 10.4 Parallel Triple Ratchet (`ec_state` || ML-KEM Braid SPQR)
 
-Proposed v2 instantiates **Double Ratchet Revision 4 §§3, 5, 6, 7** over §3 headers, pinning the companion **ML-KEM Braid** specification to **`ML-KEM-1024`** with a single fixed **`256 B` Braid chunk size** (no unnegotiated chunk-size modes). Because each `1,568 B` `ek` or `ct` requires `ceil(1,568 / 256) = 7` chunks (`14` messages per SCKA output key vs. `66` at `48 B`), matching the `256 B` minimum AEAD padding bucket ([Section 12.4](#124-deterministic-all-zero-ciphertext-padding-one-shot-and-11-envelopes)) cuts two-key post-quantum PCS healing latency from `~132` messages down to **`~28` messages** (`~4.7x` faster) with zero extra wire bandwidth on padded messages:
+v2 instantiates **Double Ratchet Revision 4 §§3, 5, 6, 7** over §3 headers, pinning the companion **ML-KEM Braid** specification (`Revision 1`) to **`ML-KEM-1024`** with a single fixed **`256 B` Braid chunk size**. Each `1,568 B` `ek` or `ct` splits into `ceil(1,568 / 256) = 7` chunks (`14` turns per SCKA output key vs. `66` at `48 B`). Paying `208 B` more plaintext header per turn (`~336 B` vs. `~128 B`) cuts two-key post-quantum PCS healing latency `~4.7x` (`~28` vs. `~132` messages) while keeping off-chain headers `96.1%` smaller than a signed v1 envelope:
 
 1. **Normative KDF table (secret chain key `ck` strictly in the PRF `salt` slot):**
 
@@ -584,34 +574,34 @@ Proposed v2 instantiates **Double Ratchet Revision 4 §§3, 5, 6, 7** over §3 h
 | `KDF_SCKA_CK(ck, ctr)` | Fail-closed if `ck == None`; else `HKDF-SHA512(salt=ck, ikm=u64_be(ctr), info="postfiat-l1-v2/spqr-ck/v2", L=64)` | `(ck_next[32], pq_mk[32])` |
 | `KDF_HYBRID(ec_mk, pq_mk)` | `HKDF-SHA512(salt=pq_mk, ikm=ec_mk, info="postfiat-l1-v2/tr-hybrid/v2", L=44)` | `(aead_key[32], aead_nonce[12])` |
 
-2. **`A2B`/`B2A` swap, indexing & fail-closed `SealPrev` epoch GC:** Initiator (`A2B`) assigns `(CKs = cks_a2b, CKr = ckr_a2b)` on `KDF_SCKA_INIT` and every `KDF_SCKA_RK` advance; Responder (`B2A`) swaps to `(CKs = ckr_a2b, CKr = cks_a2b)`. `ec_n` is **0-based** (per Double Ratchet §3.4) while `scka_n` is **1-based** (per Braid SPQR §5.3), with `SkipMessageKeys` bounded strictly by `<= MAX_SKIP` on both chains. `spqr_state` uses **`SealPrevSendingChain` / `SealPrevReceivingChain`** (`SCKA_HEADER(msg, pn, n)`), deriving `receiving_epoch` from `SCKAReceive`, failing closed if a message references an already-purged epoch (`receiving_epoch < current_epoch - 2`) or a sealed chain index `>= sealed_pn`, garbage-collecting sealed `kdfchains` once their epoch falls `> 2` epochs behind the current SPQR epoch, and raising an operational **PCS-stall UI/audit alert** if an SPQR epoch fails to advance across `128` consecutive authenticated turns (~4.5x the expected 28-message cadence; clients MUST NOT auto-trigger unthrottled prekey-draining re-handshakes). All five SDKs MUST generate fresh `DHs` eagerly during `DHRatchet` (identical behavior across SDKs).
-3. **Canonical header routing, single-use `(ec_mk, pq_mk)` & full-header authenticated AEAD:** Steady-state messages carry `EncryptionHeaderV2.triple_ratchet_header` (`TripleRatchetHeader { session_id, ec_dh_pub, ec_pn, ec_n, scka_pn, scka_n, scka_msg }`, [Section 12.7](#127-proposed-v2-protobuf3-schema-definitions-not-built-pending-ruling)) where `session_id = handshake_id` resolves `(sender_device_id, recipient_device_id)` in `O(1)`. Each `(ec_mk, pq_mk)` pair MUST encrypt **exactly one** AEAD ciphertext (multi-chunk attachments MUST either split into separate ratcheted turns or encrypt under a fresh 32-byte CSPRNG attachment CEK carried inside the single ratcheted message body; reusing `(aead_key, aead_nonce)` across chunks is FORBIDDEN). Encrypt `padded_body` using **`AES-256-GCM-SIV`** (`RFC 8452`) with `(aead_key, aead_nonce) = KDF_HYBRID(ec_mk, pq_mk)` and associated data binding `AD_pqxdh`, `TripleRatchetHeader`, and `Envelope.header_bytes` (`MessageHeader`, preventing untrusted relays from tampering with `schema_name`, `thread_id`, timestamps, or `payment_ref` on unsigned turns):
+2. **`A2B`/`B2A` swap, indexing & fail-closed `SealPrev` epoch GC:** Initiator (`A2B`) assigns `(CKs = cks_a2b, CKr = ckr_a2b)` on `KDF_SCKA_INIT` and every `KDF_SCKA_RK` advance; Responder (`B2A`) swaps to `(CKs = ckr_a2b, CKr = cks_a2b)`. `ec_n` is **0-based** (Double Ratchet §3.4) and `scka_n` is **1-based** (Braid SPQR §5.3), with `SkipMessageKeys` bounded by `<= MAX_SKIP` on both chains. `spqr_state` uses **`SealPrevSendingChain` / `SealPrevReceivingChain`** (`SCKA_HEADER(msg, pn, n)`), deriving `receiving_epoch` from `SCKAReceive` and failing closed if `receiving_epoch < current_epoch - 2` or if a sealed-chain index satisfies `scka_n == 0 || scka_n > sealed_pn` (allowing `1 <= scka_n <= sealed_pn`). Once a sealed epoch finishes all skipped keys or falls `> 2` epochs behind `current_epoch`, SDKs immediately zeroize and drop its `kdfchain` entry. If an SPQR epoch fails to advance across `128` consecutive authenticated turns, clients raise an operational PCS-stall UI/audit alert (never auto-triggering unthrottled re-handshakes). All five SDKs defer `DHs = GENERATE_DH()` and sending-chain derivation until **after `AES-256-GCM-SIV` authentication succeeds** (standardized identically across SDKs, preventing unauthenticated DoS on bogus turns).
+3. **Zero-re-serialization header routing, single-use `(ec_mk, pq_mk)` & authenticated AEAD:** Steady-state messages carry raw serialized `EncryptionHeaderV2.triple_ratchet_header_bytes` (decoding to `TripleRatchetHeader { session_id, ec_dh_pub, ec_pn, ec_n, scka_pn, scka_n, scka_msg }`, [Section 12.7](#127-v2-protobuf3-and-mls-schema-definitions)) where `session_id = handshake_id` resolves `(sender_device_id, recipient_device_id)` in `O(1)`. Each `(ec_mk, pq_mk)` pair MUST encrypt **exactly one** AEAD ciphertext (multi-chunk attachments split into separate ratcheted turns or encrypt under a fresh 32-byte CSPRNG attachment CEK inside one ratcheted body). Encrypt `padded_body` with **`AES-256-GCM-SIV`** (`RFC 8452`) using `(aead_key, aead_nonce) = KDF_HYBRID(ec_mk, pq_mk)` and associated data over the exact wire bytes:
    ```text
    AAD_tr = "postfiat-l1-v2/tr-aad/v2\x00"
          || u32_be(len(AD_pqxdh)) || AD_pqxdh
          || u32_be(len(triple_ratchet_header_bytes)) || triple_ratchet_header_bytes
          || SHA-256(header_bytes)
    ```
-4. **Steady-state auth, revocation teardown & suite reset:** PQXDH initial messages MUST carry an ML-DSA-87 / ML-DSA-65 signature. Off-chain steady-state turns authenticate both `padded_body` and `Envelope.header_bytes` via `AES-256-GCM-SIV` over `AAD_tr`; optional on-chain anchored chat messages MAY attach an outer ML-DSA-87 signature. If a peer's `IK_sig` or `device_id` is revoked on-chain or via `PrekeyRevocationV2` — or if a cryptographic primitive weakness forces a minimum-suite upgrade — clients MUST immediately tear down and zeroize the active session and require a fresh PQXDH handshake.
+4. **Steady-state auth, DoS mitigation & revocation teardown:** PQXDH initial messages MUST carry an ML-DSA-87 / ML-DSA-65 signature. Off-chain steady-state turns authenticate `padded_body` and `Envelope.header_bytes` via `AES-256-GCM-SIV` over `AAD_tr` (with per-`session_id` failed-decrypt rate-limiting and relay transport auth to curb spoofed `session_id` flooding); optional on-chain anchored chat messages MAY attach an outer ML-DSA-87 signature. If a peer's `IK_sig` or `device_id` is revoked on-chain or via `PrekeyRevocationV2`, clients MUST immediately tear down and zeroize the active session and require a fresh PQXDH handshake.
 
-### 10.5 Atomic Rollback, Coupled `MKSKIPPED` Eviction, At-Rest Storage and Ephemeral Deletion
+### 10.5 Atomic Rollback, Independent `MKSKIPPED` Maps, At-Rest Storage and Ephemeral Deletion
 
-1. **Atomic rollback & `MAX_SKIP = 500`:** Every receive stages mutations to `(ec_state, spqr_state, MKSKIPPED)` on a copy and commits atomically ONLY after `AES-256-GCM-SIV` decryption and zero-padding validation succeed. Per-chain skip is capped at **`MAX_SKIP = 500`** (bounding per-receive CPU work while ensuring `2 * MAX_SKIP <= 1,000` across old + new chains matches Double Ratchet §8.4).
-2. **Independent `MKSKIPPED` maps with coupled deterministic eviction:** Per Double Ratchet Rev 4 §§3.2, 5.3, 6.2, 8.4, 8.7, `ec_state.MKSKIPPED[(dh, n)]` and `spqr_state.MKSKIPPED[epoch][n]` remain **separate maps**, each capped at **`1,000` entries per map** with purely deterministic message/epoch-based eviction (NO wall-clock TTL, preserving cross-SDK determinism per DR §8.7). Every skipped-key insertion tags its entry with the monotonic session `recv_seq` and `spqr_epoch_at_skip`. When either map exceeds `1,000` entries — or when a received message advances past **`2` completed SPQR epochs** or **`2,000` authenticated session messages** — SDKs deterministically evict oldest entries by `(recv_seq, msg_num)` and **jointly purge the paired entry from the companion map** carrying the same `recv_seq` (preventing orphaned half-keys from consuming storage or outliving their twin).
+1. **Delta-staged atomic rollback & `MAX_SKIP = 500`:** Every receive stages state updates via a lightweight delta journal (avoiding full `MKSKIPPED` copying on untrusted packets) and commits atomically ONLY after `AES-256-GCM-SIV` decryption and zero-padding validation succeed. Per-chain skip is capped at **`MAX_SKIP = 500`** (`2 * MAX_SKIP <= 1,000` across old + new chains, matching Double Ratchet §8.4).
+2. **Independent `MKSKIPPED` maps with deterministic eviction:** Per Double Ratchet Rev 4 §§3.2, 5.3, 6.2, 8.4, 8.7, `ec_state.MKSKIPPED[(dh, n)]` and `spqr_state.MKSKIPPED[epoch][n]` remain **independent maps**, each capped at **`1,000` entries** with purely deterministic message/epoch-based eviction (NO wall-clock TTL). Each entry records `(recv_seq, insertion_ordinal, spqr_epoch_at_skip)`. When a map exceeds `1,000` entries — or when a received message advances past **`2` completed SPQR epochs** or **`2,000` authenticated session messages** — each map deterministically evicts its oldest entries by `(recv_seq, insertion_ordinal)` (preserving cross-SDK determinism per DR §8.7).
 3. **At-rest encrypted storage:** Because flash wear-leveling and SQLite WAL files can retain deleted keys on disk, wallets MUST store ratchet state inside an encrypted keystore (such as OS Keychain or SQLCipher with `PRAGMA secure_delete = ON` and immediate WAL checkpoints after deletion).
-4. **Ephemeral & Tombstone hard-gate:** Clients MUST **refuse to emit** `POINTER_FLAG_EPHEMERAL (0x04)` or `POINTER_FLAG_TOMBSTONE (0x08)` on v1 static envelopes or one-shot HPKE suites (`suite 4`, `suite 7`) that lack per-message key deletion. On ratcheted (`suite 5`) and PQ-MLS (`suite 6`) sessions, under `POINTER_FLAG_EPHEMERAL (0x04)`, compliant clients zeroize `aead_key` immediately on read and do not persist plaintext beyond the configured window; under `POINTER_FLAG_TOMBSTONE (0x08)`, compliant clients trigger a ratchet/epoch turn and purge local cached plaintext. *(IPFS ciphertexts remain immutable; forward secrecy prevents compromised devices from decrypting past blocks once compliant endpoints delete their keys.)*
+4. **Confidential Ephemeral & Tombstone hard-gate:** Clients MUST **refuse to emit** `POINTER_FLAG_EPHEMERAL (0x04)` or `POINTER_FLAG_TOMBSTONE (0x08)` on **confidential (`VISIBILITY_PRIVATE` or `VISIBILITY_SEALED`)** v1 static envelopes or one-shot HPKE suites (`suite 4`, `suite 7`) lacking per-message key deletion (`VISIBILITY_PUBLIC` ephemeral hints such as inline x402 `V2B` carry no confidentiality claim and remain permitted). On ratcheted (`suite 5`) and PQ-MLS (`suite 6`) sessions, under `POINTER_FLAG_EPHEMERAL (0x04)`, compliant clients zeroize `aead_key` immediately on read and do not persist plaintext beyond the configured window; under `POINTER_FLAG_TOMBSTONE (0x08)`, compliant clients trigger a ratchet/epoch turn and purge local cached plaintext. *(IPFS ciphertexts remain immutable; forward secrecy prevents compromised devices from decrypting past blocks once compliant endpoints delete their keys.)*
 
 ### 10.6 Opt-In Archival Recovery Mode (Preserving Default Forward Secrecy)
 
 Default v2 sessions delete consumed keys, so a device restored solely from a 24-word recovery phrase cannot decrypt historical ratcheted chats. Users or regulated desks needing archive recovery may explicitly opt into:
 - **Encrypted Local/Cloud History Vault:** Client backs up its own decrypted history encrypted under an independent user-held vault secret outside the L1 signing seed (OFF by default).
-- **Compliance Archive Dual-Wrap:** Regulated desk explicitly dual-wraps a copy to a declared hardware-custodied archive public key; the authenticated session header (`MessageHeader` additive fields 20–21, [Section 12.7](#127-proposed-v2-protobuf3-schema-definitions-not-built-pending-ruling)) MUST set `archival_escrow_active = true` with the 32-byte `archive_key_fingerprint` so counterparties see a clear UI notice before sending confidential messages.
+- **Compliance Archive Dual-Wrap:** Regulated desk explicitly dual-wraps a copy to a declared hardware-custodied archive public key; the authenticated session header (`MessageHeader` additive fields 20–21, [Section 12.7](#127-v2-protobuf3-and-mls-schema-definitions)) MUST set `archival_escrow_active = true` with the 32-byte `archive_key_fingerprint` so counterparties see a clear UI notice before sending confidential messages.
 
-## 11. Multi-Party Group Channels: PQ-MLS and TreeKEM (Proposed v2)
+## 11. Multi-Party Group Channels: PQ-MLS and TreeKEM (v2)
 
 ### 11.1 Small-Fanout Thread-Membership Consistency (`1..64` PRIVATE, `1..16` SEALED)
 
-In v1, `RecipientWrap[]` already sits inside signed `encryption_header_bytes`, so third parties cannot tamper with the wrap list. To prevent a malicious sender from quietly altering membership between messages in the same thread (and to bind intended recipients inside sealed inner payloads), Proposed v2 adds a 32-byte `recipient_set_hash` over **deduplicated, sorted canonical intended recipient account strings** (ignoring per-device wrap multiplicity):
+In v1, `RecipientWrap[]` already sits inside signed `encryption_header_bytes`, so third parties cannot tamper with the wrap list. To prevent a malicious sender from quietly altering membership between messages in the same thread (and to bind intended recipients inside sealed inner payloads), v2 adds a 32-byte `recipient_set_hash` over **deduplicated, sorted canonical intended recipient account strings** (ignoring per-device wrap multiplicity):
 
 ```text
 recipient_set_hash = SHA-256(
@@ -624,7 +614,7 @@ Recipients verify `recipient_set_hash` against the deduplicated recipient accoun
 
 ### 11.2 PQ-MLS Group Protocol (`CIPHER_SUITE_PQ_MLS_V2`, RFC 9420)
 
-For recurring multi-party encrypted channels (`>= 3` members, or `>= 2` if the founder selects Two-Stack), Proposed v2 specifies **PQ-MLS** conforming to **RFC 9420** (via a shared Rust/OpenMLS core with a custom PQ crypto-provider plugin scoped in the Phase 3 audit). Every Post Fiat MLS private-use codepoint occupies a distinct non-overlapping ID across registries: cipher suites `0xF001` / `0xF002`, `GroupInfo` extension `ratchet_tree_manifest = 0xF003`, `GroupContext` extension `RbacPolicy = 0xF004`, and `CredentialType` `PostFiatDeviceCredential = 0xF005`.
+For recurring multi-party encrypted channels (`>= 3` members), v2 specifies **PQ-MLS** conforming to **RFC 9420** (via a shared Rust/OpenMLS core with a custom PQ crypto-provider plugin scoped in the Phase 3 audit). Every Post Fiat MLS private-use codepoint occupies a distinct non-overlapping ID across registries: cipher suites `0xF001` / `0xF002`, `GroupInfo` extension `ratchet_tree_manifest = 0xF003`, `GroupContext` extension `RbacPolicy = 0xF004`, and `CredentialType` `PostFiatDeviceCredential = 0xF005`.
 
 | Suite Name | Provisional Wire ID | Security Level | Standard HPKE KEM / KDF / AEAD & `DeriveKeyPair` | Hash / MAC / Signature Encoding |
 |---|---:|---|---|---|
@@ -635,28 +625,28 @@ For recurring multi-party encrypted channels (`>= 3` members, or `>= 2` if the f
 
 Mandatory RFC 9420 invariants:
 
-1. **Authenticated Delivery Service (DS) Ordering, `PrivateMessage` Framing & `ProposalRef` Support:**
-   - The DS enforces single-canonical-Commit ordering per epoch `e` (rejecting duplicate Commits for epoch `e` at the DS rather than client-side wall-clock log-folding).
-   - **Standard RFC 9420 §6 framing & DS transport auth:** All member messages — application messages, `Proposal`s, and `Commit`s — default to **`PrivateMessage`** framing (binding `chain_id` into `PrivateMessage.authenticated_data`, padding `PrivateMessageContent` to **64-byte multiples** using native RFC 9420 §6.3.1 trailing `0x00` bytes, and transmitted as raw `MLSMessage` frames without outer `Envelope` wrapping per [Section 12.5](#125-normative-recipient-decryption-and-verification-state-machine) so RFC 9420 §6.3.2 `SenderData` encryption hides sender identity). To prevent non-member epoch-bricking DoS without exposing `membership_key` to the DS, the DS authenticates Commit submissions via **per-member DS transport credentials** (signed DS transport envelopes bound to `(group_id, epoch)`) with per-member rate limiting. `PublicMessage` framing is restricted strictly to `external`, `new_member_proposal`, and `new_member_commit` per RFC 9420 §6.
-   - Member `Commit` messages MUST support both **`ProposalOrRefType = proposal(1)`** (inline committer-authored proposals) and **`ProposalOrRefType = reference(2)` (`ProposalRef`)** per RFC 9420 §12.4. Clients cache verified `PrivateMessage` Proposals locally indexed by `MakeProposalRef(AuthenticatedContent)` (RFC 9420 §12.1); the DS relays encrypted Proposals without needing to inspect `ProposalRef`s.
-   - Committers MUST NOT mutate local group state or deliver `Welcome` messages until the DS confirms canonical Commit acceptance, and MUST zeroize discarded pending state on conflict.
+1. **Authenticated Delivery Service (DS) Total Ordering, `PrivateMessage` Framing & `ProposalRef` Support:**
+   - **Unified `ds_seq` handshake ordering (zero insider deadlock or fork):** All member messages — application messages, `Proposal`s, and `Commit`s — use **`PrivateMessage`** framing (binding `chain_id` into `PrivateMessage.authenticated_data`, padding `PrivateMessageContent` to **64-byte multiples** using native RFC 9420 §6.3.1 trailing `0x00` bytes, and transmitted as raw `MLSMessage` frames without outer `Envelope` wrapping per [Section 12.5](#125-normative-recipient-decryption-and-verification-state-machine)). Because `PrivateMessage` payloads are opaque to the DS, the DS MUST NOT lock an epoch on the first received Commit. Instead, the DS authenticates submissions via per-member DS transport credentials with rate limiting and assigns a **single unified monotonic sequence number (`ds_seq = 1, 2, ...`) across all epoch-`e` handshake messages (both `Proposal`s and `Commit`s)**. Clients enforce causal delivery of `ds_seq 1..S-1` before evaluating a Commit at `ds_seq = S`, require every `ProposalRef` in Commit `S` to resolve strictly to a Proposal with `ds_seq < S` (otherwise Commit `S` is deterministically invalid for every honest member simultaneously), and **deterministically adopt the first cryptographically valid Commit in `ds_seq` order**.
+   - `PublicMessage` framing is restricted strictly to `external`, `new_member_proposal`, and `new_member_commit` per RFC 9420 §6, and MUST bind `chain_id` into `PublicMessage.authenticated_data`.
+   - Member `Commit` messages MUST support both **`ProposalOrRefType = proposal(1)`** (inline committer-authored proposals) and **`ProposalOrRefType = reference(2)` (`ProposalRef`)** per RFC 9420 §12.4. Clients cache verified Proposals locally indexed by `MakeProposalRef(AuthenticatedContent)` (RFC 9420 §12.1).
+   - **Atomic Commit staging:** Clients MUST stage all ratchet-tree mutations, key-schedule derivations, and epoch-`e` secret deletions in a provisional transaction, committing state, delivering `Welcome` messages, and zeroizing `init_secret[e]` ONLY after observing the Commit win canonical `ds_seq` order AND verifying `confirmation_tag` (zeroizing provisional state on invalid Commits or conflict).
    - **Split-view detection against an untrusted DS:** Institutional channels anchor periodic `epoch_authenticator` (or `confirmed_transcript_hash`) digests onto L1 `payment_v2` memos (or compare `epoch_authenticator` out-of-band across members per RFC 9420 §8.7) to detect DS equivocation.
 2. **Deterministic Pre-Commit Admin RBAC (`RbacPolicy` `0xF004`, RFC 9420 TLS Encoding):**
-   - Groups register `GroupInfo` extension `ratchet_tree_manifest` (`0xF003`), `GroupContext` extension `RbacPolicy` (`0xF004`), and `CredentialType` `PostFiatDeviceCredential` (`0xF005`) in **`RequiredCapabilities`**.
-   - `RbacPolicy` is encoded in RFC 9420 §2.1 TLS presentation language ([Section 12.7](#127-proposed-v2-protobuf3-schema-definitions-not-built-pending-ruling)) and authorizes `GroupContextExtensions`, `ReInit`, `PreSharedKey`, `Add`, and `Remove` proposals strictly from immutable Commit inputs (NO wall-clock checks and NO asynchronous revocation queries inside RBAC authorization, eliminating group state forks):
-     - Standard RFC 9420 `Remove (0x0003)` and `GroupContextExtensions (0x0006)` remain **completely unmodified and strictly singular per RFC 9420 §12.2** (preserving upstream OpenMLS wire compatibility with zero fork). A `Remove` proposal is authorized if authored by a pre-Commit admin member, an enumerated `ExternalSender` matched against its `ExternalSenderMask` bitmask (`bit 0 = Add`, `bit 1 = Remove`, `bit 2 = GroupContextExtensions`, `bit 3 = ReInit`, `bit 4 = PreSharedKey`; used for inactivity `> 21 day` and compromised-device revocation removals), or a non-admin voluntary **self-`Remove`** (committed by another member via `ProposalRef` per §12.2).
-     - **Headless-group lockout & M-of-N institutional governance:** Clients MUST reject any `Remove` proposal (including voluntary self-`Remove`) that would leave **zero active leaves** matching `RbacPolicy.admin_accounts`. Institutional groups requiring M-of-N (`>= 2`) admin approval for `GroupContextExtensions` or admin `Remove` route those governance actions through an enumerated **`ExternalSender` (RFC 9420 §12.1.8.1)** backed by an off-chain or L1 M-of-N threshold multisig that emits a single authorized proposal (keeping every Commit strictly compliant with RFC 9420 §12.2 proposal uniqueness).
-   - Every `GroupContextExtensions` proposal MUST preserve `RequiredCapabilities` (`0xF003`, `0xF004`, `0xF005`) and a non-empty `RbacPolicy` admin set matching at least one active leaf, and MUST NOT be bundled with other RBAC-gated proposals in the same Commit.
+   - Groups register `GroupInfo` extension `ratchet_tree_manifest` (`0xF003`), `GroupContext` extension `RbacPolicy` (`0xF004`), and both `CredentialType` values `basic(0x0001)` (restricted strictly to `ExternalSender` entries) and `PostFiatDeviceCredential` (`0xF005`, mandatory for all group member `LeafNode`s) in **`RequiredCapabilities`**. Verifiers MUST reject any member `LeafNode` whose `credential_type != PostFiatDeviceCredential(0xF005)`.
+   - `RbacPolicy` is encoded in RFC 9420 §2.1 TLS presentation language ([Section 12.7](#127-v2-protobuf3-and-mls-schema-definitions)) and authorizes `GroupContextExtensions`, `ReInit`, `PreSharedKey`, `Add`, and `Remove` proposals strictly from immutable Commit inputs (NO wall-clock checks and NO asynchronous revocation queries inside RBAC authorization):
+     - Standard RFC 9420 `Remove (0x0003)` and `GroupContextExtensions (0x0007)` remain **completely unmodified and strictly singular per RFC 9420 §12.2** (preserving upstream OpenMLS wire compatibility). A `Remove` proposal is authorized if authored by a pre-Commit admin member, an enumerated `ExternalSender` matched by **`SHA-256(ExternalSender.signature_key)`** against `ExternalSenderMask` (`bit 0 = Add`, `bit 1 = Remove`, `bit 2 = GroupContextExtensions`, `bit 3 = ReInit`, `bit 4 = PreSharedKey`; triggered by Pillar 6 revocation state or admin notification and committed by any active member via `ProposalRef`), or a non-admin voluntary **self-`Remove`** (committed by another member via `ProposalRef` per §12.2).
+     - **Post-Commit headless-group guard & M-of-N institutional governance:** Clients MUST evaluate the **`>= 1` active admin leaf** invariant against the **post-Commit ratchet tree** (after applying all proposals in the Commit) and reject any Commit that leaves zero active leaves matching `RbacPolicy.admin_accounts`. Institutional groups requiring M-of-N (`>= 2`) admin approval for `GroupContextExtensions` or admin `Remove` route those governance actions through an enumerated **`ExternalSender` (RFC 9420 §12.1.8.1)** backed by an off-chain or L1 M-of-N threshold multisig that emits a single authorized proposal (preserving RFC 9420 §12.2 proposal uniqueness).
+   - Every `GroupContextExtensions` (`0x0007`) proposal MUST preserve `RequiredCapabilities` (`0xF003`, `0xF004`, `0x0001`, `0xF005`) and a non-empty `RbacPolicy` admin set matching at least one active post-Commit leaf, and MUST NOT be bundled with other RBAC-gated proposals in the same Commit.
    - Any member MAY commit already-authenticated admin-signed, `ExternalSender`, or self-`Remove` proposals via `ProposalRef`, preserving commit-before-send.
 3. **Parent-Hash, Welcome Validation and Suite-Aligned Out-of-Band `ratchet_tree`:**
    - Every `Commit` with `UpdatePath` computes `ParentHashInput`; joiners and members run the full RFC 9420 §12.4.3.1 checklist (all non-blank parent-hash checks, `unmerged_leaves`, `tree_hash`, `confirmation_tag`, and all-node `encryption_key` uniqueness).
    - Under `0xF002` (`~13.44 KiB`/leaf + `~1.59 KiB`/parent), a 256-member `ratchet_tree` is **`~3.76 MiB`** (crossing 1 MiB at ~68 members). Whenever `ratchet_tree > 768 KiB`, the sender generates a **fresh `KDF.Nh`-byte CSPRNG `tree_manifest_cek`** (`32 B` for `0xF001`, `48 B` for `0xF002`), encrypts each chunk `i` (and the root `Manifest` block under reserved `chunk_index = 0xFFFFFFFF`) using the **group's own MLS KDF and AEAD** (`key_i = ExpandWithLabel(tree_manifest_cek, "pf-tree-key", group_id || u64_be(epoch) || u32_be(i), AEAD.Nk)`, `nonce_i = ExpandWithLabel(tree_manifest_cek, "pf-tree-nonce", group_id || u64_be(epoch) || u32_be(i), AEAD.Nn)`, `AAD_i = group_id || u64_be(epoch) || u32_be(i)` — preserving FIPS 140-3 `AES-256-GCM` + `SHA-384` alignment on `0xF002`), and places `(manifest_cid_bin, tree_manifest_cek)` inside encrypted `GroupInfo` extension **`0xF003`** (avoiding any hash cycle). Joiners validate the fetched `ratchet_tree` against `GroupContext.tree_hash`, verify `GroupInfo.signature`, and immediately zeroize `tree_manifest_cek`.
-4. **Deletion Schedule, Per-Sender Skipped-Key Quotas and AEAD Volume Limits:**
-   - Immediately upon consuming generation `j` of leaf `L` in epoch `n`, clients zeroize `init_secret[n-1]`, `commit_secret`, `joiner_secret`, `psk_secret`, `epoch_secret`, `encryption_secret`, `tree_manifest_cek`, intermediate secret-tree path nodes from root to `L`, ratchet secrets `0..j`, and superseded TreeKEM node private keys.
-   - Out-of-order generation keys and `sender_data_secret[e]` are retained for at most **`2` epoch advances** and then zeroized. To prevent single-insider DoS, skipped-key storage uses an explicit **per-sender quota (`MAX_SKIPPED_PER_SENDER = 256`, `MAX_FORWARD = 500`)** with per-sender rejection so no member can exhaust another member's budget.
+4. **Deletion Schedule, Partitioned Skipped-Key Quotas and AEAD Volume Limits:**
+   - Immediately upon consuming generation `j` of leaf `L` in epoch `n` (after `confirmation_tag` verification for Commits), clients zeroize `init_secret[n-1]`, `commit_secret`, `joiner_secret`, `psk_secret`, `epoch_secret`, `encryption_secret`, `tree_manifest_cek`, intermediate secret-tree path nodes from root to `L`, ratchet secrets `0..j`, and superseded TreeKEM node private keys.
+   - Out-of-order generation keys and `sender_data_secret[e]` are retained for at most **`2` epoch advances** and then zeroized. To prevent single-insider DoS, skipped-key storage enforces aligned per-sender quotas (**`MAX_FORWARD = 256`**, **`MAX_SKIPPED_PER_SENDER = 256`**) partitioned independently into separate **handshake-ratchet** and **application-ratchet** budgets per sender so neither traffic class nor any insider can exhaust another member's budget.
    - Senders MUST trigger an epoch `Commit` before encrypting `2^23` messages or `64 GiB` in one epoch.
 5. **Credentials (`PostFiatDeviceCredential` `0xF005`), Pillar 6 AS Determinism, Successor Continuity and Multi-Device Rules:**
-   - PQ-MLS groups require **on-chain registered Pillar 6 accounts** (eliminating off-chain zero-balance credential ambiguity). Active members use `PostFiatDeviceCredential` (`0xF005`, RFC 9420 TLS encoding in [Section 12.7](#127-proposed-v2-protobuf3-schema-definitions-not-built-pending-ruling)) carrying `account_pubkey` inline with **`not_after - not_before <= 14 days`**, signing directly over `LeafNode.signature_key` (legacy `pf<40-hex>` ML-DSA-65 accounts MAY delegate to ML-DSA-87 MLS leaf keys via the same preimage):
+   - PQ-MLS groups require **on-chain registered Pillar 6 accounts**. Active members use `PostFiatDeviceCredential` (`0xF005`, [Section 12.7](#127-v2-protobuf3-and-mls-schema-definitions)) carrying `account_pubkey` inline with **`not_after - not_before <= 30 days`**, signing directly over `LeafNode.signature_key` (legacy `pf<40-hex>` ML-DSA-65 accounts MAY delegate to ML-DSA-87 MLS leaf keys via the same preimage):
      ```text
      device_delegation_preimage_v2 =
          "postfiat-l1-v2/mls-device-cred/v2\x00"
@@ -668,8 +658,8 @@ Mandatory RFC 9420 invariants:
       || u32_be(len(account_pubkey)) || account_pubkey
       || u32_be(len(leaf_node_signature_key)) || leaf_node_signature_key
      ```
-   - `ExternalSender` entries use standard RFC 9420 `basic(0x0001)` credentials carrying the canonical UTF-8 `account` identifier plus raw `ML-DSA-87` `signature_key`.
-   - **Deterministic Authentication Service (AS) boundary:** `LeafNode.Lifetime <= 7 days` applies strictly to `leaf_node_source == key_package(1)` (local RFC 9420 §7.2 check at `Add` time). Active members rotate credentials via `Update` every `<= 7 days` (permitting self-update during days 14–21 per RFC 9420 §5.3.2); because RBAC never reads wall-clock time or live revocation feeds, compromised or `> 21-day` stale leaves are evicted deterministically by explicit admin or `ExternalSender` `Remove` proposals so every member applies identical group state transitions.
+   - `ExternalSender` entries use RFC 9420 `basic(0x0001)` credentials carrying the canonical UTF-8 `account` identifier; verifiers MUST validate that `account` is an active Pillar 6 on-chain account whose authorized ML-DSA-87 signing key matches `ExternalSender.signature_key`.
+   - **Clean credential lifecycle & RFC 9420 §5.3.2 / §7.3 rules:** PQ-MLS tree validation enforces `LeafNode.Lifetime <= 7 days` strictly at `KeyPackage`/`Add` verification time and waives `LeafNode.Lifetime` on already-committed ratchet-tree leaves during `Welcome`/`Commit` validation (relying on `PostFiatDeviceCredential`'s 30-day window per RFC 9420 §7.3). Active members issue an `Update` every `<= 7 days` with a fresh 30-day `PostFiatDeviceCredential`; admins or an `ExternalSender` remove `> 21-day` stale or revoked leaves prior to committing new `Add` proposals. Per RFC 9420 §5.3.2, verifiers MUST (a) accept `Update` proposals and Commits signed by an expired non-revoked leaf when the replacement `LeafNode` presents a valid unexpired `PostFiatDeviceCredential`, and (b) waive wall-clock `not_after` checks on historical Commits during offline catch-up while enforcing cryptographic signatures and Pillar 6 revocation state.
    - **Successor-credential continuity (RFC 9420 §5.3.2):** On every `Update` proposal and `Commit` `UpdatePath`, verifiers MUST enforce `new_leaf.credential.(account, device_id) == old_leaf.credential.(account, device_id)` so a member cannot hijack another identity or device slot in place.
    - Identity equivalence is **`(account, device_id)`** for BOTH §12.2 `Add` validation AND `ReInit`/`branch`, and `Add` validation MUST enforce `<= 8` active devices per `account` in the ratchet tree.
 6. **`KeyPackage`s, Downgrade Protection and GREASE:**
@@ -678,7 +668,7 @@ Mandatory RFC 9420 invariants:
    - Unauthenticated `ExternalInit` / resync Commits are disabled by default (`ResumptionPSKUsage = application(1)` when enabled; stored `resumption_psk` capped at `2` epochs). Random `KDF.Nh`-byte `group_id`s are uniqueness-checked; removed members purge state immediately.
    - `LeafNode.capabilities` omits default proposal (`0x0001..0x0007`) and extension (`0x0001..0x0005`) types. Any GREASE value in `LeafNode.extensions` MUST also appear in `LeafNode.capabilities.extensions`, and GREASE values are FORBIDDEN in `GroupContext.extensions`, `GroupContextExtensions.extensions`, `Proposal.proposal_type`, `Credential.credential_type`, and internal capability lists.
 
-## 12. Hardened `VISIBILITY_SEALED`, Padding, Verification and v2 Schemas (Proposed v2)
+## 12. Hardened `VISIBILITY_SEALED`, Padding, Verification and v2 Schemas (v2)
 
 ### 12.1 v2 Signing Preimage and Cipher-Suite-Bound AAD
 
@@ -719,7 +709,7 @@ hpke_wrap_aad_v2 =
         aad_context_v2 || SHA-256(enc_ct)        // restores MAL-BIND-K-CT for standalone ML-KEM-1024
 ```
 
-1. **HPKE wrap & open:** Senders call `(enc_ct, ctx) = SetupBaseS(recipient_kem_pk, hpke_wrap_info_v2)` and `wrapped_cek = ctx.Seal(hpke_wrap_aad_v2, CEK)`. Recipients call `ctx = SetupBaseR(enc_ct, local_sk, hpke_wrap_info_v2)` and `CEK = ctx.Open(hpke_wrap_aad_v2, wrapped_cek)`.
+1. **HPKE wrap & open + domain-separated `cek_commitment`:** Senders call `(enc_ct, ctx) = SetupBaseS(recipient_kem_pk, hpke_wrap_info_v2)`, `wrapped_cek = ctx.Seal(hpke_wrap_aad_v2, CEK)`, and set `cek_commitment = SHA-256("postfiat-l1-v2/cek-commit/v2\x00" || CEK || aad_context_v2)`. Recipients call `ctx = SetupBaseR(enc_ct, local_sk, hpke_wrap_info_v2)`, `CEK = ctx.Open(hpke_wrap_aad_v2, wrapped_cek)`, and verify `cek_commitment` in constant time.
 2. **Wire tag:** In `VISIBILITY_PRIVATE`, `RecipientWrap.recipient_key_id = SHA-256(recipient_kem_public_key)` and `RecipientWrap.recipient_account` carries the recipient address. In `VISIBILITY_SEALED`, `RecipientWrap.recipient_account` is empty on the wire, and the header-bound unlinkable wire tag is derived post-setup via native RFC 9180 **`ctx.Export("postfiat-l1-v2/sealed-recipient-tag/v2\x00" || hpke_wrap_aad_v2, 32)`** (requiring no raw `shared_secret` extraction, binding `SHA-256(enc_ct)` on suite 7, and preventing cross-envelope tag replay).
 
 ### 12.3 Encrypted Inner Header, Sign-Then-Encrypt Preimage and On-Chain `pf.ptr` Honesty
@@ -741,7 +731,7 @@ hpke_wrap_aad_v2 =
 
 ### 12.4 Deterministic All-Zero Ciphertext Padding (One-Shot and 1:1 Envelopes)
 
-Proposed v2 frames `body_plaintext` before AEAD encryption as:
+v2 frames `body_plaintext` before AEAD encryption as:
 
 ```text
 padded_body = u32_be(len(body_plaintext)) || body_plaintext || 0x00^(pad_len)
@@ -777,24 +767,24 @@ Let `bucket_size` be the smallest value in **`{256, 1024, 4096, 16384, 65536, 26
 ### 12.6 CSPRNG Entropy and Multi-Chunk AEAD Hardening
 
 1. **CSPRNG requirement:** All CEKs, nonces, `reuse_guard` bytes, KEM randomness, and epoch/ratchet seeds MUST originate from OS/hardware CSPRNG (`getrandom`, `node:crypto.randomBytes`, WebCrypto `getRandomValues`, Apple `SecRandomCopyBytes`).
-2. **Per-chunk key derivation:** Proposed v2 multi-chunk `Manifest` payloads derive an independent 32-byte AEAD key per chunk:
+2. **Suite-aligned per-chunk key derivation:** v2 multi-chunk `Manifest` payloads derive an independent 32-byte AEAD key per chunk using the suite's own KDF (`HKDF-SHA256` for suite `4`; `HKDF-SHA384` for suite `7`):
    ```text
-   chunk_key_i = HKDF-SHA256(
+   chunk_key_i = SuiteKDF(
        ikm  = CEK,
        salt = aad_context_v2_i,
        info = "postfiat-l1-v2/chunk-key/v2\x00" || u32_be(chunk_index),
        L    = 32
    )
    ```
-3. **Reuse guard and duplicate-nonce rejection:** For each chunk `i`, producers derive `base_nonce_i = HKDF-SHA256(CEK, aad_context_v2_i, "postfiat-l1-v2/chunk-nonce/v2\x00" || u32_be(chunk_index), 24)` and XOR a fresh 4-byte CSPRNG `reuse_guard` into the first 4 bytes (`aead_nonce_i = (base_nonce_i[0..4] XOR reuse_guard) || base_nonce_i[4..24]`), storing `aead_nonce_i` in `ManifestChunk`. Receivers MUST reject duplicate `aead_nonce` values across chunks while enforcing the 16 MiB total Manifest cap.
+3. **Suite-aligned nonce derivation, reuse guard and duplicate rejection:** Let `nonce_len = 24` for suite `4` (`XChaCha20-Poly1305`) and `nonce_len = 12` for suite `7` (`AES-256-GCM`). For each chunk `i`, producers derive `base_nonce_i = SuiteKDF(CEK, aad_context_v2_i, "postfiat-l1-v2/chunk-nonce/v2\x00" || u32_be(chunk_index), nonce_len)` and XOR a fresh 4-byte CSPRNG `reuse_guard` into the first 4 bytes (`aead_nonce_i = (base_nonce_i[0..4] XOR reuse_guard) || base_nonce_i[4..nonce_len]`), storing `aead_nonce_i` in `ManifestChunk`. Receivers MUST reject duplicate `aead_nonce` values across chunks while enforcing the 16 MiB total Manifest cap.
 
-### 12.7 Proposed v2 Protobuf3 Schema Definitions (Not Built — Pending Ruling)
+### 12.7 v2 Protobuf3 and MLS Schema Definitions
 
-Proposed v2 **reuses the frozen v1 outer `Envelope` (`version = 2`), `RecipientWrap`, and `ManifestChunk` wire containers** from `proto/postfiat/message/v1/message.proto` without defining a new `EnvelopeV2`:
-- `Envelope.header_bytes` carries `postfiat.message.v1.MessageHeader` extended additively with field numbers `18..21` (in `VISIBILITY_SEALED`, the outer `MessageHeader` sets only `version = 2`, `visibility = VISIBILITY_SEALED`, `content_kind = CONTENT_KIND_CHAT`, and `schema_id = 1`, leaving `sender_account`, `thread_id`, `task_id`, `context_id`, and `created_at_unix_ms` empty/0).
+v2 **reuses the frozen v1 outer `Envelope` (`version = 2`), `RecipientWrap`, and `ManifestChunk` wire containers** from `proto/postfiat/message/v1/message.proto` without defining a new `EnvelopeV2`:
+- `Envelope.header_bytes` carries `postfiat.message.v1.MessageHeader` extended additively with field numbers `18..21`. In `VISIBILITY_SEALED`, the outer `MessageHeader` sets `version = 2`, `visibility = VISIBILITY_SEALED`, `content_kind = CONTENT_KIND_CHAT`, `schema_name = "pf.message.text.v1"`, and `schema_id = 1`, leaving `sender_account`, `thread_id`, `task_id`, `context_id`, and `created_at_unix_ms` empty/0.
 - `Envelope.encryption_header_bytes` carries `EncryptionHeaderV2` below (`RecipientWrap` leaves `wrap_nonce` empty in v2 HPKE suites `4` and `7`).
 
-If approved, the following canonical protobuf3 definitions will land in `proto/postfiat/message/v2/message_v2.proto` (with PQ-MLS structs encoded in RFC 9420 §2.1 TLS presentation language below):
+The following canonical protobuf3 definitions target `proto/postfiat/message/v2/message_v2.proto` (not yet built; PQ-MLS structs are encoded in RFC 9420 §2.1 TLS presentation language below):
 
 ```protobuf
 syntax = "proto3";
@@ -901,13 +891,14 @@ message PrekeyRevocationV2 {
   string chain_id = 1;
   string account = 2;
   bytes device_id = 3;                      // 16 B
-  uint32 revoked_through_prekey_epoch = 4;
-  uint32 revoked_through_batch_epoch = 5;
-  uint64 revoked_at_unix_ms = 6;
-  uint64 sender_key_epoch = 7;
-  uint32 signature_algorithm = 8;
-  bytes account_pubkey = 9;
-  bytes signature = 10;                     // signs prekey_revoke_preimage_v2 below
+  uint32 revoked_through_ik_dh_prekey_epoch = 4;
+  uint32 revoked_through_prekey_epoch = 5;
+  uint32 revoked_through_batch_epoch = 6;
+  uint64 revoked_at_unix_ms = 7;
+  uint64 sender_key_epoch = 8;
+  uint32 signature_algorithm = 9;
+  bytes account_pubkey = 10;
+  bytes signature = 11;                     // signs prekey_revoke_preimage_v2 below
 }
 
 message PqxdhInitialHeader {
@@ -927,7 +918,7 @@ message PqxdhInitialHeader {
 }
 
 message TripleRatchetHeader {
-  bytes session_id = 1;                     // 32 B handshake_id
+  bytes session_id = 1;                     // 32 B domain-separated handshake_id
   bytes ec_dh_pub = 2;                      // 32 B X25519
   uint32 ec_pn = 3;
   uint32 ec_n = 4;                          // 0-based (Double Ratchet §3.4)
@@ -939,11 +930,11 @@ message TripleRatchetHeader {
 message EncryptionHeaderV2 {
   uint32 cipher_suite = 1;                  // CipherSuiteV2 (4, 5, 7)
   bytes aad_context = 2;                    // 32 B aad_context_v2 (one-shot suites 4, 7)
-  bytes body_nonce = 3;                     // 24 B XChaCha20-Poly1305 / 12 B AES-GCM (one-shot)
-  bytes cek_commitment = 4;                 // 32 B SHA-256(CEK || aad_context) (one-shot)
+  bytes body_nonce = 3;                     // 24 B XChaCha20-Poly1305 (suite 4) / 12 B AES-256-GCM (suite 7)
+  bytes cek_commitment = 4;                 // 32 B SHA-256("postfiat-l1-v2/cek-commit/v2\x00" || CEK || aad_context)
   repeated bytes recipient_wraps = 5;       // serialized v1 RecipientWrap (suites 4, 7; wrap_nonce empty)
   PqxdhInitialHeader pqxdh_initial_header = 6;     // suite 5 initial burst until Bob replies
-  TripleRatchetHeader triple_ratchet_header = 7;   // suite 5 steady-state turns
+  bytes triple_ratchet_header_bytes = 7;    // raw serialized TripleRatchetHeader (hashed directly into AAD_tr)
 }
 
 message SealedInnerPayload {
@@ -995,7 +986,8 @@ prekey_revoke_preimage_v2 =
  || u32_be(signature_algorithm)
  || u32_be(len(chain_id)) || chain_id
  || u32_be(len(account))  || account
- || device_id || u32_be(revoked_through_prekey_epoch) || u32_be(revoked_through_batch_epoch)
+ || device_id || u32_be(revoked_through_ik_dh_prekey_epoch)
+ || u32_be(revoked_through_prekey_epoch) || u32_be(revoked_through_batch_epoch)
  || u64_be(revoked_at_unix_ms) || u64_be(sender_key_epoch)
  || u32_be(len(account_pubkey)) || account_pubkey
 
@@ -1024,13 +1016,13 @@ struct {
 opaque CanonicalAccount<1..255>;
 
 struct {
-    uint32 external_sender_index;
-    uint32 allowed_proposal_mask;           // bit 0=Add, 1=Remove, 2=GroupCtxExt, 3=ReInit, 4=PSK
+    opaque external_sender_sig_key_hash[32]; // SHA-256(ExternalSender.signature_key)
+    uint32 allowed_proposal_mask;            // bit 0=Add, 1=Remove, 2=GroupCtxExt, 3=ReInit, 4=PSK
 } ExternalSenderMask;
 
 struct {
     CanonicalAccount admin_accounts<1..2^16-1>;  // sorted unique UTF-8 canonical accounts (non-empty)
-    ExternalSenderMask external_masks<0..2^16-1>; // sorted strictly ascending by external_sender_index
+    ExternalSenderMask external_masks<0..2^16-1>; // sorted strictly ascending by external_sender_sig_key_hash
 } RbacPolicy;
 
 // CredentialType 0xF005 (PostFiatDeviceCredential)
@@ -1040,7 +1032,7 @@ struct {
     uint64 sender_key_epoch;
     opaque device_id[16];                   // fixed 16 B device identifier
     uint64 not_before_unix_ms;
-    uint64 not_after_unix_ms;               // <= not_before + 14 days
+    uint64 not_after_unix_ms;               // <= not_before + 30 days
     uint32 signature_algorithm;
     opaque account_pubkey<V>;               // Pillar 6 verified ML-DSA-87 (2,592 B) or ML-DSA-65 (1,952 B)
     opaque delegation_sig<V>;               // signs device_delegation_preimage_v2 over LeafNode.signature_key
@@ -1056,8 +1048,8 @@ Every figure below is computed directly from FIPS 203/204, `draft-connolly-cfrg-
 | **`pf.ptr` v5 on-chain memo** | 0 B | 0 B | `<= 256 B` consensus cap; typical 61 B (V1), worst-case 202 B (V2A), inline x402 43 B (V2B) |
 | **v1 Static Envelope (ML-DSA-65, 1 private recipient)** | `5,261 B` (`1,952 + 3,309`) | `1,284 B` wrap + `120 B` hdr = `1,404 B` | `6,665 B` total (`0.64%` of 1 MiB; `6,545 B` / `0.62%` crypto-only) |
 | **v1 Static Envelope (ML-DSA-87, 1 private recipient)** | `7,219 B` (`2,592 + 4,627`) | `1,308 B` wrap + `120 B` hdr = `1,428 B` | `8,647 B` total (`0.82%` of 1 MiB; `8,527 B` / `0.81%` crypto-only; `+1,958 B` pk+sig delta vs. ML-DSA-65) |
-| **v1 / v2 Max Private Fanout (`64` ML-DSA-87 wraps)** | `7,219 B` | `83,712 B` (v1) / `82,176 B` (v2 HPKE, `-1,536 B`) + `~500 B` hdr | `~91.4 KB` total leaves **`~934.7 KiB`** for body inside 1 MiB (fits top `896 KiB` bucket; covers 8 eight-device accounts) |
-| **v2 Max Sealed Fanout (`16` wraps, matching scan cap)** | `7,219 B` (inner) | `19,840 B` (v1) / `19,456 B` (v2 HPKE, `-384 B`) + `~500 B` hdr | `~27.6 KB` total leaves **`~997.1 KiB`** for body inside 1 MiB (covers 2 eight-device accounts) |
+| **v1 / v2 Max Private Fanout (`64` ML-DSA-87 wraps)** | `7,219 B` | `83,712 B` (v1) / `82,176 B` (v2 HPKE, `-1,536 B`) + `~500 B` hdr | `~89.3 KiB` total leaves **`~934.7 KiB`** for body inside 1 MiB (fits top `896 KiB` bucket; covers 8 eight-device accounts) |
+| **v2 Max Sealed Fanout (`16` wraps, matching scan cap)** | `7,219 B` (inner) | `19,840 B` (v1) / `19,456 B` (v2 HPKE, `-384 B`) + `~500 B` hdr | `~26.9 KiB` total leaves **`~997.1 KiB`** for body inside 1 MiB (covers 2 eight-device accounts) |
 | **v2 PQXDH + ML-KEM Braid Triple Ratchet (steady-state)** | `0 B` off-chain (session AEAD auth) / `7,219 B` if anchored | `~336 B/msg` (`256 B` Braid chunk + `32 B` DH + `48 B` hdr) | **Off-chain vs. signed v1:** `336 B` vs. `8,647 B` = **96.1% smaller** (omits per-msg ML-DSA; ~28-msg 2-key PQ-PCS). **Signed-to-signed anchored:** `7,555 B` vs. `8,647 B` = **12.6% smaller** (`76.5%` wrap/hdr reduction) |
 | **v2 PQXDH Merkle Prekey Batch (`500` inst / `100` mobile)** | `4,627 B` (1 ML-DSA-87 sig over root) | `800,000 B` (500 keys) / `160,000 B` (100 keys) | **500-key:** `804,627 B` (`785.8 KiB` vs. `3,040.5 KiB` individual; `288 B` depth-9 proof). **100-key:** `164,627 B` (`160.8 KiB` vs. `608.1 KiB`; `224 B` depth-7 proof) |
 | **v2 PQ-MLS Group (`N = 256` members, `0xF002`)** | `4,627 B` (inner ML-DSA-87 sig; pk in ratchet tree) | `O(1)` app msg; `8` copath wraps on Commit; `~3.76 MiB` `ratchet_tree` (`~13.44 KiB`/leaf) | Raw `MLSMessage` (no outer `Envelope` sig); `ratchet_tree` crosses 1 MiB at ~68 members -> encrypted multi-chunk `Manifest` (`<= 16 MiB`); Commits stay `O(log N)` |
@@ -1069,11 +1061,11 @@ Post Fiat intentionally retains four architectural choices that diverge from pur
 1. **Non-repudiable ML-DSA-87 / ML-DSA-65 signatures instead of deniable DH/XEdDSA:** Anchored on-chain artifacts (Task Node `pf.reward.v1` payouts, NFT provenance, x402 receipts, Hive governance rulings), PQXDH session handshakes, and PQ-MLS group messages require publicly verifiable post-quantum non-repudiation and active-quantum authentication. Off-chain steady-state 1:1 Triple Ratchet turns intentionally trade per-turn non-repudiation for `96.1%` lower wire overhead via `AES-256-GCM-SIV` (retaining optional outer ML-DSA-87 signing whenever anchored on-chain). Separating `IK_sig` from `IK_dh` also avoids unproven joint GapDH + UF-CMA key-reuse assumptions.
 2. **Stateless one-shot envelopes for anchored on-chain artifacts:** Payment memos, reward notices, NFT metadata, and governance packets require zero-round-trip anchoring onto FastPay (~200 ms finality) and L1 blocks without prior interactive handshakes.
 3. **L1 consensus identity (Pillar 6) instead of centralized X.509 CAs:** Binding messaging identities directly to consensus-enforced L1 accounts and `account.root_authority` eliminates centralized CA chokepoints.
-4. **Canonical protobuf3 opaque byte-slice framing and raw fixed-length keys:** Opaque byte-slice signing prevents cross-language re-serialization drift across Rust, JS/TS, Python, and Swift SDKs while minimizing on-chain and IPFS overhead (while inner PQ-MLS payloads retain native RFC 9420 binary encoding and HSM custody uses ASN.1/PKCS#8 per [Section 8.4](#84-rfc-9180-hpke-base-mode-iana-gate-and-institutional-hsm-packaging)).
+4. **Canonical protobuf3 opaque byte-slice framing and raw fixed-length keys:** Opaque byte-slice signing prevents cross-language re-serialization drift across Rust, JS/TS, Python, and Swift SDKs while minimizing on-chain and IPFS overhead (while inner PQ-MLS payloads retain native RFC 9420 binary encoding and HSM custody uses ASN.1/PKCS#8 per [Section 8.4](#84-rfc-9180-hpke-base-mode-body-aead-suites-iana-gate-and-hsm-packaging)).
 
 ---
 
-## 15. Deterministic Worked Hex Test Vectors (Contract C1 v1) and Proposed v2 Vector Gate
+## 15. Deterministic Worked Hex Test Vectors (Contract C1 v1) and v2 Vector Gate
 
 ### 15.1 Contract C1 v1 Machine-Verified Vectors (On `main` Today)
 
@@ -1181,7 +1173,7 @@ Fixture note: To keep the Phase 0 structural wire vectors concise and human-insp
 ```
 <!-- END_CANONICAL_TEST_VECTORS_JSON -->
 
-### 15.2 Phase 0 Errata and Proposed v2 CI Test Vector Requirements (Not Built — Pending Ruling)
+### 15.2 Phase 0 Errata and v2 CI Test Vector Requirements (Not Yet Built)
 
 Before any v2 cipher suite ships (and during Phase 0 for items 1–2), CI MUST extend `scripts/test-message-protocol-vectors.py` with six vector classes:
 
@@ -1189,8 +1181,8 @@ Before any v2 cipher suite ships (and during Phase 0 for items 1–2), CI MUST e
 2. **Negative FIPS 203 §7.2 and strict length-check vectors (Phase 0):** Malformed 1,216 B X-Wing key (`pk[0..1152]` coefficient `>= 3329`), malformed 1,568 B ML-KEM-1024 key (`pk[0..1536]` coefficient `>= 3329`), and truncated `xwing_ciphertext` / `wrapped_cek` inputs rejected by every SDK including `wallet-proxy/message-protocol.js`.
 3. **GREASE / unknown-field and capability-list vectors:** Signed v2 envelope preserving reserved unknown fields inside `header_bytes`/`body_bytes`, rejecting outer `Envelope` unknown fields, and accepting GREASE IDs inside `MessageKeyBindingV2` capability lists while enforcing RFC 9420 §13.5 GREASE placement rules.
 4. **Root-authority ML-DSA-87 + UKS + HPKE `Context.Export` vectors:** Full 2,592 B pk / 4,627 B sig envelope vector, HPKE Base `Context.Seal/Open` (`aad_context_v2` and `aad_context_v2 || SHA-256(ct)`) and header-bound `Context.Export` sealed tag vectors, and a `VISIBILITY_SEALED` forwarding negative vector confirming Bob rejects Charlie's envelope and verifies `intended_recipients[]` + `sealed_inner_signing_preimage_v2`.
-5. **PQXDH + ML-KEM Braid Triple Ratchet transcript vector:** Multi-turn `ML-KEM-1024` PQXDH (2-message initial burst, self-contained `IkDhBinding`, 90-day active + 14-day grace `IK_dh` lookup via `id_ik_dh_b`, RFC 6962 §2.1.1 Merkle proof with signed `opk_batch_size`, `EncryptionHeaderV2` framing, 256 B ML-KEM Braid SPQR, `KDF_SCKA_CK(ck, ctr)`, `A2B`/`B2A` `(account, device_id)` swap, `AES-256-GCM-SIV` over `AAD_tr` binding `SHA-256(header_bytes)`, deferred post-verification prekey deletion, atomic rollback, independent `MKSKIPPED` deterministic eviction, and durable 21-day `PQSPK_B` replay rejection).
-6. **PQ-MLS TreeKEM transcript vector:** 4-member `Welcome` + DS-ordered `PrivateMessage` `Commit` (per-member DS transport auth, `ProposalRef` + inline proposals, pre-Commit admin RBAC + `external_senders` bitmask + self-`Remove` + headless-group rejection + §5.3.2 successor-credential continuity, `§7.9.2` parent-hash check, standard `0xF002` `48 B -> 64 B` `UpdatePath` `DeriveKeyPair`, `§9.2` epoch-secret deletion, `PrivateMessage` application frame padded to 64-byte multiples via RFC 9420 §6.3.1, and suite-aligned encrypted multi-chunk `ratchet_tree` manifest via `GroupInfo` extension `0xF003` with `KDF.Nh`-byte `tree_manifest_cek`) across both `0xF001` and `0xF002`.
+5. **PQXDH + ML-KEM Braid Triple Ratchet transcript vector:** Multi-turn `ML-KEM-1024` PQXDH (2-message initial burst, self-contained `IkDhBinding`, 90-day active + 14-day grace `IK_dh` lookup via `id_ik_dh_b`, RFC 6962 §2.1.1 Merkle proof with signed `opk_batch_size`, `EncryptionHeaderV2` with opaque `triple_ratchet_header_bytes`, 256 B ML-KEM Braid SPQR, `KDF_SCKA_CK(ck, ctr)`, `A2B`/`B2A` `(account, device_id)` swap, out-of-order `scka_n == scka_pn` delivery, `AES-256-GCM-SIV` over `AAD_tr` binding `SHA-256(header_bytes)`, deferred post-verification prekey deletion, delta-staged atomic rollback, independent `MKSKIPPED` deterministic eviction, and durable 21-day `PQSPK_B` replay rejection).
+6. **PQ-MLS TreeKEM transcript vector:** 4-member `Welcome` + DS `ds_seq`-ordered `PrivateMessage` `Commit` (first-valid-Commit adoption over an invalid insider Commit, per-member DS transport auth, `ProposalRef` + inline proposals, pre-Commit admin RBAC + `ExternalSender` `basic(0x0001)` validation + `0x0007` `GroupContextExtensions` + self-`Remove` + headless-group rejection + §5.3.2 successor-credential continuity, `§7.9.2` parent-hash check, standard `0xF002` `48 B -> 64 B` `UpdatePath` `DeriveKeyPair`, `§9.2` epoch-secret deletion, `PrivateMessage` application frame padded to 64-byte multiples via RFC 9420 §6.3.1, and suite-aligned encrypted multi-chunk `ratchet_tree` manifest via `GroupInfo` extension `0xF003` with `KDF.Nh`-byte `tree_manifest_cek`) across both `0xF001` and `0xF002`.
 
 ## 16. Verification
 
