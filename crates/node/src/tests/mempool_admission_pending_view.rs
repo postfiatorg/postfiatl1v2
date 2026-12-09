@@ -174,7 +174,7 @@ fn sign_escrow_create(
             recipient: recipient.to_string(),
             asset_id: postfiat_execution::NATIVE_PFT_ESCROW_ASSET_ID.to_string(),
             amount,
-            condition: format!("pending-view-{tag}"),
+            condition: postfiat_types::escrow_condition_hash(&format!("pending-view-{tag}")).unwrap(),
             finish_after: 0,
             cancel_after: 1_000_000,
         }),

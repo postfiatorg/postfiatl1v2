@@ -628,6 +628,18 @@ fn ledger_offer_state_rejects_duplicates_missing_assets_and_malformed_offers() {
 }
 
 #[test]
+fn escrow_security_v2_genesis_preserves_legacy_bytes_and_enables_new_chains() {
+    let legacy = "{\n  \"chain_id\": \"postfiat-wan-devnet\",\n  \"protocol_version\": 1,\n  \"validator_count\": 6\n}\n";
+    let parsed = Genesis::from_json(legacy).unwrap();
+    assert_eq!(parsed.escrow_security_v2_activation_height, None);
+    assert_eq!(parsed.to_json().unwrap(), legacy);
+
+    let fresh = Genesis::for_new_chain("postfiat-local", 4);
+    assert_eq!(fresh.escrow_security_v2_activation_height, Some(1));
+    assert_eq!(Genesis::from_json(&fresh.to_json().unwrap()).unwrap(), fresh);
+}
+
+#[test]
 fn escrow_id_and_state_validate_deterministic_ids() {
     let chain_id = "postfiat-local";
     let owner = "pfowner0000000000000000000000000000000000";

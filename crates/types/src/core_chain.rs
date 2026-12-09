@@ -413,6 +413,10 @@ pub struct Genesis {
     /// sets `Some(1)`. Absent, so existing genesis files and hashes are unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fastpay_recovery_v2_activation_height: Option<u64>,
+    /// First block enforcing hash-preimage escrow conditions and the finish expiry.
+    /// Absent on legacy chains to preserve genesis hashes and receipt replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escrow_security_v2_activation_height: Option<u64>,
     /// Height from which Asset-Orchard ingress v2 requires a valid
     /// `commitment_opening` and disclosed egress runs governed egress-policy
     /// checks (`GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT`).
@@ -525,6 +529,7 @@ impl Genesis {
             consensus_v2_timeout_qc_merge_activation_height: None,
             governance_bft_quorum_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
+            escrow_security_v2_activation_height: None,
             orchard_ingress_binding_v1_activation_height: None,
             heartbeat_block_activation_height: None,
             block_clock_activation_height: None,
@@ -558,6 +563,7 @@ impl Genesis {
             consensus_v2_timeout_qc_merge_activation_height: None,
             governance_bft_quorum_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
+            escrow_security_v2_activation_height: None,
             orchard_ingress_binding_v1_activation_height: None,
             heartbeat_block_activation_height: None,
             block_clock_activation_height: None,
@@ -569,6 +575,14 @@ impl Genesis {
             late_vote_window_ms: None,
             ledger_engine_activation_height: None,
             ledger_engine_row_version: None,
+        }
+    }
+
+    /// Genesis for a newly initialized network, including its topology.
+    pub fn for_new_chain(chain_id: impl Into<String>, validator_count: u32) -> Self {
+        Self {
+            escrow_security_v2_activation_height: Some(1),
+            ..Self::new_with_validator_count(chain_id, validator_count)
         }
     }
 

@@ -347,6 +347,9 @@ fn apply_escrow_operation(
     compatibility: AssetExecutionCompatibility,
 ) -> Result<(), (&'static str, String)> {
     let gate_active = compatibility.asset_gate_v1_active(block_height);
+    let security_v2 = genesis
+        .escrow_security_v2_activation_height
+        .is_some_and(|height| block_height >= height);
     match &transaction.unsigned.operation {
         EscrowTransactionOperation::EscrowCreate(operation) => {
             if transaction.unsigned.transaction_kind != ESCROW_CREATE_TRANSACTION_KIND {
@@ -354,6 +357,10 @@ fn apply_escrow_operation(
                     "wrong_transaction_kind",
                     "escrow_create transaction kind mismatch".to_string(),
                 ));
+            }
+            if security_v2 && !operation.condition.is_empty() {
+                postfiat_types::validate_escrow_condition_digest(&operation.condition)
+                    .map_err(|error| ("bad_escrow_condition", error))?;
             }
             let intent = transaction.account_intent();
             let escrow_id = match &intent {
@@ -443,11 +450,26 @@ fn apply_escrow_operation(
                     format!("escrow cannot finish before height {}", escrow.finish_after),
                 ));
             }
-            if !escrow.condition.is_empty() && operation.fulfillment != escrow.condition {
+            if security_v2 && escrow.cancel_after != 0 && block_height >= escrow.cancel_after {
                 return Err((
-                    "escrow_condition_unsatisfied",
-                    "escrow fulfillment does not satisfy condition".to_string(),
+                    "escrow_expired",
+                    format!("escrow expired at height {}", escrow.cancel_after),
                 ));
+            }
+            if !escrow.condition.is_empty() {
+                let satisfied = if security_v2 {
+                    !operation.fulfillment.is_empty()
+                        && postfiat_types::escrow_condition_hash(&operation.fulfillment)
+                            .is_ok_and(|digest| digest == escrow.condition)
+                } else {
+                    operation.fulfillment == escrow.condition
+                };
+                if !satisfied {
+                    return Err((
+                        "escrow_condition_unsatisfied",
+                        "escrow fulfillment does not satisfy condition".to_string(),
+                    ));
+                }
             }
             if escrow.asset_id == NATIVE_PFT_ESCROW_ASSET_ID {
                 let recipient_base = ledger
