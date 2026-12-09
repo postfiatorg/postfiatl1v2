@@ -2551,6 +2551,25 @@ mod validator_session_fixture {
             node_id: format!("validator-{i}"),
             host: "127.0.0.1".into(),
             p2p_port: port,
+    ) -> Fleet {
+        fleet_served(
+            label,
+            idle_close_ms,
+            cut_second_request,
+            listener_mode,
+            None,
+        )
+    }
+
+    /// With `production`, each accepted connection goes to the production
+    /// `handle_transport_validator_connection`, `hellos` counts connections
+    /// and a clone of each server-side stream is kept in `production`.
+    pub(super) fn fleet_served(
+        label: &str,
+        idle_close_ms: u64,
+        cut_second_request: bool,
+        listener_mode: transport_session::HelloMode,
+        production: Option<Arc<Mutex<Vec<TcpStream>>>>,
             rpc_port: port,
             p2p_address: format!("127.0.0.1:{port}"),
         };
@@ -2600,6 +2619,13 @@ mod validator_session_fixture {
                 let cut = cut_second_request && index == 0;
                 thread::spawn(move || {
                     serve(
+                if let Some(kept) = &production {
+                    let stream = stream.unwrap();
+                    kept.lock().unwrap().push(stream.try_clone().unwrap());
+                    hellos.fetch_add(1, Ordering::SeqCst);
+                    thread::spawn(move || serve_production(stream, &dir, &topology, idle_close_ms));
+                    continue;
+                }
                         stream.unwrap(),
                         &dir,
                         &topology,
@@ -2675,6 +2701,53 @@ mod validator_session_fixture {
         }
     }
 
+    fn serve_production(stream: TcpStream, dir: &Path, topology: &NetworkTopology, idle: u64) {
+        let permits = || Arc::new((Mutex::new(1), Condvar::new()));
+        let slots = TransportValidatorRequestSlots {
+            frame_slots: permits(),
+            address_slots: permits(),
+            address_frame_slots: permits(),
+            slots: permits(),
+            pass_ending: Arc::new(OnceLock::new()),
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            idle_close_ms: idle,
+            request_timeout_ms: 30_000,
+        };
+        // The serve loop caches the identity fields at start; the fleet's
+        // directories hold no node state, so they are given here.
+        let identity = serde_json::from_value(serde_json::json!({
+            "chain_id": topology.chain_id,
+            "genesis_hash": topology.genesis_hash,
+            "protocol_version": topology.protocol_version,
+            "build_git_revision": "test",
+            "build_profile": "test",
+            "validator_count": 2,
+            "node_id": "validator-1",
+            "status": "ready",
+            "last_run_unix": 0,
+            "state_root": "",
+            "block_height": 0,
+            "block_tip_hash": "",
+            "mempool_pending": 0,
+        }))
+        .unwrap();
+        let _ = handle_transport_validator_connection(
+            stream,
+            dir.to_path_buf(),
+            dir.join(VALIDATOR_KEYS_FILE),
+            dir.join("transport-votes"),
+            topology.clone(),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(TransportValidatorServeSharedState {
+                identity_status: Some(identity),
+                ..Default::default()
+            })),
+            0,
+            true,
+            &slots,
+        );
+    }
+
     pub(super) fn send(fleet: &Fleet, request: &str) -> Result<String, String> {
         profile_transport_exchange(
             &fleet.dialer,
@@ -2697,6 +2770,115 @@ mod validator_session_fixture {
         assert_eq!(send(&fleet, "round 1").unwrap(), "echo round 1");
         assert_eq!(send(&fleet, "round 2").unwrap(), "echo round 2");
         assert_eq!(fleet.hellos.load(Ordering::SeqCst), 2);
+    }
+}
+
+/// Fixes after the read of 288abea27: the production serve path, keepalive
+/// on session connections, a changed peer key on a kept session.
+#[cfg(all(test, unix, feature = "new-devnet-accounts"))]
+mod validator_session_serve_tests {
+    use super::validator_session_fixture::{
+        commit_change, fleet, fleet_served, fleet_with, send, write_key, Fleet,
+    };
+    use super::*;
+    use postfiat_types::validator_profile::Change;
+    use transport_session::{HelloMode, TEST_HELLO_MODE};
+
+    /// Opens a session to the fleet's listener the way the dialer pool does.
+    fn open_session(fleet: &Fleet) -> TcpStream {
+        let mut stream = TcpStream::connect(&fleet.address).unwrap();
+        transport_session::initiate(
+            &fleet.dialer,
+            &fleet.topology,
+            "validator-0",
+            "validator-1",
+            HelloMode::V1,
+            |hello| {
+                transport_vote_exchange_on_stream(&mut stream, hello, 10_000, None, 96 * 1024)
+                    .map(|v| v.0)
+                    .map_err(TransportVoteExchangeError::into_message)
+            },
+        )
+        .unwrap();
+        stream
+    }
+
+    /// The production handler derives `session_open` itself: a session
+    /// connection outlives its plain idle limit (3 s here), while a
+    /// connection that only connected is closed at it.
+    #[test]
+    fn the_production_handler_keeps_a_session_past_the_idle_limit() {
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        let fleet = fleet_served(
+            "serve-idle",
+            3_000,
+            false,
+            HelloMode::V1,
+            Some(Arc::clone(&kept)),
+        );
+        let session = open_session(&fleet);
+        let plain = TcpStream::connect(&fleet.address).unwrap();
+        thread::sleep(Duration::from_millis(300));
+        // Only the handlers hold the server ends from here on.
+        kept.lock().unwrap().clear();
+        thread::sleep(Duration::from_millis(4_200));
+        assert!(
+            pooled_transport_stream_closed(&plain),
+            "plain connection kept"
+        );
+        assert!(!pooled_transport_stream_closed(&session), "session closed");
+        assert_eq!(fleet.hellos.load(Ordering::SeqCst), 2);
+    }
+
+    /// Both ends of a session connection probe a silent peer: the production
+    /// listener once it accepts the hello, the dialer pool when it opens it.
+    #[test]
+    fn session_connections_have_tcp_keepalive() {
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        let served = fleet_served(
+            "serve-keepalive",
+            10_000,
+            false,
+            HelloMode::V1,
+            Some(Arc::clone(&kept)),
+        );
+        let _session = open_session(&served);
+        thread::sleep(Duration::from_millis(200));
+        let server = kept.lock().unwrap();
+        assert!(socket2::SockRef::from(&server[0]).keepalive().unwrap());
+        let fleet = fleet("dial-keepalive", 10_000, false);
+        assert_eq!(send(&fleet, "round").unwrap(), "echo round");
+        let pool = validator_session_pool().lock().unwrap();
+        let (_, link) = pool
+            .iter()
+            .find(|(id, _)| id.0 == fleet.dialer)
+            .expect("pooled session");
+        assert!(socket2::SockRef::from(&link.stream).keepalive().unwrap());
+    }
+
+    /// The listener's vote key rotates while the dialer keeps a session: the
+    /// next request goes once more on a fresh v2 session and succeeds.
+    #[test]
+    fn a_changed_peer_key_reopens_the_session_and_the_request_succeeds() {
+        let fleet = fleet_with("serve-rekey", 10_000, false, HelloMode::V2Only);
+        TEST_HELLO_MODE.with(|m| m.set(Some(HelloMode::V2)));
+        assert_eq!(send(&fleet, "before").unwrap(), "echo before");
+        let next =
+            postfiat_crypto_provider::signature::keygen(postfiat_types::validator_profile::ACTIVE)
+                .unwrap();
+        for dir in [&fleet.dialer, &fleet.listener] {
+            commit_change(
+                dir,
+                Change::Rotate {
+                    validator_id: "validator-1".into(),
+                    new_vote_key: bytes_to_hex(&next.public_key),
+                },
+            );
+        }
+        write_key(&fleet.listener.join(VALIDATOR_KEYS_FILE), 1, &next);
+        assert_eq!(send(&fleet, "after").unwrap(), "echo after");
+        assert_eq!(fleet.hellos.load(Ordering::SeqCst), 2);
+        assert!(fleet.refusals.lock().unwrap().is_empty());
     }
 }
 

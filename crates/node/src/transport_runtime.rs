@@ -2522,6 +2522,7 @@ fn handle_transport_validator_connection(
             if let Some(file) = events.as_mut() {
                 write_validator_session_event(file, &local_status.node_id, &channel.peer, false)?;
             }
+            set_validator_session_keepalive(&stream)?;
             session = Some(channel);
             continue;
         }
@@ -5046,6 +5047,25 @@ fn write_validator_session_event(
     )
 }
 
+/// Turns on TCP keepalive for a connection that now carries a validator
+/// session, so a peer host that vanished is detected long before the session
+/// idle limit (see `TRANSPORT_VALIDATOR_SESSION_KEEPALIVE_IDLE_MS`).
+#[cfg(feature = "new-devnet-accounts")]
+fn set_validator_session_keepalive(stream: &TcpStream) -> Result<(), String> {
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_millis(
+            TRANSPORT_VALIDATOR_SESSION_KEEPALIVE_IDLE_MS,
+        ))
+        .with_interval(Duration::from_millis(
+            TRANSPORT_VALIDATOR_SESSION_KEEPALIVE_INTERVAL_MS,
+        ));
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let keepalive = keepalive.with_retries(TRANSPORT_VALIDATOR_SESSION_KEEPALIVE_RETRIES);
+    socket2::SockRef::from(stream)
+        .set_tcp_keepalive(&keepalive)
+        .map_err(|error| format!("validator session keepalive failed: {error}"))
+}
+
 #[cfg(feature = "new-devnet-accounts")]
 type ValidatorSessionPool =
     std::collections::HashMap<(PathBuf, String, String, String, String), ProfileSessionLink>;
@@ -5119,15 +5139,17 @@ fn profile_transport_exchange_aged(
         peer.to_owned(),
         address.to_owned(),
     );
-    let cached = pool
+    // Taken out under the lock and checked after it is released: the close
+    // check is a socket call and must not hold up other dialers.
+    let removed = pool
         .lock()
         .map_err(|_| "validator session pool is poisoned")?
-        .remove(&id)
-        .filter(|link| {
-            link.opened.elapsed() < max_age
-                && link.requests < TRANSPORT_VALIDATOR_MAX_REQUESTS_PER_CONNECTION
-                && !pooled_transport_stream_closed(&link.stream)
-        });
+        .remove(&id);
+    let cached = removed.filter(|link| {
+        link.opened.elapsed() < max_age
+            && link.requests < TRANSPORT_VALIDATOR_MAX_REQUESTS_PER_CONNECTION
+            && !pooled_transport_stream_closed(&link.stream)
+    });
     let start = Instant::now();
     let establish = || -> Result<ProfileSessionLink, String> {
         let mut stream = connect_transport_stream(
@@ -5140,18 +5162,22 @@ fn profile_transport_exchange_aged(
                 .map(|v| v.0)
                 .map_err(TransportVoteExchangeError::into_message)
         })?;
+        set_validator_session_keepalive(&stream)?;
+        // The event only counts set-ups: a log that cannot be written must not
+        // fail a request whose handshake succeeded.
         let sink = validator_session_event_sinks()
             .lock()
-            .map_err(|_| "validator session event sinks poisoned")?
-            .get(dir)
-            .cloned();
+            .ok()
+            .and_then(|sinks| sinks.get(dir).cloned());
         if let Some(sink) = sink {
-            if let Some(file) = sink
-                .lock()
-                .map_err(|_| "transport validator service event log lock poisoned")?
-                .as_mut()
-            {
-                write_validator_session_event(file, local, peer, true)?;
+            let written = match sink.lock() {
+                Ok(mut file) => file.as_mut().map_or(Ok(()), |file| {
+                    write_validator_session_event(file, local, peer, true)
+                }),
+                Err(_) => Err("transport validator service event log lock poisoned".into()),
+            };
+            if let Err(error) = written {
+                eprintln!("WARN validator session event to {peer} not written: {error}");
             }
         }
         Ok(ProfileSessionLink {
@@ -5163,7 +5189,11 @@ fn profile_transport_exchange_aged(
     };
     let send = |link: &mut ProfileSessionLink| {
         let failed = TransportVoteExchangeError::Failed;
-        link.channel.check_peer(dir, topology).map_err(failed)?;
+        // A changed link or vote key fails before anything is sent, so it
+        // takes the same single resend on a fresh session as a closed stream.
+        link.channel
+            .check_peer(dir, topology)
+            .map_err(TransportVoteExchangeError::StaleStream)?;
         let sealed = link
             .channel
             .seal(request.as_bytes(), limit)
@@ -5181,6 +5211,10 @@ fn profile_transport_exchange_aged(
         Ok::<_, TransportVoteExchangeError>((result, write_ms, read_ms))
     };
     let (link, sent) = match cached {
+        // The resend relies on every request sent here being safe to receive
+        // twice: a vote request meets the vote lock and gets the same vote
+        // back, a batch already applied gets an ack. Check a new session
+        // request kind for that before it inherits this resend.
         Some(mut link) => match send(&mut link) {
             Err(TransportVoteExchangeError::StaleStream(_)) => {
                 let mut fresh = establish()?;
