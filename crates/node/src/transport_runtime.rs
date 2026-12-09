@@ -3447,6 +3447,101 @@ fn is_verified_precommit_request(
     postfiat_ordering_fast::verify_consensus_v2_qc(&domain, &validators, prepare_qc).is_ok()
 }
 
+/// How long a `proposal-requests/` staging directory may sit before it is
+/// treated as a leftover of a killed process. A live request holds its
+/// directory for one proposal reconstruction, far below this.
+pub(super) const STALE_TRANSPORT_PROPOSAL_REQUEST_DIR_AGE: Duration = Duration::from_secs(600);
+
+/// Owns one `<vote-dir>/proposal-requests/<id>/` staging directory and removes
+/// it when dropped, on success, error, and unwind alike.
+#[derive(Debug)]
+pub(super) struct TransportProposalRequestDir {
+    path: PathBuf,
+}
+
+impl TransportProposalRequestDir {
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TransportProposalRequestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Removes staging directories under `<vote-dir>/proposal-requests/` that are
+/// at least `min_age` old. Only a process that died mid-request leaves one
+/// behind; symlinks and plain files are never followed or removed.
+pub(super) fn prune_stale_transport_proposal_request_dirs(vote_dir: &Path, min_age: Duration) {
+    let Ok(entries) = std::fs::read_dir(vote_dir.join("proposal-requests")) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
+            continue;
+        }
+        let is_stale = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= min_age);
+        if is_stale {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// Creates a staging directory for one remote block proposal request, bounded
+/// by `MAX_TRANSPORT_PROPOSAL_REQUEST_DIRS` requests in flight at once.
+///
+/// The directory name is unique per call, so a replayed message id never
+/// shares (or deletes) the staging files of a request still being handled.
+pub(super) fn reserve_transport_proposal_request_dir(
+    vote_dir: &Path,
+    message_id: &str,
+) -> Result<TransportProposalRequestDir, String> {
+    static PROPOSAL_REQUEST_DIR_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    static PROPOSAL_REQUEST_DIR_SEQUENCE: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    // The guarded section only touches the filesystem, so a poisoned lock
+    // carries no broken invariant and must not disable proposal handling.
+    let _lock = PROPOSAL_REQUEST_DIR_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let request_root = vote_dir.join("proposal-requests");
+    std::fs::create_dir_all(&request_root)
+        .map_err(|error| format!("transport block proposal request root failed: {error}"))?;
+    let count_request_dirs = || {
+        std::fs::read_dir(&request_root)
+            .map(|entries| entries.take(MAX_TRANSPORT_PROPOSAL_REQUEST_DIRS + 1).count())
+            .map_err(|error| format!("transport block proposal request root read failed: {error}"))
+    };
+    if count_request_dirs()? >= MAX_TRANSPORT_PROPOSAL_REQUEST_DIRS {
+        prune_stale_transport_proposal_request_dirs(
+            vote_dir,
+            STALE_TRANSPORT_PROPOSAL_REQUEST_DIR_AGE,
+        );
+        if count_request_dirs()? >= MAX_TRANSPORT_PROPOSAL_REQUEST_DIRS {
+            return Err(format!(
+                "transport block proposal request directory reached cap {MAX_TRANSPORT_PROPOSAL_REQUEST_DIRS}"
+            ));
+        }
+    }
+    let sequence = PROPOSAL_REQUEST_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let path = request_root.join(format!(
+        "{message_id}.{}.{sequence}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&path)
+        .map_err(|error| format!("transport block proposal request directory failed: {error}"))?;
+    Ok(TransportProposalRequestDir { path })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_transport_block_proposal_line(
     stream: &mut impl std::io::Write,
@@ -3484,29 +3579,12 @@ fn handle_transport_block_proposal_line(
         ));
     }
 
-    static PROPOSAL_REQUEST_DIR_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
-    let request_dir_guard = PROPOSAL_REQUEST_DIR_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .map_err(|_| "transport block proposal request directory lock poisoned".to_string())?;
-    let request_root = vote_dir.join("proposal-requests");
-    std::fs::create_dir_all(&request_root)
-        .map_err(|error| format!("transport block proposal request root failed: {error}"))?;
-    let request_dir = request_root.join(&envelope.frame.message_id);
-    if !request_dir.exists() {
-        let request_count = std::fs::read_dir(&request_root)
-            .map_err(|error| format!("transport block proposal request root read failed: {error}"))?
-            .take(MAX_TRANSPORT_PROPOSAL_REQUEST_DIRS + 1)
-            .count();
-        if request_count >= MAX_TRANSPORT_PROPOSAL_REQUEST_DIRS {
-            return Err(format!(
-                "transport block proposal request directory reached cap {MAX_TRANSPORT_PROPOSAL_REQUEST_DIRS}"
-            ));
-        }
-    }
-    std::fs::create_dir_all(&request_dir)
-        .map_err(|error| format!("transport block proposal request directory failed: {error}"))?;
-    drop(request_dir_guard);
+    // Staging files live only for this call: the guard removes the directory
+    // on every exit path, so finished or refused requests never count toward
+    // `MAX_TRANSPORT_PROPOSAL_REQUEST_DIRS`.
+    let request_dir_guard =
+        reserve_transport_proposal_request_dir(vote_dir, &envelope.frame.message_id)?;
+    let request_dir = request_dir_guard.path();
     let batch_file = request_dir.join("batch.json");
     let proposal_file = request_dir.join("proposal.json");
     std::fs::write(&batch_file, envelope.batch_json.as_bytes())
@@ -3633,6 +3711,10 @@ fn handle_transport_block_proposal_line(
     } else {
         None
     };
+
+    // Nothing below reads the staging files; release the slot before the
+    // requester can observe the response.
+    drop(request_dir_guard);
 
     let response_state = transport_hello(topology, local_status);
     let response_payload = transport_block_proposal_response_payload(

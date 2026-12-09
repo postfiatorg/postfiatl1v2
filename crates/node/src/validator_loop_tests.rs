@@ -3665,6 +3665,82 @@ fn coordinated_loop_panic_stops_serve_and_returns_panic_error() {
 }
 
 #[test]
+fn proposal_request_staging_dirs_are_released_and_never_reach_the_cap() {
+    use crate::transport_runtime::{
+        prune_stale_transport_proposal_request_dirs, reserve_transport_proposal_request_dir,
+    };
+    let cap = crate::MAX_TRANSPORT_PROPOSAL_REQUEST_DIRS;
+    let vote_dir = fresh_temp_dir("proposal-request-dirs").join("votes");
+    let request_root = vote_dir.join("proposal-requests");
+    let dir_count = || std::fs::read_dir(&request_root).expect("read root").count();
+
+    // Far more sequential requests than the cap: each one releases its slot.
+    for index in 0..cap * 2 + 1 {
+        let staged = reserve_transport_proposal_request_dir(&vote_dir, &format!("msg-{index}"))
+            .unwrap_or_else(|error| panic!("request {index} hit the cap: {error}"));
+        std::fs::write(staged.path().join("batch.json"), "{}").expect("write staged batch");
+        assert_eq!(dir_count(), 1);
+    }
+    assert_eq!(dir_count(), 0, "finished requests must leave nothing behind");
+
+    // An error or panic while the request is in flight releases it too.
+    let failed: Result<(), String> = (|| {
+        let _staged = reserve_transport_proposal_request_dir(&vote_dir, "failing")?;
+        Err("reconstruction failed".to_string())
+    })();
+    assert!(failed.is_err());
+    let panicked = std::panic::catch_unwind(|| {
+        let _staged = reserve_transport_proposal_request_dir(&vote_dir, "panicking").unwrap();
+        panic!("handler panic");
+    });
+    assert!(panicked.is_err());
+    assert_eq!(dir_count(), 0);
+
+    // The cap still bounds requests in flight, and a replayed message id gets
+    // its own directory rather than sharing one that is still in use.
+    let mut in_flight = (0..cap)
+        .map(|_| reserve_transport_proposal_request_dir(&vote_dir, "replayed").expect("in flight"))
+        .collect::<Vec<_>>();
+    assert_eq!(dir_count(), cap);
+    let refused = reserve_transport_proposal_request_dir(&vote_dir, "over-cap")
+        .expect_err("cap must refuse while every slot is in flight");
+    assert!(refused.contains("reached cap"), "{refused}");
+    in_flight.pop();
+    let admitted = reserve_transport_proposal_request_dir(&vote_dir, "after-release")
+        .expect("a released slot admits the next request");
+    drop(admitted);
+    drop(in_flight);
+    assert_eq!(dir_count(), 0);
+
+    // Leftovers of a killed process: young ones are kept, stale ones swept,
+    // and anything that is not a real directory is left alone.
+    for index in 0..3 {
+        std::fs::create_dir_all(request_root.join(format!("leftover-{index}"))).expect("leftover");
+        std::fs::write(request_root.join(format!("leftover-{index}/batch.json")), "{}")
+            .expect("leftover batch");
+    }
+    std::fs::write(request_root.join("stray-file"), "keep").expect("stray file");
+    prune_stale_transport_proposal_request_dirs(&vote_dir, Duration::from_secs(3_600));
+    assert_eq!(dir_count(), 4);
+    prune_stale_transport_proposal_request_dirs(&vote_dir, Duration::ZERO);
+    assert_eq!(dir_count(), 1);
+    assert!(request_root.join("stray-file").exists());
+
+    // The validator loop sweep covers proposal-requests/ as well.
+    let old_leftover = request_root.join("old-leftover");
+    std::fs::create_dir_all(&old_leftover).expect("old leftover");
+    let two_hours_ago = SystemTime::now() - Duration::from_secs(7_200);
+    std::fs::File::open(&old_leftover)
+        .and_then(|dir| dir.set_modified(two_hours_ago))
+        .expect("age leftover");
+    let young_leftover = request_root.join("young-leftover");
+    std::fs::create_dir_all(&young_leftover).expect("young leftover");
+    prune_old_vote_request_artifacts(&vote_dir, 1, false);
+    assert!(!old_leftover.exists(), "stale staging dir must be swept");
+    assert!(young_leftover.exists(), "in-flight staging dir must be kept");
+}
+
+#[test]
 fn prune_old_vote_request_artifacts_and_enter_height_keep_recent_and_inflight_files() {
     let root = fresh_temp_dir("prune-vote-requests");
     let data_dir = init_single_validator_chain(&root, 1, Some(1));
@@ -4412,6 +4488,13 @@ fn voter_refuses_oversized_fresh_batch_and_exempts_precommit_and_high_qc_repropo
     assert!(
         verified_reproposal_req.is_ok(),
         "verified high_qc re-proposal on proposal endpoint must be exempt: {verified_reproposal_req:?}"
+    );
+    let leftover_proposal_request_dirs = std::fs::read_dir(vote_dir.join("proposal-requests"))
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert_eq!(
+        leftover_proposal_request_dirs, 0,
+        "a handled proposal request must remove its proposal-requests/ staging directory"
     );
 
     let verified_reproposal_vote = transport_block_vote_request(TransportBlockVoteRequestOptions {
