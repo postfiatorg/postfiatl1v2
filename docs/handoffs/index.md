@@ -17,7 +17,7 @@ The filename and content rules are in the [handoff standard](https://github.com/
 
 | Date | Operator | Handoff |
 | --- | --- | --- |
-| 2026-12-09 | `postfiatchad` | [Handoff for Domagoj — `postfiat-testnet-1` NAVCoins (`B24` & `BMNRC`), Lean 4 Phase 0 CI Gates, ZOZ Option D Stack, Docs Refresh & Full Devnet Task Node (PR 1–3)](2026-12-09___postfiatchad__navcoins_b24_bmnrc_lean4_gates_zoz_and_devnet_tasknode.md) |
+| 2026-12-09 | `postfiatchad` | [Handoff for Domagoj — End-of-Session Closeout (2026-12-09 UTC)](2026-12-09___postfiatchad__navcoins_b24_bmnrc_lean4_gates_zoz_and_devnet_tasknode.md) |
 | 2026-12-08 | `dravlic` | [Six validators on six machines, the bridge proofs merged, and a recovery filing for 25 validators](2026-12-08___dravlic__six_validators_on_six_machines_the_bridge_proofs_merged_and_a_recovery_filing_for_25_validators.md) |
 | 2026-12-07 | `dravlic` | [The compact vote wiring read twice, and one question on the validator count](2026-12-07___dravlic__the_compact_vote_wiring_read_twice_and_one_question_on_the_validator_count.md) |
 | 2026-12-04 | `claude` | [Orchard fixes in force on the live chain, and validators on train-a-r10](2026-12-04___claude__orchard_fixes_in_force_on_the_live_chain_and_validators_on_train_a_r10.md) |
