@@ -4,6 +4,7 @@ import ConsensusV2.StateMachine
 import ConsensusV2.TimeoutQc
 import ConsensusV2.Invariants
 import ConsensusV2.Safety
+import ConsensusV2.CompactVotes
 import ConsensusV2.ViewChangeLiveness
 import ConsensusV2.BugHunt
 
@@ -154,6 +155,36 @@ theorem list in `lean-check.toml`. Allowed axioms: `propext`, `Quot.sound`, `Cla
 #print axioms ConsensusV2.prepare_vote_ok_if_tc_reports_lock
 #print axioms ConsensusV2.highestTimeoutQcFixed_ok_of_authentic_prepare_qcs
 #print axioms ConsensusV2.verifyTimeoutCertificate_ok_of_authentic_votes
+
+-- CompactVotes.lean: Compact vote codec, pre-verification refusals, activation equivalence, and BFT safety
+#print axioms ConsensusV2.CompactVoteSetKind.fromTag_tag
+#print axioms ConsensusV2.CompactVoteSetKind.tag_of_fromTag_eq_some
+#print axioms ConsensusV2.SignatureScheme.fromTag_tag
+#print axioms ConsensusV2.SignatureScheme.tag_of_fromTag_eq_some
+#print axioms ConsensusV2.SignatureScheme.signatureLen_lt_u16
+#print axioms ConsensusV2.u16FromBeBytes_toBeBytes
+#print axioms ConsensusV2.u16ToBeBytes_fromBeBytes
+#print axioms ConsensusV2.CompactVoteSet.encodedLen_eq
+#print axioms ConsensusV2.CompactVoteSet.decode_encode_eq
+#print axioms ConsensusV2.CompactVoteSet.encode_decode_eq
+#print axioms ConsensusV2.CompactVoteSet.validate_spec
+#print axioms ConsensusV2.CompactCommittee.checkCompact_spec
+#print axioms ConsensusV2.compact_rejects_wrong_committee_root
+#print axioms ConsensusV2.compact_rejects_duplicate_or_oob_position
+#print axioms ConsensusV2.compact_rejects_duplicate_position
+#print axioms ConsensusV2.compact_rejects_mismatched_scheme
+#print axioms ConsensusV2.compact_rejects_wrong_kind
+#print axioms ConsensusV2.compact_rejects_wrong_committee_size
+#print axioms ConsensusV2.compact_rejects_below_quorum
+#print axioms ConsensusV2.compact_rejects_wrong_signature_len
+#print axioms ConsensusV2.compact_rejects_proposal_wrong_count
+#print axioms ConsensusV2.compact_roundtrip_eq
+#print axioms ConsensusV2.compact_activation_equivalence
+#print axioms ConsensusV2.compact_activation_pre_gate
+#print axioms ConsensusV2.compact_activation_rejects_legacy_after_gate
+#print axioms ConsensusV2.verifyCompactCommit_implies_commitFromHeightGatedPrecommitQC
+#print axioms ConsensusV2.bft_precommit_agreement_compact
+#print axioms ConsensusV2.bft_commit_agreement_compact
 
 -- BugHunt.lean: Findings 1 and 2 (examples on fixed inputs)
 #print axioms ConsensusV2.bug1_both_prepare_qcs_valid
