@@ -35,16 +35,31 @@ pub use crate::validator_signer_guard::{
 
 pub const VALIDATOR_SIGNER_REQUEST_SCHEMA: &str = "postfiat.validator_signer.request.v1";
 pub const VALIDATOR_SIGNER_RESPONSE_SCHEMA: &str = "postfiat.validator_signer.response.v1";
-/// The largest messages signed are proposals. Measured on the 1,168 blocks of
-/// devnet-2: a consensus-v2 proposal is at most 6.2 KB of JSON without its
-/// signature and a block proposal's receipt ids at most 298 bytes. At the
-/// batch cap (`MAX_BATCH_TRANSACTIONS`, 1,024 receipt ids of 96 hex
-/// characters) a block proposal message is about 100 KB. Votes and the
-/// transport authentication message (`transport_auth_message`: the frame's
-/// metadata and payload hash, not its payload) are under 1 KB. The request
-/// carries the message as hex inside JSON, so 1 MiB leaves about five times
-/// the worst case.
-pub const VALIDATOR_SIGNER_MAX_REQUEST_BYTES: usize = 1024 * 1024;
+/// The largest messages signed are a block proposal and its block-certificate
+/// vote: both carry the block's receipt ids and its FastPay pre-state effects
+/// in full (`block_proposal_signature_message`, `block_certificate_vote_message`).
+/// Consensus-v2 messages, timeout votes and the transport authentication
+/// message (the frame's metadata and payload hash) are under 7 KB.
+///
+/// Neither message is larger than the block's storage record:
+/// - default profile: a block record is at most `MAX_JSONL_RECORD_BYTES`
+///   (16 MiB);
+/// - root profile: a record may reach `MAX_PROFILE_BLOCK_BYTES` (64 MiB), but
+///   the effects are bounded first. `MAX_FASTPAY_PRE_STATE_EFFECTS_PER_BLOCK`
+///   (64) effects of 16 inputs, 7 ML-DSA-87 votes, 8 outputs, 4 memos and an
+///   SLH-DSA owner signature are about 175 KB of JSON each, so with 1,024
+///   receipt ids a message is about 11.3 MB, under 16 MiB
+///   (`largest_root_profile_block_messages_fit_the_request_limit`).
+pub const VALIDATOR_SIGNER_MAX_MESSAGE_BYTES: usize = postfiat_storage::MAX_JSONL_RECORD_BYTES;
+/// The request's fixed fields (schema, method, validator id, context) and its
+/// JSON framing are under 1 KB; 64 KiB is the margin above them.
+const VALIDATOR_SIGNER_REQUEST_MARGIN_BYTES: usize = 64 * 1024;
+/// One limit for every request: the request carries the message as hex, so
+/// 2 × 16 MiB + 64 KiB = 33,619,968 bytes. With
+/// `VALIDATOR_SIGNER_MAX_CONNECTIONS` (32) requests read at once the frame
+/// buffers are bounded by about 1 GiB.
+pub const VALIDATOR_SIGNER_MAX_REQUEST_BYTES: usize =
+    2 * VALIDATOR_SIGNER_MAX_MESSAGE_BYTES + VALIDATOR_SIGNER_REQUEST_MARGIN_BYTES;
 pub const VALIDATOR_SIGNER_MAX_RESPONSE_BYTES: usize = 64 * 1024;
 pub const VALIDATOR_SIGNER_DEFAULT_DEADLINE_MS: u64 = 15_000;
 pub const VALIDATOR_SIGNER_MAX_CLIENT_DEADLINE_MS: u64 = 120_000;
@@ -1243,6 +1258,16 @@ fn exchange_on_stream(
     request: &ValidatorSignerRequest,
 ) -> io::Result<ValidatorSignerResponse> {
     let body = serde_json::to_vec(request).map_err(invalid_data)?;
+    if body.len() > VALIDATOR_SIGNER_MAX_REQUEST_BYTES {
+        return Err(signer_error(
+            io::ErrorKind::InvalidInput,
+            "validator_signer_request_too_large",
+            format!(
+                "request of {} bytes exceeds {VALIDATOR_SIGNER_MAX_REQUEST_BYTES}",
+                body.len()
+            ),
+        ));
+    }
     let body = exchange_frame(stream, &body, VALIDATOR_SIGNER_MAX_RESPONSE_BYTES, deadline)?;
     let response: ValidatorSignerResponse = serde_json::from_slice(&body).map_err(|error| {
         signer_error(
@@ -2061,14 +2086,24 @@ mod validator_signer_tests {
     }
 
     fn serve(root: &Path, allowed: Vec<u32>, deadline_ms: u64) -> (PathBuf, ValidatorKeyRecord) {
+        serve_domain(root, allowed, deadline_ms, "signer-test", &"a".repeat(96))
+    }
+
+    fn serve_domain(
+        root: &Path,
+        allowed: Vec<u32>,
+        deadline_ms: u64,
+        chain_id: &str,
+        genesis_hash: &str,
+    ) -> (PathBuf, ValidatorKeyRecord) {
         let (key, record) = key_file(root, "vote.json", "validator-0");
         let socket = root.join("signer.sock");
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let options = ValidatorSignerServeOptions {
             state_dir: root.join("guard"),
             initialize_state: true,
-            chain_id: Some("signer-test".to_string()),
-            genesis_hash: Some("a".repeat(96)),
+            chain_id: Some(chain_id.to_string()),
+            genesis_hash: Some(genesis_hash.to_string()),
             min_height: None,
             import_owned_locks: None,
             import_fastswap_state: None,
@@ -2895,6 +2930,299 @@ mod validator_signer_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// The shape of one FastPay pre-state effect: a confirmed transfer fence
+    /// that retains its complete certificate.
+    struct FenceShape {
+        inputs: usize,
+        votes: usize,
+        outputs: usize,
+        memos: bool,
+        owner_signature_bytes: usize,
+        validator_id_len: usize,
+    }
+
+    fn fence(index: usize, shape: &FenceShape) -> postfiat_types::FastPayVersionFenceV1 {
+        use postfiat_crypto_provider::signature::SignatureScheme;
+        use postfiat_types::{
+            FastPayCertificateV1, FastPayFenceOriginV1, FastPayOperationKindV1,
+            FastPayOrderRecoveryV1, FastPayRecoveryDecisionV1, FastPayVersionFenceV1,
+            OwnedCertificateDomain, OwnedObjectRef, OwnedOutputSpec, OwnedTransferCertificateV3,
+            OwnedTransferOrderV3, OwnedTransferVote, PaymentMemo,
+        };
+        let lock_id = format!("{index:096x}");
+        let inputs: Vec<OwnedObjectRef> = (0..shape.inputs)
+            .map(|input| OwnedObjectRef {
+                id: format!("{:064x}", index * 4096 + input),
+                version: u64::MAX - 1,
+            })
+            .collect();
+        let next_versions = inputs
+            .iter()
+            .map(|input| OwnedObjectRef {
+                id: input.id.clone(),
+                version: input.version + 1,
+            })
+            .collect();
+        let owner_key = "ab".repeat(SignatureScheme::MlDsa87.public_key_len());
+        let order = OwnedTransferOrderV3 {
+            domain: OwnedCertificateDomain {
+                schema: postfiat_types::OWNED_CERTIFICATE_DOMAIN_SCHEMA_V2.to_string(),
+                chain_id: "signer-test".to_string(),
+                genesis_hash: "a".repeat(96),
+                protocol_version: u32::MAX,
+                registry_id: "c".repeat(96),
+            },
+            recovery: FastPayOrderRecoveryV1 {
+                owner_key_epoch: Some(u64::MAX),
+                schema: postfiat_types::FASTPAY_ORDER_RECOVERY_SCHEMA_V1.to_string(),
+                committee_epoch: u64::MAX,
+                lock_id: lock_id.clone(),
+                valid_from_height: u64::MAX,
+                expires_at_height: u64::MAX,
+                recovery_closes_at_height: u64::MAX,
+            },
+            inputs: inputs.clone(),
+            outputs: (0..shape.outputs)
+                .map(|_| OwnedOutputSpec {
+                    owner_pubkey_hex: owner_key.clone(),
+                    value: u64::MAX,
+                    asset: "PFT".to_string(),
+                })
+                .collect(),
+            fee: u64::MAX,
+            nonce: u64::MAX,
+            // `MAX_PAYMENT_MEMOS` memos of 128 bytes: `MAX_PAYMENT_MEMO_TOTAL_BYTES`.
+            memos: if shape.memos {
+                (0..postfiat_types::MAX_PAYMENT_MEMOS)
+                    .map(|_| PaymentMemo {
+                        memo_type: "11".repeat(32),
+                        memo_format: "22".repeat(32),
+                        memo_data: "33".repeat(64),
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
+        };
+        let votes = (0..shape.votes)
+            .map(|vote| OwnedTransferVote {
+                validator_id: format!("{vote}{}", "v".repeat(shape.validator_id_len - 1)),
+                signature_hex: "cd".repeat(SignatureScheme::MlDsa87.signature_len()),
+            })
+            .collect();
+        let fence = FastPayVersionFenceV1 {
+            schema: postfiat_types::FASTPAY_VERSION_FENCE_SCHEMA_V1.to_string(),
+            operation: FastPayOperationKindV1::Transfer,
+            origin: FastPayFenceOriginV1::OrderedRecovery,
+            committee_epoch: u64::MAX,
+            registry_root: "d".repeat(96),
+            lock_id,
+            inputs,
+            decision: FastPayRecoveryDecisionV1::Confirmed {
+                order_digest: "e".repeat(96),
+                certificate_digest: "f".repeat(96),
+            },
+            certificate: Some(FastPayCertificateV1::Transfer(OwnedTransferCertificateV3 {
+                order,
+                owner_pubkey_hex: owner_key,
+                owner_signature_hex: "ef".repeat(shape.owner_signature_bytes),
+                votes,
+            })),
+            decided_at_height: u64::MAX,
+            next_versions,
+        };
+        fence.validate_shape().expect("a legal fence shape");
+        fence
+    }
+
+    /// A `.v6` proposal (a block time is set) carrying `effects` and
+    /// `receipts` receipt ids.
+    fn effect_proposal(
+        genesis: &Genesis,
+        effects: Vec<postfiat_types::FastPayVersionFenceV1>,
+        receipts: usize,
+    ) -> BlockProposalFile {
+        let root = "a".repeat(96);
+        BlockProposalFile {
+            schema: "postfiat-block-proposal-v1".into(),
+            chain_id: genesis.chain_id.clone(),
+            genesis_hash: genesis_hash(genesis),
+            protocol_version: genesis.protocol_version,
+            block_height: 9,
+            view: 3,
+            parent_hash: root.clone(),
+            proposer: "validator-0".into(),
+            batch_kind: "transparent".into(),
+            batch_id: root.clone(),
+            payload_hash: root.clone(),
+            state_root: root.clone(),
+            bridge_exit_root: Some(root.clone()),
+            pftl_uniswap_receipt_root: Some(root.clone()),
+            external_lane_export_root: Some(root.clone()),
+            block_time_ms: Some(u64::MAX),
+            late_votes: Vec::new(),
+            receipt_count: receipts as u64,
+            receipt_ids: (0..receipts).map(|id| format!("{id:096x}")).collect(),
+            fastpay_pre_state_effects: effects,
+            signature: None,
+        }
+    }
+
+    /// The proposal's signing message and the block-certificate vote message
+    /// of the same block.
+    fn effect_messages(genesis: &Genesis, proposal: &BlockProposalFile) -> (Vec<u8>, Vec<u8>) {
+        let time_root = postfiat_types::block_time_and_late_votes_root_for(
+            proposal.block_time_ms,
+            &proposal.late_votes,
+        );
+        let evidence = crate::storage_commit::BlockEvidence {
+            height: proposal.block_height,
+            view: proposal.view,
+            parent_hash: &proposal.parent_hash,
+            proposer: &proposal.proposer,
+            batch_kind: &proposal.batch_kind,
+            batch_id: &proposal.batch_id,
+            state_root: &proposal.state_root,
+            bridge_exit_root: proposal.bridge_exit_root.as_deref(),
+            pftl_uniswap_receipt_root: proposal.pftl_uniswap_receipt_root.as_deref(),
+            external_lane_export_root: proposal.external_lane_export_root.as_deref(),
+            time_and_late_votes_root: time_root,
+            receipt_ids: &proposal.receipt_ids,
+            fastpay_pre_state_effects: &proposal.fastpay_pre_state_effects,
+        };
+        let proposal_message =
+            crate::consensus_artifacts::block_proposal_signature_message(proposal).unwrap();
+        let vote_message = crate::consensus_artifacts::block_certificate_vote_message(
+            genesis,
+            &evidence,
+            "validator-0",
+            true,
+            &"c".repeat(96),
+        )
+        .unwrap();
+        (proposal_message, vote_message)
+    }
+
+    /// The request `SocketSigner::sign` sends for `message`.
+    fn sign_request_len(context: &[u8], message: &[u8]) -> usize {
+        serde_json::to_vec(&ValidatorSignerRequest {
+            schema: VALIDATOR_SIGNER_REQUEST_SCHEMA.to_string(),
+            method: "sign".to_string(),
+            validator_id: Some("validator-0".to_string()),
+            context: Some(String::from_utf8_lossy(context).into_owned()),
+            message_hex: Some(bytes_to_hex(message)),
+            payload_json: None,
+        })
+        .expect("json")
+        .len()
+    }
+
+    /// Ten root-profile fences at today's caps: 16 inputs, a quorum of 5
+    /// ML-DSA-87 votes, an ML-DSA-87 owner and one output.
+    fn ten_fence_block() -> (Genesis, Vec<u8>, Vec<u8>) {
+        let shape = FenceShape {
+            inputs: 16,
+            votes: 5,
+            outputs: 1,
+            memos: false,
+            owner_signature_bytes: postfiat_crypto_provider::signature::SignatureScheme::MlDsa87
+                .signature_len(),
+            validator_id_len: "validator-0".len(),
+        };
+        let genesis = Genesis::new("signer-test");
+        let effects = (0..10).map(|index| fence(index, &shape)).collect();
+        let (proposal, vote) = effect_messages(&genesis, &effect_proposal(&genesis, effects, 0));
+        (genesis, proposal, vote)
+    }
+
+    fn sign_effect_message(context: &[u8], pick_vote: bool) {
+        let root = temp_root(if pick_vote {
+            "big-vote"
+        } else {
+            "big-proposal"
+        });
+        let (genesis, proposal, vote) = ten_fence_block();
+        let message = if pick_vote { vote } else { proposal };
+        let request_len = sign_request_len(context, &message);
+        assert!(request_len > 1_048_576, "request of {request_len} bytes");
+        let (socket, record) = serve_domain(
+            &root,
+            vec![current_euid()],
+            30_000,
+            &genesis.chain_id,
+            &genesis_hash(&genesis),
+        );
+        let signer = SocketSigner::connect(&socket, Duration::from_secs(30)).expect("connect");
+        let signature = signer
+            .sign("validator-0", context, &message)
+            .unwrap_or_else(|error| panic!("request of {request_len} bytes: {error}"));
+        postfiat_crypto_provider::signature::verify(
+            postfiat_crypto_provider::signature::SignatureScheme::MlDsa65,
+            &hex_to_bytes(&record.public_key_hex).unwrap(),
+            context,
+            &message,
+            &signature,
+        )
+        .expect("signature verifies");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A block proposal message over 1 MiB of request (ten fences) is signed
+    /// through the socket and its signature verifies.
+    #[test]
+    fn signer_signs_a_block_proposal_whose_effects_exceed_one_mib_of_request() {
+        sign_effect_message(BLOCK_PROPOSAL_SIGNATURE_CONTEXT, false);
+    }
+
+    /// The block-certificate vote of the same block carries the same effects
+    /// and is signed too.
+    #[test]
+    fn signer_signs_a_block_certificate_vote_whose_effects_exceed_one_mib_of_request() {
+        sign_effect_message(BLOCK_CERTIFICATE_SIGNATURE_CONTEXT, true);
+    }
+
+    /// The largest legal root-profile block: 64 effects of 16 inputs, 7 votes,
+    /// 8 outputs, 4 memos, the longest owner signature of any scheme and
+    /// 255-character validator ids, with 1,024 receipt ids. Both of its
+    /// signing requests fit the request limit.
+    #[test]
+    fn largest_root_profile_block_messages_fit_the_request_limit() {
+        use postfiat_crypto_provider::signature::SignatureScheme;
+        let shape = FenceShape {
+            inputs: postfiat_types::fastpay_input_limit(true),
+            votes: postfiat_types::FASTPAY_PROFILE_COMMITTEE_CEILING,
+            outputs: postfiat_types::MAX_OWNED_OUTPUTS_PER_TRANSFER,
+            memos: true,
+            owner_signature_bytes: SignatureScheme::ALL
+                .into_iter()
+                .map(SignatureScheme::signature_len)
+                .max()
+                .unwrap(),
+            validator_id_len: 255,
+        };
+        let genesis = Genesis::new("signer-test");
+        let effects = (0..postfiat_types::MAX_FASTPAY_PRE_STATE_EFFECTS_PER_BLOCK)
+            .map(|index| fence(index, &shape))
+            .collect();
+        let proposal = effect_proposal(&genesis, effects, MAX_BATCH_TRANSACTIONS);
+        let (proposal_message, vote_message) = effect_messages(&genesis, &proposal);
+        for (context, message) in [
+            (BLOCK_PROPOSAL_SIGNATURE_CONTEXT, proposal_message),
+            (BLOCK_CERTIFICATE_SIGNATURE_CONTEXT, vote_message),
+        ] {
+            let request_len = sign_request_len(context, &message);
+            eprintln!(
+                "{}: message {} B, request {request_len} B, limit {VALIDATOR_SIGNER_MAX_REQUEST_BYTES} B",
+                String::from_utf8_lossy(context),
+                message.len()
+            );
+            assert!(
+                request_len <= VALIDATOR_SIGNER_MAX_REQUEST_BYTES,
+                "request of {request_len} bytes exceeds {VALIDATOR_SIGNER_MAX_REQUEST_BYTES}"
+            );
+        }
+    }
+
     #[test]
     fn signer_refuses_a_peer_uid_outside_the_allow_list_and_signs_nothing() {
         let root = temp_root("peer");
@@ -3029,6 +3357,50 @@ mod validator_signer_tests {
             refused.error.expect("refusal").code,
             "validator_signer_request_too_large"
         );
+        // A request above the former 1 MiB limit is read, not refused for its
+        // size: with no body sent it runs into the deadline instead.
+        let mut stream = UnixStream::connect(&socket).expect("connect");
+        stream
+            .write_all(&((1024 * 1024 + 1) as u32).to_be_bytes())
+            .expect("prefix");
+        let body = read_frame(
+            &mut stream,
+            VALIDATOR_SIGNER_MAX_RESPONSE_BYTES,
+            Instant::now() + Duration::from_secs(10),
+        )
+        .expect("refusal");
+        let refused: ValidatorSignerResponse = serde_json::from_slice(&body).expect("json");
+        assert_eq!(
+            refused.error.expect("refusal").code,
+            "validator_signer_timeout"
+        );
+        // The client refuses to send a request above the limit.
+        let (mut client, mut server) = UnixStream::pair().expect("pair");
+        let error = exchange_on_stream(
+            &mut client,
+            Instant::now() + Duration::from_secs(10),
+            &ValidatorSignerRequest {
+                schema: VALIDATOR_SIGNER_REQUEST_SCHEMA.to_string(),
+                method: "sign".to_string(),
+                validator_id: Some("validator-0".to_string()),
+                context: Some(
+                    String::from_utf8_lossy(BLOCK_PROPOSAL_SIGNATURE_CONTEXT).into_owned(),
+                ),
+                message_hex: Some("0".repeat(VALIDATOR_SIGNER_MAX_REQUEST_BYTES)),
+                payload_json: None,
+            },
+        )
+        .expect_err("an oversized request is not sent");
+        assert!(
+            error
+                .to_string()
+                .starts_with("validator_signer_request_too_large"),
+            "{error}"
+        );
+        drop(client);
+        let mut sent = Vec::new();
+        server.read_to_end(&mut sent).expect("read");
+        assert!(sent.is_empty(), "{} bytes sent", sent.len());
         // A client that stalls mid-request is cut off at the deadline.
         let mut stalled = UnixStream::connect(&socket).expect("connect");
         stalled.write_all(&100u32.to_be_bytes()).expect("prefix");
