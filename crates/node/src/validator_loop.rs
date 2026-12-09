@@ -1798,7 +1798,78 @@ fn enter_height(
         "height",
         serde_json::json!({ "height": height, "pruned_unexecutable_entries": pruned }),
     );
+    adopt_saved_timeout_certificates(runtime, state);
     Ok(())
+}
+
+/// Moves a validator that starts in the middle of a height to the view its
+/// saved timeout certificates prove. A restart begins every height at view 0,
+/// but the signer keeps its round floor on disk and refuses anything below
+/// it: when all validators restart after the same view changes, none can sign
+/// at view 0 and none holds a certificate in memory to move the others. The
+/// certificates this loop formed or received are on disk under
+/// `timeouts/h<height>/v<view>/`; each is verified again before it is used,
+/// and `adopt_certificate` sends it to every peer.
+fn adopt_saved_timeout_certificates(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) {
+    let dir = runtime
+        .loop_dir
+        .join("timeouts")
+        .join(format!("h{}", state.height));
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let mut saved = Vec::new();
+    for entry in entries.flatten() {
+        let Some(view) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_prefix('v'))
+            .and_then(|view| view.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        for name in ["certificate.json", "received-certificate.json"] {
+            let path = entry.path().join(name);
+            if path.is_file() {
+                saved.push((view, path));
+            }
+        }
+    }
+    saved.sort();
+    // Highest view first: one verified certificate is enough, and a lower one
+    // is tried only when a higher file is unreadable or does not verify.
+    for (view, path) in saved.into_iter().rev() {
+        if view < state.view {
+            break;
+        }
+        let certificate = std::fs::read(&path)
+            .map_err(|error| error.to_string())
+            .and_then(|bytes| {
+                serde_json::from_slice::<BlockTimeoutCertificateFile>(&bytes)
+                    .map_err(|error| error.to_string())
+            })
+            .and_then(|certificate| {
+                if certificate.block_height != state.height || certificate.view != view {
+                    return Err("certificate is for another height or view".to_owned());
+                }
+                postfiat_node::verify_block_timeout_certificate(
+                    &runtime.config.data_dir,
+                    &certificate,
+                )
+                .map_err(|error| error.to_string())?;
+                Ok(certificate)
+            });
+        match certificate {
+            Ok(certificate) => {
+                adopt_certificate(runtime, state, certificate, path, "saved");
+                return;
+            }
+            Err(error) => runtime.event(
+                "saved_certificate_refused",
+                serde_json::json!({ "height": state.height, "view": view, "error": error }),
+            ),
+        }
+    }
 }
 
 fn loop_tick(runtime: &mut LoopRuntime<'_>, state: &mut LoopState) -> Result<(), String> {
