@@ -883,6 +883,7 @@ pub struct AssetExecutionCompatibility {
     pub fastpay_fee_v1_activation_height: Option<u64>,
     pub nft_scaling_v1_activation_height: Option<u64>,
     pub asset_gate_v1_activation_height: Option<u64>,
+    pub dex_fill_budget_v1_activation_height: Option<u64>,
     /// Governance `navcoin_vault_safety_v1_activation_height`. `None` keeps
     /// the historical rounding and B23 mint rules for replay.
     pub navcoin_vault_safety_v1_activation_height: Option<u64>,
@@ -989,6 +990,7 @@ impl AssetExecutionCompatibility {
             fastpay_fee_v1_activation_height: None,
             nft_scaling_v1_activation_height: None,
             asset_gate_v1_activation_height: None,
+            dex_fill_budget_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
             orchard_ingress_binding_v1_activation_height: None,
             asset_orchard_sound_circuits_v1_activation_height: None,
@@ -1032,6 +1034,7 @@ impl AssetExecutionCompatibility {
             fastpay_fee_v1_activation_height: None,
             nft_scaling_v1_activation_height: None,
             asset_gate_v1_activation_height: None,
+            dex_fill_budget_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
             orchard_ingress_binding_v1_activation_height: None,
             asset_orchard_sound_circuits_v1_activation_height: None,
@@ -1075,6 +1078,7 @@ impl AssetExecutionCompatibility {
             fastpay_fee_v1_activation_height: None,
             nft_scaling_v1_activation_height: None,
             asset_gate_v1_activation_height: None,
+            dex_fill_budget_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
             orchard_ingress_binding_v1_activation_height: None,
             asset_orchard_sound_circuits_v1_activation_height: None,
@@ -1118,6 +1122,7 @@ impl AssetExecutionCompatibility {
             fastpay_fee_v1_activation_height: None,
             nft_scaling_v1_activation_height: None,
             asset_gate_v1_activation_height: None,
+            dex_fill_budget_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
             orchard_ingress_binding_v1_activation_height: None,
             asset_orchard_sound_circuits_v1_activation_height: None,
@@ -1161,6 +1166,7 @@ impl AssetExecutionCompatibility {
             fastpay_fee_v1_activation_height: None,
             nft_scaling_v1_activation_height: None,
             asset_gate_v1_activation_height: None,
+            dex_fill_budget_v1_activation_height: None,
             navcoin_vault_safety_v1_activation_height: None,
             orchard_ingress_binding_v1_activation_height: None,
             asset_orchard_sound_circuits_v1_activation_height: None,
@@ -1368,6 +1374,24 @@ impl AssetExecutionCompatibility {
     pub fn asset_gate_v1_active(&self, block_height: u64) -> bool {
         self.asset_gate_v1_activation_height
             .is_some_and(|a| a > 0 && block_height >= a)
+    }
+
+    pub const fn with_dex_fill_budget_v1_activation_height(
+        mut self,
+        activation_height: Option<u64>,
+    ) -> Self {
+        self.dex_fill_budget_v1_activation_height = activation_height;
+        self
+    }
+
+    pub fn dex_fill_budget_v1_activation_height(&self, genesis: &Genesis) -> Option<u64> {
+        [
+            genesis.dex_fill_budget_v1_activation_height,
+            self.dex_fill_budget_v1_activation_height,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     pub const fn with_navcoin_vault_safety_v1_activation_height(

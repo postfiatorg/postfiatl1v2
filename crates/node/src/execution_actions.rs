@@ -889,6 +889,7 @@ pub(super) fn asset_execution_compatibility_for_genesis_and_governance(
         .with_fastpay_fee_v1_activation_height(governance.fastpay_fee_v1_activation_height())
         .with_nft_scaling_v1_activation_height(governance.nft_scaling_v1_activation_height())
         .with_asset_gate_v1_activation_height(governance.asset_gate_v1_activation_height())
+        .with_dex_fill_budget_v1_activation_height(governance.dex_fill_budget_v1_activation_height())
         .with_navcoin_vault_safety_v1_activation_height(
             governance.navcoin_vault_safety_v1_activation_height(),
         )
@@ -941,6 +942,7 @@ pub(super) fn asset_execution_compatibility_with_chain_activation(
         .with_fastpay_fee_v1_activation_height(governance.fastpay_fee_v1_activation_height())
         .with_nft_scaling_v1_activation_height(governance.nft_scaling_v1_activation_height())
         .with_asset_gate_v1_activation_height(governance.asset_gate_v1_activation_height())
+        .with_dex_fill_budget_v1_activation_height(governance.dex_fill_budget_v1_activation_height())
         .with_navcoin_vault_safety_v1_activation_height(
             governance.navcoin_vault_safety_v1_activation_height(),
         )
@@ -3637,6 +3639,11 @@ pub(super) fn governance_amendment_lifecycle_rejection(
             "asset-gate-v1",
         ),
         (
+            postfiat_types::GOVERNANCE_KIND_DEX_FILL_BUDGET_V1_ACTIVATION_HEIGHT,
+            "invalid_dex_fill_budget_v1_activation_height",
+            "dex-fill-budget-v1",
+        ),
+        (
             postfiat_types::GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT,
             "invalid_navcoin_vault_safety_v1_activation_height",
             "navcoin-vault-safety-v1",
@@ -3948,6 +3955,10 @@ pub(super) fn governance_amendment_current_value(governance: &GovernanceState, k
             .unwrap_or(0),
         postfiat_types::GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT => governance
             .asset_gate_v1_activation_height()
+            .and_then(|height| u32::try_from(height).ok())
+            .unwrap_or(0),
+        postfiat_types::GOVERNANCE_KIND_DEX_FILL_BUDGET_V1_ACTIVATION_HEIGHT => governance
+            .dex_fill_budget_v1_activation_height()
             .and_then(|height| u32::try_from(height).ok())
             .unwrap_or(0),
         postfiat_types::GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT => governance

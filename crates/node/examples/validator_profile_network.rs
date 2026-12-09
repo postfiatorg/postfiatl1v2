@@ -79,7 +79,7 @@ fn main() -> Result<()> {
         .ok_or("supply a fresh directory for the local network")?;
     let dir = Path::new(&output);
     fs::DirBuilder::new().mode(0o700).create(dir)?;
-    let mut g = Genesis::new_with_validator_count("postfiat-profile-compact-local", 6);
+    let mut g = Genesis::for_new_chain("postfiat-profile-compact-local", 6);
     g.root_account_hash = Some(ChainHash::Sha3_384);
     g.consensus_v2_activation_height = Some(1);
     g.compact_vote_activation_height = Some(1);

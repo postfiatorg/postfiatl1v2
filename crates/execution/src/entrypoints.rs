@@ -2785,9 +2785,11 @@ pub fn execute_offer_transaction_with_compatibility(
         );
     }
 
-    let state_expansion_fee =
-        offer_transaction_state_expansion_fee(ledger, transaction, block_height);
-    let minimum_fee = minimum_offer_transaction_fee_for_ledger(ledger, transaction, block_height);
+    let OfferFeeEstimate {
+        state_expansion_fee,
+        minimum_fee,
+        ..
+    } = offer_fee_estimate_with_compatibility(genesis, ledger, transaction, block_height, compatibility);
     if transaction.unsigned.fee < minimum_fee {
         return Receipt::rejected(
             tx_id,
