@@ -61,6 +61,13 @@ fn vote_verifies(public: &str, sig: &str, context: &[u8], message: &[u8]) -> boo
     signature::verify(ACTIVE, &public, context, message, &sig).is_ok()
 }
 
+/// Recovery with a quorum of votes: whatever the caller collected, the filing
+/// carries exactly the committee quorum, the first valid voters (or
+/// attesters) in committee order, so a ceiling-sized certificate (25 votes,
+/// 64 inputs, 8 recipients) still fits the 131,072-byte filing limit. Every
+/// encoder (this builder, the CLI and the WASM wallet, which build through
+/// it) files this quorum subset.
+///
 /// Supply the order committee for a reveal and the attesting committee for a cancel.
 /// Confirmation of an already revealed order needs no witnesses and uses the original decision.
 /// Returns the compact form (tags 9 and 10), which a chain accepts only from

@@ -444,3 +444,66 @@ fn compact_filing_round_trips_real_builder_filings() {
     }
     println!("compact real-key filings round-tripped: {filings}");
 }
+
+/// P9: recovery with a quorum of votes. A certificate with all 25 votes, 64
+/// inputs and 8 recipient keys has no compact form under the filing limit;
+/// the builder keeps the first quorum (17) in committee order and the filing
+/// fits and expands to a certificate whose signatures verify.
+#[test]
+fn untrimmed_ceiling_certificate_is_filed_with_a_quorum_of_votes() {
+    let strings = Strings {
+        label: "ceiling",
+        chain_id: "root-fastpay-test".into(),
+        asset: "PFT".into(),
+        id_len: None,
+    };
+    let members = members(FASTPAY_COMPACT_COMMITTEE_CAP, None);
+    let committee = committee(&strings, &members);
+    assert_eq!(committee.quorum, 17);
+    let key = EverydayBackup::generate().unwrap();
+    let (signed, message, context) = signed_order(&key, &committee, &strings, 64, false);
+    let FastPaySignedOrderV1::Transfer(s) = signed else {
+        unreachable!()
+    };
+    assert_eq!(s.order.outputs.len(), 8);
+    let votes = members
+        .iter()
+        .rev()
+        .map(|(id, kp)| OwnedTransferVote {
+            validator_id: id.clone(),
+            signature_hex: bytes_to_hex(
+                &signature::sign(EVERYDAY, &kp.private_key, context, &message).unwrap(),
+            ),
+        })
+        .collect();
+    let untrimmed = FastLanePrimaryTransactionV1 {
+        operation: FastLanePrimaryOperationV1::FastPayRecoveryReveal {
+            certificate: FastPayCertificateV1::Transfer(OwnedTransferCertificateV3 {
+                order: s.order,
+                owner_pubkey_hex: s.owner_pubkey_hex,
+                owner_signature_hex: s.owner_signature_hex,
+                votes,
+            }),
+        },
+    };
+    assert_eq!(
+        untrimmed.compacted(),
+        Err(FastSwapCodecError::LengthExceeded("canonical bytes"))
+    );
+    let filing = build_fastpay_recovery_filing(&committee, untrimmed.operation).unwrap();
+    assert!(filing.canonical_bytes().unwrap().len() <= FASTSWAP_MAX_INTENT_BYTES);
+    let expanded = filing.expanded().unwrap().into_owned();
+    let FastLanePrimaryOperationV1::FastPayRecoveryReveal {
+        certificate: FastPayCertificateV1::Transfer(cert),
+    } = &expanded.operation
+    else {
+        unreachable!()
+    };
+    let first_quorum: Vec<_> = committee.validators[..17]
+        .iter()
+        .map(|v| v.validator_id.clone())
+        .collect();
+    let voters: Vec<_> = cert.votes.iter().map(|v| v.validator_id.clone()).collect();
+    assert_eq!(voters, first_quorum);
+    round_trip(&expanded, &committee, context);
+}
