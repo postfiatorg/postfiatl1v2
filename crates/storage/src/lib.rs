@@ -4027,6 +4027,7 @@ mod tests {
                     amount: 1,
                     fee: 1,
                     sequence: 1,
+                    orchard_deposit_binding: None,
                 },
                 algorithm_id: "ML-DSA-65".to_string(),
                 public_key_hex: "00".to_string(),

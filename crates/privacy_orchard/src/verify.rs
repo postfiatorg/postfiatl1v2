@@ -1912,6 +1912,57 @@ where
     extract_verified_bundle(bundle, context, action_count)
 }
 
+/// Domain of the digest a native Orchard deposit's funding transfer signs.
+pub const ORCHARD_DEPOSIT_FUNDING_BINDING_DOMAIN: &str =
+    "postfiat.privacy.orchard.deposit.funding-binding.v1";
+
+/// Digest of one Orchard bundle that a deposit's transparent funding transfer
+/// signs (`UnsignedTransfer::orchard_deposit_binding`).
+///
+/// It covers the chain domain, pool, fee and every effecting field of the
+/// bundle — anchor, flags, value balance and each action's nullifier, `rk`,
+/// output commitment, value commitment and note ciphertext — and no proof or
+/// signature bytes, so the depositor can compute it before the bundle is
+/// authorized. The bundle's own sighash then commits to the funding transfer
+/// through `external_binding_hash`, which makes the binding two-way: a funding
+/// transfer pays for exactly one set of shielded outputs.
+pub fn orchard_deposit_funding_binding<T, V>(
+    domain: &OrchardAuthorizingDomain,
+    fee: u64,
+    bundle: &Bundle<T, V>,
+) -> Result<String, OrchardVerificationError>
+where
+    T: Authorization,
+    V: Copy + Into<i64>,
+{
+    let effects = orchard_authorizing_sighash_with_external_binding(domain, fee, None, bundle)?;
+    let mut payload = Vec::new();
+    append_str_field(&mut payload, "schema", ORCHARD_DEPOSIT_FUNDING_BINDING_DOMAIN);
+    append_bytes_field(&mut payload, "bundle_effects", &effects);
+    Ok(bytes_to_hex(&hash_bytes(
+        ORCHARD_DEPOSIT_FUNDING_BINDING_DOMAIN,
+        &payload,
+    )))
+}
+
+/// `orchard_deposit_funding_binding` for a serialized action.
+pub fn orchard_deposit_funding_binding_for_action(
+    domain: &OrchardAuthorizingDomain,
+    action: &OrchardShieldedAction,
+) -> Result<String, OrchardVerificationError> {
+    if action.pool_id != domain.pool_id {
+        return Err(OrchardVerificationError::new(
+            "pool_id_mismatch",
+            format!(
+                "Orchard action pool_id `{}` does not match domain pool_id `{}`",
+                action.pool_id, domain.pool_id
+            ),
+        ));
+    }
+    let bundle = orchard_bundle_from_action(action)?;
+    orchard_deposit_funding_binding(domain, action.fee, &bundle)
+}
+
 pub fn orchard_action_from_authorized_bundle<V>(
     pool_id: impl Into<String>,
     fee: u64,
@@ -2118,7 +2169,41 @@ pub fn orchard_build_output_action_with_external_binding(
         recipient_address_raw_hex,
         value,
         memo,
-        external_binding_hash,
+        |_| Ok(external_binding_hash.map(str::to_string)),
+        OsRng,
+        OsRng,
+        OsRng,
+    )
+}
+
+/// Builds a one-output deposit action whose funding transfer signs the action.
+///
+/// `bind` receives `orchard_deposit_funding_binding` of the unauthorized
+/// bundle, must sign the funding transfer over it, and returns the
+/// `external_binding_hash` the bundle is then authorized against.
+#[allow(clippy::too_many_arguments)]
+pub fn orchard_build_output_action_with_funding_binding<F>(
+    domain: &OrchardAuthorizingDomain,
+    pool_id: impl Into<String>,
+    fee: u64,
+    anchor: OrchardAnchor,
+    recipient_address_raw_hex: &str,
+    value: u64,
+    memo: [u8; ORCHARD_MEMO_BYTES],
+    bind: F,
+) -> Result<OrchardShieldedAction, OrchardVerificationError>
+where
+    F: FnOnce(&str) -> Result<String, OrchardVerificationError>,
+{
+    orchard_build_output_action_with_external_binding_rng(
+        domain,
+        pool_id,
+        fee,
+        anchor,
+        recipient_address_raw_hex,
+        value,
+        memo,
+        |funding_binding| bind(funding_binding).map(Some),
         OsRng,
         OsRng,
         OsRng,
@@ -2152,7 +2237,7 @@ pub fn orchard_build_output_action_test_vector(
         recipient_address_raw_hex,
         value,
         memo,
-        external_binding_hash,
+        |_| Ok(external_binding_hash.map(str::to_string)),
         StdRng::from_seed(build_seed),
         StdRng::from_seed(proof_seed),
         StdRng::from_seed(signature_seed),
@@ -2160,7 +2245,7 @@ pub fn orchard_build_output_action_test_vector(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn orchard_build_output_action_with_external_binding_rng<BuildRng, ProofRng, SignatureRng>(
+fn orchard_build_output_action_with_external_binding_rng<Bind, BuildRng, ProofRng, SignatureRng>(
     domain: &OrchardAuthorizingDomain,
     pool_id: impl Into<String>,
     fee: u64,
@@ -2168,12 +2253,13 @@ fn orchard_build_output_action_with_external_binding_rng<BuildRng, ProofRng, Sig
     recipient_address_raw_hex: &str,
     value: u64,
     memo: [u8; ORCHARD_MEMO_BYTES],
-    external_binding_hash: Option<&str>,
+    external_binding: Bind,
     mut build_rng: BuildRng,
     mut proof_rng: ProofRng,
     mut signature_rng: SignatureRng,
 ) -> Result<OrchardShieldedAction, OrchardVerificationError>
 where
+    Bind: FnOnce(&str) -> Result<Option<String>, OrchardVerificationError>,
     BuildRng: RngCore + CryptoRng,
     ProofRng: RngCore + CryptoRng,
     SignatureRng: RngCore + CryptoRng,
@@ -2205,6 +2291,11 @@ where
                 "Orchard output builder produced no bundle",
             )
         })?;
+    // The bundle's effects are final here, so the caller can sign over them
+    // before the bundle itself is authorized against the caller's binding.
+    let external_binding_hash =
+        external_binding(&orchard_deposit_funding_binding(domain, fee, &unsigned_bundle)?)?;
+    let external_binding_hash = external_binding_hash.as_deref();
     let sighash = orchard_authorizing_sighash_with_external_binding(
         domain,
         fee,

@@ -426,6 +426,13 @@ pub struct Genesis {
     /// Count completed DEX fills from this height. An absent field preserves legacy replay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dex_fill_budget_v1_activation_height: Option<u64>,
+    /// `orchard_deposit_binding_v1`: from this height a native Orchard deposit's
+    /// funding transfer must sign the digest of its Orchard action, and an
+    /// AssetOrchard ingress burn must sign `orchard_delivery` on every genesis
+    /// profile. Governance can also set it (earliest wins). Absent on every
+    /// existing genesis file, so their hashes and replay are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchard_deposit_binding_v1_activation_height: Option<u64>,
     /// Height from which a transparent batch may be an empty heartbeat batch
     /// (`TransactionBatch::heartbeat_height`), so an idle chain still makes a
     /// block. Needs consensus v2 at that height. Absent on every existing
@@ -483,6 +490,21 @@ pub fn fastpay_recovery_v2_activation_height(
         .or_else(|| governance.fastpay_recovery_v2_activation_height())
 }
 
+/// Effective `orchard_deposit_binding_v1` height: the earliest of the genesis
+/// field and the governed amendment; one-way. `None` keeps legacy replay.
+pub fn orchard_deposit_binding_v1_activation_height(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+) -> Option<u64> {
+    [
+        genesis.orchard_deposit_binding_v1_activation_height,
+        governance.orchard_deposit_binding_v1_activation_height(),
+    ]
+    .into_iter()
+    .flatten()
+    .min()
+}
+
 /// The earliest of the genesis option and the governed height for
 /// `orchard_ingress_binding_v1`; one-way.
 pub fn orchard_ingress_binding_v1_activation_height(
@@ -533,6 +555,7 @@ impl Genesis {
             fastpay_recovery_v2_activation_height: None,
             orchard_ingress_binding_v1_activation_height: None,
             dex_fill_budget_v1_activation_height: None,
+            orchard_deposit_binding_v1_activation_height: None,
             heartbeat_block_activation_height: None,
             block_clock_activation_height: None,
             root_account_hash: None,
@@ -551,6 +574,7 @@ impl Genesis {
     pub fn for_new_chain(chain_id: impl Into<String>, validator_count: u32) -> Self {
         Self {
             dex_fill_budget_v1_activation_height: Some(1),
+            orchard_deposit_binding_v1_activation_height: Some(1),
             ..Self::new_with_validator_count(chain_id, validator_count)
         }
     }
@@ -576,6 +600,7 @@ impl Genesis {
             fastpay_recovery_v2_activation_height: None,
             orchard_ingress_binding_v1_activation_height: None,
             dex_fill_budget_v1_activation_height: None,
+            orchard_deposit_binding_v1_activation_height: None,
             heartbeat_block_activation_height: None,
             block_clock_activation_height: None,
             root_account_hash: None,
@@ -699,6 +724,11 @@ impl Genesis {
         }
         if self.dex_fill_budget_v1_activation_height == Some(0) {
             return Err("genesis dex_fill_budget_v1_activation_height must be positive".to_string());
+        }
+        if self.orchard_deposit_binding_v1_activation_height == Some(0) {
+            return Err(
+                "genesis orchard_deposit_binding_v1_activation_height must be positive".to_string(),
+            );
         }
         if self.fastpay_recovery_v2_activation_height == Some(0) {
             return Err("genesis fastpay_recovery_v2_activation_height must be positive".to_string());

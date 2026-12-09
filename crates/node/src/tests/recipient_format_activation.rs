@@ -62,6 +62,7 @@ fn recipient_format_signed_transfer(
         amount: ACCOUNT_RESERVE * 3,
         fee,
         sequence,
+        orchard_deposit_binding: None,
     };
     let private_key = hex_to_bytes(&key_file.private_key_hex).expect("private key bytes");
     let signature = ml_dsa_65_sign(&private_key, &unsigned.signing_bytes()).expect("sign");
@@ -462,6 +463,8 @@ fn orchard_deposit_funding_transfer_stays_on_plain_execute_transfer() {
                 policy_id: String::new(),
                 disclosure_hash: String::new(),
             },
+            1,
+            AssetExecutionCompatibility::strict(),
         );
         assert_eq!(receipt.code, "orchard_private_pool_disabled_at_launch");
         assert_eq!((receipt.fee_charged, receipt.fee_burned), (0, 0));

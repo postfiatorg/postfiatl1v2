@@ -3445,6 +3445,7 @@ mod admission_route_tests {
                     amount: 1,
                     fee: 100,
                     sequence,
+                    orchard_deposit_binding: None,
                 };
                 SignedTransfer {
                     algorithm_id: unsigned.signature_algorithm_id.clone(),

@@ -90,6 +90,7 @@ fn sign_transfer(
         amount,
         fee,
         sequence,
+        orchard_deposit_binding: None,
     };
     let private_key = hex_to_bytes(&key.private_key_hex).expect("private key bytes");
     let signature = ml_dsa_65_sign(&private_key, &unsigned.signing_bytes()).expect("sign");
@@ -1899,6 +1900,7 @@ fn exercise_root_admission(member_count: usize) {
         amount: FUNDING,
         fee: quote.minimum_fee,
         sequence: quote.sequence,
+        orchard_deposit_binding: None,
     };
     let tx = SignedTransfer {
         signature_hex: bytes_to_hex(&everyday.sign(2, &unsigned.signing_bytes()).unwrap()),

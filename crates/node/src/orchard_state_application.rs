@@ -395,11 +395,89 @@ struct OrchardDepositApplyPlan {
     minimum_fee: u64,
 }
 
+/// How `orchard_deposit_binding_v1` applies to one block height.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OrchardDepositBindingRule {
+    /// No activation height is set: the historical rules, and the new signed
+    /// fields are refused.
+    Unset,
+    /// A height is set but not reached: a signed binding is checked when a
+    /// client attaches one, and in-flight unbound deposits still apply.
+    Scheduled,
+    /// The height is reached: the signed binding is mandatory.
+    Required,
+}
+
+impl OrchardDepositBindingRule {
+    fn at(
+        genesis: &Genesis,
+        compatibility: AssetExecutionCompatibility,
+        block_height: u64,
+    ) -> Self {
+        if compatibility.orchard_deposit_binding_v1_active(genesis, block_height) {
+            Self::Required
+        } else if compatibility
+            .orchard_deposit_binding_v1_activation_height(genesis)
+            .is_some()
+        {
+            Self::Scheduled
+        } else {
+            Self::Unset
+        }
+    }
+}
+
+/// Checks that the funding transfer's signature covers this exact Orchard
+/// action. Without it the action only names the transfer, so anyone who sees
+/// the signed transfer can pair it with an action that pays their own note.
+fn orchard_deposit_funding_binding_refusal(
+    genesis: &Genesis,
+    action: &OrchardShieldedAction,
+    payload: &OrchardDepositActionPayload,
+    rule: OrchardDepositBindingRule,
+) -> io::Result<Option<(&'static str, String)>> {
+    let signed = payload
+        .funding_transfer
+        .unsigned
+        .orchard_deposit_binding
+        .as_deref();
+    let signed = match (rule, signed) {
+        (OrchardDepositBindingRule::Unset, None)
+        | (OrchardDepositBindingRule::Scheduled, None) => return Ok(None),
+        (OrchardDepositBindingRule::Unset, Some(_)) => {
+            return Ok(Some((
+                "orchard_deposit_binding_not_active",
+                "Orchard deposit funding binding is refused while orchard_deposit_binding_v1_activation_height is unset"
+                    .to_string(),
+            )));
+        }
+        (OrchardDepositBindingRule::Required, None) => {
+            return Ok(Some((
+                "orchard_deposit_binding_missing",
+                "Orchard deposit funding transfer must sign orchard_deposit_binding once orchard_deposit_binding_v1 is active"
+                    .to_string(),
+            )));
+        }
+        (_, Some(signed)) => signed,
+    };
+    let domain = orchard_authorizing_domain(genesis, &action.pool_id)?;
+    let expected =
+        orchard_deposit_funding_binding_for_action(&domain, action).map_err(invalid_data)?;
+    Ok((signed != expected).then(|| {
+        (
+            "orchard_deposit_binding_mismatch",
+            "Orchard deposit funding transfer is signed for a different Orchard action"
+                .to_string(),
+        )
+    }))
+}
+
 fn orchard_deposit_amount_for_apply(
     genesis: &Genesis,
     action: &OrchardShieldedAction,
     verified: &VerifiedOrchardBundle,
     payload: &OrchardDepositActionPayload,
+    binding_rule: OrchardDepositBindingRule,
 ) -> io::Result<Result<OrchardDepositApplyPlan, Receipt>> {
     if let Err(error) = validate_orchard_deposit_payload(payload) {
         return Ok(Err(Receipt::rejected(
@@ -474,6 +552,15 @@ fn orchard_deposit_amount_for_apply(
             )?,
             "orchard_deposit_external_binding_mismatch",
             "Orchard deposit action is not bound to the transparent funding envelope",
+        )));
+    }
+    if let Some((code, message)) =
+        orchard_deposit_funding_binding_refusal(genesis, action, payload, binding_rule)?
+    {
+        return Ok(Err(Receipt::rejected(
+            orchard_action_receipt_id(genesis, action, verified, code)?,
+            code,
+            message,
         )));
     }
     let deposit_value = orchard_turnstile_deposit_amount(verified.value_balance)?;
@@ -731,8 +818,15 @@ fn apply_verified_orchard_deposit_action_to_state(
     action: &OrchardShieldedAction,
     verified: &VerifiedOrchardBundle,
     payload: &OrchardDepositActionPayload,
+    binding_rule: OrchardDepositBindingRule,
 ) -> io::Result<Receipt> {
-    let plan = match orchard_deposit_amount_for_apply(genesis, action, verified, payload)? {
+    let plan = match orchard_deposit_amount_for_apply(
+        genesis,
+        action,
+        verified,
+        payload,
+        binding_rule,
+    )? {
         Ok(plan) => plan,
         Err(receipt) => return Ok(receipt),
     };
@@ -1374,6 +1468,38 @@ struct AssetOrchardIngressStatePayload<'a> {
     encrypted_output: &'a str,
     receipt_domain: &'static str,
 }
+
+/// Hash under which an AssetOrchard ingress burn must sign its note delivery,
+/// or `None` where the chain's rules carry no signed delivery.
+///
+/// Root-account chains always sign one. Other chains historically accepted a
+/// plain `AssetBurn`, which let anyone re-pair a seen burn with their own note;
+/// `orchard_deposit_binding_v1` requires the signed delivery there as well.
+/// Between scheduling and activation a delivery is checked when the burn
+/// carries one, so upgraded clients are bound before the height arrives.
+fn asset_orchard_ingress_delivery_hash(
+    genesis: &Genesis,
+    compatibility: AssetExecutionCompatibility,
+    block_height: u64,
+    burn_transaction: &SignedAssetTransaction,
+) -> Option<postfiat_types::root_accounts::ChainHash> {
+    if let Some(hash) = genesis.root_account_hash {
+        return Some(hash);
+    }
+    let carried = matches!(
+        &burn_transaction.unsigned.operation,
+        AssetTransactionOperation::AssetBurn(burn) if burn.orchard_delivery.is_some()
+    );
+    match OrchardDepositBindingRule::at(genesis, compatibility, block_height) {
+        OrchardDepositBindingRule::Required => Some(ASSET_ORCHARD_DEFAULT_DELIVERY_HASH),
+        OrchardDepositBindingRule::Scheduled if carried => Some(ASSET_ORCHARD_DEFAULT_DELIVERY_HASH),
+        OrchardDepositBindingRule::Scheduled | OrchardDepositBindingRule::Unset => None,
+    }
+}
+
+/// Delivery hash for chains without a root-account hash.
+const ASSET_ORCHARD_DEFAULT_DELIVERY_HASH: postfiat_types::root_accounts::ChainHash =
+    postfiat_types::root_accounts::ChainHash::Sha3_384;
 
 fn asset_orchard_ingress_v1_state_payload(
     hash: Option<postfiat_types::root_accounts::ChainHash>,

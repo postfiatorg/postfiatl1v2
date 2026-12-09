@@ -890,6 +890,9 @@ pub(super) fn asset_execution_compatibility_for_genesis_and_governance(
         .with_nft_scaling_v1_activation_height(governance.nft_scaling_v1_activation_height())
         .with_asset_gate_v1_activation_height(governance.asset_gate_v1_activation_height())
         .with_dex_fill_budget_v1_activation_height(governance.dex_fill_budget_v1_activation_height())
+        .with_orchard_deposit_binding_v1_activation_height(
+            governance.orchard_deposit_binding_v1_activation_height(),
+        )
         .with_navcoin_vault_safety_v1_activation_height(
             governance.navcoin_vault_safety_v1_activation_height(),
         )
@@ -943,6 +946,9 @@ pub(super) fn asset_execution_compatibility_with_chain_activation(
         .with_nft_scaling_v1_activation_height(governance.nft_scaling_v1_activation_height())
         .with_asset_gate_v1_activation_height(governance.asset_gate_v1_activation_height())
         .with_dex_fill_budget_v1_activation_height(governance.dex_fill_budget_v1_activation_height())
+        .with_orchard_deposit_binding_v1_activation_height(
+            governance.orchard_deposit_binding_v1_activation_height(),
+        )
         .with_navcoin_vault_safety_v1_activation_height(
             governance.navcoin_vault_safety_v1_activation_height(),
         )
@@ -3644,6 +3650,11 @@ pub(super) fn governance_amendment_lifecycle_rejection(
             "dex-fill-budget-v1",
         ),
         (
+            postfiat_types::GOVERNANCE_KIND_ORCHARD_DEPOSIT_BINDING_V1_ACTIVATION_HEIGHT,
+            "invalid_orchard_deposit_binding_v1_activation_height",
+            "orchard-deposit-binding-v1",
+        ),
+        (
             postfiat_types::GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT,
             "invalid_navcoin_vault_safety_v1_activation_height",
             "navcoin-vault-safety-v1",
@@ -3959,6 +3970,10 @@ pub(super) fn governance_amendment_current_value(governance: &GovernanceState, k
             .unwrap_or(0),
         postfiat_types::GOVERNANCE_KIND_DEX_FILL_BUDGET_V1_ACTIVATION_HEIGHT => governance
             .dex_fill_budget_v1_activation_height()
+            .and_then(|height| u32::try_from(height).ok())
+            .unwrap_or(0),
+        postfiat_types::GOVERNANCE_KIND_ORCHARD_DEPOSIT_BINDING_V1_ACTIVATION_HEIGHT => governance
+            .orchard_deposit_binding_v1_activation_height()
             .and_then(|height| u32::try_from(height).ok())
             .unwrap_or(0),
         postfiat_types::GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT => governance
@@ -5401,6 +5416,8 @@ fn execute_shielded_batch_actions(
                 &batch.batch_id,
                 index,
                 action,
+                block_height,
+                asset_execution_compatibility,
             ),
             ShieldedAction::ShieldedSwapV1(action) => execute_shielded_swap_action(
                 genesis,
@@ -5674,6 +5691,8 @@ pub(super) fn execute_orchard_deposit_shielded_action(
     batch_id: &str,
     index: usize,
     payload: &OrchardDepositActionPayload,
+    block_height: u64,
+    asset_execution_compatibility: AssetExecutionCompatibility,
 ) -> Receipt {
     if let Err(error) = check_native_orchard_deposit_launch(genesis) {
         let code = "orchard_private_pool_disabled_at_launch";
@@ -5736,7 +5755,13 @@ pub(super) fn execute_orchard_deposit_shielded_action(
         }
     };
     match apply_verified_orchard_deposit_action_to_state(
-        genesis, ledger, shielded, &action, &verified, payload,
+        genesis,
+        ledger,
+        shielded,
+        &action,
+        &verified,
+        payload,
+        OrchardDepositBindingRule::at(genesis, asset_execution_compatibility, block_height),
     ) {
         Ok(receipt) => receipt,
         Err(error) => Receipt::rejected(
@@ -5768,7 +5793,15 @@ pub(super) fn execute_asset_orchard_ingress_action(
         genesis,
         ledger,
         shielded,
-        &asset_orchard_ingress_v1_state_payload(genesis.root_account_hash, payload),
+        &asset_orchard_ingress_v1_state_payload(
+            asset_orchard_ingress_delivery_hash(
+                genesis,
+                asset_execution_compatibility,
+                block_height,
+                &payload.burn_transaction,
+            ),
+            payload,
+        ),
         block_height,
         asset_execution_compatibility,
     ) {
@@ -5835,7 +5868,15 @@ pub(super) fn execute_asset_orchard_ingress_v2_action(
         genesis,
         ledger,
         shielded,
-        &asset_orchard_ingress_v2_state_payload(genesis.root_account_hash, payload),
+        &asset_orchard_ingress_v2_state_payload(
+            asset_orchard_ingress_delivery_hash(
+                genesis,
+                asset_execution_compatibility,
+                block_height,
+                &payload.burn_transaction,
+            ),
+            payload,
+        ),
         block_height,
         asset_execution_compatibility,
     ) {

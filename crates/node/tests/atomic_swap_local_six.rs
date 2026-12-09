@@ -2236,6 +2236,7 @@ fn submit_faucet_transfer_finality(
         amount: quote.amount,
         fee: quote.minimum_fee,
         sequence: quote.sequence,
+        orchard_deposit_binding: None,
     };
     let private_key = hex_to_bytes(&faucet.private_key_hex).expect("decode test faucet key");
     let signature =

@@ -510,6 +510,18 @@ fn execute_transfer_checked(
         );
     }
 
+    // A signed Orchard deposit binding is only meaningful on the burn-sink
+    // funding transfer of a native Orchard deposit; refuse it anywhere else.
+    if transfer.unsigned.orchard_deposit_binding.is_some()
+        && transfer.unsigned.to != FEE_COLLECTOR_ADDRESS
+    {
+        return Receipt::rejected(
+            tx_id,
+            "orchard_deposit_binding_unexpected",
+            "orchard_deposit_binding is only valid on an Orchard deposit funding transfer",
+        );
+    }
+
     let scheme = match allowed_schemes.parse(&transfer.unsigned.signature_algorithm_id) {
         Ok(scheme) => scheme,
         Err(error) => {
@@ -1249,8 +1261,13 @@ fn execute_asset_transaction_with_checked_preimage(
     }
 
     if let AssetTransactionOperation::AssetBurn(burn) = &transaction.unsigned.operation {
+        // Chains without root accounts carried no signed delivery before
+        // `orchard_deposit_binding_v1` was scheduled; keep refusing one there.
         if burn.orchard_delivery.as_deref() != orchard_delivery
-            || (orchard_delivery.is_some() && genesis.root_account_hash.is_none()) {
+            || (orchard_delivery.is_some()
+                && genesis.root_account_hash.is_none()
+                && compatibility.orchard_deposit_binding_v1_activation_height(genesis).is_none())
+        {
             return Receipt::rejected(tx_id, "orchard_delivery_mismatch", "burn requires the signed Orchard delivery");
         }
     }

@@ -1213,6 +1213,7 @@
                 amount,
                 fee,
                 sequence,
+                orchard_deposit_binding: None,
             };
             let signature = postfiat_crypto_provider::signature::sign_with_seed(
                 key_pair.scheme,
@@ -1269,6 +1270,7 @@
                 amount: 25,
                 fee: 250,
                 sequence: 1,
+                orchard_deposit_binding: None,
             };
             let sig = signature::sign(
                 scheme,
