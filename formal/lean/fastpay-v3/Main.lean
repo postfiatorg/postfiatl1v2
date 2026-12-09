@@ -14,6 +14,12 @@ private def isError {α : Type} (r : Except OwnedTransferError α) (e : OwnedTra
   | .error e' => e' == e
   | .ok _ => false
 
+private def eqExcept {ε α : Type} [BEq ε] [BEq α] (a b : Except ε α) : Bool :=
+  match a, b with
+  | .ok x, .ok y => x == y
+  | .error e1, .error e2 => e1 == e2
+  | _, _ => false
+
 private def makeCertForSubset (subset : List ValidatorId) : FastPayCertificateV3 :=
   { order       := orderA
     ownerPubkey := aliceId
@@ -236,5 +242,84 @@ def main : IO Unit := do
     assertTrue "Attested cancel of order C succeeds and advances object 43 to version 2"
       (fence.decision == .cancelled && s'.ownedObjects.any (fun o => o.id == 43 && o.version == 2))
   | .error e => assertTrue s!"Attested cancel failed: {repr e}" false
+
+  -- Test 8: Compact recovery activation gate, cap switch, and exact 131,072-byte bounds
+  IO.println "\n--- Test 8: Compact Recovery Activation Gate, Caps (7,16)->(25,64) & 131,072-B Bound ---"
+  let rootCfg : CompactRecoveryConfig := { rootKeyProfile := true, compactActivationHeight := some 100 }
+  let nonRootCfg : CompactRecoveryConfig := { rootKeyProfile := false, compactActivationHeight := some 100 }
+  assertTrue "Pre-activation root profile caps are (7, 16)"
+    (activeProfileCaps rootCfg 99 == { maxValidators := 7, maxInputs := 16 })
+  assertTrue "Post-activation root profile caps switch to (25, 64)"
+    (activeProfileCaps rootCfg 100 == { maxValidators := 25, maxInputs := 64 })
+  assertTrue "Compact reveal at N=25 (q=17), 64 inputs is exactly 116,398 B <= 131,072 B"
+    (compactRevealBytes (expectedQuorum 25) 64 8 4 512 128 255 96 == 116398 &&
+     116398 ≤ fastpayMaxRequestFrameBytes)
+  assertTrue "Compact cancel at N=25 (q=17), 64 inputs is exactly 116,425 B <= 131,072 B"
+    (compactCancelBytes (expectedQuorum 25) 64 8 4 512 128 255 96 == 116425 &&
+     116425 ≤ fastpayMaxRequestFrameBytes)
+  assertTrue "Compact cancel at N=30 (q=21) exceeds 131,072 B"
+    (compactCancelBytes (expectedQuorum 30) 64 8 4 512 128 255 96 > fastpayMaxRequestFrameBytes)
+
+  -- Test 9: Compact binary round-trip, canonical non-minimal refusal, and identical ledger step
+  IO.println "\n--- Test 9: Compact Filing Round-Trip, Non-Minimal Refusal & Ledger Equivalence ---"
+  let revFiling : RecoveryFiling := .reveal certA_subset1
+  match compactFiling revFiling (some 1) with
+  | .error e => assertTrue s!"Compact reveal encoding failed: {repr e}" false
+  | .ok compactRev =>
+    assertTrue "Compact reveal rejected below activation height"
+      (eqExcept (decodeWireFiling rootCfg 99 (.compact compactRev)) (.error .compactNotActive))
+    assertTrue "Compact reveal rejected outside root-key profile"
+      (eqExcept (decodeWireFiling nonRootCfg 111 (.compact compactRev)) (.error .outsideRootProfile))
+    assertTrue "Compact reveal round-trips back to exact filing and epoch"
+      (eqExcept (expandCompactFiling compactRev) (.ok (revFiling, 1)))
+    let nonMinRev : CompactRecoveryFiling :=
+      .reveal 1 certA_subset1.order.core (some certA_subset1.order.core)
+        certA_subset1.ownerPubkey certA_subset1.ownerSig certA_subset1.votes
+    assertTrue "Non-minimal explicit lock_id rejected with .nonMinimalEncoding"
+      (eqExcept (expandCompactFiling nonMinRev) (.error .nonMinimalEncoding))
+    let compactStep := executeWireRecoveryFiling fixtureLedger fixtureCtx6 rootCfg 111 (.compact compactRev)
+    let legacyStep := (executeRecoveryFiling fixtureLedger fixtureCtx6 111 revFiling).mapError WireExecutionError.execution
+    assertTrue "Compact reveal produces identical ledger state to legacy reveal"
+      (eqExcept compactStep legacyStep)
+
+  -- Test 10: Option D epoch-bound authority across key rotation, spending guard & root change owner
+  IO.println "\n--- Test 10: Option D Key Rotation, Spending Guard & Root Change Owner ---"
+  let ep1 : EverydayEpoch :=
+    { epoch := 1, pubkey := aliceId, guard := false, activeFromHeight := 1, supersededAtHeight := none }
+  let auth1 : RootAuthority :=
+    { rootAccount := 1, rootPubkey := 9001, spending := { limit := some 100, window := 0, used := 60 },
+      epochs := [ep1], epoch := 1 }
+  match rotateEverydayKey auth1 7777 true 105 with
+  | none => assertTrue "rotateEverydayKey unexpectedly returned none" false
+  | some auth2 =>
+    match applyEpochBoundTransferCertV3 auth1 1 fixtureLedger certA_subset1 fixtureCtx6 105,
+          applyEpochBoundTransferCertV3 auth2 1 fixtureLedger certA_subset1 fixtureCtx6 105 with
+    | .ok r1, .ok r2 =>
+      assertTrue "Certified FastPay transfer settles identically across everyday key rotation"
+        (r1 == r2)
+    | e1, e2 => assertTrue s!"Epoch-bound settlement failed: {repr e1} vs {repr e2}" false
+    assertTrue "Uncertified vote on superseded epoch 1 is rejected with .ownerAuthFailed"
+      (eqExcept (resolveFastPayAuthority auth2 aliceId 1 100 .vote) (.error .ownerAuthFailed))
+    assertTrue "Spending guard blocks everyday debit exceeding window limit (60 + 41 > 100)"
+      (eqExcept (auth1.spending.afterDebit 10 10 41) (.error .guardLimitExceeded))
+    assertTrue "Guarded epoch blocks everyday deposit without root approval"
+      (eqExcept (checkFastPayDepositGuard auth2 106 10 10 false) (.error .ownerAuthFailed))
+  let rootObj : RootOwnedObject :=
+    { base := { id := 42, version := 1, owner := aliceId, value := 100, asset := nativeAssetId }
+      ownerAddress := some 1 }
+  match makeUnwrapChangeObject [rootObj] 999 aliceId nativeAssetId 100 60 2 with
+  | some chg =>
+    assertTrue "Unwrap change object preserves root owner address (some 1) and value 38"
+      (chg.ownerAddress == some 1 && chg.base.value == 38 && chg.base.version == 1)
+  | none => assertTrue "Expected unwrap change object" false
+
+  -- Test 11: Sui-inspired minimum fee floor regression vectors
+  IO.println "\n--- Test 11: Sui-Inspired Minimum FastPay Fee Floor ---"
+  assertTrue "All 5 Rust train_a_regression_tests fee floor vectors match"
+    (fastpayMinimumFeeAtoms (4 * 256) 2048 0 == 2075 &&
+     fastpayMinimumFeeAtoms 500 1 1 == 27 &&
+     fastpayMinimumFeeAtoms 700 1 2 == 1028 &&
+     fastpayMinimumFeeAtoms 1200 5 1 == 33 &&
+     fastpayMinimumFeeAtoms 400 1 0 == 27)
 
   IO.println "\n=== ALL FASTPAY V3 MODEL CHECKS PASSED (EXIT 0) ==="

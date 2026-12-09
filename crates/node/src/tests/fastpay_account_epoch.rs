@@ -419,6 +419,10 @@ fn exercise_epoch(transactional: bool, deposit_only: bool) {
         for kind in ["bridge", "shielded", "governance"] {
             let dir = root_dir.join(format!("ordered-{kind}"));
             copy_fastpay_node_dir(&first, &dir);
+            // A fresh peer never held the certificate; the block's fences and
+            // settlement both land in its stored ledger.
+            let fresh = root_dir.join(format!("fresh-{kind}"));
+            copy_fastpay_node_dir(&first, &fresh);
             let options = NodeOptions { data_dir: dir.clone() };
             owned_unwrap_apply_v3(options.clone(), &cert_json, &validators[0]).unwrap();
             let batch_file = dir.join("section.batch.json");
@@ -428,8 +432,19 @@ fn exercise_epoch(transactional: bool, deposit_only: bool) {
                     source_chain:String::new(),target_chain:String::new(),bridge_id:String::new(),door_account:String::new(),
                     inbound_cap:100, outbound_cap:100, batch_file: batch_file.clone(),
                 }).unwrap();
-                let cert = certify(&dir, &batch_file, BATCH_KIND_BRIDGE);
-                apply_bridge_batch(ApplyBatchOptions {data_dir:dir.clone(),batch_file,certificate_file:Some(cert)}).unwrap()
+                let block_cert = certify(&dir, &batch_file, BATCH_KIND_BRIDGE);
+                let receipts = apply_bridge_batch(ApplyBatchOptions {data_dir:dir.clone(),batch_file:batch_file.clone(),certificate_file:Some(block_cert.clone())}).unwrap();
+                apply_bridge_batch(ApplyBatchOptions {data_dir:fresh.clone(),batch_file,certificate_file:Some(block_cert)}).unwrap();
+                for peer in [&dir, &fresh] {
+                    let store = NodeStore::new(peer);
+                    assert!(store.read_ledger().unwrap().fastpay_fence(&cert.order.recovery.lock_id).is_some());
+                    verify_state(NodeOptions { data_dir: peer.clone() }).unwrap();
+                }
+                assert_eq!(
+                    NodeStore::new(&fresh).read_ledger().unwrap(),
+                    NodeStore::new(&dir).read_ledger().unwrap(),
+                );
+                receipts
             } else if kind == "shielded" {
                 create_shielded_migrate_batch(ShieldMigrateBatchOptions {data_dir:dir.clone(),note_id:"unfunded-note".into(),target_pool:"orchard".into(),memo:"phase fixture".into(),batch_file: batch_file.clone()}).unwrap();
                 let cert = certify(&dir, &batch_file, BATCH_KIND_SHIELDED);

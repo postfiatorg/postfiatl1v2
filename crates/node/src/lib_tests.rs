@@ -25,6 +25,7 @@ mod tests {
     mod consensus_history;
     mod atomic_swap_consensus;
     mod fastpay_payment_safety;
+    mod fastpay_vote_order;
     #[cfg(feature = "new-devnet-accounts")]
     mod fastpay_account_epoch;
     #[cfg(feature = "keyed-ledger")]

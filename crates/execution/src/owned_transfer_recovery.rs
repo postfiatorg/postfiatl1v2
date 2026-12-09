@@ -1110,6 +1110,20 @@ pub fn ensure_fastpay_obligation_capacity<'a>(
     lock: &'a str,
     local: impl Iterator<Item = &'a str>,
 ) -> Result<(), OwnedTransferError> {
+    fastpay_obligation_capacity(ledger, local.chain(std::iter::once(lock)), 0)
+}
+
+/// Whether the ledger can still take a lock ID it has never seen, the same
+/// condition [`ensure_fastpay_obligation_capacity`] applies to a new lock.
+pub fn ensure_fastpay_new_lock_capacity(ledger: &LedgerState) -> Result<(), OwnedTransferError> {
+    fastpay_obligation_capacity(ledger, std::iter::empty(), 1)
+}
+
+fn fastpay_obligation_capacity<'a>(
+    ledger: &'a LedgerState,
+    extra: impl Iterator<Item = &'a str>,
+    fresh: usize,
+) -> Result<(), OwnedTransferError> {
     if ledger.everyday_key_owners.is_none() {
         return if ledger.fastpay_version_fences.len() < postfiat_types::MAX_FASTPAY_VERSION_FENCES {
             Ok(())
@@ -1127,10 +1141,9 @@ pub fn ensure_fastpay_obligation_capacity<'a>(
                 .iter()
                 .map(|r| r.lock_id.as_str()),
         )
-        .chain(local)
-        .chain(std::iter::once(lock))
+        .chain(extra)
         .collect();
-    if obligations.len() > postfiat_types::MAX_FASTPAY_VERSION_FENCES {
+    if obligations.len().saturating_add(fresh) > postfiat_types::MAX_FASTPAY_VERSION_FENCES {
         return Err(OwnedTransferError::ResourceLimitExceeded);
     }
     Ok(())

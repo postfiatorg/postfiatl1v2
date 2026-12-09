@@ -1,4 +1,71 @@
-# PFSH02 Lean 4 Formal Proofs
+# Post Fiat L1v2 — Canonical Lean 4 Formal Verification Suites
+
+> **Canonical Source of Truth:** `postfiatl1v2/formal/lean/` is the **single canonical home**
+> for all Post Fiat L1v2 Lean 4 formal verification models and proofs. Any historical standalone
+> snapshots (such as local `/home/postfiat/repos/postfiat-lean` working copies) are non-canonical
+> and retired; all new proofs, theorem updates, and manifest pins must land here.
+
+Every Lean 4 suite under `formal/lean/` targets pinned **Lean `v4.20.0`**, compiles with
+`lake build --wfail` (zero warnings, zero `sorry`, zero custom `axiom`), depends solely on Lean's
+three foundational axioms (`propext`, `Classical.choice`, `Quot.sound`), is independently replayed
+through pinned `lean4checker v4.20.0`, and pins every theorem statement and transitively referenced
+package-local definition by SHA-256 in `lean-check.toml`.
+
+## Suites in `formal/lean/`
+
+| Suite | Path | Mathlib? | Manifest | CI Job |
+| --- | --- | --- | --- | --- |
+| **Consensus v2** | `formal/lean/consensus-v2/` | No | `consensus-v2/lean-check.toml` | `lean-models` |
+| **FastPay v3** | `formal/lean/fastpay-v3/` | No | `fastpay-v3/lean-check.toml` | `lean-models` |
+| **Bridge Finality** | `formal/lean/bridge-finality/` | No | `bridge-finality/lean-check.toml` | `lean-models` |
+| **NAVCoin Vault** | `formal/lean/navcoin-vault/` | No | `navcoin-vault/lean-check.toml` | `lean-models` |
+| **PFSH02 / PFSH03** | `formal/lean/PFSH02/` (root `lakefile.toml`) | Yes (`v4.20.0`) | `PFSH02/lean-check.toml` | `lean-pfsh02-mathlib` (Gate 9) |
+
+## CI Enforcement Gates (`scripts/check-lean-formal-proofs`)
+
+All gates are enforced in `.github/workflows/lean-formal-verification.yml`:
+
+- **Gates 1–8 (Core Model Hygiene):** strict package layout, pinned `lean-toolchain` + tarball
+  SHA-256 (`lean-release.sha256`), declarative `lakefile.toml` policy, comment/string-stripped
+  source scan (banning `sorry`, `admit`, `axiom`, `native_decide`, `unsafe`, `implemented_by`,
+  `extern`, `skipKernelTC`, `debug.*`, metaprogramming, and outside imports), `lake build --wfail`,
+  whole-environment axiom audit (`{propext, Classical.choice, Quot.sound}` only), independent kernel
+  replay via pinned `lean4checker v4.20.0` (`lean4checker.sha256`), exact `[theorems]` +
+  `[definitions]` SHA-256 fingerprints, executable checks, and `--self-test` mutation testing.
+- **Gate 9 (`PFSH02` Mathlib CI):** dedicated cached `lean-pfsh02-mathlib` job running
+  `lake exe cache get` + `scripts/check-lean-formal-proofs --pfsh02` (pinned `lake-manifest.json`,
+  `--wfail`, strict axiom audit, per-module `lean4checker` replay, and `PFSH02/lean-check.toml`
+  fingerprint verification). Keeps `lean-models` fast and Mathlib-free.
+- **Gate 10 (Zero-Allowlist Lock & `CODEOWNERS`):** `allow = []` is locked by default across all
+  `lean-check.toml` manifests (and TCB-critical tokens such as `sorry` and `axiom` can never be
+  allowlisted). `.github/CODEOWNERS` guards `/formal/lean/`, `/formal/lean/**/lean-check.toml`,
+  `/scripts/check-lean-formal-proofs`, and `/.github/workflows/lean-formal-verification.yml`.
+- **Gate 12 (Modeled-Source Drift Detector):** `[sources]` in each `lean-check.toml` pins the
+  SHA-256 content digest of the Rust, Solidity, and spec files each suite models at its modeled
+  baseline commit. `scripts/check-lean-formal-proofs --check-sources` runs in `<10s` (no Lean
+  needed) to report drift in warn mode by default; pass `--strict-sources` to fail on any drift.
+
+## Reproduce Locally
+
+```bash
+# Check all 4 Mathlib-free model suites (Gates 1-8, 10, 12 warn mode)
+scripts/check-lean-formal-proofs
+
+# Run checker mutation self-tests (including Gate 10 & Gate 12 tests)
+scripts/check-lean-formal-proofs --self-test
+
+# Check the Mathlib-based PFSH02 suite (Gate 9)
+(cd formal/lean && lake exe cache get)
+scripts/check-lean-formal-proofs --pfsh02
+
+# Fast pure-Python modeled-source drift report (Gate 12)
+scripts/check-lean-formal-proofs --check-sources
+scripts/check-lean-formal-proofs --check-sources --strict-sources
+```
+
+---
+
+## PFSH02 Lean 4 Formal Proofs
 
 Machine-checked Lean 4 (`v4.20.0`) + Mathlib proofs covering the mathematical core of
 **Peel-Binius-Shielded (PFSH02)** (`docs/security/peel-binius-shielded-pq-payments.md`).
@@ -6,7 +73,7 @@ Machine-checked Lean 4 (`v4.20.0`) + Mathlib proofs covering the mathematical co
 Every theorem compiles with **zero `sorry`s** and **zero custom axioms**—depending solely on Lean's
 standard foundational axioms (`propext`, `Classical.choice`, `Quot.sound`).
 
-## Module Map
+### Module Map
 
 | Module | Spec Target | Key Machine-Checked Theorems |
 | --- | --- | --- |
@@ -20,21 +87,7 @@ standard foundational axioms (`propext`, `Classical.choice`, `Quot.sound`).
 | `PFSH02/ConjectureA4.lean` | Appendix A.4, Theorem 2B (SE wrapper `B^H`) | `monotone_exit_norm_zero`, `theoremA4_E3_bound` (`≤ 8 Q_eff² p_E3 ≤ 10 Q_eff² p_E3`), `escape_permanence`, `appendixA4_caseA`, `appendixA4_caseB`, `appendixA4_caseC`, `appendixA4_exhaustive_trichotomy` |
 | `PFSH02/AuthAndPrivacy.lean` | Sections 4.2–4.3, Theorems 4 & 5 (+ PFSH03) | `mode3_key_pinned_eliminates_160bit`, `mode3_forge_dichotomy`, `theorem4_hybrid_bound`, `symmetric_five_game_hybrid`, `theorem5_global_privacy` (incl. GMP22 sub-hop `(v)`), **`pfsh03_spend_auth_dichotomy`**, **`pfsh03_theorem4_zero_appA4`** (ZERO Appendix A.4 / ZERO QROM-ZK / ZERO `JointPRF`!), **`pfsh03_theorem5_multitx_hybrid`** (`q_c`-tx adaptive hybrid) |
 
-## Reproduce Locally
-
-```bash
-cd formal/lean
-lake exe cache get   # fetches prebuilt Mathlib v4.20.0 oleans
-lake build PFSH02
-```
-
-**Not checked in CI.** `scripts/check-lean-formal-proofs` checks the packages in
-`formal/lean/*/` (for example `formal/lean/bridge-finality/`). It excludes this
-PFSH02 package by name, because it needs a Mathlib download and build, and prints a
-`NOT CHECKED: formal/lean` line on every run. Nothing in CI builds PFSH02 or audits
-its axioms.
-
-## Honest Scope Boundary
+### Honest Scope Boundary
 
 This formalization verifies the algebraic, combinatorial, Hilbert-space operator-norm,
 compressed-oracle telescoping, transcript-overlay case split (Cases A/B/C), and ledger-accounting

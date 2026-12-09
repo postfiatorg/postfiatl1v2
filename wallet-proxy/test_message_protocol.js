@@ -29,6 +29,7 @@ const C1 = {
   V7: C1_DOC.V7_X402_HEADERS,
   V8: C1_DOC.V8_NFT_METADATA_AND_MIGRATION,
   V9: C1_DOC.V9_GOVERNANCE_PACKET_AND_LIFECYCLE,
+  V10: C1_DOC.V10_OPTION_D_ML_DSA_87_ENVELOPE_AND_KEY_BINDING,
 };
 
 // Every protobuf payload of the canonical vectors, as listed by vector_proto_payloads in
@@ -57,6 +58,10 @@ const CANONICAL_PAYLOADS = [
   ['V9', 'transcript_hex', null], // postfiat.governance.v1.SessionTranscript: outside this SDK
   ['V9', 'minutes_hex', null], // postfiat.governance.v1.GovernanceMinutes: outside this SDK
   ['V9', 'ruling_hex', null], // postfiat.governance.v1.RulingAnchor: outside this SDK
+  ['V10', 'envelope_hex', 'Envelope'],
+  ['V10', 'header_hex', 'MessageHeader'],
+  ['V10', 'body_hex', 'TextMessage'],
+  ['V10', 'key_binding_hex', 'MessageKeyBinding'],
 ];
 
 function testCanonicalVectors() {
@@ -148,6 +153,25 @@ function testCanonicalVectors() {
   assert.equal(mp.encodeX402PaymentResponse(resp).toString('hex'), C1.V7.response_hex);
   const b64 = mp.encodeX402Header(Buffer.from(C1.V7.required_hex, 'hex'));
   assert.equal(mp.decodeX402Header(b64).toString('hex'), C1.V7.required_hex);
+
+  // V10 Option D ML-DSA-87 Envelope + MessageKeyBinding
+  const env10 = mp.decodeEnvelope(Buffer.from(C1.V10.envelope_hex, 'hex'), { enforceCanonicalOrder: true });
+  assert.equal(env10.signature_algorithm, mp.SignatureAlgorithm.ML_DSA_87);
+  assert.equal(mp.encodeEnvelope(env10).toString('hex'), C1.V10.envelope_hex);
+  const hdr10 = mp.decodeMessageHeader(env10.header_bytes, { enforceCanonicalOrder: true });
+  assert.equal(hdr10.sender_account, C1.V10.sender_account);
+  assert.equal(hdr10.sender_key_epoch, C1.V10.sender_key_epoch);
+  assert.equal(
+    mp.sha256(mp.envelopeSigningPreimage(env10.version, env10.header_bytes, env10.encryption_header_bytes, env10.body_bytes)).toString('hex'),
+    C1.V10.signing_preimage_sha256_hex
+  );
+  const cid10 = mp.cidv1RawFromBytes(Buffer.from(C1.V10.envelope_hex, 'hex'));
+  assert.equal(cid10.cidBin.toString('hex'), C1.V10.cid_bin_hex);
+  assert.equal(cid10.multibaseCid, C1.V10.cid_multibase);
+  const kb10 = mp.decodeMessageKeyBinding(Buffer.from(C1.V10.key_binding_hex, 'hex'), { enforceCanonicalOrder: true });
+  assert.equal(kb10.signature_algorithm, mp.SignatureAlgorithm.ML_DSA_87);
+  assert.equal(kb10.sender_key_epoch, C1.V10.sender_key_epoch);
+  assert.equal(mp.sha256(mp.computeKeyBindingPreimage(kb10)).toString('hex'), C1.V10.key_binding_preimage_sha256_hex);
 }
 
 function testEveryCanonicalPayloadEncodesByteForByte() {
@@ -162,7 +186,7 @@ function testEveryCanonicalPayloadEncodesByteForByte() {
     assert.equal(reencoded.toString('hex'), raw.toString('hex'), `${vector}.${field} ${type} does not re-encode byte for byte`);
     checked += 1;
   }
-  assert.equal(checked, 17);
+  assert.equal(checked, 21);
 }
 
 function testPaymentRefHashesAre48Bytes() {
