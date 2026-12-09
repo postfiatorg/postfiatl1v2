@@ -3414,6 +3414,15 @@ pub(super) fn fastpay_block_effects(
     shielded: &ShieldedState,
 ) -> io::Result<Vec<postfiat_types::FastPayVersionFenceV1>> {
     let local = fastpay_pre_state_effects_for_next_block(store, ledger)?;
+    project_fastpay_block_effects(store, ledger, shielded, local)
+}
+
+fn project_fastpay_block_effects(
+    store: &NodeStore,
+    ledger: &mut LedgerState,
+    shielded: &ShieldedState,
+    local: Vec<postfiat_types::FastPayVersionFenceV1>,
+) -> io::Result<Vec<postfiat_types::FastPayVersionFenceV1>> {
     if ledger.everyday_key_owners.is_none() || local.is_empty() {
         return Ok(local);
     }
@@ -3457,6 +3466,18 @@ pub(super) fn fastpay_block_effects(
     Ok(kept)
 }
 
+/// Whether some local effect differs from a supplied one only in vote order.
+pub(super) fn fastpay_effects_only_reordered(
+    local: &[postfiat_types::FastPayVersionFenceV1],
+    supplied: &[postfiat_types::FastPayVersionFenceV1],
+) -> bool {
+    local.iter().any(|local| {
+        supplied
+            .iter()
+            .any(|effect| effect != local && effect.eq_ignoring_vote_order(local))
+    })
+}
+
 pub(super) fn reconcile_fastpay_pre_state_effects(
     store: &NodeStore,
     ledger: &mut LedgerState,
@@ -3471,9 +3492,21 @@ pub(super) fn reconcile_fastpay_pre_state_effects(
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "height overflow"))?;
         validate_fastpay_anchor_height(ledger, supplied, height)?;
     }
-    let local = fastpay_block_effects(store, ledger, shielded)?;
+    // A local effect the block carries only in another vote order is undone
+    // with the whole local suffix, then the block's copies replay as on a
+    // fresh peer. Every other case keeps the projection as before. The parent
+    // is kept only when an unanchored effect could be such a reordered copy.
+    let unanchored = fastpay_pre_state_effects_for_next_block(store, ledger)?;
+    let parent = (ledger.everyday_key_owners.is_some()
+        && fastpay_effects_only_reordered(&unanchored, supplied))
+    .then(|| ledger.clone());
+    let local = project_fastpay_block_effects(store, ledger, shielded, unanchored.clone())?;
+    let reordered = fastpay_effects_only_reordered(&local, supplied);
     for expected in &local {
-        if !supplied.iter().any(|effect| effect == expected) {
+        if !supplied
+            .iter()
+            .any(|effect| effect.eq_ignoring_vote_order(expected))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "block proposal omitted a locally durable unanchored FastPay effect",
@@ -3487,6 +3520,12 @@ pub(super) fn reconcile_fastpay_pre_state_effects(
         .is_some()
     {
         return execute_engine_pre_state_effects(store, ledger, shielded, supplied);
+    }
+    if reordered {
+        if let Some(parent) = parent {
+            *ledger = parent;
+        }
+        rollback_unanchored_fastpay_effects_for_certified_block(store, ledger, &unanchored)?;
     }
     let fastpay_fee_v1_activation = store.read_governance()?.fastpay_fee_v1_activation_height();
     replay_confirmed_fastpay_fences_dependency_ordered(

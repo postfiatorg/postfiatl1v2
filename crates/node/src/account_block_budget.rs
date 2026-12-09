@@ -232,7 +232,11 @@ fn ordered_account_effects(
         .cloned()
         .collect::<Vec<_>>();
     let effects = supplied.unwrap_or(&eligible);
-    if !certified && eligible.iter().any(|effect| !effects.contains(effect)) {
+    if !certified
+        && eligible
+            .iter()
+            .any(|effect| !effects.iter().any(|e| e.eq_ignoring_vote_order(effect)))
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "block proposal omitted a locally durable unanchored FastPay effect",
