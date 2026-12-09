@@ -4,13 +4,17 @@
 allow = []
 executables = ["account_gov_v1_check"]
 
-# Gate 12: SHA-256 of modeled Rust source files at current public/main baseline.
+# Gate 12: SHA-256 of all 9 modeled Rust source files at current public/main baseline.
 [sources]
 "crates/execution/src/deposit_authority.rs" = "9c9b31e8ad2ae841b2d622e36188b54be07f6139d65639452c15738f3cae19f8"
+"crates/execution/src/entrypoints.rs" = "330c31add5df22a090115f1be72a57fd65396c77cdbc29dc1d413f39e37820dc"
+"crates/execution/src/owned_transfer.rs" = "f6610faf5c6f8716a72a07a141ea7a67b66c5c2b57a958c0d6d4016a72b7fa13"
 "crates/execution/src/root_accounts.rs" = "9c95414ec57df9da07d4751e7309828ab43680a401febed9d2835306ccef98e3"
+"crates/types/src/account_owned_asset_types.rs" = "6a1aa795cf010733982da570b5a23bcb160e4549309d52ef6db95488482d274d"
 "crates/types/src/root_accounts.rs" = "2681d5e3cd6a016fd5148e5b7eebfa9350b346dbf6e182e38813a311fb3d8ebb"
 "crates/types/src/root_accounts/address.rs" = "36db5654d138915cec56e15bfe30d722a760bcfb40b7fcc799d7f5193ac33fa2"
 "crates/types/src/root_accounts/deposit.rs" = "c06b860d8a897cad84e437992a730d1cea812a5d9fce6f49aeedb83f3b21a4de"
+"crates/types/src/transactions_mempool_receipts.rs" = "1157e38b6985e3aee7ffb4c27e84849b15338157e53cac1ace7a4728d12d52f5"
 
 [theorems]
 "AccountGovV1.allBoundsBefore_closeTail_append" = "e15dd8be83f0940bebd2dd9393d42e920f0fa208f77f7b952bdf3b0e5eddb5f3"

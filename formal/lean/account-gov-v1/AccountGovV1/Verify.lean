@@ -5,9 +5,11 @@ import AccountGovV1.Safety
 /-!
 # Axiom Audit (`#print axioms`)
 
-Verifies that every theorem in `AccountGovV1` depends ONLY on Lean's standard
-foundational axioms (`propext`, `Classical.choice`, `Quot.sound`) — zero `sorryAx`,
-zero custom `axiom`, zero `Lean.ofReduceBool` / `Lean.trustCompiler`.
+Verifies that the 32 headline theorems in `AccountGovV1` depend ONLY on Lean's
+standard foundational axioms (`propext`, `Classical.choice`, `Quot.sound`) —
+zero `sorryAx`, zero custom `axiom`, zero `Lean.ofReduceBool` / `Lean.trustCompiler`.
+(The repository gate `scripts/check-lean-formal-proofs` additionally audits all
+58 user theorems and all package declarations.)
 -/
 
 namespace AccountGovV1.Verify

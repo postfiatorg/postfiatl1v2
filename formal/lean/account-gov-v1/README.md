@@ -23,13 +23,14 @@ From the repository root, run the full verification suite across all 5 model pac
 scripts/check-lean-formal-proofs
 ```
 
-At the time of writing: 31 top-level theorems audited in `AccountGovV1/Verify.lean`
-(58 total theorems and 161 transitively referenced package-local definitions
-pinned in `lean-check.toml`), all depending strictly on Lean's foundational
-axioms (`propext`, `Classical.choice`, `Quot.sound`); 34 passing executable
-checks; zero `sorry`, `admit`, `axiom`, `native_decide`, `unsafe`, or `partial`;
-`allow = []` (Gate 10); and 5 modeled Rust source files pinned at current
-SHA-256 in `[sources]` (Gate 12).
+At the time of writing: 32 headline theorems audited via `#print axioms` in
+`AccountGovV1/Verify.lean` (58 total user theorems and 161 transitively
+referenced package-local definitions pinned in `lean-check.toml` and audited by
+`scripts/check-lean-formal-proofs`), all depending strictly on Lean's
+foundational axioms (`propext`, `Classical.choice`, `Quot.sound`); 34 passing
+executable checks; zero `sorry`, `admit`, `axiom`, `native_decide`, `unsafe`,
+or `partial`; `allow = []` (Gate 10); and all 9 named modeled Rust source files
+pinned at current SHA-256 in `[sources]` (Gate 12).
 
 ## Package Layout
 
@@ -87,13 +88,17 @@ SHA-256 in `[sources]` (Gate 12).
 
 ## Scope & Modeling Assumptions
 
-- **Hand-written model of Rust sources**: models `crates/types/src/root_accounts.rs`,
+- **Hand-written model of Rust sources**: models all 9 pinned Rust files in
+  `[sources]`: `crates/types/src/root_accounts.rs`,
   `crates/types/src/root_accounts/address.rs`,
   `crates/types/src/root_accounts/deposit.rs`,
-  `crates/execution/src/root_accounts.rs`, and
-  `crates/execution/src/deposit_authority.rs` (plus the R1 wrap-boundary check in
-  `crates/execution/src/owned_transfer.rs`). Gate 12 (`[sources]`) detects drift
-  whenever pinned Rust files change.
+  `crates/types/src/account_owned_asset_types.rs`,
+  `crates/types/src/transactions_mempool_receipts.rs`,
+  `crates/execution/src/root_accounts.rs`,
+  `crates/execution/src/deposit_authority.rs`,
+  `crates/execution/src/entrypoints.rs`, and the R1 wrap-boundary check in
+  `crates/execution/src/owned_transfer.rs`. Gate 12 (`[sources]`) detects drift
+  whenever any of these 9 pinned Rust files change.
 - **Cryptographic abstraction**: `SLH-DSA-SHA2-256s`, `ML-DSA-87`, and
   `SLH-DSA-SHAKE-256s` signature verification and consent verification are
   modeled as boolean validity predicates bound to signer scheme, key hex, epoch,
