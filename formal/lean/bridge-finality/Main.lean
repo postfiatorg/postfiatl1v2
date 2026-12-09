@@ -3,11 +3,17 @@ import BridgeFinality
 open BridgeFinality.VerifierV2
 open BridgeFinality.ExportRefund
 open BridgeFinality.SolanaBridge
+open BridgeFinality.OptionDSolanaAndGenesis
 
 private def isErr {E A : Type} [BEq E] (x : Except E A) (e : E) : Bool :=
   match x with
   | .error e' => e' == e
   | .ok _ => false
+
+private def isOk {E A : Type} [BEq A] (x : Except E A) (a : A) : Bool :=
+  match x with
+  | .ok a' => a' == a
+  | .error _ => false
 
 private def check (name : String) (cond : Bool) : IO Bool := do
   if cond then
@@ -295,11 +301,115 @@ private def runPartCTests : IO Bool := do
 
   pure ok
 
+/-! ## Part D Executable Tests: #586 Genesis Binding, #608 Governance Exclusivity, #571 PFSOLRC2 & Holds -/
+
+private def runPartDTests : IO Bool := do
+  IO.println "=== Part D: Option D Solana (PFSOLRC2), #586 Genesis Binding & #608 Exclusivity ==="
+  let mut ok := true
+
+  -- 1. #586 Genesis-bound compact_vote_activation_height
+  let hashGen : Genesis → Nat := fun g =>
+    g.chainId * 1000003 + g.protocolVersion * 1009 +
+    (match g.compactVoteActivationHeight with | none => 0 | some h => h + 1) * 37 +
+    (match g.rootAccountHash with | none => 0 | some r => r + 1) * 7 +
+    (if g.valid then 1 else 0)
+  let committedGen : Genesis := {
+    chainId := 42, protocolVersion := 1,
+    compactVoteActivationHeight := some 100, rootAccountHash := some 777, valid := true
+  }
+  let dom : FinalityDomain := {
+    chainId := 42, genesisHash := hashGen committedGen, protocolVersion := 1
+  }
+  let forgedGen : Genesis := { committedGen with compactVoteActivationHeight := some 1 }
+  let invalidGen : Genesis := { committedGen with valid := false }
+  let genesisOk : Bool :=
+    isOk (authenticatedCompactVoteActivationHeight hashGen dom committedGen) (some 100) &&
+    isErr (authenticatedCompactVoteActivationHeight hashGen dom forgedGen) .genesisMismatch &&
+    isErr (authenticatedCompactVoteActivationHeight hashGen dom invalidGen) .invalidGenesis &&
+    (usesCompactVotes (some 100) 99 == false) &&
+    (usesCompactVotes (some 100) 100 == true)
+  ok := ok && (← check "#586 genesis binding accepts committed genesis & rejects forged activation height" genesisOk)
+
+  -- 2. #608 Governance batch payload exclusivity
+  let cleanPayload : CommitteeTransitionPayload := {
+    batchId := 55, validatorRegistryUpdates := [901],
+    amendments := [], cobaltAuthorityTransitions := [],
+    governanceAgentDryRuns := [], fastswapBootstraps := [],
+    fastpayRecoveryBootstraps := [], vaultBridgeRouteProfileActivations := [],
+    storageCommitmentActivations := [], storageCommitmentCancellations := [],
+    rootApproval := none, validatorChange := none, profileApproval := none,
+    extraPayloadKeys := []
+  }
+  let govOk : Bool :=
+    isOk (verifyCommitteeTransitionPayload .activatedBelowProposal 55 "governance" 6 7 cleanPayload) 901 &&
+    isErr (verifyCommitteeTransitionPayload .activatedBelowProposal 55 "governance" 6 7
+      { cleanPayload with rootApproval := some 1 }) .mustContainSingleRegistryUpdate &&
+    isErr (verifyCommitteeTransitionPayload .blockDomainEpoch 55 "governance" 6 7
+      { cleanPayload with validatorChange := some 2 }) .mustContainSingleRegistryUpdate &&
+    isErr (verifyCommitteeTransitionPayload .activatedBelowProposal 55 "governance" 6 7
+      { cleanPayload with profileApproval := some 3 }) .mustContainSingleRegistryUpdate &&
+    isErr (verifyCommitteeTransitionPayload .blockDomainEpoch 55 "governance" 6 7
+      { cleanPayload with extraPayloadKeys := ["future_action"] }) .mustContainSingleRegistryUpdate &&
+    isErr (verifyCommitteeTransitionPayload .activatedBelowProposal 55 "governance" 6 7
+      { cleanPayload with cobaltAuthorityTransitions := [1] }) .mustContainSingleRegistryUpdate &&
+    isErr (verifyCommitteeTransitionPayload .activatedBelowProposal 55 "governance" 6 7
+      { cleanPayload with validatorRegistryUpdates := [901, 902] }) .mustContainSingleRegistryUpdate
+  ok := ok && (← check "#608 committee transition rejects root_approval, validator_change, profile_approval, unknown keys & extra actions" govOk)
+
+  -- 3. #571 PFSOLRC2 32-byte Option D recipient roundtrip & genesis route gating
+  let optDBytes : OptionDRecipientBytes := ⟨List.replicate 32 (0xab : UInt8), by decide⟩
+  let legBytes : LegacyRecipientBytes := ⟨List.replicate 20 (0x0b : UInt8), by decide⟩
+  let optDAddr := encodeOptionDRecipient optDBytes
+  let legAddr := encodeLegacyRecipient legBytes
+  let legacyGen : Genesis := { committedGen with rootAccountHash := none }
+  let pfsolrc2Ok : Bool :=
+    (decodeOptionDRecipient optDAddr == some optDBytes) &&
+    isCanonicalOptionDAddress optDAddr &&
+    !isCanonicalLegacyAddress optDAddr &&
+    !isCanonicalOptionDAddress legAddr &&
+    isOk (validateSolanaDepositForGenesis committedGen { magic := .pfsolDP3, recipients := [optDAddr] }) () &&
+    isErr (validateSolanaDepositForGenesis committedGen { magic := .pfsolDP1, recipients := [legAddr] })
+      .requiresOptionDRootJournal &&
+    isErr (validateSolanaDepositForGenesis committedGen { magic := .pfsolDP3, recipients := [legAddr] })
+      .invalidOptionDRecipient &&
+    isErr (validateSolanaDepositForGenesis legacyGen { magic := .pfsolDP3, recipients := [optDAddr] })
+      .unexpectedOptionDRootJournal
+  ok := ok && (← check "#571 PFSOLRC2 32-byte Option D roundtrip & legacy recipient rejection on Option D route" pfsolrc2Ok)
+
+  -- 4. #571 / Pillar 8 M1 Aggregated (asset, recipient) bridge hold conservation
+  let h0 := BridgeHoldLedgerState.init (fun _ => "pf_issuer")
+  let holdsOk : Bool :=
+    match applyDepositToHold h0 1 optDAddr 300 with
+    | .ok h1 =>
+      match applyDepositToHold h1 1 optDAddr 200 with
+      | .ok h2 =>
+        let aggregatedOne := h2.holds.length == 1 && getHoldAmount h2.holds ⟨1, optDAddr⟩ == 500
+        let overclaimRejected := isErr (applyClaimHoldToTrustline h2 1 optDAddr 501) .missingOrInsufficientHold
+        match applyClaimHoldToTrustline h2 1 optDAddr 350 with
+        | .ok h3 =>
+          match applyReturnOrBurnHold h3 1 optDAddr 150 with
+          | .ok h4 =>
+            let pruned := h4.holds.isEmpty
+            let conserved :=
+              sumHolds h4.holds + sumTrustlines h4.trustlines + h4.totalReturnedOrBurned == h4.totalBackedDeposits &&
+              sumTrustlines h4.trustlines == 350 &&
+              h4.totalReturnedOrBurned == 150 &&
+              h4.totalBackedDeposits == 500
+            aggregatedOne && overclaimRejected && pruned && conserved
+          | .error _ => false
+        | .error _ => false
+      | .error _ => false
+    | .error _ => false
+  ok := ok && (← check "#571 aggregated (asset, recipient) bridge hold conservation, pruning & overclaim rejection" holdsOk)
+
+  pure ok
+
 def main : IO UInt32 := do
   let a ← runPartATests
   let b ← runPartBTests
   let c ← runPartCTests
-  if a && b && c then
+  let d ← runPartDTests
+  if a && b && c && d then
     IO.println "\nALL BRIDGE-FINALITY EXECUTABLE CHECKS PASSED."
     pure 0
   else

@@ -6,7 +6,7 @@ const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
 
-const PFTL_RE = /^pf[0-9a-f]{40}$/;
+const PFTL_RE = /^pf(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const EVM_RE = /^0x[0-9a-f]{40}$/;
 const HASH_RE = /^[0-9a-f]{64}$/;
 const PFTL_TX_RE = /^[0-9a-f]{96}$/;

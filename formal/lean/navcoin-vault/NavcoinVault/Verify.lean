@@ -2,6 +2,7 @@ import NavcoinVault.Arithmetic
 import NavcoinVault.MarketPolicy
 import NavcoinVault.RouteState
 import NavcoinVault.Transitions
+import NavcoinVault.OptionDAndFeeSchedule
 
 /-!
 # Axiom Audit (`#print axioms`)
@@ -57,5 +58,21 @@ namespace NavcoinVault.Verify
 #print axioms NavcoinVault.b23_credit_v1_refuses_unless_live
 #print axioms NavcoinVault.not_live_b23_credit_v1_blocks_supply_mint
 #print axioms NavcoinVault.b23_credit_v1_eq_legacy_when_live
+
+-- Part C: Option D Issuer/Operator Separation, Pillar 07 Fee Schedule & Route Epoch Binding
+#print axioms NavcoinVault.issuer_finalize_requires_active_epoch
+#print axioms NavcoinVault.operator_cannot_finalize_nav_epoch
+#print axioms NavcoinVault.rotated_epoch_blocks_revoked_issuer_key
+#print axioms NavcoinVault.controlled_value_zero_required_when_disallowed
+#print axioms NavcoinVault.finalize_controlled_value_zero_when_disallowed
+#print axioms NavcoinVault.issue_cost_ge_nav_value
+#print axioms NavcoinVault.issue_settlement_conservation
+#print axioms NavcoinVault.redeem_payout_le_nav_value
+#print axioms NavcoinVault.redeem_min_holder_respects_floor
+#print axioms NavcoinVault.create_then_redeem_no_arbitrage
+#print axioms NavcoinVault.create_order_then_redeem_no_arbitrage
+#print axioms NavcoinVault.live_primary_market_requires_finalized_nav_packet
+#print axioms NavcoinVault.route_epoch_strictly_monotone
+#print axioms NavcoinVault.route_epoch_strictly_monotone_steps
 
 end NavcoinVault.Verify

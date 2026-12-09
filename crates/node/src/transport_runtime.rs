@@ -3532,7 +3532,7 @@ fn handle_transport_block_proposal_line(
     ) {
         eprintln!("WARN {}", transport_text(&error, TRANSPORT_DETAIL_BYTES));
     }
-    let unsigned = propose_batch_with_required_parent_with_timings(
+    let unsigned = postfiat_node::propose_batch_with_required_parent_and_effects_with_timings(
         BatchProposalOptions {
             data_dir: data_dir.to_path_buf(),
             verify_block_log: false,
@@ -3545,6 +3545,7 @@ fn handle_transport_block_proposal_line(
             validator_id: None,
         },
         &required_parent,
+        &envelope.expected_proposal.fastpay_pre_state_effects,
     )
     .map_err(|error| format!("transport block proposal reconstruction failed: {error}"))?
     .proposal;

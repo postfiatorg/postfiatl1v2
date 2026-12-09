@@ -209,7 +209,7 @@ async function runTests() {
   // 2. Native FastPay OwnedTransferOrderV3 + Active-Committee ML-DSA-65 Quorum
   //    + Authenticated FastPayApplyAckV1 + Indexed Order Lookup
   // -------------------------------------------------------------------------
-  let forgeMode = 'none'; // 'none' | 'bad_vote_sig' | 'duplicate_id' | 'bad_ack_sig'
+  let forgeMode = 'none'; // 'none' | 'bad_vote_sig' | 'duplicate_id' | 'bad_ack_sig' | 'partial_ack'
   const archivedFastPayOrders = new Map();
   const fpServers = [];
   for (let i = 0; i < 4; i += 1) {
@@ -240,7 +240,13 @@ async function runTests() {
           const orderDigestHex = certCheck.orderHash.toString('hex');
           const certDigestHex = certCheck.certificateDigest.toString('hex');
           archivedFastPayOrders.set(orderDigestHex, { height: 1941, certDigestHex });
-          const signingKey = forgeMode === 'bad_ack_sig' ? outsider.secretKey : v.secretKey;
+          if (forgeMode === 'partial_ack' && i === 2) {
+            return { error: { code: -32000, message: 'validator apply unavailable' } };
+          }
+          const signingKey =
+            forgeMode === 'bad_ack_sig' || (forgeMode === 'partial_ack' && i === 3)
+              ? outsider.secretKey
+              : v.secretKey;
           const ack = await nativeChain.signNativeFastPayApplyAckV1(
             {
               domain: cert.order.domain,
@@ -362,6 +368,14 @@ async function runTests() {
         () => makeClient(4).callTool('fastpay_query', { q: 'bad-ack' }),
         /fastpay_apply_no_authenticated_ack/
       );
+
+      // Adversarial refusal 3b: partial (< quorum) authenticated apply acks MUST fail closed
+      forgeMode = 'partial_ack';
+      await assert.rejects(
+        () => makeClient(5).callTool('fastpay_query', { q: 'partial-ack' }),
+        /fastpay_apply_quorum_not_reached:2\/3/
+      );
+      forgeMode = 'none';
 
       // Adversarial refusal 4: production server refuses URLs alone, but boots with pinned committee + domain!
       const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'x402-prod-native-'));

@@ -1,8 +1,13 @@
 name: lean-models
 
-# Builds the hand-written Lean 4 models under formal/lean/*/ and checks that they
-# are axiom-clean. This is NOT verification of the Rust or Solidity code: the models
-# are not mechanically linked to it, so code paths are deliberately not triggers.
+# Formal verification CI for Lean 4 suites under formal/lean/:
+#   - lean-models:         Fast (<5m), Mathlib-free packages under formal/lean/*/
+#                          (Gates 1-8 + Gate 10 allow=[] lock + Gate 12 drift warn + --self-test)
+#   - lean-pfsh02-mathlib: Cached Mathlib v4.20.0 job for formal/lean/PFSH02/ (Gate 9)
+#   - lean-source-drift:   Lightweight (<10s) Gate 10 + Gate 12 [sources] drift report
+#
+# Note: The hand-written Lean models are not mechanically linked to Rust or Solidity.
+# Gate 12 surfaces modeled-source drift whenever tracked Rust/Solidity/spec files change.
 
 on:
   push:
@@ -16,6 +21,24 @@ on:
       - "formal/lean/**"
       - "scripts/check-lean-formal-proofs"
       - ".github/workflows/lean-formal-verification.yml"
+      - "crates/bridge/src/lib.rs"
+      - "crates/ethereum-contracts/src/PFTLReceiptFinalityVerifierV2.sol"
+      - "crates/ethereum-contracts/src/PFTLUniswapPrimaryMarketV2.sol"
+      - "crates/execution/src/b23_facility.rs"
+      - "crates/execution/src/market_policy.rs"
+      - "crates/execution/src/nav_vault_asset_execution.rs"
+      - "crates/execution/src/owned_transfer_recovery.rs"
+      - "crates/execution/src/pftl_uniswap_ethereum_verification.rs"
+      - "crates/execution/src/solana_bridge.rs"
+      - "crates/ordering_fast/src/consensus_v2.rs"
+      - "crates/privacy_binius/**"
+      - "crates/privacy_binius_wallet/**"
+      - "crates/types/src/solana_bridge.rs"
+      - "docs/security/peel-binius-shielded-pq-payments.md"
+  schedule:
+    # Nightly full run on main (models + PFSH02 Mathlib + source drift report)
+    - cron: "0 6 * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -27,8 +50,62 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
 
 jobs:
+  changes:
+    name: Classify Lean verification scope
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      models: ${{ steps.filter.outputs.models }}
+      pfsh02: ${{ steps.filter.outputs.pfsh02 }}
+      drift: ${{ steps.filter.outputs.drift }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+      - id: filter
+        name: Determine which Lean jobs apply
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" != "pull_request" ]]; then
+            echo "models=true" >> "$GITHUB_OUTPUT"
+            echo "pfsh02=true" >> "$GITHUB_OUTPUT"
+            echo "drift=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          CHANGED="$(git diff --name-only "${BASE_SHA}...HEAD" || true)"
+          echo "Changed files:"
+          echo "$CHANGED"
+
+          models=false
+          pfsh02=false
+
+          while IFS= read -r f; do
+            [[ -z "$f" ]] && continue
+            case "$f" in
+              scripts/check-lean-formal-proofs|.github/workflows/lean-formal-verification.yml|formal/lean/lean-release.sha256|formal/lean/lean4checker.sha256)
+                models=true
+                pfsh02=true
+                ;;
+              formal/lean/PFSH02/*|formal/lean/PFSH02.lean|formal/lean/lakefile.toml|formal/lean/lake-manifest.json|formal/lean/lean-toolchain|crates/privacy_binius/*|crates/privacy_binius_wallet/*|docs/security/peel-binius-shielded-pq-payments.md)
+                pfsh02=true
+                ;;
+              formal/lean/*)
+                models=true
+                ;;
+            esac
+          done <<< "$CHANGED"
+
+          echo "models=${models}" >> "$GITHUB_OUTPUT"
+          echo "pfsh02=${pfsh02}" >> "$GITHUB_OUTPUT"
+          echo "drift=true" >> "$GITHUB_OUTPUT"
+
   lean-models:
     name: Lean models build and are axiom-clean
+    needs: changes
+    if: needs.changes.outputs.models == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -58,9 +135,67 @@ jobs:
           tar -xzf "$tarball" -C lean4checker --strip-components=1
           (cd lean4checker && lake build lean4checker)
           echo "LEAN4CHECKER=$RUNNER_TEMP/lean4checker/.lake/build/bin/lean4checker" >> "$GITHUB_ENV"
-      - name: Check every formal/lean/*/ package (layout, lakefile, scan, build --wfail, axiom audit, kernel replay, manifest, executables)
+      - name: Check every formal/lean/*/ package (Gates 1-8, Gate 10 allow=[], Gate 12 drift warn)
         run: |
           lean --version
           scripts/check-lean-formal-proofs
       - name: Self-test the checker (each injected violation must be rejected)
         run: scripts/check-lean-formal-proofs --self-test
+
+  lean-pfsh02-mathlib:
+    name: PFSH02 Mathlib proofs build and are axiom-clean (Gate 9)
+    needs: changes
+    if: needs.changes.outputs.pfsh02 == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      LEAN_VERSION: "4.20.0"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install Lean from the pinned release tarball (sha256 in formal/lean/lean-release.sha256)
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --fail --location --proto '=https' --tlsv1.2 -sS \
+            --output "lean-${LEAN_VERSION}-linux.tar.zst" \
+            "https://github.com/leanprover/lean4/releases/download/v${LEAN_VERSION}/lean-${LEAN_VERSION}-linux.tar.zst"
+          sha256sum -c "$GITHUB_WORKSPACE/formal/lean/lean-release.sha256"
+          tar --zstd -xf "lean-${LEAN_VERSION}-linux.tar.zst"
+          echo "$RUNNER_TEMP/lean-${LEAN_VERSION}-linux/bin" >> "$GITHUB_PATH"
+      - name: Build lean4checker v4.20.0 from the pinned commit (sha256 in formal/lean/lean4checker.sha256)
+        run: |
+          cd "$RUNNER_TEMP"
+          tarball="$(awk '{print $2}' "$GITHUB_WORKSPACE/formal/lean/lean4checker.sha256")"
+          commit="${tarball#lean4checker-}"
+          commit="${commit%.tar.gz}"
+          curl --fail --location --proto '=https' --tlsv1.2 -sS --output "$tarball" \
+            "https://github.com/leanprover/lean4checker/archive/${commit}.tar.gz"
+          sha256sum -c "$GITHUB_WORKSPACE/formal/lean/lean4checker.sha256"
+          mkdir lean4checker
+          tar -xzf "$tarball" -C lean4checker --strip-components=1
+          (cd lean4checker && lake build lean4checker)
+          echo "LEAN4CHECKER=$RUNNER_TEMP/lean4checker/.lake/build/bin/lean4checker" >> "$GITHUB_ENV"
+      - name: Cache PFSH02 Mathlib .lake packages and oleans
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: formal/lean/.lake
+          key: lean-pfsh02-mathlib-${{ runner.os }}-${{ hashFiles('formal/lean/lean-toolchain', 'formal/lean/lake-manifest.json') }}
+          restore-keys: |
+            lean-pfsh02-mathlib-${{ runner.os }}-
+      - name: Fetch prebuilt Mathlib oleans via lake exe cache get
+        working-directory: formal/lean
+        run: lake exe cache get
+      - name: "Check formal/lean/PFSH02 (Gate 9: --wfail, axiom audit, lean4checker, manifest, Gate 10)"
+        run: |
+          lean --version
+          scripts/check-lean-formal-proofs --pfsh02
+
+  lean-source-drift:
+    name: Lean modeled-source drift report (Gate 12)
+    needs: changes
+    if: needs.changes.outputs.drift == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Check Gate 10 allow=[] lock and report Gate 12 [sources] drift
+        run: scripts/check-lean-formal-proofs --check-sources

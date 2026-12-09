@@ -7,3 +7,4 @@ import FastPayV3.Conservation
 import FastPayV3.Safety
 import FastPayV3.Liveness
 import FastPayV3.Attestation
+import FastPayV3.CompactRecovery

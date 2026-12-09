@@ -45,6 +45,8 @@ DEFAULT_MAX_SEALED_SCAN_WRAPS = 16
 # Normative post-quantum cryptographic byte sizes
 ML_DSA_65_PUBKEY_BYTES = 1952
 ML_DSA_65_SIGNATURE_BYTES = 3309
+ML_DSA_87_PUBKEY_BYTES = 2592
+ML_DSA_87_SIGNATURE_BYTES = 4627
 XWING_PUBKEY_BYTES = 1216  # 1184B ML-KEM-768 ek || 32B X25519 pk
 XWING_CIPHERTEXT_BYTES = 1120  # 1088B ML-KEM-768 ct || 32B X25519 epk
 AEAD_KEY_BYTES = 32
@@ -186,6 +188,7 @@ class CipherSuite(IntEnum):
 class SignatureAlgorithm(IntEnum):
     UNSPECIFIED = 0
     ML_DSA_65 = 1
+    ML_DSA_87 = 2
 
 
 class BodyEncoding(IntEnum):
@@ -511,10 +514,11 @@ def compute_key_binding_preimage(
     key_id: bytes,
     created_at_unix_ms: int,
     key_epoch: int,
+    sender_key_epoch: int = 0,
 ) -> bytes:
     chain_b = chain_id.encode("utf-8")
     acct_b = account.encode("utf-8")
-    return (
+    preimage = (
         DOMAIN_MESSAGE_KEY_BIND
         + b"\x00"
         + struct.pack(">I", len(chain_b))
@@ -525,6 +529,9 @@ def compute_key_binding_preimage(
         + key_id
         + struct.pack(">QI", created_at_unix_ms, key_epoch)
     )
+    if sender_key_epoch > 0:
+        preimage += struct.pack(">Q", sender_key_epoch)
+    return preimage
 
 
 def xchacha20_poly1305_encrypt(key: bytes, nonce: bytes, plaintext: bytes, aad: bytes) -> bytes:
@@ -951,6 +958,7 @@ class MessageKeyBinding:
     signature_algorithm: SignatureAlgorithm = SignatureAlgorithm.ML_DSA_65
     account_pubkey: bytes = b""
     signature: bytes = b""
+    sender_key_epoch: int = 0
 
     def __post_init__(self) -> None:
         _snapshot_bytes(self)
@@ -963,6 +971,7 @@ class MessageKeyBinding:
             key_id=self.key_id,
             created_at_unix_ms=self.created_at_unix_ms,
             key_epoch=self.key_epoch,
+            sender_key_epoch=self.sender_key_epoch,
         )
 
     def encode(self) -> bytes:
@@ -977,6 +986,7 @@ class MessageKeyBinding:
                 pb_varint(7, int(self.signature_algorithm)),
                 pb_bytes(8, self.account_pubkey),
                 pb_bytes(9, self.signature),
+                pb_varint(10, self.sender_key_epoch),
             ]
         )
 
@@ -992,6 +1002,7 @@ class MessageKeyBinding:
             "signature_algorithm": SignatureAlgorithm.UNSPECIFIED,
             "account_pubkey": b"",
             "signature": b"",
+            "sender_key_epoch": 0,
         }
         for fn, wt, val in decode_wire_fields(data, enforce_canonical_order=enforce_canonical_order):
             if fn == 1:
@@ -1021,6 +1032,9 @@ class MessageKeyBinding:
             elif fn == 9:
                 _expect_wt(fn, wt, 2)
                 vals["signature"] = val
+            elif fn == 10:
+                _expect_wt(fn, wt, 0)
+                vals["sender_key_epoch"] = val
             else:
                 raise MessageProtocolError(f"unknown MessageKeyBinding field {fn}")
         return cls(**vals)
@@ -1386,6 +1400,7 @@ class MessageHeader:
     reply_to_cid: IpfsCidRef | None = None
     payment_ref: FastPayPaymentRef | None = None
     x402_receipt: X402PaymentResponse | None = None
+    sender_key_epoch: int = 0
 
     def encode(self) -> bytes:
         return b"".join(
@@ -1406,6 +1421,7 @@ class MessageHeader:
                 pb_bytes(14, self.reply_to_cid.encode() if self.reply_to_cid else b""),
                 pb_bytes(15, self.payment_ref.encode() if self.payment_ref else b""),
                 pb_bytes(16, self.x402_receipt.encode() if self.x402_receipt else b""),
+                pb_varint(17, self.sender_key_epoch),
             ]
         )
 
@@ -1428,6 +1444,7 @@ class MessageHeader:
             "reply_to_cid": None,
             "payment_ref": None,
             "x402_receipt": None,
+            "sender_key_epoch": 0,
         }
         for fn, wt, val in decode_wire_fields(data, enforce_canonical_order=enforce_canonical_order):
             if fn == 1:
@@ -1480,6 +1497,9 @@ class MessageHeader:
                 vals["x402_receipt"] = X402PaymentResponse.decode(
                     val, enforce_canonical_order=enforce_canonical_order, _inside_signed_header=True
                 )
+            elif fn == 17:
+                _expect_wt(fn, wt, 0)
+                vals["sender_key_epoch"] = val
         return cls(**vals)
 
 

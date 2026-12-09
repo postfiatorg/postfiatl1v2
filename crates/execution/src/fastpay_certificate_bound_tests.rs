@@ -977,6 +977,41 @@ mod certified_epoch_tests {
     }
 
     #[test]
+    fn new_lock_capacity_matches_the_obligation_capacity() {
+        for everyday in [false, true] {
+            let mut ledger = LedgerState::empty();
+            if everyday {
+                ledger.everyday_key_owners = Some(Default::default());
+            }
+            let fence = |lock_id: String| FastPayVersionFenceV1 {
+                schema: FASTPAY_VERSION_FENCE_SCHEMA_V1.into(),
+                operation: FastPayOperationKindV1::Transfer,
+                origin: FastPayFenceOriginV1::OrderedRecovery,
+                committee_epoch: 1,
+                registry_root: "11".repeat(48),
+                lock_id,
+                inputs: vec![],
+                decision: FastPayRecoveryDecisionV1::Cancelled,
+                certificate: None,
+                decided_at_height: 1,
+                next_versions: vec![],
+            };
+            ledger.fastpay_version_fences =
+                (0..MAX_FASTPAY_VERSION_FENCES - 1).map(|id| fence(id.to_string())).collect();
+            assert_eq!(ensure_fastpay_new_lock_capacity(&ledger), Ok(()));
+            ledger.fastpay_version_fences.push(fence("last".into()));
+            assert_eq!(
+                ensure_fastpay_new_lock_capacity(&ledger),
+                Err(OwnedTransferError::ResourceLimitExceeded)
+            );
+            assert_eq!(
+                ensure_fastpay_obligation_capacity(&ledger, "new", std::iter::empty()),
+                Err(OwnedTransferError::ResourceLimitExceeded)
+            );
+        }
+    }
+
+    #[test]
     fn certified_epoch_transfer_follows_both_rotated_accounts() {
         exercise("transfer");
     }

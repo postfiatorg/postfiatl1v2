@@ -27,6 +27,12 @@ These hold for every input, with the hypotheses stated in each theorem:
 - **General timeout-QC liveness** (`ViewChangeLiveness.lean`): for any committee size `n`, quorum `q`, and fault bound `f` with `2q > n + f` and `|Byz| ≤ f`:
   - `highestTimeoutQcFixed_ok_of_authentic_prepare_qcs`: when every reported QC is backed by an authentic prepare QC, the merged rule never refuses the timeout votes.
   - `verifyTimeoutCertificate_ok_of_authentic_votes`: when a QC graph resolves only authentic QCs and a canonical quorum of timeout votes passes `verifyTimeoutVote` for one `(round, phase)`, a valid timeout certificate exists under `verifyTimeoutCertificate`.
+- **Compact consensus vote sets & height-gated verification** (`CompactVotes.lean`), modeling `crates/types/src/compact_vote.rs` and `crates/ordering_fast/src/consensus_v2/compact.rs`:
+  - `CompactVoteSet.decode_encode_eq`, `CompactVoteSet.encode_decode_eq`, `CompactVoteSet.encodedLen_eq`: exact byte-level canonical codec roundtrip and uniqueness for `CompactVoteSet`.
+  - `compact_roundtrip_eq`: packing canonical signed votes, encoding to wire bytes, decoding back, and unpacking under the committee recovers the exact vote list.
+  - `compact_rejects_wrong_committee_root`, `compact_rejects_duplicate_or_oob_position`, `compact_rejects_duplicate_position`, `compact_rejects_mismatched_scheme`, `compact_rejects_wrong_kind`, `compact_rejects_wrong_committee_size`, `compact_rejects_below_quorum`, `compact_rejects_wrong_signature_len`, `compact_rejects_proposal_wrong_count`: pre-verification refusals before key lookup or signature verification (`#579`).
+  - `compact_activation_equivalence`, `compact_activation_pre_gate`, `compact_activation_rejects_legacy_after_gate`: at `h ≥ compact_vote_activation_height`, height-gated compact QC verification accepts iff legacy `verifyQC` accepts; wrong-format certificates are refused on both sides of the activation boundary.
+  - `bft_commit_agreement_compact`, `bft_precommit_agreement_compact`: composes with `Safety.bft_precommit_qc_agreement` to prove BFT commit agreement holds under compact votes for arbitrary committee size `n ≥ 1` and up to `f` Byzantine validators (`2 * q > n + f`).
 - **Proposer guards** (`ViewChangeLiveness.lean`): the guarded proposer refuses a wrong or spent view without touching its vote lock.
 
 ## What is only shown by example
@@ -45,7 +51,7 @@ These hold for every input, with the hypotheses stated in each theorem:
 
 ## Counts
 
-`136` theorem declarations (`133` public, `3` private helpers) and `229` transitively referenced package-local definitions. All `136` theorem statements and `229` definitions are pinned by SHA-256 fingerprint in `lean-check.toml`, and the checker requires an exact match.
+`183` theorem declarations (`161` public, `22` private helpers) and `382` transitively referenced package-local definitions. All `183` theorem statements and `382` definitions are pinned by SHA-256 fingerprint in `lean-check.toml`, and the checker requires an exact match.
 
 ## Check it
 

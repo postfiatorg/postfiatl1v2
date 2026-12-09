@@ -11,6 +11,9 @@ use postfiat_types::{
 pub const FASTLANE_DEPOSIT_APPLIED: &str = "fastlane_deposit_applied";
 pub const OWNED_DEPOSIT_APPLIED: &str = "owned_deposit_applied";
 pub const OWNED_DEPOSIT_NO_FASTPAY_COMMITTEE: &str = "owned_deposit_no_fastpay_committee";
+/// Admission and block building refuse an owned deposit with this code once the
+/// FastPay fence limit is reached; block execution does not check the limit.
+pub const OWNED_DEPOSIT_FASTPAY_FENCE_LIMIT: &str = "owned_deposit_fastpay_fence_limit";
 pub const FASTLANE_EXIT_REDEEMED: &str = "fastlane_exit_redeemed";
 pub const FASTLANE_CHECKPOINT_ANCHORED: &str = "fastlane_checkpoint_anchored";
 pub const FASTLANE_CONTROL_APPLIED: &str = "fastlane_control_applied";
