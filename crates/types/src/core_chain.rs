@@ -272,6 +272,9 @@ pub const MAX_ESCROW_CONDITION_BYTES: usize = 128;
 pub const MAX_ESCROW_FULFILLMENT_BYTES: usize = 128;
 pub const MAX_DEX_CROSSES_PER_TRANSACTION: usize = 64;
 pub const MAX_DEX_INELIGIBLE_SKIPS_PER_TRANSACTION: usize = 64;
+/// Maximum price-ordered candidates evaluated for eligibility and integer fills per matcher pass.
+pub const MAX_DEX_OFFER_SCAN_PER_TRANSACTION: usize =
+    MAX_DEX_CROSSES_PER_TRANSACTION + MAX_DEX_INELIGIBLE_SKIPS_PER_TRANSACTION;
 pub const MAX_OFFER_PRUNE_BATCH: usize = 64;
 pub const MAX_CLAWBACK_LOCKED_TARGETS: usize = 64;
 pub const OFFER_OBJECT_RESERVE: u64 = 10;

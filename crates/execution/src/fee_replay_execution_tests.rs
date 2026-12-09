@@ -279,6 +279,88 @@
         );
     }
 
+    // Unsigned planner fixtures. The ledger order is reversed so the assertions
+    // also require candidate selection by book priority rather than storage order.
+    fn offer_planner_fixture(
+        quotes: &[(u64, u64)],
+        taker_amount: u64,
+    ) -> (LedgerState, OfferCreateOperation) {
+        let asset = AssetDefinition::new("test", "issuer", "USD", 1, 0).unwrap();
+        let taker = OfferCreateOperation {
+            owner: "taker".into(),
+            taker_gets_asset_id: "PFT".into(),
+            taker_gets_amount: taker_amount,
+            taker_pays_asset_id: asset.asset_id.clone(),
+            taker_pays_amount: taker_amount,
+            expiration_height: 0,
+        };
+        let mut ledger = LedgerState::new_with_assets(vec![], vec![asset.clone()], vec![]);
+        for (index, &(gets, pays)) in quotes.iter().enumerate().rev() {
+            ledger.offers.push(
+                Offer::new(
+                    "test",
+                    "maker",
+                    index as u64 + 1,
+                    &asset.asset_id,
+                    gets,
+                    "PFT",
+                    pays,
+                    1,
+                    0,
+                )
+                .unwrap(),
+            );
+        }
+        (ledger, taker)
+    }
+
+    #[test]
+    fn offer_planner_integer_skips_preserve_fill_budget_within_scan_window() {
+        use postfiat_types::MAX_DEX_OFFER_SCAN_PER_TRANSACTION as SCAN_LIMIT;
+
+        for (skips, should_fill) in [(64, true), (SCAN_LIMIT - 1, true), (SCAN_LIMIT, false)] {
+            let mut quotes = vec![(3, 2); skips];
+            quotes.push((1, 1));
+            let (ledger, taker) = offer_planner_fixture(&quotes, 1);
+            for gate_active in [false, true] {
+                let (plan, cancellations) =
+                    plan_offer_matches(&ledger, &taker, 2, gate_active).unwrap();
+                assert!(cancellations.is_empty());
+                let expected_fills = if should_fill {
+                    vec![OfferFillPlan {
+                        maker_offer_index: 0,
+                        maker_sends_amount: 1,
+                        taker_sends_amount: 1,
+                    }]
+                } else {
+                    vec![]
+                };
+                assert_eq!(
+                    plan.fills, expected_fills,
+                    "skips={skips}, gate={gate_active}"
+                );
+                assert_eq!(plan.taker_gets_remaining, u64::from(!should_fill));
+                assert_eq!(plan.taker_pays_remaining, u64::from(!should_fill));
+            }
+        }
+    }
+
+    #[test]
+    fn offer_planner_stops_after_64_filled_makers() {
+        let (ledger, taker) = offer_planner_fixture(&[(1, 1); 65], 65);
+        for gate_active in [false, true] {
+            let (plan, cancellations) = plan_offer_matches(&ledger, &taker, 2, gate_active).unwrap();
+            assert!(cancellations.is_empty());
+            assert_eq!(plan.fills.len(), 64);
+            assert_eq!(plan.fills.first().unwrap().maker_offer_index, 64);
+            assert_eq!(plan.fills.last().unwrap().maker_offer_index, 1);
+            assert_eq!(
+                (plan.taker_gets_remaining, plan.taker_pays_remaining),
+                (1, 1)
+            );
+        }
+    }
+
     #[test]
     fn offer_create_partial_cross_leaves_residual_offer() {
         let genesis = fixture_genesis("postfiat-local");

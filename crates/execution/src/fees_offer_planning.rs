@@ -739,11 +739,8 @@ fn apply_offer_operation(
                 operation.taker_gets_amount,
             )?;
 
-            let (plan, ineligible_to_cancel) = if gate_active {
-                plan_offer_create_matches_gated(ledger, operation, block_height)?
-            } else {
-                (plan_offer_create_matches(ledger, operation, block_height)?, Vec::new())
-            };
+            let (plan, ineligible_to_cancel) =
+                plan_offer_matches(ledger, operation, block_height, gate_active)?;
             // Inline DEX anti-poisoning: cancel & refund skipped ineligible makers inline so
             // cancellations persist even on partial fills or resting book!
             for maker_idx in ineligible_to_cancel {
@@ -919,60 +916,62 @@ fn apply_offer_operation(
     }
 }
 
-fn plan_offer_create_matches_gated(
+fn plan_offer_matches(
     ledger: &LedgerState,
     operation: &OfferCreateOperation,
     block_height: u64,
+    gate_active: bool,
 ) -> Result<(OfferMatchPlan, Vec<usize>), (&'static str, String)> {
-    let mut candidate_indexes: Vec<usize> = ledger
+    use itertools::Itertools;
+
+    // The ledger is unordered. Retain only the best scan window while reading it,
+    // then check eligibility and integer fills in canonical book order.
+    let candidate_indexes = ledger
         .offers
         .iter()
         .enumerate()
-        .filter_map(|(index, offer)| {
-            if offer.state == OFFER_STATE_OPEN
+        .filter(|(_, offer)| {
+            offer.state == OFFER_STATE_OPEN
                 && !offer_is_expired(offer, block_height)
                 && offer.taker_gets_asset_id == operation.taker_pays_asset_id
                 && offer.taker_pays_asset_id == operation.taker_gets_asset_id
                 && offer_is_crossable_at_taker_limit(offer, operation)
-            {
-                Some(index)
-            } else {
-                None
-            }
         })
-        .collect();
-    candidate_indexes.sort_by(|left, right| {
-        let left_offer = &ledger.offers[*left];
-        let right_offer = &ledger.offers[*right];
-        compare_offer_price_for_taker(left_offer, right_offer)
-            .then_with(|| left_offer.created_height.cmp(&right_offer.created_height))
-            .then_with(|| left_offer.owner_sequence.cmp(&right_offer.owner_sequence))
-            .then_with(|| left_offer.offer_id.cmp(&right_offer.offer_id))
-    });
+        .map(|(index, _)| index)
+        .k_smallest_by(
+            postfiat_types::MAX_DEX_OFFER_SCAN_PER_TRANSACTION,
+            |left, right| {
+                let left_offer = &ledger.offers[*left];
+                let right_offer = &ledger.offers[*right];
+                compare_offer_price_for_taker(left_offer, right_offer)
+                    .then_with(|| left_offer.created_height.cmp(&right_offer.created_height))
+                    .then_with(|| left_offer.owner_sequence.cmp(&right_offer.owner_sequence))
+                    .then_with(|| left_offer.offer_id.cmp(&right_offer.offer_id))
+                    .then_with(|| left.cmp(right))
+            },
+        );
 
     let mut taker_gets_remaining = operation.taker_gets_amount;
     let mut taker_pays_remaining = operation.taker_pays_amount;
     let mut fills = Vec::new();
     let mut ineligible_to_cancel = Vec::new();
-    let mut crossed = 0usize;
-    let mut skipped_ineligible = 0usize;
     for offer_index in candidate_indexes {
         if taker_gets_remaining == 0
             || taker_pays_remaining == 0
-            || crossed >= MAX_DEX_CROSSES_PER_TRANSACTION
+            || fills.len() >= MAX_DEX_CROSSES_PER_TRANSACTION
         {
             break;
         }
         let offer = &ledger.offers[offer_index];
-        if !offer_maker_is_eligible_at_height(ledger, offer, block_height) {
-            if skipped_ineligible >= postfiat_types::MAX_DEX_INELIGIBLE_SKIPS_PER_TRANSACTION {
+        if gate_active && !offer_maker_is_eligible_at_height(ledger, offer, block_height) {
+            if ineligible_to_cancel.len()
+                >= postfiat_types::MAX_DEX_INELIGIBLE_SKIPS_PER_TRANSACTION
+            {
                 break;
             }
-            skipped_ineligible = skipped_ineligible.saturating_add(1);
             ineligible_to_cancel.push(offer_index);
             continue;
         }
-        crossed = crossed.saturating_add(1);
         let Some((maker_sends_amount, taker_sends_amount)) =
             integer_offer_fill_amounts(offer, taker_gets_remaining, taker_pays_remaining)
         else {
@@ -1016,78 +1015,7 @@ fn plan_offer_create_matches(
     operation: &OfferCreateOperation,
     block_height: u64,
 ) -> Result<OfferMatchPlan, (&'static str, String)> {
-    let mut candidate_indexes: Vec<usize> = ledger
-        .offers
-        .iter()
-        .enumerate()
-        .filter_map(|(index, offer)| {
-            if offer.state == OFFER_STATE_OPEN
-                && !offer_is_expired(offer, block_height)
-                && offer.taker_gets_asset_id == operation.taker_pays_asset_id
-                && offer.taker_pays_asset_id == operation.taker_gets_asset_id
-                && offer_is_crossable_at_taker_limit(offer, operation)
-            {
-                Some(index)
-            } else {
-                None
-            }
-        })
-        .collect();
-    candidate_indexes.sort_by(|left, right| {
-        let left_offer = &ledger.offers[*left];
-        let right_offer = &ledger.offers[*right];
-        compare_offer_price_for_taker(left_offer, right_offer)
-            .then_with(|| left_offer.created_height.cmp(&right_offer.created_height))
-            .then_with(|| left_offer.owner_sequence.cmp(&right_offer.owner_sequence))
-            .then_with(|| left_offer.offer_id.cmp(&right_offer.offer_id))
-    });
-
-    let mut taker_gets_remaining = operation.taker_gets_amount;
-    let mut taker_pays_remaining = operation.taker_pays_amount;
-    let mut fills = Vec::new();
-    let mut crossed = 0usize;
-    for offer_index in candidate_indexes {
-        if taker_gets_remaining == 0
-            || taker_pays_remaining == 0
-            || crossed >= MAX_DEX_CROSSES_PER_TRANSACTION
-        {
-            break;
-        }
-        crossed = crossed.saturating_add(1);
-        let offer = &ledger.offers[offer_index];
-        let Some((maker_sends_amount, taker_sends_amount)) =
-            integer_offer_fill_amounts(offer, taker_gets_remaining, taker_pays_remaining)
-        else {
-            continue;
-        };
-        taker_gets_remaining = taker_gets_remaining
-            .checked_sub(taker_sends_amount)
-            .ok_or_else(|| {
-                (
-                    "offer_fill_underflow",
-                    "taker send-side remaining underflowed".to_string(),
-                )
-            })?;
-        taker_pays_remaining = taker_pays_remaining
-            .checked_sub(maker_sends_amount)
-            .ok_or_else(|| {
-                (
-                    "offer_fill_underflow",
-                    "taker receive-side remaining underflowed".to_string(),
-                )
-            })?;
-        fills.push(OfferFillPlan {
-            maker_offer_index: offer_index,
-            maker_sends_amount,
-            taker_sends_amount,
-        });
-    }
-
-    Ok(OfferMatchPlan {
-        fills,
-        taker_gets_remaining,
-        taker_pays_remaining,
-    })
+    plan_offer_matches(ledger, operation, block_height, false).map(|(plan, _)| plan)
 }
 
 fn offer_create_has_residual(plan: &OfferMatchPlan) -> bool {
