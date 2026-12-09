@@ -90,3 +90,30 @@ source = "no source yet"
 good = 300
 bad = 1800
 max_age_seconds = 3600
+
+[[research]]
+title = "Solana Alpenglow Consensus Whitepaper (v1.1)"
+url = "https://github.com/rogerANZA/Alpenglow-White-Paper/blob/main/Alpenglow-v1.1.pdf"
+authors = "Quentin Kniep, Kobi Sliwinski, Roger Wattenhofer"
+year = 2025
+kind = "paper"
+venue = "Anza Research"
+note = "Normative Votor/Rotor finality specification underlying Post Fiat's Alpenglow-finality Solana pfUSDC deposit route."
+
+[[research]]
+title = "Anza Alpenglow v1.1 Architecture & Release Overview"
+url = "https://www.anza.xyz/alpenglow-1-1"
+authors = "Anza Engineering"
+year = 2025
+kind = "roadmap"
+venue = "Anza"
+note = "Official implementation overview of Solana's Alpenglow finality certificates and validator voting changes."
+
+[[research]]
+title = "SoK: Communication Across Distributed Ledgers"
+url = "https://eprint.iacr.org/2019/1128"
+authors = "Alexei Zamyatin, Mustafa Al-Bassam, Dionysis Zindros, Eleftherios Kokoris-Kogias, Pedro Moreno-Sanchez, Aggelos Kiayias, William J. Knottenbelt"
+year = 2021
+kind = "paper"
+venue = "Financial Cryptography '21"
+note = "Impossibility results and trustless light-client verification taxonomy for cross-chain bridges."

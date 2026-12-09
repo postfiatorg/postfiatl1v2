@@ -292,3 +292,30 @@ detail = "The proofs use unlimited whole numbers. The Rust uses fixed-size numbe
 [[verification]]
 path = "crates/fuzz_harness"
 kind = "fuzz harness"
+
+[[research]]
+title = "Block-STM: Scaling Blockchain Execution by Turning Ordering Curse to a Performance Blessing"
+url = "https://arxiv.org/pdf/2203.06871"
+authors = "Rati Gelashvili, Alexander Spiegelman, Zhuolun Xiang, George Danezis, Zekun Li, Dahlia Malkhi, Yu Xia, Runtian Zhou"
+year = 2023
+kind = "paper"
+venue = "ACM PPoPP '23"
+note = "Optimistic parallel deterministic transaction execution benchmark for high-throughput L1 state transitions."
+
+[[research]]
+title = "Ethereum Yellow Paper: A Secure Decentralised Generalised Transaction Ledger"
+url = "https://ethereum.github.io/yellowpaper/paper.pdf"
+authors = "Gavin Wood"
+year = 2024
+kind = "spec"
+venue = "Ethereum Foundation"
+note = "Canonical formal specification style for deterministic state-transition functions and gas/work metering."
+
+[[research]]
+title = "Sui Object Model & Ownership Semantics"
+url = "https://docs.sui.io/concepts/object-model"
+authors = "Mysten Labs"
+year = 2024
+kind = "spec"
+venue = "Sui Docs"
+note = "Reference separation between single-owner objects (fast path) and shared objects (ordered consensus)."

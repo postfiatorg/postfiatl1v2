@@ -32,3 +32,48 @@ path = "docs/business/whitepaper.md"
 
 [[posts]]
 url = "https://postfiat.org/whitepaper/"
+
+[[research]]
+title = "FastPay: High-Performance Byzantine Fault Tolerant Settlement"
+url = "https://arxiv.org/pdf/2003.11506"
+authors = "Mathieu Baudet, George Danezis, Alberto Sonnino"
+year = 2020
+kind = "paper"
+venue = "ACM AFT '20"
+note = "Foundational fast-lane settlement paper cited directly in Post Fiat's dual-lane architecture."
+
+[[research]]
+title = "Cobalt: BFT Governance in Open Networks"
+url = "https://arxiv.org/pdf/1802.07240"
+authors = "Ethan MacBrough"
+year = 2018
+kind = "paper"
+venue = "arXiv:1802.07240"
+note = "Trust-graph BFT governance paper underpinning Post Fiat's validator-set transition architecture."
+
+[[research]]
+title = "Provisions: Privacy-Preserving Proofs of Solvency for Bitcoin Exchanges"
+url = "https://eprint.iacr.org/2015/1008"
+authors = "Gaby G. Dagher, Benedikt Bunz, Joseph Bonneau, Jeremy Clark, Dan Boneh"
+year = 2015
+kind = "paper"
+venue = "ACM CCS '15 / ePrint 2015/1008"
+note = "Academic foundation for cryptographic reserve verification and liability separation in NAVCoins."
+
+[[research]]
+title = "Ethereum Foundation Post-Quantum Roadmap"
+url = "https://pq.ethereum.org/"
+authors = "Ethereum Foundation Post-Quantum Research"
+year = 2025
+kind = "roadmap"
+venue = "Ethereum Research"
+note = "Major L1 post-quantum migration roadmap providing architectural context for Post Fiat's genesis PQ stack."
+
+[[research]]
+title = "Continuous Auctions and Insider Trading"
+url = "https://www.jstor.org/stable/1913210"
+authors = "Albert S. Kyle"
+year = 1985
+kind = "paper"
+venue = "Econometrica 53(6)"
+note = "Foundational market-impact and informed-order-flow equilibrium cited in Post Fiat's private exchange design."

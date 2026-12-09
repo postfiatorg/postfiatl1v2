@@ -79,3 +79,30 @@ keywords = ["order_book", "orderbook"]   # source files that name one of these b
 
 [[docs]]
 path = "docs/specs/xrpl-dex-order-fairness-policy.md"
+
+[[research]]
+title = "XRPL Decentralized Exchange Architecture"
+url = "https://xrpl.org/docs/concepts/tokens/decentralized-exchange"
+authors = "XRPL Foundation"
+year = 2024
+kind = "spec"
+venue = "XRPL Docs"
+note = "Reference protocol-native CLOB order-book and pathfinding architecture that Post Fiat's DEX V1 adapts."
+
+[[research]]
+title = "Do Dark Pools Harm Price Discovery?"
+url = "https://mitsloan.mit.edu/shared/ods/documents?PublicationDocumentID=4149"
+authors = "Haoxiang Zhu"
+year = 2014
+kind = "paper"
+venue = "Review of Financial Studies (MIT Sloan)"
+note = "Equilibrium analysis of lit order books coexisting with confidential institutional crossing venues."
+
+[[research]]
+title = "The High-Frequency Trading Arms Race: Frequent Batch Auctions as a Market Design Response"
+url = "https://academic.oup.com/qje/article/130/4/1547/2337651"
+authors = "Eric Budish, Peter Cramton, John Shim"
+year = 2015
+kind = "paper"
+venue = "Quarterly Journal of Economics"
+note = "Theoretical comparison of discrete uniform-price batch auctions against continuous limit order books."

@@ -72,3 +72,30 @@ url = "https://postfiat.org/docs/did-credentials/"
 
 [[posts]]
 url = "https://postfiat.org/docs/onchain-identity/"
+
+[[research]]
+title = "Decentralized Identifiers (DIDs) v1.0"
+url = "https://www.w3.org/TR/did-core/"
+authors = "W3C Decentralized Identifier Working Group"
+year = 2022
+kind = "standard"
+venue = "W3C Recommendation"
+note = "Normative W3C DID specification governing Post Fiat's did:pftl identity identifiers."
+
+[[research]]
+title = "Verifiable Credentials Data Model v2.0"
+url = "https://www.w3.org/TR/vc-data-model-2.0/"
+authors = "W3C Verifiable Credentials Working Group"
+year = 2025
+kind = "standard"
+venue = "W3C Recommendation"
+note = "Standard credential schema for KYC/AML, institutional eligibility, and selective-disclosure attestations."
+
+[[research]]
+title = "ERC-3643: T-REX — Token for Regulated Exchanges"
+url = "https://eips.ethereum.org/EIPS/eip-3643"
+authors = "Joachim Lebrun, Kevin Thizy, Adam Boudjemaa"
+year = 2023
+kind = "spec"
+venue = "Ethereum Improvement Proposals"
+note = "Institutional identity-gated transfer-eligibility benchmark for regulated securities on public ledgers."

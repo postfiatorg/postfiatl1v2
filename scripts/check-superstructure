@@ -1387,6 +1387,32 @@ def main(root=ROOT, argv=None, now=None):
                     status = type(e).__name__
                 if status != 200:
                     errors.append(f"{where}: post {p['url']} answered {status}")
+        research_kinds = {"paper", "standard", "spec", "roadmap", "report", "website"}
+        for ritem in m.get("research", []):
+            if not isinstance(ritem, dict):
+                errors.append(f"{where}: each [[research]] entry must be a table")
+                continue
+            if not str(ritem.get("title", "")).strip():
+                errors.append(f"{where}: research.title must be non-empty")
+            rurl = str(ritem.get("url", "")).strip()
+            if not (rurl.startswith("http://") or rurl.startswith("https://")):
+                errors.append(f"{where}: research.url must be a full http(s) address: {rurl!r}")
+            rkind = str(ritem.get("kind", "paper")).strip().lower()
+            if rkind not in research_kinds:
+                errors.append(f"{where}: research.kind must be one of {sorted(research_kinds)}, got {rkind!r}")
+            if "--check-urls" in flags and (rurl.startswith("http://") or rurl.startswith("https://")):
+                import urllib.request, urllib.error
+                try:
+                    status = urllib.request.urlopen(
+                        urllib.request.Request(rurl, headers={"User-Agent": "check-superstructure"}),
+                        timeout=20,
+                    ).status
+                except urllib.error.HTTPError as e:
+                    status = e.code
+                except Exception as e:
+                    status = type(e).__name__
+                if status != 200:
+                    errors.append(f"{where}: research {rurl} answered {status}")
 
         circuit_gates = discover_circuit_gates(code.get("paths", []), root=root)
         req_methods, ass_declared = validate_assurance_table(

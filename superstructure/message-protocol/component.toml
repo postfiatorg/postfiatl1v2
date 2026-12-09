@@ -79,3 +79,39 @@ url = "https://postfiat.org/blog/post-quantum-messaging-fastpay-x402/"
 
 [[posts]]
 url = "https://postfiat.org/docs/message-protocol/"
+
+[[research]]
+title = "The PQXDH Key Agreement Protocol"
+url = "https://signal.org/docs/specifications/pqxdh/"
+authors = "Ehren Kret, Rolfe Schmidt"
+year = 2023
+kind = "spec"
+venue = "Signal Specifications"
+note = "Industry reference for hybrid post-quantum asynchronous messaging key agreement (X25519 + ML-KEM-1024)."
+
+[[research]]
+title = "The Double Ratchet Algorithm"
+url = "https://signal.org/docs/specifications/doubleratchet/"
+authors = "Trevor Perrin, Moxie Marlinspike"
+year = 2016
+kind = "spec"
+venue = "Signal Specifications"
+note = "Canonical forward-secrecy and post-compromise-security messaging ratchet model."
+
+[[research]]
+title = "RFC 9420: The Messaging Layer Security (MLS) Protocol"
+url = "https://datatracker.ietf.org/doc/html/rfc9420"
+authors = "Richard Barnes, Benjamin Beurdouche, Raphael Robert, Jon Millican, Emad Omara, Katriel Cohn-Gordon"
+year = 2023
+kind = "standard"
+venue = "IETF RFC 9420"
+note = "IETF standard for asynchronous group end-to-end encryption with TreeKEM key updates."
+
+[[research]]
+title = "X-Wing: General-Purpose Hybrid Post-Quantum KEM"
+url = "https://datatracker.ietf.org/doc/draft-connolly-cfrg-xwing-kem/"
+authors = "Deirdre Connolly, Peter Schwabe, Bas Westerbaan"
+year = 2024
+kind = "spec"
+venue = "IETF CFRG Draft"
+note = "Hybrid ML-KEM-768 + X25519 combiner used for Post Fiat encrypted off-chain message pointers."
