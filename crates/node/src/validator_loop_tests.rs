@@ -3681,7 +3681,11 @@ fn proposal_request_staging_dirs_are_released_and_never_reach_the_cap() {
         std::fs::write(staged.path().join("batch.json"), "{}").expect("write staged batch");
         assert_eq!(dir_count(), 1);
     }
-    assert_eq!(dir_count(), 0, "finished requests must leave nothing behind");
+    assert_eq!(
+        dir_count(),
+        0,
+        "finished requests must leave nothing behind"
+    );
 
     // An error or panic while the request is in flight releases it too.
     let failed: Result<(), String> = (|| {
@@ -3716,8 +3720,11 @@ fn proposal_request_staging_dirs_are_released_and_never_reach_the_cap() {
     // and anything that is not a real directory is left alone.
     for index in 0..3 {
         std::fs::create_dir_all(request_root.join(format!("leftover-{index}"))).expect("leftover");
-        std::fs::write(request_root.join(format!("leftover-{index}/batch.json")), "{}")
-            .expect("leftover batch");
+        std::fs::write(
+            request_root.join(format!("leftover-{index}/batch.json")),
+            "{}",
+        )
+        .expect("leftover batch");
     }
     std::fs::write(request_root.join("stray-file"), "keep").expect("stray file");
     prune_stale_transport_proposal_request_dirs(&vote_dir, Duration::from_secs(3_600));
@@ -3737,7 +3744,105 @@ fn proposal_request_staging_dirs_are_released_and_never_reach_the_cap() {
     std::fs::create_dir_all(&young_leftover).expect("young leftover");
     prune_old_vote_request_artifacts(&vote_dir, 1, false);
     assert!(!old_leftover.exists(), "stale staging dir must be swept");
-    assert!(young_leftover.exists(), "in-flight staging dir must be kept");
+    assert!(
+        young_leftover.exists(),
+        "in-flight staging dir must be kept"
+    );
+}
+
+#[test]
+fn proposal_request_staging_dirs_held_by_a_live_guard_survive_stale_pruning() {
+    use crate::transport_runtime::{
+        prune_stale_transport_proposal_request_dirs, reserve_transport_proposal_request_dir,
+        STALE_TRANSPORT_PROPOSAL_REQUEST_DIR_AGE,
+    };
+    let vote_dir = fresh_temp_dir("proposal-request-dirs-live-guard").join("votes");
+    let request_root = vote_dir.join("proposal-requests");
+    let two_hours_ago = SystemTime::now() - Duration::from_secs(7_200);
+    let age = |path: &Path| {
+        std::fs::File::open(path)
+            .and_then(|dir| dir.set_modified(two_hours_ago))
+            .expect("age staging dir");
+    };
+
+    // A stalled handler: its guard is alive but the directory looks ancient.
+    let stalled = reserve_transport_proposal_request_dir(&vote_dir, "stalled").expect("reserve");
+    let staged_batch = stalled.path().join("batch.json");
+    std::fs::write(&staged_batch, "{}").expect("write staged batch");
+    age(stalled.path());
+    // A leftover of a killed process: just as old, owned by nobody.
+    let unowned = request_root.join("unowned-leftover");
+    std::fs::create_dir_all(&unowned).expect("unowned leftover");
+    std::fs::write(unowned.join("batch.json"), "{}").expect("unowned batch");
+    age(&unowned);
+
+    // Both sweep paths: the direct prune and the validator loop sweep.
+    prune_stale_transport_proposal_request_dirs(
+        &vote_dir,
+        STALE_TRANSPORT_PROPOSAL_REQUEST_DIR_AGE,
+    );
+    assert!(
+        !unowned.exists(),
+        "unowned stale staging dir must be pruned"
+    );
+    assert!(
+        staged_batch.exists(),
+        "live guard's staged files must survive the prune"
+    );
+    prune_old_vote_request_artifacts(&vote_dir, 1, false);
+    assert!(
+        staged_batch.exists(),
+        "live guard's staged files must survive the loop sweep"
+    );
+    // Even a zero age threshold does not override live ownership.
+    prune_stale_transport_proposal_request_dirs(&vote_dir, Duration::ZERO);
+    assert!(staged_batch.exists());
+
+    // Dropping the guard releases the directory and its ownership.
+    let stalled_path = stalled.path().to_path_buf();
+    drop(stalled);
+    assert!(!stalled_path.exists());
+    std::fs::create_dir_all(&stalled_path).expect("recreate as unowned");
+    age(&stalled_path);
+    prune_stale_transport_proposal_request_dirs(
+        &vote_dir,
+        STALE_TRANSPORT_PROPOSAL_REQUEST_DIR_AGE,
+    );
+    assert!(
+        !stalled_path.exists(),
+        "ownership must end when the guard drops"
+    );
+}
+
+#[test]
+fn proposal_request_staging_dirs_cap_ignores_stray_files() {
+    use crate::transport_runtime::reserve_transport_proposal_request_dir;
+    let cap = crate::MAX_TRANSPORT_PROPOSAL_REQUEST_DIRS;
+    let vote_dir = fresh_temp_dir("proposal-request-dirs-stray-files").join("votes");
+    let request_root = vote_dir.join("proposal-requests");
+    std::fs::create_dir_all(&request_root).expect("request root");
+    for index in 0..cap + 8 {
+        std::fs::write(request_root.join(format!("stray-{index}")), "x").expect("stray file");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&vote_dir, request_root.join("stray-symlink")).expect("symlink");
+
+    // Stray non-directories consume no slot...
+    let mut in_flight = (0..cap)
+        .map(|index| {
+            reserve_transport_proposal_request_dir(&vote_dir, "msg")
+                .unwrap_or_else(|error| panic!("request {index} refused by stray files: {error}"))
+        })
+        .collect::<Vec<_>>();
+    // ...and real in-flight directories still hit the cap.
+    let refused = reserve_transport_proposal_request_dir(&vote_dir, "over-cap")
+        .expect_err("cap must still bound real directories");
+    assert!(refused.contains("reached cap"), "{refused}");
+    in_flight.clear();
+    assert!(
+        request_root.join("stray-0").exists(),
+        "stray files are left alone"
+    );
 }
 
 #[test]
