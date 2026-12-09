@@ -1251,8 +1251,10 @@ fn try_load_fastpay_state_cached(
     take_ownership: bool,
     outer_lease_held: bool,
 ) -> io::Result<Option<LoadedFastPayState>> {
-    // Hot path: check the <256 B tip-generation sidecar + stat(db_path) +
-    // O(1) WAL head hash without opening redb or acquiring a writer lease.
+    // Check the <256 B tip-generation sidecar + stat(db_path) + O(1) WAL head
+    // hash. This helper opens no redb handle itself; its caller
+    // `lock_and_load_fastpay_state` has already taken the redb lease when a
+    // transactional database exists.
     let Some(sidecar) = read_chain_tip_generation_sidecar(store.data_dir()) else {
         return Ok(None);
     };
