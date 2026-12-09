@@ -230,6 +230,10 @@ pub(super) struct SignerGuard {
     _lock: File,
     /// Fixed at open; FastPay and FastSwap read it without the consensus lock.
     domain: GuardDomain,
+    /// `--genesis-file`: the trusted genesis's compact recovery activation
+    /// height (root-key profile only). Without it FastPay limits are the
+    /// legacy ones (`FastPayProfileRules::LEGACY`).
+    fastpay_activation: Option<u64>,
     consensus: Mutex<State>,
     /// FastPay, owned-lane and FastSwap record (`fastpay.rs`, `fastswap.rs`).
     lanes: Mutex<fastpay::FastPayLedger>,
@@ -584,6 +588,7 @@ impl SignerGuard {
         }
         Ok(Self {
             domain: state.domain.clone(),
+            fastpay_activation: None,
             directory,
             _lock: lock,
             consensus: Mutex::new(state),
@@ -599,6 +604,42 @@ impl SignerGuard {
     pub(super) fn highest_signed_height(&self) -> Option<u64> {
         let state = self.consensus.lock().ok()?;
         state.families.values().map(|mark| mark.height).max()
+    }
+
+    /// Takes the FastPay rules from `genesis`, which must be the genesis of
+    /// the guard's domain.
+    pub(super) fn with_fastpay_genesis(
+        mut self,
+        genesis: &postfiat_types::Genesis,
+    ) -> io::Result<Self> {
+        if genesis.chain_id != self.domain.chain_id
+            || postfiat_execution::genesis_hash(genesis) != self.domain.genesis_hash
+        {
+            return Err(refusal(
+                "validator_signer_state_domain_mismatch",
+                "the genesis file is not the genesis of the guard's chain id and genesis hash",
+            ));
+        }
+        self.fastpay_activation = genesis
+            .root_account_hash
+            .and(genesis.fastpay_compact_recovery_activation_height);
+        Ok(self)
+    }
+
+    /// FastPay rules at the next height this guard knows of (its highest
+    /// signed round or its floor); `LEGACY` without a trusted genesis or
+    /// height.
+    pub(super) fn fastpay_rules(&self) -> postfiat_types::FastPayProfileRules {
+        let floor = self.consensus.lock().ok().and_then(|state| {
+            let signed = state.families.values().map(|mark| mark.height + 1).max();
+            signed.max(state.min_height)
+        });
+        match (self.fastpay_activation, floor) {
+            (Some(activation), Some(height)) => {
+                postfiat_types::FastPayProfileRules::at(Some(activation), height)
+            }
+            _ => postfiat_types::FastPayProfileRules::LEGACY,
+        }
     }
 
     /// Entries in the lane record (`describe` and tests).

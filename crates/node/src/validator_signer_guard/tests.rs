@@ -1333,6 +1333,67 @@ pub(super) mod fastpay_rule {
             .map_err(|error| error.to_string())
     }
 
+    /// Root-profile input limit: legacy (16) without a trusted genesis
+    /// activation or below it, compact (64) from the activation height.
+    #[test]
+    fn fastpay_guard_input_limit_follows_genesis_rules() {
+        let scheme = types::validator_profile::ACTIVE;
+        let key = ValidatorPublicKey {
+            algorithm_id: scheme.algorithm_id().into(),
+            public_key_hex: "ab".repeat(scheme.public_key_len()),
+            ..public()
+        };
+        let sized = |tag: &str, n: usize| {
+            let mut order = order(tag, 1, "alice");
+            order.inputs = (0..n)
+                .map(|i| types::OwnedObjectRef {
+                    id: format!("{tag}-{i}"),
+                    version: 1,
+                })
+                .collect();
+            order.recovery.lock_id = types::fastpay_transfer_lock_id_v1(&order);
+            order
+        };
+        let vote = |guard: &SignerGuard, order: &types::OwnedTransferOrderV3| {
+            guard
+                .reserve_fastpay(
+                    &key,
+                    postfiat_execution::OWNED_TRANSFER_CONTEXT_V3,
+                    &postfiat_execution::owned_transfer_v3_signing_bytes(order),
+                    Some(&serde_json::to_string(order).unwrap()),
+                )
+                .map_err(|error| error.to_string())
+        };
+        // (activation, floor height, accepted, refused)
+        for (activation, floor, ok, refused) in [
+            (None, Some(20), 16, 17),
+            (Some(10), None, 16, 17),
+            (Some(10), Some(9), 16, 17),
+            (Some(10), Some(10), 64, 65),
+        ] {
+            let d = Directory::new();
+            let mut guard = SignerGuard::open(
+                &d.state(),
+                true,
+                vec!["test-key".into()],
+                Some(domain()),
+                floor,
+            )
+            .unwrap();
+            guard.fastpay_activation = activation;
+            vote(&guard, &sized("ok", ok)).unwrap();
+            let error = vote(&guard, &sized("no", refused)).unwrap_err();
+            assert!(error.contains("maximum inputs"), "{error}");
+        }
+        let d = Directory::new();
+        let error = d
+            .open(true)
+            .with_fastpay_genesis(&postfiat_types::Genesis::new("guard-test"))
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("domain_mismatch"), "{error}");
+    }
+
     #[test]
     fn fastpay_refuses_emergency_signing_key() {
         let d = Directory::new();

@@ -458,6 +458,9 @@ pub struct ValidatorSignerServeOptions {
     /// `--min-height`: every consensus round below this height is refused.
     /// Set at initialization; on a restart it may only raise the floor.
     pub min_height: Option<u64>,
+    /// `--genesis-file`: the chain's genesis (its hash must be the guard
+    /// domain's); FastPay limits follow its rules, legacy ones without it.
+    pub genesis_file: Option<PathBuf>,
     /// `--import-owned-locks DIR`: a copy of the node's FastPay and
     /// owned-lane lock table (`owned_locks.json`, `owned_locks.wal`), written
     /// into the signer's record so the votes the key made before the move
@@ -941,6 +944,20 @@ pub fn validator_signer_serve_with_roles(
         domain,
         options.min_height,
     )?;
+    let guard = match &options.genesis_file {
+        Some(file) => {
+            let json = std::fs::read_to_string(file)?;
+            let genesis = postfiat_types::Genesis::from_json(&json).map_err(|error| {
+                signer_error(
+                    io::ErrorKind::InvalidInput,
+                    "validator_signer_state_invalid",
+                    format!("--genesis-file: {error}"),
+                )
+            })?;
+            guard.with_fastpay_genesis(&genesis)?
+        }
+        None => guard,
+    };
     if let Some(export) = &consensus_export {
         let count = guard.import_consensus_marks(&vote_keys, &proposal_keys, export)?;
         eprintln!(
@@ -2070,6 +2087,7 @@ mod validator_signer_tests {
             chain_id: Some("signer-test".to_string()),
             genesis_hash: Some("a".repeat(96)),
             min_height: None,
+            genesis_file: None,
             import_owned_locks: None,
             import_fastswap_state: None,
             import_consensus_marks: None,
@@ -2137,6 +2155,7 @@ mod validator_signer_tests {
             chain_id: Some("profile-signer".into()),
             genesis_hash: Some("a".repeat(96)),
             min_height: None,
+            genesis_file: None,
             import_owned_locks: None,
             import_fastswap_state: None,
             import_consensus_marks: None,
@@ -2392,6 +2411,7 @@ mod validator_signer_tests {
             chain_id: Some("signer-test".to_string()),
             genesis_hash: Some("a".repeat(96)),
             min_height: None,
+            genesis_file: None,
             import_owned_locks: None,
             import_fastswap_state: None,
             import_consensus_marks: None,
@@ -3079,6 +3099,7 @@ mod validator_signer_tests {
             chain_id: Some("signer-test".to_string()),
             genesis_hash: Some("a".repeat(96)),
             min_height: None,
+            genesis_file: None,
             import_owned_locks: Some(import_path),
             import_fastswap_state: None,
             import_consensus_marks: None,

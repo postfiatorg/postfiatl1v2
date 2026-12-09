@@ -2431,6 +2431,7 @@ fn signer_registration_stays_active_across_multiple_serve_passes() {
         chain_id: Some(local.chain_id.clone()),
         genesis_hash: Some(local.genesis_hash.clone()),
         min_height: None,
+        genesis_file: None,
         import_owned_locks: None,
         import_fastswap_state: None,
         import_consensus_marks: None,
