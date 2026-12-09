@@ -14,13 +14,13 @@ lake env lean NavcoinVault/Verify.lean # prints the axioms of every listed theor
 lake exe navcoin_vault_check           # executable checks on concrete values
 ```
 
-At the time of writing: 39 theorems listed in `NavcoinVault/Verify.lean`, all
-depending only on `propext`, `Classical.choice` and `Quot.sound`; 45 passing
+At the time of writing: 53 theorems listed in `NavcoinVault/Verify.lean`, all
+depending only on `propext`, `Classical.choice` and `Quot.sound`; 58 passing
 checks; no `sorry`, `admit`, `native_decide` or custom `axiom`.
-`lean-check.toml` pins the SHA-256 fingerprint of every theorem statement (87)
-and every transitively referenced package-local definition (149) for the
-repository checker (`scripts/check-lean-formal-proofs` from PR #369). All gates
-pass.
+`lean-check.toml` pins the SHA-256 fingerprint of every theorem statement (101),
+every transitively referenced package-local definition (245), and 9 modeled Rust
+source files for the repository checker (`scripts/check-lean-formal-proofs`). All
+gates pass with `allow = []`.
 
 ## Scope: what this does and does not show
 
@@ -28,8 +28,11 @@ pass.
 the Rust. Nothing ties it mechanically to the Rust source: no extraction, no
 generated code, no differential test. If the Rust changes, the model does not.
 Rust references name functions in `crates/execution/src/market_policy.rs`,
-`nav_vault_asset_execution.rs` and `b23_facility.rs` as of main at
-`cade001b2`, plus the `navcoin_vault_safety_v1` gate added by PR #368.
+`nav_vault_asset_execution.rs`, `b23_facility.rs`, `nft_escrow_asset_execution.rs`,
+`nav_sp1_verifier.rs`, `root_accounts.rs`, `entrypoints.rs`,
+`crates/types/src/account_owned_asset_types.rs`, and
+`crates/types/src/market_nav_asset_types.rs` (pinned in `lean-check.toml`
+`[sources]` at `2d80c1a98`).
 
 **Numbers are unbounded.** The model uses `Nat`. The Rust uses `u64` and
 `u128` with checked arithmetic that fails on overflow. Overflow is not
@@ -87,6 +90,30 @@ modelled, so no theorem here says anything about it.
   `b23_credit_v1_refuses_unless_live` (refused while paused or with live value
   disabled), `not_live_b23_credit_v1_blocks_supply_mint`, and
   `b23_credit_v1_eq_legacy_when_live` (on a live route nothing else changes).
+- Option D issuer/operator authority separation (`OptionDAndFeeSchedule.lean`):
+  `issuer_finalize_requires_active_epoch` (finalizing a NAV epoch requires an
+  active Option D `keyEpoch > 0` with matching issuer address, active everyday
+  key, and key epoch), `operator_cannot_finalize_nav_epoch` (under
+  `reserveOperator ≠ issuer`, the reserve operator can never finalize),
+  `rotated_epoch_blocks_revoked_issuer_key` (after everyday key rotation, the
+  revoked key fails at every epoch and the stale epoch fails with every key),
+  `controlled_value_zero_required_when_disallowed` and
+  `finalize_controlled_value_zero_when_disallowed` (`allow_controlled_sources = false`
+  forces `controlled_value = 0` and zero controlled trust counts).
+- Pillar 07 deterministic primary-market fee conservation & rounding safety
+  (`OptionDAndFeeSchedule.lean`): `issue_cost_ge_nav_value`,
+  `issue_settlement_conservation` (exact reserve + spread + refund PFUSDC atom
+  conservation), `redeem_payout_le_nav_value`, `redeem_min_holder_respects_floor`
+  (honors both the holder's `min_settlement_value_atoms` slippage floor and the
+  protocol's 500 bps spread guardrail), `create_then_redeem_no_arbitrage`
+  (`redeemPayout (issueMint pfusdc) ≤ pfusdc` for all valid `issue_bps ≥ 10_000`,
+  `redeem_bps ≤ 10_000`, `nav > 0`, `denom > 0`), and
+  `create_order_then_redeem_no_arbitrage`.
+- Route activation & finalized NAV epoch binding (`OptionDAndFeeSchedule.lean`):
+  `live_primary_market_requires_finalized_nav_packet` (matches both
+  `pricing_nav_epoch` and `pricing_reserve_packet_hash` against an unhalted,
+  finalized NAV asset), `route_epoch_strictly_monotone`, and
+  `route_epoch_strictly_monotone_steps`.
 
 **Concrete examples** (one fixed input, closed by `decide`, `rfl` or an
 explicit witness; they show that a case exists, nothing more):
