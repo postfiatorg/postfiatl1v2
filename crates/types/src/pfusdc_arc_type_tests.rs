@@ -272,6 +272,7 @@ fn arc_finality_input_set_record_leaves_historical_states_unchanged() {
     assert_eq!(bootstrap.latest_block_validator_set_commitment_in, None);
     let json = serde_json::to_string(&bootstrap).expect("encode");
     assert!(!json.contains("latest_block_validator_set_commitment_in"));
+    assert!(!json.contains("deposit_refunds_enabled"));
 
     // The historical rule never records the input set.
     let values = corrected_arc_public_values();
@@ -437,4 +438,27 @@ fn arc_route_v1_authorization_is_replay_only_and_keeps_historical_record_bytes()
     ).unwrap();
     assert_eq!(record.amendment_kind().unwrap(), activation.amendment.kind);
     assert!(serde_json::to_value(&record).unwrap().get("arc_bootstrap_hash").is_none());
+}
+
+#[test]
+fn arc_deposit_free_sync_advances_pin_and_retains_rotation_for_late_deposits() {
+    let mut state = corrected_arc_bootstrap();
+    let mut deposit = corrected_arc_public_values();
+    let old = state.validator_set_commitment.clone();
+    state.validator_set_commitment = "ab".repeat(32);
+    let rotation = ArcHeaderSyncV1 {
+        chain_id: state.arc_chain_id, height: state.latest_block_height + 1,
+        hash: "cd".repeat(32), validators_in: state.validator_set_commitment.clone(), validators_out: old,
+    };
+    state.sync_header(&rotation, true).unwrap();
+    let pinned = state.clone();
+    assert!(state.sync_header(&rotation, true).is_err());
+    assert_eq!(pinned, state);
+    assert_eq!(state.authenticated_rotations.len(), 1);
+    deposit.arc_block_height = rotation.height + 1;
+    state.verify_and_admit(&deposit).unwrap();
+    deposit.arc_block_height = rotation.height;
+    deposit.arc_block_hash = rotation.hash;
+    deposit.validator_set_commitment_in = rotation.validators_in;
+    state.verify_and_admit(&deposit).unwrap();
 }

@@ -1850,6 +1850,43 @@ impl VaultBridgeDepositProposeOperation {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArcHeaderSyncOperation {
+    pub submitter: String,
+    pub policy_hash: String,
+    pub route_epoch: u64,
+    pub proof: Vec<u8>,
+    pub public_values: Vec<u8>,
+}
+
+impl ArcHeaderSyncOperation {
+    fn validate(&self) -> Result<(), String> {
+        validate_text_field("arc_header_sync.submitter", &self.submitter)?;
+        validate_vault_bridge_policy_hash("arc_header_sync.policy_hash", &self.policy_hash)?;
+        if self.route_epoch == 0 || self.proof.is_empty() || self.proof.len() > DEFAULT_MAX_NAV_SP1_PROOF_BYTES as usize {
+            return Err("invalid Arc header sync epoch or proof size".into());
+        }
+        ArcHeaderSyncV1::decode(&self.public_values).map(|_| ())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArcDepositCancelOperation {
+    pub submitter: String,
+    pub asset_id: String,
+    pub evidence_root: String,
+}
+
+impl ArcDepositCancelOperation {
+    fn validate(&self) -> Result<(), String> {
+        validate_text_field("arc_deposit_cancel.submitter", &self.submitter)?;
+        validate_lower_hex_len("arc_deposit_cancel.asset_id", &self.asset_id, ISSUED_ASSET_ID_HEX_LEN)?;
+        validate_lower_hex_len("arc_deposit_cancel.evidence_root", &self.evidence_root, VAULT_BRIDGE_HEX_HASH_LEN)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultBridgeDepositChallengeOperation {
     pub challenger: String,
     pub asset_id: String,
@@ -4228,6 +4265,10 @@ pub enum AssetTransactionOperation {
     BridgeHoldClaim(BridgeHoldClaimOperation),
     #[serde(rename = "bridge_hold_return")]
     BridgeHoldReturn(BridgeHoldReturnOperation),
+    #[serde(rename = "arc_header_sync_v1")]
+    ArcHeaderSync(ArcHeaderSyncOperation),
+    #[serde(rename = "arc_deposit_cancel_v1")]
+    ArcDepositCancel(ArcDepositCancelOperation),
 }
 
 impl<'de> Deserialize<'de> for AssetTransactionOperation {
@@ -4318,6 +4359,8 @@ impl<'de> Deserialize<'de> for AssetTransactionOperation {
             "nav_attestor_register" => {
                 decode_operation!(NavAttestorRegisterOperation, NavAttestorRegister)
             }
+            "arc_header_sync_v1" => decode_operation!(ArcHeaderSyncOperation, ArcHeaderSync),
+            "arc_deposit_cancel_v1" => decode_operation!(ArcDepositCancelOperation, ArcDepositCancel),
             "vault_bridge_deposit_propose" => decode_operation!(
                 VaultBridgeDepositProposeOperation,
                 VaultBridgeDepositPropose
@@ -4517,6 +4560,8 @@ impl AssetTransactionOperation {
             Self::NavRedeemSettle(_) => NAV_REDEEM_SETTLE_TRANSACTION_KIND,
             Self::NavReserveAttest(_) => NAV_RESERVE_ATTEST_TRANSACTION_KIND,
             Self::NavAttestorRegister(_) => NAV_ATTESTOR_REGISTER_TRANSACTION_KIND,
+            Self::ArcHeaderSync(_) => ARC_HEADER_SYNC_V1,
+            Self::ArcDepositCancel(_) => ARC_DEPOSIT_CANCEL_V1,
             Self::VaultBridgeDepositPropose(_) => VAULT_BRIDGE_DEPOSIT_PROPOSE_TRANSACTION_KIND,
             Self::VaultBridgeDepositChallenge(_) => VAULT_BRIDGE_DEPOSIT_CHALLENGE_TRANSACTION_KIND,
             Self::VaultBridgeDepositAttest(_) => VAULT_BRIDGE_DEPOSIT_ATTEST_TRANSACTION_KIND,
@@ -4639,6 +4684,8 @@ impl AssetTransactionOperation {
             Self::NavRedeemSettle(operation) => operation.validate(),
             Self::NavReserveAttest(operation) => operation.validate(),
             Self::NavAttestorRegister(operation) => operation.validate(),
+            Self::ArcHeaderSync(op) => op.validate(),
+            Self::ArcDepositCancel(op) => op.validate(),
             Self::VaultBridgeDepositPropose(operation) => operation.validate(),
             Self::VaultBridgeDepositChallenge(operation) => operation.validate(),
             Self::VaultBridgeDepositAttest(operation) => operation.validate(),
@@ -4716,6 +4763,8 @@ impl AssetTransactionOperation {
             Self::NavRedeemSettle(operation) => operation.issuer == source,
             Self::NavReserveAttest(operation) => operation.attestor == source,
             Self::NavAttestorRegister(operation) => operation.attestor == source,
+            Self::ArcHeaderSync(op) => op.submitter == source,
+            Self::ArcDepositCancel(op) => op.submitter == source,
             Self::VaultBridgeDepositPropose(operation) => operation.proposer == source,
             Self::VaultBridgeDepositChallenge(operation) => operation.challenger == source,
             Self::VaultBridgeDepositAttest(operation) => operation.attestor == source,
@@ -4841,6 +4890,8 @@ impl AssetTransactionOperation {
             Self::NavAttestorRegister(operation) => {
                 bytes.extend_from_slice(&operation.signing_bytes())
             }
+            Self::ArcHeaderSync(op) => bytes.extend(serde_json::to_vec(op).expect("Arc transaction fields")),
+            Self::ArcDepositCancel(op) => bytes.extend(serde_json::to_vec(op).expect("Arc transaction fields")),
             Self::VaultBridgeDepositPropose(operation) => {
                 bytes.extend_from_slice(&operation.signing_bytes())
             }

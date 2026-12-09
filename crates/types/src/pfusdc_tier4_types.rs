@@ -400,6 +400,32 @@ impl PfUsdcArcValidatorRotationV1 {
     }
 }
 
+/// Output of the dedicated header-sync guest. The fixed domain cannot decode
+/// as deposit public values. A finalized Arc header is common to all its vaults.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArcHeaderSyncV1 {
+    pub chain_id: u64,
+    pub height: u64,
+    pub hash: String,
+    pub validators_in: String,
+    pub validators_out: String,
+}
+
+impl ArcHeaderSyncV1 {
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        let data = bytes.strip_prefix(b"PFTL-PFUSDC-ARC-HEADER-SYNC-V1")
+            .filter(|data| data.len() == 112)
+            .ok_or("invalid Arc header sync public values")?;
+        Ok(Self {
+            chain_id: u64::from_be_bytes(data[..8].try_into().expect("fixed width")),
+            height: u64::from_be_bytes(data[8..16].try_into().expect("fixed width")),
+            hash: bytes_to_lower_hex(&data[16..48]),
+            validators_in: bytes_to_lower_hex(&data[48..80]),
+            validators_out: bytes_to_lower_hex(&data[80..112]),
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PfUsdcArcFinalityStateV1 {
     pub schema: String,
@@ -430,6 +456,9 @@ pub struct PfUsdcArcFinalityStateV1 {
     /// without allowing a retired validator set to forge arbitrary blocks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub authenticated_rotations: Vec<PfUsdcArcValidatorRotationV1>,
+    /// Opt in only for a governed vault deployment implementing rejection refunds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deposit_refunds_enabled: bool,
 }
 
 impl PfUsdcArcFinalityStateV1 {
@@ -493,6 +522,44 @@ impl PfUsdcArcFinalityStateV1 {
             prev_height = rotation.block_height;
         }
         Ok(())
+    }
+
+    pub fn sync_header(&mut self, header: &ArcHeaderSyncV1, liveness: bool) -> Result<(), String> {
+        self.validate()?;
+        if header.chain_id != self.arc_chain_id || header.height <= self.latest_block_height
+            || header.validators_in != self.validator_set_commitment {
+            return Err("Arc header does not extend the pinned validator set".into());
+        }
+        // Before same-block admission, an arbitrary non-rotating sync could
+        // move the head past an otherwise claimable deposit.
+        if !liveness && header.validators_in == header.validators_out {
+            return Err("non-rotating Arc header sync requires deposit liveness".into());
+        }
+        validate_lower_hex_len("arc_header.hash", &header.hash, 64)?;
+        validate_lower_hex_len("arc_header.validators_out", &header.validators_out, 64)?;
+        self.advance_header(header.height, &header.hash, &header.validators_in, &header.validators_out, liveness);
+        Ok(())
+    }
+
+    fn advance_header(&mut self, height: u64, hash: &str, input: &str, output: &str, liveness: bool) {
+        self.latest_block_height = height;
+        self.latest_block_hash = hash.to_owned();
+        self.validator_set_commitment = output.to_owned();
+        if liveness {
+            self.latest_block_validator_set_commitment_in =
+                Some(input.to_owned());
+            if input != output {
+                if self.authenticated_rotations.len() >= MAX_PFUSDC_ARC_AUTHENTICATED_ROTATIONS {
+                    self.authenticated_rotations.remove(0);
+                }
+                self.authenticated_rotations.push(PfUsdcArcValidatorRotationV1 {
+                    block_height: height,
+                    block_hash: hash.to_owned(),
+                    validator_set_commitment_in: input.to_owned(),
+                    validator_set_commitment_out: output.to_owned(),
+                });
+            }
+        }
     }
 
     /// Historical rule: every accepted proof must be for a strictly newer Arc
@@ -564,24 +631,8 @@ impl PfUsdcArcFinalityStateV1 {
             if values.arc_block_height <= self.latest_block_height {
                 return Err("pfUSDC Arc proof does not monotonically advance finality".to_string());
             }
-            self.latest_block_height = values.arc_block_height;
-            self.latest_block_hash = values.arc_block_hash.clone();
-            self.validator_set_commitment = values.validator_set_commitment_out.clone();
-            if admit_settled_heights {
-                self.latest_block_validator_set_commitment_in =
-                    Some(values.validator_set_commitment_in.clone());
-                if values.validator_set_commitment_in != values.validator_set_commitment_out {
-                    if self.authenticated_rotations.len() >= MAX_PFUSDC_ARC_AUTHENTICATED_ROTATIONS {
-                        self.authenticated_rotations.remove(0);
-                    }
-                    self.authenticated_rotations.push(PfUsdcArcValidatorRotationV1 {
-                        block_height: values.arc_block_height,
-                        block_hash: values.arc_block_hash.clone(),
-                        validator_set_commitment_in: values.validator_set_commitment_in.clone(),
-                        validator_set_commitment_out: values.validator_set_commitment_out.clone(),
-                    });
-                }
-            }
+            self.advance_header(values.arc_block_height, &values.arc_block_hash,
+                &values.validator_set_commitment_in, &values.validator_set_commitment_out, admit_settled_heights);
             return self.validate();
         }
         if values.arc_block_height == self.latest_block_height {
@@ -675,6 +726,9 @@ impl PfUsdcArcFinalityStateV1 {
                 pfusdc_append_hex(&mut out, 17, &rotation.validator_set_commitment_in)?;
                 pfusdc_append_hex(&mut out, 18, &rotation.validator_set_commitment_out)?;
             }
+        }
+        if self.deposit_refunds_enabled {
+            pfusdc_append_u64(&mut out, 19, 1);
         }
         Ok(out)
     }
@@ -1960,11 +2014,47 @@ impl PfUsdcEgressPublicValuesV1 {
     }
 }
 
+/// A terminal rejection commits the governed profile and exact source deposit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeDepositRejectionLeafV1 {
+    pub policy_hash: String,
+    pub route_binding: String,
+    pub deposit_id: String,
+}
+
+impl BridgeDepositRejectionLeafV1 {
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, String> {
+        let mut bytes = b"PFTL-ARC-REFUND-V1".to_vec();
+        for (value, width) in [(&self.policy_hash, 96), (&self.route_binding, 64), (&self.deposit_id, 64)] {
+            validate_lower_hex_len("arc_rejection_leaf", value, width)?;
+            bytes.extend(pfusdc_decode_hex(value)?);
+        }
+        Ok(bytes)
+    }
+
+    pub fn commitment(&self) -> Result<String, String> {
+        Ok(pfusdc_sha3_384_commitment("postfiat.bridge_deposit_rejection_leaf.v1", &self.canonical_bytes()?))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArcRefundWitnessV1 {
+    pub checkpoint: PfUsdcCheckpointProofWitnessV1,
+    pub rejection: BridgeExitMerkleProofV1<BridgeDepositRejectionLeafV1>,
+}
+
 pub fn bridge_exit_empty_root_v1() -> String {
     pfusdc_sha3_384_commitment(BRIDGE_EXIT_EMPTY_ROOT_DOMAIN_V1, &[])
 }
 
 pub fn bridge_exit_merkle_root_v1(leaves: &[BridgeExitLeafV1]) -> Result<String, String> {
+    if leaves.len() > BRIDGE_EXIT_MAX_LEAVES_PER_BLOCK_V1 {
+        return Err("bridge exit tree exceeds the v1 per-block leaf limit".into());
+    }
+    bridge_settlement_root_v1(&leaves.iter().map(BridgeExitLeafV1::commitment).collect::<Result<Vec<_>,_>>()?)
+}
+
+pub fn bridge_settlement_root_v1(leaves: &[String]) -> Result<String, String> {
     if leaves.len() > BRIDGE_EXIT_MAX_LEAVES_PER_BLOCK_V1 {
         return Err("bridge exit tree exceeds the v1 per-block leaf limit".to_string());
     }
@@ -1973,10 +2063,10 @@ pub fn bridge_exit_merkle_root_v1(leaves: &[BridgeExitLeafV1]) -> Result<String,
     }
     let mut level = leaves
         .iter()
-        .map(BridgeExitLeafV1::commitment)
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .map(|value| pfusdc_decode_hex(&value))
+        .map(|value| {
+            validate_lower_hex_len("bridge_settlement.leaf_hash", value, 96)?;
+            pfusdc_decode_hex(value)
+        })
         .collect::<Result<Vec<_>, _>>()?;
     while level.len() > 1 {
         let mut next = Vec::with_capacity(level.len().div_ceil(2));
@@ -1996,8 +2086,8 @@ pub fn bridge_exit_merkle_root_v1(leaves: &[BridgeExitLeafV1]) -> Result<String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BridgeExitMerkleProofV1 {
-    pub leaf: BridgeExitLeafV1,
+pub struct BridgeExitMerkleProofV1<L = BridgeExitLeafV1> {
+    pub leaf: L,
     pub leaf_index: u64,
     pub leaf_count: u64,
     pub siblings: Vec<String>,
@@ -2008,18 +2098,23 @@ pub fn bridge_exit_merkle_proof_v1(
     leaf_index: usize,
 ) -> Result<BridgeExitMerkleProofV1, String> {
     if leaves.is_empty() || leaves.len() > BRIDGE_EXIT_MAX_LEAVES_PER_BLOCK_V1 {
-        return Err("bridge exit proof requires a nonempty bounded tree".to_string());
+        return Err("bridge exit proof requires a nonempty bounded tree".into());
     }
-    let leaf = leaves
-        .get(leaf_index)
-        .cloned()
-        .ok_or_else(|| "bridge exit proof leaf index is out of bounds".to_string())?;
+    let commitments = leaves.iter().map(BridgeExitLeafV1::commitment).collect::<Result<Vec<_>,_>>()?;
+    let leaf = leaves.get(leaf_index).ok_or("bridge exit proof index out of bounds")?.clone();
+    bridge_settlement_proof_v1(&commitments, leaf_index, leaf)
+}
+
+pub fn bridge_settlement_proof_v1<L>(leaves: &[String], leaf_index: usize, leaf: L) -> Result<BridgeExitMerkleProofV1<L>, String> {
+    if leaves.len() > BRIDGE_EXIT_MAX_LEAVES_PER_BLOCK_V1 || leaf_index >= leaves.len() {
+        return Err("invalid bridge settlement tree or index".into());
+    }
     let mut level = leaves
         .iter()
-        .map(BridgeExitLeafV1::commitment)
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .map(|value| pfusdc_decode_hex(&value))
+        .map(|value| {
+            validate_lower_hex_len("bridge_settlement.leaf_hash", value, 96)?;
+            pfusdc_decode_hex(value)
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let mut index = leaf_index;
     let mut siblings = Vec::new();
@@ -2058,6 +2153,19 @@ pub fn verify_bridge_exit_merkle_proof_v1(
     expected_root: &str,
     proof: &BridgeExitMerkleProofV1,
 ) -> Result<(), String> {
+    verify_bridge_settlement_path_v1(expected_root, proof, &proof.leaf.commitment()?)
+}
+
+pub fn verify_bridge_rejection_proof_v1(
+    expected_root: &str,
+    proof: &BridgeExitMerkleProofV1<BridgeDepositRejectionLeafV1>,
+) -> Result<(), String> {
+    verify_bridge_settlement_path_v1(expected_root, proof, &proof.leaf.commitment()?)
+}
+
+fn verify_bridge_settlement_path_v1<L>(
+    expected_root: &str, proof: &BridgeExitMerkleProofV1<L>, commitment: &str,
+) -> Result<(), String> {
     validate_lower_hex_len("bridge_exit_proof.expected_root", expected_root, 96)?;
     if proof.leaf_count == 0
         || proof.leaf_count > BRIDGE_EXIT_MAX_LEAVES_PER_BLOCK_V1 as u64
@@ -2073,7 +2181,7 @@ pub fn verify_bridge_exit_merkle_proof_v1(
     if proof.siblings.len() != expected_depth {
         return Err("bridge exit proof sibling depth mismatch".to_string());
     }
-    let mut current = pfusdc_decode_hex(&proof.leaf.commitment()?)?;
+    let mut current = pfusdc_decode_hex(commitment)?;
     let mut index = proof.leaf_index;
     for sibling in &proof.siblings {
         validate_lower_hex_len("bridge_exit_proof.sibling", sibling, 96)?;

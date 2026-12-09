@@ -180,6 +180,16 @@ pub fn verify_egress_witness_v1(
     Ok(public_values)
 }
 
+/// Prove the cancellation in the very block whose finality the checkpoint proves.
+pub fn verify_arc_refund_v1(witness: &postfiat_types::ArcRefundWitnessV1) -> Result<Vec<u8>, String> {
+    let checkpoint = verify_checkpoint_witness_v1(&witness.checkpoint)?;
+    let root = witness.checkpoint.block.header.bridge_exit_root.as_deref().ok_or("missing voted bridge exit root")?;
+    postfiat_types::verify_bridge_rejection_proof_v1(root, &witness.rejection)?;
+    let mut out = witness.rejection.leaf.canonical_bytes()?;
+    out.extend(checkpoint.canonical_bytes_without_commitment()?);
+    Ok(out)
+}
+
 pub fn verify_checkpoint_witness_v1(
     witness: &PfUsdcCheckpointProofWitnessV1,
 ) -> Result<PfUsdcCheckpointPublicValuesV1, String> {
