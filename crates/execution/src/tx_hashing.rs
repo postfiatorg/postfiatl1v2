@@ -79,6 +79,7 @@ pub fn offer_transaction_tx_id(transaction: &SignedOfferTransaction) -> String {
 /// and SHA3-384 of the whole document (about 800 KB on the live network).
 pub fn genesis_hash_uncached(genesis: &Genesis) -> String {
     GENESIS_HASH_SERIALIZATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    THREAD_GENESIS_HASH_SERIALIZATIONS.with(|count| count.set(count.get() + 1));
     let json = genesis.to_json().expect("genesis JSON serialization failed");
     hash_hex("postfiat.genesis.v1", json.as_bytes())
 }
@@ -91,11 +92,28 @@ pub fn genesis_hash_serialization_count() -> u64 {
     GENESIS_HASH_SERIALIZATIONS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Full genesis serializations performed by the calling thread. Unlike the
+/// process-wide count, no other thread can change this value.
+pub fn genesis_hash_thread_serialization_count() -> u64 {
+    THREAD_GENESIS_HASH_SERIALIZATIONS.with(std::cell::Cell::get)
+}
+
 const GENESIS_HASH_MEMO_ENTRIES: usize = 8;
 
-type GenesisHashMemo = Vec<std::sync::Arc<(Genesis, String)>>;
+type GenesisHashEntry = std::sync::Arc<(Genesis, String)>;
+type GenesisHashMemo = Vec<GenesisHashEntry>;
 
 static GENESIS_HASH_MEMO: std::sync::RwLock<GenesisHashMemo> = std::sync::RwLock::new(Vec::new());
+
+thread_local! {
+    static THREAD_GENESIS_HASH_SERIALIZATIONS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+    // The genesis this thread hashed last. Other threads can evict an entry
+    // from the shared memo but never this one, so a thread that keeps hashing
+    // one genesis serializes it once however busy the rest of the process is.
+    static THREAD_GENESIS_HASH: std::cell::RefCell<Option<GenesisHashEntry>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 /// The genesis hash, memoized on the complete value of the genesis.
 ///
@@ -105,25 +123,36 @@ static GENESIS_HASH_MEMO: std::sync::RwLock<GenesisHashMemo> = std::sync::RwLock
 /// serialized again. A block applies this dozens of times with one unchanged
 /// genesis; comparing is far cheaper than encoding and hashing the document.
 pub fn genesis_hash(genesis: &Genesis) -> String {
-    {
-        let memo = GENESIS_HASH_MEMO
-            .read()
+    let local = THREAD_GENESIS_HASH.with(|last| {
+        last.borrow()
+            .as_ref()
+            .filter(|entry| entry.0 == *genesis)
+            .map(|entry| entry.1.clone())
+    });
+    if let Some(hash) = local {
+        return hash;
+    }
+    let shared = GENESIS_HASH_MEMO
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|entry| entry.0 == *genesis)
+        .cloned();
+    let entry = shared.unwrap_or_else(|| {
+        let entry = std::sync::Arc::new((genesis.clone(), genesis_hash_uncached(genesis)));
+        let mut memo = GENESIS_HASH_MEMO
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(entry) = memo.iter().find(|entry| entry.0 == *genesis) {
-            return entry.1.clone();
+        if !memo.iter().any(|known| known.0 == *genesis) {
+            if memo.len() >= GENESIS_HASH_MEMO_ENTRIES {
+                memo.remove(0);
+            }
+            memo.push(entry.clone());
         }
-    }
-    let hash = genesis_hash_uncached(genesis);
-    let entry = std::sync::Arc::new((genesis.clone(), hash.clone()));
-    let mut memo = GENESIS_HASH_MEMO
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !memo.iter().any(|known| known.0 == *genesis) {
-        if memo.len() >= GENESIS_HASH_MEMO_ENTRIES {
-            memo.remove(0);
-        }
-        memo.push(entry);
-    }
+        entry
+    });
+    let hash = entry.1.clone();
+    THREAD_GENESIS_HASH.with(|last| *last.borrow_mut() = Some(entry));
     hash
 }
 
