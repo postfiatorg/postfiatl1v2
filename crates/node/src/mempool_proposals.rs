@@ -4860,6 +4860,67 @@ pub fn check_operator_batch_submission(
     Ok(())
 }
 
+/// False when a verified timeout certificate carries a high QC that does
+/// not require this proposal as its reproposal (the existing exemption of
+/// the fresh-proposal checks below).
+fn fresh_proposal(
+    store: &NodeStore,
+    proposal: &BlockProposalFile,
+    timeout_certificate_file: Option<&Path>,
+) -> io::Result<bool> {
+    if let Some(path) = timeout_certificate_file {
+        let certificate = crate::read_block_timeout_certificate_file(path)?;
+        if let Some(v2) = certificate
+            .consensus_v2_certificate
+            .as_ref()
+            .filter(|v2| v2.high_qc.is_some())
+        {
+            if crate::consensus_v2_required_reproposal(store.data_dir(), proposal, Some(v2))?
+                .is_none()
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// A node does not originate a block with a FastPay recovery filing in the
+/// wrong form for the block's height (a compact filing before the genesis
+/// `fastpay_compact_recovery_activation_height`, a text filing from it), as
+/// the mempool builder leaves such a filing out. A block built elsewhere
+/// still executes it as a refused receipt that applies nothing.
+fn decline_fresh_proposal_with_inactive_filing_form(
+    store: &NodeStore,
+    proposal: &BlockProposalFile,
+    batch_file: &Path,
+    timeout_certificate_file: Option<&Path>,
+) -> io::Result<()> {
+    if proposal.batch_kind != BATCH_KIND_TRANSPARENT {
+        return Ok(());
+    }
+    let batch = read_batch_file(batch_file)?;
+    let genesis = store.read_genesis()?;
+    let rules = genesis.fastpay_profile_rules_at(proposal.block_height);
+    let refused = batch.fastlane_primary_transactions.iter().find_map(|tx| {
+        tx.check_fastpay_filing_form(genesis.root_account_hash.is_some(), rules)
+            .err()
+    });
+    let Some(error) = refused else {
+        return Ok(());
+    };
+    if !fresh_proposal(store, proposal, timeout_certificate_file)? {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "fresh proposal declined at height {}: {error}",
+            proposal.block_height
+        ),
+    ))
+}
+
 /// A node does not originate a fresh block with an owned deposit its own
 /// ledger has no FastPay fence room for. A reproposal the verified timeout
 /// certificate requires is exempt; votes, execution and replay never check.
@@ -4879,22 +4940,10 @@ fn decline_fresh_proposal_at_fence_limit(
             postfiat_types::FastLanePrimaryOperationV1::OwnedDeposit { .. }
         )
     };
-    if !batch.fastlane_primary_transactions.iter().any(is_deposit) {
+    if !batch.fastlane_primary_transactions.iter().any(is_deposit)
+        || !fresh_proposal(store, proposal, timeout_certificate_file)?
+    {
         return Ok(());
-    }
-    if let Some(path) = timeout_certificate_file {
-        let certificate = crate::read_block_timeout_certificate_file(path)?;
-        if let Some(v2) = certificate
-            .consensus_v2_certificate
-            .as_ref()
-            .filter(|v2| v2.high_qc.is_some())
-        {
-            if crate::consensus_v2_required_reproposal(store.data_dir(), proposal, Some(v2))?
-                .is_none()
-            {
-                return Ok(());
-            }
-        }
     }
     let genesis = store.read_genesis()?;
     let governance = store.read_governance()?;
@@ -5079,6 +5128,12 @@ fn propose_batch_with_optional_required_parent(
         options.timeout_certificate_file.as_deref(),
     )?;
 
+    decline_fresh_proposal_with_inactive_filing_form(
+        &store,
+        &proposal,
+        &options.batch_file,
+        options.timeout_certificate_file.as_deref(),
+    )?;
     decline_fresh_proposal_at_fence_limit(
         &store,
         &proposal,

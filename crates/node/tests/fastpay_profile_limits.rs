@@ -1624,3 +1624,86 @@ fn root_fastpay_signer_uses_the_next_block_height() {
     }
     fs::remove_dir_all(root).unwrap();
 }
+
+/// P5: at the switch-on height A, an externally supplied batch with a
+/// compact filing at A-1 or a text filing at A executes as a refused
+/// `fastpay_recovery_filing_form_inactive` receipt that applies nothing, and
+/// this node's proposer declines to originate such a block (the mempool
+/// builder leaves the filing out). The right form at the same height is
+/// proposed.
+#[test]
+fn proposer_declines_wrong_filing_form_at_the_switch_on_height() {
+    let root = unique_root();
+    fs::create_dir_all(&root).unwrap();
+    let (probe, ..) =
+        setup_seeded_root_chain_with(&root, "probe", 4, &make_committee_members(4), 2, None);
+    let next = NodeStore::new(&probe).read_chain_tip().unwrap().height + 1;
+    // (activation, filing is compact): compact at A-1, then text at A.
+    for (activation, compact) in [(next + 1, true), (next, false)] {
+        let name = format!("switch-{activation}");
+        let (dir, genesis, _, _, key, _, inputs, _) = setup_seeded_root_chain_with(
+            &root,
+            &name,
+            4,
+            &make_committee_members(4),
+            2,
+            Some(activation),
+        );
+        let members = registered_members(&dir);
+        let committee = build_committee(&genesis, &members, 1, 50);
+        let store = NodeStore::new(&dir);
+        let mut base = store.read_ledger().unwrap();
+        base.fastpay_recovery_committees = postfiat_types::ledger_vec(vec![committee.clone()]);
+        store.write_ledger(&base).unwrap();
+        let text = build_signed_reveal(
+            &key,
+            &committee,
+            &members,
+            inputs,
+            &[],
+            "PFT",
+            vec![],
+            4,
+            6,
+            9,
+            members.len(),
+        );
+        let compacted = text.compacted().unwrap();
+        let (wrong, right) = if compact {
+            (compacted, text)
+        } else {
+            (text, compacted)
+        };
+        // A block built elsewhere: refused with a receipt, nothing applied.
+        let mut ledger = base.clone();
+        let receipt = execute_on(&genesis, &mut ledger, &wrong, next);
+        assert!(!receipt.accepted, "{receipt:?}");
+        assert_eq!(receipt.code, "fastpay_recovery_filing_form_inactive");
+        assert_eq!(ledger, base);
+        let propose = |filing: &FastLanePrimaryTransactionV1, label: &str| {
+            let batch_file = dir.join(format!("{label}.batch.json"));
+            let batch = postfiat_types::TransactionBatch::new_with_fastlane_primary_transactions(
+                format!("external-{label}"),
+                vec![filing.clone()],
+            );
+            fs::write(&batch_file, serde_json::to_vec(&batch).unwrap()).unwrap();
+            postfiat_node::propose_batch(postfiat_node::BatchProposalOptions {
+                data_dir: dir.clone(),
+                verify_block_log: false,
+                batch_kind: Some("transparent".into()),
+                batch_file,
+                proposal_file: dir.join(format!("{label}.proposal.json")),
+                view: Some(0),
+                timeout_certificate_file: None,
+                key_file: None,
+                validator_id: None,
+            })
+        };
+        let error = propose(&wrong, "wrong").unwrap_err().to_string();
+        assert!(error.contains("fresh proposal declined"), "{error}");
+        let proposal = propose(&right, "right").unwrap();
+        assert_eq!(proposal.block_height, next);
+        assert_eq!(proposal.receipt_ids.len(), 1);
+    }
+    fs::remove_dir_all(root).unwrap();
+}
