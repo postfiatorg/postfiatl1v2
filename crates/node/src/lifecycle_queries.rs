@@ -332,7 +332,7 @@ pub fn init_with_native_supply(
     options: InitOptions,
     native_supply_atoms: u64,
 ) -> io::Result<StatusReport> {
-    let genesis = Genesis::new_with_validator_count(options.chain_id, options.validator_count)
+    let genesis = Genesis::for_new_chain(options.chain_id, options.validator_count)
         .with_native_supply_atoms(native_supply_atoms);
     genesis
         .validate()
@@ -445,7 +445,7 @@ pub fn init_chain_with_native_supply(
     native_supply_atoms: u64,
     faucet: GenesisFaucetKeyTarget,
 ) -> io::Result<StatusReport> {
-    let genesis = Genesis::new_with_validator_count(options.chain_id, options.validator_count)
+    let genesis = Genesis::for_new_chain(options.chain_id, options.validator_count)
         .with_native_supply_atoms(native_supply_atoms);
     genesis
         .validate()
@@ -592,7 +592,7 @@ fn build_consensus_v2_genesis_for_init(
         ));
     }
     let mut genesis =
-        Genesis::new_with_validator_count(options.chain_id.clone(), options.validator_count)
+        Genesis::for_new_chain(options.chain_id.clone(), options.validator_count)
             .with_native_supply_atoms(native_supply_atoms);
     genesis.consensus_v2_activation_height = Some(options.activation_height);
     genesis.ordered_history_v2_activation_height = options.storage_activation_height;
@@ -1380,7 +1380,7 @@ pub fn write_local_topology_with_native_supply(
     options: TopologyOptions,
     native_supply_atoms: u64,
 ) -> io::Result<NetworkTopology> {
-    let genesis = Genesis::new_with_validator_count(options.chain_id, options.validators)
+    let genesis = Genesis::for_new_chain(options.chain_id, options.validators)
         .with_native_supply_atoms(native_supply_atoms);
     genesis
         .validate()
@@ -1514,7 +1514,7 @@ pub fn write_consensus_v2_topology_with_native_supply_and_activations(
             "consensus v2 activation height must be positive",
         ));
     }
-    let mut genesis = Genesis::new_with_validator_count(options.chain_id, options.validators)
+    let mut genesis = Genesis::for_new_chain(options.chain_id, options.validators)
         .with_native_supply_atoms(native_supply_atoms);
     genesis.consensus_v2_activation_height = Some(options.activation_height);
     genesis.ordered_history_v2_activation_height = options.storage_activation_height;
@@ -3396,16 +3396,19 @@ pub fn offer_fee_quote(options: OfferFeeQuoteOptions) -> io::Result<OfferFeeQuot
             operation.clone(),
         )?;
         let base_offer_fee = minimum_offer_transaction_fee(&signed);
-        let match_fee = offer_transaction_match_fee(&quote_ledger, &signed, block_height);
-        let state_expansion_fee =
-            offer_transaction_state_expansion_fee(&quote_ledger, &signed, block_height);
-        let estimated_cross_count =
-            offer_transaction_estimated_cross_count(&quote_ledger, &signed, block_height);
-        let will_create_residual_offer =
-            offer_transaction_will_create_residual_offer(&quote_ledger, &signed, block_height);
-        let minimum_fee = base_offer_fee
-            .saturating_add(match_fee)
-            .saturating_add(state_expansion_fee);
+        let postfiat_execution::OfferFeeEstimate {
+            match_fee,
+            state_expansion_fee,
+            estimated_cross_count,
+            will_create_residual_offer,
+            minimum_fee,
+        } = postfiat_execution::offer_fee_estimate_with_compatibility(
+            &genesis,
+            &quote_ledger,
+            &signed,
+            block_height,
+            asset_execution_compatibility,
+        );
         if fee >= minimum_fee {
             break (
                 base_offer_fee,

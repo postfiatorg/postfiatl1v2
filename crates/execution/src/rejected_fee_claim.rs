@@ -577,9 +577,11 @@ pub fn claim_rejected_offer_transaction_fee(
         return receipt;
     }
     let unsigned = &transaction.unsigned;
-    let minimum_fee = minimum_offer_transaction_fee_for_ledger(ledger, transaction, block_height);
-    let state_expansion_fee =
-        offer_transaction_state_expansion_fee(ledger, transaction, block_height);
+    let OfferFeeEstimate {
+        state_expansion_fee,
+        minimum_fee,
+        ..
+    } = offer_fee_estimate_with_compatibility(genesis, ledger, transaction, block_height, compatibility);
     let signing_bytes = unsigned.signing_bytes();
     claim_family_fee(
         genesis,
