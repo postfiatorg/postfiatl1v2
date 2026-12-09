@@ -1,11 +1,143 @@
-//! A profile vote connection authenticates its ephemeral ML-KEM exchange
-//! with the registered SLH link keys. Prepare and Precommit share that session.
+//! A profile vote connection authenticates its ephemeral ML-KEM exchange:
+//! v1 with the registered SLH link keys, v2 with the key that signs the
+//! validator's votes. Prepare and Precommit share that session.
 use super::*;
 use aws_lc_rs::{aead, digest, hkdf, kem};
 use base64::engine::general_purpose::STANDARD;
 
 pub(super) const HELLO: &str = "postfiat-validator-session-mlkem1024-v1";
 const REPLY: &str = "postfiat-validator-session-accept-v1";
+pub(super) const HELLO_V2: &str = "postfiat-validator-session-mldsa-v2";
+const REPLY_V2: &str = "postfiat-validator-session-accept-v2";
+/// `v1` (default): send v1, accept both; `v2`: send v2, accept both;
+/// `v2-only`: send v2, refuse v1.
+pub(super) const HELLO_ENV: &str = "POSTFIAT_VALIDATOR_SESSION_HELLO";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Version {
+    V1,
+    V2,
+}
+
+impl Version {
+    fn of(schema: &str) -> Option<Self> {
+        match schema {
+            HELLO => Some(Self::V1),
+            HELLO_V2 => Some(Self::V2),
+            _ => None,
+        }
+    }
+    pub(super) fn hello(self) -> &'static str {
+        match self {
+            Self::V1 => HELLO,
+            Self::V2 => HELLO_V2,
+        }
+    }
+    fn reply(self) -> &'static str {
+        match self {
+            Self::V1 => REPLY,
+            Self::V2 => REPLY_V2,
+        }
+    }
+    /// What a session pins: v1 the link key, v2 the vote scheme and key.
+    fn identity(
+        self,
+        dir: &Path,
+        topology: &NetworkTopology,
+        peer: &str,
+    ) -> Result<String, String> {
+        match self {
+            Self::V1 => super::transport_protocol::current_session_link(dir, topology, peer),
+            Self::V2 => super::transport_protocol::profile_session_key(dir, topology, peer)
+                .map(|(scheme, key)| format!("{}:{key}", scheme.algorithm_id())),
+        }
+    }
+    fn sign(
+        self,
+        dir: &Path,
+        topology: &NetworkTopology,
+        from: &str,
+        frame: &FramedMessage,
+    ) -> Result<TransportEnvelopeAuth, String> {
+        match self {
+            Self::V1 => sign_transport_envelope_auth(dir, topology, from, frame),
+            Self::V2 => super::transport_protocol::sign_session_auth(dir, topology, from, frame),
+        }
+    }
+    fn verify(
+        self,
+        auth: &TransportEnvelopeAuth,
+        dir: &Path,
+        topology: &NetworkTopology,
+        frame: &FramedMessage,
+    ) -> Result<(), String> {
+        match self {
+            Self::V1 => validate_transport_envelope_auth(Some(auth), dir, topology, frame),
+            Self::V2 => {
+                super::transport_protocol::validate_session_auth(auth, dir, topology, frame)
+            }
+        }
+    }
+}
+
+pub(super) fn is_hello(schema: &str) -> bool {
+    Version::of(schema).is_some()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HelloMode {
+    V1,
+    V2,
+    V2Only,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_HELLO_MODE: std::cell::Cell<Option<HelloMode>> =
+        const { std::cell::Cell::new(None) };
+}
+
+impl HelloMode {
+    pub(super) fn parse(value: Option<&str>) -> Result<Self, String> {
+        match value {
+            None | Some("v1") => Ok(Self::V1),
+            Some("v2") => Ok(Self::V2),
+            Some("v2-only") => Ok(Self::V2Only),
+            Some(other) => Err(format!(
+                "{HELLO_ENV} must be `v1`, `v2` or `v2-only`, not `{}`",
+                other.escape_debug()
+            )),
+        }
+    }
+    /// The node setting; an unset variable is `v1`, any other value is an error.
+    pub(super) fn from_env() -> Result<Self, String> {
+        #[cfg(test)]
+        if let Some(mode) = TEST_HELLO_MODE.with(|m| m.get()) {
+            return Ok(mode);
+        }
+        match std::env::var(HELLO_ENV) {
+            Ok(value) => Self::parse(Some(&value)),
+            Err(std::env::VarError::NotPresent) => Self::parse(None),
+            Err(std::env::VarError::NotUnicode(_)) => Err(format!("{HELLO_ENV} is not UTF-8")),
+        }
+    }
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::V1 => "v1",
+            Self::V2 => "v2",
+            Self::V2Only => "v2-only",
+        }
+    }
+    pub(super) fn sends(self) -> Version {
+        match self {
+            Self::V1 => Version::V1,
+            Self::V2 | Self::V2Only => Version::V2,
+        }
+    }
+    pub(super) fn accepts(self, version: Version) -> bool {
+        self != Self::V2Only || version == Version::V2
+    }
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -37,6 +169,7 @@ fn handshake_frame(
 }
 
 fn signed(
+    version: Version,
     dir: &Path,
     topology: &NetworkTopology,
     from: &str,
@@ -47,7 +180,7 @@ fn signed(
 ) -> Result<(Handshake, String), String> {
     let material = STANDARD.encode(bytes);
     let frame = handshake_frame(topology, from, to, topic, parent, &material)?;
-    let auth = sign_transport_envelope_auth(dir, topology, from, &frame)?;
+    let auth = version.sign(dir, topology, from, &frame)?;
     Ok((
         Handshake {
             schema: topic.into(),
@@ -65,8 +198,8 @@ struct Direction {
 }
 
 impl Direction {
-    fn new(prk: &hkdf::Prk, label: &[u8]) -> Result<Self, String> {
-        let info = [HELLO.as_bytes(), label];
+    fn new(prk: &hkdf::Prk, hello: &str, label: &[u8]) -> Result<Self, String> {
+        let info = [hello.as_bytes(), label];
         let okm = prk
             .expand(&info, &aead::AES_256_GCM)
             .map_err(|e| e.to_string())?;
@@ -87,6 +220,7 @@ impl Direction {
 
 pub(super) struct Session {
     pub(super) peer: String,
+    version: Version,
     link: String,
     outgoing: Direction,
     incoming: Direction,
@@ -94,6 +228,7 @@ pub(super) struct Session {
 
 impl Session {
     fn new(
+        version: Version,
         secret: &[u8],
         transcript: &str,
         peer: String,
@@ -102,8 +237,8 @@ impl Session {
     ) -> Result<Self, String> {
         let salt = digest::digest(&digest::SHA384, transcript.as_bytes());
         let prk = hkdf::Salt::new(hkdf::HKDF_SHA384, salt.as_ref()).extract(secret);
-        let client_key = Direction::new(&prk, b"initiator")?;
-        let server_key = Direction::new(&prk, b"responder")?;
+        let client_key = Direction::new(&prk, version.hello(), b"initiator")?;
+        let server_key = Direction::new(&prk, version.hello(), b"responder")?;
         let (outgoing, incoming) = if client {
             (client_key, server_key)
         } else {
@@ -111,6 +246,7 @@ impl Session {
         };
         Ok(Self {
             peer,
+            version,
             link,
             outgoing,
             incoming,
@@ -118,8 +254,7 @@ impl Session {
     }
 
     pub(super) fn check_peer(&self, dir: &Path, topology: &NetworkTopology) -> Result<(), String> {
-        if super::transport_protocol::current_session_link(dir, topology, &self.peer)? != self.link
-        {
+        if self.version.identity(dir, topology, &self.peer)? != self.link {
             return Err("peer link changed since session establishment".into());
         }
         Ok(())
@@ -133,7 +268,11 @@ impl Session {
         let mut record = plaintext.to_vec();
         self.outgoing
             .key
-            .seal_in_place_append_tag(nonce, aead::Aad::from(HELLO.as_bytes()), &mut record)
+            .seal_in_place_append_tag(
+                nonce,
+                aead::Aad::from(self.version.hello().as_bytes()),
+                &mut record,
+            )
             .map_err(|_| "validator session seal failed")?;
         Ok(STANDARD.encode(record))
     }
@@ -148,7 +287,11 @@ impl Session {
         let plaintext = self
             .incoming
             .key
-            .open_in_place(nonce, aead::Aad::from(HELLO.as_bytes()), &mut record)
+            .open_in_place(
+                nonce,
+                aead::Aad::from(self.version.hello().as_bytes()),
+                &mut record,
+            )
             .map_err(|_| "validator session authentication failed")?;
         String::from_utf8(plaintext.to_vec())
             .map_err(|_| "invalid validator session plaintext".into())
@@ -164,17 +307,25 @@ pub(super) fn accept(
     topology: &NetworkTopology,
     local: &str,
     line: &str,
+    mode: HelloMode,
 ) -> Result<(Handshake, Session), String> {
     if line.len() > 96 * 1024 {
         return Err("validator session hello exceeds limit".into());
     }
     let hello: Handshake = serde_json::from_str(line).map_err(|e| e.to_string())?;
-    if hello.schema != HELLO || hello.from == local {
-        return Err("invalid validator session hello".into());
-    }
-    let frame = handshake_frame(topology, &hello.from, local, HELLO, "", &hello.material)?;
-    let link = super::transport_protocol::current_session_link(dir, topology, &hello.from)?;
-    validate_transport_envelope_auth(Some(&hello.auth), dir, topology, &frame)?;
+    let version = Version::of(&hello.schema)
+        .filter(|v| mode.accepts(*v) && hello.from != local)
+        .ok_or("invalid validator session hello")?;
+    let frame = handshake_frame(
+        topology,
+        &hello.from,
+        local,
+        version.hello(),
+        "",
+        &hello.material,
+    )?;
+    let link = version.identity(dir, topology, &hello.from)?;
+    version.verify(&hello.auth, dir, topology, &frame)?;
     let material = STANDARD
         .decode(&hello.material)
         .map_err(|e| e.to_string())?;
@@ -182,17 +333,25 @@ pub(super) fn accept(
         kem::EncapsulationKey::new(&kem::ML_KEM_1024, &material).map_err(|e| e.to_string())?;
     let (ciphertext, secret) = key.encapsulate().map_err(|e| e.to_string())?;
     let (reply, transcript) = signed(
+        version,
         dir,
         topology,
         local,
         &hello.from,
-        REPLY,
+        version.reply(),
         &frame.message_id,
         ciphertext.as_ref(),
     )?;
     Ok((
         reply,
-        Session::new(secret.as_ref(), &transcript, hello.from, link, false)?,
+        Session::new(
+            version,
+            secret.as_ref(),
+            &transcript,
+            hello.from,
+            link,
+            false,
+        )?,
     ))
 }
 
@@ -201,29 +360,54 @@ pub(super) fn initiate(
     topology: &NetworkTopology,
     local: &str,
     peer: &str,
+    mode: HelloMode,
     exchange: impl FnOnce(&str) -> Result<String, String>,
 ) -> Result<Session, String> {
-    let link = super::transport_protocol::current_session_link(dir, topology, peer)?;
+    let version = mode.sends();
+    let link = version.identity(dir, topology, peer)?;
     let private = kem::DecapsulationKey::generate(&kem::ML_KEM_1024).map_err(|e| e.to_string())?;
     let public = private
         .encapsulation_key()
         .and_then(|k| k.key_bytes())
         .map_err(|e| e.to_string())?;
-    let (hello, parent) = signed(dir, topology, local, peer, HELLO, "", public.as_ref())?;
+    let (hello, parent) = signed(
+        version,
+        dir,
+        topology,
+        local,
+        peer,
+        version.hello(),
+        "",
+        public.as_ref(),
+    )?;
     let answer = exchange(&serde_json::to_string(&hello).map_err(|e| e.to_string())?)?;
     let reply: Handshake = serde_json::from_str(&answer).map_err(|e| e.to_string())?;
-    if reply.from != peer || reply.schema != REPLY {
+    if reply.from != peer || reply.schema != version.reply() {
         return Err("unexpected validator session responder".into());
     }
-    let frame = handshake_frame(topology, peer, local, REPLY, &parent, &reply.material)?;
-    validate_transport_envelope_auth(Some(&reply.auth), dir, topology, &frame)?;
+    let frame = handshake_frame(
+        topology,
+        peer,
+        local,
+        version.reply(),
+        &parent,
+        &reply.material,
+    )?;
+    version.verify(&reply.auth, dir, topology, &frame)?;
     let ciphertext = STANDARD
         .decode(&reply.material)
         .map_err(|e| e.to_string())?;
     let secret = private
         .decapsulate(ciphertext.as_slice().into())
         .map_err(|e| e.to_string())?;
-    Session::new(secret.as_ref(), &frame.message_id, peer.into(), link, true)
+    Session::new(
+        version,
+        secret.as_ref(),
+        &frame.message_id,
+        peer.into(),
+        link,
+        true,
+    )
 }
 
 /// The existing handlers produce newline-delimited JSON. Seal each complete
@@ -262,13 +446,80 @@ impl<W: std::io::Write> std::io::Write for Answer<'_, W> {
     }
 }
 
+/// A hello from `from` whose authentication `sign` makes over the hello frame.
+#[cfg(test)]
+pub(super) fn hello_signed_by(
+    topology: &NetworkTopology,
+    from: &str,
+    to: &str,
+    version: Version,
+    sign: impl FnOnce(&FramedMessage) -> TransportEnvelopeAuth,
+) -> String {
+    let private = kem::DecapsulationKey::generate(&kem::ML_KEM_1024).unwrap();
+    let public = private.encapsulation_key().unwrap().key_bytes().unwrap();
+    let material = STANDARD.encode(public.as_ref());
+    let frame = handshake_frame(topology, from, to, version.hello(), "", &material).unwrap();
+    serde_json::to_string(&Handshake {
+        schema: version.hello().into(),
+        from: from.into(),
+        material,
+        auth: sign(&frame),
+    })
+    .unwrap()
+}
+
+/// A correctly signed reply of `version` to `hello_line`, whatever its version.
+#[cfg(test)]
+pub(super) fn reply_as(
+    version: Version,
+    dir: &Path,
+    topology: &NetworkTopology,
+    local: &str,
+    hello_line: &str,
+) -> String {
+    let hello: Handshake = serde_json::from_str(hello_line).unwrap();
+    let frame = handshake_frame(
+        topology,
+        &hello.from,
+        local,
+        &hello.schema,
+        "",
+        &hello.material,
+    )
+    .unwrap();
+    let material = STANDARD.decode(&hello.material).unwrap();
+    let key = kem::EncapsulationKey::new(&kem::ML_KEM_1024, &material).unwrap();
+    let (ciphertext, _) = key.encapsulate().unwrap();
+    let (reply, _) = signed(
+        version,
+        dir,
+        topology,
+        local,
+        &hello.from,
+        version.reply(),
+        &frame.message_id,
+        ciphertext.as_ref(),
+    )
+    .unwrap();
+    serde_json::to_string(&reply).unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn directional_records_bind_sequence_and_transcript() {
-        let make =
-            |client, t| Session::new(&[3; 32], t, "peer".into(), "public".into(), client).unwrap();
+        let make = |client, t| {
+            Session::new(
+                Version::V1,
+                &[3; 32],
+                t,
+                "peer".into(),
+                "public".into(),
+                client,
+            )
+            .unwrap()
+        };
         let mut a = make(true, "transcript");
         let first = a.seal(b"Prepare", 100).unwrap();
         let second = a.seal(b"Precommit", 100).unwrap();
