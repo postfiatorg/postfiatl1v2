@@ -651,10 +651,23 @@ pub fn rpc_call(port: u16, request: &RpcRequest) -> RpcResponse {
     response
 }
 
+/// `status`, asked again for up to 30 s while the node answers that its
+/// store is busy (a sibling service holds the writer lease for a moment).
 pub fn rpc_status(port: u16) -> Value {
-    rpc_call(port, &status_request("status"))
-        .result
-        .expect("status result")
+    let started = std::time::Instant::now();
+    loop {
+        let request = status_request("status");
+        let response = rpc_call_raw(port, &request);
+        if response.ok {
+            return response.result.expect("status result");
+        }
+        let error = format!("{:?}", response.error);
+        assert!(
+            error.contains("storage_writer_busy") && started.elapsed() < Duration::from_secs(30),
+            "RPC status failed: {error}"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 pub fn raw_rpc(port: u16, method: &str, params: Value) -> Value {

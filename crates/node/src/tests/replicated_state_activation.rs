@@ -1019,6 +1019,7 @@ fn ordered_history_v2_shadow_stays_exact_then_activation_stops_legacy_appends() 
         &[],
         false,
     );
+    let _lease = store.transactional_store_lease().expect("writer lease");
     let commit_lock = store.lock_ordered_commit().expect("lock first commit");
     write_ordered_commit_with_journal_locked(
         &store,
@@ -1065,6 +1066,7 @@ fn ordered_history_v2_shadow_stays_exact_then_activation_stops_legacy_appends() 
         &[],
         false,
     );
+    let _lease = store.transactional_store_lease().expect("writer lease");
     let commit_lock = store.lock_ordered_commit().expect("lock active commit");
     write_ordered_commit_with_journal_locked(
         &store,
