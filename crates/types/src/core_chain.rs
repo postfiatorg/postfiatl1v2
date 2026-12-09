@@ -272,6 +272,9 @@ pub const MAX_ESCROW_CONDITION_BYTES: usize = 128;
 pub const MAX_ESCROW_FULFILLMENT_BYTES: usize = 128;
 pub const MAX_DEX_CROSSES_PER_TRANSACTION: usize = 64;
 pub const MAX_DEX_INELIGIBLE_SKIPS_PER_TRANSACTION: usize = 64;
+/// Maximum price-ordered candidates evaluated for eligibility and integer fills per matcher pass.
+pub const MAX_DEX_OFFER_SCAN_PER_TRANSACTION: usize =
+    MAX_DEX_CROSSES_PER_TRANSACTION + MAX_DEX_INELIGIBLE_SKIPS_PER_TRANSACTION;
 pub const MAX_OFFER_PRUNE_BATCH: usize = 64;
 pub const MAX_CLAWBACK_LOCKED_TARGETS: usize = 64;
 pub const OFFER_OBJECT_RESERVE: u64 = 10;
@@ -413,6 +416,10 @@ pub struct Genesis {
     /// sets `Some(1)`. Absent, so existing genesis files and hashes are unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fastpay_recovery_v2_activation_height: Option<u64>,
+    /// From this height, new escrows use hash conditions and all finishes enforce expiry.
+    /// When absent, governance can schedule activation on the existing chain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escrow_security_v2_activation_height: Option<u64>,
     /// Height from which Asset-Orchard ingress v2 requires a valid
     /// `commitment_opening` and disclosed egress runs governed egress-policy
     /// checks (`GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT`).
@@ -420,6 +427,9 @@ pub struct Genesis {
     /// so existing genesis files and hashes are unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orchard_ingress_binding_v1_activation_height: Option<u64>,
+    /// Count completed DEX fills from this height. An absent field preserves legacy replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dex_fill_budget_v1_activation_height: Option<u64>,
     /// Height from which a transparent batch may be an empty heartbeat batch
     /// (`TransactionBatch::heartbeat_height`), so an idle chain still makes a
     /// block. Needs consensus v2 at that height. Absent on every existing
@@ -477,6 +487,16 @@ pub fn fastpay_recovery_v2_activation_height(
         .or_else(|| governance.fastpay_recovery_v2_activation_height())
 }
 
+/// Genesis takes precedence over the earliest committed escrow security schedule.
+pub fn escrow_security_v2_activation_height(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+) -> Option<u64> {
+    genesis
+        .escrow_security_v2_activation_height
+        .or_else(|| governance.escrow_security_v2_activation_height())
+}
+
 /// The earliest of the genesis option and the governed height for
 /// `orchard_ingress_binding_v1`; one-way.
 pub fn orchard_ingress_binding_v1_activation_height(
@@ -525,7 +545,9 @@ impl Genesis {
             consensus_v2_timeout_qc_merge_activation_height: None,
             governance_bft_quorum_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
+            escrow_security_v2_activation_height: None,
             orchard_ingress_binding_v1_activation_height: None,
+            dex_fill_budget_v1_activation_height: None,
             heartbeat_block_activation_height: None,
             block_clock_activation_height: None,
             root_account_hash: None,
@@ -536,6 +558,16 @@ impl Genesis {
             late_vote_window_ms: None,
             ledger_engine_activation_height: None,
             ledger_engine_row_version: None,
+        }
+    }
+
+    /// Defaults for newly initialized chains. Historical genesis constructors also serve
+    /// pinned domains and fixtures, so keep their serialized form stable.
+    pub fn for_new_chain(chain_id: impl Into<String>, validator_count: u32) -> Self {
+        Self {
+            dex_fill_budget_v1_activation_height: Some(1),
+            escrow_security_v2_activation_height: Some(1),
+            ..Self::new_with_validator_count(chain_id, validator_count)
         }
     }
 
@@ -558,7 +590,9 @@ impl Genesis {
             consensus_v2_timeout_qc_merge_activation_height: None,
             governance_bft_quorum_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
+            escrow_security_v2_activation_height: None,
             orchard_ingress_binding_v1_activation_height: None,
+            dex_fill_budget_v1_activation_height: None,
             heartbeat_block_activation_height: None,
             block_clock_activation_height: None,
             root_account_hash: None,
@@ -679,6 +713,9 @@ impl Genesis {
             return Err(
                 "genesis governance_bft_quorum_v1_activation_height must be positive".to_string(),
             );
+        }
+        if self.dex_fill_budget_v1_activation_height == Some(0) {
+            return Err("genesis dex_fill_budget_v1_activation_height must be positive".to_string());
         }
         if self.fastpay_recovery_v2_activation_height == Some(0) {
             return Err("genesis fastpay_recovery_v2_activation_height must be positive".to_string());

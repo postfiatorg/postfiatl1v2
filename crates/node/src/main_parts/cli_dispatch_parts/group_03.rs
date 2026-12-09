@@ -2290,6 +2290,7 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
         | "ratify-fastpay-fee-v1-activation-height"
         | "ratify-nft-scaling-v1-activation-height"
         | "ratify-asset-gate-v1-activation-height"
+        | "ratify-dex-fill-budget-v1-activation-height"
         | "ratify-navcoin-vault-safety-v1-activation-height"
         | "ratify-vault-bridge-deposit-liveness-v1-activation-height"
         | "ratify-orchard-ingress-binding-v1-activation-height"
@@ -2297,6 +2298,7 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
         | "ratify-governance-bft-quorum-v1-activation-height"
         | "ratify-fastpay-committee-rules-v1-activation-height"
         | "ratify-fastpay-recovery-v2-activation-height"
+        | "ratify-escrow-security-v2-activation-height"
         | "ratify-orchard-aware-bridge-claim-activation-height"
         | "ratify-pfusdc-source-series-activation-height"
         | "ratify-solana-bridge-activation-height"
@@ -2356,6 +2358,10 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                     postfiat_types::GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT,
                     "--asset-gate-v1-activation-height",
                 ),
+                "ratify-dex-fill-budget-v1-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_DEX_FILL_BUDGET_V1_ACTIVATION_HEIGHT,
+                    "--dex-fill-budget-v1-activation-height",
+                ),
                 "ratify-navcoin-vault-safety-v1-activation-height" => (
                     postfiat_types::GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT,
                     "--navcoin-vault-safety-v1-activation-height",
@@ -2383,6 +2389,10 @@ fn run_cli_group_03(command: &str, flags: &[String]) -> Result<(), String> {
                 "ratify-fastpay-recovery-v2-activation-height" => (
                     postfiat_types::GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT,
                     "--fastpay-recovery-v2-activation-height",
+                ),
+                "ratify-escrow-security-v2-activation-height" => (
+                    postfiat_types::GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT,
+                    "--escrow-security-v2-activation-height",
                 ),
                 "ratify-orchard-aware-bridge-claim-activation-height" => (
                     GOVERNANCE_KIND_ORCHARD_AWARE_BRIDGE_CLAIM_ACTIVATION_HEIGHT,

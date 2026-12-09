@@ -2022,6 +2022,10 @@ pub fn escrow_id(chain_id: &str, owner: &str, owner_sequence: u64) -> Result<Str
     Ok(hash_hex_domain(ESCROW_ID_DOMAIN, preimage.as_bytes()))
 }
 
+pub fn validate_escrow_condition_digest(condition: &str) -> Result<(), String> {
+    validate_lower_hex_len("escrow.condition", condition, ESCROW_CONDITION_HASH_HEX_LEN)
+}
+
 pub fn escrow_condition_hash(condition: &str) -> Result<String, String> {
     validate_optional_text_field("escrow.condition", condition, MAX_ESCROW_CONDITION_BYTES)?;
     Ok(hash_hex_domain(
