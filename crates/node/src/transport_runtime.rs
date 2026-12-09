@@ -3447,6 +3447,150 @@ fn is_verified_precommit_request(
     postfiat_ordering_fast::verify_consensus_v2_qc(&domain, &validators, prepare_qc).is_ok()
 }
 
+/// How long a `proposal-requests/` staging directory may sit before it is
+/// treated as a leftover of a killed process. A live request holds its
+/// directory for one proposal reconstruction, far below this.
+pub(super) const STALE_TRANSPORT_PROPOSAL_REQUEST_DIR_AGE: Duration = Duration::from_secs(600);
+
+/// Owns one `<vote-dir>/proposal-requests/<id>/` staging directory and removes
+/// it when dropped, on success, error, and unwind alike.
+#[derive(Debug)]
+pub(super) struct TransportProposalRequestDir {
+    path: PathBuf,
+    /// The entry this guard holds in the active set; see
+    /// `active_transport_proposal_request_dirs`.
+    active_key: PathBuf,
+}
+
+/// Staging directories owned by a live `TransportProposalRequestDir` in this
+/// process. The stale sweep never removes a path in this set, however old its
+/// mtime: age alone does not prove that the owning handler is gone.
+fn active_transport_proposal_request_dirs() -> std::sync::MutexGuard<'static, BTreeSet<PathBuf>> {
+    static ACTIVE: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+    // Every critical section is a single set operation, so a poisoned lock
+    // carries no broken invariant.
+    ACTIVE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The spelling of `<vote-dir>/proposal-requests/` used for active-set keys,
+/// so a reservation and a sweep that name the same directory differently
+/// (relative path, symlinked parent) still agree.
+fn transport_proposal_request_root_key(request_root: &Path) -> PathBuf {
+    std::fs::canonicalize(request_root).unwrap_or_else(|_| request_root.to_path_buf())
+}
+
+impl TransportProposalRequestDir {
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TransportProposalRequestDir {
+    fn drop(&mut self) {
+        // Remove the directory before giving up ownership, so the sweep never
+        // sees an owned directory that is missing from the active set.
+        let _ = std::fs::remove_dir_all(&self.path);
+        active_transport_proposal_request_dirs().remove(&self.active_key);
+    }
+}
+
+/// Removes staging directories under `<vote-dir>/proposal-requests/` that are
+/// at least `min_age` old and not owned by a live request in this process.
+/// Only a process that died mid-request leaves an unowned one behind; symlinks
+/// and plain files are never followed or removed.
+pub(super) fn prune_stale_transport_proposal_request_dirs(vote_dir: &Path, min_age: Duration) {
+    let request_root = vote_dir.join("proposal-requests");
+    let Ok(entries) = std::fs::read_dir(&request_root) else {
+        return;
+    };
+    let root_key = transport_proposal_request_root_key(&request_root);
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
+            continue;
+        }
+        // A stalled handler still holds its guard: its staged files must not
+        // be deleted underneath it, whatever the directory's age.
+        if active_transport_proposal_request_dirs().contains(&root_key.join(entry.file_name())) {
+            continue;
+        }
+        let is_stale = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= min_age);
+        if is_stale {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// Creates a staging directory for one remote block proposal request, bounded
+/// by `MAX_TRANSPORT_PROPOSAL_REQUEST_DIRS` requests in flight at once.
+///
+/// The directory name is unique per call, so a replayed message id never
+/// shares (or deletes) the staging files of a request still being handled.
+pub(super) fn reserve_transport_proposal_request_dir(
+    vote_dir: &Path,
+    message_id: &str,
+) -> Result<TransportProposalRequestDir, String> {
+    static PROPOSAL_REQUEST_DIR_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    static PROPOSAL_REQUEST_DIR_SEQUENCE: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    // The guarded section only touches the filesystem, so a poisoned lock
+    // carries no broken invariant and must not disable proposal handling.
+    let _lock = PROPOSAL_REQUEST_DIR_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let request_root = vote_dir.join("proposal-requests");
+    std::fs::create_dir_all(&request_root)
+        .map_err(|error| format!("transport block proposal request root failed: {error}"))?;
+    // Count only real directories, exactly what the sweep can reclaim: a stray
+    // file or symlink is never pruned, so it must not consume a slot either.
+    let count_request_dirs = || {
+        std::fs::read_dir(&request_root)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|entry| entry.file_type().map(|t| t.is_dir()).unwrap_or(false))
+                    .take(MAX_TRANSPORT_PROPOSAL_REQUEST_DIRS + 1)
+                    .count()
+            })
+            .map_err(|error| format!("transport block proposal request root read failed: {error}"))
+    };
+    if count_request_dirs()? >= MAX_TRANSPORT_PROPOSAL_REQUEST_DIRS {
+        prune_stale_transport_proposal_request_dirs(
+            vote_dir,
+            STALE_TRANSPORT_PROPOSAL_REQUEST_DIR_AGE,
+        );
+        if count_request_dirs()? >= MAX_TRANSPORT_PROPOSAL_REQUEST_DIRS {
+            return Err(format!(
+                "transport block proposal request directory reached cap {MAX_TRANSPORT_PROPOSAL_REQUEST_DIRS}"
+            ));
+        }
+    }
+    let sequence = PROPOSAL_REQUEST_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let dir_name = format!("{message_id}.{}.{sequence}", std::process::id());
+    let path = request_root.join(&dir_name);
+    let active_key = transport_proposal_request_root_key(&request_root).join(&dir_name);
+    // Register ownership before the directory exists, so there is no window
+    // in which a sweep can see it unowned.
+    active_transport_proposal_request_dirs().insert(active_key.clone());
+    if let Err(error) = std::fs::create_dir(&path) {
+        // Nothing was created, so there is nothing to own or remove: in
+        // particular a pre-existing directory of that name is not ours.
+        active_transport_proposal_request_dirs().remove(&active_key);
+        return Err(format!(
+            "transport block proposal request directory failed: {error}"
+        ));
+    }
+    Ok(TransportProposalRequestDir { path, active_key })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_transport_block_proposal_line(
     stream: &mut impl std::io::Write,
@@ -3484,29 +3628,12 @@ fn handle_transport_block_proposal_line(
         ));
     }
 
-    static PROPOSAL_REQUEST_DIR_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
-    let request_dir_guard = PROPOSAL_REQUEST_DIR_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .map_err(|_| "transport block proposal request directory lock poisoned".to_string())?;
-    let request_root = vote_dir.join("proposal-requests");
-    std::fs::create_dir_all(&request_root)
-        .map_err(|error| format!("transport block proposal request root failed: {error}"))?;
-    let request_dir = request_root.join(&envelope.frame.message_id);
-    if !request_dir.exists() {
-        let request_count = std::fs::read_dir(&request_root)
-            .map_err(|error| format!("transport block proposal request root read failed: {error}"))?
-            .take(MAX_TRANSPORT_PROPOSAL_REQUEST_DIRS + 1)
-            .count();
-        if request_count >= MAX_TRANSPORT_PROPOSAL_REQUEST_DIRS {
-            return Err(format!(
-                "transport block proposal request directory reached cap {MAX_TRANSPORT_PROPOSAL_REQUEST_DIRS}"
-            ));
-        }
-    }
-    std::fs::create_dir_all(&request_dir)
-        .map_err(|error| format!("transport block proposal request directory failed: {error}"))?;
-    drop(request_dir_guard);
+    // Staging files live only for this call: the guard removes the directory
+    // on every exit path, so finished or refused requests never count toward
+    // `MAX_TRANSPORT_PROPOSAL_REQUEST_DIRS`.
+    let request_dir_guard =
+        reserve_transport_proposal_request_dir(vote_dir, &envelope.frame.message_id)?;
+    let request_dir = request_dir_guard.path();
     let batch_file = request_dir.join("batch.json");
     let proposal_file = request_dir.join("proposal.json");
     std::fs::write(&batch_file, envelope.batch_json.as_bytes())
@@ -3633,6 +3760,10 @@ fn handle_transport_block_proposal_line(
     } else {
         None
     };
+
+    // Nothing below reads the staging files; release the slot before the
+    // requester can observe the response.
+    drop(request_dir_guard);
 
     let response_state = transport_hello(topology, local_status);
     let response_payload = transport_block_proposal_response_payload(
