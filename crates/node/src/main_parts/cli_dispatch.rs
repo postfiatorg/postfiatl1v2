@@ -374,6 +374,14 @@ const TRANSPORT_VALIDATOR_SESSION_IDLE_CLOSE_MS: u64 = 2 * 60 * 60 * 1_000;
 /// fresh ML-KEM exchange before its next request; below the listener's idle
 /// limit, so a live session is retired by its dialer, not cut by its peer.
 const TRANSPORT_VALIDATOR_SESSION_MAX_AGE_MS: u64 = 60 * 60 * 1_000;
+/// TCP keepalive on session connections: a peer host that vanished without
+/// FIN or RST is found dead after idle + interval * retries (~90 s), not the
+/// two-hour session idle limit, so it stops holding a per-address slot.
+const TRANSPORT_VALIDATOR_SESSION_KEEPALIVE_IDLE_MS: u64 = 60 * 1_000;
+/// Gap between keepalive probes once the idle time has passed.
+const TRANSPORT_VALIDATOR_SESSION_KEEPALIVE_INTERVAL_MS: u64 = 10 * 1_000;
+/// Unanswered probes before the kernel resets the connection.
+const TRANSPORT_VALIDATOR_SESSION_KEEPALIVE_RETRIES: u32 = 3;
 /// After a pass stops accepting, a request that moves no byte for this long
 /// (a new connection's first request, or one still arriving) is cut. A
 /// connection that has been answered reads no further request.
