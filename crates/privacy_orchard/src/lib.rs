@@ -127,7 +127,8 @@ pub use types::{
     SHIELDED_SWAP_PROOF_SYSTEM_ID,
 };
 pub use verify::{
-    asset_orchard_domain_genesis_hash, orchard_action_from_authorized_bundle,
+    asset_orchard_domain_genesis_hash, cached_orchard_verifying_key,
+    orchard_action_from_authorized_bundle,
     orchard_action_from_authorized_bundle_with_external_binding, orchard_anchor_from_commitments,
     orchard_authorizing_sighash, orchard_authorizing_sighash_with_external_binding,
     orchard_build_output_action, orchard_build_output_action_test_vector,
