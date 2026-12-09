@@ -26,6 +26,10 @@ block comes 11.0 s after the start instead of 20.2 s.
     dialer retires a session after 1 h or 4,096 requests);
   - ML-DSA hello: `27ccddd38`, the ML-DSA-87 commit of #630 (hello v2 signed with the
     vote key), run with `POSTFIAT_VALIDATOR_SESSION_HELLO=v2` on all six.
+
+  The binaries on the machines were built from commits `288abea2` and `74115173`.
+  Their content is identical to `e2cefae42` and `27ccddd38` in the pull request (an
+  empty diff).
 - **Machines:** DigitalOcean `s-4vcpu-8gb` (4 shared vCPUs, 8 GB, Ubuntu 24.04), two
   each in New York (nyc1), Amsterdam (ams3) and Singapore (sgp1); the same six machines
   for all three runs, one run after the other. Same size and cities as the
@@ -51,7 +55,7 @@ block comes 11.0 s after the start instead of 20.2 s.
 | Round, median (p10 / p90) | 14,306 ms (13,777 / 15,062) | 5,821 ms (4,776 / 6,892) | 5,589 ms (4,618 / 6,211) |
 | Round, min / max | 13,143 / 16,507 ms | 3,982 / 15,495 ms (max: the first rounds, still setting up) | 3,872 / 7,613 ms |
 | New block every, median | 20,830 ms | 12,091 ms | 11,995 ms |
-| Session set-ups | 175 (5 per block) | 30, all within 110 s of the start | 30, all within 61 s of the start |
+| Session set-ups | 175 (5 per block) | 30, the last started at 110.1 s and ended at 119.9 s | 30, the last started at 60.8 s and ended at 61.9 s |
 | Set-up time, median | 9,701 ms | 9,855 ms | 753 ms |
 | Hello / reply bytes | 62,036 / 62,033 | 62,036 / 62,033 | 16,750 / 16,751 |
 | First block after the start | 20.6 s | 20.2 s | 11.0 s |
@@ -69,16 +73,21 @@ Round parts, median ms:
 | Local apply | 382 | 596 | 564 |
 
 Keeping sessions open removes the set-up from the vote requests (11.1 s to 1.4 s) and
-leaves the other parts about the same. The block interval is the 5 s heartbeat wait,
-the round, and the spread of the validators entering the next height (median 1.5 s,
-1.8 s and 1.7 s in the three runs).
+leaves the other parts about the same. The block interval is about the 5 s heartbeat
+wait, plus the round, plus the spread of the validators entering the next height
+(median 1.5 s, 1.8 s and 1.7 s in the three runs). The three medians add to 20.8 s,
+12.6 s and 12.3 s, against 20.8 s, 12.1 s and 12.0 s measured. The sum is exact for
+the baseline and 0.3 to 0.5 s too high for the other two, because medians do not add.
 
 Inside a set-up (medians): the TCP connect takes 158 ms in all three runs. With the
 SLH-DSA hello the dialer works 5,065 ms before it sends the hello and the listener
 3,813 ms before it answers (baseline); with the ML-DSA-87 hello these are 60 ms and
 215 ms. Network round trips (8 December pings): New York-Amsterdam 73-87 ms,
-Amsterdam-Singapore 156-157 ms, New York-Singapore 235-250 ms, so each voting step
-spends at most about a quarter of a second on the wire.
+Amsterdam-Singapore 156-157 ms, New York-Singapore 235-250 ms. The TCP connect times
+measured in these runs are a little higher for the first two pairs: 92 to 95 ms New
+York-Amsterdam and 161 to 164 ms Amsterdam-Singapore (New York-Singapore, 248 to
+251 ms, is inside the 8 December range). So each voting step still spends at most
+about a quarter of a second on the wire.
 
 The keep-open run ended with five validators at height 168 and one at 169, the block
 in flight when all six were stopped together; at height 168 all six have the same
@@ -117,6 +126,13 @@ builds).
 - The final code of #630 as a whole: the runs used its first commit and its ML-DSA-87
   commit; the later fixes (TCP keepalive, a resend after a peer key change) were not
   run on the machines.
+
+## Seen in the logs
+
+Every run logged one `storage_writer_busy` error at start-up, and the validators went
+on. In the ML-DSA-87 run the logs also show three requests rejected with "missing
+newline" and one "Broken pipe" on a vote response, early in the run. No round failed
+and no number above changes. I did not look into their cause.
 
 ## Links
 
