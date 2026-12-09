@@ -4,7 +4,7 @@ const assert = require('assert');
 const net = require('net');
 const WebSocket = require('ws');
 const { startProxyFixture } = require('./proxy-test-fixture');
-const { parseHttpRequestUrl } = require('./server');
+const { parseHttpRequestUrl, parseTrustedProxyIps, resolveWsClientIp } = require('./server');
 
 const ALLOWED_ORIGIN = 'http://localhost:5173';
 const TEST_API_TOKEN = 'p0-regression-test-token-0123456789abcdef';
@@ -344,10 +344,151 @@ async function testWalletSubscriptionCaps() {
     }
 }
 
+async function testWsTrustedProxyIpResolution() {
+    // Unit-check trusted proxy parsing and rightmost non-trusted hop extraction.
+    assert.throws(() => parseTrustedProxyIps(false, 'not-an-ip'), /invalid IP address/);
+    const loopbackTrusted = parseTrustedProxyIps(true, '');
+    assert.strictEqual(
+        resolveWsClientIp(
+            { socket: { remoteAddress: '::ffff:127.0.0.1' }, headers: { 'x-forwarded-for': '1.2.3.4, 203.0.113.10' } },
+            loopbackTrusted,
+        ),
+        '203.0.113.10',
+        'rightmost non-trusted hop defeats left-side X-Forwarded-For spoofing',
+    );
+    assert.strictEqual(
+        resolveWsClientIp(
+            { socket: { remoteAddress: '127.0.0.1' }, headers: { 'x-forwarded-for': 'not-an-ip' } },
+            loopbackTrusted,
+        ),
+        '127.0.0.1',
+        'malformed X-Forwarded-For falls back to peer IP',
+    );
+    const chainedTrusted = parseTrustedProxyIps(true, '10.0.0.5');
+    assert.strictEqual(
+        resolveWsClientIp(
+            { socket: { remoteAddress: '127.0.0.1' }, headers: { 'x-forwarded-for': '203.0.113.42, 10.0.0.5' } },
+            chainedTrusted,
+        ),
+        '203.0.113.42',
+        'skips chained trusted proxy hops from right to left',
+    );
+    assert.strictEqual(
+        resolveWsClientIp(
+            { socket: { remoteAddress: '198.51.100.9' }, headers: { 'x-forwarded-for': '203.0.113.42' } },
+            loopbackTrusted,
+        ),
+        '198.51.100.9',
+        'untrusted peer cannot spoof X-Forwarded-For',
+    );
+
+    // (a) Behind trusted loopback proxy (TRUST_PROXY=true): distinct clients get distinct buckets,
+    // left-side spoofing cannot bypass a client's cap, and an untrusted peer (127.0.0.2) cannot spoof.
+    const trustedFixture = await startProxyFixture({
+        env: {
+            TRUST_PROXY: 'true',
+            MAX_WS_CONNECTIONS: '10',
+            MAX_WS_CONNECTIONS_PER_IP: '2',
+        },
+    });
+    const trustedSockets = [];
+    try {
+        // Client A through trusted loopback proxy (127.0.0.1): 2 allowed, 3rd (even with spoofed left hop) rejected.
+        trustedSockets.push(await openWs(trustedFixture.url, {
+            localAddress: '127.0.0.1',
+            headers: { 'x-forwarded-for': '203.0.113.10' },
+        }));
+        trustedSockets.push(await openWs(trustedFixture.url, {
+            localAddress: '127.0.0.1',
+            headers: { 'x-forwarded-for': '203.0.113.10' },
+        }));
+        await assert.rejects(
+            openWs(trustedFixture.url, {
+                localAddress: '127.0.0.1',
+                headers: { 'x-forwarded-for': '1.2.3.4, 203.0.113.10' },
+            }),
+            (err) => err.statusCode === 429,
+            'Client A exceeding per-IP cap behind trusted proxy must get 429 even with spoofed left hop',
+        );
+
+        // Client B through the same trusted loopback proxy gets its own bucket (2 connections succeed).
+        trustedSockets.push(await openWs(trustedFixture.url, {
+            localAddress: '127.0.0.1',
+            headers: { 'x-forwarded-for': '203.0.113.20' },
+        }));
+        trustedSockets.push(await openWs(trustedFixture.url, {
+            localAddress: '127.0.0.1',
+            headers: { 'x-forwarded-for': '203.0.113.20' },
+        }));
+        await assert.rejects(
+            openWs(trustedFixture.url, {
+                localAddress: '127.0.0.1',
+                headers: { 'x-forwarded-for': '203.0.113.20' },
+            }),
+            (err) => err.statusCode === 429,
+            'Client B exceeding its own per-IP cap must get 429',
+        );
+
+        // Untrusted peer (127.0.0.2 is not in TRUSTED_PROXY_IPS) spoofing X-Forwarded-For still hits per-IP cap.
+        trustedSockets.push(await openWs(trustedFixture.url, {
+            localAddress: '127.0.0.2',
+            headers: { 'x-forwarded-for': '198.51.100.1' },
+        }));
+        trustedSockets.push(await openWs(trustedFixture.url, {
+            localAddress: '127.0.0.2',
+            headers: { 'x-forwarded-for': '198.51.100.2' },
+        }));
+        await assert.rejects(
+            openWs(trustedFixture.url, {
+                localAddress: '127.0.0.2',
+                headers: { 'x-forwarded-for': '198.51.100.3' },
+            }),
+            (err) => err.statusCode === 429,
+            'untrusted peer spoofing X-Forwarded-For must still hit per-IP cap',
+        );
+    } finally {
+        await Promise.all(trustedSockets.map(closeWs));
+        await trustedFixture.close();
+    }
+
+    // (b) Default fail-closed mode (TRUST_PROXY unset/false): even loopback peer spoofing X-Forwarded-For hits cap.
+    const defaultFixture = await startProxyFixture({
+        env: {
+            MAX_WS_CONNECTIONS: '10',
+            MAX_WS_CONNECTIONS_PER_IP: '2',
+        },
+    });
+    const defaultSockets = [];
+    try {
+        defaultSockets.push(await openWs(defaultFixture.url, {
+            localAddress: '127.0.0.1',
+            headers: { 'x-forwarded-for': '198.51.100.11' },
+        }));
+        defaultSockets.push(await openWs(defaultFixture.url, {
+            localAddress: '127.0.0.1',
+            headers: { 'x-forwarded-for': '198.51.100.12' },
+        }));
+        await assert.rejects(
+            openWs(defaultFixture.url, {
+                localAddress: '127.0.0.1',
+                headers: { 'x-forwarded-for': '198.51.100.13' },
+            }),
+            (err) => err.statusCode === 429,
+            'with TRUST_PROXY disabled, spoofing X-Forwarded-For must not bypass per-IP cap',
+        );
+    } finally {
+        await Promise.all(defaultSockets.map(closeWs));
+        await defaultFixture.close();
+    }
+
+    console.log('PASS P0 #3c: trusted-proxy X-Forwarded-For isolates clients while blocking untrusted spoofing');
+}
+
 async function main() {
     await testWsNonObjectPayloadsDoNotCrash();
     await testMalformedHttpPathsAndHostHeader();
     await testWsConnectionCaps();
+    await testWsTrustedProxyIpResolution();
     await testWalletSubscriptionCaps();
     console.log('PASS all wallet-proxy P0 crash & resource cap regressions');
 }

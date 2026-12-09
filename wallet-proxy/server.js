@@ -665,6 +665,8 @@ const NAVSWAP_IDEMPOTENCY_STORE_DEFAULT_PATH = path.join(
 const MAX_WS_MESSAGE_BYTES = 1024 * 1024;
 const MAX_WS_CONNECTIONS = parseBoundedPositiveIntegerEnv('MAX_WS_CONNECTIONS', 256, 65_536);
 const MAX_WS_CONNECTIONS_PER_IP = parseBoundedPositiveIntegerEnv('MAX_WS_CONNECTIONS_PER_IP', 32, 4096);
+const TRUST_PROXY = parseBooleanEnv('TRUST_PROXY', false);
+const TRUSTED_PROXY_IPS = parseTrustedProxyIps(TRUST_PROXY, process.env.TRUST_PROXY_IPS);
 const MAX_HTTP_BODY_BYTES = parseBoundedPositiveIntegerEnv(
     'WALLET_PROXY_MAX_HTTP_BODY_BYTES',
     16 * 1024 * 1024,
@@ -1467,8 +1469,60 @@ function parseHttpRequestUrl(rawUrl) {
     }
 }
 
+function normalizeIpAddress(value) {
+    let raw = String(value || '').trim().toLowerCase();
+    if (!raw) return '';
+    if (raw.startsWith('[') && raw.endsWith(']')) {
+        raw = raw.slice(1, -1);
+    }
+    return raw.startsWith('::ffff:') ? raw.slice('::ffff:'.length) : raw;
+}
+
+function parseTrustedProxyIps(trustProxy, rawList) {
+    const trusted = new Set();
+    if (trustProxy) {
+        trusted.add('127.0.0.1');
+        trusted.add('::1');
+    }
+    const entries = String(rawList || '')
+        .split(',')
+        .map((part) => normalizeIpAddress(part))
+        .filter(Boolean);
+    for (const entry of entries) {
+        if (net.isIP(entry) === 0) {
+            throw new Error(`TRUST_PROXY_IPS contains invalid IP address: ${entry}`);
+        }
+        trusted.add(entry);
+    }
+    return trusted;
+}
+
 function normalizedRemoteIp(socket) {
-    return String(socket?.remoteAddress || 'unknown').replace(/^::ffff:/, '');
+    return normalizeIpAddress(socket?.remoteAddress) || 'unknown';
+}
+
+// Resolve the WebSocket client IP for per-IP connection capping. X-Forwarded-For
+// is ONLY consulted when the direct TCP peer is an explicitly trusted proxy
+// (loopback when TRUST_PROXY=true, or listed in TRUST_PROXY_IPS), taking the
+// rightmost non-trusted valid IP hop so clients cannot spoof left-side hops.
+function resolveWsClientIp(req, trustedProxyIps = TRUSTED_PROXY_IPS) {
+    const peerIp = normalizedRemoteIp(req?.socket);
+    if (!trustedProxyIps || trustedProxyIps.size === 0 || !trustedProxyIps.has(peerIp)) {
+        return peerIp;
+    }
+    const rawHeader = req?.headers?.['x-forwarded-for'];
+    const headerValue = Array.isArray(rawHeader) ? rawHeader.join(',') : String(rawHeader || '');
+    if (!headerValue.trim()) return peerIp;
+    const hops = headerValue
+        .split(',')
+        .map((part) => normalizeIpAddress(part))
+        .filter(Boolean);
+    for (let i = hops.length - 1; i >= 0; i -= 1) {
+        const candidate = hops[i];
+        if (trustedProxyIps.has(candidate)) continue;
+        return net.isIP(candidate) !== 0 ? candidate : peerIp;
+    }
+    return peerIp;
 }
 
 function safeWsSend(ws, payload) {
@@ -1542,8 +1596,8 @@ server.on('upgrade', (req, socket, head) => {
             return;
         }
         if (socket.destroyed) return;
-        const remoteIp = normalizedRemoteIp(socket);
-        const ipConnections = activeWsConnectionsByIp.get(remoteIp) || 0;
+        const clientIp = resolveWsClientIp(req);
+        const ipConnections = activeWsConnectionsByIp.get(clientIp) || 0;
         if (activeWsConnections >= MAX_WS_CONNECTIONS || ipConnections >= MAX_WS_CONNECTIONS_PER_IP) {
             socket.write(
                 'HTTP/1.1 429 Too Many Requests\r\n'
@@ -1558,12 +1612,12 @@ server.on('upgrade', (req, socket, head) => {
             if (slotReleased) return;
             slotReleased = true;
             activeWsConnections = Math.max(0, activeWsConnections - 1);
-            const current = (activeWsConnectionsByIp.get(remoteIp) || 1) - 1;
-            if (current > 0) activeWsConnectionsByIp.set(remoteIp, current);
-            else activeWsConnectionsByIp.delete(remoteIp);
+            const current = (activeWsConnectionsByIp.get(clientIp) || 1) - 1;
+            if (current > 0) activeWsConnectionsByIp.set(clientIp, current);
+            else activeWsConnectionsByIp.delete(clientIp);
         };
         activeWsConnections += 1;
-        activeWsConnectionsByIp.set(remoteIp, ipConnections + 1);
+        activeWsConnectionsByIp.set(clientIp, ipConnections + 1);
         socket.once('close', releaseWsSlot);
         try {
             wss.handleUpgrade(req, socket, head, (ws) => {
@@ -2197,6 +2251,8 @@ module.exports = {
     MAX_WALLET_SUBSCRIPTIONS_PER_WS,
     MAX_WS_CONNECTIONS,
     MAX_WS_CONNECTIONS_PER_IP,
+    TRUST_PROXY,
+    TRUSTED_PROXY_IPS,
     RPC_FLEET,
     RPC_FLEET_CONFIGURED,
     RPC_HOST,
@@ -2307,10 +2363,12 @@ module.exports = {
     navswapCapabilities,
     vaultBridgeRelayConfig,
     parseHttpRequestUrl,
+    parseTrustedProxyIps,
     parseRpcFleet,
     parseProxyApiTokens,
     parseListenHost,
     resolveRpcTarget,
+    resolveWsClientIp,
     rpcForwardLine,
     rpcTcpRequest,
     startFastpayRouteWarmup,
