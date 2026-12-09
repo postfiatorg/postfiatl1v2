@@ -196,6 +196,128 @@ fn arc_finality_refuses_settled_blocks_outside_the_pinned_validator_set() {
 }
 
 #[test]
+fn arc_finality_admits_every_deposit_of_a_block_that_rotates_the_validator_set() {
+    let bootstrap = corrected_arc_bootstrap();
+    let set_a = bootstrap.validator_set_commitment.clone();
+    let set_b = "f1".repeat(32);
+    assert_ne!(set_a, set_b);
+
+    // Deposit #1 of block N rotates the validator set A -> B.
+    let mut first = corrected_arc_public_values();
+    assert_eq!(first.validator_set_commitment_in, set_a);
+    first.validator_set_commitment_out = set_b.clone();
+    let mut state = bootstrap.clone();
+    state.verify_and_admit(&first).expect("deposit #1 advances and rotates");
+    assert_eq!(state.validator_set_commitment, set_b);
+    assert_eq!(
+        state.latest_block_validator_set_commitment_in.as_deref(),
+        Some(set_a.as_str())
+    );
+    let pinned = state.clone();
+
+    // Deposit #2 of the same block carries the same A -> B transition.
+    let mut second = first.clone();
+    second.deposit_id = "f2".repeat(32);
+    second.deposit_nonce = "f3".repeat(32);
+    assert!(state.clone().verify_and_advance(&second).is_err());
+    state.verify_and_admit(&second).expect("deposit #2 of the rotating block");
+    assert_eq!(state, pinned, "the pinned state does not move");
+
+    // Only the pinned block's exact transition is admitted at its height.
+    let mut claims_new_set = second.clone();
+    claims_new_set.validator_set_commitment_in = set_b.clone();
+    assert!(state.verify_and_admit(&claims_new_set).is_err());
+    let mut foreign_set = second.clone();
+    foreign_set.validator_set_commitment_in = "f4".repeat(32);
+    assert!(state.verify_and_admit(&foreign_set).is_err());
+    let mut other_output = second.clone();
+    other_output.validator_set_commitment_out = set_a.clone();
+    assert!(state.verify_and_admit(&other_output).is_err());
+    let mut other_block = second.clone();
+    other_block.arc_block_hash = "f5".repeat(32);
+    assert!(state.verify_and_admit(&other_block).is_err());
+    // An older block signed by the replaced set stays outside the epoch.
+    let mut older = second.clone();
+    older.arc_block_height -= 1;
+    older.arc_block_hash = "f6".repeat(32);
+    assert!(state.verify_and_admit(&older).is_err());
+    assert_eq!(state, pinned);
+
+    // The next block is signed by B and replaces the recorded input set.
+    let mut next = second.clone();
+    next.arc_block_height += 1;
+    next.arc_block_hash = "f7".repeat(32);
+    next.validator_set_commitment_in = set_b.clone();
+    next.validator_set_commitment_out = set_b.clone();
+    state.verify_and_admit(&next).expect("next block under the new set");
+    assert_eq!(
+        state.latest_block_validator_set_commitment_in.as_deref(),
+        Some(set_b.as_str())
+    );
+    assert!(state.verify_and_admit(&second).is_err());
+}
+
+#[test]
+fn arc_finality_input_set_record_leaves_historical_states_unchanged() {
+    let bootstrap = corrected_arc_bootstrap();
+    assert_eq!(bootstrap.latest_block_validator_set_commitment_in, None);
+    let json = serde_json::to_string(&bootstrap).expect("encode");
+    assert!(!json.contains("latest_block_validator_set_commitment_in"));
+
+    // The historical rule never records the input set.
+    let values = corrected_arc_public_values();
+    let mut historical = bootstrap.clone();
+    historical.verify_and_advance(&values).expect("advance");
+    assert_eq!(historical.latest_block_validator_set_commitment_in, None);
+
+    let mut admitted = bootstrap.clone();
+    admitted.verify_and_admit(&values).expect("advance");
+    assert!(admitted.latest_block_validator_set_commitment_in.is_some());
+    assert_ne!(
+        admitted.state_commitment_bytes().expect("commitment"),
+        historical.state_commitment_bytes().expect("commitment"),
+        "the recorded input set is part of the state commitment"
+    );
+    let decoded: PfUsdcArcFinalityStateV1 =
+        serde_json::from_str(&serde_json::to_string(&admitted).expect("encode")).expect("decode");
+    assert_eq!(decoded, admitted);
+    let mut malformed = admitted.clone();
+    malformed.latest_block_validator_set_commitment_in = Some("zz".to_string());
+    assert!(malformed.validate().is_err());
+}
+
+#[test]
+fn arc_finality_rechecks_only_the_route_of_a_previously_admitted_deposit() {
+    let first = corrected_arc_public_values();
+    let mut state = corrected_arc_bootstrap();
+    state.verify_and_admit(&first).expect("admitted under set A");
+
+    // A later block rotates the validator set A -> B.
+    let mut rotation = first.clone();
+    rotation.deposit_id = "a3".repeat(32);
+    rotation.arc_block_height += 9;
+    rotation.arc_block_hash = "a4".repeat(32);
+    rotation.validator_set_commitment_out = "a5".repeat(32);
+    state.verify_and_admit(&rotation).expect("rotation");
+    let pinned = state.clone();
+
+    assert!(
+        state.clone().verify_and_admit(&first).is_err(),
+        "as a new deposit the proof is outside the active validator set"
+    );
+    state
+        .verify_previously_admitted(&first)
+        .expect("the admitted deposit keeps its route binding");
+    let mut wrong_route = first.clone();
+    wrong_route.route_id = "00".repeat(32);
+    assert!(state.verify_previously_admitted(&wrong_route).is_err());
+    let mut wrong_vault = first.clone();
+    wrong_vault.vault_address = format!("0x{}", "11".repeat(20));
+    assert!(state.verify_previously_admitted(&wrong_vault).is_err());
+    assert_eq!(state, pinned);
+}
+
+#[test]
 fn vault_bridge_deposit_liveness_gate_is_one_way_and_earliest_wins() {
     let kind = GOVERNANCE_KIND_VAULT_BRIDGE_DEPOSIT_LIVENESS_V1_ACTIVATION_HEIGHT;
     let mut governance = GovernanceState::new(1);

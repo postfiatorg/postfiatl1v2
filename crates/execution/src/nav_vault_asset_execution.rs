@@ -1527,12 +1527,50 @@ fn apply_vault_bridge_deposit_propose_with_genesis(
                     })?
                     .clone();
                 if deposit_liveness_active {
-                    state.verify_and_admit(&values)
-                } else {
-                    state.verify_and_advance(&values)
+                    // An Arc proof binds the route and the `deposit_id`, not
+                    // the NAV asset, and Arc records carry no source
+                    // nullifier. The deposit is therefore single-use across
+                    // every asset of the route; only the asset that holds the
+                    // record may renew it (handled above).
+                    if ledger.vault_bridge_deposits.iter().any(|record| {
+                        record.asset_id != operation.asset_id
+                            && record.evidence.deposit_id == operation.evidence.deposit_id
+                            && (record.policy_hash == operation.policy_hash
+                                || record.evidence.route_binding
+                                    == operation.evidence.route_binding
+                                || record.evidence.source_domain() == source_domain)
+                    }) {
+                        return Err((
+                            "duplicate_vault_bridge_deposit_id",
+                            "Arc deposit_id is already proposed for another asset of this route"
+                                .to_string(),
+                        ));
+                    }
                 }
-                .map_err(|error| ("pfusdc_arc_finality_state_rejected", error))?;
-                advanced_arc_finality = Some(state);
+                // A renewal that resubmits the public values this record was
+                // admitted with was already checked against the validator set
+                // pinned at that time. That set may have rotated since, so the
+                // proof is only re-bound to the route and finality stays put.
+                let previously_admitted = renewed_index.is_some_and(|index| {
+                    let record = &ledger.vault_bridge_deposits[index];
+                    record.policy_hash == operation.policy_hash
+                        && record.source_proof_kind == operation.source_proof_kind
+                        && record.source_public_values_hash
+                            == operation.source_public_values_hash
+                });
+                if previously_admitted {
+                    state
+                        .verify_previously_admitted(&values)
+                        .map_err(|error| ("pfusdc_arc_finality_state_rejected", error))?;
+                } else {
+                    if deposit_liveness_active {
+                        state.verify_and_admit(&values)
+                    } else {
+                        state.verify_and_advance(&values)
+                    }
+                    .map_err(|error| ("pfusdc_arc_finality_state_rejected", error))?;
+                    advanced_arc_finality = Some(state);
+                }
             }
             VerifiedIngressPublicValues::Ethereum(values) => {
                 let state = postfiat_types::PfUsdcBeaconFinalityStateV1::advance_for_deposit(

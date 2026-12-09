@@ -2258,6 +2258,157 @@ fn arc_expired_unclaimed_deposit_is_renewed_with_its_real_proof_from_the_livenes
 }
 
 #[test]
+fn arc_deposit_is_single_use_across_assets_sharing_the_arc_route() {
+    let (genesis, mut ledger, operation) = arc_real_proof_propose_fixture();
+    let liveness = AssetExecutionCompatibility::strict()
+        .with_vault_bridge_deposit_liveness_v1_activation_height(Some(10));
+    // A second NAV asset governed by the same Arc route profile.
+    let original = ledger.nav_assets[0].clone();
+    let other_asset_id = "b7".repeat(48);
+    let other_asset = NavTrackedAsset::new(
+        other_asset_id.clone(),
+        original.issuer.clone(),
+        original.issuer.clone(),
+        original.proof_profile.clone(),
+        "USDC_ATOMS",
+        original.issuer.clone(),
+    )
+    .expect("second Arc NAV asset");
+    ledger.nav_assets.push(other_asset);
+    let mut other = operation.clone();
+    other.asset_id = other_asset_id;
+
+    // On its own the second asset can take the deposit: the proof binds the
+    // route, not the asset.
+    apply_vault_bridge_deposit_propose_with_genesis(
+        &genesis,
+        &mut ledger.clone(),
+        &other,
+        10,
+        liveness,
+    )
+    .expect("the route proof is valid for either asset");
+
+    apply_vault_bridge_deposit_propose_with_genesis(&genesis, &mut ledger, &operation, 10, liveness)
+        .expect("first asset records the deposit");
+    let before = ledger.clone();
+    let err = apply_vault_bridge_deposit_propose_with_genesis(
+        &genesis,
+        &mut ledger,
+        &other,
+        11,
+        liveness,
+    )
+    .expect_err("second asset replays the same Arc deposit");
+    assert_eq!(err.0, "duplicate_vault_bridge_deposit_id");
+    assert_eq!(ledger, before);
+
+    // Expiry does not release the deposit to another asset.
+    let expired_height = operation.expires_at_height + 1;
+    let mut other_renewal = other.clone();
+    other_renewal.expires_at_height = expired_height + 1_000;
+    let err = apply_vault_bridge_deposit_propose_with_genesis(
+        &genesis,
+        &mut ledger,
+        &other_renewal,
+        expired_height,
+        liveness,
+    )
+    .expect_err("another asset cannot take over an expired deposit");
+    assert_eq!(err.0, "duplicate_vault_bridge_deposit_id");
+    assert_eq!(ledger, before);
+
+    // The original asset renews its own expired record.
+    let mut renewal = operation.clone();
+    renewal.expires_at_height = expired_height + 1_000;
+    apply_vault_bridge_deposit_propose_with_genesis(
+        &genesis,
+        &mut ledger,
+        &renewal,
+        expired_height,
+        liveness,
+    )
+    .expect("renewal on the original asset");
+    assert_eq!(ledger.vault_bridge_deposits.len(), 1);
+    assert_eq!(ledger.vault_bridge_deposits[0].asset_id, operation.asset_id);
+    assert_eq!(ledger.vault_bridge_deposits[0].submitted_at_height, expired_height);
+    let err = apply_vault_bridge_deposit_propose_with_genesis(
+        &genesis,
+        &mut ledger,
+        &other_renewal,
+        expired_height + 1,
+        liveness,
+    )
+    .expect_err("still single-use after the renewal");
+    assert_eq!(err.0, "duplicate_vault_bridge_deposit_id");
+    assert_eq!(ledger.vault_bridge_deposits.len(), 1);
+}
+
+#[test]
+fn arc_expired_deposit_is_renewed_after_a_later_validator_set_rotation() {
+    let (genesis, mut ledger, operation) = arc_real_proof_propose_fixture();
+    let liveness = AssetExecutionCompatibility::strict()
+        .with_vault_bridge_deposit_liveness_v1_activation_height(Some(10));
+    apply_vault_bridge_deposit_propose_with_genesis(&genesis, &mut ledger, &operation, 10, liveness)
+        .expect("admitted under validator set A");
+    let set_a = ledger.arc_finality_states[0].validator_set_commitment.clone();
+
+    // A later Arc block rotated the validator set A -> B.
+    let state = &mut ledger.arc_finality_states[0];
+    state.latest_block_height += 40;
+    state.latest_block_hash = "e4".repeat(32);
+    state.validator_set_commitment = "e5".repeat(32);
+    state.latest_block_validator_set_commitment_in = Some(set_a);
+    let rotated_finality = ledger.arc_finality_states[0].clone();
+
+    let expired_height = operation.expires_at_height + 1;
+    let mut renewal = operation.clone();
+    renewal.expires_at_height = expired_height + 1_000;
+
+    // Without the admitted record the same proof is outside the active set.
+    let mut never_admitted = ledger.clone();
+    never_admitted.vault_bridge_deposits.clear();
+    let err = apply_vault_bridge_deposit_propose_with_genesis(
+        &genesis,
+        &mut never_admitted,
+        &renewal,
+        expired_height,
+        liveness,
+    )
+    .expect_err("a new deposit signed by the replaced validator set");
+    assert_eq!(err.0, "pfusdc_arc_finality_state_rejected");
+
+    // Neither expired nor past the snapshot age: still a duplicate.
+    let err = apply_vault_bridge_deposit_propose_with_genesis(
+        &genesis,
+        &mut ledger.clone(),
+        &renewal,
+        11,
+        liveness,
+    )
+    .expect_err("live record is not renewable");
+    assert_eq!(err.0, "duplicate_vault_bridge_deposit_id");
+
+    apply_vault_bridge_deposit_propose_with_genesis(
+        &genesis,
+        &mut ledger,
+        &renewal,
+        expired_height,
+        liveness,
+    )
+    .expect("the admitted deposit is renewed after the rotation");
+    assert_eq!(ledger.vault_bridge_deposits.len(), 1);
+    let renewed = &ledger.vault_bridge_deposits[0];
+    assert_eq!(renewed.submitted_at_height, expired_height);
+    assert_eq!(renewed.expires_at_height, expired_height + 1_000);
+    assert_eq!(renewed.status, VAULT_BRIDGE_DEPOSIT_STATUS_PENDING);
+    assert_eq!(
+        ledger.arc_finality_states[0], rotated_finality,
+        "a renewal never moves the pinned finality"
+    );
+}
+
+#[test]
 fn arc_ingress_real_groth16_fixture_verifies_and_rejects_mutations() {
     let route: postfiat_types::VaultBridgeRouteProfileV1 = serde_json::from_slice(include_bytes!(
         "../../../docs/evidence/arc-mvp-20260828/route-profile.corrected.json"
