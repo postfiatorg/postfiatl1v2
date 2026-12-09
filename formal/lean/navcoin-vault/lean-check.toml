@@ -1,7 +1,14 @@
 # Manifest read by scripts/check-lean-formal-proofs. Pins every theorem type
 # and every transitively referenced package-local definition in this package.
 # Refresh: scripts/check-lean-formal-proofs --print-theorems formal/lean/navcoin-vault
+allow = []
 executables = ["navcoin_vault_check"]
+
+# Gate 12: SHA-256 of modeled Rust source files at baseline commit 9119f856e (cade001b2 + PR #368).
+[sources]
+"crates/execution/src/b23_facility.rs" = "6e27ddc1437f4b778d028c3329bf52eff75759d14034ed0b5a8e97b908096418"
+"crates/execution/src/market_policy.rs" = "9103b3607f4582d59aca3c66da69ec183f71a0289646c32eca4989e4ed814b42"
+"crates/execution/src/nav_vault_asset_execution.rs" = "0e5b250b551fbb77f07855178cc0f5144c1e0639807eaff0840918a7139d8b9d"
 
 [theorems]
 "NavcoinVault.AssocMap.allPosVals_credit" = "9da1b41ffc074d4bd365788a8f696b0295bb5e3f76ea8fb77ab3734ab31a86cd"
