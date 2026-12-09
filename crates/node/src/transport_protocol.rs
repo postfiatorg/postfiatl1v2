@@ -244,7 +244,13 @@ pub(super) fn sign_transport_envelope_auth(
     // `rpc-serve --finality-signer-socket` signs its envelopes through the
     // signer process too; it never reads the data directory's key file.
     if let Some(socket_signer) = postfiat_node::registered_validator_signer_for_data_dir(data_dir) {
-        return sign_transport_envelope_auth_with(data_dir, topology, signer, frame, &*socket_signer);
+        return sign_transport_envelope_auth_with(
+            data_dir,
+            topology,
+            signer,
+            frame,
+            &*socket_signer,
+        );
     }
     let key_path = data_dir.join(VALIDATOR_KEYS_FILE);
     postfiat_node::refuse_key_file_in_socket_mode(&key_path).map_err(|error| error.to_string())?;
@@ -364,10 +370,24 @@ pub(super) fn validate_transport_auth_for_reader(
         },
     )? {
         let scheme = postfiat_types::validator_profile::EMERGENCY;
-        if auth.algorithm_id != scheme.algorithm_id() || auth.public_key_hex != expected { return Err("transport link identity mismatch".into()); }
-        let public = decode_transport_hex("link identity", &expected, Some(scheme.public_key_len()))?;
-        let signature = decode_transport_hex("link signature", &auth.signature_hex, Some(scheme.signature_len()))?;
-        return postfiat_crypto_provider::signature::verify(scheme, &public, postfiat_types::validator_profile::LINK_ENVELOPE_CONTEXT, &transport_auth_message(topology, frame)?, &signature).map_err(|_| "transport link signature mismatch".into());
+        if auth.algorithm_id != scheme.algorithm_id() || auth.public_key_hex != expected {
+            return Err("transport link identity mismatch".into());
+        }
+        let public =
+            decode_transport_hex("link identity", &expected, Some(scheme.public_key_len()))?;
+        let signature = decode_transport_hex(
+            "link signature",
+            &auth.signature_hex,
+            Some(scheme.signature_len()),
+        )?;
+        return postfiat_crypto_provider::signature::verify(
+            scheme,
+            &public,
+            postfiat_types::validator_profile::LINK_ENVELOPE_CONTEXT,
+            &transport_auth_message(topology, frame)?,
+            &signature,
+        )
+        .map_err(|_| "transport link signature mismatch".into());
     }
     if auth.algorithm_id != ML_DSA_65_ALGORITHM {
         return Err(format!(
@@ -528,9 +548,10 @@ pub(super) fn validate_transport_health_request(
         || envelope.frame.to.as_deref() != Some(local_status.node_id.as_str())
         || topology.peer(&envelope.frame.from).is_none()
         || envelope.nonce.len() != 96
-        || !envelope.nonce.bytes().all(|byte| {
-            byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()
-        })
+        || !envelope
+            .nonce
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
     {
         return Err("transport health request has invalid canonical fields".to_string());
     }
@@ -560,8 +581,7 @@ pub(super) fn validate_transport_health_response(
         || response.frame.to.as_deref() != Some(local_status.node_id.as_str())
         || response.request_message_id != request.frame.message_id
         || response.nonce != request.nonce
-        || response.capabilities
-            != vec![TRANSPORT_REMOTE_PROPOSAL_CAPABILITY.to_string()]
+        || response.capabilities != vec![TRANSPORT_REMOTE_PROPOSAL_CAPABILITY.to_string()]
     {
         return Err("transport health response has invalid request binding".to_string());
     }
@@ -583,12 +603,7 @@ pub(super) fn validate_transport_health_response(
     ) {
         return Err("transport health response payload binding mismatch".to_string());
     }
-    validate_transport_envelope_auth(
-        Some(&response.auth),
-        data_dir,
-        topology,
-        &response.frame,
-    )
+    validate_transport_envelope_auth(Some(&response.auth), data_dir, topology, &response.frame)
 }
 
 pub(super) fn transport_auth_message(
@@ -940,9 +955,8 @@ pub(super) fn read_transport_line_from<R: std::io::Read>(
             "{context} missing newline terminator"
         )));
     }
-    String::from_utf8(bytes).map_err(|error| {
-        TransportLineReadError::Other(format!("{context} was not UTF-8: {error}"))
-    })
+    String::from_utf8(bytes)
+        .map_err(|error| TransportLineReadError::Other(format!("{context} was not UTF-8: {error}")))
 }
 
 pub(super) fn read_transport_line(stream: &TcpStream, context: &str) -> Result<String, String> {
@@ -955,7 +969,11 @@ pub(super) fn read_rpc_line<R: BufRead>(reader: &mut R, context: &str) -> Result
     read_rpc_line_bounded(reader, context, MAX_RPC_REQUEST_BYTES)
 }
 
-pub(super) fn read_rpc_line_bounded<R: BufRead>(reader: &mut R, context: &str, max_bytes: usize) -> Result<String, String> {
+pub(super) fn read_rpc_line_bounded<R: BufRead>(
+    reader: &mut R,
+    context: &str,
+    max_bytes: usize,
+) -> Result<String, String> {
     let mut bytes = Vec::new();
     let max_line_bytes = max_bytes as u64 + 1;
     let limit = max_line_bytes + 1;
@@ -967,9 +985,7 @@ pub(super) fn read_rpc_line_bounded<R: BufRead>(reader: &mut R, context: &str, m
         return Err(format!("{context} returned empty frame"));
     }
     if bytes.len() as u64 > max_line_bytes {
-        return Err(format!(
-            "{context} exceeded {max_bytes} request bytes"
-        ));
+        return Err(format!("{context} exceeded {max_bytes} request bytes"));
     }
     if !bytes.ends_with(b"\n") {
         return Err(format!("{context} missing newline terminator"));
@@ -1147,23 +1163,224 @@ pub(super) fn transport_validator_rejection(
     })
 }
 
+/// Reads only the `schema` field of a transport line, without building a JSON
+/// tree (`json_top_level_fields`). Messages match the earlier full
+/// `serde_json::Value` read: a line that is not one JSON value is a parse
+/// failure; one that is not an object, has no `schema` or a schema that is not
+/// a string is missing a string schema.
 pub(super) fn transport_envelope_schema(line: &str) -> Result<String, String> {
     if line.trim().is_empty() {
         return Err("transport envelope was empty".to_string());
     }
-    let value = serde_json::from_str::<serde_json::Value>(line)
+    let [schema] = json_top_level_fields(line, ["schema"])
         .map_err(|error| format!("transport envelope parse failed: {error}"))?;
-    let schema = value
-        .get("schema")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| "transport envelope is missing string schema".to_string())?;
+    let JsonScalar::Str(schema) = schema else {
+        return Err("transport envelope is missing string schema".to_string());
+    };
     if schema.trim().is_empty() {
         return Err("transport envelope schema is empty".to_string());
     }
     if schema.len() > TRANSPORT_KIND_BYTES {
         return Err("transport envelope schema exceeds length limit".to_string());
     }
-    Ok(schema.to_string())
+    Ok(schema)
+}
+
+/// A top-level field read by `json_top_level_fields`: a string, an unsigned
+/// integer (what `Value::as_u64` accepts), or anything else, including absent.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum JsonScalar {
+    Str(String),
+    U64(u64),
+    Other,
+}
+
+/// Reads the named fields of a top-level JSON object and checks the whole text
+/// is one valid JSON value. Every other value is skipped with `StrictDiscard`,
+/// which validates exactly as a `serde_json::Value` read does (same accept or
+/// refuse decision, same error text) without building a tree: this read keeps
+/// only the wanted fields and serde_json's scratch buffer, plus, under
+/// `arbitrary_precision`, one number literal at a time. A repeated key keeps
+/// its last value, as `serde_json::Value` does; a text that is not an object
+/// yields `Other` for every field. For the serde_json private marker keys
+/// (`$serde_json::private::RawValue`, or `$serde_json::private::Number` under
+/// `arbitrary_precision`), a literal marker key as the first key of an object
+/// is read as an ordinary key, so such an object can be accepted or read
+/// differently than by `Value`; no node writes one.
+///
+/// Only this read and the pre-signature validity checks are bounded this way.
+/// The typed envelope parse that follows still builds structures larger than
+/// the text (`#[serde(flatten)]` and untagged consensus v2 types,
+/// `Vec<Option<ConsensusV2QcRef>>`, `Vec<String>`); checking the signature
+/// before that parse is a later change.
+pub(super) fn json_top_level_fields<const N: usize>(
+    text: &str,
+    names: [&str; N],
+) -> Result<[JsonScalar; N], serde_json::Error> {
+    use serde::de::DeserializeSeed as _;
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    let fields = TopLevelFields(names).deserialize(&mut deserializer)?;
+    deserializer.end()?;
+    Ok(fields)
+}
+
+struct TopLevelFields<'a, const N: usize>([&'a str; N]);
+
+impl<'de, const N: usize> serde::de::DeserializeSeed<'de> for TopLevelFields<'_, N> {
+    type Value = [JsonScalar; N];
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+/// Implements the non-object visits of a skipping visitor: scalars give
+/// `$other`, sequences are drained without storing their elements.
+macro_rules! skip_non_object_visits {
+    ($value:ty, $other:expr) => {
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<$value, E> {
+            Ok($other)
+        }
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<$value, E> {
+            Ok($other)
+        }
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<$value, E> {
+            Ok($other)
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<$value, E> {
+            Ok($other)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<$value, A::Error> {
+            while seq.next_element::<StrictDiscard>()?.is_some() {}
+            Ok($other)
+        }
+    };
+}
+
+impl<'de, const N: usize> serde::de::Visitor<'de> for TopLevelFields<'_, N> {
+    type Value = [JsonScalar; N];
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("a JSON value")
+    }
+    skip_non_object_visits!([JsonScalar; N], std::array::from_fn(|_| JsonScalar::Other));
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(std::array::from_fn(|_| JsonScalar::Other))
+    }
+    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(std::array::from_fn(|_| JsonScalar::Other))
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut fields = std::array::from_fn(|_| JsonScalar::Other);
+        while let Some(index) = map.next_key_seed(FieldIndex(&self.0))? {
+            match index {
+                Some(index) => fields[index] = map.next_value::<JsonScalar>()?,
+                None => {
+                    map.next_value::<StrictDiscard>()?;
+                }
+            }
+        }
+        Ok(fields)
+    }
+}
+
+/// Any JSON value, validated and dropped. Unlike `serde::de::IgnoredAny`
+/// (serde_json's `ignore_value`), it goes through `deserialize_any`, so strings
+/// and keys are checked for lone surrogates, numbers are parsed as a `Value`
+/// read parses them, nesting counts against the recursion limit and malformed
+/// sequences and maps fail with the same errors as a `serde_json::Value` read.
+pub(super) struct StrictDiscard;
+
+impl<'de> serde::Deserialize<'de> for StrictDiscard {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(StrictDiscard)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for StrictDiscard {
+    type Value = StrictDiscard;
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("any valid JSON value")
+    }
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self, A::Error> {
+        while seq.next_element::<StrictDiscard>()?.is_some() {}
+        Ok(self)
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self, A::Error> {
+        while map.next_key::<StrictDiscard>()?.is_some() {
+            map.next_value::<StrictDiscard>()?;
+        }
+        Ok(self)
+    }
+}
+
+/// An object key, compared with the wanted names without being stored.
+struct FieldIndex<'a, 'b>(&'a [&'b str]);
+
+impl<'de> serde::de::DeserializeSeed<'de> for FieldIndex<'_, '_> {
+    type Value = Option<usize>;
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl serde::de::Visitor<'_> for FieldIndex<'_, '_> {
+    type Value = Option<usize>;
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("an object key")
+    }
+    fn visit_str<E: serde::de::Error>(self, key: &str) -> Result<Option<usize>, E> {
+        Ok(self.0.iter().position(|name| *name == key))
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for JsonScalar {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ScalarVisitor;
+        impl<'de> serde::de::Visitor<'de> for ScalarVisitor {
+            type Value = JsonScalar;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a JSON value")
+            }
+            skip_non_object_visits!(JsonScalar, JsonScalar::Other);
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<JsonScalar, E> {
+                Ok(JsonScalar::U64(value))
+            }
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<JsonScalar, E> {
+                Ok(JsonScalar::Str(value.to_owned()))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<JsonScalar, A::Error> {
+                while map.next_entry::<StrictDiscard, StrictDiscard>()?.is_some() {}
+                Ok(JsonScalar::Other)
+            }
+        }
+        deserializer.deserialize_any(ScalarVisitor)
+    }
 }
 
 pub(super) fn parse_transport_hello(line: &str) -> Result<TransportHello, String> {
@@ -1492,10 +1709,10 @@ pub(super) fn validate_transport_batch_envelope(
             transport_text(&envelope.frame.from, TRANSPORT_KIND_BYTES)
         ));
     }
-    serde_json::from_str::<serde_json::Value>(&envelope.payload_json)
+    serde_json::from_str::<StrictDiscard>(&envelope.payload_json)
         .map_err(|error| format!("transport batch payload is not valid JSON: {error}"))?;
     if let Some(certificate_json) = envelope.certificate_json.as_ref() {
-        serde_json::from_str::<serde_json::Value>(certificate_json)
+        serde_json::from_str::<StrictDiscard>(certificate_json)
             .map_err(|error| format!("transport batch certificate is not valid JSON: {error}"))?;
     }
     let domain = network_domain_from_topology(topology);
@@ -1572,18 +1789,29 @@ pub(super) fn validate_transport_batch_ack(
     if ack.already_applied {
         let certified = ack.certified_state.as_ref().unwrap_or(&ack.state);
         let certificate: BlockCertificateFile = serde_json::from_str(
-            envelope.certificate_json.as_deref().ok_or("duplicate ack requires a certificate")?,
-        ).map_err(|e| format!("duplicate ack certificate: {e}"))?;
+            envelope
+                .certificate_json
+                .as_deref()
+                .ok_or("duplicate ack requires a certificate")?,
+        )
+        .map_err(|e| format!("duplicate ack certificate: {e}"))?;
         if certified.block_height != certificate.block_height
             || (certified.block_height == ack.state.block_height
                 && (certified.block_tip_hash != ack.state.block_tip_hash
                     || certified.state_root != ack.state.state_root))
-            || certificate.block_hash.as_ref().is_some_and(|hash| hash != &certified.block_tip_hash)
-            || certificate.consensus_v2_commit.as_ref().is_some_and(|commit| {
-                let block = &commit.proposal.block;
-                block.height != certified.block_height || block.block_id != certified.block_tip_hash
-                    || block.state_root != certified.state_root
-            })
+            || certificate
+                .block_hash
+                .as_ref()
+                .is_some_and(|hash| hash != &certified.block_tip_hash)
+            || certificate
+                .consensus_v2_commit
+                .as_ref()
+                .is_some_and(|commit| {
+                    let block = &commit.proposal.block;
+                    block.height != certified.block_height
+                        || block.block_id != certified.block_tip_hash
+                        || block.state_root != certified.state_root
+                })
         {
             return Err("duplicate ack conflicts with certified height/hash/root".into());
         }
@@ -1637,19 +1865,28 @@ pub(super) fn validate_transport_block_vote_request(
             transport_text(&envelope.batch_kind, TRANSPORT_KIND_BYTES)
         ));
     }
-    serde_json::from_str::<serde_json::Value>(&envelope.batch_json).map_err(|error| {
+    // Checked before the signature: read without building a JSON tree.
+    serde_json::from_str::<StrictDiscard>(&envelope.batch_json).map_err(|error| {
         format!("transport block vote request batch is not valid JSON: {error}")
     })?;
-    let proposal =
-        serde_json::from_str::<serde_json::Value>(&envelope.proposal_json).map_err(|error| {
-            format!("transport block vote request proposal is not valid JSON: {error}")
-        })?;
+    let [proposal_height, proposal_view, proposal_kind] = json_top_level_fields(
+        &envelope.proposal_json,
+        ["block_height", "view", "batch_kind"],
+    )
+    .map_err(|error| format!("transport block vote request proposal is not valid JSON: {error}"))?;
     if let Some(timeout_certificate_json) = envelope.timeout_certificate_json.as_ref() {
-        serde_json::from_str::<serde_json::Value>(timeout_certificate_json).map_err(|error| {
+        serde_json::from_str::<StrictDiscard>(timeout_certificate_json).map_err(|error| {
             format!("transport block vote request timeout certificate is not valid JSON: {error}")
         })?;
     }
-    let (proposal_height, proposal_view) = proposal_height_view(&proposal)?;
+    let JsonScalar::U64(proposal_height) = proposal_height else {
+        return Err(
+            "transport block vote request proposal is missing numeric block_height".to_string(),
+        );
+    };
+    let JsonScalar::U64(proposal_view) = proposal_view else {
+        return Err("transport block vote request proposal is missing numeric view".to_string());
+    };
     if proposal_height != envelope.block_height {
         return Err(format!(
             "transport block vote request proposal height {proposal_height} does not match envelope height {}",
@@ -1662,12 +1899,11 @@ pub(super) fn validate_transport_block_vote_request(
             envelope.view
         ));
     }
-    let proposal_kind = proposal
-        .get("batch_kind")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| {
-            "transport block vote request proposal is missing string batch_kind".to_string()
-        })?;
+    let JsonScalar::Str(proposal_kind) = proposal_kind else {
+        return Err(
+            "transport block vote request proposal is missing string batch_kind".to_string(),
+        );
+    };
     if proposal_kind != envelope.batch_kind {
         return Err(format!(
             "transport block vote request proposal batch kind `{proposal_kind}` does not match envelope kind `{}`",
@@ -1735,7 +1971,9 @@ pub(super) fn validate_transport_block_proposal_request(
         || envelope.required_parent.block_hash != local_status.block_tip_hash
         || envelope.required_parent.state_root != local_status.state_root
     {
-        return Err("transport block proposal request parent does not match local state".to_string());
+        return Err(
+            "transport block proposal request parent does not match local state".to_string(),
+        );
     }
     if !is_supported_transport_batch_kind(&envelope.batch_kind) {
         return Err(format!(
@@ -1743,11 +1981,11 @@ pub(super) fn validate_transport_block_proposal_request(
             transport_text(&envelope.batch_kind, TRANSPORT_KIND_BYTES)
         ));
     }
-    serde_json::from_str::<serde_json::Value>(&envelope.batch_json).map_err(|error| {
+    serde_json::from_str::<StrictDiscard>(&envelope.batch_json).map_err(|error| {
         format!("transport block proposal request batch is not valid JSON: {error}")
     })?;
     if let Some(timeout_certificate_json) = envelope.timeout_certificate_json.as_ref() {
-        serde_json::from_str::<serde_json::Value>(timeout_certificate_json).map_err(|error| {
+        serde_json::from_str::<StrictDiscard>(timeout_certificate_json).map_err(|error| {
             format!(
                 "transport block proposal request timeout certificate is not valid JSON: {error}"
             )
@@ -1783,12 +2021,7 @@ pub(super) fn validate_transport_block_proposal_request(
             "transport block proposal request payload hash or message id mismatch".to_string(),
         );
     }
-    validate_transport_envelope_auth(
-        Some(&envelope.auth),
-        data_dir,
-        topology,
-        &envelope.frame,
-    )
+    validate_transport_envelope_auth(Some(&envelope.auth), data_dir, topology, &envelope.frame)
 }
 
 pub(super) fn validate_transport_block_proposal_response(
@@ -1819,9 +2052,7 @@ pub(super) fn validate_transport_block_proposal_response(
     let mut unsigned_response = response.proposal.clone();
     unsigned_response.signature = None;
     if unsigned_response != request.expected_proposal {
-        return Err(
-            "transport block proposal response differs from expected proposal".to_string(),
-        );
+        return Err("transport block proposal response differs from expected proposal".to_string());
     }
     let signature = response
         .proposal
@@ -1848,12 +2079,7 @@ pub(super) fn validate_transport_block_proposal_response(
     ) {
         return Err("transport block proposal response payload binding mismatch".to_string());
     }
-    validate_transport_envelope_auth(
-        Some(&response.auth),
-        data_dir,
-        topology,
-        &response.frame,
-    )
+    validate_transport_envelope_auth(Some(&response.auth), data_dir, topology, &response.frame)
 }
 
 pub(super) fn validate_signed_proposal_policy(
@@ -1958,9 +2184,7 @@ pub(super) fn validate_transport_block_vote_response(
         (Some(_), Some(_)) => {
             return Err("transport consensus v2 response vote target mismatch".to_string())
         }
-        (Some(_), None) => {
-            return Err("transport consensus v2 response omitted vote".to_string())
-        }
+        (Some(_), None) => return Err("transport consensus v2 response omitted vote".to_string()),
         (None, Some(_)) => {
             return Err("transport response carried unsolicited consensus v2 vote".to_string())
         }
@@ -2013,9 +2237,7 @@ pub(super) fn transport_batch_ack(
     let accepted_count = receipts.iter().filter(|receipt| receipt.accepted).count() as u64;
     let receipt_count = receipts.len() as u64;
     let state = transport_hello(topology, state_after);
-    let transactional_work = storage_work
-        .as_ref()
-        .and_then(|work| work.transactional);
+    let transactional_work = storage_work.as_ref().and_then(|work| work.transactional);
     TransportBatchAck {
         schema: TRANSPORT_BATCH_ACK_SCHEMA.to_string(),
         topology_id: topology.topology_id.clone(),
@@ -2078,7 +2300,9 @@ pub(super) fn transport_batch_apply_error_ack(
     state_after: &StatusReport,
     error: &str,
 ) -> Result<TransportBatchAck, String> {
-    if !transport_apply_error_is_duplicate_batch(error) && !is_ordered_batch_duplicate(error, envelope)? {
+    if !transport_apply_error_is_duplicate_batch(error)
+        && !is_ordered_batch_duplicate(error, envelope)?
+    {
         return Err(format!("transport batch service apply failed: {error}"));
     }
     transport_already_applied_ack(data_dir, topology, from, envelope, state_after).map_err(
@@ -2099,7 +2323,9 @@ pub(super) fn transport_pre_apply_error(detail: String) -> String {
         && (detail.ends_with("` conflicts with certified height/hash")
             || detail.ends_with("` conflicts with current height/root"));
     if content_conflict {
-        format!("transport batch service apply failed: {CERTIFIED_SEND_DUPLICATE_CONFLICT}: {detail}")
+        format!(
+            "transport batch service apply failed: {CERTIFIED_SEND_DUPLICATE_CONFLICT}: {detail}"
+        )
     } else {
         format!("transport batch service apply failed: {detail}")
     }
@@ -2387,9 +2613,9 @@ pub(super) fn transport_already_applied_ack(
     }
     let mut accepted_count = 0;
     for receipt_id in &block.receipt_ids {
-        let accepted = outcomes.get(receipt_id.as_str()).ok_or_else(|| {
-            format!("already-applied receipt `{receipt_id}` is missing")
-        })?;
+        let accepted = outcomes
+            .get(receipt_id.as_str())
+            .ok_or_else(|| format!("already-applied receipt `{receipt_id}` is missing"))?;
         accepted_count += u64::from(*accepted);
     }
     let certified_state = TransportHello {
@@ -2666,8 +2892,11 @@ mod transport_cli_tests {
         );
         let error = read_bounded_transport_text(&file, 9, "input").expect_err("over cap");
         assert!(error.contains("too large"), "{error}");
-        std::fs::write(&file, vec![b' '; MAX_TRANSPORT_LOCAL_JSON_BYTES as usize + 1])
-            .expect("write oversized json");
+        std::fs::write(
+            &file,
+            vec![b' '; MAX_TRANSPORT_LOCAL_JSON_BYTES as usize + 1],
+        )
+        .expect("write oversized json");
         let error = read_transport_json_file::<serde_json::Value>(&file, "registry")
             .expect_err("oversized registry");
         assert!(error.contains("too large"), "{error}");
@@ -2747,14 +2976,9 @@ mod transport_cli_tests {
     fn authenticated_health_exchange_binds_nonce_route_state_and_signers() {
         let data_dir = unique_transport_protocol_test_dir("health");
         std::fs::create_dir_all(&data_dir).expect("create health test directory");
-        let validator_0 =
-            postfiat_crypto_provider::ml_dsa_65_keygen_from_seed(&[41_u8; 32]);
-        let validator_1 =
-            postfiat_crypto_provider::ml_dsa_65_keygen_from_seed(&[42_u8; 32]);
-        let records = [
-            ("validator-0", &validator_0),
-            ("validator-1", &validator_1),
-        ];
+        let validator_0 = postfiat_crypto_provider::ml_dsa_65_keygen_from_seed(&[41_u8; 32]);
+        let validator_1 = postfiat_crypto_provider::ml_dsa_65_keygen_from_seed(&[42_u8; 32]);
+        let records = [("validator-0", &validator_0), ("validator-1", &validator_1)];
         let key_file = serde_json::json!({
             "validators": records
                 .iter()
@@ -2804,9 +3028,8 @@ mod transport_cli_tests {
         let client_status = test_status("validator-0");
         let target_status = test_status("validator-1");
         let nonce = "ab".repeat(48);
-        let request_payload =
-            transport_health_request_payload(&topology.topology_id, &nonce)
-                .expect("health request payload");
+        let request_payload = transport_health_request_payload(&topology.topology_id, &nonce)
+            .expect("health request payload");
         let request_frame = frame_message(
             &network_domain_from_topology(&topology),
             "validator-0",
@@ -2818,23 +3041,13 @@ mod transport_cli_tests {
         let request = TransportHealthRequestEnvelope {
             schema: TRANSPORT_HEALTH_REQUEST_SCHEMA.to_string(),
             topology_id: topology.topology_id.clone(),
-            auth: sign_transport_envelope_auth(
-                &data_dir,
-                &topology,
-                "validator-0",
-                &request_frame,
-            )
-            .expect("sign health request"),
+            auth: sign_transport_envelope_auth(&data_dir, &topology, "validator-0", &request_frame)
+                .expect("sign health request"),
             frame: request_frame,
             nonce: nonce.clone(),
         };
-        validate_transport_health_request(
-            &request,
-            &data_dir,
-            &topology,
-            &target_status,
-        )
-        .expect("validate authenticated health request");
+        validate_transport_health_request(&request, &data_dir, &topology, &target_status)
+            .expect("validate authenticated health request");
 
         let state = transport_hello(&topology, &target_status);
         let capabilities = vec![TRANSPORT_REMOTE_PROPOSAL_CAPABILITY.to_string()];
@@ -3073,13 +3286,24 @@ mod transport_cli_tests {
                 let listener = TcpListener::bind(("127.0.0.1", 0))
                     .map_err(|error| format!("test listener bind failed: {error}"))?;
                 drop(listener);
-                Err::<TcpListener, String>("test listener nonblocking configuration failed".to_string())
+                Err::<TcpListener, String>(
+                    "test listener nonblocking configuration failed".to_string(),
+                )
             },
-            |_| write_transport_ready_file(&ready_file, &serde_json::json!({ "ready": true }), "test transport"),
+            |_| {
+                write_transport_ready_file(
+                    &ready_file,
+                    &serde_json::json!({ "ready": true }),
+                    "test transport",
+                )
+            },
         )
         .expect_err("listener mode failure must precede ready report");
         assert!(error.contains("nonblocking configuration"), "{error}");
-        assert!(!ready_file.exists(), "listener mode failure must leave no ready file");
+        assert!(
+            !ready_file.exists(),
+            "listener mode failure must leave no ready file"
+        );
     }
 
     #[test]
@@ -3256,13 +3480,8 @@ mod transport_cli_tests {
         let vote_targets = vec!["validator-1".to_string(), "validator-2".to_string()];
         let unresolved = BTreeSet::new();
 
-        let targets = certified_send_targets_for_round(
-            &status,
-            &vote_targets,
-            &unresolved,
-            false,
-            true,
-        );
+        let targets =
+            certified_send_targets_for_round(&status, &vote_targets, &unresolved, false, true);
 
         assert_eq!(
             targets,
@@ -3302,13 +3521,8 @@ mod transport_cli_tests {
         let vote_targets = vec!["validator-1".to_string(), "validator-2".to_string()];
         let unresolved = BTreeSet::from(["validator-2".to_string()]);
 
-        let targets = certified_send_targets_for_round(
-            &status,
-            &vote_targets,
-            &unresolved,
-            false,
-            false,
-        );
+        let targets =
+            certified_send_targets_for_round(&status, &vote_targets, &unresolved, false, false);
 
         assert_eq!(targets, vec!["validator-1".to_string()]);
     }
@@ -3319,13 +3533,8 @@ mod transport_cli_tests {
         let vote_targets = vec!["validator-1".to_string(), "validator-2".to_string()];
         let unresolved = BTreeSet::from(["validator-2".to_string()]);
 
-        let targets = certified_send_targets_for_round(
-            &status,
-            &vote_targets,
-            &unresolved,
-            false,
-            true,
-        );
+        let targets =
+            certified_send_targets_for_round(&status, &vote_targets, &unresolved, false, true);
 
         assert_eq!(targets, vote_targets);
     }
@@ -3485,10 +3694,14 @@ mod transport_cli_tests {
         // Exact error emitted by TransactionalStore::next_ordered_history_commitment
         // after the first delivery committed but its acknowledgement was lost.
         let error = "storage_duplicate_record: ordered batch `batch-1` already exists";
-        assert!(!error.contains("already applied"), "old handler missed this replay");
+        assert!(
+            !error.contains("already applied"),
+            "old handler missed this replay"
+        );
         assert!(transport_apply_error_is_duplicate_batch(error));
-        let ack = transport_already_applied_ack(&root, &topology, "validator-0", &envelope, &status)
-            .expect("matching durable history must acknowledge redelivery");
+        let ack =
+            transport_already_applied_ack(&root, &topology, "validator-0", &envelope, &status)
+                .expect("matching durable history must acknowledge redelivery");
         assert!(ack.applied && ack.already_applied);
         assert_eq!((ack.receipt_count, ack.accepted_count), (1, 1));
         let mut conflicting = envelope;
@@ -3496,15 +3709,26 @@ mod transport_cli_tests {
             serde_json::from_str(conflicting.certificate_json.as_ref().unwrap()).unwrap();
         certificate["block_hash"] = serde_json::json!("99".repeat(48));
         conflicting.certificate_json = Some(certificate.to_string());
-        assert!(transport_already_applied_ack(&root, &topology, "validator-0", &conflicting, &status).is_err());
+        assert!(transport_already_applied_ack(
+            &root,
+            &topology,
+            "validator-0",
+            &conflicting,
+            &status
+        )
+        .is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn transport_duplicate_certified_batch_does_not_mask_other_storage_failures() {
-        assert!(transport_apply_error_is_duplicate_batch("batch `x` already applied"));
+        assert!(transport_apply_error_is_duplicate_batch(
+            "batch `x` already applied"
+        ));
         // Bounded store form, crates/storage/src/ordered_history.rs.
-        assert!(transport_apply_error_is_duplicate_batch("ordered batch 'x' already exists"));
+        assert!(transport_apply_error_is_duplicate_batch(
+            "ordered batch 'x' already exists"
+        ));
         for error in [
             "ordered batch '' already exists",
             "ordered batch 'x' already exists out of order",
@@ -3521,20 +3745,16 @@ mod transport_cli_tests {
     #[test]
     fn transport_duplicate_requires_exact_batch_and_certificate() {
         let (dir, topology, status, mut env) = already_applied_test_fixture(10);
-        assert!(
-            is_ordered_batch_duplicate(
-                "storage_duplicate_record: ordered batch `batch-1` already exists",
-                &env
-            )
-            .unwrap()
-        );
-        assert!(
-            !is_ordered_batch_duplicate(
-                "storage_duplicate_record: ordered batch `batch-10` already exists",
-                &env
-            )
-            .unwrap()
-        );
+        assert!(is_ordered_batch_duplicate(
+            "storage_duplicate_record: ordered batch `batch-1` already exists",
+            &env
+        )
+        .unwrap());
+        assert!(!is_ordered_batch_duplicate(
+            "storage_duplicate_record: ordered batch `batch-10` already exists",
+            &env
+        )
+        .unwrap());
         let cert: serde_json::Value =
             serde_json::from_str(env.certificate_json.as_ref().unwrap()).unwrap();
         for field in ["certificate_id", "block_hash", "genesis_hash"] {
@@ -3574,7 +3794,14 @@ mod transport_cli_tests {
         assert!(ack.applied && ack.already_applied);
         let mut conflict = ack.clone();
         conflict.certified_state.as_mut().unwrap().block_tip_hash = "different".into();
-        assert!(validate_transport_batch_ack(&conflict, &topology, &sender, "validator-0", &envelope).is_err());
+        assert!(validate_transport_batch_ack(
+            &conflict,
+            &topology,
+            &sender,
+            "validator-0",
+            &envelope
+        )
+        .is_err());
         for field in ["block_tip_hash", "state_root", "node_id"] {
             let mut changed = rejection.clone();
             changed["state"][field] = "other".into();
@@ -3685,14 +3912,26 @@ mod transport_cli_tests {
     fn transport_duplicate_with_another_certificate_schema_is_a_conflict() {
         let duplicate = "storage_duplicate_record: ordered batch `batch-1` already exists";
         let (root, topology, status, mut envelope) = already_applied_test_fixture(10);
-        transport_batch_apply_error_ack(&root, &topology, "validator-0", &envelope, &status, duplicate)
-            .expect("the identical block with the supported schema is acknowledged");
+        transport_batch_apply_error_ack(
+            &root,
+            &topology,
+            "validator-0",
+            &envelope,
+            &status,
+            duplicate,
+        )
+        .expect("the identical block with the supported schema is acknowledged");
         let mut certificate: serde_json::Value =
             serde_json::from_str(envelope.certificate_json.as_deref().unwrap()).unwrap();
         certificate["schema"] = serde_json::json!("postfiat.block_certificate.v2");
         envelope.certificate_json = Some(certificate.to_string());
         let error = transport_batch_apply_error_ack(
-            &root, &topology, "validator-0", &envelope, &status, duplicate,
+            &root,
+            &topology,
+            "validator-0",
+            &envelope,
+            &status,
+            duplicate,
         )
         .expect_err("a redelivery with another schema is not acknowledged");
         assert!(
@@ -3714,22 +3953,40 @@ mod transport_cli_tests {
         let (root, topology, status, envelope) = already_applied_test_fixture(10);
         for _restart in 0..2 {
             let ack = transport_batch_apply_error_ack(
-                &root, &topology, "validator-0", &envelope, &status, duplicate,
+                &root,
+                &topology,
+                "validator-0",
+                &envelope,
+                &status,
+                duplicate,
             )
             .expect("a duplicate of the identical block is an idempotent success");
             assert!(ack.applied && ack.already_applied);
             assert_eq!(ack.certified_state.as_ref().unwrap().block_height, 10);
         }
         let error = transport_batch_apply_error_ack(
-            &root, &topology, "validator-0", &envelope, &status, "execution failed: bad nonce",
+            &root,
+            &topology,
+            "validator-0",
+            &envelope,
+            &status,
+            "execution failed: bad nonce",
         )
         .expect_err("other apply errors stay errors");
-        assert_eq!(error, "transport batch service apply failed: execution failed: bad nonce");
+        assert_eq!(
+            error,
+            "transport batch service apply failed: execution failed: bad nonce"
+        );
         std::fs::remove_dir_all(root).unwrap();
 
         let (root, topology, status, envelope) = already_applied_test_fixture(11);
         let error = transport_batch_apply_error_ack(
-            &root, &topology, "validator-0", &envelope, &status, duplicate,
+            &root,
+            &topology,
+            "validator-0",
+            &envelope,
+            &status,
+            duplicate,
         )
         .expect_err("a duplicate key with different content is not applied");
         assert!(
@@ -3750,7 +4007,8 @@ mod transport_cli_tests {
     #[test]
     fn a_pre_apply_redelivery_labels_only_a_content_conflict() {
         let prefix = "transport batch service apply failed: ";
-        let conflict = format!("{prefix}{CERTIFIED_SEND_DUPLICATE_CONFLICT}: already-applied batch `batch-1`");
+        let conflict =
+            format!("{prefix}{CERTIFIED_SEND_DUPLICATE_CONFLICT}: already-applied batch `batch-1`");
         let reject = |root: &Path, status: &StatusReport, envelope: &TransportBatchEnvelope| {
             let topology = test_topology("127.0.0.1");
             transport_already_applied_ack(root, &topology, "validator-0", envelope, status)
@@ -3791,7 +4049,9 @@ mod transport_cli_tests {
         let (root, _, status, envelope) = already_applied_test_fixture(11);
         assert_eq!(
             reject(&root, &status, &envelope),
-            format!("{prefix}certified delivery conflicts with certified height/hash: missing block 11")
+            format!(
+                "{prefix}certified delivery conflicts with certified height/hash: missing block 11"
+            )
         );
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -3817,18 +4077,19 @@ mod transport_cli_tests {
         store.write_receipts(&receipts).unwrap();
         for height in [10, 12] {
             status.block_height = height;
-            let ack = transport_already_applied_ack(
-                &root, &topology, "validator-0", &envelope, &status,
-            )
-            .unwrap();
-            assert_eq!((ack.receipt_count, ack.accepted_count, ack.rejected_count), (2, 1, 1));
+            let ack =
+                transport_already_applied_ack(&root, &topology, "validator-0", &envelope, &status)
+                    .unwrap();
+            assert_eq!(
+                (ack.receipt_count, ack.accepted_count, ack.rejected_count),
+                (2, 1, 1)
+            );
         }
         receipts[0].accepted = false;
         store.write_receipts(&receipts).unwrap();
-        let ack = transport_already_applied_ack(
-            &root, &topology, "validator-0", &envelope, &status,
-        )
-        .unwrap();
+        let ack =
+            transport_already_applied_ack(&root, &topology, "validator-0", &envelope, &status)
+                .unwrap();
         assert_eq!((ack.accepted_count, ack.rejected_count), (0, 2));
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -3839,36 +4100,45 @@ mod transport_cli_tests {
         let store = postfiat_storage::NodeStore::new(&root);
         let mut receipts = store.read_receipts().unwrap();
         store.write_receipts(&[]).unwrap();
-        assert!(transport_already_applied_ack(
-            &root, &topology, "validator-0", &envelope, &status,
-        ).is_err(), "missing receipt outcomes must not become success counts");
+        assert!(
+            transport_already_applied_ack(&root, &topology, "validator-0", &envelope, &status,)
+                .is_err(),
+            "missing receipt outcomes must not become success counts"
+        );
         receipts.push(receipts[0].clone());
         store.write_receipts(&receipts).unwrap();
-        let ack = transport_already_applied_ack(
-            &root, &topology, "validator-0", &envelope, &status,
-        ).unwrap();
-        assert_eq!(ack.accepted_count, 1, "duplicate evidence is not another transaction");
+        let ack =
+            transport_already_applied_ack(&root, &topology, "validator-0", &envelope, &status)
+                .unwrap();
+        assert_eq!(
+            ack.accepted_count, 1,
+            "duplicate evidence is not another transaction"
+        );
         receipts[1].accepted = false;
         store.write_receipts(&receipts).unwrap();
-        assert!(transport_already_applied_ack(
-            &root, &topology, "validator-0", &envelope, &status,
-        ).is_err(), "conflicting outcomes cannot be guessed");
+        assert!(
+            transport_already_applied_ack(&root, &topology, "validator-0", &envelope, &status,)
+                .is_err(),
+            "conflicting outcomes cannot be guessed"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn burn6_nod_batch_ack_rejects_inconsistent_or_overflowing_counts() {
         let (root, topology, status, envelope) = already_applied_test_fixture(10);
-        let mut ack = transport_already_applied_ack(
-            &root, &topology, "validator-0", &envelope, &status,
-        ).unwrap();
+        let mut ack =
+            transport_already_applied_ack(&root, &topology, "validator-0", &envelope, &status)
+                .unwrap();
         let sender = test_status("validator-1");
         for (accepted, rejected) in [(0, 0), (1, 1), (u64::MAX, 2)] {
             ack.accepted_count = accepted;
             ack.rejected_count = rejected;
-            assert!(validate_transport_batch_ack(
-                &ack, &topology, &sender, "validator-0", &envelope,
-            ).is_err(), "invalid counts {accepted}/{rejected} must fail");
+            assert!(
+                validate_transport_batch_ack(&ack, &topology, &sender, "validator-0", &envelope,)
+                    .is_err(),
+                "invalid counts {accepted}/{rejected} must fail"
+            );
         }
         ack.accepted_count = 0;
         ack.rejected_count = 1;
@@ -3931,20 +4201,18 @@ mod transport_cli_tests {
         let batch = outbox.join("batch-id.batch.json");
         let certificate = root.join("certificate.json");
         std::fs::write(&batch, b"{\"batch\":1}\n").expect("write batch fixture");
-        std::fs::write(&certificate, b"{\"certificate\":1}\n")
-            .expect("write certificate fixture");
+        std::fs::write(&certificate, b"{\"certificate\":1}\n").expect("write certificate fixture");
 
-        let published =
-            publish_processed_batch_commit(&batch, &certificate, Some(&processed))
-                .expect("publish local certified commit");
+        let published = publish_processed_batch_commit(&batch, &certificate, Some(&processed))
+            .expect("publish local certified commit");
         let processed_batch = processed.join("batch-id.batch.json");
         let processed_certificate = processed.join("batch-id.certificate.json");
         let processed_batch_display = processed_batch.display().to_string();
-        assert_eq!(
-            published.as_deref(),
-            Some(processed_batch_display.as_str())
+        assert_eq!(published.as_deref(), Some(processed_batch_display.as_str()));
+        assert!(
+            batch.exists(),
+            "certified sends still need the outbox source"
         );
-        assert!(batch.exists(), "certified sends still need the outbox source");
         assert_eq!(
             std::fs::read(&processed_certificate).expect("read processed certificate"),
             b"{\"certificate\":1}\n"
@@ -3956,23 +4224,20 @@ mod transport_cli_tests {
 
         publish_processed_batch_commit(&batch, &certificate, Some(&processed))
             .expect("matching replay is idempotent");
-        std::fs::write(&certificate, b"{\"certificate\":2}\n")
-            .expect("tamper certificate fixture");
+        std::fs::write(&certificate, b"{\"certificate\":2}\n").expect("tamper certificate fixture");
         let error = publish_processed_batch_commit(&batch, &certificate, Some(&processed))
             .expect_err("conflicting certificate replay must fail");
         assert!(error.contains("different bytes"), "{error}");
 
         std::fs::write(&certificate, b"{\"certificate\":1}\n")
             .expect("restore certificate fixture");
-        assert!(
-            recover_published_committed_batch_sources(
-                &root,
-                &root.join("missing-topology.json"),
-                &outbox,
-                Some(&processed),
-            )
-            .expect("recover published commit after restart")
-        );
+        assert!(recover_published_committed_batch_sources(
+            &root,
+            &root.join("missing-topology.json"),
+            &outbox,
+            Some(&processed),
+        )
+        .expect("recover published commit after restart"));
         assert!(
             !batch.exists(),
             "restart recovery removes the delivered outbox source"
@@ -4031,7 +4296,8 @@ mod transport_cli_tests {
 
     #[test]
     fn certified_send_job_survives_data_directory_relocation() {
-        let root = unique_transport_test_ready_file("durable-job-relocation").with_extension("data");
+        let root =
+            unique_transport_test_ready_file("durable-job-relocation").with_extension("data");
         std::fs::create_dir_all(&root).expect("create relocation root");
         let batch = root.join("batch-source.json");
         let certificate = root.join("certificate-source.json");
@@ -4403,7 +4669,9 @@ mod transport_cli_tests {
                 let env = parse_transport_batch_envelope(&frame).unwrap();
                 let id = delivery_batch_id(&env).unwrap();
                 let mut state = replay.state.clone();
-                if conflict { state.block_tip_hash = "wrong".into(); }
+                if conflict {
+                    state.block_tip_hash = "wrong".into();
+                }
                 write_json_line(&mut legacy, &serde_json::json!({
                     "schema": "postfiat-transport-validator-serve-rejection-v1",
                     "topology_id": server_topology.topology_id, "node_id": state.node_id,
@@ -4424,12 +4692,23 @@ mod transport_cli_tests {
             0,
         )
         .unwrap();
-        let legacy_send = || transport_batch_send_with_retries(
-            data_dir.clone(), topology_file.clone(), DEFAULT_NODE_ID.to_owned(), None,
-            batch_file.clone(), Some(artifact_dir.join("block-certificate.json")), 5_000, 0, 0,
-        );
+        let legacy_send = || {
+            transport_batch_send_with_retries(
+                data_dir.clone(),
+                topology_file.clone(),
+                DEFAULT_NODE_ID.to_owned(),
+                None,
+                batch_file.clone(),
+                Some(artifact_dir.join("block-certificate.json")),
+                5_000,
+                0,
+                0,
+            )
+        };
         assert!(legacy_send().unwrap().ack.already_applied);
-        assert!(legacy_send().unwrap_err().contains("conflicts with finalized hash/root"));
+        assert!(legacy_send()
+            .unwrap_err()
+            .contains("conflicts with finalized hash/root"));
         server.join().unwrap();
         assert_eq!(sent.attempts, 2);
         assert!(sent.ack.already_applied && sent.ack.accepted_count == 1);
