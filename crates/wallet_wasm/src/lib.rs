@@ -1277,6 +1277,23 @@ pub fn wallet_decode_npub(npub: &str) -> Result<String, JsValue> {
     unified_kdf::decode_npub(npub).map_err(|e| JsValue::from_str(&e))
 }
 
+/// Derive the canonical Contract C1 §4.3 32-byte X-Wing message-key seed (64 lowercase hex)
+/// from 32-byte master entropy hex using `HKDF-SHA256(salt = chain_id, info = "postfiat-l1-v2/message-key/v1")`.
+#[wasm_bindgen]
+pub fn wallet_derive_c1_message_key_seed(
+    master_entropy_hex: String,
+    chain_id: &str,
+) -> Result<String, JsValue> {
+    let master_entropy_hex = Zeroizing::new(master_entropy_hex);
+    let entropy = Zeroizing::new(
+        postfiat_crypto_provider::hex_to_bytes(&master_entropy_hex)
+            .map_err(|e| JsValue::from_str(&format!("master_entropy hex decode: {e}")))?,
+    );
+    let seed = unified_kdf::derive_c1_message_key_seed(entropy.as_slice(), chain_id)
+        .map_err(|e| JsValue::from_str(&e))?;
+    Ok(bytes_to_hex(seed.as_slice()))
+}
+
 // --- Pillar 4 NFT signing ---
 
 /// Compute the deterministic on-chain SHA3-384 `nft_id` for `(chain_id, issuer, collection_id, serial)`.

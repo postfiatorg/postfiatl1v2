@@ -7,7 +7,7 @@ use k256::schnorr::SigningKey as SchnorrSigningKey;
 use postfiat_crypto_provider::{bytes_to_hex, hash_bytes, hex_to_bytes};
 use postfiat_rpc_sdk::{wallet_backup_from_master_seed, wallet_identity_from_backup};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha384, Sha512};
+use sha2::{Digest as _, Sha256, Sha384, Sha512};
 use sha3::{
     digest::{ExtendableOutput as _, Update as _, XofReader as _},
     Shake256,
@@ -35,6 +35,8 @@ pub const ML_DSA_BIP39_DEFAULT_CHAIN_ID: &str = "postfiat-wan-devnet-2";
 pub const ML_DSA_BIP39_DEFAULT_PROFILE: &str = "postfiat-controlled-testnet-v1";
 pub const ML_DSA_BIP39_DEFAULT_PATH: &str = "m/44'/1'/0'/0/0";
 
+const SHA256_BLOCK_LEN: usize = 64;
+const SHA256_OUTPUT_LEN: usize = 32;
 const SHA384_BLOCK_LEN: usize = 128;
 const SHA384_OUTPUT_LEN: usize = 48;
 const SHA512_BLOCK_LEN: usize = 128;
@@ -42,6 +44,52 @@ const SHA512_OUTPUT_LEN: usize = 64;
 const BIP39_PBKDF2_ROUNDS: u32 = 2048;
 
 const BECH32_CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+
+/// RFC 2104 HMAC-SHA-256 with zeroized key pad buffers.
+fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> Zeroizing<[u8; SHA256_OUTPUT_LEN]> {
+    let mut key_block = Zeroizing::new([0u8; SHA256_BLOCK_LEN]);
+    if key.len() > SHA256_BLOCK_LEN {
+        let hashed = Zeroizing::new(<[u8; SHA256_OUTPUT_LEN]>::from(Sha256::digest(key)));
+        key_block[..SHA256_OUTPUT_LEN].copy_from_slice(hashed.as_slice());
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = Zeroizing::new([0x36u8; SHA256_BLOCK_LEN]);
+    let mut opad = Zeroizing::new([0x5cu8; SHA256_BLOCK_LEN]);
+    for i in 0..SHA256_BLOCK_LEN {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(ipad.as_slice());
+    for part in parts {
+        inner.update(part);
+    }
+    let inner_digest = Zeroizing::new(<[u8; SHA256_OUTPUT_LEN]>::from(inner.finalize()));
+
+    let mut outer = Sha256::new();
+    outer.update(opad.as_slice());
+    outer.update(inner_digest.as_slice());
+    Zeroizing::new(<[u8; SHA256_OUTPUT_LEN]>::from(outer.finalize()))
+}
+
+/// Canonical Contract C1 §4.3 32-byte X-Wing message-key seed derivation:
+/// `HKDF-SHA256(ikm = master_entropy, salt = chain_id_utf8, info = "postfiat-l1-v2/message-key/v1", L = 32)`.
+pub fn derive_c1_message_key_seed(
+    master_entropy: &[u8],
+    chain_id: &str,
+) -> Result<Zeroizing<[u8; 32]>, String> {
+    if master_entropy.len() != 32 {
+        return Err("master_entropy must be 32 bytes".to_string());
+    }
+    if chain_id.is_empty() || chain_id.len() > 255 {
+        return Err("invalid chain_id".to_string());
+    }
+    let prk = hmac_sha256(chain_id.as_bytes(), &[master_entropy]);
+    Ok(hmac_sha256(prk.as_slice(), &[ROLE_MESSAGE_KEY, &[1u8]]))
+}
 
 /// RFC 2104 HMAC-SHA-384 with zeroized key pad buffers.
 pub(crate) fn hmac_sha384(key: &[u8], parts: &[&[u8]]) -> Zeroizing<[u8; SHA384_OUTPUT_LEN]> {

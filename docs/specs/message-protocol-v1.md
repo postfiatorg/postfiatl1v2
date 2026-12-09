@@ -68,9 +68,9 @@ Therefore `postfiat.message.v1.Envelope` wraps `header_bytes`,
 
 - Verifiers MUST first check the IPFS CIDv1 `raw` SHA-256 digest over the exact
   received `Envelope` bytes.
-- Verifiers MUST verify the ML-DSA-65 signature over the exact raw byte fields
-  `header_bytes`, `encryption_header_bytes`, and `body_bytes` BEFORE decoding
-  any nested protobuf or JSON message.
+- Verifiers MUST verify the ML-DSA-65 or Option D ML-DSA-87 signature over the
+  exact raw byte fields `header_bytes`, `encryption_header_bytes`, and
+  `body_bytes` BEFORE decoding any nested protobuf or JSON message.
 - Verifiers MUST NEVER re-serialize a decoded protobuf message in order to
   recompute a signature preimage, CID, or on-chain `metadata_hash`.
 
@@ -189,10 +189,13 @@ kinds starting at `CONTENT_KIND_GOVERNANCE = 12`, `CONTENT_KIND_NFT = 13`, and
 
 ## 4. `pf.message.v1` Envelope Signing & Post-Quantum Encryption
 
-### 4.1 Raw-Byte ML-DSA-65 Signing Preimage
+### 4.1 Raw-Byte ML-DSA-65 & Option D ML-DSA-87 Signing Preimage
 
-`Envelope.signature` is an ML-DSA-65 (FIPS 204) signature produced by the
-sender's `postfiatl1v2` account key over the exact length-prefixed raw bytes:
+`Envelope.signature` is a FIPS 204 pure-mode (empty context `""`) ML-DSA-65
+(`SIGNATURE_ALGORITHM_ML_DSA_65 = 1`, legacy `pf<40-hex>` accounts) or
+ML-DSA-87 (`SIGNATURE_ALGORITHM_ML_DSA_87 = 2`, Option D `pf<64-hex>` accounts
+using an appointed everyday key) signature over the exact length-prefixed raw
+bytes:
 
 ```text
 signing_preimage =
@@ -207,17 +210,32 @@ Normative production cryptographic sizes:
 
 | Artifact | Algorithm | Exact byte length |
 |---|---|---:|
-| `Envelope.sender_pubkey` | ML-DSA-65 public key | `1952` |
-| `Envelope.signature` | ML-DSA-65 signature | `3309` |
+| `Envelope.sender_pubkey` | ML-DSA-65 public key (legacy) | `1952` |
+| `Envelope.signature` | ML-DSA-65 signature (legacy) | `3309` |
+| `Envelope.sender_pubkey` | ML-DSA-87 public key (Option D everyday key) | `2592` |
+| `Envelope.signature` | ML-DSA-87 signature (Option D everyday key) | `4627` |
 | `MessageKeyBinding.xwing_public_key` | X-Wing (ML-KEM-768 `1184` \|\| X25519 `32`) | `1216` |
 | `RecipientWrap.xwing_ciphertext` | X-Wing (ML-KEM-768 `1088` \|\| X25519 `32`) | `1120` |
 | `XWingEncryptionHeader.aead_nonce` / `wrap_nonce` | XChaCha20-Poly1305 nonce | `24` |
 | `RecipientWrap.wrapped_cek` | 32B CEK + 16B Poly1305 tag | `48` |
 
+Option D (`pf<64-hex>`) sender-key binding rules:
+- When `Envelope.signature_algorithm == SIGNATURE_ALGORITHM_ML_DSA_87 (2)`,
+  `MessageHeader.sender_account` MUST be a canonical 66-character Option D root
+  address (`pf<64-lowercase-hex>`), and `MessageHeader.sender_key_epoch` carries
+  the appointed everyday-key epoch (`>= 1`; omitted / `0` for legacy ML-DSA-65).
+- Because Option D root addresses are derived from the offline SLH-DSA-SHA2-256s
+  root key rather than the everyday ML-DSA-87 key, verifiers MUST bind
+  `Envelope.sender_pubkey` (2,592 bytes) against the on-chain
+  `account.root_authority` everyday key for `(sender_account, sender_key_epoch)`
+  (or a pinned trusted everyday key) before accepting `Envelope.signature`
+  (4,627 bytes).
+
 Explorer display rules:
-- Show **Verified sender** ONLY when `Envelope.signature` is valid AND the
-  account derived from `Envelope.sender_pubkey` matches the on-chain transaction
-  signer.
+- Show **Verified sender** ONLY when `Envelope.signature` is valid AND
+  `Envelope.sender_pubkey` binds to `MessageHeader.sender_account` (via direct
+  address derivation for ML-DSA-65 or via on-chain `account.root_authority` for
+  Option D ML-DSA-87) AND matches the on-chain transaction signer.
 - Show the **`"Task reward"` badge** ONLY when the verified `sender_pubkey`
   matches the pinned official Task Node payout key (`pf.reward.v1`,
   `VISIBILITY_PRIVATE`). Unrecognized senders claiming `pf.reward.v1` render as
@@ -273,7 +291,9 @@ kem_seed = HKDF-SHA256(
 ```
 
 Before a new zero-balance user mints a Pillar 6 on-chain identity, their wallet
-signs a `MessageKeyBinding` with its ML-DSA-65 account key over:
+signs a `MessageKeyBinding` with its ML-DSA-65 account key (legacy) or appointed
+Option D ML-DSA-87 everyday key (`signature_algorithm = SIGNATURE_ALGORITHM_ML_DSA_87 (2)`,
+`sender_key_epoch >= 1`) over:
 
 ```text
 key_bind_preimage =
@@ -284,7 +304,14 @@ key_bind_preimage =
  || key_id
  || u64_be(created_at_unix_ms)
  || u32_be(key_epoch)
+ [|| u64_be(sender_key_epoch)  // appended ONLY when sender_key_epoch > 0 (Option D)]
 ```
+
+For legacy ML-DSA-65 bindings (`sender_key_epoch == 0`, omitted on the wire),
+`key_bind_preimage` is unchanged. For Option D bindings (`sender_key_epoch >= 1`),
+`u64_be(sender_key_epoch)` is appended so the everyday-key epoch is
+cryptographically bound under `MessageKeyBinding.signature`, and verifiers bind
+`account_pubkey` against on-chain `account.root_authority` `(account, sender_key_epoch)`.
 
 Once a Pillar 6 on-chain identity is minted, its on-chain `message_key` becomes
 authoritative and clients cross-check it.
@@ -421,11 +448,12 @@ against them, plus `protoc`
 decode/re-encode byte-identity round-trip checks when `protoc` is present).
 
 Fixture note: To keep the published wire vectors concise and human-inspectable,
-the `Envelope` structural vectors (`V4`, `V5`, `V8`, `V9`) use deterministic
+the `Envelope` structural vectors (`V4`, `V5`, `V8`, `V9`, `V10`) use deterministic
 32-byte placeholder `sender_pubkey` (`a1 * 32`), `signature` (`b2 * 32`), and
 compact `xwing_ciphertext` (`44 * 32`). Full normative production lengths
-(1952B ML-DSA-65 pubkey, 3309B ML-DSA-65 signature, 1216B X-Wing pubkey,
-1120B X-Wing ciphertext) are additionally verified in
+(1952B ML-DSA-65 pubkey, 3309B ML-DSA-65 signature, 2592B Option D ML-DSA-87
+pubkey, 4627B Option D ML-DSA-87 signature, 1216B X-Wing pubkey, 1120B X-Wing
+ciphertext) are additionally verified in
 `scripts/test-message-protocol-vectors.py`.
 
 <!-- BEGIN_CANONICAL_TEST_VECTORS_JSON -->
@@ -523,6 +551,21 @@ compact `xwing_ciphertext` (`44 * 32`). Full normative production lengths
     "minutes_hex": "08011212676f762d323032362d31312d32372d303031180120062a9d010a0a666f756e6465722d763110011801222a706631666f756e64657230303030303030303030303030303030303030303030303030303030303030302a4066306630663066306630663066306630663066306630663066306630663066306630663066306630663066306630663066306630663066306630663066306630321d666f756e646572407461736b6e6f64652e706f7374666961742e6f726732660a2401551220d0360cbd1bef3307b0b5b5077dc6488b7ddc765ae4c7161ddc8b77362240744f1091061a3b6261666b72656967716779676c32673770676d6433626e6e76613536346d73656c70786f686d77786579346c623378656c6f343363657164756a343a660a2401551220eb6b021ae4a15986a3656ad18badafddb0a35e1c63701b19fb93018308eb378810e2061a3b6261666b726569686c6e6d6262767a66626c67646b677a6c6b32676632336c363577637276346864646f616e72743634746167627172327a78726142208f09fe8eba7966cedcbe9269c2e692ea63a5ae7d7f6b0b9c5b1672dda3a1747a4a32417070726f76656420547261696e20412061637469766174696f6e20616e64207363686564756c656420726f6c6c6f75742e526c0a0b64656c69762d3030302d311212676f762d323032362d31312d32302d3030311a17467265657a652043312070726f746f20736368656d617320012a1a4d6572676564207769746820434920766563746f722067617465321270723a706f7374666961746c3176322363315a8b010a076465632d3030311217416374697661746520547261696e2041206865696768741a23417070726f7665642061637469766174696f6e20617420686569676874203530303030224031313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131280162d3010a0b64656c69762d3030312d311212676f762d323032362d31312d32372d3030311a145368697020547261696e204120726f6c6c6f75742220526f6c6c206f757420547261696e204120746f20362076616c696461746f72732a2a706631666f756e6465723030303030303030303030303030303030303030303030303030303030303030320a323032362d31322d30343a40313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131316a83010a1356616c696461746f722072656164696e657373122a54776f2076616c696461746f727320636f6e6669726d65642073746167696e672075706772616465732e1a403434343434343434343434343434343434343434343434343434343434343434343434343434343434343434343434343434343434343434343434343434343472790a2a706631666f756e646572303030303030303030303030303030303030303030303030303030303030303010011a20a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a12220b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b228a0bef095ac3378a0bef095ac33",
     "ruling_proto_type": "postfiat.governance.v1.RulingAnchor",
     "ruling_hex": "08011212676f762d323032362d31312d32372d3030311a076465632d303031221572756c696e672d323032362d31312d32372d303031280132650a24015512200d1fab1ee1f5dfaba030702451ef3054f7d40f387baddc70b2f0f48d906943be101f1a3b6261666b726569616e643676723579707633367632616d647165726936366d637536376b61366f643376786f68626d78713673677a61326b6478793a660a2401551220d0360cbd1bef3307b0b5b5077dc6488b7ddc765ae4c7161ddc8b77362240744f1091061a3b6261666b72656967716779676c32673770676d6433626e6e76613536346d73656c70786f686d77786579346c623378656c6f343363657164756a3442660a240155122060518d56e2ab02fa7fa6b5058fe492acd12130f3ecc04e81f1b444fffba191ab10ba091a3b6261666b72656964616b6767766e79766c616c3568376a7676617768366a65766d326571746234376d7962686964346e756974373778696d72766d4a650a240155122068fa34826f2050f8c24fe0ccd84daf43594e5e621c521da4d27844faa627d35910151a3b6261666b72656964693769326965337a616b64346d657437617a746d65336c32646c666866347971346b696f326a7574796974356b6d6a36746c655220ea62c627d836c44a7cac60494c9d39eb2edde28cb2ca24af2714d0b704e6ef0d5a2068fa34826f2050f8c24fe0ccd84daf43594e5e621c521da4d27844faa627d3596220f718d44876058c6ce80f8e84d931616cfe7bad6bf7a81a7c0c604a7647ac07076a1d7368613235363a64657465726d696e69737469632d6d6f64656c2d7631720f636f6e737469747574696f6e2d76317a07415050524f564582019d010a0a666f756e6465722d763110011801222a706631666f756e64657230303030303030303030303030303030303030303030303030303030303030302a4066306630663066306630663066306630663066306630663066306630663066306630663066306630663066306630663066306630663066306630663066306630321d666f756e646572407461736b6e6f64652e706f7374666961742e6f72678a01790a2a706631666f756e646572303030303030303030303030303030303030303030303030303030303030303010011a20a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a12220b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b228a0bef095ac33900180e68296ac33"
+  },
+  "V10_OPTION_D_ML_DSA_87_ENVELOPE_AND_KEY_BINDING": {
+    "proto_type": "postfiat.message.v1.Envelope",
+    "sender_account": "pf0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d",
+    "sender_key_epoch": 1,
+    "signature_algorithm": 2,
+    "header_hex": "08011211706f7374666961742d6465766e65742d321a1270662e6d6573736167652e746578742e7631206428043001380140014a427066306430643064306430643064306430643064306430643064306430643064306430643064306430643064306430643064306430643064306430643064306430645080dd8895ac3362137468726561642d6f7074696f6e2d642d303031880101",
+    "body_hex": "0a2348656c6c6f20506f73742046696174204f7074696f6e2044204d4c2d4453412d383721120a746578742f706c61696e",
+    "signing_preimage_sha256_hex": "4b3d253d9452db5c397fb91ac8d27f65fe750de96b40c6b143fc34fd707bddf2",
+    "envelope_hex": "080112960108011211706f7374666961742d6465766e65742d321a1270662e6d6573736167652e746578742e7631206428043001380140014a427066306430643064306430643064306430643064306430643064306430643064306430643064306430643064306430643064306430643064306430643064306430645080dd8895ac3362137468726561642d6f7074696f6e2d642d30303188010122310a2348656c6c6f20506f73742046696174204f7074696f6e2044204d4c2d4453412d383721120a746578742f706c61696e28023220a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a13a20b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+    "cid_bin_hex": "0155122017f6ad404a82267bdf73468bc7caeb91717baad5934608c1eb374e0a0e4648c8",
+    "cid_multibase": "bafkreiax62wuasucez55642grpd4v24rof52vvmtiyemd2zxjyfa4rsiza",
+    "key_binding_proto_type": "postfiat.message.v1.MessageKeyBinding",
+    "key_binding_preimage_sha256_hex": "66f5db9f4754afaaa06a25422dfba3efb5980e39cd1a00a32b89992dbf1533e5",
+    "key_binding_hex": "0a11706f7374666961742d6465766e65742d3212427066306430643064306430643064306430643064306430643064306430643064306430643064306430643064306430643064306430643064306430643064306430641a20222222222222222222222222222222222222222222222222222222222222222222209f72ea0cf49536e3c66c787f705186df9a4378083753ae9536d65b3ad7fcddc42880dd8895ac33300138024220a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a14a20b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b25001"
   }
 }
 ```

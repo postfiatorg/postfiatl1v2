@@ -130,6 +130,7 @@ const CipherSuite = Object.freeze({
 const SignatureAlgorithm = Object.freeze({
   UNSPECIFIED: 0,
   ML_DSA_65: 1,
+  ML_DSA_87: 2,
 });
 
 const BodyEncoding = Object.freeze({
@@ -571,10 +572,11 @@ function computeKeyBindingPreimage({
   key_id,
   created_at_unix_ms,
   key_epoch,
+  sender_key_epoch = 0,
 }) {
   const chainBuf = Buffer.from(String(chain_id || ''), 'utf8');
   const acctBuf = Buffer.from(String(account || ''), 'utf8');
-  return Buffer.concat([
+  const parts = [
     DOMAIN_MESSAGE_KEY_BIND,
     Buffer.from([0]),
     u32be(chainBuf.length),
@@ -585,7 +587,11 @@ function computeKeyBindingPreimage({
     asBuf(key_id),
     u64be(created_at_unix_ms),
     u32be(key_epoch),
-  ]);
+  ];
+  if (BigInt(sender_key_epoch || 0) > 0n) {
+    parts.push(u64be(sender_key_epoch));
+  }
+  return Buffer.concat(parts);
 }
 
 async function xchacha20Poly1305Encrypt(key, nonce, plaintext, aad) {
@@ -867,6 +873,7 @@ function encodeMessageKeyBinding(kb) {
     pbVarint(7, kb.signature_algorithm || 0),
     pbBytes(8, kb.account_pubkey),
     pbBytes(9, kb.signature),
+    pbVarint(10, kb.sender_key_epoch || 0),
   ]);
 }
 
@@ -881,6 +888,7 @@ function decodeMessageKeyBinding(bytes, opts = {}) {
     signature_algorithm: 0,
     account_pubkey: Buffer.alloc(0),
     signature: Buffer.alloc(0),
+    sender_key_epoch: 0,
   };
   for (const f of decodeWireFields(bytes, opts)) {
     if (f.fieldNum === 1) { expectWt(f, 2); out.chain_id = f.value.toString('utf8'); }
@@ -892,6 +900,7 @@ function decodeMessageKeyBinding(bytes, opts = {}) {
     else if (f.fieldNum === 7) { expectWt(f, 0); out.signature_algorithm = Number(f.value); }
     else if (f.fieldNum === 8) { expectWt(f, 2); out.account_pubkey = Buffer.from(f.value); }
     else if (f.fieldNum === 9) { expectWt(f, 2); out.signature = Buffer.from(f.value); }
+    else if (f.fieldNum === 10) { expectWt(f, 0); out.sender_key_epoch = toSafeNumber(f.value); }
     else { throw new MessageProtocolError(`unknown MessageKeyBinding field ${f.fieldNum}`); }
   }
   return out;
@@ -1096,6 +1105,7 @@ function encodeMessageHeader(hdr) {
     pbBytes(14, hdr.reply_to_cid ? encodeIpfsCidRef(hdr.reply_to_cid) : Buffer.alloc(0)),
     pbBytes(15, hdr.payment_ref ? encodeFastPayPaymentRef(hdr.payment_ref) : Buffer.alloc(0)),
     pbBytes(16, hdr.x402_receipt ? encodeX402PaymentResponse(hdr.x402_receipt) : Buffer.alloc(0)),
+    pbVarint(17, hdr.sender_key_epoch || 0),
   ]);
 }
 
@@ -1117,6 +1127,7 @@ function decodeMessageHeader(bytes, opts = {}) {
     reply_to_cid: null,
     payment_ref: null,
     x402_receipt: null,
+    sender_key_epoch: 0,
   };
   for (const f of decodeWireFields(bytes, opts)) {
     if (f.fieldNum === 1) { expectWt(f, 0); out.protocol_version = Number(f.value); }
@@ -1135,6 +1146,7 @@ function decodeMessageHeader(bytes, opts = {}) {
     else if (f.fieldNum === 14) { expectWt(f, 2); out.reply_to_cid = decodeIpfsCidRef(f.value, opts); }
     else if (f.fieldNum === 15) { expectWt(f, 2); out.payment_ref = decodeFastPayPaymentRef(f.value, opts); }
     else if (f.fieldNum === 16) { expectWt(f, 2); out.x402_receipt = decodeX402PaymentResponse(f.value, { ...opts, insideSignedHeader: true }); }
+    else if (f.fieldNum === 17) { expectWt(f, 0); out.sender_key_epoch = toSafeNumber(f.value); }
   }
   return out;
 }
