@@ -2534,6 +2534,18 @@ mod validator_session_fixture {
     /// `cut_second_request` the listener reads the second request of its first
     /// session and closes without an answer, as a peer that went away does.
     pub(super) fn fleet(label: &str, idle_close_ms: u64, cut_second_request: bool) -> Fleet {
+        fleet_served(label, idle_close_ms, cut_second_request, None)
+    }
+
+    /// With `production`, each accepted connection goes to the production
+    /// `handle_transport_validator_connection`, `hellos` counts connections
+    /// and a clone of each server-side stream is kept in `production`.
+    pub(super) fn fleet_served(
+        label: &str,
+        idle_close_ms: u64,
+        cut_second_request: bool,
+        production: Option<Arc<Mutex<Vec<TcpStream>>>>,
+    ) -> Fleet {
         let root = std::env::temp_dir().join(format!(
             "postfiat-session-{label}-{}-{}",
             std::process::id(),
@@ -2551,25 +2563,6 @@ mod validator_session_fixture {
             node_id: format!("validator-{i}"),
             host: "127.0.0.1".into(),
             p2p_port: port,
-    ) -> Fleet {
-        fleet_served(
-            label,
-            idle_close_ms,
-            cut_second_request,
-            listener_mode,
-            None,
-        )
-    }
-
-    /// With `production`, each accepted connection goes to the production
-    /// `handle_transport_validator_connection`, `hellos` counts connections
-    /// and a clone of each server-side stream is kept in `production`.
-    pub(super) fn fleet_served(
-        label: &str,
-        idle_close_ms: u64,
-        cut_second_request: bool,
-        listener_mode: transport_session::HelloMode,
-        production: Option<Arc<Mutex<Vec<TcpStream>>>>,
             rpc_port: port,
             p2p_address: format!("127.0.0.1:{port}"),
         };
@@ -2616,9 +2609,6 @@ mod validator_session_fixture {
         thread::spawn(move || {
             for (index, stream) in listener.incoming().enumerate() {
                 let (dir, topology, hellos) = served.clone();
-                let cut = cut_second_request && index == 0;
-                thread::spawn(move || {
-                    serve(
                 if let Some(kept) = &production {
                     let stream = stream.unwrap();
                     kept.lock().unwrap().push(stream.try_clone().unwrap());
@@ -2626,6 +2616,9 @@ mod validator_session_fixture {
                     thread::spawn(move || serve_production(stream, &dir, &topology, idle_close_ms));
                     continue;
                 }
+                let cut = cut_second_request && index == 0;
+                thread::spawn(move || {
+                    serve(
                         stream.unwrap(),
                         &dir,
                         &topology,
@@ -2777,12 +2770,8 @@ mod validator_session_fixture {
 /// on session connections, a changed peer key on a kept session.
 #[cfg(all(test, unix, feature = "new-devnet-accounts"))]
 mod validator_session_serve_tests {
-    use super::validator_session_fixture::{
-        commit_change, fleet, fleet_served, fleet_with, send, write_key, Fleet,
-    };
+    use super::validator_session_fixture::{fleet, fleet_served, send, Fleet};
     use super::*;
-    use postfiat_types::validator_profile::Change;
-    use transport_session::{HelloMode, TEST_HELLO_MODE};
 
     /// Opens a session to the fleet's listener the way the dialer pool does.
     fn open_session(fleet: &Fleet) -> TcpStream {
@@ -2792,7 +2781,6 @@ mod validator_session_serve_tests {
             &fleet.topology,
             "validator-0",
             "validator-1",
-            HelloMode::V1,
             |hello| {
                 transport_vote_exchange_on_stream(&mut stream, hello, 10_000, None, 96 * 1024)
                     .map(|v| v.0)
@@ -2813,7 +2801,6 @@ mod validator_session_serve_tests {
             "serve-idle",
             3_000,
             false,
-            HelloMode::V1,
             Some(Arc::clone(&kept)),
         );
         let session = open_session(&fleet);
@@ -2839,7 +2826,6 @@ mod validator_session_serve_tests {
             "serve-keepalive",
             10_000,
             false,
-            HelloMode::V1,
             Some(Arc::clone(&kept)),
         );
         let _session = open_session(&served);
@@ -2854,31 +2840,6 @@ mod validator_session_serve_tests {
             .find(|(id, _)| id.0 == fleet.dialer)
             .expect("pooled session");
         assert!(socket2::SockRef::from(&link.stream).keepalive().unwrap());
-    }
-
-    /// The listener's vote key rotates while the dialer keeps a session: the
-    /// next request goes once more on a fresh v2 session and succeeds.
-    #[test]
-    fn a_changed_peer_key_reopens_the_session_and_the_request_succeeds() {
-        let fleet = fleet_with("serve-rekey", 10_000, false, HelloMode::V2Only);
-        TEST_HELLO_MODE.with(|m| m.set(Some(HelloMode::V2)));
-        assert_eq!(send(&fleet, "before").unwrap(), "echo before");
-        let next =
-            postfiat_crypto_provider::signature::keygen(postfiat_types::validator_profile::ACTIVE)
-                .unwrap();
-        for dir in [&fleet.dialer, &fleet.listener] {
-            commit_change(
-                dir,
-                Change::Rotate {
-                    validator_id: "validator-1".into(),
-                    new_vote_key: bytes_to_hex(&next.public_key),
-                },
-            );
-        }
-        write_key(&fleet.listener.join(VALIDATOR_KEYS_FILE), 1, &next);
-        assert_eq!(send(&fleet, "after").unwrap(), "echo after");
-        assert_eq!(fleet.hellos.load(Ordering::SeqCst), 2);
-        assert!(fleet.refusals.lock().unwrap().is_empty());
     }
 }
 
