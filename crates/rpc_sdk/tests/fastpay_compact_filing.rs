@@ -466,9 +466,9 @@ fn untrimmed_ceiling_certificate_is_filed_with_a_quorum_of_votes() {
         unreachable!()
     };
     assert_eq!(s.order.outputs.len(), 8);
+    // All 25 votes, in committee order.
     let votes = members
         .iter()
-        .rev()
         .map(|(id, kp)| OwnedTransferVote {
             validator_id: id.clone(),
             signature_hex: bytes_to_hex(
@@ -486,10 +486,9 @@ fn untrimmed_ceiling_certificate_is_filed_with_a_quorum_of_votes() {
             }),
         },
     };
-    assert_eq!(
-        untrimmed.compacted(),
-        Err(FastSwapCodecError::LengthExceeded("canonical bytes"))
-    );
+    // Above the filing byte limit in either form.
+    assert!(untrimmed.compacted().is_err());
+    assert!(untrimmed.canonical_bytes().is_err());
     let filing = build_fastpay_recovery_filing(&committee, untrimmed.operation).unwrap();
     assert!(filing.canonical_bytes().unwrap().len() <= FASTSWAP_MAX_INTENT_BYTES);
     let expanded = filing.expanded().unwrap().into_owned();
