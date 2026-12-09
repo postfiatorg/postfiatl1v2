@@ -1797,10 +1797,11 @@ pub(super) fn write_block_proposal_file(
 }
 
 /// A stored proposal or block record. The limit comes from the trusted
-/// genesis before the file is read: on a profile chain
-/// (`genesis.validator_profile`) the profile block limit (64 MiB; 64 of the
-/// largest FastPay effects at 25 validators and 64 inputs are about 16.5 MB
-/// pretty), whatever suite signed the file; elsewhere the 8 MiB local limit.
+/// genesis before the file is read: with `Genesis::large_block_files` (a
+/// profile chain with the compact recovery activation height) the profile
+/// block limit (64 MiB; 64 of the largest FastPay effects at 25 validators
+/// and 64 inputs are about 16.5 MB pretty), whatever suite signed the file;
+/// elsewhere the 8 MiB local limit.
 pub(super) fn read_block_proposal_file(
     path: &Path,
     profile_chain: bool,
@@ -3804,6 +3805,24 @@ mod profile_reader_tests {
         assert!(read_block_proposal_file(&path, false).is_err());
         assert_eq!(
             read_block_proposal_file(&path, true).is_ok(),
+            cfg!(feature = "new-devnet-accounts")
+        );
+        // A profile genesis without the compact recovery activation height
+        // keeps the 8 MiB limit; with it, the profile limit.
+        let mut genesis = Genesis::new("reader");
+        genesis.root_account_hash = Some(postfiat_types::root_accounts::ChainHash::Sha3_384);
+        genesis.validator_profile = Some(postfiat_types::validator_profile::ValidatorGenesis {
+            nonce_hex: String::new(),
+            validators: Vec::new(),
+            governance: Vec::new(),
+            governance_threshold: 0,
+        });
+        assert!(!genesis.large_block_files());
+        assert!(read_block_proposal_file(&path, genesis.large_block_files()).is_err());
+        genesis.fastpay_compact_recovery_activation_height = Some(10);
+        assert!(genesis.large_block_files());
+        assert_eq!(
+            read_block_proposal_file(&path, genesis.large_block_files()).is_ok(),
             cfg!(feature = "new-devnet-accounts")
         );
         std::fs::remove_dir_all(dir).unwrap();

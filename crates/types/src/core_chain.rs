@@ -521,6 +521,17 @@ impl Genesis {
         )
     }
 
+    /// Proposal and block files are read with the profile block limit
+    /// (64 MiB) only on a profile chain with the compact recovery activation
+    /// height; every other chain keeps the 8 MiB local limit.
+    pub fn large_block_files(&self) -> bool {
+        self.validator_profile.is_some()
+            && self
+                .root_account_hash
+                .and(self.fastpay_compact_recovery_activation_height)
+                .is_some()
+    }
+
     pub fn compact_votes_at(&self, height: u64) -> bool {
         self.compact_vote_activation_height
             .is_some_and(|activation| height >= activation)

@@ -1528,7 +1528,7 @@ pub fn verify_governance_replay_package(
                 .map(|path| resolve_governance_replay_path(&options.package_file, path))
                 .transpose()?;
             let registry = read_validator_registry_file(&new_registry_file)?;
-            let block = read_block_record_file(&block_file, "post-change block record", genesis.validator_profile.is_some())?;
+            let block = read_block_record_file(&block_file, "post-change block record", genesis.large_block_files())?;
             if block.header.height < update.activation_height {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,

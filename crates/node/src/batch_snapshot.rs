@@ -788,7 +788,7 @@ fn apply_batch_with_timings_inner(
         &certificate_material,
         replay_block_file.as_deref(),
         &options.batch_file,
-        genesis.validator_profile.is_some(),
+        genesis.large_block_files(),
     )?;
     let stage_start = std::time::Instant::now();
     let prepared_commit = prepare_ordered_commit_timed(OrderedCommitPlan {
@@ -1148,7 +1148,7 @@ pub fn apply_bridge_batch_with_replay(
         &certificate_material,
         replay_block_file.as_deref(),
         &options.batch_file,
-        genesis.validator_profile.is_some(),
+        genesis.large_block_files(),
     )?;
     let supplied_effects = certificate_material
         .external_certificate

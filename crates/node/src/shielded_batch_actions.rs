@@ -1626,7 +1626,7 @@ pub fn apply_shielded_batch_with_replay(
         &certificate_material,
         replay_block_file.as_deref(),
         &options.batch_file,
-        genesis.validator_profile.is_some(),
+        genesis.large_block_files(),
     )?;
     let supplied_effects = certificate_material.external_certificate.as_ref()
         .map(|certificate| certificate.fastpay_pre_state_effects.as_slice());
