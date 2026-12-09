@@ -4,12 +4,12 @@ kind = "feature"
 core = true
 visibility = "community"
 owner = ""            # Task Node handle or pf address of the person responsible
-summary = "The Post Fiat whitepaper (A Buy-Side Internet of Value), published at postfiat.org/whitepaper. Every claim in it about the chain is checked against the code in this repository."
+summary = "The Post Fiat whitepaper (A Buy-Side Internet of Value), published at postfiat.org/whitepaper. The theoretical and architectural specification of the Post Fiat protocol—what the system is designed to be and why."
 depends_on = []       # the paper describes the whole product; it is kept unlinked so it does not draw a line to every box
-proof_not_applicable = "A document. Its claims about the chain are checked against the code by a recorded fact-check, not by a proof."
+proof_not_applicable = "A theoretical and architectural specification. Point-in-time code conformance belongs in docs/status/ and component specs, not as a changelog rewrite of the whitepaper."
 
 [assurance]
-required = ["spec-fact-check"]
+required = []
 
 [spec]
 path = "docs/whitepaper.md"
