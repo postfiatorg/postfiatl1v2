@@ -6457,10 +6457,11 @@ mod child_dispatch_limit_tests {
                 "fastlane_primary_json": serde_json::to_string(&transaction).unwrap(),
             }),
         };
-        let (code, message) =
+        let Err((code, message)) =
             run_rpc_serve_mempool_submit_fastlane_primary_finality_inner(0, &request, &context)
-                .err()
-                .expect("refused");
+        else {
+            panic!("an inactive compact filing must be refused");
+        };
         assert_eq!(code, "rpc_protocol_error");
         assert!(message.contains("not active"), "{message}");
         let _ = std::fs::remove_dir_all(root);
