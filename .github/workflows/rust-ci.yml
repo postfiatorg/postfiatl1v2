@@ -55,6 +55,8 @@ jobs:
         run: cargo test --locked --release -p postfiat-node --features new-devnet-accounts --lib -- admission_cost_and_ordering_improvement
       - name: FastPay root-profile limits and compact recovery filings
         run: cargo test --locked --release -p postfiat-node --features new-devnet-accounts --test fastpay_profile_limits
+      - name: Zero-wait cold start of the keyed profile
+        run: cargo test --locked --release -p postfiat-node --features new-devnet-accounts --test cold_start_same_dir
 
   check:
     runs-on: ubuntu-latest

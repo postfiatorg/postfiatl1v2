@@ -1259,8 +1259,10 @@ fn try_load_fastpay_state_cached(
     take_ownership: bool,
     outer_lease_held: bool,
 ) -> io::Result<Option<LoadedFastPayState>> {
-    // Hot path: check the <256 B tip-generation sidecar + stat(db_path) +
-    // O(1) WAL head hash without opening redb or acquiring a writer lease.
+    // Check the <256 B tip-generation sidecar + stat(db_path) + O(1) WAL head
+    // hash. This helper opens no redb handle itself; its caller
+    // `lock_and_load_fastpay_state` has already taken the redb lease when a
+    // transactional database exists.
     let Some(sidecar) = read_chain_tip_generation_sidecar(store.data_dir()) else {
         return Ok(None);
     };
@@ -1345,22 +1347,9 @@ fn lock_and_load_fastpay_state(
     let uses_keyed_ledger = false;
 
     let transactional_mode = store.storage_backend_mode()?.is_transactional();
-    if !uses_keyed_ledger && transactional_mode {
-        let mutation_lock = store.lock_ordered_commit()?;
-        if let Some(cached) = try_load_fastpay_state_cached(store, take_ownership, false)? {
-            return Ok((
-                FastPayOperationGuard {
-                    _mutation_lock: mutation_lock,
-                    _store_lease: None,
-                },
-                cached,
-            ));
-        }
-        // Cache miss: drop `.ordered-commit.lock` before acquiring the redb
-        // writer lease so we never invert lock order with `status()` or commits.
-        drop(mutation_lock);
-    }
-
+    // Take the redb lease before `.ordered-commit.lock` even on a ledger cache
+    // hit: every caller checks its signer through the validator registry and
+    // governance under the guard, and those reads open redb.
     let lease_start = std::time::Instant::now();
     let store_lease = if uses_keyed_ledger {
         // Keyed-ledger always requires the transactional store; surface any

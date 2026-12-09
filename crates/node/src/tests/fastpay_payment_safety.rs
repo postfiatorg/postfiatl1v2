@@ -3766,8 +3766,18 @@ fn fastpay_v3_transactional_apply_avoids_full_block_scan_and_invalidates_cache()
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Opens of the transactional database behind `data_dir` so far in this process.
+fn fastpay_redb_opens(data_dir: &std::path::Path) -> u64 {
+    let db_dir = NodeStore::new(data_dir)
+        .transactional_generation_pointer()
+        .expect("generation pointer")
+        .map(|pointer| pointer.database_directory)
+        .unwrap_or_else(|| data_dir.to_path_buf());
+    postfiat_storage::transactional::transactional_open_counts_for(&db_dir).database_opens
+}
+
 #[test]
-fn fastpay_v3_w2_zero_redb_opens_torn_wal_tail_and_export_v1() {
+fn fastpay_v3_w2_warm_cache_hit_opens_redb_once_torn_wal_tail_and_export_v1() {
     let (root, dirs, owner) = active_fastpay_fixture();
     let cert1 = active_fastpay_transfer(&dirs, &owner);
     let cert1_json = serde_json::to_string(&cert1).unwrap();
@@ -3837,12 +3847,14 @@ fn fastpay_v3_w2_zero_redb_opens_torn_wal_tail_and_export_v1() {
     };
     let signed2_json = serde_json::to_string(&signed2).unwrap();
 
-    // Warm sign + warm apply across all 5 validators must open redb ZERO times!
+    // Warm sign + warm apply hit the ledger cache on all 5 validators, and each call
+    // still opens redb exactly once: the lease is taken before the commit lock.
     let votes2: Vec<postfiat_types::OwnedTransferVote> = dirs
         .iter()
         .take(5)
         .enumerate()
         .map(|(i, dir)| {
+            let opens_before = fastpay_redb_opens(dir);
             let vote: postfiat_types::OwnedTransferVote = serde_json::from_str(
                 &owned_sign_v3(
                     NodeOptions {
@@ -3861,9 +3873,9 @@ fn fastpay_v3_w2_zero_redb_opens_torn_wal_tail_and_export_v1() {
                 "warm owned_sign_v3 must hit FastPay ledger cache on validator-{i}"
             );
             assert_eq!(
-                metrics.redb_opened,
-                Some(false),
-                "warm owned_sign_v3 must not open redb on validator-{i}"
+                fastpay_redb_opens(dir) - opens_before,
+                1,
+                "warm owned_sign_v3 must open redb once, for its lease, on validator-{i}"
             );
             vote
         })
@@ -3876,6 +3888,7 @@ fn fastpay_v3_w2_zero_redb_opens_torn_wal_tail_and_export_v1() {
     };
     let cert2_json = serde_json::to_string(&cert2).unwrap();
     for (index, dir) in dirs.iter().take(5).enumerate() {
+        let opens_before = fastpay_redb_opens(dir);
         owned_apply_v3(
             NodeOptions {
                 data_dir: dir.clone(),
@@ -3891,9 +3904,9 @@ fn fastpay_v3_w2_zero_redb_opens_torn_wal_tail_and_export_v1() {
             "warm owned_apply_v3 must hit FastPay ledger cache on validator-{index}"
         );
         assert_eq!(
-            metrics.redb_opened,
-            Some(false),
-            "warm owned_apply_v3 must not open redb on validator-{index}"
+            fastpay_redb_opens(dir) - opens_before,
+            1,
+            "warm owned_apply_v3 must open redb once, for its lease, on validator-{index}"
         );
         assert!(
             metrics.wal_fdatasync_ms.is_some(),
@@ -4151,7 +4164,7 @@ fn fastpay_v3_w4_protobuf_v2_wire_budget_lru_fallback_and_cross_codec_equivocati
 }
 
 #[test]
-fn fastpay_v3_snapshot_sidecar_and_prewarmer_avoid_redb_on_cold_cache() {
+fn fastpay_v3_snapshot_sidecar_and_prewarmer_rebuild_cold_cache_with_one_redb_open() {
     let (root, dirs, owner) = active_fastpay_fixture();
     // validator-0 committed block 1 via apply_batch; snapshot sidecar must already exist there.
     assert!(
@@ -4168,7 +4181,8 @@ fn fastpay_v3_snapshot_sidecar_and_prewarmer_avoid_redb_on_cold_cache() {
 
     // Run one transfer across validator-0..4 (validator-1..4 were snapshot-imported so their first
     // cold load seeds their snapshot sidecar too), then clear RAM cache across all 5 validators
-    // and verify BOTH pre-warmed (v0..2) and direct-hydrated (v3..4) owned_sign_v3 open redb 0 times!
+    // and verify that pre-warmed (v0..2) and sidecar-hydrated (v3..4) owned_sign_v3 each open
+    // redb exactly once, for the lease taken before the commit lock.
     let cert1 = active_fastpay_transfer(&dirs, &owner);
     let cert1_json = serde_json::to_string(&cert1).unwrap();
     for (i, dir) in dirs.iter().take(5).enumerate() {
@@ -4237,11 +4251,13 @@ fn fastpay_v3_snapshot_sidecar_and_prewarmer_avoid_redb_on_cold_cache() {
     for dir in dirs.iter().take(5) {
         crate::invalidate_fastpay_ledger_cache(dir);
     }
-    // Pre-warm v0..2 off the hot path; leave v3..4 cold to test direct lock-free snapshot hydration.
+    // Pre-warm v0..2 off the hot path; leave v3..4 cold so owned_sign_v3 hydrates them from the
+    // snapshot sidecar under its redb lease.
     for dir in dirs.iter().take(3) {
         assert!(crate::prewarm_fastpay_ledger_cache_from_sidecar(dir));
     }
     for (i, dir) in dirs.iter().take(5).enumerate() {
+        let opens_before = fastpay_redb_opens(dir);
         owned_sign_v3(
             NodeOptions {
                 data_dir: dir.clone(),
@@ -4252,18 +4268,15 @@ fn fastpay_v3_snapshot_sidecar_and_prewarmer_avoid_redb_on_cold_cache() {
         .unwrap();
         let metrics = crate::take_fastpay_rpc_metrics().expect("sign metrics");
         assert_eq!(
-            metrics.redb_opened,
-            Some(false),
-            "post-block/cold owned_sign_v3 must not open redb on validator-{i}"
+            fastpay_redb_opens(dir) - opens_before,
+            1,
+            "post-block/cold owned_sign_v3 must open redb once, for its lease, on validator-{i}"
         );
-        assert_eq!(metrics.redb_lease_wait_ms, Some(0.0));
-        if i < 3 {
-            assert_eq!(
-                metrics.ledger_cache_hit,
-                Some(true),
-                "prewarmed validator-{i} must be an immediate RAM cache hit"
-            );
-        }
+        assert_eq!(
+            metrics.ledger_cache_hit,
+            Some(i < 3),
+            "prewarmed validator-{i} must be a RAM cache hit; cold ones hydrate from the sidecar"
+        );
     }
 
     std::fs::remove_dir_all(root).unwrap();
