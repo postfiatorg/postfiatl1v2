@@ -315,16 +315,124 @@
     }
 
     #[test]
+    fn offer_fill_budget_replays_legacy_plan_until_activation() {
+        let legacy_json = "{\n  \"chain_id\": \"test\",\n  \"protocol_version\": 1,\n  \"validator_count\": 1\n}\n";
+        let legacy = Genesis::from_json(legacy_json).unwrap();
+        assert_eq!(legacy.to_json().unwrap(), legacy_json);
+        let strict = AssetExecutionCompatibility::strict();
+        let mut scheduled = legacy.clone();
+        scheduled.dex_fill_budget_v1_activation_height = Some(10);
+        let governed = strict.with_dex_fill_budget_v1_activation_height(Some(10));
+        let new_chain = Genesis::for_new_chain("test", 1);
+
+        let mut quotes = vec![(3, 2); 64];
+        quotes.push((1, 1));
+        let (ledger, mut taker) = offer_planner_fixture(&quotes, 1);
+        let key = ml_dsa_65_keygen().unwrap();
+        taker.owner = fixture_address(&key.public_key);
+        let resting = OfferMatchPlan {
+            fills: vec![],
+            taker_gets_remaining: 1,
+            taker_pays_remaining: 1,
+        };
+        let filled = OfferMatchPlan {
+            fills: vec![OfferFillPlan {
+                maker_offer_index: 0,
+                maker_sends_amount: 1,
+                taker_sends_amount: 1,
+            }],
+            taker_gets_remaining: 0,
+            taker_pays_remaining: 0,
+        };
+        for (genesis, rules, height, expected) in [
+            (&legacy, strict, 10, &resting),
+            (&scheduled, strict, 9, &resting),
+            (&scheduled, strict, 10, &filled),
+            (&legacy, governed, 9, &resting),
+            (&legacy, governed, 10, &filled),
+            (&new_chain, governed, 1, &filled),
+        ] {
+            let tx = signed_offer_transaction(
+                genesis,
+                &key,
+                OFFER_CREATE_TRANSACTION_KIND,
+                100,
+                1,
+                OfferTransactionOperation::OfferCreate(taker.clone()),
+            );
+            let estimate =
+                offer_fee_estimate_with_compatibility(genesis, &ledger, &tx, height, rules);
+            let residual = expected.taker_gets_remaining > 0;
+            assert_eq!(estimate.estimated_cross_count, expected.fills.len());
+            assert_eq!(estimate.will_create_residual_offer, residual);
+            assert_eq!(
+                estimate.state_expansion_fee,
+                if residual {
+                    OFFER_STATE_EXPANSION_FEE
+                } else {
+                    0
+                }
+            );
+            assert_eq!(
+                estimate.match_fee,
+                expected.fills.len() as u64 * OFFER_MATCH_CROSS_FEE
+            );
+
+            for gate_active in [false, true] {
+                let activation = rules.dex_fill_budget_v1_activation_height(genesis);
+                let (plan, cancellations) =
+                    plan_offer_matches(&ledger, &taker, height, gate_active, activation).unwrap();
+                assert_eq!(
+                    &plan, expected,
+                    "height={height}, activation={activation:?}"
+                );
+                assert!(cancellations.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn offer_legacy_cross_budget_counts_the_integer_skip_once() {
+        // One better-priced maker cannot fill an integer lot. Exactly the next
+        // 63 makers filled before activation, leaving the final maker untouched.
+        let mut quotes = [(1, 1); 65];
+        quotes[0] = (65, 64);
+        let (ledger, taker) = offer_planner_fixture(&quotes, 64);
+        let expected = OfferMatchPlan {
+            fills: (1..=63)
+                .rev()
+                .map(|maker_offer_index| OfferFillPlan {
+                    maker_offer_index,
+                    maker_sends_amount: 1,
+                    taker_sends_amount: 1,
+                })
+                .collect(),
+            taker_gets_remaining: 1,
+            taker_pays_remaining: 1,
+        };
+        for gate_active in [false, true] {
+            let (plan, cancellations) =
+                plan_offer_matches(&ledger, &taker, 9, gate_active, Some(10)).unwrap();
+            assert_eq!(plan, expected);
+            assert!(cancellations.is_empty());
+        }
+    }
+
+    #[test]
     fn offer_planner_integer_skips_preserve_fill_budget_within_scan_window() {
         use postfiat_types::MAX_DEX_OFFER_SCAN_PER_TRANSACTION as SCAN_LIMIT;
 
-        for (skips, should_fill) in [(64, true), (SCAN_LIMIT - 1, true), (SCAN_LIMIT, false)] {
+        for (skips, should_fill) in [
+            (SCAN_LIMIT - 1, true),
+            (SCAN_LIMIT, false),
+            (2 * SCAN_LIMIT, false),
+        ] {
             let mut quotes = vec![(3, 2); skips];
             quotes.push((1, 1));
             let (ledger, taker) = offer_planner_fixture(&quotes, 1);
             for gate_active in [false, true] {
                 let (plan, cancellations) =
-                    plan_offer_matches(&ledger, &taker, 2, gate_active).unwrap();
+                    plan_offer_matches(&ledger, &taker, 2, gate_active, Some(1)).unwrap();
                 assert!(cancellations.is_empty());
                 let expected_fills = if should_fill {
                     vec![OfferFillPlan {
@@ -349,7 +457,8 @@
     fn offer_planner_stops_after_64_filled_makers() {
         let (ledger, taker) = offer_planner_fixture(&[(1, 1); 65], 65);
         for gate_active in [false, true] {
-            let (plan, cancellations) = plan_offer_matches(&ledger, &taker, 2, gate_active).unwrap();
+            let (plan, cancellations) =
+                plan_offer_matches(&ledger, &taker, 2, gate_active, Some(1)).unwrap();
             assert!(cancellations.is_empty());
             assert_eq!(plan.fills.len(), 64);
             assert_eq!(plan.fills.first().unwrap().maker_offer_index, 64);
