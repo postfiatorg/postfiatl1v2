@@ -4953,18 +4953,25 @@ fn fresh_proposal(
 /// wrong form for the block's height (a compact filing before the genesis
 /// `fastpay_compact_recovery_activation_height`, a text filing from it), as
 /// the mempool builder leaves such a filing out. A block built elsewhere
-/// still executes it as a refused receipt that applies nothing.
+/// still executes it as a refused receipt that applies nothing. A genesis
+/// that cannot switch to compact filings is not checked here, as on main
+/// (nothing is read); its execution refuses a compact filing.
 fn decline_fresh_proposal_with_inactive_filing_form(
     store: &NodeStore,
+    genesis: &Genesis,
     proposal: &BlockProposalFile,
     batch_file: &Path,
     timeout_certificate_file: Option<&Path>,
 ) -> io::Result<()> {
-    if proposal.batch_kind != BATCH_KIND_TRANSPARENT {
+    if proposal.batch_kind != BATCH_KIND_TRANSPARENT
+        || genesis
+            .root_account_hash
+            .and(genesis.fastpay_compact_recovery_activation_height)
+            .is_none()
+    {
         return Ok(());
     }
     let batch = read_batch_file(batch_file)?;
-    let genesis = store.read_genesis()?;
     let rules = genesis.fastpay_profile_rules_at(proposal.block_height);
     let refused = batch.fastlane_primary_transactions.iter().find_map(|tx| {
         tx.check_fastpay_filing_form(genesis.root_account_hash.is_some(), rules)
@@ -5187,15 +5194,17 @@ fn propose_batch_with_optional_required_parent(
     )?;
     timings.timeout_evidence_ms = node_timing_elapsed_ms(stage_start);
     // The proposer's own choices: the block time and the late votes.
+    let genesis = store.read_genesis()?;
     crate::block_clock::stamp_block_proposal(
         &store,
-        &store.read_genesis()?,
+        &genesis,
         &mut proposal,
         options.timeout_certificate_file.as_deref(),
     )?;
 
     decline_fresh_proposal_with_inactive_filing_form(
         &store,
+        &genesis,
         &proposal,
         &options.batch_file,
         options.timeout_certificate_file.as_deref(),
