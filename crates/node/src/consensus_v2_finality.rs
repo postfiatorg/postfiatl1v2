@@ -1,35 +1,105 @@
+use std::collections::VecDeque;
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
-use postfiat_crypto_provider::bytes_to_hex;
+use postfiat_crypto_provider::{bytes_to_hex, hash_hex};
 use postfiat_ordering_fast::{
     certify_consensus_v2_votes, consensus_v2_block_ref,
     consensus_v2_block_ref_with_bridge_exit_root, consensus_v2_block_ref_with_commitment_roots,
     consensus_v2_block_ref_with_external_lane_export_root,
-    consensus_v2_block_ref_with_time_and_late_votes_root, consensus_v2_commit_from_precommit_qc,
-    consensus_v2_genesis_parent_id, consensus_v2_proposal_signing_bytes,
-    consensus_v2_timeout_vote_signing_bytes, consensus_v2_vote_signing_bytes,
-    verify_consensus_v2_commit, verify_consensus_v2_proposal, verify_consensus_v2_timeout_vote,
-    verify_consensus_v2_vote, ConsensusV2ValidatorSet, CONSENSUS_V2_PROPOSAL_CONTEXT,
-    CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT, CONSENSUS_V2_VOTE_CONTEXT,
+    consensus_v2_block_ref_with_time_and_late_votes_root, consensus_v2_genesis_parent_id,
+    consensus_v2_proposal_signing_bytes, consensus_v2_timeout_vote_signing_bytes,
+    consensus_v2_vote_signing_bytes, verify_consensus_v2_commit, verify_consensus_v2_proposal,
+    verify_consensus_v2_timeout_vote, verify_consensus_v2_vote, ConsensusV2ValidatorSet,
+    CONSENSUS_V2_PROPOSAL_CONTEXT, CONSENSUS_V2_TIMEOUT_VOTE_CONTEXT, CONSENSUS_V2_VOTE_CONTEXT,
 };
+#[cfg(test)]
+use postfiat_ordering_fast::consensus_v2_commit_from_precommit_qc;
 use postfiat_types::{
-    ConsensusV2Commit, ConsensusV2Phase, ConsensusV2Proposal, ConsensusV2QuorumCertificate,
-    ConsensusV2Round, ConsensusV2Signature, ConsensusV2TimeoutCertificate, ConsensusV2TimeoutVote,
-    ConsensusV2Vote, Genesis, CONSENSUS_V2_COMMIT_SCHEMA, CONSENSUS_V2_PROPOSAL_SCHEMA,
-    CONSENSUS_V2_TIMEOUT_VOTE_SCHEMA, CONSENSUS_V2_VOTE_SCHEMA,
+    ConsensusV2Commit, ConsensusV2Domain, ConsensusV2Phase, ConsensusV2Proposal,
+    ConsensusV2QuorumCertificate, ConsensusV2Round, ConsensusV2Signature,
+    ConsensusV2TimeoutCertificate, ConsensusV2TimeoutVote, ConsensusV2Vote, Genesis,
+    CONSENSUS_V2_COMMIT_SCHEMA, CONSENSUS_V2_PROPOSAL_SCHEMA, CONSENSUS_V2_TIMEOUT_VOTE_SCHEMA,
+    CONSENSUS_V2_VOTE_SCHEMA,
 };
 
 use crate::{
     live_consensus_v2_context, live_consensus_v2_timeout_qc_merge_activation_height,
     persist_consensus_v2_precommit_authorization_with,
-    persist_consensus_v2_prepare_authorization_with, persist_consensus_v2_qc,
-    read_consensus_v2_qc_graph_for_proposal, validator_signer_for, write_block_certificate_file,
-    BlockCertificateFile, BlockProposalFile,
+    persist_consensus_v2_prepare_authorization_with, read_consensus_v2_qc_graph_for_proposal,
+    read_consensus_v2_safety_state, validator_signer_for, write_block_certificate_file,
+    write_verified_consensus_v2_qc, BlockCertificateFile, BlockProposalFile,
 };
 
 #[cfg(test)]
-use crate::{read_consensus_v2_qc_graph, read_consensus_v2_safety_state};
+use crate::read_consensus_v2_qc_graph;
+
+const VERIFIED_CONSENSUS_V2_COMMIT_CACHE_CAPACITY: usize = 64;
+
+static VERIFIED_CONSENSUS_V2_COMMIT_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+
+#[doc(hidden)]
+pub fn verified_consensus_v2_commit_cache_hits() -> u64 {
+    VERIFIED_CONSENSUS_V2_COMMIT_CACHE_HITS.load(Ordering::Relaxed)
+}
+
+fn verified_consensus_v2_commit_cache() -> &'static Mutex<VecDeque<String>> {
+    static CACHE: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(VERIFIED_CONSENSUS_V2_COMMIT_CACHE_CAPACITY)))
+}
+
+fn verified_view0_commit_cache_key(
+    domain: &ConsensusV2Domain,
+    validators: &ConsensusV2ValidatorSet,
+    merge_activation: Option<u64>,
+    commit: &ConsensusV2Commit,
+) -> Option<String> {
+    // Only cache view-0 commits with zero ancestry QCs / timeout certificates:
+    // those depend purely on `(domain, validators, merge_activation, commit)`
+    // with no external QC-graph lookup.
+    if commit.proposal.round.view != 0
+        || commit.proposal.valid_qc.is_some()
+        || commit.timeout_certificate.is_some()
+        || !commit.prior_qcs.is_empty()
+    {
+        return None;
+    }
+    let encoded = serde_json::to_vec(&(
+        domain,
+        validators,
+        validators.compact_vote_activation_height,
+        validators.vote_scheme().algorithm_id(),
+        merge_activation,
+        commit,
+    ))
+    .ok()?;
+    Some(hash_hex(
+        "postfiat.consensus_v2.verified_commit_cache.v1",
+        &encoded,
+    ))
+}
+
+fn verified_commit_cache_contains(key: &str) -> bool {
+    let cache = verified_consensus_v2_commit_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.iter().any(|entry| entry == key)
+}
+
+fn verified_commit_cache_insert(key: String) {
+    let mut cache = verified_consensus_v2_commit_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cache.iter().any(|entry| entry == &key) {
+        return;
+    }
+    if cache.len() >= VERIFIED_CONSENSUS_V2_COMMIT_CACHE_CAPACITY {
+        cache.pop_front();
+    }
+    cache.push_back(key);
+}
 
 pub fn consensus_v2_active_at(genesis: &Genesis, height: u64) -> bool {
     genesis
@@ -284,7 +354,10 @@ pub fn create_consensus_v2_precommit_vote(
         prepare_qc.round.height,
         None,
     )?;
-    persist_consensus_v2_qc(data_dir, prepare_qc)?;
+    // `persist_consensus_v2_precommit_authorization_with` cryptographically
+    // verifies `prepare_qc` via `authorize_consensus_v2_precommit_vote` and
+    // atomically persists `prepare_qc` under the same safety guard BEFORE
+    // persisting the safety state that references it.
     persist_consensus_v2_precommit_authorization_with(
         data_dir,
         prepare_qc,
@@ -300,6 +373,128 @@ pub fn create_consensus_v2_precommit_vote(
             )
         },
     )
+}
+
+/// Fast-path verification for a profile validator receiving a Consensus V2
+/// `Precommit` request: if this validator already executed and durably
+/// reserved a local Prepare vote lock for this exact `(height, view,
+/// proposal_hash)` and recorded Prepare authorization in its durable
+/// Consensus V2 safety state, validate all lightweight proposal/committee/
+/// storage/timeout invariants and return `Ok(Some(timings))` without
+/// re-executing the batch.
+///
+/// Returns `Ok(None)` whenever the local Prepare vote lock or safety state is
+/// absent or does not match this proposal, so the caller falls back to full
+/// `validate_profile_vote_target` (preserving liveness when a validator missed
+/// Prepare and preserving equivocation detection on conflicting locks).
+#[allow(clippy::too_many_arguments)]
+pub fn try_verify_profile_precommit_target_from_prepare_lock(
+    data_dir: &Path,
+    validator: &str,
+    expected_batch_kind: &str,
+    block_proposal: &BlockProposalFile,
+    consensus_v2_proposal: &ConsensusV2Proposal,
+    prepare_qc: &ConsensusV2QuorumCertificate,
+    timeout_certificate_file: Option<&Path>,
+    height: u64,
+    view: u64,
+) -> io::Result<Option<crate::BlockVoteTargetTimingReport>> {
+    let total_start = std::time::Instant::now();
+    let mut timings = crate::BlockVoteTargetTimingReport {
+        schema: "postfiat.block_vote_target_timing.v1".to_string(),
+        ..crate::BlockVoteTargetTimingReport::default()
+    };
+    let store = crate::NodeStore::try_new(data_dir)?;
+    let genesis = store.read_genesis()?;
+    if genesis.validator_profile.is_none() {
+        return Err(invalid_data("expected a validator profile"));
+    }
+    if block_proposal.block_height != height
+        || block_proposal.view != view
+        || block_proposal.batch_kind != expected_batch_kind
+        || consensus_v2_proposal.round.height != height
+        || consensus_v2_proposal.round.view != view
+        || prepare_qc.phase != ConsensusV2Phase::Prepare
+        || prepare_qc.round != consensus_v2_proposal.round
+        || prepare_qc.block.as_ref() != Some(&consensus_v2_proposal.block)
+    {
+        return Ok(None);
+    }
+
+    let stage_start = std::time::Instant::now();
+    let proposal_hash = crate::block_proposal_hash(block_proposal)?;
+    timings.proposal_hash_ms = crate::node_timing_elapsed_ms(stage_start);
+
+    let recorded_hash = crate::recorded_block_proposal_vote_hash(
+        &store,
+        &genesis,
+        block_proposal.block_height,
+        block_proposal.view,
+        validator,
+    )?;
+    if recorded_hash.as_deref() != Some(proposal_hash.as_str()) {
+        return Ok(None);
+    }
+    let (domain, _) = crate::consensus_v2_context_for_height(data_dir, height)?;
+    if consensus_v2_proposal.domain != domain {
+        return Ok(None);
+    }
+    let safety_state = read_consensus_v2_safety_state(data_dir, &domain, height)?;
+    if safety_state.highest_prepare_round != Some(consensus_v2_proposal.round) {
+        return Ok(None);
+    }
+
+    let stage_start = std::time::Instant::now();
+    crate::validate_block_proposal_file(block_proposal, &genesis)?;
+    timings.proposal_validate_ms = crate::node_timing_elapsed_ms(stage_start);
+
+    let stage_start = std::time::Instant::now();
+    crate::verify_block_proposal_signature_if_present(&store, block_proposal)?;
+    timings.proposal_signature_verify_ms = crate::node_timing_elapsed_ms(stage_start);
+
+    let stage_start = std::time::Instant::now();
+    crate::validate_block_proposal_timeout_evidence(
+        &store,
+        block_proposal,
+        timeout_certificate_file,
+        false,
+    )?;
+    timings.timeout_evidence_ms = crate::node_timing_elapsed_ms(stage_start);
+
+    let stage_start = std::time::Instant::now();
+    let governance = crate::governance_with_due_validator_registry_activations(
+        &store,
+        &genesis,
+        block_proposal.block_height,
+    )?;
+    crate::validate_bridge_exit_root_activation(block_proposal, &genesis, &governance)?;
+    crate::validate_external_lane_export_root_activation(block_proposal, &genesis, &governance)?;
+    crate::block_clock::validate_block_clock_presence(
+        &genesis,
+        block_proposal.block_height,
+        block_proposal.block_time_ms,
+        &block_proposal.late_votes,
+    )?;
+    timings.governance_ms = crate::node_timing_elapsed_ms(stage_start);
+
+    let stage_start = std::time::Instant::now();
+    let validators = crate::active_validator_ids(&governance)?;
+    timings.active_validators_ms = crate::node_timing_elapsed_ms(stage_start);
+
+    let (committee, _) =
+        crate::consensus_artifacts::committee_for_vote_height(&store, &genesis, height)?;
+    if committee != validators || !committee.iter().any(|member| member == validator) {
+        return Err(invalid_data(
+            "validator or proposal committee differs from the governing epoch",
+        ));
+    }
+    crate::storage_vote_guard::require_unambiguous_storage_for_vote(
+        store.data_dir(),
+        height,
+        Some(&block_proposal.parent_hash),
+    )?;
+    timings.total_ms = crate::node_timing_elapsed_ms(total_start);
+    Ok(Some(timings))
 }
 
 /// Persist the timeout high-water mark before emitting the timeout signature.
@@ -361,7 +556,9 @@ pub fn certify_and_persist_consensus_v2_votes(
     let (domain, validators) = crate::consensus_v2_context_for_height(data_dir, round.height)?;
     let certificate = certify_consensus_v2_votes(&domain, &validators, round, phase, block, votes)
         .map_err(ordering_error)?;
-    persist_consensus_v2_qc(data_dir, &certificate)?;
+    // `certify_consensus_v2_votes` just verified every vote and constructed
+    // `certificate` for the live `(domain, validators)` at `round.height`.
+    write_verified_consensus_v2_qc(data_dir, &certificate)?;
     Ok(certificate)
 }
 
@@ -421,6 +618,16 @@ pub fn verify_consensus_v2_commit_for_block(
 ) -> io::Result<()> {
     let (domain, validators) =
         crate::consensus_v2_context_for_height(data_dir, block_proposal.block_height)?;
+    let merge_activation = live_consensus_v2_timeout_qc_merge_activation_height(data_dir)?;
+    verify_consensus_v2_proposal_matches_block(data_dir, block_proposal, &commit.proposal)?;
+    let cache_key = verified_view0_commit_cache_key(&domain, &validators, merge_activation, commit);
+    if cache_key
+        .as_deref()
+        .is_some_and(verified_commit_cache_contains)
+    {
+        VERIFIED_CONSENSUS_V2_COMMIT_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+        return Ok(());
+    }
     let graph = read_consensus_v2_qc_graph_for_proposal(
         data_dir,
         &domain,
@@ -429,22 +636,24 @@ pub fn verify_consensus_v2_commit_for_block(
         commit.proposal.valid_qc.as_ref(),
         commit.timeout_certificate.as_ref(),
     )?;
+    // `verify_consensus_v2_commit` already verifies `commit.prepare_qc`,
+    // `commit.precommit_qc`, and calls `consensus_v2_commit_from_precommit_qc`.
     let committed = verify_consensus_v2_commit(
         &domain,
         &validators,
         commit,
         &graph,
-        live_consensus_v2_timeout_qc_merge_activation_height(data_dir)?,
+        merge_activation,
     )
     .map_err(ordering_error)?;
-    verify_consensus_v2_proposal_matches_block(data_dir, block_proposal, &commit.proposal)?;
     if committed != commit.proposal.block {
         return Err(invalid_data(
             "consensus v2 commit block does not match signed proposal",
         ));
     }
-    consensus_v2_commit_from_precommit_qc(&domain, &validators, &commit.precommit_qc)
-        .map_err(ordering_error)?;
+    if let Some(key) = cache_key {
+        verified_commit_cache_insert(key);
+    }
     Ok(())
 }
 

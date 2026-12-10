@@ -633,23 +633,6 @@ pub(super) fn verify_preverified_external_block_certificate_timed(
     expected_validators: &[String],
     mut timings: Option<&mut ApplyBatchPrepareTimingReport>,
 ) -> io::Result<(String, BlockCertificate)> {
-    if genesis.compact_votes_at(evidence.height) {
-        return verify_external_block_certificate_timed(
-            genesis,
-            evidence,
-            certificate_file,
-            expected_proposal_hash,
-            validator_registry,
-            expected_validators,
-            timings,
-        );
-    }
-    let votes = certificate_file.certificate.votes.legacy().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "unexpected compact block certificate",
-        )
-    })?;
     let stage_start = std::time::Instant::now();
     if certificate_file.schema != BLOCK_CERTIFICATE_FILE_SCHEMA {
         return Err(io::Error::new(
@@ -717,40 +700,127 @@ pub(super) fn verify_preverified_external_block_certificate_timed(
         timings.certificate_structural_ms = apply_batch_elapsed_ms(stage_start);
     }
 
-    let stage_start = std::time::Instant::now();
-    validate_block_certificate_vote_set(
-        votes,
-        expected_validators,
-        "preverified block certificate",
-    )?;
-    if let Some(timings) = &mut timings {
-        timings.certificate_vote_set_ms = apply_batch_elapsed_ms(stage_start);
-    }
-
-    let stage_start = std::time::Instant::now();
-    let registry_root = certificate_registry_root(
-        &certificate_file.certificate.registry_root,
-        validator_registry,
-        expected_validators,
-        "preverified block certificate",
-    )?;
-    for vote in votes {
-        if vote.registry_root != registry_root {
+    let certificate_id = if genesis.validator_profile.is_some() {
+        let stage_start = std::time::Instant::now();
+        compact::check_precommit_reference(
+            &certificate_file.certificate,
+            &certificate_file.certificate_id,
+            certificate_file.consensus_v2_commit.as_ref(),
+            validator_registry,
+            expected_validators,
+        )?;
+        if let Some(timings) = &mut timings {
+            timings.certificate_vote_set_ms = apply_batch_elapsed_ms(stage_start);
+        }
+        let stage_start = std::time::Instant::now();
+        let id = block_certificate_id(genesis, evidence, &certificate_file.certificate)?;
+        if certificate_file.certificate_id != id {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "preverified block certificate vote registry root mismatch",
+                "preverified block certificate id mismatch",
             ));
         }
-    }
-    if let Some(timings) = &mut timings {
-        timings.certificate_registry_root_ms = apply_batch_elapsed_ms(stage_start);
-    }
+        if let Some(timings) = &mut timings {
+            timings.certificate_id_ms = apply_batch_elapsed_ms(stage_start);
+        }
+        id
+    } else if genesis.compact_votes_at(evidence.height) {
+        let postfiat_types::CertificateVotes::Compact { vote_set } =
+            &certificate_file.certificate.votes
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "block certificate format differs from activation height",
+            ));
+        };
+        let stage_start = std::time::Instant::now();
+        let registry_root = certificate_registry_root(
+            &certificate_file.certificate.registry_root,
+            validator_registry,
+            expected_validators,
+            "preverified block certificate",
+        )?;
+        if let Some(timings) = &mut timings {
+            timings.certificate_registry_root_ms = apply_batch_elapsed_ms(stage_start);
+        }
+        let stage_start = std::time::Instant::now();
+        vote_set
+            .check_slot(
+                postfiat_types::compact_vote::CompactVoteSetKind::BlockCertificate,
+                &registry_root,
+                expected_validators,
+            )
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        for vote in &vote_set.votes {
+            let name = &expected_validators[usize::from(vote.signer_position)];
+            let record = validator_registry_record(validator_registry, name)?;
+            if genesis.validator_scheme(&record.algorithm_id).is_err()
+                || vote.scheme.algorithm_id() != record.algorithm_id
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "preverified compact block vote scheme differs from registry",
+                ));
+            }
+        }
+        if let Some(timings) = &mut timings {
+            timings.certificate_vote_set_ms = apply_batch_elapsed_ms(stage_start);
+        }
+        let stage_start = std::time::Instant::now();
+        let id = block_certificate_id(genesis, evidence, &certificate_file.certificate)?;
+        if certificate_file.certificate_id != id {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "preverified block certificate id mismatch",
+            ));
+        }
+        if let Some(timings) = &mut timings {
+            timings.certificate_id_ms = apply_batch_elapsed_ms(stage_start);
+        }
+        id
+    } else {
+        let votes = certificate_file.certificate.votes.legacy().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected compact block certificate",
+            )
+        })?;
+        let stage_start = std::time::Instant::now();
+        validate_block_certificate_vote_set(
+            votes,
+            expected_validators,
+            "preverified block certificate",
+        )?;
+        if let Some(timings) = &mut timings {
+            timings.certificate_vote_set_ms = apply_batch_elapsed_ms(stage_start);
+        }
 
-    let stage_start = std::time::Instant::now();
-    let certificate_id = certificate_file.certificate_id.clone();
-    if let Some(timings) = &mut timings {
-        timings.certificate_id_ms = apply_batch_elapsed_ms(stage_start);
-    }
+        let stage_start = std::time::Instant::now();
+        let registry_root = certificate_registry_root(
+            &certificate_file.certificate.registry_root,
+            validator_registry,
+            expected_validators,
+            "preverified block certificate",
+        )?;
+        for vote in votes {
+            if vote.registry_root != registry_root {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "preverified block certificate vote registry root mismatch",
+                ));
+            }
+        }
+        if let Some(timings) = &mut timings {
+            timings.certificate_registry_root_ms = apply_batch_elapsed_ms(stage_start);
+        }
+
+        let stage_start = std::time::Instant::now();
+        let id = certificate_file.certificate_id.clone();
+        if let Some(timings) = &mut timings {
+            timings.certificate_id_ms = apply_batch_elapsed_ms(stage_start);
+        }
+        id
+    };
 
     let stage_start = std::time::Instant::now();
     if let Some(block_hash_value) = certificate_file.block_hash.as_ref() {
