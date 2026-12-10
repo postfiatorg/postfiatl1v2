@@ -84,6 +84,35 @@ pub fn genesis_hash_uncached(genesis: &Genesis) -> String {
     hash_hex("postfiat.genesis.v1", json.as_bytes())
 }
 
+thread_local! {
+    /// The genesis a `with_genesis_hash_memo` scope on this thread holds, and its hash.
+    static GENESIS_HASH_SCOPE_MEMO: std::cell::RefCell<Option<(*const Genesis, String)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with the hash of `genesis` remembered on this thread, so each
+/// `genesis_hash(genesis)` inside it on the same value is a pointer lookup,
+/// backed by the process-wide structural memo across scopes.
+pub fn with_genesis_hash_memo<R>(genesis: &Genesis, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<(*const Genesis, String)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let earlier = self.0.take();
+            GENESIS_HASH_SCOPE_MEMO.with(|memo| *memo.borrow_mut() = earlier);
+        }
+    }
+    let key = std::ptr::from_ref(genesis);
+    let held = GENESIS_HASH_SCOPE_MEMO.with(|memo| memo.borrow().clone());
+    let hash = match &held {
+        Some((ptr, hash)) if *ptr == key => hash.clone(),
+        _ => genesis_hash(genesis),
+    };
+    let _restore = Restore(
+        GENESIS_HASH_SCOPE_MEMO.with(|memo| memo.borrow_mut().replace((key, hash))),
+    );
+    f()
+}
+
 static GENESIS_HASH_SERIALIZATIONS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
@@ -123,6 +152,16 @@ thread_local! {
 /// serialized again. A block applies this dozens of times with one unchanged
 /// genesis; comparing is far cheaper than encoding and hashing the document.
 pub fn genesis_hash(genesis: &Genesis) -> String {
+    let scoped = GENESIS_HASH_SCOPE_MEMO.with(|memo| {
+        let key = std::ptr::from_ref(genesis);
+        memo.borrow()
+            .as_ref()
+            .filter(|(ptr, _)| *ptr == key)
+            .map(|(_, hash)| hash.clone())
+    });
+    if let Some(hash) = scoped {
+        return hash;
+    }
     let local = THREAD_GENESIS_HASH.with(|last| {
         last.borrow()
             .as_ref()
