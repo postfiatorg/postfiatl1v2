@@ -3490,3 +3490,93 @@ mod link_key_cache_tests {
         assert!(error.contains("expected 600"), "{error}");
     }
 }
+
+/// A session survives a request that it opened and the handler then refused;
+/// a record that fails the session's own checks still closes it.
+#[cfg(all(test, unix, feature = "new-devnet-accounts"))]
+mod validator_session_refusal_tests {
+    use super::validator_session_fixture::{fleet_served, Fleet};
+    use super::*;
+
+    fn refused_request() -> String {
+        format!(r#"{{"schema":"{TRANSPORT_BLOCK_VOTE_REQUEST_SCHEMA}"}}"#)
+    }
+
+    /// The pool's send, with room for debug-build SLH-DSA signing.
+    fn send(fleet: &Fleet, request: &str) -> Result<String, String> {
+        profile_transport_exchange(
+            &fleet.dialer,
+            &fleet.topology,
+            "validator-0",
+            "validator-1",
+            &fleet.address,
+            request,
+            120_000,
+            None,
+            1 << 20,
+            120_000,
+        )
+        .map(|reply| reply.0)
+    }
+
+    fn production(label: &str) -> Fleet {
+        fleet_served(label, 120_000, false, Some(Arc::new(Mutex::new(Vec::new()))))
+    }
+
+    #[test]
+    fn a_refused_request_keeps_the_session_for_the_next_request() {
+        let fleet = production("refusal-keeps-session");
+        let first = send(&fleet, &refused_request()).unwrap();
+        assert!(first.contains("postfiat-transport-validator-serve-rejection-v1"), "{first}");
+        assert!(first.contains("block_vote_request"), "{first}");
+        // Give a closing server time to close, so the pool sees it.
+        thread::sleep(Duration::from_millis(300));
+        let second = send(&fleet, &refused_request()).unwrap();
+        assert!(second.contains("block_vote_request"), "{second}");
+        assert_eq!(fleet.hellos.load(Ordering::SeqCst), 1, "session was reopened");
+    }
+
+    /// Opens a session by hand and returns its stream and channel.
+    fn open(fleet: &Fleet) -> (TcpStream, transport_session::Session) {
+        let mut stream = TcpStream::connect(&fleet.address).unwrap();
+        let channel = transport_session::initiate(
+            &fleet.dialer,
+            &fleet.topology,
+            "validator-0",
+            "validator-1",
+            |hello| {
+                transport_vote_exchange_on_stream(&mut stream, hello, 120_000, None, 96 * 1024)
+                    .map(|v| v.0)
+                    .map_err(TransportVoteExchangeError::into_message)
+            },
+        )
+        .unwrap();
+        (stream, channel)
+    }
+
+    fn closed_after(stream: &TcpStream) -> bool {
+        thread::sleep(Duration::from_millis(500));
+        pooled_transport_stream_closed(stream)
+    }
+
+    #[test]
+    fn a_record_with_a_skipped_counter_closes_the_session() {
+        let fleet = production("refusal-bad-counter");
+        let (mut stream, mut channel) = open(&fleet);
+        let _skipped = channel.seal(refused_request().as_bytes(), 1 << 20).unwrap();
+        let second = channel.seal(refused_request().as_bytes(), 1 << 20).unwrap();
+        writeln!(stream, "{second}").unwrap();
+        assert!(closed_after(&stream), "session kept after a counter gap");
+    }
+
+    #[test]
+    fn a_corrupted_record_closes_the_session() {
+        let fleet = production("refusal-corrupt");
+        let (mut stream, mut channel) = open(&fleet);
+        let mut sealed = channel.seal(refused_request().as_bytes(), 1 << 20).unwrap();
+        let last = sealed.pop().unwrap();
+        sealed.push(if last == 'A' { 'B' } else { 'A' });
+        writeln!(stream, "{sealed}").unwrap();
+        assert!(closed_after(&stream), "session kept after a corrupted record");
+    }
+}

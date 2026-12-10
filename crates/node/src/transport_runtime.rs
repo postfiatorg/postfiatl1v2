@@ -2619,6 +2619,11 @@ fn handle_transport_validator_connection(
                             &event_writer,
                             &shared_state,
                         )?;
+                        // A session request that opened and then was refused for its
+                        // content got its typed refusal sealed on the session: keep it.
+                        if session_open {
+                            continue;
+                        }
                         break;
                     }
                 }
@@ -2670,6 +2675,11 @@ fn handle_transport_validator_connection(
                         &event_writer,
                         &shared_state,
                     )?;
+                    // A session request that opened and then was refused for its
+                    // content got its typed refusal sealed on the session: keep it.
+                    if session_open {
+                        continue;
+                    }
                     break;
                 }
             },
