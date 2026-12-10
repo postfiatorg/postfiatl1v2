@@ -108,6 +108,24 @@ fn keyed_commit_accepts_a_refused_governance_batch_alone() {
     on_large_stack(|| exercise_epoch_mode(true, false, Some(1), Anchor::RefusedPolicyAlone));
 }
 
+/// A council-approved storage cancellation whose target activation does not
+/// exist: execution emits one rejected receipt for the record and its
+/// authorization amendment, under the amendment id, beside the direct receipt.
+#[test]
+fn keyed_commit_accepts_a_storage_cancellation_with_a_direct_effect() {
+    on_large_stack(|| exercise_epoch_mode(true, false, Some(1), Anchor::StorageCancellation));
+}
+
+/// A certified block whose receipt ids differ from execution (one id changed,
+/// or one dropped with the header count adjusted) is refused by the keyed
+/// commit; a stored block with changed receipt ids is refused by `verify_blocks`.
+#[test]
+fn keyed_commit_refuses_governance_receipts_that_differ_from_execution() {
+    for anchor in [Anchor::PolicyChangedReceipt, Anchor::PolicyDroppedReceipt] {
+        on_large_stack(move || exercise_epoch_mode(true, false, Some(1), anchor));
+    }
+}
+
 /// The block that anchors the keyed fixture's direct unwrap.
 #[derive(Clone, Copy, PartialEq)]
 enum Anchor {
@@ -119,6 +137,22 @@ enum Anchor {
     RefusedPolicy,
     /// The refused batch without the direct unwrap.
     RefusedPolicyAlone,
+    /// A storage commitment cancellation with its authorization amendment.
+    StorageCancellation,
+    /// `Policy`, first certified with its last receipt id changed.
+    PolicyChangedReceipt,
+    /// `Policy`, first certified with its last receipt id dropped.
+    PolicyDroppedReceipt,
+}
+
+impl Anchor {
+    /// Whether the anchor is the accepted one-action retirement policy.
+    fn retires(self) -> bool {
+        matches!(
+            self,
+            Self::Policy | Self::PolicyChangedReceipt | Self::PolicyDroppedReceipt
+        )
+    }
 }
 
 /// Runs `body` on a thread with a 1 GiB stack: the keyed commit nests deeper
@@ -412,7 +446,8 @@ fn exercise_epoch_mode(
             owned_unwrap_apply_v3(options(0), &cert_json, &validators[0]).unwrap();
         }
         let batch_file = first.join("keyed-fee.batch.json");
-        let policy_id = if anchor == Anchor::Transparent {
+        // The governance receipt: its id, whether it is accepted, and its code if not.
+        let governance = if anchor == Anchor::Transparent {
             let batch = postfiat_mempool_dag::build_transaction_batch(
                 &mempool_batch_domain(&genesis),
                 vec![],
@@ -421,8 +456,61 @@ fn exercise_epoch_mode(
             .batch;
             atomic_write(&batch_file, serde_json::to_vec(&batch).unwrap()).unwrap();
             None
+        } else if anchor == Anchor::StorageCancellation {
+            let height = tip + 1;
+            let mut record = StorageCommitmentCancellationRecordV1 {
+                schema: STORAGE_COMMITMENT_CANCELLATION_SCHEMA_V1.to_owned(),
+                cancellation_id: String::new(),
+                activation_id: "ab".repeat(48),
+                authorization_amendment_id: "0".repeat(96),
+                chain_id: genesis.chain_id.clone(),
+                genesis_hash: genesis_hash(&genesis),
+                protocol_version: genesis.protocol_version,
+                cancellation_height: height,
+                reason: "no such activation".into(),
+            };
+            record.cancellation_id = record.expected_cancellation_id().unwrap();
+            let amendment = ratify_governance(RatifyGovernanceOptions {
+                data_dir: first.clone(),
+                validators: validators.clone(),
+                support: validators.clone(),
+                kind: record.authorization_kind(),
+                value: u32::try_from(height).unwrap(),
+                activation_height: 0,
+                veto_until_height: 0,
+                paused: false,
+                amendment_file: first.join("storage-cancellation.amendment.json"),
+            })
+            .unwrap();
+            record.authorization_amendment_id = amendment.amendment_id.clone();
+            let id = amendment.amendment_id.clone();
+            let mut batch =
+                build_storage_commitment_cancellation_batch(&genesis, amendment, record).unwrap();
+            let nonce = parent.read_governance().unwrap().profile_governance_nonce + 1;
+            let mut approval = validator_profile::GovernanceBatchApproval {
+                nonce,
+                inclusion_height: height,
+                signatures: vec![],
+            };
+            let message = approval
+                .signing_message(&genesis, &genesis_hash(&genesis), &batch, "council-0")
+                .unwrap();
+            let signed = signature::sign(
+                council.scheme,
+                &council.private_key,
+                validator_profile::GOVERNANCE_CONTEXT,
+                &message,
+            )
+            .unwrap();
+            approval.signatures.push(validator_profile::Approval {
+                position: 0,
+                signature: bytes_to_hex(&signed),
+            });
+            batch.profile_approval = Some(approval);
+            atomic_write(&batch_file, serde_json::to_vec(&batch).unwrap()).unwrap();
+            Some((id, false, "storage_commitment_cancellation_rejected"))
         } else {
-            let actions = if anchor == Anchor::Policy {
+            let actions = if anchor.retires() {
                 serde_json::json!({"retire_everyday_at": tip + 11})
             } else {
                 // No FastSwap committee is current on this chain, so the lane
@@ -467,18 +555,50 @@ fn exercise_epoch_mode(
             .unwrap();
             let mut policy = GovernanceActionBatch::new(id.clone(), Vec::new());
             policy.root_approval = Some(approval);
-            let expected_actions = if anchor == Anchor::Policy { 1 } else { 2 };
+            let expected_actions = if anchor.retires() { 1 } else { 2 };
             assert_eq!(policy.account_policy_action_count(), expected_actions);
             governor
                 .approve(&domain, &mut policy, "account-governor", 0)
                 .unwrap();
             atomic_write(&batch_file, serde_json::to_vec(&policy).unwrap()).unwrap();
-            Some(id)
+            Some((id, anchor.retires(), "account_governance_refused"))
         };
-        let kind = match policy_id {
+        let kind = match governance {
             Some(_) => BATCH_KIND_GOVERNANCE,
             None => BATCH_KIND_TRANSPARENT,
         };
+        if matches!(
+            anchor,
+            Anchor::PolicyChangedReceipt | Anchor::PolicyDroppedReceipt
+        ) {
+            // Certify the tampered block on a copy, so `first` signs only once.
+            let tampered = root_dir.join("keyed-tampered");
+            copy_fastpay_node_dir(&first, &tampered);
+            use super::genesis_external_lane_tests::release_path::signed_batch_certificate_with;
+            let keys = tampered.join(VALIDATOR_KEYS_FILE);
+            let bad_cert =
+                signed_batch_certificate_with(&tampered, &batch_file, "bad", kind, &keys, |p| {
+                    if anchor == Anchor::PolicyChangedReceipt {
+                        *p.receipt_ids.last_mut().unwrap() = "cd".repeat(48);
+                    } else {
+                        p.receipt_ids.pop();
+                        p.receipt_count -= 1;
+                    }
+                });
+            for dir in [&tampered, &fresh] {
+                let tip_before = NodeStore::new(dir).read_chain_tip().unwrap().block_hash;
+                let error = apply_governance_batch(ApplyBatchOptions {
+                    data_dir: dir.clone(),
+                    batch_file: batch_file.clone(),
+                    certificate_file: Some(bad_cert.clone()),
+                })
+                .unwrap_err();
+                eprintln!("tampered block refused on {}: {error}", dir.display());
+                let tip_after = NodeStore::new(dir).read_chain_tip().unwrap().block_hash;
+                assert_eq!(tip_after, tip_before);
+                crate::keyed_ledger::forget_test_parent(dir).unwrap();
+            }
+        }
         let block_cert = certify(&first, &batch_file, kind);
         let burned = if direct { fee } else { 0 };
         let mut results = Vec::new();
@@ -488,12 +608,12 @@ fn exercise_epoch_mode(
                 batch_file: batch_file.clone(),
                 certificate_file: Some(block_cert.clone()),
             };
-            let receipts = match policy_id {
+            let receipts = match governance {
                 Some(_) => apply_governance_batch(options),
                 None => apply_batch(options),
             }
             .unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
-            let expected = usize::from(direct) + usize::from(policy_id.is_some());
+            let expected = usize::from(direct) + usize::from(governance.is_some());
             assert_eq!(receipts.len(), expected, "{receipts:?}");
             if direct {
                 let order_digest = postfiat_execution::fastpay_unwrap_order_digest_v3(&cert.order);
@@ -501,20 +621,13 @@ fn exercise_epoch_mode(
                 assert_eq!(receipts[0].tx_id, order_digest);
                 assert_eq!(receipts[0].fee_burned, fee);
             }
-            if let Some(id) = &policy_id {
-                let governance = receipts.last().unwrap();
-                assert_eq!(&governance.tx_id, id);
-                assert_eq!(governance.fee_burned, 0);
-                assert_eq!(
-                    governance.accepted,
-                    anchor == Anchor::Policy,
-                    "{receipts:?}"
-                );
-                if !governance.accepted {
-                    assert_eq!(
-                        governance.code, "account_governance_refused",
-                        "{receipts:?}"
-                    );
+            if let Some((id, accepted, code)) = &governance {
+                let receipt = receipts.last().unwrap();
+                assert_eq!(&receipt.tx_id, id, "{receipts:?}");
+                assert_eq!(receipt.fee_burned, 0);
+                assert_eq!(receipt.accepted, *accepted, "{receipts:?}");
+                if !receipt.accepted {
+                    assert_eq!(receipt.code, *code, "{receipts:?}");
                 }
             }
             let store = NodeStore::new(dir);
@@ -535,6 +648,33 @@ fn exercise_epoch_mode(
             crate::keyed_ledger::forget_test_parent(dir).unwrap();
         }
         assert_eq!(results[0], results[1]);
+        if matches!(
+            anchor,
+            Anchor::PolicyChangedReceipt | Anchor::PolicyDroppedReceipt
+        ) {
+            use crate::block_replay_wallet::DAMAGE_READ_BLOCKS;
+            DAMAGE_READ_BLOCKS.with(|damage| {
+                *damage.borrow_mut() = Some(Box::new(move |blocks: &mut BlockLog| {
+                    let block = blocks.blocks.last_mut().unwrap();
+                    if anchor == Anchor::PolicyChangedReceipt {
+                        *block.receipt_ids.last_mut().unwrap() = "cd".repeat(48);
+                    } else {
+                        block.receipt_ids.pop();
+                        block.header.receipt_count -= 1;
+                    }
+                }));
+            });
+            let error = verify_blocks(NodeOptions {
+                data_dir: first.clone(),
+            });
+            DAMAGE_READ_BLOCKS.with(|damage| damage.borrow_mut().take());
+            let error = error.unwrap_err();
+            eprintln!("damaged block refused by verify_blocks: {error}");
+            verify_blocks(NodeOptions {
+                data_dir: first.clone(),
+            })
+            .unwrap();
+        }
         fs::remove_dir_all(root_dir).unwrap();
         return;
     }

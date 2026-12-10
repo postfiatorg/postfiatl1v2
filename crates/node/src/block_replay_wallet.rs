@@ -68,6 +68,13 @@ pub(super) fn verify_blocks_read_only(store: &NodeStore) -> io::Result<BlockVeri
     verify_blocks_from_store(store, RegistryReplayPolicy::Historical)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Lets a test damage the blocks `verify_blocks` reads, on this thread.
+    pub(crate) static DAMAGE_READ_BLOCKS: std::cell::RefCell<Option<Box<dyn Fn(&mut BlockLog)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub(super) fn verify_blocks_from_store(
     store: &NodeStore,
     policy: RegistryReplayPolicy<'_>,
@@ -75,6 +82,14 @@ pub(super) fn verify_blocks_from_store(
     postfiat_storage::pq_pool::audit(store.data_dir(), &store.read_shielded()?, None)?;
     let genesis = store.read_genesis()?;
     let blocks = store.read_blocks()?;
+    #[cfg(test)]
+    let blocks = DAMAGE_READ_BLOCKS.with(|damage| {
+        let mut blocks = blocks;
+        if let Some(damage) = damage.borrow().as_ref() {
+            damage(&mut blocks);
+        }
+        blocks
+    });
     let ordered_batches = store.read_ordered_batches()?;
     let archive = store.read_batch_archive()?;
     let receipts = store.read_receipts()?;
