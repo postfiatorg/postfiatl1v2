@@ -229,7 +229,7 @@ pub(super) fn with_fastpay_block_pruning(
     effects: &[postfiat_types::FastPayVersionFenceV1],
     execute: impl FnOnce(&mut LedgerState) -> io::Result<Vec<Receipt>>,
 ) -> io::Result<Vec<Receipt>> {
-    if !activation.is_some_and(|start| height >= start) {
+    if activation.is_none_or(|start| height < start) {
         return execute(ledger);
     }
     // With no pending direct settlement, even a full legacy parent can admit

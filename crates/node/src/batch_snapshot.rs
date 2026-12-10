@@ -2580,12 +2580,12 @@ pub(super) fn read_deployment_validator_bindings_file(
     read_deployment_validator_bindings_file_with_stamps(path).map(|(bindings, _)| bindings)
 }
 
+/// Each file read for a bindings document, with the stat stamp it was verified against.
+pub(super) type DeploymentFileStamps = Vec<(PathBuf, Option<DeploymentFileStatStamp>)>;
+
 pub(super) fn read_deployment_validator_bindings_file_with_stamps(
     path: &Path,
-) -> io::Result<(
-    Vec<DeploymentValidatorBinding>,
-    Vec<(PathBuf, Option<DeploymentFileStatStamp>)>,
-)> {
+) -> io::Result<(Vec<DeploymentValidatorBinding>, DeploymentFileStamps)> {
     let (raw_bytes, bindings_stamp) = read_file_bytes_with_verified_stamp(
         path,
         "deployment validator bindings",
