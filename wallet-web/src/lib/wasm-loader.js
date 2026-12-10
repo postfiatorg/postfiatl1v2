@@ -1,3 +1,4 @@
+import { webWalletApi } from './utils.js';
 // WASM module loader — imports and initializes the PostFiat wallet WASM.
 // Uses Vite's ?url import for reliable WASM binary resolution in dev + prod.
 import wasmUrl from '../wasm/postfiat_wallet_wasm_bg.wasm?url';
@@ -25,7 +26,7 @@ export async function initWasm() {
     }
   }
 
-  wasm = wasmMod;
+  wasm = webWalletApi(wasmMod);
   initialized = true;
   return wasm;
 }

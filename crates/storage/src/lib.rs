@@ -1,17 +1,26 @@
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+#![cfg_attr(not(test), deny(clippy::expect_used))]
+
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
+use std::collections::HashMap;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+#[cfg(unix)]
+use std::sync::{Mutex, OnceLock};
+#[cfg(unix)]
+use std::thread::ThreadId;
 
 use postfiat_types::{
     BatchArchive, BatchArchiveEntry, BlockLog, BlockRecord, BridgeState, ChainTipState, Genesis,
@@ -23,9 +32,22 @@ use postfiat_types::{
 use serde::{Deserialize, Serialize};
 
 pub mod backend_mode;
+#[cfg(feature = "ledger-engine")]
+mod engine_anchor;
 pub mod fastswap_store;
 pub mod integrity;
+mod mempool_file;
+mod prepared_ledger;
+#[cfg(feature = "admission-work-counts")]
+pub use mempool_file::BEFORE_MEMPOOL_MUTATION;
+pub use mempool_file::{
+    admission_version_conflict, is_admission_version_conflict, AdmissionMempoolFile,
+    AdmissionReceiptFiles,
+};
+pub use prepared_ledger::PreparedLedger;
 pub mod ordered_history;
+pub mod pq_archive;
+pub mod pq_pool;
 pub mod transactional;
 
 pub use backend_mode::{
@@ -34,8 +56,8 @@ pub use backend_mode::{
 pub use ordered_history::{OrderedHistoryCommitment, OrderedHistoryIndexReport};
 pub use transactional::{
     CanonicalExportReceiptV1, CanonicalHistoryIndexEntryV1, CommitFinalizedBlock, CommitOutcome,
-    CurrentStateUpdate, PruneOutcome, PruneRetainedHistory, TransactionalStore,
-    TransactionalStoreMetaV1,
+    CurrentStateUpdate, FastPayOrderIndexEntryV1, PruneOutcome, PruneRetainedHistory,
+    TransactionalStore, TransactionalStoreMetaV1, FASTPAY_ORDER_INDEX_SCHEMA_V1,
 };
 
 use integrity::{
@@ -63,8 +85,28 @@ pub const ORDERED_COMMIT_JOURNAL_FILE: &str = "ordered_commit_journal.json";
 const MEMPOOL_MUTATION_LOCK_FILE: &str = ".mempool.mutation.lock";
 const ORDERED_COMMIT_MUTATION_LOCK_FILE: &str = ".ordered-commit.mutation.lock";
 const JSONL_LOCK_SUFFIX: &str = ".mutation.lock";
+/// How long an unlocked JSONL reader waits for the writer mutation locks after
+/// it saw the log, its head, and the chain tip at different moments.
+const JSONL_READ_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 const ATOMIC_WRITE_TEMP_ATTEMPTS: u32 = 128;
 pub const MAX_STATE_FILE_BYTES: u64 = 256 * 1024 * 1024;
+/// The whole-file block log (`blocks.json`) of a legacy-layout directory.
+/// Every other state file is bounded by what the state can hold; this one
+/// grows by one block with every block. A running node keeps its blocks in the
+/// transactional store, so the file is read whole only where a snapshot is
+/// exported and imported: on devnet-2 it passed 256 MiB at about 1,900 blocks
+/// and no new node could be seeded. It is read into memory, so importing a
+/// snapshot needs several times the file's size in RAM.
+pub const MAX_BLOCK_LOG_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// The size bound of a whole-file state file, by its name.
+pub fn state_file_max_bytes(path: &Path) -> u64 {
+    if path.file_name().and_then(|name| name.to_str()) == Some(BLOCKS_FILE) {
+        MAX_BLOCK_LOG_FILE_BYTES
+    } else {
+        MAX_STATE_FILE_BYTES
+    }
+}
 pub const MAX_JSONL_FILE_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_JSONL_RECORD_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_JSONL_RECORDS: usize = 1_000_000;
@@ -95,9 +137,36 @@ pub fn validate_state_file_value_size<T: Serialize + ?Sized>(
     label: &str,
     value: &T,
 ) -> io::Result<()> {
+    #[cfg(feature = "block-work-counts")]
+    if label == "replicated ledger state" {
+        transactional::block_work_counts::ledger_encoded();
+    }
     let mut counter = SerializedSizeCounter::default();
     serde_json::to_writer_pretty(&mut counter, value).map_err(invalid_data)?;
     validate_state_file_lengths(label, counter.bytes, counter.bytes, MAX_STATE_FILE_BYTES)
+}
+
+/// Room kept below [`MAX_STATE_FILE_BYTES`] for the growth of blocks that are
+/// already being built. A block carries at most 1 MiB of transaction payload.
+pub const STATE_GROWTH_HEADROOM_BYTES: u64 = 32 * 1024 * 1024;
+
+/// The exact size the whole-file bound of [`PreparedLedger`] is checked
+/// against: the legacy pretty encoding plus its integrity trailer. The value
+/// is counted, never allocated.
+pub fn ledger_state_file_bytes(ledger: &LedgerState) -> io::Result<u64> {
+    let mut counter = SerializedSizeCounter::default();
+    serde_json::to_writer_pretty(&mut counter, ledger).map_err(invalid_data)?;
+    Ok(counter
+        .bytes
+        .saturating_add((FILE_MAC_MARKER.len() + 2 * MAC_BYTES + 2) as u64))
+}
+
+/// Whether a ledger of `state_bytes` has entered the headroom below `limit`,
+/// where only transactions that do not grow the state may still be admitted.
+/// A ledger above the limit itself cannot be proposed at all, so the
+/// headroom is what keeps block production alive.
+pub fn state_growth_headroom_exhausted(state_bytes: u64, limit: u64) -> bool {
+    state_bytes > limit.saturating_sub(STATE_GROWTH_HEADROOM_BYTES.min(limit / 8))
 }
 
 #[derive(Debug, Clone)]
@@ -381,8 +450,10 @@ impl NodeStore {
         }
         self.write_genesis(genesis)?;
         self.write_node_state(node_state)?;
-        self.write_governance(&GovernanceState::new(genesis.validator_count))?;
-        self.write_ledger(&LedgerState::empty())?;
+        self.write_governance(&genesis.initial_governance())?;
+        if genesis.ledger_engine_activation_height.is_none() {
+            self.write_ledger(&LedgerState::empty())?;
+        }
         self.write_receipts(&[])?;
         self.write_blocks(&BlockLog::empty())?;
         self.write_batch_archive(&BatchArchive::empty())?;
@@ -443,11 +514,46 @@ impl NodeStore {
             .map_err(|error| parse_error(&self.data_dir.join(NODE_STATE_FILE), "node state", error))
     }
 
+    #[cfg(feature = "ledger-engine")]
+    pub fn require_engine_writer(&self) -> io::Result<()> {
+        self.ensure_writable()
+    }
+
+    #[cfg(feature = "ledger-engine")]
+    pub fn ledger_engine_seal_key(&self) -> [u8; 32] {
+        let mac = self
+            .integrity_key
+            .mac(b"postfiat.ledger-engine.local-seal.v1", b"");
+        let mut key = [0_u8; 32];
+        key.copy_from_slice(&mac[..32]);
+        key
+    }
+
+    #[cfg(feature = "ledger-engine")]
+    fn engine_parent(&self) -> io::Result<Option<Arc<LedgerState>>> {
+        if !self.data_dir.join(GENESIS_FILE).try_exists()? {
+            return Ok(None);
+        }
+        let genesis = self.read_genesis()?;
+        if genesis.ledger_engine_activation_height.is_none() {
+            return Ok(None);
+        }
+        self.transactional_store()?.meta()?;
+        let read = ENGINE_LEDGER_READER
+            .get()
+            .ok_or_else(|| io::Error::other("engine interpreter is not installed"))?;
+        read(self, &genesis).map(Some)
+    }
+
     pub fn write_ledger(&self, ledger: &LedgerState) -> io::Result<()> {
         self.write_json(self.data_dir.join(LEDGER_FILE), ledger)
     }
 
     pub fn read_ledger(&self) -> io::Result<LedgerState> {
+        #[cfg(feature = "ledger-engine")]
+        if let Some(ledger) = self.engine_parent()? {
+            return Ok(Arc::unwrap_or_clone(ledger));
+        }
         if self.transactional_storage_active()? {
             return self
                 .transactional_store()?
@@ -457,22 +563,43 @@ impl NodeStore {
         self.read_json(self.data_dir.join(LEDGER_FILE))
     }
 
+    /// An immutable finalized base for block execution. Callers replay their
+    /// speculative journal on a private copy before modifying the ledger.
+    pub fn read_block_ledger(&self) -> io::Result<Arc<LedgerState>> {
+        #[cfg(feature = "ledger-engine")]
+        if let Some(ledger) = self.engine_parent()? {
+            return Ok(ledger);
+        }
+        if self.transactional_storage_active()? {
+            return self
+                .transactional_store()?
+                .shared_ledger()?
+                .ok_or_else(|| missing_transactional_state("ledger"));
+        }
+        self.read_json(self.data_dir.join(LEDGER_FILE))
+            .map(Arc::new)
+    }
+
     pub fn write_shielded(&self, shielded: &ShieldedState) -> io::Result<()> {
+        self.ensure_writable()?;
+        pq_pool::persist_pending(&self.data_dir, shielded)?;
         self.write_json(self.data_dir.join(SHIELDED_FILE), shielded)
     }
 
     pub fn read_shielded(&self) -> io::Result<ShieldedState> {
-        if self.transactional_storage_active()? {
-            return self
-                .transactional_store()?
+        let mut shielded = if self.transactional_storage_active()? {
+            self.transactional_store()?
                 .shielded()?
-                .ok_or_else(|| missing_transactional_state("shielded"));
-        }
-        match self.read_json(self.data_dir.join(SHIELDED_FILE)) {
-            Ok(shielded) => Ok(shielded),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(ShieldedState::empty()),
-            Err(error) => Err(error),
-        }
+                .ok_or_else(|| missing_transactional_state("shielded"))?
+        } else {
+            match self.read_json(self.data_dir.join(SHIELDED_FILE)) {
+                Ok(shielded) => shielded,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => ShieldedState::empty(),
+                Err(error) => return Err(error),
+            }
+        };
+        pq_pool::hydrate(&self.data_dir, &mut shielded)?;
+        Ok(shielded)
     }
 
     pub fn write_bridge(&self, bridge: &BridgeState) -> io::Result<()> {
@@ -524,6 +651,18 @@ impl NodeStore {
         Ok(Some(self.transactional_store()?.receipts_for_tx_id(tx_id)?))
     }
 
+    pub fn read_fastpay_order_index_entry(
+        &self,
+        order_hash: &str,
+    ) -> io::Result<Option<FastPayOrderIndexEntryV1>> {
+        if !self.transactional_storage_active()? {
+            return Ok(None);
+        }
+        self.transactional_store()?
+            .fastpay_order_index_entry(order_hash)
+            .map_err(io::Error::from)
+    }
+
     pub fn append_receipt(&self, receipt: Receipt) -> io::Result<()> {
         self.append_receipt_record(&receipt)
     }
@@ -537,16 +676,58 @@ impl NodeStore {
         self.write_mempool_unlocked(mempool)
     }
 
-    fn write_mempool_unlocked(&self, mempool: &MempoolState) -> io::Result<()> {
+    pub fn write_mempool_unlocked(&self, mempool: &MempoolState) -> io::Result<()> {
         self.write_json(self.data_dir.join(MEMPOOL_FILE), mempool)
     }
 
-    fn lock_mempool_mutation(&self) -> io::Result<StorageMutationLock> {
+    pub fn lock_mempool_mutation(&self) -> io::Result<StorageMutationLock> {
+        #[cfg(feature = "admission-work-counts")]
+        if let Some(hook) = BEFORE_MEMPOOL_MUTATION.with(std::cell::Cell::take) {
+            hook();
+        }
         self.ensure_writable()?;
         acquire_mutation_lock(&self.data_dir, MEMPOOL_MUTATION_LOCK_FILE)
     }
 
+    /// Drops every pending entry whose tx id `keep` rejects, reading and
+    /// writing the mempool under its mutation lock so an entry admitted
+    /// meanwhile by another process is not lost. Returns how many it dropped.
+    pub fn retain_mempool_tx_ids(&self, mut keep: impl FnMut(&str) -> bool) -> io::Result<usize> {
+        let _lock = self.lock_mempool_mutation()?;
+        let mut mempool = self.read_mempool()?;
+        let before = mempool.len();
+        mempool.pending.retain(|entry| keep(&entry.tx_id));
+        mempool
+            .pending_payment_v2
+            .retain(|entry| keep(&entry.tx_id));
+        mempool
+            .pending_asset_transactions
+            .retain(|entry| keep(&entry.tx_id));
+        mempool
+            .pending_atomic_swaps
+            .retain(|entry| keep(&entry.tx_id));
+        mempool
+            .pending_fastlane_primary
+            .retain(|entry| keep(&entry.tx_id));
+        mempool
+            .pending_escrow_transactions
+            .retain(|entry| keep(&entry.tx_id));
+        mempool
+            .pending_nft_transactions
+            .retain(|entry| keep(&entry.tx_id));
+        mempool
+            .pending_offer_transactions
+            .retain(|entry| keep(&entry.tx_id));
+        let removed = before.saturating_sub(mempool.len());
+        if removed > 0 {
+            self.write_mempool_unlocked(&mempool)?;
+        }
+        Ok(removed)
+    }
+
     pub fn read_mempool(&self) -> io::Result<MempoolState> {
+        #[cfg(feature = "admission-work-counts")]
+        WORK_COUNT.with(|n| n.set(n.get() + 1));
         match self.read_json(self.data_dir.join(MEMPOOL_FILE)) {
             Ok(mempool) => Ok(mempool),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(MempoolState::empty()),
@@ -557,6 +738,7 @@ impl NodeStore {
     pub fn append_mempool_entry(&self, entry: MempoolEntry) -> io::Result<()> {
         let _lock = self.lock_mempool_mutation()?;
         let mut mempool = self.read_mempool()?;
+        refuse_duplicate_mempool_tx_id(&mempool, &entry.tx_id)?;
         mempool.pending.push(entry);
         self.write_mempool_unlocked(&mempool)
     }
@@ -564,6 +746,7 @@ impl NodeStore {
     pub fn append_mempool_payment_v2_entry(&self, entry: MempoolPaymentV2Entry) -> io::Result<()> {
         let _lock = self.lock_mempool_mutation()?;
         let mut mempool = self.read_mempool()?;
+        refuse_duplicate_mempool_tx_id(&mempool, &entry.tx_id)?;
         mempool.pending_payment_v2.push(entry);
         self.write_mempool_unlocked(&mempool)
     }
@@ -574,6 +757,7 @@ impl NodeStore {
     ) -> io::Result<()> {
         let _lock = self.lock_mempool_mutation()?;
         let mut mempool = self.read_mempool()?;
+        refuse_duplicate_mempool_tx_id(&mempool, &entry.tx_id)?;
         mempool.pending_asset_transactions.push(entry);
         self.write_mempool_unlocked(&mempool)
     }
@@ -584,6 +768,7 @@ impl NodeStore {
     ) -> io::Result<()> {
         let _lock = self.lock_mempool_mutation()?;
         let mut mempool = self.read_mempool()?;
+        refuse_duplicate_mempool_tx_id(&mempool, &entry.tx_id)?;
         mempool.pending_atomic_swaps.push(entry);
         self.write_mempool_unlocked(&mempool)
     }
@@ -594,6 +779,7 @@ impl NodeStore {
     ) -> io::Result<()> {
         let _lock = self.lock_mempool_mutation()?;
         let mut mempool = self.read_mempool()?;
+        refuse_duplicate_mempool_tx_id(&mempool, &entry.tx_id)?;
         mempool.pending_fastlane_primary.push(entry);
         self.write_mempool_unlocked(&mempool)
     }
@@ -604,6 +790,7 @@ impl NodeStore {
     ) -> io::Result<()> {
         let _lock = self.lock_mempool_mutation()?;
         let mut mempool = self.read_mempool()?;
+        refuse_duplicate_mempool_tx_id(&mempool, &entry.tx_id)?;
         mempool.pending_escrow_transactions.push(entry);
         self.write_mempool_unlocked(&mempool)
     }
@@ -614,6 +801,7 @@ impl NodeStore {
     ) -> io::Result<()> {
         let _lock = self.lock_mempool_mutation()?;
         let mut mempool = self.read_mempool()?;
+        refuse_duplicate_mempool_tx_id(&mempool, &entry.tx_id)?;
         mempool.pending_nft_transactions.push(entry);
         self.write_mempool_unlocked(&mempool)
     }
@@ -624,6 +812,7 @@ impl NodeStore {
     ) -> io::Result<()> {
         let _lock = self.lock_mempool_mutation()?;
         let mut mempool = self.read_mempool()?;
+        refuse_duplicate_mempool_tx_id(&mempool, &entry.tx_id)?;
         mempool.pending_offer_transactions.push(entry);
         self.write_mempool_unlocked(&mempool)
     }
@@ -703,7 +892,14 @@ impl NodeStore {
     }
 
     pub fn write_batch_archive(&self, archive: &BatchArchive) -> io::Result<()> {
-        self.write_json(self.data_dir.join(BATCH_ARCHIVE_FILE), archive)?;
+        let compact = BatchArchive {
+            batches: archive
+                .batches
+                .iter()
+                .map(|entry| self.persist_pq_archive(entry))
+                .collect::<io::Result<_>>()?,
+        };
+        self.write_json(self.data_dir.join(BATCH_ARCHIVE_FILE), &compact)?;
         self.remove_jsonl_log(&self.data_dir.join(BATCH_ARCHIVE_APPEND_FILE))
     }
 
@@ -726,11 +922,17 @@ impl NodeStore {
         )? {
             merge_appended_archive_entry(&mut archive, entry)?;
         }
+        for entry in &mut archive.batches {
+            self.hydrate_pq_archive(entry)?;
+        }
         Ok(archive)
     }
 
     pub fn append_batch_archive_entry(&self, entry: BatchArchiveEntry) -> io::Result<()> {
-        self.append_jsonl_record(self.data_dir.join(BATCH_ARCHIVE_APPEND_FILE), &entry)
+        self.append_jsonl_record(
+            self.data_dir.join(BATCH_ARCHIVE_APPEND_FILE),
+            &self.persist_pq_archive(&entry)?,
+        )
     }
 
     pub fn write_ordered_batches(&self, batch_ids: &[String]) -> io::Result<()> {
@@ -809,7 +1011,12 @@ impl NodeStore {
 
     pub fn lock_ordered_commit(&self) -> io::Result<StorageMutationLock> {
         self.ensure_writable()?;
-        acquire_mutation_lock(&self.data_dir, ORDERED_COMMIT_MUTATION_LOCK_FILE)
+        let lock = acquire_mutation_lock(&self.data_dir, ORDERED_COMMIT_MUTATION_LOCK_FILE)?;
+        #[cfg(unix)]
+        let lock = track_ordered_commit_owner(lock);
+        #[cfg(debug_assertions)]
+        let lock = lock_order::note_commit_lock(lock, &self.data_dir);
+        Ok(lock)
     }
 
     fn file_mac(&self, label: &str, body: &[u8]) -> [u8; MAC_BYTES] {
@@ -829,6 +1036,15 @@ impl NodeStore {
     /// Serialize `value` and append the keyed integrity trailer; see the
     /// format note in [`integrity`].
     fn write_json_with_mac(&self, label: &str, body: &[u8]) -> io::Result<Vec<u8>> {
+        self.write_bounded_json_with_mac(label, body, MAX_STATE_FILE_BYTES)
+    }
+
+    fn write_bounded_json_with_mac(
+        &self,
+        label: &str,
+        body: &[u8],
+        max_bytes: u64,
+    ) -> io::Result<Vec<u8>> {
         // Canonical form: exactly one newline between body and trailer, and
         // the MAC always covers the body *without* that trailing newline so
         // the verify side can be unambiguous.
@@ -837,7 +1053,7 @@ impl NodeStore {
             "state",
             body.len() as u64,
             stripped_body.len() as u64,
-            MAX_STATE_FILE_BYTES,
+            max_bytes,
         )?;
         let mac = self.file_mac(label, stripped_body);
         let mut bytes =
@@ -855,6 +1071,10 @@ impl NodeStore {
     /// with the keyed trailer (migration window — see [`integrity`]).
     fn read_body_with_mac(&self, path: &Path, label: &str) -> io::Result<String> {
         let raw = read_text(path, label)?;
+        self.verify_file_body(path, label, raw)
+    }
+
+    fn verify_file_body(&self, path: &Path, label: &str, raw: String) -> io::Result<String> {
         match split_mac_trailer(&raw) {
             Some((body, tag_hex)) => {
                 let tag = from_hex(tag_hex).ok_or_else(|| {
@@ -890,7 +1110,11 @@ impl NodeStore {
                      upgrading it to the keyed format",
                     path.display()
                 );
-                let bytes = self.write_json_with_mac(label, raw.as_bytes())?;
+                let bytes = self.write_bounded_json_with_mac(
+                    label,
+                    raw.as_bytes(),
+                    state_file_max_bytes(path),
+                )?;
                 atomic_write(path, bytes)?;
                 Ok(raw)
             }
@@ -898,10 +1122,23 @@ impl NodeStore {
     }
 
     fn write_json<T: serde::Serialize + ?Sized>(&self, path: PathBuf, value: &T) -> io::Result<()> {
+        self.write_json_checked(path, value, |_| Ok(()))
+    }
+
+    fn write_json_checked<T: serde::Serialize + ?Sized>(
+        &self,
+        path: PathBuf,
+        value: &T,
+        check: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<()> {
         self.ensure_writable()?;
         let json = serde_json::to_string_pretty(value).map_err(invalid_data)?;
-        let bytes = self.write_json_with_mac("state file", json.as_bytes())?;
-        atomic_write(path, bytes)
+        let bytes = self.write_bounded_json_with_mac(
+            "state file",
+            json.as_bytes(),
+            state_file_max_bytes(&path),
+        )?;
+        atomic_write_checked(path, bytes, check)
     }
 
     fn read_json<T: serde::de::DeserializeOwned>(&self, path: PathBuf) -> io::Result<T> {
@@ -919,6 +1156,7 @@ impl NodeStore {
         path: PathBuf,
         value: &T,
     ) -> io::Result<()> {
+        let record_limit = self.jsonl_record_limit(&path);
         self.ensure_writable()?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -929,11 +1167,7 @@ impl NodeStore {
             .jsonl_append_calls
             .fetch_add(1, Ordering::Relaxed);
         let payload = serde_json::to_vec(value).map_err(invalid_data)?;
-        enforce_serialized_size(
-            "JSONL record",
-            payload.len() as u64,
-            MAX_JSONL_RECORD_BYTES as u64,
-        )?;
+        enforce_serialized_size("JSONL record", payload.len() as u64, record_limit as u64)?;
         let on_disk_len = match fs::metadata(&path) {
             Ok(metadata) => metadata.len(),
             Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
@@ -947,7 +1181,7 @@ impl NodeStore {
             self.verify_jsonl_prefix_against_tail(&path, &tail)?;
         }
         enforce_serialized_size("JSONL append file", tail.byte_offset, MAX_JSONL_FILE_BYTES)?;
-        let envelope = self.jsonl_envelope(&tail.chain, payload);
+        let envelope = self.jsonl_envelope(&tail.chain, payload)?;
         let envelope_json = serde_json::to_string(&envelope).map_err(invalid_data)?;
         let new_len = tail
             .byte_offset
@@ -976,33 +1210,182 @@ impl NodeStore {
         Ok(())
     }
 
-    fn jsonl_envelope(&self, chain: &str, payload: Vec<u8>) -> JsonlEnvelope {
+    fn jsonl_record_limit(&self, path: &Path) -> usize {
+        if cfg!(feature = "new-devnet-accounts")
+            && path
+                .file_name()
+                .is_some_and(|name| name == BLOCKS_APPEND_FILE)
+            && self
+                .read_genesis()
+                .is_ok_and(|g| g.validator_profile.is_some())
+        {
+            return postfiat_types::validator_profile::MAX_PROFILE_BLOCK_BYTES;
+        }
+        MAX_JSONL_RECORD_BYTES
+    }
+
+    fn jsonl_envelope(&self, chain: &str, payload: Vec<u8>) -> io::Result<JsonlEnvelope> {
         // The MAC covers the canonical payload (round-tripped through
         // `serde_json::Value`) so verification does not depend on the struct
         // field order of whatever type was appended.
-        let record: serde_json::Value =
-            serde_json::from_slice(&payload).expect("payload is valid JSON");
-        let canonical = serde_json::to_vec(&record).expect("value is valid JSON");
+        let record: serde_json::Value = serde_json::from_slice(&payload).map_err(invalid_data)?;
+        let canonical = serde_json::to_vec(&record).map_err(invalid_data)?;
         let mut mac_input = Vec::with_capacity(chain.len() + 1 + canonical.len());
         mac_input.extend_from_slice(chain.as_bytes());
         mac_input.push(0);
         mac_input.extend_from_slice(&canonical);
-        JsonlEnvelope {
+        Ok(JsonlEnvelope {
             pftmac: JSONL_ENVELOPE_KIND.to_owned(),
             chain: chain.to_owned(),
             record,
             mac: to_hex(&self.jsonl_mac(&mac_input)),
-        }
+        })
     }
 
     /// Verify the keyed chain of an append file and return the accepted
     /// records. A legacy (untagged) prefix is upgraded in place after its
     /// records parse cleanly; any MAC mismatch is fatal.
+    ///
+    /// Reads take no lock on the fast path. An append writes and syncs its
+    /// record before it replaces the head, and a commit updates the chain tip
+    /// before it rebinds the log heads. An unlocked read can see the log, its
+    /// head, and the chain tip at different moments. Only when they disagree
+    /// does the read wait (bounded) for shared holds on the ordered-commit and
+    /// log mutation locks and read once more. Any disagreement that survives
+    /// that reread is returned unchanged.
     fn read_jsonl_records<T: serde::de::DeserializeOwned>(
         &self,
         path: &Path,
         label: &str,
     ) -> io::Result<Vec<T>> {
+        match self.read_jsonl_records_once(path, label) {
+            Err(error) if is_jsonl_tail_mismatch(&error) => {
+                match self.lock_jsonl_for_reread(path, JSONL_READ_LOCK_TIMEOUT)? {
+                    Some(_locks) => self.read_jsonl_records_once(path, label),
+                    None => Err(error),
+                }
+            }
+            result => result,
+        }
+    }
+
+    /// Wait up to `timeout` for shared holds on the ordered-commit lock and the
+    /// JSONL log's mutation lock, acquired in writer order (commit lock before
+    /// log lock). Returns `None` when neither lock is acquired, so the caller
+    /// keeps its original error; the read path never creates lock files.
+    ///
+    /// Same-thread holders of the ordered-commit lock skip re-locking it so a
+    /// writer calling a read helper does not stall on itself.
+    fn lock_jsonl_for_reread(
+        &self,
+        path: &Path,
+        timeout: Duration,
+    ) -> io::Result<Option<JsonlRereadLocks>> {
+        let deadline = Instant::now() + timeout;
+        let commit_lock_path = self.data_dir.join(ORDERED_COMMIT_MUTATION_LOCK_FILE);
+        let jsonl_lock_path = self.data_dir.join(Self::jsonl_lock_file_name(path)?);
+        let commit_lock =
+            self.lock_file_for_reread(&commit_lock_path, path, timeout, deadline, true)?;
+        let jsonl_lock =
+            self.lock_file_for_reread(&jsonl_lock_path, path, timeout, deadline, false)?;
+        if commit_lock.is_none() && jsonl_lock.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(JsonlRereadLocks {
+            _jsonl_lock: jsonl_lock,
+            _commit_lock: commit_lock,
+        }))
+    }
+
+    /// Wait until `deadline` for a shared hold on `lock_path`. Returns `None`
+    /// when the lock file is missing, unopenable, or skipped because the
+    /// current thread already owns the ordered-commit lock.
+    ///
+    /// Tries a non-blocking shared `flock` first so an uncontended reread does
+    /// not spawn a helper thread. Only when a writer holds the lock does it
+    /// queue in the kernel with a blocking `flock` on a helper thread; if the
+    /// deadline passes first, the helper releases the lock as soon as it gets it.
+    fn lock_file_for_reread(
+        &self,
+        lock_path: &Path,
+        log_path: &Path,
+        timeout: Duration,
+        deadline: Instant,
+        skip_if_owned_by_current_thread: bool,
+    ) -> io::Result<Option<StorageMutationLock>> {
+        let Ok(file) = File::open(lock_path) else {
+            return Ok(None);
+        };
+        #[cfg(unix)]
+        {
+            if skip_if_owned_by_current_thread && is_ordered_commit_held_by_current_thread(&file) {
+                return Ok(None);
+            }
+            loop {
+                // SAFETY: `file` stays open for the returned lock's lifetime
+                // and `flock` only observes its valid borrowed descriptor.
+                if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+                    return Ok(Some(StorageMutationLock::from_file(file)));
+                }
+                match io::Error::last_os_error().kind() {
+                    io::ErrorKind::Interrupted => continue,
+                    io::ErrorKind::WouldBlock => break,
+                    _ => return Ok(None),
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(jsonl_head_busy_error(log_path, timeout));
+            }
+            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+            let spawned = std::thread::Builder::new()
+                .name("jsonl-read-lock".to_owned())
+                .spawn(move || {
+                    let locked = loop {
+                        // SAFETY: `file` stays open for the returned lock's
+                        // lifetime and `flock` only observes its valid
+                        // borrowed descriptor.
+                        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) } == 0 {
+                            break Some(file);
+                        }
+                        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                            break None;
+                        }
+                    };
+                    // A reader that already timed out has dropped the
+                    // receiver; dropping `file` here releases the lock.
+                    let _ = sender.send(locked);
+                });
+            if spawned.is_err() {
+                return Ok(None);
+            }
+            match receiver.recv_timeout(remaining) {
+                Ok(Some(file)) => Ok(Some(StorageMutationLock::from_file(file))),
+                Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(None),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    Err(jsonl_head_busy_error(log_path, timeout))
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (
+                file,
+                log_path,
+                timeout,
+                deadline,
+                skip_if_owned_by_current_thread,
+            );
+            Ok(None)
+        }
+    }
+
+    fn read_jsonl_records_once<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &Path,
+        label: &str,
+    ) -> io::Result<Vec<T>> {
+        let record_limit = self.jsonl_record_limit(path);
         let file = match File::open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -1045,30 +1428,27 @@ impl NodeStore {
             line.clear();
             let read = reader
                 .by_ref()
-                .take(MAX_JSONL_RECORD_BYTES as u64 + 2)
+                .take(record_limit as u64 + 2)
                 .read_until(b'\n', &mut line)?;
             if read == 0 {
                 break;
             }
             line_index = line_index.saturating_add(1);
-            if line.len() > MAX_JSONL_RECORD_BYTES.saturating_add(1) {
+            if line.len() > record_limit.saturating_add(1) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
                         "{label} `{}` line {line_index} exceeds {} bytes",
                         path.display(),
-                        MAX_JSONL_RECORD_BYTES
+                        record_limit
                     ),
                 ));
             }
             if !line.ends_with(b"\n") {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "{label} `{}` has an unauthenticated partial JSONL suffix",
-                        path.display()
-                    ),
-                ));
+                return Err(jsonl_tail_mismatch(format!(
+                    "{label} `{}` has an unauthenticated partial JSONL suffix",
+                    path.display()
+                )));
             }
             complete_offset = complete_offset.saturating_add(read as u64);
             while matches!(line.last(), Some(b'\n' | b'\r')) {
@@ -1174,7 +1554,7 @@ impl NodeStore {
             let mut rewrite_chain = JSONL_CHAIN_GENESIS.to_owned();
             let mut rewrite_previous_chain = JSONL_CHAIN_GENESIS.to_owned();
             for payload in &raw_lines {
-                let envelope = self.jsonl_envelope(&rewrite_chain, payload.clone());
+                let envelope = self.jsonl_envelope(&rewrite_chain, payload.clone())?;
                 rewrite_previous_chain = rewrite_chain;
                 rewrite_chain = envelope.mac.clone();
                 body.extend_from_slice(
@@ -1350,19 +1730,16 @@ impl NodeStore {
             return Ok(JsonlTail::from_head(&head));
         }
 
+        let record_limit = self.jsonl_record_limit(path);
         let suffix_len = len.saturating_sub(head.byte_offset);
-        enforce_serialized_size(
-            "JSONL crash suffix",
-            suffix_len,
-            MAX_JSONL_RECORD_BYTES as u64 + 1,
-        )?;
+        enforce_serialized_size("JSONL crash suffix", suffix_len, record_limit as u64 + 1)?;
         let mut open_options = OpenOptions::new();
         open_options.read(true).write(!self.read_only);
         let mut file = open_options.open(path)?;
         file.seek(SeekFrom::Start(head.byte_offset))?;
         let mut suffix = Vec::with_capacity(suffix_len as usize);
         (&mut file)
-            .take(MAX_JSONL_RECORD_BYTES as u64 + 2)
+            .take(record_limit as u64 + 2)
             .read_to_end(&mut suffix)?;
         self.work_counters
             .crash_suffix_bytes_read
@@ -1428,6 +1805,7 @@ impl NodeStore {
     }
 
     fn read_jsonl_tail_full_v1(&self, path: &Path) -> io::Result<JsonlTail> {
+        let record_limit = self.jsonl_record_limit(path);
         let file = File::open(path)?;
         let len = file.metadata()?.len();
         let mut reader = BufReader::new(file);
@@ -1440,7 +1818,7 @@ impl NodeStore {
             line.clear();
             let read = reader
                 .by_ref()
-                .take(MAX_JSONL_RECORD_BYTES as u64 + 2)
+                .take(record_limit as u64 + 2)
                 .read_until(b'\n', &mut line)?;
             if read == 0 {
                 break;
@@ -1517,6 +1895,7 @@ impl NodeStore {
         if tail.byte_offset == 0 {
             return Ok(());
         }
+        let record_limit = self.jsonl_record_limit(path);
         let file = File::open(path)?;
         let len = file.metadata()?.len();
         let mut reader = BufReader::new(file);
@@ -1529,12 +1908,12 @@ impl NodeStore {
             line.clear();
             let read = reader
                 .by_ref()
-                .take(MAX_JSONL_RECORD_BYTES as u64 + 2)
+                .take(record_limit as u64 + 2)
                 .read_until(b'\n', &mut line)?;
             if read == 0 {
                 break;
             }
-            if line.len() > MAX_JSONL_RECORD_BYTES.saturating_add(1) || !line.ends_with(b"\n") {
+            if line.len() > record_limit.saturating_add(1) || !line.ends_with(b"\n") {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
@@ -1774,13 +2153,10 @@ impl NodeStore {
         if chain_tip_missing && same_domain {
             return Ok(());
         }
-        Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "storage_legacy_jsonl_head_tip_mismatch: JSONL head `{}` does not match the current chain tip",
-                Self::jsonl_head_path(path).display()
-            ),
-        ))
+        Err(jsonl_tail_mismatch(format!(
+            "storage_legacy_jsonl_head_tip_mismatch: JSONL head `{}` does not match the current chain tip",
+            Self::jsonl_head_path(path).display()
+        )))
     }
 
     fn verify_jsonl_head_v1(
@@ -1810,8 +2186,7 @@ impl NodeStore {
         {
             return Ok(());
         }
-        Err(io::Error::new(
-            io::ErrorKind::InvalidData,
+        Err(jsonl_tail_mismatch(
             format!(
                 "storage_legacy_jsonl_head_rollback: JSONL head `{}` does not match the authenticated log tail; possible rollback",
                 head_path.display()
@@ -1829,13 +2204,10 @@ impl NodeStore {
         previous_chain: &str,
     ) -> io::Result<()> {
         if complete_offset != file_len {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "JSONL log `{}` has unauthenticated trailing bytes",
-                    path.display()
-                ),
-            ));
+            return Err(jsonl_tail_mismatch(format!(
+                "JSONL log `{}` has unauthenticated trailing bytes",
+                path.display()
+            )));
         }
         let head_path = Self::jsonl_head_path(path);
         let bytes = match fs::read(&head_path) {
@@ -1855,8 +2227,7 @@ impl NodeStore {
                 return Ok(());
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
+                return Err(jsonl_tail_mismatch(
                     format!(
                         "storage_legacy_jsonl_head_missing: JSONL head `{}` is missing; possible tail rollback",
                         head_path.display()
@@ -1892,8 +2263,7 @@ impl NodeStore {
         {
             return Ok(());
         }
-        Err(io::Error::new(
-            io::ErrorKind::InvalidData,
+        Err(jsonl_tail_mismatch(
             format!(
                 "storage_legacy_jsonl_head_rollback: JSONL head `{}` does not match the authenticated log tail; possible rollback",
                 head_path.display()
@@ -2185,9 +2555,238 @@ fn filesystem_capacity(_path: &Path) -> io::Result<FilesystemCapacity> {
     ))
 }
 
+#[cfg(unix)]
+static ORDERED_COMMIT_LOCK_OWNERS: OnceLock<Mutex<HashMap<(u64, u64), ThreadId>>> = OnceLock::new();
+
+#[cfg(unix)]
+fn ordered_commit_lock_owners() -> &'static Mutex<HashMap<(u64, u64), ThreadId>> {
+    ORDERED_COMMIT_LOCK_OWNERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(unix)]
+fn track_ordered_commit_owner(mut lock: StorageMutationLock) -> StorageMutationLock {
+    if let Ok(metadata) = lock._file.metadata() {
+        let key = (metadata.dev(), metadata.ino());
+        ordered_commit_lock_owners()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key, std::thread::current().id());
+        lock.ordered_commit_owner_key = Some(key);
+    }
+    lock
+}
+
+#[cfg(unix)]
+fn is_ordered_commit_held_by_current_thread(file: &File) -> bool {
+    let Ok(metadata) = file.metadata() else {
+        return false;
+    };
+    let key = (metadata.dev(), metadata.ino());
+    ordered_commit_lock_owners()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&key)
+        .copied()
+        == Some(std::thread::current().id())
+}
+
 #[derive(Debug)]
 pub struct StorageMutationLock {
+    #[cfg(unix)]
+    ordered_commit_owner_key: Option<(u64, u64)>,
+    #[cfg(debug_assertions)]
+    commit_lock_dir: Option<lock_order::HeldCommitLock>,
     _file: File,
+}
+
+impl StorageMutationLock {
+    fn from_file(file: File) -> Self {
+        Self {
+            #[cfg(unix)]
+            ordered_commit_owner_key: None,
+            #[cfg(debug_assertions)]
+            commit_lock_dir: None,
+            _file: file,
+        }
+    }
+}
+
+/// Debug-build check of the canonical lock order: the redb writer lease
+/// (`NodeStore::transactional_store_lease`) before `.ordered-commit.lock`.
+///
+/// A thread that holds the commit lock of a data directory and then opens
+/// that directory's redb writer (rather than reusing a handle its process
+/// already holds) waits on the sibling service while the sibling waits on the
+/// commit lock; the loser fails with `storage_writer_busy` at the lease
+/// deadline. Debug builds panic at the open, so tests catch every such path.
+#[cfg(debug_assertions)]
+pub(crate) mod lock_order {
+    use super::StorageMutationLock;
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        static HELD: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn key(dir: &Path) -> PathBuf {
+        std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+    }
+
+    /// Removes its directory from this thread's held set when the lock drops.
+    /// The held set is per thread, so the lock must drop on the thread that
+    /// took it; a move to another thread panics at the drop.
+    #[derive(Debug)]
+    pub(crate) struct HeldCommitLock(PathBuf, std::thread::ThreadId);
+
+    impl Drop for HeldCommitLock {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                assert_eq!(
+                    std::thread::current().id(),
+                    self.1,
+                    "`.ordered-commit.lock` of `{}` dropped on another thread than the one that took it",
+                    self.0.display()
+                );
+            }
+            HELD.with(|held| {
+                let mut held = held.borrow_mut();
+                if let Some(index) = held.iter().rposition(|dir| *dir == self.0) {
+                    held.remove(index);
+                }
+            });
+        }
+    }
+
+    pub(crate) fn note_commit_lock(
+        mut lock: StorageMutationLock,
+        data_dir: &Path,
+    ) -> StorageMutationLock {
+        let dir = key(data_dir);
+        HELD.with(|held| held.borrow_mut().push(dir.clone()));
+        lock.commit_lock_dir = Some(HeldCommitLock(dir, std::thread::current().id()));
+        lock
+    }
+
+    pub(crate) fn holds_commit_lock(data_dir: &Path) -> bool {
+        let dir = key(data_dir);
+        HELD.with(|held| held.borrow().contains(&dir))
+    }
+
+    /// Panics when this thread holds `data_dir`'s commit lock while it opens
+    /// a writer lease that no caller in this process holds yet.
+    ///
+    /// The rule is "an open that can wait on the other process", not "this
+    /// thread holds the lease": when any thread of this process already holds
+    /// the shared handle, the open reuses it without waiting, so the check
+    /// does not fire even if this thread itself took no lease first.
+    pub(crate) fn assert_lease_before_commit_lock(data_dir: &Path) {
+        assert!(
+            !holds_commit_lock(data_dir),
+            "lock order violation: opened the redb writer lease of `{}` while holding \
+             `.ordered-commit.lock`; take NodeStore::transactional_store_lease() before \
+             NodeStore::lock_ordered_commit()",
+            data_dir.display()
+        );
+    }
+}
+
+#[cfg(unix)]
+impl Drop for StorageMutationLock {
+    fn drop(&mut self) {
+        // Clear ownership before `_file` drops and releases the flock.
+        if let Some(key) = self.ordered_commit_owner_key.take() {
+            ordered_commit_lock_owners()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&key);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct JsonlRereadLocks {
+    _jsonl_lock: Option<StorageMutationLock>,
+    _commit_lock: Option<StorageMutationLock>,
+}
+
+#[cfg(unix)]
+fn jsonl_head_busy_error(log_path: &Path, timeout: Duration) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        format!(
+            "storage_legacy_jsonl_head_busy: JSONL log `{}` stayed locked by a writer for {} ms while its head disagreed with the log; retry the read",
+            log_path.display(),
+            timeout.as_millis()
+        ),
+    )
+}
+
+/// A JSONL log, head, or chain-tip disagreement that an in-flight append or
+/// commit can also produce. It displays as its original message, so the reason
+/// code is unchanged; it only lets [`NodeStore::read_jsonl_records`] re-read
+/// once under the shared reread locks.
+#[derive(Debug)]
+struct JsonlTailMismatch(String);
+
+impl std::fmt::Display for JsonlTailMismatch {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for JsonlTailMismatch {}
+
+fn jsonl_tail_mismatch(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, JsonlTailMismatch(message))
+}
+
+fn is_jsonl_tail_mismatch(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<JsonlTailMismatch>())
+}
+
+/// Two admissions of one transaction can both pass their "already
+/// pending" check before either appends (two peers pushing it at once). The
+/// append, under the mempool lock, refuses the second.
+fn refuse_duplicate_mempool_tx_id(mempool: &MempoolState, tx_id: &str) -> io::Result<()> {
+    let duplicate = mempool.pending.iter().any(|entry| entry.tx_id == tx_id)
+        || mempool
+            .pending_payment_v2
+            .iter()
+            .any(|entry| entry.tx_id == tx_id)
+        || mempool
+            .pending_asset_transactions
+            .iter()
+            .any(|entry| entry.tx_id == tx_id)
+        || mempool
+            .pending_atomic_swaps
+            .iter()
+            .any(|entry| entry.tx_id == tx_id)
+        || mempool
+            .pending_fastlane_primary
+            .iter()
+            .any(|entry| entry.tx_id == tx_id)
+        || mempool
+            .pending_escrow_transactions
+            .iter()
+            .any(|entry| entry.tx_id == tx_id)
+        || mempool
+            .pending_nft_transactions
+            .iter()
+            .any(|entry| entry.tx_id == tx_id)
+        || mempool
+            .pending_offer_transactions
+            .iter()
+            .any(|entry| entry.tx_id == tx_id);
+    if duplicate {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("transaction `{tx_id}` is already pending"),
+        ));
+    }
+    Ok(())
 }
 
 fn acquire_mutation_lock(data_dir: &Path, file_name: &str) -> io::Result<StorageMutationLock> {
@@ -2234,7 +2833,7 @@ fn acquire_mutation_lock(data_dir: &Path, file_name: &str) -> io::Result<Storage
         ));
     }
 
-    Ok(StorageMutationLock { _file: file })
+    Ok(StorageMutationLock::from_file(file))
 }
 
 fn merge_appended_block(blocks: &mut BlockLog, block: BlockRecord) -> io::Result<()> {
@@ -2351,7 +2950,7 @@ fn read_text(path: &Path, label: &str) -> io::Result<String> {
             format!("failed to open {label} `{}`: {error}", path.display()),
         )
     })?;
-    enforce_serialized_size(label, file.metadata()?.len(), MAX_STATE_FILE_BYTES)?;
+    enforce_serialized_size(label, file.metadata()?.len(), state_file_max_bytes(path))?;
     let mut raw = String::new();
     BufReader::new(file)
         .read_to_string(&mut raw)
@@ -2433,6 +3032,38 @@ pub fn atomic_write_checked(
     Ok(())
 }
 
+/// `atomic_write_checked` for contents too large to hold in memory: `write`
+/// streams them into the temporary file, which is synced, checked and renamed
+/// exactly as there.
+pub(crate) fn atomic_write_streamed_checked<T>(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<T>,
+    check: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<T> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let (tmp_path, mut file) = create_atomic_temp_file(path)?;
+    let written = match write(&mut file).and_then(|value| file.sync_all().map(|()| value)) {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(error);
+        }
+    };
+    drop(file);
+    if let Err(error) = check(&tmp_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    sync_parent_dir(path)?;
+    Ok(written)
+}
+
 fn create_atomic_temp_file(path: &Path) -> io::Result<(PathBuf, File)> {
     let mut last_exists_error = None;
     for attempt in 0..ATOMIC_WRITE_TEMP_ATTEMPTS {
@@ -2502,6 +3133,7 @@ mod tests {
         TRANSFER_TRANSACTION_KIND,
     };
     use std::sync::{Arc, Barrier};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn state_value_size_check_includes_the_integrity_trailer() {
@@ -2883,7 +3515,9 @@ mod tests {
                     "tesSUCCESS",
                 ))
                 .expect("serialize receipt");
-                let envelope = store.jsonl_envelope(&chain, payload);
+                let envelope = store
+                    .jsonl_envelope(&chain, payload)
+                    .expect("build jsonl envelope");
                 previous_chain = std::mem::replace(&mut chain, envelope.mac.clone());
                 body.extend_from_slice(
                     serde_json::to_string(&envelope)
@@ -3022,7 +3656,9 @@ mod tests {
         .expect("parse checkpoint");
         let payload = serde_json::to_vec(&sample_receipt("tx-crash-2", "tesSUCCESS"))
             .expect("serialize receipt");
-        let envelope = store.jsonl_envelope(&head.chain, payload);
+        let envelope = store
+            .jsonl_envelope(&head.chain, payload)
+            .expect("build jsonl envelope");
         let mut file = OpenOptions::new()
             .append(true)
             .open(&path)
@@ -3393,6 +4029,7 @@ mod tests {
             offer_id: None,
             offer_fills: Vec::new(),
             atomic_swap_legs: None,
+            bridge_hold_events: Vec::new(),
         }
     }
 
@@ -3401,6 +4038,7 @@ mod tests {
             format!("tx-{index}"),
             SignedTransfer {
                 unsigned: UnsignedTransfer {
+                    everyday_intent: None,
                     chain_id: "postfiat-local".to_string(),
                     genesis_hash: "a".repeat(96),
                     protocol_version: 1,
@@ -3412,6 +4050,7 @@ mod tests {
                     amount: 1,
                     fee: 1,
                     sequence: 1,
+                    orchard_deposit_binding: None,
                 },
                 algorithm_id: "ML-DSA-65".to_string(),
                 public_key_hex: "00".to_string(),
@@ -3438,13 +4077,15 @@ mod tests {
                 bridge_exit_root: None,
                 pftl_uniswap_receipt_root: None,
                 external_lane_export_root: None,
+                block_time_ms: None,
+                late_votes: Vec::new(),
                 receipt_count: 0,
                 certificate_id: format!("certificate-{height}"),
                 certificate: BlockCertificate {
                     validators: Vec::new(),
                     quorum: 0,
                     registry_root: String::new(),
-                    votes: Vec::new(),
+                    votes: Vec::new().into(),
                 },
                 consensus_v2_commit: None,
                 block_hash: block_hash.to_string(),
@@ -3452,6 +4093,61 @@ mod tests {
             receipt_ids: Vec::new(),
             fastpay_pre_state_effects: Vec::new(),
         }
+    }
+
+    #[test]
+    fn atomic_write_streamed_checked_removes_temp_on_write_error() {
+        let dir = unique_test_dir("postfiat-storage-streamed-write-error");
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("state.json");
+        fs::write(&target, b"old\n").unwrap();
+        let error = atomic_write_streamed_checked(
+            &target,
+            |file| {
+                file.write_all(b"partial\n")?;
+                Err::<(), _>(io::Error::other("injected write failure"))
+            },
+            |_| panic!("check must not run after a write failure"),
+        )
+        .expect_err("write failure must abort publication");
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert_eq!(fs::read(&target).unwrap(), b"old\n");
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            1,
+            "temporary file left behind"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn atomic_write_streamed_checked_removes_temp_on_check_failure() {
+        let dir = unique_test_dir("postfiat-storage-streamed-check-error");
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("state.json");
+        fs::write(&target, b"old\n").unwrap();
+        let error = atomic_write_streamed_checked(
+            &target,
+            |file| file.write_all(b"new\n"),
+            |temporary| {
+                assert_ne!(temporary, target);
+                assert_eq!(fs::read(temporary)?, b"new\n");
+                assert_eq!(fs::read(&target)?, b"old\n");
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "injected check failure",
+                ))
+            },
+        )
+        .expect_err("check failure must abort publication");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(&target).unwrap(), b"old\n");
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            1,
+            "temporary file left behind"
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3631,6 +4327,431 @@ mod tests {
         fs::remove_dir_all(dir).expect("cleanup");
     }
 
+    /// The bounded wait of the read path's locked re-read (#333).
+    const READ_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+
+    /// Append `records` receipts, then put back the head written after the
+    /// first `head_records` of them: the log is ahead of its head, as it is
+    /// between an append's record sync and its head replace. Returns the
+    /// current head bytes.
+    fn receipt_log_ahead_of_head(dir: &Path, records: u64, head_records: u64) -> Vec<u8> {
+        let store = NodeStore::new(dir);
+        store.write_receipts(&[]).expect("write empty receipts");
+        let head_path = NodeStore::jsonl_head_path(&dir.join(RECEIPTS_APPEND_FILE));
+        let mut stale_head = Vec::new();
+        for index in 1..=records {
+            store
+                .append_receipt_record(&sample_receipt(&format!("tx-{index}"), "tesSUCCESS"))
+                .expect("append receipt");
+            if index == head_records {
+                stale_head = fs::read(&head_path).expect("read stale head");
+            }
+        }
+        let current_head = fs::read(&head_path).expect("read current head");
+        fs::write(&head_path, stale_head).expect("restore stale head");
+        current_head
+    }
+
+    fn receipt_lock(dir: &Path) -> StorageMutationLock {
+        let lock_name = NodeStore::jsonl_lock_file_name(&dir.join(RECEIPTS_APPEND_FILE))
+            .expect("receipt lock name");
+        acquire_mutation_lock(dir, &lock_name).expect("hold receipt append lock")
+    }
+
+    fn assert_head_rollback(error: &io::Error) {
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("storage_legacy_jsonl_head_rollback"),
+            "{error}"
+        );
+    }
+
+    fn assert_head_tip_mismatch(error: &io::Error) {
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("storage_legacy_jsonl_head_tip_mismatch"),
+            "{error}"
+        );
+    }
+
+    /// Initialize a legacy store with one receipt bound to tip 1, then advance
+    /// `chain_tip.json` to tip 2 without rebinding the JSONL heads yet.
+    fn receipt_head_behind_advanced_chain_tip(dir: &Path) -> (ChainTipState, ChainTipState) {
+        let store = NodeStore::new(dir);
+        let genesis = Genesis::new("postfiat-local");
+        store
+            .init(&genesis, &NodeState::initialized("validator-0"))
+            .expect("init store");
+        let genesis_json = genesis.to_json().expect("genesis json");
+        let genesis_hash = to_hex(&legacy_checksum(
+            b"postfiat.genesis.v1",
+            genesis_json.as_bytes(),
+        ));
+        let tip_1 = ChainTipState {
+            schema: "postfiat-chain-tip-v1".to_owned(),
+            chain_id: genesis.chain_id.clone(),
+            genesis_hash: genesis_hash.clone(),
+            protocol_version: genesis.protocol_version,
+            height: 1,
+            block_hash: "block-1".to_owned(),
+            state_root: "state-root-1".to_owned(),
+            ordered_batch_count: 1,
+            receipt_count: 1,
+            history_base_height: 0,
+        };
+        let tip_2 = ChainTipState {
+            height: 2,
+            block_hash: "block-2".to_owned(),
+            state_root: "state-root-2".to_owned(),
+            ordered_batch_count: 2,
+            receipt_count: 1,
+            ..tip_1.clone()
+        };
+        store
+            .write_chain_tip(&tip_1)
+            .expect("write initial chain tip");
+        store
+            .append_receipt_record(&sample_receipt("tx-1", "tesSUCCESS"))
+            .expect("append receipt bound to tip 1");
+        store
+            .write_chain_tip(&tip_2)
+            .expect("advance chain tip before rebinding head");
+        (tip_1, tip_2)
+    }
+
+    #[test]
+    fn jsonl_read_during_append_waits_for_the_head_then_succeeds() {
+        let dir = unique_test_dir("postfiat-storage-jsonl-mid-append-test");
+        let current_head = receipt_log_ahead_of_head(&dir, 2, 1);
+        let head_path = NodeStore::jsonl_head_path(&dir.join(RECEIPTS_APPEND_FILE));
+        // The "writer" holds the append lock with its record synced and its
+        // head not yet replaced.
+        let lock = receipt_lock(&dir);
+        let reader_dir = dir.clone();
+        let reader = std::thread::spawn(move || NodeStore::new(&reader_dir).read_receipts());
+        std::thread::sleep(Duration::from_millis(300));
+        fs::write(&head_path, current_head).expect("finish the append's head");
+        drop(lock);
+
+        let receipts = reader
+            .join()
+            .expect("reader thread")
+            .expect("a read racing an append must return the appended records");
+        let ids: Vec<_> = receipts
+            .iter()
+            .map(|receipt| receipt.tx_id.as_str())
+            .collect();
+        assert_eq!(ids, ["tx-1", "tx-2"]);
+
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn jsonl_crash_state_read_still_reports_rollback() {
+        let dir = unique_test_dir("postfiat-storage-jsonl-crash-state-test");
+        receipt_log_ahead_of_head(&dir, 2, 1);
+        let started = Instant::now();
+        let error = NodeStore::new(&dir)
+            .read_receipts()
+            .expect_err("a log ahead of its head with no writer must fail closed");
+        assert_head_rollback(&error);
+        assert!(
+            started.elapsed() < READ_LOCK_TIMEOUT,
+            "an unlocked log must not wait for the timeout"
+        );
+
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn jsonl_stale_head_still_reports_rollback_after_the_locked_reread() {
+        let dir = unique_test_dir("postfiat-storage-jsonl-stale-head-test");
+        receipt_log_ahead_of_head(&dir, 3, 1);
+        let lock = receipt_lock(&dir);
+        let reader_dir = dir.clone();
+        let reader = std::thread::spawn(move || NodeStore::new(&reader_dir).read_receipts());
+        std::thread::sleep(Duration::from_millis(300));
+        drop(lock);
+        let error = reader
+            .join()
+            .expect("reader thread")
+            .expect_err("a head two records behind must fail closed after the reread");
+        assert_head_rollback(&error);
+        fs::remove_dir_all(&dir).expect("cleanup");
+
+        // A head ahead of the log (deleted tail) is unchanged as well.
+        let dir = unique_test_dir("postfiat-storage-jsonl-head-ahead-test");
+        let current_head = receipt_log_ahead_of_head(&dir, 2, 2);
+        let path = dir.join(RECEIPTS_APPEND_FILE);
+        let raw = fs::read_to_string(&path).expect("read append log");
+        let first_line = raw.lines().next().expect("first record");
+        fs::write(&path, format!("{first_line}\n")).expect("delete authenticated tail");
+        fs::write(NodeStore::jsonl_head_path(&path), current_head).expect("head ahead");
+        assert_head_rollback(
+            &NodeStore::new(&dir)
+                .read_receipts()
+                .expect_err("a head ahead of the log must fail closed"),
+        );
+
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn jsonl_read_returns_head_busy_when_the_lock_outlives_the_timeout() {
+        let dir = unique_test_dir("postfiat-storage-jsonl-head-busy-test");
+        receipt_log_ahead_of_head(&dir, 2, 1);
+        let lock = receipt_lock(&dir);
+        let started = Instant::now();
+        let error = NodeStore::new(&dir)
+            .read_receipts()
+            .expect_err("a log held past the timeout must not be read");
+        let waited = started.elapsed();
+        drop(lock);
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
+        assert!(
+            error.to_string().contains("storage_legacy_jsonl_head_busy"),
+            "{error}"
+        );
+        assert!(waited >= READ_LOCK_TIMEOUT, "waited {waited:?}");
+        assert!(
+            waited < READ_LOCK_TIMEOUT + Duration::from_secs(2),
+            "waited {waited:?}"
+        );
+
+        // Once the writer is gone the same state is a plain rollback again.
+        assert_head_rollback(
+            &NodeStore::new(&dir)
+                .read_receipts()
+                .expect_err("no writer: rollback"),
+        );
+
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn jsonl_read_during_commit_tip_advance_waits_for_head_rebind_then_succeeds() {
+        let dir = unique_test_dir("postfiat-storage-jsonl-tip-advance-test");
+        let (tip_1, tip_2) = receipt_head_behind_advanced_chain_tip(&dir);
+        let store = NodeStore::new(&dir);
+        let commit_lock = store
+            .lock_ordered_commit()
+            .expect("hold ordered commit lock");
+        let reader_dir = dir.clone();
+        let reader = std::thread::spawn(move || NodeStore::new(&reader_dir).read_receipts());
+        std::thread::sleep(Duration::from_millis(300));
+        store
+            .bind_jsonl_checkpoints_to_chain_tip(&tip_2, &tip_1.block_hash)
+            .expect("rebind jsonl heads to new chain tip");
+        drop(commit_lock);
+
+        let receipts = reader
+            .join()
+            .expect("reader thread")
+            .expect("a read racing a commit tip advance must wait for head rebind");
+        let ids: Vec<_> = receipts
+            .iter()
+            .map(|receipt| receipt.tx_id.as_str())
+            .collect();
+        assert_eq!(ids, ["tx-1"]);
+
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn jsonl_tip_mismatch_without_commit_writer_still_fails_closed() {
+        let dir = unique_test_dir("postfiat-storage-jsonl-tip-mismatch-unlocked-test");
+        let _ = receipt_head_behind_advanced_chain_tip(&dir);
+        let started = Instant::now();
+        let error = NodeStore::new(&dir)
+            .read_receipts()
+            .expect_err("mismatched head with no active commit writer must fail closed");
+        assert_head_tip_mismatch(&error);
+        assert!(
+            started.elapsed() < READ_LOCK_TIMEOUT,
+            "an unlocked store must not wait for the timeout"
+        );
+
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn jsonl_tip_mismatch_while_same_thread_holds_commit_lock_fails_closed_without_stalling() {
+        let dir = unique_test_dir("postfiat-storage-jsonl-tip-mismatch-same-thread-test");
+        let _ = receipt_head_behind_advanced_chain_tip(&dir);
+        let store = NodeStore::new(&dir);
+        let commit_lock = store
+            .lock_ordered_commit()
+            .expect("hold ordered commit lock");
+        let started = Instant::now();
+        let error = store
+            .read_receipts()
+            .expect_err("same-thread commit holder must fail closed without self-blocking");
+        let waited = started.elapsed();
+        drop(commit_lock);
+        assert_head_tip_mismatch(&error);
+        assert!(
+            waited < READ_LOCK_TIMEOUT,
+            "same-thread commit lock holder stalled for {waited:?}"
+        );
+
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn jsonl_read_during_stalled_commit_reports_head_busy() {
+        let dir = unique_test_dir("postfiat-storage-jsonl-stalled-commit-busy-test");
+        let _ = receipt_head_behind_advanced_chain_tip(&dir);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let writer_dir = dir.clone();
+        let writer = std::thread::spawn(move || {
+            let commit_lock = NodeStore::new(&writer_dir)
+                .lock_ordered_commit()
+                .expect("hold ordered commit lock");
+            ready_tx.send(()).expect("signal commit lock held");
+            release_rx.recv().expect("wait for release signal");
+            drop(commit_lock);
+        });
+        ready_rx.recv().expect("commit writer locked");
+
+        let started = Instant::now();
+        let error = NodeStore::new(&dir)
+            .read_receipts()
+            .expect_err("a stalled commit past the timeout must report head busy");
+        let waited = started.elapsed();
+        release_tx.send(()).expect("release commit lock");
+        writer.join().expect("writer thread");
+
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
+        assert!(
+            error.to_string().contains("storage_legacy_jsonl_head_busy"),
+            "{error}"
+        );
+        assert!(waited >= READ_LOCK_TIMEOUT, "waited {waited:?}");
+        assert!(
+            waited < READ_LOCK_TIMEOUT + Duration::from_secs(2),
+            "waited {waited:?}"
+        );
+
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn jsonl_read_keeps_the_rollback_error_without_a_usable_lock_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = unique_test_dir("postfiat-storage-jsonl-no-lock-test");
+        receipt_log_ahead_of_head(&dir, 2, 1);
+        let lock_path = dir.join(
+            NodeStore::jsonl_lock_file_name(&dir.join(RECEIPTS_APPEND_FILE))
+                .expect("receipt lock name"),
+        );
+
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o000))
+            .expect("make lock unopenable");
+        if File::open(&lock_path).is_err() {
+            // Root opens mode-000 files, so this half only runs unprivileged.
+            assert_head_rollback(
+                &NodeStore::new(&dir)
+                    .read_receipts()
+                    .expect_err("unopenable lock: rollback"),
+            );
+        }
+
+        fs::remove_file(&lock_path).expect("remove lock file");
+        assert_head_rollback(
+            &NodeStore::new(&dir)
+                .read_receipts()
+                .expect_err("missing lock: rollback"),
+        );
+        assert!(
+            !lock_path.exists(),
+            "the read path must not create the mutation lock file"
+        );
+
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    /// #333 asks for a consistent view or a retryable error. Under 2,000
+    /// back-to-back appends every concurrent read must return a complete,
+    /// non-shrinking record list or `storage_legacy_jsonl_head_busy` (the
+    /// writer can keep winning the lock for the whole bound); a rollback or
+    /// any other log/head error fails the test, and a busy read must succeed
+    /// when the caller retries.
+    #[test]
+    fn jsonl_reads_concurrent_with_2000_appends_are_consistent_or_busy() {
+        const RECORDS: usize = 2000;
+        let dir = unique_test_dir("postfiat-storage-jsonl-stress-test");
+        let writer_store = NodeStore::new(&dir);
+        writer_store
+            .write_receipts(&[])
+            .expect("write empty receipts");
+        writer_store
+            .append_receipt_record(&sample_receipt("tx-0", "tesSUCCESS"))
+            .expect("first append");
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader_dir = dir.clone();
+        let reader_done = Arc::clone(&done);
+        let reader = std::thread::spawn(move || {
+            let store = NodeStore::new(&reader_dir);
+            let (mut reads, mut busy, mut retried_ok) = (0_u64, 0_u64, 0_u64);
+            let mut failures = Vec::new();
+            let mut last_len = 0_usize;
+            let mut after_busy = false;
+            loop {
+                let finished = reader_done.load(Ordering::Acquire);
+                reads += 1;
+                match store.read_receipts() {
+                    Ok(receipts) => {
+                        assert!(receipts.len() >= last_len, "records went backwards");
+                        last_len = receipts.len();
+                        retried_ok += u64::from(after_busy);
+                        after_busy = false;
+                    }
+                    Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock
+                            && error.to_string().contains("storage_legacy_jsonl_head_busy") =>
+                    {
+                        busy += 1;
+                        after_busy = true;
+                    }
+                    Err(error) => failures.push(error.to_string()),
+                }
+                // The loop only ends on a successful read after the writer
+                // stopped, so every busy read is followed by a good retry.
+                if finished && !after_busy {
+                    return (reads, busy, retried_ok, last_len, failures);
+                }
+            }
+        });
+        for index in 1..RECORDS {
+            writer_store
+                .append_receipt_record(&sample_receipt(&format!("tx-{index}"), "tesSUCCESS"))
+                .expect("append under concurrent reads");
+        }
+        done.store(true, Ordering::Release);
+        let (reads, busy, retried_ok, last_len, failures) = reader.join().expect("reader thread");
+        eprintln!(
+            "jsonl stress: {RECORDS} appends, {reads} concurrent reads, {} failed, {busy} busy, {retried_ok} busy retries succeeded",
+            failures.len()
+        );
+        assert!(reads > 1, "the reader must overlap the writer");
+        assert_eq!(last_len, RECORDS);
+        assert!(
+            failures.is_empty(),
+            "{} of {reads} reads failed; first: {}",
+            failures.len(),
+            failures[0]
+        );
+
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
     #[test]
     fn deleted_jsonl_head_is_rejected_when_log_remains() {
         let dir = unique_test_dir("postfiat-storage-deleted-jsonl-head-test");
@@ -3718,4 +4839,49 @@ mod tests {
 
         fs::remove_dir_all(dir).expect("cleanup");
     }
+}
+
+#[cfg(test)]
+mod block_log_bound_tests {
+    use super::*;
+
+    /// devnet-2's `blocks.json` passed the 256 MiB state-file bound at about
+    /// 1,900 blocks and a signed snapshot could no longer be imported.
+    #[test]
+    fn only_the_block_log_may_grow_past_the_state_file_bound() {
+        assert_eq!(
+            state_file_max_bytes(Path::new("/var/lib/postfiat/node/blocks.json")),
+            MAX_BLOCK_LOG_FILE_BYTES
+        );
+        const { assert!(MAX_BLOCK_LOG_FILE_BYTES > 370 * 1024 * 1024) };
+        for other in [
+            "ledger.json",
+            "governance.json",
+            "blocks.json.bak",
+            "receipts.json",
+        ] {
+            assert_eq!(
+                state_file_max_bytes(&Path::new("/var/lib/postfiat/node").join(other)),
+                MAX_STATE_FILE_BYTES,
+                "{other}"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "admission-work-counts")]
+std::thread_local! { static WORK_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(feature = "admission-work-counts")]
+pub fn take_mempool_reads() -> u64 {
+    WORK_COUNT.with(|n| n.replace(0))
+}
+
+#[cfg(feature = "ledger-engine")]
+type EngineLedgerReader = fn(&NodeStore, &Genesis) -> io::Result<Arc<LedgerState>>;
+#[cfg(feature = "ledger-engine")]
+static ENGINE_LEDGER_READER: std::sync::OnceLock<EngineLedgerReader> = std::sync::OnceLock::new();
+#[cfg(feature = "ledger-engine")]
+pub fn install_engine_ledger_reader(reader: EngineLedgerReader) {
+    let _ = ENGINE_LEDGER_READER.set(reader);
 }

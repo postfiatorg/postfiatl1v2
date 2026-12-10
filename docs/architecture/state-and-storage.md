@@ -62,8 +62,17 @@ Authenticated JSONL v2 heads remain available for bounded legacy import, audit,
 and comparison. Each transactional rebuild also emits a deterministic
 `canonical-history.jsonl` audit export whose record count and SHA3-384 root are
 verified against the authenticated database; missing, corrupted, or substituted
-exports fail closed during independent verify-only. The export is never read or
-written by proposal, voting, or finalized commit. The fixed-slot bitmap remains
+exports fail closed during independent verify-only. The export is streamed to
+and from its file, removing the extra whole-export byte buffers; memory still
+grows with the store because its records are collected and sorted in memory.
+The file is bounded at twice the block log's bound (8 GiB); the reader also
+bounds each record line to 513 MiB and the footer to 64 KiB. **Release boundary,
+2026-11-30:** these limits come from #350 (`31aee26f4`) and reach operators
+from the release after `v0.5.0-devnet2`. That earlier release still refuses
+exports over 512 MiB during signed snapshot import, transactional rebuild and
+`--verify-only`. Canonical bytes and their SHA3-384 root are unchanged. The
+export is never read or written by proposal, voting, or finalized commit. The
+fixed-slot bitmap remains
 a superseded bounded-work experiment; neither JSONL surface is the selected
 primary finality-path store. Legacy heights retain their exact list-based state
 roots, and the transactional generation can be rebuilt or verified offline
@@ -120,6 +129,65 @@ The gate list and history are in the completed
 [storage milestone](../plans/completed/storage-scaling-milestone.md) and the
 [Storage Scaling Fix specification](storage-scaling-fix-spec.md).
 
+## Keyed state engine (`crates/state_engine`)
+
+Alongside transactional `redb`, `main` includes the standalone keyed state
+engine (`crates/state_engine`, integrated into `crates/storage` under the
+`ledger-engine` feature and into `crates/node` under `keyed-ledger`):
+
+- **Authenticated key/value state:** Every row is authenticated with a local
+  32-byte seal key and folded into a deterministic SHA3-384 Merkle tree
+  (wrapped SBK1 root).
+- **WAL segments and `PFCHK3` checkpoints:** Blocks append to synced WAL
+  segments (`submit(height, id, evidence)`), and background workers compact
+  closed segments into immutable `archive/` evidence plus path-ordered `PFCHK3`
+  checkpoints without blocking active writes.
+- **Rollback detection and recovery:** Supports optional failure-independent
+  witnesses for rollback checks, full reopen verification from pinned genesis
+  or an authenticated anchor, and local checkpoint export/import.
+- See `crates/state_engine/README.md` and `crates/storage/README.md` in the
+  repository for operational APIs and growth qualification commands.
+
+## FastPay hot-path sidecars and commit-time WAL pruning
+
+Because `redb` enforces single-writer access and opening the database file on
+post-block FastPay requests previously triggered writer-lease stalls (`352 ms`
+co-located p95, `3.78 s` WAN p95), the validator maintains dedicated FastPay
+sidecar files alongside the transactional store (`crates/node/src/fastpay_recovery_node.rs`,
+`crates/node/src/storage_commit.rs`):
+
+- **`owned_locks.wal` (guarded by `owned_locks.guard`):** Append-only `fdatasync`
+  journal written before signing any `owned_sign_v3` vote
+  (`reserve_owned_input_locks` in `crates/node/src/consensus_artifacts.rs`).
+- **`fastpay_speculative_effects_v2.wal`:** Append-only CRC32C-framed CBOR
+  journal of certified FastPay effects applied ahead of the next block.
+- **`chain_tip_generation.v1` and `fastpay_ledger_snapshot.v1.json`:** Atomic
+  sidecars refreshed on every finalized block commit in
+  `apply_transactional_ordered_commit_delta()`. Freshness checks compare the
+  snapshot inode and finalized tip commitment rather than `redb` file length
+  (which changes on close-time compaction).
+- **`rpc_read_summary.v1`:** Node-local read summary (`crates/node/src/rpc_read_summary.rs`),
+  removed before and rewritten after every commit in
+  `apply_transactional_ordered_commit_delta()`, before the tip sidecar. It
+  lets `rpc-serve` answer `status`, `server_info` and
+  `fastpay_recovery_committee` without opening `redb` while it names the
+  sidecar's tip and database file (path and inode); otherwise they read the
+  store. If it cannot be removed, the transactional database commit does not
+  start; `postfiat-storage-verify`, `history-prune` and a storage migration
+  remove it; `rpc-serve` removes it
+  at start-up without opening `redb` (one it cannot remove stops start-up).
+  After restoring or replacing `redb` in place, delete it before starting the
+  services: the validator's own reads use it too. Not hashed or replicated.
+- **Commit-time WAL pruning:** `prune_fastpay_speculative_wal_after_block_commit`
+  runs inside `apply_transactional_ordered_commit_delta()` after each block
+  commit so anchored records are removed immediately (`v2.wal` drops to `0 B`),
+  preventing post-block `owned_apply_v3` calls from opening `redb`.
+- **Synchronized background pre-warmer:** Triggered at most once per finalized
+  tip. It reads and parses `fastpay_ledger_snapshot.v1.json` off-lock, then
+  acquires `lock_ordered_commit()` before replaying `v2.wal` and installing the
+  cache (without overwriting a newer in-block cache). Never read or truncate
+  `v2.wal` off-lock: doing so races concurrent `owned_apply_v3` WAL appends.
+
 ## Validator-registry activation on continuation
 
 When a node commits a new height, it activates due validator-registry updates
@@ -154,6 +222,15 @@ candidate deployable. The later G5 qualification is recorded above; G6
 remains open in the storage milestone.
 
 ## Partial History
+
+**Release boundary checked 2026-11-30:** the role diagram below is not proof
+that a pruned devnet snapshot can seed a new node. `v0.5.0-devnet2` includes
+#334's larger block-log bound but still cannot import the height-2059 full
+snapshot because of the separate canonical-export bound. Use
+[full signed snapshot recovery](../runbooks/signed-validator-snapshot-recovery.md)
+from the release after `v0.5.0-devnet2`, which carries #350. Pruned checkpoint
+seeding remains open in [#320](https://github.com/postfiatorg/postfiatl1v2/issues/320).
+This docs pass did not repeat an import.
 
 Validators can have history roles. Full archive behavior and retained-history
 behavior are separated so ordinary validators can operate without unbounded

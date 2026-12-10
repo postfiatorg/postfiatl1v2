@@ -117,6 +117,7 @@ pub struct AssetOrchardPrivateEgressBindingReport {
     pub bindings: Vec<AssetOrchardPrivateEgressBinding>,
 }
 
+#[derive(Clone)]
 pub(super) struct FinalizedPairSnapshot {
     pub(super) genesis: Genesis,
     pub(super) tip: ChainTipState,
@@ -204,10 +205,7 @@ fn governing_asset(
         return Ok(None);
     };
     let tag = AssetTag::derive(asset_id).map_err(invalid_data)?;
-    let nav = ledger
-        .nav_assets
-        .iter()
-        .find(|asset| asset.asset_id == asset_id);
+    let nav = ledger.nav_asset(&asset_id);
     let live_through = nav
         .and_then(|asset| asset_orchard_nav_live_through_height(ledger, asset, max_nav_age_blocks))
         .flatten();
@@ -291,9 +289,7 @@ fn pair_refusal(
         if asset.halted {
             let reason = snapshot
                 .ledger
-                .nav_assets
-                .iter()
-                .find(|nav| nav.asset_id == asset.asset_id)
+                .nav_asset(&asset.asset_id)
                 .map(|nav| nav.halt_reason.clone())
                 .unwrap_or_default();
             return Some((
@@ -304,11 +300,7 @@ fn pair_refusal(
                 ),
             ));
         }
-        let nav = snapshot
-            .ledger
-            .nav_assets
-            .iter()
-            .find(|nav| nav.asset_id == asset.asset_id);
+        let nav = snapshot.ledger.nav_asset(&asset.asset_id);
         let live_through = nav.and_then(|nav| {
             asset_orchard_nav_live_through_height(
                 &snapshot.ledger,

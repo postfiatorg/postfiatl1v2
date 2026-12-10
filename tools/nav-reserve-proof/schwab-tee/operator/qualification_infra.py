@@ -118,13 +118,19 @@ def write_json(path, value):
 
 
 def owned_keys(kms, plan):
+    from botocore.exceptions import ClientError
     wanted = {tag["Key"]: tag["Value"] for tag in tags(plan)[:2]}
     found = []
     for page in kms.get_paginator("list_keys").paginate():
         for item in page["Keys"]:
             actual = {}
-            for tag_page in kms.get_paginator("list_resource_tags").paginate(KeyId=item["KeyId"]):
-                actual.update({tag["TagKey"]: tag["TagValue"] for tag in tag_page["Tags"]})
+            try:
+                for tag_page in kms.get_paginator("list_resource_tags").paginate(KeyId=item["KeyId"]):
+                    actual.update({tag["TagKey"]: tag["TagValue"] for tag in tag_page["Tags"]})
+            except ClientError as exc:
+                if exc.response["Error"]["Code"] == "AccessDeniedException":
+                    continue
+                raise
             if all(actual.get(k) == v for k, v in wanted.items()):
                 found.append(item["KeyId"])
     return found

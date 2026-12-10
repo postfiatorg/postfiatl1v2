@@ -191,7 +191,8 @@ fleet. It exists to prevent the old mixed Hetzner/Vultr plan from reappearing.
 2. Install the release binary and system service on each new Vultr host.
 3. Initialize or restore the validator data directory from an approved local
    genesis/snapshot source or a healthy Vultr peer. Do not copy live state from
-   Hetzner.
+   Hetzner. A restored data directory must not keep the old node's
+   `rpc_read_summary.v1`: delete it before starting the services.
 4. Stage only the intended validator identity/key material for that slot. Never
    run the same validator identity on two hosts at once.
 5. Update the topology JSON so validator-0/1/2 point to the Vultr IPs.

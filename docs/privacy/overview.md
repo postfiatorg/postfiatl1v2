@@ -6,6 +6,10 @@ chain adapter and application circuits; it does not implement a new Halo2 proof
 system. The exact dependency and narrow local compatibility patch are described
 in [Halo2 Dependency And Local Patch Boundary](../security/halo2-dependency.md).
 
+Orchard uses classical proof assumptions. The separate PFSH02 rehearsal pool settles private PFT and one governed pfUSDC source series on a disposable six-validator genesis. It has a Rust validator verifier, an independent Go verifier, a Python wallet CLI and a local browser wallet. Its successor PFSH03 is on `main` since #280 and, by the 27 November handoff, active on the controlled devnet `postfiat-wan-devnet-2` from block 1910; no public network runs it. [Quantum-safe private payments](../quantum/private-payments.md).
+
+In the M8 rehearsal the validators finalized both assets, then refused new PQ inclusion after a signed pause. An independently imported signed snapshot recovered notes for both assets and replayed the finalized history. The pre-activation M4 binary rejected the scheduling amendment during replay, so the upgrade compatibility gate remains open. [Rehearsal record](../evidence/pq-private-payments-m8/rehearsal-record.md).
+
 The goal is confidential settlement for workflows where transparent ledgers leak
 too much: balances, counterparties, timing, execution intent, treasury movement,
 and position changes.
@@ -48,12 +52,13 @@ and position changes.
 
 ## Status On The Live Devnet
 
-Checked on 25 November 2026.
+Evidence dates retained below; documentation reviewed on 30 November 2026.
 
 - The code listed above is on `main`.
-- On `postfiat-wan-devnet-2`, a controlled devnet with six validators, public
-  submission of shielded actions is off on every validator
-  ([handoff of 23 November](../status/handoff-2026-11-23.md)).
+- The [handoff of 23 November](../status/handoff-2026-11-23.md) reported
+  public shielded submission disabled on all six controlled-devnet validators.
+  The 30 November status/server_info-only read did not re-check that setting;
+  the later rollout's private-action admission flags are a separate boundary.
 - `orchard_pool_report` on validator 0 at height 1900 reported pool
   `asset-orchard-v1` with 177 outputs, 165 nullifiers and 41 accepted anchors,
   all report checks passing. These counts come from earlier actions; the
@@ -61,7 +66,9 @@ Checked on 25 November 2026.
 - The RPC server admits user-proven private actions (`private_action_submit`)
   only when it is started with `rpc-serve --allow-private-action-admission`;
   the switch is off unless set (`crates/node/src/private_action_rpc.rs`).
-- Post-quantum private payments are not on `main`.
+- Post-quantum private payments (PFSH03) are on `main` since #280 and run on
+  the devnet from block 1910 (27 November handoff; blocks 1912 to 1914 hold PQ
+  payments, read 27 November).
 - The assurance-receipt, predicate-registry, metadata, deanonymization,
   correlation, observer-inference, floor-calibration and longitudinal-linkage
   items are schemas and fixtures under `docs/governance/agent/`. Their verifier

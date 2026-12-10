@@ -1,9 +1,10 @@
 # NAVCoins
 
-> **Current product status (2026-11-25):** NAVCoins run on the controlled
+> **Current product status (reviewed 2026-11-30):** NAVCoins run on the controlled
 > devnet `postfiat-wan-devnet-2`; none is generally available. B24, the
 > Schwab-backed NAVCoin, has been created and cashed in with real money since
-> mid-November; the 25 November report records epoch 10. A666 v2 and BMNRC
+> mid-November; the 30 November status read records finalized epoch 12.
+> A666 v2 and BMNRC
 > are on the chain with older readings. pfUSDC comes from Ethereum and, since
 > November, Solana. Details and dates are in [Today](#today) below. The
 > 2026-07-30 status of A666 is in
@@ -41,7 +42,7 @@ in the proof profile and replayable from the packet.
 | Name | Meaning | Current status |
 |---|---|---|
 | NAVCoin | The asset class and protocol pattern: proof profile, reserve packet, supply discipline, mint/redeem controls, and market-operation limits. | Implemented on PFTL; A666 v2, BMNRC and B24 are on the controlled devnet, with release hardening still open. |
-| B24 | The Schwab-backed NAVCoin: a proven reading of a Schwab account's equity. | On the devnet with real money since mid-November; epoch 10 finalized at height 1902. See [Today](#today). |
+| B24 | The Schwab-backed NAVCoin: a proven reading of a Schwab account's equity. | On the devnet with real money since mid-November; status on 30 November reports finalized epoch 12, NAV per unit 1.009359. See [Today](#today). |
 | B23 | The earlier Schwab NAVCoin line that B24 replaced. | Replaced; its name remains in the proof profile and code (`b23-*`). |
 | BMNRC | The BMNR carry NAVCoin (stock long, perpetual short). | Created on the devnet on 2026-10-02; one reading (epoch 1, height 1099). |
 | a651 | The first named NAVCoin instance for the proven six-leg reserve portfolio. | Legacy/deprecated product lineage. Its historical Ethereum pool had zero pool-specific liquidity at the last a651 inspection; a651 remains migration and research history. |
@@ -50,6 +51,13 @@ in the proof profile and replayable from the packet.
 | pfUSDC | A PFTL-side, source-labeled vault-bridge receipt used as countable cash for NAVCoin settlement. | Ethereum-mainnet ingress/egress is deployed (a complete `20m12s` latency run was proved; no real Ethereum deposit or withdrawal is recorded since 2026-11-21). Solana deposits and, since 2026-11-23, withdrawals run with small caps. The older Arbitrum route is deprecated. |
 
 ## Today
+
+**30 November 2026, height 2059:** `status.active_nav_profiles` on all six
+validators reports B24 finalized epoch 12, `nav_per_unit=1009359`
+(NAV 1.009359), profile `d5f81a8d7783…`, not halted. These fields do not give
+the finalization height or prove current mint/redeem eligibility; no NAV
+transaction or reserve-proof RPC was run. The older tables below retain
+their dates and are not current availability checks.
 
 Read-only `nav_reserve_proof_status` on validator 0, 2026-11-25 10:50 UTC,
 height 1900:
@@ -67,7 +75,7 @@ the newest reading's finalize height (`ensure_nav_asset_live_for_epoch` in
 `crates/execution/src/nav_vault_asset_execution.rs`). The chain counts blocks,
 not time, so on an idle chain an old reading stays usable longer.
 
-The later fleet report at 20:15 UTC recorded B24 epoch 10 finalized at height 1902 and the fleet at 1903. The table above records an earlier observation. Source calendar age is measured from the packet's observation cutoff. The report does not give the exact cutoff, so the calendar age at 20:15 is unknown.
+The later fleet report at 20:15 UTC recorded B24 epoch 10 finalized at height 1902 and the fleet at 1903. A read-only `nav_reserve_proof_status` on validator 0 on 26 November at 10:14 UTC (height 1906) confirms it: the newest B24 packet is epoch 10, `nav_per_unit` 1006077 (NAV 1.006077), submitted at height 1901 and finalized, and the active B24 profile's `max_epoch_gap_blocks` is 128. The table above records an earlier observation. Source calendar age is measured from the packet's observation cutoff. The report does not give the exact cutoff, so the calendar age at 20:15 is unknown.
 
 | Asset and evidence | NAV-priced mint | NAV-priced redeem | Export | Secondary trading |
 | --- | --- | --- | --- | --- |
@@ -78,7 +86,9 @@ The later fleet report at 20:15 UTC recorded B24 epoch 10 finalized at height 19
 With the B24 128-block profile and no subsequent finalization, height 2030 is the last height inside the freshness window, and 2031 is the first stale height. Other checks, including halt and supply policy, still apply. No completed mint or redemption was observed in the 20:15 report. The B24 job selects its release from the fleet. See the [reading runbook](../runbooks/b24-schwab-nav-reading.md).
 
 - **pfUSDC.** Ethereum and Solana deposits mint separate pfUSDC series. Solana
-  pfUSDC can be withdrawn to Solana since 23 November, within small caps; see
+  pfUSDC can be withdrawn to Solana since 23 November, within small caps.
+  Since 26 November deposits and withdrawals are proved, and so open, only
+  during a daily proving session; see
   [Network Status](../status/network-status.md#usdc-bridges).
 
 ## What the proof does and does not prove

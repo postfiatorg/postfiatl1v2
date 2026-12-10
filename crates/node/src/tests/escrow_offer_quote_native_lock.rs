@@ -111,7 +111,7 @@ fn native_escrow_create(owner: &str, recipient: &str, amount: u64) -> EscrowTran
         recipient: recipient.to_string(),
         asset_id: postfiat_execution::NATIVE_PFT_ESCROW_ASSET_ID.to_string(),
         amount,
-        condition: "repro-197".to_string(),
+        condition: postfiat_types::escrow_condition_hash("repro-197").unwrap(),
         finish_after: 0,
         cancel_after: 50,
     })
@@ -641,7 +641,7 @@ fn issued_escrow_create_quote_subtracts_no_native_lock() {
         recipient: recipient.address.clone(),
         asset_id,
         amount: ISSUED_HOLDING,
-        condition: "issued-no-lock".to_string(),
+        condition: postfiat_types::escrow_condition_hash("issued-no-lock").unwrap(),
         finish_after: 0,
         cancel_after: 50,
     });

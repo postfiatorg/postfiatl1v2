@@ -20,23 +20,29 @@ members = [
     "crates/node",
     "crates/ordering_fast",
     "crates/privacy",
+    "crates/privacy_binius",
+    "crates/privacy_binius_wallet",
     "crates/privacy_orchard",
     "crates/pfusdc_proofs",
     "crates/pft_lane_proofs",
     "crates/pftl_uniswap_proofs",
     "crates/proofs",
     "crates/rpc_sdk",
+    "crates/state_engine",
     "crates/storage",
     "crates/types",
     "crates/wallet_wasm",
     "tools/pftl-ingress-groth16-verify",
 ]
 exclude = [
+    "tools/pft-binius-shielded-pq/rust-prover",
     "programs/pfusdc-egress",
     "programs/pfusdc-ingress",
     "programs/pfusdc-sol-ingress",
     "programs/pftl-uniswap-receipt",
+    "third_party/imbl-sized-chunks",
     "third_party/fips204",
+    "third_party/fips205",
     "tools/pfusdc-tier4-prover",
     "tools/pftl-uniswap-prover",
     "tools/nav-reserve-proof",
@@ -47,6 +53,21 @@ resolver = "2"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/postfiatorg/postfiatl1v2"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+rest_pat_in_fully_bound_structs = "warn"
+lossy_float_literal = "warn"
+float_cmp_const = "warn"
+fn_to_numeric_cast_any = "warn"
+mem_forget = "warn"
+rc_mutex = "warn"
+exit = "allow"
 
 [workspace.dependencies]
 base64 = "0.22"
@@ -67,4 +88,6 @@ zeroize = "1"
 zip32 = "0.2.1"
 
 [patch.crates-io]
+imbl-sized-chunks = { path = "third_party/imbl-sized-chunks" }
+fips205 = { path = "third_party/fips205" }
 halo2_proofs = { path = "third_party/halo2_proofs" }

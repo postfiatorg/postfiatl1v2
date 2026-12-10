@@ -2,13 +2,12 @@ pub fn nft_transfer_issuer_fee_terms(
     ledger: &LedgerState,
     operation: &NftTransferOperation,
 ) -> Result<(String, u64), (&'static str, String)> {
-    let index = nft_index(ledger, &operation.nft_id).ok_or_else(|| {
+    let nft = ledger.nft(&operation.nft_id).ok_or_else(|| {
         (
             "missing_nft",
             format!("nft `{}` does not exist", operation.nft_id),
         )
     })?;
-    let nft = &ledger.nfts[index];
     if nft.burned {
         return Err(("nft_burned", "nft is burned".to_string()));
     }
@@ -36,7 +35,13 @@ fn apply_nft_operation(
     genesis: &Genesis,
     ledger: &mut LedgerState,
     transaction: &SignedNftTransaction,
+    block_height: u64,
+    compatibility: AssetExecutionCompatibility,
 ) -> Result<(), (&'static str, String)> {
+    let scaling_active = compatibility.nft_scaling_v1_active(block_height);
+    if scaling_active {
+        migrate_nfts_to_keyed_state_if_needed(ledger, block_height, compatibility);
+    }
     match &transaction.unsigned.operation {
         NftTransactionOperation::NftMint(operation) => {
             if transaction.unsigned.transaction_kind != NFT_MINT_TRANSACTION_KIND {
@@ -66,6 +71,68 @@ fn apply_nft_operation(
             nft.issuer_transfer_fee = operation.issuer_transfer_fee;
             nft.validate_for_chain(&genesis.chain_id)
                 .map_err(|error| ("bad_nft_definition", error))?;
+            if scaling_active {
+                if operation.serial & postfiat_types::NFT_MIGRATED_SERIAL_BIT != 0 {
+                    return Err((
+                        "nft_migrated_serial_reserved",
+                        "nft serials with the migrated-serial bit are reserved for migrated records"
+                            .to_string(),
+                    ));
+                }
+                if ledger.used_nft_serials.contains_key(&nft.nft_id) {
+                    return Err((
+                        "nft_serial_already_used",
+                        format!("nft serial `{}` was already used", nft.nft_id),
+                    ));
+                }
+                if ledger.nfts_by_id.contains_key(&nft.nft_id) {
+                    return Err((
+                        "duplicate_nft",
+                        format!("nft `{}` already exists", nft.nft_id),
+                    ));
+                }
+                // Unsolicited permanent-lock spam guard (Pillar 4):
+                if operation.owner != operation.issuer
+                    && (operation.collection_flags & NFT_COLLECTION_FLAG_BURN_LOCKED != 0)
+                    && ((operation.collection_flags & NFT_COLLECTION_FLAG_TRANSFER_LOCKED != 0)
+                        || (operation.flags & NFT_FLAG_TRANSFERABLE == 0))
+                {
+                    return Err((
+                        "nft_unsolicited_permanent_lock_forbidden",
+                        "cannot mint a burn-locked and non-transferable NFT to another account"
+                            .to_string(),
+                    ));
+                }
+                let policy_key = postfiat_types::nft_collection_policy_key(
+                    &nft.issuer,
+                    &nft.collection_id,
+                );
+                if let Some(existing) = ledger.nft_collection_policies.get(&policy_key) {
+                    if existing.collection_flags != nft.collection_flags {
+                        return Err((
+                            "nft_collection_policy_mismatch",
+                            format!(
+                                "nft collection `{}` for issuer `{}` already uses collection_flags {}",
+                                nft.collection_id, nft.issuer, existing.collection_flags
+                            ),
+                        ));
+                    }
+                } else {
+                    ledger.nft_collection_policies.insert(
+                        policy_key,
+                        postfiat_types::NftCollectionPolicyV1 {
+                            issuer: nft.issuer.clone(),
+                            collection_id: nft.collection_id.clone(),
+                            collection_flags: nft.collection_flags,
+                            first_minted_height: block_height,
+                        },
+                    );
+                }
+                let id = nft.nft_id.clone();
+                ledger.nfts_by_id.insert(id.clone(), nft);
+                ledger.used_nft_serials.insert(id, block_height);
+                return Ok(());
+            }
             if ledger.nft(&nft.nft_id).is_some() {
                 return Err((
                     "duplicate_nft",
@@ -101,28 +168,28 @@ fn apply_nft_operation(
                     format!("nft recipient `{}` does not exist", operation.to),
                 ));
             }
-            let index = nft_index(ledger, &operation.nft_id).ok_or_else(|| {
+            let nft_snapshot = ledger.nft(&operation.nft_id).cloned().ok_or_else(|| {
                 (
                     "missing_nft",
                     format!("nft `{}` does not exist", operation.nft_id),
                 )
             })?;
-            if ledger.nfts[index].burned {
+            if nft_snapshot.burned {
                 return Err(("nft_burned", "nft is burned".to_string()));
             }
-            if ledger.nfts[index].owner != operation.from {
+            if nft_snapshot.owner != operation.from {
                 return Err((
                     "nft_owner_mismatch",
                     "nft_transfer from does not match current owner".to_string(),
                 ));
             }
-            if ledger.nfts[index].flags & NFT_FLAG_TRANSFERABLE == 0 {
+            if nft_snapshot.flags & NFT_FLAG_TRANSFERABLE == 0 {
                 return Err((
                     "nft_not_transferable",
                     "nft does not allow owner transfer".to_string(),
                 ));
             }
-            if ledger.nfts[index].collection_flags & NFT_COLLECTION_FLAG_TRANSFER_LOCKED != 0 {
+            if nft_snapshot.collection_flags & NFT_COLLECTION_FLAG_TRANSFER_LOCKED != 0 {
                 return Err((
                     "nft_collection_transfer_locked",
                     "nft collection policy does not allow owner transfer".to_string(),
@@ -196,7 +263,13 @@ fn apply_nft_operation(
                         )
                     })?;
             }
-            ledger.nfts[index].owner = operation.to.clone();
+            let nft_mut = ledger.nft_mut(&operation.nft_id).ok_or_else(|| {
+                (
+                    "missing_nft",
+                    format!("nft `{}` does not exist", operation.nft_id),
+                )
+            })?;
+            nft_mut.owner = operation.to.clone();
             Ok(())
         }
         NftTransactionOperation::NftBurn(operation) => {
@@ -206,28 +279,61 @@ fn apply_nft_operation(
                     "nft_burn transaction kind mismatch".to_string(),
                 ));
             }
-            let index = nft_index(ledger, &operation.nft_id).ok_or_else(|| {
+            if !operation.issuer.is_empty() && !scaling_active {
+                return Err((
+                    "nft_issuer_burn_not_active",
+                    format!(
+                        "issuer-initiated nft_burn is not active at block height {block_height}"
+                    ),
+                ));
+            }
+            let nft = ledger.nft_mut(&operation.nft_id).ok_or_else(|| {
                 (
                     "missing_nft",
                     format!("nft `{}` does not exist", operation.nft_id),
                 )
             })?;
-            if ledger.nfts[index].burned {
+            if nft.burned {
                 return Err(("nft_burned", "nft is already burned".to_string()));
             }
-            if ledger.nfts[index].owner != operation.owner {
+            let burn_locked = nft.collection_flags & NFT_COLLECTION_FLAG_BURN_LOCKED != 0;
+            let owner_mismatch = nft.owner != operation.owner;
+            // Before NFT scaling, keep main's order (owner before burn lock) so
+            // pre-activation receipts stay byte-identical.
+            if owner_mismatch && !scaling_active {
                 return Err((
                     "nft_owner_mismatch",
                     "nft_burn owner does not match current owner".to_string(),
                 ));
             }
-            if ledger.nfts[index].collection_flags & NFT_COLLECTION_FLAG_BURN_LOCKED != 0 {
+            if burn_locked {
                 return Err((
                     "nft_collection_burn_locked",
                     "nft collection policy does not allow burn".to_string(),
                 ));
             }
-            ledger.nfts[index].burned = true;
+            if owner_mismatch {
+                return Err((
+                    "nft_owner_mismatch",
+                    "nft_burn owner does not match current owner".to_string(),
+                ));
+            }
+            if !operation.issuer.is_empty() {
+                if nft.issuer != operation.issuer {
+                    return Err((
+                        "nft_issuer_mismatch",
+                        "nft_burn issuer does not match nft issuer".to_string(),
+                    ));
+                }
+                if nft.flags & postfiat_types::NFT_FLAG_ISSUER_BURNABLE == 0 {
+                    return Err((
+                        "nft_not_issuer_burnable",
+                        "nft does not enable NFT_FLAG_ISSUER_BURNABLE".to_string(),
+                    ));
+                }
+            }
+            // Mark burned; NEVER delete `used_nft_serials` tombstone.
+            nft.burned = true;
             Ok(())
         }
     }
@@ -238,7 +344,14 @@ fn apply_escrow_operation(
     ledger: &mut LedgerState,
     transaction: &SignedEscrowTransaction,
     block_height: u64,
+    compatibility: AssetExecutionCompatibility,
 ) -> Result<(), (&'static str, String)> {
+    let gate_active = compatibility.asset_gate_v1_active(block_height);
+    let activation_height = genesis
+        .escrow_security_v2_activation_height
+        .or(compatibility.escrow_security_v2_activation_height);
+    let security_v2_at =
+        |height: u64| activation_height.is_some_and(|activation| height >= activation);
     match &transaction.unsigned.operation {
         EscrowTransactionOperation::EscrowCreate(operation) => {
             if transaction.unsigned.transaction_kind != ESCROW_CREATE_TRANSACTION_KIND {
@@ -247,11 +360,15 @@ fn apply_escrow_operation(
                     "escrow_create transaction kind mismatch".to_string(),
                 ));
             }
-            let escrow_id = escrow_id(
-                &genesis.chain_id,
-                &operation.owner,
-                transaction.unsigned.sequence,
-            )
+            if security_v2_at(block_height) && !operation.condition.is_empty() {
+                postfiat_types::validate_escrow_condition_digest(&operation.condition)
+                    .map_err(|error| ("bad_escrow_condition", error))?;
+            }
+            let intent = transaction.account_intent();
+            let escrow_id = match &intent {
+                Some(intent) => intent.object_id(b"postfiat.escrow.v2"),
+                None => escrow_id(&genesis.chain_id, &operation.owner, transaction.unsigned.sequence),
+            }
             .map_err(|error| ("bad_escrow_id", error))?;
             if ledger.escrow(&escrow_id).is_some() {
                 return Err((
@@ -279,9 +396,9 @@ fn apply_escrow_operation(
                 }
                 owner.balance = owner_after_lock;
             } else {
-                lock_issued_asset_for_escrow(ledger, operation)?;
+                lock_issued_asset_for_escrow(ledger, operation, block_height, gate_active)?;
             }
-            let escrow = Escrow::new(
+            let mut escrow = Escrow::new(
                 &genesis.chain_id,
                 operation.owner.clone(),
                 transaction.unsigned.sequence,
@@ -295,7 +412,12 @@ fn apply_escrow_operation(
                 block_height,
             )
             .map_err(|error| ("bad_escrow", error))?;
+            escrow.creation_intent = intent;
+            escrow.escrow_id = escrow_id;
             ledger.escrows.push(escrow);
+            if gate_active && operation.asset_id != NATIVE_PFT_ESCROW_ASSET_ID {
+                auto_prune_empty_implicit_trustline(ledger, &operation.owner, &operation.asset_id)?;
+            }
             Ok(())
         }
         EscrowTransactionOperation::EscrowFinish(operation) => {
@@ -330,11 +452,30 @@ fn apply_escrow_operation(
                     format!("escrow cannot finish before height {}", escrow.finish_after),
                 ));
             }
-            if !escrow.condition.is_empty() && operation.fulfillment != escrow.condition {
+            if security_v2_at(block_height)
+                && escrow.cancel_after != 0
+                && block_height >= escrow.cancel_after
+            {
                 return Err((
-                    "escrow_condition_unsatisfied",
-                    "escrow fulfillment does not satisfy condition".to_string(),
+                    "escrow_expired",
+                    format!("escrow expired at height {}", escrow.cancel_after),
                 ));
+            }
+            if !escrow.condition.is_empty() {
+                // The creation block fixes the condition format for the lifetime of the escrow.
+                let satisfied = if security_v2_at(escrow.created_height) {
+                    !operation.fulfillment.is_empty()
+                        && postfiat_types::escrow_condition_hash(&operation.fulfillment)
+                            .is_ok_and(|digest| digest == escrow.condition)
+                } else {
+                    operation.fulfillment == escrow.condition
+                };
+                if !satisfied {
+                    return Err((
+                        "escrow_condition_unsatisfied",
+                        "escrow fulfillment does not satisfy condition".to_string(),
+                    ));
+                }
             }
             if escrow.asset_id == NATIVE_PFT_ESCROW_ASSET_ID {
                 let recipient_base = ledger
@@ -356,7 +497,7 @@ fn apply_escrow_operation(
                 let recipient = ledger.ensure_account(&escrow.recipient);
                 recipient.balance = recipient_after_credit;
             } else {
-                release_issued_asset_escrow_to_recipient(ledger, &escrow)?;
+                release_issued_asset_escrow_to_recipient(ledger, &escrow, block_height, gate_active)?;
             }
             ledger.escrows[escrow_index].state = ESCROW_STATE_FINISHED.to_string();
             Ok(())
@@ -414,7 +555,7 @@ fn apply_escrow_operation(
                 let owner = ledger.ensure_account(&escrow.owner);
                 owner.balance = owner_after_credit;
             } else {
-                refund_issued_asset_escrow_to_owner(ledger, &escrow)?;
+                refund_issued_asset_escrow_to_owner(ledger, &escrow, block_height, gate_active)?;
             }
             ledger.escrows[escrow_index].state = ESCROW_STATE_CANCELED.to_string();
             Ok(())
@@ -425,6 +566,8 @@ fn apply_escrow_operation(
 fn lock_issued_asset_for_escrow(
     ledger: &mut LedgerState,
     operation: &EscrowCreateOperation,
+    block_height: u64,
+    gate_active: bool,
 ) -> Result<(), (&'static str, String)> {
     let asset = ledger
         .asset_definition(&operation.asset_id)
@@ -442,6 +585,32 @@ fn lock_issued_asset_for_escrow(
         ));
     }
 
+    if gate_active {
+        match asset_gate(
+            ledger,
+            &asset,
+            Some(&operation.owner),
+            Some(&operation.recipient),
+            AssetMovementOpKind::EscrowCreate,
+            block_height,
+        ) {
+            AssetGateOutcome::Allow => {}
+            AssetGateOutcome::AllowReturnOnly => {
+                return Err((
+                    "asset_gate_sender_ineligible",
+                    "escrow create is not a return-only exit".to_string(),
+                ));
+            }
+            AssetGateOutcome::RouteToHold { reason_code } => {
+                return Err((
+                    reason_code,
+                    "escrow create rejected by asset_gate".to_string(),
+                ));
+            }
+            AssetGateOutcome::Reject { code, message } => return Err((code, message)),
+        }
+    }
+
     let owner_index =
         trustline_index(ledger, &operation.owner, &operation.asset_id).ok_or_else(|| {
             (
@@ -457,8 +626,10 @@ fn lock_issued_asset_for_escrow(
             )
         })?;
 
-    ensure_line_can_move(&asset, &ledger.trustlines[owner_index])?;
-    ensure_line_can_move(&asset, &ledger.trustlines[recipient_index])?;
+    if !gate_active {
+        ensure_line_can_move(&asset, &ledger.trustlines[owner_index])?;
+        ensure_line_can_move(&asset, &ledger.trustlines[recipient_index])?;
+    }
 
     if ledger.trustlines[owner_index].balance < operation.amount {
         return Err((
@@ -498,6 +669,8 @@ fn lock_issued_asset_for_escrow(
 fn release_issued_asset_escrow_to_recipient(
     ledger: &mut LedgerState,
     escrow: &Escrow,
+    block_height: u64,
+    gate_active: bool,
 ) -> Result<(), (&'static str, String)> {
     let asset = ledger
         .asset_definition(&escrow.asset_id)
@@ -508,6 +681,31 @@ fn release_issued_asset_escrow_to_recipient(
                 format!("asset `{}` does not exist", escrow.asset_id),
             )
         })?;
+    if gate_active {
+        match asset_gate(
+            ledger,
+            &asset,
+            Some(&escrow.owner),
+            Some(&escrow.recipient),
+            AssetMovementOpKind::EscrowFinish,
+            block_height,
+        ) {
+            AssetGateOutcome::Allow => {}
+            AssetGateOutcome::AllowReturnOnly => {
+                return Err((
+                    "asset_gate_sender_ineligible",
+                    "escrow finish is not a return-only exit".to_string(),
+                ));
+            }
+            AssetGateOutcome::RouteToHold { reason_code } => {
+                return Err((
+                    reason_code,
+                    "escrow finish rejected by asset_gate".to_string(),
+                ));
+            }
+            AssetGateOutcome::Reject { code, message } => return Err((code, message)),
+        }
+    }
     let recipient_index =
         trustline_index(ledger, &escrow.recipient, &escrow.asset_id).ok_or_else(|| {
             (
@@ -515,7 +713,9 @@ fn release_issued_asset_escrow_to_recipient(
                 "issued-asset escrow recipient has no trustline for asset".to_string(),
             )
         })?;
-    ensure_line_can_move(&asset, &ledger.trustlines[recipient_index])?;
+    if !gate_active {
+        ensure_line_can_move(&asset, &ledger.trustlines[recipient_index])?;
+    }
 
     let recipient_after = ledger.trustlines[recipient_index]
         .balance
@@ -556,6 +756,8 @@ fn release_issued_asset_escrow_to_recipient(
 fn refund_issued_asset_escrow_to_owner(
     ledger: &mut LedgerState,
     escrow: &Escrow,
+    block_height: u64,
+    gate_active: bool,
 ) -> Result<(), (&'static str, String)> {
     let asset = ledger
         .asset_definition(&escrow.asset_id)
@@ -566,6 +768,50 @@ fn refund_issued_asset_escrow_to_owner(
                 format!("asset `{}` does not exist", escrow.asset_id),
             )
         })?;
+    if gate_active {
+        // Self-unlock refund never strands funds (`EscrowCancelRefund` always returns `Allow`).
+        let _ = asset_gate(
+            ledger,
+            &asset,
+            Some(&escrow.owner),
+            Some(&escrow.owner),
+            AssetMovementOpKind::EscrowCancelRefund,
+            block_height,
+        );
+        let owner_index = issued_asset_credit_recipient_line_index_gated(
+            ledger,
+            &asset,
+            &escrow.owner,
+            escrow.amount,
+            "escrow cancel refund",
+        )?;
+        let owner_after = ledger.trustlines[owner_index]
+            .balance
+            .checked_add(escrow.amount)
+            .ok_or_else(|| {
+                (
+                    "issued_balance_overflow",
+                    "owner issued-asset escrow refund would overflow".to_string(),
+                )
+            })?;
+        let reserved_after_cancel = issued_asset_reserved_total_for_account(
+            ledger,
+            &escrow.owner,
+            &escrow.asset_id,
+            Some(&escrow.escrow_id),
+            None,
+        )?;
+        let required_limit = owner_after
+            .checked_add(reserved_after_cancel)
+            .ok_or_else(|| {
+                (
+                    "issued_balance_overflow",
+                    "owner issued-asset escrow reservations would overflow".to_string(),
+                )
+            })?;
+        apply_prepared_issued_asset_credit(ledger, owner_index, owner_after, required_limit);
+        return Ok(());
+    }
     let owner_index =
         trustline_index(ledger, &escrow.owner, &escrow.asset_id).ok_or_else(|| {
             (
@@ -612,6 +858,9 @@ fn refund_issued_asset_escrow_to_owner(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AssetExecutionCompatibility {
+    root_accounts_active: bool,
+    deposit_account_hash: Option<postfiat_types::root_accounts::ChainHash>,
+    account_window_blocks: u64,
     pub allow_legacy_nav_subscription_source_root: bool,
     pub allow_legacy_cash_omitted_sp1_verified_net_assets: bool,
     pub emit_legacy_domainless_withdrawal_packet: bool,
@@ -658,6 +907,37 @@ pub struct AssetExecutionCompatibility {
     /// an accepted export is provable; before it `external_lane_export_v1` is
     /// refused. `None` refuses every export.
     pub external_lane_export_root_activation_height: Option<u64>,
+    /// Train A governance activation heights (`activation_height.is_some_and(|a| a > 0 && h >= a)`).
+    pub fastpay_fee_v1_activation_height: Option<u64>,
+    pub nft_scaling_v1_activation_height: Option<u64>,
+    pub asset_gate_v1_activation_height: Option<u64>,
+    pub dex_fill_budget_v1_activation_height: Option<u64>,
+    /// Governance `orchard_deposit_binding_v1_activation_height`. `None` keeps
+    /// the historical unbound Orchard deposit and ingress-burn rules for replay.
+    pub orchard_deposit_binding_v1_activation_height: Option<u64>,
+    /// Governance `navcoin_vault_safety_v1_activation_height`. `None` keeps
+    /// the historical rounding and B23 mint rules for replay.
+    pub navcoin_vault_safety_v1_activation_height: Option<u64>,
+    /// Governance `vault_bridge_deposit_liveness_v1_activation_height`. `None`
+    /// keeps the historical deposit-proposal rules.
+    pub vault_bridge_deposit_liveness_v1_activation_height: Option<u64>,
+    pub pfusdc_arc_recovery_v1_activation_height: Option<u64>,
+    pub bridge_exit_root_activation_height: Option<u64>,
+    /// Governance `orchard_ingress_binding_v1_activation_height`. `None` keeps
+    /// historical ingress v2 and disclosed-egress rules for replay.
+    pub orchard_ingress_binding_v1_activation_height: Option<u64>,
+    /// Governance `asset_orchard_sound_circuits_v1_activation_height`. `None`
+    /// keeps the prior live `v4`/`v2` circuits for byte-identical replay; from
+    /// this height live paths require the sound `v5`/`v3` circuits and refuse
+    /// prior circuit IDs with named replay-only codes.
+    pub asset_orchard_sound_circuits_v1_activation_height: Option<u64>,
+    /// Refuse owned deposits when no FastPay committee admits orders now or later.
+    pub fastpay_committee_rules_v1_activation_height: Option<u64>,
+    /// FastPay recovery v2 (`fastpay_recovery_v2_activation_height`, genesis
+    /// first, else governance). `None` keeps the historical recovery rules.
+    pub fastpay_recovery_v2_activation_height: Option<u64>,
+    /// Escrow v2 enforces hash conditions at creation and expiry at finish.
+    pub escrow_security_v2_activation_height: Option<u64>,
 }
 
 /// Which external-lane inputs of an [`AssetExecutionCompatibility`] came
@@ -683,6 +963,13 @@ impl ExternalLaneGovernedInputs {
 }
 
 impl AssetExecutionCompatibility {
+    pub fn with_account_profile(mut self, genesis: &Genesis) -> Self {
+        self.root_accounts_active = genesis.root_account_hash.is_some();
+        self.deposit_account_hash = genesis.root_account_hash;
+        self.account_window_blocks = genesis.account_window_blocks.map_or(100, |w| w.get());
+        self
+    }
+
     pub const fn with_external_lane_committees(
         mut self,
         committees: postfiat_types::ExternalLaneCommittees,
@@ -708,6 +995,9 @@ impl AssetExecutionCompatibility {
 
     pub const fn strict() -> Self {
         Self {
+            root_accounts_active: false,
+            deposit_account_hash: None,
+            account_window_blocks: 100,
             allow_legacy_nav_subscription_source_root: false,
             allow_legacy_cash_omitted_sp1_verified_net_assets: false,
             emit_legacy_domainless_withdrawal_packet: false,
@@ -735,11 +1025,28 @@ impl AssetExecutionCompatibility {
             external_lane_committees: postfiat_types::ExternalLaneCommittees::genesis(),
             external_lane_governed: ExternalLaneGovernedInputs::NONE,
             external_lane_export_root_activation_height: None,
+            fastpay_fee_v1_activation_height: None,
+            nft_scaling_v1_activation_height: None,
+            asset_gate_v1_activation_height: None,
+            dex_fill_budget_v1_activation_height: None,
+            orchard_deposit_binding_v1_activation_height: None,
+            navcoin_vault_safety_v1_activation_height: None,
+            vault_bridge_deposit_liveness_v1_activation_height: None,
+            pfusdc_arc_recovery_v1_activation_height: None,
+            bridge_exit_root_activation_height: None,
+            orchard_ingress_binding_v1_activation_height: None,
+            asset_orchard_sound_circuits_v1_activation_height: None,
+            fastpay_committee_rules_v1_activation_height: None,
+            fastpay_recovery_v2_activation_height: None,
+            escrow_security_v2_activation_height: None,
         }
     }
 
     pub const fn wan_devnet_legacy_replay() -> Self {
         Self {
+            root_accounts_active: false,
+            deposit_account_hash: None,
+            account_window_blocks: 100,
             allow_legacy_nav_subscription_source_root: true,
             allow_legacy_cash_omitted_sp1_verified_net_assets: true,
             emit_legacy_domainless_withdrawal_packet: true,
@@ -767,11 +1074,28 @@ impl AssetExecutionCompatibility {
             external_lane_committees: postfiat_types::ExternalLaneCommittees::genesis(),
             external_lane_governed: ExternalLaneGovernedInputs::NONE,
             external_lane_export_root_activation_height: None,
+            fastpay_fee_v1_activation_height: None,
+            nft_scaling_v1_activation_height: None,
+            asset_gate_v1_activation_height: None,
+            dex_fill_budget_v1_activation_height: None,
+            orchard_deposit_binding_v1_activation_height: None,
+            navcoin_vault_safety_v1_activation_height: None,
+            vault_bridge_deposit_liveness_v1_activation_height: None,
+            pfusdc_arc_recovery_v1_activation_height: None,
+            bridge_exit_root_activation_height: None,
+            orchard_ingress_binding_v1_activation_height: None,
+            asset_orchard_sound_circuits_v1_activation_height: None,
+            fastpay_committee_rules_v1_activation_height: None,
+            fastpay_recovery_v2_activation_height: None,
+            escrow_security_v2_activation_height: None,
         }
     }
 
     pub const fn wan_devnet_legacy_nav_replay() -> Self {
         Self {
+            root_accounts_active: false,
+            deposit_account_hash: None,
+            account_window_blocks: 100,
             allow_legacy_nav_subscription_source_root: true,
             allow_legacy_cash_omitted_sp1_verified_net_assets: true,
             emit_legacy_domainless_withdrawal_packet: false,
@@ -799,11 +1123,28 @@ impl AssetExecutionCompatibility {
             external_lane_committees: postfiat_types::ExternalLaneCommittees::genesis(),
             external_lane_governed: ExternalLaneGovernedInputs::NONE,
             external_lane_export_root_activation_height: None,
+            fastpay_fee_v1_activation_height: None,
+            nft_scaling_v1_activation_height: None,
+            asset_gate_v1_activation_height: None,
+            dex_fill_budget_v1_activation_height: None,
+            orchard_deposit_binding_v1_activation_height: None,
+            navcoin_vault_safety_v1_activation_height: None,
+            vault_bridge_deposit_liveness_v1_activation_height: None,
+            pfusdc_arc_recovery_v1_activation_height: None,
+            bridge_exit_root_activation_height: None,
+            orchard_ingress_binding_v1_activation_height: None,
+            asset_orchard_sound_circuits_v1_activation_height: None,
+            fastpay_committee_rules_v1_activation_height: None,
+            fastpay_recovery_v2_activation_height: None,
+            escrow_security_v2_activation_height: None,
         }
     }
 
     pub const fn wan_devnet_legacy_cash_omitted_sp1_replay() -> Self {
         Self {
+            root_accounts_active: false,
+            deposit_account_hash: None,
+            account_window_blocks: 100,
             allow_legacy_nav_subscription_source_root: true,
             allow_legacy_cash_omitted_sp1_verified_net_assets: true,
             emit_legacy_domainless_withdrawal_packet: false,
@@ -831,11 +1172,28 @@ impl AssetExecutionCompatibility {
             external_lane_committees: postfiat_types::ExternalLaneCommittees::genesis(),
             external_lane_governed: ExternalLaneGovernedInputs::NONE,
             external_lane_export_root_activation_height: None,
+            fastpay_fee_v1_activation_height: None,
+            nft_scaling_v1_activation_height: None,
+            asset_gate_v1_activation_height: None,
+            dex_fill_budget_v1_activation_height: None,
+            orchard_deposit_binding_v1_activation_height: None,
+            navcoin_vault_safety_v1_activation_height: None,
+            vault_bridge_deposit_liveness_v1_activation_height: None,
+            pfusdc_arc_recovery_v1_activation_height: None,
+            bridge_exit_root_activation_height: None,
+            orchard_ingress_binding_v1_activation_height: None,
+            asset_orchard_sound_circuits_v1_activation_height: None,
+            fastpay_committee_rules_v1_activation_height: None,
+            fastpay_recovery_v2_activation_height: None,
+            escrow_security_v2_activation_height: None,
         }
     }
 
     pub const fn wan_devnet_legacy_strict_domain_validation() -> Self {
         Self {
+            root_accounts_active: false,
+            deposit_account_hash: None,
+            account_window_blocks: 100,
             allow_legacy_nav_subscription_source_root: false,
             allow_legacy_cash_omitted_sp1_verified_net_assets: false,
             emit_legacy_domainless_withdrawal_packet: false,
@@ -863,6 +1221,20 @@ impl AssetExecutionCompatibility {
             external_lane_committees: postfiat_types::ExternalLaneCommittees::genesis(),
             external_lane_governed: ExternalLaneGovernedInputs::NONE,
             external_lane_export_root_activation_height: None,
+            fastpay_fee_v1_activation_height: None,
+            nft_scaling_v1_activation_height: None,
+            asset_gate_v1_activation_height: None,
+            dex_fill_budget_v1_activation_height: None,
+            orchard_deposit_binding_v1_activation_height: None,
+            navcoin_vault_safety_v1_activation_height: None,
+            vault_bridge_deposit_liveness_v1_activation_height: None,
+            pfusdc_arc_recovery_v1_activation_height: None,
+            bridge_exit_root_activation_height: None,
+            orchard_ingress_binding_v1_activation_height: None,
+            asset_orchard_sound_circuits_v1_activation_height: None,
+            fastpay_committee_rules_v1_activation_height: None,
+            fastpay_recovery_v2_activation_height: None,
+            escrow_security_v2_activation_height: None,
         }
     }
 
@@ -1027,6 +1399,244 @@ impl AssetExecutionCompatibility {
         self.asset_orchard_pricing_enforcement_activation_height
             .is_some_and(|activation_height| block_height >= activation_height)
     }
+
+    pub const fn with_fastpay_fee_v1_activation_height(
+        mut self,
+        activation_height: Option<u64>,
+    ) -> Self {
+        self.fastpay_fee_v1_activation_height = activation_height;
+        self
+    }
+
+    pub fn fastpay_fee_v1_active(&self, block_height: u64) -> bool {
+        self.fastpay_fee_v1_activation_height
+            .is_some_and(|a| a > 0 && block_height >= a)
+    }
+
+    pub const fn with_nft_scaling_v1_activation_height(
+        mut self,
+        activation_height: Option<u64>,
+    ) -> Self {
+        self.nft_scaling_v1_activation_height = activation_height;
+        self
+    }
+
+    pub fn nft_scaling_v1_active(&self, block_height: u64) -> bool {
+        self.nft_scaling_v1_activation_height
+            .is_some_and(|a| a > 0 && block_height >= a)
+    }
+
+    pub const fn with_asset_gate_v1_activation_height(
+        mut self,
+        activation_height: Option<u64>,
+    ) -> Self {
+        self.asset_gate_v1_activation_height = activation_height;
+        self
+    }
+
+    pub fn asset_gate_v1_active(&self, block_height: u64) -> bool {
+        self.asset_gate_v1_activation_height
+            .is_some_and(|a| a > 0 && block_height >= a)
+    }
+
+    pub const fn with_vault_bridge_deposit_liveness_v1_activation_height(
+        mut self,
+        activation_height: Option<u64>,
+    ) -> Self {
+        self.vault_bridge_deposit_liveness_v1_activation_height = activation_height;
+        self
+    }
+    pub const fn with_pfusdc_arc_recovery_v1_activation_height(
+        mut self,
+        activation_height: Option<u64>,
+        bridge_exit_root_height: Option<u64>,
+    ) -> Self {
+        self.pfusdc_arc_recovery_v1_activation_height = activation_height;
+        self.bridge_exit_root_activation_height = bridge_exit_root_height;
+        self
+    }
+
+    /// From this height a pfUSDC Arc deposit proof for the pinned Arc block or
+    /// an older one is admitted under the pinned validator set, and an
+    /// expired, unclaimed deposit record can be proposed again. Before it, or
+    /// when unset, the historical rules apply so archived blocks replay
+    /// unchanged.
+    pub fn vault_bridge_deposit_liveness_v1_active(&self, block_height: u64) -> bool {
+        self.vault_bridge_deposit_liveness_v1_activation_height
+            .is_some_and(|a| a > 0 && block_height >= a)
+    }
+    pub fn pfusdc_arc_recovery_v1_active(&self, block_height: u64) -> bool {
+        self.pfusdc_arc_recovery_v1_activation_height
+            .is_some_and(|a| a > 0 && block_height >= a)
+    }
+
+    pub const fn with_dex_fill_budget_v1_activation_height(
+        mut self,
+        activation_height: Option<u64>,
+    ) -> Self {
+        self.dex_fill_budget_v1_activation_height = activation_height;
+        self
+    }
+
+    pub fn dex_fill_budget_v1_activation_height(&self, genesis: &Genesis) -> Option<u64> {
+        [
+            genesis.dex_fill_budget_v1_activation_height,
+            self.dex_fill_budget_v1_activation_height,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    pub const fn with_orchard_deposit_binding_v1_activation_height(
+        mut self,
+        activation_height: Option<u64>,
+    ) -> Self {
+        self.orchard_deposit_binding_v1_activation_height = activation_height;
+        self
+    }
+
+    /// Effective `orchard_deposit_binding_v1` height: the earliest of the
+    /// genesis field and the governed height. `None` means never scheduled.
+    pub fn orchard_deposit_binding_v1_activation_height(&self, genesis: &Genesis) -> Option<u64> {
+        [
+            genesis.orchard_deposit_binding_v1_activation_height,
+            self.orchard_deposit_binding_v1_activation_height,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    /// Whether `orchard_deposit_binding_v1` is enforced at `block_height`.
+    pub fn orchard_deposit_binding_v1_active(&self, genesis: &Genesis, block_height: u64) -> bool {
+        self.orchard_deposit_binding_v1_activation_height(genesis)
+            .is_some_and(|activation| activation > 0 && block_height >= activation)
+    }
+
+    pub const fn with_navcoin_vault_safety_v1_activation_height(
+        mut self,
+        activation_height: Option<u64>,
+    ) -> Self {
+        self.navcoin_vault_safety_v1_activation_height = activation_height;
+        self
+    }
+
+    /// From this height primary redemption and NAV redeem settlement round
+    /// the base value down (toward the vault), backing capacity and the
+    /// alignment reserve minimum round up, and B23 facility minting refuses
+    /// a paused or value-disabled route. Before it, or when unset, the
+    /// historical rules apply so archived blocks replay unchanged.
+    pub fn navcoin_vault_safety_v1_active(&self, block_height: u64) -> bool {
+        self.navcoin_vault_safety_v1_activation_height
+            .is_some_and(|a| a > 0 && block_height >= a)
+    }
+
+    pub const fn with_orchard_ingress_binding_v1_activation_height(
+        mut self,
+        activation_height: Option<u64>,
+    ) -> Self {
+        self.orchard_ingress_binding_v1_activation_height = activation_height;
+        self
+    }
+
+    /// From this height `asset_orchard_ingress_v2` must carry a valid
+    /// commitment opening matching the burned asset and amount under the
+    /// chain's pool domain, and `asset_orchard_egress_v1` enforces the
+    /// governed egress policy registry. Before it, or when unset, historical
+    /// behavior applies so archived chains replay byte-identically.
+    pub fn orchard_ingress_binding_v1_active(&self, block_height: u64) -> bool {
+        self.orchard_ingress_binding_v1_activation_height
+            .is_some_and(|a| a > 0 && block_height >= a)
+    }
+
+    pub const fn with_asset_orchard_sound_circuits_v1_activation_height(
+        mut self,
+        activation_height: Option<u64>,
+    ) -> Self {
+        self.asset_orchard_sound_circuits_v1_activation_height = activation_height;
+        self
+    }
+
+    /// From this height live AssetOrchard verification requires the sound
+    /// `v5` swap and `v3` one-note private-egress/private-primary circuits and
+    /// refuses prior circuit IDs with named replay-only codes. Unset or below
+    /// this height keeps the prior live `v4`/`v2` behaviour for replay.
+    pub fn asset_orchard_sound_circuits_v1_active(&self, block_height: u64) -> bool {
+        self.asset_orchard_sound_circuits_v1_activation_height
+            .is_some_and(|a| a > 0 && block_height >= a)
+    }
+
+    pub const fn with_fastpay_committee_rules_v1_activation_height(
+        mut self,
+        activation_height: Option<u64>,
+    ) -> Self {
+        self.fastpay_committee_rules_v1_activation_height = activation_height;
+        self
+    }
+
+    pub fn fastpay_committee_rules_v1_active(&self, block_height: u64) -> bool {
+        self.fastpay_committee_rules_v1_activation_height
+            .is_some_and(|a| a > 0 && block_height >= a)
+    }
+
+    pub const fn with_fastpay_recovery_v2_activation_height(
+        mut self,
+        activation_height: Option<u64>,
+    ) -> Self {
+        self.fastpay_recovery_v2_activation_height = activation_height;
+        self
+    }
+
+    pub fn fastpay_recovery_v2_active(&self, block_height: u64) -> bool {
+        self.fastpay_recovery_v2_activation_height
+            .is_some_and(|a| a > 0 && block_height >= a)
+    }
+
+    pub const fn with_escrow_security_v2_activation_height(
+        mut self,
+        activation_height: Option<u64>,
+    ) -> Self {
+        self.escrow_security_v2_activation_height = activation_height;
+        self
+    }
+}
+
+/// Deterministic one-time activation migration of `ledger.nfts` into keyed maps
+/// (`nfts_by_id`, `used_nft_serials`, `nft_collection_policies`) once
+/// `nft_scaling_v1_activation_height` is reached.
+pub fn migrate_nfts_to_keyed_state_if_needed(
+    ledger: &mut LedgerState,
+    block_height: u64,
+    compatibility: AssetExecutionCompatibility,
+) {
+    if !compatibility.nft_scaling_v1_active(block_height) || ledger.nfts.is_empty() {
+        return;
+    }
+    audit_ledger_fixture!(
+        ledger,
+        "block.nft_activation",
+        migrate_nfts_to_keyed_state_if_needed(ledger, block_height, compatibility)
+    );
+    let legacy_nfts = std::mem::take(&mut ledger.nfts);
+    for nft in legacy_nfts {
+        let policy_key =
+            postfiat_types::nft_collection_policy_key(&nft.issuer, &nft.collection_id);
+        ledger
+            .nft_collection_policies
+            .entry(policy_key)
+            .or_insert_with(|| postfiat_types::NftCollectionPolicyV1 {
+                issuer: nft.issuer.clone(),
+                collection_id: nft.collection_id.clone(),
+                collection_flags: nft.collection_flags,
+                first_minted_height: 0,
+            });
+        ledger
+            .used_nft_serials
+            .entry(nft.nft_id.clone())
+            .or_insert(0);
+        ledger.nfts_by_id.insert(nft.nft_id.clone(), nft);
+    }
 }
 
 fn apply_asset_operation(
@@ -1036,13 +1646,22 @@ fn apply_asset_operation(
     block_height: u64,
     compatibility: AssetExecutionCompatibility,
     orchard_balances: &[AssetOrchardAssetBalance],
+    bridge_hold_events: &mut Vec<postfiat_types::AssetBridgeHoldReceiptEventV1>,
 ) -> Result<(), (&'static str, String)> {
     match &transaction.unsigned.operation {
         AssetTransactionOperation::SolanaBridgeProof(operation) => {
             if transaction.unsigned.transaction_kind != "solana_bridge_proof_v1" {
                 return Err(("wrong_transaction_kind", "Solana proof transaction kind differs".into()));
             }
-            solana_bridge::apply_proof(genesis, ledger, operation, block_height, compatibility, orchard_balances)
+            solana_bridge::apply_proof(
+                genesis,
+                ledger,
+                operation,
+                block_height,
+                compatibility,
+                orchard_balances,
+                bridge_hold_events,
+            )
         }
         AssetTransactionOperation::YoloTargetRegisterV1(operation) => {
             if transaction.unsigned.transaction_kind != postfiat_types::YOLO_TARGET_REGISTER_TRANSACTION_KIND_V1 {
@@ -1259,6 +1878,79 @@ fn apply_asset_operation(
                 compatibility,
             )
         }
+        AssetTransactionOperation::FundProtection(op) => {
+            let source = ledger.account_mut(&op.funder).ok_or(("missing_sender", "missing funding account".into()))?;
+            source.balance = source.balance.checked_sub(op.amount).filter(|balance| *balance >= ACCOUNT_RESERVE)
+                .ok_or(("insufficient_funds", "funding must preserve the account reserve".into()))?;
+            let authority = ledger.account_mut(&op.recipient).and_then(|a| a.root_authority.as_mut()).filter(|a| a.epoch > 0)
+                .ok_or(("unbound_recipient", "funding requires a bound root account".into()))?;
+            authority.protection_fees = authority.protection_fees.checked_add(op.amount).ok_or(("amount_overflow", "fee reserve overflow".into()))?;
+            Ok(())
+        }
+        AssetTransactionOperation::RecoverOwnedObject(op) => {
+            #[cfg(feature = "new-devnet-accounts")]
+            if genesis.root_account_hash.is_some() {
+                let idx = root_accounts::recoverable_object(ledger,op,block_height).ok_or(("ineligible_owned_recovery","object version, owner, retirement or reservation does not permit recovery".into()))?;
+                if let Some(descriptor) = &op.rebind_descriptor {
+                    let id = transaction.account_intent().and_then(|intent| intent.object_id(b"postfiat.fastpay.rebound-object.v1").ok())
+                        .ok_or(("invalid_object_intent", "missing object recovery intent".into()))?;
+                    let id = id[..64].to_owned();
+                    if ledger.owned_objects.iter().any(|object| object.id == id) {
+                        return Err(("duplicate_output", "object recovery output already exists".into()));
+                    }
+                    let object = &mut ledger.owned_objects[idx];
+                    object.id = id;
+                    object.version = 1;
+                    object.owner_pubkey_hex.clone_from(descriptor);
+                    return Ok(());
+                }
+                ledger.owned_objects.remove(idx);
+                if op.asset == OWNED_NATIVE_ASSET {
+                    let holder = ledger.account_mut(&op.account).ok_or(("missing_sender","missing object owner".into()))?;
+                    holder.balance = holder.balance.checked_add(op.amount).ok_or(("amount_overflow","object recovery amount overflow".into()))?;
+                } else {
+                    credit_owned_issued(ledger, &op.account, &op.asset, op.amount, block_height)
+                        .map_err(|_| ("ineligible_owned_recovery", "issued balance cannot receive this object".into()))?;
+                }
+                return Ok(());
+            }
+            let _ = op;
+            Err(("root_profile_inactive","object recovery requires a root account".into()))
+        }
+        AssetTransactionOperation::RootPayment(op) => {
+            #[cfg(feature = "new-devnet-accounts")]
+            if genesis.root_account_hash.is_some() {
+                require_destination_memo(ledger, &op.recipient, op.memos.len(), compatibility, block_height)?;
+                return root_accounts::apply_payment(ledger, transaction, op, block_height);
+            }
+            let _ = op;
+            Err(("root_profile_inactive", "root account profile is inactive".into()))
+        }
+        AssetTransactionOperation::SetFastPayGuard(op) => {
+            #[cfg(feature = "new-devnet-accounts")]
+            if genesis.root_account_hash.is_some() {
+                return root_accounts::apply_fastpay_guard(
+                    ledger,
+                    op,
+                    block_height,
+                    transaction.unsigned.fee,
+                );
+            }
+            let _ = op;
+            Err((
+                "root_profile_inactive",
+                "FastPay guard requires root accounts".into(),
+            ))
+        }
+        AssetTransactionOperation::AppointEverydayKey(op)
+        | AssetTransactionOperation::ReplaceEverydayKey(op) => {
+            #[cfg(feature = "new-devnet-accounts")]
+            if genesis.root_account_hash.is_some() {
+                return root_accounts::apply_control(ledger, transaction, op, block_height);
+            }
+            let _ = op;
+            Err(("root_profile_inactive", "root account profile is inactive".into()))
+        }
         AssetTransactionOperation::AccountSet(operation) => {
             if transaction.unsigned.transaction_kind != postfiat_types::ACCOUNT_SET_TRANSACTION_KIND
             {
@@ -1304,6 +1996,23 @@ fn apply_asset_operation(
                     "asset_burn issuer does not match asset issuer".to_string(),
                 ));
             }
+            let gate_active = compatibility.asset_gate_v1_active(block_height);
+            if gate_active {
+                match asset_gate(
+                    ledger,
+                    &asset,
+                    Some(&operation.owner),
+                    None,
+                    AssetMovementOpKind::AssetBurn,
+                    block_height,
+                ) {
+                    AssetGateOutcome::Allow | AssetGateOutcome::AllowReturnOnly => {}
+                    AssetGateOutcome::RouteToHold { reason_code } => {
+                        return Err((reason_code, "asset_burn rejected by asset_gate".to_string()));
+                    }
+                    AssetGateOutcome::Reject { code, message } => return Err((code, message)),
+                }
+            }
             let index = trustline_index(ledger, &operation.owner, &operation.asset_id).ok_or_else(
                 || {
                     (
@@ -1312,7 +2021,9 @@ fn apply_asset_operation(
                     )
                 },
             )?;
-            ensure_line_can_move(&asset, &ledger.trustlines[index])?;
+            if !gate_active {
+                ensure_line_can_move(&asset, &ledger.trustlines[index])?;
+            }
             if ledger.trustlines[index].balance < operation.amount {
                 return Err((
                     "insufficient_issued_balance",
@@ -1320,6 +2031,9 @@ fn apply_asset_operation(
                 ));
             }
             ledger.trustlines[index].balance -= operation.amount;
+            if gate_active {
+                auto_prune_empty_implicit_trustline(ledger, &operation.owner, &operation.asset_id)?;
+            }
             Ok(())
         }
         AssetTransactionOperation::AssetClawback(operation) => {
@@ -1342,6 +2056,250 @@ fn apply_asset_operation(
                 return Err((
                     "asset_issuer_mismatch",
                     "asset_clawback issuer does not match asset issuer".to_string(),
+                ));
+            }
+            let gate_active = compatibility.asset_gate_v1_active(block_height);
+            let has_owned = !operation.owned_inputs.is_empty();
+            if has_owned && (!cfg!(feature = "new-devnet-accounts") || genesis.root_account_hash.is_none()) {
+                return Err(("clawback_target_mismatch", "owned inputs require the account profile".into()));
+            }
+            let has_extended_targets = has_owned || !operation.offer_ids.is_empty()
+                || !operation.escrow_ids.is_empty() || operation.include_bridge_hold;
+            if gate_active || has_owned {
+                match asset_gate(
+                    ledger,
+                    &asset,
+                    Some(&operation.owner),
+                    None,
+                    AssetMovementOpKind::AssetClawback,
+                    block_height,
+                ) {
+                    AssetGateOutcome::Allow => {}
+                    AssetGateOutcome::AllowReturnOnly => {}
+                    AssetGateOutcome::RouteToHold { reason_code } => {
+                        return Err((
+                            reason_code,
+                            "asset_clawback rejected by asset_gate".to_string(),
+                        ));
+                    }
+                    AssetGateOutcome::Reject { code, message } => return Err((code, message)),
+                }
+                let target_count = operation
+                    .offer_ids
+                    .len()
+                    .saturating_add(operation.escrow_ids.len())
+                    .saturating_add(operation.owned_inputs.len())
+                    .saturating_add(usize::from(operation.include_bridge_hold));
+                if target_count > postfiat_types::MAX_CLAWBACK_LOCKED_TARGETS {
+                    return Err((
+                        "clawback_target_limit_exceeded",
+                        format!(
+                            "asset_clawback locked target count exceeds {}",
+                            postfiat_types::MAX_CLAWBACK_LOCKED_TARGETS
+                        ),
+                    ));
+                }
+                // Pre-validate all listed offer and escrow targets before mutating state.
+                let mut offer_indices = Vec::with_capacity(operation.offer_ids.len());
+                for offer_id in &operation.offer_ids {
+                    let Some(idx) = offer_index(ledger, offer_id) else {
+                        return Err((
+                            "clawback_target_mismatch",
+                            format!("clawback offer `{offer_id}` does not exist"),
+                        ));
+                    };
+                    let offer = &ledger.offers[idx];
+                    if offer.owner != operation.owner
+                        || offer.state != OFFER_STATE_OPEN
+                        || offer.taker_gets_asset_id != operation.asset_id
+                    {
+                        return Err((
+                            "clawback_target_mismatch",
+                            format!(
+                                "clawback offer `{offer_id}` does not match owner, open state, or asset"
+                            ),
+                        ));
+                    }
+                    offer_indices.push(idx);
+                }
+                let mut escrow_indices = Vec::with_capacity(operation.escrow_ids.len());
+                for escrow_id in &operation.escrow_ids {
+                    let Some(idx) = escrow_index(ledger, escrow_id) else {
+                        return Err((
+                            "clawback_target_mismatch",
+                            format!("clawback escrow `{escrow_id}` does not exist"),
+                        ));
+                    };
+                    let escrow = &ledger.escrows[idx];
+                    if escrow.owner != operation.owner
+                        || escrow.state != ESCROW_STATE_OPEN
+                        || escrow.asset_id != operation.asset_id
+                    {
+                        return Err((
+                            "clawback_target_mismatch",
+                            format!(
+                                "clawback escrow `{escrow_id}` does not match owner, open state, or asset"
+                            ),
+                        ));
+                    }
+                    escrow_indices.push(idx);
+                }
+                for input in &operation.owned_inputs {
+                    let matching = ledger.owned_objects.iter().any(|object| {
+                        object.id == input.id && object.version == input.version
+                            && object.asset == operation.asset_id
+                            && object.owner_address.as_ref() == Some(&operation.owner)
+                    });
+                    if !matching || owned_version_reserved(ledger, input) {
+                        return Err(("clawback_target_mismatch", "owned input is absent, reserved or has different terms".into()));
+                    }
+                }
+                // Deterministic sweep order:
+                // 1) Free trustline balance
+                // 2) Aggregated bridge hold (if `include_bridge_hold`)
+                // 3) Listed open offers (canceling & refunding PFT reserve to owner)
+                // 4) Listed open escrows (marking canceled)
+                let mut remaining = operation.amount;
+                if let Some(index) = trustline_index(ledger, &operation.owner, &operation.asset_id)
+                {
+                    let take = remaining.min(ledger.trustlines[index].balance);
+                    ledger.trustlines[index].balance -= take;
+                    remaining -= take;
+                }
+                if remaining > 0 && operation.include_bridge_hold {
+                    let hold_key =
+                        postfiat_types::asset_bridge_hold_key(&operation.asset_id, &operation.owner);
+                    if let Some(hold) = ledger.asset_bridge_holds.get_mut(&hold_key) {
+                        let take = remaining.min(hold.amount);
+                        hold.amount -= take;
+                        hold.last_updated_height = block_height;
+                        remaining -= take;
+                        if hold.amount == 0 {
+                            ledger.asset_bridge_holds.remove(&hold_key);
+                        }
+                    }
+                }
+                for idx in offer_indices {
+                    if remaining == 0 {
+                        break;
+                    }
+                    let locked = ledger.offers[idx].taker_gets_amount_remaining;
+                    let reserve = ledger.offers[idx].reserve_paid;
+                    let take = remaining.min(locked);
+                    let leftover = locked - take;
+                    remaining -= take;
+                    ledger.offers[idx].taker_gets_amount_remaining = 0;
+                    ledger.offers[idx].taker_pays_amount_remaining = 0;
+                    ledger.offers[idx].state = OFFER_STATE_CANCELED.to_string();
+                    ledger.offers[idx].reserve_paid = 0;
+                    refund_offer_reserve(ledger, &operation.owner, reserve)?;
+                    if leftover > 0 {
+                        let line_idx = issued_asset_credit_recipient_line_index_gated(
+                            ledger,
+                            &asset,
+                            &operation.owner,
+                            leftover,
+                            "asset_clawback offer leftover",
+                        )?;
+                        let after = ledger.trustlines[line_idx]
+                            .balance
+                            .checked_add(leftover)
+                            .ok_or_else(|| {
+                                (
+                                    "issued_balance_overflow",
+                                    "clawback offer leftover overflow".to_string(),
+                                )
+                            })?;
+                        let reserved = issued_asset_reserved_total_for_account(
+                            ledger,
+                            &operation.owner,
+                            &operation.asset_id,
+                            None,
+                            None,
+                        )?;
+                        let required = after.checked_add(reserved).ok_or_else(|| {
+                            (
+                                "issued_balance_overflow",
+                                "clawback offer leftover reservation overflow".to_string(),
+                            )
+                        })?;
+                        apply_prepared_issued_asset_credit(ledger, line_idx, after, required);
+                    }
+                }
+                for idx in escrow_indices {
+                    if remaining == 0 {
+                        break;
+                    }
+                    let locked = ledger.escrows[idx].amount;
+                    let take = remaining.min(locked);
+                    let leftover = locked - take;
+                    remaining -= take;
+                    ledger.escrows[idx].state = ESCROW_STATE_CANCELED.to_string();
+                    if leftover > 0 {
+                        let line_idx = issued_asset_credit_recipient_line_index_gated(
+                            ledger,
+                            &asset,
+                            &operation.owner,
+                            leftover,
+                            "asset_clawback escrow leftover",
+                        )?;
+                        let after = ledger.trustlines[line_idx]
+                            .balance
+                            .checked_add(leftover)
+                            .ok_or_else(|| {
+                                (
+                                    "issued_balance_overflow",
+                                    "clawback escrow leftover overflow".to_string(),
+                                )
+                            })?;
+                        let reserved = issued_asset_reserved_total_for_account(
+                            ledger,
+                            &operation.owner,
+                            &operation.asset_id,
+                            None,
+                            None,
+                        )?;
+                        let required = after.checked_add(reserved).ok_or_else(|| {
+                            (
+                                "issued_balance_overflow",
+                                "clawback escrow leftover reservation overflow".to_string(),
+                            )
+                        })?;
+                        apply_prepared_issued_asset_credit(ledger, line_idx, after, required);
+                    }
+                }
+                // Sweep the explicitly signed versions after the ordinary custody targets.
+                for input in &operation.owned_inputs {
+                    if remaining == 0 { break; }
+                    let index = ledger.owned_objects.iter().position(|object| object.id == input.id)
+                        .ok_or_else(|| ("clawback_target_mismatch", "owned input was already consumed".to_owned()))?;
+                    let object = &mut ledger.owned_objects[index];
+                    if object.value <= remaining {
+                        remaining -= object.value;
+                        ledger.owned_objects.remove(index);
+                    } else {
+                        object.version = object.version.checked_add(1).ok_or_else(||
+                            ("clawback_target_mismatch", "owned input version exhausted".to_owned()))?;
+                        object.value -= remaining;
+                        remaining = 0;
+                    }
+                }
+                if remaining > 0 {
+                    return Err((
+                        "insufficient_clawback_balance",
+                        "reachable balance across free line and listed targets is below clawback amount"
+                            .to_string(),
+                    ));
+                }
+                auto_prune_empty_implicit_trustline(ledger, &operation.owner, &operation.asset_id)?;
+                return Ok(());
+            }
+            if has_extended_targets {
+                return Err((
+                    "asset_gate_not_active",
+                    format!(
+                        "extended asset_clawback targets are not active at block height {block_height}"
+                    ),
                 ));
             }
             if !asset.clawback_enabled {
@@ -2070,7 +3028,7 @@ fn apply_asset_operation(
                     "market_ops_finalize transaction kind mismatch".to_string(),
                 ));
             }
-            finalize_market_ops_envelope(ledger, operation, block_height)
+            finalize_market_ops_envelope(ledger, operation, block_height, compatibility)
         }
         AssetTransactionOperation::FxFixRegisterV1(operation) => {
             if transaction.unsigned.transaction_kind != FX_FIX_REGISTER_TRANSACTION_KIND_V1 {
@@ -2505,26 +3463,70 @@ fn apply_asset_operation(
                     ));
                 }
             }
-            let to_index = issued_asset_credit_recipient_line_index(
-                ledger,
-                &asset,
-                &operation.to,
-                operation.amount,
-                "nav mint",
-            )?;
-            let (recipient_after, required_limit) = prepare_issued_asset_credit(
-                ledger,
-                &asset,
-                &operation.to,
-                to_index,
-                operation.amount,
-                "nav mint",
-            )?;
+            let gate_active = compatibility.asset_gate_v1_active(block_height);
+            if gate_active {
+                match asset_gate(
+                    ledger,
+                    &asset,
+                    None,
+                    Some(&operation.to),
+                    AssetMovementOpKind::NavMint,
+                    block_height,
+                ) {
+                    AssetGateOutcome::Allow => {}
+                    AssetGateOutcome::AllowReturnOnly => {
+                        return Err((
+                            "asset_gate_recipient_ineligible",
+                            "nav mint is not a return-only exit".to_string(),
+                        ));
+                    }
+                    AssetGateOutcome::RouteToHold { reason_code } => {
+                        return Err((reason_code, "nav mint rejected by asset_gate".to_string()));
+                    }
+                    AssetGateOutcome::Reject { code, message } => return Err((code, message)),
+                }
+            }
+            let to_index = if gate_active {
+                issued_asset_credit_recipient_line_index_gated(
+                    ledger,
+                    &asset,
+                    &operation.to,
+                    operation.amount,
+                    "nav mint",
+                )?
+            } else {
+                issued_asset_credit_recipient_line_index(
+                    ledger,
+                    &asset,
+                    &operation.to,
+                    operation.amount,
+                    "nav mint",
+                )?
+            };
+            let (recipient_after, required_limit) = if gate_active {
+                prepare_issued_asset_credit_gated(
+                    ledger,
+                    &asset,
+                    &operation.to,
+                    to_index,
+                    operation.amount,
+                    "nav mint",
+                )?
+            } else {
+                prepare_issued_asset_credit(
+                    ledger,
+                    &asset,
+                    &operation.to,
+                    to_index,
+                    operation.amount,
+                    "nav mint",
+                )?
+            };
             if operation.has_vault_bridge_settlement() {
                 apply_nav_mint_vault_bridge_settlement(ledger, &nav_asset, operation, block_height)?;
             }
             apply_prepared_issued_asset_credit(ledger, to_index, recipient_after, required_limit);
-            b23_facility_credit_minted_inventory(ledger, operation)?;
+            b23_facility_credit_minted_inventory(ledger, operation, block_height, compatibility)?;
             Ok(())
         }
         AssetTransactionOperation::NavRedeemAtNav(operation) => {
@@ -2570,6 +3572,26 @@ fn apply_asset_operation(
                         "nav asset precision scale would overflow".to_string(),
                     )
                 })?;
+            let gate_active = compatibility.asset_gate_v1_active(block_height);
+            if gate_active {
+                match asset_gate(
+                    ledger,
+                    &asset,
+                    Some(&operation.owner),
+                    None,
+                    AssetMovementOpKind::NavRedeem,
+                    block_height,
+                ) {
+                    AssetGateOutcome::Allow | AssetGateOutcome::AllowReturnOnly => {}
+                    AssetGateOutcome::RouteToHold { reason_code } => {
+                        return Err((
+                            reason_code,
+                            "nav redeem rejected by asset_gate".to_string(),
+                        ));
+                    }
+                    AssetGateOutcome::Reject { code, message } => return Err((code, message)),
+                }
+            }
             let owner_index =
                 trustline_index(ledger, &operation.owner, &operation.asset_id).ok_or_else(
                     || {
@@ -2579,24 +3601,22 @@ fn apply_asset_operation(
                         )
                     },
                 )?;
-            ensure_line_can_move(&asset, &ledger.trustlines[owner_index])?;
+            if !gate_active {
+                ensure_line_can_move(&asset, &ledger.trustlines[owner_index])?;
+            }
             if ledger.trustlines[owner_index].balance < operation.amount {
                 return Err((
                     "insufficient_issued_balance",
                     "nav redeem amount exceeds owner balance".to_string(),
                 ));
             }
-            let redemption_id = nav_redemption_id(
-                &genesis.chain_id,
-                &operation.owner,
-                &operation.asset_id,
-                transaction.unsigned.sequence,
-            )
+            let intent = transaction.account_intent();
+            let redemption_id = match &intent {
+                Some(origin) => origin.object_id(b"postfiat.nav-redemption.v2"),
+                None => nav_redemption_id(&genesis.chain_id, &operation.owner, &operation.asset_id, transaction.unsigned.sequence),
+            }
             .map_err(|error| ("bad_nav_redemption", error))?;
-            if ledger
-                .nav_redemptions
-                .iter()
-                .any(|redemption| redemption.redemption_id == redemption_id)
+            if ledger.nav_redemption(&redemption_id).is_some()
             {
                 return Err((
                     "duplicate_nav_redemption",
@@ -2617,10 +3637,15 @@ fn apply_asset_operation(
                 operation.reserve_packet_hash.clone(),
             )
             .map_err(|error| ("bad_nav_redemption", error))?;
+            redemption.redemption_id = redemption_id;
+            redemption.creation_intent = intent;
             if nav_profile_for_asset(ledger, &nav_asset).is_some() {
                 redemption.created_at_height = block_height;
             }
             ledger.nav_redemptions.push(redemption);
+            if gate_active {
+                auto_prune_empty_implicit_trustline(ledger, &operation.owner, &operation.asset_id)?;
+            }
             Ok(())
         }
         AssetTransactionOperation::NavHalt(operation) => {
@@ -2850,6 +3875,9 @@ fn apply_asset_operation(
             });
             Ok(())
         }
+        AssetTransactionOperation::ArcHeaderSync(op) => apply_arc_header_sync(ledger, op, block_height, compatibility),
+        AssetTransactionOperation::ArcDepositCancel(op) => apply_arc_deposit_cancel(ledger, op, block_height,
+            compatibility, orchard_balances_for_bridge_claim(compatibility, block_height, orchard_balances)),
         AssetTransactionOperation::VaultBridgeDepositPropose(operation) => {
             if transaction.unsigned.transaction_kind != VAULT_BRIDGE_DEPOSIT_PROPOSE_TRANSACTION_KIND {
                 return Err((
@@ -2862,6 +3890,7 @@ fn apply_asset_operation(
                 ledger,
                 operation,
                 block_height,
+                compatibility,
             )
         }
         AssetTransactionOperation::VaultBridgeDepositChallenge(operation) => {
@@ -2919,13 +3948,14 @@ fn apply_asset_operation(
                 block_height,
                 orchard_balances,
             );
-            apply_vault_bridge_deposit_claim_with_orchard(
+            apply_vault_bridge_deposit_claim_with_orchard_and_holds(
                 genesis,
                 ledger,
                 operation,
                 block_height,
                 compatibility,
                 orchard_balances,
+                bridge_hold_events,
             )
         }
         AssetTransactionOperation::VaultBridgeFastIngressLifecycle(operation) => {
@@ -2970,7 +4000,15 @@ fn apply_asset_operation(
                     "vault_bridge_mint_from_receipts transaction kind mismatch".to_string(),
                 ));
             }
-            apply_vault_bridge_mint_from_receipts(genesis, ledger, transaction, operation, block_height)
+            apply_vault_bridge_mint_from_receipts(
+                genesis,
+                ledger,
+                transaction,
+                operation,
+                block_height,
+                compatibility,
+                bridge_hold_events,
+            )
         }
         AssetTransactionOperation::VaultBridgeBurnToRedeem(operation) => {
             if transaction.unsigned.transaction_kind != VAULT_BRIDGE_BURN_TO_REDEEM_TRANSACTION_KIND {
@@ -2997,6 +4035,7 @@ fn apply_asset_operation(
                 ));
             }
             apply_vault_bridge_redeem_settle_with_compatibility(
+                genesis,
                 ledger,
                 operation,
                 block_height,
@@ -3083,7 +4122,7 @@ fn apply_asset_operation(
                 ledger,
                 operation,
                 block_height,
-                compatibility.allow_legacy_pftl_uniswap_disabled_live_value_replay,
+                compatibility,
             )
         }
         AssetTransactionOperation::PftlUniswapOrderReserve(operation) => {
@@ -3106,7 +4145,7 @@ fn apply_asset_operation(
                     "pftl_uniswap_order_release transaction kind mismatch".to_string(),
                 ));
             }
-            apply_pftl_uniswap_order_release(ledger, operation, block_height)
+            apply_pftl_uniswap_order_release(ledger, operation, block_height, compatibility)
         }
         AssetTransactionOperation::PftlUniswapPrimarySubscribeV2(operation) => {
             if transaction.unsigned.transaction_kind
@@ -3128,7 +4167,7 @@ fn apply_asset_operation(
                     genesis, ledger, route,
                 )?;
             }
-            apply_pftl_uniswap_primary_subscribe_v2(ledger, operation, block_height)
+            apply_pftl_uniswap_primary_subscribe_v2(ledger, operation, block_height, compatibility)
         }
         AssetTransactionOperation::PftlUniswapRedemptionFund(operation) => {
             if transaction.unsigned.transaction_kind
@@ -3150,7 +4189,7 @@ fn apply_asset_operation(
                     "pftl_uniswap_primary_redeem transaction kind mismatch".to_string(),
                 ));
             }
-            apply_pftl_uniswap_primary_redeem(ledger, operation, block_height)
+            apply_pftl_uniswap_primary_redeem(ledger, operation, block_height, compatibility)
         }
         AssetTransactionOperation::PftlUniswapRouteEpochAdvance(operation) => {
             if transaction.unsigned.transaction_kind
@@ -3258,7 +4297,7 @@ fn apply_asset_operation(
                     genesis, ledger, route, packet, operation,
                 )?;
             }
-            apply_pftl_uniswap_refund_source(genesis, ledger, operation, block_height)
+            apply_pftl_uniswap_refund_source(genesis, ledger, operation, block_height, compatibility)
         }
         AssetTransactionOperation::PftlUniswapReturnImport(operation) => {
             if transaction.unsigned.transaction_kind != PFTL_UNISWAP_RETURN_IMPORT_TRANSACTION_KIND {
@@ -3278,7 +4317,14 @@ fn apply_asset_operation(
                     genesis, ledger, route, operation,
                 )?;
             }
-            apply_pftl_uniswap_return_import(genesis, ledger, operation, block_height)
+            apply_pftl_uniswap_return_import(
+                genesis,
+                ledger,
+                operation,
+                block_height,
+                compatibility,
+                bridge_hold_events,
+            )
         }
         AssetTransactionOperation::PftlUniswapRouteBridgePolicyUpdate(operation) => {
             if transaction.unsigned.transaction_kind
@@ -3330,6 +4376,198 @@ fn apply_asset_operation(
                 compatibility.external_lane_governed.caps,
                 compatibility.external_lane_export_root_active(block_height),
             )
+        }
+        AssetTransactionOperation::BridgeHoldClaim(operation) => {
+            if transaction.unsigned.transaction_kind
+                != postfiat_types::BRIDGE_HOLD_CLAIM_TRANSACTION_KIND
+            {
+                return Err((
+                    "wrong_transaction_kind",
+                    "bridge_hold_claim transaction kind mismatch".to_string(),
+                ));
+            }
+            if !compatibility.asset_gate_v1_active(block_height) {
+                return Err((
+                    "asset_gate_not_active",
+                    format!("bridge_hold_claim is not active at block height {block_height}"),
+                ));
+            }
+            let asset = ledger
+                .asset_definition(&operation.asset_id)
+                .cloned()
+                .ok_or_else(|| {
+                    (
+                        "missing_asset",
+                        format!("asset `{}` does not exist", operation.asset_id),
+                    )
+                })?;
+            let hold_key =
+                postfiat_types::asset_bridge_hold_key(&operation.asset_id, &operation.recipient);
+            let hold_amount = ledger
+                .asset_bridge_holds
+                .get(&hold_key)
+                .ok_or_else(|| {
+                    (
+                        "missing_bridge_hold",
+                        format!(
+                            "no bridge hold exists for asset `{}` and recipient `{}`",
+                            operation.asset_id, operation.recipient
+                        ),
+                    )
+                })?
+                .amount;
+            if operation.amount > hold_amount {
+                return Err((
+                    "insufficient_bridge_hold_balance",
+                    "bridge_hold_claim amount exceeds held balance".to_string(),
+                ));
+            }
+            match asset_gate(
+                ledger,
+                &asset,
+                None,
+                Some(&operation.recipient),
+                AssetMovementOpKind::BridgeHoldClaim,
+                block_height,
+            ) {
+                AssetGateOutcome::Allow => {}
+                AssetGateOutcome::AllowReturnOnly => {
+                    return Err((
+                        "asset_gate_recipient_ineligible",
+                        "bridge_hold_claim requires normal holder eligibility".to_string(),
+                    ));
+                }
+                AssetGateOutcome::RouteToHold { reason_code } => {
+                    return Err((
+                        reason_code,
+                        "bridge_hold_claim rejected by asset_gate".to_string(),
+                    ));
+                }
+                AssetGateOutcome::Reject { code, message } => return Err((code, message)),
+            }
+            let to_index = issued_asset_credit_recipient_line_index_gated(
+                ledger,
+                &asset,
+                &operation.recipient,
+                operation.amount,
+                "bridge_hold_claim",
+            )?;
+            let (recipient_after, required_limit) = prepare_issued_asset_credit_gated(
+                ledger,
+                &asset,
+                &operation.recipient,
+                to_index,
+                operation.amount,
+                "bridge_hold_claim",
+            )?;
+            apply_prepared_issued_asset_credit(ledger, to_index, recipient_after, required_limit);
+            let hold = ledger
+                .asset_bridge_holds
+                .get_mut(&hold_key)
+                .expect("bridge hold verified above");
+            hold.amount -= operation.amount;
+            hold.last_updated_height = block_height;
+            if hold.amount == 0 {
+                ledger.asset_bridge_holds.remove(&hold_key);
+            }
+            bridge_hold_events.push(postfiat_types::AssetBridgeHoldReceiptEventV1 {
+                hold_key,
+                asset_id: operation.asset_id.clone(),
+                recipient: operation.recipient.clone(),
+                amount: operation.amount,
+                source_reference: asset_transaction_tx_id(transaction),
+                reason_code: "bridge_hold_claimed".to_string(),
+            });
+            Ok(())
+        }
+        AssetTransactionOperation::BridgeHoldReturn(operation) => {
+            if transaction.unsigned.transaction_kind
+                != postfiat_types::BRIDGE_HOLD_RETURN_TRANSACTION_KIND
+            {
+                return Err((
+                    "wrong_transaction_kind",
+                    "bridge_hold_return transaction kind mismatch".to_string(),
+                ));
+            }
+            if !compatibility.asset_gate_v1_active(block_height) {
+                return Err((
+                    "asset_gate_not_active",
+                    format!("bridge_hold_return is not active at block height {block_height}"),
+                ));
+            }
+            let asset = ledger
+                .asset_definition(&operation.asset_id)
+                .cloned()
+                .ok_or_else(|| {
+                    (
+                        "missing_asset",
+                        format!("asset `{}` does not exist", operation.asset_id),
+                    )
+                })?;
+            let hold_key =
+                postfiat_types::asset_bridge_hold_key(&operation.asset_id, &operation.recipient);
+            let hold_amount = ledger
+                .asset_bridge_holds
+                .get(&hold_key)
+                .ok_or_else(|| {
+                    (
+                        "missing_bridge_hold",
+                        format!(
+                            "no bridge hold exists for asset `{}` and recipient `{}`",
+                            operation.asset_id, operation.recipient
+                        ),
+                    )
+                })?
+                .amount;
+            if operation.amount > hold_amount {
+                return Err((
+                    "insufficient_bridge_hold_balance",
+                    "bridge_hold_return amount exceeds held balance".to_string(),
+                ));
+            }
+            match asset_gate(
+                ledger,
+                &asset,
+                Some(&operation.recipient),
+                if operation.burn {
+                    None
+                } else {
+                    Some(asset.issuer.as_str())
+                },
+                AssetMovementOpKind::BridgeHoldReturnOrBurn,
+                block_height,
+            ) {
+                AssetGateOutcome::Allow | AssetGateOutcome::AllowReturnOnly => {}
+                AssetGateOutcome::RouteToHold { reason_code } => {
+                    return Err((
+                        reason_code,
+                        "bridge_hold_return rejected by asset_gate".to_string(),
+                    ));
+                }
+                AssetGateOutcome::Reject { code, message } => return Err((code, message)),
+            }
+            let hold = ledger
+                .asset_bridge_holds
+                .get_mut(&hold_key)
+                .expect("bridge hold verified above");
+            hold.amount -= operation.amount;
+            hold.last_updated_height = block_height;
+            if hold.amount == 0 {
+                ledger.asset_bridge_holds.remove(&hold_key);
+            }
+            bridge_hold_events.push(postfiat_types::AssetBridgeHoldReceiptEventV1 {
+                hold_key,
+                asset_id: operation.asset_id.clone(),
+                recipient: operation.recipient.clone(),
+                amount: operation.amount,
+                source_reference: asset_transaction_tx_id(transaction),
+                reason_code: if operation.burn {
+                    "bridge_hold_burned".to_string()
+                } else {
+                    "bridge_hold_returned".to_string()
+                },
+            });
+            Ok(())
         }
     }
 }

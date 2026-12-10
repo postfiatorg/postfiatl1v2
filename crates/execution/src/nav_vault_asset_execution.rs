@@ -192,6 +192,39 @@ fn vault_bridge_atoms_to_nav_value(
     })
 }
 
+/// Rounding direction for a NAV-to-settlement conversion. Paying into the
+/// vault (subscribe, reserve, export, mint) rounds up; paying out of the vault
+/// (redemption, NAV redeem settlement) rounds down once
+/// `navcoin_vault_safety_v1` is active, so every remainder stays in the vault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettlementRounding {
+    Ceil,
+    Floor,
+}
+
+impl SettlementRounding {
+    /// Base-value rounding of an outflow from the vault at `block_height`:
+    /// floor once `navcoin_vault_safety_v1` is active, the historical ceil
+    /// before it.
+    pub fn vault_outflow(compatibility: AssetExecutionCompatibility, block_height: u64) -> Self {
+        if compatibility.navcoin_vault_safety_v1_active(block_height) {
+            Self::Floor
+        } else {
+            Self::Ceil
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ceil => "ceil",
+            Self::Floor => "floor",
+        }
+    }
+}
+
+/// NAV value of `amount_atoms`, in settlement-asset atoms, rounded up. This is
+/// the amount the vault must receive for a subscription, reservation, export
+/// or vault-bridge mint.
 pub fn required_vault_bridge_settlement_atoms(
     amount_atoms: u64,
     nav_asset_precision: u8,
@@ -199,6 +232,28 @@ pub fn required_vault_bridge_settlement_atoms(
     nav_valuation_unit: &str,
     settlement_valuation_unit: &str,
     settlement_asset_precision: u8,
+) -> Result<u64, (&'static str, String)> {
+    vault_bridge_settlement_atoms(
+        amount_atoms,
+        nav_asset_precision,
+        nav_per_unit,
+        nav_valuation_unit,
+        settlement_valuation_unit,
+        settlement_asset_precision,
+        SettlementRounding::Ceil,
+    )
+}
+
+/// NAV value of `amount_atoms`, in settlement-asset atoms, with the given
+/// rounding. Ceil and floor differ by at most one atom.
+pub fn vault_bridge_settlement_atoms(
+    amount_atoms: u64,
+    nav_asset_precision: u8,
+    nav_per_unit: u64,
+    nav_valuation_unit: &str,
+    settlement_valuation_unit: &str,
+    settlement_asset_precision: u8,
+    rounding: SettlementRounding,
 ) -> Result<u64, (&'static str, String)> {
     let nav_asset_scale = 10_u128
         .checked_pow(nav_asset_precision.into())
@@ -237,13 +292,18 @@ pub fn required_vault_bridge_settlement_atoms(
         }
         _ => (raw, nav_asset_scale),
     };
-    let required = numerator.checked_add(denominator - 1).ok_or_else(|| {
-        (
-            "nav_settlement_overflow",
-            "nav settlement valuation-scale rounding would overflow".to_string(),
-        )
-    })? / denominator;
-    u64::try_from(required).map_err(|_| {
+    let value = match rounding {
+        SettlementRounding::Ceil => {
+            numerator.checked_add(denominator - 1).ok_or_else(|| {
+                (
+                    "nav_settlement_overflow",
+                    "nav settlement valuation-scale rounding would overflow".to_string(),
+                )
+            })? / denominator
+        }
+        SettlementRounding::Floor => numerator / denominator,
+    };
+    u64::try_from(value).map_err(|_| {
         (
             "nav_settlement_overflow",
             "nav settlement amount exceeds u64".to_string(),
@@ -599,13 +659,17 @@ fn apply_nav_redeem_vault_bridge_settlement(
                 "nav redeem asset definition is missing".to_string(),
             )
         })?;
-    let required_settlement_atoms = required_vault_bridge_settlement_atoms(
+    // The payout must equal the claim exactly. From navcoin_vault_safety_v1
+    // the claim rounds down, so a split redemption cannot be paid a
+    // rounded-up atom per part.
+    let required_settlement_atoms = vault_bridge_settlement_atoms(
         redemption.amount,
         nav_asset_definition.precision,
         redemption.nav_per_unit,
         &nav_asset.valuation_unit,
         &settlement_nav_asset.valuation_unit,
         settlement_family_asset.precision,
+        SettlementRounding::vault_outflow(compatibility, block_height),
     )?;
     if operation.settlement_amount_atoms != required_settlement_atoms {
         return Err((
@@ -614,10 +678,7 @@ fn apply_nav_redeem_vault_bridge_settlement(
         ));
     }
 
-    let allocation_index = ledger
-        .vault_bridge_allocations
-        .iter()
-        .position(|allocation| allocation.allocation_id == operation.settlement_allocation_id)
+    let allocation_index = ledger.vault_bridge_allocation_position(&operation.settlement_allocation_id)
         .ok_or_else(|| {
             (
                 "missing_vault_bridge_allocation",
@@ -686,10 +747,7 @@ fn apply_nav_redeem_vault_bridge_settlement(
             )
         })?;
 
-    let bucket_index = ledger
-        .vault_bridge_bucket_states
-        .iter()
-        .position(|bucket| bucket.bucket_id == operation.settlement_bucket_id)
+    let bucket_index = ledger.vault_bridge_bucket_position(&operation.settlement_bucket_id)
         .ok_or_else(|| {
             (
                 "missing_vault_bridge_bucket",
@@ -750,10 +808,7 @@ fn apply_nav_redeem_vault_bridge_settlement(
         ));
     }
 
-    let receipt_index = ledger
-        .vault_bridge_receipts
-        .iter()
-        .position(|receipt| receipt.receipt_id == allocation.receipt_id)
+    let receipt_index = ledger.vault_bridge_receipt_position(&allocation.receipt_id)
         .ok_or_else(|| {
             (
                 "missing_vault_bridge_receipt",
@@ -874,21 +929,68 @@ fn apply_nav_redeem_vault_bridge_settlement(
         }
     }
 
-    let to_index = issued_asset_credit_recipient_line_index(
-        ledger,
-        &settlement_asset,
-        &redemption.owner,
-        operation.settlement_amount_atoms,
-        "nav redeem settlement",
-    )?;
-    let (recipient_after, recipient_required) = prepare_issued_asset_credit(
-        ledger,
-        &settlement_asset,
-        &redemption.owner,
-        to_index,
-        operation.settlement_amount_atoms,
-        "nav redeem settlement",
-    )?;
+    let gate_active = compatibility.asset_gate_v1_active(block_height);
+    if gate_active {
+        match asset_gate(
+            ledger,
+            &settlement_asset,
+            None,
+            Some(&redemption.owner),
+            AssetMovementOpKind::NavRedeemSettle,
+            block_height,
+        ) {
+            AssetGateOutcome::Allow => {}
+            AssetGateOutcome::AllowReturnOnly => {
+                return Err((
+                    "asset_gate_recipient_ineligible",
+                    "nav redeem settlement is not a return-only exit".to_string(),
+                ));
+            }
+            AssetGateOutcome::RouteToHold { reason_code } => {
+                return Err((
+                    reason_code,
+                    "nav redeem settlement rejected by asset_gate".to_string(),
+                ));
+            }
+            AssetGateOutcome::Reject { code, message } => return Err((code, message)),
+        }
+    }
+    let to_index = if gate_active {
+        issued_asset_credit_recipient_line_index_gated(
+            ledger,
+            &settlement_asset,
+            &redemption.owner,
+            operation.settlement_amount_atoms,
+            "nav redeem settlement",
+        )?
+    } else {
+        issued_asset_credit_recipient_line_index(
+            ledger,
+            &settlement_asset,
+            &redemption.owner,
+            operation.settlement_amount_atoms,
+            "nav redeem settlement",
+        )?
+    };
+    let (recipient_after, recipient_required) = if gate_active {
+        prepare_issued_asset_credit_gated(
+            ledger,
+            &settlement_asset,
+            &redemption.owner,
+            to_index,
+            operation.settlement_amount_atoms,
+            "nav redeem settlement",
+        )?
+    } else {
+        prepare_issued_asset_credit(
+            ledger,
+            &settlement_asset,
+            &redemption.owner,
+            to_index,
+            operation.settlement_amount_atoms,
+            "nav redeem settlement",
+        )?
+    };
     let supply_after = issued_asset_family_supply(ledger, &operation.settlement_asset_id)?
         .checked_add(operation.settlement_amount_atoms)
         .ok_or_else(|| {
@@ -1054,10 +1156,7 @@ fn apply_nav_mint_vault_bridge_settlement(
         ));
     }
 
-    let allocation_index = ledger
-        .vault_bridge_allocations
-        .iter()
-        .position(|allocation| allocation.allocation_id == operation.settlement_allocation_id)
+    let allocation_index = ledger.vault_bridge_allocation_position(&operation.settlement_allocation_id)
         .ok_or_else(|| {
             (
                 "missing_vault_bridge_allocation",
@@ -1229,12 +1328,81 @@ fn apply_vault_bridge_receipt_submit(
     Ok(())
 }
 
+fn apply_arc_header_sync(
+    ledger: &mut LedgerState,
+    op: &postfiat_types::ArcHeaderSyncOperation,
+    height: u64,
+    compatibility: AssetExecutionCompatibility,
+) -> Result<(), (&'static str, String)> {
+    if !compatibility.pfusdc_arc_recovery_v1_active(height) {
+        return Err(("arc_recovery_inactive", "Arc header sync is not active".into()));
+    }
+    let state = ledger.arc_finality_state_mut(&op.policy_hash, op.route_epoch)
+        .ok_or(("pfusdc_arc_finality_state_missing", "missing Arc anchor".into()))?;
+    let header = postfiat_types::ArcHeaderSyncV1::decode(&op.public_values)
+        .map_err(|e| ("invalid_arc_header", e))?;
+    // Independent key lets existing routes retain their immutable deposit verifier.
+    verify_bounded_sp1_groth16_with_config("arc-header-sync-v1", "arc-header-sync-v1",
+        "0x00de79ddc341a717f40c7334c027652cf8713c62fd33c54514874ed28c1d65ee",
+        0, 0, &op.proof, &op.public_values).map_err(|e| (e.code(), e.message()))?;
+    state.sync_header(&header, compatibility.vault_bridge_deposit_liveness_v1_active(height))
+        .map_err(|e| ("pfusdc_arc_finality_state_rejected", e))
+}
+
+fn apply_arc_deposit_cancel(
+    ledger: &mut LedgerState,
+    op: &postfiat_types::ArcDepositCancelOperation,
+    height: u64,
+    compatibility: AssetExecutionCompatibility,
+    orchard_balances: &[AssetOrchardAssetBalance],
+) -> Result<(), (&'static str, String)> {
+    if !compatibility.pfusdc_arc_recovery_v1_active(height) ||
+        !compatibility.bridge_exit_root_activation_height.is_some_and(|h| h > 0 && height >= h) {
+        return Err(("arc_recovery_inactive", "Arc refunds require the voted bridge exit root".into()));
+    }
+    let record = ledger.vault_bridge_deposit(&op.asset_id, &op.evidence_root)
+        .ok_or(("missing_vault_bridge_deposit", "unknown Arc deposit".into()))?;
+    if record.source_proof_kind != NAV_PROFILE_VERIFIER_SP1_ARC_FINALITY_V1 ||
+        !matches!(record.status.as_str(), VAULT_BRIDGE_DEPOSIT_STATUS_FINALIZED | VAULT_BRIDGE_DEPOSIT_STATUS_PENDING) ||
+        !ledger.arc_finality_states.iter().any(|state| state.route_profile_hash == record.policy_hash
+            && state.route_binding == record.evidence.route_binding && state.deposit_refunds_enabled) {
+        return Err(("arc_deposit_not_refundable", "requires an unconsumed deposit on a refund-enabled Arc route".into()));
+    }
+    let same_deposit = |e: &VaultBridgeDepositEvidence| e.deposit_id == record.evidence.deposit_id &&
+        e.route_binding == record.evidence.route_binding;
+    let consumer = format!("vault_bridge_deposit_claim:{}", record.evidence_root);
+    if ledger.vault_bridge_deposits.iter().any(|r| same_deposit(&r.evidence) &&
+        (r.asset_id != record.asset_id || r.evidence_root != record.evidence_root)) ||
+        ledger.vault_bridge_allocations.iter().any(|a| a.consumer_id == consumer) ||
+        ledger.vault_bridge_receipts.iter().any(|r| r.counted_at_height != 0 &&
+            r.bridge_deposit_evidence.as_ref().is_some_and(same_deposit)) {
+        return Err(("arc_deposit_already_used", "deposit already admitted elsewhere or counted as backing".into()));
+    }
+    // The signed recipient may abandon a claim. Anyone may settle an objective
+    // cap rejection, using the same family and Orchard supply basis as a claim.
+    if op.submitter != record.evidence.pftl_recipient {
+        let asset = ledger.asset_definition(&op.asset_id)
+            .ok_or(("missing_asset", "missing Arc deposit asset".into()))?;
+        match bridge_supply_after_claim(ledger, asset, record.evidence.amount_atoms, orchard_balances, compatibility) {
+            Err(("issued_supply_cap_exceeded" | "issued_supply_overflow", _)) => (),
+            Err(error) => return Err(error),
+            Ok(_) => return Err(("arc_deposit_not_rejected", "claim fits the family cap".into())),
+        }
+    }
+    let record = ledger.vault_bridge_deposit_mut(&op.asset_id, &op.evidence_root).expect("checked deposit");
+    record.status = postfiat_types::VAULT_BRIDGE_DEPOSIT_STATUS_CANCELLED.into();
+    record.finalized_at_height = height;
+    Ok(())
+}
+
 fn apply_vault_bridge_deposit_propose_with_genesis(
     genesis: &Genesis,
     ledger: &mut LedgerState,
     operation: &VaultBridgeDepositProposeOperation,
     block_height: u64,
+    compatibility: AssetExecutionCompatibility,
 ) -> Result<(), (&'static str, String)> {
+    let deposit_liveness_active = compatibility.vault_bridge_deposit_liveness_v1_active(block_height);
     let nav_asset = ledger
         .nav_asset(&operation.asset_id)
         .cloned()
@@ -1267,18 +1435,34 @@ fn apply_vault_bridge_deposit_propose_with_genesis(
                 .to_string(),
         ));
     }
-    if ledger.vault_bridge_deposits.iter().any(|record| {
-        record.asset_id == operation.asset_id
-            && record.evidence.deposit_id == operation.evidence.deposit_id
-    }) {
-        return Err((
-            "duplicate_vault_bridge_deposit_id",
-            "vault bridge asset bridge deposit deposit_id is already proposed".to_string(),
-        ));
+    // A `deposit_id` is single-use. From `vault_bridge_deposit_liveness_v1`
+    // the one exception is a record that expired before it was claimed: the
+    // same evidence may be proposed again and replaces that record in place.
+    let mut renewed_index = None;
+    for (index, record) in ledger.vault_bridge_deposits.iter().enumerate() {
+        if record.status == postfiat_types::VAULT_BRIDGE_DEPOSIT_STATUS_CANCELLED
+            && record.evidence.route_binding == operation.evidence.route_binding
+            && record.evidence.deposit_id == operation.evidence.deposit_id {
+            return Err(("arc_deposit_cancelled", "Arc deposit permanently cancelled".into()));
+        }
+        if record.asset_id != operation.asset_id
+            || record.evidence.deposit_id != operation.evidence.deposit_id
+        {
+            continue;
+        }
+        if !deposit_liveness_active {
+            return Err((
+                "duplicate_vault_bridge_deposit_id",
+                "vault bridge asset bridge deposit deposit_id is already proposed".to_string(),
+            ));
+        }
+        ensure_vault_bridge_deposit_renewable(ledger, profile, record, operation, block_height)?;
+        renewed_index = Some(index);
     }
-    if ledger
-        .vault_bridge_deposit(&operation.asset_id, &operation.evidence_root)
-        .is_some()
+    if renewed_index.is_none()
+        && ledger
+            .vault_bridge_deposit(&operation.asset_id, &operation.evidence_root)
+            .is_some()
     {
         return Err((
             "duplicate_vault_bridge_deposit",
@@ -1414,10 +1598,51 @@ fn apply_vault_bridge_deposit_propose_with_genesis(
                         )
                     })?
                     .clone();
-                state
-                    .verify_and_advance(&values)
+                if deposit_liveness_active {
+                    // An Arc proof binds the route and the `deposit_id`, not
+                    // the NAV asset, and Arc records carry no source
+                    // nullifier. The deposit is therefore single-use across
+                    // every asset of the route; only the asset that holds the
+                    // record may renew it (handled above).
+                    if ledger.vault_bridge_deposits.iter().any(|record| {
+                        record.asset_id != operation.asset_id
+                            && record.evidence.deposit_id == operation.evidence.deposit_id
+                            && (record.policy_hash == operation.policy_hash
+                                || record.evidence.route_binding
+                                    == operation.evidence.route_binding
+                                || record.evidence.source_domain() == source_domain)
+                    }) {
+                        return Err((
+                            "duplicate_vault_bridge_deposit_id",
+                            "Arc deposit_id is already proposed for another asset of this route"
+                                .to_string(),
+                        ));
+                    }
+                }
+                // A renewal that resubmits the public values this record was
+                // admitted with was already checked against the validator set
+                // pinned at that time. That set may have rotated since, so the
+                // proof is only re-bound to the route and finality stays put.
+                let previously_admitted = renewed_index.is_some_and(|index| {
+                    let record = &ledger.vault_bridge_deposits[index];
+                    record.policy_hash == operation.policy_hash
+                        && record.source_proof_kind == operation.source_proof_kind
+                        && record.source_public_values_hash
+                            == operation.source_public_values_hash
+                });
+                if previously_admitted {
+                    state
+                        .verify_previously_admitted(&values)
+                        .map_err(|error| ("pfusdc_arc_finality_state_rejected", error))?;
+                } else {
+                    if deposit_liveness_active {
+                        state.verify_and_admit(&values)
+                    } else {
+                        state.verify_and_advance(&values)
+                    }
                     .map_err(|error| ("pfusdc_arc_finality_state_rejected", error))?;
-                advanced_arc_finality = Some(state);
+                    advanced_arc_finality = Some(state);
+                }
             }
             VerifiedIngressPublicValues::Ethereum(values) => {
                 let state = postfiat_types::PfUsdcBeaconFinalityStateV1::advance_for_deposit(
@@ -1441,7 +1666,10 @@ fn apply_vault_bridge_deposit_propose_with_genesis(
         && ledger
             .vault_bridge_deposits
             .iter()
-            .any(|record| record.source_nullifier == source_nullifier)
+            .enumerate()
+            .any(|(index, record)| {
+                record.source_nullifier == source_nullifier && Some(index) != renewed_index
+            })
     {
         return Err((
             "duplicate_vault_bridge_source_nullifier",
@@ -1509,7 +1737,63 @@ fn apply_vault_bridge_deposit_propose_with_genesis(
             ledger.fast_ingress_campaigns.push(campaign);
         }
     }
-    ledger.vault_bridge_deposits.push(record);
+    match renewed_index {
+        // Same asset and evidence root, so the row keeps its ledger identity.
+        Some(index) => ledger.vault_bridge_deposits[index] = record,
+        None => ledger.vault_bridge_deposits.push(record),
+    }
+    Ok(())
+}
+
+/// A deposit record may be proposed again only when all of these hold: the
+/// new proposal carries the same evidence (so recipient, amount and
+/// `deposit_id` are unchanged), the record is pending or finalized, it can no
+/// longer be claimed because it expired, and it was never claimed. Anything
+/// else is a duplicate.
+fn ensure_vault_bridge_deposit_renewable(
+    ledger: &LedgerState,
+    profile: &NavProofProfile,
+    record: &VaultBridgeDepositRecord,
+    operation: &VaultBridgeDepositProposeOperation,
+    block_height: u64,
+) -> Result<(), (&'static str, String)> {
+    let duplicate = |message: &str| Err(("duplicate_vault_bridge_deposit_id", message.to_string()));
+    if record.evidence_root != operation.evidence_root || record.evidence != operation.evidence {
+        return duplicate(
+            "vault bridge asset bridge deposit deposit_id is already proposed with different evidence",
+        );
+    }
+    // Bonded fast-ingress records follow the campaign lifecycle, and a
+    // challenged record was disputed; neither is renewed here.
+    if record.source_proof_kind == NAV_PROFILE_VERIFIER_SP1_ARBITRUM_BONDED_V1
+        || !matches!(
+            record.status.as_str(),
+            VAULT_BRIDGE_DEPOSIT_STATUS_PENDING | VAULT_BRIDGE_DEPOSIT_STATUS_FINALIZED
+        )
+    {
+        return duplicate("vault bridge asset bridge deposit deposit_id is not renewable");
+    }
+    // Mirrors the two staleness rules of the claim path.
+    let past_expiry = block_height > record.expires_at_height;
+    let past_snapshot_age = record.policy_hash == operation.policy_hash
+        && profile.max_snapshot_age_blocks > 0
+        && record
+            .submitted_at_height
+            .checked_add(profile.max_snapshot_age_blocks)
+            .is_some_and(|stale_height| block_height > stale_height);
+    if !past_expiry && !past_snapshot_age {
+        return duplicate("vault bridge asset bridge deposit deposit_id is already proposed");
+    }
+    // A claim leaves a supply allocation under this consumer id; allocations
+    // are retired, never removed, so this marks a claimed deposit for good.
+    let claim_consumer_id = format!("vault_bridge_deposit_claim:{}", record.evidence_root);
+    if ledger
+        .vault_bridge_allocations
+        .iter()
+        .any(|allocation| allocation.consumer_id == claim_consumer_id)
+    {
+        return duplicate("vault bridge asset bridge deposit deposit_id is already claimed");
+    }
     Ok(())
 }
 
@@ -1520,7 +1804,13 @@ fn apply_vault_bridge_deposit_propose(
     block_height: u64,
 ) -> Result<(), (&'static str, String)> {
     let genesis = Genesis::new("postfiat-execution-test");
-    apply_vault_bridge_deposit_propose_with_genesis(&genesis, ledger, operation, block_height)
+    apply_vault_bridge_deposit_propose_with_genesis(
+        &genesis,
+        ledger,
+        operation,
+        block_height,
+        AssetExecutionCompatibility::strict(),
+    )
 }
 
 fn ensure_vault_bridge_deposit_admission_hygiene(
@@ -1714,7 +2004,10 @@ fn ensure_vault_bridge_withdrawal_observation_matches(
 }
 
 fn verify_vault_bridge_withdrawal_attestation_signature(
+    genesis: &Genesis,
     ledger: &LedgerState,
+    height: u64,
+    operation: &VaultBridgeRedeemSettleOperation,
     attestation: &VaultBridgeWithdrawalExecutionAttestation,
 ) -> Result<(), (&'static str, String)> {
     if ledger.nav_attestor(&attestation.attestor).is_none() {
@@ -1729,6 +2022,28 @@ fn verify_vault_bridge_withdrawal_attestation_signature(
             "vault bridge withdrawal observer account is missing".to_string(),
         )
     })?;
+    if let Some(grant) = &attestation.account_grant {
+        #[cfg(feature = "new-devnet-accounts")]
+        {
+            use postfiat_types::root_accounts::ROOT;
+            let hash = genesis.root_account_hash.ok_or(("root_profile_inactive", "observer grant requires root accounts".into()))?;
+            let current = account.root_authority.as_ref().ok_or(("bad_key_epoch", "observer needs a bound root".into()))?;
+            let key = hex_to_bytes(&current.root_public_key_hex).map_err(|_| ("bad_root_key", "invalid observer root".into()))?;
+            let root = key.as_slice().try_into().map_err(|_| ("bad_root_key", "invalid observer root width".into()))?;
+            if grant.expires_at_height < height || postfiat_types::root_accounts::RootAddress::derive(hash, root).to_string() != attestation.attestor {
+                return Err(("invalid_observer_grant", "observer grant expired or root mismatch".into()));
+            }
+            let body = attestation.grant_bytes(&genesis.chain_id, &genesis_hash(genesis), genesis.protocol_version, operation).expect("present grant");
+            root_accounts::verify_business_approval(ledger, &attestation.attestor, &grant.authority, height, ||
+                postfiat_types::RootBusinessAuthorization::approval_bytes(body.clone(), grant.authority.epoch))
+                .map_err(|code| (code, "observer approval refused".into()))?;
+            let sig = hex_to_bytes(&attestation.signature_hex).map_err(|_| ("bad_signature", "invalid root witness".into()))?;
+            return verify_signature(ROOT, &key, b"postfiat.vault.withdrawal.observer.v1", &body, &sig)
+                .map_err(|_| ("bad_signature", "invalid observer root signature".into()));
+        }
+        #[cfg(not(feature = "new-devnet-accounts"))]
+        { let _ = (grant, operation); return Err(("root_profile_inactive", "observer grant requires root accounts".into())); }
+    }
     let public_key_hex = account.public_key_hex.as_ref().ok_or_else(|| {
         (
             "vault_bridge_withdrawal_attestor_key_missing",
@@ -1743,11 +2058,14 @@ fn verify_vault_bridge_withdrawal_attestation_signature(
     })?;
     let signature = hex_to_bytes(&attestation.signature_hex)
         .map_err(|error| ("bad_vault_bridge_withdrawal_signature", error.to_string()))?;
-    if !ml_dsa_65_verify(
-        &public_key,
-        &attestation.observation.signing_bytes(),
-        &signature,
-    ) {
+    let message = attestation.observation.signing_bytes();
+    let verified = if genesis.root_account_hash.is_some() {
+        let scheme = if attestation.observer_scheme.is_some() { postfiat_types::root_accounts::SUCCESSOR } else { postfiat_types::root_accounts::EVERYDAY };
+        !account.spending_guard_enabled() && verify_account_signature(genesis, ledger, &attestation.attestor, scheme, &public_key, &message, &signature, Some(height)).is_ok()
+    } else {
+        ml_dsa_65_verify(&public_key, &message, &signature)
+    };
+    if !verified {
         return Err((
             "vault_bridge_withdrawal_observer_signature_invalid",
             "vault bridge withdrawal observer signature does not verify".to_string(),
@@ -1756,7 +2074,21 @@ fn verify_vault_bridge_withdrawal_attestation_signature(
     Ok(())
 }
 
+fn verify_settlement_fee_observers(genesis: &Genesis, ledger: &LedgerState, tx: &SignedAssetTransaction, height: u64, compatibility: AssetExecutionCompatibility) -> Result<(), (&'static str, String)> {
+    let AssetTransactionOperation::VaultBridgeRedeemSettle(op) = &tx.unsigned.operation else { return Ok(()); };
+    if genesis.root_account_hash.is_none() { return Ok(()); }
+    tx.validate_for_account_schemes(false, &account_schemes(genesis, tx.unsigned.uses_root_authority())).map_err(|s| ("invalid_transaction",s))?;
+    let redemption = ledger.vault_bridge_redemptions.iter().find(|r| r.redemption_id == op.redemption_id && r.asset_id == op.asset_id && r.state == VAULT_BRIDGE_REDEMPTION_STATE_PENDING)
+        .ok_or(("missing_vault_bridge_redemption", "observer grant requires a pending redemption".into()))?;
+    let asset = ledger.nav_asset(&op.asset_id).ok_or(("missing_nav_asset", "missing settlement asset".into()))?;
+    let bucket = ledger.vault_bridge_bucket_states.iter().find(|b| b.bucket_id == redemption.bucket_id && b.asset_id == op.asset_id)
+        .ok_or(("missing_vault_bridge_bucket", "missing settlement bucket".into()))?;
+    let profile = vault_bridge_profile_for_pinned_policy(ledger, asset, &bucket.source_domain, &bucket.policy_hash)?;
+    ensure_vault_bridge_withdrawal_observation_quorum(genesis, ledger, profile, redemption, op, height, compatibility)
+}
+
 fn ensure_vault_bridge_withdrawal_observation_quorum(
+    genesis: &Genesis,
     ledger: &LedgerState,
     profile: &NavProofProfile,
     redemption: &VaultBridgeRedemption,
@@ -1764,13 +2096,12 @@ fn ensure_vault_bridge_withdrawal_observation_quorum(
     block_height: u64,
     compatibility: AssetExecutionCompatibility,
 ) -> Result<(), (&'static str, String)> {
-    if profile.bridge_observer_min_confirmations == 0
-        || !compatibility.bridge_verification_rules_active(block_height)
-    {
+    let required = profile.bridge_observer_min_confirmations > 0 && compatibility.bridge_verification_rules_active(block_height);
+    if !required && genesis.root_account_hash.is_none() {
         return Ok(());
     }
     let observation_count = operation.withdrawal_observations.len() as u64;
-    if observation_count < profile.min_attestations {
+    if required && observation_count < profile.min_attestations {
         return Err((
             "vault_bridge_withdrawal_observation_quorum_not_met",
             format!(
@@ -1780,13 +2111,16 @@ fn ensure_vault_bridge_withdrawal_observation_quorum(
         ));
     }
     for attestation in &operation.withdrawal_observations {
+        if attestation.account_grant.is_some() && (redemption.settled_atoms != 0 || operation.settled_atoms != redemption.amount_atoms) {
+            return Err(("invalid_observer_grant", "observer grant settles its complete reservation once".into()));
+        }
         ensure_vault_bridge_withdrawal_observation_matches(
             redemption,
             &operation.settlement_receipt_hash,
             attestation,
-            profile.bridge_observer_min_confirmations,
+            if required { profile.bridge_observer_min_confirmations } else { 0 },
         )?;
-        verify_vault_bridge_withdrawal_attestation_signature(ledger, attestation)?;
+        verify_vault_bridge_withdrawal_attestation_signature(genesis, ledger, block_height, operation, attestation)?;
     }
     Ok(())
 }
@@ -1806,6 +2140,9 @@ fn apply_vault_bridge_deposit_challenge(
                     .to_string(),
             )
         })?;
+    if record.status == postfiat_types::VAULT_BRIDGE_DEPOSIT_STATUS_CANCELLED {
+        return Err(("arc_deposit_cancelled", "Arc deposit permanently cancelled".into()));
+    }
     if record.status == VAULT_BRIDGE_DEPOSIT_STATUS_FINALIZED {
         return Err((
             "finalized_vault_bridge_deposit",
@@ -2277,6 +2614,27 @@ pub(crate) fn apply_vault_bridge_deposit_claim_with_orchard(
     compatibility: AssetExecutionCompatibility,
     orchard_balances: &[AssetOrchardAssetBalance],
 ) -> Result<(), (&'static str, String)> {
+    let mut hold_events = Vec::new();
+    apply_vault_bridge_deposit_claim_with_orchard_and_holds(
+        genesis,
+        ledger,
+        operation,
+        block_height,
+        compatibility,
+        orchard_balances,
+        &mut hold_events,
+    )
+}
+
+pub(crate) fn apply_vault_bridge_deposit_claim_with_orchard_and_holds(
+    genesis: &Genesis,
+    ledger: &mut LedgerState,
+    operation: &VaultBridgeDepositClaimOperation,
+    block_height: u64,
+    compatibility: AssetExecutionCompatibility,
+    orchard_balances: &[AssetOrchardAssetBalance],
+    bridge_hold_events: &mut Vec<postfiat_types::AssetBridgeHoldReceiptEventV1>,
+) -> Result<(), (&'static str, String)> {
     let nav_asset = ledger.nav_asset(&operation.asset_id).cloned().ok_or_else(|| {
         (
             "missing_nav_asset",
@@ -2549,21 +2907,75 @@ pub(crate) fn apply_vault_bridge_deposit_claim_with_orchard(
         None
     };
 
-    let recipient_index = issued_asset_credit_recipient_line_index(
-        ledger,
-        &credit_asset,
-        &recipient,
-        claim_amount,
-        "vault bridge asset bridge deposit claim",
-    )?;
-    let (recipient_after, recipient_required) = prepare_issued_asset_credit(
-        ledger,
-        &credit_asset,
-        &recipient,
-        recipient_index,
-        claim_amount,
-        "vault bridge asset bridge deposit claim",
-    )?;
+    let settlement = if compatibility.asset_gate_v1_active(block_height) {
+        match asset_gate(
+            ledger,
+            &credit_asset,
+            None,
+            Some(&recipient),
+            AssetMovementOpKind::BridgeCredit,
+            block_height,
+        ) {
+            AssetGateOutcome::Allow => {
+                let recipient_index = issued_asset_credit_recipient_line_index_gated(
+                    ledger,
+                    &credit_asset,
+                    &recipient,
+                    claim_amount,
+                    "vault bridge asset bridge deposit claim",
+                )?;
+                let (recipient_after, recipient_required) = prepare_issued_asset_credit_gated(
+                    ledger,
+                    &credit_asset,
+                    &recipient,
+                    recipient_index,
+                    claim_amount,
+                    "vault bridge asset bridge deposit claim",
+                )?;
+                BridgeCreditSettlement::Trustline {
+                    recipient_index,
+                    recipient_after,
+                    recipient_required,
+                }
+            }
+            AssetGateOutcome::RouteToHold { reason_code } => {
+                BridgeCreditSettlement::Hold(Box::new(BridgeCreditHold {
+                    asset: credit_asset.clone(),
+                    recipient: recipient.clone(),
+                    source_reference: record.evidence.source_tx_or_attestation(),
+                    reason_code,
+                }))
+            }
+            AssetGateOutcome::AllowReturnOnly => {
+                return Err((
+                    "asset_gate_recipient_ineligible",
+                    "vault bridge deposit claim is not a return-only exit".to_string(),
+                ));
+            }
+            AssetGateOutcome::Reject { code, message } => return Err((code, message)),
+        }
+    } else {
+        let recipient_index = issued_asset_credit_recipient_line_index(
+            ledger,
+            &credit_asset,
+            &recipient,
+            claim_amount,
+            "vault bridge asset bridge deposit claim",
+        )?;
+        let (recipient_after, recipient_required) = prepare_issued_asset_credit(
+            ledger,
+            &credit_asset,
+            &recipient,
+            recipient_index,
+            claim_amount,
+            "vault bridge asset bridge deposit claim",
+        )?;
+        BridgeCreditSettlement::Trustline {
+            recipient_index,
+            recipient_after,
+            recipient_required,
+        }
+    };
 
     let expected_receipt = VaultBridgeReceipt::new(
         &genesis.chain_id,
@@ -2581,9 +2993,19 @@ pub(crate) fn apply_vault_bridge_deposit_claim_with_orchard(
         Some(record.evidence.clone()),
     )
     .map_err(|error| ("bad_vault_bridge_receipt", error))?;
-    commit_bridge_receipt_credit(genesis, ledger, expected_receipt, &record.evidence_root,
-        &operation.asset_id, block_height, source_series_active, source_asset_to_create,
-        recipient_index, recipient_after, recipient_required)?;
+    if let Some(event) = commit_bridge_receipt_credit_settled(
+        genesis,
+        ledger,
+        expected_receipt,
+        &record.evidence_root,
+        &operation.asset_id,
+        block_height,
+        source_series_active,
+        source_asset_to_create,
+        settlement,
+    )? {
+        bridge_hold_events.push(event);
+    }
     if let Some(campaign) = claimed_fast_campaign {
         let current = ledger
             .fast_ingress_campaign_mut(&campaign.route_profile_hash, campaign.route_epoch)
@@ -2703,17 +3125,36 @@ fn bridge_supply_after_claim(ledger: &LedgerState, asset: &AssetDefinition, clai
     Ok(supply_after_claim)
 }
 
+struct BridgeCreditHold {
+    asset: AssetDefinition,
+    recipient: String,
+    source_reference: String,
+    reason_code: &'static str,
+}
+
+enum BridgeCreditSettlement {
+    Trustline {
+        recipient_index: usize,
+        recipient_after: u64,
+        recipient_required: u64,
+    },
+    Hold(Box<BridgeCreditHold>),
+}
+
 #[allow(clippy::too_many_arguments)]
-fn commit_bridge_receipt_credit(genesis: &Genesis, ledger: &mut LedgerState,
-    expected_receipt: VaultBridgeReceipt, evidence_root: &str, family_id: &str,
-    block_height: u64, source_series_active: bool, source_asset_to_create: Option<AssetDefinition>,
-    recipient_index: usize, recipient_after: u64, recipient_required: u64)
-    -> Result<(), (&'static str, String)> {
+fn commit_bridge_receipt_credit_settled(
+    genesis: &Genesis,
+    ledger: &mut LedgerState,
+    expected_receipt: VaultBridgeReceipt,
+    evidence_root: &str,
+    family_id: &str,
+    block_height: u64,
+    source_series_active: bool,
+    source_asset_to_create: Option<AssetDefinition>,
+    settlement: BridgeCreditSettlement,
+) -> Result<Option<postfiat_types::AssetBridgeHoldReceiptEventV1>, (&'static str, String)> {
     let claim_amount = expected_receipt.amount_atoms;
-    let receipt_index = ledger
-        .vault_bridge_receipts
-        .iter()
-        .position(|receipt| receipt.receipt_id == expected_receipt.receipt_id);
+    let receipt_index = ledger.vault_bridge_receipt_position(&expected_receipt.receipt_id);
     let mut receipt_after = if let Some(index) = receipt_index {
         let receipt = ledger.vault_bridge_receipts[index].clone();
         if receipt.asset_id != expected_receipt.asset_id
@@ -2800,10 +3241,7 @@ fn commit_bridge_receipt_credit(genesis: &Genesis, ledger: &mut LedgerState,
         ));
     }
 
-    let bucket_index = ledger
-        .vault_bridge_bucket_states
-        .iter()
-        .position(|bucket| bucket.bucket_id == receipt_after.bucket_id);
+    let bucket_index = ledger.vault_bridge_bucket_position(&receipt_after.bucket_id);
     let mut bucket_after = if let Some(index) = bucket_index {
         ledger.vault_bridge_bucket_states[index].clone()
     } else if receipt_was_counted {
@@ -2917,13 +3355,39 @@ fn commit_bridge_receipt_credit(genesis: &Genesis, ledger: &mut LedgerState,
         // but both become visible only in the successful outer transition.
         ledger.asset_definitions.push(source_asset);
     }
-    apply_prepared_issued_asset_credit(
-        ledger,
-        recipient_index,
-        recipient_after,
-        recipient_required,
-    );
-    Ok(())
+    match settlement {
+        BridgeCreditSettlement::Trustline {
+            recipient_index,
+            recipient_after,
+            recipient_required,
+        } => {
+            apply_prepared_issued_asset_credit(
+                ledger,
+                recipient_index,
+                recipient_after,
+                recipient_required,
+            );
+            Ok(None)
+        }
+        BridgeCreditSettlement::Hold(hold) => {
+            let BridgeCreditHold {
+                asset,
+                recipient,
+                source_reference,
+                reason_code,
+            } = *hold;
+            let event = route_bridge_credit_to_hold(
+                ledger,
+                &asset,
+                &recipient,
+                claim_amount,
+                &source_reference,
+                reason_code,
+                block_height,
+            )?;
+            Ok(Some(event))
+        }
+    }
 }
 
 /// Execute the production bridge-claim transition against a cloned ledger.
@@ -3180,10 +3644,7 @@ fn apply_vault_bridge_receipt_count(
             )
         })?;
     ensure_vault_bridge_asset_policy(ledger, &nav_asset, &operation.operator)?;
-    let receipt_index = ledger
-        .vault_bridge_receipts
-        .iter()
-        .position(|receipt| receipt.receipt_id == operation.receipt_id)
+    let receipt_index = ledger.vault_bridge_receipt_position(&operation.receipt_id)
         .ok_or_else(|| {
             (
                 "missing_vault_bridge_receipt",
@@ -3249,6 +3710,10 @@ fn apply_vault_bridge_receipt_count(
                     .to_string(),
             )
         })?;
+    if ledger.arc_finality_states.iter().any(|state| state.deposit_refunds_enabled &&
+        state.route_profile_hash == finalized_bridge_deposit.policy_hash) {
+        return Err(("arc_refundable_backing", "refund-enabled Arc deposits are counted atomically with minting".into()));
+    }
     if finalized_bridge_deposit.status != VAULT_BRIDGE_DEPOSIT_STATUS_FINALIZED {
         return Err((
             "vault_bridge_deposit_not_finalized",
@@ -3286,10 +3751,7 @@ fn apply_vault_bridge_receipt_count(
         ));
     }
 
-    let bucket_index = if let Some(index) = ledger
-        .vault_bridge_bucket_states
-        .iter()
-        .position(|bucket| bucket.bucket_id == receipt.bucket_id)
+    let bucket_index = if let Some(index) = ledger.vault_bridge_bucket_position(&receipt.bucket_id)
     {
         index
     } else {
@@ -3370,6 +3832,8 @@ fn apply_vault_bridge_mint_from_receipts(
     transaction: &SignedAssetTransaction,
     operation: &VaultBridgeMintFromReceiptsOperation,
     block_height: u64,
+    compatibility: AssetExecutionCompatibility,
+    bridge_hold_events: &mut Vec<postfiat_types::AssetBridgeHoldReceiptEventV1>,
 ) -> Result<(), (&'static str, String)> {
     let nav_asset = ledger
         .nav_asset(&operation.asset_id)
@@ -3418,26 +3882,77 @@ fn apply_vault_bridge_mint_from_receipts(
             ));
         }
     }
-    let to_index = issued_asset_credit_recipient_line_index(
-        ledger,
-        &asset,
-        &operation.to,
-        operation.amount_atoms,
-        "vault bridge asset mint",
-    )?;
-    let (recipient_after, recipient_required) = prepare_issued_asset_credit(
-        ledger,
-        &asset,
-        &operation.to,
-        to_index,
-        operation.amount_atoms,
-        "vault bridge asset mint",
-    )?;
+    let mint_settlement = if compatibility.asset_gate_v1_active(block_height) {
+        match asset_gate(
+            ledger,
+            &asset,
+            None,
+            Some(&operation.to),
+            AssetMovementOpKind::BridgeCredit,
+            block_height,
+        ) {
+            AssetGateOutcome::Allow => {
+                let to_index = issued_asset_credit_recipient_line_index_gated(
+                    ledger,
+                    &asset,
+                    &operation.to,
+                    operation.amount_atoms,
+                    "vault bridge asset mint",
+                )?;
+                let (recipient_after, recipient_required) = prepare_issued_asset_credit_gated(
+                    ledger,
+                    &asset,
+                    &operation.to,
+                    to_index,
+                    operation.amount_atoms,
+                    "vault bridge asset mint",
+                )?;
+                BridgeCreditSettlement::Trustline {
+                    recipient_index: to_index,
+                    recipient_after,
+                    recipient_required,
+                }
+            }
+            AssetGateOutcome::RouteToHold { reason_code } => {
+                BridgeCreditSettlement::Hold(Box::new(BridgeCreditHold {
+                    asset: asset.clone(),
+                    recipient: operation.to.clone(),
+                    source_reference: format!("vault_bridge_mint:{}", operation.bucket_id),
+                    reason_code,
+                }))
+            }
+            AssetGateOutcome::AllowReturnOnly => {
+                return Err((
+                    "asset_gate_recipient_ineligible",
+                    "vault bridge asset mint is not a return-only exit".to_string(),
+                ));
+            }
+            AssetGateOutcome::Reject { code, message } => return Err((code, message)),
+        }
+    } else {
+        let to_index = issued_asset_credit_recipient_line_index(
+            ledger,
+            &asset,
+            &operation.to,
+            operation.amount_atoms,
+            "vault bridge asset mint",
+        )?;
+        let (recipient_after, recipient_required) = prepare_issued_asset_credit(
+            ledger,
+            &asset,
+            &operation.to,
+            to_index,
+            operation.amount_atoms,
+            "vault bridge asset mint",
+        )?;
+        BridgeCreditSettlement::Trustline {
+            recipient_index: to_index,
+            recipient_after,
+            recipient_required,
+        }
+    };
 
-    let bucket_index = ledger
-        .vault_bridge_bucket_states
-        .iter()
-        .position(|bucket| bucket.bucket_id == operation.bucket_id)
+    let bucket_index = ledger.vault_bridge_bucket_position(&operation.bucket_id)
         .ok_or_else(|| {
             (
                 "missing_vault_bridge_bucket",
@@ -3475,10 +3990,7 @@ fn apply_vault_bridge_mint_from_receipts(
                 "vault bridge asset mint receipt_ids must not contain duplicates".to_string(),
             ));
         }
-        let receipt_index = ledger
-            .vault_bridge_receipts
-            .iter()
-            .position(|receipt| receipt.receipt_id == *receipt_id)
+        let receipt_index = ledger.vault_bridge_receipt_position(receipt_id)
             .ok_or_else(|| {
                 (
                     "missing_vault_bridge_receipt",
@@ -3574,7 +4086,38 @@ fn apply_vault_bridge_mint_from_receipts(
         ledger.vault_bridge_allocations.push(allocation);
     }
     ledger.vault_bridge_bucket_states[bucket_index] = bucket_after;
-    apply_prepared_issued_asset_credit(ledger, to_index, recipient_after, recipient_required);
+    match mint_settlement {
+        BridgeCreditSettlement::Trustline {
+            recipient_index,
+            recipient_after,
+            recipient_required,
+        } => {
+            apply_prepared_issued_asset_credit(
+                ledger,
+                recipient_index,
+                recipient_after,
+                recipient_required,
+            );
+        }
+        BridgeCreditSettlement::Hold(hold) => {
+            let BridgeCreditHold {
+                asset,
+                recipient,
+                source_reference,
+                reason_code,
+            } = *hold;
+            let event = route_bridge_credit_to_hold(
+                ledger,
+                &asset,
+                &recipient,
+                operation.amount_atoms,
+                &source_reference,
+                reason_code,
+                block_height,
+            )?;
+            bridge_hold_events.push(event);
+        }
+    }
     Ok(())
 }
 
@@ -3628,10 +4171,7 @@ fn apply_vault_bridge_nav_subscription_allocate_with_compatibility(
     }
     let profile = vault_bridge_profile_for_asset(ledger, &settlement_nav_asset)?;
 
-    let bucket_index = ledger
-        .vault_bridge_bucket_states
-        .iter()
-        .position(|bucket| bucket.bucket_id == operation.settlement_bucket_id)
+    let bucket_index = ledger.vault_bridge_bucket_position(&operation.settlement_bucket_id)
         .ok_or_else(|| {
             (
                 "missing_vault_bridge_bucket",
@@ -3656,10 +4196,7 @@ fn apply_vault_bridge_nav_subscription_allocate_with_compatibility(
     }
     ensure_vault_bridge_source_policy(profile, &bucket.source_domain, &bucket.policy_hash)?;
 
-    let receipt_index = ledger
-        .vault_bridge_receipts
-        .iter()
-        .position(|receipt| receipt.receipt_id == operation.settlement_receipt_id)
+    let receipt_index = ledger.vault_bridge_receipt_position(&operation.settlement_receipt_id)
         .ok_or_else(|| {
             (
                 "missing_vault_bridge_receipt",
@@ -3758,10 +4295,7 @@ fn apply_vault_bridge_nav_subscription_allocate_with_compatibility(
             ));
         }
 
-        let supply_allocation_index = ledger
-            .vault_bridge_allocations
-            .iter()
-            .position(|allocation| allocation.allocation_id == *supply_allocation_id)
+        let supply_allocation_index = ledger.vault_bridge_allocation_position(supply_allocation_id)
             .ok_or_else(|| {
                 (
                     "missing_vault_bridge_allocation",
@@ -4058,11 +4592,14 @@ fn apply_pftl_uniswap_primary_subscribe(
     ledger: &mut LedgerState,
     operation: &PftlUniswapPrimarySubscribeOperation,
     block_height: u64,
-    allow_disabled_live_value_replay: bool,
+    compatibility: AssetExecutionCompatibility,
 ) -> Result<(), (&'static str, String)> {
     let route_index = pftl_uniswap_route_index(ledger, &operation.route_id)?;
     let route = ledger.pftl_uniswap_routes[route_index].clone();
-    ensure_pftl_uniswap_route_live(&route, allow_disabled_live_value_replay)?;
+    ensure_pftl_uniswap_route_live(
+        &route,
+        compatibility.allow_legacy_pftl_uniswap_disabled_live_value_replay,
+    )?;
     let native_nav_asset = pftl_uniswap_pricing_nav_asset(ledger, &route, block_height)?;
     if operation.pricing_nav_epoch != native_nav_asset.finalized_epoch {
         return Err((
@@ -4168,11 +4705,14 @@ fn apply_pftl_uniswap_primary_subscribe(
         settlement_debit_atoms,
         "PFTL-Uniswap primary subscription settlement debit",
     )?;
-    credit_issued_asset_balance(
+    credit_issued_asset_balance_gated(
         ledger,
         &operation.subscriber,
         &route.native_nav_asset_id,
         minted_nav_atoms,
+        AssetMovementOpKind::NavMint,
+        block_height,
+        compatibility,
         "PFTL-Uniswap primary subscription NAV credit",
     )?;
 
@@ -4472,11 +5012,29 @@ fn checked_mul_div_floor(
     })
 }
 
+/// Settlement-asset value of `nav_amount_atoms` on a route, rounded up. Used
+/// for every inflow to the vault (reserve, subscribe, private issue, export).
 fn pftl_uniswap_v2_base_value(
     ledger: &LedgerState,
     route: &PftlUniswapConsensusRouteState,
     nav_asset: &NavTrackedAsset,
     nav_amount_atoms: u64,
+) -> Result<u64, (&'static str, String)> {
+    pftl_uniswap_v2_base_value_rounded(
+        ledger,
+        route,
+        nav_asset,
+        nav_amount_atoms,
+        SettlementRounding::Ceil,
+    )
+}
+
+fn pftl_uniswap_v2_base_value_rounded(
+    ledger: &LedgerState,
+    route: &PftlUniswapConsensusRouteState,
+    nav_asset: &NavTrackedAsset,
+    nav_amount_atoms: u64,
+    rounding: SettlementRounding,
 ) -> Result<u64, (&'static str, String)> {
     let native_definition = ledger
         .asset_definition(&route.native_nav_asset_id)
@@ -4502,13 +5060,14 @@ fn pftl_uniswap_v2_base_value(
                 "PFTL-Uniswap settlement asset must be NAV-registered".to_string(),
             )
         })?;
-    required_vault_bridge_settlement_atoms(
+    vault_bridge_settlement_atoms(
         nav_amount_atoms,
         native_definition.precision,
         nav_asset.nav_per_unit,
         &nav_asset.valuation_unit,
         &settlement_nav_asset.valuation_unit,
         settlement_definition.precision,
+        rounding,
     )
 }
 
@@ -4689,6 +5248,7 @@ fn apply_pftl_uniswap_order_release(
     ledger: &mut LedgerState,
     operation: &PftlUniswapOrderReleaseOperation,
     block_height: u64,
+    compatibility: AssetExecutionCompatibility,
 ) -> Result<(), (&'static str, String)> {
     let route_index = pftl_uniswap_route_index(ledger, &operation.route_id)?;
     let mut next_route = ledger.pftl_uniswap_routes[route_index].clone();
@@ -4747,11 +5307,14 @@ fn apply_pftl_uniswap_order_release(
     if let Some(refund_atoms) = escrow_refund {
         let source_route = ledger.pftl_uniswap_routes[route_index].clone();
         let funding_asset = pftl_source_release(ledger, &source_route, &operation.reservation_id, refund_atoms)?;
-        credit_issued_asset_balance_from_custody(
+        credit_issued_asset_balance_from_custody_gated(
             ledger,
             &owner,
             &funding_asset,
             refund_atoms,
+            AssetMovementOpKind::EscrowCancelRefund,
+            block_height,
+            compatibility,
             "PFTL-Uniswap released reservation refund",
         )?;
     }
@@ -4780,6 +5343,7 @@ fn apply_pftl_uniswap_primary_subscribe_v2(
     ledger: &mut LedgerState,
     operation: &PftlUniswapPrimarySubscribeV2Operation,
     block_height: u64,
+    compatibility: AssetExecutionCompatibility,
 ) -> Result<(), (&'static str, String)> {
     let route_index = pftl_uniswap_route_index(ledger, &operation.route_id)?;
     let route = ledger.pftl_uniswap_routes[route_index].clone();
@@ -4881,19 +5445,25 @@ fn apply_pftl_uniswap_primary_subscribe_v2(
         })?;
     let funding_asset = pftl_source_subscription(ledger, &route, &operation.reservation_id, base_value, spread)?;
     if reservation_refund != 0 {
-        credit_issued_asset_balance_from_custody(
+        credit_issued_asset_balance_from_custody_gated(
             ledger,
             &operation.subscriber,
             &funding_asset,
             reservation_refund,
+            AssetMovementOpKind::EscrowCancelRefund,
+            block_height,
+            compatibility,
             "PFTL-Uniswap subscription reservation refund",
         )?;
     }
-    credit_issued_asset_balance(
+    credit_issued_asset_balance_gated(
         ledger,
         &operation.subscriber,
         &route.native_nav_asset_id,
         reservation.mint_amount_atoms,
+        AssetMovementOpKind::NavMint,
+        block_height,
+        compatibility,
         "PFTL-Uniswap v2 subscription NAV credit",
     )?;
     let mut next_route = route;
@@ -5202,6 +5772,7 @@ pub fn apply_asset_orchard_private_primary_redeem_route_transition(
     ledger: &mut LedgerState,
     operation: &AssetOrchardPrivatePrimaryRedeemActionPayload,
     block_height: u64,
+    compatibility: AssetExecutionCompatibility,
 ) -> Result<(), (&'static str, String)> {
     let route_index = pftl_uniswap_route_index(ledger, &operation.route_id)?;
     let route = ledger.pftl_uniswap_routes[route_index].clone();
@@ -5260,8 +5831,14 @@ pub fn apply_asset_orchard_private_primary_redeem_route_transition(
         ));
     }
     ensure_pftl_uniswap_policy_pricing_fresh(&nav_asset, policy.max_nav_age_blocks, block_height)?;
-    let base_value =
-        pftl_uniswap_v2_base_value(ledger, &route, &nav_asset, operation.mint_amount_atoms)?;
+    // Same outflow rounding as the public redemption.
+    let base_value = pftl_uniswap_v2_base_value_rounded(
+        ledger,
+        &route,
+        &nav_asset,
+        operation.mint_amount_atoms,
+        SettlementRounding::vault_outflow(compatibility, block_height),
+    )?;
     let settlement_output = checked_mul_div_floor(
         base_value,
         policy.redeem_multiplier_bps,
@@ -5415,6 +5992,7 @@ fn apply_pftl_uniswap_primary_redeem(
     ledger: &mut LedgerState,
     operation: &PftlUniswapPrimaryRedeemOperation,
     block_height: u64,
+    compatibility: AssetExecutionCompatibility,
 ) -> Result<(), (&'static str, String)> {
     let route_index = pftl_uniswap_route_index(ledger, &operation.route_id)?;
     let route = ledger.pftl_uniswap_routes[route_index].clone();
@@ -5471,8 +6049,15 @@ fn apply_pftl_uniswap_primary_redeem(
         ));
     }
     ensure_pftl_uniswap_policy_pricing_fresh(&nav_asset, policy.max_nav_age_blocks, block_height)?;
-    let base_value =
-        pftl_uniswap_v2_base_value(ledger, &route, &nav_asset, operation.nav_amount_atoms)?;
+    // Paying out of the vault: floor from navcoin_vault_safety_v1, so split
+    // redemptions cannot collect a rounded-up atom each time.
+    let base_value = pftl_uniswap_v2_base_value_rounded(
+        ledger,
+        &route,
+        &nav_asset,
+        operation.nav_amount_atoms,
+        SettlementRounding::vault_outflow(compatibility, block_height),
+    )?;
     let settlement_output = checked_mul_div_floor(
         base_value,
         policy.redeem_multiplier_bps,
@@ -5502,13 +6087,16 @@ fn apply_pftl_uniswap_primary_redeem(
         "PFTL-Uniswap primary redemption NAV debit",
     )?;
     if spread_recipient.is_none() {
-    credit_issued_asset_balance_from_custody(
-        ledger,
-        &operation.settlement_recipient,
-        &payout_asset,
-        settlement_output,
-        "PFTL-Uniswap primary redemption settlement credit",
-    )?;
+        credit_issued_asset_balance_from_custody_gated(
+            ledger,
+            &operation.settlement_recipient,
+            &payout_asset,
+            settlement_output,
+            AssetMovementOpKind::NavRedeemSettle,
+            block_height,
+            compatibility,
+            "PFTL-Uniswap primary redemption settlement credit",
+        )?;
     }
     let mut next_route = route;
     let state_before_hash = pftl_uniswap_route_state_hash(&next_route);
@@ -5586,11 +6174,27 @@ fn apply_pftl_uniswap_primary_redeem(
     // does not transiently exceed its supply cap. The transaction executor rolls
     // back the entire candidate ledger if either credit fails.
     if let Some(recipient) = &spread_recipient {
-        credit_issued_asset_balance_from_custody(ledger, &operation.settlement_recipient,
-            &payout_asset, settlement_output, "PFTL-Uniswap redeemer credit")?;
+        credit_issued_asset_balance_from_custody_gated(
+            ledger,
+            &operation.settlement_recipient,
+            &payout_asset,
+            settlement_output,
+            AssetMovementOpKind::NavRedeemSettle,
+            block_height,
+            compatibility,
+            "PFTL-Uniswap redeemer credit",
+        )?;
         if spread > 0 {
-            credit_issued_asset_balance_from_custody(ledger, recipient, &payout_asset,
-                spread, "PFTL-Uniswap management credit")?;
+            credit_issued_asset_balance_from_custody_gated(
+                ledger,
+                recipient,
+                &payout_asset,
+                spread,
+                AssetMovementOpKind::NavRedeemSettle,
+                block_height,
+                compatibility,
+                "PFTL-Uniswap management credit",
+            )?;
         }
     }
     append_pftl_uniswap_consensus_receipt(
@@ -6182,6 +6786,7 @@ fn apply_pftl_uniswap_refund_source(
     ledger: &mut LedgerState,
     operation: &PftlUniswapRefundSourceOperation,
     block_height: u64,
+    compatibility: AssetExecutionCompatibility,
 ) -> Result<(), (&'static str, String)> {
     let route_index = pftl_uniswap_route_index(ledger, &operation.route_id)?;
     let route = ledger.pftl_uniswap_routes[route_index].clone();
@@ -6226,11 +6831,14 @@ fn apply_pftl_uniswap_refund_source(
             "export packet cannot be refunded before refund window".to_string(),
         ));
     }
-    credit_issued_asset_balance(
+    credit_issued_asset_balance_gated(
         ledger,
         &packet.source_wallet,
         &route.native_nav_asset_id,
         packet.amount_atoms,
+        AssetMovementOpKind::EscrowCancelRefund,
+        block_height,
+        compatibility,
         "PFTL-Uniswap export refund NAV credit",
     )?;
 
@@ -6385,6 +6993,8 @@ fn apply_pftl_uniswap_return_import(
     ledger: &mut LedgerState,
     operation: &PftlUniswapReturnImportOperation,
     block_height: u64,
+    compatibility: AssetExecutionCompatibility,
+    bridge_hold_events: &mut Vec<postfiat_types::AssetBridgeHoldReceiptEventV1>,
 ) -> Result<(), (&'static str, String)> {
     let route_index = pftl_uniswap_route_index(ledger, &operation.route_id)?;
     let route = ledger.pftl_uniswap_routes[route_index].clone();
@@ -6457,13 +7067,84 @@ fn apply_pftl_uniswap_return_import(
             "return import exceeds route Ethereum spendable supply".to_string(),
         ));
     }
-    credit_issued_asset_balance(
-        ledger,
-        &operation.pftl_recipient,
-        &route.native_nav_asset_id,
-        operation.amount_atoms,
-        "PFTL-Uniswap return import NAV credit",
-    )?;
+    if compatibility.asset_gate_v1_active(block_height) {
+        let asset = ledger
+            .asset_definition(&route.native_nav_asset_id)
+            .cloned()
+            .ok_or_else(|| {
+                (
+                    "missing_asset",
+                    format!(
+                        "PFTL-Uniswap return import NAV credit: asset `{}` is missing",
+                        route.native_nav_asset_id
+                    ),
+                )
+            })?;
+        match asset_gate(
+            ledger,
+            &asset,
+            None,
+            Some(&operation.pftl_recipient),
+            AssetMovementOpKind::BridgeCredit,
+            block_height,
+        ) {
+            AssetGateOutcome::Allow => {
+                ensure_not_vault_bridge_out_of_lane_mint(
+                    ledger,
+                    &route.native_nav_asset_id,
+                    "PFTL-Uniswap return import NAV credit",
+                )?;
+                let to_index = issued_asset_credit_recipient_line_index_gated(
+                    ledger,
+                    &asset,
+                    &operation.pftl_recipient,
+                    operation.amount_atoms,
+                    "PFTL-Uniswap return import NAV credit",
+                )?;
+                let (recipient_after, required_limit) = prepare_issued_asset_credit_gated(
+                    ledger,
+                    &asset,
+                    &operation.pftl_recipient,
+                    to_index,
+                    operation.amount_atoms,
+                    "PFTL-Uniswap return import NAV credit",
+                )?;
+                apply_prepared_issued_asset_credit(
+                    ledger,
+                    to_index,
+                    recipient_after,
+                    required_limit,
+                );
+            }
+            AssetGateOutcome::RouteToHold { reason_code } => {
+                let event = route_bridge_credit_to_hold(
+                    ledger,
+                    &asset,
+                    &operation.pftl_recipient,
+                    operation.amount_atoms,
+                    &operation.burn_event_hash,
+                    reason_code,
+                    block_height,
+                )?;
+                bridge_hold_events.push(event);
+            }
+            AssetGateOutcome::AllowReturnOnly => {
+                return Err((
+                    "asset_gate_recipient_ineligible",
+                    "PFTL-Uniswap return import is not a return-only exit".to_string(),
+                ));
+            }
+            AssetGateOutcome::Reject { code, message } => return Err((code, message)),
+        }
+    } else {
+        credit_issued_asset_balance(
+            ledger,
+            &operation.pftl_recipient,
+            &route.native_nav_asset_id,
+            operation.amount_atoms,
+            "PFTL-Uniswap return import NAV credit",
+        )?;
+    }
 
     let mut next_route = route;
     let state_before_hash = pftl_uniswap_route_state_hash(&next_route);
@@ -6583,10 +7264,7 @@ fn pftl_uniswap_route_index(
     ledger: &LedgerState,
     route_id: &str,
 ) -> Result<usize, (&'static str, String)> {
-    ledger
-        .pftl_uniswap_routes
-        .iter()
-        .position(|route| route.route_id == route_id)
+    ledger.pftl_uniswap_route_position(route_id)
         .ok_or_else(|| {
             (
                 "missing_pftl_uniswap_route",
@@ -6854,6 +7532,95 @@ fn pftl_uniswap_debit_native_route_balance(
             .native_spendable_balances_atoms
             .insert(wallet.to_string(), next);
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn credit_issued_asset_balance_gated(
+    ledger: &mut LedgerState,
+    account: &str,
+    asset_id: &str,
+    amount_atoms: u64,
+    op_kind: AssetMovementOpKind,
+    block_height: u64,
+    compatibility: AssetExecutionCompatibility,
+    context: &str,
+) -> Result<(), (&'static str, String)> {
+    ensure_not_vault_bridge_out_of_lane_mint(ledger, asset_id, context)?;
+    credit_issued_asset_balance_from_custody_gated(
+        ledger,
+        account,
+        asset_id,
+        amount_atoms,
+        op_kind,
+        block_height,
+        compatibility,
+        context,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn credit_issued_asset_balance_from_custody_gated(
+    ledger: &mut LedgerState,
+    account: &str,
+    asset_id: &str,
+    amount_atoms: u64,
+    op_kind: AssetMovementOpKind,
+    block_height: u64,
+    compatibility: AssetExecutionCompatibility,
+    context: &str,
+) -> Result<(), (&'static str, String)> {
+    if !compatibility.asset_gate_v1_active(block_height) {
+        return credit_issued_asset_balance_from_custody(
+            ledger,
+            account,
+            asset_id,
+            amount_atoms,
+            context,
+        );
+    }
+    let asset = ledger.asset_definition(asset_id).cloned().ok_or_else(|| {
+        (
+            "missing_asset",
+            format!("{context}: asset `{asset_id}` is missing"),
+        )
+    })?;
+    match asset_gate(ledger, &asset, None, Some(account), op_kind, block_height) {
+        AssetGateOutcome::Allow | AssetGateOutcome::AllowReturnOnly => {}
+        AssetGateOutcome::Reject { code, message } => return Err((code, message)),
+        AssetGateOutcome::RouteToHold { reason_code } => {
+            return Err((
+                reason_code,
+                format!("{context}: recipient is not eligible to receive gated asset"),
+            ));
+        }
+    }
+    let to_index = issued_asset_credit_recipient_line_index_gated(
+        ledger,
+        &asset,
+        account,
+        amount_atoms,
+        context,
+    )?;
+    let (recipient_after, required_limit) =
+        prepare_issued_asset_credit_gated(ledger, &asset, account, to_index, amount_atoms, context)?;
+    let supply_after = issued_asset_supply(ledger, asset_id)?
+        .checked_add(amount_atoms)
+        .ok_or_else(|| {
+            (
+                "issued_supply_overflow",
+                format!("{context}: issued supply would overflow"),
+            )
+        })?;
+    if let Some(max_supply) = asset.max_supply {
+        if supply_after > max_supply {
+            return Err((
+                "issued_supply_cap_exceeded",
+                format!("{context}: issued supply cap would be exceeded"),
+            ));
+        }
+    }
+    apply_prepared_issued_asset_credit(ledger, to_index, recipient_after, required_limit);
     Ok(())
 }
 
@@ -7202,10 +7969,7 @@ fn apply_vault_bridge_burn_to_redeem(
                 format!("asset `{}` does not exist", operation.asset_id),
             )
         })?;
-    let bucket_index = ledger
-        .vault_bridge_bucket_states
-        .iter()
-        .position(|bucket| bucket.bucket_id == operation.bucket_id)
+    let bucket_index = ledger.vault_bridge_bucket_position(&operation.bucket_id)
         .ok_or_else(|| {
             (
                 "missing_vault_bridge_bucket",
@@ -7334,7 +8098,27 @@ fn apply_vault_bridge_burn_to_redeem(
                     .to_string(),
             )
         })?;
-    ensure_line_can_move(&movement_asset, &ledger.trustlines[owner_index])?;
+    if compatibility.asset_gate_v1_active(block_height) {
+        match asset_gate(
+            ledger,
+            &movement_asset,
+            Some(&operation.owner),
+            None,
+            AssetMovementOpKind::NavRedeem,
+            block_height,
+        ) {
+            AssetGateOutcome::Allow | AssetGateOutcome::AllowReturnOnly => {}
+            AssetGateOutcome::Reject { code, message } => return Err((code, message)),
+            AssetGateOutcome::RouteToHold { .. } => {
+                return Err((
+                    "asset_gate_sender_ineligible",
+                    "vault bridge burn-to-redeem cannot redirect to bridge hold".to_string(),
+                ));
+            }
+        }
+    } else {
+        ensure_line_can_move(&movement_asset, &ledger.trustlines[owner_index])?;
+    }
     if ledger.trustlines[owner_index].balance < operation.amount_atoms {
         return Err((
             "insufficient_issued_balance",
@@ -7365,6 +8149,9 @@ fn apply_vault_bridge_burn_to_redeem(
         block_height,
     )
     .map_err(|error| ("bad_vault_bridge_redemption", error))?;
+    if let Some(intent) = transaction.account_intent() {
+        redemption.bind_creation_intent(intent).map_err(|error| ("bad_vault_bridge_redemption", error))?;
+    }
     // The owner and minimum rules are second-release rules.
     if solana_exit && second && !solana_destination_owner_is_wallet(&operation.destination_ref) {
         return Err((
@@ -7398,10 +8185,7 @@ fn apply_vault_bridge_burn_to_redeem(
             .validate_for_chain(&genesis.chain_id)
             .map_err(|error| ("bad_vault_bridge_redemption", error))?;
     }
-    if ledger
-        .vault_bridge_redemptions
-        .iter()
-        .any(|existing| existing.redemption_id == redemption.redemption_id)
+    if ledger.vault_bridge_redemption(&redemption.redemption_id).is_some()
     {
         return Err((
             "duplicate_vault_bridge_redemption",
@@ -7438,6 +8222,12 @@ fn apply_vault_bridge_burn_to_redeem(
     ledger.trustlines[owner_index].balance -= operation.amount_atoms;
     ledger.vault_bridge_bucket_states[bucket_index] = bucket_after;
     ledger.vault_bridge_redemptions.push(redemption);
+    // After the pending redemption is recorded, so the burner's line, which a
+    // cancelled burn is refunded to, is kept (only once the gate is active).
+    if compatibility.asset_gate_v1_active(block_height) {
+        let _ =
+            auto_prune_empty_implicit_trustline(ledger, &operation.owner, &movement_asset.asset_id);
+    }
     Ok(())
 }
 
@@ -7461,13 +8251,14 @@ fn solana_destination_owner_is_wallet(destination_ref: &str) -> bool {
         })
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn apply_vault_bridge_redeem_settle(
     ledger: &mut LedgerState,
     operation: &VaultBridgeRedeemSettleOperation,
     block_height: u64,
 ) -> Result<(), (&'static str, String)> {
     apply_vault_bridge_redeem_settle_with_compatibility(
+        &crate::tests::fixture_genesis("postfiat-local"),
         ledger,
         operation,
         block_height,
@@ -7476,6 +8267,7 @@ fn apply_vault_bridge_redeem_settle(
 }
 
 fn apply_vault_bridge_redeem_settle_with_compatibility(
+    genesis: &Genesis,
     ledger: &mut LedgerState,
     operation: &VaultBridgeRedeemSettleOperation,
     block_height: u64,
@@ -7502,10 +8294,7 @@ fn apply_vault_bridge_redeem_settle_with_compatibility(
                 .to_string(),
         ));
     }
-    let redemption_index = ledger
-        .vault_bridge_redemptions
-        .iter()
-        .position(|redemption| redemption.redemption_id == operation.redemption_id)
+    let redemption_index = ledger.vault_bridge_redemption_position(&operation.redemption_id)
         .ok_or_else(|| {
             (
                 "missing_vault_bridge_redemption",
@@ -7538,10 +8327,7 @@ fn apply_vault_bridge_redeem_settle_with_compatibility(
             "vault bridge asset redeem settlement exceeds remaining redemption amount".to_string(),
         ));
     }
-    let bucket_index = ledger
-        .vault_bridge_bucket_states
-        .iter()
-        .position(|bucket| bucket.bucket_id == redemption.bucket_id)
+    let bucket_index = ledger.vault_bridge_bucket_position(&redemption.bucket_id)
         .ok_or_else(|| {
             (
                 "missing_vault_bridge_bucket",
@@ -7562,6 +8348,7 @@ fn apply_vault_bridge_redeem_settle_with_compatibility(
         &bucket.policy_hash,
     )?;
     ensure_vault_bridge_withdrawal_observation_quorum(
+        genesis,
         ledger,
         profile,
         &redemption,
@@ -7589,6 +8376,30 @@ pub fn settle_governed_solana_payout(
     amendment_id: &str,
     block_height: u64,
     second: bool,
+) -> Result<(), String> {
+    settle_governed_solana_payout_with_compatibility(
+        ledger,
+        chain_id,
+        packet_hash,
+        amendment_id,
+        block_height,
+        second,
+        AssetExecutionCompatibility::strict(),
+    )
+}
+
+/// `settle_governed_solana_payout`; once `asset_gate_v1` is active it then
+/// prunes the burner's emptied implicit line, which the pending burn kept for
+/// a refund, by the rule that prunes an emptied implicit line elsewhere (so
+/// another pending burn on the same line still keeps it).
+pub fn settle_governed_solana_payout_with_compatibility(
+    ledger: &mut LedgerState,
+    chain_id: &str,
+    packet_hash: &str,
+    amendment_id: &str,
+    block_height: u64,
+    second: bool,
+    compatibility: AssetExecutionCompatibility,
 ) -> Result<(), String> {
     use postfiat_types::solana_exit;
     // First release: the revision-8 bucket only, found before the redemption, as released.
@@ -7642,6 +8453,11 @@ pub fn settle_governed_solana_payout(
         settled_atoms: red.amount_atoms,
         withdrawal_observations: vec![],
     };
+    let owner = red.owner.clone();
+    let lines = [
+        postfiat_types::solana_source_series_id(chain_id, &red.asset_id, &red.bucket_id),
+        red.asset_id.clone(),
+    ];
     let mut staged = ledger.clone();
     apply_vault_bridge_settlement_accounting(
         &mut staged,
@@ -7652,6 +8468,25 @@ pub fn settle_governed_solana_payout(
         true,
     )
     .map_err(|(_, message)| message)?;
+    if compatibility.asset_gate_v1_active(block_height) {
+        let mut candidate_lines: Vec<String> = lines.into_iter().collect();
+        for tl in &staged.trustlines {
+            if tl.account != owner || tl.balance != 0 {
+                continue;
+            }
+            let same_family = staged
+                .asset_definition(&tl.asset_id)
+                .map(|def| def.asset_family_id == red.asset_id)
+                .unwrap_or(false);
+            if same_family && !candidate_lines.contains(&tl.asset_id) {
+                candidate_lines.push(tl.asset_id.clone());
+            }
+        }
+        for asset_id in &candidate_lines {
+            auto_prune_empty_implicit_trustline(&mut staged, &owner, asset_id)
+                .map_err(|(_, message)| message)?;
+        }
+    }
     *ledger = staged;
     Ok(())
 }
@@ -7826,10 +8661,7 @@ fn apply_vault_bridge_bucket_impair(
             )
         })?;
     ensure_vault_bridge_asset_policy(ledger, &nav_asset, &operation.operator)?;
-    let bucket_index = ledger
-        .vault_bridge_bucket_states
-        .iter()
-        .position(|bucket| bucket.bucket_id == operation.bucket_id)
+    let bucket_index = ledger.vault_bridge_bucket_position(&operation.bucket_id)
         .ok_or_else(|| {
             (
                 "missing_vault_bridge_bucket",
@@ -8756,6 +9588,7 @@ fn finalize_market_ops_envelope(
     ledger: &mut LedgerState,
     operation: &MarketOpsFinalizeOperation,
     block_height: u64,
+    compatibility: AssetExecutionCompatibility,
 ) -> Result<(), (&'static str, String)> {
     operation
         .envelope
@@ -8843,7 +9676,11 @@ fn finalize_market_ops_envelope(
         })?;
     ensure_market_ops_packets_fresh(ledger, &nav_asset, &packet, block_height)?;
 
-    let expected_envelope = recompute_market_ops_envelope(&operation.asset_id, &packet, operation)?;
+    let rounding = crate::market_policy::RequirementRounding::for_vault_safety_v1(
+        compatibility.navcoin_vault_safety_v1_active(block_height),
+    );
+    let expected_envelope =
+        recompute_market_ops_envelope(&operation.asset_id, &packet, operation, rounding)?;
     if expected_envelope != operation.envelope {
         return Err((
             "market_ops_envelope_mismatch",
@@ -8916,6 +9753,7 @@ fn recompute_market_ops_envelope(
     asset_id: &str,
     packet: &NavReservePacket,
     operation: &MarketOpsFinalizeOperation,
+    rounding: crate::market_policy::RequirementRounding,
 ) -> Result<MarketOpsEnvelope, (&'static str, String)> {
     let inputs = &operation.policy_inputs;
     let valid_global_supply_atoms = u128::from(packet.circulating_supply);
@@ -8927,25 +9765,28 @@ fn recompute_market_ops_envelope(
         inputs.unit_scale,
     )
     .map_err(|error| ("market_ops_policy_error", format!("{error}")))?;
-    let backing_capacity = crate::market_policy::compute_backing_capacity_with_unit_scale(
+    let backing_capacity = crate::market_policy::compute_backing_capacity_with_rounding(
         verified_net_assets_usd_e8,
         valid_global_supply_atoms,
         nav_floor.nav_floor_usd_e8,
         inputs.unit_scale,
+        rounding,
     )
     .map_err(|error| ("market_ops_policy_error", format!("{error}")))?;
-    let portfolio_floor_value_usd_e8 = crate::market_policy::mul_div_floor(
+    let portfolio_floor_value_usd_e8 = crate::market_policy::compute_portfolio_floor_value_usd_e8(
         valid_global_supply_atoms,
         nav_floor.nav_floor_usd_e8,
         inputs.unit_scale,
+        rounding,
     )
     .map_err(|error| ("market_ops_policy_error", format!("{error}")))?;
-    let alignment = crate::market_policy::compute_alignment_reserve_requirement(
+    let alignment = crate::market_policy::compute_alignment_reserve_requirement_with_rounding(
         portfolio_floor_value_usd_e8,
         &inputs.cost_to_restore_14d_usd_e8,
         &inputs.cost_to_restore_90d_usd_e8,
         to_alignment_params(&inputs.alignment_params),
         inputs.previous_required_alignment_reserve_usd_e8,
+        rounding,
     )
     .map_err(|error| ("market_ops_policy_error", format!("{error}")))?;
 

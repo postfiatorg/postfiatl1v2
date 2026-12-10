@@ -97,6 +97,8 @@ fn main() -> Result<()> {
     for (i, row) in operations.as_array().unwrap().iter().enumerate() {
         let operation: AssetTransactionOperation = serde_json::from_value(row["operation"].clone())?;
         let unsigned = UnsignedAssetTransaction {
+            everyday_intent: None,
+            root_business: None,
             chain_id: snapshot["tip"]["chain_id"].as_str().unwrap().into(),
             genesis_hash: snapshot["tip"]["genesis_hash"].as_str().unwrap().into(),
             protocol_version: snapshot["tip"]["protocol_version"].as_u64().unwrap() as u32,

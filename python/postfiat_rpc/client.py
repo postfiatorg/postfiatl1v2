@@ -1252,8 +1252,10 @@ class PostFiatRpcClient:
             raise RpcProtocolError("shield_batch_orchard_deposit result must be an object")
         return result
 
-    def validators(self) -> dict[str, Any]:
-        return self._call("validators")
+    def validators(self, height: int | None = None) -> dict[str, Any]:
+        if height is None:
+            return self._call("validators")
+        return self._call("validators", {"height": height})
 
     def owned_objects(
         self,
@@ -1450,6 +1452,22 @@ class PostFiatRpcClient:
         return self._call(
             "owned_sign_v3",
             {"order_json": order_json, "validator_id": validator_id},
+        )
+
+    def owned_cancel_attest_v3(
+        self,
+        signed_order_json: str,
+        validator_id: str,
+    ) -> dict[str, Any]:
+        """Request a validator's cancel attestation for an expired FastPay v3 order.
+
+        ``signed_order_json`` is a ``FastPaySignedOrderV1`` (``operation`` plus
+        ``signed_order``). The validator locks the order's inputs to its lock id
+        before answering. Required by recovery v2 to cancel a lock.
+        """
+        return self._call(
+            "owned_cancel_attest_v3",
+            {"order_json": signed_order_json, "validator_id": validator_id},
         )
 
     def owned_apply_v3(self, cert_json: str) -> dict[str, Any]:
@@ -1674,6 +1692,43 @@ class PostFiatRpcClient:
 
     def orchard_pool_report(self) -> dict[str, Any]:
         return self._call("orchard_pool_report")
+
+    def block_vote_records(self, *, from_height: int, limit: int | None = None) -> dict[str, Any]:
+        """The vote records this node holds for a window of heights.
+
+        A node holds a record only for the blocks it proposed. Each record lists
+        every validator the proposer asked and what came back, including votes
+        that arrived after the quorum closed.
+        """
+        if from_height < 1:
+            raise ValueError("from_height must be at least 1")
+        params = self._limit_params(limit)
+        params["from_height"] = from_height
+        result = self._call("block_vote_records", params)
+        if not isinstance(result, dict) or result.get("schema") != "postfiat-block-vote-records-v1":
+            raise RpcProtocolError("block_vote_records result has wrong schema")
+        if not isinstance(result.get("records"), list):
+            raise RpcProtocolError("block_vote_records result has no records list")
+        return result
+
+    def block_attendance(self, *, from_height: int, to_height: int | None = None) -> dict[str, Any]:
+        """Per height and validator, read from blocks alone.
+
+        Each validator of a block is in its certificate, carried by a later
+        block as a signed late vote, or absent. Heights above
+        `final_through_height` may still gain a late vote.
+        """
+        if from_height < 1:
+            raise ValueError("from_height must be at least 1")
+        params: dict[str, Any] = {"from_height": from_height}
+        if to_height is not None:
+            params["to_height"] = to_height
+        result = self._call("block_attendance", params)
+        if not isinstance(result, dict) or result.get("schema") != "postfiat.block_attendance.v1":
+            raise RpcProtocolError("block_attendance result has wrong schema")
+        if not isinstance(result.get("validators"), list) or not isinstance(result.get("heights"), list):
+            raise RpcProtocolError("block_attendance result has no validators or heights list")
+        return result
 
     def account_tx_index_status(self) -> AccountTxIndexStatus:
         result = self._call("account_tx_index_status")
@@ -2959,7 +3014,7 @@ class PostFiatRpcClient:
             unsigned = transaction.get("unsigned", {})
             if not isinstance(unsigned, dict):
                 continue
-            operation = unsigned.get("operation", {})
+            operation = _archive_operation(unsigned)
             if not isinstance(operation, dict):
                 continue
             transaction_kind = unsigned.get("transaction_kind")
@@ -3134,7 +3189,9 @@ class PostFiatRpcClient:
             unsigned = transaction.get("unsigned", {})
             if not isinstance(unsigned, dict):
                 continue
-            operation = unsigned.get("operation", {})
+            index = offset + escrow_index
+            tx_id = receipt_ids[index] if index < len(receipt_ids) else None
+            operation = _archive_operation(unsigned)
             if not isinstance(operation, dict):
                 continue
             transaction_kind = unsigned.get("transaction_kind")
@@ -3159,7 +3216,10 @@ class PostFiatRpcClient:
                 chain_id = unsigned.get("chain_id")
                 sequence = unsigned.get("sequence")
                 if isinstance(chain_id, str) and isinstance(sender, str) and isinstance(sequence, int):
-                    escrow_id = _escrow_id(chain_id, sender, sequence)
+                    escrow_id = _archive_created_object_id(
+                        transaction, tx_id, sender, b"postfiat.escrow.v2",
+                        _escrow_id(chain_id, sender, sequence),
+                    )
                 condition = operation.get("condition")
                 if isinstance(condition, str) and condition:
                     condition_hash = _escrow_condition_hash(condition)
@@ -3174,8 +3234,6 @@ class PostFiatRpcClient:
                 recipient = operation.get("owner")
             if sender != address and recipient != address:
                 continue
-            index = offset + escrow_index
-            tx_id = receipt_ids[index] if index < len(receipt_ids) else None
             receipt = self._receipt_for_tx_id(tx_id)
             rows.append(
                 AccountTxRow(
@@ -3225,7 +3283,7 @@ class PostFiatRpcClient:
             unsigned = transaction.get("unsigned", {})
             if not isinstance(unsigned, dict):
                 continue
-            operation = unsigned.get("operation", {})
+            operation = _archive_operation(unsigned)
             if not isinstance(operation, dict):
                 continue
             transaction_kind = unsigned.get("transaction_kind")
@@ -3318,7 +3376,9 @@ class PostFiatRpcClient:
             unsigned = transaction.get("unsigned", {})
             if not isinstance(unsigned, dict):
                 continue
-            operation = unsigned.get("operation", {})
+            index = offset + offer_index
+            tx_id = receipt_ids[index] if index < len(receipt_ids) else None
+            operation = _archive_operation(unsigned)
             if not isinstance(operation, dict):
                 continue
             transaction_kind = unsigned.get("transaction_kind")
@@ -3341,12 +3401,13 @@ class PostFiatRpcClient:
                 chain_id = unsigned.get("chain_id")
                 sequence = unsigned.get("sequence")
                 if isinstance(chain_id, str) and isinstance(sender, str) and isinstance(sequence, int):
-                    offer_id = _offer_id(chain_id, sender, sequence)
+                    offer_id = _archive_created_object_id(
+                        transaction, tx_id, sender, b"postfiat.offer.v2",
+                        _offer_id(chain_id, sender, sequence),
+                    )
             elif op_kind == "offer_cancel":
                 sender = operation.get("owner")
                 recipient = operation.get("owner")
-            index = offset + offer_index
-            tx_id = receipt_ids[index] if index < len(receipt_ids) else None
             receipt = self._receipt_for_tx_id(tx_id)
             if sender == address or recipient == address:
                 rows.append(
@@ -3883,6 +3944,37 @@ def _hash_hex_domain(domain: str, payload: bytes) -> str:
     return digest.hexdigest()
 
 
+def _archive_operation(unsigned: dict) -> Any:
+    """Read a flattened wire operation or its nested archive representation."""
+    operation = unsigned.get("operation")
+    if isinstance(operation, str) and unsigned.get("root_business") is not None:
+        return unsigned
+    return operation
+
+
+def _archive_created_object_id(
+    transaction: dict, tx_id: str | None, owner: str, domain: bytes, legacy_id: str
+) -> str | None:
+    """Reproduce the node's creation ID from a root intent and its finalized receipt."""
+    unsigned = transaction["unsigned"]
+    if unsigned.get("root_business") is None:
+        return legacy_id
+    public = transaction.get("public_key_hex")
+    if not isinstance(public, str) or len(public) != 128:
+        return legacy_id
+    try:
+        key = bytes.fromhex(public)
+    except ValueError:
+        return legacy_id
+    address_input = b"postfiat.address.v2\0SLH-DSA-SHA2-256s\0" + key
+    for digest in (hashlib.sha3_384, hashlib.sha384):
+        if owner == "pf" + digest(address_input).hexdigest()[:64]:
+            if not isinstance(tx_id, str) or len(tx_id) != 96 or any(c not in "0123456789abcdef" for c in tx_id):
+                return None
+            return digest(b"\x0e" + domain + bytes.fromhex(tx_id)).hexdigest()
+    return legacy_id
+
+
 def _escrow_id(chain_id: str, owner: str, owner_sequence: int) -> str:
     preimage = f"chain_id={chain_id}\nowner={owner}\nowner_sequence={owner_sequence}\n"
     return _hash_hex_domain(ESCROW_ID_DOMAIN, preimage.encode("utf-8"))
@@ -4036,3 +4128,36 @@ def private_action_hash(action_json: str) -> str:
     this equals it when the text is canonical, which is what the wallet
     persists. The node recomputes it and refuses a mismatch."""
     return _domain_hash_hex(PRIVATE_ACTION_HASH_DOMAIN, action_json.encode())
+
+
+PQ_POOL_ID = "PFT-PQ-SHIELDED-POOL-V1"
+
+
+class PqCursorExpired(RuntimeError):
+    pass
+
+
+def pq_public_pages(client, token, section, total, offset=0):
+    """Fetch only public ordinals. Every page must cover the pinned range exactly."""
+    limit = {"pq_pairs": 32, "pq_assets": 16}[section]
+    cursor = None
+    if offset:
+        tag = _domain_hash_hex("postfiat.private_pool_page.cursor.v1", f"{token}\n{section}".encode())[:16]
+        cursor = f"ppc1:{section}:{offset}:{tag}"
+    if not 0 <= offset <= total:
+        raise ValueError("checkpoint ahead of snapshot")
+    while offset < total:
+        page = client.private_pool_page(token, section, cursor=cursor, limit=limit)
+        if page.get("status") == "refused" and (page.get("refusal") or {}).get("code") in {"snapshot_expired", "snapshot_unavailable"}:
+            raise PqCursorExpired("finalized cursor expired")
+        rows = page.get("items")
+        if (page.get("status") != "ok" or page.get("section") != section or
+                page.get("snapshot_token") != token or page.get("offset") != offset or
+                page.get("total") != total or not isinstance(rows, list) or
+                not 1 <= len(rows) <= min(limit, total-offset) or page.get("item_count") != len(rows)):
+            raise ValueError("invalid finalized page coverage")
+        offset += len(rows)
+        cursor = page.get("next_cursor")
+        if bool(cursor) != (offset < total):
+            raise ValueError("invalid finalized continuation")
+        yield rows

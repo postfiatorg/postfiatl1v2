@@ -11,10 +11,15 @@ publish = false
 path = "src/lib.rs"
 
 [features]
+keyed-ledger = ["serde/rc", "imbl/serde"]
+new-devnet-accounts = ["postfiat-crypto-provider/new-devnet-accounts", "serde_json/arbitrary_precision"]
 # Lets tests set the second Solana exit release height per thread.
 test-second-release = []
 
 [dependencies]
+imbl = "7.0.2"
+base64.workspace = true
+postfiat-crypto-provider = {path = "../crypto_provider"}
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_cbor = { workspace = true }
@@ -23,3 +28,8 @@ sha3 = { workspace = true }
 solana-epoch-schedule = "=3.4.0"
 
 [dev-dependencies]
+postfiat-state-engine = { path = "../state_engine" }
+proptest = "1"
+
+[lints]
+workspace = true

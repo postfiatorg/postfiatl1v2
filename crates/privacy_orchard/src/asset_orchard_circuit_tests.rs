@@ -340,11 +340,12 @@ fn private_primary_issue_builder_proves_exact_output_and_verifies_both_proofs() 
         ASSET_ORCHARD_POOL_ID_V1,
     )
     .expect("domain");
-    crate::verify_serialized_asset_orchard_private_primary_issue_action(
+    crate::verify_serialized_asset_orchard_private_primary_issue_action_with_cutover(
         &built.action,
         &domain,
         &settlement_asset_id,
         &native_nav_asset_id,
+        true,
     )
     .expect("both proofs verify");
     assert_eq!(built.output_note.value, 1_000_000);
@@ -405,11 +406,12 @@ fn private_primary_redeem_builder_proves_exact_output_and_verifies_both_proofs()
         ASSET_ORCHARD_POOL_ID_V1,
     )
     .expect("domain");
-    crate::verify_serialized_asset_orchard_private_primary_issue_action(
+    crate::verify_serialized_asset_orchard_private_primary_issue_action_with_cutover(
         &built.action,
         &domain,
         &settlement_asset_id,
         &native_nav_asset_id,
+        true,
     )
     .expect("both proofs verify");
     assert!(built.action.is_private_primary_redeem());
@@ -1106,6 +1108,13 @@ fn conservation_core_rejects_nonzero_fee_public_instance() {
     .expect("circuit");
     let mut instance = circuit.public_instance().expect("instance");
     instance[16] = pallas::Base::ONE;
+    let h_inputs =
+        h_action_poseidon_inputs_from_public_instance(&instance).expect("h_action inputs");
+    let h_out =
+        crate::asset_orchard::poseidon_hash2("postfiat.asset_orchard.h_action.v1", &h_inputs[2..])
+            .expect("h_action hash");
+    instance[26] = h_out[0];
+    instance[27] = h_out[1];
     circuit.public_instance = Some(instance);
     let prover = MockProver::run(
         ASSET_ORCHARD_CONSERVATION_CORE_K,
@@ -1114,7 +1123,17 @@ fn conservation_core_rejects_nonzero_fee_public_instance() {
     )
     .expect("mock prover");
 
-    assert!(prover.verify().is_err());
+    let failures = prover
+        .verify()
+        .expect_err("nonzero fee with recomputed h_action must fail constant-0 constraint");
+    assert!(
+        !failures.is_empty()
+            && failures.iter().all(|failure| matches!(
+                failure,
+                halo2_proofs::dev::VerifyFailure::Permutation { .. }
+            )),
+        "expected pure permutation/constant failure on fee row 16, got: {failures:?}"
+    );
 }
 
 #[test]
@@ -1606,7 +1625,7 @@ fn private_egress_mock_prover_binds_note_to_public_exit_instance() {
                 .expect("genesis32"),
             protocol_version: domain.protocol_version,
             pool_id: ASSET_ORCHARD_POOL_ID_V1,
-            circuit_id: ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V1,
+            circuit_id: crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V1,
             pool_domain,
             to: "alice",
             asset_id: "a651",
@@ -1867,7 +1886,7 @@ fn swap_consensus_verifier_accepts_real_proof_and_rejects_forged_nonconservation
     );
 
     crate::reset_asset_orchard_swap_timings();
-    crate::verify_serialized_asset_orchard_swap_action(&action, &domain)
+    crate::verify_serialized_asset_orchard_swap_action_with_cutover(&action, &domain, true)
         .expect("real asset-orchard proof verifies at consensus boundary");
     let valid_timings = crate::take_asset_orchard_swap_timings();
     assert_eq!(valid_timings.proof_verifications.len(), 1);
@@ -1905,7 +1924,7 @@ fn swap_consensus_verifier_accepts_real_proof_and_rejects_forged_nonconservation
         .collect();
     crate::reset_asset_orchard_swap_timings();
     assert_eq!(
-        crate::verify_serialized_asset_orchard_swap_action(&tampered, &domain)
+        crate::verify_serialized_asset_orchard_swap_action_with_cutover(&tampered, &domain, true)
             .expect_err("proof must not replay across a changed public instance")
             .code(),
         "asset_orchard_swap_proof_verification_failed"
@@ -1941,9 +1960,13 @@ fn swap_consensus_verifier_accepts_real_proof_and_rejects_forged_nonconservation
             forged_proof,
         );
         assert_eq!(
-            crate::verify_serialized_asset_orchard_swap_action(&forged_action, &domain)
-                .expect_err("non-conserving swap proof must be rejected")
-                .code(),
+            crate::verify_serialized_asset_orchard_swap_action_with_cutover(
+                &forged_action,
+                &domain,
+                true,
+            )
+            .expect_err("non-conserving swap proof must be rejected")
+            .code(),
             "asset_orchard_swap_proof_verification_failed"
         );
     }
@@ -2165,47 +2188,93 @@ fn shared_circuit_embedded_vk_artifacts_close_together() {
 #[test]
 fn current_and_replay_vk_identities_are_distinct_and_exactly_pinned() {
     assert_ne!(
-        crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V4,
+        crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V5,
+        crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY
+    );
+    assert_ne!(
+        crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V5,
         crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V3_REPLAY
     );
     assert_ne!(
-        crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2,
+        crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY,
+        crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V3_REPLAY
+    );
+    assert_ne!(
+        crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V3,
+        crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY
+    );
+    assert_ne!(
+        crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V3,
+        crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V1_REPLAY
+    );
+    assert_ne!(
+        crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY,
         crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V1_REPLAY
     );
     assert_eq!(
         asset_orchard_swap_vk_attestation_hash_for_circuit(
-            crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V4
+            crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V5
         )
-        .expect("current swap attestation"),
+        .expect("current v5 swap attestation"),
         ASSET_ORCHARD_SWAP_V1_VK_HASH
+    );
+    assert_eq!(
+        asset_orchard_swap_vk_attestation_hash_for_circuit(
+            crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY
+        )
+        .expect("replay v4 swap attestation"),
+        ASSET_ORCHARD_SWAP_V4_REPLAY_VK_HASH
     );
     assert_eq!(
         asset_orchard_swap_vk_attestation_hash_for_circuit(
             crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V3_REPLAY
         )
-        .expect("replay swap attestation"),
+        .expect("replay v3 swap attestation"),
         ASSET_ORCHARD_SWAP_V3_REPLAY_VK_HASH
     );
     assert_eq!(
         asset_orchard_private_egress_vk_attestation_hash_for_circuit(
-            crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2
+            crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V3
         )
-        .expect("current private-egress attestation"),
+        .expect("current v3 private-egress attestation"),
         ASSET_ORCHARD_PRIVATE_EGRESS_V1_VK_HASH
+    );
+    assert_eq!(
+        asset_orchard_private_egress_vk_attestation_hash_for_circuit(
+            crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY
+        )
+        .expect("replay v2 private-egress attestation"),
+        ASSET_ORCHARD_PRIVATE_EGRESS_V2_REPLAY_VK_HASH
     );
     assert_eq!(
         asset_orchard_private_egress_vk_attestation_hash_for_circuit(
             crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V1_REPLAY
         )
-        .expect("replay private-egress attestation"),
+        .expect("replay v1 private-egress attestation"),
         ASSET_ORCHARD_PRIVATE_EGRESS_V1_REPLAY_VK_HASH
+    );
+    assert_ne!(
+        ASSET_ORCHARD_SWAP_V1_RUNTIME_PINNED_VK_FINGERPRINT,
+        ASSET_ORCHARD_SWAP_V4_REPLAY_RUNTIME_PINNED_VK_FINGERPRINT
     );
     assert_ne!(
         ASSET_ORCHARD_SWAP_V1_RUNTIME_PINNED_VK_FINGERPRINT,
         ASSET_ORCHARD_SWAP_V3_REPLAY_RUNTIME_PINNED_VK_FINGERPRINT
     );
     assert_ne!(
+        ASSET_ORCHARD_SWAP_V4_REPLAY_RUNTIME_PINNED_VK_FINGERPRINT,
+        ASSET_ORCHARD_SWAP_V3_REPLAY_RUNTIME_PINNED_VK_FINGERPRINT
+    );
+    assert_ne!(
         ASSET_ORCHARD_PRIVATE_EGRESS_V1_RUNTIME_PINNED_VK_FINGERPRINT,
+        ASSET_ORCHARD_PRIVATE_EGRESS_V2_REPLAY_RUNTIME_PINNED_VK_FINGERPRINT
+    );
+    assert_ne!(
+        ASSET_ORCHARD_PRIVATE_EGRESS_V1_RUNTIME_PINNED_VK_FINGERPRINT,
+        ASSET_ORCHARD_PRIVATE_EGRESS_V1_REPLAY_RUNTIME_PINNED_VK_FINGERPRINT
+    );
+    assert_ne!(
+        ASSET_ORCHARD_PRIVATE_EGRESS_V2_REPLAY_RUNTIME_PINNED_VK_FINGERPRINT,
         ASSET_ORCHARD_PRIVATE_EGRESS_V1_REPLAY_RUNTIME_PINNED_VK_FINGERPRINT
     );
     assert_eq!(
@@ -2226,32 +2295,63 @@ fn current_and_replay_vk_identities_are_distinct_and_exactly_pinned() {
 
 #[test]
 fn replay_only_vk_artifacts_reconstruct_with_historical_circuit_shapes() {
-    let swap = AssetOrchardSwapVerifyingKey::build_v3_replay()
+    let swap_v4 = AssetOrchardSwapVerifyingKey::build_v4_replay()
+        .expect("historical swap v4 VK must reconstruct");
+    swap_v4
+        .metadata()
+        .validate_release_pin()
+        .expect("historical swap v4 pin");
+    assert_eq!(
+        swap_v4.metadata().circuit_id,
+        crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY
+    );
+    assert_eq!(
+        swap_v4.metadata().runtime_pinned_vk_fingerprint,
+        ASSET_ORCHARD_SWAP_V4_REPLAY_RUNTIME_PINNED_VK_FINGERPRINT
+    );
+
+    let swap_v3 = AssetOrchardSwapVerifyingKey::build_v3_replay()
         .expect("historical swap v3 VK must reconstruct");
-    swap.metadata()
+    swap_v3
+        .metadata()
         .validate_release_pin()
         .expect("historical swap v3 pin");
     assert_eq!(
-        swap.metadata().circuit_id,
+        swap_v3.metadata().circuit_id,
         crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V3_REPLAY
     );
     assert_eq!(
-        swap.metadata().runtime_pinned_vk_fingerprint,
+        swap_v3.metadata().runtime_pinned_vk_fingerprint,
         ASSET_ORCHARD_SWAP_V3_REPLAY_RUNTIME_PINNED_VK_FINGERPRINT
     );
 
-    let private_egress = AssetOrchardPrivateEgressVerifyingKey::build_v1_replay()
+    let private_egress_v2 = AssetOrchardPrivateEgressVerifyingKey::build_v2_replay()
+        .expect("historical private-egress v2 VK must reconstruct");
+    private_egress_v2
+        .metadata()
+        .validate_release_pin()
+        .expect("historical private-egress v2 pin");
+    assert_eq!(
+        private_egress_v2.metadata().circuit_id,
+        crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY
+    );
+    assert_eq!(
+        private_egress_v2.metadata().runtime_pinned_vk_fingerprint,
+        ASSET_ORCHARD_PRIVATE_EGRESS_V2_REPLAY_RUNTIME_PINNED_VK_FINGERPRINT
+    );
+
+    let private_egress_v1 = AssetOrchardPrivateEgressVerifyingKey::build_v1_replay()
         .expect("historical private-egress v1 VK must reconstruct");
-    private_egress
+    private_egress_v1
         .metadata()
         .validate_release_pin()
         .expect("historical private-egress v1 pin");
     assert_eq!(
-        private_egress.metadata().circuit_id,
+        private_egress_v1.metadata().circuit_id,
         crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V1_REPLAY
     );
     assert_eq!(
-        private_egress.metadata().runtime_pinned_vk_fingerprint,
+        private_egress_v1.metadata().runtime_pinned_vk_fingerprint,
         ASSET_ORCHARD_PRIVATE_EGRESS_V1_REPLAY_RUNTIME_PINNED_VK_FINGERPRINT
     );
 }
@@ -2261,38 +2361,87 @@ fn vk_artifacts_reject_cross_identity_and_replay_tampering() {
     assert_eq!(
         decode_swap_vk_artifact_for_circuit(
             ASSET_ORCHARD_SWAP_VK_EMBEDDED_ARTIFACT,
+            crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY,
+        )
+        .expect_err("current v5 swap artifact must not alias replay v4")
+        .code(),
+        "asset_orchard_swap_vk_artifact_metadata_mismatch"
+    );
+    assert_eq!(
+        decode_swap_vk_artifact_for_circuit(
+            ASSET_ORCHARD_SWAP_VK_EMBEDDED_ARTIFACT,
             crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V3_REPLAY,
         )
-        .expect_err("current swap artifact must not alias replay v3")
+        .expect_err("current v5 swap artifact must not alias replay v3")
+        .code(),
+        "asset_orchard_swap_vk_artifact_metadata_mismatch"
+    );
+    assert_eq!(
+        decode_swap_vk_artifact_for_circuit(
+            ASSET_ORCHARD_SWAP_V4_REPLAY_VK_EMBEDDED_ARTIFACT,
+            crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V5,
+        )
+        .expect_err("replay v4 swap artifact must not alias current v5")
         .code(),
         "asset_orchard_swap_vk_artifact_metadata_mismatch"
     );
     assert_eq!(
         decode_swap_vk_artifact_for_circuit(
             ASSET_ORCHARD_SWAP_V3_REPLAY_VK_EMBEDDED_ARTIFACT,
-            crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V4,
+            crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V5,
         )
-        .expect_err("replay swap artifact must not alias current v4")
+        .expect_err("replay v3 swap artifact must not alias current v5")
         .code(),
         "asset_orchard_swap_vk_artifact_metadata_mismatch"
     );
     assert_eq!(
         decode_private_egress_vk_artifact_for_circuit(
             ASSET_ORCHARD_PRIVATE_EGRESS_VK_EMBEDDED_ARTIFACT,
+            crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY,
+        )
+        .expect_err("current v3 private-egress artifact must not alias replay v2")
+        .code(),
+        "asset_orchard_private_egress_vk_artifact_metadata_mismatch"
+    );
+    assert_eq!(
+        decode_private_egress_vk_artifact_for_circuit(
+            ASSET_ORCHARD_PRIVATE_EGRESS_VK_EMBEDDED_ARTIFACT,
             crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V1_REPLAY,
         )
-        .expect_err("current private-egress artifact must not alias replay v1")
+        .expect_err("current v3 private-egress artifact must not alias replay v1")
+        .code(),
+        "asset_orchard_private_egress_vk_artifact_metadata_mismatch"
+    );
+    assert_eq!(
+        decode_private_egress_vk_artifact_for_circuit(
+            ASSET_ORCHARD_PRIVATE_EGRESS_V2_REPLAY_VK_EMBEDDED_ARTIFACT,
+            crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V3,
+        )
+        .expect_err("replay v2 private-egress artifact must not alias current v3")
         .code(),
         "asset_orchard_private_egress_vk_artifact_metadata_mismatch"
     );
     assert_eq!(
         decode_private_egress_vk_artifact_for_circuit(
             ASSET_ORCHARD_PRIVATE_EGRESS_V1_REPLAY_VK_EMBEDDED_ARTIFACT,
-            crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2,
+            crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V3,
         )
-        .expect_err("replay private-egress artifact must not alias current v2")
+        .expect_err("replay v1 private-egress artifact must not alias current v3")
         .code(),
         "asset_orchard_private_egress_vk_artifact_metadata_mismatch"
+    );
+
+    let mut swap_v4_tampered = ASSET_ORCHARD_SWAP_V4_REPLAY_VK_EMBEDDED_ARTIFACT.to_vec();
+    let last = swap_v4_tampered.len() - 1;
+    swap_v4_tampered[last] ^= 1;
+    assert_eq!(
+        decode_swap_vk_artifact_for_circuit(
+            &swap_v4_tampered,
+            crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY,
+        )
+        .expect_err("tampered replay v4 swap artifact must fail")
+        .code(),
+        "asset_orchard_swap_vk_artifact_payload_mismatch"
     );
 
     let mut swap_tampered = ASSET_ORCHARD_SWAP_V3_REPLAY_VK_EMBEDDED_ARTIFACT.to_vec();
@@ -2303,9 +2452,23 @@ fn vk_artifacts_reject_cross_identity_and_replay_tampering() {
             &swap_tampered,
             crate::asset_orchard::ASSET_ORCHARD_CIRCUIT_ID_V3_REPLAY,
         )
-        .expect_err("tampered replay swap artifact must fail")
+        .expect_err("tampered replay v3 swap artifact must fail")
         .code(),
         "asset_orchard_swap_vk_artifact_payload_mismatch"
+    );
+
+    let mut egress_v2_tampered =
+        ASSET_ORCHARD_PRIVATE_EGRESS_V2_REPLAY_VK_EMBEDDED_ARTIFACT.to_vec();
+    let last = egress_v2_tampered.len() - 1;
+    egress_v2_tampered[last] ^= 1;
+    assert_eq!(
+        decode_private_egress_vk_artifact_for_circuit(
+            &egress_v2_tampered,
+            crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY,
+        )
+        .expect_err("tampered replay v2 private-egress artifact must fail")
+        .code(),
+        "asset_orchard_private_egress_vk_artifact_payload_mismatch"
     );
 
     let mut egress_tampered = ASSET_ORCHARD_PRIVATE_EGRESS_V1_REPLAY_VK_EMBEDDED_ARTIFACT.to_vec();
@@ -2316,7 +2479,7 @@ fn vk_artifacts_reject_cross_identity_and_replay_tampering() {
             &egress_tampered,
             crate::asset_orchard::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V1_REPLAY,
         )
-        .expect_err("tampered replay private-egress artifact must fail")
+        .expect_err("tampered replay v1 private-egress artifact must fail")
         .code(),
         "asset_orchard_private_egress_vk_artifact_payload_mismatch"
     );
@@ -2462,7 +2625,7 @@ fn private_egress_full_shape_key_metadata_is_pinned_and_consistent() {
 
     let fingerprint = asset_orchard_private_egress_runtime_pinned_vk_fingerprint(&vk);
     let attestation = ASSET_ORCHARD_PRIVATE_EGRESS_V1_VK_ATTESTATION.replace(
-        "TODO_PRIVATE_EGRESS_RUNTIME_PINNED_VK_FINGERPRINT",
+        "TODO_PRIVATE_EGRESS_V3_RUNTIME_PINNED_VK_FINGERPRINT",
         &fingerprint,
     );
     let vk_hash = hash_bytes(
@@ -2510,3 +2673,495 @@ fn write_asset_orchard_k15_params_release_artifact() {
     std::fs::write(&path, &bytes).expect("write K=15 params artifact");
     eprintln!("wrote_k15_params_artifact={path} bytes={}", bytes.len());
 }
+
+#[test]
+fn pre_cutover_v4_swap_and_v2_egress_builders_prove_and_verify_against_pinned_public_main_keys() {
+    let chain_id = "postfiat-pre-cutover-roundtrip-test";
+    let genesis_hash_hex = "77".repeat(48);
+    let genesis_hash =
+        crate::asset_orchard_domain_genesis_hash(&genesis_hash_hex).expect("genesis32");
+    let protocol_version = 1;
+    let domain = crate::OrchardAuthorizingDomain::new(
+        chain_id,
+        &genesis_hash_hex,
+        protocol_version,
+        ASSET_ORCHARD_POOL_ID_V1,
+    )
+    .expect("domain");
+    let base_asset_id = "11".repeat(48);
+    let quote_asset_id = "22".repeat(48);
+    let base_note = crate::build_asset_orchard_wallet_note(
+        chain_id,
+        genesis_hash,
+        protocol_version,
+        &base_asset_id,
+        10,
+        &"1a".repeat(32),
+    )
+    .expect("base note");
+    let quote_note = crate::build_asset_orchard_wallet_note(
+        chain_id,
+        genesis_hash,
+        protocol_version,
+        &quote_asset_id,
+        20,
+        &"1b".repeat(32),
+    )
+    .expect("quote note");
+    let commitments = vec![
+        base_note.output_commitment.as_hex().to_string(),
+        quote_note.output_commitment.as_hex().to_string(),
+    ];
+    let base_tag = AssetTag::derive(&base_asset_id).expect("base tag");
+    let quote_tag = AssetTag::derive(&quote_asset_id).expect("quote tag");
+    let pricing_claim = crate::asset_orchard::AssetOrchardPricingClaim {
+        nav_epoch: 1,
+        reserve_packet_hash: "aa".repeat(48),
+        ratio_numerator: 2,
+        ratio_denominator: 1,
+        mode: "at_nav_with_band".to_string(),
+        band_bps: 50,
+        base_asset_tag_lo: base_tag.lo,
+        base_asset_tag_hi: base_tag.hi,
+        quote_asset_tag_lo: quote_tag.lo,
+        quote_asset_tag_hi: quote_tag.hi,
+    };
+
+    // Pre-cutover swap (v4): proves with public/main v4 circuit and verifies against pinned pow5_v4.bin VK.
+    let v4_swap = build_asset_orchard_swap_action_with_cutover(
+        chain_id,
+        genesis_hash,
+        protocol_version,
+        [base_note.clone(), quote_note.clone()],
+        [&"2a".repeat(32), &"2b".repeat(32)],
+        &commitments,
+        pricing_claim,
+        false,
+    )
+    .expect("build pre-cutover v4 swap");
+    assert_eq!(
+        v4_swap.action.circuit_id,
+        crate::ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY
+    );
+    crate::verify_serialized_asset_orchard_swap_action_for_execution(
+        &v4_swap.action,
+        &domain,
+        false,
+        false,
+    )
+    .expect("v4 swap verifies before cutover");
+    crate::verify_serialized_asset_orchard_swap_action_for_execution(
+        &v4_swap.action,
+        &domain,
+        false,
+        true,
+    )
+    .expect("v4 swap verifies on pre-cutover archive replay");
+    assert_eq!(
+        crate::verify_serialized_asset_orchard_swap_action_for_execution(
+            &v4_swap.action,
+            &domain,
+            true,
+            false,
+        )
+        .expect_err("v4 swap refused live at/after cutover")
+        .code(),
+        "asset_orchard_legacy_circuit_replay_only"
+    );
+    assert_eq!(
+        crate::verify_serialized_asset_orchard_swap_action_for_execution(
+            &v4_swap.action,
+            &domain,
+            true,
+            true,
+        )
+        .expect_err("v4 swap refused even on archive replay at/after cutover")
+        .code(),
+        "asset_orchard_legacy_circuit_replay_only"
+    );
+
+    // Pre-cutover private egress (v2): proves with public/main v2 circuit and verifies against pinned pow5_v2.bin VK.
+    let v2_egress = build_asset_orchard_private_egress_action_with_cutover(
+        chain_id,
+        genesis_hash,
+        protocol_version,
+        base_note,
+        "pf-recipient-pre-cutover",
+        &base_asset_id,
+        10,
+        0,
+        "policy-pre-cutover",
+        &"bb".repeat(32),
+        &commitments,
+        false,
+    )
+    .expect("build pre-cutover v2 private egress");
+    assert_eq!(
+        v2_egress.action.circuit_id,
+        crate::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY
+    );
+    crate::verify_serialized_asset_orchard_private_egress_action_for_execution(
+        &v2_egress.action,
+        &domain,
+        "pf-recipient-pre-cutover",
+        &base_asset_id,
+        "policy-pre-cutover",
+        &"bb".repeat(32),
+        false,
+        false,
+    )
+    .expect("v2 private egress verifies before cutover");
+    assert_eq!(
+        crate::verify_serialized_asset_orchard_private_egress_action_for_execution(
+            &v2_egress.action,
+            &domain,
+            "pf-recipient-pre-cutover",
+            &base_asset_id,
+            "policy-pre-cutover",
+            &"bb".repeat(32),
+            true,
+            true,
+        )
+        .expect_err("v2 private egress refused even on archive replay at/after cutover")
+        .code(),
+        "asset_orchard_private_egress_legacy_circuit_replay_only"
+    );
+
+    // Confirm independent generation slots: warming/loading v5/v3 never evicts or
+    // disturbs cached v4/v2; explicit eviction retires v4/v2 exactly once; and
+    // post-activation requests for v4/v2 are refused without re-running keygen.
+    assert!(AssetOrchardSwapProvingKey::is_pre_cutover_cached());
+    assert!(AssetOrchardPrivateEgressProvingKey::is_pre_cutover_cached());
+    assert!(!AssetOrchardSwapProvingKey::is_pre_cutover_retired());
+    assert!(!AssetOrchardPrivateEgressProvingKey::is_pre_cutover_retired());
+
+    let v5_swap_pk = AssetOrchardSwapProvingKey::cached_for_cutover(true).expect("warm v5 swap pk");
+    let v3_egress_pk =
+        AssetOrchardPrivateEgressProvingKey::cached_for_cutover(true).expect("warm v3 egress pk");
+    assert_eq!(
+        v5_swap_pk.metadata().circuit_id,
+        ASSET_ORCHARD_CIRCUIT_ID_V1
+    );
+    assert_eq!(
+        v3_egress_pk.metadata().circuit_id,
+        crate::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V1
+    );
+    assert!(AssetOrchardSwapProvingKey::is_sound_v1_cached());
+    assert!(AssetOrchardPrivateEgressProvingKey::is_sound_v1_cached());
+    assert!(
+        AssetOrchardSwapProvingKey::is_pre_cutover_cached(),
+        "loading v5 swap pk must not evict cached v4 swap pk"
+    );
+    assert!(
+        AssetOrchardPrivateEgressProvingKey::is_pre_cutover_cached(),
+        "loading v3 egress pk must not evict cached v2 egress pk"
+    );
+    let still_v4_pk = AssetOrchardSwapProvingKey::cached_for_pre_cutover()
+        .expect("v4 swap pk still cached and usable while v5 is warm");
+    let still_v2_pk = AssetOrchardPrivateEgressProvingKey::cached_for_pre_cutover()
+        .expect("v2 egress pk still cached and usable while v3 is warm");
+    assert_eq!(
+        still_v4_pk.metadata().circuit_id,
+        crate::ASSET_ORCHARD_CIRCUIT_ID_V4_REPLAY
+    );
+    assert_eq!(
+        still_v2_pk.metadata().circuit_id,
+        crate::ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_V2_REPLAY
+    );
+    drop(still_v4_pk);
+    drop(still_v2_pk);
+
+    assert!(AssetOrchardSwapProvingKey::evict_pre_cutover());
+    assert!(AssetOrchardPrivateEgressProvingKey::evict_pre_cutover());
+    assert!(!AssetOrchardSwapProvingKey::is_pre_cutover_cached());
+    assert!(!AssetOrchardPrivateEgressProvingKey::is_pre_cutover_cached());
+    assert!(AssetOrchardSwapProvingKey::is_pre_cutover_retired());
+    assert!(AssetOrchardPrivateEgressProvingKey::is_pre_cutover_retired());
+    assert!(AssetOrchardSwapProvingKey::is_sound_v1_cached());
+    assert!(AssetOrchardPrivateEgressProvingKey::is_sound_v1_cached());
+    assert!(!AssetOrchardSwapProvingKey::evict_pre_cutover());
+    assert!(!AssetOrchardPrivateEgressProvingKey::evict_pre_cutover());
+
+    assert_eq!(
+        AssetOrchardSwapProvingKey::cached_for_cutover(false)
+            .expect_err("retired v4 swap pk must refuse post-activation requests")
+            .code(),
+        "asset_orchard_swap_v4_pre_cutover_retired"
+    );
+    assert_eq!(
+        AssetOrchardPrivateEgressProvingKey::cached_for_cutover(false)
+            .expect_err("retired v2 egress pk must refuse post-activation requests")
+            .code(),
+        "asset_orchard_private_egress_v2_pre_cutover_retired"
+    );
+    assert!(!AssetOrchardSwapProvingKey::is_pre_cutover_cached());
+    assert!(!AssetOrchardPrivateEgressProvingKey::is_pre_cutover_cached());
+}
+
+#[test]
+fn pre_cutover_proving_key_slot_warm_new_while_old_serves_evicts_once_and_never_repopulates() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct TrackedKey {
+        generation: &'static str,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for TrackedKey {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    let old_slot: PreCutoverProvingKeySlot<TrackedKey> = PreCutoverProvingKeySlot::new();
+    let new_slot: OnceLock<Arc<TrackedKey>> = OnceLock::new();
+    let old_builds = AtomicUsize::new(0);
+    let old_drops = Arc::new(AtomicUsize::new(0));
+    let new_drops = Arc::new(AtomicUsize::new(0));
+
+    // Unset: load old only.
+    let old_a = old_slot
+        .get_or_init(
+            || {
+                old_builds.fetch_add(1, Ordering::AcqRel);
+                Ok(TrackedKey {
+                    generation: "old",
+                    drops: Arc::clone(&old_drops),
+                })
+            },
+            "old_retired",
+            "old retired",
+        )
+        .expect("load old key");
+    assert_eq!(old_a.generation, "old");
+    assert_eq!(old_builds.load(Ordering::Acquire), 1);
+    assert!(old_slot.is_cached());
+    assert!(!old_slot.is_retired());
+    assert!(new_slot.get().is_none());
+
+    // Scheduled: warm new generation in its independent slot while old serves.
+    let new_key = new_slot.get_or_init(|| {
+        Arc::new(TrackedKey {
+            generation: "new",
+            drops: Arc::clone(&new_drops),
+        })
+    });
+    assert_eq!(new_key.generation, "new");
+    assert!(old_slot.is_cached());
+    assert!(!old_slot.is_retired());
+
+    // Hold an in-flight proof handle to the old key; cache hit does not rebuild.
+    let in_flight_old = old_slot
+        .get_or_init(
+            || {
+                old_builds.fetch_add(1, Ordering::AcqRel);
+                unreachable!("cached old key must be served without rebuilding")
+            },
+            "old_retired",
+            "old retired",
+        )
+        .expect("serve cached old key while new is warm");
+    assert!(Arc::ptr_eq(&old_a, &in_flight_old));
+    assert_eq!(old_builds.load(Ordering::Acquire), 1);
+    drop(old_a);
+
+    // Activation: evict/retire old slot once; in-flight handle stays valid until dropped.
+    assert!(old_slot.retire(), "first retire evicts cached key");
+    assert!(!old_slot.is_cached());
+    assert!(old_slot.is_retired());
+    assert_eq!(old_drops.load(Ordering::Acquire), 0);
+    assert_eq!(in_flight_old.generation, "old");
+    assert!(
+        !old_slot.retire(),
+        "second retire is a no-op and returns false"
+    );
+
+    // Post-activation request for old key is refused without re-running keygen.
+    let err = old_slot
+        .get_or_init(
+            || {
+                old_builds.fetch_add(1, Ordering::AcqRel);
+                Ok(TrackedKey {
+                    generation: "old-rebuilt",
+                    drops: Arc::clone(&old_drops),
+                })
+            },
+            "old_retired",
+            "old retired",
+        )
+        .expect_err("retired slot must refuse old generation");
+    assert_eq!(err.code(), "old_retired");
+    assert_eq!(old_builds.load(Ordering::Acquire), 1);
+    assert!(!old_slot.is_cached());
+    assert!(old_slot.is_retired());
+
+    // In-flight proof completes and drops its Arc -> old key is freed, new key untouched.
+    drop(in_flight_old);
+    assert_eq!(old_drops.load(Ordering::Acquire), 1);
+    assert_eq!(new_drops.load(Ordering::Acquire), 0);
+    assert!(new_slot.get().is_some());
+}
+
+#[test]
+fn pre_cutover_proving_key_slot_drops_evicted_key_outside_write_lock() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct DropLockProbe {
+        slot: Arc<PreCutoverProvingKeySlot<DropLockProbe>>,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for DropLockProbe {
+        fn drop(&mut self) {
+            // If `retire()` dropped the evicted key while holding `state.write()`,
+            // `try_read()` here would fail with `WouldBlock`.
+            assert!(
+                self.slot.state.try_read().is_ok(),
+                "evicted pre-cutover proving key must be dropped outside the RwLock write lock"
+            );
+            self.drops.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    let slot = Arc::new(PreCutoverProvingKeySlot::<DropLockProbe>::new());
+    let drops = Arc::new(AtomicUsize::new(0));
+    let key = slot
+        .get_or_init(
+            || {
+                Ok(DropLockProbe {
+                    slot: Arc::clone(&slot),
+                    drops: Arc::clone(&drops),
+                })
+            },
+            "retired",
+            "retired",
+        )
+        .expect("populate slot");
+    drop(key);
+    assert_eq!(drops.load(Ordering::Acquire), 0);
+
+    assert!(slot.retire());
+    assert_eq!(drops.load(Ordering::Acquire), 1);
+    assert!(slot.is_retired());
+    assert!(!slot.is_cached());
+}
+
+#[test]
+fn pre_cutover_proving_key_slot_refuses_concurrent_in_flight_build_after_retire() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    struct TrackedBuiltKey {
+        slot: Arc<PreCutoverProvingKeySlot<TrackedBuiltKey>>,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for TrackedBuiltKey {
+        fn drop(&mut self) {
+            assert!(
+                self.slot.state.try_read().is_ok(),
+                "discarded concurrently-built key must be dropped outside the write lock"
+            );
+            self.drops.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    let slot = Arc::new(PreCutoverProvingKeySlot::<TrackedBuiltKey>::new());
+    let drops = Arc::new(AtomicUsize::new(0));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+
+    let builder_slot = Arc::clone(&slot);
+    let builder_drops = Arc::clone(&drops);
+    let handle = std::thread::spawn(move || {
+        builder_slot.get_or_init(
+            || {
+                entered_tx.send(()).expect("signal build start");
+                release_rx.recv().expect("wait for retire");
+                Ok(TrackedBuiltKey {
+                    slot: Arc::clone(&builder_slot),
+                    drops: builder_drops,
+                })
+            },
+            "old_retired",
+            "old retired",
+        )
+    });
+
+    entered_rx.recv().expect("builder entered keygen");
+    // Retire runs immediately without blocking on the in-flight keygen's build_lock.
+    assert!(!slot.retire(), "slot was Empty while keygen was in flight");
+    assert!(slot.is_retired());
+    release_tx.send(()).expect("release builder");
+
+    let build_err = handle
+        .join()
+        .expect("join builder")
+        .err()
+        .expect("in-flight pre-cutover build finishing after retire must be refused");
+    assert_eq!(build_err.code(), "old_retired");
+    assert!(slot.is_retired());
+    assert!(!slot.is_cached());
+    assert_eq!(drops.load(Ordering::Acquire), 1);
+}
+
+#[test]
+#[ignore = "benchmark-scale measurement of proving-key keygen time and RSS across cutover"]
+fn proving_key_cutover_memory_and_latency_measurement() {
+    fn current_vm_rss_kib() -> Option<u64> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                return rest.split_whitespace().next()?.parse::<u64>().ok();
+            }
+        }
+        None
+    }
+
+    let rss_baseline = current_vm_rss_kib();
+
+    let t_v4 = std::time::Instant::now();
+    let _v4_pk = AssetOrchardSwapProvingKey::cached_for_pre_cutover().expect("v4 swap pk");
+    let v4_ms = t_v4.elapsed().as_secs_f64() * 1000.0;
+    let rss_after_v4 = current_vm_rss_kib();
+
+    let t_v2 = std::time::Instant::now();
+    let _v2_pk =
+        AssetOrchardPrivateEgressProvingKey::cached_for_pre_cutover().expect("v2 egress pk");
+    let v2_ms = t_v2.elapsed().as_secs_f64() * 1000.0;
+    let rss_after_pre_cutover = current_vm_rss_kib();
+
+    // Drop local Arc handles so the static cache is the sole owner before measuring eviction.
+    drop(_v4_pk);
+    drop(_v2_pk);
+
+    let t_v5 = std::time::Instant::now();
+    let _v5_pk = AssetOrchardSwapProvingKey::cached().expect("v5 swap pk");
+    let v5_ms = t_v5.elapsed().as_secs_f64() * 1000.0;
+    let rss_after_v5 = current_vm_rss_kib();
+
+    let t_v3 = std::time::Instant::now();
+    let _v3_pk = AssetOrchardPrivateEgressProvingKey::cached().expect("v3 egress pk");
+    let v3_ms = t_v3.elapsed().as_secs_f64() * 1000.0;
+    let rss_after_dual_gen = current_vm_rss_kib();
+
+    let t_cutover = std::time::Instant::now();
+    let evicted_swap = AssetOrchardSwapProvingKey::evict_pre_cutover();
+    let evicted_egress = AssetOrchardPrivateEgressProvingKey::evict_pre_cutover();
+    let _warm_v5 = AssetOrchardSwapProvingKey::cached_for_cutover(true).expect("warm v5");
+    let _warm_v3 = AssetOrchardPrivateEgressProvingKey::cached_for_cutover(true).expect("warm v3");
+    let cutover_warm_access_ms = t_cutover.elapsed().as_secs_f64() * 1000.0;
+    let rss_after_evict = current_vm_rss_kib();
+
+    assert!(evicted_swap);
+    assert!(evicted_egress);
+    assert!(!AssetOrchardSwapProvingKey::is_pre_cutover_cached());
+    assert!(!AssetOrchardPrivateEgressProvingKey::is_pre_cutover_cached());
+    println!(
+        "PK_BENCH baseline_rss_kib={rss_baseline:?} v4_keygen_ms={v4_ms:.1} rss_after_v4_kib={rss_after_v4:?} v2_keygen_ms={v2_ms:.1} rss_after_pre_cutover_kib={rss_after_pre_cutover:?} v5_keygen_ms={v5_ms:.1} rss_after_v5_kib={rss_after_v5:?} v3_keygen_ms={v3_ms:.1} rss_after_dual_gen_kib={rss_after_dual_gen:?} cutover_warm_access_ms={cutover_warm_access_ms:.3} rss_after_evict_kib={rss_after_evict:?}"
+    );
+}
+
+#[path = "asset_orchard_soundness_review_tests.rs"]
+mod soundness_review_tests;

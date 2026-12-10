@@ -24,10 +24,17 @@ VALIDATORS="$VALIDATORS" \
   REPORT="$LOG_DIR/local-harness.json" \
   scripts/testnet-local-harness >"$LOG_DIR/local-harness.out"
 
+faucet_key_file="$(jq -r '.private_key_policy.faucet_key_file' "$LOG_DIR/local-harness.json")"
+if [ -z "$faucet_key_file" ] || [ "$faucet_key_file" = "null" ] || [ ! -f "$faucet_key_file" ]; then
+  echo "missing outside faucet key file in local harness report" >&2
+  exit 1
+fi
+
 node_id="validator-0"
 account_tx_batch_file="$LOG_DIR/account-tx-funding.batch.json"
 target/debug/postfiat-node batch-transfer \
   --data-dir "$BASE_DIR/$node_id" \
+  --key-file "$faucet_key_file" \
   --to "$ACCOUNT_TX_RECIPIENT" \
   --amount "$ACCOUNT_TX_AMOUNT" \
   --batch-file "$account_tx_batch_file" >"$LOG_DIR/account-tx-funding.batch.out"
@@ -68,6 +75,7 @@ jq -e \
     and .aggregate.registry_root_consistent == true
     and .aggregate.account_tx_index_all_ready == true
     and all(.validators[]; .validator_ok == true
+      and .checks.no_spendable_faucet_key_in_data_dir == true
       and .checks.status_running == true
       and .checks.state_verified == true
       and .checks.history_retention_ready == true

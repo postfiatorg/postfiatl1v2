@@ -36,7 +36,7 @@ mod private_action_six_validator_tests {
     /// with a BFT quorum certificate (one block vote per peer).
     const CONSENSUS_V2_ACTIVATION: u64 = 1_000;
     /// Atomic shielded batches activate at this height by governance.
-    pub(crate) const ATOMIC_ACTIVATION: u64 = 6;
+    pub(crate) const ATOMIC_ACTIVATION: u64 = 7;
     const CHAIN_ID: &str = "postfiat-private-action-six-validator-test";
 
     pub(crate) struct Fleet {
@@ -75,7 +75,7 @@ mod private_action_six_validator_tests {
             .expect("protect json");
     }
 
-    fn signed_asset_transaction(
+    pub(super) fn signed_asset_transaction(
         genesis: &Genesis,
         ledger: &LedgerState,
         key: &DevKeyFile,
@@ -87,6 +87,8 @@ mod private_action_six_validator_tests {
         let mut fee = 1;
         for _ in 0..8 {
             let unsigned = UnsignedAssetTransaction {
+                everyday_intent: None,
+                root_business: None,
                 chain_id: genesis.chain_id.clone(),
                 genesis_hash: postfiat_execution::genesis_hash(genesis),
                 protocol_version: genesis.protocol_version,
@@ -222,6 +224,77 @@ mod private_action_six_validator_tests {
     }
 
     pub(crate) fn fleet_with_options(options: FleetOptions) -> Fleet {
+        fleet_on_chain(CHAIN_ID, options)
+    }
+
+    pub(crate) fn fleet_on_chain(chain_id: &str, options: FleetOptions) -> Fleet {
+        let pq_height =
+            (chain_id == "postfiat-pfsh02-m1-disposable").then_some(ATOMIC_ACTIVATION as u32);
+        fleet_with_pq_height(chain_id, options, pq_height)
+    }
+
+    pub(super) fn sign_amendment(primary: &Path, root: &Path, validator_ids: &[String], unsigned: &Path, slot: u64) -> PathBuf {
+        let authorization_files = validator_ids.iter()
+            .map(|id| {
+                let key_path = root.join(format!("{id}.governance-key.json"));
+                let authorization =
+                    root.join(format!("{id}.authorization-{slot}.json"));
+                sign_governance_amendment_authorization(GovernanceAuthorizationSignOptions {
+                    data_dir: primary.to_owned(),
+                    amendment_file: unsigned.to_owned(),
+                    validator: id.clone(),
+                    validator_key_file: key_path,
+                    proposal_slot: slot,
+                    expires_at_height: slot + 8,
+                    authorization_file: authorization.clone(),
+                })
+                .expect("sign amendment");
+                authorization
+            })
+            .collect::<Vec<_>>();
+        let signed = root.join(format!("governance-{slot}.signed.json"));
+        assemble_signed_governance_amendment(GovernanceAmendmentAssembleOptions {
+            data_dir: primary.to_owned(),
+            amendment_file: unsigned.to_owned(),
+            authorization_files,
+            proposal_slot: slot,
+            output_file: signed.clone(),
+        })
+        .expect("assemble amendment");
+        signed
+    }
+
+    pub(super) fn governance_batch(primary: &Path, root: &Path, validator_ids: &[String], kind: &str, value: u32, slot: u64) -> PathBuf {
+        let unsigned = root.join(format!("governance-{slot}.unsigned.json"));
+        ratify_governance(RatifyGovernanceOptions {
+            data_dir: primary.to_owned(),
+            validators: validator_ids.to_vec(),
+            support: validator_ids.to_vec(),
+            kind: kind.to_string(),
+            value,
+            activation_height: 0,
+            veto_until_height: 0,
+            paused: false,
+            amendment_file: unsigned.clone(),
+        })
+        .expect("ratify amendment");
+        let signed = sign_amendment(primary, root, validator_ids, &unsigned, slot);
+        let governance_batch = root.join(format!("governance-{slot}.batch.json"));
+        create_governance_batch(GovernanceBatchOptions {
+            data_dir: primary.to_owned(),
+            amendment_file: Some(signed),
+            registry_update_file: None,
+            batch_file: governance_batch.clone(),
+        })
+        .expect("governance batch");
+        governance_batch
+    }
+
+    pub(crate) fn fleet_with_pq_height(
+        chain_id: &str,
+        options: FleetOptions,
+        pq_height: Option<u32>,
+    ) -> Fleet {
         let pricing = options.pricing;
         let root = std::env::temp_dir().join(format!(
             "postfiat-s6-private-actions-{}-{}",
@@ -237,7 +310,7 @@ mod private_action_six_validator_tests {
         for (index, data_dir) in data_dirs.iter().enumerate() {
             init_consensus_v2(InitConsensusV2Options {
                 data_dir: data_dir.clone(),
-                chain_id: CHAIN_ID.to_string(),
+                chain_id: chain_id.to_string(),
                 node_id: format!("validator-{index}"),
                 validator_count: VALIDATORS as u32,
                 activation_height: CONSENSUS_V2_ACTIVATION,
@@ -263,14 +336,23 @@ mod private_action_six_validator_tests {
         )
         .expect("parse validator keys");
         std::fs::create_dir_all(&root).expect("root");
-        let mut amendments = vec![(
-            GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT,
-            ATOMIC_ACTIVATION as u32,
-        )];
+        let mut amendments = vec![
+            (
+                GOVERNANCE_KIND_SHIELDED_ATOMIC_BATCH_ACTIVATION_HEIGHT,
+                ATOMIC_ACTIVATION as u32,
+            ),
+            (
+                postfiat_types::GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
+                ATOMIC_ACTIVATION as u32,
+            ),
+        ];
+        if let Some(height) = pq_height {
+            amendments.push(("pq_payment_rehearsal_v1:fee:1", height));
+        }
         if pricing {
             amendments.push((
                 GOVERNANCE_KIND_ASSET_ORCHARD_PRICING_ENFORCEMENT_ACTIVATION_HEIGHT,
-                3,
+                ATOMIC_ACTIVATION as u32,
             ));
         }
         if let Some(blocks) = options.max_nav_age_blocks {
@@ -279,64 +361,17 @@ mod private_action_six_validator_tests {
                 blocks,
             ));
         }
+        for record in &all_keys.validators {
+            write_private_json(
+                &root.join(format!("{}.governance-key.json", record.node_id)),
+                &ValidatorKeyFile {
+                    validators: vec![record.clone()],
+                },
+            );
+        }
         for (slot, (kind, value)) in amendments.into_iter().enumerate() {
             let slot = slot as u64 + 1;
-            let unsigned = root.join(format!("governance-{slot}.unsigned.json"));
-            ratify_governance(RatifyGovernanceOptions {
-                data_dir: primary.clone(),
-                validators: validator_ids.clone(),
-                support: validator_ids.clone(),
-                kind: kind.to_string(),
-                value,
-                activation_height: 0,
-                veto_until_height: 0,
-                paused: false,
-                amendment_file: unsigned.clone(),
-            })
-            .expect("ratify amendment");
-            let authorization_files = all_keys
-                .validators
-                .iter()
-                .map(|record| {
-                    let key_path = root.join(format!("{}.governance-key.json", record.node_id));
-                    write_private_json(
-                        &key_path,
-                        &ValidatorKeyFile {
-                            validators: vec![record.clone()],
-                        },
-                    );
-                    let authorization =
-                        root.join(format!("{}.authorization-{slot}.json", record.node_id));
-                    sign_governance_amendment_authorization(GovernanceAuthorizationSignOptions {
-                        data_dir: primary.clone(),
-                        amendment_file: unsigned.clone(),
-                        validator: record.node_id.clone(),
-                        validator_key_file: key_path,
-                        proposal_slot: slot,
-                        expires_at_height: slot + 8,
-                        authorization_file: authorization.clone(),
-                    })
-                    .expect("sign amendment");
-                    authorization
-                })
-                .collect::<Vec<_>>();
-            let signed = root.join(format!("governance-{slot}.signed.json"));
-            assemble_signed_governance_amendment(GovernanceAmendmentAssembleOptions {
-                data_dir: primary.clone(),
-                amendment_file: unsigned,
-                authorization_files,
-                proposal_slot: slot,
-                output_file: signed.clone(),
-            })
-            .expect("assemble amendment");
-            let governance_batch = root.join(format!("governance-{slot}.batch.json"));
-            create_governance_batch(GovernanceBatchOptions {
-                data_dir: primary.clone(),
-                amendment_file: Some(signed),
-                registry_update_file: None,
-                batch_file: governance_batch.clone(),
-            })
-            .expect("governance batch");
+            let governance_batch = governance_batch(primary, &root, &validator_ids, kind, value, slot);
             let receipts = apply_governance_batch(ApplyBatchOptions {
                 data_dir: primary.clone(),
                 batch_file: governance_batch,
@@ -347,6 +382,13 @@ mod private_action_six_validator_tests {
         }
         assert_eq!(
             store.read_governance().unwrap().shielded_atomic_batch_activation_height(),
+            Some(ATOMIC_ACTIVATION)
+        );
+        assert_eq!(
+            store
+                .read_governance()
+                .unwrap()
+                .asset_orchard_sound_circuits_v1_activation_height(),
             Some(ATOMIC_ACTIVATION)
         );
 
@@ -453,6 +495,8 @@ mod private_action_six_validator_tests {
             chain_id: genesis.chain_id.clone(),
             genesis_hash: postfiat_execution::genesis_hash(&genesis),
             protocol_version: genesis.protocol_version,
+            root_accounts: genesis.root_account_hash.is_some(),
+            account_verification_units: genesis.account_verification_units,
         };
         let setup = postfiat_mempool_dag::build_mixed_transaction_batch_with_assets(
             &domain,
@@ -518,7 +562,7 @@ mod private_action_six_validator_tests {
         let topology_file = root.join("topology.json");
         let (base_port, listeners) = reserve_ports(VALIDATORS);
         write_consensus_v2_topology(TopologyConsensusV2Options {
-            chain_id: CHAIN_ID.to_string(),
+            chain_id: chain_id.to_string(),
             validators: VALIDATORS as u32,
             base_port,
             rpc_base_port: Some(base_port.saturating_add(100)),
@@ -595,7 +639,8 @@ mod private_action_six_validator_tests {
                             asset_orchard_private_egress_verifier_ms: Some(0.0),
                             asset_orchard_private_egress_verifier_breakdown: None,
                         }),
-                        Some(listener),
+                        false,
+                        &mut Some(listener),
                         &shutdown,
                     )
                 }));
@@ -678,7 +723,7 @@ mod private_action_six_validator_tests {
                 asset_id: asset_id.to_string(),
                 amount,
                 fee: 0,
-                note_seed_hex: postfiat_crypto_provider::bytes_to_hex(&[seed; 32]),
+                note_seed_hex: Some(postfiat_crypto_provider::bytes_to_hex(&[seed; 32])),
                 encrypted_output_hex: None,
                 ingress_file: ingress_file.clone(),
                 note_file: self.root.join(format!("note-{seed}.json")),
@@ -822,6 +867,8 @@ mod private_action_six_validator_tests {
                 .header
                 .certificate
                 .votes
+                .legacy()
+                .unwrap()
                 .iter()
                 .filter(|vote| vote.accept)
                 .count()
@@ -832,7 +879,7 @@ mod private_action_six_validator_tests {
     fn six_validators_admit_round_and_receipt_user_proven_ingress() {
         let started = Instant::now();
         let fleet = fleet();
-        assert_eq!(fleet.height(), 3);
+        assert_eq!(fleet.height(), 4);
 
         // Inactive governance: refused at admission, nothing reserved, no state change.
         let early = fleet.ingress_action(0, 5, 31);

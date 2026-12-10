@@ -184,8 +184,14 @@ pub struct SolanaDepositEvidence {
     pub depositor: String,
 }
 
+pub const SOLANA_DEPOSIT_JOURNAL_V1: &[u8; 8] = b"PFSOLDP1";
+pub const SOLANA_DEPOSIT_JOURNAL_V2: &[u8; 8] = b"PFSOLDP2";
+pub const SOLANA_DEPOSIT_JOURNAL_V3: &[u8; 8] = b"PFSOLDP3";
+pub const SOLANA_DEPOSIT_JOURNAL_V3_ANCESTRY: &[u8; 8] = b"PFSOLDP4";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SolanaDepositPublicValues {
+    pub root_recipient_format: bool,
     pub certificate_slot: u64,
     pub validator_set_hash: String,
     pub total_stake: u128,
@@ -199,7 +205,8 @@ impl SolanaDepositPublicValues {
     /// BlockPublicValues::encode and StatePublicValues::encode in order.
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
         const HEADER: usize = 235;
-        const RECEIPT: usize = 156;
+        const LEGACY_RECEIPT: usize = 156;
+        const ROOT_RECEIPT: usize = 168;
         let (header, body) = bytes
             .split_at_checked(HEADER)
             .ok_or("truncated Solana deposit")?;
@@ -207,32 +214,66 @@ impl SolanaDepositPublicValues {
             return Err("invalid Solana deposit domain or finality flag".into());
         }
         let slot = u64::from_le_bytes(header[57..65].try_into().unwrap());
-        let (body, certificate_slot) = match &header[..8] {
-            b"PFSOLDP1" => (body, slot),
-            b"PFSOLDP2" => {
-                let (rows, tail) = body.split_at_checked(body.len().saturating_sub(8))
-                    .ok_or("truncated ancestry journal")?;
-                let tip = u64::from_le_bytes(tail.try_into().map_err(|_| "missing certificate slot")?);
-                if tip <= slot { return Err("invalid Solana descendant slot".into()); }
-                (rows, tip)
-            },
+        let (root_recipient_format, ancestry) = match &header[..8] {
+            b"PFSOLDP1" => (false, false),
+            b"PFSOLDP2" => (false, true),
+            b"PFSOLDP3" => (true, false),
+            b"PFSOLDP4" => (true, true),
             _ => return Err("invalid Solana deposit domain".into()),
+        };
+        let (body, certificate_slot) = if ancestry {
+            let (rows, tail) = body
+                .split_at_checked(body.len().saturating_sub(8))
+                .ok_or("truncated ancestry journal")?;
+            let tip = u64::from_le_bytes(tail.try_into().map_err(|_| "missing certificate slot")?);
+            if tip <= slot {
+                return Err("invalid Solana descendant slot".into());
+            }
+            (rows, tip)
+        } else {
+            (body, slot)
+        };
+        let receipt_len = if root_recipient_format {
+            ROOT_RECEIPT
+        } else {
+            LEGACY_RECEIPT
         };
         let changed = u32::from_le_bytes(header[227..231].try_into().unwrap());
         let count = u32::from_le_bytes(header[231..235].try_into().unwrap());
         if count == 0
             || count > changed
-            || body.len() % RECEIPT != 0
-            || body.len() / RECEIPT != count as usize
+            || body.len() % receipt_len != 0
+            || body.len() / receipt_len != count as usize
         {
             return Err("invalid Solana deposit receipt count".into());
         }
         let block_id = bytes_to_lower_hex(&header[65..97]);
         let program_id = bytes_to_lower_hex(&header[163..195]);
         let receipts = body
-            .chunks_exact(RECEIPT)
+            .chunks_exact(receipt_len)
             .map(|row| {
-                let amount_atoms = u64::from_le_bytes(row[84..92].try_into().unwrap());
+                let (recipient, amount_atoms, nonce, depositor) = if root_recipient_format {
+                    let recipient = format!("pf{}", bytes_to_lower_hex(&row[64..96]));
+                    if !root_accounts::RootAddress::is_canonical(&recipient) {
+                        return Err("invalid Solana root recipient address".to_string());
+                    }
+                    let amount_atoms = u64::from_le_bytes(row[96..104].try_into().unwrap());
+                    (
+                        recipient,
+                        amount_atoms,
+                        bytes_to_lower_hex(&row[104..136]),
+                        bytes_to_lower_hex(&row[136..]),
+                    )
+                } else {
+                    // Legacy v1/v2 20-byte recipient format retained for historical replay.
+                    let amount_atoms = u64::from_le_bytes(row[84..92].try_into().unwrap());
+                    (
+                        format!("pf{}", bytes_to_lower_hex(&row[64..84])),
+                        amount_atoms,
+                        bytes_to_lower_hex(&row[92..124]),
+                        bytes_to_lower_hex(&row[124..]),
+                    )
+                };
                 if amount_atoms == 0 {
                     return Err("zero Solana deposit".to_string());
                 }
@@ -242,14 +283,15 @@ impl SolanaDepositPublicValues {
                     block_id: block_id.clone(),
                     deposit_id: bytes_to_lower_hex(&row[..32]),
                     receipt_address: bytes_to_lower_hex(&row[32..64]),
-                    recipient: format!("pf{}", bytes_to_lower_hex(&row[64..84])),
+                    recipient,
                     amount_atoms,
-                    nonce: bytes_to_lower_hex(&row[92..124]),
-                    depositor: bytes_to_lower_hex(&row[124..]),
+                    nonce,
+                    depositor,
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
+            root_recipient_format,
             certificate_slot,
             validator_set_hash: bytes_to_lower_hex(&header[8..40]),
             total_stake: u128::from_le_bytes(header[40..56].try_into().unwrap()),
@@ -263,7 +305,9 @@ impl SolanaDepositPublicValues {
 impl SolanaDepositEvidence {
     pub fn validate(&self) -> Result<(), String> {
         solana_hash("deposit program", &self.program_id)?;
-        validate_postfiat_address("Solana deposit recipient", &self.recipient)?;
+        if !root_accounts::RootAddress::is_canonical(&self.recipient) {
+            validate_postfiat_address("Solana deposit recipient", &self.recipient)?;
+        }
         for (field, value) in [
             ("block ID", &self.block_id),
             ("receipt address", &self.receipt_address),

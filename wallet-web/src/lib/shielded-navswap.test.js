@@ -4,14 +4,18 @@ import test from 'node:test';
 
 import {
   assertNoShieldedPrivateMaterial,
+  assetOrchardIngressRecipientKey,
   buildAssetOrchardIngressPayload,
+  orchardIngressBindingActivationHeightFromStatus,
   deriveShieldedNoteVaultKey,
   LocalAssetOrchardProverClient,
   normalizeLocalProverReadiness,
+  normalizeShieldedCapabilitiesEnvelope,
   normalizeShieldedNavswapCapability,
   normalizeShieldedNavswapQuote,
   openShieldedNoteVault,
   reconcileShieldedNotes,
+  resolveAssetOrchardSoundCircuitsState,
   sealShieldedNoteVault,
   shieldedPrivateEgressDisclosureFields,
   shieldedPrivateEgressDisclosureHash,
@@ -19,9 +23,13 @@ import {
   verifyAssetOrchardPrivateEgressJson,
   verifyAssetOrchardSwapActionJson,
   ASSET_ORCHARD_PRIVATE_EGRESS_ACTION_SCHEMA,
+  ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER,
+  ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1,
   ASSET_ORCHARD_PRIVATE_EGRESS_FILE_SCHEMA,
   ASSET_ORCHARD_POOL_ID,
   ASSET_ORCHARD_SWAP_ACTION_SCHEMA,
+  ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER,
+  ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1,
   SHIELDED_NAVSWAP_EGRESS_POLICY_ID,
   SHIELDED_NAVSWAP_ROUTE,
 } from './shielded-navswap.js';
@@ -333,7 +341,7 @@ test('private egress verifier permits public proof fields and rejects note openi
       policy_id: SHIELDED_NAVSWAP_EGRESS_POLICY_ID,
       disclosure_hash: '11'.repeat(32),
       proof_system_id: 'postfiat.privacy.asset-orchard-halo2.v1',
-      circuit_id: 'asset_orchard.private_egress.v1',
+      circuit_id: 'asset_orchard.private_egress.v3',
       pool_domain: '22'.repeat(32),
       anchor: '33'.repeat(32),
       nullifier: '44'.repeat(32),
@@ -364,6 +372,86 @@ test('private egress verifier permits public proof fields and rejects note openi
   );
 });
 
+const warmProver = {
+  local_only: true, ready: true, circuit_id: 'swap', k: 15, params_hash: 'p', vk_hash: 'v',
+};
+const preCutoverCircuits = {
+  effective_height: 2264, next_height: 2263, active_at_next_height: false,
+  swap_circuit_id: ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER,
+  private_egress_circuit_id: ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER,
+  private_primary_circuit_id: ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER,
+};
+
+test('upgraded local prover readiness checks the configured authenticated gateway', async () => {
+  const capabilitiesUrl = 'https://gateway.example/api/navswap/capabilities';
+  const calls = [];
+  let blockHeight = 2265;
+  const client = new LocalAssetOrchardProverClient({
+    capabilitiesUrl, proxyAuthToken: 'test-session',
+    fetchImpl: async (url, options) => {
+      calls.push([url, options.headers.Authorization]);
+      const payload = url === capabilitiesUrl
+        ? {chain_status: {block_height: blockHeight, asset_orchard_sound_circuits_v1_activation_height: 2264}}
+        : {...warmProver, sound_circuits: preCutoverCircuits};
+      return {ok: true, json: async () => payload};
+    },
+  });
+  assert.equal((await client.readiness()).ready, false);
+  assert.deepEqual(calls, [
+    ['http://127.0.0.1:8789/asset-orchard/readiness', undefined],
+    [capabilitiesUrl, 'Bearer test-session'],
+  ]);
+  blockHeight = 2262;
+  assert.equal((await client.readiness()).ready, true);
+});
+
+test('missing or failed chain status leaves an upgraded prover unverified', () => {
+  const prover = {...warmProver, sound_circuits: preCutoverCircuits};
+  for (const chain_status of [undefined, null, {ok: false, block_height: 2262}]) {
+    const direct = normalizeLocalProverReadiness(prover, chain_status);
+    const caps = normalizeShieldedCapabilitiesEnvelope({
+      chain_status, routes: {[SHIELDED_NAVSWAP_ROUTE]: {local_prover: prover}},
+    });
+    for (const result of [direct, caps.routes[SHIELDED_NAVSWAP_ROUTE].local_prover]) {
+      assert.equal(result.ready, false);
+      assert.equal(result.status, 'chain_status_unavailable');
+    }
+  }
+});
+
+test('upgraded local prover must report all circuit IDs without an error', () => {
+  const chainStatus = {block_height: 2262, asset_orchard_sound_circuits_v1_activation_height: 2264};
+  for (const key of ['error', 'swap_circuit_id', 'private_egress_circuit_id', 'private_primary_circuit_id']) {
+    const circuits = {...preCutoverCircuits};
+    if (key === 'error') circuits.error = '';
+    else delete circuits[key];
+    assert.equal(normalizeLocalProverReadiness({...warmProver, sound_circuits: circuits}, chainStatus).ready, false, key);
+  }
+});
+
+test('prover mirror and RPC may differ by a block within the same generation', () => {
+  const sound_circuits = {
+    effective_height: 12, next_height: 13, active_at_next_height: true,
+    swap_circuit_id: ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1,
+    private_egress_circuit_id: ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1,
+    private_primary_circuit_id: ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1,
+  };
+  for (const [block_height, ready] of [[13,true],[11,true],[10,false]]) {
+    const chainStatus = {block_height, asset_orchard_sound_circuits_v1_activation_height: 12};
+    assert.equal(normalizeLocalProverReadiness({...warmProver, sound_circuits}, chainStatus).ready, ready);
+  }
+});
+
+test('legacy local prover readiness obtains missing chain context from wallet capabilities', async () => {
+  const client = new LocalAssetOrchardProverClient({fetchImpl: async url => ({
+    ok: true, json: async () => url === '/api/navswap/capabilities'
+      ? {chain_status: {block_height: 10}}
+      : {ready: true, local_only: true, circuit_id: 'swap', k: 15, prover_warm: {circuits: {swap: {params_hash: 'p', vk_hash: 'v'}}}},
+  })});
+  assert.equal((await client.readiness()).ready, true);
+  assert.equal((await client.readiness({block_height: 10, asset_orchard_sound_circuits_v1_activation_height: 11})).ready, false);
+});
+
 test('local prover readiness requires local-only K=15 hashes', () => {
   assert.deepEqual(
     normalizeLocalProverReadiness({
@@ -374,16 +462,25 @@ test('local prover readiness requires local-only K=15 hashes', () => {
       k: 15,
       params_hash: 'a'.repeat(96),
       vk_hash: 'b'.repeat(96),
-    }).missing,
+    }, { block_height: 10 }).missing,
     [],
   );
+  for (const activation of [11, 15]) {
+    const chainStatus = { block_height: 10, asset_orchard_sound_circuits_v1_activation_height: activation };
+    const result = normalizeLocalProverReadiness({
+      local_only: true, ready: true, circuit_id: 'asset-orchard-swap-v1', k: 15,
+      params_hash: 'params', vk_hash: 'vk', sound_circuits: null,
+    }, chainStatus);
+    assert.equal(result.ready, false);
+    assert.deepEqual(result.missing, ['sound_circuits']);
+  }
   const bad = normalizeLocalProverReadiness({
     local_only: false,
     ready: true,
     circuit_id: 'asset-orchard-swap-v1',
     k: 14,
     params_hash: 'a'.repeat(96),
-  });
+  }, { block_height: 10 });
   assert.equal(bad.ready, false);
   assert.deepEqual(bad.missing, ['k=15', 'vk_hash', 'local_only']);
 });
@@ -487,7 +584,7 @@ test('local Asset-Orchard prover client is loopback-only and verifies returned a
     chain_id: 'postfiat-wan-devnet',
     genesis_hash: 'genesis',
     pool_id: ASSET_ORCHARD_POOL_ID,
-    circuit_id: 'asset-orchard-swap-v1',
+    circuit_id: ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER,
     anchor: 'anchor-1',
     nullifiers: ['nf1', 'nf2'],
     output_commitments: ['cm1', 'cm2'],
@@ -502,11 +599,20 @@ test('local Asset-Orchard prover client is loopback-only and verifies returned a
       return {
         ok: true,
         async json() {
-          return { ok: true, action };
+          return { ok: true, action, readiness: {ready: true, local_only: true, circuit_id: 'swap', k: 15, params_hash: 'p', vk_hash: 'v'} };
         },
       };
     },
   });
+  await assert.rejects(
+    () => client.buildSwapAction({
+      route: SHIELDED_NAVSWAP_ROUTE,
+      note_refs: ['note-local-ref-1', 'note-local-ref-2'],
+      quote_commitment: 'quote-commitment',
+    }),
+    /requires a valid blockHeight or nextHeight/i,
+  );
+  assert.equal(calls.length, 0, 'buildSwapAction must fail closed before calling prover when status is missing');
   const result = await client.buildSwapAction({
     route: SHIELDED_NAVSWAP_ROUTE,
     note_refs: ['note-local-ref-1', 'note-local-ref-2'],
@@ -518,8 +624,10 @@ test('local Asset-Orchard prover client is loopback-only and verifies returned a
     anchor: 'anchor-1',
     nullifier_count: 2,
     output_count: 2,
+    blockHeight: 10, activationHeight: null,
   });
   assert.equal(result.ok, true);
+  assert.equal(result.readiness.ready, true);
   assert.equal(calls[0].url, 'http://127.0.0.1:8789/asset-orchard/swap-actions');
   assert.equal(calls[0].options.method, 'POST');
   assert.deepEqual(JSON.parse(calls[0].options.body).note_refs, ['note-local-ref-1', 'note-local-ref-2']);
@@ -533,7 +641,7 @@ test('local Asset-Orchard prover client is loopback-only and verifies returned a
   );
 });
 
-test('Asset-Orchard ingress helpers build public payload without spend material', () => {
+test('Asset-Orchard ingress helpers gate commitment_opening on chain status and enforce seed freshness', async () => {
   const walletNote = {
     schema: 'postfiat-asset-orchard-wallet-note-v1',
     pool_id: ASSET_ORCHARD_POOL_ID,
@@ -568,23 +676,305 @@ test('Asset-Orchard ingress helpers build public payload without spend material'
     },
     signature_hex: '77',
   };
+  const ciphertext = `5046414f454e4331${'00'.repeat(64)}`;
+
+  // Omitting all status/readiness/height arguments fails closed (explicit null means unset).
+  assert.throws(
+    () => buildAssetOrchardIngressPayload({
+      signedBurnTransaction: signedBurn,
+      assetId: 'aa'.repeat(48),
+      amountAtoms: '7',
+      walletNote,
+      encryptedOutput: ciphertext,
+    }),
+    /requires chainStatus, privateReadiness, or orchardIngressBindingActivationHeight/i,
+  );
+  for (const explicitUnset of [
+    { chainStatus: null },
+    { privateReadiness: null },
+    { orchardIngressBindingActivationHeight: null },
+  ]) {
+    const unsetExplicitPayload = buildAssetOrchardIngressPayload({
+      signedBurnTransaction: signedBurn,
+      assetId: 'aa'.repeat(48),
+      amountAtoms: '7',
+      walletNote,
+      encryptedOutput: ciphertext,
+      ...explicitUnset,
+    });
+    assert.equal(Object.hasOwn(unsetExplicitPayload, 'commitment_opening'), false);
+  }
+
+  // Rollout step 1 (height unset): builder MUST NOT attach commitment_opening.
+  for (const unsetStatus of [
+    null,
+    {},
+    { orchard_ingress_binding_v1_activation_height: null },
+    { result: { orchard_ingress_binding_v1_activation_height: null } },
+    { orchard_ingress_binding: { effective_height: null, active_at_next_height: false } },
+  ]) {
+    assert.equal(orchardIngressBindingActivationHeightFromStatus(unsetStatus), null);
+    const unsetPayload = buildAssetOrchardIngressPayload({
+      signedBurnTransaction: signedBurn,
+      assetId: 'aa'.repeat(48),
+      amountAtoms: '7',
+      walletNote,
+      encryptedOutput: ciphertext,
+      chainStatus: unsetStatus,
+    });
+    assert.equal(Object.hasOwn(unsetPayload, 'commitment_opening'), false);
+    assert.doesNotThrow(() => assertNoShieldedPrivateMaterial({ ingress_payload: unsetPayload }));
+  }
+
+  // Rollout step 4 (height set in status or private_readiness): builder attaches exact 5-field commitment_opening.
+  assert.equal(
+    orchardIngressBindingActivationHeightFromStatus({ result: { orchard_ingress_binding_v1_activation_height: 500 } }),
+    500,
+  );
+  assert.equal(
+    orchardIngressBindingActivationHeightFromStatus({ orchard_ingress_binding: { effective_height: 500, active_at_next_height: false } }),
+    500,
+  );
+  assert.throws(
+    () => orchardIngressBindingActivationHeightFromStatus({ orchard_ingress_binding_v1_activation_height: 0 }),
+    /positive safe integer/i,
+  );
+  // Error envelopes ({ ok: false, ... }) from rpc.status() or failed preflight must fail closed, never read as unset.
+  for (const failedEnvelope of [
+    { ok: false, error: { code: 'status_unavailable', message: 'validator status RPC unavailable' } },
+    { ok: false, code: 'shielded_ingress_status_unavailable', message: 'Could not read chain status' },
+    { ok: false, orchard_ingress_binding_v1_activation_height: 500 },
+    { ok: false, result: { orchard_ingress_binding_v1_activation_height: null } },
+    { result: { ok: false, code: 'status_unavailable' } },
+  ]) {
+    assert.throws(
+      () => orchardIngressBindingActivationHeightFromStatus(failedEnvelope),
+      /ok=false/i,
+    );
+    assert.throws(
+      () => buildAssetOrchardIngressPayload({
+        signedBurnTransaction: signedBurn,
+        assetId: 'aa'.repeat(48),
+        amountAtoms: '7',
+        walletNote,
+        encryptedOutput: ciphertext,
+        chainStatus: failedEnvelope,
+      }),
+      /ok=false/i,
+    );
+    assert.throws(
+      () => buildAssetOrchardIngressPayload({
+        signedBurnTransaction: signedBurn,
+        assetId: 'aa'.repeat(48),
+        amountAtoms: '7',
+        walletNote,
+        encryptedOutput: ciphertext,
+        privateReadiness: failedEnvelope,
+      }),
+      /ok=false/i,
+    );
+  }
 
   const payload = buildAssetOrchardIngressPayload({
     signedBurnTransaction: signedBurn,
     assetId: 'aa'.repeat(48),
     amountAtoms: '7',
     walletNote,
-    encryptedOutput: `5046414f454e4331${'00'.repeat(64)}`,
+    encryptedOutput: ciphertext,
+    chainStatus: { orchard_ingress_binding_v1_activation_height: 500, orchard_ingress_binding_v1_active: false },
   });
 
   assert.equal(payload.pool_id, ASSET_ORCHARD_POOL_ID);
   assert.equal(payload.output_commitment, 'bb'.repeat(32));
-  assert.equal(payload.encrypted_output, `5046414f454e4331${'00'.repeat(64)}`);
+  assert.equal(payload.encrypted_output, ciphertext);
+  assert.deepEqual(payload.commitment_opening, {
+    g_d: '22'.repeat(32),
+    pk_d: '33'.repeat(32),
+    rho: '44'.repeat(32),
+    psi: '55'.repeat(32),
+    rcm: '66'.repeat(32),
+  });
   assert.equal(Object.hasOwn(payload, 'note'), false);
-  for (const privateField of ['value', 'rho', 'psi', 'rcm', 'diversifier', 'g_d', 'pk_d']) {
+  for (const privateField of ['value', 'rho', 'psi', 'rcm', 'diversifier', 'g_d', 'pk_d', 'nk', 'rivk', 'rseed', 'spend_auth_signing_key']) {
     assert.equal(Object.hasOwn(payload, privateField), false);
   }
+  for (const secretField of ['diversifier', 'nk', 'rivk', 'rseed', 'spend_auth_signing_key']) {
+    assert.equal(Object.hasOwn(payload.commitment_opening, secretField), false);
+  }
   assert.equal(JSON.stringify(payload).includes('local-only-secret'), false);
+
+  // Narrowed private-material guard: default (non-ingress) rejects commitment_opening;
+  // ingress option accepts exact 5-field 64-hex on ingress_payload only.
+  assert.throws(
+    () => assertNoShieldedPrivateMaterial({ ingress_payload: payload }),
+    /forbidden private wallet material/,
+  );
+  assert.doesNotThrow(
+    () => assertNoShieldedPrivateMaterial({ ingress_payload: payload }, 'shielded NAVSwap request', {
+      allowIngressCommitmentOpening: true,
+    }),
+  );
+  assert.throws(
+    () => assertNoShieldedPrivateMaterial(
+      { swap_request: { commitment_opening: payload.commitment_opening } },
+      'shielded NAVSwap request',
+      { allowIngressCommitmentOpening: true },
+    ),
+    /forbidden private wallet material/,
+  );
+  assert.throws(
+    () => assertNoShieldedPrivateMaterial(
+      {
+        ingress_payload: {
+          ...payload,
+          commitment_opening: { ...payload.commitment_opening, g_d: 'not-64-hex' },
+        },
+      },
+      'shielded NAVSwap request',
+      { allowIngressCommitmentOpening: true },
+    ),
+    /forbidden private wallet material/,
+  );
+  assert.throws(
+    () => assertNoShieldedPrivateMaterial(
+      {
+        ingress_payload: {
+          ...payload,
+          commitment_opening: { ...payload.commitment_opening, nk: '07'.repeat(32) },
+        },
+      },
+      'shielded NAVSwap request',
+      { allowIngressCommitmentOpening: true },
+    ),
+    /forbidden private wallet material/,
+  );
+
+  // Missing, malformed, or non-string commitment_opening values fail closed when height is set.
+  assert.throws(
+    () => buildAssetOrchardIngressPayload({
+      signedBurnTransaction: signedBurn,
+      assetId: 'aa'.repeat(48),
+      amountAtoms: '7',
+      walletNote: { output_commitment: 'bb'.repeat(32) },
+      encryptedOutput: ciphertext,
+      privateReadiness: { orchard_ingress_binding: { effective_height: 500, active_at_next_height: false } },
+    }),
+    /commitment opening is required/i,
+  );
+  assert.throws(
+    () => buildAssetOrchardIngressPayload({
+      signedBurnTransaction: signedBurn,
+      assetId: 'aa'.repeat(48),
+      amountAtoms: '7',
+      walletNote: {
+        ...walletNote,
+        note: { ...walletNote.note, rcm: 'not-hex' },
+      },
+      encryptedOutput: ciphertext,
+      orchardIngressBindingActivationHeight: 500,
+    }),
+    /commitment opening rcm is invalid/i,
+  );
+  assert.throws(
+    () => buildAssetOrchardIngressPayload({
+      signedBurnTransaction: signedBurn,
+      assetId: 'aa'.repeat(48),
+      amountAtoms: '7',
+      walletNote: {
+        ...walletNote,
+        note: { ...walletNote.note, g_d: ['22'.repeat(32)] },
+      },
+      encryptedOutput: ciphertext,
+      orchardIngressBindingActivationHeight: 500,
+    }),
+    /commitment opening g_d is invalid/i,
+  );
+
+  // Seed / (g_d, pk_d) reuse is refused by the builder and LocalAssetOrchardProverClient.
+  const seenNoteSeeds = new Set();
+  assert.equal(assetOrchardIngressRecipientKey(walletNote), `${'22'.repeat(32)}:${'33'.repeat(32)}`);
+  buildAssetOrchardIngressPayload({
+    signedBurnTransaction: signedBurn,
+    assetId: 'aa'.repeat(48),
+    amountAtoms: '7',
+    walletNote,
+    encryptedOutput: ciphertext,
+    orchardIngressBindingActivationHeight: 500,
+    seenNoteSeeds,
+    noteSeedHex: 'ab'.repeat(32),
+  });
+  assert.throws(
+    () => buildAssetOrchardIngressPayload({
+      signedBurnTransaction: signedBurn,
+      assetId: 'aa'.repeat(48),
+      amountAtoms: '7',
+      walletNote,
+      encryptedOutput: ciphertext,
+      orchardIngressBindingActivationHeight: 500,
+      seenNoteSeeds,
+    }),
+    (err) => err.code === 'asset_orchard_ingress_reused_note_seed',
+  );
+  assert.throws(
+    () => buildAssetOrchardIngressPayload({
+      signedBurnTransaction: signedBurn,
+      assetId: 'aa'.repeat(48),
+      amountAtoms: '7',
+      walletNote,
+      encryptedOutput: ciphertext,
+      orchardIngressBindingActivationHeight: 500,
+      existingNotes: [walletNote],
+    }),
+    (err) => err.code === 'asset_orchard_ingress_reused_note_seed',
+  );
+
+  const seenArray = [];
+  buildAssetOrchardIngressPayload({
+    signedBurnTransaction: signedBurn,
+    assetId: 'aa'.repeat(48),
+    amountAtoms: '7',
+    walletNote,
+    encryptedOutput: ciphertext,
+    orchardIngressBindingActivationHeight: 500,
+    seenNoteSeeds: seenArray,
+    noteSeedHex: 'cd'.repeat(32),
+  });
+  assert.throws(
+    () => buildAssetOrchardIngressPayload({
+      signedBurnTransaction: signedBurn,
+      assetId: 'aa'.repeat(48),
+      amountAtoms: '7',
+      walletNote,
+      encryptedOutput: ciphertext,
+      orchardIngressBindingActivationHeight: 500,
+      seenNoteSeeds: seenArray,
+    }),
+    (err) => err.code === 'asset_orchard_ingress_reused_note_seed',
+  );
+
+  const proverClient = new LocalAssetOrchardProverClient({
+    baseUrl: 'http://127.0.0.1:8789',
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      async json() {
+        return { ok: true, wallet_note: walletNote, encrypted_output: ciphertext };
+      },
+    }),
+  });
+  await assert.rejects(
+    () => proverClient.buildIngressNote({
+      asset_id: 'aa'.repeat(48),
+      amount_atoms: '7',
+      note_seed_hex: 'ab'.repeat(32),
+    }),
+    /forbidden private wallet material/i,
+  );
+  await proverClient.buildIngressNote({ asset_id: 'aa'.repeat(48), amount_atoms: '7' });
+  await assert.rejects(
+    () => proverClient.buildIngressNote({ asset_id: 'aa'.repeat(48), amount_atoms: '7' }),
+    (err) => err.code === 'asset_orchard_ingress_reused_note_seed',
+  );
 
   assert.throws(
     () => buildAssetOrchardIngressPayload({
@@ -592,6 +982,7 @@ test('Asset-Orchard ingress helpers build public payload without spend material'
       assetId: 'aa'.repeat(48),
       amountAtoms: '7',
       walletNote,
+      chainStatus: null,
     }),
     /encrypted output is required/i,
   );
@@ -602,7 +993,262 @@ test('Asset-Orchard ingress helpers build public payload without spend material'
       amountAtoms: '7',
       walletNote,
       encryptedOutput: '00'.repeat(72),
+      chainStatus: null,
     }),
     /PFAOENC1/i,
   );
+});
+
+test('sound-circuits height cutover selects pre-cutover circuits before H and sound v1 from H on', () => {
+  // Unset activation height -> pre-cutover v4/v2.
+  const unset = resolveAssetOrchardSoundCircuitsState({
+    chainStatus: { block_height: 10 },
+  });
+  assert.equal(unset.active, false);
+  assert.equal(unset.activation_height, null);
+  assert.equal(unset.next_height, 11);
+  assert.equal(unset.swap_circuit_id, ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER);
+  assert.equal(unset.private_egress_circuit_id, ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER);
+  assert.equal(unset.private_primary_circuit_id, ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER);
+
+  // Before H=12 (tip 10 => next block 11 < 12) -> pre-cutover v4/v2.
+  const before = resolveAssetOrchardSoundCircuitsState({
+    chainStatus: {
+      block_height: 10,
+      asset_orchard_sound_circuits_v1_activation_height: 12,
+      asset_orchard_sound_circuits_v1_active: false,
+    },
+  });
+  assert.equal(before.active, false);
+  assert.equal(before.swap_circuit_id, ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER);
+  assert.equal(before.private_egress_circuit_id, ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER);
+
+  // At H=12 (tip 11 => next block 12 >= 12): finalized tip active flag is false,
+  // while next_height=12 selects sound v5/v3 circuits.
+  const atHeight = resolveAssetOrchardSoundCircuitsState({
+    chainStatus: {
+      block_height: 11,
+      asset_orchard_sound_circuits_v1_activation_height: 12,
+      asset_orchard_sound_circuits_v1_active: false,
+    },
+  });
+  assert.equal(atHeight.active, true);
+  assert.equal(atHeight.swap_circuit_id, ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1);
+  assert.equal(atHeight.private_egress_circuit_id, ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1);
+
+  // Finalized tip at H=12 (block_height 12 >= 12): status active is true and next_height 13 selects v5/v3.
+  const finalizedAtHeight = resolveAssetOrchardSoundCircuitsState({
+    chainStatus: {
+      block_height: 12,
+      asset_orchard_sound_circuits_v1_activation_height: 12,
+      asset_orchard_sound_circuits_v1_active: true,
+    },
+  });
+  assert.equal(finalizedAtHeight.active, true);
+  assert.equal(finalizedAtHeight.swap_circuit_id, ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1);
+
+  // After H=12 (via private_readiness) -> sound v5/v3.
+  const after = resolveAssetOrchardSoundCircuitsState({
+    privateReadiness: {
+      finalized_height: 15,
+      next_height: 16,
+      sound_circuits: { effective_height: 12, active_at_next_height: true },
+    },
+  });
+  assert.equal(after.active, true);
+  assert.equal(after.swap_circuit_id, ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1);
+  assert.equal(after.private_egress_circuit_id, ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1);
+
+  // Fail closed on missing, empty, malformed, non-plain-object, error, or split-brain status.
+  for (const badInput of [
+    undefined,
+    null,
+    'bad',
+    [],
+    {},
+    { chainStatus: {} },
+    { chainStatus: 'bad' },
+    { chainStatus: [] },
+    { chainStatus: { ok: false, block_height: 10 } },
+    { privateReadiness: 'bad' },
+    { privateReadiness: [] },
+    { privateReadiness: { ok: false, finalized_height: 10 } },
+    { soundCircuits: 'bad' },
+    { soundCircuits: [] },
+    { soundCircuits: { effective_height: null, next_height: null, active_at_next_height: false } },
+    { soundCircuits: { effective_height: null, next_height: null, active_at_next_height: null, error: 'InvalidData' } },
+    { chainStatus: { block_height: '' } },
+    { chainStatus: { block_height: ['10'] } },
+    { chainStatus: { block_height: 10, asset_orchard_sound_circuits_v1_activation_height: '' } },
+    { chainStatus: { block_height: 10, asset_orchard_sound_circuits_v1_activation_height: ['12'] } },
+    {
+      chainStatus: { block_height: 10, asset_orchard_sound_circuits_v1_activation_height: 12, asset_orchard_sound_circuits_v1_active: true },
+    },
+    {
+      chainStatus: { block_height: 11, asset_orchard_sound_circuits_v1_activation_height: 12, asset_orchard_sound_circuits_v1_active: true },
+    },
+    {
+      chainStatus: { block_height: 12, asset_orchard_sound_circuits_v1_activation_height: 12, asset_orchard_sound_circuits_v1_active: false },
+    },
+    {
+      chainStatus: { block_height: 10, asset_orchard_sound_circuits_v1_activation_height: 12 },
+      soundCircuits: { effective_height: null, next_height: 11, active_at_next_height: false },
+    },
+    {
+      chainStatus: { block_height: 15, asset_orchard_sound_circuits_v1_activation_height: 12, asset_orchard_sound_circuits_v1_active: true },
+      soundCircuits: { effective_height: 12, next_height: 16, active_at_next_height: false },
+    },
+    {
+      soundCircuits: { next_height: 11, effective_height: 12, active_at_next_height: false },
+      privateReadiness: {
+        finalized_height: 10,
+        next_height: 11,
+        sound_circuits: { effective_height: 12, active_at_next_height: false, error: 'NotFound' },
+      },
+    },
+    {
+      nextHeight: 15,
+      privateReadiness: {
+        next_height: 11,
+        sound_circuits: { effective_height: 12, active_at_next_height: false },
+      },
+    },
+    {
+      nextHeight: 15,
+      soundCircuits: { next_height: 11, effective_height: 12, active_at_next_height: false },
+    },
+    {
+      soundCircuits: { next_height: 11, effective_height: 12, active_at_next_height: false },
+      privateReadiness: {
+        sound_circuits: { next_height: 13, effective_height: 12, active_at_next_height: false },
+      },
+    },
+  ]) {
+    assert.throws(
+      () => resolveAssetOrchardSoundCircuitsState(badInput),
+      `expected fail-closed throw for ${JSON.stringify(badInput)}`,
+    );
+  }
+
+  // Swap & private-egress verifiers enforce expected circuit_id before, at, and after H.
+  const baseSwap = {
+    schema: ASSET_ORCHARD_SWAP_ACTION_SCHEMA,
+    pool_id: ASSET_ORCHARD_POOL_ID,
+    anchor: 'anchor-1',
+    nullifiers: ['nf1', 'nf2'],
+    output_commitments: ['cm1', 'cm2'],
+    accounting_inputs: [{ output_commitment: 'ai1' }, { output_commitment: 'ai2' }],
+    accounting_outputs: [{ output_commitment: 'ao1' }, { output_commitment: 'ao2' }],
+    proof: 'proof-bytes',
+  };
+  const baseEgress = {
+    schema: ASSET_ORCHARD_PRIVATE_EGRESS_FILE_SCHEMA,
+    payload: {
+      version: 1,
+      schema: ASSET_ORCHARD_PRIVATE_EGRESS_ACTION_SCHEMA,
+      pool_id: ASSET_ORCHARD_POOL_ID,
+      to: 'pf124071fd53a12ca4556b7aa1f5ec98b585e73468',
+      asset_id: 'aa'.repeat(48),
+      amount: 2000,
+      fee: 0,
+      policy_id: SHIELDED_NAVSWAP_EGRESS_POLICY_ID,
+      disclosure_hash: '11'.repeat(32),
+      anchor: '33'.repeat(32),
+      nullifier: '44'.repeat(32),
+      exit_binding_hash: '66'.repeat(64),
+      proof: '77'.repeat(64),
+    },
+  };
+
+  for (const [label, ctx, expectedSwap, wrongSwap, expectedEgress, wrongEgress] of [
+    [
+      'unset',
+      { chainStatus: { block_height: 10 } },
+      ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER,
+      ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1,
+      ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER,
+      ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1,
+    ],
+    [
+      'before',
+      { chainStatus: { block_height: 10, asset_orchard_sound_circuits_v1_activation_height: 12 } },
+      ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER,
+      ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1,
+      ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER,
+      ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1,
+    ],
+    [
+      'at',
+      { chainStatus: { block_height: 11, asset_orchard_sound_circuits_v1_activation_height: 12 } },
+      ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1,
+      ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER,
+      ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1,
+      ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER,
+    ],
+    [
+      'after',
+      { chainStatus: { block_height: 20, asset_orchard_sound_circuits_v1_activation_height: 12 } },
+      ASSET_ORCHARD_SWAP_CIRCUIT_ID_SOUND_V1,
+      ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER,
+      ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_SOUND_V1,
+      ASSET_ORCHARD_PRIVATE_EGRESS_CIRCUIT_ID_PRE_CUTOVER,
+    ],
+  ]) {
+    const swapOk = verifyAssetOrchardSwapActionJson({ ...baseSwap, circuit_id: expectedSwap }, ctx);
+    assert.equal(swapOk.circuit_id, expectedSwap, `${label}: swap circuit_id`);
+    assert.throws(
+      () => verifyAssetOrchardSwapActionJson({ ...baseSwap, circuit_id: wrongSwap }, ctx),
+      /circuit_id mismatch/,
+      `${label}: wrong swap circuit_id must fail`,
+    );
+
+    const egressOk = verifyAssetOrchardPrivateEgressJson(
+      { ...baseEgress, payload: { ...baseEgress.payload, circuit_id: expectedEgress } },
+      ctx,
+    );
+    assert.equal(egressOk.circuit_id, expectedEgress, `${label}: egress circuit_id`);
+    assert.throws(
+      () => verifyAssetOrchardPrivateEgressJson(
+        { ...baseEgress, payload: { ...baseEgress.payload, circuit_id: wrongEgress } },
+        ctx,
+      ),
+      /circuit_id mismatch/,
+      `${label}: wrong egress circuit_id must fail`,
+    );
+  }
+
+  // normalizeLocalProverReadiness surfaces sound_circuits metadata.
+  const readiness = normalizeLocalProverReadiness({
+    local_only: true,
+    ready: true,
+    pool_id: ASSET_ORCHARD_POOL_ID,
+    circuit_id: 'asset-orchard-swap-v1',
+    k: 15,
+    params_hash: 'a'.repeat(96),
+    vk_hash: 'b'.repeat(96),
+    sound_circuits: {...preCutoverCircuits, effective_height: 12, next_height: 11},
+  }, {block_height: 10, asset_orchard_sound_circuits_v1_activation_height: 12});
+  assert.equal(readiness.sound_circuits.activation_height, 12);
+  assert.equal(readiness.sound_circuits.active, false);
+  assert.equal(readiness.sound_circuits.swap_circuit_id, ASSET_ORCHARD_SWAP_CIRCUIT_ID_PRE_CUTOVER);
+
+  // normalizeLocalProverReadiness fails closed when sound_circuits reports an error or malformed state.
+  const badReadiness = normalizeLocalProverReadiness({
+    local_only: true,
+    ready: true,
+    pool_id: ASSET_ORCHARD_POOL_ID,
+    circuit_id: 'asset-orchard-swap-v1',
+    k: 15,
+    params_hash: 'a'.repeat(96),
+    vk_hash: 'b'.repeat(96),
+    sound_circuits: {
+      effective_height: null,
+      next_height: null,
+      active_at_next_height: null,
+      error: 'InvalidData',
+    },
+  }, {block_height: 10});
+  assert.equal(badReadiness.ready, false);
+  assert.equal(badReadiness.sound_circuits, null);
+  assert.ok(badReadiness.missing.includes('sound_circuits'));
 });

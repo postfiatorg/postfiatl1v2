@@ -102,20 +102,24 @@ pub struct AtomicSwapTargetBatchOptions {
 }
 
 fn atomic_swap_quote_placeholder(
+    genesis: &Genesis,
     unsigned: UnsignedAtomicSwapTransaction,
 ) -> SignedAtomicSwapTransaction {
-    let placeholder_public_key = "00".repeat(ML_DSA_65_PUBLIC_KEY_BYTES);
-    let placeholder_signature = "00".repeat(ML_DSA_65_SIGNATURE_BYTES);
+    let scheme = genesis.account_signature_scheme(false);
+    let placeholder_public_key = "00".repeat(scheme.public_key_len());
+    let placeholder_signature = "00".repeat(scheme.signature_len());
     SignedAtomicSwapTransaction {
         authorization_0: AtomicSwapAuthorization {
+            everyday_approval: None,
             owner: unsigned.leg_0.owner.clone(),
-            algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+            algorithm_id: scheme.algorithm_id().to_string(),
             public_key_hex: placeholder_public_key.clone(),
             signature_hex: placeholder_signature.clone(),
         },
         authorization_1: AtomicSwapAuthorization {
+            everyday_approval: None,
             owner: unsigned.leg_1.owner.clone(),
-            algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+            algorithm_id: scheme.algorithm_id().to_string(),
             public_key_hex: placeholder_public_key,
             signature_hex: placeholder_signature,
         },
@@ -147,35 +151,28 @@ pub fn atomic_swap_fee_quote(
     options: AtomicSwapFeeQuoteOptions,
 ) -> io::Result<AtomicSwapFeeQuoteReport> {
     let store = NodeStore::new(&options.data_dir);
-    let mut coherent_snapshot = None;
-    for _ in 0..3 {
-        let before = status(NodeOptions {
-            data_dir: options.data_dir.clone(),
-        })?;
+    let (parent, genesis, ledger, mempool) = retry_admission_version(|| {
+        let _lease = store.transactional_store_lease()?;
+        recover_ordered_commit_journal(&store)?;
         let genesis = store.read_genesis()?;
-        // The ledger admission starts from, FastPay effects included.
+        let before = read_chain_tip_or_reconstruct_for_genesis(&store, &genesis)?;
         let ledger = admission_base_ledger(&store)?;
-        let mempool = store.read_mempool()?;
-        let mempool_after = store.read_mempool()?;
-        let after = status(NodeOptions {
-            data_dir: options.data_dir.clone(),
-        })?;
-        if before.block_height == after.block_height
-            && before.block_tip_hash == after.block_tip_hash
+        let mempool = admission_snapshot(&store)?;
+        let mempool_after = admission_snapshot(&store)?;
+        let after = read_chain_tip_or_reconstruct_for_genesis(&store, &genesis)?;
+        if before.height == after.height
+            && before.block_hash == after.block_hash
             && before.state_root == after.state_root
-            && mempool == mempool_after
+            && (std::sync::Arc::ptr_eq(&mempool, &mempool_after)
+                || mempool.state == mempool_after.state)
         {
-            coherent_snapshot = Some((before, genesis, ledger, mempool));
-            break;
+            return Ok((before, genesis, ledger, mempool));
         }
-    }
-    let (parent, genesis, ledger, mempool) = coherent_snapshot.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::WouldBlock,
+        Err(postfiat_storage::admission_version_conflict(
             "atomic swap fee quote could not obtain a coherent ledger/mempool parent snapshot",
-        )
+        ))
     })?;
-    let quote_height = parent.block_height.checked_add(1).ok_or_else(|| {
+    let quote_height = parent.height.checked_add(1).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             "atomic swap quote height overflow",
@@ -223,8 +220,8 @@ pub fn atomic_swap_fee_quote(
     let owner_0_sequence = owner_0.sequence;
     let owner_1_balance = owner_1.balance;
     let owner_1_sequence = owner_1.sequence;
-    let pending_0 = mempool_pending_count_for_sender(&mempool, &options.leg_0.owner);
-    let pending_1 = mempool_pending_count_for_sender(&mempool, &options.leg_1.owner);
+    let pending_0 = mempool.count(&options.leg_0.owner);
+    let pending_1 = mempool.count(&options.leg_1.owner);
     if pending_0 != 0 || pending_1 != 0 {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -240,18 +237,28 @@ pub fn atomic_swap_fee_quote(
         io::Error::new(io::ErrorKind::InvalidInput, "leg_1 owner sequence overflow")
     })?;
 
+    let intent = |account: &postfiat_types::Account| {
+        let chain_hash = genesis.root_account_hash?;
+        let epoch = account.root_authority.as_ref()?.epoch;
+        Some(postfiat_types::root_accounts::EverydayIntent { chain_hash, epoch })
+    };
     let unsigned = UnsignedAtomicSwapTransaction {
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(&genesis),
         protocol_version: genesis.protocol_version,
         address_namespace: ADDRESS_NAMESPACE.to_string(),
-        signature_algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        signature_algorithm_id: genesis
+            .account_signature_scheme(false)
+            .algorithm_id()
+            .into(),
         rfq_hash: options.rfq_hash,
         market_envelope_hash: options.market_envelope_hash,
         nav_epoch: options.nav_epoch,
         expires_at_height: options.expires_at_height,
         swap_nonce: options.swap_nonce,
         leg_0: AtomicSwapLeg {
+            everyday_intent: intent(owner_0),
+            root_authority: None,
             owner: options.leg_0.owner,
             recipient: options.leg_0.recipient,
             issuer: options.leg_0.issuer,
@@ -261,6 +268,8 @@ pub fn atomic_swap_fee_quote(
             fee: MIN_TRANSFER_FEE,
         },
         leg_1: AtomicSwapLeg {
+            everyday_intent: intent(owner_1),
+            root_authority: None,
             owner: options.leg_1.owner,
             recipient: options.leg_1.recipient,
             issuer: options.leg_1.issuer,
@@ -274,7 +283,7 @@ pub fn atomic_swap_fee_quote(
         .validate()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
 
-    let mut quote_transaction = atomic_swap_quote_placeholder(unsigned);
+    let mut quote_transaction = atomic_swap_quote_placeholder(&genesis, unsigned);
     validate_atomic_swap_market_binding(&ledger, &quote_transaction).map_err(
         |(code, message)| {
             io::Error::new(
@@ -332,8 +341,8 @@ pub fn atomic_swap_fee_quote(
     Ok(AtomicSwapFeeQuoteReport {
         schema: ATOMIC_SWAP_FEE_QUOTE_SCHEMA.to_string(),
         transaction_kind: postfiat_types::ATOMIC_SWAP_TRANSACTION_KIND.to_string(),
-        parent_height: parent.block_height,
-        parent_hash: parent.block_tip_hash,
+        parent_height: parent.height,
+        parent_hash: parent.block_hash,
         parent_state_root: parent.state_root,
         quote_height,
         account_reserve: ACCOUNT_RESERVE,
@@ -373,7 +382,19 @@ pub fn atomic_swap_fee_quote(
 pub fn submit_signed_atomic_swap_transaction_json_to_mempool(
     options: SignedAtomicSwapTransactionJsonSubmitOptions,
 ) -> io::Result<MempoolAtomicSwapEntry> {
-    if options.signed_atomic_swap_transaction_json.len() > MAX_SIGNED_TRANSFER_JSON_BYTES {
+    let size = options.signed_atomic_swap_transaction_json.len();
+    let root_extra = if cfg!(feature = "new-devnet-accounts") {
+        4 * postfiat_types::root_accounts::ROOT.signature_len()
+    } else {
+        0
+    };
+    if size > MAX_SIGNED_TRANSFER_JSON_BYTES + root_extra
+        || (size > MAX_SIGNED_TRANSFER_JSON_BYTES
+            && NodeStore::new(&options.data_dir)
+                .read_genesis()?
+                .root_account_hash
+                .is_none())
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
@@ -383,6 +404,12 @@ pub fn submit_signed_atomic_swap_transaction_json_to_mempool(
     }
     let signed: SignedAtomicSwapTransaction =
         serde_json::from_str(&options.signed_atomic_swap_transaction_json).map_err(invalid_data)?;
+    if size > crate::mempool_proposals::swap_json_byte_limit(&signed) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "swap JSON exceeds its signer byte allowance",
+        ));
+    }
     admit_signed_atomic_swap_to_mempool(&options.data_dir, signed)
 }
 

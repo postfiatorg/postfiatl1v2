@@ -249,21 +249,55 @@ def derive_issue_amounts(
     return base_value, settlement, settlement - base_value
 
 
+VAULT_SAFETY_ACTIVATION_FIELD = "navcoin_vault_safety_v1_activation_height"
+
+
+def redeem_base_rounding(
+    route: dict[str, Any], first_height: int, last_height: int
+) -> str:
+    """Base-value rounding of a redemption executed in [first, last].
+
+    The chain rounds up before the governed navcoin_vault_safety_v1 height
+    (reported by the route status once set) and down from it. A window that
+    crosses the height is refused, so the manifest's exact deltas hold.
+    """
+    activation = route.get(VAULT_SAFETY_ACTIVATION_FIELD)
+    if activation is None:
+        return "ceil"
+    activation = require_positive_int(activation, "vault safety activation height")
+    if first_height >= activation:
+        return "floor"
+    if last_height < activation:
+        return "ceil"
+    raise DemoError(
+        f"redemption window {first_height}..{last_height} crosses the vault safety "
+        f"activation height {activation}; rebuild after it or shorten the expiry"
+    )
+
+
 def derive_redeem_amounts(
     nav_amount_atoms: int,
     nav_per_unit_usd_1e8: int,
     redeem_multiplier_bps: int,
+    rounding: str = "ceil",
 ) -> tuple[int, int, int]:
     amount = require_positive_int(nav_amount_atoms, "redemption amount")
     nav = require_positive_int(nav_per_unit_usd_1e8, "NAV per unit")
     multiplier = require_positive_int(redeem_multiplier_bps, "redeem multiplier")
     if multiplier > BPS_SCALE:
         raise DemoError("redeem multiplier cannot price above base NAV")
-    base_value = checked_ceil_div(
-        amount * nav,
-        NAV_USD_E8_SCALE,
-        "redemption base NAV value",
-    )
+    if rounding == "floor":
+        base_value = amount * nav // NAV_USD_E8_SCALE
+        if base_value > MAX_U64:
+            raise DemoError("redemption base NAV value exceeds the u64 protocol range")
+    elif rounding == "ceil":
+        base_value = checked_ceil_div(
+            amount * nav,
+            NAV_USD_E8_SCALE,
+            "redemption base NAV value",
+        )
+    else:
+        raise DemoError(f"unknown redemption rounding {rounding!r}")
     settlement_output = base_value * multiplier // BPS_SCALE
     if settlement_output <= 0:
         raise DemoError("redemption output rounds to zero")
@@ -970,12 +1004,14 @@ def cmd_verify_issue(args: argparse.Namespace) -> dict[str, Any]:
     return report
 
 
-def maximum_nav_for_base_reserve(reserve_atoms: int, nav_usd_e8: int) -> int:
+def maximum_nav_for_base_reserve(
+    reserve_atoms: int, nav_usd_e8: int, rounding: str = "ceil"
+) -> int:
     reserve = require_positive_int(reserve_atoms, "incremental reserve")
     nav = require_positive_int(nav_usd_e8, "NAV per unit")
     candidate = reserve * NAV_USD_E8_SCALE // nav
     while candidate > 0:
-        base, _, _ = derive_redeem_amounts(candidate, nav, BPS_SCALE)
+        base, _, _ = derive_redeem_amounts(candidate, nav, BPS_SCALE, rounding)
         if base <= reserve:
             return candidate
         candidate -= 1
@@ -1029,7 +1065,8 @@ def cmd_build_redeem(args: argparse.Namespace) -> dict[str, Any]:
     )
     if bounded_reserve == 0:
         raise DemoError("selected source custody / same-run reserve cannot fund redemption")
-    max_from_reserve = maximum_nav_for_base_reserve(bounded_reserve, nav_per_unit)
+    rounding = redeem_base_rounding(route, current_height + 1, expires_at_height)
+    max_from_reserve = maximum_nav_for_base_reserve(bounded_reserve, nav_per_unit, rounding)
     maximum = min(
         issued,
         max_from_reserve,
@@ -1052,6 +1089,7 @@ def cmd_build_redeem(args: argparse.Namespace) -> dict[str, Any]:
         amount,
         nav_per_unit,
         route["redeem_multiplier_bps"],
+        rounding,
     )
     if base_value > bounded_reserve:
         raise DemoError("redemption exceeds the same-run reserve or selected source custody")

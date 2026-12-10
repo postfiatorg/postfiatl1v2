@@ -98,7 +98,6 @@ async function endToEnd() {
     Object.assign(process.env, {
         RPC_HOST: '127.0.0.1',
         RPC_PORT: String(upstream.address().port),
-        ENABLE_PROPOSER_ROUTING: 'false',
         WALLET_PROXY_API_TOKEN: 'public-read-cache-token-32-bytes-minimum',
         NAVSWAP_IDEMPOTENCY_STORE_PATH: 'off',
         NAVSWAP_RUN_STORE_PATH: 'off',

@@ -1,3 +1,7 @@
+import { parseDecimalAtoms } from '../../../wallet-extension/lib/units.js';
+import { assertNetwork, walletApi } from '../../../wallet-extension/lib/reviewed-signing.js';
+import { formatNavcoinUnits, parseNavcoinUnits } from './navcoin-primary-route.js';
+
 // Utility functions for address validation, formatting, etc.
 
 // Only the canonical lowercase form is accepted: callers use the value as-is
@@ -12,50 +16,80 @@ export function isValidAddress(addr) {
 
 // 1 PFT = 1,000,000 atoms (PFTL_PRECISION)
 const PFTL_PRECISION = 1_000_000n;
+const PFTL_DECIMALS = 6;
 
 // Fixed en-US grouping: the browser locale would change what the number reads
 // as ("5.000" in de-DE), and the wrap Max/Half fills strip only ",".
 export function formatBalance(raw) {
   if (raw === null || raw === undefined) return '0';
   const n = BigInt(raw);
-  const pft = n / PFTL_PRECISION;
-  const remainder = n % PFTL_PRECISION;
+  const sign = n < 0n ? '-' : '';
+  const abs = n < 0n ? -n : n;
+  const pft = abs / PFTL_PRECISION;
+  const remainder = abs % PFTL_PRECISION;
   if (remainder === 0n) {
-    return pft.toLocaleString('en-US');
+    return `${sign}${pft.toLocaleString('en-US')}`;
   }
   // Show fractional PFT (e.g. "1.5" for 1,500,000 atoms)
-  const fracStr = remainder.toString().padStart(6, '0');
+  const fracStr = remainder.toString().padStart(PFTL_DECIMALS, '0');
   const trimmed = fracStr.replace(/0+$/, '');
-  return `${pft.toLocaleString('en-US')}.${trimmed}`;
+  return `${sign}${pft.toLocaleString('en-US')}.${trimmed}`;
 }
 
 // Amount fields take a plain decimal (no grouping, '.' as the decimal
 // point), so a value a MAX button writes must not use the display format.
 export function formatAmountInput(raw, decimals = 6) {
   const n = BigInt(raw ?? 0);
+  const sign = n < 0n ? '-' : '';
+  const abs = n < 0n ? -n : n;
   const scale = 10n ** BigInt(decimals);
   const fraction = decimals > 0
-    ? (n % scale).toString().padStart(decimals, '0').replace(/0+$/, '')
+    ? (abs % scale).toString().padStart(decimals, '0').replace(/0+$/, '')
     : '';
-  return fraction ? `${n / scale}.${fraction}` : `${n / scale}`;
+  return fraction ? `${sign}${abs / scale}.${fraction}` : `${sign}${abs / scale}`;
 }
 
-export function formatAssetBalance(assetId, raw) {
-  if (raw === null || raw === undefined) return '0';
-  return formatBalance(raw);
+export function validAssetPrecision(precision) {
+  return Number.isInteger(precision) && precision >= 0 && precision <= 18;
 }
 
-// Convert PFT (human-readable) to atoms for RPC submission
+export function formatAssetBalance(precision, raw) {
+  if (!validAssetPrecision(precision)) return `${raw ?? 0} atoms`;
+  return formatNavcoinUnits(raw ?? 0, precision);
+}
+
+export function parseIssuedAssetAmount(input, precision) {
+  if (!validAssetPrecision(precision)) throw new Error('Asset precision is unavailable');
+  const decimal = input.trim().replace(/^0+(?=\d)/, '').replace(/^\./, '0.');
+  const atoms = parseNavcoinUnits(decimal, precision);
+  if (atoms === null || atoms > 0xffff_ffff_ffff_ffffn) {
+    throw new Error(`Enter a positive asset amount with at most ${precision} decimal places within the u64 range. Use a period for decimals and no grouping separators`);
+  }
+  return atoms;
+}
+
+// Parse a decimal PFT input (string, number, or bigint) into exact BigInt atoms
+// using pure base-10 string arithmetic (no parseFloat/Math.round precision loss
+// above Number.MAX_SAFE_INTEGER / 9.007B PFT). Returns null on invalid input.
+export function parsePftToAtomsBigInt(pftValue, { allowZero = false, allowNegative = false } = {}) {
+  if (!['string', 'number', 'bigint'].includes(typeof pftValue)) return null;
+  let text = String(pftValue).trim();
+  const negative = text.startsWith('-') && allowNegative;
+  if (negative) text = text.slice(1);
+  const atoms = parseDecimalAtoms(text, PFTL_DECIMALS, 0xffff_ffff_ffff_ffffn);
+  if (atoms === null || (!allowZero && atoms === 0n)) return null;
+  return negative ? -atoms : atoms;
+}
+
+// Convert PFT (human-readable) to exact BigInt atoms for RPC submission.
 export function pftToAtoms(pftValue) {
-  const num = parseFloat(pftValue);
-  if (isNaN(num) || num <= 0) return 0;
-  return Math.round(num * 1_000_000);
+  return parsePftToAtomsBigInt(pftValue) ?? 0n;
 }
 
-// Convert atoms to PFT for display
+// Convert atoms to an exact decimal PFT string (lossless up to full u64 / 100B+ PFT).
 export function atomsToPft(raw) {
-  if (raw === null || raw === undefined) return 0;
-  return Number(BigInt(raw)) / 1_000_000;
+  if (raw === null || raw === undefined) return '0';
+  return formatAmountInput(raw, PFTL_DECIMALS);
 }
 
 export function copyToClipboard(text) {
@@ -116,6 +150,10 @@ export const GENESIS_HASH = chainEnv('POSTFIAT_GENESIS_HASH') || 'ce22ca8c932da0
 export const LEGACY_CHAIN_IDS = Object.freeze(['postfiat-wan-devnet']);
 export const PROTOCOL_VERSION = 1;
 export const ACCOUNT_INDEX = 0;
+
+const walletNetwork = Object.freeze({ chain_id: CHAIN_ID, genesis_hash: GENESIS_HASH, protocol_version: PROTOCOL_VERSION });
+export const webWalletApi = wasm => walletApi(wasm, walletNetwork);
+export const assertWalletNetwork = quote => assertNetwork(quote, walletNetwork);
 
 // EVM chain constants for MetaMask bridge
 export const ETH_MAINNET_CHAIN_ID = 1;

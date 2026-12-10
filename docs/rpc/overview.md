@@ -4,6 +4,59 @@ PostFiat RPC is read-first for the controlled network. Write paths exist, but
 they are bounded and explicit because public write exposure changes abuse and
 operator-risk assumptions.
 
+## Packaged profiles (reviewed 2026-11-30)
+
+The `v0.5.0-devnet2` source includes key-free private/public read replicas,
+certificate-checked catch-up, weekly full-audit units, a loopback HTTP edge
+and TLS proxy packaging in
+[ops/validator-rpc](https://github.com/postfiatorg/postfiatl1v2/tree/9f04bf2a2/ops/validator-rpc).
+These run the same binary as the validator but do not vote. Replica profiles
+serve the inventory's `read_only_public` methods, not transaction admission;
+private-action admission uses the separately enabled validator route.
+
+As checked on 30 November, #334 removes the old 256 MiB block-log obstacle,
+but `v0.5.0-devnet2` still cannot import the height-2059 full snapshot: its
+canonical export exceeds a separate 512 MiB bound. #350 (`31aee26f4`) fixes
+that import from the release after `v0.5.0-devnet2`. Pruned snapshot seeding
+remains open in [#320](https://github.com/postfiatorg/postfiatl1v2/issues/320).
+Use [signed snapshot recovery](../runbooks/signed-validator-snapshot-recovery.md),
+not a validator-directory copy with selected key files removed.
+The fresh [fleet read](../status/chain-state-current.md) queried validators,
+not replicas: it does not establish replica uptime, latency or NFT-read
+performance. The profile contract's SLOs are targets, not results of that read.
+
+## Public devnet-2 reads (2026-11-30)
+
+The Foundation's 30 November deployment handoff reports two public read
+servers on old-network hosts, separate from the six voting validators:
+
+| Server | HTTPS read endpoint | Raw TCP follower endpoint |
+| --- | --- | --- |
+| Primary read server | `https://rpc.testnet.postfiat.org/l1v2/rpc` | `192.248.151.4:27700` |
+| Archive read server | `https://archive.testnet.postfiat.org/l1v2/rpc` | `96.30.195.78:27700` |
+
+Both expose only the public-replica read allowlist, not transaction submission
+or operator methods. HTTPS takes a JSON POST; raw TCP takes one JSON request
+per line, not HTTP. For example:
+
+```sh
+curl -fsS https://rpc.testnet.postfiat.org/l1v2/rpc \
+  -H 'Content-Type: application/json' \
+  -d '{"version":"postfiat-local-rpc-v1","id":"status","method":"status","params":{}}'
+```
+
+Use TCP port 27700 for `rpc-catch-up --follow`. The follower checks each
+block's certificate and resulting tip/root; plaintext transport does not
+protect privacy or availability and can be slowed or stopped. The bare `/`
+endpoint on these hostnames still serves the separate postfiatd network;
+use `/l1v2/rpc` for this chain. HTTPS readiness is `/l1v2/healthz`.
+
+The same handoff reports a [signed full snapshot](../runbooks/signed-validator-snapshot-recovery.md#public-devnet-2-snapshot-2026-11-30)
+refreshed every six hours. Both read servers initially share one upstream
+replica; they are not independent availability domains. The archive server
+pauses reads during its snapshot refresh (about eight minutes in the dated
+run); use the other endpoint then. These observations do not qualify an SLA.
+
 ## RPC Surfaces
 
 | Surface | Purpose |
@@ -54,8 +107,10 @@ documented in [Settlement Lanes](../architecture/settlement-lanes.md).
   certificate, and the configured durable apply acknowledgements.
 - FastSwap success requires the dual-owner intent and terminal Confirm effects
   certificate; read/status convergence is audit and catch-up evidence.
-- Public or wildcard plaintext binds are rejected. Browser-facing deployments
-  use a loopback node plus an authenticated TLS edge.
+- The node rejects public or wildcard plaintext binds. Browser-facing
+  deployments use a loopback node plus a TLS edge; the dated read-only
+  follower service above exposes a separate TCP proxy, not a public validator
+  listener. Validator admission still requires its separately controlled edge.
 - Gated signed-submission and Orchard methods remain disabled unless the
   operator enables their exact flag. Signed owned-lane methods are enabled by
   default, with `--disable-owned-lane` as an emergency boundary; their read and
@@ -89,10 +144,19 @@ and network namespace. The lookup also works for a transaction the worker has
 never seen. Its RPC event records the height and block hash of the snapshot,
 including when the result is empty. It returns historical occurrences in block
 order, with the requested limit. The validator processes one receipt request
-at a time and enforces a query deadline and byte budget.
+at a time and enforces a query deadline and byte budget. If the snapshot is only
+unavailable (its deadline, the byte budget, or a listener under another uid),
+the worker takes the ordinary bounded direct read instead, and its event says
+the receipts were read directly. A storage error the snapshot reports, such as
+an integrity failure, is returned as the query's error. An older validator's
+untyped error counts as unavailable only for those known texts. The snapshot keeps the
+validator's store open until the read ends.
 
 A warmed `status` can return a cached report during contention for up to 30
-seconds from the read. Its event identifies the cached height and hash. Other
+seconds from the read. Its event identifies the cached height and hash. It can
+therefore be older than a receipt snapshot answered in the same window: compare
+the heights in the two events rather than reading a receipt above the cached
+status tip as a contradiction. Other
 worker reads and mixed releases can still encounter the ordinary writer
 deadline. An expired or unprimed status cache can also report a read failure.
 

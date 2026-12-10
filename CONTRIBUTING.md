@@ -88,12 +88,17 @@ When adding a new claim, update the nearest relevant documentation and identify 
 
 ## Code Style
 
-- Rust code uses edition 2021.
+- Rust code uses edition 2021 with repository-wide `rustfmt.toml` (`max_width = 100`) and shared `[workspace.lints]` in root `Cargo.toml` inherited via `[lints] workspace = true` in every workspace crate.
 - Run `cargo fmt --all -- --check` before opening a PR.
-- Run `cargo clippy --workspace --all-targets -- -D warnings` for changed Rust code.
+- Run `cargo clippy --workspace --all-targets --locked -- -D warnings` for changed Rust code.
+- Measure lint and structural debt with `scripts/lint-debt-report` (or `--with-clippy`); baseline numbers are tracked in [docs/status/code-quality-baseline.md](docs/status/code-quality-baseline.md).
+- Prefer real `mod` declarations with explicit `pub(crate)` visibility over `include!` for new code.
+- Prefer `#[expect(..., reason = "...")]` over `#[allow(...)]` so stale suppressions fail the build; do not introduce new file-level blanket `#![allow(...)]` attributes.
 - Keep consensus and state-transition code deterministic.
 - Treat network, RPC, file, and wallet inputs as untrusted; validate bounds before use.
-- Avoid panics in consensus or peer-facing paths unless the invariant is internal and already proven by construction.
+- Avoid `.unwrap()`, `.expect()`, and `panic!()` on production consensus, storage, state-engine, and peer-facing paths; return typed fallible errors instead.
+- Keep new test functions focused and bounded (prefer shared helpers in `tests/common` and deadline-based polling over fixed sleeps).
+- Keep the repository root clean: put dated reports and historical plans under `docs/archive/`, `docs/status/`, or `docs/handoffs/` rather than adding root-level scratch files or directories.
 
 ## Pull Requests
 

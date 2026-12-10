@@ -41,32 +41,7 @@ pub(super) fn build_block_proposal_from_state<T: Serialize>(
         .map(|receipt| receipt.tx_id.clone())
         .collect::<Vec<_>>();
     validate_unique_receipt_ids(&receipt_ids, "block proposal")?;
-    postfiat_storage::validate_state_file_value_size("replicated ledger state", plan.ledger)?;
-    postfiat_storage::validate_state_file_value_size(
-        "replicated governance state",
-        plan.governance,
-    )?;
-    postfiat_storage::validate_state_file_value_size("replicated shielded state", plan.shielded)?;
-    postfiat_storage::validate_state_file_value_size("replicated bridge state", plan.bridge)?;
-
-    let state_root = match plan.ordered_history {
-        Some(ordered_history) => replicated_state_root_v2(
-            plan.genesis,
-            plan.governance,
-            plan.ledger,
-            ordered_history,
-            plan.shielded,
-            plan.bridge,
-        )?,
-        None => replicated_state_root(
-            plan.genesis,
-            plan.governance,
-            plan.ledger,
-            plan.ordered_batches,
-            plan.shielded,
-            plan.bridge,
-        )?,
-    };
+    let state_root = crate::block_state_work::proposal_root(&plan)?;
     let payload_json = serde_json::to_string(plan.payload).map_err(invalid_data)?;
     let payload_hash =
         batch_archive_payload_hash(plan.genesis, plan.batch_kind, plan.batch_id, &payload_json)?;
@@ -81,19 +56,10 @@ pub(super) fn build_block_proposal_from_state<T: Serialize>(
         plan.receipts,
         block_height,
     )?;
-    let pftl_uniswap_receipt_root = if plan
+    let pftl_uniswap_receipt_root = plan
         .ledger
-        .pftl_uniswap_routes
-        .iter()
-        .any(|route| route.v2.is_some())
-    {
-        Some(
-            postfiat_types::pftl_uniswap_consensus_receipt_root(&plan.ledger.pftl_uniswap_receipts)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
-        )
-    } else {
-        None
-    };
+        .block_pftl_receipt_root()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let external_lane_export_root = external_lane_export_root_for_block(
         plan.genesis,
         plan.governance,
@@ -117,6 +83,10 @@ pub(super) fn build_block_proposal_from_state<T: Serialize>(
         bridge_exit_root,
         pftl_uniswap_receipt_root,
         external_lane_export_root,
+        // Chosen by the proposer (`block_clock::stamp_block_proposal`), not
+        // derived from the batch; voters take them from the proposal they check.
+        block_time_ms: None,
+        late_votes: Vec::new(),
         receipt_count: receipt_ids.len() as u64,
         receipt_ids,
         fastpay_pre_state_effects: plan.fastpay_pre_state_effects,
@@ -145,7 +115,13 @@ pub(super) fn bridge_exit_root_for_block(
     }
 
     let leaves = bridge_exit_leaves_for_block(governance, ledger, receipts, block_height)?;
-    bridge_exit_merkle_root_v1(&leaves)
+    if !governance.pfusdc_arc_recovery_v1_activation_height().is_some_and(|h| h > 0 && block_height >= h) {
+        return postfiat_types::bridge_exit_merkle_root_v1(&leaves)
+            .map(Some).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));
+    }
+    let rejections = bridge_rejection_leaves_for_block(ledger, block_height);
+    bridge_settlement_commitments(&leaves, &rejections)
+        .and_then(|hashes| postfiat_types::bridge_settlement_root_v1(&hashes))
         .map(Some)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
@@ -242,6 +218,26 @@ pub(crate) fn external_lane_export_packets_for_block(
     Ok(packets.into_iter().map(|(_, packet)| packet).collect())
 }
 
+/// Withdrawal order is historical. Append cancellations in canonical deposit order
+/// so archive reconstruction is independent of ledger iteration order.
+pub(super) fn bridge_rejection_leaves_for_block(ledger: &LedgerState, height: u64)
+    -> Vec<postfiat_types::BridgeDepositRejectionLeafV1> {
+    let mut leaves = ledger.vault_bridge_deposits.iter()
+        .filter(|r| r.status == postfiat_types::VAULT_BRIDGE_DEPOSIT_STATUS_CANCELLED && r.finalized_at_height == height)
+        .map(|r| postfiat_types::BridgeDepositRejectionLeafV1 {
+            policy_hash: r.policy_hash.clone(), route_binding: r.evidence.route_binding.clone(),
+            deposit_id: r.evidence.deposit_id.clone(),
+        }).collect::<Vec<_>>();
+    leaves.sort_by(|a,b| (&a.route_binding, &a.deposit_id).cmp(&(&b.route_binding, &b.deposit_id)));
+    leaves
+}
+
+pub(super) fn bridge_settlement_commitments(exits: &[BridgeExitLeafV1], rejections: &[postfiat_types::BridgeDepositRejectionLeafV1])
+    -> Result<Vec<String>, String> {
+    exits.iter().map(BridgeExitLeafV1::commitment)
+        .chain(rejections.iter().map(postfiat_types::BridgeDepositRejectionLeafV1::commitment)).collect()
+}
+
 pub(super) fn bridge_exit_leaves_for_block(
     governance: &GovernanceState,
     ledger: &LedgerState,
@@ -271,9 +267,7 @@ pub(super) fn bridge_exit_leaves_for_block(
             ));
         }
         let bucket = ledger
-            .vault_bridge_bucket_states
-            .iter()
-            .find(|bucket| bucket.bucket_id == redemption.bucket_id)
+            .vault_bridge_bucket(&redemption.bucket_id)
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -411,6 +405,50 @@ pub struct VerifiedBlockCertificateFile {
 impl VerifiedBlockCertificateFile {
     pub fn as_block_certificate_file(&self) -> &BlockCertificateFile {
         &self.certificate_file
+    }
+
+    pub fn from_profile_commit(
+        data_dir: &Path,
+        proposal: &BlockProposalFile,
+        commit: postfiat_types::ConsensusV2Commit,
+    ) -> io::Result<Self> {
+        let store = NodeStore::new(data_dir);
+        let genesis = store.read_genesis()?;
+        if genesis.validator_profile.is_none() {
+            return Err(invalid_data(
+                "precommit reference requires the registered validator profile",
+            ));
+        }
+        verify_consensus_v2_commit_for_block(data_dir, proposal, &commit)?;
+        let (validators, registry) = consensus_artifacts::committee_for_vote_height(
+            &store,
+            &genesis,
+            proposal.block_height,
+        )?;
+        let precommit = consensus_artifacts::precommit_reference(&commit)?;
+        let certificate_file = BlockCertificateFile {
+            schema: BLOCK_CERTIFICATE_FILE_SCHEMA.into(),
+            chain_id: genesis.chain_id.clone(),
+            genesis_hash: genesis_hash(&genesis),
+            protocol_version: genesis.protocol_version,
+            block_height: proposal.block_height,
+            view: proposal.view,
+            proposer: proposal.proposer.clone(),
+            block_hash: None,
+            proposal_hash: Some(block_proposal_hash(proposal)?),
+            certificate_id: precommit.certificate_id.clone(),
+            certificate: BlockCertificate {
+                registry_root: validator_registry_root(&registry, &validators)?,
+                quorum: block_certificate_quorum(&validators)?,
+                validators,
+                votes: postfiat_types::CertificateVotes::Precommit { precommit },
+            },
+            fastpay_pre_state_effects: proposal.fastpay_pre_state_effects.clone(),
+            consensus_v2_commit: Some(commit),
+            block_time_ms: proposal.block_time_ms,
+            late_votes: proposal.late_votes.clone(),
+        };
+        Ok(Self { certificate_file })
     }
 
     pub fn attach_consensus_v2_commit(
@@ -674,6 +712,7 @@ fn apply_batch_with_timings_inner(
         .checked_add(1)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block height overflow"))?;
     let parent_hash = chain_tip.block_hash.clone();
+    crate::mempool_proposals::require_heartbeat_batch_allowed(&genesis, &batch, block_height)?;
     let read_blocks_ms = apply_batch_elapsed_ms(stage_start);
 
     let stage_start = std::time::Instant::now();
@@ -714,33 +753,34 @@ fn apply_batch_with_timings_inner(
     let bridge = store.read_bridge()?;
     let read_aux_state_ms = apply_batch_elapsed_ms(stage_start);
 
-    let fastpay_pre_state_effects = match certificate_material.external_certificate.as_ref() {
-        Some(certificate) => reconcile_certified_fastpay_pre_state_effects(
-            &store,
-            &mut ledger,
-            &shielded,
-            &certificate.fastpay_pre_state_effects,
-        )?,
-        None => fastpay_pre_state_effects_for_next_block(&store, &ledger)?,
-    };
+    let supplied_effects = certificate_material
+        .external_certificate
+        .as_ref()
+        .map(|certificate| certificate.fastpay_pre_state_effects.as_slice());
+    let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
+        &store,
+        &genesis,
+        &mut ledger,
+        &shielded,
+        &batch,
+        supplied_effects,
+        true,
+    )?;
 
     let stage_start = std::time::Instant::now();
     let compatibility =
         asset_execution_compatibility_for_genesis_and_governance(&genesis, &governance);
     ensure_atomic_swap_batch_allowed(&batch, block_height, compatibility)?;
-    let orchard_balances = shielded
-        .orchard
-        .as_ref()
-        .map_or(&[][..], |pool| pool.asset_orchard_balances.as_slice());
-    let receipts = execute_transparent_batch_with_orchard(
+    let receipts = crate::execution_actions::execute_transparent_batch_with_limits(
         &genesis,
         &governance,
         &mut ledger,
         &batch,
         block_height,
         compatibility,
-        orchard_balances,
-    );
+        &shielded,
+        &fastpay_pre_state_effects,
+    )?;
     let execute_batch_ms = apply_batch_elapsed_ms(stage_start);
 
     let batch_id = ordered_reference.batch_id;
@@ -955,7 +995,11 @@ pub fn bridge_transfer(options: BridgeTransferOptions) -> io::Result<BridgeTrans
         return Err(error);
     }
 
-    match apply_simulated_transfer(&mut bridge, request.clone()) {
+    match postfiat_bridge::apply_simulated_transfer_for_profile(
+        &mut bridge,
+        request.clone(),
+        genesis.validator_profile.is_some(),
+    ) {
         Ok(transfer) => {
             store.write_bridge(&bridge)?;
             store.append_receipt(Receipt::accepted(
@@ -1085,6 +1129,7 @@ pub fn apply_bridge_batch_with_replay(
     replay_block_file: Option<PathBuf>,
 ) -> io::Result<Vec<Receipt>> {
     let store = NodeStore::new(&options.data_dir);
+    let _store_lease = store.transactional_store_lease()?;
     let commit_lock = store.lock_ordered_commit()?;
     recover_ordered_commit_journal_locked(&store, &commit_lock)?;
     let genesis = store.read_genesis()?;
@@ -1129,23 +1174,49 @@ pub fn apply_bridge_batch_with_replay(
         replay_block_file.as_deref(),
         &options.batch_file,
     )?;
-    let fastpay_pre_state_effects = match certificate_material.external_certificate.as_ref() {
-        Some(certificate) => reconcile_certified_fastpay_pre_state_effects(
-            &store,
-            &mut ledger,
-            &shielded,
-            &certificate.fastpay_pre_state_effects,
-        )?,
-        None => fastpay_pre_state_effects_for_next_block(&store, &ledger)?,
-    };
-
-    let receipts = execute_bridge_batch(
+    let supplied_effects = certificate_material
+        .external_certificate
+        .as_ref()
+        .map(|certificate| certificate.fastpay_pre_state_effects.as_slice());
+    let fences_before = ledger.fastpay_version_fences.len();
+    let reveals_before = ledger.fastpay_recovery_reveals.len();
+    let fastpay_pre_state_effects = crate::account_block_budget::block_effects(
+        &store,
         &genesis,
-        &mut bridge,
+        &mut ledger,
+        &shielded,
         &batch,
-        governance.bridge_witness_epoch,
-        &validator_registry,
-    );
+        supplied_effects,
+        true,
+    )?;
+    let bridge_registry = if genesis.ledger_engine_activation_height.is_some() {
+        due_activations
+            .registry
+            .as_ref()
+            .unwrap_or(&validator_registry)
+    } else {
+        &validator_registry
+    };
+    let receipts = crate::account_direct::bridge(
+        &genesis,
+        &mut ledger,
+        &shielded,
+        &mut bridge,
+        &governance,
+        &batch,
+        bridge_registry,
+        &fastpay_pre_state_effects,
+        block_height,
+    )?;
+    // The bridge batch itself never touches the ledger, and without FastPay
+    // effects or a rollback the stored ledger stays as it is. Otherwise write
+    // it only when the final ledger, after any root-account settlement,
+    // differs from the stored parent; held effects can leave it unchanged.
+    let fastpay_changed = (!fastpay_pre_state_effects.is_empty()
+        || ledger.fastpay_version_fences.len() != fences_before
+        || ledger.fastpay_recovery_reveals.len() != reveals_before)
+        && genesis.ledger_engine_activation_height.is_none()
+        && *store.read_block_ledger()? != ledger;
     let consensus_proposal = build_block_proposal_from_state(BlockProposalPlan {
         genesis: &genesis,
         governance: &governance,
@@ -1202,7 +1273,8 @@ pub fn apply_bridge_batch_with_replay(
         &store,
         &commit_lock,
         OrderedCommitWrite {
-            ledger: None,
+            ledger: (genesis.ledger_engine_activation_height.is_some() || fastpay_changed)
+                .then_some(ledger),
             governance: due_activations.governance_changed.then_some(governance),
             shielded: None,
             bridge: Some(bridge),
@@ -1352,7 +1424,12 @@ fn verify_bridge_state(
             witness_epoch: transfer.witness_epoch,
             witness_attestation: transfer.witness_attestation.clone(),
         };
-        let replayed = apply_simulated_transfer(&mut replay, request).map_err(|error| {
+        let replayed = postfiat_bridge::apply_simulated_transfer_for_profile(
+            &mut replay,
+            request,
+            genesis.validator_profile.is_some(),
+        )
+        .map_err(|error| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -1433,8 +1510,23 @@ fn build_bridge_witness_attestation(
         .map(|index| index + 1)
         .unwrap_or(1)
         .max(1);
-    let validator_keys = ensure_validator_keys(store, validator_count)?;
+    let validator_keys = if genesis.validator_profile.is_some() {
+        read_validator_key_file(&store.data_dir().join(VALIDATOR_KEYS_FILE))?
+    } else {
+        ensure_validator_keys(store, validator_count)?
+    };
     let key_record = validator_key_record(&validator_keys, signer)?;
+    let scheme = genesis
+        .validator_scheme(&key_record.algorithm_id)
+        .map_err(invalid_data)?;
+    if genesis.validator_profile.is_some()
+        && !load_active_validator_pubkeys(store.data_dir())?
+            .contains(&(signer.to_owned(), key_record.public_key_hex.clone()))
+    {
+        return Err(invalid_data(
+            "bridge witness key differs from the effective validator registry",
+        ));
+    }
     let genesis_hash_hex = genesis_hash(genesis);
     let chain_domain = BridgeWitnessChainDomain {
         chain_id: &genesis.chain_id,
@@ -1453,13 +1545,23 @@ fn build_bridge_witness_attestation(
     let private_key =
         Zeroizing::new(hex_to_bytes(&key_record.private_key_hex).map_err(invalid_data)?);
     let signature_seed = bridge_witness_signature_seed(&message)?;
-    let signature = ml_dsa_65_sign_with_context_seed(
-        &private_key,
-        &message,
-        BRIDGE_WITNESS_SIGNATURE_CONTEXT,
-        &signature_seed,
-    )
-    .map_err(invalid_data)?;
+    let signature = if genesis.validator_profile.is_some() {
+        postfiat_crypto_provider::signature::sign(
+            scheme,
+            &private_key,
+            BRIDGE_WITNESS_SIGNATURE_CONTEXT,
+            &message,
+        )
+        .map_err(invalid_data)?
+    } else {
+        ml_dsa_65_sign_with_context_seed(
+            &private_key,
+            &message,
+            BRIDGE_WITNESS_SIGNATURE_CONTEXT,
+            &signature_seed,
+        )
+        .map_err(invalid_data)?
+    };
     let attestation_id = bridge_witness_attestation_id(
         chain_domain,
         domain,
@@ -1495,6 +1597,20 @@ fn bridge_witness_signature_seed(message: &[u8]) -> io::Result<[u8; 32]> {
 enum SnapshotVerificationBasis {
     FullHistory,
     FinalizedCheckpoint,
+}
+
+pub(super) fn checkpoint_header_roots_match(
+    profile: bool,
+    committed: &postfiat_types::ConsensusV2BlockRef,
+    header: &BlockHeader,
+) -> bool {
+    committed.bridge_exit_root == header.bridge_exit_root
+        && (!profile
+            || (committed.pftl_uniswap_receipt_root == header.pftl_uniswap_receipt_root
+                && committed.external_lane_export_root == header.external_lane_export_root
+                && (header.block_time_ms.is_some() || header.late_votes.is_empty())
+                && committed.time_and_late_votes_root
+                    == optional_time_and_late_votes_root(header.block_time_ms, &header.late_votes)))
 }
 
 pub fn verify_finalized_checkpoint(
@@ -1631,23 +1747,37 @@ pub fn verify_finalized_checkpoint(
     verify_archived_payload(&genesis, checkpoint, archive_entry)?;
 
     let governance = store.read_governance()?;
-    let validator_ids = active_validator_ids(&governance)?;
-    let validator_registry =
-        read_validator_registry_file(&store.data_dir().join(VALIDATOR_REGISTRY_FILE))?;
-    validate_validator_registry_for_count(&validator_registry, governance.active_validator_count)?;
+    let next_height = checkpoint
+        .header
+        .height
+        .checked_add(1)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block height overflow"))?;
+    let (next_governance, live_validator_registry) =
+        validator_set_state_for_block(&store, &genesis, next_height)?;
+    validate_validator_registry_for_validators(
+        &live_validator_registry,
+        &active_validator_ids(&next_governance)?,
+    )?;
+    let (validator_ids, validator_registry) = if genesis.compact_votes_at(checkpoint.header.height)
+    {
+        consensus_artifacts::vote_registry_at(
+            &genesis,
+            &governance,
+            &live_validator_registry,
+            checkpoint.header.height,
+        )?
+    } else {
+        (
+            active_validator_ids(&governance)?,
+            validator_registry_for_committed_block(
+                &live_validator_registry,
+                &governance,
+                checkpoint.header.height,
+            )?,
+        )
+    };
+    validate_validator_registry_for_validators(&validator_registry, &validator_ids)?;
     verify_block_certificate_evidence(&genesis, checkpoint, &validator_registry, &validator_ids)?;
-    let validators = validator_ids
-        .iter()
-        .map(|validator_id| {
-            let record = validator_registry_record(&validator_registry, validator_id)?;
-            Ok(postfiat_ordering_fast::ConsensusV2Validator {
-                validator_id: validator_id.clone(),
-                public_key_hex: record.public_key_hex.clone(),
-            })
-        })
-        .collect::<io::Result<Vec<_>>>()?;
-    let validators = postfiat_ordering_fast::ConsensusV2ValidatorSet::try_new(validators)
-        .map_err(invalid_data)?;
     let committee_epoch = 1u64
         .checked_add(
             governance
@@ -1662,6 +1792,14 @@ pub fn verify_finalized_checkpoint(
                 "finalized checkpoint committee epoch overflow",
             )
         })?;
+    let (validators, committee_epoch) = consensus_artifacts::validator_set_for_height(
+        &genesis,
+        &governance,
+        &validator_registry,
+        &validator_ids,
+        checkpoint.header.height,
+        committee_epoch,
+    )?;
     let domain = postfiat_ordering_fast::consensus_v2_domain(
         genesis.chain_id.clone(),
         genesis_hash(&genesis),
@@ -1684,6 +1822,7 @@ pub fn verify_finalized_checkpoint(
         &validators,
         commit,
         &postfiat_ordering_fast::ConsensusV2QcGraph::default(),
+        postfiat_types::consensus_v2_timeout_qc_merge_activation_height(&genesis, &governance),
     )
     .map_err(invalid_data)?;
     let expected_parent =
@@ -1694,9 +1833,14 @@ pub fn verify_finalized_checkpoint(
         };
     if committed.height != checkpoint.header.height
         || committed.parent_block_id != expected_parent
-        || committed.payload_hash != payload_hash
+        || committed.payload_hash
+            != crate::consensus_v2_finality::finality_payload_commitment(
+                &genesis,
+                &payload_hash,
+                &checkpoint.receipt_ids,
+                &checkpoint.fastpay_pre_state_effects,
+            )?
         || committed.state_root != checkpoint.header.state_root
-        || committed.bridge_exit_root != checkpoint.header.bridge_exit_root
         || committed.block_id != checkpoint.header.block_hash
         || commit.proposal.proposer != checkpoint.header.proposer
         || commit.proposal.round.view != checkpoint.header.view
@@ -1705,6 +1849,19 @@ pub fn verify_finalized_checkpoint(
             io::ErrorKind::InvalidData,
             "consensus v2 finality certificate does not bind the exact checkpoint block and state",
         ));
+    }
+
+    if !checkpoint_header_roots_match(
+        genesis.validator_profile.is_some(),
+        &committed,
+        &checkpoint.header,
+    ) {
+        let message = if genesis.validator_profile.is_some() {
+            "finalized checkpoint header commitment mismatch"
+        } else {
+            "consensus v2 finality certificate does not bind the exact checkpoint block and state"
+        };
+        return Err(io::Error::new(io::ErrorKind::InvalidData, message));
     }
 
     Ok(FinalizedCheckpointVerificationReport {
@@ -1794,6 +1951,16 @@ fn export_snapshot_with_basis(
     basis: SnapshotVerificationBasis,
 ) -> io::Result<SnapshotManifest> {
     let dest = &options.snapshot_dir;
+    if NodeStore::try_new(&options.data_dir)?
+        .read_genesis()?
+        .ledger_engine_activation_height
+        .is_some()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "use engine-checkpoint-export for this genesis",
+        ));
+    }
     if dest.join(".integrity.key").try_exists()?
         || (dest.join(GENESIS_FILE).try_exists()?
             && !dest.join(SNAPSHOT_MANIFEST_FILE).try_exists()?)
@@ -1813,7 +1980,8 @@ fn export_snapshot_with_basis(
 
     let mut files = Vec::new();
     for &file_name in SNAPSHOT_FILES {
-        let bytes = snapshot_file_bytes(&store, &options.data_dir, file_name, basis)?;
+        let bytes =
+            snapshot_file_bytes(&store, &options.data_dir, &snapshot_dir, file_name, basis)?;
         atomic_write(snapshot_dir.join(file_name), &bytes)?;
         files.push(SnapshotFile {
             name: (*file_name).to_string(),
@@ -2138,18 +2306,14 @@ fn validate_deployment_validator_bindings(
                 ),
             ));
         }
-        let expected_service_ids = ["rpc", "transport"];
-        if service_ids.len() != expected_service_ids.len()
-            || service_ids
-                .iter()
-                .map(String::as_str)
-                .zip(expected_service_ids)
-                .any(|(actual, expected)| actual != expected)
-        {
+        // Key-file validators bind their two node units; a validator with a
+        // separate signer binds the signer unit as well.
+        let ids = service_ids.iter().map(String::as_str).collect::<Vec<_>>();
+        if ids != ["rpc", "transport"] && ids != ["rpc", "signer", "transport"] {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "deployment validator binding `{}` must include exactly rpc and transport services",
+                    "deployment validator binding `{}` must include exactly rpc and transport services, and a signer service with a separate signer",
                     binding.validator_id
                 ),
             ));
@@ -2494,7 +2658,7 @@ fn deployment_transport_unit(
     validator_id: &str,
     bind_host: &str,
     signer_shape: DeploymentSignerShape,
-) -> String {
+) -> io::Result<String> {
     let unit = deployment_key_file_transport_unit(
         release_config_dir,
         binary_path,
@@ -2504,12 +2668,17 @@ fn deployment_transport_unit(
         bind_host,
     );
     if signer_shape == DeploymentSignerShape::KeyFile {
-        return unit;
+        return Ok(unit);
     }
     // As the rpc unit: the signer's socket instead of the key file and the
-    // file-signer acknowledgement, the socket's group, the signer first.
+    // file-signer acknowledgement, the socket's group, the signer first. The
+    // JSON-storage acknowledgement goes too: a validator on the transactional
+    // store past its activation height passes the startup storage check
+    // without it, and one that is not refuses to start
+    // (`require_transactional_or_unsafe_devnet_json_storage`).
     let signer_unit = format!("postfiat-{validator_id}-signer.service");
     let two_user = unit
+        .replacen(" --unsafe-devnet-json-storage", "", 1)
         .replacen(
             "\nAfter=network-online.target\n",
             &format!("\nAfter=network-online.target {signer_unit}\nRequires={signer_unit}\n"),
@@ -2532,10 +2701,41 @@ fn deployment_transport_unit(
             ),
             1,
         );
-    debug_assert!(
-        !two_user.contains("--key-file") && !two_user.contains("--unsafe-devnet-file-signer")
-    );
-    two_user
+    require_signer_shape_unit(
+        &two_user,
+        &signer_unit,
+        &[
+            "--key-file",
+            "--unsafe-devnet-file-signer",
+            "--unsafe-devnet-json-storage",
+        ],
+    )?;
+    Ok(two_user)
+}
+
+/// A generated signer-shape unit must name no key file and no unsafe
+/// acknowledgement, and must require the signer unit; checked in every
+/// build (a template change that breaks the replacement fails staging).
+pub(crate) fn require_signer_shape_unit(
+    unit: &str,
+    signer_unit: &str,
+    refused: &[&str],
+) -> io::Result<()> {
+    if let Some(flag) = refused.iter().find(|flag| unit.contains(*flag)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("generated signer-shape unit still carries `{flag}`"),
+        ));
+    }
+    if !unit.contains(&format!("\nRequires={signer_unit}\n"))
+        || !unit.contains("--finality-signer-socket ")
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("generated signer-shape unit does not require {signer_unit} and its socket"),
+        ));
+    }
+    Ok(())
 }
 
 fn deployment_key_file_transport_unit(
@@ -2548,7 +2748,7 @@ fn deployment_key_file_transport_unit(
 ) -> String {
     let ready_file = data_dir.join("readiness/transport-validator.ready.json");
     format!(
-        "[Unit]\nDescription=PostFiat L1 validator {validator_id}\nAfter=network-online.target\nWants=network-online.target\nStartLimitIntervalSec=300\nStartLimitBurst=5\n\n[Service]\nType=simple\nUser=postfiat\nGroup=postfiat\nEnvironmentFile={release_config_dir}/{validator_id}.transport.env\nExecStartPre=/usr/bin/rm -f {ready_file}\nExecStartPre={verify_command}\nExecStart={binary_path} transport-validator-serve --unsafe-devnet-file-signer --unsafe-devnet-json-storage --data-dir {data_dir} --topology {release_config_dir}/topology.json --key-file {data_dir}/validator_keys.json --vote-dir {data_dir}/transport_votes --bind-host {bind_host} --max-connections 10000 --timeout-ms 900000 --event-log {log_dir}/transport-validator-events.ndjson\nNoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=strict\nProtectHome=true\nProtectControlGroups=true\nProtectKernelTunables=true\nProtectKernelModules=true\nProtectKernelLogs=true\nRestrictSUIDSGID=true\nLockPersonality=true\nRestrictRealtime=true\nSystemCallArchitectures=native\nCapabilityBoundingSet=\nAmbientCapabilities=\nReadWritePaths={data_dir} {log_dir}\nUMask=0077\nLimitNOFILE=65536\nLimitCORE=0\nTasksMax=1024\nKillMode=control-group\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=30\nStandardOutput=append:{log_dir}/stdout.log\nStandardError=append:{log_dir}/stderr.log\n\n[Install]\nWantedBy=multi-user.target\n",
+        "[Unit]\nDescription=PostFiat L1 validator {validator_id}\nAfter=network-online.target\nWants=network-online.target\nStartLimitIntervalSec=300\nStartLimitBurst=5\n\n[Service]\nType=simple\nUser=postfiat\nGroup=postfiat\nEnvironmentFile={release_config_dir}/{validator_id}.transport.env\nExecStartPre=/usr/bin/rm -f {ready_file}\nExecStartPre={verify_command}\nExecStart={binary_path} transport-validator-serve --unsafe-devnet-file-signer --unsafe-devnet-json-storage --data-dir {data_dir} --topology {release_config_dir}/topology.json --key-file {data_dir}/validator_keys.json --vote-dir {data_dir}/transport_votes --bind-host {bind_host} --max-connections 10000 --timeout-ms 900000 --event-log {log_dir}/transport-validator-events.ndjson\nNoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=strict\nProtectHome=true\nProtectControlGroups=true\nProtectKernelTunables=true\nProtectKernelModules=true\nProtectKernelLogs=true\nRestrictSUIDSGID=true\nLockPersonality=true\nRestrictRealtime=true\nSystemCallArchitectures=native\nCapabilityBoundingSet=\nAmbientCapabilities=\nReadWritePaths={data_dir} {log_dir}\nUMask=0077\nLimitNOFILE=65536\nLimitCORE=0\nTasksMax=4096\nKillMode=control-group\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=30\nStandardOutput=append:{log_dir}/stdout.log\nStandardError=append:{log_dir}/stderr.log\n\n[Install]\nWantedBy=multi-user.target\n",
         release_config_dir = release_config_dir.display(),
         ready_file = ready_file.display(),
         verify_command = deployment_manifest_verify_command(
@@ -2571,7 +2771,7 @@ fn deployment_rpc_unit(
     validator_id: &str,
     rpc_port: u16,
     signer_shape: DeploymentSignerShape,
-) -> String {
+) -> io::Result<String> {
     let unit = deployment_key_file_rpc_unit(
         release_config_dir,
         binary_path,
@@ -2581,10 +2781,11 @@ fn deployment_rpc_unit(
         rpc_port,
     );
     if signer_shape == DeploymentSignerShape::KeyFile {
-        return unit;
+        return Ok(unit);
     }
     // The same unit, signing through the signer's socket: no key-file flag,
-    // the socket's group, and the signer started first.
+    // no JSON-storage acknowledgement (as the transport unit), the socket's
+    // group, and the signer started first.
     let key_file = data_dir.join("validator_keys.json");
     let key_file_flags = format!(
         "--finality-key-file {} --finality-proposal-key-file {}",
@@ -2593,6 +2794,7 @@ fn deployment_rpc_unit(
     );
     let signer_unit = format!("postfiat-{validator_id}-signer.service");
     let two_user = unit
+        .replacen(" --unsafe-devnet-json-storage", "", 1)
         .replacen(
             &format!(" postfiat-{validator_id}.service\n"),
             &format!(" postfiat-{validator_id}.service {signer_unit}\nRequires={signer_unit}\n"),
@@ -2611,11 +2813,17 @@ fn deployment_rpc_unit(
             ),
             1,
         );
-    debug_assert!(
-        !two_user.contains("--finality-key-file")
-            && !two_user.contains("--finality-proposal-key-file")
-    );
-    two_user
+    require_signer_shape_unit(
+        &two_user,
+        &signer_unit,
+        &[
+            "--finality-key-file",
+            "--finality-proposal-key-file",
+            "--unsafe-devnet-json-storage",
+            "--unsafe-devnet-file-signer",
+        ],
+    )?;
+    Ok(two_user)
 }
 
 /// The two-user shape's names (`docs/runbooks/public-rpc-operator-policy.md`,
@@ -2623,19 +2831,27 @@ fn deployment_rpc_unit(
 const DEPLOYMENT_SIGNER_USER: &str = "postfiat-signer";
 const DEPLOYMENT_SIGNER_CLIENTS_GROUP: &str = "postfiat-signer-clients";
 
+/// `/run/postfiat-signer/<validator>/signer.sock`: each signer unit has its
+/// own runtime directory, so two validators on one host never remove each
+/// other's socket.
 fn deployment_signer_socket(validator_id: &str) -> PathBuf {
     PathBuf::from("/run")
         .join(DEPLOYMENT_SIGNER_USER)
-        .join(format!("{validator_id}.sock"))
+        .join(validator_id)
+        .join("signer.sock")
 }
 
 /// `postfiat-<validator>-signer.service`: `validator-signer-serve` as its own
 /// user, holding the key and the double-sign guard under
 /// `/var/lib/postfiat-signer/<validator>`. One process serves both clients,
 /// rpc-serve and transport-validator-serve, which run as the same `postfiat`
-/// user; that uid comes from the host's `/etc/postfiat/signer/<validator>.env`. The guard is initialized
-/// once by the operator (`--initialize-state`, with `--min-height` for a key
-/// that already signed), never by this unit.
+/// user; that uid comes from the host's `/etc/postfiat/signer/<validator>.env`
+/// (the only unbound file; the staged `<validator>.signer.env` is bound by
+/// the manifest). `Type=notify`: the signer reports ready once its socket
+/// accepts, so the node units it starts before never find it absent. The
+/// guard is initialized once by the operator (`--initialize-state`, with the
+/// node's consensus marks for a key that already signed), never by this
+/// unit.
 fn deployment_signer_unit(
     release_config_dir: &Path,
     binary_path: &Path,
@@ -2649,7 +2865,8 @@ fn deployment_signer_unit(
         .join(DEPLOYMENT_SIGNER_USER)
         .join(validator_id);
     format!(
-        "[Unit]\nDescription=PostFiat L1 validator signer {validator_id}\nBefore=postfiat-{validator_id}.service postfiat-{validator_id}-rpc.service\nStartLimitIntervalSec=300\nStartLimitBurst=5\n\n[Service]\nType=simple\nUser={DEPLOYMENT_SIGNER_USER}\nGroup={DEPLOYMENT_SIGNER_CLIENTS_GROUP}\nEnvironmentFile=/etc/postfiat/signer/{validator_id}.env\nExecStartPre={verify_command}\nExecStart={binary_path} validator-signer-serve --key-file {state}/validator_keys.json --state-dir {state}/guard --chain-id {chain_id} --genesis-hash {genesis_hash} --socket {socket} --socket-group {DEPLOYMENT_SIGNER_CLIENTS_GROUP} --allow-peer-uid ${{POSTFIAT_SIGNER_ALLOW_PEER_UID}}\nRuntimeDirectory={DEPLOYMENT_SIGNER_USER}\nRuntimeDirectoryMode=0750\nStateDirectory={DEPLOYMENT_SIGNER_USER}/{validator_id}\nStateDirectoryMode=0700\nNoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=strict\nProtectHome=true\nProtectControlGroups=true\nProtectKernelTunables=true\nProtectKernelModules=true\nProtectKernelLogs=true\nRestrictSUIDSGID=true\nLockPersonality=true\nRestrictRealtime=true\nSystemCallArchitectures=native\nCapabilityBoundingSet=\nAmbientCapabilities=\nPrivateNetwork=true\nUMask=0077\nLimitCORE=0\nTasksMax=64\nKillMode=control-group\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=30\n\n[Install]\nWantedBy=multi-user.target\n",
+        "[Unit]\nDescription=PostFiat L1 validator signer {validator_id}\nBefore=postfiat-{validator_id}.service postfiat-{validator_id}-rpc.service\nStartLimitIntervalSec=300\nStartLimitBurst=5\n\n[Service]\nType=notify\nNotifyAccess=main\nUser={DEPLOYMENT_SIGNER_USER}\nGroup={DEPLOYMENT_SIGNER_CLIENTS_GROUP}\nEnvironmentFile={release_config_dir}/{validator_id}.signer.env\nEnvironmentFile=/etc/postfiat/signer/{validator_id}.env\nExecStartPre={verify_command}\nExecStart={binary_path} validator-signer-serve --key-file {state}/validator_keys.json --state-dir {state}/guard --chain-id {chain_id} --genesis-hash {genesis_hash} --socket {socket} --socket-group {DEPLOYMENT_SIGNER_CLIENTS_GROUP} --allow-peer-uid ${{POSTFIAT_SIGNER_ALLOW_PEER_UID}}\nRuntimeDirectory={DEPLOYMENT_SIGNER_USER}/{validator_id}\nRuntimeDirectoryMode=0750\nStateDirectory={DEPLOYMENT_SIGNER_USER}/{validator_id}\nStateDirectoryMode=0700\nNoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=strict\nProtectHome=true\nProtectControlGroups=true\nProtectKernelTunables=true\nProtectKernelModules=true\nProtectKernelLogs=true\nRestrictSUIDSGID=true\nLockPersonality=true\nRestrictRealtime=true\nSystemCallArchitectures=native\nCapabilityBoundingSet=\nAmbientCapabilities=\nPrivateNetwork=true\nUMask=0077\nLimitCORE=0\nTasksMax=64\nKillMode=control-group\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=30\n\n[Install]\nWantedBy=multi-user.target\n",
+        release_config_dir = release_config_dir.display(),
         binary_path = binary_path.display(),
         state = state.display(),
         socket = deployment_signer_socket(validator_id).display(),
@@ -2727,10 +2944,16 @@ pub fn stage_deployment_validator_units(
     }
     let topology: NetworkTopology =
         read_json_file(&options.topology_file, "deployment stage topology")?;
-    if topology.peers.len() != 6 {
+    // Any validator set a BFT chain can run: four or more (one fault
+    // tolerated at four). The units are per validator; nothing below
+    // depends on the count.
+    if topology.peers.len() < 4 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "controlled-testnet deployment stage requires exactly six validators",
+            format!(
+                "deployment stage needs at least four validators, the topology has {}",
+                topology.peers.len()
+            ),
         ));
     }
     let validator_ids = topology
@@ -2738,6 +2961,16 @@ pub fn stage_deployment_validator_units(
         .iter()
         .map(|peer| peer.node_id.clone())
         .collect::<Vec<_>>();
+    if let Some(unknown) = options
+        .key_file_validators
+        .iter()
+        .find(|id| !validator_ids.contains(id))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("--key-file-validators names `{unknown}`, which is not in the topology"),
+        ));
+    }
     if validator_ids.windows(2).any(|pair| pair[0] >= pair[1]) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -2794,6 +3027,13 @@ pub fn stage_deployment_validator_units(
         let mut rows = Vec::with_capacity(topology.peers.len());
         for peer in &topology.peers {
             let validator_id = &peer.node_id;
+            // A validator named in `--key-file-validators` keeps its key-file
+            // units until it moves to the signer.
+            let signer_shape = if options.key_file_validators.contains(validator_id) {
+                DeploymentSignerShape::KeyFile
+            } else {
+                options.signer_shape
+            };
             let data_dir = PathBuf::from("/var/lib/postfiat").join(validator_id);
             let log_dir = PathBuf::from("/var/log/postfiat").join(validator_id);
             let rpc_unit_target = PathBuf::from(format!(
@@ -2841,18 +3081,22 @@ pub fn stage_deployment_validator_units(
                     &log_dir,
                     validator_id,
                     peer.rpc_port,
-                    options.signer_shape,
-                ),
+                    signer_shape,
+                )?,
             )?;
-            let signer_unit_file = match options.signer_shape {
+            // The signer unit and its staged environment are bound by the
+            // manifest like the node units; the host's
+            // `/etc/postfiat/signer/<validator>.env` holds only the node
+            // user's uid.
+            let signer_unit_target = PathBuf::from(format!(
+                "/etc/systemd/system/postfiat-{validator_id}-signer.service"
+            ));
+            let signer_environment_target =
+                release_config_dir.join(format!("{validator_id}.signer.env"));
+            let signer_files = match signer_shape {
                 DeploymentSignerShape::KeyFile => None,
                 DeploymentSignerShape::TwoUser => {
-                    let file = deployment_staged_root_path(
-                        &rootfs,
-                        &PathBuf::from(format!(
-                            "/etc/systemd/system/postfiat-{validator_id}-signer.service"
-                        )),
-                    )?;
+                    let file = deployment_staged_root_path(&rootfs, &signer_unit_target)?;
                     write_public_deployment_artifact(
                         &file,
                         deployment_signer_unit(
@@ -2863,9 +3107,13 @@ pub fn stage_deployment_validator_units(
                             &topology.genesis_hash,
                         ),
                     )?;
-                    Some(file)
+                    let environment =
+                        deployment_staged_root_path(&rootfs, &signer_environment_target)?;
+                    write_public_deployment_artifact(&environment, base_environment.clone())?;
+                    Some((file, environment))
                 }
             };
+            let signer_unit_file = signer_files.as_ref().map(|(unit, _)| unit.clone());
             write_public_deployment_artifact(
                 &transport_unit,
                 deployment_transport_unit(
@@ -2875,43 +3123,63 @@ pub fn stage_deployment_validator_units(
                     &log_dir,
                     validator_id,
                     &peer.host,
-                    options.signer_shape,
-                ),
+                    signer_shape,
+                )?,
             )?;
 
+            let mut runtime_services = vec![
+                DeploymentServiceBindingFileEntry {
+                    service_id: "rpc".to_string(),
+                    service_unit_file: rpc_unit_target,
+                    environment_file: rpc_environment_target,
+                },
+                DeploymentServiceBindingFileEntry {
+                    service_id: "transport".to_string(),
+                    service_unit_file: transport_unit_target,
+                    environment_file: transport_environment_target,
+                },
+            ];
+            let mut signing_services = vec![
+                DeploymentServiceBindingFileEntry {
+                    service_id: "rpc".to_string(),
+                    service_unit_file: rpc_unit.clone(),
+                    environment_file: rpc_environment.clone(),
+                },
+                DeploymentServiceBindingFileEntry {
+                    service_id: "transport".to_string(),
+                    service_unit_file: transport_unit.clone(),
+                    environment_file: transport_environment.clone(),
+                },
+            ];
+            if let Some((unit, environment)) = &signer_files {
+                runtime_services.insert(
+                    1,
+                    DeploymentServiceBindingFileEntry {
+                        service_id: "signer".to_string(),
+                        service_unit_file: signer_unit_target,
+                        environment_file: signer_environment_target,
+                    },
+                );
+                signing_services.insert(
+                    1,
+                    DeploymentServiceBindingFileEntry {
+                        service_id: "signer".to_string(),
+                        service_unit_file: unit.clone(),
+                        environment_file: environment.clone(),
+                    },
+                );
+            }
             let runtime_binding = DeploymentValidatorBindingsFile {
                 schema: DEPLOYMENT_VALIDATOR_BINDINGS_SCHEMA.to_string(),
                 validators: vec![DeploymentValidatorBindingFileEntry {
                     validator_id: validator_id.clone(),
-                    services: vec![
-                        DeploymentServiceBindingFileEntry {
-                            service_id: "rpc".to_string(),
-                            service_unit_file: rpc_unit_target,
-                            environment_file: rpc_environment_target,
-                        },
-                        DeploymentServiceBindingFileEntry {
-                            service_id: "transport".to_string(),
-                            service_unit_file: transport_unit_target,
-                            environment_file: transport_environment_target,
-                        },
-                    ],
+                    services: runtime_services,
                 }],
             };
             deployment_stage_write_json(&runtime_bindings, &runtime_binding)?;
             signing_entries.push(DeploymentValidatorBindingFileEntry {
                 validator_id: validator_id.clone(),
-                services: vec![
-                    DeploymentServiceBindingFileEntry {
-                        service_id: "rpc".to_string(),
-                        service_unit_file: rpc_unit.clone(),
-                        environment_file: rpc_environment.clone(),
-                    },
-                    DeploymentServiceBindingFileEntry {
-                        service_id: "transport".to_string(),
-                        service_unit_file: transport_unit.clone(),
-                        environment_file: transport_environment.clone(),
-                    },
-                ],
+                services: signing_services,
             });
             rows.push(DeploymentValidatorUnitsStageRow {
                 validator_id: validator_id.clone(),
@@ -3363,6 +3631,25 @@ pub(crate) fn read_consensus_v2_artifact_snapshot(
     Ok(snapshot)
 }
 
+fn check_snapshot_qc(data_dir: &Path, directory: &str, bytes: &[u8]) -> io::Result<()> {
+    if directory == CONSENSUS_V2_QC_DIR {
+        let genesis = NodeStore::new(data_dir).read_genesis()?;
+        if genesis.compact_vote_activation_height.is_none() {
+            let entry: serde_json::Value = serde_json::from_slice(bytes).map_err(invalid_data)?;
+            if entry.get("vote_set").is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected compact QC in legacy snapshot",
+                ));
+            }
+            return Ok(());
+        }
+        let qc = serde_json::from_slice(bytes).map_err(invalid_data)?;
+        crate::consensus_v2_store::check_historical_qc(data_dir, &qc)?;
+    }
+    Ok(())
+}
+
 fn consensus_v2_artifact_snapshot_bytes(data_dir: &Path, directory: &str) -> io::Result<Vec<u8>> {
     let source_dir = data_dir.join(directory);
     let mut paths = match std::fs::read_dir(&source_dir) {
@@ -3404,6 +3691,7 @@ fn consensus_v2_artifact_snapshot_bytes(data_dir: &Path, directory: &str) -> io:
                 ),
             )
         })?;
+        check_snapshot_qc(data_dir, directory, &bytes)?;
         files.push(ConsensusV2ArtifactSnapshotFile {
             name,
             bytes_hex: bytes_to_hex(&bytes),
@@ -3480,6 +3768,7 @@ fn restore_consensus_v2_artifact_snapshot(
             ));
         }
         serde_json::from_slice::<serde_json::Value>(&bytes).map_err(invalid_data)?;
+        check_snapshot_qc(data_dir, expected_directory, &bytes)?;
         atomic_write(target.join(&file.name), bytes)?;
         prior_name = Some(file.name);
     }
@@ -3498,6 +3787,7 @@ fn empty_consensus_v2_artifact_snapshot_bytes(directory: &str) -> io::Result<Vec
 fn snapshot_file_bytes(
     store: &NodeStore,
     data_dir: &Path,
+    snapshot_dir: &Path,
     file_name: &str,
     basis: SnapshotVerificationBasis,
 ) -> io::Result<Vec<u8>> {
@@ -3510,11 +3800,19 @@ fn snapshot_file_bytes(
         HISTORY_CHECKPOINT_FILE => {
             snapshot_json_bytes(&read_history_checkpoint_state_optional(store)?)
         }
-        BATCH_ARCHIVE_FILE => snapshot_json_bytes(&store.read_batch_archive()?),
+        BATCH_ARCHIVE_FILE => snapshot_json_bytes(
+            &postfiat_storage::pq_archive::SnapshotBatchArchive::from_archive(
+                store.read_batch_archive()?,
+            )?,
+        ),
         ORDERED_BATCHES_FILE => snapshot_json_bytes(&store.read_ordered_batches()?),
         RECEIPTS_FILE => snapshot_json_bytes(&store.read_receipts()?),
         MEMPOOL_FILE => snapshot_json_bytes(&store.read_mempool()?),
-        SHIELDED_FILE => snapshot_json_bytes(&store.read_shielded()?),
+        SHIELDED_FILE => {
+            let state = store.read_shielded()?;
+            postfiat_storage::pq_pool::audit(data_dir, &state, Some(snapshot_dir))?;
+            snapshot_json_bytes(&state)
+        }
         BRIDGE_FILE => snapshot_json_bytes(&store.read_bridge()?),
         CONSENSUS_V2_SAFETY_SNAPSHOT_FILE => {
             if basis == SnapshotVerificationBasis::FinalizedCheckpoint {
@@ -3538,7 +3836,7 @@ fn snapshot_file_bytes(
             }
         }
         OWNED_LOCKS_FILE => snapshot_json_bytes(&load_owned_input_locks_for_snapshot(data_dir)?),
-        OWNED_LOCKS_WAL_FILE => Ok(Vec::new()),
+        OWNED_LOCKS_WAL_FILE => owned_locks_wal_for_snapshot(data_dir),
         FASTPAY_SPECULATIVE_JOURNAL_FILE => fastpay_speculative_journal_snapshot_bytes(data_dir),
         _ => {
             let source = data_dir.join(file_name);
@@ -3576,6 +3874,8 @@ fn snapshot_import_file_max_bytes(file_name: &str) -> u64 {
         CONSENSUS_V2_SAFETY_SNAPSHOT_FILE | CONSENSUS_V2_QC_SNAPSHOT_FILE => {
             MAX_CONSENSUS_V2_ARTIFACT_SNAPSHOT_BYTES
         }
+        // The block log grows with every block; see the bound's note.
+        BLOCKS_FILE => postfiat_storage::MAX_BLOCK_LOG_FILE_BYTES,
         _ => postfiat_storage::MAX_STATE_FILE_BYTES,
     }
 }
@@ -3836,6 +4136,26 @@ fn import_snapshot_into_staging(
                 io::ErrorKind::InvalidData,
                 format!("snapshot file `{}` byte length mismatch", file.name),
             ));
+        }
+        if file.name == GENESIS_FILE
+            && serde_json::from_slice::<Genesis>(&bytes)?
+                .ledger_engine_activation_height
+                .is_some()
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "use engine-checkpoint-import with independently pinned genesis, committee and root"));
+        }
+        if file.name == BATCH_ARCHIVE_FILE {
+            let portable: postfiat_storage::pq_archive::SnapshotBatchArchive =
+                serde_json::from_slice(&bytes).map_err(invalid_data)?;
+            atomic_write(
+                data_dir.join(&file.name),
+                snapshot_json_bytes(&portable.stage(data_dir)?)?,
+            )?;
+            continue;
+        }
+        if file.name == SHIELDED_FILE {
+            let state: ShieldedState = serde_json::from_slice(&bytes).map_err(invalid_data)?;
+            postfiat_storage::pq_pool::audit(snapshot_dir, &state, Some(data_dir))?;
         }
         if file.name == HISTORY_CHECKPOINT_FILE {
             let checkpoint: Option<HistoryCheckpointState> =

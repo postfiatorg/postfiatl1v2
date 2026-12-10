@@ -58,3 +58,6 @@ zeroize = { version = "1", features = ["serde"] }
 [profile.release]
 codegen-units = 1
 lto = "thin"
+
+[patch.crates-io]
+imbl-sized-chunks = { path = "../../third_party/imbl-sized-chunks" }

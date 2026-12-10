@@ -309,13 +309,15 @@ fn certificate_replay_refuses_a_release_cap_amendment_for_an_unconfigured_lane()
             bridge_exit_root: None,
             pftl_uniswap_receipt_root: None,
             external_lane_export_root: None,
+            block_time_ms: None,
+            late_votes: Vec::new(),
             receipt_count: 1,
             certificate_id: String::new(),
             certificate: BlockCertificate {
                 validators: Vec::new(),
                 quorum: 0,
                 registry_root: String::new(),
-                votes: Vec::new(),
+                votes: Vec::new().into(),
             },
             consensus_v2_commit: None,
             block_hash: String::new(),
@@ -331,7 +333,8 @@ fn certificate_replay_refuses_a_release_cap_amendment_for_an_unconfigured_lane()
     assert_eq!(receipts[0].code, LANE_NOT_CONFIGURED, "{receipts:?}");
 
     let mut replayed = governance;
-    update_governance_for_certificate_replay(&mut replayed, &genesis, &block, &archive_entry)
+    let registry = read_validator_registry_file(&data_dir.join(VALIDATOR_REGISTRY_FILE)).unwrap();
+    update_governance_for_certificate_replay(&mut replayed, &registry, &genesis, &block, &archive_entry)
         .expect("certificate replay");
     assert!(replayed.external_lane_release_cap_amendments("not-a-lane").is_empty());
     assert_eq!(replayed, live);

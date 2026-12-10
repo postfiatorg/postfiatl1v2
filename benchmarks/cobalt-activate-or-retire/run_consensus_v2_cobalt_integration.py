@@ -670,6 +670,7 @@ def main() -> int:
             ]
 
     try:
+        faucet_key = private / "faucet_key.json"
         run(
             [
                 str(node_bin),
@@ -684,6 +685,8 @@ def main() -> int:
                 str(VALIDATORS),
                 "--activation-height",
                 str(ACTIVATION_HEIGHT),
+                "--faucet-key-output",
+                str(faucet_key),
             ],
             stdout_path=logs / "init.json",
             stderr_path=logs / "init.stderr",
@@ -748,6 +751,8 @@ def main() -> int:
                 "batch-transfer",
                 "--data-dir",
                 str(seed),
+                "--key-file",
+                str(faucet_key),
                 "--to",
                 wallet_address,
                 "--amount",

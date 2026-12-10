@@ -98,15 +98,16 @@ pub fn pfusdc_egress_witness(
         .ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, "withdrawal exit leaf is absent")
         })?;
-    let merkle_proof = postfiat_types::bridge_exit_merkle_proof_v1(&leaves, leaf_index)
+    let rejections = super::batch_snapshot::bridge_rejection_leaves_for_block(&ledger, block.header.height);
+    let hashes = super::batch_snapshot::bridge_settlement_commitments(&leaves, &rejections)
+        .map_err(io::Error::other)?;
+    let merkle_proof = postfiat_types::bridge_settlement_proof_v1(&hashes, leaf_index, leaves[leaf_index].clone())
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     postfiat_types::verify_bridge_exit_merkle_proof_v1(expected_root, &merkle_proof)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
 
     let bucket = ledger
-        .vault_bridge_bucket_states
-        .iter()
-        .find(|bucket| bucket.bucket_id == redemption.bucket_id)
+        .vault_bridge_bucket(&redemption.bucket_id)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "withdrawal bucket is absent"))?;
     let route_profile = if redemption.withdrawal_packet.source_chain_id
         == postfiat_types::SOLANA_EGRESS_PACKET_CHAIN
@@ -156,6 +157,7 @@ pub fn pfusdc_egress_witness(
         schema: PFUSDC_EGRESS_PROOF_WITNESS_SCHEMA_V1.to_string(),
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(&genesis),
+        genesis: genesis.clone(),
         protocol_version: genesis.protocol_version,
         bridge_exit_root_activation_height: activation_height,
         prior_checkpoint_block_id: segment.prior_checkpoint_block_id,
@@ -174,6 +176,24 @@ pub fn pfusdc_egress_witness(
         .validate_bounds()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     Ok(witness)
+}
+
+pub fn pfusdc_refund_witness(options: PfUsdcCheckpointWitnessOptions, deposit_id: &str)
+    -> io::Result<postfiat_types::ArcRefundWitnessV1> {
+    let store = NodeStore::new(options.data_dir.clone());
+    let checkpoint = pfusdc_checkpoint_witness(options)?;
+    let ledger = store.read_ledger()?;
+    let height = checkpoint.block.header.height;
+    let receipts = receipts_for_block(&store.read_receipts()?, &checkpoint.block.receipt_ids)?;
+    let exits = bridge_exit_leaves_for_block(&store.read_governance()?, &ledger, &receipts, height)?;
+    let rejections = super::batch_snapshot::bridge_rejection_leaves_for_block(&ledger, height);
+    let index = rejections.iter().position(|leaf| leaf.deposit_id == deposit_id)
+        .ok_or_else(|| io::Error::other("deposit not cancelled in target block"))?;
+    let hashes = super::batch_snapshot::bridge_settlement_commitments(&exits, &rejections).map_err(io::Error::other)?;
+    let rejection = postfiat_types::bridge_settlement_proof_v1(&hashes, exits.len()+index, rejections[index].clone()).map_err(io::Error::other)?;
+    let root = checkpoint.block.header.bridge_exit_root.as_deref().ok_or_else(|| io::Error::other("missing bridge exit root"))?;
+    postfiat_types::verify_bridge_rejection_proof_v1(root, &rejection).map_err(io::Error::other)?;
+    Ok(postfiat_types::ArcRefundWitnessV1 { checkpoint, rejection })
 }
 
 pub fn pfusdc_checkpoint_witness(
@@ -209,6 +229,7 @@ pub fn pfusdc_checkpoint_witness(
         schema: PFUSDC_CHECKPOINT_PROOF_WITNESS_SCHEMA_V1.to_string(),
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(&genesis),
+        genesis: genesis.clone(),
         protocol_version: genesis.protocol_version,
         prior_checkpoint_block_id: segment.prior_checkpoint_block_id,
         finality_ancestry: segment.finality_ancestry,
@@ -376,6 +397,7 @@ pub fn pftl_uniswap_receipt_witness(
         schema: PFTL_UNISWAP_RECEIPT_PROOF_WITNESS_SCHEMA_V1.to_string(),
         chain_id: genesis.chain_id.clone(),
         genesis_hash: genesis_hash(&genesis),
+        genesis: genesis.clone(),
         protocol_version: genesis.protocol_version,
         prior_checkpoint_block_id: segment.prior_checkpoint_block_id,
         finality_ancestry: segment.finality_ancestry,
@@ -390,6 +412,93 @@ pub fn pftl_uniswap_receipt_witness(
     verify_pftl_uniswap_receipt_witness_v1(&witness)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     Ok(witness)
+}
+
+/// The V2 export guest's input for the proof-only checkpoint that ends at
+/// `target_block_id`. The V1 segment carries the archived text of a transition
+/// block only; this input also carries the archived text of every other
+/// interior block and of the target, because the V2 guest opens each signed
+/// payload hash against its text. The input is built here and not verified.
+pub fn pftl_uniswap_checkpoint_proof_input_v2(
+    options: PfUsdcCheckpointWitnessOptions,
+) -> io::Result<postfiat_pftl_uniswap_proofs::v2::ExportProofInput> {
+    use postfiat_pftl_uniswap_proofs::{
+        v2::ExportProofInput, PftlUniswapCheckpointProofWitnessV1,
+        PFTL_UNISWAP_CHECKPOINT_PROOF_WITNESS_SCHEMA_V1,
+    };
+
+    validate_lower_hex_len(
+        "prior_checkpoint_block_id",
+        &options.prior_checkpoint_block_id,
+        96,
+    )
+    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    validate_lower_hex_len("target_block_id", &options.target_block_id, 96)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let store = NodeStore::new(options.data_dir);
+    let genesis = store.read_genesis()?;
+    let governance = store.read_governance()?;
+    let blocks = store.read_blocks()?;
+    let block = blocks
+        .blocks
+        .iter()
+        .find(|candidate| candidate.header.block_hash == options.target_block_id)
+        .cloned()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "target block is unavailable"))?;
+    let mut segment = pfusdc_export_finality_segment(
+        &store,
+        &genesis,
+        &governance,
+        &blocks,
+        options.prior_checkpoint_block_id,
+        &block,
+    )?;
+    let archive = store.read_batch_archive()?;
+    let archived = |candidate: &BlockRecord| -> io::Result<String> {
+        archive
+            .find(&candidate.header.batch_kind, &candidate.header.batch_id)
+            .map(|entry| entry.payload_json.clone())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "block {} batch payload is not archived",
+                        candidate.header.height
+                    ),
+                )
+            })
+    };
+    for step in &mut segment.finality_ancestry {
+        step.governance_payload_json = archived(&step.block)?;
+    }
+    let target_payload_json = archived(&block)?;
+    Ok(ExportProofInput::Checkpoint {
+        target_payload_json,
+        witness: Box::new(PftlUniswapCheckpointProofWitnessV1 {
+            schema: PFTL_UNISWAP_CHECKPOINT_PROOF_WITNESS_SCHEMA_V1.to_string(),
+            chain_id: genesis.chain_id.clone(),
+            genesis_hash: genesis_hash(&genesis),
+            genesis: genesis.clone(),
+            protocol_version: genesis.protocol_version,
+            prior_checkpoint_block_id: segment.prior_checkpoint_block_id,
+            finality_ancestry: segment.finality_ancestry,
+            block,
+            committee_epoch: segment.committee_epoch,
+            committee: segment.committee,
+        }),
+    })
+}
+
+/// [`pftl_uniswap_checkpoint_proof_input_v2`], verified by the V2 export
+/// guest's statement check before it is returned.
+pub fn pftl_uniswap_checkpoint_witness_v2(
+    options: PfUsdcCheckpointWitnessOptions,
+) -> io::Result<postfiat_pftl_uniswap_proofs::v2::ExportProofInput> {
+    let input = pftl_uniswap_checkpoint_proof_input_v2(options)?;
+    input
+        .verify()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    Ok(input)
 }
 
 pub(super) fn pfusdc_export_finality_segment(
@@ -547,6 +656,13 @@ fn pfusdc_committee_at_height(
     postfiat_ordering_fast::ConsensusV2ValidatorSet,
     Vec<ValidatorRegistryEntry>,
 )> {
+    if genesis.compact_votes_at(height) {
+        let (names, registry) =
+            consensus_artifacts::committee_for_vote_height(store, genesis, height)?;
+        let (mut set, entries) = pfusdc_consensus_committee(&registry, &names)?;
+        set.compact_vote_activation_height = genesis.compact_vote_activation_height;
+        return Ok((set, entries));
+    }
     let mut registry = read_validator_registry_replay_base(store)?;
     let mut validator_ids = local_validator_ids(genesis.validator_count)?;
     let mut updates = governance

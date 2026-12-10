@@ -3,8 +3,19 @@ include!("tests/rpc_serve_request_tests.rs");
 include!("tests/validator_signer_socket_tests.rs");
 include!("tests/rpc_child_exe_tests.rs");
 include!("tests/private_action_six_validator_tests.rs");
+include!("tests/pq_payment_local_chain_tests.rs");
+include!("tests/pq_payment_rehearsal_tests.rs");
+#[cfg(test)]
+#[path = "tests/pq_rehearsal_inventory.rs"]
+mod pq_rehearsal_inventory;
+#[cfg(test)]
+#[path = "tests/pq_rehearsal_issue.rs"]
+mod pq_rehearsal_issue;
 include!("tests/private_action_proof_six_validator_tests.rs");
 include!("tests/private_action_pricing_six_validator_tests.rs");
+include!("tests/validator_set_change_tests.rs");
+include!("tests/pftl_uniswap_export_rotation_tests.rs");
+include!("tests/quorum_delivery_six_validator_tests.rs");
 
 #[test]
 fn fastpay_recovery_governance_commands_reach_their_cli_handler() {
@@ -27,6 +38,33 @@ fn fastpay_recovery_governance_commands_reach_their_cli_handler() {
     ])
     .expect_err("a non-numeric height must fail");
     assert_eq!(prepare, "--valid-from must be a u64");
+
+    let slot = run_cli(vec![
+        "fastpay-committee-prepare".to_string(),
+        "--verify-batch".to_string(),
+        "batch.json".to_string(),
+        "--proposal-slot".to_string(),
+        "next".to_string(),
+    ])
+    .expect_err("a non-numeric proposal slot must fail");
+    assert_eq!(slot, "--proposal-slot must be a u64");
+
+    let empty = std::env::temp_dir().join(format!(
+        "postfiat-fastpay-committee-check-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&empty).unwrap();
+    let check = run_cli(vec![
+        "fastpay-committee-check".to_string(),
+        "--data-dir".to_string(),
+        empty.display().to_string(),
+    ])
+    .expect_err("a data directory without a chain must fail");
+    let _ = std::fs::remove_dir_all(&empty);
+    assert!(
+        check.starts_with("fastpay-committee-check failed:"),
+        "{check}"
+    );
 
     let control = run_cli(vec![
         "fastswap-control-prepare".to_string(),
@@ -267,6 +305,56 @@ fn transactional_storage_rebuild_requires_explicit_offline_confirmation() {
     );
 }
 
+/// `ratify-consensus-v2-timeout-qc-merge-activation-height` builds the
+/// governed amendment that switches on the merged timeout-QC rule.
+#[test]
+fn consensus_v2_timeout_qc_merge_activation_cli_builds_the_governed_amendment() {
+    let root = std::env::temp_dir().join(format!(
+        "postfiat-timeout-qc-merge-cli-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos()
+    ));
+    let data_dir = root.join("node");
+    init(InitOptions {
+        data_dir: data_dir.clone(),
+        chain_id: "postfiat-timeout-qc-merge-cli".to_string(),
+        node_id: "validator-0".to_string(),
+        validator_count: 1,
+    })
+    .expect("initialize timeout-QC merge CLI fixture");
+    for (flag, value) in [
+        ("--height", "7"),
+        ("--consensus-v2-timeout-qc-merge-activation-height", "9"),
+    ] {
+        let amendment_file = root.join(format!("timeout-qc-merge-{value}.json"));
+        run_cli(vec![
+            "ratify-consensus-v2-timeout-qc-merge-activation-height".to_string(),
+            "--data-dir".to_string(),
+            data_dir.display().to_string(),
+            "--validators".to_string(),
+            "validator-0".to_string(),
+            flag.to_string(),
+            value.to_string(),
+            "--amendment-file".to_string(),
+            amendment_file.display().to_string(),
+        ])
+        .expect("build timeout-QC merge activation amendment through CLI");
+        let amendment: postfiat_types::GovernanceAmendment = serde_json::from_slice(
+            &std::fs::read(&amendment_file).expect("read timeout-QC merge amendment"),
+        )
+        .expect("parse timeout-QC merge amendment");
+        assert_eq!(
+            amendment.kind,
+            postfiat_types::GOVERNANCE_KIND_CONSENSUS_V2_TIMEOUT_QC_MERGE_ACTIVATION_HEIGHT
+        );
+        assert_eq!(amendment.value.to_string(), value);
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// `ratify-external-lane-export-root-activation-height` builds the governed
 /// export-root amendment under either height flag; the governed round itself
 /// is `external_lane_export_root_ratify_command_activates_the_root_at_its_height`.
@@ -496,4 +584,200 @@ fn certified_asset_ops_refuses_prepare_only_with_batch_only_before_overwriting()
         "a refused run must not clear the artifact dir"
     );
     std::fs::remove_dir_all(root).expect("remove fixture");
+}
+
+#[test]
+fn cli_init_and_faucet_release_gate_behave_as_specified() {
+    let root = std::env::temp_dir().join(format!(
+        "postfiat-cli-init-faucet-gate-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time")
+            .as_nanos()
+    ));
+    let data_dir = root.join("validator-0");
+    let data_dir_str = data_dir.to_str().expect("utf-8 data_dir");
+    let conflict = run_cli(vec![
+        "init".to_string(),
+        "--data-dir".to_string(),
+        data_dir_str.to_string(),
+        "--faucet-key-output".to_string(),
+        root.join("k.json").to_str().expect("utf-8").to_string(),
+        "--faucet-account-file".to_string(),
+        root.join("a.json").to_str().expect("utf-8").to_string(),
+    ])
+    .expect_err("mutually exclusive faucet flags must fail");
+    assert!(conflict.contains("--faucet-key-output") && conflict.contains("--faucet-account-file"));
+    assert!(!data_dir.exists());
+
+    let plain_init = run_cli(vec![
+        "init".to_string(),
+        "--data-dir".to_string(),
+        data_dir_str.to_string(),
+        "--chain-id".to_string(),
+        "postfiat-cli-e2".to_string(),
+        "--node-id".to_string(),
+        "validator-0".to_string(),
+        "--validators".to_string(),
+        "1".to_string(),
+    ])
+    .expect_err("plain cli init without faucet flags must fail");
+    assert!(
+        plain_init.contains("--faucet-key-output") && plain_init.contains("--faucet-account-file")
+    );
+    assert!(!data_dir.exists());
+
+    let plain_cv2 = run_cli(vec![
+        "init-consensus-v2".to_string(),
+        "--data-dir".to_string(),
+        data_dir_str.to_string(),
+        "--chain-id".to_string(),
+        "postfiat-cli-e2".to_string(),
+        "--node-id".to_string(),
+        "validator-0".to_string(),
+        "--validators".to_string(),
+        "1".to_string(),
+        "--activation-height".to_string(),
+        "1".to_string(),
+    ])
+    .expect_err("plain cli init-consensus-v2 without faucet flags must fail");
+    assert!(
+        plain_cv2.contains("--faucet-key-output") && plain_cv2.contains("--faucet-account-file")
+    );
+    assert!(!data_dir.exists());
+
+    let outside_key = root.join("faucet_key.json");
+    let outside_key_str = outside_key.to_str().expect("utf-8 outside_key");
+    run_cli(vec![
+        "init".to_string(),
+        "--data-dir".to_string(),
+        data_dir_str.to_string(),
+        "--chain-id".to_string(),
+        "postfiat-cli-e2".to_string(),
+        "--node-id".to_string(),
+        "validator-0".to_string(),
+        "--validators".to_string(),
+        "1".to_string(),
+        "--faucet-key-output".to_string(),
+        outside_key_str.to_string(),
+    ])
+    .expect("cli init with --faucet-key-output outside data_dir");
+    assert!(data_dir.join("faucet_account.json").is_file());
+    assert!(outside_key.is_file());
+    assert!(std::fs::symlink_metadata(data_dir.join("faucet_key.json")).is_err());
+
+    #[cfg(not(debug_assertions))]
+    {
+        let cli_err = run_cli(vec![
+            "faucet".to_string(),
+            "--data-dir".to_string(),
+            data_dir_str.to_string(),
+        ])
+        .expect_err("release cli must exclude faucet");
+        assert_eq!(cli_err, "unknown command `faucet`");
+
+        let rpc_err = run_rpc(&[
+            "--method".to_string(),
+            "faucet".to_string(),
+            "--data-dir".to_string(),
+            data_dir_str.to_string(),
+        ])
+        .expect_err("release rpc must exclude faucet");
+        assert_eq!(rpc_err, "unknown rpc method `faucet`");
+
+        assert!(FAUCET_USAGE_LINE.is_empty());
+        assert!(!TRANSFER_USAGE_LINES.contains("[--key-file PATH]"));
+
+        // Plant a stray key inside data_dir to verify release commands never
+        // fall back to it and reject --key-file paths inside data_dir.
+        let stray_key = data_dir.join("faucet_key.json");
+        std::fs::copy(&outside_key, &stray_key).expect("copy stray faucet key");
+        let recipient = "pf0000000000000000000000000000000000000001";
+        let batch_file = root.join("release-check.batch.json");
+        let batch_file_str = batch_file.to_str().expect("utf-8 batch_file");
+
+        for cmd in ["transfer", "batch-transfer", "mempool-submit-transfer"] {
+            let missing_err = parse_transfer_key_file(&[], cmd, &data_dir)
+                .expect_err("release transfer parser must require --key-file");
+            assert!(missing_err.contains("--key-file"));
+
+            let inside_err = parse_transfer_key_file(
+                &[
+                    "--key-file".to_string(),
+                    stray_key.to_str().expect("utf-8 stray_key").to_string(),
+                ],
+                cmd,
+                &data_dir,
+            )
+            .expect_err("release transfer parser must reject key inside data_dir");
+            assert!(inside_err.contains("outside validator data directory"));
+        }
+
+        let batch_err = run_cli(vec![
+            "batch-transfer".to_string(),
+            "--data-dir".to_string(),
+            data_dir_str.to_string(),
+            "--to".to_string(),
+            recipient.to_string(),
+            "--amount".to_string(),
+            "1000".to_string(),
+            "--batch-file".to_string(),
+            batch_file_str.to_string(),
+        ])
+        .expect_err("release batch-transfer without --key-file must fail");
+        assert!(batch_err.contains("--key-file"));
+
+        let mempool_err = run_cli(vec![
+            "mempool-submit-transfer".to_string(),
+            "--data-dir".to_string(),
+            data_dir_str.to_string(),
+            "--to".to_string(),
+            recipient.to_string(),
+            "--amount".to_string(),
+            "1000".to_string(),
+        ])
+        .expect_err("release mempool-submit-transfer without --key-file must fail");
+        assert!(mempool_err.contains("--key-file"));
+
+        let lib_transfer_err = transfer(TransferOptions {
+            data_dir: data_dir.clone(),
+            key_file: None,
+            to: recipient.to_string(),
+            amount: 1000,
+        })
+        .expect_err("release library transfer without key_file must fail");
+        assert_eq!(lib_transfer_err.kind(), std::io::ErrorKind::InvalidInput);
+
+        run_cli(vec![
+            "batch-transfer".to_string(),
+            "--data-dir".to_string(),
+            data_dir_str.to_string(),
+            "--key-file".to_string(),
+            outside_key_str.to_string(),
+            "--to".to_string(),
+            recipient.to_string(),
+            "--amount".to_string(),
+            "1000".to_string(),
+            "--batch-file".to_string(),
+            batch_file_str.to_string(),
+        ])
+        .expect("release batch-transfer with outside --key-file must succeed");
+        assert!(batch_file.is_file());
+    }
+
+    #[cfg(debug_assertions)]
+    {
+        assert!(FAUCET_USAGE_LINE.contains("postfiat-node faucet"));
+        assert!(TRANSFER_USAGE_LINES.contains("[--key-file PATH]"));
+        let missing_val = parse_transfer_key_file(
+            &["--key-file".to_string()],
+            "batch-transfer",
+            &data_dir,
+        )
+        .expect_err("--key-file without value must fail in debug builds");
+        assert!(missing_val.contains("missing value for --key-file"));
+    }
+
+    let _ = std::fs::remove_dir_all(root);
 }
