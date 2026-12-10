@@ -571,6 +571,38 @@
       "program_vkey": "0x007c8d50c8d6291cd68582bc1aca13be935994bdbeb83fbc3037f35e19b21d30",
       "cargo_lock_sha256": "e90ea58df8a52b27ae86bb0b24be89159922e7f7026659ac4620330965654a04",
       "expected": "programs/pft-lane-export/program-info.json"
+    },
+    {
+      "id": "pft-lane-export-v1-20261210",
+      "build_mode": "docker",
+      "build_command": "cargo prove build --docker --tag v6.3.1 --locked --workspace-directory <checkout> --output-directory elf",
+      "source_commit": "a8eeccdcf2141d5aea6a80e13fd674331a07bb07",
+      "workflow": ".github/workflows/pft-lane-export-identity.yml",
+      "reason": "The merges of 9 and 10 December and #675 change crates the guest links (crates/types, crates/consensus_cobalt, crates/ordering_fast, crates/pfusdc_proofs); the guest's own statement did not change",
+      "runs": [
+        {
+          "run_id": 48533985105,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "a8eeccdcf2141d5aea6a80e13fd674331a07bb07",
+          "artifact_id": 16400973978,
+          "artifact_digest": "sha256:279df163493023bc844065e5fbffe816c2e477eb720fc710db0278ae8b5c9124"
+        },
+        {
+          "run_id": 48533999274,
+          "attempt": 1,
+          "builds": 2,
+          "clean_source_trees": 2,
+          "source_commit": "a8eeccdcf2141d5aea6a80e13fd674331a07bb07",
+          "artifact_id": 16403095405,
+          "artifact_digest": "sha256:967539310fd9dfeb5a0494079d9a51e11ae4a3c720901fa00c055500ba19e4fa"
+        }
+      ],
+      "elf_sha256": "1dbbee2f2752ca4c33930c09eafd7c4c819f12d2e3138a8b8743026d7644c61f",
+      "program_vkey": "0x002f7fa1a195867af45ff7abb1e46e2c7fdc70f530699c993147316c785f58c9",
+      "cargo_lock_sha256": "e90ea58df8a52b27ae86bb0b24be89159922e7f7026659ac4620330965654a04",
+      "expected": "programs/pft-lane-export/program-info.json"
     }
   ]
 }

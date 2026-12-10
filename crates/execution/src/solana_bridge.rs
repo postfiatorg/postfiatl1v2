@@ -86,8 +86,7 @@ pub(super) fn apply_proof(
         } else {
             ledger.solana_route.as_mut()
         };
-        let enforce_bounds =
-            compatibility.solana_epoch_history_bounds_v1_active(genesis, height);
+        let enforce_bounds = compatibility.solana_epoch_history_bounds_v1_active(genesis, height);
         client
             .expect("route loaded above")
             .apply_verified_handoff_with_bounds(&operation.public_values, enforce_bounds)
@@ -146,7 +145,11 @@ fn credit_verified(
         "invalid Solana certificate epoch".into(),
     ))?;
     if compatibility.solana_epoch_history_bounds_v1_active(genesis, height)
-        && certificate_epoch < route.client.epoch.saturating_sub(postfiat_types::MAX_EPOCH_LAG)
+        && certificate_epoch
+            < route
+                .client
+                .epoch
+                .saturating_sub(postfiat_types::MAX_EPOCH_LAG)
     {
         return Err((
             "solana_certificate_epoch_stale",
@@ -2635,27 +2638,36 @@ mod tests {
             };
         }
 
-        let build_deposit_for_epoch = |epoch: u64, fast_finality: u8, deposit_byte: u8| -> Vec<u8> {
-            let mut v = base_values.clone();
-            let set_hash = if epoch == anchor_epoch {
-                hex_to_bytes(&anchor.validator_set_hash).unwrap()
-            } else {
-                hex_to_bytes(&format!("{:064x}", epoch)).unwrap()
+        let build_deposit_for_epoch =
+            |epoch: u64, fast_finality: u8, deposit_byte: u8| -> Vec<u8> {
+                let mut v = base_values.clone();
+                let set_hash = if epoch == anchor_epoch {
+                    hex_to_bytes(&anchor.validator_set_hash).unwrap()
+                } else {
+                    hex_to_bytes(&format!("{:064x}", epoch)).unwrap()
+                };
+                v[8..40].copy_from_slice(&set_hash);
+                v[56] = fast_finality;
+                let slot = epoch * 100 + 11;
+                v[57..65].copy_from_slice(&slot.to_le_bytes());
+                // Unique deposit_id at offset 235..267.
+                v[235..267].fill(deposit_byte);
+                v
             };
-            v[8..40].copy_from_slice(&set_hash);
-            v[56] = fast_finality;
-            let slot = epoch * 100 + 11;
-            v[57..65].copy_from_slice(&slot.to_le_bytes());
-            // Unique deposit_id at offset 235..267.
-            v[235..267].fill(deposit_byte);
-            v
-        };
 
         // Verify fast_finality flag decoding for both 0 and 1.
         let slow_deposit = build_deposit_for_epoch(anchor_epoch, 0, 0x21);
         let fast_deposit = build_deposit_for_epoch(boundary_epoch, 1, 0x22);
-        assert!(!SolanaDepositPublicValues::decode(&slow_deposit).unwrap().fast_finality);
-        assert!(SolanaDepositPublicValues::decode(&fast_deposit).unwrap().fast_finality);
+        assert!(
+            !SolanaDepositPublicValues::decode(&slow_deposit)
+                .unwrap()
+                .fast_finality
+        );
+        assert!(
+            SolanaDepositPublicValues::decode(&fast_deposit)
+                .unwrap()
+                .fast_finality
+        );
 
         // Pre-activation (activation height unset, or height < activation): stale anchor-epoch
         // deposit (lag = 20 > MAX_EPOCH_LAG) still succeeds for byte-identical legacy replay.

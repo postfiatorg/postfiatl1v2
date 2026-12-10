@@ -1525,7 +1525,9 @@ fn ordered_fastpay_recovery_cancels_partial_and_withheld_certificates_and_replay
 
     let late_reveal = postfiat_types::FastLanePrimaryTransactionV1 {
         operation: postfiat_types::FastLanePrimaryOperationV1::FastPayRecoveryReveal {
-            certificate: postfiat_types::FastPayCertificateV1::Transfer(withheld_certificate),
+            certificate: postfiat_types::FastPayCertificateV1::Transfer(
+                withheld_certificate.clone(),
+            ),
         },
     };
     let late_reveal_error = admit_fastlane_primary_to_mempool(&data_dir, late_reveal)
@@ -1713,7 +1715,22 @@ fn ordered_fastpay_recovery_cancels_partial_and_withheld_certificates_and_replay
     assert!(replay.verified);
     assert_eq!(replay.block_count, 6);
     let final_ledger = store.read_ledger().expect("final recovery ledger");
-    assert_eq!(final_ledger.fastpay_version_fences.len(), 3);
+    // fastpay_pruning_v1 (height 1 on a new chain) reclaims the two fences whose inputs advanced.
+    assert_eq!(final_ledger.fastpay_version_fences.len(), 1);
+    // With its cancel fence reclaimed, the withheld certificate is still refused.
+    let pruned_apply = owned_apply_v3(
+        NodeOptions {
+            data_dir: data_dir.clone(),
+        },
+        &serde_json::to_string(&withheld_certificate).expect("withheld certificate JSON"),
+        "validator-0",
+    )
+    .expect_err("withheld certificate must not apply after its fence is pruned");
+    assert_eq!(
+        pruned_apply.to_string(),
+        "FastPay v3 transfer apply failed: Expired"
+    );
+    assert_eq!(store.read_ledger().expect("ledger after pruned apply"), final_ledger);
     assert!(final_ledger
         .owned_objects
         .iter()

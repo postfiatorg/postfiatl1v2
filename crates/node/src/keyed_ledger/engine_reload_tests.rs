@@ -444,9 +444,8 @@ fn engine_reload_memory_budget_counts_engine_state_not_process_memory() -> io::R
 
     // The mirror's byte count is exact after decode, growth, replacement and
     // deletion, with no rescan, and a snapshot shares the rows.
-    let exact = |mirror: &Mirror| -> usize {
-        mirror.rows().iter().map(|(k, v)| k.len() + v.len()).sum()
-    };
+    let exact =
+        |mirror: &Mirror| -> usize { mirror.rows().iter().map(|(k, v)| k.len() + v.len()).sum() };
     let (mut ledger, mut mirror) = restore_ledger(&db.view()?)?;
     let decoded = mirror.row_bytes();
     assert!(decoded > 0);
@@ -456,7 +455,9 @@ fn engine_reload_memory_budget_counts_engine_state_not_process_memory() -> io::R
     mirror.advance(&mut ledger)?;
     assert_eq!(mirror.row_bytes(), exact(&mirror));
     assert_eq!(mirror.row_bytes(), decoded + "fee".len() + 1 + 1);
-    ledger.collected_private_fees.insert("fee".into(), 1_000_000);
+    ledger
+        .collected_private_fees
+        .insert("fee".into(), 1_000_000);
     mirror.advance(&mut ledger)?;
     assert_eq!(mirror.row_bytes(), decoded + "fee".len() + 1 + 7);
     ledger.collected_private_fees.remove("fee");
@@ -493,7 +494,11 @@ fn engine_reload_memory_budget_counts_engine_state_not_process_memory() -> io::R
     assert!(db.resume_writer()?);
     drop(db);
     let mut db = Engine::open(&dir, limited()?, transition, None)?;
-    assert_eq!(db.memory_usage().host, 0, "a reopened engine starts unreported");
+    assert_eq!(
+        db.memory_usage().host,
+        0,
+        "a reopened engine starts unreported"
+    );
     db.set_host_state_bytes(host);
     db.submit(3, [3; 48], &[3])?;
     assert_eq!(std::hint::black_box(&unrelated)[4096], 1);
