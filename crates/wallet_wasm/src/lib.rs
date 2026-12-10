@@ -1131,14 +1131,15 @@ pub fn pq_encode_address(
     owner: &[u8],
     kem: &[u8],
 ) -> Result<String, JsError> {
-    Ok(postfiat_types::pq_address::encode(
+    postfiat_types::pq_address::encode(
         &pq_network(chain, genesis_hex)?,
         owner
             .try_into()
             .map_err(|_| JsError::new("invalid owner commitment"))?,
         kem.try_into()
             .map_err(|_| JsError::new("invalid encapsulation key"))?,
-    ))
+    )
+    .map_err(JsError::new)
 }
 
 /// Check the public checksum and network before asking the native prover to pay.

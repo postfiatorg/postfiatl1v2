@@ -1240,17 +1240,6 @@ mod tests {
         reloaded_graph
             .resolve_verified(&domain, &validators, &persisted_qc)
             .expect("resolve persisted prepare QC after restart");
-        let timeout_state =
-            persist_consensus_v2_timeout_authorization(&data_dir, round, Some(&persisted_qc))
-                .expect("persist timeout authorization");
-        assert_eq!(timeout_state.highest_timeout_round, Some(round));
-        assert!(timeout_state.last_signed_timeout_digest.is_some());
-        let duplicate_timeout =
-            persist_consensus_v2_timeout_authorization(&data_dir, round, Some(&persisted_qc))
-                .expect_err("duplicate timeout after restart must fail closed");
-        assert!(duplicate_timeout
-            .to_string()
-            .contains("timeout vote would violate durable round monotonicity"));
         let locked = persist_consensus_v2_precommit_authorization(&data_dir, &prepare_qc)
             .expect("persist precommit authorization");
         assert_eq!(
@@ -1266,6 +1255,17 @@ mod tests {
         assert!(duplicate_precommit
             .to_string()
             .contains("newer non-nil prepare QC"));
+        let timeout_state =
+            persist_consensus_v2_timeout_authorization(&data_dir, round, Some(&persisted_qc))
+                .expect("persist timeout authorization");
+        assert_eq!(timeout_state.highest_timeout_round, Some(round));
+        assert!(timeout_state.last_signed_timeout_digest.is_some());
+        let duplicate_timeout =
+            persist_consensus_v2_timeout_authorization(&data_dir, round, Some(&persisted_qc))
+                .expect_err("duplicate timeout after restart must fail closed");
+        assert!(duplicate_timeout
+            .to_string()
+            .contains("timeout vote would violate durable round monotonicity"));
 
         std::fs::remove_dir_all(data_dir).expect("cleanup consensus v2 store");
     }
