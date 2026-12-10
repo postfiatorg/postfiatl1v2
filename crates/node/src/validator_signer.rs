@@ -110,9 +110,10 @@ const VALIDATOR_SIGNER_LARGE_REQUEST_BYTES: usize = 1024 * 1024;
 /// 32 × 33,619,968 = 1,075,838,976 bytes before this bound.
 const VALIDATOR_SIGNER_MAX_LARGE_REQUESTS: usize = 4;
 /// At most this many large requests wait for a slot; another one is answered
-/// `validator_signer_busy` at once. A waiter keeps its connection place, so
-/// large requests hold at most 4 + 4 of the 32 places and at least
-/// 32 − 4 − 4 = 24 stay free for small requests (votes, `describe`).
+/// `validator_signer_busy` at once. A waiter keeps its connection place, so at
+/// most eight connection places are occupied by admitted large bodies and
+/// their registered waiters, leaving capacity for 24 other connections (a
+/// place is taken on accept, before the length prefix is read).
 const VALIDATOR_SIGNER_MAX_LARGE_WAITERS: usize = 4;
 const _: () = assert!(
     VALIDATOR_SIGNER_MAX_CONNECTIONS
@@ -3791,26 +3792,33 @@ mod validator_signer_tests {
             .map(|_| wait_in(&slots, far()))
             .collect();
         let registered = wait_for_waiters(&slots, VALIDATOR_SIGNER_MAX_LARGE_WAITERS);
-        let started = Instant::now();
         let refused = LargeRequestSlot::take(&slots, far()).err();
-        let refused_after = started.elapsed();
         drop(held);
         let granted: Vec<_> = waiters
             .into_iter()
             .map(|waiter| waiter.join().expect("waiter").is_ok())
             .collect();
         assert!(registered, "the waiters never waited");
+        // The reason shows the refusal did not wait: a waiter's is "the
+        // deadline passed", 30 s later.
         assert_eq!(refused, Some("too many requests wait"));
-        assert!(refused_after < Duration::from_secs(5), "{refused_after:?}");
         assert!(granted.iter().all(|granted| *granted), "{granted:?}");
         assert_eq!(slots.counts(), (0, 0));
 
         let mut held: Vec<LargeRequestSlot> = (0..VALIDATOR_SIGNER_MAX_LARGE_REQUESTS)
             .map(|_| LargeRequestSlot::take(&slots, far()).expect("slot"))
             .collect();
-        let short = wait_in(&slots, Instant::now() + Duration::from_millis(300));
+        // The long waiter registers first; the short one computes its 2 s
+        // deadline in its own thread, so a late start cannot expire it early.
         let long = wait_in(&slots, far());
-        let both = wait_for_waiters(&slots, 2);
+        let long_registered = wait_for_waiters(&slots, 1);
+        let short = {
+            let slots = slots.clone();
+            std::thread::spawn(move || {
+                LargeRequestSlot::take(&slots, Instant::now() + Duration::from_secs(2))
+            })
+        };
+        let both = long_registered && wait_for_waiters(&slots, 2);
         let short = short.join().expect("short waiter");
         let one_left = slots.counts().1 == 1;
         drop(held.pop());
@@ -3824,9 +3832,39 @@ mod validator_signer_tests {
         assert_eq!(slots.counts(), (0, 0));
     }
 
+    /// What a large request's connection was answered: busy at once (no
+    /// waiting), busy at its deadline, the body-read timeout, or anything
+    /// else, kept verbatim.
+    fn large_request_outcome(answer: io::Result<Vec<u8>>) -> String {
+        let response = match answer {
+            Ok(body) => match serde_json::from_slice::<ValidatorSignerResponse>(&body) {
+                Ok(response) => response,
+                Err(error) => return format!("malformed: {error}"),
+            },
+            Err(error) => return format!("read error: {error}"),
+        };
+        match response.error {
+            None => "ok".to_string(),
+            Some(error) if error.code == "validator_signer_busy" => {
+                if error.message.ends_with("too many requests wait") {
+                    "busy at once".to_string()
+                } else if error.message.ends_with("the deadline passed") {
+                    "busy at deadline".to_string()
+                } else {
+                    format!("busy: {}", error.message)
+                }
+            }
+            Some(error) if error.code == "validator_signer_timeout" => "timeout".to_string(),
+            Some(error) => format!("{}: {}", error.code, error.message),
+        }
+    }
+
     /// With every large slot held and every waiter place taken through a real
     /// listener, the next large request is busy at once and a small request
-    /// (`describe`) is still served.
+    /// (`describe`) is still served. The order of the answers shows it: the
+    /// busy one first, then `describe`, then the eight held and waiting ones,
+    /// which the server answers only at their 15 s deadlines since their
+    /// clients stay connected and silent.
     #[test]
     fn with_large_slots_and_waiters_full_a_small_request_is_still_served() {
         let root = temp_root("large-waiters-full");
@@ -3834,7 +3872,7 @@ mod validator_signer_tests {
         let (socket, _, server) = serve_domain(
             &root,
             vec![current_euid()],
-            10_000,
+            15_000,
             "signer-test",
             &"a".repeat(96),
             Some(large + 1),
@@ -3847,34 +3885,45 @@ mod validator_signer_tests {
                 stream.write_all(&prefix).expect("prefix");
                 let tx = tx.clone();
                 std::thread::spawn(move || {
-                    let code = read_frame(
+                    // A bound only; the server answers within its deadline.
+                    let answer = read_frame(
                         &mut stream,
                         VALIDATOR_SIGNER_MAX_RESPONSE_BYTES,
-                        Instant::now() + Duration::from_secs(8),
-                    )
-                    .ok()
-                    .and_then(|body| serde_json::from_slice::<ValidatorSignerResponse>(&body).ok())
-                    .and_then(|response| response.error)
-                    .map(|error| error.code);
-                    let _ = tx.send(code);
+                        Instant::now() + Duration::from_secs(60),
+                    );
+                    let _ = tx.send(large_request_outcome(answer));
                 })
             })
             .collect();
+        let first = rx.recv_timeout(Duration::from_secs(60));
+        let described = SocketSigner::connect(&socket, Duration::from_secs(10));
+        let _ = tx.send(match &described {
+            Ok(_) => "describe served".to_string(),
+            Err(error) => format!("describe failed: {error}"),
+        });
         drop(tx);
-        let first = rx.recv_timeout(Duration::from_secs(8));
-        let described = SocketSigner::connect(&socket, Duration::from_secs(5));
         for reader in readers {
             let _ = reader.join();
         }
-        let rest: Vec<_> = rx.iter().collect();
+        let mut rest: Vec<String> = rx.iter().collect();
+        // Checked before the join: a describe that never connected would
+        // leave the listener waiting for its last accept.
+        assert_eq!(first.as_deref().ok(), Some("busy at once"));
+        assert_eq!(rest.first().map(String::as_str), Some("describe served"));
+        rest.remove(0);
+        // A holder times out reading its body; a waiter is busy at its
+        // deadline, or, if a holder's slot frees just before it, times out.
+        let timeouts = rest.iter().filter(|outcome| *outcome == "timeout").count();
+        assert_eq!(rest.len(), large - 1, "{rest:?}");
+        assert!(
+            timeouts >= VALIDATOR_SIGNER_MAX_LARGE_REQUESTS
+                && rest
+                    .iter()
+                    .all(|outcome| outcome == "timeout" || outcome == "busy at deadline"),
+            "{rest:?}"
+        );
         server.join().expect("server stops");
         let _ = std::fs::remove_dir_all(root);
-        assert_eq!(
-            first.expect("one answer"),
-            Some("validator_signer_busy".to_string())
-        );
-        assert!(described.is_ok(), "{:?}", described.err());
-        assert_eq!(rest, vec![None; large - 1], "the others wait or read");
     }
 
     /// A binding challenge longer than its bound, or with too many fields, is
