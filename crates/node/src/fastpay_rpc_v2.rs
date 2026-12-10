@@ -1769,6 +1769,7 @@ pub(crate) mod tests {
     }
 
     /// The frame handler with an in-memory connection; returns what it wrote.
+    #[cfg(feature = "new-devnet-accounts")]
     pub(crate) fn serve_frames_for_test(data_dir: &std::path::Path, input: Vec<u8>) -> Vec<u8> {
         struct Duplex(io::Cursor<Vec<u8>>, Vec<u8>);
         impl Read for Duplex {
