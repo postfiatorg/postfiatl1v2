@@ -585,12 +585,15 @@ mod tests {
         let store = NodeStore::new(&data_dir);
         let genesis = store.read_genesis().expect("genesis");
 
-        // One applied payment measures the growth of an account creation.
-        let empty = size(&store.read_ledger().expect("ledger"));
+        // Apply one warm-up payment so first-block fields are initialized, then
+        // measure the exact marginal growth of one additional account creation.
+        pay_new_account(&data_dir).expect("warmup admission");
+        assert_eq!(propose_and_apply(&data_dir, "warmup.batch.json"), 1);
+        let baseline = size(&store.read_ledger().expect("ledger"));
         pay_new_account(&data_dir).expect("admission");
         assert_eq!(propose_and_apply(&data_dir, "measure.batch.json"), 1);
         let finalized = size(&store.read_ledger().expect("ledger"));
-        let growth = finalized - empty;
+        let growth = finalized - baseline;
 
         // Eight queued creations. The cap admits four of them and not eight,
         // and the finalized state is still below the headroom.
@@ -632,7 +635,7 @@ mod tests {
             let post = store.read_ledger().expect("ledger");
             assert_eq!(batch_state_size_refusal(Some(finalized), &post).unwrap(), None);
             let refusal = with_state_file_limit_inner(applied - 1, || {
-                batch_state_size_refusal(Some(empty), &post).unwrap()
+                batch_state_size_refusal(Some(baseline), &post).unwrap()
             });
             assert!(refusal.expect("refusal").contains("past the"), "one batch past the cap");
         });
