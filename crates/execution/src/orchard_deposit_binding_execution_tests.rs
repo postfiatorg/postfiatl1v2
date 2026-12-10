@@ -27,6 +27,8 @@
     /// as before.
     #[test]
     fn transfer_orchard_deposit_binding_is_signed_and_rejected_standalone() {
+        // Written for a chain without root accounts, also in the root-account fixture run.
+        let _historical_fixture = crate::tests::pin_historical_fixture();
         let genesis = fixture_genesis("postfiat-local");
         let key = ml_dsa_65_keygen().expect("sender keygen");
         let sender = fixture_address(&key.public_key);
@@ -123,6 +125,8 @@
     /// one (legacy), honoured from the activation height.
     #[test]
     fn ingress_burn_orchard_delivery_follows_orchard_deposit_binding_gate() {
+        // Written for a chain without root accounts, also in the root-account fixture run.
+        let _historical_fixture = crate::tests::pin_historical_fixture();
         let legacy = fixture_genesis("postfiat-local");
         assert_eq!(legacy.root_account_hash, None);
         assert_eq!(legacy.orchard_deposit_binding_v1_activation_height, None);

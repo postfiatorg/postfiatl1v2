@@ -63,6 +63,11 @@ use postfiat_crypto_provider::{
     ML_DSA_65_SIGNATURE_BYTES, TX_SIGNATURE_CONTEXT,
 };
 use postfiat_execution::fastlane_primary::execute_fastlane_primary_transaction_with_compatibility;
+#[cfg(test)]
+use postfiat_execution::{
+    apply_asset_orchard_private_primary_issue_route_transition, destination_address_rejection,
+    execute_asset_transaction_with_compatibility,
+};
 use postfiat_execution::{
     apply_asset_orchard_private_primary_issue_route_transition_with_compatibility,
     apply_asset_orchard_private_primary_redeem_route_transition,
@@ -82,28 +87,22 @@ use postfiat_execution::{
     execute_atomic_swap_transaction_with_compatibility,
     execute_escrow_transaction_with_compatibility, execute_nft_transaction_with_compatibility,
     execute_offer_transaction, execute_offer_transaction_with_compatibility,
-    execute_orchard_deposit_funding_transfer, execute_payment_v2_with_compatibility, execute_transfer,
-    execute_transfer_with_compatibility,
-    fastpay_minimum_fee_atoms, genesis_hash, issued_asset_supply,
-    issued_asset_supply_legacy_non_nav_spread_omitted, migrate_nfts_to_keyed_state_if_needed,
-    minimum_asset_transaction_fee, minimum_atomic_swap_fee, minimum_escrow_transaction_fee,
-    minimum_nft_transaction_fee, minimum_offer_transaction_fee, minimum_payment_v2_fee,
-    minimum_transfer_fee, minimum_transfer_fee_for_ledger, nft_transaction_destination_addresses,
-    nft_transaction_state_expansion_fee, nft_transaction_tx_id, nft_transaction_weight_bytes,
-    nft_transfer_issuer_fee_terms, offer_transaction_tx_id, offer_transaction_weight_bytes,
-    payment_v2_destination_addresses, payment_v2_state_expansion_fee, payment_v2_tx_id,
-    payment_v2_weight_bytes, pftl_uniswap_route_state_hash,
-    required_vault_bridge_settlement_atoms_with_mode,
+    execute_orchard_deposit_funding_transfer, execute_payment_v2_with_compatibility,
+    execute_transfer, execute_transfer_with_compatibility, fastpay_minimum_fee_atoms, genesis_hash,
+    issued_asset_supply, issued_asset_supply_legacy_non_nav_spread_omitted,
+    migrate_nfts_to_keyed_state_if_needed, minimum_asset_transaction_fee, minimum_atomic_swap_fee,
+    minimum_escrow_transaction_fee, minimum_nft_transaction_fee, minimum_offer_transaction_fee,
+    minimum_payment_v2_fee, minimum_transfer_fee, minimum_transfer_fee_for_ledger,
+    nft_transaction_destination_addresses, nft_transaction_state_expansion_fee,
+    nft_transaction_tx_id, nft_transaction_weight_bytes, nft_transfer_issuer_fee_terms,
+    offer_transaction_tx_id, offer_transaction_weight_bytes, payment_v2_destination_addresses,
+    payment_v2_state_expansion_fee, payment_v2_tx_id, payment_v2_weight_bytes,
+    pftl_uniswap_route_state_hash, required_vault_bridge_settlement_atoms_with_mode,
     simulate_vault_bridge_deposit_claim, transfer_destination_addresses,
     transfer_state_expansion_fee, transfer_tx_id, transfer_weight_bytes,
     validate_atomic_swap_market_binding, AssetExecutionCompatibility, ACCOUNT_RESERVE,
     FEE_COLLECTOR_ADDRESS, MIN_TRANSFER_FEE, TRANSFER_ACCOUNT_CREATION_FEE,
     TRANSFER_FEE_BYTE_QUANTUM, TRANSFER_FEE_PER_QUANTUM,
-};
-#[cfg(test)]
-use postfiat_execution::{
-    apply_asset_orchard_private_primary_issue_route_transition, destination_address_rejection,
-    execute_asset_transaction_with_compatibility,
 };
 #[cfg(test)]
 use postfiat_execution::{execute_asset_transaction, TRUSTLINE_STATE_EXPANSION_FEE};
@@ -142,13 +141,13 @@ use postfiat_privacy_orchard::{
     orchard_anchor_from_commitments, orchard_authorizing_sighash_with_external_binding,
     orchard_build_output_action, orchard_build_output_action_test_vector,
     orchard_build_output_action_with_external_binding,
-    orchard_build_output_action_with_funding_binding, orchard_deposit_funding_binding_for_action,
-    orchard_build_spend_action,
+    orchard_build_output_action_with_funding_binding, orchard_build_spend_action,
     orchard_build_withdraw_action, orchard_bundle_from_action,
     orchard_default_address_from_full_viewing_key, orchard_default_address_from_spending_key,
-    orchard_empty_anchor, orchard_frontier_snapshot_append_commitments,
-    orchard_frontier_snapshot_from_commitments, orchard_full_viewing_key_from_spending_key,
-    orchard_merkle_witness_from_commitments, orchard_scan_encrypted_outputs_with_full_viewing_key,
+    orchard_deposit_funding_binding_for_action, orchard_empty_anchor,
+    orchard_frontier_snapshot_append_commitments, orchard_frontier_snapshot_from_commitments,
+    orchard_full_viewing_key_from_spending_key, orchard_merkle_witness_from_commitments,
+    orchard_scan_encrypted_outputs_with_full_viewing_key,
     orchard_scan_encrypted_outputs_with_spending_key, orchard_spending_key_from_zip32_seed,
     reset_asset_orchard_private_egress_timings, reset_asset_orchard_swap_timings,
     take_asset_orchard_private_egress_timings, take_asset_orchard_swap_timings,
@@ -188,8 +187,8 @@ use postfiat_storage::{
 #[cfg(test)]
 use postfiat_types::ShieldMintAction;
 use postfiat_types::{
-    issued_asset_id, market_ops_asset_id, market_ops_evidence_root,
-    market_ops_reserve_packet_hash, market_ops_supply_packet_hash, nav_proof_profile_id,
+    issued_asset_id, market_ops_asset_id, market_ops_evidence_root, market_ops_reserve_packet_hash,
+    market_ops_supply_packet_hash, nav_proof_profile_id,
     pftl_uniswap_consensus_receipt_merkle_proof, pfusdc_source_series_id,
     vault_bridge_counted_value_for_asset, vault_bridge_deposit_evidence_root,
     vault_bridge_deposit_id, vault_bridge_deposit_observation_root,
@@ -412,20 +411,20 @@ mod market_bridge;
 mod pfusdc_tier4;
 mod vault_bridge_conservation;
 mod vault_bridge_workflows;
-#[cfg(test)]
-use batch_snapshot::{
-    read_deployment_publisher_private_key, read_deployment_validator_bindings_file, sha256_file_hex,
-};
+#[cfg(unix)]
+use batch_snapshot::verify_open_handle_stamp;
 pub use batch_snapshot::*;
 use batch_snapshot::{
     apply_batch_elapsed_ms, build_block_proposal_from_state, legacy_work_delta,
     read_deployment_file_stamp, read_deployment_validator_bindings_file_with_stamps,
-    read_file_bytes_with_verified_stamp, sha256_file_hex_with_verified_stamp,
-    storage_work_report, validate_deployment_identifier, validate_unique_receipt_ids,
-    BlockProposalPlan, DeploymentFileStatStamp,
+    read_file_bytes_with_verified_stamp, sha256_file_hex_with_verified_stamp, storage_work_report,
+    validate_deployment_identifier, validate_unique_receipt_ids, BlockProposalPlan,
+    DeploymentFileStatStamp,
 };
-#[cfg(unix)]
-use batch_snapshot::verify_open_handle_stamp;
+#[cfg(test)]
+use batch_snapshot::{
+    read_deployment_publisher_private_key, read_deployment_validator_bindings_file, sha256_file_hex,
+};
 pub use external_lane_export_proof::*;
 pub use market_bridge::*;
 pub use pfusdc_tier4::*;

@@ -2193,6 +2193,71 @@ fn pfusdc_arc_cap_rejection_permanently_excludes_claim_and_renewal() {
     assert!(ledger.vault_bridge_allocations.is_empty());
 }
 
+/// Both Arc recovery kinds as signed account transactions. The cap-rejected
+/// deposit cancel is accepted; header sync needs an SP1 proof of its own
+/// statement, which no fixture has, so the real deposit proof is refused.
+#[test]
+fn arc_recovery_kinds_execute_as_signed_account_transactions() {
+    let (genesis, mut ledger, mut propose) = arc_real_proof_propose_fixture();
+    let relayer_key = ml_dsa_65_keygen().expect("relayer keygen");
+    let relayer = fixture_address(&relayer_key.public_key);
+    ledger.accounts.push(fixture_account(
+        relayer.clone(),
+        1_000_000,
+        Some(bytes_to_hex(&relayer_key.public_key)),
+    ));
+    let mut asset = AssetDefinition::new(&genesis.chain_id, &ledger.nav_assets[0].issuer, "PFUSDC", 1, 6).unwrap();
+    asset.max_supply = Some(propose.evidence.amount_atoms - 1);
+    ledger.nav_assets[0].asset_id = asset.asset_id.clone();
+    propose.asset_id = asset.asset_id.clone();
+    ledger.asset_definitions.push(asset);
+    let rules = AssetExecutionCompatibility::strict()
+        .with_pfusdc_arc_recovery_v1_activation_height(Some(10), Some(10))
+        .with_vault_bridge_deposit_liveness_v1_activation_height(Some(10));
+    apply_vault_bridge_deposit_propose_with_genesis(&genesis, &mut ledger, &propose, 8, rules).unwrap();
+    ledger.arc_finality_states[0].deposit_refunds_enabled = true;
+
+    let state = ledger.arc_finality_states[0].clone();
+    let mut public_values = b"PFTL-PFUSDC-ARC-HEADER-SYNC-V1".to_vec();
+    public_values.extend(state.arc_chain_id.to_be_bytes());
+    public_values.extend((state.latest_block_height + 1).to_be_bytes());
+    public_values.extend([7; 96]);
+    let sync = signed_asset_transaction_with_minimum_fee(
+        &genesis,
+        &ledger,
+        &relayer_key,
+        postfiat_types::ARC_HEADER_SYNC_V1,
+        1,
+        AssetTransactionOperation::ArcHeaderSync(postfiat_types::ArcHeaderSyncOperation {
+            submitter: relayer.clone(),
+            policy_hash: state.route_profile_hash.clone(),
+            route_epoch: state.route_epoch,
+            proof: propose.source_proof_bytes.clone(),
+            public_values,
+        }),
+    );
+    let receipt = execute_asset_transaction_with_compatibility(&genesis, &mut ledger, &sync, 10, rules);
+    assert!(!receipt.accepted);
+    assert_eq!(receipt.code, "sp1_proof_invalid", "{receipt:?}");
+    assert_eq!(ledger.arc_finality_states[0], state);
+
+    let cancel = signed_asset_transaction_with_minimum_fee(
+        &genesis,
+        &ledger,
+        &relayer_key,
+        postfiat_types::ARC_DEPOSIT_CANCEL_V1,
+        ledger.account(&relayer).unwrap().sequence + 1,
+        AssetTransactionOperation::ArcDepositCancel(postfiat_types::ArcDepositCancelOperation {
+            submitter: relayer.clone(),
+            asset_id: propose.asset_id.clone(),
+            evidence_root: propose.evidence_root.clone(),
+        }),
+    );
+    let receipt = execute_asset_transaction_with_compatibility(&genesis, &mut ledger, &cancel, 10, rules);
+    assert!(receipt.accepted, "{receipt:?}");
+    assert_eq!(ledger.vault_bridge_deposits[0].status, "cancelled");
+}
+
 #[test]
 fn arc_deposit_in_the_pinned_or_an_older_block_is_proposable_from_the_liveness_gate() {
     let (genesis, bootstrap_ledger, operation) = arc_real_proof_propose_fixture();

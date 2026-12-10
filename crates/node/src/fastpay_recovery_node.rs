@@ -3080,7 +3080,9 @@ fn rollback_fastpay_speculative_effect(
     scratch.fastpay_mint_version = ledger.fastpay_mint_version;
     if scratch.fastpay_mint_version.is_some() {
         // Reconstruct the live fences the mint saw before this effect was recorded.
-        scratch.fastpay_version_fences.clone_from(&ledger.fastpay_version_fences);
+        scratch
+            .fastpay_version_fences
+            .clone_from(&ledger.fastpay_version_fences);
         scratch.fastpay_version_fences.pop();
     }
     if ledger.everyday_key_owners.is_some() {
