@@ -59,6 +59,9 @@ pub const STATUS_UNSUPPORTED_PROTOCOL_VERSION: u32 = 2;
 pub const STATUS_ORDER_NOT_CACHED: u32 = 3;
 pub const STATUS_RATE_LIMITED: u32 = 4;
 pub const STATUS_INTERNAL_ERROR: u32 = 5;
+/// The chain tip could not be read to choose the frame rules; the frame was
+/// not judged and the client may resend it.
+pub const STATUS_TIP_UNAVAILABLE: u32 = 6;
 
 const HASH_48_BYTES: usize = 48;
 
@@ -1358,6 +1361,38 @@ pub fn dispatch_fastpay_rpc_v2_request(
     }
 }
 
+/// The FastPay profile rules of the next block height for one frame. A chain
+/// that cannot switch keeps the legacy rules without a store read; on one
+/// that can, the stored tip alone is read (no reconstruction from history),
+/// and once the next height reaches the activation height the connection
+/// keeps the compact rules, since the tip never goes down. A tip that cannot
+/// be read is an error the caller answers as retryable.
+pub(crate) fn frame_profile_rules(
+    store: &crate::NodeStore,
+    genesis: &postfiat_types::Genesis,
+    compact_latched: &mut bool,
+) -> io::Result<postfiat_types::FastPayProfileRules> {
+    if genesis
+        .root_account_hash
+        .and(genesis.fastpay_compact_recovery_activation_height)
+        .is_none()
+    {
+        return Ok(postfiat_types::FastPayProfileRules::LEGACY);
+    }
+    if *compact_latched {
+        return Ok(postfiat_types::FastPayProfileRules::COMPACT);
+    }
+    let tip = store.read_chain_tip()?;
+    crate::storage_commit::validate_chain_tip_domain(&tip, genesis)?;
+    let next = tip
+        .height
+        .checked_add(1)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block height overflow"))?;
+    let rules = genesis.fastpay_profile_rules_at(next);
+    *compact_latched = rules.compact_filings();
+    Ok(rules)
+}
+
 fn handle_framed_stream<S: Read + Write>(
     stream: &mut S,
     peer_ip: IpAddr,
@@ -1371,6 +1406,7 @@ fn handle_framed_stream<S: Read + Write>(
     };
     let scheme = genesis.account_signature_scheme(false);
     let limit = frame_limit(scheme);
+    let mut compact_latched = false;
     let mut header = [0u8; 5];
     loop {
         match stream.read_exact(&mut header) {
@@ -1430,17 +1466,27 @@ fn handle_framed_stream<S: Read + Write>(
             continue;
         }
 
-        // The rules of the next block height; the legacy ones when the tip
-        // cannot be read.
-        let rules = crate::storage_commit::read_chain_tip_or_reconstruct_for_genesis_read_only(
+        let rules = match frame_profile_rules(
             &crate::NodeStore::new(data_dir),
             &genesis,
-        )
-        .ok()
-        .and_then(|tip| tip.height.checked_add(1))
-        .map_or(postfiat_types::FastPayProfileRules::LEGACY, |height| {
-            genesis.fastpay_profile_rules_at(height)
-        });
+            &mut compact_latched,
+        ) {
+            Ok(rules) => rules,
+            Err(error) => {
+                let err_resp = FastPayRpcV2Response {
+                    request_id: 0,
+                    status: STATUS_TIP_UNAVAILABLE,
+                    error_message: format!("chain tip unavailable, retry: {error}"),
+                    vote: None,
+                    apply_outcome: None,
+                };
+                if let Ok(bytes) = encode_fastpay_rpc_v2_response_frame(&err_resp) {
+                    let _ = stream.write_all(&bytes);
+                    let _ = stream.flush();
+                }
+                continue;
+            }
+        };
         let (method_label, response) =
             match decode_fastpay_rpc_v2_body_for_scheme(&body, scheme, rules) {
                 Ok(req) => {
@@ -1644,8 +1690,103 @@ pub fn spawn_fastpay_rpc_v2_tls_listener(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    fn switchable_genesis(activation: u64) -> postfiat_types::Genesis {
+        let mut genesis = postfiat_types::Genesis::new("frame-rules");
+        genesis.root_account_hash = Some(postfiat_types::root_accounts::ChainHash::Sha3_384);
+        genesis.fastpay_compact_recovery_activation_height = Some(activation);
+        genesis
+    }
+
+    fn frame_rules_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "postfiat-frame-rules-{label}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn frame_rules_take_no_store_read_on_a_chain_that_cannot_switch() {
+        let missing = crate::NodeStore::new(
+            std::env::temp_dir().join("postfiat-frame-rules-missing-data-dir"),
+        );
+        let mut latched = false;
+        let mut genesis = postfiat_types::Genesis::new("frame-rules");
+        genesis.fastpay_compact_recovery_activation_height = Some(5);
+        assert_eq!(
+            frame_profile_rules(&missing, &genesis, &mut latched).unwrap(),
+            postfiat_types::FastPayProfileRules::LEGACY
+        );
+        // The same missing store is read, and refused, once the chain can switch.
+        assert!(frame_profile_rules(&missing, &switchable_genesis(5), &mut latched).is_err());
+    }
+
+    #[test]
+    fn frame_rules_latch_compact_once_the_next_height_reaches_activation() {
+        let dir = frame_rules_dir("latch");
+        let store = crate::NodeStore::new(&dir);
+        let genesis = switchable_genesis(5);
+        let mut tip = postfiat_types::ChainTipState {
+            schema: crate::storage_commit::CHAIN_TIP_SCHEMA.into(),
+            chain_id: genesis.chain_id.clone(),
+            genesis_hash: crate::genesis_hash(&genesis),
+            protocol_version: genesis.protocol_version,
+            height: 3,
+            block_hash: String::new(),
+            state_root: String::new(),
+            ordered_batch_count: 0,
+            receipt_count: 0,
+            history_base_height: 0,
+        };
+        store.write_chain_tip(&tip).unwrap();
+        let mut latched = false;
+        let legacy = postfiat_types::FastPayProfileRules::LEGACY;
+        let compact = postfiat_types::FastPayProfileRules::COMPACT;
+        assert_eq!(frame_profile_rules(&store, &genesis, &mut latched).unwrap(), legacy);
+        assert!(!latched);
+        tip.height = 4;
+        store.write_chain_tip(&tip).unwrap();
+        assert_eq!(frame_profile_rules(&store, &genesis, &mut latched).unwrap(), compact);
+        assert!(latched);
+        // Latched: the tip is not read again.
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(frame_profile_rules(&store, &genesis, &mut latched).unwrap(), compact);
+    }
+
+    /// The frame handler with an in-memory connection; returns what it wrote.
+    pub(crate) fn serve_frames_for_test(data_dir: &std::path::Path, input: Vec<u8>) -> Vec<u8> {
+        struct Duplex(io::Cursor<Vec<u8>>, Vec<u8>);
+        impl Read for Duplex {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.0.read(buf)
+            }
+        }
+        impl Write for Duplex {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.1.write(buf)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut stream = Duplex(io::Cursor::new(input), Vec::new());
+        let limiter = PerIpRateLimiter::new(100.0, 100.0);
+        handle_framed_stream(
+            &mut stream,
+            "127.0.0.1".parse().unwrap(),
+            data_dir,
+            "validator-0",
+            None,
+            &limiter,
+        );
+        stream.1
+    }
 
     #[test]
     fn conn_limiter_caps_one_ip_without_starving_others() {

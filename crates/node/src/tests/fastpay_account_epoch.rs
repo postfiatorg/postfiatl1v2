@@ -2096,3 +2096,151 @@ fn issued_asset_owned_deposit_mempool_admission_checks_trustline_not_pft_princip
 
     fs::remove_dir_all(parent).unwrap();
 }
+
+/// Governance replay with an external certificate reads its block file with
+/// the profile limit only when the genesis sets the compact recovery
+/// activation height, as the other replay callers do.
+#[test]
+fn governance_replay_block_file_limit_follows_the_compact_recovery_field() {
+    for activation in [None, Some(10)] {
+        let parent = unique_test_dir("governance-replay-block-limit");
+        fs::create_dir_all(&parent).unwrap();
+        let dir = parent.join("node");
+        let mut genesis = Genesis::new("governance-replay-block-limit");
+        genesis.root_account_hash = Some(ChainHash::Sha3_384);
+        genesis.fastpay_compact_recovery_activation_height = activation;
+        let (council, _) = registrations::register(&mut genesis).unwrap();
+        init_with_genesis_and_faucet(
+            dir.clone(),
+            "validator-0".into(),
+            genesis.clone(),
+            GenesisFaucetKeyTarget::WriteOutsideDataDir(parent.join("faucet.json")),
+        )
+        .unwrap();
+        write_validator_registry_file(
+            &dir.join(VALIDATOR_REGISTRY_FILE),
+            &ValidatorRegistry { validators: vec![] },
+        )
+        .unwrap();
+        use postfiat_types::validator_profile::{
+            roster_digest, Approval, Change, ValidatorChange, EMERGENCY, GOVERNANCE_CONTEXT,
+        };
+        let hash = genesis_hash(&genesis);
+        let epoch = genesis
+            .validator_profile
+            .as_ref()
+            .unwrap()
+            .epoch_at(&[], 1)
+            .unwrap();
+        let mut retire = ValidatorChange {
+            nonce: 1,
+            first_effective: 2,
+            previous_roster: bytes_to_hex(&epoch.digest(ChainHash::Sha3_384).unwrap()),
+            change: Change::Retire {
+                readiness_digest: bytes_to_hex(
+                    &roster_digest(ChainHash::Sha3_384, EMERGENCY, &epoch.members).unwrap(),
+                ),
+                cancel_rotation_nonce: None,
+            },
+            replacement_proof: None,
+            fallback_approval: None,
+            governance: vec![],
+        };
+        retire.governance.push(Approval {
+            position: 0,
+            signature: bytes_to_hex(
+                &signature::sign(
+                    EMERGENCY,
+                    &council.private_key,
+                    GOVERNANCE_CONTEXT,
+                    &retire.approval_message(&hash, "council-0").unwrap(),
+                )
+                .unwrap(),
+            ),
+        });
+        let mut batch = GovernanceActionBatch::new("", vec![]);
+        batch.validator_change = Some(retire);
+        batch.batch_id = validator_change_batch_id(&genesis, &batch).unwrap();
+        let batch_file = parent.join("batch.json");
+        fs::write(&batch_file, serde_json::to_vec(&batch).unwrap()).unwrap();
+        let certificate = BlockCertificate {
+            validators: vec![],
+            quorum: 1,
+            registry_root: String::new(),
+            votes: CertificateVotes::Precommit {
+                precommit: PrecommitReference {
+                    certificate_id: "c".into(),
+                    signer_positions: vec![0],
+                },
+            },
+        };
+        let certificate_file = parent.join("certificate.json");
+        let file = serde_json::json!({
+            "schema": "postfiat-block-certificate-v1",
+            "chain_id": genesis.chain_id,
+            "genesis_hash": "00",
+            "protocol_version": genesis.protocol_version,
+            "block_height": 1,
+            "certificate_id": "c",
+            "certificate": certificate,
+        });
+        fs::write(&certificate_file, serde_json::to_vec(&file).unwrap()).unwrap();
+        let block = serde_json::json!({
+            "header": {
+                "height": 1,
+                "parent_hash": "00",
+                "proposer": "validator-0",
+                "batch_kind": "governance",
+                "batch_id": batch.batch_id,
+                "state_root": "00",
+                "receipt_count": 0,
+                "certificate_id": "c",
+                "certificate": certificate,
+                "block_hash": "00",
+            },
+            "receipt_ids": vec!["ab".repeat(48); 9 * 1024 * 1024 / 96],
+        });
+        let block_file = parent.join("block.json");
+        fs::write(&block_file, serde_json::to_vec(&block).unwrap()).unwrap();
+        assert!(fs::metadata(&block_file).unwrap().len() > 8 * 1024 * 1024);
+        let error = apply_governance_batch_with_replay(
+            ApplyBatchOptions {
+                data_dir: dir,
+                batch_file,
+                certificate_file: Some(certificate_file),
+            },
+            Some(block_file),
+        )
+        .expect_err("the fixture certificate is not valid")
+        .to_string();
+        let refused_for_size = error.contains("historical replay block record") && error.contains("exceeds");
+        assert_eq!(refused_for_size, activation.is_none(), "{error}");
+        fs::remove_dir_all(parent).unwrap();
+    }
+}
+
+/// On a chain that can switch, a FastPay v2 frame whose chain tip cannot be
+/// read is answered with the retryable status, not judged malformed.
+#[test]
+fn fastpay_v2_frame_without_a_readable_tip_gets_a_retryable_answer() {
+    use crate::fastpay_rpc_v2::{FASTPAY_RPC_V2_VERSION, STATUS_TIP_UNAVAILABLE};
+    let dir = unique_test_dir("fastpay-v2-tip-unavailable");
+    fs::create_dir_all(&dir).unwrap();
+    let mut genesis = Genesis::new("fastpay-v2-tip-unavailable");
+    genesis.root_account_hash = Some(ChainHash::Sha3_384);
+    genesis.fastpay_compact_recovery_activation_height = Some(5);
+    registrations::register(&mut genesis).unwrap();
+    NodeStore::new(&dir).write_genesis(&genesis).unwrap();
+    let mut input = vec![FASTPAY_RPC_V2_VERSION];
+    input.extend_from_slice(&4u32.to_be_bytes());
+    input.extend_from_slice(&[0; 4]);
+    let out = crate::fastpay_rpc_v2::tests::serve_frames_for_test(&dir, input);
+    assert!(out.len() > 5, "a response frame is written");
+    assert!(out[5..]
+        .windows(2)
+        .any(|w| w == [0x10, STATUS_TIP_UNAVAILABLE as u8]));
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains("chain tip unavailable, retry"), "{text}");
+    assert!(!text.contains("malformed"), "{text}");
+    fs::remove_dir_all(dir).unwrap();
+}
