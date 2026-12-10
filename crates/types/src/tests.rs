@@ -243,6 +243,9 @@ fn status_report_to_json_uses_strict_json_escaping() {
             mempool_pending: 0,
             storage: None,
             fastpay_committee: None,
+            orchard_delivery_hash: None,
+            orchard_deposit_binding_v1_activation_height: None,
+            orchard_deposit_binding_v1_active: None,
             orchard_ingress_binding_v1_activation_height: None,
             orchard_ingress_binding_v1_active: None,
             asset_orchard_sound_circuits_v1_activation_height: None,
@@ -253,6 +256,9 @@ fn status_report_to_json_uses_strict_json_escaping() {
 
     assert_eq!(parsed["node_id"], "validator-\u{0008}-0");
     assert_eq!(parsed["status"], "running\u{000c}ready");
+    assert!(parsed.get("orchard_delivery_hash").is_none());
+    assert!(parsed.get("orchard_deposit_binding_v1_activation_height").is_none());
+    assert!(parsed.get("orchard_deposit_binding_v1_active").is_none());
     assert!(parsed.get("orchard_ingress_binding_v1_activation_height").is_none());
     assert!(parsed.get("orchard_ingress_binding_v1_active").is_none());
 }
@@ -4952,5 +4958,45 @@ fn orchard_deposit_binding_v1_activation_height_sources() {
     assert_eq!(
         orchard_deposit_binding_v1_activation_height(&genesis, &governance),
         Some(50)
+    );
+}
+
+#[test]
+fn asset_orchard_account_delivery_matches_wallet_sha3_384_vectors() {
+    let asset = "aa".repeat(48);
+    let commitment = "11".repeat(32);
+    let ciphertext = format!("5046414f454e4331{}", "22".repeat(16));
+    let opening = AssetOrchardIngressCommitmentOpening {
+        g_d: "33".repeat(32),
+        pk_d: "44".repeat(32),
+        rho: "55".repeat(32),
+        psi: "66".repeat(32),
+        rcm: "77".repeat(32),
+    };
+    let without_opening = asset_orchard_account_delivery(
+        crate::root_accounts::ChainHash::Sha3_384,
+        "asset-orchard-v1",
+        &asset,
+        250_000,
+        &commitment,
+        &ciphertext,
+        None,
+    );
+    assert_eq!(
+        without_opening,
+        "e005cb96cc46a2ce6e0ded08ff9f5d9d865a939cc672d9d64badee012689e5e6fadcc0e3fa867dd53ddc8806070e665f"
+    );
+    let with_opening = asset_orchard_account_delivery(
+        crate::root_accounts::ChainHash::Sha3_384,
+        "asset-orchard-v1",
+        &asset,
+        250_000,
+        &commitment,
+        &ciphertext,
+        Some(&opening),
+    );
+    assert_eq!(
+        with_opening,
+        "7d31faa5c249fff59ef79e271fe1cc55dc6df9dbf81ab0a495b46c4f1a0053e9ccf7985291e0c7d781fa8d6aafac5dac"
     );
 }

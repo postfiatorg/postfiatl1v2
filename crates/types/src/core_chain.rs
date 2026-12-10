@@ -1071,6 +1071,25 @@ pub struct StatusReport {
     /// is bootstrapped. A local read, not part of any signed or hashed bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fastpay_committee: Option<FastPayCommitteeHealthV1>,
+    /// Delivery hash algorithm on root-account chains (`SHA3-384` or `SHA-384`),
+    /// where `orchard_delivery` is required on every AssetOrchard ingress burn
+    /// regardless of `orchard_deposit_binding_v1_activation_height`. Omitted on
+    /// non-root chains. A local read, not part of any signed or hashed bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchard_delivery_hash: Option<crate::root_accounts::ChainHash>,
+    /// Effective `orchard_deposit_binding_v1_activation_height` (earliest of
+    /// genesis and governance). Absent while unset; builders sign
+    /// `orchard_delivery` on AssetOrchard ingress burns once the next block
+    /// reaches this height (`block_height + 1 >= activation_height`).
+    /// A local read, not part of any signed or hashed bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchard_deposit_binding_v1_activation_height: Option<u64>,
+    /// Whether `orchard_deposit_binding_v1` is active at finalized `block_height`
+    /// (`false` before `activation_height`, `true` at/after `activation_height`;
+    /// mirrors `orchard_ingress_binding_v1_active` and `asset_orchard_sound_circuits_v1_active`).
+    /// Omitted while unset. A local read, not part of any signed or hashed bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchard_deposit_binding_v1_active: Option<bool>,
     /// Effective `orchard_ingress_binding_v1_activation_height` (earliest of
     /// genesis and governance). Absent while unset; builders attach
     /// `commitment_opening` only once this height is reported set.

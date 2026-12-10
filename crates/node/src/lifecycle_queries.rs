@@ -1743,6 +1743,8 @@ pub(super) fn status_with_pending_count(
     };
     Ok(status_report_from_parts(StatusReportParts {
         genesis: &genesis,
+        governance_orchard_deposit_binding_activation_height:
+            postfiat_types::orchard_deposit_binding_v1_activation_height(&genesis, &governance),
         governance_orchard_activation_height:
             postfiat_types::orchard_ingress_binding_v1_activation_height(&genesis, &governance),
         governance_sound_circuits_activation_height: governance
@@ -1809,6 +1811,7 @@ pub(super) fn storage_commitment_version(
 /// the commit's read summary ([`crate::read_status`]).
 pub(super) struct StatusReportParts<'a> {
     pub(super) genesis: &'a Genesis,
+    pub(super) governance_orchard_deposit_binding_activation_height: Option<u64>,
     pub(super) governance_orchard_activation_height: Option<u64>,
     pub(super) governance_sound_circuits_activation_height: Option<u64>,
     pub(super) state: NodeState,
@@ -1827,6 +1830,7 @@ pub(super) struct StatusReportParts<'a> {
 pub(super) fn status_report_from_parts(parts: StatusReportParts<'_>) -> StatusReport {
     let StatusReportParts {
         genesis,
+        governance_orchard_deposit_binding_activation_height,
         governance_orchard_activation_height,
         governance_sound_circuits_activation_height,
         state,
@@ -1876,6 +1880,11 @@ pub(super) fn status_report_from_parts(parts: StatusReportParts<'_>) -> StatusRe
         mempool_pending,
         storage: Some(storage),
         fastpay_committee,
+        orchard_delivery_hash: genesis.root_account_hash,
+        orchard_deposit_binding_v1_activation_height:
+            governance_orchard_deposit_binding_activation_height,
+        orchard_deposit_binding_v1_active: governance_orchard_deposit_binding_activation_height
+            .map(|activation_height| activation_height > 0 && block_height >= activation_height),
         orchard_ingress_binding_v1_activation_height: governance_orchard_activation_height,
         orchard_ingress_binding_v1_active: governance_orchard_activation_height
             .map(|activation_height| activation_height > 0 && block_height >= activation_height),

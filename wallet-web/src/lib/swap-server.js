@@ -27,6 +27,7 @@ export class SwapServer {
     if (isShieldedNavswapRequest(path, body) && body) {
       assertNoShieldedPrivateMaterial(body, 'shielded NAVSwap request', {
         allowIngressCommitmentOpening: String(path || '') === '/api/shielded-nav-swap/ingress',
+        allowIngressPreflightCommitmentOpening: String(path || '') === '/api/shielded-nav-swap/preflight',
       });
     }
     if (body) assertNoCustodyMaterial(body, `wallet HTTP ${method} ${path}`);
