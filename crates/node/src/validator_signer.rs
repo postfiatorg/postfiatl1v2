@@ -1809,9 +1809,18 @@ fn data_dir_signers() -> &'static Mutex<BTreeMap<PathBuf, Arc<SocketSigner>>> {
     SIGNERS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-fn registry_lock(
-    registry: &'static Mutex<BTreeMap<PathBuf, Arc<SocketSigner>>>,
-) -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, Arc<SocketSigner>>> {
+/// The `--key-file` a file-mode validator over each data directory signs with.
+/// Each entry is a guard id and the configured path, in registration order.
+type KeyFileEntries = Vec<(u64, PathBuf)>;
+
+fn data_dir_key_files() -> &'static Mutex<BTreeMap<PathBuf, KeyFileEntries>> {
+    static KEY_FILES: OnceLock<Mutex<BTreeMap<PathBuf, KeyFileEntries>>> = OnceLock::new();
+    KEY_FILES.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn registry_lock<T>(
+    registry: &'static Mutex<BTreeMap<PathBuf, T>>,
+) -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, T>> {
     registry
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1881,6 +1890,69 @@ pub fn registered_socket_signer(socket: &Path) -> Option<Arc<SocketSigner>> {
     registry_lock(socket_signers())
         .get(&canonical(socket))
         .cloned()
+}
+
+/// Keeps a configured vote-key file registered for its data directory; the
+/// CLI holds it until the process exits. Dropping it removes only its own entry.
+#[must_use = "the key file is registered only while the guard lives"]
+#[derive(Debug)]
+pub struct ValidatorKeyFileRegistration {
+    data_dir: PathBuf,
+    id: u64,
+}
+
+impl Drop for ValidatorKeyFileRegistration {
+    fn drop(&mut self) {
+        let mut registry = registry_lock(data_dir_key_files());
+        if let Some(entries) = registry.get_mut(&self.data_dir) {
+            entries.retain(|(id, _)| *id != self.id);
+            if entries.is_empty() {
+                registry.remove(&self.data_dir);
+            }
+        }
+    }
+}
+
+/// Records that the process over `data_dir` signs with `key_file`, so code
+/// given only the data directory (the session hello) signs with that key.
+/// The path is made absolute but symlinks are kept, so each use opens the
+/// configured pathname afresh, as votes do. A second live registration of the
+/// same path is counted; a different path for the same data directory is
+/// refused.
+pub fn register_validator_key_file_for_data_dir(
+    data_dir: &Path,
+    key_file: &Path,
+) -> io::Result<ValidatorKeyFileRegistration> {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let data_dir = canonical(data_dir);
+    let key_file = std::path::absolute(key_file)?;
+    let mut registry = registry_lock(data_dir_key_files());
+    let entries = registry.entry(data_dir.clone()).or_default();
+    if let Some((_, live)) = entries.first() {
+        if *live != key_file {
+            return Err(signer_error(
+                io::ErrorKind::AlreadyExists,
+                "validator_key_file_registration_conflict",
+                format!(
+                    "data directory {} already signs with {}, not {}",
+                    data_dir.display(),
+                    live.display(),
+                    key_file.display()
+                ),
+            ));
+        }
+    }
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    entries.push((id, key_file));
+    Ok(ValidatorKeyFileRegistration { data_dir, id })
+}
+
+/// The key file registered for `data_dir` and still live, if any.
+pub fn registered_validator_key_file_for_data_dir(data_dir: &Path) -> Option<PathBuf> {
+    registry_lock(data_dir_key_files())
+        .get(&canonical(data_dir))
+        .and_then(|entries| entries.first())
+        .map(|(_, path)| path.clone())
 }
 
 /// Keeps a socket signer registered while `rpc-serve` runs.

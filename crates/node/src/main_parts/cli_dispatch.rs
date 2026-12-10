@@ -443,6 +443,51 @@ struct AssetOrchardSwapLiveRoundReport {
     round_ok: bool,
 }
 
+/// The data directory and vote-key file a command configures for its session
+/// hello: the commands that take a vote-key file and can open or answer a
+/// validator session. Others keep data_dir/validator_keys.json.
+fn command_session_vote_key(args: &[String]) -> Option<(PathBuf, PathBuf)> {
+    let (command, flags) = args.split_first()?;
+    let key_flag = match command.as_str() {
+        "transport-block-vote-listen"
+        | "transport-validator-serve"
+        | "transport-validator-node"
+        | "transport-peer-certified-batch-round"
+        | "transport-peer-certified-mempool-round"
+        | "transport-peer-certified-batch-loop"
+        | "transport-peer-certified-private-egress-loop"
+        | "pftl-submit-certified-asset-ops"
+        | "submit-certified-asset-ops"
+        | "asset-orchard-swap-live-round" => "--key-file",
+        "run"
+            if matches!(
+                flag_value(flags, "--mode"),
+                Some("peer-certified" | "peer_certified")
+            ) =>
+        {
+            "--key-file"
+        }
+        "rpc-serve" => "--finality-key-file",
+        _ => return None,
+    };
+    if flag_present(flags, "--finality-signer-socket") {
+        return None;
+    }
+    let data_dir = flag_value(flags, "--data-dir").unwrap_or(DEFAULT_DATA_DIR);
+    flag_value(flags, key_flag).map(|key| (PathBuf::from(data_dir), PathBuf::from(key)))
+}
+
+/// Registers the command's vote-key file for its data directory, once per
+/// process; the caller holds the guard until the process exits.
+fn register_command_session_vote_key(
+    args: &[String],
+) -> Result<Option<postfiat_node::ValidatorKeyFileRegistration>, String> {
+    match command_session_vote_key(args) {
+        Some((data_dir, key_file)) => register_session_vote_key(&data_dir, &key_file),
+        None => Ok(None),
+    }
+}
+
 fn main() {
     #[cfg(feature = "keyed-ledger")]
     postfiat_node::keyed_ledger::install_ledger_reader();
@@ -454,7 +499,13 @@ fn main() {
     }
     let is_rpc = args.first().is_some_and(|command| command == "rpc");
     let is_rpc_probe = args.first().is_some_and(|command| command == "rpc-probe");
-    let result = run_cli(args.clone());
+    // Held until the process exits: delivery workers and late vote requests
+    // outlive the command and may still open sessions.
+    let session_vote_key = register_command_session_vote_key(&args);
+    let result = match &session_vote_key {
+        Ok(_) => run_cli(args.clone()),
+        Err(error) => Err(error.clone()),
+    };
     // A round's vote record may still wait for late answers (SCT-08 item 4).
     transport_runtime::wait_for_pending_block_vote_records();
     transport_runtime::wait_for_pending_attendance_broadcasts();

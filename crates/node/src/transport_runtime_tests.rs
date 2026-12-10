@@ -3014,9 +3014,12 @@ mod validator_session_fixture {
 
     pub(super) struct Fleet {
         pub(super) dialer: PathBuf,
+        pub(super) listener: PathBuf,
         pub(super) topology: NetworkTopology,
         pub(super) address: String,
         pub(super) hellos: Arc<AtomicUsize>,
+        pub(super) refusals: Arc<Mutex<Vec<String>>>,
+        pub(super) keys: Vec<registrations::ValidatorKeys>,
         /// Production handlers still running.
         pub(super) live: Arc<AtomicUsize>,
     }
@@ -3025,7 +3028,28 @@ mod validator_session_fixture {
     /// `cut_second_request` the listener reads the second request of its first
     /// session and closes without an answer, as a peer that went away does.
     pub(super) fn fleet(label: &str, idle_close_ms: u64, cut_second_request: bool) -> Fleet {
-        fleet_served(label, idle_close_ms, cut_second_request, None)
+        fleet_with(
+            label,
+            idle_close_ms,
+            cut_second_request,
+            transport_session::HelloMode::V1,
+        )
+    }
+
+    /// `listener_mode` is the listener's `POSTFIAT_VALIDATOR_SESSION_HELLO`.
+    pub(super) fn fleet_with(
+        label: &str,
+        idle_close_ms: u64,
+        cut_second_request: bool,
+        listener_mode: transport_session::HelloMode,
+    ) -> Fleet {
+        fleet_served(
+            label,
+            idle_close_ms,
+            cut_second_request,
+            listener_mode,
+            None,
+        )
     }
 
     /// With `production`, each accepted connection goes to the production
@@ -3035,9 +3059,17 @@ mod validator_session_fixture {
         label: &str,
         idle_close_ms: u64,
         cut_second_request: bool,
+        listener_mode: transport_session::HelloMode,
         production: Option<Arc<Mutex<Vec<TcpStream>>>>,
     ) -> Fleet {
-        fleet_logged(label, idle_close_ms, cut_second_request, production, None)
+        fleet_logged(
+            label,
+            idle_close_ms,
+            cut_second_request,
+            listener_mode,
+            production,
+            None,
+        )
     }
 
     /// As `fleet_served`, with the production listener writing its events to
@@ -3046,6 +3078,7 @@ mod validator_session_fixture {
         label: &str,
         idle_close_ms: u64,
         cut_second_request: bool,
+        listener_mode: transport_session::HelloMode,
         production: Option<Arc<Mutex<Vec<TcpStream>>>>,
         events: Option<std::fs::File>,
     ) -> Fleet {
@@ -3053,6 +3086,7 @@ mod validator_session_fixture {
             label,
             idle_close_ms,
             cut_second_request,
+            listener_mode,
             production,
             events,
             None,
@@ -3066,6 +3100,7 @@ mod validator_session_fixture {
         label: &str,
         idle_close_ms: u64,
         cut_second_request: bool,
+        listener_mode: transport_session::HelloMode,
         production: Option<Arc<Mutex<Vec<TcpStream>>>>,
         events: Option<std::fs::File>,
         cap: Option<usize>,
@@ -3100,42 +3135,27 @@ mod validator_session_fixture {
             topology_id: label.into(),
             peers: vec![peer(0, 9), peer(1, port)],
         };
-        for (i, (_, _, link)) in members.into_iter().enumerate() {
+        for (i, (active, _, link)) in members.iter().enumerate() {
             let dir = root.join(format!("validator-{i}"));
             fs::create_dir_all(&dir).unwrap();
             NodeStore::new(&dir).write_genesis(&genesis).unwrap();
             NodeStore::new(&dir)
                 .write_governance(&postfiat_types::GovernanceState::new(2))
                 .unwrap();
-            let file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(dir.join("validator_link_keys.json"))
-                .unwrap();
-            serde_json::to_writer(
-                file,
-                &ValidatorKeyFile {
-                    validators: vec![ValidatorKeyRecord {
-                        node_id: format!("validator-{i}"),
-                        algorithm_id: link.scheme.algorithm_id().into(),
-                        public_key_hex: bytes_to_hex(&link.public_key),
-                        private_key_hex: bytes_to_hex(&link.private_key),
-                    }],
-                },
-            )
-            .unwrap();
+            write_key(&dir.join("validator_link_keys.json"), i, link);
+            write_key(&dir.join(VALIDATOR_KEYS_FILE), i, active);
         }
         let hellos = Arc::new(AtomicUsize::new(0));
+        let refusals = Arc::new(Mutex::new(Vec::new()));
         let served = (
             root.join("validator-1"),
             topology.clone(),
             Arc::clone(&hellos),
+            Arc::clone(&refusals),
         );
         thread::spawn(move || {
             for (index, stream) in listener.incoming().enumerate() {
-                let (dir, topology, hellos) = served.clone();
+                let (dir, topology, hellos, refusals) = served.clone();
                 if let Some(kept) = &production {
                     let stream = stream.unwrap();
                     if cap.is_some_and(|cap| live_served.load(Ordering::SeqCst) >= cap) {
@@ -3158,7 +3178,7 @@ mod validator_session_fixture {
                         stream.unwrap(),
                         &dir,
                         &topology,
-                        &hellos,
+                        (&hellos, &refusals, listener_mode),
                         idle_close_ms,
                         cut,
                     )
@@ -3167,18 +3187,85 @@ mod validator_session_fixture {
         });
         Fleet {
             dialer: root.join("validator-0"),
+            listener: root.join("validator-1"),
             topology,
             address: format!("127.0.0.1:{port}"),
             hellos,
+            refusals,
+            keys: members,
             live,
         }
+    }
+
+    /// Writes `key` as validator `i`'s only record in a private key file.
+    pub(super) fn write_key(
+        path: &Path,
+        i: usize,
+        key: &postfiat_crypto_provider::signature::SignatureKeyPair,
+    ) {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap();
+        serde_json::to_writer(
+            file,
+            &ValidatorKeyFile {
+                validators: vec![ValidatorKeyRecord {
+                    node_id: format!("validator-{i}"),
+                    algorithm_id: key.scheme.algorithm_id().into(),
+                    public_key_hex: bytes_to_hex(&key.public_key),
+                    private_key_hex: bytes_to_hex(&key.private_key),
+                }],
+            },
+        )
+        .unwrap();
+    }
+
+    /// Commits `change` to `dir`'s governance journal, effective from block 1.
+    pub(super) fn commit_change(dir: &Path, change: postfiat_types::validator_profile::Change) {
+        let store = NodeStore::new(dir);
+        let mut governance = store.read_governance().unwrap();
+        governance
+            .validator_changes
+            .push(postfiat_types::validator_profile::ValidatorChange {
+                nonce: governance.validator_changes.len() as u64 + 1,
+                first_effective: 1,
+                previous_roster: "00".repeat(48),
+                change,
+                replacement_proof: None,
+                fallback_approval: None,
+                governance: vec![],
+            });
+        store.write_governance(&governance).unwrap();
+        let genesis = store.read_genesis().unwrap();
+        store
+            .write_chain_tip(&postfiat_types::ChainTipState {
+                schema: "postfiat-chain-tip-v1".into(),
+                chain_id: genesis.chain_id.clone(),
+                genesis_hash: postfiat_execution::genesis_hash(&genesis),
+                protocol_version: genesis.protocol_version,
+                height: 0,
+                block_hash: String::new(),
+                state_root: String::new(),
+                ordered_batch_count: 0,
+                receipt_count: 0,
+                history_base_height: 0,
+            })
+            .unwrap();
     }
 
     fn serve(
         mut stream: TcpStream,
         dir: &Path,
         topology: &NetworkTopology,
-        hellos: &AtomicUsize,
+        (hellos, refusals, mode): (
+            &AtomicUsize,
+            &Mutex<Vec<String>>,
+            transport_session::HelloMode,
+        ),
         idle_close_ms: u64,
         cut_second_request: bool,
     ) {
@@ -3214,7 +3301,10 @@ mod validator_session_fixture {
             requests += 1;
             let Some(channel) = session.as_mut() else {
                 let (reply, channel) =
-                    transport_session::accept(dir, topology, "validator-1", &line).unwrap();
+                    match transport_session::accept(dir, topology, "validator-1", &line, mode) {
+                        Ok(accepted) => accepted,
+                        Err(error) => return refusals.lock().unwrap().push(error),
+                    };
                 hellos.fetch_add(1, Ordering::SeqCst);
                 writeln!(stream, "{}", serde_json::to_string(&reply).unwrap()).unwrap();
                 session = Some(channel);
@@ -3314,9 +3404,12 @@ mod validator_session_fixture {
 #[cfg(all(test, unix, feature = "new-devnet-accounts"))]
 mod validator_session_serve_tests {
     use super::validator_session_fixture::{
-        fleet, fleet_capped, fleet_logged, fleet_served, send, Fleet,
+        commit_change, fleet, fleet_capped, fleet_logged, fleet_served, fleet_with, send,
+        write_key, Fleet,
     };
     use super::*;
+    use postfiat_types::validator_profile::Change;
+    use transport_session::{HelloMode, TEST_HELLO_MODE};
 
     /// Opens a session to the fleet's listener the way the dialer pool does.
     fn open_session(fleet: &Fleet) -> TcpStream {
@@ -3332,6 +3425,7 @@ mod validator_session_serve_tests {
             &fleet.topology,
             "validator-0",
             "validator-1",
+            HelloMode::V1,
             |hello| {
                 let stream = opened.insert(TcpStream::connect(&fleet.address).unwrap());
                 transport_vote_exchange_on_stream(stream, hello, 10_000, None, 96 * 1024)
@@ -3404,7 +3498,13 @@ mod validator_session_serve_tests {
     fn the_production_handler_keeps_a_session_past_the_idle_limit() {
         const IDLE_MS: u64 = 5_000;
         let kept = Arc::new(Mutex::new(Vec::new()));
-        let fleet = fleet_served("serve-idle", IDLE_MS, false, Some(Arc::clone(&kept)));
+        let fleet = fleet_served(
+            "serve-idle",
+            IDLE_MS,
+            false,
+            HelloMode::V1,
+            Some(Arc::clone(&kept)),
+        );
         let _echo = SessionEcho::new(&fleet);
         let (mut session, mut channel) = open_channel(&fleet);
         assert!(sealed_echo(&mut session, &mut channel).starts_with("echo "));
@@ -3436,7 +3536,13 @@ mod validator_session_serve_tests {
     fn validator_session_hello_without_a_request_closes_at_the_idle_limit() {
         const IDLE_MS: u64 = 5_000;
         let kept = Arc::new(Mutex::new(Vec::new()));
-        let fleet = fleet_served("serve-hello-only", IDLE_MS, false, Some(Arc::clone(&kept)));
+        let fleet = fleet_served(
+            "serve-hello-only",
+            IDLE_MS,
+            false,
+            HelloMode::V1,
+            Some(Arc::clone(&kept)),
+        );
         let hello_only = open_session(&fleet);
         let replied = Instant::now();
         // Only the handler holds the server end from here on.
@@ -3469,6 +3575,7 @@ mod validator_session_serve_tests {
             "serve-hello-cap",
             15_000,
             false,
+            HelloMode::V1,
             Some(Arc::clone(&kept)),
             None,
             Some(limit),
@@ -3506,6 +3613,7 @@ mod validator_session_serve_tests {
             "serve-keepalive",
             10_000,
             false,
+            HelloMode::V1,
             Some(Arc::clone(&kept)),
         );
         let _session = open_session(&served);
@@ -3520,6 +3628,31 @@ mod validator_session_serve_tests {
             .find(|(id, _)| id.0 == fleet.dialer)
             .expect("pooled session");
         assert!(socket2::SockRef::from(&link.stream).keepalive().unwrap());
+    }
+
+    /// The listener's vote key rotates while the dialer keeps a session: the
+    /// next request goes once more on a fresh v2 session and succeeds.
+    #[test]
+    fn a_changed_peer_key_reopens_the_session_and_the_request_succeeds() {
+        let fleet = fleet_with("serve-rekey", 10_000, false, HelloMode::V2Only);
+        TEST_HELLO_MODE.with(|m| m.set(Some(HelloMode::V2)));
+        assert_eq!(send(&fleet, "before").unwrap(), "echo before");
+        let next =
+            postfiat_crypto_provider::signature::keygen(postfiat_types::validator_profile::ACTIVE)
+                .unwrap();
+        for dir in [&fleet.dialer, &fleet.listener] {
+            commit_change(
+                dir,
+                Change::Rotate {
+                    validator_id: "validator-1".into(),
+                    new_vote_key: bytes_to_hex(&next.public_key),
+                },
+            );
+        }
+        write_key(&fleet.listener.join(VALIDATOR_KEYS_FILE), 1, &next);
+        assert_eq!(send(&fleet, "after").unwrap(), "echo after");
+        assert_eq!(fleet.hellos.load(Ordering::SeqCst), 2);
+        assert!(fleet.refusals.lock().unwrap().is_empty());
     }
 
     /// A file the service cannot write to: every event write fails.
@@ -3544,6 +3677,7 @@ mod validator_session_serve_tests {
             "serve-log-fails",
             10_000,
             false,
+            HelloMode::V1,
             Some(Arc::clone(&kept)),
             Some(unwritable_event_log("serve")),
         );
@@ -3553,6 +3687,7 @@ mod validator_session_serve_tests {
             &fleet.topology,
             "validator-0",
             "validator-1",
+            HelloMode::V1,
             |hello| {
                 transport_vote_exchange_on_stream(&mut stream, hello, 10_000, None, 96 * 1024)
                     .map(|v| v.0)
@@ -3688,5 +3823,614 @@ mod validator_session_keep_open_tests {
                 TRANSPORT_VALIDATOR_SESSION_MAX_AGE_MS < TRANSPORT_VALIDATOR_SESSION_IDLE_CLOSE_MS
             )
         };
+    }
+}
+
+#[cfg(all(test, unix, feature = "new-devnet-accounts"))]
+mod validator_session_mldsa_tests {
+    use super::validator_session_fixture::{commit_change, fleet_with, send, write_key, Fleet};
+    use super::*;
+    use postfiat_crypto_provider::signature::SignatureKeyPair;
+    use postfiat_types::validator_profile::Change;
+    use transport_session::{HelloMode, Version, TEST_HELLO_MODE};
+
+    fn dial_as(mode: HelloMode) {
+        TEST_HELLO_MODE.with(|m| m.set(Some(mode)));
+    }
+
+    /// The hello validator-0's own signer produces under `mode`.
+    fn hello(fleet: &Fleet, mode: HelloMode) -> String {
+        let mut line = String::new();
+        let stopped = transport_session::initiate(
+            &fleet.dialer,
+            &fleet.topology,
+            "validator-0",
+            "validator-1",
+            mode,
+            |hello| {
+                line = hello.to_owned();
+                Err("captured".into())
+            },
+        );
+        assert_eq!(stopped.err().as_deref(), Some("captured"));
+        line
+    }
+
+    fn accept(fleet: &Fleet, line: &str, mode: HelloMode) -> Result<(), String> {
+        transport_session::accept(&fleet.listener, &fleet.topology, "validator-1", line, mode)
+            .map(|_| ())
+    }
+
+    /// A v2 hello from validator-0 with a valid signature by `key`, presented as `key`.
+    fn hello_signed_with(fleet: &Fleet, key: &SignatureKeyPair) -> String {
+        forged_hello(fleet, "validator-1", "validator-0", key, key)
+    }
+
+    /// A v2 hello from validator-0 to `to` naming `signer` and presenting
+    /// `presented`'s public key, signed by `secret`.
+    fn forged_hello(
+        fleet: &Fleet,
+        to: &str,
+        signer: &str,
+        presented: &SignatureKeyPair,
+        secret: &SignatureKeyPair,
+    ) -> String {
+        transport_session::hello_signed_by(
+            &fleet.topology,
+            "validator-0",
+            to,
+            Version::V2,
+            |frame| TransportEnvelopeAuth {
+                schema: TRANSPORT_AUTH_SCHEMA.into(),
+                signer: signer.into(),
+                algorithm_id: presented.scheme.algorithm_id().into(),
+                public_key_hex: bytes_to_hex(&presented.public_key),
+                signature_hex: bytes_to_hex(
+                    &postfiat_crypto_provider::signature::sign(
+                        secret.scheme,
+                        &secret.private_key,
+                        TRANSPORT_AUTH_CONTEXT,
+                        &transport_auth_message(&fleet.topology, frame).unwrap(),
+                    )
+                    .unwrap(),
+                ),
+            },
+        )
+    }
+
+    fn pinned_key(key: &SignatureKeyPair) -> String {
+        format!(
+            "{}:{}",
+            key.scheme.algorithm_id(),
+            bytes_to_hex(&key.public_key)
+        )
+    }
+
+    /// File mode: both validators keep their vote key only in a `--key-file`
+    /// outside the data directory, registered with the helper the validator
+    /// entry points and commands call.
+    #[test]
+    fn a_v2_session_signs_with_the_configured_key_file() {
+        let fleet = fleet_with("mldsa-key-file", 10_000, false, HelloMode::V2Only);
+        let mut guards = Vec::new();
+        for dir in [&fleet.dialer, &fleet.listener] {
+            let outside = dir.with_extension("vote-keys.json");
+            fs::rename(dir.join(VALIDATOR_KEYS_FILE), &outside).unwrap();
+            guards.push(register_session_vote_key(dir, &outside).unwrap().unwrap());
+        }
+        dial_as(HelloMode::V2);
+        assert_eq!(send(&fleet, "keyed").unwrap(), "echo keyed");
+        assert!(fleet.refusals.lock().unwrap().is_empty());
+        assert_eq!(fleet.hellos.load(Ordering::SeqCst), 1);
+    }
+
+    /// The arguments `command` is started with over `dir` and `key`.
+    fn command_args(command: &str, dir: &Path, key: &Path) -> Vec<String> {
+        [
+            command,
+            "--data-dir",
+            dir.to_str().unwrap(),
+            "--key-file",
+            key.to_str().unwrap(),
+        ]
+        .map(String::from)
+        .to_vec()
+    }
+
+    /// `transport-block-vote-listen`: registered as the CLI dispatch does, its
+    /// connection handler answers the hello with the `--key-file`, kept
+    /// outside the data directory.
+    #[test]
+    fn the_block_vote_listener_answers_with_its_key_file() {
+        let fleet = fleet_with("mldsa-vote-listen", 10_000, false, HelloMode::V2);
+        let outside = fleet.listener.with_extension("vote-keys.json");
+        fs::rename(fleet.listener.join(VALIDATOR_KEYS_FILE), &outside).unwrap();
+        let _process = register_command_session_vote_key(&command_args(
+            "transport-block-vote-listen",
+            &fleet.listener,
+            &outside,
+        ))
+        .unwrap()
+        .unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let status: StatusReport = serde_json::from_value(serde_json::json!({
+            "chain_id": fleet.topology.chain_id,
+            "genesis_hash": fleet.topology.genesis_hash,
+            "protocol_version": fleet.topology.protocol_version,
+            "build_git_revision": "test",
+            "build_profile": "test",
+            "validator_count": 2,
+            "node_id": "validator-1",
+            "status": "ready",
+            "last_run_unix": 0,
+            "state_root": "",
+            "block_height": 0,
+            "block_tip_hash": "",
+            "mempool_pending": 0,
+        }))
+        .unwrap();
+        let (dir, topology, key) = (fleet.listener.clone(), fleet.topology.clone(), outside);
+        let served = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = handle_transport_block_vote_connection(
+                &mut stream,
+                &dir,
+                &key,
+                &dir.join("votes"),
+                &topology,
+                &status,
+                true,
+            );
+        });
+        let stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+        let session = transport_session::initiate(
+            &fleet.dialer,
+            &fleet.topology,
+            "validator-0",
+            "validator-1",
+            HelloMode::V2,
+            |hello| {
+                writeln!(&stream, "{hello}").map_err(|e| e.to_string())?;
+                let mut reply = String::new();
+                std::io::BufRead::read_line(&mut reader, &mut reply).map_err(|e| e.to_string())?;
+                Ok(reply.trim_end().to_owned())
+            },
+        )
+        .unwrap();
+        assert_eq!(session.pinned(), pinned_key(&fleet.keys[1].0));
+        drop((session, stream, reader));
+        served.join().unwrap();
+    }
+
+    /// Registrations for one data directory: the same path again is counted
+    /// and survives either guard's drop; a different path is refused while
+    /// one is live and allowed once all are dropped.
+    #[test]
+    fn a_key_file_registration_refuses_a_different_path() {
+        let fleet = fleet_with("mldsa-overlap", 10_000, false, HelloMode::V2);
+        let (first, second) = (
+            fleet.dialer.with_extension("first.json"),
+            fleet.dialer.with_extension("second.json"),
+        );
+        let registered =
+            || postfiat_node::registered_validator_key_file_for_data_dir(&fleet.dialer);
+        let register = |key: &Path| {
+            postfiat_node::register_validator_key_file_for_data_dir(&fleet.dialer, key)
+        };
+        let outer = register(&first).unwrap();
+        let inner = register(&first).unwrap();
+        let error = register(&second).unwrap_err().to_string();
+        assert!(
+            error.starts_with("validator_key_file_registration_conflict"),
+            "{error}"
+        );
+        assert_eq!(registered(), Some(first.clone()));
+        drop(outer);
+        assert_eq!(registered(), Some(first.clone()));
+        assert!(register(&second).is_err());
+        drop(inner);
+        assert_eq!(registered(), None);
+        let _second = register(&second).unwrap();
+        assert_eq!(registered(), Some(second));
+    }
+
+    /// After the command's round has returned, a fresh v2 hello from another
+    /// thread still signs with the key the dispatch registered; there is no
+    /// default key file in the data directory.
+    /// Holds the registration the way main() does and opens the session from
+    /// another thread; it does not run main() or a round.
+    #[test]
+    fn a_hello_after_the_round_signs_with_the_dispatch_key() {
+        let fleet = fleet_with("mldsa-after-round", 10_000, false, HelloMode::V2);
+        let outside = fleet.dialer.with_extension("vote-keys.json");
+        fs::rename(fleet.dialer.join(VALIDATOR_KEYS_FILE), &outside).unwrap();
+        let _process = register_command_session_vote_key(&command_args(
+            "transport-peer-certified-batch-round",
+            &fleet.dialer,
+            &outside,
+        ))
+        .unwrap()
+        .unwrap();
+        let late = thread::spawn(move || {
+            dial_as(HelloMode::V2);
+            let answer = send(&fleet, "late");
+            (answer, fleet)
+        });
+        let (answer, fleet) = late.join().unwrap();
+        assert_eq!(answer.unwrap(), "echo late");
+        assert!(fleet.refusals.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn commands_select_their_configured_vote_key() {
+        let (dir, key) = (Path::new("/data"), Path::new("/keys/vote.json"));
+        let expected = Some((dir.to_path_buf(), key.to_path_buf()));
+        for command in [
+            "transport-block-vote-listen",
+            "transport-validator-serve",
+            "transport-validator-node",
+            "transport-peer-certified-batch-round",
+            "transport-peer-certified-mempool-round",
+            "transport-peer-certified-batch-loop",
+            "transport-peer-certified-private-egress-loop",
+            "pftl-submit-certified-asset-ops",
+            "submit-certified-asset-ops",
+            "asset-orchard-swap-live-round",
+        ] {
+            assert_eq!(
+                command_session_vote_key(&command_args(command, dir, key)),
+                expected
+            );
+        }
+        let mut run = command_args("run", dir, key);
+        assert_eq!(command_session_vote_key(&run), None);
+        run.extend(["--mode", "peer-certified"].map(String::from));
+        assert_eq!(command_session_vote_key(&run), expected);
+        let mut run = command_args("run", dir, key);
+        run.extend(["--mode", "peer_certified"].map(String::from));
+        assert_eq!(command_session_vote_key(&run), expected);
+        let rpc = [
+            "rpc-serve",
+            "--data-dir",
+            "/data",
+            "--finality-key-file",
+            "/keys/vote.json",
+        ]
+        .map(String::from);
+        assert_eq!(command_session_vote_key(&rpc), expected);
+        let mut socket = rpc.to_vec();
+        socket.extend(["--finality-signer-socket", "/run/s"].map(String::from));
+        assert_eq!(command_session_vote_key(&socket), None);
+        assert_eq!(
+            command_session_vote_key(&command_args("block-vote", dir, key)),
+            None
+        );
+    }
+
+    /// A symlinked `--key-file` is kept as configured: after the link is
+    /// pointed at a new key the hello signs with the new key, as votes do.
+    #[test]
+    fn a_symlinked_key_file_follows_its_new_target() {
+        let fleet = fleet_with("mldsa-symlink", 10_000, false, HelloMode::V2);
+        let next =
+            postfiat_crypto_provider::signature::keygen(postfiat_types::validator_profile::ACTIVE)
+                .unwrap();
+        let old = fleet.dialer.with_extension("old.json");
+        let new = fleet.dialer.with_extension("new.json");
+        let link = fleet.dialer.with_extension("link.json");
+        fs::rename(fleet.dialer.join(VALIDATOR_KEYS_FILE), &old).unwrap();
+        write_key(&new, 0, &next);
+        std::os::unix::fs::symlink(&old, &link).unwrap();
+        let _guard = register_session_vote_key(&fleet.dialer, &link)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            postfiat_node::registered_validator_key_file_for_data_dir(&fleet.dialer),
+            Some(link.clone())
+        );
+        accept(&fleet, &hello(&fleet, HelloMode::V2), HelloMode::V2).unwrap();
+        for dir in [&fleet.dialer, &fleet.listener] {
+            commit_change(
+                dir,
+                Change::Rotate {
+                    validator_id: "validator-0".into(),
+                    new_vote_key: bytes_to_hex(&next.public_key),
+                },
+            );
+        }
+        let swap = fleet.dialer.with_extension("swap.json");
+        std::os::unix::fs::symlink(&new, &swap).unwrap();
+        fs::rename(&swap, &link).unwrap();
+        accept(&fleet, &hello(&fleet, HelloMode::V2), HelloMode::V2).unwrap();
+    }
+
+    /// The dialer's governance rotates the listener's vote key while the hello
+    /// is on the wire: the session pins the key the reply was verified under.
+    #[test]
+    fn a_session_pins_the_identity_its_handshake_verified() {
+        let fleet = fleet_with("mldsa-pin", 10_000, false, HelloMode::V2);
+        let next =
+            postfiat_crypto_provider::signature::keygen(postfiat_types::validator_profile::ACTIVE)
+                .unwrap();
+        let session = transport_session::initiate(
+            &fleet.dialer,
+            &fleet.topology,
+            "validator-0",
+            "validator-1",
+            HelloMode::V2,
+            |hello| {
+                for dir in [&fleet.dialer, &fleet.listener] {
+                    commit_change(
+                        dir,
+                        Change::Rotate {
+                            validator_id: "validator-1".into(),
+                            new_vote_key: bytes_to_hex(&next.public_key),
+                        },
+                    );
+                }
+                write_key(&fleet.listener.join(VALIDATOR_KEYS_FILE), 1, &next);
+                Ok(transport_session::reply_as(
+                    Version::V2,
+                    &fleet.listener,
+                    &fleet.topology,
+                    "validator-1",
+                    hello,
+                ))
+            },
+        )
+        .unwrap();
+        assert_eq!(session.pinned(), pinned_key(&next));
+        session.check_peer(&fleet.dialer, &fleet.topology).unwrap();
+        // The listener pins the key it verified the hello under.
+        let (_, accepted) = transport_session::accept(
+            &fleet.listener,
+            &fleet.topology,
+            "validator-1",
+            &hello(&fleet, HelloMode::V2),
+            HelloMode::V2,
+        )
+        .unwrap();
+        assert_eq!(accepted.pinned(), pinned_key(&fleet.keys[0].0));
+    }
+
+    #[test]
+    fn a_forged_v2_hello_is_refused() {
+        let fleet = fleet_with("mldsa-forged", 10_000, false, HelloMode::V2);
+        let (vote, other) = (&fleet.keys[0].0, &fleet.keys[1].0);
+        accept(
+            &fleet,
+            &forged_hello(&fleet, "validator-1", "validator-0", vote, vote),
+            HelloMode::V2,
+        )
+        .unwrap();
+        refused(
+            accept(
+                &fleet,
+                &forged_hello(&fleet, "validator-1", "validator-1", vote, vote),
+                HelloMode::V2,
+            ),
+            "invalid validator session authentication",
+        );
+        refused(
+            accept(
+                &fleet,
+                &forged_hello(&fleet, "validator-1", "validator-0", vote, other),
+                HelloMode::V2,
+            ),
+            "validator session signature mismatch",
+        );
+        for to in ["validator-0", "validator-2"] {
+            refused(
+                accept(
+                    &fleet,
+                    &forged_hello(&fleet, to, "validator-0", vote, vote),
+                    HelloMode::V2,
+                ),
+                "validator session signature mismatch",
+            );
+        }
+    }
+
+    fn refused(result: Result<(), String>, reason: &str) {
+        let error = result.unwrap_err();
+        assert!(error.contains(reason), "{error}");
+    }
+
+    #[test]
+    fn a_v2_hello_needs_the_senders_vote_key() {
+        let fleet = fleet_with("mldsa-key", 10_000, false, HelloMode::V2);
+        let (vote, emergency, link) = &fleet.keys[0];
+        accept(&fleet, &hello_signed_with(&fleet, vote), HelloMode::V2).unwrap();
+        accept(&fleet, &hello(&fleet, HelloMode::V2), HelloMode::V2).unwrap();
+        for wrong in [link, emergency, &fleet.keys[1].0] {
+            refused(
+                accept(&fleet, &hello_signed_with(&fleet, wrong), HelloMode::V2),
+                "validator session vote key mismatch",
+            );
+        }
+    }
+
+    #[test]
+    fn a_v2_hello_from_outside_the_members_is_refused_with_a_valid_old_signature() {
+        let fleet = fleet_with("mldsa-member", 10_000, false, HelloMode::V2);
+        let old = hello_signed_with(&fleet, &fleet.keys[0].0);
+        accept(&fleet, &old, HelloMode::V2).unwrap();
+        let next =
+            postfiat_crypto_provider::signature::keygen(postfiat_types::validator_profile::ACTIVE)
+                .unwrap();
+        commit_change(
+            &fleet.listener,
+            Change::Rotate {
+                validator_id: "validator-0".into(),
+                new_vote_key: bytes_to_hex(&next.public_key),
+            },
+        );
+        refused(
+            accept(&fleet, &old, HelloMode::V2),
+            "validator session vote key mismatch",
+        );
+        accept(&fleet, &hello_signed_with(&fleet, &next), HelloMode::V2).unwrap();
+        commit_change(
+            &fleet.listener,
+            Change::Remove {
+                validator_id: "validator-0".into(),
+            },
+        );
+        for line in [old, hello_signed_with(&fleet, &next)] {
+            refused(
+                accept(&fleet, &line, HelloMode::V2),
+                "validator session signer is not an epoch member",
+            );
+        }
+    }
+
+    #[test]
+    fn hello_settings_follow_the_table() {
+        let fleet = fleet_with("mldsa-table", 10_000, false, HelloMode::V1);
+        let v1 = hello(&fleet, HelloMode::V1);
+        let v2 = hello(&fleet, HelloMode::V2);
+        assert!(v1.contains(transport_session::HELLO));
+        assert!(v2.contains(transport_session::HELLO_V2));
+        for (mode, sends, v1_ok) in [
+            (HelloMode::V1, Version::V1, true),
+            (HelloMode::V2, Version::V2, true),
+            (HelloMode::V2Only, Version::V2, false),
+        ] {
+            assert_eq!(mode.sends(), sends);
+            assert_eq!(accept(&fleet, &v1, mode).is_ok(), v1_ok, "{mode:?}");
+            accept(&fleet, &v2, mode).unwrap();
+        }
+        for (value, mode) in [
+            (None, HelloMode::V1),
+            (Some("v1"), HelloMode::V1),
+            (Some("v2"), HelloMode::V2),
+            (Some("v2-only"), HelloMode::V2Only),
+        ] {
+            assert_eq!(HelloMode::parse(value), Ok(mode));
+        }
+        for bad in ["", "V2", "v3", "v2only", " v2"] {
+            assert!(HelloMode::parse(Some(bad)).is_err(), "{bad:?}");
+        }
+        // Sessions over the socket: every new binary accepts both forms.
+        for listener in [HelloMode::V1, HelloMode::V2, HelloMode::V2Only] {
+            for dialer in [HelloMode::V1, HelloMode::V2] {
+                let fleet = fleet_with("mldsa-table-run", 10_000, false, listener);
+                dial_as(dialer);
+                let answer = send(&fleet, "round");
+                if listener == HelloMode::V2Only && dialer == HelloMode::V1 {
+                    assert!(answer.is_err());
+                    let refusals = fleet.refusals.lock().unwrap();
+                    assert!(!refusals.is_empty());
+                    assert!(refusals
+                        .iter()
+                        .all(|r| r == "invalid validator session hello"));
+                } else {
+                    assert_eq!(answer.unwrap(), "echo round", "{listener:?} {dialer:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_reply_of_the_other_version_is_refused() {
+        let fleet = fleet_with("mldsa-reply", 10_000, false, HelloMode::V2);
+        for (mode, reply) in [
+            (HelloMode::V2, Version::V2),
+            (HelloMode::V2, Version::V1),
+            (HelloMode::V1, Version::V2),
+            (HelloMode::V1, Version::V1),
+        ] {
+            let result = transport_session::initiate(
+                &fleet.dialer,
+                &fleet.topology,
+                "validator-0",
+                "validator-1",
+                mode,
+                |hello| {
+                    Ok(transport_session::reply_as(
+                        reply,
+                        &fleet.listener,
+                        &fleet.topology,
+                        "validator-1",
+                        hello,
+                    ))
+                },
+            );
+            if mode.sends() == reply {
+                assert!(result.is_ok(), "{mode:?} {reply:?}");
+            } else {
+                assert_eq!(
+                    result.err().as_deref(),
+                    Some("unexpected validator session responder")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_emergency_epoch_checks_the_emergency_key() {
+        let fleet = fleet_with("mldsa-emergency", 10_000, false, HelloMode::V2Only);
+        let (vote, emergency, _) = &fleet.keys[0];
+        for (i, dir) in [&fleet.dialer, &fleet.listener].into_iter().enumerate() {
+            commit_change(
+                dir,
+                Change::Retire {
+                    readiness_digest: "00".repeat(48),
+                    cancel_rotation_nonce: None,
+                },
+            );
+            write_key(&dir.join(VALIDATOR_KEYS_FILE), i, &fleet.keys[i].1);
+        }
+        refused(
+            accept(&fleet, &hello_signed_with(&fleet, vote), HelloMode::V2Only),
+            "validator session vote key mismatch",
+        );
+        accept(
+            &fleet,
+            &hello_signed_with(&fleet, emergency),
+            HelloMode::V2Only,
+        )
+        .unwrap();
+        dial_as(HelloMode::V2);
+        assert_eq!(send(&fleet, "emergency").unwrap(), "echo emergency");
+        assert!(fleet.refusals.lock().unwrap().is_empty());
+    }
+
+    /// As `one_session_carries_rounds_beyond_the_idle_limit`, on a v2-only listener.
+    #[test]
+    fn a_v2_session_carries_rounds_with_one_handshake() {
+        let fleet = fleet_with("mldsa-rounds", 3_000, false, HelloMode::V2Only);
+        dial_as(HelloMode::V2);
+        for round in 0..3 {
+            assert_eq!(
+                send(&fleet, &format!("round {round}")).unwrap(),
+                format!("echo round {round}")
+            );
+            thread::sleep(Duration::from_millis(3_500));
+        }
+        assert_eq!(fleet.hellos.load(Ordering::SeqCst), 1);
+        assert!(fleet.refusals.lock().unwrap().is_empty());
+        // The listener refuses v1, so that one session was v2.
+        assert!(accept(&fleet, &hello(&fleet, HelloMode::V1), HelloMode::V2Only).is_err());
+    }
+
+    #[test]
+    fn the_setting_in_force_is_written_at_start() {
+        let log = std::env::temp_dir().join(format!(
+            "postfiat-hello-setting-{}.jsonl",
+            std::process::id()
+        ));
+        dial_as(HelloMode::V2Only);
+        announce_validator_session_hello(Some(&log)).unwrap();
+        let line: serde_json::Value =
+            serde_json::from_str(fs::read_to_string(&log).unwrap().trim()).unwrap();
+        assert_eq!(line["setting"], "v2-only");
+        assert_eq!(line["sends"], transport_session::HELLO_V2);
+        assert_eq!(line["accepts_v1"], false);
     }
 }
