@@ -125,8 +125,8 @@ export function wallet_build_train_a_nft_burn_payload(nft_id_hex: string, owner:
  * The compact form of a FastPay recovery filing (a compact filing is
  * returned unchanged). Wallets submit this form only for root-profile orders
  * on a chain whose `fastpay_compact_recovery_activation_height` is reached.
- * It takes the output of `wallet_build_fastpay_recovery_filing`, which keeps
- * a quorum of votes (or attestations); a filing above the byte limit is
+ * It takes a filing that already keeps a quorum of votes (or attestations),
+ * such as a confirmation of a revealed order; a filing above the byte limit is
  * refused, never trimmed here.
  */
 export function wallet_compact_fastpay_recovery_filing(transaction_json: string): string;
