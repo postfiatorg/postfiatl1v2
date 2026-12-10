@@ -1115,12 +1115,38 @@ fn counter() -> u64 {
     COUNTER.fetch_add(1, Ordering::Relaxed)
 }
 
-fn pq_network(chain: &str, genesis_hex: &str) -> Result<Vec<u8>, JsError> {
+fn pq_network_inner(chain: &str, genesis_hex: &str) -> Result<Vec<u8>, &'static str> {
     let genesis = postfiat_crypto_provider::hex_to_bytes(genesis_hex)
         .ok()
         .and_then(|v| v.try_into().ok())
-        .ok_or_else(|| JsError::new("invalid genesis"))?;
-    postfiat_types::pq_address::network_frame(chain, &genesis).map_err(JsError::new)
+        .ok_or("invalid genesis")?;
+    postfiat_types::pq_address::network_frame(chain, &genesis)
+}
+
+fn pq_network(chain: &str, genesis_hex: &str) -> Result<Vec<u8>, JsError> {
+    pq_network_inner(chain, genesis_hex).map_err(JsError::new)
+}
+
+fn pq_encode_address_inner(
+    chain: &str,
+    genesis_hex: &str,
+    owner: &[u8],
+    kem: &[u8],
+) -> Result<String, &'static str> {
+    postfiat_types::pq_address::encode(
+        &pq_network_inner(chain, genesis_hex)?,
+        owner.try_into().map_err(|_| "invalid owner commitment")?,
+        kem.try_into().map_err(|_| "invalid encapsulation key")?,
+    )
+}
+
+fn pq_check_address_inner(
+    chain: &str,
+    genesis_hex: &str,
+    address: &str,
+) -> Result<(), &'static str> {
+    postfiat_types::pq_address::decode(&pq_network_inner(chain, genesis_hex)?, address)?;
+    Ok(())
 }
 
 /// Encode only the recipient's public owner commitment and ML-KEM encapsulation key.
@@ -1131,23 +1157,13 @@ pub fn pq_encode_address(
     owner: &[u8],
     kem: &[u8],
 ) -> Result<String, JsError> {
-    postfiat_types::pq_address::encode(
-        &pq_network(chain, genesis_hex)?,
-        owner
-            .try_into()
-            .map_err(|_| JsError::new("invalid owner commitment"))?,
-        kem.try_into()
-            .map_err(|_| JsError::new("invalid encapsulation key"))?,
-    )
-    .map_err(JsError::new)
+    pq_encode_address_inner(chain, genesis_hex, owner, kem).map_err(JsError::new)
 }
 
 /// Check the public checksum and network before asking the native prover to pay.
 #[wasm_bindgen]
 pub fn pq_check_address(chain: &str, genesis_hex: &str, address: &str) -> Result<(), JsError> {
-    postfiat_types::pq_address::decode(&pq_network(chain, genesis_hex)?, address)
-        .map_err(JsError::new)?;
-    Ok(())
+    pq_check_address_inner(chain, genesis_hex, address).map_err(JsError::new)
 }
 
 /// Decode the same canonical payment as a validator. Amount strings preserve all u64 bits.
@@ -1817,4 +1833,30 @@ pub fn wallet_build_credential_create_and_accept(
     )
     .map_err(|e| JsValue::from_str(&e))?;
     to_json_js_value(&payload)
+}
+
+#[cfg(test)]
+mod pq_address_wasm_tests {
+    use super::{pq_check_address_inner, pq_encode_address_inner};
+
+    #[test]
+    fn pq_address_wasm_wrappers_enforce_fips_203_modulus_bound() {
+        let chain = "postfiat-test";
+        let genesis_hex = "42".repeat(48);
+        let owner = [17u8; 48];
+
+        // Valid ML-KEM-1024 key (fill(1) -> coeffs 257 and 16, both < 3329) encodes & checks.
+        let valid_kem = [1u8; 1568];
+        let encoded = pq_encode_address_inner(chain, &genesis_hex, &owner, &valid_kem)
+            .expect("valid ML-KEM-1024 key must encode");
+        pq_check_address_inner(chain, &genesis_hex, &encoded)
+            .expect("encoded address must pass pq_check_address");
+
+        // fill(31) -> first packed 12-bit coefficient is 0x0f1f = 3871 >= 3329 -> rejected.
+        let non_canonical_kem = [31u8; 1568];
+        assert_eq!(
+            pq_encode_address_inner(chain, &genesis_hex, &owner, &non_canonical_kem),
+            Err("invalid ML-KEM-1024 encapsulation key")
+        );
+    }
 }

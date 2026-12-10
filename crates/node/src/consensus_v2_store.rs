@@ -1758,4 +1758,44 @@ mod tests {
 
         std::fs::remove_dir_all(data_dir).expect("cleanup tamper test");
     }
+
+    #[test]
+    fn timeout_then_same_view_precommit_refusal_preserves_persisted_state() {
+        let (data_dir, domain, validators, keys) = carried_qc_test_chain();
+        let round = ConsensusV2Round { height: 1, view: 0 };
+        let prepare_qc = test_qc(
+            &domain,
+            &validators,
+            &keys,
+            round,
+            ConsensusV2Phase::Prepare,
+        );
+        persist_consensus_v2_qc(&data_dir, &prepare_qc).expect("persist valid prepare QC");
+
+        // Persist a timeout at round (1, 0) with no high_qc, then reload from disk.
+        let timed_out = persist_consensus_v2_timeout_authorization(&data_dir, round, None)
+            .expect("persist timeout authorization");
+        let reloaded_before = read_consensus_v2_safety_state(&data_dir, &domain, 1)
+            .expect("reload safety state after timeout");
+        assert_eq!(reloaded_before, timed_out);
+        assert_eq!(reloaded_before.highest_timeout_round, Some(round));
+        assert!(reloaded_before.highest_precommit_round.is_none());
+        assert!(reloaded_before.locked_qc.is_none());
+
+        // Attempting a same-view precommit with a valid prepare QC must fail closed
+        // and leave persisted lock and signing marks completely unchanged.
+        let err = persist_consensus_v2_precommit_authorization(&data_dir, &prepare_qc)
+            .expect_err("same-view precommit after persisted timeout must be rejected");
+        assert!(
+            err.to_string().contains("durable cross-phase round"),
+            "{err}"
+        );
+        let reloaded_after = read_consensus_v2_safety_state(&data_dir, &domain, 1)
+            .expect("reload safety state after rejected precommit");
+        assert_eq!(reloaded_after, reloaded_before);
+        assert!(reloaded_after.locked_qc.is_none());
+        assert!(reloaded_after.highest_precommit_round.is_none());
+
+        std::fs::remove_dir_all(data_dir).expect("cleanup timeout-precommit store test");
+    }
 }
