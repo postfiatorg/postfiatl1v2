@@ -86,6 +86,9 @@ path = "docs/research/validator-round-time/2026-12-08-six-validators-on-six-mach
 [[docs]]
 path = "docs/research/validator-round-time/2026-12-09-validator-links-kept-open.md"
 
+[[docs]]
+path = "docs/research/validator-round-time/2026-12-10-round-after-wave-4.md"
+
 [[proofs]]
 package = "formal/lean/consensus-v2"
 covers = "crates/ordering_fast/src/consensus_v2.rs (hand-written Consensus v2 model; does not model crates/consensus_cobalt)"

@@ -1,4 +1,3 @@
-| Validator round time | [Validator links kept open across rounds, on six machines, 9 December 2026](validator-round-time/2026-12-09-validator-links-kept-open.md) | consensus, networking |
 # Research
 
 > **Internal engineering record.** Each file here records one result: what was
@@ -68,6 +67,8 @@ Keep a record short. The full data stays in its packet or pull request.
 | Validator round time | [Round time of the root-key validator profile and where it goes, 7 December 2026](validator-round-time/2026-12-07-root-key-profile-round-time.md) | consensus, networking |
 | Validator round time | [The ML-KEM-1024 link handshake between validators, 7 December 2026](validator-round-time/2026-12-07-ml-kem-1024-link-handshake.md) | networking |
 | Validator round time | [Six validators on their own loop, on separate machines, 8 December 2026](validator-round-time/2026-12-08-six-validators-on-six-machines.md) | consensus, networking |
+| Validator round time | [Validator links kept open across rounds, on six machines, 9 December 2026](validator-round-time/2026-12-09-validator-links-kept-open.md) | consensus, networking |
+| Validator round time | [The round after Wave 4A/4B, with a CPU profile, on six and on 25 machines, 10 December 2026](validator-round-time/2026-12-10-round-after-wave-4.md) | consensus, networking |
 | Full-chain literature | [Comprehensive Research Request Report — Post Fiat L1v2, 9 December 2026](comprehensive-research-request-report.md) | whitepaper (all components) |
 
 ## On the map
