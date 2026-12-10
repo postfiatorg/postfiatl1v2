@@ -1632,7 +1632,10 @@ mod tests {
         drop(other_guard);
         assert_eq!(limiter.counts(hog), (0, 0));
         let state = limiter.state.lock().unwrap();
-        assert!(state.per_ip.is_empty(), "released IPs must not stay tracked");
+        assert!(
+            state.per_ip.is_empty(),
+            "released IPs must not stay tracked"
+        );
     }
 
     #[test]
@@ -1642,7 +1645,10 @@ mod tests {
         let _a = limiter.try_acquire(ip(1)).unwrap();
         let _b = limiter.try_acquire(ip(1)).unwrap();
         let c = limiter.try_acquire(ip(2)).unwrap();
-        assert!(limiter.try_acquire(ip(3)).is_none(), "global cap must refuse");
+        assert!(
+            limiter.try_acquire(ip(3)).is_none(),
+            "global cap must refuse"
+        );
         assert_eq!(limiter.counts(ip(3)), (3, 0));
         assert!(limiter.state.lock().unwrap().per_ip.get(&ip(3)).is_none());
         drop(c);
@@ -1699,13 +1705,11 @@ mod tests {
             }
         }
         let tls_cfg = Arc::new(
-            ServerConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(NoCert)),
+            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_cert_resolver(Arc::new(NoCert)),
         );
         let timeout = Duration::from_millis(300);
         for trickle in [false, true] {

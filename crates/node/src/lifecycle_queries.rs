@@ -591,9 +591,8 @@ fn build_consensus_v2_genesis_for_init(
             "consensus v2 activation height must be positive",
         ));
     }
-    let mut genesis =
-        Genesis::for_new_chain(options.chain_id.clone(), options.validator_count)
-            .with_native_supply_atoms(native_supply_atoms);
+    let mut genesis = Genesis::for_new_chain(options.chain_id.clone(), options.validator_count)
+        .with_native_supply_atoms(native_supply_atoms);
     genesis.consensus_v2_activation_height = Some(options.activation_height);
     genesis.ordered_history_v2_activation_height = options.storage_activation_height;
     genesis.heartbeat_block_activation_height = heartbeat_block_activation_height;
@@ -2028,7 +2027,10 @@ fn deployment_identity_cache() -> &'static std::sync::Mutex<Vec<CachedDeployment
     DEPLOYMENT_IDENTITY_CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
-fn read_tracked_deployment_stamp(path: &Path, allow_missing: bool) -> Option<DeploymentTrackedStamp> {
+fn read_tracked_deployment_stamp(
+    path: &Path,
+    allow_missing: bool,
+) -> Option<DeploymentTrackedStamp> {
     #[cfg(not(unix))]
     {
         let _ = (path, allow_missing);
@@ -2185,10 +2187,12 @@ fn deployment_runtime_identity_from_config_with_clock(
     };
 
     if cfg!(unix) {
-        let candidate = deployment_identity_cache()
-            .lock()
-            .ok()
-            .and_then(|cache| cache.iter().find(|entry| entry.config == config_key).cloned());
+        let candidate = deployment_identity_cache().lock().ok().and_then(|cache| {
+            cache
+                .iter()
+                .find(|entry| entry.config == config_key)
+                .cloned()
+        });
         if let Some(entry) = candidate {
             let files_unchanged = entry.tracked_files.iter().all(|tracked| {
                 read_tracked_deployment_stamp(&tracked.path, tracked.allow_missing)
@@ -2276,7 +2280,9 @@ fn deployment_runtime_identity_from_config_with_clock(
         if !final_in_window {
             identity.manifest_verified = false;
             was_in_validity_window = false;
-        } else if !was_in_validity_window && verified_record_file.as_ref().is_some_and(|p| !p.is_empty()) {
+        } else if !was_in_validity_window
+            && verified_record_file.as_ref().is_some_and(|p| !p.is_empty())
+        {
             // Window opened between the verified-record check and final check;
             // skip caching so the next call evaluates cleanly inside the window.
             if let Ok(mut cache) = deployment_identity_cache().lock() {
@@ -2520,54 +2526,53 @@ fn compute_deployment_runtime_identity(
     };
     // Sample the clock at the verification decision point (after potentially
     // slow artifact hashing) so expiry during hashing is always caught.
-    let (manifest_verified, was_in_validity_window) = match verified_record_file
-        .filter(|path| !path.is_empty())
-    {
-        Some(path) => {
-            let record_path = PathBuf::from(path);
-            let checked = check_deployment_manifest_verified_record(
-                &record_path,
-                &manifest_sha256,
-                &manifest,
-                now_clock,
-            );
-            match checked.outcome {
-                VerifiedRecordCheck::Verified => {
-                    push_tracked_stamp(
-                        &mut tracked_files,
-                        &mut cacheable,
-                        &mut snapshot_conflict,
-                        record_path,
-                        true,
-                        checked.stamp,
-                    );
-                    (true, checked.was_in_validity_window)
-                }
-                VerifiedRecordCheck::Unverified => {
-                    push_tracked_stamp(
-                        &mut tracked_files,
-                        &mut cacheable,
-                        &mut snapshot_conflict,
-                        record_path,
-                        true,
-                        checked.stamp,
-                    );
-                    (false, checked.was_in_validity_window)
-                }
-                VerifiedRecordCheck::ReadErrorUncacheable => {
-                    cacheable = false;
-                    (false, checked.was_in_validity_window)
+    let (manifest_verified, was_in_validity_window) =
+        match verified_record_file.filter(|path| !path.is_empty()) {
+            Some(path) => {
+                let record_path = PathBuf::from(path);
+                let checked = check_deployment_manifest_verified_record(
+                    &record_path,
+                    &manifest_sha256,
+                    &manifest,
+                    now_clock,
+                );
+                match checked.outcome {
+                    VerifiedRecordCheck::Verified => {
+                        push_tracked_stamp(
+                            &mut tracked_files,
+                            &mut cacheable,
+                            &mut snapshot_conflict,
+                            record_path,
+                            true,
+                            checked.stamp,
+                        );
+                        (true, checked.was_in_validity_window)
+                    }
+                    VerifiedRecordCheck::Unverified => {
+                        push_tracked_stamp(
+                            &mut tracked_files,
+                            &mut cacheable,
+                            &mut snapshot_conflict,
+                            record_path,
+                            true,
+                            checked.stamp,
+                        );
+                        (false, checked.was_in_validity_window)
+                    }
+                    VerifiedRecordCheck::ReadErrorUncacheable => {
+                        cacheable = false;
+                        (false, checked.was_in_validity_window)
+                    }
                 }
             }
-        }
-        None => {
-            let now_unix = now_clock();
-            (
-                false,
-                (manifest.valid_from_unix..=manifest.valid_until_unix).contains(&now_unix),
-            )
-        }
-    };
+            None => {
+                let now_unix = now_clock();
+                (
+                    false,
+                    (manifest.valid_from_unix..=manifest.valid_until_unix).contains(&now_unix),
+                )
+            }
+        };
     Ok((
         DeploymentRuntimeIdentity {
             manifest_sha256: Some(manifest_sha256),

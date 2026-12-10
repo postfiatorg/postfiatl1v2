@@ -486,8 +486,8 @@ impl NodeStore {
         let path = self.data_dir.join(GENESIS_FILE);
         if self.allow_legacy_migration || !cfg!(unix) {
             let raw = self.read_body_with_mac(&path, "genesis")?;
-            let genesis = Genesis::from_json(&raw)
-                .map_err(|error| parse_error(&path, "genesis", error))?;
+            let genesis =
+                Genesis::from_json(&raw).map_err(|error| parse_error(&path, "genesis", error))?;
             invalidate_genesis_cache_for_path(&path);
             return Ok(Arc::new(genesis));
         }
@@ -4964,10 +4964,7 @@ mod tests {
             let err = store
                 .read_genesis()
                 .expect_err("tampered genesis MAC must fail");
-            assert!(
-                err.to_string().contains("integrity MAC mismatch"),
-                "{err}"
-            );
+            assert!(err.to_string().contains("integrity MAC mismatch"), "{err}");
         }
 
         // Restoring the valid bytes must succeed again.
@@ -4982,14 +4979,13 @@ mod tests {
         let err = other_store
             .read_genesis()
             .expect_err("different integrity key must not reuse cached genesis");
-        assert!(
-            err.to_string().contains("integrity MAC mismatch"),
-            "{err}"
-        );
+        assert!(err.to_string().contains("integrity MAC mismatch"), "{err}");
 
         // Overwriting genesis via write_genesis must invalidate the cache.
         let updated = Genesis::new("postfiat-genesis-cache-v2");
-        store.write_genesis(&updated).expect("write updated genesis");
+        store
+            .write_genesis(&updated)
+            .expect("write updated genesis");
         let read_updated = store.read_genesis_arc().expect("read updated genesis");
         assert_eq!(*read_updated, updated);
         assert!(!Arc::ptr_eq(&first, &read_updated));
@@ -5148,14 +5144,16 @@ fn read_text_with_verified_genesis_stamp(
             let meta_after = file.metadata()?;
             let id_after = genesis_identity_from_metadata(&meta_after);
             let path_stable = id_before == id_after
-                && fs::metadata(path)
-                    .ok()
-                    .is_some_and(|path_meta| genesis_identity_from_metadata(&path_meta) == id_after);
+                && fs::metadata(path).ok().is_some_and(|path_meta| {
+                    genesis_identity_from_metadata(&path_meta) == id_after
+                });
             if path_stable {
                 let canonical_path = fs::canonicalize(path)?;
                 if fs::metadata(&canonical_path)
                     .ok()
-                    .is_some_and(|canon_meta| genesis_identity_from_metadata(&canon_meta) == id_after)
+                    .is_some_and(|canon_meta| {
+                        genesis_identity_from_metadata(&canon_meta) == id_after
+                    })
                 {
                     return Ok((
                         raw,
@@ -5171,7 +5169,10 @@ fn read_text_with_verified_genesis_stamp(
             }
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("{label} `{}` changed concurrently during read", path.display()),
+                format!(
+                    "{label} `{}` changed concurrently during read",
+                    path.display()
+                ),
             ));
         }
         unreachable!("loop returns on attempt 0 or 1")

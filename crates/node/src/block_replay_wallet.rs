@@ -3300,8 +3300,14 @@ pub(super) fn fastpay_pre_state_effects_for_next_block(
     for (lock_id, effect) in &anchored {
         let matches = match ledger.fastpay_fence(lock_id) {
             Some(live) => live == effect,
-            None => ledger.fastpay_mint_version.is_some_and(|floor| effect.inputs.iter().all(|i|
-                i.version < floor && ledger.owned_object(&i.id).is_none_or(|o| o.version > i.version))),
+            None => ledger.fastpay_mint_version.is_some_and(|floor| {
+                effect.inputs.iter().all(|i| {
+                    i.version < floor
+                        && ledger
+                            .owned_object(&i.id)
+                            .is_none_or(|o| o.version > i.version)
+                })
+            }),
         };
         if !matches {
             return Err(io::Error::new(
