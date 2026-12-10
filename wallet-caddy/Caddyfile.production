@@ -15,7 +15,9 @@
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
 		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
 		Referrer-Policy "no-referrer"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
 		-Server
 	}
 
@@ -29,6 +31,8 @@
 			}
 		}
 	}
+
+	respond /api/bridge/local-session* 403
 
 	reverse_proxy wallet-proxy:8080 {
 		header_up X-Forwarded-Proto https

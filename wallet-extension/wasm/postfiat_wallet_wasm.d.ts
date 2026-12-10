@@ -163,6 +163,12 @@ export function wallet_compute_nft_migrated_serial(source_chain: string, nftoken
 export function wallet_decode_npub(npub: string): string;
 
 /**
+ * Derive the canonical Contract C1 §4.3 32-byte X-Wing message-key seed (64 lowercase hex)
+ * from 32-byte master entropy hex using `HKDF-SHA256(salt = chain_id, info = "postfiat-l1-v2/message-key/v1")`.
+ */
+export function wallet_derive_c1_message_key_seed(master_entropy_hex: string, chain_id: string): string;
+
+/**
  * Derive the public Pillar 6 v2 Nostr identity (`nostr_pubkey_hex` + `npub`) from a 64-byte BIP-39 seed.
  */
 export function wallet_derive_nostr_v2_public_identity(bip39_seed64_hex: string, account_index: number, key_index: number): any;
@@ -198,13 +204,15 @@ export function wallet_keygen(chain_id: string, master_seed_hex: string, account
 export function wallet_prepare_pftl_uniswap_mint_packet(policy_hash: string, packet_json: string): any;
 
 /**
- * Sign an asset transaction using a fee quote from the RPC server.
+ * Sign an asset transaction using a fee quote from the RPC server, only when
+ * the quote matches the `asset_fee_quote` request the caller sent.
  *
  * backup_json: WalletBackupFile as JSON string
  * quote_json: raw RPC response JSON string containing AssetFeeQuoteSummary
+ * request_json: the asset_fee_quote RPC request the caller sent, as a JSON string
  * Returns: SignedAssetTransaction as JS object
  */
-export function wallet_sign_asset_transaction(backup_json: string, quote_json: string): any;
+export function wallet_sign_asset_transaction(backup_json: string, quote_json: string, request_json: string): any;
 
 /**
  * Sign an asset transaction from explicit fields (no quote needed).
@@ -221,13 +229,15 @@ export function wallet_sign_asset_transaction_fields(backup_json: string, fields
 export function wallet_sign_delegated_credential_accept(subject_backup_json: string, input_json: string): any;
 
 /**
- * Sign an escrow transaction using a fee quote from the RPC server.
+ * Sign an escrow transaction using a fee quote from the RPC server, only when
+ * the quote matches the `escrow_fee_quote` request the caller sent.
  *
  * backup_json: WalletBackupFile as JSON string
  * quote_json: raw RPC response JSON string containing EscrowFeeQuoteSummary
+ * request_json: the escrow_fee_quote RPC request the caller sent, as a JSON string
  * Returns: SignedEscrowTransaction as JS object
  */
-export function wallet_sign_escrow_transaction(backup_json: string, quote_json: string): any;
+export function wallet_sign_escrow_transaction(backup_json: string, quote_json: string, request_json: string): any;
 
 /**
  * Sign an escrow transaction from explicit fields (no quote needed).
@@ -456,6 +466,7 @@ export interface InitOutput {
     readonly wallet_compute_nft_id: (a: number, b: number, c: number, d: number, e: number, f: number, g: bigint) => [number, number, number, number];
     readonly wallet_compute_nft_migrated_serial: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly wallet_decode_npub: (a: number, b: number) => [number, number, number, number];
+    readonly wallet_derive_c1_message_key_seed: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly wallet_derive_nostr_v2_public_identity: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly wallet_encode_npub: (a: number, b: number) => [number, number, number, number];
     readonly wallet_fastpay_transfer_certificate_digest: (a: number, b: number) => [number, number, number, number];
@@ -464,10 +475,10 @@ export interface InitOutput {
     readonly wallet_fastpay_unwrap_lock_id: (a: number, b: number) => [number, number, number, number];
     readonly wallet_keygen: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly wallet_prepare_pftl_uniswap_mint_packet: (a: number, b: number, c: number, d: number) => [number, number, number];
-    readonly wallet_sign_asset_transaction: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly wallet_sign_asset_transaction: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
     readonly wallet_sign_asset_transaction_fields: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly wallet_sign_delegated_credential_accept: (a: number, b: number, c: number, d: number) => [number, number, number];
-    readonly wallet_sign_escrow_transaction: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly wallet_sign_escrow_transaction: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
     readonly wallet_sign_escrow_transaction_fields: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly wallet_sign_identity_controller_link_proof: (a: number, b: number, c: number, d: number, e: bigint) => [number, number, number];
     readonly wallet_sign_identity_rotate_account_cosig: (a: number, b: number, c: number, d: number, e: bigint) => [number, number, number];

@@ -1,5 +1,7 @@
 use super::b23_signing::{
-    offer_envelope_for_browser, sign_offer_fields_for_browser, sign_offer_quote_for_browser,
+    offer_envelope_for_browser, sign_asset_fields_for_browser, sign_asset_quote_for_browser,
+    sign_escrow_fields_for_browser, sign_escrow_quote_for_browser, sign_offer_fields_for_browser,
+    sign_offer_quote_for_browser,
 };
 use postfiat_crypto_provider::{hex_to_bytes, ml_dsa_65_verify};
 use postfiat_execution::{execute_offer_transaction, genesis_hash};
@@ -650,4 +652,376 @@ fn browser_b23_asset_fields_and_payments_preserve_review_and_verify() {
     for (key, value) in payment.as_object().unwrap() {
         assert_eq!(&envelope["unsigned"][key], value);
     }
+}
+
+fn asset_quote_json(
+    wallet: &WalletIdentity,
+    id: &str,
+    operation: &Value,
+    genesis_hash: &str,
+    sequence: u64,
+    minimum_fee: u64,
+) -> String {
+    serde_json::to_string(
+        &postfiat_rpc_sdk::success_response(
+            id,
+            &json!({
+                "schema": postfiat_rpc_sdk::ASSET_FEE_QUOTE_SCHEMA,
+                "transaction_kind": operation["operation"],
+                "chain_id": wallet.chain_id,
+                "genesis_hash": genesis_hash,
+                "protocol_version": 1,
+                "source": wallet.address,
+                "sequence": sequence,
+                "sequence_source": "explicit",
+                "sender_balance": 1000,
+                "sender_sequence": sequence - 1,
+                "mempool_pending_for_sender": 0,
+                "base_asset_fee": 22,
+                "state_expansion_fee": 20,
+                "minimum_fee": minimum_fee,
+                "account_reserve": 10,
+                "transfer_fee_byte_quantum": 512,
+                "transfer_fee_per_quantum": 1,
+                "asset_weight_bytes": 11000,
+                "sender_balance_after_fee": 1000u64.saturating_sub(minimum_fee),
+                "sender_meets_reserve_after_fee": true,
+                "operation": operation,
+            }),
+            Vec::new(),
+        )
+        .expect("asset fee quote response"),
+    )
+    .expect("asset quote JSON")
+}
+
+fn escrow_quote_json(
+    wallet: &WalletIdentity,
+    id: &str,
+    operation: &Value,
+    genesis_hash: &str,
+    sequence: u64,
+    minimum_fee: u64,
+) -> String {
+    serde_json::to_string(
+        &postfiat_rpc_sdk::success_response(
+            id,
+            &json!({
+                "schema": postfiat_rpc_sdk::ESCROW_FEE_QUOTE_SCHEMA,
+                "transaction_kind": operation["operation"],
+                "chain_id": wallet.chain_id,
+                "genesis_hash": genesis_hash,
+                "protocol_version": 1,
+                "source": wallet.address,
+                "sequence": sequence,
+                "sequence_source": "explicit",
+                "sender_balance": 1000,
+                "sender_sequence": sequence - 1,
+                "mempool_pending_for_sender": 0,
+                "base_escrow_fee": 22,
+                "state_expansion_fee": 10,
+                "minimum_fee": minimum_fee,
+                "account_reserve": 10,
+                "transfer_fee_byte_quantum": 512,
+                "transfer_fee_per_quantum": 1,
+                "escrow_weight_bytes": 11000,
+                "sender_balance_after_fee": 1000u64.saturating_sub(minimum_fee),
+                "sender_meets_reserve_after_fee": true,
+                "operation": operation,
+            }),
+            Vec::new(),
+        )
+        .expect("escrow fee quote response"),
+    )
+    .expect("escrow quote JSON")
+}
+
+#[test]
+fn browser_asset_quote_binds_request_and_rejects_substitution() {
+    let (backup, identity) = wallet();
+    let backup_json = serde_json::to_string(&backup).unwrap();
+    let genesis = "22".repeat(48);
+    let asset_id = "12".repeat(48);
+    let recipient = format!("pf{}", "a1".repeat(20));
+    let attacker = format!("pf{}", "ff".repeat(20));
+    let issuer = format!("pf{}", "b2".repeat(20));
+
+    let requested_op = json!({
+        "operation": "issued_payment",
+        "from": identity.address,
+        "to": recipient,
+        "issuer": issuer,
+        "asset_id": asset_id,
+        "amount": 500,
+    });
+    let request_json = serde_json::to_string(&postfiat_rpc_sdk::asset_fee_quote_request(
+        "asset-q-1",
+        &identity.address,
+        requested_op.to_string(),
+        Some(1),
+    ))
+    .unwrap();
+    let matching_quote = asset_quote_json(&identity, "asset-q-1", &requested_op, &genesis, 1, 42);
+
+    // Matching request + quote signs cleanly and verifies with ML-DSA-65.
+    let signed = sign_asset_quote_for_browser(&backup_json, &matching_quote, &request_json)
+        .expect("matching asset quote signs");
+    assert_eq!(signed.unsigned.fee, 42);
+    assert_eq!(signed.unsigned.sequence, 1);
+    assert!(ml_dsa_65_verify(
+        &hex_to_bytes(&signed.public_key_hex).unwrap(),
+        &signed.unsigned.signing_bytes(),
+        &hex_to_bytes(&signed.signature_hex).unwrap()
+    ));
+
+    // Rogue RPC substitutes recipient in quote_json -> REJECTED.
+    let mut sub_recipient = requested_op.clone();
+    sub_recipient["to"] = json!(attacker);
+    let rogue_quote = asset_quote_json(&identity, "asset-q-1", &sub_recipient, &genesis, 1, 42);
+    let err = sign_asset_quote_for_browser(&backup_json, &rogue_quote, &request_json)
+        .expect_err("substituted recipient must be rejected");
+    assert!(
+        err.contains("does not match the requested operation"),
+        "{err}"
+    );
+
+    // Rogue RPC substitutes amount -> REJECTED.
+    let mut sub_amount = requested_op.clone();
+    sub_amount["amount"] = json!(999_999);
+    let rogue_amount_quote = asset_quote_json(&identity, "asset-q-1", &sub_amount, &genesis, 1, 42);
+    assert!(
+        sign_asset_quote_for_browser(&backup_json, &rogue_amount_quote, &request_json).is_err()
+    );
+
+    // Rogue RPC swaps operation variant entirely (issued_payment -> asset_burn) -> REJECTED.
+    let burn_op = json!({
+        "operation": "asset_burn",
+        "owner": identity.address,
+        "issuer": issuer,
+        "asset_id": asset_id,
+        "amount": 500,
+    });
+    let burn_quote = asset_quote_json(&identity, "asset-q-1", &burn_op, &genesis, 1, 42);
+    assert!(sign_asset_quote_for_browser(&backup_json, &burn_quote, &request_json).is_err());
+
+    // Mismatched request id, sequence, or non-request text -> REJECTED.
+    let wrong_id_quote = asset_quote_json(&identity, "other-id", &requested_op, &genesis, 1, 42);
+    assert!(sign_asset_quote_for_browser(&backup_json, &wrong_id_quote, &request_json).is_err());
+    let wrong_seq_quote = asset_quote_json(&identity, "asset-q-1", &requested_op, &genesis, 2, 42);
+    assert!(sign_asset_quote_for_browser(&backup_json, &wrong_seq_quote, &request_json).is_err());
+    assert!(sign_asset_quote_for_browser(&backup_json, &matching_quote, "{}").is_err());
+
+    // Unknown field injected into requested or quoted operation (including null/0/false/""/[]) -> REJECTED.
+    for injected in [
+        json!(true),
+        json!(null),
+        json!(0),
+        json!(false),
+        json!(""),
+        json!([]),
+    ] {
+        let mut with_unknown = requested_op.clone();
+        with_unknown["rogue_extra_field"] = injected;
+        let unknown_req = serde_json::to_string(&postfiat_rpc_sdk::asset_fee_quote_request(
+            "asset-q-1",
+            &identity.address,
+            with_unknown.to_string(),
+            Some(1),
+        ))
+        .unwrap();
+        let unknown_quote =
+            asset_quote_json(&identity, "asset-q-1", &with_unknown, &genesis, 1, 42);
+        assert!(
+            sign_asset_quote_for_browser(&backup_json, &unknown_quote, &unknown_req).is_err(),
+            "unknown field must be rejected"
+        );
+    }
+}
+
+#[test]
+fn browser_escrow_quote_binds_request_and_rejects_substitution() {
+    let (backup, identity) = wallet();
+    let backup_json = serde_json::to_string(&backup).unwrap();
+    let genesis = "22".repeat(48);
+    let recipient = format!("pf{}", "a1".repeat(20));
+    let attacker = format!("pf{}", "ff".repeat(20));
+
+    // Caller explicitly includes default-valued `finish_after: 0`; node echoes
+    // the canonical form omitting that skip_serializing_if default.
+    let requested_op = json!({
+        "operation": "escrow_create",
+        "owner": identity.address,
+        "recipient": recipient,
+        "asset_id": "PFT",
+        "amount": 250,
+        "condition": "secret",
+        "finish_after": 0,
+        "cancel_after": 500,
+    });
+    let node_op = json!({
+        "operation": "escrow_create",
+        "owner": identity.address,
+        "recipient": recipient,
+        "asset_id": "PFT",
+        "amount": 250,
+        "condition": "secret",
+        "cancel_after": 500,
+    });
+    let request_json = serde_json::to_string(&postfiat_rpc_sdk::escrow_fee_quote_request(
+        "escrow-q-1",
+        &identity.address,
+        requested_op.to_string(),
+        Some(1),
+    ))
+    .unwrap();
+    let matching_quote = escrow_quote_json(&identity, "escrow-q-1", &node_op, &genesis, 1, 32);
+
+    let signed = sign_escrow_quote_for_browser(&backup_json, &matching_quote, &request_json)
+        .expect("matching escrow quote signs");
+    assert_eq!(signed.unsigned.fee, 32);
+    assert!(ml_dsa_65_verify(
+        &hex_to_bytes(&signed.public_key_hex).unwrap(),
+        &signed.unsigned.signing_bytes(),
+        &hex_to_bytes(&signed.signature_hex).unwrap()
+    ));
+
+    // Rogue RPC substitutes recipient or cancel_after -> REJECTED.
+    let mut sub_recipient = node_op.clone();
+    sub_recipient["recipient"] = json!(attacker);
+    let rogue_quote = escrow_quote_json(&identity, "escrow-q-1", &sub_recipient, &genesis, 1, 32);
+    let err = sign_escrow_quote_for_browser(&backup_json, &rogue_quote, &request_json)
+        .expect_err("substituted escrow recipient must be rejected");
+    assert!(
+        err.contains("does not match the requested operation"),
+        "{err}"
+    );
+
+    let mut sub_cancel = node_op.clone();
+    sub_cancel["cancel_after"] = json!(501);
+    let rogue_cancel_quote =
+        escrow_quote_json(&identity, "escrow-q-1", &sub_cancel, &genesis, 1, 32);
+    assert!(
+        sign_escrow_quote_for_browser(&backup_json, &rogue_cancel_quote, &request_json).is_err()
+    );
+
+    // Rogue RPC swaps operation variant (escrow_create -> escrow_cancel) -> REJECTED.
+    let cancel_op = json!({
+        "operation": "escrow_cancel",
+        "escrow_id": "cd".repeat(48),
+        "owner": identity.address,
+    });
+    let cancel_quote = escrow_quote_json(&identity, "escrow-q-1", &cancel_op, &genesis, 1, 32);
+    assert!(sign_escrow_quote_for_browser(&backup_json, &cancel_quote, &request_json).is_err());
+
+    // Wrong RPC method (asset_fee_quote request passed to escrow signer) -> REJECTED.
+    let wrong_method_req = serde_json::to_string(&postfiat_rpc_sdk::asset_fee_quote_request(
+        "escrow-q-1",
+        &identity.address,
+        requested_op.to_string(),
+        Some(1),
+    ))
+    .unwrap();
+    assert!(
+        sign_escrow_quote_for_browser(&backup_json, &matching_quote, &wrong_method_req).is_err()
+    );
+}
+
+#[test]
+fn browser_asset_and_escrow_fields_reject_unknown_fields_and_preserve_defaults() {
+    let (backup, identity) = wallet();
+    let genesis = "22".repeat(48);
+    let asset_id = "12".repeat(48);
+    let recipient = format!("pf{}", "a1".repeat(20));
+    let issuer = format!("pf{}", "b2".repeat(20));
+
+    // Legitimate trust_set omitting #[serde(default)] booleans signs cleanly.
+    let trust_set_fields = json!({
+        "chain_id": backup.chain_id,
+        "genesis_hash": genesis,
+        "protocol_version": 1,
+        "source": identity.address,
+        "fee": 100,
+        "sequence": 1,
+        "operation": {
+            "operation": "trust_set",
+            "account": identity.address,
+            "issuer": issuer,
+            "asset_id": asset_id,
+            "limit": 1000,
+        }
+    });
+    assert!(sign_asset_fields_for_browser(&backup, &trust_set_fields.to_string()).is_ok());
+
+    // Legitimate escrow_create with explicit default finish_after: 0 and condition: "" signs cleanly.
+    let escrow_fields = json!({
+        "chain_id": backup.chain_id,
+        "genesis_hash": genesis,
+        "protocol_version": 1,
+        "source": identity.address,
+        "fee": 100,
+        "sequence": 1,
+        "operation": {
+            "operation": "escrow_create",
+            "owner": identity.address,
+            "recipient": recipient,
+            "asset_id": "PFT",
+            "amount": 50,
+            "condition": "",
+            "finish_after": 0,
+            "cancel_after": 100,
+        }
+    });
+    assert!(sign_escrow_fields_for_browser(&backup, &escrow_fields.to_string()).is_ok());
+
+    // Unknown top-level field in fields_json -> REJECTED.
+    let mut unknown_top_asset = trust_set_fields.clone();
+    unknown_top_asset["rogue_top"] = json!("evil");
+    assert!(sign_asset_fields_for_browser(&backup, &unknown_top_asset.to_string()).is_err());
+
+    let mut unknown_top_escrow = escrow_fields.clone();
+    unknown_top_escrow["rogue_top"] = json!(1);
+    assert!(sign_escrow_fields_for_browser(&backup, &unknown_top_escrow.to_string()).is_err());
+
+    // Unknown operation field (including default-shaped values) -> REJECTED.
+    for injected in [
+        json!(true),
+        json!(null),
+        json!(0),
+        json!(false),
+        json!(""),
+        json!([]),
+    ] {
+        let mut bad_asset = trust_set_fields.clone();
+        bad_asset["operation"]["unsupported_review_field"] = injected.clone();
+        assert!(sign_asset_fields_for_browser(&backup, &bad_asset.to_string()).is_err());
+
+        let mut bad_escrow = escrow_fields.clone();
+        bad_escrow["operation"]["unsupported_review_field"] = injected;
+        assert!(sign_escrow_fields_for_browser(&backup, &bad_escrow.to_string()).is_err());
+    }
+
+    // Unknown nested field inside issued_payment_v2.memos[0] -> REJECTED.
+    let nested_unknown = json!({
+        "chain_id": backup.chain_id,
+        "genesis_hash": genesis,
+        "protocol_version": 1,
+        "source": identity.address,
+        "fee": 100,
+        "sequence": 1,
+        "operation": {
+            "operation": "issued_payment_v2",
+            "from": identity.address,
+            "to": recipient,
+            "issuer": issuer,
+            "asset_id": asset_id,
+            "amount": 10,
+            "memos": [{
+                "memo_type": "623233",
+                "memo_format": "74657874",
+                "memo_data": "6f6b",
+                "rogue_nested": null
+            }]
+        }
+    });
+    assert!(sign_asset_fields_for_browser(&backup, &nested_unknown.to_string()).is_err());
 }

@@ -188,6 +188,9 @@ async function main() {
     assert.doesNotMatch(compose, /wallet-caddy-(?:data|config)/);
     assert.match(caddy, /tls \{\$WALLET_TLS_CERT\} \{\$WALLET_TLS_KEY\}/);
     assert.match(caddy, /request_body[\s\S]*max_size 16MB/);
+    assert.match(caddy, /X-Frame-Options "DENY"/);
+    assert.match(caddy, /Permissions-Policy "camera=\(\), microphone=\(\), geolocation=\(\)"/);
+    assert.match(caddy, /respond \/api\/bridge\/local-session\* 403/);
     assert.match(caddy, /reverse_proxy wallet-proxy:8080/);
     assert.match(dockerfile, /^FROM node:20-trixie-slim@sha256:[0-9a-f]{64}$/m);
     assert.match(dockerfile, /^USER node$/m);

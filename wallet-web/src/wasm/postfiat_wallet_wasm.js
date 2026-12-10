@@ -729,6 +729,36 @@ export function wallet_decode_npub(npub) {
 }
 
 /**
+ * Derive the canonical Contract C1 §4.3 32-byte X-Wing message-key seed (64 lowercase hex)
+ * from 32-byte master entropy hex using `HKDF-SHA256(salt = chain_id, info = "postfiat-l1-v2/message-key/v1")`.
+ * @param {string} master_entropy_hex
+ * @param {string} chain_id
+ * @returns {string}
+ */
+export function wallet_derive_c1_message_key_seed(master_entropy_hex, chain_id) {
+    let deferred4_0;
+    let deferred4_1;
+    try {
+        const ptr0 = passStringToWasm0(master_entropy_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(chain_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ret = wasm.wallet_derive_c1_message_key_seed(ptr0, len0, ptr1, len1);
+        var ptr3 = ret[0];
+        var len3 = ret[1];
+        if (ret[3]) {
+            ptr3 = 0; len3 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred4_0 = ptr3;
+        deferred4_1 = len3;
+        return getStringFromWasm0(ptr3, len3);
+    } finally {
+        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+    }
+}
+
+/**
  * Derive the public Pillar 6 v2 Nostr identity (`nostr_pubkey_hex` + `npub`) from a 64-byte BIP-39 seed.
  * @param {string} bip39_seed64_hex
  * @param {number} account_index
@@ -916,21 +946,26 @@ export function wallet_prepare_pftl_uniswap_mint_packet(policy_hash, packet_json
 }
 
 /**
- * Sign an asset transaction using a fee quote from the RPC server.
+ * Sign an asset transaction using a fee quote from the RPC server, only when
+ * the quote matches the `asset_fee_quote` request the caller sent.
  *
  * backup_json: WalletBackupFile as JSON string
  * quote_json: raw RPC response JSON string containing AssetFeeQuoteSummary
+ * request_json: the asset_fee_quote RPC request the caller sent, as a JSON string
  * Returns: SignedAssetTransaction as JS object
  * @param {string} backup_json
  * @param {string} quote_json
+ * @param {string} request_json
  * @returns {any}
  */
-export function wallet_sign_asset_transaction(backup_json, quote_json) {
+export function wallet_sign_asset_transaction(backup_json, quote_json, request_json) {
     const ptr0 = passStringToWasm0(backup_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
     const len0 = WASM_VECTOR_LEN;
     const ptr1 = passStringToWasm0(quote_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
     const len1 = WASM_VECTOR_LEN;
-    const ret = wasm.wallet_sign_asset_transaction(ptr0, len0, ptr1, len1);
+    const ptr2 = passStringToWasm0(request_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len2 = WASM_VECTOR_LEN;
+    const ret = wasm.wallet_sign_asset_transaction(ptr0, len0, ptr1, len1, ptr2, len2);
     if (ret[2]) {
         throw takeFromExternrefTable0(ret[1]);
     }
@@ -978,21 +1013,26 @@ export function wallet_sign_delegated_credential_accept(subject_backup_json, inp
 }
 
 /**
- * Sign an escrow transaction using a fee quote from the RPC server.
+ * Sign an escrow transaction using a fee quote from the RPC server, only when
+ * the quote matches the `escrow_fee_quote` request the caller sent.
  *
  * backup_json: WalletBackupFile as JSON string
  * quote_json: raw RPC response JSON string containing EscrowFeeQuoteSummary
+ * request_json: the escrow_fee_quote RPC request the caller sent, as a JSON string
  * Returns: SignedEscrowTransaction as JS object
  * @param {string} backup_json
  * @param {string} quote_json
+ * @param {string} request_json
  * @returns {any}
  */
-export function wallet_sign_escrow_transaction(backup_json, quote_json) {
+export function wallet_sign_escrow_transaction(backup_json, quote_json, request_json) {
     const ptr0 = passStringToWasm0(backup_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
     const len0 = WASM_VECTOR_LEN;
     const ptr1 = passStringToWasm0(quote_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
     const len1 = WASM_VECTOR_LEN;
-    const ret = wasm.wallet_sign_escrow_transaction(ptr0, len0, ptr1, len1);
+    const ptr2 = passStringToWasm0(request_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len2 = WASM_VECTOR_LEN;
+    const ret = wasm.wallet_sign_escrow_transaction(ptr0, len0, ptr1, len1, ptr2, len2);
     if (ret[2]) {
         throw takeFromExternrefTable0(ret[1]);
     }
