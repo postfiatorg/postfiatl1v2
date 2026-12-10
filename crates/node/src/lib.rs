@@ -363,8 +363,10 @@ use lifecycle_queries::{
 };
 #[cfg(test)]
 use lifecycle_queries::{
-    build_history_checkpoint_state, build_history_prune_artifacts, read_history_prune_journal,
-    write_history_checkpoint_state_file, write_history_prune_pending_file,
+    build_history_checkpoint_state, build_history_prune_artifacts,
+    deployment_runtime_identity_cache_stats, deployment_runtime_identity_from_config_at,
+    read_history_prune_journal, write_history_checkpoint_state_file,
+    write_history_prune_pending_file,
 };
 mod admission_snapshot;
 #[cfg(test)]
@@ -411,13 +413,19 @@ mod pfusdc_tier4;
 mod vault_bridge_conservation;
 mod vault_bridge_workflows;
 #[cfg(test)]
-use batch_snapshot::read_deployment_publisher_private_key;
+use batch_snapshot::{
+    read_deployment_publisher_private_key, read_deployment_validator_bindings_file, sha256_file_hex,
+};
 pub use batch_snapshot::*;
 use batch_snapshot::{
     apply_batch_elapsed_ms, build_block_proposal_from_state, legacy_work_delta,
-    read_deployment_validator_bindings_file, sha256_file_hex, storage_work_report,
-    validate_deployment_identifier, validate_unique_receipt_ids, BlockProposalPlan,
+    read_deployment_file_stamp, read_deployment_validator_bindings_file_with_stamps,
+    read_file_bytes_with_verified_stamp, sha256_file_hex_with_verified_stamp,
+    storage_work_report, validate_deployment_identifier, validate_unique_receipt_ids,
+    BlockProposalPlan, DeploymentFileStatStamp,
 };
+#[cfg(unix)]
+use batch_snapshot::verify_open_handle_stamp;
 pub use external_lane_export_proof::*;
 pub use market_bridge::*;
 pub use pfusdc_tier4::*;

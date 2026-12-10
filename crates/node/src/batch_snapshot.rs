@@ -2216,16 +2216,232 @@ pub fn import_signed_snapshot_from_finalized_checkpoint(
     import_signed_snapshot_with_basis(options, SnapshotVerificationBasis::FinalizedCheckpoint)
 }
 
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DeploymentFileStatIdentity {
+    len: u64,
+    dev: u64,
+    ino: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DeploymentFileStatStamp {
+    #[cfg(unix)]
+    canonical_path: PathBuf,
+    #[cfg(unix)]
+    identity: DeploymentFileStatIdentity,
+}
+
+#[cfg(unix)]
+pub(super) fn deployment_file_identity_from_meta(
+    meta: &std::fs::Metadata,
+) -> DeploymentFileStatIdentity {
+    use std::os::unix::fs::MetadataExt as _;
+
+    DeploymentFileStatIdentity {
+        len: meta.len(),
+        dev: meta.dev(),
+        ino: meta.ino(),
+        mtime_sec: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec(),
+        ctime_sec: meta.ctime(),
+        ctime_nsec: meta.ctime_nsec(),
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn verify_open_handle_stamp(
+    path: &Path,
+    meta_before: &std::fs::Metadata,
+    meta_after: &std::fs::Metadata,
+) -> Option<DeploymentFileStatStamp> {
+    let id_before = deployment_file_identity_from_meta(meta_before);
+    let id_after = deployment_file_identity_from_meta(meta_after);
+    if id_before != id_after {
+        return None;
+    }
+    let path_meta = std::fs::metadata(path).ok()?;
+    if deployment_file_identity_from_meta(&path_meta) != id_after {
+        return None;
+    }
+    let canonical_path = std::fs::canonicalize(path).ok()?;
+    let canon_meta = std::fs::metadata(&canonical_path).ok()?;
+    if deployment_file_identity_from_meta(&canon_meta) != id_after {
+        return None;
+    }
+    Some(DeploymentFileStatStamp {
+        canonical_path,
+        identity: id_after,
+    })
+}
+
+pub(super) fn read_deployment_file_stamp(path: &Path) -> Option<DeploymentFileStatStamp> {
+    #[cfg(unix)]
+    {
+        let meta = std::fs::metadata(path).ok()?;
+        let canonical_path = std::fs::canonicalize(path).ok()?;
+        let canon_meta = std::fs::metadata(&canonical_path).ok()?;
+        let id = deployment_file_identity_from_meta(&meta);
+        if deployment_file_identity_from_meta(&canon_meta) != id {
+            return None;
+        }
+        Some(DeploymentFileStatStamp {
+            canonical_path,
+            identity: id,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+pub(super) fn read_file_bytes_with_verified_stamp(
+    path: &Path,
+    label: &str,
+    max_bytes: Option<u64>,
+) -> io::Result<(Vec<u8>, Option<DeploymentFileStatStamp>)> {
+    use std::io::Read as _;
+
+    for attempt in 0..2 {
+        let mut file = std::fs::File::open(path).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("{label} `{}` read failed: {error}", path.display()),
+            )
+        })?;
+        let meta_before = file.metadata().map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("{label} `{}` read failed: {error}", path.display()),
+            )
+        })?;
+        if let Some(limit) = max_bytes {
+            if meta_before.len() > limit {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{label} `{}` exceeds {limit} bytes", path.display()),
+                ));
+            }
+        }
+        let mut bytes = Vec::new();
+        let read_result = match max_bytes {
+            Some(limit) => (&mut file).take(limit.saturating_add(1)).read_to_end(&mut bytes),
+            None => file.read_to_end(&mut bytes),
+        };
+        read_result.map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("{label} `{}` read failed: {error}", path.display()),
+            )
+        })?;
+        if let Some(limit) = max_bytes {
+            if bytes.len() as u64 > limit {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{label} `{}` exceeds {limit} bytes", path.display()),
+                ));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = attempt;
+            return Ok((bytes, None));
+        }
+        #[cfg(unix)]
+        {
+            let meta_after = file.metadata().map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("{label} `{}` read failed: {error}", path.display()),
+                )
+            })?;
+            if let Some(stamp) = verify_open_handle_stamp(path, &meta_before, &meta_after) {
+                return Ok((bytes, Some(stamp)));
+            }
+            if attempt == 0 {
+                continue;
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{label} `{}` changed concurrently during read", path.display()),
+            ));
+        }
+    }
+    unreachable!("loop returns on attempt 0 or 1")
+}
+
+pub(super) fn sha256_file_hex_with_verified_stamp(
+    path: &Path,
+    label: &str,
+) -> io::Result<(String, Option<DeploymentFileStatStamp>)> {
+    use std::io::Read as _;
+
+    for attempt in 0..2 {
+        let mut file = std::fs::File::open(path).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("{label} `{}` read failed: {error}", path.display()),
+            )
+        })?;
+        #[cfg(unix)]
+        let meta_before = file.metadata().map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("{label} `{}` read failed: {error}", path.display()),
+            )
+        })?;
+        let mut hasher = Sha256::new();
+        let mut buffer = [0u8; 65_536];
+        loop {
+            match file.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(bytes_read) => Sha2Digest::update(&mut hasher, &buffer[..bytes_read]),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    return Err(io::Error::new(
+                        error.kind(),
+                        format!("{label} `{}` read failed: {error}", path.display()),
+                    ));
+                }
+            }
+        }
+        let digest = bytes_to_hex(&hasher.finalize());
+        #[cfg(not(unix))]
+        {
+            let _ = attempt;
+            return Ok((digest, None));
+        }
+        #[cfg(unix)]
+        {
+            let meta_after = file.metadata().map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("{label} `{}` read failed: {error}", path.display()),
+                )
+            })?;
+            if let Some(stamp) = verify_open_handle_stamp(path, &meta_before, &meta_after) {
+                return Ok((digest, Some(stamp)));
+            }
+            if attempt == 0 {
+                continue;
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{label} `{}` changed concurrently during read", path.display()),
+            ));
+        }
+    }
+    unreachable!("loop returns on attempt 0 or 1")
+}
+
 pub(super) fn sha256_file_hex(path: &Path, label: &str) -> io::Result<String> {
-    let bytes = std::fs::read(path).map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!("{label} `{}` read failed: {error}", path.display()),
-        )
-    })?;
-    let mut hasher = Sha256::new();
-    Sha2Digest::update(&mut hasher, &bytes);
-    Ok(bytes_to_hex(&hasher.finalize()))
+    sha256_file_hex_with_verified_stamp(path, label).map(|(digest, _)| digest)
 }
 
 pub(super) fn validate_deployment_identifier(value: &str, label: &str) -> io::Result<()> {
@@ -2330,8 +2546,30 @@ fn validate_deployment_validator_bindings(
 pub(super) fn read_deployment_validator_bindings_file(
     path: &Path,
 ) -> io::Result<Vec<DeploymentValidatorBinding>> {
+    read_deployment_validator_bindings_file_with_stamps(path).map(|(bindings, _)| bindings)
+}
+
+pub(super) fn read_deployment_validator_bindings_file_with_stamps(
+    path: &Path,
+) -> io::Result<(
+    Vec<DeploymentValidatorBinding>,
+    Vec<(PathBuf, Option<DeploymentFileStatStamp>)>,
+)> {
+    let (raw_bytes, bindings_stamp) = read_file_bytes_with_verified_stamp(
+        path,
+        "deployment validator bindings",
+        Some(MAX_LOCAL_JSON_FILE_BYTES),
+    )?;
     let input: DeploymentValidatorBindingsFile =
-        read_json_file(path, "deployment validator bindings")?;
+        serde_json::from_slice(&raw_bytes).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "failed to parse deployment validator bindings `{}`: {error}",
+                    path.display()
+                ),
+            )
+        })?;
     if input.schema != DEPLOYMENT_VALIDATOR_BINDINGS_SCHEMA {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -2341,6 +2579,7 @@ pub(super) fn read_deployment_validator_bindings_file(
             ),
         ));
     }
+    let mut tracked_stamps = vec![(path.to_path_buf(), bindings_stamp)];
     let mut bindings = Vec::with_capacity(input.validators.len());
     for validator in input.validators {
         validate_deployment_identifier(&validator.validator_id, "validator_id")?;
@@ -2353,16 +2592,20 @@ pub(super) fn read_deployment_validator_bindings_file(
                     "deployment validator service paths must be absolute",
                 ));
             }
+            let (service_unit_sha256, unit_stamp) = sha256_file_hex_with_verified_stamp(
+                &service.service_unit_file,
+                "deployment validator service unit",
+            )?;
+            tracked_stamps.push((service.service_unit_file, unit_stamp));
+            let (environment_sha256, env_stamp) = sha256_file_hex_with_verified_stamp(
+                &service.environment_file,
+                "deployment validator environment",
+            )?;
+            tracked_stamps.push((service.environment_file, env_stamp));
             services.push(DeploymentServiceArtifact {
                 service_id: service.service_id,
-                service_unit_sha256: sha256_file_hex(
-                    &service.service_unit_file,
-                    "deployment validator service unit",
-                )?,
-                environment_sha256: sha256_file_hex(
-                    &service.environment_file,
-                    "deployment validator environment",
-                )?,
+                service_unit_sha256,
+                environment_sha256,
             });
         }
         bindings.push(DeploymentValidatorBinding {
@@ -2371,7 +2614,7 @@ pub(super) fn read_deployment_validator_bindings_file(
         });
     }
     validate_deployment_validator_bindings(&bindings, None)?;
-    Ok(bindings)
+    Ok((bindings, tracked_stamps))
 }
 
 fn deployment_manifest_payload(manifest: &DeploymentManifest) -> io::Result<Vec<u8>> {

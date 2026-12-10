@@ -5230,6 +5230,7 @@ fn rpc_serve_status_server_info_committee_and_parent_wait_open_no_redb() {
             status: None,
             registry_update_count: None,
             mempool: None,
+            status_started_at: None,
             status_checked_at: None,
             mempool_checked_at: None,
         })
@@ -5426,6 +5427,7 @@ fn empty_health_cache() -> Mutex<crate::RpcServeHealthCache> {
         status: None,
         registry_update_count: None,
         mempool: None,
+        status_started_at: None,
         status_checked_at: None,
         mempool_checked_at: None,
     })
