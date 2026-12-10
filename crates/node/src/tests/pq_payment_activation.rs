@@ -54,6 +54,12 @@ fn pq_init_keeps_the_pinned_rehearsal_genesis_and_new_chain_defaults() {
     let written = NodeStore::new(&dir).read_genesis().unwrap();
     assert_eq!(serde_json::to_vec(&written).unwrap(), serde_json::to_vec(&expected).unwrap());
     assert_eq!(written.dex_fill_budget_v1_activation_height, Some(1));
+    // Frozen at 9e06a5f97: these settings gave this canonical genesis hash before the
+    // rehearsal branch was added, and the ordinary path must keep it.
+    assert_eq!(
+        genesis_hash(&written),
+        "6b6d445d9a990c901de1246a531aa53406f0c3c6e4564e6738d40726018577bc9f3a6122fa70fa7ac4239bb9d6dfe430"
+    );
 
     // The consensus v2 topology carries the same genesis as the init of each chain.
     for (chain_id, expected_hash) in [
