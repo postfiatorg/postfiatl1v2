@@ -3769,7 +3769,7 @@ mod validator_signer_tests {
 
     /// Beyond `VALIDATOR_SIGNER_MAX_LARGE_WAITERS` waiters a large request is
     /// busy at once; a passed deadline gets no slot even when one is free; a
-    /// waiter that expires leaves the next freed slot to the waiter after it.
+    /// waiter that expires leaves the next freed slot to the other, live waiter.
     #[test]
     fn large_request_waiters_are_bounded_and_an_expired_one_gets_no_slot() {
         let far = || Instant::now() + Duration::from_secs(30);
@@ -3808,14 +3808,15 @@ mod validator_signer_tests {
         let mut held: Vec<LargeRequestSlot> = (0..VALIDATOR_SIGNER_MAX_LARGE_REQUESTS)
             .map(|_| LargeRequestSlot::take(&slots, far()).expect("slot"))
             .collect();
-        // The long waiter registers first; the short one computes its 2 s
-        // deadline in its own thread, so a late start cannot expire it early.
+        // The long waiter registers first; the short one computes its 5 s
+        // deadline in its own thread, so a late start cannot expire it early;
+        // 5 s against the 1 ms poll leaves a stalled main thread a wide window.
         let long = wait_in(&slots, far());
         let long_registered = wait_for_waiters(&slots, 1);
         let short = {
             let slots = slots.clone();
             std::thread::spawn(move || {
-                LargeRequestSlot::take(&slots, Instant::now() + Duration::from_secs(2))
+                LargeRequestSlot::take(&slots, Instant::now() + Duration::from_secs(5))
             })
         };
         let both = long_registered && wait_for_waiters(&slots, 2);
