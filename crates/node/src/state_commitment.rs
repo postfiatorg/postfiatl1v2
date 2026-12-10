@@ -1006,6 +1006,7 @@ fn validate_issued_supply_custody_inventory(
         fastpay_recovery_committees: _,
         fastpay_recovery_reveals: _,
         fastpay_version_fences: _,
+        fastpay_mint_version: _,
         fast_lane_reserves,
         fast_lane_deposit_receipts: _,
         redeemed_fast_lane_exit_claims: _,
@@ -1581,6 +1582,9 @@ pub(super) fn append_ledger_state(
     pre_age_release_campaign_commitments: bool,
 ) -> io::Result<()> {
     assert_ledger_state_commitment_inventory_complete(ledger);
+    if let Some(version) = ledger.fastpay_mint_version {
+        append_canonical_u64(bytes, "ledger.fastpay_mint_version", version);
+    }
     if let Some(schedule) = &ledger.scheduled_lane_control {
         append_canonical_str(
             bytes,
@@ -2318,6 +2322,7 @@ fn assert_ledger_state_commitment_inventory_complete(ledger: &LedgerState) {
         fastpay_recovery_committees: _,
         fastpay_recovery_reveals: _,
         fastpay_version_fences: _,
+        fastpay_mint_version: _,
         fast_lane_reserves: _,
         fast_lane_deposit_receipts: _,
         redeemed_fast_lane_exit_claims: _,
@@ -2372,6 +2377,7 @@ fn assert_genesis_commitment_inventory_complete(genesis: &Genesis) {
         governance_bft_quorum_v1_activation_height: _,
         // Committed through the genesis hash; an execution gate only.
         fastpay_recovery_v2_activation_height: _,
+        fastpay_pruning_v1_activation_height: _,
         escrow_security_v2_activation_height: _,
         // Committed through the genesis hash; an execution gate only.
         orchard_ingress_binding_v1_activation_height: _,

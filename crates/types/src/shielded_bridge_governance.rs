@@ -135,6 +135,8 @@ pub const GOVERNANCE_KIND_FASTPAY_COMMITTEE_RULES_V1_ACTIVATION_HEIGHT: &str =
 /// genesis value (`Genesis::fastpay_recovery_v2_activation_height`) wins over it.
 pub const GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT: &str =
     "fastpay_recovery_v2_activation_height";
+pub const GOVERNANCE_KIND_FASTPAY_PRUNING_V1_ACTIVATION_HEIGHT: &str =
+    "fastpay_pruning_v1_activation_height";
 pub const GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT: &str =
     "escrow_security_v2_activation_height";
 pub const GOVERNANCE_KIND_REPLICATED_STATE_V2_ACTIVATION_HEIGHT: &str =
@@ -2085,6 +2087,9 @@ impl GovernanceState {
     /// Execution gate for FastPay recovery v2; one-way.
     pub fn fastpay_recovery_v2_activation_height(&self) -> Option<u64> {
         self.earliest_amendment_value(GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT)
+    }
+    pub fn fastpay_pruning_v1_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(GOVERNANCE_KIND_FASTPAY_PRUNING_V1_ACTIVATION_HEIGHT)
     }
 
     pub fn escrow_security_v2_activation_height(&self) -> Option<u64> {
