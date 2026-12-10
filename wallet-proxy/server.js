@@ -109,18 +109,37 @@ function isLoopbackHost(host) {
     return host === '127.0.0.1' || host === '::1';
 }
 
-function websocketOriginAllowed(req) {
-    const origin = String(req.headers.origin || '').trim();
+function isTrustedProxyPeer(req, trustedProxyIps = TRUSTED_PROXY_IPS) {
+    const peerIp = normalizedRemoteIp(req?.socket);
+    return Boolean(trustedProxyIps && trustedProxyIps.size > 0 && trustedProxyIps.has(peerIp));
+}
+
+function requestHostForOriginCheck(req, trustedProxyIps = TRUSTED_PROXY_IPS) {
+    if (isTrustedProxyPeer(req, trustedProxyIps)) {
+        const rawForwardedHost = req?.headers?.['x-forwarded-host'];
+        if (rawForwardedHost !== undefined && rawForwardedHost !== null) {
+            // Require a single unambiguous forwarded authority; reject comma-
+            // separated lists or duplicate headers where a client-supplied hop
+            // could precede the proxy's value.
+            if (Array.isArray(rawForwardedHost)) return '';
+            const trimmed = String(rawForwardedHost).trim();
+            if (trimmed.includes(',')) return '';
+            if (trimmed) return trimmed;
+        }
+    }
+    return String(req?.headers?.host || '').trim();
+}
+
+function websocketOriginAllowed(req, trustedProxyIps = TRUSTED_PROXY_IPS) {
+    const origin = String(req?.headers?.origin || '').trim();
     if (!origin || ALLOWED_ORIGINS.includes(origin)) return true;
 
     // Reverse proxies retain the browser-facing Host (or provide
-    // X-Forwarded-Host). Accept that exact same origin so SSH tunnels and
-    // localhost aliases do not require an ever-growing static allowlist.
-    // A different host remains forbidden.
-    const forwardedHost = String(req.headers['x-forwarded-host'] || '')
-        .split(',')[0]
-        .trim();
-    const requestHost = forwardedHost || String(req.headers.host || '').trim();
+    // X-Forwarded-Host when the direct peer is in TRUSTED_PROXY_IPS).
+    // Accept that exact same origin so SSH tunnels and localhost aliases do
+    // not require an ever-growing static allowlist. Untrusted peers cannot
+    // spoof X-Forwarded-Host, and any different host remains forbidden.
+    const requestHost = requestHostForOriginCheck(req, trustedProxyIps);
     if (!requestHost) return false;
     try {
         const parsed = new URL(origin);
@@ -250,22 +269,40 @@ function localSessionAuthorityValueAllowed(authorityValue) {
     });
 }
 
+const LOCAL_SESSION_FORBIDDEN_PROXY_HEADERS = new Set([
+    'x-forwarded-for',
+    'x-forwarded-host',
+    'x-forwarded-proto',
+    'forwarded',
+    'x-real-ip',
+    'via',
+]);
+
+function requestHasProxyHeaders(req) {
+    const headers = req?.headers;
+    if (!headers || typeof headers !== 'object') return false;
+    for (const [name, value] of Object.entries(headers)) {
+        if (!LOCAL_SESSION_FORBIDDEN_PROXY_HEADERS.has(String(name).toLowerCase())) continue;
+        if (value !== undefined && value !== null) return true;
+    }
+    return false;
+}
+
 function localSessionAuthorityAllowed(req) {
     const host = String(req?.headers?.host || '').trim();
-    if (!localSessionAuthorityValueAllowed(host)) return false;
-    const forwardedHost = String(req?.headers?.['x-forwarded-host'] || '')
-        .split(',')[0]
-        .trim();
-    return !forwardedHost || localSessionAuthorityValueAllowed(forwardedHost);
+    return localSessionAuthorityValueAllowed(host);
 }
 
 function localSessionRequestAllowed(req) {
     if (!WALLET_PROXY_LOCAL_SESSION_PRINCIPAL || !isLoopbackHost(LISTEN_HOST)) return false;
     if (!isLoopbackRemoteAddress(req?.socket?.remoteAddress)) return false;
+    // Reject requests carrying standard reverse-proxy forwarding headers even
+    // over loopback, complementing edge-level denies (e.g. Caddyfile.production)
+    // and operator deployment isolation.
+    if (requestHasProxyHeaders(req)) return false;
     if (!localSessionAuthorityAllowed(req)) return false;
-    // Fetch Metadata is supplied by browsers and survives the local TLS reverse
-    // proxy. It complements the exact authority binding above; neither signal
-    // alone is sufficient against cross-origin or DNS-rebinding requests.
+    // Fetch Metadata is supplied by browsers and complements the loopback-only
+    // peer check, proxy-header rejection, and exact authority binding above.
     return String(req?.headers?.['sec-fetch-site'] || '').toLowerCase() === 'same-origin';
 }
 
@@ -665,6 +702,8 @@ const NAVSWAP_IDEMPOTENCY_STORE_DEFAULT_PATH = path.join(
 const MAX_WS_MESSAGE_BYTES = 1024 * 1024;
 const MAX_WS_CONNECTIONS = parseBoundedPositiveIntegerEnv('MAX_WS_CONNECTIONS', 256, 65_536);
 const MAX_WS_CONNECTIONS_PER_IP = parseBoundedPositiveIntegerEnv('MAX_WS_CONNECTIONS_PER_IP', 32, 4096);
+const WS_HEARTBEAT_INTERVAL_MS = parseBoundedIntegerEnv('WALLET_PROXY_WS_HEARTBEAT_INTERVAL_MS', 30_000, 0, 600_000);
+const WS_SHUTDOWN_GRACE_MS = parseBoundedIntegerEnv('WALLET_PROXY_WS_SHUTDOWN_GRACE_MS', 500, 0, 10_000);
 const TRUST_PROXY = parseBooleanEnv('TRUST_PROXY', false);
 const TRUSTED_PROXY_IPS = parseTrustedProxyIps(TRUST_PROXY, process.env.TRUST_PROXY_IPS);
 const MAX_HTTP_BODY_BYTES = parseBoundedPositiveIntegerEnv(
@@ -681,6 +720,11 @@ const MUTATION_RATE_WINDOW_MS = parseBoundedPositiveIntegerEnv(
     'WALLET_PROXY_MUTATION_RATE_WINDOW_MS',
     60_000,
     86_400_000,
+);
+const MUTATION_RATE_MAX_PRINCIPALS = parseBoundedPositiveIntegerEnv(
+    'WALLET_PROXY_MUTATION_MAX_PRINCIPALS',
+    4096,
+    1_000_000,
 );
 const MUTATION_CONCURRENCY = parseBoundedPositiveIntegerEnv(
     'WALLET_PROXY_MUTATION_CONCURRENCY',
@@ -699,6 +743,8 @@ const MUTATION_CLIENT_GONE_CODE = 'proxy_client_gone';
 const mutationAdmissionByPrincipal = new Map();
 const activeMutationAdmissionsByPrincipal = new Map();
 const mutationAdmissionWaiters = [];
+let lastMutationAdmissionPruneMs = 0;
+let mutationAdmissionPrunerTimer = null;
 const nativeSessions = createNativeSessions({
     env: process.env,
     caps: {
@@ -708,6 +754,7 @@ const nativeSessions = createNativeSessions({
         max_http_body_bytes: MAX_HTTP_BODY_BYTES,
         max_ws_message_bytes: MAX_WS_MESSAGE_BYTES,
     },
+    resolveClientIp: resolveWsClientIp,
 });
 let activeMutationAdmissions = 0;
 
@@ -735,9 +782,59 @@ function boundedHttpBodyLimit(routeLimit) {
     return Math.min(requested, MAX_HTTP_BODY_BYTES);
 }
 
+function pruneMutationAdmissionByPrincipal(nowMs = Date.now()) {
+    lastMutationAdmissionPruneMs = nowMs;
+    // Only evict expired windows; never evict unexpired counters so live
+    // per-principal rate limits cannot be reset under capacity pressure.
+    // Because windows are deleted and reinserted on reset, Map iteration order
+    // is ascending by started_at_ms; stop as soon as we hit a live window.
+    for (const [key, entry] of mutationAdmissionByPrincipal) {
+        if (nowMs - entry.started_at_ms >= MUTATION_RATE_WINDOW_MS) {
+            mutationAdmissionByPrincipal.delete(key);
+        } else {
+            break;
+        }
+    }
+}
+
+function startMutationAdmissionPruner() {
+    if (mutationAdmissionPrunerTimer) return;
+    const intervalMs = Math.max(1_000, Math.min(MUTATION_RATE_WINDOW_MS, 60_000));
+    mutationAdmissionPrunerTimer = setInterval(() => {
+        pruneMutationAdmissionByPrincipal(Date.now());
+    }, intervalMs);
+    mutationAdmissionPrunerTimer.unref?.();
+}
+
+function stopMutationAdmissionPruner() {
+    if (!mutationAdmissionPrunerTimer) return;
+    clearInterval(mutationAdmissionPrunerTimer);
+    mutationAdmissionPrunerTimer = null;
+}
+
 function mutationRateRefusal(principal, nowMs) {
     let window = mutationAdmissionByPrincipal.get(principal);
     if (!window || nowMs - window.started_at_ms >= MUTATION_RATE_WINDOW_MS) {
+        if (window) mutationAdmissionByPrincipal.delete(principal);
+        if (
+            mutationAdmissionByPrincipal.size >= MUTATION_RATE_MAX_PRINCIPALS
+            || nowMs - lastMutationAdmissionPruneMs >= MUTATION_RATE_WINDOW_MS
+        ) {
+            pruneMutationAdmissionByPrincipal(nowMs);
+        }
+        // Fail closed when the table is full of live windows rather than
+        // evicting active/throttled principals and resetting their rate limits.
+        if (mutationAdmissionByPrincipal.size >= MUTATION_RATE_MAX_PRINCIPALS) {
+            const oldest = mutationAdmissionByPrincipal.values().next().value;
+            const retryAfterMs = oldest
+                ? Math.max(1, MUTATION_RATE_WINDOW_MS - (nowMs - oldest.started_at_ms))
+                : MUTATION_RATE_WINDOW_MS;
+            return {
+                ok: false,
+                code: 'proxy_mutation_rate_limited',
+                retry_after_ms: retryAfterMs,
+            };
+        }
         window = { started_at_ms: nowMs, count: 0 };
         mutationAdmissionByPrincipal.set(principal, window);
     }
@@ -759,8 +856,13 @@ function mutationConcurrencyRefusal() {
     };
 }
 
-function grantMutationAdmission(principal) {
-    mutationAdmissionByPrincipal.get(principal).count += 1;
+function grantMutationAdmission(principal, nowMs = Date.now()) {
+    let window = mutationAdmissionByPrincipal.get(principal);
+    if (!window) {
+        window = { started_at_ms: nowMs, count: 0 };
+        mutationAdmissionByPrincipal.set(principal, window);
+    }
+    window.count += 1;
     activeMutationAdmissions += 1;
     activeMutationAdmissionsByPrincipal.set(principal, (activeMutationAdmissionsByPrincipal.get(principal) || 0) + 1);
     let released = false;
@@ -791,7 +893,7 @@ function admitWaitingMutations(nowMs = Date.now()) {
         }
         const [waiter] = mutationAdmissionWaiters.splice(chosen, 1);
         clearTimeout(waiter.timer);
-        waiter.resolve(mutationRateRefusal(waiter.principal, nowMs) || grantMutationAdmission(waiter.principal));
+        waiter.resolve(mutationRateRefusal(waiter.principal, nowMs) || grantMutationAdmission(waiter.principal, nowMs));
     }
 }
 
@@ -803,7 +905,7 @@ function acquireMutationAdmission(principalId, nowMs = Date.now()) {
     const rateRefusal = mutationRateRefusal(principal, nowMs);
     if (rateRefusal) return rateRefusal;
     if (activeMutationAdmissions >= MUTATION_CONCURRENCY) return mutationConcurrencyRefusal();
-    return grantMutationAdmission(principal);
+    return grantMutationAdmission(principal, nowMs);
 }
 
 // Like acquireMutationAdmission, but a request refused only for want of a slot
@@ -845,6 +947,10 @@ function mutationAdmissionWaiterCountForTest() {
     return mutationAdmissionWaiters.length;
 }
 
+function mutationAdmissionWindowCountForTest() {
+    return mutationAdmissionByPrincipal.size;
+}
+
 function clearMutationAdmissionForTest() {
     for (const waiter of mutationAdmissionWaiters.splice(0)) {
         clearTimeout(waiter.timer);
@@ -853,6 +959,7 @@ function clearMutationAdmissionForTest() {
     mutationAdmissionByPrincipal.clear();
     activeMutationAdmissionsByPrincipal.clear();
     activeMutationAdmissions = 0;
+    lastMutationAdmissionPruneMs = 0;
 }
 // S3.4: TCP connection timeout
 const TCP_TIMEOUT_MS = 30000;
@@ -1078,6 +1185,7 @@ Object.assign(walletProxyRuntime, {
     spawn,
     FASTPAY_ROUTE_WARMUP_ENABLED,
     FASTPAY_ROUTE_REFRESH_MS,
+    requestHostForOriginCheck,
 });
 Object.assign(walletProxyRuntime, require('./rpc-routing').create(walletProxyRuntime));
 const { UpstreamRpcConnection,
@@ -1583,6 +1691,73 @@ const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_MESSAGE_BYT
 let activeWsConnections = 0;
 const activeWsConnectionsByIp = new Map();
 let activeWalletSubscriptionsGlobal = 0;
+let wsHeartbeatTimer = null;
+
+function sweepZombieWsClients(wsServer = wss) {
+    let terminated = 0;
+    for (const client of wsServer.clients) {
+        if (client.isAlive === false) {
+            terminated += 1;
+            try { client.terminate(); } catch (_) { /* best effort */ }
+            continue;
+        }
+        client.isAlive = false;
+        try {
+            if (client.readyState === WebSocket.OPEN) {
+                client.ping();
+            }
+        } catch (_) {
+            terminated += 1;
+            try { client.terminate(); } catch (__) { /* best effort */ }
+        }
+    }
+    return terminated;
+}
+
+function startWsHeartbeat() {
+    if (wsHeartbeatTimer || WS_HEARTBEAT_INTERVAL_MS <= 0) return;
+    wsHeartbeatTimer = setInterval(() => {
+        sweepZombieWsClients(wss);
+    }, WS_HEARTBEAT_INTERVAL_MS);
+    wsHeartbeatTimer.unref?.();
+}
+
+function stopWsHeartbeat() {
+    if (!wsHeartbeatTimer) return;
+    clearInterval(wsHeartbeatTimer);
+    wsHeartbeatTimer = null;
+}
+
+function closeWebSocketClientsGracefully(wsServer = wss, graceMs = WS_SHUTDOWN_GRACE_MS) {
+    const pending = [];
+    for (const client of wsServer.clients) {
+        try {
+            if (client.readyState === WebSocket.OPEN) {
+                client.close(1001, 'proxy shutting down');
+                pending.push(client);
+            } else if (client.readyState === WebSocket.CONNECTING) {
+                client.terminate();
+            } else if (client.readyState === WebSocket.CLOSING) {
+                pending.push(client);
+            }
+        } catch (_) {
+            try { client.terminate(); } catch (__) { /* best effort */ }
+        }
+    }
+    if (pending.length === 0) return null;
+    const fallback = setTimeout(() => {
+        for (const client of pending) {
+            if (client.readyState !== WebSocket.CLOSED) {
+                try { client.terminate(); } catch (_) { /* best effort */ }
+            }
+        }
+    }, graceMs);
+    fallback.unref?.();
+    return fallback;
+}
+
+server.on('listening', startWsHeartbeat);
+server.on('close', stopWsHeartbeat);
 
 server.on('upgrade', (req, socket, head) => {
     try {
@@ -1642,13 +1817,19 @@ wss.on('connection', (ws, req) => {
         return;
     }
 
-    // Track pending upstream requests for this WS client.
+    // Track pending upstream requests for this WS client and mark alive for
+    // ping/pong zombie-socket sweeps.
+    ws.isAlive = true;
+    ws.on('pong', () => {
+        ws.isAlive = true;
+    });
     let activeTcpConnections = 0;
     const fenceStatusCaller = Symbol('fence-status-caller');
-    // The owned_fence_status budget's source: the socket's peer address. No
-    // proxy header is trusted; behind a reverse proxy every client shares
-    // the proxy's address and so one source budget.
-    const fenceStatusSource = normalizedRemoteIp(req.socket);
+    // The owned_fence_status budget's source: resolve through TRUSTED_PROXY_IPS
+    // (failing closed to the direct peer address when TRUST_PROXY is off or
+    // the peer is untrusted) so behind a reverse proxy one client cannot
+    // exhaust the per-source budget for all other users.
+    const fenceStatusSource = resolveWsClientIp(req);
     const walletSubscriptions = new Map();
 
     // Each mempool submit of this wallet to a validator starts after its
@@ -2152,6 +2333,7 @@ wss.on('connection', (ws, req) => {
 });
 
 if (require.main === module) {
+    startMutationAdmissionPruner();
     startFastpayRouteWarmup();
     startFastpayCertificateRecovery();
     const navswapStoreLoad = loadNavswapRunStore();
@@ -2173,13 +2355,15 @@ if (require.main === module) {
         if (shuttingDown) return;
         shuttingDown = true;
         console.log(`Wallet proxy received ${signal}; draining listeners and durable workers.`);
+        try { stopWsHeartbeat(); } catch (_) { /* best effort */ }
+        try { stopMutationAdmissionPruner(); } catch (_) { /* best effort */ }
         try { walletProxyRuntime.closeNavcoinExportRelayJobs?.(); } catch (_) { /* best effort */ }
         try { walletProxyRuntime.closeNavcoinReturnRelayJobs?.(); } catch (_) { /* best effort */ }
         try { walletProxyRuntime.closePnokFixWalletJobs?.(); } catch (_) { /* best effort */ }
         try { walletProxyRuntime.closeTrustlessBridgeJobs?.(); } catch (_) { /* best effort */ }
         try { stopUpstreamRpc(); } catch (_) { /* best effort */ }
         try {
-            for (const client of wss.clients) client.terminate();
+            closeWebSocketClientsGracefully(wss, WS_SHUTDOWN_GRACE_MS);
             wss.close();
         } catch (_) { /* best effort */ }
         // Upgraded WebSocket/long-poll clients can keep Node's close callback
@@ -2251,6 +2435,9 @@ module.exports = {
     MAX_WALLET_SUBSCRIPTIONS_PER_WS,
     MAX_WS_CONNECTIONS,
     MAX_WS_CONNECTIONS_PER_IP,
+    MUTATION_RATE_MAX_PRINCIPALS,
+    WS_HEARTBEAT_INTERVAL_MS,
+    WS_SHUTDOWN_GRACE_MS,
     TRUST_PROXY,
     TRUSTED_PROXY_IPS,
     RPC_FLEET,
@@ -2272,7 +2459,11 @@ module.exports = {
     clearFastpayCommitteeCache,
     clearFastpayFleetStatusCache,
     clearMutationAdmissionForTest,
+    closeWebSocketClientsGracefully,
     mutationAdmissionWaiterCountForTest,
+    mutationAdmissionWindowCountForTest,
+    pruneMutationAdmissionByPrincipal,
+    sweepZombieWsClients,
     compactFastpayVoteRequest,
     collectFastpayFleetStatuses,
     convergedFleetGroup,
@@ -2288,7 +2479,10 @@ module.exports = {
     httpRequestRequiresAuth,
     handleLocalSessionRequest,
     isLoopbackRemoteAddress,
+    isTrustedProxyPeer,
     localSessionRequestAllowed,
+    requestHasProxyHeaders,
+    requestHostForOriginCheck,
     httpMutationAuthentication,
     httpMutationPrincipal,
     nativeSessions,

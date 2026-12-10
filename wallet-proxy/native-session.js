@@ -181,6 +181,7 @@ function watchedList(file, variable, parse, label, logError) {
 function createNativeSessions({
     env = process.env, caps = {}, now = Date.now,
     log = (line) => console.log(line), logError = (line) => console.error(line),
+    resolveClientIp = null,
 } = {}) {
     const rawOrigin = String(env.WALLET_PROXY_NATIVE_SESSION_ORIGIN || '').trim();
     const enabled = rawOrigin !== '';
@@ -380,29 +381,39 @@ function createNativeSessions({
         });
     }
 
+    function clientSource(req) {
+        const resolved = typeof resolveClientIp === 'function'
+            ? resolveClientIp(req)
+            : req?.socket?.remoteAddress;
+        const normalized = String(resolved || '').trim();
+        return normalized || 'unknown';
+    }
+
     // One audit line per open: the install id's first 16 hex characters (only once
     // the signature proves the key), the source address and the outcome code.
     // Never the token, the signature or the secret.
     async function open(req) {
         // A disabled gateway has no session surface to audit.
         if (!enabled) return { statusCode: 404, body: { ok: false, schema: SESSION_SCHEMA, code: 'native_session_disabled' } };
+        const source = clientSource(req);
         const audit = { id: null };
-        const result = await openSession(req, audit);
+        const result = await openSession(req, audit, source);
         log(JSON.stringify({
             event: 'native_session_open',
             install_id_prefix: audit.id ? audit.id.slice(0, 16) : null,
-            source: String(req.socket?.remoteAddress || 'unknown'),
+            source,
             outcome: result.body.ok ? 'ok' : result.body.code,
         }));
         return result;
     }
 
-    async function openSession(req, audit) {
+    async function openSession(req, audit, source) {
         const fail = (statusCode, code) => ({ statusCode, body: { ok: false, schema: SESSION_SCHEMA, code } });
         if (req.method !== 'POST') return fail(405, 'method_not_allowed');
-        // Before any body read or signature check. Behind a reverse proxy the
-        // source address is the proxy's, so the window is shared by its clients.
-        const retryAfterMs = admitOpen(String(req.socket?.remoteAddress || 'unknown'));
+        // Before any body read or signature check: bound per resolved client
+        // source (trusted-proxy X-Forwarded-For when configured, failing closed
+        // to the direct peer address otherwise).
+        const retryAfterMs = admitOpen(source);
         if (retryAfterMs) {
             req.resume();
             return { statusCode: 429, body: { ok: false, schema: SESSION_SCHEMA, code: 'native_session_rate_limited', retry_after_ms: retryAfterMs } };
