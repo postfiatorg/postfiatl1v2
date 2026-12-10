@@ -2522,23 +2522,38 @@ fn handle_transport_validator_connection(
                 transport_session::accept(&data_dir, &topology, &local_status.node_id, &line)?;
             drop(store_lease);
             write_json_line(&mut { socket }, &reply)?;
-            let mut events = event_writer
-                .lock()
-                .map_err(|_| "transport validator service event log lock poisoned".to_string())?;
-            write_transport_validator_event(
-                &mut events,
-                &local_status,
-                &topology,
-                connection_index,
-                transport_session::HELLO,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )?;
-            if let Some(file) = events.as_mut() {
-                write_validator_session_event(file, &local_status.node_id, &channel.peer, false)?;
+            // The peer holds the session from the reply on: a log that cannot
+            // be written must not close it, as on the dialing side.
+            let written = match event_writer.lock() {
+                Ok(mut events) => write_transport_validator_event(
+                    &mut events,
+                    &local_status,
+                    &topology,
+                    connection_index,
+                    transport_session::HELLO,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .and_then(|()| {
+                    events.as_mut().map_or(Ok(()), |file| {
+                        write_validator_session_event(
+                            file,
+                            &local_status.node_id,
+                            &channel.peer,
+                            false,
+                        )
+                    })
+                }),
+                Err(_) => Err("transport validator service event log lock poisoned".into()),
+            };
+            if let Err(error) = written {
+                eprintln!(
+                    "WARN validator session event from {} not written: {error}",
+                    channel.peer
+                );
             }
             set_validator_session_keepalive(&stream)?;
             session = Some(channel);
