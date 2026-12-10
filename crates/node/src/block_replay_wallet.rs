@@ -69,9 +69,12 @@ pub(super) fn verify_blocks_read_only(store: &NodeStore) -> io::Result<BlockVeri
 }
 
 #[cfg(test)]
+pub(crate) type DamageReadBlocks = Box<dyn Fn(&mut BlockLog)>;
+
+#[cfg(test)]
 thread_local! {
     /// Lets a test damage the blocks `verify_blocks` reads, on this thread.
-    pub(crate) static DAMAGE_READ_BLOCKS: std::cell::RefCell<Option<Box<dyn Fn(&mut BlockLog)>>> =
+    pub(crate) static DAMAGE_READ_BLOCKS: std::cell::RefCell<Option<DamageReadBlocks>> =
         const { std::cell::RefCell::new(None) };
 }
 
