@@ -1534,6 +1534,57 @@ fn remove_certified_send_disposable_job_dir_unsynced(
     })
 }
 
+static ACTIVE_CERTIFIED_SEND_STAGING_DIRS: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+struct CertifiedSendStagingDirGuard {
+    path: PathBuf,
+}
+
+impl CertifiedSendStagingDirGuard {
+    fn register(path: PathBuf) -> Self {
+        let mut active = ACTIVE_CERTIFIED_SEND_STAGING_DIRS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        active.insert(path.clone());
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl std::ops::Deref for CertifiedSendStagingDirGuard {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.path
+    }
+}
+
+impl AsRef<Path> for CertifiedSendStagingDirGuard {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for CertifiedSendStagingDirGuard {
+    fn drop(&mut self) {
+        let mut active = ACTIVE_CERTIFIED_SEND_STAGING_DIRS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        active.remove(&self.path);
+    }
+}
+
+fn is_active_certified_send_staging_dir(path: &Path) -> bool {
+    let active = ACTIVE_CERTIFIED_SEND_STAGING_DIRS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    active.contains(path)
+}
+
 pub(crate) fn cleanup_orphan_certified_send_staging_dirs(data_dir: &Path) -> Result<usize, String> {
     let outbox_dir = certified_send_outbox_dir(data_dir);
     if !require_certified_send_directory(&outbox_dir, "outbox directory")? {
@@ -1560,7 +1611,11 @@ pub(crate) fn cleanup_orphan_certified_send_staging_dirs(data_dir: &Path) -> Res
             )
         })?;
         if let Some(job_id) = certified_send_staging_dir_job_id(name) {
-            staging_dirs.push((entry.path(), job_id.to_string()));
+            // Never delete a staging directory currently being populated or
+            // renamed by an in-flight batch enqueue in this process.
+            if !is_active_certified_send_staging_dir(&entry.path()) {
+                staging_dirs.push((entry.path(), job_id.to_string()));
+            }
         } else if name.starts_with(CERTIFIED_SEND_STAGING_DIR_PREFIX) {
             return Err(format!(
                 "certified send staging entry `{}` has a non-canonical name",
@@ -1569,12 +1624,11 @@ pub(crate) fn cleanup_orphan_certified_send_staging_dirs(data_dir: &Path) -> Res
         } else if matches!(name, "completed" | "quarantine" | "resolved-quarantine")
             || certified_send_job_id_is_canonical(name)
         {
-            if !require_certified_send_directory(&entry.path(), "recognized outbox entry")? {
-                return Err(format!(
-                    "certified send recognized outbox entry `{}` disappeared during staging cleanup",
-                    entry.path().display()
-                ));
-            }
+            // A concurrent background compaction or delivery worker may move a
+            // completed job directory between `read_dir` and `symlink_metadata`.
+            // Treat a vanished canonical entry as benign; still fail closed if
+            // the entry exists and is not a non-symlink directory.
+            let _ = require_certified_send_directory(&entry.path(), "recognized outbox entry")?;
         } else {
             return Err(format!(
                 "certified send outbox contains unknown entry `{}`",
@@ -1583,15 +1637,23 @@ pub(crate) fn cleanup_orphan_certified_send_staging_dirs(data_dir: &Path) -> Res
         }
     }
     staging_dirs.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut removed = 0usize;
     for (directory, job_id) in &staging_dirs {
+        if is_active_certified_send_staging_dir(directory) {
+            continue;
+        }
         remove_certified_send_disposable_job_dir(directory, job_id)?;
+        removed = removed.saturating_add(1);
     }
-    Ok(staging_dirs.len())
+    Ok(removed)
 }
 
 // A staging directory is never a delivery record. Only the rename below makes
 // the complete three-file bundle visible under its canonical job id.
-fn next_certified_send_staging_dir(outbox_dir: &Path, job_id: &str) -> Result<PathBuf, String> {
+fn next_certified_send_staging_dir(
+    outbox_dir: &Path,
+    job_id: &str,
+) -> Result<CertifiedSendStagingDirGuard, String> {
     for attempt in 0_u32..128 {
         let counter =
             CERTIFIED_SEND_STAGING_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1610,13 +1672,16 @@ fn next_certified_send_staging_dir(outbox_dir: &Path, job_id: &str) -> Result<Pa
         let directory = outbox_dir.join(format!(
             "{CERTIFIED_SEND_STAGING_DIR_PREFIX}{job_id}-{staging_id}"
         ));
-        match std::fs::create_dir(&directory) {
-            Ok(()) => return Ok(directory),
+        // Register BEFORE creating the directory so concurrent orphan cleanup
+        // can never observe and delete an in-flight staging directory.
+        let guard = CertifiedSendStagingDirGuard::register(directory);
+        match std::fs::create_dir(guard.path()) {
+            Ok(()) => return Ok(guard),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => {
                 return Err(format!(
                     "certified send staging directory create `{}` failed: {error}",
-                    directory.display()
+                    guard.path().display()
                 ));
             }
         }
@@ -2268,7 +2333,8 @@ fn enqueue_durable_certified_send_jobs_batch(
 
     if !pending_jobs.is_empty() {
         let stage_and_rename = |pending: &PendingOutboxJob| -> Result<(), String> {
-            let staging_dir = next_certified_send_staging_dir(&outbox_dir, &pending.job_id)?;
+            let staging_guard = next_certified_send_staging_dir(&outbox_dir, &pending.job_id)?;
+            let staging_dir = staging_guard.path();
             let publish = (|| -> Result<(), String> {
                 write_synced_staging_file(
                     &staging_dir.join("batch.json"),
@@ -2285,14 +2351,14 @@ fn enqueue_durable_certified_send_jobs_batch(
                     &pending.job_json,
                     "job",
                 )?;
-                sync_certified_send_directory(&staging_dir, "staging directory")?;
+                sync_certified_send_directory(staging_dir, "staging directory")?;
                 if pending.job_dir.exists() {
                     return Err(format!(
                         "certified send job `{}` appeared while its complete staging directory was being published",
                         pending.job_id
                     ));
                 }
-                std::fs::rename(&staging_dir, &pending.job_dir).map_err(|error| {
+                std::fs::rename(staging_dir, &pending.job_dir).map_err(|error| {
                     format!(
                         "certified send staging publish `{}` -> `{}` failed: {error}",
                         staging_dir.display(),
@@ -2301,8 +2367,9 @@ fn enqueue_durable_certified_send_jobs_batch(
                 })
             })();
             if publish.is_err() {
-                let _ = std::fs::remove_dir_all(&staging_dir);
+                let _ = std::fs::remove_dir_all(staging_dir);
             }
+            drop(staging_guard);
             publish
         };
 
@@ -4746,6 +4813,154 @@ mod certified_send_durability_tests {
         assert!(!interrupted_destination.exists());
 
         std::fs::remove_dir_all(root).expect("cleanup completed-retention test");
+    }
+
+    #[test]
+    fn certified_send_batch_enqueue_handles_duplicates_partial_failures_and_concurrent_compaction() {
+        let root = unique_certified_send_test_dir("batch-enqueue-concurrent");
+        let data_dir = root.join("node");
+        let mut topology = certified_send_test_topology();
+        for idx in 2..=4 {
+            topology.peers.push(postfiat_network::PeerInfo {
+                node_id: format!("validator-{idx}"),
+                host: "127.0.0.1".to_string(),
+                p2p_port: 26_650 + idx as u16,
+                rpc_port: 27_650 + idx as u16,
+                p2p_address: format!("127.0.0.1:{}", 26_650 + idx),
+            });
+        }
+        let (batch, certificate) = certified_send_test_payloads(&root);
+
+        // 1. Mixed valid targets, duplicate target, and invalid target in one batch.
+        let targets = vec![
+            "validator-1".to_string(),
+            "validator-2".to_string(),
+            "validator-1".to_string(),
+            "validator-99".to_string(),
+            "validator-3".to_string(),
+        ];
+        let results = enqueue_durable_certified_send_jobs_batch(
+            &data_dir,
+            &topology,
+            "validator-0",
+            &targets,
+            "transparent",
+            1,
+            "cert-1",
+            &format!("{:096x}", 1),
+            &format!("{:096x}", 101),
+            &batch,
+            &certificate,
+            1_000,
+            1,
+            10,
+        );
+        assert_eq!(results.len(), 5);
+        let v1_first = results[0].1.as_ref().expect("validator-1 ok").clone();
+        let v2 = results[1].1.as_ref().expect("validator-2 ok").clone();
+        let v1_dup = results[2].1.as_ref().expect("validator-1 dup ok").clone();
+        assert_eq!(v1_first, v1_dup, "duplicate target must resolve to the same job");
+        assert!(results[3].1.is_err(), "unknown peer must fail individually");
+        let v3 = results[4].1.as_ref().expect("validator-3 ok").clone();
+        for job_file in [&v1_first, &v2, &v3] {
+            let job = read_durable_certified_send_job(job_file).expect("read batch job");
+            validate_durable_certified_send_payloads(job_file, &job).expect("validate batch job");
+        }
+
+        // Mark height-1 jobs complete so compaction has active work to do concurrently.
+        for job_file in [&v1_first, &v2, &v3] {
+            complete_certified_send_test_job(job_file);
+        }
+
+        // 2. Concurrent compaction + parallel batch enqueues across multiple heights
+        //    must NEVER delete an in-flight staging directory or fail on moved jobs.
+        let batch_targets = vec![
+            "validator-1".to_string(),
+            "validator-2".to_string(),
+            "validator-3".to_string(),
+            "validator-4".to_string(),
+        ];
+        std::thread::scope(|scope| {
+            let compact_dir = data_dir.clone();
+            let compactor = scope.spawn(move || {
+                for _ in 0..8 {
+                    compact_completed_with_index(&compact_dir)
+                        .expect("concurrent compaction must succeed");
+                }
+            });
+            for height in 2..=6 {
+                let res = enqueue_durable_certified_send_jobs_batch(
+                    &data_dir,
+                    &topology,
+                    "validator-0",
+                    &batch_targets,
+                    "transparent",
+                    height,
+                    &format!("cert-{height}"),
+                    &format!("{:096x}", height),
+                    &format!("{:096x}", height + 100),
+                    &batch,
+                    &certificate,
+                    1_000,
+                    1,
+                    10,
+                );
+                for (target, outcome) in res {
+                    let job_file = outcome.unwrap_or_else(|err| {
+                        panic!("height {height} target {target} failed under concurrent compaction: {err}")
+                    });
+                    complete_certified_send_test_job(&job_file);
+                }
+            }
+            compactor.join().expect("compactor thread");
+        });
+        assert_eq!(
+            cleanup_orphan_certified_send_staging_dirs(&data_dir).expect("post-race cleanup"),
+            0
+        );
+
+        // 3. Outbox capacity bound enforced deterministically across multiple new
+        //    jobs in a single batch (first 2 targets succeed, remaining fail).
+        let cap_dir = root.join("node-cap");
+        set_certified_delivery_bounds_for_test(None, Some(2));
+        let cap_results = enqueue_durable_certified_send_jobs_batch(
+            &cap_dir,
+            &topology,
+            "validator-0",
+            &batch_targets,
+            "transparent",
+            10,
+            "cert-10",
+            &format!("{:096x}", 10),
+            &format!("{:096x}", 110),
+            &batch,
+            &certificate,
+            1_000,
+            1,
+            10,
+        );
+        set_certified_delivery_bounds_for_test(None, None);
+        assert_eq!(cap_results.len(), 4);
+        assert!(cap_results[0].1.is_ok(), "first job fits capacity");
+        assert!(cap_results[1].1.is_ok(), "second job fits capacity");
+        assert!(
+            cap_results[2]
+                .1
+                .as_ref()
+                .is_err_and(|err| err.contains("bounded capacity 2")),
+            "third job must hit capacity bound: {:?}",
+            cap_results[2]
+        );
+        assert!(
+            cap_results[3]
+                .1
+                .as_ref()
+                .is_err_and(|err| err.contains("bounded capacity 2")),
+            "fourth job must hit capacity bound: {:?}",
+            cap_results[3]
+        );
+
+        std::fs::remove_dir_all(root).expect("cleanup batch-enqueue-concurrent test");
     }
 }
 

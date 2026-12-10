@@ -4241,6 +4241,8 @@ fn handle_transport_block_vote_line(
     let stage_start = Instant::now();
     let response_json = serde_json::to_string(&response)
         .map_err(|error| format!("transport block vote response serialization failed: {error}"))?;
+    // Populate server-side `Ok(response)` telemetry (matching `transport_write_ms`
+    // below) without serializing the wire response a second time.
     if let Some(response_timings) = response.timings.as_mut() {
         response_timings.response_json_serde_ms = monotonic_elapsed_ms(stage_start);
         response_timings.total_ms = transport_read_ms + monotonic_elapsed_ms(total_start);
@@ -6409,40 +6411,69 @@ pub(super) struct RoundBlockVoteRecordInput {
     pub(super) late_vote_receiver: Option<mpsc::Receiver<TransportPeerVoteRequestOutcome>>,
 }
 
-static ACTIVE_OUTBOX_COMPACTIONS: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+#[derive(Default)]
+struct BackgroundOutboxCompactionState {
+    running: bool,
+    last_result: Option<Result<crate::certified_send_completed_index::CompletedIndexCompactionReport, String>>,
+}
 
-fn spawn_background_outbox_compaction(data_dir: PathBuf) {
-    let mut active = match ACTIVE_OUTBOX_COMPACTIONS.lock() {
-        Ok(active) => active,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    if !active.insert(data_dir.clone()) {
-        return;
-    }
-    drop(active);
-    let thread_dir = data_dir.clone();
-    let spawn = std::thread::Builder::new()
-        .name("outbox-completed-compact".to_string())
-        .spawn(move || {
-            if let Err(error) = compact_completed_with_index(&thread_dir) {
-                eprintln!(
-                    "WARN background certified-send outbox compaction failed for `{}`: {error}",
-                    thread_dir.display()
-                );
-            }
-            let mut active = match ACTIVE_OUTBOX_COMPACTIONS.lock() {
-                Ok(active) => active,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            active.remove(&thread_dir);
-        });
-    if let Err(error) = spawn {
-        eprintln!("WARN background outbox compaction thread spawn failed: {error}");
-        let mut active = match ACTIVE_OUTBOX_COMPACTIONS.lock() {
-            Ok(active) => active,
+static BACKGROUND_OUTBOX_COMPACTIONS: Mutex<BTreeMap<PathBuf, BackgroundOutboxCompactionState>> =
+    Mutex::new(BTreeMap::new());
+
+/// Harvest any completed result (work telemetry or failure) from the previous
+/// round's background outbox compaction for `data_dir`, then kick off a
+/// coalesced background compaction if none is currently running.
+fn harvest_and_spawn_background_outbox_compaction(
+    data_dir: PathBuf,
+) -> Result<crate::certified_send_completed_index::CompletedIndexCompactionReport, String> {
+    let (previous, should_spawn) = {
+        let mut states = match BACKGROUND_OUTBOX_COMPACTIONS.lock() {
+            Ok(states) => states,
             Err(poisoned) => poisoned.into_inner(),
         };
-        active.remove(&data_dir);
+        let entry = states.entry(data_dir.clone()).or_default();
+        let previous = entry.last_result.take();
+        let should_spawn = !entry.running;
+        if should_spawn {
+            entry.running = true;
+        }
+        (previous, should_spawn)
+    };
+    if should_spawn {
+        let thread_dir = data_dir.clone();
+        let spawn = std::thread::Builder::new()
+            .name("outbox-completed-compact".to_string())
+            .spawn(move || {
+                let result = compact_completed_with_index(&thread_dir);
+                if let Err(error) = &result {
+                    eprintln!(
+                        "WARN background certified-send outbox compaction failed for `{}`: {error}",
+                        thread_dir.display()
+                    );
+                }
+                let mut states = match BACKGROUND_OUTBOX_COMPACTIONS.lock() {
+                    Ok(states) => states,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                let entry = states.entry(thread_dir).or_default();
+                entry.running = false;
+                entry.last_result = Some(result);
+            });
+        if let Err(error) = spawn {
+            eprintln!("WARN background outbox compaction thread spawn failed: {error}");
+            let mut states = match BACKGROUND_OUTBOX_COMPACTIONS.lock() {
+                Ok(states) => states,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some(entry) = states.get_mut(&data_dir) {
+                entry.running = false;
+            }
+        }
+    }
+    match previous {
+        Some(Ok(report)) => Ok(report),
+        Some(Err(error)) => Err(error),
+        None => Ok(Default::default()),
     }
 }
 
@@ -7833,12 +7864,14 @@ pub(super) fn transport_peer_certified_batch_round(
     // compaction, and pruning run after client-visible finality so retention
     // bookkeeping never delays proposal or finality. When certified sends are
     // deferred (live validator loop / RPC hot path), coalesce compaction on a
-    // background thread so post-apply bookkeeping never stalls round_ms; for
-    // synchronous callers keep exact inline work telemetry.
+    // background thread and fold its completed telemetry (or surface any
+    // repair-required error) on the next round; for synchronous callers run
+    // inline for immediate work telemetry.
     let outbox_maintenance_start = Instant::now();
     let outbox_maintenance = if options.defer_certified_sends {
-        spawn_background_outbox_compaction(options.data_dir.clone());
-        Default::default()
+        harvest_and_spawn_background_outbox_compaction(options.data_dir.clone()).map_err(|error| {
+            format!("peer certified batch round outbox maintenance failed: {error}")
+        })?
     } else {
         compact_completed_with_index(&options.data_dir).map_err(|error| {
             format!("peer certified batch round outbox maintenance failed: {error}")
@@ -7847,15 +7880,11 @@ pub(super) fn transport_peer_certified_batch_round(
     let outbox_maintenance_ms = monotonic_elapsed_ms(outbox_maintenance_start);
 
     // SCT-08 item 4: after the block and its receipts are durable, keep each
-    // requested validator's vote outcome. Never fails or blocks the round.
+    // requested validator's vote outcome from a background writer (preserving
+    // the full `options.timeout_ms` late-vote window without stalling `round_ms`).
     let block_vote_record = if local_state.block_height == certification.block_height
         && local_state.block_tip_hash != "genesis"
     {
-        let late_vote_wait_ms = if options.vote_phase_deadline_ms > 0 {
-            options.timeout_ms.min(options.vote_phase_deadline_ms)
-        } else {
-            options.timeout_ms
-        };
         record_round_block_votes(RoundBlockVoteRecordInput {
             data_dir: options.data_dir.clone(),
             chain_id: certification.chain_id.clone(),
@@ -7869,7 +7898,7 @@ pub(super) fn transport_peer_certified_batch_round(
             required_remote_vote_count,
             requested_peers: targets.clone(),
             round_deadline_ms: options.timeout_ms,
-            deadline: vote_requests_start + Duration::from_millis(late_vote_wait_ms),
+            deadline: vote_requests_start + Duration::from_millis(options.timeout_ms),
             observations: vote_observations,
             late_vote_receiver,
         })

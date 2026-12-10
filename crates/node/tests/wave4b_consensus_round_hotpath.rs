@@ -13,8 +13,8 @@ use postfiat_node::{
     create_consensus_v2_prepare_vote, create_consensus_v2_proposal_for_block,
     init_chain_from_genesis_file, propose_batch, read_consensus_v2_safety_state,
     read_stored_consensus_v2_qc, try_verify_profile_precommit_target_from_prepare_lock,
-    validate_profile_vote_target, verify_consensus_v2_commit_for_block,
-    write_consensus_v2_block_certificate_file, BatchProposalOptions, BlockProposerOptions,
+    validate_profile_vote_target, verified_consensus_v2_commit_cache_hits,
+    verify_consensus_v2_commit_for_block, write_consensus_v2_block_certificate_file, BatchProposalOptions, BlockProposerOptions,
     GenesisFaucetKeyTarget, InitFromGenesisFileOptions, ValidatorKeyFile, ValidatorKeyRecord,
     VerifiedBlockCertificateFile, VALIDATOR_KEYS_FILE,
 };
@@ -330,13 +330,19 @@ fn profile_precommit_fast_path_hits_after_prepare_and_falls_back_when_prepare_mi
     )
     .expect("assemble commit");
 
-    // Repeated calls hit the view-0 verified commit cache cleanly.
+    // Repeated calls must observably hit the view-0 verified commit cache.
+    let hits_before = verified_consensus_v2_commit_cache_hits();
     verify_consensus_v2_commit_for_block(
         &fleet.validator_dirs[proposer_idx],
         &block_proposal,
         &commit,
     )
     .expect("cached verify succeeds");
+    let hits_after = verified_consensus_v2_commit_cache_hits();
+    assert!(
+        hits_after > hits_before,
+        "repeated view-0 verify_consensus_v2_commit_for_block must hit the in-process cache ({hits_before} -> {hits_after})"
+    );
 
     // Any 1-byte tamper in commit MUST miss cache and be cryptographically rejected!
     let mut tampered_commit = commit.clone();
@@ -358,6 +364,11 @@ fn profile_precommit_fast_path_hits_after_prepare_and_falls_back_when_prepare_mi
         .is_err(),
         "1-byte tampered precommit signature must miss cache and fail verification"
     );
+    assert_eq!(
+        verified_consensus_v2_commit_cache_hits(),
+        hits_after,
+        "tampered commit must not count as a cache hit"
+    );
 
     // Tampered block_proposal MUST still be rejected even when commit itself is in cache!
     assert!(
@@ -368,6 +379,11 @@ fn profile_precommit_fast_path_hits_after_prepare_and_falls_back_when_prepare_mi
         )
         .is_err(),
         "mismatched block proposal must always fail even when commit is cached"
+    );
+    assert_eq!(
+        verified_consensus_v2_commit_cache_hits(),
+        hits_after,
+        "mismatched block proposal must fail before cache hit"
     );
 
     // 6. VerifiedBlockCertificateFile::from_profile_commit works cleanly with deduplicated commit verify.

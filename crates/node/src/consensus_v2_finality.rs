@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use postfiat_crypto_provider::{bytes_to_hex, hash_hex};
@@ -37,6 +38,13 @@ use crate::read_consensus_v2_qc_graph;
 
 const VERIFIED_CONSENSUS_V2_COMMIT_CACHE_CAPACITY: usize = 64;
 
+static VERIFIED_CONSENSUS_V2_COMMIT_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+
+#[doc(hidden)]
+pub fn verified_consensus_v2_commit_cache_hits() -> u64 {
+    VERIFIED_CONSENSUS_V2_COMMIT_CACHE_HITS.load(Ordering::Relaxed)
+}
+
 fn verified_consensus_v2_commit_cache() -> &'static Mutex<VecDeque<String>> {
     static CACHE: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(VERIFIED_CONSENSUS_V2_COMMIT_CACHE_CAPACITY)))
@@ -51,7 +59,8 @@ fn verified_view0_commit_cache_key(
     // Only cache view-0 commits with zero ancestry QCs / timeout certificates:
     // those depend purely on `(domain, validators, merge_activation, commit)`
     // with no external QC-graph lookup.
-    if commit.proposal.valid_qc.is_some()
+    if commit.proposal.round.view != 0
+        || commit.proposal.valid_qc.is_some()
         || commit.timeout_certificate.is_some()
         || !commit.prior_qcs.is_empty()
     {
@@ -616,6 +625,7 @@ pub fn verify_consensus_v2_commit_for_block(
         .as_deref()
         .is_some_and(verified_commit_cache_contains)
     {
+        VERIFIED_CONSENSUS_V2_COMMIT_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
         return Ok(());
     }
     let graph = read_consensus_v2_qc_graph_for_proposal(
