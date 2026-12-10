@@ -1337,7 +1337,7 @@ fn validate_vault_bridge_deposit_status(status: &str) -> Result<(), String> {
     match status {
         VAULT_BRIDGE_DEPOSIT_STATUS_PENDING
         | VAULT_BRIDGE_DEPOSIT_STATUS_CHALLENGED
-        | VAULT_BRIDGE_DEPOSIT_STATUS_FINALIZED => Ok(()),
+        | VAULT_BRIDGE_DEPOSIT_STATUS_FINALIZED | VAULT_BRIDGE_DEPOSIT_STATUS_CANCELLED => Ok(()),
         _ => Err(
             "vault_bridge_deposit.status must be pending, challenged, or finalized".to_string(),
         ),
@@ -2020,6 +2020,10 @@ pub fn escrow_id(chain_id: &str, owner: &str, owner_sequence: u64) -> Result<Str
     }
     let preimage = format!("chain_id={chain_id}\nowner={owner}\nowner_sequence={owner_sequence}\n");
     Ok(hash_hex_domain(ESCROW_ID_DOMAIN, preimage.as_bytes()))
+}
+
+pub fn validate_escrow_condition_digest(condition: &str) -> Result<(), String> {
+    validate_lower_hex_len("escrow.condition", condition, ESCROW_CONDITION_HASH_HEX_LEN)
 }
 
 pub fn escrow_condition_hash(condition: &str) -> Result<String, String> {

@@ -194,6 +194,7 @@ const GROUP_B_KINDS: &[&str] = &[
     postfiat_types::GOVERNANCE_KIND_FASTPAY_COMMITTEE_RULES_V1_ACTIVATION_HEIGHT,
     postfiat_types::GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT,
     postfiat_types::GOVERNANCE_KIND_FASTPAY_PRUNING_V1_ACTIVATION_HEIGHT,
+    postfiat_types::GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT,
     GOVERNANCE_KIND_REPLICATED_STATE_V2_ACTIVATION_HEIGHT,
     GOVERNANCE_KIND_BRIDGE_EXIT_ROOT_ACTIVATION_HEIGHT,
     postfiat_types::GOVERNANCE_KIND_EXTERNAL_LANE_EXPORT_ROOT_ACTIVATION_HEIGHT,
@@ -713,6 +714,10 @@ fn governance_amendment_current_value_every_arm_verifies_supersession_and_rollba
             KindSemantics::EarliestWins,
         ),
         (postfiat_types::GOVERNANCE_KIND_FASTPAY_PRUNING_V1_ACTIVATION_HEIGHT, KindSemantics::EarliestWins),
+        (
+            postfiat_types::GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT,
+            KindSemantics::EarliestWins,
+        ),
         (
             GOVERNANCE_KIND_REPLICATED_STATE_V2_ACTIVATION_HEIGHT,
             KindSemantics::EarliestWins,

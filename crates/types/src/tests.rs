@@ -628,6 +628,18 @@ fn ledger_offer_state_rejects_duplicates_missing_assets_and_malformed_offers() {
 }
 
 #[test]
+fn escrow_security_v2_genesis_preserves_legacy_bytes_and_enables_new_chains() {
+    let legacy = "{\n  \"chain_id\": \"postfiat-wan-devnet\",\n  \"protocol_version\": 1,\n  \"validator_count\": 6\n}\n";
+    let parsed = Genesis::from_json(legacy).unwrap();
+    assert_eq!(parsed.escrow_security_v2_activation_height, None);
+    assert_eq!(parsed.to_json().unwrap(), legacy);
+
+    let fresh = Genesis::for_new_chain("postfiat-local", 4);
+    assert_eq!(fresh.escrow_security_v2_activation_height, Some(1));
+    assert_eq!(Genesis::from_json(&fresh.to_json().unwrap()).unwrap(), fresh);
+}
+
+#[test]
 fn escrow_id_and_state_validate_deterministic_ids() {
     let chain_id = "postfiat-local";
     let owner = "pfowner0000000000000000000000000000000000";
@@ -4377,6 +4389,7 @@ fn train_a_activation_heights_are_one_way() {
         GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT,
         GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT,
         GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT,
+        GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT,
     ] {
         let read = |governance: &GovernanceState| match kind {
             GOVERNANCE_KIND_FASTPAY_FEE_V1_ACTIVATION_HEIGHT => {
@@ -4393,6 +4406,9 @@ fn train_a_activation_heights_are_one_way() {
             }
             GOVERNANCE_KIND_ASSET_ORCHARD_SOUND_CIRCUITS_V1_ACTIVATION_HEIGHT => {
                 governance.asset_orchard_sound_circuits_v1_activation_height()
+            }
+            GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT => {
+                governance.escrow_security_v2_activation_height()
             }
             _ => governance.asset_gate_v1_activation_height(),
         };

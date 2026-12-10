@@ -115,7 +115,13 @@ pub(super) fn bridge_exit_root_for_block(
     }
 
     let leaves = bridge_exit_leaves_for_block(governance, ledger, receipts, block_height)?;
-    bridge_exit_merkle_root_v1(&leaves)
+    if !governance.pfusdc_arc_recovery_v1_activation_height().is_some_and(|h| h > 0 && block_height >= h) {
+        return postfiat_types::bridge_exit_merkle_root_v1(&leaves)
+            .map(Some).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));
+    }
+    let rejections = bridge_rejection_leaves_for_block(ledger, block_height);
+    bridge_settlement_commitments(&leaves, &rejections)
+        .and_then(|hashes| postfiat_types::bridge_settlement_root_v1(&hashes))
         .map(Some)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
@@ -210,6 +216,26 @@ pub(crate) fn external_lane_export_packets_for_block(
     }
     packets.sort_by_key(|(index, _)| *index);
     Ok(packets.into_iter().map(|(_, packet)| packet).collect())
+}
+
+/// Withdrawal order is historical. Append cancellations in canonical deposit order
+/// so archive reconstruction is independent of ledger iteration order.
+pub(super) fn bridge_rejection_leaves_for_block(ledger: &LedgerState, height: u64)
+    -> Vec<postfiat_types::BridgeDepositRejectionLeafV1> {
+    let mut leaves = ledger.vault_bridge_deposits.iter()
+        .filter(|r| r.status == postfiat_types::VAULT_BRIDGE_DEPOSIT_STATUS_CANCELLED && r.finalized_at_height == height)
+        .map(|r| postfiat_types::BridgeDepositRejectionLeafV1 {
+            policy_hash: r.policy_hash.clone(), route_binding: r.evidence.route_binding.clone(),
+            deposit_id: r.evidence.deposit_id.clone(),
+        }).collect::<Vec<_>>();
+    leaves.sort_by(|a,b| (&a.route_binding, &a.deposit_id).cmp(&(&b.route_binding, &b.deposit_id)));
+    leaves
+}
+
+pub(super) fn bridge_settlement_commitments(exits: &[BridgeExitLeafV1], rejections: &[postfiat_types::BridgeDepositRejectionLeafV1])
+    -> Result<Vec<String>, String> {
+    exits.iter().map(BridgeExitLeafV1::commitment)
+        .chain(rejections.iter().map(postfiat_types::BridgeDepositRejectionLeafV1::commitment)).collect()
 }
 
 pub(super) fn bridge_exit_leaves_for_block(

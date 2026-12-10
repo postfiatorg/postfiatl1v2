@@ -75,6 +75,16 @@ pub const GOVERNANCE_KIND_DEX_FILL_BUDGET_V1_ACTIVATION_HEIGHT: &str =
 /// or one whose live value is disabled. Unset keeps the historical rules.
 pub const GOVERNANCE_KIND_NAVCOIN_VAULT_SAFETY_V1_ACTIVATION_HEIGHT: &str =
     "navcoin_vault_safety_v1_activation_height";
+/// Vault-bridge deposit liveness gate (one-way, earliest committed height
+/// wins): from this height a pfUSDC Arc ingress proof for the pinned Arc block
+/// or an older one under the pinned validator set is admitted (so several
+/// deposits of one Arc block, and a late older deposit, can all be proposed),
+/// and an expired, unclaimed deposit record can be proposed again with the
+/// same evidence. Unset keeps the historical rules.
+pub const GOVERNANCE_KIND_VAULT_BRIDGE_DEPOSIT_LIVENESS_V1_ACTIVATION_HEIGHT: &str =
+    "vault_bridge_deposit_liveness_v1_activation_height";
+pub const GOVERNANCE_KIND_PFUSDC_ARC_RECOVERY_V1_ACTIVATION_HEIGHT: &str =
+    "pfusdc_arc_recovery_v1_activation_height";
 /// Asset-Orchard ingress commitment binding gate (one-way, earliest committed
 /// height wins): from this height `asset_orchard_ingress_v2` must carry a valid
 /// `commitment_opening` whose Sinsemilla commitment under the chain's pool
@@ -121,6 +131,8 @@ pub const GOVERNANCE_KIND_FASTPAY_RECOVERY_V2_ACTIVATION_HEIGHT: &str =
     "fastpay_recovery_v2_activation_height";
 pub const GOVERNANCE_KIND_FASTPAY_PRUNING_V1_ACTIVATION_HEIGHT: &str =
     "fastpay_pruning_v1_activation_height";
+pub const GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT: &str =
+    "escrow_security_v2_activation_height";
 pub const GOVERNANCE_KIND_REPLICATED_STATE_V2_ACTIVATION_HEIGHT: &str =
     "replicated_state_v2_activation_height";
 pub const GOVERNANCE_KIND_BRIDGE_EXIT_ROOT_ACTIVATION_HEIGHT: &str =
@@ -1160,6 +1172,9 @@ impl VaultBridgeRouteProfileActivationV1 {
             }
             (NAV_PROFILE_VERIFIER_SP1_ARC_FINALITY_V1, None, Some(state)) => {
                 state.validate()?;
+                if state.deposit_refunds_enabled && self.schema != VAULT_BRIDGE_ROUTE_PROFILE_ACTIVATION_SCHEMA_V2 {
+                    return Err("Arc refunds require a bootstrap-bound route amendment".into());
+                }
                 let expected_route_binding =
                     vault_bridge_route_binding(&profile_hash, self.profile.route_epoch)?;
                 if state.route_profile_hash != profile_hash
@@ -2008,6 +2023,18 @@ impl GovernanceState {
         self.earliest_amendment_value(GOVERNANCE_KIND_ASSET_GATE_V1_ACTIVATION_HEIGHT)
     }
 
+    /// Execution gate for the vault-bridge deposit liveness rules; one-way.
+    pub fn vault_bridge_deposit_liveness_v1_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(
+            GOVERNANCE_KIND_VAULT_BRIDGE_DEPOSIT_LIVENESS_V1_ACTIVATION_HEIGHT,
+        )
+    }
+    pub fn pfusdc_arc_recovery_v1_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(
+            GOVERNANCE_KIND_PFUSDC_ARC_RECOVERY_V1_ACTIVATION_HEIGHT,
+        )
+    }
+
     pub fn dex_fill_budget_v1_activation_height(&self) -> Option<u64> {
         self.earliest_amendment_value(GOVERNANCE_KIND_DEX_FILL_BUDGET_V1_ACTIVATION_HEIGHT)
     }
@@ -2052,6 +2079,10 @@ impl GovernanceState {
     }
     pub fn fastpay_pruning_v1_activation_height(&self) -> Option<u64> {
         self.earliest_amendment_value(GOVERNANCE_KIND_FASTPAY_PRUNING_V1_ACTIVATION_HEIGHT)
+    }
+
+    pub fn escrow_security_v2_activation_height(&self) -> Option<u64> {
+        self.earliest_amendment_value(GOVERNANCE_KIND_ESCROW_SECURITY_V2_ACTIVATION_HEIGHT)
     }
 
     /// The earliest committed height, as `replicated_state_v2` does: a later

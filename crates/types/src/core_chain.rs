@@ -153,6 +153,9 @@ pub const VAULT_BRIDGE_RECEIPT_STATUS_COUNTED: &str = "counted";
 pub const VAULT_BRIDGE_RECEIPT_STATUS_PAUSED: &str = "paused";
 pub const VAULT_BRIDGE_RECEIPT_STATUS_IMPAIRED: &str = "impaired";
 pub const VAULT_BRIDGE_RECEIPT_STATUS_REJECTED: &str = "rejected";
+pub const ARC_HEADER_SYNC_V1: &str = "arc_header_sync_v1";
+pub const ARC_DEPOSIT_CANCEL_V1: &str = "arc_deposit_cancel_v1";
+pub const VAULT_BRIDGE_DEPOSIT_STATUS_CANCELLED: &str = "cancelled";
 pub const VAULT_BRIDGE_DEPOSIT_STATUS_PENDING: &str = "pending";
 pub const VAULT_BRIDGE_DEPOSIT_STATUS_CHALLENGED: &str = "challenged";
 pub const VAULT_BRIDGE_DEPOSIT_STATUS_FINALIZED: &str = "finalized";
@@ -419,6 +422,10 @@ pub struct Genesis {
     /// Reclaim terminal FastPay obligations at and after this block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fastpay_pruning_v1_activation_height: Option<u64>,
+    /// From this height, new escrows use hash conditions and all finishes enforce expiry.
+    /// When absent, governance can schedule activation on the existing chain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escrow_security_v2_activation_height: Option<u64>,
     /// Height from which Asset-Orchard ingress v2 requires a valid
     /// `commitment_opening` and disclosed egress runs governed egress-policy
     /// checks (`GOVERNANCE_KIND_ORCHARD_INGRESS_BINDING_V1_ACTIVATION_HEIGHT`).
@@ -494,6 +501,16 @@ pub fn fastpay_pruning_v1_activation_height(
         .or_else(|| governance.fastpay_pruning_v1_activation_height())
 }
 
+/// Genesis takes precedence over the earliest committed escrow security schedule.
+pub fn escrow_security_v2_activation_height(
+    genesis: &Genesis,
+    governance: &GovernanceState,
+) -> Option<u64> {
+    genesis
+        .escrow_security_v2_activation_height
+        .or_else(|| governance.escrow_security_v2_activation_height())
+}
+
 /// The earliest of the genesis option and the governed height for
 /// `orchard_ingress_binding_v1`; one-way.
 pub fn orchard_ingress_binding_v1_activation_height(
@@ -543,6 +560,7 @@ impl Genesis {
             governance_bft_quorum_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
             fastpay_pruning_v1_activation_height: None,
+            escrow_security_v2_activation_height: None,
             orchard_ingress_binding_v1_activation_height: None,
             dex_fill_budget_v1_activation_height: None,
             heartbeat_block_activation_height: None,
@@ -564,6 +582,7 @@ impl Genesis {
         Self {
             dex_fill_budget_v1_activation_height: Some(1),
             fastpay_pruning_v1_activation_height: Some(1),
+            escrow_security_v2_activation_height: Some(1),
             ..Self::new_with_validator_count(chain_id, validator_count)
         }
     }
@@ -588,6 +607,7 @@ impl Genesis {
             governance_bft_quorum_v1_activation_height: None,
             fastpay_recovery_v2_activation_height: None,
             fastpay_pruning_v1_activation_height: None,
+            escrow_security_v2_activation_height: None,
             orchard_ingress_binding_v1_activation_height: None,
             dex_fill_budget_v1_activation_height: None,
             heartbeat_block_activation_height: None,
