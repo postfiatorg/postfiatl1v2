@@ -920,9 +920,11 @@ async function main() {
             (err) => err.code === 'private_action_unknown_fields',
         );
 
-        // A wallet-built burn signs orchard_delivery once orchard_deposit_binding_v1 is
-        // active (#660). It is admitted and re-serialized in serde order: right after
-        // the operation tag, before owner, wherever the client put it.
+        // Once orchard_deposit_binding_v1 is active (#660) a burn carries orchard_delivery
+        // inside what it signs. This fixture adds the field to an already signed burn, so its
+        // signature does not cover it: the proxy does not check burn signatures, the node
+        // does. The field is admitted and re-serialized in serde order: right after the
+        // operation tag, before owner, wherever the client put it.
         const deliveredIngressObj = JSON.parse(JSON.stringify(boundIngressObj));
         const plainUnsigned = deliveredIngressObj.burn_transaction.unsigned;
         assert.strictEqual(plainUnsigned.orchard_delivery, undefined);
