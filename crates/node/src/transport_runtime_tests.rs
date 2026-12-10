@@ -3782,6 +3782,25 @@ mod attendance_relay_session_tests {
     }
 
     #[test]
+    fn a_refused_session_relay_reports_the_refusal() {
+        let fleet = production("relay-refused-reason");
+        let error = transport_late_vote_relay_request(
+            &fleet.dialer,
+            &fleet.topology,
+            &dialer_status(&fleet),
+            "validator-1",
+            &[vote("validator-1", 1)],
+            AttendanceRelayMode::Session,
+        )
+        .unwrap_err();
+        assert!(
+            error.starts_with("late vote relay refused by `validator-1`: ")
+                && error.ends_with("a validator relays only its own attendance votes"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn the_attendance_relay_setting_is_one_shot_or_session() {
         use std::env::VarError;
         assert_eq!(

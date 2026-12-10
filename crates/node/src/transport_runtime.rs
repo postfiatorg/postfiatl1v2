@@ -3128,12 +3128,24 @@ fn transport_late_vote_relay_request(
         late_votes,
         mode,
     )?;
+    if let Some(reason) = transport_refusal_reason(&line) {
+        return Err(format!("late vote relay refused by `{target}`: {reason}"));
+    }
     let ack: TransportLateVoteRelayAck = serde_json::from_str(&line)
         .map_err(|error| format!("late vote relay ack from `{target}` parse failed: {error}"))?;
     if ack.schema != TRANSPORT_LATE_VOTE_RELAY_ACK_SCHEMA || ack.node_id != target {
         return Err(format!("late vote relay ack from `{target}` is malformed"));
     }
     Ok(ack)
+}
+
+/// The reason of a typed refusal line (`postfiat-transport-validator-serve-rejection-v1`).
+fn transport_refusal_reason(line: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    if value.get("schema")?.as_str()? != "postfiat-transport-validator-serve-rejection-v1" {
+        return None;
+    }
+    Some(value.get("error")?.as_str()?.to_owned())
 }
 
 /// The relay's request and its one-line answer (an ack or a refusal).
